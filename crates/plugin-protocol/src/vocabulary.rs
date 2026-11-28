@@ -75,19 +75,24 @@ words! {
 }
 
 impl Role {
-    /// Whether a field of type `ty` may carry this role.
-    pub fn accepts(self, ty: FieldType) -> bool {
+    /// The field types that may carry this role.
+    pub fn types(self) -> &'static [FieldType] {
         use FieldType as T;
         match self {
-            Role::Status | Role::Health => ty == T::Enum,
+            Role::Status | Role::Health => &[T::Enum],
             Role::Reference | Role::Body | Role::Branch | Role::BaseBranch | Role::Worktree => {
-                ty == T::Text
+                &[T::Text]
             }
-            Role::Author | Role::Assignee => matches!(ty, T::Text | T::Tags),
-            Role::Labels => ty == T::Tags,
-            Role::Repository => matches!(ty, T::Text | T::Ref),
-            Role::CreatedAt | Role::ClosedAt => ty == T::Datetime,
+            Role::Author | Role::Assignee => &[T::Text, T::Tags],
+            Role::Labels => &[T::Tags],
+            Role::Repository => &[T::Text, T::Ref],
+            Role::CreatedAt | Role::ClosedAt => &[T::Datetime],
         }
+    }
+
+    /// Whether a field of type `ty` may carry this role.
+    pub fn accepts(self, ty: FieldType) -> bool {
+        self.types().contains(&ty)
     }
 }
 

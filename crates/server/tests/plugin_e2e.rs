@@ -21,7 +21,7 @@ use axum::http::{header, Method, Request, StatusCode};
 use chrono::{DateTime, Utc};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
-use smithagents_client::{ensure_daemon_with, Client, SpawnOptions};
+use smithagents_client::{ensure_daemon_with, Client, PluginItemsParams, SpawnOptions};
 use smithagents_core::daemon::read_lockfile;
 use smithagents_core::event::Event;
 use smithagents_core::plugin::{PluginState, PluginStatus};
@@ -243,7 +243,7 @@ async fn the_real_daemon_runs_packed_native_plugins_and_survives_a_panic() {
     let deadline = Instant::now() + PATIENCE;
     loop {
         let page = client
-            .plugin_items("fixture-dylib", "items", None, None, None)
+            .plugin_items("fixture-dylib", "items", &PluginItemsParams::default())
             .await
             .unwrap();
         if page.items.len() == 6 {
@@ -277,7 +277,7 @@ async fn the_real_daemon_runs_packed_native_plugins_and_survives_a_panic() {
     assert_eq!(health.version, VERSION);
     // The items stay.
     let page = client
-        .plugin_items("fixture-dylib", "items", None, None, None)
+        .plugin_items("fixture-dylib", "items", &PluginItemsParams::default())
         .await
         .unwrap();
     assert_eq!(page.items.len(), 6);

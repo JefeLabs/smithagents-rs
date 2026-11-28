@@ -26,7 +26,7 @@ use smithagents_core::ids::{AgentId, IntentId, ItemId, QuestionId, RepoId};
 use smithagents_core::intent::{
     AgentDefaults, AnswerInput, CreateIntentRequest, Intent, IntentFilter, IntentVersion, Patch,
 };
-use smithagents_core::plugin::{ItemsPage, PluginStatus};
+use smithagents_core::plugin::{Catalog, ItemsPage, PluginStatus, ToolInfo, ValuesPage};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -98,6 +98,24 @@ pub enum ClientError {
 pub struct FeedbackFile {
     pub part: String,
     pub path: PathBuf,
+}
+
+/// What [`Client::plugin_items`] asks of a listing; each part is optional.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PluginItemsParams {
+    /// Items a page: 1 to 200, 50 when absent.
+    pub limit: Option<u32>,
+    /// The `next` of the previous page of the same query.
+    pub after: Option<String>,
+    /// Text the title holds, ignoring case.
+    pub q: Option<String>,
+    /// `field` (ascending), `field:asc` or `field:desc`, where `field` is
+    /// `title`, `updated_at` or a sortable field. Newest first when absent.
+    pub sort: Option<String>,
+    /// An object of field key to condition, in the filter grammar.
+    pub filter: Option<serde_json::Value>,
+    /// A record id: only the records whose parent it is.
+    pub parent: Option<String>,
 }
 
 /// A client for one daemon, as described by its lockfile. Cheap to clone.
@@ -541,23 +559,85 @@ impl Client {
         self.fetch(self.http.post(url)).await
     }
 
-    /// One page of a resource's items, in the daemon's order. `after` is the
-    /// `next` of the previous page; `q` filters by text.
+    /// One page of a resource's items, as `params` asks. Fails with code
+    /// `bad_cursor` for an `after` made for another query, `invalid_sort` or
+    /// `invalid_filter` for a sort, filter or parent the resource's fields
+    /// do not allow.
     pub async fn plugin_items(
         &self,
         id: &str,
         kind: &str,
-        limit: Option<u32>,
-        after: Option<&str>,
-        q: Option<&str>,
+        params: &PluginItemsParams,
     ) -> Result<ItemsPage, ClientError> {
-        let limit = limit.map(|n| n.to_string());
-        let params = [("limit", limit.as_deref()), ("after", after), ("q", q)]
-            .into_iter()
-            .filter_map(|(key, value)| Some((key, value?)))
-            .collect::<Vec<_>>();
+        let limit = params.limit.map(|n| n.to_string());
+        let filter = params.filter.as_ref().map(serde_json::Value::to_string);
+        let params = [
+            ("limit", limit.as_deref()),
+            ("after", params.after.as_deref()),
+            ("q", params.q.as_deref()),
+            ("sort", params.sort.as_deref()),
+            ("filter", filter.as_deref()),
+            ("parent", params.parent.as_deref()),
+        ]
+        .into_iter()
+        .filter_map(|(key, value)| Some((key, value?)))
+        .collect::<Vec<_>>();
         let url = self.plugin_url(&[id, "resources", kind, "items"], &params)?;
         self.fetch(self.http.get(url)).await
+    }
+
+    /// The distinct values of a filterable text, enum, tags, link or ref
+    /// field of a resource, for a filter's menu: at most 200. Fails with
+    /// code `invalid_filter` for any other field.
+    pub async fn plugin_values(
+        &self,
+        id: &str,
+        kind: &str,
+        field: &str,
+    ) -> Result<ValuesPage, ClientError> {
+        let url = self.plugin_url(&[id, "resources", kind, "values"], &[("field", field)])?;
+        self.fetch(self.http.get(url)).await
+    }
+
+    /// The tools of every enabled plugin, in the rail's order.
+    pub async fn tools(&self) -> Result<Vec<ToolInfo>, ClientError> {
+        self.fetch(self.http.get(self.url("/v1/tools"))).await
+    }
+
+    /// Everything that can be composed: the enabled plugins' resources,
+    /// fields and views, and the vocabulary.
+    pub async fn catalog(&self) -> Result<Catalog, ClientError> {
+        self.fetch(self.http.get(self.url("/v1/catalog"))).await
+    }
+
+    /// The plugin's own icon file: its bytes, an SVG document, and its
+    /// version, which [`IconRef::File`](smithagents_core::plugin::IconRef)
+    /// names. Fails with code `icon_not_found` when the icon is a catalog
+    /// name, absent, or a file that was refused.
+    pub async fn plugin_icon(&self, id: &str) -> Result<(Vec<u8>, String), ClientError> {
+        self.icon(self.plugin_url(&[id, "icon"], &[])?).await
+    }
+
+    /// The icon file the tool names itself, as [`Self::plugin_icon`]. A
+    /// tool that names none shows the plugin's icon, which this does not
+    /// give: it fails with `icon_not_found`, and with `tool_not_found` for a
+    /// tool the plugin does not declare.
+    pub async fn tool_icon(&self, id: &str, tool: &str) -> Result<(Vec<u8>, String), ClientError> {
+        self.icon(self.plugin_url(&[id, "tools", tool, "icon"], &[])?)
+            .await
+    }
+
+    /// The bytes at `url` and the version its `ETag` names; an empty version
+    /// if it names none.
+    async fn icon(&self, url: reqwest::Url) -> Result<(Vec<u8>, String), ClientError> {
+        let response = self.send(self.http.get(url)).await?;
+        let version = response
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|tag| tag.to_str().ok())
+            .map(|tag| tag.trim_matches('"').to_owned())
+            .unwrap_or_default();
+        Ok((response.bytes().await?.to_vec(), version))
     }
 
     /// Subscribes to the daemon's events: with `since`, the retained events

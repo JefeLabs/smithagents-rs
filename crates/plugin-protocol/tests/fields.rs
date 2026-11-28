@@ -753,6 +753,7 @@ fn each_role_takes_the_types_of_the_spec() {
     ];
     assert_eq!(table.len(), Role::ALL.len());
     for (role, accepted) in table {
+        assert_eq!(role.types(), accepted, "{}", role.name());
         for ty in all {
             assert_eq!(
                 role.accepts(ty),

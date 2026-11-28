@@ -32,13 +32,16 @@ use std::time::Duration;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::Value;
 use smithagents_core::event::EventKind;
-use smithagents_core::plugin::{ItemsPage, MissingCommand, PluginStatus};
+use smithagents_core::plugin::{
+    Catalog, CatalogPlugin, ItemsPage, MissingCommand, PluginStatus, ToolInfo,
+};
 use smithagents_plugin_host::{
     CommandFinder, CommandRun, CommandRunError, CommandState, HostServices, HttpPolicy,
     InstallError, PluginRuntime, SecretSource, ServicesError,
 };
 use smithagents_plugin_protocol::{
     FieldType, Filter, FilterError, Manifest, ResourceDecl, SortDir, BUILT_IN_FIELDS,
+    FILTER_GRAMMAR,
 };
 use tokio::sync::{watch, Notify, Semaphore};
 use tokio::task::JoinHandle;
@@ -120,6 +123,13 @@ pub enum ManagerError {
     NotAllowed,
     #[error("the plugin declares no such command")]
     UnknownCommand,
+    /// A rail tool the plugin does not declare.
+    #[error("the plugin declares no such tool")]
+    UnknownTool,
+    /// The icon asked for is a catalog name, is absent, or is a file that
+    /// was refused when the plugin loaded.
+    #[error("this icon is not a file")]
+    NoIconFile,
     /// Another install runs: one at a time in the whole daemon.
     #[error("a command-line program is being installed now")]
     InstallInProgress,
@@ -206,6 +216,11 @@ struct Managed {
     manifest: Manifest,
     origin: Origin,
     loaded: Result<Loaded, String>,
+    /// The icon files that loaded ([`LoadedPlugin::icons`]).
+    icons: Vec<LoadedIcon>,
+    /// What loaded but is not honoured: the manifest's notes, then the load
+    /// notes, each through [`clean_message`].
+    not_honoured: Vec<String>,
     /// Its stored configuration or sync state could not be read at start.
     /// While set it shows as `LoadFailed`, never runs, and nothing writes
     /// its rows; enabling it or giving it settings replaces them with fresh
@@ -297,6 +312,12 @@ impl Managed {
     /// Its stored state could not be read and has not been replaced yet.
     fn is_unreadable(&self) -> bool {
         self.unreadable_state.load(Ordering::SeqCst)
+    }
+
+    /// The icon file of the tool `tool`, or with `None` of the plugin
+    /// itself, if it loaded.
+    fn loaded_icon(&self, tool: Option<&str>) -> Option<&LoadedIcon> {
+        self.icons.iter().find(|icon| icon.tool.as_deref() == tool)
     }
 
     /// Clears `running` if run `token` still holds it.
@@ -504,6 +525,69 @@ impl PluginManager {
     pub async fn get(&self, id: &str) -> Option<PluginStatus> {
         let plugin = self.inner.plugins.get(id)?;
         Some(status::status(&self.inner, plugin).await)
+    }
+
+    /// The tools of every enabled plugin, in the rail's order: plugins by
+    /// name compared without case, then by id; each plugin's tools in its
+    /// manifest's order, each with the plugin's state.
+    pub async fn tools(&self) -> Vec<ToolInfo> {
+        let mut plugins: Vec<&Managed> = self
+            .inner
+            .plugins
+            .values()
+            .filter(|plugin| plugin.live().enabled)
+            .collect();
+        plugins
+            .sort_by_cached_key(|plugin| (plugin.manifest.name.to_lowercase(), plugin.id.clone()));
+        let mut out = Vec::new();
+        for plugin in plugins {
+            out.extend(status::tools(&self.inner, plugin).await);
+        }
+        out
+    }
+
+    /// Everything that can be composed: every enabled plugin, sorted by id,
+    /// with its resources and their fields and its views; and the
+    /// vocabulary.
+    pub async fn catalog(&self) -> Catalog {
+        let mut plugins = Vec::new();
+        for plugin in self.inner.plugins.values() {
+            if !plugin.live().enabled {
+                continue;
+            }
+            let status = status::status(&self.inner, plugin).await;
+            plugins.push(CatalogPlugin {
+                id: status.id,
+                name: status.name,
+                state: status.state,
+                resources: status.resources,
+                views: status.views,
+            });
+        }
+        Catalog {
+            filter_grammar: FILTER_GRAMMAR,
+            plugins,
+            vocabulary: status::vocabulary(),
+        }
+    }
+
+    /// The icon file of the plugin `id` (`tool` `None`) or of its tool
+    /// `tool`: the file it names itself, if it loaded. A tool that names no
+    /// file, or one that was refused, shows the plugin's icon, but this
+    /// gives the tool's own only. `UnknownTool` for a tool the plugin does
+    /// not declare; `NoIconFile` for an icon that is a catalog name, absent,
+    /// or a refused file.
+    pub fn icon(&self, id: &str, tool: Option<&str>) -> Result<LoadedIcon, ManagerError> {
+        let plugin = self.inner.plugin(id)?;
+        if let Some(tool) = tool {
+            if !plugin.manifest.tools.iter().any(|t| t.id == tool) {
+                return Err(ManagerError::UnknownTool);
+            }
+        }
+        plugin
+            .loaded_icon(tool)
+            .cloned()
+            .ok_or(ManagerError::NoIconFile)
     }
 
     /// Enabling also clears auth and settings problems and failures, drops
@@ -1016,7 +1100,8 @@ async fn prepare(
         manifest,
         origin,
         runtime,
-        ..
+        icons,
+        notes,
     } = plugin;
     let id = manifest.id.to_string();
     let (stored, unreadable_state) = match read_stored(store, &id, &manifest, origin, clock()).await
@@ -1065,10 +1150,20 @@ async fn prepare(
         Origin::Builtin => false,
         Origin::Installed => !manifest.commands.is_empty(),
     };
+    // A note about a word the host does not know quotes the manifest, at
+    // any length.
+    let not_honoured = manifest
+        .notes
+        .iter()
+        .map(|note| clean_message(&note.to_string()))
+        .chain(notes.iter().map(|note| clean_message(note)))
+        .collect();
     Ok(Managed {
         id,
         origin,
         loaded,
+        icons,
+        not_honoured,
         unreadable_state: AtomicBool::new(unreadable_state),
         unapproved_commands,
         live: Mutex::new(Live {

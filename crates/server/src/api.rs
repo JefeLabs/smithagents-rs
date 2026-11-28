@@ -37,7 +37,9 @@ use smithagents_core::intent::{
     AgentDefaults, AnswerInput, CreateIntentRequest, Intent, IntentFilter, IntentState,
     IntentVersion, Patch, ReviewAction,
 };
-use smithagents_core::plugin::{ItemsPage, PluginState, PluginStatus};
+use smithagents_core::plugin::{
+    Catalog, ItemsPage, PluginState, PluginStatus, ToolInfo, ValuesPage,
+};
 use smithagents_plugin_host::InstallError;
 use subtle::ConstantTimeEq;
 use tokio::sync::broadcast::{self, error::RecvError};
@@ -47,7 +49,7 @@ use crate::events::{BusError, EventBus, Subscription};
 use crate::feedback::{upload, FeedbackError, FeedbackService};
 use crate::git;
 use crate::intents::{IntentError, IntentService};
-use crate::plugins::{clean_message, ItemsRequest, ManagerError, PluginManager};
+use crate::plugins::{clean_message, ItemsRequest, LoadedIcon, ManagerError, PluginManager};
 use crate::service::{AgentService, ServiceError};
 use crate::store::{Store, StoreError};
 use crate::ui_stream::{Chunk, DONE_SSE, STREAM_HEADER};
@@ -118,7 +120,11 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/feedback/{submission_id}/retry", post(retry_feedback))
         .route("/v1/plugins", get(list_plugins))
+        .route("/v1/tools", get(list_tools))
+        .route("/v1/catalog", get(catalog))
         .route("/v1/plugins/{id}", get(get_plugin))
+        .route("/v1/plugins/{id}/icon", get(plugin_icon))
+        .route("/v1/plugins/{id}/tools/{tool}/icon", get(tool_icon))
         .route("/v1/plugins/{id}/enable", post(enable_plugin))
         .route("/v1/plugins/{id}/disable", post(disable_plugin))
         .route(
@@ -130,6 +136,10 @@ pub fn router(state: AppState) -> Router {
             post(sync_plugin_resource),
         )
         .route("/v1/plugins/{id}/resources/{kind}/items", get(plugin_items))
+        .route(
+            "/v1/plugins/{id}/resources/{kind}/values",
+            get(plugin_values),
+        )
         .route(
             "/v1/plugins/{id}/commands/{name}/install",
             post(install_plugin_command),
@@ -303,6 +313,17 @@ impl From<ManagerError> for ApiError {
                 "command_not_found",
                 "the plugin declares no such command",
             ),
+            ManagerError::UnknownTool => Self::new(
+                S::NOT_FOUND,
+                "tool_not_found",
+                "the plugin declares no such tool",
+            ),
+            ManagerError::NoIconFile => Self::new(
+                S::NOT_FOUND,
+                "icon_not_found",
+                "this icon is not a file the daemon serves: it is a catalog name, \
+                 none is named, or its file was refused",
+            ),
             ManagerError::InstallInProgress => Self::new(
                 S::CONFLICT,
                 "install_in_progress",
@@ -329,6 +350,9 @@ impl From<ManagerError> for ApiError {
             ManagerError::Store(StoreError::BadCursor) => {
                 Self::new(S::BAD_REQUEST, "bad_cursor", "malformed items cursor")
             }
+            // Includes `BadQuery`: the manager checks a listing before the
+            // store sees it, so a listing the store refuses after those
+            // checks is the daemon's fault, and logged as one.
             ManagerError::Store(e) => {
                 tracing::error!("plugin request failed: {e}");
                 Self::new(S::INTERNAL_SERVER_ERROR, "internal", "internal error")
@@ -414,9 +438,57 @@ const MAX_SETTINGS_BYTES: usize = 64 * 1024;
 const DEFAULT_ITEMS_LIMIT: u32 = 50;
 const MAX_ITEMS_LIMIT: u32 = 200;
 const MAX_QUERY_CHARS: usize = 256;
+/// A listing's `sort` is at most this long: a refusal of it quotes it.
+const MAX_SORT_BYTES: usize = 128;
+/// A listing's `filter` (once decoded) is at most this long.
+const MAX_FILTER_BYTES: usize = 4096;
+/// A listing's `parent`, a record id, is at most this long.
+const MAX_PARENT_BYTES: usize = 4096;
+/// An icon is served as an SVG document in UTF-8: the charset given here
+/// wins over an `encoding` the file declares, which the daemon's check of
+/// it does not read.
+const ICON_CONTENT_TYPE: &str = "image/svg+xml; charset=utf-8";
+/// Nothing an icon holds may load or run, should a browser ever open it
+/// as a document: it gets no origin and no scripts.
+const ICON_POLICY: &str = "default-src 'none'; sandbox";
 
 async fn list_plugins(State(s): State<AppState>) -> Json<Vec<PluginStatus>> {
     Json(s.plugins.list().await)
+}
+
+async fn list_tools(State(s): State<AppState>) -> Json<Vec<ToolInfo>> {
+    Json(s.plugins.tools().await)
+}
+
+async fn catalog(State(s): State<AppState>) -> Json<Catalog> {
+    Json(s.plugins.catalog().await)
+}
+
+async fn plugin_icon(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    Ok(icon_response(s.plugins.icon(&id, None)?))
+}
+
+async fn tool_icon(
+    State(s): State<AppState>,
+    Path((id, tool)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    Ok(icon_response(s.plugins.icon(&id, Some(&tool))?))
+}
+
+/// The bytes of an icon file, which a plugin's author wrote: never sniffed
+/// as another type, never able to load or run anything, and tagged with
+/// their version to cache by.
+fn icon_response(icon: LoadedIcon) -> Response {
+    let headers = [
+        (header::CONTENT_TYPE, ICON_CONTENT_TYPE.to_owned()),
+        (header::ETAG, format!("\"{}\"", icon.version)),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
+        (header::CONTENT_SECURITY_POLICY, ICON_POLICY.to_owned()),
+    ];
+    (headers, icon.bytes.to_vec()).into_response()
 }
 
 async fn get_plugin(
@@ -537,6 +609,8 @@ async fn sync_plugin_resource(
             | ManagerError::Busy
             | ManagerError::NotAllowed
             | ManagerError::UnknownCommand
+            | ManagerError::UnknownTool
+            | ManagerError::NoIconFile
             | ManagerError::InstallInProgress
             | ManagerError::Install(_)
             | ManagerError::Command(_)
@@ -565,8 +639,23 @@ struct ItemsQuery {
     limit: Option<u32>,
     after: Option<String>,
     q: Option<String>,
+    sort: Option<String>,
+    /// A JSON object, as text.
+    filter: Option<String>,
+    parent: Option<String>,
 }
 
+fn invalid_sort(message: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, "invalid_sort", message)
+}
+
+fn invalid_filter(message: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, "invalid_filter", message)
+}
+
+/// The listing's `sort`, `filter` and `parent` are bounded before they are
+/// read, since a refusal may quote them; the manager checks them against the
+/// resource's declared fields.
 async fn plugin_items(
     State(s): State<AppState>,
     Path((id, kind)): Path<(String, String)>,
@@ -583,6 +672,33 @@ async fn plugin_items(
             format!("q is at most {MAX_QUERY_CHARS} characters"),
         ));
     }
+    if q.sort.as_ref().is_some_and(|t| t.len() > MAX_SORT_BYTES) {
+        return Err(invalid_sort(format!(
+            "sort is at most {MAX_SORT_BYTES} bytes"
+        )));
+    }
+    if q.filter
+        .as_ref()
+        .is_some_and(|t| t.len() > MAX_FILTER_BYTES)
+    {
+        return Err(invalid_filter(format!(
+            "filter is at most {MAX_FILTER_BYTES} bytes"
+        )));
+    }
+    if q.parent
+        .as_ref()
+        .is_some_and(|t| t.len() > MAX_PARENT_BYTES)
+    {
+        return Err(invalid_filter(format!(
+            "parent is at most {MAX_PARENT_BYTES} bytes"
+        )));
+    }
+    let filter = q
+        .filter
+        .as_deref()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .transpose()
+        .map_err(|_| invalid_filter("filter is not JSON"))?;
     let limit = q
         .limit
         .unwrap_or(DEFAULT_ITEMS_LIMIT)
@@ -591,10 +707,27 @@ async fn plugin_items(
         limit,
         after: q.after,
         q: q.q.filter(|t| !t.is_empty()),
-        ..ItemsRequest::default()
+        sort: q.sort,
+        filter,
+        parent: q.parent,
     };
     let page = s.plugins.items(&id, &kind, req).await?;
     Ok(Json(page))
+}
+
+#[derive(Deserialize)]
+struct ValuesQuery {
+    field: String,
+}
+
+async fn plugin_values(
+    State(s): State<AppState>,
+    Path((id, kind)): Path<(String, String)>,
+    uri: Uri,
+) -> Result<Json<ValuesPage>, ApiError> {
+    let q: ValuesQuery = query(&uri)?;
+    let (values, more) = s.plugins.values(&id, &kind, &q.field).await?;
+    Ok(Json(ValuesPage { values, more }))
 }
 
 // ------------------------------------------------------------- extractors

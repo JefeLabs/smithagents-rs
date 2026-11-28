@@ -35,6 +35,16 @@ pub enum SortDir {
     Desc,
 }
 
+impl SortDir {
+    /// The way as a manifest and the API write it: `asc` or `desc`.
+    pub fn name(self) -> &'static str {
+        match self {
+            SortDir::Asc => "asc",
+            SortDir::Desc => "desc",
+        }
+    }
+}
+
 /// A view's default sort. A manifest that leaves out `dir` means
 /// descending.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +60,17 @@ pub struct SortDecl {
 
 fn descending() -> SortDir {
     SortDir::Desc
+}
+
+impl Default for SortDecl {
+    /// The sort of a view, or of its children, that declares none:
+    /// `updated_at`, newest first. The one place that says so.
+    fn default() -> SortDecl {
+        SortDecl {
+            by: UPDATED_AT.to_owned(),
+            dir: SortDir::Desc,
+        }
+    }
 }
 
 /// The records a view's row expands to: those of `resource` whose parent
@@ -97,6 +118,21 @@ pub struct ViewDecl {
     pub children: Option<ChildrenDecl>,
 }
 
+impl ViewDecl {
+    /// The view's sort, or [`SortDecl::default`] when it declares none.
+    pub fn sort_or_default(&self) -> SortDecl {
+        self.sort.clone().unwrap_or_default()
+    }
+}
+
+impl ChildrenDecl {
+    /// The children's sort, or [`SortDecl::default`] when they declare
+    /// none.
+    pub fn sort_or_default(&self) -> SortDecl {
+        self.sort.clone().unwrap_or_default()
+    }
+}
+
 impl Manifest {
     /// The view a tool gets when it names a resource: its id is the kind;
     /// its columns are `title`, then the declared fields in order, then
@@ -114,10 +150,7 @@ impl Manifest {
             id: r.kind.clone(),
             resource: r.kind.clone(),
             columns,
-            sort: Some(SortDecl {
-                by: UPDATED_AT.to_owned(),
-                dir: SortDir::Desc,
-            }),
+            sort: Some(SortDecl::default()),
             filters: r
                 .fields
                 .iter()

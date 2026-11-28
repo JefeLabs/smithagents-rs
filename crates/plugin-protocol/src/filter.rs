@@ -11,6 +11,12 @@ use serde_json::{Map, Value};
 use crate::fields::{FieldType, BUILT_IN_FIELDS};
 use crate::manifest::ResourceDecl;
 
+/// The version of the grammar this build reads, which the catalog states.
+/// It goes up when a filter that one build reads would mean something else
+/// to another. A new kind of condition, which an older build refuses, does
+/// not raise it.
+pub const FILTER_GRAMMAR: u32 = 1;
+
 /// The conditions one filter may hold.
 const MAX_CONDITIONS: usize = 8;
 /// The values a [`Condition::AnyOf`] may list.

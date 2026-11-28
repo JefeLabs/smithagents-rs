@@ -340,6 +340,42 @@ fn icon_files_lists_the_plugins_then_each_tools_in_order() {
 }
 
 #[test]
+fn a_view_or_its_children_without_a_sort_take_the_one_default() {
+    let m = Manifest::parse(
+        &(base()
+            + &resource("repository", "")
+            + &resource("branch", "")
+            + &field("repository", "ref", "to = \"repository\"\nparent = true")
+            + &view(
+                "repos",
+                "repository",
+                &["title"],
+                "children = { resource = \"branch\", columns = [\"title\"] }",
+            )),
+    )
+    .unwrap();
+    let repos = &m.views[0];
+    let children = repos.children.as_ref().unwrap();
+    assert_eq!((&repos.sort, &children.sort), (&None, &None));
+    assert_eq!(SortDecl::default(), sort("updated_at", "desc"));
+    assert_eq!(repos.sort_or_default(), SortDecl::default());
+    assert_eq!(children.sort_or_default(), SortDecl::default());
+    assert_eq!(
+        m.default_view("branch").unwrap().sort,
+        Some(SortDecl::default())
+    );
+
+    // A declared sort is kept.
+    let m = Manifest::parse(&github_like()).unwrap();
+    let pulls = m.views.iter().find(|v| v.id == "pulls").unwrap();
+    assert_eq!(pulls.sort_or_default(), sort("updated_at", "desc"));
+    let repos = m.views.iter().find(|v| v.id == "repos").unwrap();
+    let children = repos.children.as_ref().unwrap();
+    assert_eq!(children.sort_or_default(), sort("title", "asc"));
+    assert_eq!((SortDir::Asc.name(), SortDir::Desc.name()), ("asc", "desc"));
+}
+
+#[test]
 fn a_manifest_without_tools_or_views_parses_as_before() {
     let m = Manifest::parse(&(base() + &resource("issue", ""))).unwrap();
     assert_eq!(m.icon, None);

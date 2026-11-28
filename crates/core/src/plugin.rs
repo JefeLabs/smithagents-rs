@@ -1,4 +1,7 @@
-//! Plugin status and resource item types served by the API and carried by events.
+//! Plugin status and resource item types served by the API and carried by
+//! events: what a plugin declares (tools, icons, views, typed fields), the
+//! catalog of everything that can be composed, and pages of items and of a
+//! field's values.
 
 use std::collections::BTreeMap;
 
@@ -57,6 +60,160 @@ pub struct ResourceStatus {
     pub next_due_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
     pub syncing: bool,
+    /// What the resource is (`ticket`, `change`, ...), when it says and the
+    /// daemon knows the shape.
+    #[serde(default)]
+    pub shape: Option<String>,
+    /// Its typed fields, in the manifest's order.
+    #[serde(default)]
+    pub fields: Vec<FieldInfo>,
+}
+
+/// An icon: a name from the app's catalog, which the app draws (or its
+/// fallback for a name it does not have), or a file the daemon serves, by a
+/// version that changes when its bytes do. On the wire:
+/// `{"kind": "name", "name": ...}` or `{"kind": "file", "version": ...}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum IconRef {
+    Name { name: String },
+    File { version: String },
+}
+
+/// A value an `enum` field is known to take.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnumValueInfo {
+    pub value: String,
+    pub label: String,
+    /// `ok`, `warn`, `error`, `info` or `neutral`.
+    pub tone: Option<String>,
+    /// `todo`, `doing`, `done` or `dropped`, for a `status` field.
+    pub category: Option<String>,
+}
+
+/// A typed field of a resource's items.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldInfo {
+    /// Its key in an item's `fields`.
+    pub key: String,
+    pub label: String,
+    /// `text`, `number`, `bool`, `datetime`, `enum`, `tags`, `link` or `ref`.
+    #[serde(rename = "type")]
+    pub ty: String,
+    /// A role of the catalog's vocabulary; a role the daemon does not know
+    /// is not shown (the plugin's `not_honoured` says so).
+    pub role: Option<String>,
+    pub sortable: bool,
+    pub filterable: bool,
+    /// An `enum` field's known values.
+    pub values: Vec<EnumValueInfo>,
+    /// A `ref` field's resource kind.
+    pub to: Option<String>,
+    /// Whether this `ref` names the record's parent.
+    pub parent: bool,
+}
+
+/// A sort: a field key, `title` or `updated_at`, and `asc` or `desc`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SortInfo {
+    pub by: String,
+    pub dir: String,
+}
+
+/// The records a view's row expands to: those of `resource` whose parent is
+/// the row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildrenInfo {
+    pub resource: String,
+    pub columns: Vec<String>,
+    pub sort: Option<SortInfo>,
+}
+
+/// How a tool shows one resource.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ViewInfo {
+    /// A declared view's id, or for a resource's default view its kind.
+    pub id: String,
+    pub resource: String,
+    /// Field keys, `title`, `url` or `updated_at`, in order.
+    pub columns: Vec<String>,
+    /// The default sort, filled in when the view declares none.
+    pub sort: SortInfo,
+    /// The filters the view offers.
+    pub filters: Vec<String>,
+    /// A preset filter, in the filter grammar of `Catalog::filter_grammar`.
+    #[serde(rename = "where")]
+    pub filter: Option<serde_json::Value>,
+    pub children: Option<ChildrenInfo>,
+}
+
+/// An entry a plugin puts on the app's icon rail.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolInfo {
+    /// `<plugin id>:<tool id>`, which never changes once shipped.
+    pub id: String,
+    pub plugin_id: String,
+    pub tool_id: String,
+    pub label: String,
+    /// The tool's own icon, else the plugin's, else none (the app's generic
+    /// one). A file that was refused counts as none named.
+    pub icon: Option<IconRef>,
+    /// `bottom` or `right`.
+    pub placement: String,
+    pub view: ViewInfo,
+    /// The plugin's state.
+    pub state: PluginState,
+}
+
+/// The distinct values of a field, for a filter's menu.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValuesPage {
+    pub values: Vec<String>,
+    /// There are more than were given.
+    pub more: bool,
+}
+
+/// A role of the vocabulary, and the field types that may carry it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleInfo {
+    pub name: String,
+    pub types: Vec<String>,
+}
+
+/// A shape of the vocabulary, and the roles its resource's fields must have.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShapeInfo {
+    pub name: String,
+    pub needs: Vec<String>,
+}
+
+/// The words the daemon owns, which every plugin maps its own fields onto.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Vocabulary {
+    pub roles: Vec<RoleInfo>,
+    pub shapes: Vec<ShapeInfo>,
+    pub categories: Vec<String>,
+    pub tones: Vec<String>,
+}
+
+/// An enabled plugin, as the catalog describes it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CatalogPlugin {
+    pub id: String,
+    pub name: String,
+    pub state: PluginState,
+    pub resources: Vec<ResourceStatus>,
+    /// The views it declares.
+    pub views: Vec<ViewInfo>,
+}
+
+/// Everything that can be composed: `GET /v1/catalog`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Catalog {
+    /// The version of the filter grammar the daemon reads.
+    pub filter_grammar: u32,
+    pub plugins: Vec<CatalogPlugin>,
+    pub vocabulary: Vocabulary,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -80,6 +237,20 @@ pub struct PluginStatus {
     pub secrets: Vec<String>,
     pub settings: Vec<SettingField>,
     pub resources: Vec<ResourceStatus>,
+    /// The plugin's own icon; none for none named or a file that was
+    /// refused.
+    #[serde(default)]
+    pub icon: Option<IconRef>,
+    /// The entries it puts on the icon rail, in the manifest's order.
+    #[serde(default)]
+    pub tools: Vec<ToolInfo>,
+    /// The views it declares (not the default views of its tools).
+    #[serde(default)]
+    pub views: Vec<ViewInfo>,
+    /// What loaded but is not honoured, and why: words of the vocabulary
+    /// the daemon does not know, then icon files that were refused.
+    #[serde(default)]
+    pub not_honoured: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -118,5 +289,98 @@ mod tests {
         let json = r#"{"kind":"needs_setup","commands":[{"name":"gh","label":"GitHub CLI","reason":"not installed","install_url":"https://cli.github.com","install":{"brew":"gh"}}],"message":"needs GitHub CLI (gh): not installed"}"#;
         assert_eq!(serde_json::to_string(&state).unwrap(), json);
         assert_eq!(serde_json::from_str::<PluginState>(json).unwrap(), state);
+    }
+
+    /// A status as a daemon built before tools, views and typed fields sent
+    /// it.
+    const OLDER_STATUS: &str = r#"{"id":"github","name":"GitHub","version":"1.0.0","host":"wasm","builtin":true,"enabled":true,"state":{"kind":"ready"},"hosts":["api.github.com"],"secrets":[],"settings":[],"resources":[{"kind":"issues","label":"Issues","item_count":4,"last_run_at":null,"last_ok_at":null,"next_due_at":null,"last_error":null,"syncing":false}]}"#;
+
+    #[test]
+    fn a_status_from_an_older_daemon_still_reads_and_round_trips() {
+        let status: PluginStatus = serde_json::from_str(OLDER_STATUS).unwrap();
+        assert_eq!(status.icon, None);
+        assert!(status.tools.is_empty());
+        assert!(status.views.is_empty());
+        assert!(status.not_honoured.is_empty());
+        assert_eq!(status.resources[0].shape, None);
+        assert!(status.resources[0].fields.is_empty());
+
+        let json = serde_json::to_string(&status).unwrap();
+        assert_eq!(serde_json::from_str::<PluginStatus>(&json).unwrap(), status);
+    }
+
+    #[test]
+    fn what_a_plugin_declares_on_the_wire() {
+        let sort = SortInfo {
+            by: "updated_at".into(),
+            dir: "desc".into(),
+        };
+        let view = ViewInfo {
+            id: "issues".into(),
+            resource: "issue".into(),
+            columns: vec!["title".into()],
+            sort: sort.clone(),
+            filters: vec!["status".into()],
+            filter: Some(serde_json::json!({"status": ["open"]})),
+            children: Some(ChildrenInfo {
+                resource: "comment".into(),
+                columns: vec!["title".into()],
+                sort: Some(sort),
+            }),
+        };
+        let mut status: PluginStatus = serde_json::from_str(OLDER_STATUS).unwrap();
+        status.icon = Some(IconRef::File {
+            version: "00ff00ff00ff00ff".into(),
+        });
+        status.tools = vec![ToolInfo {
+            id: "github:issues".into(),
+            plugin_id: "github".into(),
+            tool_id: "issues".into(),
+            label: "Issues".into(),
+            icon: Some(IconRef::Name {
+                name: "circle-dot".into(),
+            }),
+            placement: "bottom".into(),
+            view: view.clone(),
+            state: PluginState::Ready,
+        }];
+        status.views = vec![view];
+        status.not_honoured = vec!["a note".into()];
+        status.resources[0].shape = Some("ticket".into());
+        status.resources[0].fields = vec![FieldInfo {
+            key: "status".into(),
+            label: "Status".into(),
+            ty: "enum".into(),
+            role: Some("status".into()),
+            sortable: false,
+            filterable: true,
+            values: vec![EnumValueInfo {
+                value: "open".into(),
+                label: "Open".into(),
+                tone: Some("ok".into()),
+                category: Some("todo".into()),
+            }],
+            to: None,
+            parent: false,
+        }];
+
+        let value = serde_json::to_value(&status).unwrap();
+        assert_eq!(
+            value["icon"],
+            serde_json::json!({"kind": "file", "version": "00ff00ff00ff00ff"})
+        );
+        assert_eq!(
+            value["tools"][0]["icon"],
+            serde_json::json!({"kind": "name", "name": "circle-dot"})
+        );
+        assert_eq!(
+            value["views"][0]["where"],
+            serde_json::json!({"status": ["open"]})
+        );
+        assert_eq!(value["resources"][0]["fields"][0]["type"], "enum");
+        assert_eq!(
+            serde_json::from_value::<PluginStatus>(value).unwrap(),
+            status
+        );
     }
 }

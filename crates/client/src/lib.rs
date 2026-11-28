@@ -6,5 +6,5 @@
 mod api;
 mod ensure;
 
-pub use api::{Client, ClientError, FeedbackFile, Health};
+pub use api::{Client, ClientError, FeedbackFile, Health, PluginItemsParams};
 pub use ensure::{ensure_daemon, ensure_daemon_with, EnsureError, SpawnOptions};
