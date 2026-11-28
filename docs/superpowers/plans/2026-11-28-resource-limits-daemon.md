@@ -567,8 +567,9 @@ The wire types of the whole part, the limits in the agent defaults with their va
   /// From the start of the Monday of `at`'s local week to the start of the next Monday.
   pub fn week_of(clock: &dyn WallClock, at: DateTime<Utc>) -> Period;
   /// The first moment of `date` that `resolve` (a local-time lookup) says exists:
-  /// `Single(t)` is `t`, `Ambiguous(a, _)` is `a`, and `None` (a gap) tries each
-  /// following minute of the day.
+  /// `Single(t)` is `t`, `Ambiguous(a, b)` is the earlier of `a` and `b` (chrono's
+  /// `Local` gives the later first when the clocks go back), and `None` (a gap)
+  /// tries each following minute of the day.
   pub fn first_moment(date: NaiveDate,
                       resolve: impl Fn(NaiveDateTime) -> LocalResult<DateTime<Utc>>) -> DateTime<Utc>;
 
@@ -605,7 +606,7 @@ The wire types of the whole part, the limits in the agent defaults with their va
       pub fn disk_reads(&self, folder: &Path) -> usize;
   }
   ```
-- `SysinfoProbe`: a `sysinfo::System` behind a `Mutex`; `new` refreshes CPU usage once. `cpu_percent` refreshes CPU usage and reads the global figure: `None` unless finite, else clamped to 0..=100. `memory` refreshes memory: `None` when the total is 0, else available and total. `disk` is `fs2::statvfs(path)` (`available_space`, `total_space`), `None` on an error. A poisoned mutex is taken over (`unwrap_or_else(|e| e.into_inner())`), as elsewhere in the daemon.
+- `SysinfoProbe`: a `sysinfo::System` behind a `Mutex`; `new` refreshes CPU usage once. `cpu_percent` refreshes CPU usage and reads the global figure: `None` until more than `sysinfo::MINIMUM_CPU_UPDATE_INTERVAL` (200 ms) has passed since the probe was made (a sooner refresh is ignored and the figure is the average since boot), when the CPU list is empty, or when the figure is not finite; else clamped to 0..=100. `memory` refreshes memory: `None` when the total is 0 or the available memory exactly 0 (a failed read leaves it at 0), else available and total. `disk` is `fs2::statvfs(path)` (`available_space`, `total_space`), `None` on an error or when the total is 0 (some network and FUSE volumes report zeros). A poisoned mutex is taken over (`unwrap_or_else(|e| e.into_inner())`), as elsewhere in the daemon.
 - `SystemClock::start_of` is `first_moment(date, |n| Local.from_local_datetime(&n).map(|t| t.with_timezone(&Utc)))`; `FixedClock` resolves with its offset.
 
 - [ ] **Step 1: Write the failing tests**
@@ -635,7 +636,7 @@ The wire types of the whole part, the limits in the agent defaults with their va
   fn where_midnight_does_not_exist_the_day_starts_at_the_first_time_that_does() {
       // a resolver with no local time from 00:00 to 00:59 (and Single(..) at offset -3 h after):
       assert_eq!(first_moment(date(2026, 11, 1), gap_until_one), t("2026-11-01T04:00:00Z"));
-      // a resolver where 00:00 is Ambiguous(a, b): a
+      // a resolver where 00:00 is Ambiguous(a, b) or Ambiguous(b, a), a earlier: a
   }
 
   // probe.rs: the only test that reads the real machine; it decides nothing else.

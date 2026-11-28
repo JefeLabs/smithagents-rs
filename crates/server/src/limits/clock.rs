@@ -135,8 +135,9 @@ pub fn week_of(clock: &dyn WallClock, at: DateTime<Utc>) -> Period {
 const SEARCH_MINUTES: i64 = 2 * 24 * 60;
 
 /// The first moment of `date` that `resolve` (a local-time lookup) says exists:
-/// `Single(t)` is `t`, `Ambiguous(a, _)` is `a`, and `None` (a gap) tries each
-/// following minute of the day.
+/// `Single(t)` is `t`, `Ambiguous(a, b)` is the earlier of `a` and `b` (chrono's
+/// `Local` gives the later first when the clocks go back), and `None` (a gap)
+/// tries each following minute of the day.
 ///
 /// A day the time zone skipped whole starts where the next day does, so the
 /// day before it ends there. When no minute resolves at all (the time zone
@@ -149,7 +150,8 @@ pub fn first_moment(
     (0..SEARCH_MINUTES)
         .map_while(|minute| midnight.checked_add_signed(TimeDelta::minutes(minute)))
         .find_map(|local| match resolve(local) {
-            LocalResult::Single(t) | LocalResult::Ambiguous(t, _) => Some(t),
+            LocalResult::Single(t) => Some(t),
+            LocalResult::Ambiguous(a, b) => Some(a.min(b)),
             LocalResult::None => None,
         })
         .unwrap_or_else(|| midnight.and_utc())
@@ -249,15 +251,24 @@ mod tests {
             t("2026-11-01T04:00:00Z")
         );
 
-        let (a, b) = (t("2026-11-01T03:00:00Z"), t("2026-11-01T04:00:00Z"));
-        let midnight_twice = |local: NaiveDateTime| {
-            if local.time() == NaiveTime::MIN {
-                LocalResult::Ambiguous(a, b)
-            } else {
-                LocalResult::None
-            }
-        };
-        assert_eq!(first_moment(date(2026, 11, 1), midnight_twice), a);
+        // Where midnight happens twice the day starts at the earlier, in
+        // whichever order the lookup gives them: chrono's `Local` gives the
+        // later first when the clocks go back.
+        let (earlier, later) = (t("2026-11-01T03:00:00Z"), t("2026-11-01T04:00:00Z"));
+        for (first, second) in [(earlier, later), (later, earlier)] {
+            let midnight_twice = move |local: NaiveDateTime| {
+                if local.time() == NaiveTime::MIN {
+                    LocalResult::Ambiguous(first, second)
+                } else {
+                    LocalResult::None
+                }
+            };
+            assert_eq!(
+                first_moment(date(2026, 11, 1), midnight_twice),
+                earlier,
+                "Ambiguous({first}, {second})"
+            );
+        }
 
         // A day the time zone skipped whole starts where the next day does.
         let skipped = |local: NaiveDateTime| {
@@ -295,6 +306,127 @@ mod tests {
         assert_eq!(
             clock.start_of(date(2026, 11, 30)),
             t("2026-11-30T05:00:00Z")
+        );
+    }
+
+    /// A time zone with summer time, made by hand: five hours west of UTC in
+    /// winter, four in summer. Summer starts at local midnight on Sunday
+    /// 2026-03-08 (00:00 to 00:59 does not exist that day) and ends at 01:00
+    /// summer time on Sunday 2026-11-01, when the clocks go back to midnight
+    /// (00:00 to 00:59 happens twice).
+    struct SummerTime;
+
+    impl SummerTime {
+        fn winter() -> FixedOffset {
+            FixedOffset::west_opt(5 * 3600).unwrap()
+        }
+
+        fn summer() -> FixedOffset {
+            FixedOffset::west_opt(4 * 3600).unwrap()
+        }
+
+        /// The offset in force at `at`.
+        fn offset_at(at: DateTime<Utc>) -> FixedOffset {
+            if (t("2026-03-08T05:00:00Z")..t("2026-11-01T05:00:00Z")).contains(&at) {
+                Self::summer()
+            } else {
+                Self::winter()
+            }
+        }
+
+        /// Each offset's reading of `local` that is in force at the instant
+        /// it names; two are given later first, as chrono's `Local` does.
+        fn resolve(local: NaiveDateTime) -> LocalResult<DateTime<Utc>> {
+            let mut found: Vec<DateTime<Utc>> = [Self::winter(), Self::summer()]
+                .into_iter()
+                .filter_map(|offset| {
+                    let at = offset.from_local_datetime(&local).single()?;
+                    let at = at.with_timezone(&Utc);
+                    (Self::offset_at(at) == offset).then_some(at)
+                })
+                .collect();
+            found.sort_by(|a, b| b.cmp(a));
+            match found.as_slice() {
+                [] => LocalResult::None,
+                [at] => LocalResult::Single(*at),
+                [later, earlier] => LocalResult::Ambiguous(*later, *earlier),
+                _ => unreachable!("two offsets give at most two instants"),
+            }
+        }
+    }
+
+    impl WallClock for SummerTime {
+        fn now(&self) -> DateTime<Utc> {
+            t("2026-11-01T05:30:00Z")
+        }
+
+        fn local_date(&self, at: DateTime<Utc>) -> NaiveDate {
+            at.with_timezone(&Self::offset_at(at)).date_naive()
+        }
+
+        fn start_of(&self, date: NaiveDate) -> DateTime<Utc> {
+            first_moment(date, Self::resolve)
+        }
+    }
+
+    #[test]
+    fn across_summer_time_a_day_is_23_or_25_hours_and_a_week_167_or_169() {
+        let clock = SummerTime;
+        for (at, day_hours, week_hours) in [
+            // Sunday 2026-03-08: midnight does not exist, the day starts at
+            // 01:00 summer time; its first moment, its middle, its last second.
+            ("2026-03-08T05:00:00Z", 23, 167),
+            ("2026-03-08T17:00:00Z", 23, 167),
+            ("2026-03-09T03:59:59Z", 23, 167),
+            // Sunday 2026-11-01: midnight happens twice, the day starts at
+            // the first; 00:30 the first time and the second.
+            ("2026-11-01T04:00:00Z", 25, 169),
+            ("2026-11-01T04:30:00Z", 25, 169),
+            ("2026-11-01T05:30:00Z", 25, 169),
+            ("2026-11-02T04:59:59Z", 25, 169),
+        ] {
+            let at = t(at);
+            let day = day_of(&clock, at);
+            let week = week_of(&clock, at);
+            for (name, period, hours) in [("day", day, day_hours), ("week", week, week_hours)] {
+                assert!(
+                    period.from <= at && at < period.to,
+                    "the {name} of {at} holds it: {period:?}"
+                );
+                assert_eq!(
+                    period.to - period.from,
+                    TimeDelta::hours(hours),
+                    "the {name} of {at}"
+                );
+            }
+            // Each starts where the one before ends and ends where the next
+            // starts.
+            let second = TimeDelta::seconds(1);
+            assert_eq!(day_of(&clock, day.from - second).to, day.from);
+            assert_eq!(day_of(&clock, day.to).from, day.to);
+            assert_eq!(week_of(&clock, week.from - second).to, week.from);
+            assert_eq!(week_of(&clock, week.to).from, week.to);
+        }
+        let period = |from, to| Period {
+            from: t(from),
+            to: t(to),
+        };
+        let (spring, autumn) = (t("2026-03-08T17:00:00Z"), t("2026-11-01T05:30:00Z"));
+        assert_eq!(
+            day_of(&clock, spring),
+            period("2026-03-08T05:00:00Z", "2026-03-09T04:00:00Z")
+        );
+        assert_eq!(
+            day_of(&clock, autumn),
+            period("2026-11-01T04:00:00Z", "2026-11-02T05:00:00Z")
+        );
+        assert_eq!(
+            week_of(&clock, spring),
+            period("2026-03-02T05:00:00Z", "2026-03-09T04:00:00Z")
+        );
+        assert_eq!(
+            week_of(&clock, autumn),
+            period("2026-10-26T04:00:00Z", "2026-11-02T05:00:00Z")
         );
     }
 }

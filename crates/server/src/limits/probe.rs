@@ -8,11 +8,12 @@ use std::path::PathBuf;
 #[cfg(feature = "test-util")]
 use std::sync::{Arc, Condvar};
 use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "test-util")]
 use smithagents_core::limits::GIB;
 use smithagents_core::limits::{DiskReading, MemoryReading};
-use sysinfo::{MemoryRefreshKind, System};
+use sysinfo::{MemoryRefreshKind, System, MINIMUM_CPU_UPDATE_INTERVAL};
 
 /// Where the limits read the machine. The methods take `&self` and may be
 /// called from several threads at once, so a disk that does not answer holds
@@ -20,6 +21,11 @@ use sysinfo::{MemoryRefreshKind, System};
 pub trait MachineProbe: Send + Sync + 'static {
     /// CPU use of the whole machine since the previous call (or since the probe was
     /// made), as a share of all cores, 0.0 to 100.0. `None`: it cannot be read.
+    ///
+    /// A figure needs time to measure over: [`SysinfoProbe`] answers `None`
+    /// until [`sysinfo::MINIMUM_CPU_UPDATE_INTERVAL`] (200 ms on macOS and
+    /// Linux) after it was made, and a call sooner than that after the
+    /// previous one gives the previous figure again.
     fn cpu_percent(&self) -> Option<f32>;
     /// Memory a program can still get without swapping, and the machine's memory.
     fn memory(&self) -> Option<MemoryReading>;
@@ -33,6 +39,8 @@ pub struct SysinfoProbe {
     /// Only the CPU and memory readings take this lock; a disk read needs
     /// none.
     system: Mutex<System>,
+    /// Just after the CPU starting point was taken.
+    made: Instant,
 }
 
 impl SysinfoProbe {
@@ -44,6 +52,9 @@ impl SysinfoProbe {
         system.refresh_cpu_usage();
         Self {
             system: Mutex::new(system),
+            // Taken after the refresh, so no CPU figure is given before
+            // sysinfo itself measures one.
+            made: Instant::now(),
         }
     }
 
@@ -62,28 +73,57 @@ impl Default for SysinfoProbe {
 impl MachineProbe for SysinfoProbe {
     fn cpu_percent(&self) -> Option<f32> {
         let mut system = self.system();
+        // Timed before the refresh: when enough time has passed now, the
+        // refresh that follows is not ignored.
+        let since_made = self.made.elapsed();
         system.refresh_cpu_usage();
-        let percent = system.global_cpu_usage();
-        percent.is_finite().then(|| percent.clamp(0.0, 100.0))
+        cpu_reading(since_made, system.cpus().len(), system.global_cpu_usage())
     }
 
     fn memory(&self) -> Option<MemoryReading> {
         let mut system = self.system();
         system.refresh_memory_specifics(MemoryRefreshKind::new().with_ram());
-        let total_bytes = system.total_memory();
-        (total_bytes > 0).then(|| MemoryReading {
-            available_bytes: system.available_memory(),
-            total_bytes,
-        })
+        memory_reading(system.available_memory(), system.total_memory())
     }
 
     fn disk(&self, path: &Path) -> Option<DiskReading> {
         let stats = fs2::statvfs(path).ok()?;
-        Some(DiskReading {
-            available_bytes: stats.available_space(),
-            total_bytes: stats.total_space(),
-        })
+        disk_reading(stats.available_space(), stats.total_space())
     }
+}
+
+/// The CPU figure `sysinfo` gave, as a reading. `None` until more than
+/// [`MINIMUM_CPU_UPDATE_INTERVAL`] has passed since the probe was made
+/// (`sysinfo` ignores a refresh sooner than that after the previous one, so
+/// until then the figure is the average since the machine started), when no
+/// CPU could be read (the list is empty and the figure an unmeasured 0), or
+/// when the figure is not a finite number. Else clamped to 0..=100.
+fn cpu_reading(since_made: Duration, cpus: usize, percent: f32) -> Option<f32> {
+    if since_made <= MINIMUM_CPU_UPDATE_INTERVAL || cpus == 0 || !percent.is_finite() {
+        return None;
+    }
+    Some(percent.clamp(0.0, 100.0))
+}
+
+/// Memory's numbers as a reading: `None` when the total is 0, or when not
+/// one byte is available. A machine with no free memory at all could not be
+/// running this daemon; `sysinfo` leaves the figure at its starting 0 when
+/// the read fails, so a failed read is the likely cause.
+fn memory_reading(available_bytes: u64, total_bytes: u64) -> Option<MemoryReading> {
+    (total_bytes > 0 && available_bytes > 0).then_some(MemoryReading {
+        available_bytes,
+        total_bytes,
+    })
+}
+
+/// A disk's numbers as a reading: `None` when its size is 0, as some network
+/// and FUSE volumes always report. A full disk, 0 free of a known size, is a
+/// reading.
+fn disk_reading(available_bytes: u64, total_bytes: u64) -> Option<DiskReading> {
+    (total_bytes > 0).then_some(DiskReading {
+        available_bytes,
+        total_bytes,
+    })
 }
 
 /// A machine a test scripts: every answer is `None` until set. Clones share
@@ -209,12 +249,22 @@ impl MachineProbe for ScriptedProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use smithagents_core::limits::GIB;
 
     /// The only test that reads the real machine; it decides nothing else.
     #[test]
     fn sysinfo_answers_are_possible() {
         let probe = SysinfoProbe::new();
-        std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+        let early = probe.cpu_percent();
+        // Timed after the call: if too little time has passed even now, too
+        // little had when it answered.
+        if probe.made.elapsed() <= MINIMUM_CPU_UPDATE_INTERVAL {
+            assert_eq!(early, None, "no CPU figure before it can be measured");
+        }
+        std::thread::sleep(
+            MINIMUM_CPU_UPDATE_INTERVAL.saturating_sub(probe.made.elapsed())
+                + Duration::from_millis(1),
+        );
         if let Some(p) = probe.cpu_percent() {
             assert!((0.0..=100.0).contains(&p), "{p}");
         }
@@ -227,6 +277,44 @@ mod tests {
             .expect("a temporary folder's disk can be read");
         assert!(d.available_bytes <= d.total_bytes);
         assert_eq!(probe.disk(&dir.path().join("gone")), None);
+    }
+
+    #[test]
+    fn a_cpu_figure_is_given_only_once_it_can_be_measured() {
+        let soon = MINIMUM_CPU_UPDATE_INTERVAL;
+        let later = MINIMUM_CPU_UPDATE_INTERVAL + Duration::from_millis(1);
+        // Until then sysinfo still holds the average since the machine started.
+        assert_eq!(cpu_reading(soon, 8, 42.0), None);
+        assert_eq!(cpu_reading(later, 8, 42.0), Some(42.0));
+        // No CPU could be read: the 0 is nobody's measure.
+        assert_eq!(cpu_reading(later, 0, 0.0), None);
+        assert_eq!(cpu_reading(later, 8, f32::NAN), None);
+        assert_eq!(cpu_reading(later, 8, f32::INFINITY), None);
+        assert_eq!(cpu_reading(later, 8, 100.5), Some(100.0));
+        assert_eq!(cpu_reading(later, 8, -0.5), Some(0.0));
+    }
+
+    #[test]
+    fn numbers_a_failed_read_leaves_are_no_reading() {
+        assert_eq!(
+            memory_reading(16 * GIB, 32 * GIB),
+            Some(MemoryReading {
+                available_bytes: 16 * GIB,
+                total_bytes: 32 * GIB,
+            })
+        );
+        assert_eq!(memory_reading(0, 32 * GIB), None);
+        assert_eq!(memory_reading(16 * GIB, 0), None);
+        // A full disk is a reading; a disk with no size is not.
+        assert_eq!(
+            disk_reading(0, 1000 * GIB),
+            Some(DiskReading {
+                available_bytes: 0,
+                total_bytes: 1000 * GIB,
+            })
+        );
+        assert_eq!(disk_reading(0, 0), None);
+        assert_eq!(disk_reading(5, 0), None);
     }
 
     #[cfg(feature = "test-util")]
