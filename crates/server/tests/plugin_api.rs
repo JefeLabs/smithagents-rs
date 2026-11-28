@@ -784,7 +784,7 @@ async fn command_app(dir: &Path) -> Fx {
     app(
         |_gate| {
             vec![
-                builtin(manifest("tooled", &command("gh")), Arc::new(Fixture)),
+                builtin(manifest("needs-gh", &command("gh")), Arc::new(Fixture)),
                 builtin(manifest("failing", &command("fail")), Arc::new(Fixture)),
                 builtin(manifest("waiting", &command("slow")), Arc::new(Fixture)),
                 builtin(manifest("hinted", hinted), Arc::new(Fixture)),
@@ -863,7 +863,7 @@ async fn installing_a_command_runs_mise_use_global_and_the_plugin_becomes_ready(
     fake_mise(dir.path());
     let fx = command_app(dir.path()).await;
     let before = fx
-        .until("tooled", "needs setup", |p| {
+        .until("needs-gh", "needs setup", |p| {
             p["state"]["kind"] == "needs_setup"
         })
         .await;
@@ -880,13 +880,13 @@ async fn installing_a_command_runs_mise_use_global_and_the_plugin_becomes_ready(
     );
     assert_eq!(item_count(&before), 0);
 
-    let (status, body) = fx.post("/v1/plugins/tooled/commands/gh/install").await;
+    let (status, body) = fx.post("/v1/plugins/needs-gh/commands/gh/install").await;
 
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["id"], "tooled");
+    assert_eq!(body["id"], "needs-gh");
     assert_eq!(body["state"], json!({"kind": "ready"}), "{body}");
     assert_eq!(mise_log(dir.path(), "gh"), "use\n--global\ngh\n");
-    fx.until("tooled", "its six items", |p| item_count(p) == 6)
+    fx.until("needs-gh", "its six items", |p| item_count(p) == 6)
         .await;
 }
 
@@ -923,7 +923,7 @@ async fn install_refusals_say_why() {
     let fx = command_app(dir.path()).await;
     let install = |id: &str, command: &str| format!("/v1/plugins/{id}/commands/{command}/install");
 
-    let (status, body) = fx.post(&install("tooled", "gh")).await;
+    let (status, body) = fx.post(&install("needs-gh", "gh")).await;
     assert_error(status, &body, StatusCode::CONFLICT, "mise_missing");
     assert!(
         body["message"]
@@ -940,7 +940,7 @@ async fn install_refusals_say_why() {
     assert_error(status, &body, StatusCode::FORBIDDEN, "not_allowed");
     let (status, body) = fx.post(&install("nope", "gh")).await;
     assert_error(status, &body, StatusCode::NOT_FOUND, "plugin_not_found");
-    let (status, body) = fx.post(&install("tooled", "jq")).await;
+    let (status, body) = fx.post(&install("needs-gh", "jq")).await;
     assert_error(status, &body, StatusCode::NOT_FOUND, "command_not_found");
 
     // The installed plugin is listed as needing approval and never ran.
@@ -972,7 +972,7 @@ async fn a_second_install_waits_for_the_first_to_end() {
     file_appears(dir.path().join("started-slow")).await;
 
     // The same command, and any other: one install at a time.
-    for other in [uri, "/v1/plugins/tooled/commands/gh/install"] {
+    for other in [uri, "/v1/plugins/needs-gh/commands/gh/install"] {
         let (status, body) = fx.post(other).await;
         assert_error(status, &body, StatusCode::CONFLICT, "install_in_progress");
     }
@@ -994,11 +994,11 @@ async fn a_client_that_drops_an_install_request_does_not_cancel_it() {
     let dir = TempDir::new().unwrap();
     fake_mise(dir.path());
     let fx = command_app(dir.path()).await;
-    let pending =
-        router(fx.state.clone()).oneshot(install_request("/v1/plugins/tooled/commands/gh/install"));
+    let pending = router(fx.state.clone())
+        .oneshot(install_request("/v1/plugins/needs-gh/commands/gh/install"));
     let _ = pending.now_or_never();
 
-    fx.until("tooled", "six items after a dropped install", |p| {
+    fx.until("needs-gh", "six items after a dropped install", |p| {
         item_count(p) == 6
     })
     .await;

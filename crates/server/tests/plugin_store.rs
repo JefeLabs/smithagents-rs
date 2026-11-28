@@ -1828,6 +1828,10 @@ async fn a_changed_upsert_into_an_undeclared_resource_clears_its_value_rows() {
         &[],
     )
     .await;
+    assert_eq!(
+        value_rows(&store, "issue", "i1").await,
+        [("comments".to_string(), 0, Some(3.0), None)]
+    );
     // This manifest has no `issue`: nothing of the item is indexed.
     let other = three_level_manifest();
     assert_eq!(
@@ -2327,6 +2331,67 @@ async fn a_forged_token_is_refused() {
         )
         .await;
     assert!(matches!(r, Err(StoreError::BadCursor)), "{r:?}");
+
+    // The same token with only its digest changed, as if made for another
+    // query: nothing else in it is wrong.
+    let mut json: Value = serde_json::from_str(&text).unwrap();
+    let key = json
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+        .find(|v| v.as_str().is_some_and(|s| s.len() == 64))
+        .expect("the digest of the token's query");
+    let digest = key.as_str().unwrap();
+    let flipped = if digest.starts_with('0') { "1" } else { "0" };
+    *key = json!(format!("{flipped}{}", &digest[1..]));
+    let forged = hex(&json.to_string());
+    let r = store
+        .list_items(
+            "p",
+            &decl,
+            &q(sort("comments", SortDir::Asc), 1, Some(&forged)),
+            time(AT),
+        )
+        .await;
+    assert!(matches!(r, Err(StoreError::BadCursor)), "{r:?}");
+}
+
+#[tokio::test]
+async fn updated_at_ascending_lists_oldest_first_and_the_undated_last() {
+    let store = Store::open_in_memory().await.unwrap();
+    let dated = |id: &str, updated: Option<&str>| Item {
+        updated_at: updated.map(time),
+        ..fields_item(id, json!({}))
+    };
+    apply(
+        &store,
+        &typed_manifest(),
+        "issue",
+        vec![
+            dated("u1", Some("2026-11-03T00:00:00Z")),
+            dated("u2", None),
+            dated("u3", Some("2026-11-01T00:00:00Z")),
+            dated("u4", Some("2026-11-03T00:00:00Z")),
+            dated("u5", None),
+        ],
+        &[],
+    )
+    .await;
+    let issue = typed_resource();
+    // u1 and u4 share an instant, and u2 and u5 have none: ids decide, so
+    // no page boundary skips or repeats one.
+    for limit in [1, 2, 3] {
+        assert_eq!(
+            walk(&store, &issue, sort("updated_at", SortDir::Asc), limit).await,
+            ["u3", "u1", "u4", "u2", "u5"],
+            "{limit}"
+        );
+        assert_eq!(
+            walk(&store, &issue, NEWEST_FIRST, limit).await,
+            ["u1", "u4", "u3", "u2", "u5"],
+            "{limit}"
+        );
+    }
 }
 
 #[tokio::test]

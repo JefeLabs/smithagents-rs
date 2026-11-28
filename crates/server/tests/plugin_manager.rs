@@ -3051,7 +3051,7 @@ async fn a_builtin_plugin_with_a_missing_command_needs_setup_and_is_not_called()
     let m = env
         .start_cfg(
             vec![builtin(
-                manifest("tooled", &[("items", 60)], GH_COMMAND),
+                manifest("needs-gh", &[("items", 60)], GH_COMMAND),
                 rt.runtime(),
             )],
             no_secrets(),
@@ -3061,14 +3061,16 @@ async fn a_builtin_plugin_with_a_missing_command_needs_setup_and_is_not_called()
     m.run_due().await;
 
     assert_eq!(rt.calls(), 0);
-    let s = status(&m, "tooled").await;
+    let s = status(&m, "needs-gh").await;
     let (commands, message) = needs_setup(&s.state);
     assert_eq!(commands, [missing_gh("not installed")]);
     assert!(message.contains("GitHub CLI (gh)"), "{message}");
     assert!(message.contains("not installed"), "{message}");
     // The last event says so, and that nothing syncs.
     let events = env.drain();
-    let last = *updates(&events, "tooled").last().expect("a PluginUpdated");
+    let last = *updates(&events, "needs-gh")
+        .last()
+        .expect("a PluginUpdated");
     assert_eq!(last.state, s.state);
     assert!(!resource(last, "items").syncing, "{last:?}");
 
@@ -3079,10 +3081,10 @@ async fn a_builtin_plugin_with_a_missing_command_needs_setup_and_is_not_called()
 
     // Once the command is there, `sync_now` checks again and the plugin runs.
     fake_gh(dir.path(), "gh version 2.41.0 (2024-01-09)", SIGNED_IN);
-    m.sync_now("tooled", "items").await.unwrap();
+    m.sync_now("needs-gh", "items").await.unwrap();
     m.run_due().await;
     assert_eq!(rt.calls(), 3);
-    assert_eq!(status(&m, "tooled").await.state, PluginState::Ready);
+    assert_eq!(status(&m, "needs-gh").await.state, PluginState::Ready);
 }
 
 #[tokio::test]
@@ -3547,7 +3549,7 @@ async fn installing_a_command_runs_mise_and_the_plugin_runs_at_once() {
         .start_cfg(
             vec![builtin(
                 manifest(
-                    "tooled",
+                    "needs-gh",
                     &[("items", 60)],
                     &format!("{GH_COMMAND}{GH_TOKEN}"),
                 ),
@@ -3558,23 +3560,23 @@ async fn installing_a_command_runs_mise_and_the_plugin_runs_at_once() {
         )
         .await;
     m.run_due().await;
-    needs_setup(&status(&m, "tooled").await.state);
+    needs_setup(&status(&m, "needs-gh").await.state);
     env.drain();
 
-    let s = m.install_command("tooled", "gh").await.unwrap();
+    let s = m.install_command("needs-gh", "gh").await.unwrap();
 
     assert_eq!(s.state, PluginState::Ready);
     let log = std::fs::read_to_string(dir.path().join("mise.log")).unwrap();
     assert_eq!(log, "use\n--global\ngh\n");
     let events = env.drain();
     assert_eq!(
-        updates(&events, "tooled").last().unwrap().state,
+        updates(&events, "needs-gh").last().unwrap().state,
         PluginState::Ready
     );
     // Due now, without a sync_now.
     m.run_due().await;
     assert_eq!(rt.calls(), 3);
-    assert_eq!(status(&m, "tooled").await.state, PluginState::Ready);
+    assert_eq!(status(&m, "needs-gh").await.state, PluginState::Ready);
 }
 
 #[tokio::test]
@@ -3587,7 +3589,7 @@ async fn install_refusals() {
         .start_cfg(
             vec![
                 builtin(
-                    manifest("tooled", &[("items", 60)], GH_COMMAND),
+                    manifest("needs-gh", &[("items", 60)], GH_COMMAND),
                     rt.runtime(),
                 ),
                 builtin(manifest("hinted", &[("items", 60)], hinted), rt.runtime()),
@@ -3601,7 +3603,7 @@ async fn install_refusals() {
         Err(ManagerError::UnknownPlugin)
     ));
     assert!(matches!(
-        m.install_command("tooled", "jq").await,
+        m.install_command("needs-gh", "jq").await,
         Err(ManagerError::UnknownCommand)
     ));
     assert!(matches!(
@@ -3609,14 +3611,14 @@ async fn install_refusals() {
         Err(ManagerError::Install(InstallError::NoMiseSpec))
     ));
     // No mise in the search path.
-    match m.install_command("tooled", "gh").await {
+    match m.install_command("needs-gh", "gh").await {
         Err(ManagerError::Install(InstallError::MiseMissing { install_url })) => {
             assert_eq!(install_url, "https://mise.jdx.dev")
         }
         other => panic!("expected MiseMissing, got {other:?}"),
     }
     fake_mise(dir.path(), "echo out-5ecret; echo err-5ecret >&2; exit 3");
-    let err = m.install_command("tooled", "gh").await.unwrap_err();
+    let err = m.install_command("needs-gh", "gh").await.unwrap_err();
     assert!(
         matches!(
             err,
@@ -3659,7 +3661,7 @@ async fn one_install_at_a_time_released_after_a_timeout_and_a_failure() {
     let m = env
         .start_cfg(
             vec![
-                builtin(manifest("tooled", &[("items", 60)], &both), rt.runtime()),
+                builtin(manifest("needs-gh", &[("items", 60)], &both), rt.runtime()),
                 builtin(manifest("also", &[("items", 60)], GH_COMMAND), rt.runtime()),
             ],
             no_secrets(),
@@ -3668,13 +3670,13 @@ async fn one_install_at_a_time_released_after_a_timeout_and_a_failure() {
         .await;
     let first = {
         let m = m.clone();
-        tokio::spawn(async move { m.install_command("tooled", "gh").await })
+        tokio::spawn(async move { m.install_command("needs-gh", "gh").await })
     };
     file_appears(started.clone()).await;
 
     // Any install waits its turn: the same command, for this or another
     // plugin, and another command (mise edits one global file).
-    for (id, command) in [("tooled", "gh"), ("also", "gh"), ("tooled", "jq")] {
+    for (id, command) in [("needs-gh", "gh"), ("also", "gh"), ("needs-gh", "jq")] {
         assert!(
             matches!(
                 m.install_command(id, command).await,
@@ -3696,7 +3698,7 @@ async fn one_install_at_a_time_released_after_a_timeout_and_a_failure() {
     fake_mise(dir.path(), "exit 3");
     for _ in 0..2 {
         assert!(matches!(
-            m.install_command("tooled", "gh").await,
+            m.install_command("needs-gh", "gh").await,
             Err(ManagerError::Install(InstallError::Failed {
                 status: Some(3)
             }))

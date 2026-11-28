@@ -94,7 +94,7 @@ async fn status(m: &PluginManager, id: &str) -> PluginStatus {
 fn missing(state: &PluginState) -> Vec<String> {
     match state {
         PluginState::NeedsSetup { commands, .. } => {
-            commands.iter().map(|t| t.name.clone()).collect()
+            commands.iter().map(|c| c.name.clone()).collect()
         }
         _ => Vec::new(),
     }
@@ -245,7 +245,7 @@ fn the_feedback_manifest_has_two_commands_and_no_resources() {
     assert_eq!(m.name, "Feedback");
     assert_eq!(m.host, HostMode::InProcess);
     assert_eq!(m.entry, None);
-    let names: Vec<&str> = m.commands.iter().map(|t| t.name.as_str()).collect();
+    let names: Vec<&str> = m.commands.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, ["gh", "agent-browser"]);
     let (gh, browser) = (&m.commands[0], &m.commands[1]);
     assert_eq!(gh.label, "GitHub CLI");
@@ -255,7 +255,7 @@ fn the_feedback_manifest_has_two_commands_and_no_resources() {
     assert_eq!(browser.install_url, None);
     assert_eq!(browser.install["mise"], "npm:agent-browser");
     assert_eq!(browser.install.len(), 1);
-    assert!(m.commands.iter().all(|t| t.min_version.is_none()));
+    assert!(m.commands.iter().all(|c| c.min_version.is_none()));
     assert!(m.resources.is_empty());
     assert!(m.hosts.is_empty());
     assert!(m.secrets.is_empty());
