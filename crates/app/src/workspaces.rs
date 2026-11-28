@@ -35,6 +35,7 @@
 use std::fmt;
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -304,9 +305,15 @@ impl WorkspacesStore {
     /// file stays, the notice is "The list of Workspaces could not be read or set aside
     /// (<error>). Changes to the list are not saved." and `save` refuses from then on.
     ///
-    /// The rename never replaces a file already at SET_ASIDE_FILE: one there
-    /// makes it fail.
+    /// The move never replaces anything: something already at SET_ASIDE_FILE
+    /// makes it fail (see `set_aside`). A file that cannot be read for any
+    /// reason but its absence, such as a folder at its name, is unreadable.
     pub fn load(&mut self) -> LoadedList {
+        self.load_on(&RealDisk)
+    }
+
+    /// [`WorkspacesStore::load`], moving names on disk through `disk`.
+    fn load_on(&mut self, disk: &impl Disk) -> LoadedList {
         self.held = false;
         let path = self.path();
         let reason = match fs::read(&path) {
@@ -326,7 +333,7 @@ impl WorkspacesStore {
             "the list of Workspaces {} is unreadable: {reason}",
             path.display()
         );
-        let notice = match self.set_aside() {
+        let notice = match self.set_aside(disk) {
             Ok(()) => LIST_SET_ASIDE_TEXT.to_owned(),
             Err(e) => {
                 tracing::warn!("cannot set aside {}: {e}", path.display());
@@ -354,25 +361,83 @@ impl WorkspacesStore {
         crate::atomic_file::write_private(&self.app_home, WORKSPACES_FILE, &json)
     }
 
-    /// Moves the file to SET_ASIDE_FILE beside it. A hard link and then the
-    /// old name removed, rather than `fs::rename`, which would replace a file
-    /// set aside earlier: the link fails when anything is at that name. When
-    /// the old name cannot be removed, the file is under both names and the
-    /// set-aside counts as failed, so it is still never written over.
-    fn set_aside(&self) -> io::Result<()> {
+    /// Moves the file to SET_ASIDE_FILE beside it, never replacing anything:
+    ///
+    /// - A hard link, then the old name removed, rather than `fs::rename`,
+    ///   which would replace a file set aside earlier: the link fails when
+    ///   anything is at that name.
+    /// - Before the old name is removed, both names must still be one file.
+    ///   When they are not, another app process saved a list in between; it
+    ///   is left in place and the set-aside counts as failed.
+    /// - When the old name cannot be removed, the file is under both names and
+    ///   the set-aside counts as failed, so it is still never written over.
+    /// - Where links are not supported (exFAT, some network shares) and the
+    ///   name is free, a rename, which then has nothing to replace. Every
+    ///   other failure of the link is a failed set-aside.
+    fn set_aside(&self, disk: &impl Disk) -> io::Result<()> {
+        let path = self.path();
         let aside = self.app_home.join(SET_ASIDE_FILE);
-        fs::hard_link(self.path(), &aside).map_err(|e| {
-            if e.kind() == io::ErrorKind::AlreadyExists {
-                io::Error::new(e.kind(), format!("{SET_ASIDE_FILE} is already there"))
-            } else {
-                e
+        let already_there = || {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{SET_ASIDE_FILE} is already there"),
+            )
+        };
+        match disk.hard_link(&path, &aside) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(already_there()),
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {
+                return match fs::symlink_metadata(&aside) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => disk.rename(&path, &aside),
+                    Ok(_) => Err(already_there()),
+                    Err(e) => Err(e),
+                };
             }
-        })?;
-        fs::remove_file(self.path())
+            Err(e) => return Err(e),
+        }
+        if !same_file(&path, &aside)? {
+            return Err(io::Error::other(format!(
+                "{WORKSPACES_FILE} was replaced while it was being set aside"
+            )));
+        }
+        disk.remove_file(&path)
+    }
+}
+
+/// Whether two names are one file: the same device and inode.
+fn same_file(a: &Path, b: &Path) -> io::Result<bool> {
+    let (a, b) = (fs::symlink_metadata(a)?, fs::symlink_metadata(b)?);
+    Ok((a.dev(), a.ino()) == (b.dev(), b.ino()))
+}
+
+/// The calls that change names on disk while a file is set aside, so a test
+/// can make one fail or replace the file between two of them.
+trait Disk {
+    fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()>;
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
+    fn remove_file(&self, path: &Path) -> io::Result<()>;
+}
+
+struct RealDisk;
+
+impl Disk for RealDisk {
+    fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+        fs::hard_link(from, to)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        fs::rename(from, to)
+    }
+
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        fs::remove_file(path)
     }
 }
 
 /// Reads the file's bytes; the error says why they are not a list.
+///
+/// The error is logged, so it names an entry by its place and its id text,
+/// never by what else it holds: an entry may say how to reach another machine.
 fn parse_list(bytes: &[u8]) -> Result<WorkspaceList, String> {
     let value: Value = serde_json::from_slice(bytes).map_err(|e| format!("not JSON: {e}"))?;
     let Value::Object(file) = value else {
@@ -384,16 +449,20 @@ fn parse_list(bytes: &[u8]) -> Result<WorkspaceList, String> {
     let last_opened = match file.get("last_opened") {
         None | Some(Value::Null) => None,
         Some(Value::String(id)) => Some(id.as_str()),
-        Some(other) => return Err(format!("last_opened {other} is not a string")),
+        Some(_) => return Err("last_opened is neither an id nor null".to_owned()),
     };
     let Some(Value::Array(items)) = file.get("workspaces") else {
         return Err("it has no list of workspaces".to_owned());
     };
     let mut entries: Vec<Entry> = Vec::with_capacity(items.len() + 1);
-    for item in items {
-        let entry = parse_entry(item)?;
+    for (index, item) in items.iter().enumerate() {
+        let place = format!("workspaces[{index}]");
+        let entry = parse_entry(&place, item)?;
         if entries.iter().any(|seen| seen.id() == entry.id()) {
-            return Err(format!("two entries have the id {}", entry.id()));
+            return Err(format!(
+                "{place} has the id {} of an earlier entry",
+                entry.id()
+            ));
         }
         entries.push(entry);
     }
@@ -414,38 +483,37 @@ fn parse_list(bytes: &[u8]) -> Result<WorkspaceList, String> {
     })
 }
 
-/// One entry: of kind `local` with a non-blank name, or of a kind this
-/// version does not know with any string name (kept whole, as read).
-fn parse_entry(item: &Value) -> Result<Entry, String> {
+/// One entry, at `place` in the file: of kind `local` with a non-blank name,
+/// or of a kind this version does not know with any string name (kept whole,
+/// as read). Like [`parse_list`]'s, the error holds only `place` and the id.
+fn parse_entry(place: &str, item: &Value) -> Result<Entry, String> {
     let Value::Object(fields) = item else {
-        return Err(format!("the entry {item} is not a JSON object"));
+        return Err(format!("{place} is not a JSON object"));
     };
-    let id = fields
-        .get("id")
-        .and_then(Value::as_str)
-        .and_then(WorkspaceId::parse)
-        .ok_or_else(|| format!("the entry {item} has no valid id"))?;
+    let id = match fields.get("id") {
+        Some(Value::String(text)) => WorkspaceId::parse(text)
+            .ok_or_else(|| format!("{place} has the id {text:?}, which is not a Workspace id"))?,
+        _ => return Err(format!("{place} has no id")),
+    };
     let kind = fields
         .get("runtime")
         .and_then(|runtime| runtime.get("kind"))
         .and_then(Value::as_str)
-        .ok_or_else(|| format!("the entry {id} has no runtime kind"))?;
+        .ok_or_else(|| format!("{place} ({id}) has no runtime kind"))?;
     let name = fields.get("name").and_then(Value::as_str);
     if kind == LOCAL_KIND {
         let name = name
             .filter(|name| !name.trim().is_empty())
-            .ok_or_else(|| format!("the entry {id} has no name"))?;
+            .ok_or_else(|| format!("{place} ({id}) has no name"))?;
         Ok(Entry::Known(Workspace {
             id,
             name: name.to_owned(),
             runtime: Runtime::Local,
         }))
     } else if id.is_local() {
-        Err(format!(
-            "the entry local runs on {kind:?}, not this computer"
-        ))
+        Err(format!("{place} ({id}) does not run on this computer"))
     } else {
-        let name = name.ok_or_else(|| format!("the entry {id} has no name"))?;
+        let name = name.ok_or_else(|| format!("{place} ({id}) has no name"))?;
         Ok(Entry::Newer {
             id,
             name: name.to_owned(),
@@ -501,5 +569,157 @@ impl<'a> From<&'a WorkspaceList> for ListFile<'a> {
             last_opened: list.last_opened.as_ref(),
             workspaces,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    const UNREADABLE: &str = "{not json";
+    const FRESH: &str = r#"{"version": 1, "workspaces": []}"#;
+    const HELD: &str = "The list of Workspaces could not be read or set aside (";
+
+    /// The real calls, with a failure or a race put in, and a record of
+    /// every call in order.
+    #[derive(Default)]
+    struct Faulty {
+        /// `hard_link` does nothing and fails with this kind.
+        link_fails: Option<io::ErrorKind>,
+        /// Once the link is made, another app process saves FRESH, as a save
+        /// does: a new file renamed over the old name.
+        saved_after_link: bool,
+        /// `remove_file` does nothing and fails with this kind.
+        unlink_fails: Option<io::ErrorKind>,
+        calls: RefCell<Vec<&'static str>>,
+    }
+
+    impl Disk for Faulty {
+        fn hard_link(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.calls.borrow_mut().push("hard_link");
+            if let Some(kind) = self.link_fails {
+                return Err(kind.into());
+            }
+            fs::hard_link(from, to)?;
+            if self.saved_after_link {
+                let fresh = from.with_extension("fresh");
+                fs::write(&fresh, FRESH)?;
+                fs::rename(&fresh, from)?;
+            }
+            Ok(())
+        }
+
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.calls.borrow_mut().push("rename");
+            fs::rename(from, to)
+        }
+
+        fn remove_file(&self, path: &Path) -> io::Result<()> {
+            self.calls.borrow_mut().push("remove_file");
+            match self.unlink_fails {
+                Some(kind) => Err(kind.into()),
+                None => fs::remove_file(path),
+            }
+        }
+    }
+
+    /// An app home holding an unreadable `workspaces.json`.
+    fn unreadable_home() -> tempfile::TempDir {
+        let home = tempfile::tempdir().unwrap();
+        fs::write(home.path().join(WORKSPACES_FILE), UNREADABLE).unwrap();
+        home
+    }
+
+    fn read(home: &Path, name: &str) -> String {
+        fs::read_to_string(home.join(name)).unwrap()
+    }
+
+    #[test]
+    fn a_file_replaced_between_the_link_and_the_unlink_is_left_in_place() {
+        let home = unreadable_home();
+        let disk = Faulty {
+            saved_after_link: true,
+            ..Faulty::default()
+        };
+        let mut store = WorkspacesStore::new(home.path());
+        let loaded = store.load_on(&disk);
+        let notice = loaded.notice.unwrap();
+        assert!(notice.starts_with(HELD), "{notice}");
+        assert_eq!(*disk.calls.borrow(), ["hard_link"], "never unlinked");
+        assert_eq!(read(home.path(), WORKSPACES_FILE), FRESH);
+        assert_eq!(read(home.path(), SET_ASIDE_FILE), UNREADABLE);
+        assert!(store.save(&loaded.list).is_err());
+        assert_eq!(read(home.path(), WORKSPACES_FILE), FRESH);
+    }
+
+    #[test]
+    fn where_links_are_not_supported_a_free_name_is_taken_by_a_rename() {
+        let home = unreadable_home();
+        let disk = Faulty {
+            link_fails: Some(io::ErrorKind::Unsupported),
+            ..Faulty::default()
+        };
+        let mut store = WorkspacesStore::new(home.path());
+        let loaded = store.load_on(&disk);
+        assert_eq!(loaded.notice.as_deref(), Some(LIST_SET_ASIDE_TEXT));
+        assert_eq!(*disk.calls.borrow(), ["hard_link", "rename"]);
+        assert_eq!(read(home.path(), SET_ASIDE_FILE), UNREADABLE);
+        assert!(!home.path().join(WORKSPACES_FILE).exists());
+        store.save(&loaded.list).unwrap();
+        assert_eq!(read(home.path(), SET_ASIDE_FILE), UNREADABLE);
+    }
+
+    #[test]
+    fn where_links_are_not_supported_a_taken_name_is_never_replaced() {
+        let home = unreadable_home();
+        fs::write(home.path().join(SET_ASIDE_FILE), "the older list").unwrap();
+        let disk = Faulty {
+            link_fails: Some(io::ErrorKind::Unsupported),
+            ..Faulty::default()
+        };
+        let mut store = WorkspacesStore::new(home.path());
+        let loaded = store.load_on(&disk);
+        let notice = loaded.notice.unwrap();
+        assert!(notice.starts_with(HELD), "{notice}");
+        assert_eq!(*disk.calls.borrow(), ["hard_link"]);
+        assert_eq!(read(home.path(), SET_ASIDE_FILE), "the older list");
+        assert_eq!(read(home.path(), WORKSPACES_FILE), UNREADABLE);
+        assert!(store.save(&loaded.list).is_err());
+    }
+
+    #[test]
+    fn any_other_link_failure_leaves_the_file_where_it_is() {
+        let home = unreadable_home();
+        let disk = Faulty {
+            link_fails: Some(io::ErrorKind::PermissionDenied),
+            ..Faulty::default()
+        };
+        let mut store = WorkspacesStore::new(home.path());
+        let loaded = store.load_on(&disk);
+        let notice = loaded.notice.unwrap();
+        assert!(notice.starts_with(HELD), "{notice}");
+        assert_eq!(*disk.calls.borrow(), ["hard_link"], "no rename");
+        assert!(!home.path().join(SET_ASIDE_FILE).exists());
+        assert!(store.save(&loaded.list).is_err());
+        assert_eq!(read(home.path(), WORKSPACES_FILE), UNREADABLE);
+    }
+
+    #[test]
+    fn an_unlink_that_fails_after_the_link_holds_the_list() {
+        let home = unreadable_home();
+        let disk = Faulty {
+            unlink_fails: Some(io::ErrorKind::PermissionDenied),
+            ..Faulty::default()
+        };
+        let mut store = WorkspacesStore::new(home.path());
+        let loaded = store.load_on(&disk);
+        let notice = loaded.notice.unwrap();
+        assert!(notice.starts_with(HELD), "{notice}");
+        assert_eq!(*disk.calls.borrow(), ["hard_link", "remove_file"]);
+        assert_eq!(read(home.path(), SET_ASIDE_FILE), UNREADABLE);
+        assert!(store.save(&loaded.list).is_err());
+        assert_eq!(read(home.path(), WORKSPACES_FILE), UNREADABLE);
     }
 }

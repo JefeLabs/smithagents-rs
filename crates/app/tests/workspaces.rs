@@ -4,6 +4,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 use smithagents_app::workspaces::{
@@ -306,4 +307,112 @@ fn local_is_never_removed_and_the_others_are() {
     assert!(list.remove(&newer_id));
     assert_eq!(names(&list), ["Laptop"]);
     assert_eq!(list.at_launch().name, "Laptop");
+}
+
+#[test]
+fn a_folder_at_the_file_name_is_held_and_nothing_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    fs::create_dir(home.join(WORKSPACES_FILE)).unwrap();
+    fs::write(home.join(WORKSPACES_FILE).join("kept"), "kept").unwrap();
+    let mut store = WorkspacesStore::new(home);
+    let loaded = store.load();
+    let notice = loaded.notice.unwrap();
+    assert!(
+        notice.starts_with("The list of Workspaces could not be read or set aside ("),
+        "{notice}"
+    );
+    assert_eq!(loaded.list, WorkspaceList::local_only());
+    assert!(store.save(&loaded.list).is_err());
+    assert_eq!(
+        fs::read_to_string(home.join(WORKSPACES_FILE).join("kept")).unwrap(),
+        "kept"
+    );
+    assert!(!home.join(SET_ASIDE_FILE).exists());
+}
+
+/// Log lines written while a test runs.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Captured {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+#[test]
+fn the_log_names_an_unreadable_entry_by_its_place_and_id_only() {
+    // An entry will hold how to reach another machine: none of it but the id
+    // is ever logged.
+    let local = json!({"id": "local", "name": "Local", "runtime": {"kind": "local"}});
+    let ssh = json!({"kind": "ssh", "destination": "dev@build.example"});
+    let file = |workspaces: Value| json!({"version": 1, "workspaces": workspaces});
+    for (text, place) in [
+        (file(json!([local, "dev@build.example"])), "workspaces[1]"),
+        (
+            file(json!([local, {"id": "../x", "name": "build box", "runtime": ssh}])),
+            "workspaces[1]",
+        ),
+        (
+            file(json!([local, {"name": "build box", "runtime": ssh}])),
+            "workspaces[1]",
+        ),
+        (
+            file(json!([local, {"id": A, "name": "build box",
+                "runtime": {"destination": "dev@build.example"}}])),
+            "workspaces[1]",
+        ),
+        (
+            file(json!([local, {"id": A, "runtime": ssh}])),
+            "workspaces[1]",
+        ),
+        (
+            file(
+                json!([local, {"id": A, "name": "x", "runtime": {"kind": "local"}},
+                {"id": A, "name": "build box", "runtime": ssh}]),
+            ),
+            "workspaces[2]",
+        ),
+        (
+            file(json!([{"id": "local", "name": "build box", "runtime": ssh}])),
+            "workspaces[0]",
+        ),
+        (
+            json!({"version": 1, "last_opened": {"name": "build box", "runtime": ssh},
+                "workspaces": [local]}),
+            "last_opened",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        write_file(dir.path(), &text);
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish();
+        let loaded = tracing::subscriber::with_default(subscriber, || {
+            WorkspacesStore::new(dir.path()).load()
+        });
+        assert_eq!(
+            loaded.notice.as_deref(),
+            Some(LIST_SET_ASIDE_TEXT),
+            "{text}"
+        );
+        let log = captured.text();
+        assert!(log.contains(place), "{place} in {log}");
+        assert!(!log.contains("dev@build.example"), "{log}");
+        assert!(!log.contains("build box"), "{log}");
+    }
 }
