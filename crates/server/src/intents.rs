@@ -24,8 +24,9 @@
 //! Execution: [`IntentService::send`] accepts a `Complete` intent and either
 //! starts its agent at once or leaves it `Queued` for the scheduler
 //! ([`crate::queue`]), which calls [`IntentService::start`] when its
-//! dependencies are `Resolved` and a slot is free. Deciding to start and
-//! starting happen under one service-wide start lock (`send` and every
+//! dependencies are `Resolved`, no limit holds it and a slot is free; both
+//! decide through one helper, `IntentService::startable`. Deciding to start
+//! and starting happen under one service-wide start lock (`send` and every
 //! scheduler pass take it), so intent starts never overrun the queue limit
 //! by a race (agents the user messages directly may; they never wait).
 //! A start re-reads the intent under its reservation, does nothing to an
@@ -39,6 +40,13 @@
 //! itself, so its intents take turns: the queue starts none on a folder
 //! that `IntentService::held_folders` names, and Send on such a folder
 //! queues the intent.
+//!
+//! The limits ([`crate::limits`]) are a second reason an intent waits: it
+//! starts only when its accepted dependencies are resolved, its plain folder
+//! is not held, no hold is on every intent, its repository's disk is not
+//! under the floor, and a slot is free; an intent held by its folder or by
+//! its repository's disk takes no slot. A chat message, an agent the owner
+//! starts and a polish pass are never held.
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
@@ -68,6 +76,7 @@ use crate::brief::{self, DepSummary};
 use crate::events::EventBus;
 use crate::git::{self, GitError};
 use crate::harness::{Harness, HarnessError};
+use crate::limits::StartGate;
 use crate::paths::Paths;
 use crate::polish::{
     apply_pass1, apply_pass2, pass1_request, pass2_request, seed_from_transcript,
@@ -273,6 +282,16 @@ struct Inner {
 /// A test hook run with the intent's id at the beginning of every start.
 #[cfg(feature = "test-util")]
 pub type StartHook = Arc<dyn Fn(IntentId) + Send + Sync>;
+
+/// What [`IntentService::startable`] decides.
+#[derive(Debug)]
+pub(crate) struct Startable {
+    /// The queued intents that may start now, oldest first.
+    pub now: Vec<IntentId>,
+    /// Of the intents that would start now if no limit were set, how many
+    /// may not.
+    pub waiting: usize,
+}
 
 #[derive(Clone)]
 pub struct IntentService {
@@ -952,12 +971,14 @@ impl IntentService {
 
     /// Sends a `Complete` intent to a new agent, writing its `Send` version.
     /// It starts now when every accepted dependency is `Resolved`, the queue
-    /// has a slot for it (older ready intents go first) and its folder is not
-    /// held; otherwise it becomes `Queued` for the scheduler. So it does when
-    /// another agent's turn takes its plain folder before the new agent's
-    /// first message: `folder_busy` is answered only to a chat message. A
-    /// failed immediate start returns the error and leaves the intent
-    /// `Complete` with `last_start_error` set.
+    /// has a slot for it (older ready intents go first), its folder is not
+    /// held and no limit holds it; otherwise it becomes `Queued` for the
+    /// scheduler. So it does when another agent's turn takes its plain folder
+    /// before the new agent's first message: `folder_busy` is answered only
+    /// to a chat message. A failed immediate start returns the error and
+    /// leaves the intent `Complete` with `last_start_error` set. A gate that
+    /// cannot read the store returns the store's error and leaves the intent
+    /// `Complete`, with no start error.
     pub async fn send(&self, id: IntentId) -> Result<Intent, IntentError> {
         let svc = self.clone();
         detached(async move { svc.send_now(id).await }).await
@@ -980,10 +1001,7 @@ impl IntentService {
         let mut queued = store.queued_intents().await?;
         queued.push(candidate);
         let resolved = queue::resolved_ids(store).await?;
-        let running = queue::running_count(&self.inner.agents);
-        let held = self.held_folders().await?;
-        let limit = self.agent_defaults().await?.queue_limit;
-        if queue::next_startable(&queued, &resolved, running, limit, &held).contains(&id) {
+        if self.startable(&queued, &resolved).await?.now.contains(&id) {
             return self.start_reserved(intent).await;
         }
         self.save_queued(&mut intent, now).await?;
@@ -1011,6 +1029,38 @@ impl IntentService {
             .await?;
         self.publish_updated(intent);
         Ok(())
+    }
+
+    /// Which of `queued` may start now, as both the scheduler and Send decide
+    /// it: `next_startable` with the held folders (no limits), then, when the
+    /// gate has no hold on every intent, `next_startable` with the held
+    /// folders and the gate's repositories; with a hold on every intent,
+    /// none. `waiting` counts the ids of the first list that are not in the
+    /// second. No monitor: an open gate. A gate that cannot read the store is
+    /// the store's error, and nothing starts.
+    pub(crate) async fn startable(
+        &self,
+        queued: &[Intent],
+        resolved: &HashSet<IntentId>,
+    ) -> Result<Startable, IntentError> {
+        let running = queue::running_count(&self.inner.agents);
+        let limit = self.agent_defaults().await?.queue_limit;
+        let mut held = self.held_folders().await?;
+        let free = queue::next_startable(queued, resolved, running, limit, &held);
+        let gate = match self.inner.agents.limits() {
+            Some(limits) => limits.gate().await?,
+            None => StartGate::default(),
+        };
+        let now = if gate.all.is_empty() {
+            // A repository whose disk is under the floor waits as a held
+            // folder does: its intents take no slot.
+            held.extend(gate.repos);
+            queue::next_startable(queued, resolved, running, limit, &held)
+        } else {
+            Vec::new()
+        };
+        let waiting = free.iter().filter(|id| !now.contains(id)).count();
+        Ok(Startable { now, waiting })
     }
 
     /// Plain repositories the queue may not start an intent on now. Their
@@ -1059,11 +1109,11 @@ impl IntentService {
     /// Starts the intent's agent now, from `Complete` (writing the `Send`
     /// version, as `send` does) or `Queued`. An intent already `Sent` is
     /// returned unchanged, so repeated or concurrent starts make one agent.
-    /// Dependencies, the queue limit and held folders are not checked here:
-    /// the scheduler and [`Self::send`] decide when to start. An intent whose
-    /// plain folder another agent's turn takes before its agent's first
-    /// message is returned `Queued` (a `Complete` one queued as `send`
-    /// queues it), with no start error.
+    /// Dependencies, the queue limit, held folders and the limits are not
+    /// checked here: the scheduler and [`Self::send`] decide when to start.
+    /// An intent whose plain folder another agent's turn takes before its
+    /// agent's first message is returned `Queued` (a `Complete` one queued
+    /// as `send` queues it), with no start error.
     pub async fn start(&self, id: IntentId) -> Result<Intent, IntentError> {
         let svc = self.clone();
         detached(async move {
@@ -1080,7 +1130,8 @@ impl IntentService {
 
     /// The start itself; the caller holds the intent's reservation and has
     /// checked that it is `Complete` or `Queued`. In order: the agent (its
-    /// branch and worktree), its first message (the brief), then the intent
+    /// branch and worktree), its first message (the brief), the limits
+    /// monitor told of the start (spacing counts from it), then the intent
     /// saved as `Sent`. On a failure the intent keeps its state, with the
     /// error in `last_start_error`; an agent already made is closed.
     ///
@@ -1123,6 +1174,9 @@ impl IntentService {
                 return Err(e);
             }
         };
+        if let Some(limits) = self.inner.agents.limits() {
+            limits.note_start().await;
+        }
         let mut sent = intent.clone();
         sent.state = IntentState::Sent;
         sent.agent_id = Some(agent_id);
@@ -1366,7 +1420,9 @@ impl IntentService {
         Ok(stored_agent_defaults(&self.inner.store).await?)
     }
 
-    /// Stores the agent defaults and wakes the scheduler. A queue limit or a
+    /// Stores the agent defaults, has the limits monitor publish its status
+    /// at once, and wakes the scheduler (a limit turned off starts the
+    /// intents it held without waiting for a sample). A queue limit or a
     /// limit of 0 is stored as none (off); a queue limit above
     /// [`QUEUE_LIMIT_MAX`], or a limit outside its range, is `Invalid` and
     /// nothing is stored. The record is replaced whole: a body without
@@ -1392,6 +1448,9 @@ impl IntentService {
                 .store
                 .set_setting(AGENT_DEFAULTS_KEY, &defaults)
                 .await?;
+            if let Some(limits) = svc.inner.agents.limits() {
+                limits.refresh().await;
+            }
             svc.kick_scheduler();
             Ok(defaults)
         })

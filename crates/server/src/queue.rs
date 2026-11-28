@@ -4,12 +4,22 @@
 //! folder is not held (`IntentService::held_folders`); oldest `queued_at`
 //! first. An intent that waits for its folder takes no slot meanwhile.
 //!
+//! The limits ([`crate::limits`]) are a second reason an intent waits: it
+//! starts only when its accepted dependencies are resolved, its plain folder
+//! is not held, no hold is on every intent, its repository's disk is not
+//! under the floor, and a slot is free; an intent held by its folder or by
+//! its repository's disk takes no slot. The scheduler and Send decide alike,
+//! through `IntentService::startable`.
+//!
 //! One background task ([`Scheduler`]) makes those decisions in passes. A pass
 //! runs at startup, on [`SchedulerHandle::kick`] (or a [`Kicker`] clone), and
 //! after `AgentUpdated` bus events, since an agent leaving `Working`/`Quiet`
 //! frees a slot and the folder its turn held, and `AgentClosed` events, since
 //! closing an agent left attached to an intent lets that intent start, and
-//! closing the agent of a sent intent frees its folder. Triggers that arrive
+//! closing the agent of a sent intent frees its folder. A pass tells the
+//! limits monitor how many intents a limit kept waiting; while any do, the
+//! monitor kicks the scheduler after each sample, so an intent starts within
+//! a sample of its hold's end with no other call. Triggers that arrive
 //! while a pass runs coalesce into one more pass after it, so none is lost
 //! and passes never overlap. Each pass also holds the intent service's start lock, which
 //! `IntentService::send` takes too, so the limit is checked and used
@@ -272,23 +282,23 @@ impl Scheduler {
         }
     }
 
+    /// Starts the ready intents one by one, and tells the limits monitor how
+    /// many a limit kept waiting (0 when nothing is queued).
     async fn start_ready(&self) -> Result<(), IntentError> {
         let mut queued = self.store.queued_intents().await?;
         if queued.is_empty() {
+            self.report_waiting(0);
             return Ok(());
         }
         let resolved = resolved_ids(&self.store).await?;
-        let limit = self.intents.agent_defaults().await?.queue_limit;
         loop {
-            // Counted afresh for each start: the agent just started holds its
-            // slot (and, in place, its folder) already, and any turn that
-            // ended meanwhile has freed one.
-            let running = running_count(&self.agents);
-            let held = self.intents.held_folders().await?;
-            let Some(id) = next_startable(&queued, &resolved, running, limit, &held)
-                .into_iter()
-                .next()
-            else {
+            // Decided afresh for each start: the agent just started holds its
+            // slot (and, in place, its folder) already, its start spaces the
+            // next while starts are spaced, and any turn that ended meanwhile
+            // has freed a slot.
+            let startable = self.intents.startable(&queued, &resolved).await?;
+            let Some(&id) = startable.now.first() else {
+                self.report_waiting(startable.waiting);
                 return Ok(());
             };
             queued.retain(|i| i.id != id);
@@ -297,6 +307,15 @@ impl Scheduler {
                 // candidate may still take the slot.
                 tracing::warn!(intent_id = %id, "could not start a queued intent: {e}");
             }
+        }
+    }
+
+    /// Tells the limits monitor, when one is connected, how many intents a
+    /// limit kept waiting: while any do, it wakes the scheduler after each
+    /// sample.
+    fn report_waiting(&self, intents: usize) {
+        if let Some(limits) = self.agents.limits() {
+            limits.set_waiting(intents);
         }
     }
 }

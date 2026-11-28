@@ -2,6 +2,12 @@
 //! usage and the plan's readings from the store, asks the rules what holds,
 //! answers the queue's gate and publishes `limits_updated`.
 //!
+//! A hold can end while nobody does anything (a new day starts, the plan's
+//! reset time comes, the minute of spacing passes), so the queue's scheduler
+//! tells the monitor after each pass how many intents a limit kept waiting,
+//! and while there are any the monitor wakes the scheduler after every
+//! sample.
+//!
 //! A sample replaces the readings when it ends, so the status and the gate
 //! never wait for a sample in progress. A disk that does not answer is given
 //! up on, and is not read again until that read ends: a read of a dead
@@ -12,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::iter;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -28,6 +35,7 @@ use super::rules::{self, CpuWindow, Inputs, Readings};
 use super::{day_of, week_of, MachineProbe, StartGate, WallClock};
 use crate::events::EventBus;
 use crate::intents::stored_agent_defaults;
+use crate::queue::Kicker;
 use crate::store::{RunKind, RunUsageRow, Store, StoreError};
 
 /// How long a disk read may take before it is given up on.
@@ -64,6 +72,10 @@ struct Inner {
     /// The disks (`None`: the home's) whose last read has not ended, given
     /// up on or not.
     reading: Arc<Mutex<HashSet<Option<RepoId>>>>,
+    /// Wakes the queue's scheduler; `None` until one is connected.
+    kicker: Mutex<Option<Kicker>>,
+    /// The intents the scheduler's last pass found a limit keeping waiting.
+    waiting: AtomicUsize,
 }
 
 /// The machine as last sampled.
@@ -118,6 +130,8 @@ impl LimitsMonitor {
                 published: Mutex::default(),
                 held_by: Mutex::default(),
                 reading: Arc::default(),
+                kicker: Mutex::default(),
+                waiting: AtomicUsize::new(0),
             }),
             disk_timeout: DISK_TIMEOUT,
         }
@@ -134,7 +148,9 @@ impl LimitsMonitor {
     }
 
     /// Takes one sample now (CPU, memory and every disk) and returns once the
-    /// status reflects it.
+    /// status reflects it. While a limit keeps intents waiting
+    /// ([`Self::waiting`]), it then wakes the queue's scheduler, which starts
+    /// those the sample let go.
     pub async fn sample_now(&self) {
         let _one = self.inner.sampling.lock().await;
         let at = self.inner.clock.now();
@@ -142,6 +158,35 @@ impl LimitsMonitor {
         let disks = self.read_disks().await;
         lock(&self.inner.machine).keep(at, cpu, memory, disks);
         self.publish(false).await;
+        if self.waiting() > 0 {
+            self.kick_queue();
+        }
+    }
+
+    /// Connects the queue's scheduler, which a sample wakes while a limit
+    /// keeps intents waiting. The daemon connects it once the scheduler has
+    /// started.
+    pub fn set_kicker(&self, kicker: Kicker) {
+        *lock(&self.inner.kicker) = Some(kicker);
+    }
+
+    /// The scheduler's count after a pass (`Startable::waiting`): of the
+    /// intents that would have started with no limit set, how many did not.
+    pub fn set_waiting(&self, intents: usize) {
+        self.inner.waiting.store(intents, Ordering::SeqCst);
+    }
+
+    /// The count of the scheduler's last pass ([`Self::set_waiting`]); 0
+    /// before its first.
+    pub fn waiting(&self) -> usize {
+        self.inner.waiting.load(Ordering::SeqCst)
+    }
+
+    fn kick_queue(&self) {
+        let kicker = lock(&self.inner.kicker).clone();
+        if let Some(kicker) = kicker {
+            kicker.kick();
+        }
     }
 
     /// What the monitor knows now, holds included.

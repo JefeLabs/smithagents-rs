@@ -14,11 +14,13 @@ use smithagents_core::event::EventKind;
 use smithagents_core::feedback::FeedbackOrigin;
 use smithagents_core::ids::{AgentId, IntentId, ItemId, QuestionId, RepoId};
 use smithagents_core::intent::{
-    Answer, AnswerInput, CreateIntentRequest, Intent, IntentFilter, IntentKind, IntentState, Item,
-    ItemStatus, Patch, Phase, Question, QuestionOption, ReviewAction, SeedInput, SeedSource,
-    VersionAuthor,
+    AgentDefaults, Answer, AnswerInput, CreateIntentRequest, Intent, IntentFilter, IntentKind,
+    IntentState, Item, ItemStatus, Patch, Phase, Question, QuestionOption, ReviewAction, SeedInput,
+    SeedSource, VersionAuthor,
 };
-use smithagents_core::limits::{PlanStatus, RateLimitReading, TurnUsage};
+use smithagents_core::limits::{
+    Hold, Limits, MemoryReading, PlanStatus, RateLimitReading, TurnUsage, GIB,
+};
 use smithagents_server::brief::{compose, PLAIN_SYSTEM_APPEND};
 use smithagents_server::events::{EventBus, Subscription};
 use smithagents_server::harness::fake::FakeHarness;
@@ -164,10 +166,6 @@ struct Fx {
     /// The limits monitor connected to `agents`, the machine it reads and
     /// its clock. Every limit is off, over a machine with nothing free and a
     /// plan that refuses: what holds nothing must hold no test of intents.
-    #[expect(
-        dead_code,
-        reason = "kept for the tests that change the machine; none does yet"
-    )]
     probe: ScriptedProbe,
     limits: LimitsMonitor,
     clock: Arc<FixedClock>,
@@ -1311,6 +1309,43 @@ async fn each_polish_pass_records_its_usage_for_the_intent() {
     // The monitor counts all three in its day.
     let day = f.limits.status().await.unwrap().usage.day;
     assert_eq!(day.runs, 3);
+}
+
+#[tokio::test]
+async fn a_polish_pass_runs_while_the_queue_is_held() {
+    let f = real_fx().await;
+    let repo = f.repo("r1").await;
+    f.probe.set_memory(Some(MemoryReading {
+        available_bytes: GIB,
+        total_bytes: 32 * GIB,
+    }));
+    f.limits.sample_now().await;
+    f.svc
+        .set_agent_defaults(AgentDefaults {
+            queue_limit: None,
+            limits: Limits {
+                memory_min_free_gb: Some(4),
+                ..Limits::default()
+            },
+        })
+        .await
+        .unwrap();
+    let holds = f.limits.status().await.unwrap().holds;
+    assert!(matches!(holds[..], [Hold::Memory { .. }]), "{holds:?}");
+
+    f.h.script(vec![pass1("Faster builds", 0), pass2(&[])]);
+    let i = f.text_intent(&repo).await;
+
+    // Both passes run under the hold.
+    f.wait_phase(i.id, Phase::Review).await;
+    assert_eq!(
+        f.versions_of(i.id).await,
+        [
+            VersionAuthor::Seed,
+            VersionAuthor::Polish1,
+            VersionAuthor::Polish2
+        ]
+    );
 }
 
 /// Pass 1 fails with whatever is scripted (or panics); retry then succeeds.
