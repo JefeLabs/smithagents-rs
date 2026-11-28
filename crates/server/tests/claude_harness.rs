@@ -13,6 +13,20 @@ const FIXTURE: &str = concat!(
     "/tests/fixtures/claude_stream_hello.jsonl"
 );
 
+/// How long a test waits for what it is about to happen: a file the fake
+/// writes, a process gone, a turn's stream ended. Generous, so a busy machine
+/// does not fail a test; reaching it means the thing did not happen.
+const PATIENCE: Duration = Duration::from_secs(60);
+/// Seconds a fake claude, or a process it started, sleeps when only being
+/// stopped is to end it: far longer than [`PATIENCE`], so it cannot end on its
+/// own while a test waits for it to be stopped.
+const OUTLASTS_PATIENCE: &str = "600";
+/// Seconds a process claude leaves behind holds its stdout or stderr open:
+/// more than the harness's second of draining once claude has exited, less
+/// than its ten seconds of reading after that. A turn that ended before the
+/// process let go neither waited for it nor ran to the ten seconds.
+const HOLDS_THE_PIPE: &str = "8";
+
 struct Env {
     dir: tempfile::TempDir,
     harness: ClaudeCodeHarness,
@@ -99,7 +113,7 @@ async fn turn_with_prompt(prompt: &str) -> (Vec<HarnessEvent>, Vec<u8>, String) 
     ]);
     let mut r = req(env.dir.path(), None);
     r.prompt = prompt.to_owned();
-    let events = collect_within(&env, r, LINGER_LIMIT).await;
+    let events = collect_within(&env, r, PATIENCE).await;
     let stdin = std::fs::read(&stdin_file).unwrap();
     let args = std::fs::read_to_string(env.args_file()).unwrap();
     (events, stdin, args)
@@ -144,7 +158,7 @@ async fn claude_that_never_reads_stdin_does_not_block_the_turn() {
     let env = setup(&[("FAKE_CLAUDE_FIXTURE", FIXTURE)]);
     let mut r = req(env.dir.path(), None);
     r.prompt = "y".repeat(2 * 1024 * 1024);
-    let events = collect_within(&env, r, LINGER_LIMIT).await;
+    let events = collect_within(&env, r, PATIENCE).await;
     assert!(
         matches!(events.last(), Some(HarnessEvent::TurnCompleted { .. })),
         "{events:?}"
@@ -262,50 +276,17 @@ async fn huge_line_is_handled() {
     ));
 }
 
+/// Whether the process still runs. A child of this process (claude) that has
+/// ended but is not yet reaped does not; it is looked at without reaping it.
 fn pid_alive(pid: &str) -> bool {
-    std::process::Command::new("kill")
-        .args(["-0", pid])
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
-#[tokio::test]
-async fn dropping_stream_kills_process() {
-    let dir = tempfile::tempdir().unwrap();
-    let pid_file = dir.path().join("pid");
-    let env = setup(&[
-        ("FAKE_CLAUDE_SLEEP", "30"),
-        ("FAKE_CLAUDE_PID_FILE", pid_file.to_str().unwrap()),
-    ]);
-    let stream = env
-        .harness
-        .run_turn(req(env.dir.path(), None))
-        .await
-        .unwrap();
-    let start = Instant::now();
-    let pid = loop {
-        if let Ok(p) = std::fs::read_to_string(&pid_file) {
-            if !p.trim().is_empty() {
-                break p.trim().to_owned();
-            }
-        }
-        assert!(
-            start.elapsed() < Duration::from_secs(5),
-            "child never started"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
-    assert!(pid_alive(&pid));
-    drop(stream);
-    let start = Instant::now();
-    while pid_alive(&pid) {
-        assert!(
-            start.elapsed() < Duration::from_secs(2),
-            "child still alive"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    use rustix::process::{test_kill_process, waitid, Pid, WaitId, WaitIdOptions};
+    let pid = pid.parse().ok().and_then(Pid::from_raw);
+    let pid = pid.unwrap_or_else(|| panic!("{pid:?} is not a pid"));
+    let peek = WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT;
+    match waitid(WaitId::Pid(pid), peek) {
+        Ok(ended) => ended.is_none(),
+        // Not a child of this process: a process claude started.
+        Err(_) => test_kill_process(pid).is_ok(),
     }
 }
 
@@ -319,7 +300,7 @@ async fn pid_from(file: &Path) -> String {
             }
         }
         assert!(
-            start.elapsed() < Duration::from_secs(5),
+            start.elapsed() < PATIENCE,
             "{} was never written",
             file.display()
         );
@@ -327,16 +308,40 @@ async fn pid_from(file: &Path) -> String {
     }
 }
 
-/// Fails unless the process is gone within two seconds.
+/// Fails unless the process is gone within [`PATIENCE`]. Every process the
+/// tests wait on this way would otherwise outlast it.
 async fn assert_dies(pid: &str, what: &str) {
     let start = Instant::now();
     while pid_alive(pid) {
-        assert!(
-            start.elapsed() < Duration::from_secs(2),
-            "{what} is still alive"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(start.elapsed() < PATIENCE, "{what} is still alive");
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// Gives the harness's tasks a turn and the processes real time, without
+/// moving tokio's clock when it is paused.
+async fn let_others_run() {
+    tokio::task::yield_now().await;
+    std::thread::sleep(Duration::from_millis(20));
+}
+
+#[tokio::test]
+async fn dropping_stream_kills_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("pid");
+    let env = setup(&[
+        ("FAKE_CLAUDE_SLEEP", OUTLASTS_PATIENCE),
+        ("FAKE_CLAUDE_PID_FILE", pid_file.to_str().unwrap()),
+    ]);
+    let stream = env
+        .harness
+        .run_turn(req(env.dir.path(), None))
+        .await
+        .unwrap();
+    let pid = pid_from(&pid_file).await;
+    assert!(pid_alive(&pid));
+    drop(stream);
+    assert_dies(&pid, "claude").await;
 }
 
 #[tokio::test]
@@ -346,9 +351,9 @@ async fn dropping_stream_kills_what_claude_started_too() {
     let dir = tempfile::tempdir().unwrap();
     let (claude_pid, started_pid) = (dir.path().join("pid"), dir.path().join("started"));
     let env = setup(&[
-        ("FAKE_CLAUDE_SLEEP", "30"),
+        ("FAKE_CLAUDE_SLEEP", OUTLASTS_PATIENCE),
         ("FAKE_CLAUDE_PID_FILE", claude_pid.to_str().unwrap()),
-        ("FAKE_CLAUDE_GRANDCHILD_SECS", "30"),
+        ("FAKE_CLAUDE_GRANDCHILD_SECS", OUTLASTS_PATIENCE),
         (
             "FAKE_CLAUDE_GRANDCHILD_PID_FILE",
             started_pid.to_str().unwrap(),
@@ -375,7 +380,7 @@ async fn a_turn_given_up_on_asks_claude_to_stop_before_it_is_killed() {
     let dir = tempfile::tempdir().unwrap();
     let (claude_pid, asked) = (dir.path().join("pid"), dir.path().join("asked"));
     let env = setup(&[
-        ("FAKE_CLAUDE_SLEEP", "30"),
+        ("FAKE_CLAUDE_SLEEP", OUTLASTS_PATIENCE),
         ("FAKE_CLAUDE_PID_FILE", claude_pid.to_str().unwrap()),
         ("FAKE_CLAUDE_TERM_FILE", asked.to_str().unwrap()),
     ]);
@@ -386,16 +391,24 @@ async fn a_turn_given_up_on_asks_claude_to_stop_before_it_is_killed() {
         .unwrap();
     let claude = pid_from(&claude_pid).await;
 
+    // tokio's clock stands still while claude is asked: the harness's grace
+    // before the kill cannot run out, however long claude takes to answer.
+    tokio::time::pause();
     drop(stream);
 
+    // Asked, claude writes `asked` and exits; killed first, it never writes
+    // it. Looked at in this order, so an exit right after writing is seen.
     let start = Instant::now();
-    while !asked.exists() {
-        assert!(
-            start.elapsed() < Duration::from_secs(2),
-            "claude was never asked to stop"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    loop {
+        let alive = pid_alive(&claude);
+        if asked.exists() {
+            break;
+        }
+        assert!(alive, "claude was killed without being asked to stop");
+        assert!(start.elapsed() < PATIENCE, "claude was never asked to stop");
+        let_others_run().await;
     }
+    tokio::time::resume();
     assert_dies(&claude, "claude").await;
 }
 
@@ -407,14 +420,14 @@ async fn what_claude_left_running_survives_a_turn_that_ended_on_its_own() {
     let started_pid = dir.path().join("started");
     let env = setup(&[
         ("FAKE_CLAUDE_FIXTURE", FIXTURE),
-        ("FAKE_CLAUDE_GRANDCHILD_SECS", "60"),
+        ("FAKE_CLAUDE_GRANDCHILD_SECS", OUTLASTS_PATIENCE),
         (
             "FAKE_CLAUDE_GRANDCHILD_PID_FILE",
             started_pid.to_str().unwrap(),
         ),
     ]);
 
-    let events = collect_within(&env, req(env.dir.path(), None), LINGER_LIMIT).await;
+    let events = collect_within(&env, req(env.dir.path(), None), PATIENCE).await;
 
     assert!(
         matches!(events.last(), Some(HarnessEvent::TurnCompleted { .. })),
@@ -423,7 +436,13 @@ async fn what_claude_left_running_survives_a_turn_that_ended_on_its_own() {
     let started = pid_from(&started_pid).await;
     let survived = pid_alive(&started);
     // The test stops it itself; it outlives any slow run until here.
-    let _ = std::process::Command::new("kill").arg(&started).status();
+    if let Some(pid) = started
+        .parse()
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    {
+        let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+    }
     assert!(survived, "the process claude left was stopped");
 }
 
@@ -434,22 +453,14 @@ async fn collect_within(env: &Env, r: TurnRequest, limit: Duration) -> Vec<Harne
         .unwrap_or_else(|_| panic!("the turn's stream did not end within {limit:?}"))
 }
 
-/// Bounds a turn whose process lingers in some way; a hang fails the test.
-const LINGER_LIMIT: Duration = Duration::from_secs(15);
-/// How soon such a turn must end once claude itself has exited.
-const ENDS_WITHIN: Duration = Duration::from_secs(3);
-
 #[tokio::test]
 async fn grandchild_holding_stdout_does_not_hide_a_failed_exit() {
     // claude exits 2 without a result line; a process it started keeps stdout open.
-    let env = setup(&[
+    let (env, let_go, _files) = stdout_held_open(&[
         ("FAKE_CLAUDE_EXIT", "2"),
         ("FAKE_CLAUDE_STDERR", "boom: mcp server crashed"),
-        ("FAKE_CLAUDE_GRANDCHILD_STDOUT_SECS", "8"),
     ]);
-    let start = Instant::now();
-    let events = collect_within(&env, req(env.dir.path(), None), LINGER_LIMIT).await;
-    let elapsed = start.elapsed();
+    let events = collect_within(&env, req(env.dir.path(), None), PATIENCE).await;
     match events.as_slice() {
         [HarnessEvent::Failed { message }] => {
             assert!(message.contains("exit status: 2"), "{message}");
@@ -457,20 +468,33 @@ async fn grandchild_holding_stdout_does_not_hide_a_failed_exit() {
         }
         other => panic!("expected only Failed, got {other:?}"),
     }
-    assert!(elapsed < ENDS_WITHIN, "took {elapsed:?}");
+    assert!(!let_go.exists(), "the turn waited for stdout to close");
+}
+
+/// [`setup`] with `vars` and a process claude starts that holds its stdout
+/// open for [`HOLDS_THE_PIPE`] seconds and writes the returned file just
+/// before it lets go: a turn that ended before that file was written did not
+/// wait for stdout to close.
+fn stdout_held_open(vars: &[(&str, &str)]) -> (Env, PathBuf, tempfile::TempDir) {
+    let files = tempfile::tempdir().unwrap();
+    let let_go = files.path().join("let-go");
+    let mut vars = vars.to_vec();
+    vars.extend([
+        ("FAKE_CLAUDE_GRANDCHILD_STDOUT_SECS", HOLDS_THE_PIPE),
+        (
+            "FAKE_CLAUDE_GRANDCHILD_STDOUT_DONE_FILE",
+            let_go.to_str().unwrap(),
+        ),
+    ]);
+    (setup(&vars), let_go, files)
 }
 
 #[tokio::test]
 async fn grandchild_holding_stdout_keeps_the_final_result_line() {
     // A clean turn whose stdout stays open after claude exits: every line it
     // printed, the result last, still arrives, and the stream then ends.
-    let env = setup(&[
-        ("FAKE_CLAUDE_FIXTURE", FIXTURE),
-        ("FAKE_CLAUDE_GRANDCHILD_STDOUT_SECS", "8"),
-    ]);
-    let start = Instant::now();
-    let events = collect_within(&env, req(env.dir.path(), None), LINGER_LIMIT).await;
-    let elapsed = start.elapsed();
+    let (env, let_go, _files) = stdout_held_open(&[("FAKE_CLAUDE_FIXTURE", FIXTURE)]);
+    let events = collect_within(&env, req(env.dir.path(), None), PATIENCE).await;
     assert!(
         matches!(
             events.last(),
@@ -484,16 +508,15 @@ async fn grandchild_holding_stdout_keeps_the_final_result_line() {
     assert!(!events
         .iter()
         .any(|e| matches!(e, HarnessEvent::Failed { .. })));
-    assert!(elapsed < ENDS_WITHIN, "took {elapsed:?}");
+    assert!(!let_go.exists(), "the turn waited for stdout to close");
 }
 
 #[tokio::test]
 async fn clean_exit_with_stdout_held_open_just_ends() {
-    let env = setup(&[("FAKE_CLAUDE_GRANDCHILD_STDOUT_SECS", "8")]);
-    let start = Instant::now();
-    let events = collect_within(&env, req(env.dir.path(), None), LINGER_LIMIT).await;
+    let (env, let_go, _files) = stdout_held_open(&[]);
+    let events = collect_within(&env, req(env.dir.path(), None), PATIENCE).await;
     assert!(events.is_empty(), "{events:?}");
-    assert!(start.elapsed() < ENDS_WITHIN, "took {:?}", start.elapsed());
+    assert!(!let_go.exists(), "the turn waited for stdout to close");
 }
 
 #[tokio::test]
@@ -508,38 +531,37 @@ async fn stdout_read_error_kills_claude_and_fails() {
     let pid_file = dir.path().join("pid");
     let env = setup(&[
         ("FAKE_CLAUDE_FIXTURE", garbled.to_str().unwrap()),
-        ("FAKE_CLAUDE_SLEEP", "8"),
+        ("FAKE_CLAUDE_SLEEP", OUTLASTS_PATIENCE),
         ("FAKE_CLAUDE_PID_FILE", pid_file.to_str().unwrap()),
     ]);
-    let start = Instant::now();
-    let events = collect_within(&env, req(env.dir.path(), None), LINGER_LIMIT).await;
-    let elapsed = start.elapsed();
+    let events = collect_within(&env, req(env.dir.path(), None), PATIENCE).await;
     match events.last() {
         Some(HarnessEvent::Failed { message }) => {
             assert!(message.contains("output"), "{message}");
         }
         other => panic!("expected Failed, got {other:?}"),
     }
-    assert!(elapsed < ENDS_WITHIN, "took {elapsed:?}");
+    // claude would sleep on: the turn ended because claude was stopped, and
+    // the harness reaps it before it reports the failure.
     let pid = std::fs::read_to_string(&pid_file).unwrap();
     assert!(!pid_alive(pid.trim()), "claude was left running");
 }
 
 #[tokio::test]
 async fn lingering_grandchild_holding_stderr_does_not_delay_failed() {
+    // The process claude started writes `let-go` just before it lets go of
+    // stderr, which it holds for `HOLDS_THE_PIPE` seconds.
+    let files = tempfile::tempdir().unwrap();
+    let let_go = files.path().join("let-go");
     let env = setup(&[
         ("FAKE_CLAUDE_FIXTURE", FIXTURE),
         ("FAKE_CLAUDE_EXIT", "2"),
-        ("FAKE_CLAUDE_GRANDCHILD_SECS", "8"),
+        ("FAKE_CLAUDE_GRANDCHILD_SECS", HOLDS_THE_PIPE),
+        ("FAKE_CLAUDE_GRANDCHILD_DONE_FILE", let_go.to_str().unwrap()),
     ]);
-    let start = Instant::now();
-    let events = collect(&env, req(env.dir.path(), None)).await;
+    let events = collect_within(&env, req(env.dir.path(), None), PATIENCE).await;
     assert!(matches!(events.last(), Some(HarnessEvent::Failed { .. })));
-    assert!(
-        start.elapsed() < Duration::from_secs(3),
-        "took {:?}",
-        start.elapsed()
-    );
+    assert!(!let_go.exists(), "the failure waited for stderr to close");
 }
 
 // ---- run_structured ----
@@ -631,7 +653,7 @@ fn structured_env(extra: &[(&str, &str)]) -> (Env, PathBuf, tempfile::TempDir) {
 #[tokio::test]
 async fn structured_run_passes_flags_and_prompt_on_stdin() {
     let (env, stdin_file, _files) = structured_env(&[]);
-    let mut r = sreq(env.dir.path(), "- not an option", Duration::from_secs(10));
+    let mut r = sreq(env.dir.path(), "- not an option", PATIENCE);
     r.model = Some("haiku".into());
     r.system_prompt_append = Some("terse".into());
     let res = env.harness.run_structured(r).await.unwrap();
@@ -675,26 +697,41 @@ async fn structured_timeout_kills_the_child() {
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("pid");
     let (env, _s, _files) = structured_env(&[
-        ("FAKE_CLAUDE_SLEEP", "30"),
+        ("FAKE_CLAUDE_SLEEP", OUTLASTS_PATIENCE),
         ("FAKE_CLAUDE_PID_FILE", pid_file.to_str().unwrap()),
     ]);
+    // tokio's clock, which the run's timeout is on, stands still until claude
+    // runs: the timeout cannot pass before claude has started, however slow
+    // the start, and then passes when the test moves the clock.
+    tokio::time::pause();
+    let timeout = Duration::from_secs(2);
+    let harness = env.harness.clone();
+    let cwd = env.dir.path().to_path_buf();
+    let run = tokio::spawn(async move { harness.run_structured(sreq(&cwd, "x", timeout)).await });
     let start = Instant::now();
-    let err = env
-        .harness
-        .run_structured(sreq(env.dir.path(), "x", Duration::from_secs(2)))
-        .await
-        .unwrap_err();
-    assert!(matches!(err, HarnessError::Timeout), "{err:?}");
-    assert!(start.elapsed() < Duration::from_secs(5));
-    let pid = std::fs::read_to_string(&pid_file).unwrap();
-    let start = Instant::now();
-    while pid_alive(pid.trim()) {
+    let pid = loop {
+        match std::fs::read_to_string(&pid_file) {
+            Ok(pid) if !pid.trim().is_empty() => break pid.trim().to_owned(),
+            _ => {}
+        }
+        assert!(start.elapsed() < PATIENCE, "claude never started");
+        let_others_run().await;
+    };
+    assert!(!run.is_finished(), "the run ended before its timeout");
+
+    // Past the timeout: tokio rounds a deadline up to its next millisecond.
+    tokio::time::advance(timeout + Duration::from_millis(10)).await;
+    while !run.is_finished() {
         assert!(
-            start.elapsed() < Duration::from_secs(2),
-            "child still alive"
+            start.elapsed() < PATIENCE,
+            "the run did not end at its timeout"
         );
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let_others_run().await;
     }
+    let err = run.await.unwrap().unwrap_err();
+    assert!(matches!(err, HarnessError::Timeout), "{err:?}");
+    tokio::time::resume();
+    assert_dies(&pid, "claude").await;
 }
 
 #[tokio::test]
@@ -705,7 +742,7 @@ async fn structured_nonzero_exit_without_output_is_failed() {
     ]);
     let err = env
         .harness
-        .run_structured(sreq(env.dir.path(), "x", Duration::from_secs(10)))
+        .run_structured(sreq(env.dir.path(), "x", PATIENCE))
         .await
         .unwrap_err();
     assert!(
@@ -719,7 +756,7 @@ async fn structured_clean_exit_without_output_is_invalid() {
     let env = setup(&[]);
     let err = env
         .harness
-        .run_structured(sreq(env.dir.path(), "x", Duration::from_secs(10)))
+        .run_structured(sreq(env.dir.path(), "x", PATIENCE))
         .await
         .unwrap_err();
     assert!(matches!(err, HarnessError::InvalidOutput(_)), "{err:?}");

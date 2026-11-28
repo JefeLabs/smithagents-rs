@@ -11,7 +11,11 @@
 #                            after which it exits on its own
 #   FAKE_CLAUDE_GRANDCHILD_SECS  background grandchild holding stderr open this long
 #   FAKE_CLAUDE_GRANDCHILD_PID_FILE  receives that grandchild's pid
+#   FAKE_CLAUDE_GRANDCHILD_DONE_FILE  written by that grandchild just before it lets go
+#                            of stderr (its pid is then a subshell's)
 #   FAKE_CLAUDE_GRANDCHILD_STDOUT_SECS  background grandchild holding stdout open this long
+#   FAKE_CLAUDE_GRANDCHILD_STDOUT_DONE_FILE  written by that grandchild just before it
+#                            lets go of stdout
 #   FAKE_CLAUDE_STRUCTURED_FILE  JSON file; when argv has --json-schema it is printed as the
 #                            `--output-format json` result's structured_output
 #   FAKE_CLAUDE_STDERR       text written to stderr
@@ -50,14 +54,22 @@ if [ -n "$FAKE_CLAUDE_CONTROL_DIR" ]; then
 fi
 if [ -n "$FAKE_CLAUDE_GRANDCHILD_SECS" ]; then
   # Grandchild keeps inheriting stderr (but not stdout) after we exit.
-  sleep "$FAKE_CLAUDE_GRANDCHILD_SECS" >/dev/null </dev/null &
+  if [ -n "$FAKE_CLAUDE_GRANDCHILD_DONE_FILE" ]; then
+    (sleep "$FAKE_CLAUDE_GRANDCHILD_SECS"; echo done > "$FAKE_CLAUDE_GRANDCHILD_DONE_FILE") >/dev/null </dev/null &
+  else
+    sleep "$FAKE_CLAUDE_GRANDCHILD_SECS" >/dev/null </dev/null &
+  fi
   if [ -n "$FAKE_CLAUDE_GRANDCHILD_PID_FILE" ]; then
     echo "$!" > "$FAKE_CLAUDE_GRANDCHILD_PID_FILE"
   fi
 fi
 if [ -n "$FAKE_CLAUDE_GRANDCHILD_STDOUT_SECS" ]; then
   # Grandchild keeps inheriting stdout (but not stderr or stdin) after we exit.
-  sleep "$FAKE_CLAUDE_GRANDCHILD_STDOUT_SECS" 2>/dev/null </dev/null &
+  if [ -n "$FAKE_CLAUDE_GRANDCHILD_STDOUT_DONE_FILE" ]; then
+    (sleep "$FAKE_CLAUDE_GRANDCHILD_STDOUT_SECS"; echo done > "$FAKE_CLAUDE_GRANDCHILD_STDOUT_DONE_FILE") 2>/dev/null </dev/null &
+  else
+    sleep "$FAKE_CLAUDE_GRANDCHILD_STDOUT_SECS" 2>/dev/null </dev/null &
+  fi
 fi
 has_schema=""
 printed_structured=""
