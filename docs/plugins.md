@@ -192,8 +192,8 @@ filters = ["status", "repository"]           # optional: the filters it offers
 where = { status = ["open"] }                # optional: a preset filter
 ```
 
-Names the parser enforces (a manifest that breaks one is rejected, and the
-daemon lists the directory as not loadable):
+Names the parser enforces (a manifest that breaks one is refused, and the
+plugin does not load; where the reason goes is said below):
 
 | What | Rule |
 | --- | --- |
@@ -222,22 +222,30 @@ The scheduler starts a resource's next run `interval_secs` after the last one
 (sooner after a failure, per the back-off above, and later after a rate
 limit); a manual sync (`POST .../sync`) queues a run at once.
 
-**Tools.** A plugin puts up to 16 tools on the app's icon rail. A tool's
-full id is `<plugin id>:<tool id>` (`github:issues`); the app keeps it as the
-open tool, so never change a tool's id once it has shipped. A tool names
-exactly one of `view` (a `[[views]]` id) or `resource` (a kind, whose
-[default view](#views-and-filters) it opens). `placement` says where the app
-opens the view: `bottom` (the bottom pane, the default) or `right` (the right
-pane, for a small tool). A tool without an `icon` shows the plugin's (see
-[icons](#icons)).
+**Tools.** A plugin declares up to 16 tools, the entries it is to have on
+the app's icon rail (the app does not show them yet: see
+[not built yet](#not-built-yet)). A tool's full id is
+`<plugin id>:<tool id>` (`github:issues`), by which the app is to remember
+the open tool, so never change a tool's id once it has shipped. A tool
+names exactly one of `view` (a `[[views]]` id) or `resource` (a kind, whose
+[default view](#views-and-filters) it opens). `placement` says where the
+app is to open the view: `bottom` (the bottom pane, the default) or `right`
+(the right pane, for a small tool). A tool without an `icon` shows the
+plugin's (see [icons](#icons)).
 `GET /v1/tools` lists them in the rail's order: the enabled plugins by name,
-each plugin's tools in manifest order.
+ignoring case, then by id; each plugin's tools in manifest order.
 
 **What refuses a manifest, and what is only reported.** The line is whether
 the manifest can be judged from its own text.
 
-- **Refused**: the plugin does not load, and its directory is listed as not
-  loadable with the reason. This covers everything wrong within the file:
+- **Refused**: the plugin does not load. No route lists it: the daemon
+  writes a warning to its log with the directory and the rule broken, in a
+  fixed sentence that quotes nothing from the file and so names no
+  resource, view or field (`plugin.toml is not valid: a view lists the same
+  column or filter twice`). For the full message, which does name them,
+  parse the file with `Manifest::parse` in a test of your own, as the
+  plugin's tests can (see [checking](#typed-fields-roles-and-shapes)).
+  This covers everything wrong within the file:
   an unknown key in any table; an unknown field `type`, `tone`,
   `placement` or sort `dir`; a duplicate; a limit exceeded; a field key that
   every item already has; `values` on a field that is not an `enum`, or
@@ -355,26 +363,36 @@ following parents never leads back to where it started.
   `deletes` name it, and when a complete listing (`snapshot_complete`) of its
   resource no longer returns it. So the GitHub plugin's branches, issues and
   pull requests go with their repository.
-- A child is found by its stored parent value. A child whose parent value
-  does not fit the `ref` type (one stored before the field was declared, for
-  instance) is not removed with its parent, only by its own resource's next
-  complete listing.
+- A child is found by its stored parent value. One stored before the field
+  was declared is found too once the rebuild at the next start (below) has
+  read its value, if that value fits the `ref` type. A child whose parent
+  value does not fit (a number, an empty string, or a string over 4096
+  bytes) has none, so it is not removed with its parent, only by its own
+  resource's next complete listing.
+- A known limit: when a complete listing removes a parent, its children go
+  at once, but the cursor of the children's resource is not reset. A
+  plugin that keeps a mark in that cursor and lists only what changed since
+  it will not list those children again until they change, should the
+  parent come back while the old mark holds, and nothing reports it. The
+  [GitHub plugin](#the-github-plugin) says when that can happen to it.
 - A view can show a record's children, and the items route lists them with
   `parent=<id>` (see [views and filters](#views-and-filters)).
 
 **When a declaration changes.** The daemon remembers, per resource, which
 fields it keeps values for: each field's key, type, `sortable`, `filterable`,
 `to` and `parent` (labels, tones, roles, categories and the order of the
-fields do not count). When a new version of a plugin declares other fields,
-the daemon, at its next start, rebuilds the resource's stored values from its
-stored items, then lists the resource again from the start: it drops the
-cursor and makes the resource due at once. Stored items stay listed
-meanwhile; a value of theirs that does not fit its new type reads as "no
-value" (it sorts last and matches no filter) until the listing replaces the
-item. The rebuild reads every stored item of the resource, so a very large
-store makes that start slower; a rebuild that fails is logged and tried again
-at the next start. A resource the manifest no longer declares is removed at
-the start, with its items.
+fields do not count, except where a role makes a field filterable: giving
+a `status` or `health` role to a field not marked filterable, or taking it
+away, changes the declaration). When a new version of a plugin declares
+other fields, the daemon, at its next start, rebuilds the resource's stored
+values from its stored items, then lists the resource again from the start:
+it drops the cursor and makes the resource due at once. Stored items stay
+listed meanwhile; a value of theirs that does not fit its new type reads as
+"no value" (it sorts last and matches no filter) until the listing replaces
+the item. The rebuild reads every stored item of the resource, so a very
+large store makes that start slower; a rebuild that fails is logged and
+tried again at the next start. A resource the manifest no longer declares
+is removed at the start, with its items.
 
 ## Views and filters
 
@@ -392,9 +410,9 @@ children = { resource = "branch", columns = ["title", "protected"] }
 ```
 
 - **Columns** are field keys, in order, 1 to 16: declared fields of the
-  resource, `title`, `url` or `updated_at`. How a cell is drawn follows from
-  its field's type (a tone chip for an enum, chips for tags, a relative time
-  for a datetime); a view sets no widths and no colours.
+  resource, `title`, `url` or `updated_at`. A view sets no widths and no
+  colours: how the app is to draw a cell follows from its field's type (a
+  tone chip for an enum, chips for tags, a relative time for a datetime).
 - **`sort`** is the order the view opens in: a sortable field, `title` or
   `updated_at`, with `dir` `asc` or `desc` (`desc` when left out). Without
   one, a view sorts by `updated_at`, newest first; so does a listing that
@@ -430,14 +448,24 @@ for more is a reason for a second view). It holds at most 8 conditions, each
 on a filterable field of the resource or on `updated_at`. An item with no
 value for a field matches no condition on it.
 
+The examples use the [GitHub plugin](#the-github-plugin)'s fields where it
+has a filterable one of the type: `status` of a pull request, `labels`,
+`author` and `repository` of an issue, `archived` of a repository. It has
+no filterable `link`, `number` or `datetime` field but `updated_at` (its
+`comments` and `created_at` sort but do not filter), so the `homepage`,
+`comments` and `created_at` examples assume a resource that declares them
+filterable: sent for the GitHub plugin's `issue`, they answer 400
+`invalid_filter`.
+
 | Field type | Condition | Matches | Example |
 | --- | --- | --- | --- |
 | `enum` | an array of 1 to 50 values, each at most 128 characters | the value is one of them, exactly | `{"status": ["open", "draft"]}` |
 | `tags` | the same | one of the item's tags is one of them | `{"labels": ["bug", "ui"]}` |
 | `bool` | `true` or `false` | the value | `{"archived": false}` |
-| `text`, `link` | `{"contains": "..."}`, 1 to 256 characters | the value holds the text, ignoring case | `{"author": {"contains": "octo"}}` |
+| `text` | `{"contains": "..."}`, 1 to 256 characters | the value holds the text, ignoring case | `{"author": {"contains": "octo"}}` |
+| `link` | the same | the same | `{"homepage": {"contains": "example.com"}}` |
 | `number` | `{"min": n, "max": n}`, one bound or both | within the bounds, both included | `{"comments": {"min": 5}}` |
-| `datetime` (and `updated_at`) | an object with one or more of `after`, `before` (times) and `older_than`, `newer_than` (spans) | `after` includes its instant and `before` does not; `older_than` is before now less the span, `newer_than` at or after it | `{"created_at": {"after": "2026-01-01T00:00:00Z"}}`, `{"updated_at": {"newer_than": "7d"}}` |
+| `datetime` (and `updated_at`) | an object with one or more of `after`, `before` (times) and `older_than`, `newer_than` (spans) | `after` includes its instant and `before` does not; `older_than` is before now less the span, `newer_than` at or after it | `{"updated_at": {"newer_than": "7d"}}`, `{"created_at": {"after": "2026-01-01T00:00:00Z"}}` |
 | `ref` | a record id, 1 to 4096 bytes | the value is that id | `{"repository": "github.com/octo/alpha"}` |
 
 - A time is an RFC 3339 string. In a TOML `where`, write it quoted: a bare
@@ -448,7 +476,7 @@ value for a field matches no condition on it.
   sigma (`Σ`) by its place in a word, so a text that starts or ends with one
   can miss a value that holds it.
 - In a manifest the same filter is written in TOML:
-  `where = { status = ["open"], created_at = { newer_than = "30d" } }`.
+  `where = { status = ["open"], updated_at = { newer_than = "30d" } }`.
 
 ## Icons
 
@@ -457,8 +485,8 @@ A plugin may have an icon, and each tool one of its own, in two forms:
 - **A catalog name**: `icon = "git-pull-request"`, a name from the app's
   icon catalog in the catalog's own spelling (Lucide, kebab case),
   `^[a-z][a-z0-9-]{0,63}$`. The catalog lives in the app: the daemon does not
-  know it and checks only the name's form, and the app draws its fallback for
-  a name it does not have.
+  know it and checks only the name's form. For a name the catalog does not
+  have, the app is to draw its fallback.
 - **A file**: `icon = { file = "icons/github.svg" }`, an SVG file in the
   plugin's directory. Its path is relative: 1 to 3 parts of
   `[A-Za-z0-9._-]{1,64}`, none starting with `.`, ending in `.svg`, at most
@@ -494,8 +522,9 @@ larger than 32 KiB`. A plugin compiled into the daemon has no directory, so
 every icon file its manifest names is refused.
 
 **Fallback.** A tool without an icon, or whose file was refused, shows the
-plugin's icon. A plugin without one shows none (its `icon` is `null`), and
-the app draws its generic plugin icon.
+plugin's icon. A plugin without one, or whose file was refused, shows none
+(its `icon` is `null`), for which the app is to draw its generic plugin
+icon.
 
 **Serving.** The status and `GET /v1/tools` name an icon as
 `{"kind": "name", "name": "circle-dot"}` or
@@ -506,8 +535,12 @@ tool shows (its own, else its plugin's), so a client needs one address per
 tool. Both answer with `Content-Type: image/svg+xml; charset=utf-8`, an
 `ETag` of the version, `X-Content-Type-Options: nosniff` and
 `Content-Security-Policy: default-src 'none'; sandbox`, so nothing in the
-file can load or run even if a browser opens it. An icon that is a catalog
-name, none at all, or a refused file answers 404 `icon_not_found`.
+file can load or run even if a browser opens it. Each route answers 404
+`icon_not_found` when what it would serve is a catalog name or no icon: the
+plugin's route when the plugin names a catalog name, none, or a file that
+was refused; a tool's route when what the tool shows, by the fallback
+above, is a catalog name or none. So a tool whose own file was refused
+answers 200 with its plugin's file when that loaded.
 
 ## HTTP policy
 
@@ -732,21 +765,24 @@ writable by group or others. Also:
   on macOS a `DYLD_LIBRARY_PATH` makes the system's loader look there first
   for a file of the same name.)
 
-A directory that fails a check is skipped and listed with a plain-sentence
-reason; one bad plugin never stops the daemon or other plugins. A plugin that
-passes discovery but cannot be built into a runtime (for example, an entry
-file that is not a component) is listed with state `load_failed`. So is a
-plugin one of whose stored rows (its configuration or a resource's sync
-state) holds a value the daemon cannot decode at start ("this plugin's stored
-state could not be read"): it is listed as disabled, its settings read as the
-manifest's defaults, and the daemon neither runs it nor writes over those
-rows; disabling it changes nothing. **Enabling it, or saving its settings,
-repairs it:** in one transaction its configuration is replaced (enabled with
-the manifest's defaults, or the saved settings with the origin's usual
-enabled state: built-in on, installed off) and its sync state is dropped, so
-it starts again from no cursor. Its stored items stay until its next
-complete listing reconciles them. Any other database error while reading a
-plugin's rows still stops the daemon at start.
+A directory that fails a check is skipped: no route lists it, and the
+daemon's log names the directory with a plain-sentence reason (for a
+manifest, the rule it broke and nothing from the file; see
+[the manifest](#the-manifest)). One bad plugin never stops the daemon or
+other plugins. A plugin that passes discovery but cannot be built into a
+runtime (for example, an entry file that is not a component) is listed with
+state `load_failed`. So is a plugin one of whose stored rows (its
+configuration or a resource's sync state) holds a value the daemon cannot
+decode at start ("this plugin's stored state could not be read"): it is
+listed as disabled, its settings read as the manifest's defaults, and the
+daemon neither runs it nor writes over those rows; disabling it changes
+nothing. **Enabling it, or saving its settings, repairs it:** in one
+transaction its configuration is replaced (enabled with the manifest's
+defaults, or the saved settings with the origin's usual enabled state:
+built-in on, installed off) and its sync state is dropped, so it starts
+again from no cursor. Its stored items stay until its next complete listing
+reconciles them. Any other database error while reading a plugin's rows
+still stops the daemon at start.
 
 ## The API
 
@@ -758,7 +794,7 @@ The routes are on the daemon's loopback port, with the header
 | --- | --- |
 | `GET /v1/plugins` | Every plugin, sorted by id. |
 | `GET /v1/plugins/{id}` | One plugin's status. |
-| `GET /v1/tools` | The tools of every enabled plugin, in the rail's order: plugins by name, then each plugin's tools in manifest order. Each has `id` (`<plugin id>:<tool id>`), `plugin_id`, `tool_id`, `label`, `icon`, `placement`, `view` (the view it opens, its sort filled in) and the plugin's `state`. |
+| `GET /v1/tools` | The tools of every enabled plugin, in the rail's order: plugins by name, ignoring case, then by id; then each plugin's tools in manifest order. Each has `id` (`<plugin id>:<tool id>`), `plugin_id`, `tool_id`, `label`, `icon`, `placement`, `view` (the view it opens, its sort filled in) and the plugin's `state`. |
 | `GET /v1/catalog` | Everything that can be composed: `filter_grammar` (the version of the filter grammar the daemon reads, now `1`), `plugins` (every enabled plugin, sorted by id, with `id`, `name`, `state`, `resources` as in its status, and `views`), and `vocabulary` (each role with the field types that may carry it, each shape with the roles it needs, the categories and the tones). |
 | `GET /v1/plugins/{id}/icon` | The plugin's own icon file (see [icons](#icons)). |
 | `GET /v1/plugins/{id}/tools/{tool}/icon` | The icon file the tool shows: its own, else its plugin's. |
@@ -811,8 +847,10 @@ of control characters and cut to 1 KiB.
 
 Error codes: `unauthorized` (401, missing or wrong token);
 `plugin_not_found`, `resource_not_found`, `command_not_found`,
-`tool_not_found` (a tool the plugin does not declare), `icon_not_found` (the
-icon asked for is a catalog name, none at all, or a file that was refused)
+`tool_not_found` (a tool the plugin does not declare), `icon_not_found` (what
+the route would serve is a catalog name or no icon: for the plugin's route
+also a file that was refused; a tool whose own file was refused serves its
+plugin's file, see [icons](#icons))
 (404); `invalid_settings` (400, settings the manifest refuses), `bad_cursor`
 (400, an `after` that is malformed or belongs to another query),
 `invalid_sort` (400, a sort that is not `title`, `updated_at` or a sortable
@@ -855,7 +893,7 @@ parent `ref` named `repository`.
 
 | Resource | Interval | Shape | Items |
 | --- | --- | --- | --- |
-| `repository` | 1 hour | `repository` | One per repository, titled with its name as written in settings. Fields: `repository` (its id; role `repository`), `description` (cut to 2 KiB), `private` and `archived` (bool, filterable), `default_branch`, `open_issues` and `stars` (number, sortable), `pushed_at` (datetime, sortable). A complete listing. |
+| `repository` | 1 hour | `repository` | One per repository, titled with its name as written in settings. Fields: `repository` (its id; role `repository`), `description` (cut to 2 KiB), `private` and `archived` (bool, filterable), `default_branch` (text), `open_issues` and `stars` (number, sortable), `pushed_at` (datetime, sortable). A complete listing. |
 | `branch` | 10 minutes | `branch` | Every branch of each repository, titled with its name. Id `<repository id>@<branch name>`; `url` is the branch's page; `version` is its commit; no `updated_at`. Fields: `repository` (the parent), `branch` (role `branch`), `protected` (bool, filterable), `commit`. A complete listing, so a branch deleted on GitHub goes at the next one. A branch without a name, or with one over 1 KiB, is skipped. |
 | `issue` | 5 minutes | `ticket` | Issues (pull requests that the issues endpoint also lists are skipped). Id `<repository id>#<number>`; `version` is `updated_at`. Fields: `repository` (the parent), `number` (sortable), `reference` (`#<number>`; role `reference`), `status` (below), `author` (text, filterable), `assignees` and `labels` (tags, filterable), `comments` (sortable), `body` (role `body`, cut to 16 KiB on a character boundary), `created_at` (sortable), `closed_at`. |
 | `pull_request` | 5 minutes | `change` | Pull requests. Id `<repository id>#<number>`; `version` is `updated_at`. Fields: `repository`, `number`, `reference`, `status`, `author`, `assignees` and `labels` as for an issue; `reviewers` (the requested ones; tags, filterable); `branch` and `base_branch` (the head and base branch names; roles `branch` and `base_branch`); `created_at` (sortable), `closed_at`, `merged_at`. |
@@ -896,7 +934,12 @@ Details that matter when something looks off:
   record is deleted, and with it, by the
   [parent rule](#typed-fields-roles-and-shapes), its branches, issues and
   pull requests. (Issues and pull requests are listed by update time, never
-  as a complete snapshot, so nothing else deletes them.)
+  as a complete snapshot, so nothing else deletes them.) A known limit:
+  their resources' cursors keep each repository's mark, and removing the
+  records does not reset them. So if a repository is removed and added
+  again before the issue and the pull-request listings have each stored a
+  page under the shorter list, its old marks still hold, only its issues
+  and pull requests updated since then come back, and nothing reports it.
 - **Upgrading from a build before typed fields.** That build stored
   records under other ids (`octo/alpha`, `octo/alpha#7`). At the first start
   of the new build every resource's declaration has changed, so each is
@@ -907,10 +950,15 @@ Details that matter when something looks off:
   before the upgrade have no repository record left to go with: they stay
   until the plugin's stored data is reset, which no route does yet.
 - Issues and pull requests are listed **newest update first**
-  (`sort=updated&direction=desc`), bounded by `since` after the first run. A
-  change that lands while a listing is being read can then only repeat an item
-  at a page boundary, never skip one. Each repository's `since` mark is
-  committed only when its listing has been read to the end.
+  (`sort=updated&direction=desc`), and after a repository's first listing
+  only back to its mark, the newest update time the last one read. Issues
+  are asked for with `since` set to the mark. The pull requests endpoint
+  takes no `since`: pull requests are read until the first one updated
+  strictly before the mark (one updated in the mark's own second is read
+  again), and the listing stops there. A change that lands while a listing
+  is being read can then only repeat an item at a page boundary, never skip
+  one. Each repository's mark is committed only when its listing has been
+  read to the end.
 - Next pages are followed from the `Link` header only when they are on
   `api.github.com`. A `rel="next"` link anywhere else is an **error**, not a
   quiet stop: stopping would commit a mark over pages that were never read.
