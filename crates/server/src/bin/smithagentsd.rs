@@ -230,10 +230,11 @@ async fn run(paths: &Paths, opts: Options) -> Result<(), Box<dyn Error>> {
     );
     service.set_limits(limits.clone());
     // The gate answers from the last sample and never waits for one, and
-    // before the first a memory or disk floor holds nothing: the scheduler's
-    // first pass is judged on this one. A disk read is given up on after its
-    // timeout, so it ends.
-    limits.sample_now().await;
+    // before the first a memory or disk floor holds nothing: while a limit is
+    // on, the scheduler's first pass is judged on this one (a disk read is
+    // given up on after its timeout, so it ends). With every limit off none
+    // is waited for; the sampler takes the first at once.
+    limits.sample_at_start().await;
     let intents = IntentService::new(
         store.clone(),
         bus.clone(),

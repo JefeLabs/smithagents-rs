@@ -3,9 +3,10 @@
 
 mod common;
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -2032,6 +2033,103 @@ async fn after_a_failed_pass_with_every_limit_off_nothing_counts_as_waiting() {
     panicking.store(false, Ordering::SeqCst);
     f.sched().kick();
     f.wait_sent(x.id).await;
+}
+
+thread_local! {
+    /// Where this thread's log lines go while a test captures them.
+    static CAPTURING: RefCell<Option<Arc<Mutex<Vec<u8>>>>> = const { RefCell::new(None) };
+}
+
+/// Writes to the capture of the thread it is on, if there is one. A line
+/// logged while the thread's locals are torn down is dropped.
+struct ThreadLog;
+
+impl std::io::Write for ThreadLog {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let _ = CAPTURING.try_with(|capturing| {
+            if let Some(log) = &*capturing.borrow() {
+                log.lock().unwrap().extend_from_slice(bytes);
+            }
+        });
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// What this thread logs at `info` and above while it lives (a
+/// `#[tokio::test]` runs the scheduler on its thread). One subscriber serves
+/// the whole binary, set once.
+struct Logged(Arc<Mutex<Vec<u8>>>);
+
+impl Logged {
+    fn capture() -> Logged {
+        static SUBSCRIBER: OnceLock<()> = OnceLock::new();
+        SUBSCRIBER.get_or_init(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .with_ansi(false)
+                .with_writer(|| ThreadLog)
+                .finish();
+            tracing::subscriber::set_global_default(subscriber)
+                .expect("no other test of this binary sets a global subscriber");
+        });
+        // Lines reached before the subscriber was set are asked about again.
+        tracing::callsite::rebuild_interest_cache();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        CAPTURING.with(|capturing| *capturing.borrow_mut() = Some(log.clone()));
+        Logged(log)
+    }
+
+    /// The lines logged so far that contain `text`.
+    fn lines(&self, text: &str) -> usize {
+        String::from_utf8(self.0.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains(text))
+            .count()
+    }
+}
+
+impl Drop for Logged {
+    fn drop(&mut self) {
+        let _ = CAPTURING.try_with(|capturing| *capturing.borrow_mut() = None);
+    }
+}
+
+#[tokio::test]
+async fn passes_that_keep_failing_are_logged_once() {
+    let f = fx().await;
+    let base = f.intent("base", &[]).await;
+    let q = f.intent("q", &[base.id]).await;
+    assert_eq!(f.svc.send(q.id).await.unwrap().state, IntentState::Queued);
+    f.sched().run_pass().await;
+    let log = Logged::capture();
+
+    // The stored agent defaults cannot be read, so every pass fails.
+    f.store
+        .set_setting("agent_defaults", &"not a record")
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        f.sched().run_pass().await;
+    }
+    assert_eq!(
+        log.lines("queue pass failed"),
+        1,
+        "the first, not the repeats"
+    );
+
+    f.store
+        .set_setting("agent_defaults", &AgentDefaults::default())
+        .await
+        .unwrap();
+    f.sched().run_pass().await;
+    f.sched().run_pass().await;
+    assert_eq!(log.lines("queue passes succeed again"), 1);
+    assert_eq!(log.lines("queue pass failed"), 1);
 }
 
 // ------------------------------------------------------------------ resolve

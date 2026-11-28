@@ -46,7 +46,7 @@
 - **How limits and folders combine.** An intent starts only when its accepted dependencies are resolved, its plain folder is not held, no hold is on every intent, its repository's disk is not under the floor, and a slot is free; an intent held by its folder or its repository's disk takes no slot. A queued intent's reason is shown in this order (the app does it, in the next plan): dependencies, then the folder, then the first hold that applies to it, then the slot.
 - Never held: a chat message, an agent the owner starts, a polish pass, a turn in flight. Nothing stops, pauses or slows a running turn.
 - Waking: after a pass the scheduler tells the monitor how many intents would have started with no limit; while that number is above zero the monitor kicks the scheduler after every sample. The same number counts as running for the idle monitor.
-- Publishing: the monitor builds the status after each sample and publishes `limits_updated` when the holds, the plan or the usage changed; at once after a change of the limits or a start; a status that differs only in the machine's numbers at most every 15 seconds. `EventKind::TYPES` has ten entries.
+- Publishing: the monitor builds the status after each sample and publishes `limits_updated` when the holds (whatever the numbers inside them), the plan's readings shown or the usage changed; at once after a change of the limits or a start. Never for the machine's numbers moving alone, and never for the first status after a start, which is kept to compare with: a client reads the numbers from `GET /v1/limits`. `EventKind::TYPES` has ten entries.
 - No text of a turn, no model name and no session id is stored with usage.
 
 ## Review Focus
@@ -859,7 +859,7 @@ Pure functions from readings, limits, usage, plan readings and times to holds. E
   - A sample reads CPU and memory with one `spawn_blocking`, and each disk (the home, then every repository of `store.list_repos()`) with its own `spawn_blocking` under the disk timeout. A read that times out is `None`; while a folder's earlier read is still running, no new read of it starts (it stays `None`). A panic in a read is `None` and is logged.
   - The monitor keeps a `CpuWindow` stamped by the clock, the latest memory reading and the latest reading of each folder. It logs, once each, when a reading becomes not available and when it is available again (`info`, naming CPU, memory, the home or the repository id).
   - `status` reads the limits (`stored_agent_defaults`), `usage_between` of `day_of` and `week_of` the clock's now, `plan_windows`, and the repositories; builds `Inputs`; `holds` and `shown_plan` make the status. The disks are the home, then each current repository, with `null` numbers where there is no reading. `gate` is `split` of the same holds.
-  - Publishing (`EventKind::LimitsUpdated`): after a sample, when the holds, the plan or the usage differ from the last published status, or when only the machine's numbers differ and the last publish is at least 15 seconds old by the clock; the first status is always published. `note_start` and `refresh` publish at once. A change in the holds' kinds is logged at `info` once. A store error while publishing is logged; the next sample tries again.
+  - Publishing (`EventKind::LimitsUpdated`): after a sample, when the holds (compared without the numbers inside them), the plan or the usage differ from the last published status; never when only the machine's numbers differ, and the first status built is kept to compare with, not published. `note_start` and `refresh` publish at once. A change in the holds' kinds is logged at `info` once. A store error while publishing is logged; the next sample tries again.
 
 - [ ] **Step 1: Write the failing tests** (`m` is a monitor over an in-memory store, `ScriptedProbe::plenty()`, a `FixedClock` at `2026-11-28T15:04:05Z` and offset −05:00, and a temporary home; limits are stored with `store.set_setting(AGENT_DEFAULTS_KEY, ..)`)
 
@@ -926,11 +926,12 @@ Pure functions from readings, limits, usage, plan readings and times to holds. E
   }
 
   #[tokio::test]
-  async fn the_status_is_published_when_it_changes_and_numbers_only_every_15_seconds() {
-      // the bus's limits_updated events, counted:
-      // first sample_now: 1; cpu 42 -> 43, sample_now: still 1; clock + 15 s, sample_now: 2;
-      // a usage row stored, sample_now: 3 (usage changed); refresh(): 4; note_start(): 5;
-      // the payload of the last equals m.status() at that time
+  async fn each_real_change_publishes_the_status_once() {
+      // the bus's limits_updated events, counted, each change sampled twice:
+      // first sample_now: 0 (kept, not published); a usage row stored: 1; a plan reading: 2;
+      // refresh(): 3; a memory hold begins, its number moves: 4; it ends: 5; note_start(): 6;
+      // the minute of spacing passes: 7, whose payload equals m.status() at that time.
+      // numbers_that_only_move_publish_nothing: 40 samples, every number moving: 0.
   }
   ```
 

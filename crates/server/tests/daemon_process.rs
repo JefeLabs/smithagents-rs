@@ -208,9 +208,7 @@ async fn daemon_writes_lockfile_and_serves_health() {
     assert_eq!(health["version"], smithagents_core::VERSION);
     assert_eq!(health["protocol"], smithagents_core::PROTOCOL);
     assert_eq!(health["running_agents"], 0);
-    // The only event yet: the first status of the limits, which the daemon
-    // publishes once it has sampled the machine at start.
-    assert_eq!(health["latest_seq"], 1);
+    assert_eq!(health["latest_seq"], 0);
     let instance_id = health["instance_id"].as_str().unwrap();
     assert_eq!(instance_id.len(), 16, "{health}");
     assert!(instance_id.chars().all(|c| c.is_ascii_hexdigit()));
@@ -1083,6 +1081,12 @@ async fn an_intent_held_only_by_a_limit_keeps_an_idle_daemon_up() {
 /// The queue's first pass is judged on a sample of the machine that has
 /// ended: before one, a memory floor holds nothing, and the intent would
 /// start at once.
+///
+/// The one daemon-process test that depends on the machine: on the real
+/// probe giving a memory reading at all (which it does wherever `sysinfo`
+/// reads memory, macOS and Linux). A hold that depends on no reading, such
+/// as a reached token budget, holds without a sample and so cannot show
+/// that the first pass waited for one.
 #[tokio::test]
 async fn the_first_pass_of_the_queue_waits_for_a_sample_of_the_machine() {
     let tmp = tempfile::tempdir().unwrap();

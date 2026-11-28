@@ -4,7 +4,7 @@
 
 **Goal:** The owner sets the limits in Settings → Agent defaults, sees what the daemon measures under them and in the status bar, and reads on a queued intent which limit holds it.
 
-**Architecture:** The link loads `GET /v1/limits` at connect and the model keeps the status, replaced by each `limits_updated` event. Every sentence and number is a pure function in a new `crates/app/src/limits_vm.rs`, of the status, the limits and the time, tested without a window. The Settings section, the status bar's left zone and `queued_reason` draw those functions' answers.
+**Architecture:** The link loads `GET /v1/limits` when it connects and then every 15 seconds while it is connected (the daemon publishes no event for the machine's numbers moving), and follows `limits_updated` for everything else; the model keeps the status, replaced by each load and each event. Every sentence and number is a pure function in a new `crates/app/src/limits_vm.rs`, of the status, the limits and the time, tested without a window. The Settings section, the status bar's left zone and `queued_reason` draw those functions' answers.
 
 **Tech Stack:** Rust stable, edition 2021; GPUI through `gpui-kit`; chrono; the crates `smithagents-core` and `smithagents-client`.
 
@@ -65,7 +65,7 @@
 
 ## Decisions made while planning
 
-1. **The status reaches the model as `Action::LimitsLoaded` at connect** (after the feedback settings, before `Connected`) and as `limits_updated` events after it. The model keeps the last status across a reconnect; the Settings block and the status bar draw it only while connected, and a queued intent's reason uses the last one known.
+1. **The status reaches the model as `Action::LimitsLoaded` at connect** (after the feedback settings, before `Connected`) and every 15 seconds while connected, for the machine's numbers, which no event carries when they only move; and as `limits_updated` events for everything else. The model keeps the last status across a reconnect; the Settings block and the status bar draw it only while connected, and a queued intent's reason uses the last one known.
 2. **Numbers.** GB of 2^30 bytes with one decimal under 10 GB (a trailing `.0` dropped) and whole GB from 10 up, which gives every example (`6.1 GB`, `16 GB`, `120 GB`, `8.2 GB`, `3.1 GB`). Tokens with one decimal of `K`, `M` or `B` (`.0` dropped; a value that rounds to 1000 of a unit takes the next), below 1000 as they are. CPU and utilization rounded to whole percent. Cost with two decimals. `1 run`, `2 runs`.
 3. **Times.** A moment up to and including the midnight that ends today reads `12:40 PM` (so a day budget's end is "at 12:00 AM", as the design's sentence has it); a later one `Nov 30 at 12:00 AM`. "at" and "on" go before them (`resets at 12:40 PM`, `starts on Nov 30 at 12:00 AM`); "until" takes the bare form (`until Nov 30 at 12:00 AM`).
 4. **A part that is not known is left out of its line**: no "est." without a cost, no "% used" without a utilization, no "resets" without a reset time. A reading less than a minute old reads `read just now`.
@@ -87,13 +87,13 @@
 - Produces:
   ```rust
   // model
-  Action::LimitsLoaded(LimitsStatus)     // the status, as loaded at connect
+  Action::LimitsLoaded(LimitsStatus)     // the status, as loaded at connect and every 15 s
   impl ShellModel {
       /// The daemon's limits status, once loaded; kept across a reconnect.
       pub fn limits(&self) -> Option<&LimitsStatus>;
   }
   ```
-- `LimitsLoaded` and a `LimitsUpdated` event replace the status; either counts as a change (`revision`) only when the status differs. `link::connect_and_forward` fetches `client.limits()` after the feedback settings and sends `LimitsLoaded` after `FeedbackSettingsLoaded`, before `Connected`; `DaemonLink::start`'s doc lists it.
+- `LimitsLoaded` and a `LimitsUpdated` event replace the status; either counts as a change (`revision`) only when the status differs. `link::connect_and_forward` fetches `client.limits()` after the feedback settings and sends `LimitsLoaded` after `FeedbackSettingsLoaded`, before `Connected`, and again every 15 seconds while connected; `DaemonLink::start`'s doc lists it.
 
 - [ ] **Step 1: Write the failing tests**
 

@@ -47,7 +47,10 @@ pub enum EventKind {
         at: DateTime<Utc>,
     },
     /// What the daemon knows of the machine, the usage and the plan, and what
-    /// holds the queue (the body of `GET /v1/limits`).
+    /// holds the queue (the body of `GET /v1/limits`). Published when the
+    /// holds, the plan's readings shown, the usage or the limits change, and
+    /// when an intent starts; never for the machine's numbers moving alone,
+    /// so a client that shows those reads `GET /v1/limits`.
     LimitsUpdated(LimitsStatus),
 }
 

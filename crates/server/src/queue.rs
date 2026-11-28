@@ -185,6 +185,9 @@ pub struct Scheduler {
     intents: IntentService,
     agents: AgentService,
     store: Store,
+    /// Whether the last pass failed, so a run of failed passes is logged
+    /// once.
+    failing: bool,
 }
 
 impl Scheduler {
@@ -212,6 +215,7 @@ impl Scheduler {
             intents,
             agents,
             store,
+            failing: false,
         };
         let task = tokio::spawn(scheduler.run(rx, events));
         SchedulerHandle {
@@ -221,7 +225,7 @@ impl Scheduler {
     }
 
     async fn run(
-        self,
+        mut self,
         mut rx: mpsc::UnboundedReceiver<Msg>,
         mut events: Option<broadcast::Receiver<Event>>,
     ) {
@@ -273,25 +277,36 @@ impl Scheduler {
     /// One pass; errors are logged, and the next trigger tries again. A panic
     /// (in a start, say) is caught and logged too, so it cannot end the
     /// scheduler task; the locks the pass held are released as it unwinds.
-    /// A pass that fails tells the limits monitor so, since the count it
-    /// would have reported is not known.
-    async fn pass(&self) {
+    /// A run of failed passes is logged once, at its first (the others at
+    /// `debug`), and once when a pass succeeds again: while a limit is on,
+    /// each sample runs the pass again. A pass that fails tells the limits
+    /// monitor so, since the count it would have reported is not known.
+    async fn pass(&mut self) {
         let _starts = self.intents.lock_starts().await;
-        let failed = match AssertUnwindSafe(self.start_ready()).catch_unwind().await {
-            Ok(Ok(())) => false,
-            Ok(Err(e)) => {
-                tracing::warn!("queue pass failed: {e}");
-                true
+        let outcome = AssertUnwindSafe(self.start_ready()).catch_unwind().await;
+        let was_failing = self.failing;
+        self.failing = !matches!(outcome, Ok(Ok(())));
+        match outcome {
+            Ok(Ok(())) => {
+                if was_failing {
+                    tracing::info!("queue passes succeed again");
+                }
+                return;
             }
-            Err(panic) => {
-                tracing::error!("queue pass panicked: {}", panic_text(&*panic));
-                true
+            Ok(Err(e)) if was_failing => tracing::debug!("queue pass failed: {e}"),
+            Ok(Err(e)) => tracing::warn!(
+                "queue pass failed: {e}; until a pass succeeds, failures are logged at debug"
+            ),
+            Err(panic) if was_failing => {
+                tracing::debug!("queue pass panicked: {}", panic_text(&*panic));
             }
-        };
-        if failed {
-            if let Some(limits) = self.agents.limits() {
-                limits.pass_failed().await;
-            }
+            Err(panic) => tracing::error!(
+                "queue pass panicked: {}; until a pass succeeds, failures are logged at debug",
+                panic_text(&*panic)
+            ),
+        }
+        if let Some(limits) = self.agents.limits() {
+            limits.pass_failed().await;
         }
     }
 

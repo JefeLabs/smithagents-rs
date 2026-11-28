@@ -2,6 +2,14 @@
 //! usage and the plan's readings from the store, asks the rules what holds,
 //! answers the queue's gate and publishes `limits_updated`.
 //!
+//! The event says that something changed which is more than the machine's
+//! numbers moving: the holds (whatever the numbers inside them), the plan's
+//! readings shown, the usage of the day or the week, the limits, or an
+//! intent's start. The numbers move at every sample, so they alone publish
+//! nothing, and neither does the first status after a start, which is kept
+//! to compare with. A client that shows the machine's current numbers reads
+//! the status route, `GET /v1/limits`.
+//!
 //! A hold can end while nobody does anything (a new day starts, the plan's
 //! reset time comes, the minute of spacing passes), so the queue's scheduler
 //! tells the monitor after each pass how many intents a limit kept waiting,
@@ -20,11 +28,11 @@ use std::fmt;
 use std::iter;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, Utc};
 use futures::FutureExt;
 use smithagents_core::event::EventKind;
 use smithagents_core::ids::{AgentId, IntentId, RepoId};
@@ -50,9 +58,6 @@ pub const DISK_TIMEOUT: Duration = Duration::from_secs(2);
 ///
 /// [`DISKS_EVERY`]: super::rules::DISKS_EVERY
 pub const SAMPLE_EVERY: Duration = Duration::from_secs(5);
-/// A status that differs from the last published only in the machine's
-/// numbers is published at most this often.
-const NUMBERS_EVERY: TimeDelta = TimeDelta::seconds(15);
 
 /// Watches the machine, the usage and the plan, and says what holds the
 /// queue. Clones share one monitor.
@@ -75,8 +80,15 @@ struct Inner {
     /// the newest.
     publishing: tokio::sync::Mutex<()>,
     machine: Mutex<Machine>,
+    /// Whether a sample has ended; until one has, the sampler takes its
+    /// first at once.
+    sampled: AtomicBool,
     starts: Mutex<Starts>,
-    published: Mutex<Option<Published>>,
+    /// What the next status built is compared with.
+    last: Mutex<Last>,
+    /// Whether the status could not be built at its last try, so a run of
+    /// failures is logged once.
+    unbuilt: AtomicBool,
     /// The kinds of the holds last logged.
     held_by: Mutex<Vec<&'static str>>,
     /// The disks (`None`: the home's) whose last read has not ended, given
@@ -106,10 +118,17 @@ struct Starts {
     last: Option<DateTime<Utc>>,
 }
 
-/// The status last published, and when by the clock.
-struct Published {
-    status: LimitsStatus,
-    at: DateTime<Utc>,
+/// What the next status built is compared with, to publish it or not.
+#[derive(Default)]
+enum Last {
+    /// None built yet: the first is kept, not published.
+    #[default]
+    Nothing,
+    /// The status last published, or the first one built.
+    Kept(Box<LimitsStatus>),
+    /// A status to publish at once could not be built: the next one built
+    /// is published.
+    Owed,
 }
 
 impl LimitsMonitor {
@@ -133,11 +152,13 @@ impl LimitsMonitor {
                 sampling: tokio::sync::Mutex::new(()),
                 publishing: tokio::sync::Mutex::new(()),
                 machine: Mutex::default(),
+                sampled: AtomicBool::new(false),
                 starts: Mutex::new(Starts {
                     monitor: started,
                     last: None,
                 }),
-                published: Mutex::default(),
+                last: Mutex::default(),
+                unbuilt: AtomicBool::new(false),
                 held_by: Mutex::default(),
                 reading: Arc::default(),
                 kicker: Mutex::default(),
@@ -165,6 +186,20 @@ impl LimitsMonitor {
         self.sample(true).await;
     }
 
+    /// The daemon's sample at start, before the queue's first pass. While a
+    /// limit is on (or the limits cannot be read) it is taken and waited
+    /// for: the gate answers from the last sample, and before the first a
+    /// memory or disk floor holds nothing. With every limit off nothing is
+    /// decided on it, so the start does not wait for it, a disk that hangs
+    /// included: none is taken here, and [`Self::spawn_sampler`] takes the
+    /// first at once.
+    pub async fn sample_at_start(&self) {
+        match stored_agent_defaults(&self.inner.store).await {
+            Ok(defaults) if defaults.limits.is_off() => {}
+            _ => self.sample_now().await,
+        }
+    }
+
     /// Takes the sampler's next sample: CPU and memory, and the disks when
     /// `cadence` says they are due (the others keep their last readings);
     /// then, as [`Self::sample_now`], wakes the scheduler while a limit keeps
@@ -188,6 +223,7 @@ impl LimitsMonitor {
             Vec::new()
         };
         lock(&self.inner.machine).keep(at, cpu, memory, disks);
+        self.inner.sampled.store(true, Ordering::SeqCst);
         self.publish(false).await;
         if self.waiting() > 0 {
             self.kick_queue();
@@ -195,15 +231,20 @@ impl LimitsMonitor {
     }
 
     /// Samples in the background for as long as the handle lives: every
-    /// [`SAMPLE_EVERY`], the first one period from now, through
-    /// [`Self::sample_next`]. A tick missed while a sample ran long is
-    /// skipped, never made up. A sample that panics is logged, and the next
-    /// one runs.
+    /// [`SAMPLE_EVERY`] through [`Self::sample_next`], the first one period
+    /// from now, or at once when the monitor has taken no sample yet. A tick
+    /// missed while a sample ran long is skipped, never made up. A sample
+    /// that panics is logged, and the next one runs.
     pub fn spawn_sampler(&self) -> SamplerHandle {
         let monitor = self.clone();
+        let now = tokio::time::Instant::now();
+        let first = if self.inner.sampled.load(Ordering::SeqCst) {
+            now + SAMPLE_EVERY
+        } else {
+            now
+        };
         let task = tokio::spawn(async move {
-            let mut every =
-                tokio::time::interval_at(tokio::time::Instant::now() + SAMPLE_EVERY, SAMPLE_EVERY);
+            let mut every = tokio::time::interval_at(first, SAMPLE_EVERY);
             every.set_missed_tick_behavior(MissedTickBehavior::Skip);
             let mut cadence = Cadence::default();
             loop {
@@ -465,31 +506,47 @@ impl LimitsMonitor {
         }
     }
 
-    /// Builds the status and publishes it: `at_once`, or when [`due`]. A
-    /// store error is logged; when it kept a status from going out at once,
-    /// the next sample publishes whatever it finds.
+    /// Builds the status and publishes it: `at_once`, or when it [`changed`]
+    /// from the last published; the first built is only kept. A store error
+    /// is logged, once until a status can be built again; when it kept a
+    /// status from going out at once, the next one built is published.
     async fn publish(&self, at_once: bool) {
         let _one = self.inner.publishing.lock().await;
         let status = match self.status().await {
             Ok(status) => status,
             Err(e) => {
-                warn!("the status of the limits cannot be built: {e}");
+                if self.inner.unbuilt.swap(true, Ordering::SeqCst) {
+                    debug!("the status of the limits cannot be built: {e}");
+                } else {
+                    warn!(
+                        "the status of the limits cannot be built: {e}; until it can, \
+                         this is logged at debug"
+                    );
+                }
                 if at_once {
-                    *lock(&self.inner.published) = None;
+                    *lock(&self.inner.last) = Last::Owed;
                 }
                 return;
             }
         };
+        if self.inner.unbuilt.swap(false, Ordering::SeqCst) {
+            info!("the status of the limits can be built again");
+        }
         self.log_holds(&status.holds);
-        let mut published = lock(&self.inner.published);
-        if at_once || due(published.as_mut(), &status) {
+        let mut last = lock(&self.inner.last);
+        let send = at_once
+            || match &*last {
+                Last::Nothing => false,
+                Last::Kept(old) => changed(old, &status),
+                Last::Owed => true,
+            };
+        if send {
             self.inner
                 .bus
                 .publish(EventKind::LimitsUpdated(status.clone()));
-            *published = Some(Published {
-                at: status.at,
-                status,
-            });
+        }
+        if send || matches!(*last, Last::Nothing) {
+            *last = Last::Kept(Box::new(status));
         }
     }
 
@@ -684,22 +741,11 @@ impl Drop for Running {
     }
 }
 
-/// Whether a status built after a sample is published: the first always;
-/// one whose holds, plan or usage changed at once; one in which only the
-/// machine's numbers moved once the last publish is [`NUMBERS_EVERY`] old.
-fn due(last: Option<&mut Published>, status: &LimitsStatus) -> bool {
-    let Some(last) = last else {
-        return true;
-    };
-    // A clock that stepped back: the last publish counts as now, so the
-    // numbers wait 15 s and not as long as the step.
-    last.at = last.at.min(status.at);
-    let old = &last.status;
-    let changed = old.plan != status.plan
-        || old.usage != status.usage
-        || !same_holds(&old.holds, &status.holds);
-    let moved = old.machine != status.machine || old.holds != status.holds;
-    changed || (moved && status.at - last.at >= NUMBERS_EVERY)
+/// Whether `status` says more than `old` did than the machine's numbers
+/// moving: other holds (whatever the numbers in them), other plan readings
+/// shown, or other usage.
+fn changed(old: &LimitsStatus, status: &LimitsStatus) -> bool {
+    old.plan != status.plan || old.usage != status.usage || !same_holds(&old.holds, &status.holds)
 }
 
 /// The same holds, whatever the machine's numbers in them.

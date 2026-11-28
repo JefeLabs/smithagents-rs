@@ -870,44 +870,91 @@ async fn a_busy_minute_before_the_clock_steps_back_does_not_hold_after_it() {
 }
 
 #[tokio::test]
-async fn numbers_wait_15_seconds_after_a_clock_steps_back_not_as_long_as_the_step() {
+async fn numbers_that_only_move_publish_nothing() {
     let f = fx().await;
-    f.m.sample_now().await;
-    assert_eq!(f.published().len(), 1, "the first status");
-    f.clock.set(now() - TimeDelta::hours(1));
-    f.probe.set_cpu(Some(50.0));
-    f.m.sample_now().await;
-    assert_eq!(f.published().len(), 1, "only the numbers moved");
-    f.clock.advance(secs(15));
-    f.probe.set_cpu(Some(60.0));
-    f.m.sample_now().await;
-    assert_eq!(f.published().len(), 2, "15 s after the step");
+    // Limits that hold nothing on this machine, and a run from before the
+    // start, as after a restart: the first status is kept to compare with,
+    // not published.
+    f.set_limits(Limits {
+        memory_min_free_gb: Some(4),
+        disk_min_free_gb: Some(10),
+        ..Default::default()
+    })
+    .await;
+    f.turn_at("2026-11-28T12:00:00Z").await;
+    // Three minutes and more of samples, every number moving each time.
+    for i in 0..40u8 {
+        let step = u64::from(i);
+        f.probe.set_cpu(Some(f32::from(i) * 2.0));
+        f.probe.set_memory(Some(gib(8 + step / 4, 32)));
+        f.probe.set_disk(&f.home, Some(disk_gib(400 + step, 1000)));
+        f.m.sample_now().await;
+        f.clock.advance(secs(5));
+    }
+    assert_eq!(f.published().len(), 0, "no event for numbers alone");
 }
 
 #[tokio::test]
-async fn the_status_is_published_when_it_changes_and_numbers_only_every_15_seconds() {
+async fn each_real_change_publishes_the_status_once() {
     let f = fx().await;
-    f.probe.set_cpu(Some(42.0));
+    let published = || f.published().len();
     f.m.sample_now().await;
-    assert_eq!(f.published().len(), 1, "the first status");
-    f.probe.set_cpu(Some(43.0));
+    assert_eq!(published(), 0, "the first status is kept, not published");
+
+    f.turn_at("2026-11-28T15:04:00Z").await;
     f.m.sample_now().await;
-    assert_eq!(f.published().len(), 1, "only the numbers moved");
-    f.clock.advance(secs(14));
     f.m.sample_now().await;
-    assert_eq!(f.published().len(), 1, "14 s after the last");
-    f.clock.advance(secs(1));
+    assert_eq!(published(), 1, "a run was recorded: the usage changed");
+
+    f.store
+        .save_plan_window(&PlanWindow {
+            window: "five_hour".into(),
+            status: PlanStatus::AllowedWarning,
+            utilization: Some(0.8),
+            resets_at: Some(now() + TimeDelta::hours(2)),
+            seen_at: now(),
+        })
+        .await
+        .unwrap();
     f.m.sample_now().await;
-    assert_eq!(f.published().len(), 2, "15 s after the last");
-    f.turn_at("2026-11-28T15:04:20Z").await;
     f.m.sample_now().await;
-    assert_eq!(f.published().len(), 3, "the usage changed");
+    assert_eq!(published(), 2, "the plan's reading changed");
+
+    f.set_limits(Limits {
+        memory_min_free_gb: Some(4),
+        ..Default::default()
+    })
+    .await;
     f.m.refresh().await;
-    assert_eq!(f.published().len(), 4, "the limits changed");
+    f.m.sample_now().await;
+    assert_eq!(published(), 3, "the limits changed");
+
+    f.probe.set_memory(Some(gib(1, 32)));
+    f.m.sample_now().await;
+    f.probe.set_memory(Some(gib(2, 32)));
+    f.m.sample_now().await;
+    assert_eq!(published(), 4, "a hold began");
+    f.probe.set_memory(Some(gib(8, 32)));
+    f.m.sample_now().await;
+    f.m.sample_now().await;
+    assert_eq!(published(), 5, "the hold ended");
+
     f.m.note_start().await;
+    f.m.sample_now().await;
+    let at_start = f.published();
+    assert_eq!(at_start.len(), 6, "a start, with the spacing it brings");
+    assert_eq!(
+        at_start[5].holds,
+        [Hold::Spacing {
+            until: now() + secs(60)
+        }]
+    );
+    f.clock.advance(secs(60));
+    f.m.sample_now().await;
+    f.m.sample_now().await;
     let published = f.published();
-    assert_eq!(published.len(), 5, "a start");
-    assert_eq!(published[4], f.m.status().await.unwrap());
+    assert_eq!(published.len(), 7, "the spacing ended");
+    assert_eq!(published[6], f.m.status().await.unwrap());
 }
 
 #[tokio::test]
@@ -920,15 +967,41 @@ async fn numbers_that_move_inside_a_hold_are_only_numbers() {
     .await;
     f.probe.set_memory(Some(gib(1, 32)));
     f.m.sample_now().await;
-    assert_eq!(f.published().len(), 1);
+    assert_eq!(f.published().len(), 0, "the first status, held, is kept");
     f.probe.set_memory(Some(gib(2, 32)));
     f.m.sample_now().await;
-    assert_eq!(f.published().len(), 1, "the same hold, another number");
+    assert_eq!(f.published().len(), 0, "the same hold, another number");
     f.probe.set_memory(Some(gib(8, 32)));
     f.m.sample_now().await;
     let published = f.published();
-    assert_eq!(published.len(), 2, "the hold ended");
-    assert!(published[1].holds.is_empty());
+    assert_eq!(published.len(), 1, "the hold ended");
+    assert!(published[0].holds.is_empty());
+}
+
+#[tokio::test]
+async fn a_status_that_cannot_be_built_is_logged_once_and_published_when_it_can() {
+    let f = fx().await;
+    f.m.sample_now().await;
+    let (log, _logging) = Log::capture();
+    // The stored agent defaults cannot be read.
+    f.store
+        .set_setting(AGENT_DEFAULTS_KEY, &"not a record")
+        .await
+        .unwrap();
+    // The limits changed: the status owed at once cannot be built, nor at
+    // the samples after it.
+    f.m.refresh().await;
+    for _ in 0..3 {
+        f.m.sample_now().await;
+    }
+    assert_eq!(log.lines("cannot be built").len(), 1, "logged once");
+    assert_eq!(f.published().len(), 0);
+
+    f.set_limits(Limits::default()).await;
+    f.m.sample_now().await;
+    f.m.sample_now().await;
+    assert_eq!(log.lines("can be built again").len(), 1);
+    assert_eq!(f.published().len(), 1, "the status the change owed");
 }
 
 #[tokio::test]
@@ -1025,5 +1098,66 @@ async fn dropping_the_sampler_stops_it() {
     tokio::time::timeout(Duration::from_secs(10), other.shutdown())
         .await
         .expect("shutdown returns");
+    assert!(task.is_finished());
+}
+
+#[tokio::test]
+async fn with_every_limit_off_the_start_waits_for_no_sample() {
+    let f = fx().await;
+    // The fixture's monitor would wait two minutes on this read.
+    let _unhang = Unhang::hang(&f.probe, &f.home);
+    tokio::time::timeout(Duration::from_secs(60), f.m.sample_at_start())
+        .await
+        .expect("nothing is decided on a sample with every limit off");
+    assert_eq!(f.probe.disk_reads(&f.home), 0, "no sample was taken");
+
+    // The sampler takes the first at once, in the background.
+    let sampler = f.m.spawn_sampler();
+    until("the sampler's first sample reads the disks", || {
+        f.probe.disk_reads(&f.home) == 1
+    })
+    .await;
+    drop(sampler);
+}
+
+#[tokio::test]
+async fn with_a_limit_on_the_start_waits_for_its_sample() {
+    let f = fx().await;
+    f.set_limits(Limits {
+        memory_min_free_gb: Some(4),
+        ..Default::default()
+    })
+    .await;
+    f.probe.set_memory(Some(gib(1, 32)));
+    // The start waits for the sample, and the sample for this disk until
+    // its read is given up on.
+    let _unhang = Unhang::hang(&f.probe, &f.home);
+    let m = f.m.clone().with_disk_timeout(QUICK);
+    m.sample_at_start().await;
+    assert_eq!(
+        m.gate().await.unwrap().all,
+        [Hold::Memory {
+            available_bytes: GIB,
+            min_free_gb: 4,
+        }],
+        "the first pass is judged on the sample"
+    );
+}
+
+#[tokio::test]
+async fn the_sampler_shuts_down_while_a_disk_read_hangs() {
+    let f = fx().await;
+    // The fixture's monitor waits two minutes on the hung read.
+    let _unhang = Unhang::hang(&f.probe, &f.home);
+    // No sample yet, so the sampler takes its first at once.
+    let sampler = f.m.spawn_sampler();
+    until("a sample waits on the hung read", || {
+        f.probe.disk_reads(&f.home) == 1
+    })
+    .await;
+    let task = sampler.task();
+    tokio::time::timeout(Duration::from_secs(10), sampler.shutdown())
+        .await
+        .expect("shutdown does not wait for the read");
     assert!(task.is_finished());
 }

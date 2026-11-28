@@ -193,8 +193,11 @@ Smaller choices, each with the way not taken:
   on macOS and Linux, and is not a number people set a limit in. [my call]
 - **Calendar periods, not rolling ones.** "The last 24 hours" has no reset
   time to show. A day and a week have one. [my call]
-- **The status is pushed, not polled.** The app already keeps its model from
-  events; a timer in the app's link would be a second mechanism. [my call]
+- **The holds are pushed, the numbers polled.** The app keeps its model from
+  events, and a change in what holds the queue, the plan or the usage comes
+  as one. The machine's numbers move at every sample: the app reads them
+  from the route when it connects and every 15 seconds while connected,
+  rather than the daemon filling its event log with them. [my call]
 
 ## The design
 
@@ -574,10 +577,13 @@ from a machine five hours behind UTC, on a Saturday.
   A `plan` hold whose reset time was not believed has `resets_at: null` and
   the time the queue tries again in `until`.
 - A new event, `limits_updated`, carries the same object. The monitor builds
-  the status after each sample. It publishes when the holds, the plan or the
-  usage changed, and at once after a change of the limits or a start; a
-  status that differs only in the machine's numbers is published at most
-  every 15 seconds. [my call]
+  the status after each sample. It publishes when the holds (whatever the
+  numbers inside them), the plan's readings shown or the usage changed, and
+  at once after a change of the limits or a start. A status that differs only
+  in the machine's numbers is not published, nor is the first status after
+  the daemon starts, which is kept to compare with: the numbers move at every
+  sample, and an event for each would fill the events a client replays
+  from. A client that shows the numbers reads the route. [my call]
 - The route fails only as every route can: 401 without the token, 500
   `store_error`.
 - `GET /v1/health` does not change.
@@ -832,8 +838,8 @@ One plan of twelve tasks is possible if a single file is wanted.
 14. Starts are 60 seconds apart while a machine limit or the plan hold is
     on, and not otherwise.
 15. A local daemon stays running while intents wait only for a limit.
-16. The status is one route and one event, published at most every 15
-    seconds for numbers that only moved.
+16. The status is one route and one event; the event is never published for
+    numbers that only moved, and the app reads the route for those.
 17. The protocol number goes up by one.
 18. Every text quoted under "The app", and the order in which holds are
     named: plan, week, day, disk, memory, CPU, spacing.
