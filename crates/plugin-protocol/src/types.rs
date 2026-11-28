@@ -107,7 +107,7 @@ pub enum ContractError {
 
 /// An absolute `http` or `https` URL with a host, written out plainly: no
 /// spaces or control characters, which a URL parser would silently drop.
-fn is_web_url(raw: &str) -> bool {
+pub(crate) fn is_web_url(raw: &str) -> bool {
     if raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return false;
     }
