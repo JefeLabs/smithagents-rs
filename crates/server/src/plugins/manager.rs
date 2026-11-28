@@ -37,7 +37,9 @@ use smithagents_plugin_host::{
     CommandFinder, CommandRun, CommandRunError, CommandState, HostServices, HttpPolicy,
     InstallError, PluginRuntime, SecretSource, ServicesError,
 };
-use smithagents_plugin_protocol::Manifest;
+use smithagents_plugin_protocol::{
+    FieldType, Filter, FilterError, Manifest, ResourceDecl, SortDir, BUILT_IN_FIELDS,
+};
 use tokio::sync::{watch, Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -53,6 +55,14 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const MAX_DELAY: Duration = Duration::from_secs(u32::MAX as u64);
 /// The load failure of a plugin whose rows the store could not read at start.
 pub(super) const UNREADABLE_STATE: &str = "this plugin's stored state could not be read";
+/// The most values [`PluginManager::values`] gives.
+const MAX_VALUES: u32 = 200;
+/// What a listing's `parent` is called in a refusal of it.
+const PARENT: &str = "parent";
+/// The member of every item a listing is ordered by when it names no sort.
+const UPDATED_AT: &str = "updated_at";
+/// The members of every item a listing sorts by without a declaration.
+const BUILT_IN_SORTS: [&str; 2] = ["title", UPDATED_AT];
 
 #[derive(Debug, Clone)]
 pub struct ManagerConfig {
@@ -116,8 +126,35 @@ pub enum ManagerError {
     /// [`PluginManager::run_command`]. Carries nothing the command printed.
     #[error(transparent)]
     Command(CommandRunError),
+    /// A listing's sort is not `title`, `updated_at` or a sortable field of
+    /// the resource, or its way is neither `asc` nor `desc`.
+    #[error("cannot sort by {0}")]
+    InvalidSort(String),
+    /// A listing's filter or parent, or a field whose values are asked for,
+    /// that the resource's declared fields do not allow.
+    #[error(transparent)]
+    InvalidFilter(FilterError),
     #[error(transparent)]
     Store(#[from] StoreError),
+}
+
+/// What a caller asks of a listing, as text from a request.
+#[derive(Debug, Default, Clone)]
+pub struct ItemsRequest {
+    /// Clamped to 1 to 200.
+    pub limit: u32,
+    /// The `next` token of an earlier page of the same query.
+    pub after: Option<String>,
+    /// Text the title holds, ignoring case. Empty is no search.
+    pub q: Option<String>,
+    /// `field` (ascending), `field:asc` or `field:desc`, where `field` is
+    /// `title`, `updated_at` or a sortable field. `None` is `updated_at`,
+    /// descending.
+    pub sort: Option<String>,
+    /// An object of field key to condition, as [`Filter::parse`] reads it.
+    pub filter: Option<Value>,
+    /// A record id: only the records whose parent field names it.
+    pub parent: Option<String>,
 }
 
 /// Where the manager reads the time it stores and publishes.
@@ -350,11 +387,45 @@ fn services_failure(e: &ServicesError) -> &'static str {
     }
 }
 
+/// A listing's sort, `field`, `field:asc` or `field:desc`, where `field` is
+/// `title`, `updated_at` or a sortable field of `decl`. Without a way it is
+/// ascending.
+fn parse_sort<'r>(decl: &ResourceDecl, raw: &'r str) -> Result<(&'r str, SortDir), ManagerError> {
+    let (key, dir) = match raw.split_once(':') {
+        None => (raw, SortDir::Asc),
+        Some((key, "asc")) => (key, SortDir::Asc),
+        Some((key, "desc")) => (key, SortDir::Desc),
+        Some(_) => return Err(ManagerError::InvalidSort(raw.to_owned())),
+    };
+    if !BUILT_IN_SORTS.contains(&key) && !decl.field(key).is_some_and(|f| f.sortable) {
+        return Err(ManagerError::InvalidSort(key.to_owned()));
+    }
+    Ok((key, dir))
+}
+
+/// The refusal of a listing whose checks passed and that the store refused
+/// all the same. The sort and the parent are checked as the store checks
+/// them, so a condition of the filter is what it refused, when there is a
+/// filter: the first one, in key order, is named, since the store does not
+/// say which.
+fn refusal(query: &ItemsQuery<'_>) -> ManagerError {
+    if let Some((key, _)) = query.filter.and_then(|f| f.conditions().next()) {
+        return ManagerError::InvalidFilter(FilterError::NotFilterable(key.to_owned()));
+    }
+    if query.parent.is_some() {
+        return ManagerError::InvalidFilter(FilterError::UnknownField(PARENT.to_owned()));
+    }
+    let sort = query.sort.map_or(UPDATED_AT, |(key, _)| key);
+    ManagerError::InvalidSort(sort.to_owned())
+}
+
 impl PluginManager {
     /// Loads every plugin's configuration and sync state, then starts the
-    /// scheduler. A plugin whose runtime failed to load, or one of whose
-    /// stored rows cannot be decoded, is kept, as `LoadFailed`, and the
-    /// others start as usual. Any other store error fails the start.
+    /// scheduler. A resource whose declared fields changed since its values
+    /// were stored has them rebuilt and lists again from the beginning. A
+    /// plugin whose runtime failed to load, or one of whose stored rows
+    /// cannot be decoded, is kept, as `LoadFailed`, and the others start as
+    /// usual. Any other store error fails the start.
     pub async fn start(
         store: Store,
         bus: EventBus,
@@ -621,29 +692,104 @@ impl PluginManager {
             .map_err(ManagerError::Command)
     }
 
+    /// One page of a resource's items, as `req` asks. The request is checked
+    /// against the resource's declared fields before the store sees it: a
+    /// sort they do not allow is `InvalidSort`, and a filter, or a parent on
+    /// a resource without a parent field, is `InvalidFilter`.
     pub async fn items(
         &self,
         id: &str,
         resource: &str,
-        limit: u32,
-        after: Option<&str>,
-        q: Option<&str>,
+        req: ItemsRequest,
     ) -> Result<ItemsPage, ManagerError> {
         let plugin = self.inner.plugin(id)?;
         let decl = plugin
             .manifest
             .resource(resource)
             .ok_or(ManagerError::UnknownResource)?;
+        let sort = req
+            .sort
+            .as_deref()
+            .map(|raw| parse_sort(decl, raw))
+            .transpose()?;
+        let filter = req
+            .filter
+            .as_ref()
+            .map(|raw| Filter::parse(raw, decl))
+            .transpose()
+            .map_err(ManagerError::InvalidFilter)?;
+        if req.parent.is_some() && decl.parent_field().is_none() {
+            return Err(ManagerError::InvalidFilter(FilterError::UnknownField(
+                PARENT.to_owned(),
+            )));
+        }
         let query = ItemsQuery {
-            limit,
-            after,
-            q,
-            ..ItemsQuery::default()
+            limit: req.limit,
+            after: req.after.as_deref(),
+            q: req.q.as_deref(),
+            sort,
+            filter: filter.as_ref(),
+            parent: req.parent.as_deref(),
         };
-        Ok(self
+        match self
             .inner
             .store
             .list_items(id, decl, &query, self.inner.now())
+            .await
+        {
+            Err(StoreError::BadQuery(reason)) => {
+                // The checks above and the store disagree about what the
+                // declaration allows, which is a bug; it is still the
+                // request that cannot be answered. The reason quotes
+                // nothing from the request.
+                tracing::error!(plugin = %id, resource, "the store refused a listing its checks allowed: {reason}");
+                Err(refusal(&query))
+            }
+            page => Ok(page?),
+        }
+    }
+
+    /// The distinct values of a filterable text, enum, tags, link or ref
+    /// field, for a filter's menu: at most 200, and whether there are more.
+    /// An undeclared field is `InvalidFilter(UnknownField)`; one that is not
+    /// filterable, is of another type, or is a member every item has, is
+    /// `InvalidFilter(NotFilterable)`.
+    pub async fn values(
+        &self,
+        id: &str,
+        resource: &str,
+        field: &str,
+    ) -> Result<(Vec<String>, bool), ManagerError> {
+        let plugin = self.inner.plugin(id)?;
+        let decl = plugin
+            .manifest
+            .resource(resource)
+            .ok_or(ManagerError::UnknownResource)?;
+        let refused =
+            |e: fn(String) -> FilterError| ManagerError::InvalidFilter(e(field.to_owned()));
+        let Some(f) = decl.field(field) else {
+            return Err(if BUILT_IN_FIELDS.contains(&field) {
+                refused(FilterError::NotFilterable)
+            } else {
+                refused(FilterError::UnknownField)
+            });
+        };
+        let listed = f.filterable
+            && matches!(
+                f.ty,
+                FieldType::Text
+                    | FieldType::Enum
+                    | FieldType::Tags
+                    | FieldType::Link
+                    | FieldType::Ref
+            );
+        if !listed {
+            return Err(refused(FilterError::NotFilterable));
+        }
+        Ok(self
+            .inner
+            .store
+            .distinct_values(id, &decl.kind, &f.key, MAX_VALUES)
             .await?)
     }
 
@@ -785,12 +931,15 @@ struct Stored {
 }
 
 /// Creates the plugin's configuration if absent, drops the stored resources
-/// its manifest no longer declares, and reads the rest.
+/// its manifest no longer declares, reads the rest, and then brings each
+/// one's stored values in line with its declared fields
+/// ([`apply_declaration`]), the time `now` being when it is due.
 async fn read_stored(
     store: &Store,
     id: &str,
     manifest: &Manifest,
     origin: Origin,
+    now: DateTime<Utc>,
 ) -> Result<Stored, StoreError> {
     let config = match store.plugin_config(id).await? {
         Some(config) => config,
@@ -813,7 +962,49 @@ async fn read_stored(
     for decl in &manifest.resources {
         syncs.push(store.sync_state(id, &decl.kind).await?);
     }
+    // Only once every row was read: nothing is written for a plugin one of
+    // whose rows cannot be.
+    for (decl, sync) in manifest.resources.iter().zip(&mut syncs) {
+        apply_declaration(store, id, decl, sync, now).await?;
+    }
     Ok(Stored { config, syncs })
+}
+
+/// When the fields `decl` declares are not those its stored values were
+/// kept for (the stored fingerprint; none counts as no fields), rebuilds
+/// the values from the stored items, and only then restarts the listing,
+/// which records the new fingerprint and makes the resource due at `now`;
+/// `sync` is read again, so that no later save of it puts the old cursor
+/// back. A rebuild that fails is logged and changes nothing else: the old
+/// fingerprint stays, and the next start tries again. This runs before the
+/// scheduler starts, so no run of the resource writes values meanwhile.
+async fn apply_declaration(
+    store: &Store,
+    id: &str,
+    decl: &ResourceDecl,
+    sync: &mut SyncState,
+    now: DateTime<Utc>,
+) -> Result<(), StoreError> {
+    let fingerprint = decl.fingerprint();
+    if sync.schema.as_deref().unwrap_or_default() == fingerprint {
+        return Ok(());
+    }
+    let kind = &decl.kind;
+    match store.rebuild_values(id, decl).await {
+        Ok(items) => {
+            store.restart_listing(id, kind, &fingerprint, now).await?;
+            *sync = store.sync_state(id, kind).await?;
+            tracing::info!(plugin = %id, resource = %kind, items, "the resource's declared fields changed: rebuilt its values and restarted its listing");
+        }
+        // The error may quote what an item holds.
+        Err(e) if is_unreadable_row(&e) => {
+            tracing::error!(plugin = %id, resource = %kind, "cannot rebuild the values of the resource's declared fields, as a stored item cannot be read; the next start tries again");
+        }
+        Err(e) => {
+            tracing::error!(plugin = %id, resource = %kind, "cannot rebuild the values of the resource's declared fields; the next start tries again: {e}");
+        }
+    }
+    Ok(())
 }
 
 /// A value in one of the plugin's own rows that cannot be decoded, as
@@ -842,7 +1033,8 @@ async fn prepare(
         runtime,
     } = plugin;
     let id = manifest.id.to_string();
-    let (stored, unreadable_state) = match read_stored(store, &id, &manifest, origin).await {
+    let (stored, unreadable_state) = match read_stored(store, &id, &manifest, origin, clock()).await
+    {
         Ok(stored) => (stored, false),
         Err(e) if is_unreadable_row(&e) => {
             // The error may quote what the row holds: the id only.

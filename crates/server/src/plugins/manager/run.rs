@@ -1,6 +1,6 @@
 //! One run of one resource: check the settings, commands and secrets, fetch
-//! pages until the plugin is done or the page budget is spent, then record
-//! the outcome.
+//! pages, each checked against the resource's declared fields, until the
+//! plugin is done or the page budget is spent, then record the outcome.
 
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::Ordering;
@@ -12,7 +12,7 @@ use futures::FutureExt;
 use serde_json::Value;
 use smithagents_core::event::EventKind;
 use smithagents_plugin_host::{CallError, CallPurpose};
-use smithagents_plugin_protocol::{HostMode, PluginError, SyncPage, SyncRequest};
+use smithagents_plugin_protocol::{FieldError, HostMode, PluginError, SyncPage, SyncRequest};
 use tokio::time::Instant;
 
 use super::{clean_message, commands, later, wall_after, Inner, Loaded, Managed, Problem};
@@ -57,6 +57,9 @@ enum End {
     Interrupted,
     Call(CallError),
     NoProgress,
+    /// A page held a value that does not fit its declared field; nothing of
+    /// that page was stored.
+    Fields(FieldError),
     /// The store refused a page; the message is the host's own.
     Store(String),
     Panicked(String),
@@ -221,6 +224,8 @@ async fn fetch(
         (Some(_), Some(id)) => (id.clone(), call.listing_from_start),
         (Some(_), None) => (new_id(), call.listing_from_start),
     };
+    // The run's kind comes from the manifest, which declares it.
+    let decl = plugin.manifest.resource(kind);
     for _ in 0..inner.pages_per_run {
         if interrupted(inner, plugin, call.generation) {
             return End::Interrupted;
@@ -237,6 +242,14 @@ async fn fetch(
         };
         if !page.done && page.next_cursor == cursor {
             return End::NoProgress;
+        }
+        // A page with a value that does not fit is not stored at all: not
+        // its other items, nor its deletes, nor its cursor, so the next run
+        // asks for the same page again.
+        if let Some(decl) = decl {
+            if let Err(e) = page.upserts.iter().try_for_each(|i| decl.check_item(i)) {
+                return End::Fields(e);
+            }
         }
         if let Err(e) = store_page(inner, plugin, kind, &listing_id, whole, &page, progress).await {
             return End::Store(e);
@@ -359,6 +372,8 @@ fn effect(end: End, mode: HostMode) -> Effect {
             problem: None,
         },
         End::NoProgress => failed(NO_PROGRESS.into(), Next::Backoff, None),
+        // Names an item id and a field key, both the plugin's.
+        End::Fields(e) => failed(clean_message(&e.to_string()), Next::Backoff, None),
         End::Store(message) | End::Panicked(message) => {
             failed(clean_message(&message), Next::Backoff, None)
         }

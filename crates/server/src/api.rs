@@ -47,7 +47,7 @@ use crate::events::{BusError, EventBus, Subscription};
 use crate::feedback::{upload, FeedbackError, FeedbackService};
 use crate::git;
 use crate::intents::{IntentError, IntentService};
-use crate::plugins::{clean_message, ManagerError, PluginManager};
+use crate::plugins::{clean_message, ItemsRequest, ManagerError, PluginManager};
 use crate::service::{AgentService, ServiceError};
 use crate::store::{Store, StoreError};
 use crate::ui_stream::{Chunk, DONE_SSE, STREAM_HEADER};
@@ -316,6 +316,16 @@ impl From<ManagerError> for ApiError {
                 "command_failed",
                 clean_message(&e.to_string()),
             ),
+            e @ ManagerError::InvalidSort(_) => Self::new(
+                S::BAD_REQUEST,
+                "invalid_sort",
+                clean_message(&e.to_string()),
+            ),
+            ManagerError::InvalidFilter(e) => Self::new(
+                S::BAD_REQUEST,
+                "invalid_filter",
+                clean_message(&e.to_string()),
+            ),
             ManagerError::Store(StoreError::BadCursor) => {
                 Self::new(S::BAD_REQUEST, "bad_cursor", "malformed items cursor")
             }
@@ -530,6 +540,8 @@ async fn sync_plugin_resource(
             | ManagerError::InstallInProgress
             | ManagerError::Install(_)
             | ManagerError::Command(_)
+            | ManagerError::InvalidSort(_)
+            | ManagerError::InvalidFilter(_)
             | ManagerError::Store(_)),
         ) => Err(e.into()),
     }
@@ -575,11 +587,13 @@ async fn plugin_items(
         .limit
         .unwrap_or(DEFAULT_ITEMS_LIMIT)
         .clamp(1, MAX_ITEMS_LIMIT);
-    let text = q.q.as_deref().filter(|t| !t.is_empty());
-    let page = s
-        .plugins
-        .items(&id, &kind, limit, q.after.as_deref(), text)
-        .await?;
+    let req = ItemsRequest {
+        limit,
+        after: q.after,
+        q: q.q.filter(|t| !t.is_empty()),
+        ..ItemsRequest::default()
+    };
+    let page = s.plugins.items(&id, &kind, req).await?;
     Ok(Json(page))
 }
 

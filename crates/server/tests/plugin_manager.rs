@@ -28,11 +28,12 @@ use smithagents_plugin_host::{
     PluginRuntime, Secret, SecretError, SecretSource, StaticSecrets,
 };
 use smithagents_plugin_protocol::{
-    HostApi, HostMode, Item, Manifest, Plugin, PluginError, PluginId, SyncPage, SyncRequest,
+    FilterError, HostApi, HostMode, Item, Manifest, Plugin, PluginError, PluginId, SyncPage,
+    SyncRequest,
 };
 use smithagents_server::events::EventBus;
 use smithagents_server::plugins::{
-    LoadedPlugin, ManagerConfig, ManagerError, Origin, PluginManager, WallClock,
+    ItemsRequest, LoadedPlugin, ManagerConfig, ManagerError, Origin, PluginManager, WallClock,
 };
 use smithagents_server::store::{PluginConfig, Store, StoreError};
 use tokio::sync::{broadcast, Semaphore};
@@ -75,7 +76,12 @@ struct Env {
 
 async fn env() -> Env {
     // Opened before pausing: the pool's connect has a timer of its own.
-    let store = Store::open_in_memory().await.unwrap();
+    env_on(Store::open_in_memory().await.unwrap())
+}
+
+/// [`env`] over `store`, which the caller opened before this pauses the
+/// clock.
+fn env_on(store: Store) -> Env {
     tokio::time::pause();
     let frozen = freeze();
     let bus = EventBus::new(4096);
@@ -269,6 +275,14 @@ fn updates<'a>(events: &'a [EventKind], id: &str) -> Vec<&'a PluginStatus> {
             _ => None,
         })
         .collect()
+}
+
+/// A listing of `n` items a page in the default order.
+fn limit(n: u32) -> ItemsRequest {
+    ItemsRequest {
+        limit: n,
+        ..ItemsRequest::default()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -652,7 +666,7 @@ async fn a_snapshot_that_spans_runs_deletes_only_what_the_whole_listing_missed()
     assert_eq!(count().await.unwrap(), 24);
     assert_eq!(synced(&env.drain()), [ev("big", "items", 0, 1)]);
     let ids: Vec<String> = m
-        .items("big", "items", 200, None, None)
+        .items("big", "items", limit(200))
         .await
         .unwrap()
         .items
@@ -1633,7 +1647,7 @@ async fn a_resource_removed_from_the_manifest_loses_its_items_at_the_next_start(
         ["kept"]
     );
     assert!(matches!(
-        m.items("shrinks", "dropped", 10, None, None).await,
+        m.items("shrinks", "dropped", limit(10)).await,
         Err(ManagerError::UnknownResource)
     ));
 }
@@ -1852,7 +1866,7 @@ async fn a_listing_resumed_after_a_restart_deletes_what_disappeared_upstream() {
     m.run_due().await;
     assert_eq!(second.cursors(), [Some("1".to_string()), Some("2".into())]);
     let ids: Vec<String> = m
-        .items("resumes", "items", 50, None, None)
+        .items("resumes", "items", limit(50))
         .await
         .unwrap()
         .items
@@ -2238,31 +2252,652 @@ async fn items_are_read_through_the_manager() {
         )])
         .await;
     m.run_due().await;
-    let first = m.items("fixture", "items", 4, None, None).await.unwrap();
+    let first = m.items("fixture", "items", limit(4)).await.unwrap();
     assert_eq!(first.items.len(), 4);
     let rest = m
-        .items("fixture", "items", 4, first.next.as_deref(), None)
+        .items(
+            "fixture",
+            "items",
+            ItemsRequest {
+                after: first.next.clone(),
+                ..limit(4)
+            },
+        )
         .await
         .unwrap();
     assert_eq!(rest.items.len(), 2);
     assert_eq!(rest.next, None);
     let found = m
-        .items("fixture", "items", 10, None, Some("item-3"))
+        .items(
+            "fixture",
+            "items",
+            ItemsRequest {
+                q: Some("item-3".into()),
+                ..limit(10)
+            },
+        )
         .await
         .unwrap();
     assert_eq!(found.items.len(), 1);
     assert!(matches!(
-        m.items("fixture", "items", 4, Some("zz"), None).await,
+        m.items(
+            "fixture",
+            "items",
+            ItemsRequest {
+                after: Some("zz".into()),
+                ..limit(4)
+            }
+        )
+        .await,
         Err(ManagerError::Store(StoreError::BadCursor))
     ));
     assert!(matches!(
-        m.items("nope", "items", 4, None, None).await,
+        m.items("nope", "items", limit(4)).await,
         Err(ManagerError::UnknownPlugin)
     ));
     assert!(matches!(
-        m.items("fixture", "nope", 4, None, None).await,
+        m.items("fixture", "nope", limit(4)).await,
         Err(ManagerError::UnknownResource)
     ));
+}
+
+// ---------------------------------------------------------------------------
+// Declared fields
+//
+// The plugin is the typed test fixture: its `issue` sorts by `comments` and
+// `created_at`, filters on every field but `home` and `plain`, and has
+// `repository` as its parent; `repository` declares no fields.
+
+fn typed_manifest() -> Manifest {
+    Manifest::parse(include_str!(
+        "../../plugin-protocol/tests/fixtures/typed.toml"
+    ))
+    .unwrap()
+}
+
+/// The fingerprint of the typed fixture's `issue`.
+fn issue_fingerprint() -> String {
+    typed_manifest().resource("issue").unwrap().fingerprint()
+}
+
+/// The typed fixture's plugin as it was before it declared any field.
+fn untyped_manifest() -> Manifest {
+    manifest(
+        "typed",
+        &[("repository", 60), ("branch", 60), ("issue", 60)],
+        "",
+    )
+}
+
+fn issue(id: &str, fields: serde_json::Value) -> Item {
+    Item {
+        id: id.into(),
+        title: format!("Issue {id}"),
+        url: None,
+        updated_at: None,
+        version: None,
+        fields,
+    }
+}
+
+/// The four issues of the typed fixture's table, none with an `updated_at`.
+fn fixture_issues() -> Vec<Item> {
+    vec![
+        issue(
+            "a",
+            json!({"status": "open", "labels": ["bug"], "private": true, "comments": 0,
+                   "summary": "Crash on save", "created_at": "2026-01-10T00:00:00Z",
+                   "repository": "r1"}),
+        ),
+        issue(
+            "b",
+            json!({"status": "closed", "labels": ["ui", "bug"], "private": false, "comments": 5,
+                   "summary": "typo", "created_at": "2026-03-10T00:00:00Z", "repository": "r2"}),
+        ),
+        issue(
+            "c",
+            json!({"status": "triaged-by-robot", "labels": [], "private": false, "comments": 12,
+                   "summary": "crash at start", "created_at": "2026-03-10T00:00:00Z",
+                   "repository": "r2"}),
+        ),
+        issue(
+            "d",
+            json!({"status": "open", "labels": ["ui"], "repository": "r1"}),
+        ),
+    ]
+}
+
+/// The fixture's issues on two pages, `a` and `b` (cursor "1") then `c` and
+/// `d` (cursor "2"), then a done page with none; every other resource is
+/// one empty, done page.
+fn typed_pages(req: &SyncRequest) -> SyncPage {
+    if req.resource != "issue" {
+        return page(vec![], None, true);
+    }
+    let issues = fixture_issues();
+    match req.cursor.as_deref() {
+        None => page(issues[..2].to_vec(), Some("1"), false),
+        Some("1") => page(issues[2..].to_vec(), Some("2"), false),
+        _ => page(vec![], None, true),
+    }
+}
+
+/// The fixture's issues on one done page, and every other resource empty.
+fn typed_listing(req: &SyncRequest, issues: Vec<Item>) -> SyncPage {
+    match req.resource.as_str() {
+        "issue" => page(issues, None, true),
+        _ => page(vec![], None, true),
+    }
+}
+
+/// Two pages a run: a run of [`typed_pages`] stops with the cursor "2".
+fn two_pages_a_run() -> ManagerConfig {
+    ManagerConfig {
+        pages_per_run: 2,
+        ..ManagerConfig::default()
+    }
+}
+
+/// [`typed_pages`], each reply held until `gate` gives a permit.
+fn gated_pages(gate: &Arc<Semaphore>) -> Arc<Scripted> {
+    let (gate, watch) = (gate.clone(), DropWatch::default());
+    Scripted::new(move |req| gated(&gate, &watch, typed_pages(&req)))
+}
+
+/// The cursors the plugin was asked for `issue` with, in order.
+fn issue_cursors(rt: &Scripted) -> Vec<Option<String>> {
+    rt.requests()
+        .into_iter()
+        .filter(|r| r.resource == "issue")
+        .map(|r| r.cursor)
+        .collect()
+}
+
+/// The ids of one page of the typed plugin's `issue`, as `req` asks.
+async fn issue_ids(m: &PluginManager, req: ItemsRequest) -> Vec<String> {
+    m.items("typed", "issue", req)
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|i| i.id)
+        .collect()
+}
+
+/// Up to 50 items sorted by `sort`.
+fn sorted(sort: &str) -> ItemsRequest {
+    ItemsRequest {
+        sort: Some(sort.into()),
+        ..limit(50)
+    }
+}
+
+/// Up to 50 items that `filter` selects.
+fn filtered(filter: serde_json::Value) -> ItemsRequest {
+    ItemsRequest {
+        filter: Some(filter),
+        ..limit(50)
+    }
+}
+
+/// Up to 50 items whose parent is `parent`.
+fn children_of(parent: &str) -> ItemsRequest {
+    ItemsRequest {
+        parent: Some(parent.into()),
+        ..limit(50)
+    }
+}
+
+/// A linked plugin that answers every `issue` request with one page, and
+/// any other resource with an empty, done page.
+struct OnePage(SyncPage);
+
+impl Plugin for OnePage {
+    fn sync(&self, _: &dyn HostApi, req: SyncRequest) -> Result<SyncPage, PluginError> {
+        Ok(match req.resource.as_str() {
+            "issue" => self.0.clone(),
+            _ => page(vec![], None, true),
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_page_with_a_value_of_the_wrong_type_fails_the_run_and_stores_nothing() {
+    let env = env().await;
+    let issues = vec![
+        issue("good", json!({"comments": 3})),
+        issue("bad", json!({"comments": "many"})),
+    ];
+    let runtime = LinkedRuntime::new(Arc::new(OnePage(page(issues, None, true))), secs(60));
+    let m = env
+        .start(vec![builtin(typed_manifest(), Arc::new(runtime))])
+        .await;
+    m.run_due().await;
+
+    let s = status(&m, "typed").await;
+    let r = resource(&s, "issue");
+    assert_eq!(r.item_count, 0);
+    let error = r.last_error.as_deref().unwrap();
+    assert!(
+        error.contains("comments") && error.contains("number"),
+        "{error}"
+    );
+    // As after any other failure the plugin reports: it backs off.
+    assert_eq!(r.next_due_at, Some(env.at(30)));
+    assert_eq!(
+        env.store
+            .sync_state("typed", "issue")
+            .await
+            .unwrap()
+            .failures,
+        1
+    );
+    assert_eq!(s.state, PluginState::Ready);
+}
+
+#[tokio::test]
+async fn a_refused_page_deletes_nothing_and_is_asked_for_again() {
+    let env = env().await;
+    let rt = Scripted::new(|req| {
+        ok(match (req.resource.as_str(), req.cursor.as_deref()) {
+            ("issue", None) => page(vec![issue("old", json!({}))], Some("1"), false),
+            // It deletes `old`, and its second item's `created_at` is no time.
+            ("issue", Some("1")) => SyncPage {
+                deletes: vec!["old".into()],
+                ..page(
+                    vec![
+                        issue("good", json!({})),
+                        issue("bad", json!({"created_at": "yesterday"})),
+                    ],
+                    Some("2"),
+                    false,
+                )
+            },
+            _ => page(vec![], None, true),
+        })
+    });
+    let m = env
+        .start(vec![builtin(typed_manifest(), rt.runtime())])
+        .await;
+    m.run_due().await;
+
+    assert_eq!(issue_ids(&m, limit(50)).await, ["old"]);
+    let state = env.store.sync_state("typed", "issue").await.unwrap();
+    assert_eq!(state.cursor.as_deref(), Some("1"));
+    assert_eq!(state.failures, 1);
+    let error = state.last_error.unwrap();
+    assert!(
+        error.contains("bad") && error.contains("created_at") && error.contains("datetime"),
+        "{error}"
+    );
+
+    // The retry asks for the refused page again.
+    env.advance(secs(30)).await;
+    m.run_due().await;
+    assert_eq!(
+        issue_cursors(&rt),
+        [None, Some("1".into()), Some("1".into())]
+    );
+    assert_eq!(issue_ids(&m, limit(50)).await, ["old"]);
+}
+
+#[tokio::test]
+async fn a_changed_declaration_restarts_the_listing_and_rebuilds_the_values() {
+    // Review Focus 1: a plugin gains typed fields while untyped items are
+    // stored. Its untyped version stores the four issues and stops with a
+    // cursor.
+    let env = env().await;
+    let untyped = Scripted::new(|req| ok(typed_pages(&req)));
+    let m = env
+        .start_cfg(
+            vec![builtin(untyped_manifest(), untyped.runtime())],
+            no_secrets(),
+            two_pages_a_run(),
+        )
+        .await;
+    m.run_due().await;
+    let before = env.store.sync_state("typed", "issue").await.unwrap();
+    assert_eq!(
+        (before.cursor.as_deref(), before.schema.as_deref()),
+        (Some("2"), None)
+    );
+    m.shutdown().await;
+
+    // Its typed version answers nothing until the gate opens, so what
+    // follows sees only what the start did.
+    let gate = Arc::new(Semaphore::new(0));
+    let typed = gated_pages(&gate);
+    let m = env
+        .start_cfg(
+            vec![builtin(typed_manifest(), typed.runtime())],
+            no_secrets(),
+            two_pages_a_run(),
+        )
+        .await;
+    let state = env.store.sync_state("typed", "issue").await.unwrap();
+    assert_eq!(state.cursor, None);
+    assert_eq!(state.listing_id, None);
+    assert_eq!(state.schema.as_deref(), Some(issue_fingerprint().as_str()));
+    assert!(state.next_due_at.unwrap() <= env.now());
+    // The stored issues sort and filter by their values already.
+    assert_eq!(
+        issue_ids(&m, sorted("comments:desc")).await,
+        ["c", "b", "a", "d"]
+    );
+    assert_eq!(
+        issue_ids(&m, filtered(json!({"status": ["open"]}))).await,
+        ["a", "d"]
+    );
+
+    // And the listing starts again from the beginning.
+    gate.add_permits(100);
+    m.run_due().await;
+    assert_eq!(issue_cursors(&typed), [None, Some("1".into())]);
+}
+
+#[tokio::test]
+async fn an_unchanged_declaration_restarts_nothing() {
+    let env = env().await;
+    let rt = Scripted::new(|req| ok(typed_pages(&req)));
+    let start = || {
+        env.start_cfg(
+            vec![builtin(typed_manifest(), rt.runtime())],
+            no_secrets(),
+            two_pages_a_run(),
+        )
+    };
+    let m = start().await;
+    m.run_due().await;
+    let stored = env.store.sync_state("typed", "issue").await.unwrap();
+    assert_eq!(stored.cursor.as_deref(), Some("2"));
+    assert_eq!(stored.schema.as_deref(), Some(issue_fingerprint().as_str()));
+    m.shutdown().await;
+
+    let m = start().await;
+    assert_eq!(
+        env.store.sync_state("typed", "issue").await.unwrap(),
+        stored
+    );
+    // When it is due, the listing goes on from the stored cursor.
+    env.advance(secs(60)).await;
+    m.run_due().await;
+    assert_eq!(
+        issue_cursors(&rt),
+        [None, Some("1".into()), Some("2".into())]
+    );
+}
+
+#[tokio::test]
+async fn an_untyped_resource_without_a_stored_fingerprint_keeps_its_listing() {
+    // As a daemon from before fingerprints left it: halfway through a
+    // listing, and no fingerprint stored.
+    let env = env().await;
+    let older = || manifest("older", &[("items", 60)], "");
+    env.store
+        .apply_page(
+            "older",
+            "items",
+            "l0",
+            &page(items(1..3), Some("1"), false),
+            env.now(),
+            Some("l0"),
+            true,
+            &older(),
+        )
+        .await
+        .unwrap();
+    let gate = Arc::new(Semaphore::new(0));
+    let rt = {
+        let (gate, watch) = (gate.clone(), DropWatch::default());
+        Scripted::new(move |req| gated(&gate, &watch, three_pages(req.cursor.as_deref())))
+    };
+    let m = env.start(vec![builtin(older(), rt.runtime())]).await;
+
+    let state = env.store.sync_state("older", "items").await.unwrap();
+    assert_eq!(
+        (
+            state.cursor.as_deref(),
+            state.listing_id.as_deref(),
+            state.schema
+        ),
+        (Some("1"), Some("l0"), None)
+    );
+    gate.add_permits(100);
+    m.run_due().await;
+    assert_eq!(rt.cursors()[0].as_deref(), Some("1"));
+}
+
+#[tokio::test]
+async fn a_failed_rebuild_keeps_the_stored_fingerprint_and_the_next_start_tries_again() {
+    logs();
+    let fs = file_store().await;
+    let env = env_on(fs.store.clone());
+    let untyped = Scripted::new(|req| ok(typed_pages(&req)));
+    let m = env
+        .start_cfg(
+            vec![builtin(untyped_manifest(), untyped.runtime())],
+            no_secrets(),
+            two_pages_a_run(),
+        )
+        .await;
+    m.run_due().await;
+    m.shutdown().await;
+    let stored = env.store.sync_state("typed", "issue").await.unwrap();
+
+    // The database refuses every value row, so the rebuild of `issue` fails.
+    fs.exec(
+        "CREATE TRIGGER refuse_values BEFORE INSERT ON resource_item_values \
+         BEGIN SELECT RAISE(ABORT, 'refused for a test'); END",
+    )
+    .await;
+    let typed = Scripted::new(|req| ok(typed_pages(&req)));
+    let m = env
+        .start_cfg(
+            vec![builtin(typed_manifest(), typed.runtime())],
+            no_secrets(),
+            two_pages_a_run(),
+        )
+        .await;
+    // The start goes on, and `issue` keeps its listing and its fingerprint.
+    assert_eq!(status(&m, "typed").await.state, PluginState::Ready);
+    assert_eq!(
+        env.store.sync_state("typed", "issue").await.unwrap(),
+        stored
+    );
+    let lines = daemon_log_lines();
+    assert!(
+        lines.iter().any(|l| l.contains("ERROR")
+            && l.contains("plugin=typed")
+            && l.contains("resource=issue")
+            && l.contains("rebuild")),
+        "{lines:?}"
+    );
+    m.run_due().await;
+    m.shutdown().await;
+
+    // Once the database takes value rows again, the next start rebuilds
+    // them and restarts the listing.
+    fs.exec("DROP TRIGGER refuse_values").await;
+    let gate = Arc::new(Semaphore::new(0));
+    let again = gated_pages(&gate);
+    let m = env
+        .start_cfg(
+            vec![builtin(typed_manifest(), again.runtime())],
+            no_secrets(),
+            two_pages_a_run(),
+        )
+        .await;
+    let state = env.store.sync_state("typed", "issue").await.unwrap();
+    assert_eq!(
+        (state.cursor, state.schema),
+        (None, Some(issue_fingerprint()))
+    );
+    assert_eq!(
+        issue_ids(&m, sorted("comments:desc")).await,
+        ["c", "b", "a", "d"]
+    );
+    gate.add_permits(100);
+    m.run_due().await;
+    assert_eq!(issue_cursors(&again), [None, Some("1".into())]);
+}
+
+#[tokio::test]
+async fn items_sorts_filters_and_lists_children_as_declared() {
+    let env = env().await;
+    let rt = Scripted::new(|req| ok(typed_listing(&req, fixture_issues())));
+    let m = env
+        .start(vec![builtin(typed_manifest(), rt.runtime())])
+        .await;
+    m.run_due().await;
+
+    for (sort, ids) in [
+        ("comments:desc", ["c", "b", "a", "d"]),
+        ("comments", ["a", "b", "c", "d"]),
+        ("comments:asc", ["a", "b", "c", "d"]),
+        ("title:desc", ["d", "c", "b", "a"]),
+    ] {
+        assert_eq!(issue_ids(&m, sorted(sort)).await, ids, "{sort}");
+    }
+    assert_eq!(
+        issue_ids(&m, filtered(json!({"status": ["open"]}))).await,
+        ["a", "d"]
+    );
+    assert_eq!(issue_ids(&m, children_of("r2")).await, ["b", "c"]);
+    let all = ItemsRequest {
+        sort: Some("comments:desc".into()),
+        filter: Some(json!({"labels": ["bug"]})),
+        parent: Some("r2".into()),
+        ..limit(50)
+    };
+    assert_eq!(issue_ids(&m, all).await, ["b"]);
+
+    // Review Focus 4: a token is good only for the query it was made for.
+    let first = m
+        .items(
+            "typed",
+            "issue",
+            ItemsRequest {
+                limit: 1,
+                ..sorted("comments")
+            },
+        )
+        .await
+        .unwrap();
+    let reused = ItemsRequest {
+        after: first.next,
+        ..sorted("comments:desc")
+    };
+    assert!(matches!(
+        m.items("typed", "issue", reused).await,
+        Err(ManagerError::Store(StoreError::BadCursor))
+    ));
+
+    assert_eq!(
+        m.values("typed", "issue", "labels").await.unwrap(),
+        (vec!["bug".to_string(), "ui".into()], false)
+    );
+    assert_eq!(
+        m.values("typed", "issue", "status").await.unwrap().0,
+        ["closed", "open", "triaged-by-robot"]
+    );
+}
+
+#[tokio::test]
+async fn items_refuses_what_the_manifest_does_not_allow() {
+    let env = env().await;
+    let rt = Scripted::new(|req| ok(typed_listing(&req, vec![])));
+    let m = env
+        .start(vec![builtin(typed_manifest(), rt.runtime())])
+        .await;
+    let e = |resource: &'static str, req: ItemsRequest| {
+        let m = &m;
+        async move { m.items("typed", resource, req).await.unwrap_err() }
+    };
+
+    assert!(
+        matches!(e("issue", sorted("summary")).await, ManagerError::InvalidSort(f) if f == "summary")
+    );
+    assert!(matches!(
+        e("issue", sorted("comments:sideways")).await,
+        ManagerError::InvalidSort(_)
+    ));
+    assert!(
+        matches!(e("issue", sorted("labels")).await, ManagerError::InvalidSort(f) if f == "labels")
+    );
+    assert!(
+        matches!(e("issue", sorted("nope:desc")).await, ManagerError::InvalidSort(f) if f == "nope")
+    );
+    assert_eq!(
+        ManagerError::InvalidSort("summary".into()).to_string(),
+        "cannot sort by summary"
+    );
+    assert!(matches!(
+        e("issue", filtered(json!({"plain": {"contains": "x"}}))).await,
+        ManagerError::InvalidFilter(FilterError::NotFilterable(_))
+    ));
+    assert!(matches!(
+        e("issue", filtered(json!({"nope": true}))).await,
+        ManagerError::InvalidFilter(FilterError::UnknownField(f)) if f == "nope"
+    ));
+    assert!(matches!(
+        e("issue", filtered(json!(["open"]))).await,
+        ManagerError::InvalidFilter(FilterError::NotAnObject)
+    ));
+    assert!(matches!(
+        e("repository", children_of("r1")).await,
+        ManagerError::InvalidFilter(FilterError::UnknownField(f)) if f == "parent"
+    ));
+
+    // `values` lists only a filterable text, enum, tags, link or ref field.
+    for field in [
+        "comments",
+        "created_at",
+        "private",
+        "home",
+        "plain",
+        "title",
+        "updated_at",
+    ] {
+        assert!(
+            matches!(
+                m.values("typed", "issue", field).await,
+                Err(ManagerError::InvalidFilter(FilterError::NotFilterable(f))) if f == field
+            ),
+            "{field}"
+        );
+    }
+    assert!(matches!(
+        m.values("typed", "issue", "nope").await,
+        Err(ManagerError::InvalidFilter(FilterError::UnknownField(f))) if f == "nope"
+    ));
+    assert!(matches!(
+        m.values("typed", "nope", "labels").await,
+        Err(ManagerError::UnknownResource)
+    ));
+    assert!(matches!(
+        m.values("nope", "issue", "labels").await,
+        Err(ManagerError::UnknownPlugin)
+    ));
+}
+
+#[tokio::test]
+async fn values_lists_at_most_two_hundred() {
+    let env = env().await;
+    let rt = Scripted::new(|req| {
+        let issues = (0..201)
+            .map(|n| issue(&format!("i{n}"), json!({"summary": format!("s{n:03}")})))
+            .collect();
+        ok(typed_listing(&req, issues))
+    });
+    let m = env
+        .start(vec![builtin(typed_manifest(), rt.runtime())])
+        .await;
+    m.run_due().await;
+
+    let (values, more) = m.values("typed", "issue", "summary").await.unwrap();
+    assert_eq!(values.len(), 200);
+    assert_eq!((values[0].as_str(), values[199].as_str()), ("s000", "s199"));
+    assert!(more);
 }
 
 // ---------------------------------------------------------------------------
