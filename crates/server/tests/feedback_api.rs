@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use axum::body::{Body, Bytes};
 use axum::http::{header, Method, Request, StatusCode};
 use chrono::{DateTime, TimeZone, Utc};
-use common::feedback::{jpeg, mp4, multipart, multipart_named, png, request_json, FakeTools};
+use common::feedback::{jpeg, mp4, multipart, multipart_named, png, request_json, FakeCommands};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use smithagents_core::agent::Repo;
@@ -82,7 +82,7 @@ struct Fx {
     tmp: TempDir,
     state: AppState,
     paths: Paths,
-    fake: FakeTools,
+    fake: FakeCommands,
     _sched: SchedulerHandle,
 }
 
@@ -115,14 +115,14 @@ async fn fixture_with(opts: Opts) -> Fx {
     )
     .with_polish_runner(Arc::new(NoPolish));
     let sched = Scheduler::start(intents.clone(), service.clone(), store.clone(), bus.clone());
-    let fake = FakeTools::new(&tmp.path().join("fakes"), opts.gh, opts.agent_browser);
+    let fake = FakeCommands::new(&tmp.path().join("fakes"), opts.gh, opts.agent_browser);
     let plugins = PluginManager::start(
         store.clone(),
         bus.clone(),
         Arc::new(StaticSecrets(Default::default())),
         embedded_plugins(),
         ManagerConfig {
-            tools: fake.finder(),
+            commands: fake.finder(),
             ..ManagerConfig::default()
         },
     )
@@ -549,7 +549,7 @@ async fn the_feedback_route_has_its_own_body_limit() {
 // --------------------------------------------------------------- the targets
 
 #[tokio::test]
-async fn targets_list_repositories_tools_and_the_meta_repository() {
+async fn targets_list_repositories_commands_and_the_meta_repository() {
     let fx = fixture().await;
     let a = fx.add_repo("a").await;
     common::git(&a.path, &["remote", "add", "origin", GITHUB_URL]);
@@ -584,7 +584,7 @@ async fn targets_list_repositories_tools_and_the_meta_repository() {
     let auth = "auth status --hostname=github.com";
     assert_eq!(fx.fake.calls(), [auth, view, auth]);
 
-    // A plugin that is turned off has no tool ready, and none runs.
+    // A plugin that is turned off has no command ready, and none runs.
     let (status, _) = fx
         .call(Method::POST, "/v1/plugins/feedback/disable", None)
         .await;
@@ -1393,7 +1393,7 @@ async fn a_demo_video_needs_agent_browser() {
         &[],
         (
             StatusCode::CONFLICT,
-            "tool_missing",
+            "command_missing",
             "agent-browser is not installed",
         ),
     )

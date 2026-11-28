@@ -1,6 +1,6 @@
 //! The plugin routes of the daemon API, over a manager running the linked
 //! fixture plugin in real time: success shapes, every error code, the token
-//! check, events, paging, installing command-line tools, and that no secret
+//! check, events, paging, installing command-line programs, and that no secret
 //! value reaches a response or an event.
 
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::plugin::PluginState;
 use smithagents_plugin_fixture::Fixture;
-use smithagents_plugin_host::{LinkedRuntime, PluginRuntime, StaticSecrets, ToolFinder};
+use smithagents_plugin_host::{CommandFinder, LinkedRuntime, PluginRuntime, StaticSecrets};
 use smithagents_plugin_protocol::{HostApi, Manifest, Plugin, PluginError, SyncPage, SyncRequest};
 use smithagents_server::api::{router, AppState};
 use smithagents_server::events::EventBus;
@@ -570,7 +570,7 @@ async fn every_plugin_route_needs_the_token() {
         (Method::PUT, "/v1/plugins/fixture/settings"),
         (Method::POST, "/v1/plugins/fixture/resources/items/sync"),
         (Method::GET, "/v1/plugins/fixture/resources/items/items"),
-        (Method::POST, "/v1/plugins/fixture/tools/gh/install"),
+        (Method::POST, "/v1/plugins/fixture/commands/gh/install"),
     ];
     for (method, uri) in routes {
         for auth in [None, Some("Bearer wrong")] {
@@ -641,17 +641,17 @@ async fn a_client_that_drops_an_enable_request_does_not_cancel_it() {
         .any(|e| matches!(e, EventKind::PluginUpdated(s) if s.id == "fixture" && s.enabled)));
 }
 
-// ------------------------------------------------------------------ tools
+// ------------------------------------------------------------------ commands
 //
 // The manager's only search path is the test's own directory, holding a
 // fake `mise` the test writes: nothing installed on the machine is found or
 // run.
 
-/// A tool named `name` whose mise spec is its name.
-fn tool(name: &str) -> String {
+/// A command named `name` whose mise spec is its name.
+fn command(name: &str) -> String {
     format!(
-        "[[tools]]\nname = \"{name}\"\nlabel = \"Tool {name}\"\n\
-         install_url = \"https://tools.example.com\"\n\
+        "[[commands]]\nname = \"{name}\"\nlabel = \"Command {name}\"\n\
+         install_url = \"https://commands.example.com\"\n\
          install = {{ mise = \"{name}\", brew = \"{name}\" }}\n"
     )
 }
@@ -681,23 +681,23 @@ fn mise_log(dir: &Path, spec: &str) -> String {
     std::fs::read_to_string(dir.join(format!("mise-{spec}.log"))).unwrap_or_default()
 }
 
-/// Built-in plugins each needing one tool, a built-in one with install hints
-/// but no mise spec, and an installed one declaring a tool.
-async fn tool_app(dir: &Path) -> Fx {
-    let hinted = "[[tools]]\nname = \"jq\"\nlabel = \"jq\"\ninstall = { brew = \"jq\" }\n";
+/// Built-in plugins each needing one command, a built-in one with install hints
+/// but no mise spec, and an installed one declaring a command.
+async fn command_app(dir: &Path) -> Fx {
+    let hinted = "[[commands]]\nname = \"jq\"\nlabel = \"jq\"\ninstall = { brew = \"jq\" }\n";
     app(
         |_gate| {
             vec![
-                builtin(manifest("tooled", &tool("gh")), Arc::new(Fixture)),
-                builtin(manifest("failing", &tool("fail")), Arc::new(Fixture)),
-                builtin(manifest("waiting", &tool("slow")), Arc::new(Fixture)),
+                builtin(manifest("tooled", &command("gh")), Arc::new(Fixture)),
+                builtin(manifest("failing", &command("fail")), Arc::new(Fixture)),
+                builtin(manifest("waiting", &command("slow")), Arc::new(Fixture)),
                 builtin(manifest("hinted", hinted), Arc::new(Fixture)),
-                loaded(manifest("third", &tool("gh")), Arc::new(Fixture)),
+                loaded(manifest("third", &command("gh")), Arc::new(Fixture)),
             ]
         },
         StaticSecrets(Default::default()),
         ManagerConfig {
-            tools: ToolFinder::new(vec![dir.to_path_buf()]),
+            commands: CommandFinder::new(vec![dir.to_path_buf()]),
             ..ManagerConfig::default()
         },
     )
@@ -762,29 +762,29 @@ fn logs() -> &'static Logs {
 }
 
 #[tokio::test]
-async fn installing_a_tool_runs_mise_use_global_and_the_plugin_becomes_ready() {
+async fn installing_a_command_runs_mise_use_global_and_the_plugin_becomes_ready() {
     let dir = TempDir::new().unwrap();
     fake_mise(dir.path());
-    let fx = tool_app(dir.path()).await;
+    let fx = command_app(dir.path()).await;
     let before = fx
         .until("tooled", "needs setup", |p| {
             p["state"]["kind"] == "needs_setup"
         })
         .await;
     assert_eq!(
-        before["state"]["tools"],
+        before["state"]["commands"],
         json!([{
             "name": "gh",
-            "label": "Tool gh",
+            "label": "Command gh",
             "reason": "not installed",
-            "install_url": "https://tools.example.com/",
+            "install_url": "https://commands.example.com/",
             "install": {"brew": "gh", "mise": "gh"},
         }]),
         "{before}"
     );
     assert_eq!(item_count(&before), 0);
 
-    let (status, body) = fx.post("/v1/plugins/tooled/tools/gh/install").await;
+    let (status, body) = fx.post("/v1/plugins/tooled/commands/gh/install").await;
 
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["id"], "tooled");
@@ -799,9 +799,9 @@ async fn a_failing_install_answers_with_its_exit_status_and_nothing_mise_printed
     let logs = logs();
     let dir = TempDir::new().unwrap();
     fake_mise(dir.path());
-    let fx = tool_app(dir.path()).await;
+    let fx = command_app(dir.path()).await;
 
-    let (status, body) = fx.post("/v1/plugins/failing/tools/fail/install").await;
+    let (status, body) = fx.post("/v1/plugins/failing/commands/fail/install").await;
 
     assert_error(status, &body, StatusCode::BAD_GATEWAY, "install_failed");
     assert_eq!(body["message"], "mise failed with exit status 3", "{body}");
@@ -811,7 +811,8 @@ async fn a_failing_install_answers_with_its_exit_status_and_nothing_mise_printed
     fx.drain();
     let logged = logs.text();
     assert!(
-        logged.contains("the tool was not installed: mise failed (exit status 3) plugin=failing"),
+        logged
+            .contains("the command was not installed: mise failed (exit status 3) plugin=failing"),
         "{logged}"
     );
     for text in fx.seen.lock().unwrap().iter().chain([&logged]) {
@@ -823,8 +824,8 @@ async fn a_failing_install_answers_with_its_exit_status_and_nothing_mise_printed
 async fn install_refusals_say_why() {
     // No mise in the search path.
     let dir = TempDir::new().unwrap();
-    let fx = tool_app(dir.path()).await;
-    let install = |id: &str, tool: &str| format!("/v1/plugins/{id}/tools/{tool}/install");
+    let fx = command_app(dir.path()).await;
+    let install = |id: &str, command: &str| format!("/v1/plugins/{id}/commands/{command}/install");
 
     let (status, body) = fx.post(&install("tooled", "gh")).await;
     assert_error(status, &body, StatusCode::CONFLICT, "mise_missing");
@@ -844,7 +845,7 @@ async fn install_refusals_say_why() {
     let (status, body) = fx.post(&install("nope", "gh")).await;
     assert_error(status, &body, StatusCode::NOT_FOUND, "plugin_not_found");
     let (status, body) = fx.post(&install("tooled", "jq")).await;
-    assert_error(status, &body, StatusCode::NOT_FOUND, "tool_not_found");
+    assert_error(status, &body, StatusCode::NOT_FOUND, "command_not_found");
 
     // The installed plugin is listed as needing approval and never ran.
     let (status, body) = fx.post("/v1/plugins/third/enable").await;
@@ -853,11 +854,15 @@ async fn install_refusals_say_why() {
     assert_error(status, &body, StatusCode::CONFLICT, "plugin_not_ready");
     assert_eq!(
         body["message"],
-        "command-line tools need approval, which is not built yet"
+        "command-line programs need approval, which is not built yet"
     );
     let (_, third) = fx.get("/v1/plugins/third").await;
     assert_eq!(third["state"]["kind"], "needs_setup", "{third}");
-    assert_eq!(third["state"]["tools"][0]["install"], json!({}), "{third}");
+    assert_eq!(
+        third["state"]["commands"][0]["install"],
+        json!({}),
+        "{third}"
+    );
     assert_eq!(item_count(&third), 0);
 }
 
@@ -865,13 +870,13 @@ async fn install_refusals_say_why() {
 async fn a_second_install_waits_for_the_first_to_end() {
     let dir = TempDir::new().unwrap();
     fake_mise(dir.path());
-    let fx = tool_app(dir.path()).await;
-    let uri = "/v1/plugins/waiting/tools/slow/install";
+    let fx = command_app(dir.path()).await;
+    let uri = "/v1/plugins/waiting/commands/slow/install";
     let first = tokio::spawn(router(fx.state.clone()).oneshot(install_request(uri)));
     file_appears(dir.path().join("started-slow")).await;
 
-    // The same tool, and any other: one install at a time.
-    for other in [uri, "/v1/plugins/tooled/tools/gh/install"] {
+    // The same command, and any other: one install at a time.
+    for other in [uri, "/v1/plugins/tooled/commands/gh/install"] {
         let (status, body) = fx.post(other).await;
         assert_error(status, &body, StatusCode::CONFLICT, "install_in_progress");
     }
@@ -892,9 +897,9 @@ async fn a_client_that_drops_an_install_request_does_not_cancel_it() {
 
     let dir = TempDir::new().unwrap();
     fake_mise(dir.path());
-    let fx = tool_app(dir.path()).await;
+    let fx = command_app(dir.path()).await;
     let pending =
-        router(fx.state.clone()).oneshot(install_request("/v1/plugins/tooled/tools/gh/install"));
+        router(fx.state.clone()).oneshot(install_request("/v1/plugins/tooled/commands/gh/install"));
     let _ = pending.now_or_never();
 
     fx.until("tooled", "six items after a dropped install", |p| {

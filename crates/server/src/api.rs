@@ -131,8 +131,8 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/plugins/{id}/resources/{kind}/items", get(plugin_items))
         .route(
-            "/v1/plugins/{id}/tools/{name}/install",
-            post(install_plugin_tool),
+            "/v1/plugins/{id}/commands/{name}/install",
+            post(install_plugin_command),
         )
         .route("/v1/events", get(events))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -296,24 +296,26 @@ impl From<ManagerError> for ApiError {
             ManagerError::NotAllowed => Self::new(
                 S::FORBIDDEN,
                 "not_allowed",
-                "only a built-in plugin's command-line tools can be installed",
+                "only a built-in plugin's command-line programs can be installed",
             ),
-            ManagerError::UnknownTool => Self::new(
+            ManagerError::UnknownCommand => Self::new(
                 S::NOT_FOUND,
-                "tool_not_found",
-                "the plugin declares no such tool",
+                "command_not_found",
+                "the plugin declares no such command",
             ),
             ManagerError::InstallInProgress => Self::new(
                 S::CONFLICT,
                 "install_in_progress",
-                "a command-line tool is being installed now; try again when it ends",
+                "a command-line program is being installed now; try again when it ends",
             ),
             ManagerError::Install(e) => install_error(e),
-            // A fixed sentence with an exit status at most: nothing the tool
+            // A fixed sentence with an exit status at most: nothing the command
             // printed.
-            ManagerError::Tool(e) => {
-                Self::new(S::BAD_GATEWAY, "tool_failed", clean_message(&e.to_string()))
-            }
+            ManagerError::Command(e) => Self::new(
+                S::BAD_GATEWAY,
+                "command_failed",
+                clean_message(&e.to_string()),
+            ),
             ManagerError::Store(StoreError::BadCursor) => {
                 Self::new(S::BAD_REQUEST, "bad_cursor", "malformed items cursor")
             }
@@ -333,7 +335,7 @@ fn install_error(e: InstallError) -> ApiError {
         InstallError::NoMiseSpec => (
             S::BAD_REQUEST,
             "no_installer",
-            "the tool has no mise package to install; see its install hints".to_owned(),
+            "the command has no mise package to install; see its install hints".to_owned(),
         ),
         InstallError::MiseMissing { install_url } => (
             S::CONFLICT,
@@ -524,24 +526,24 @@ async fn sync_plugin_resource(
             | ManagerError::UnknownResource
             | ManagerError::Busy
             | ManagerError::NotAllowed
-            | ManagerError::UnknownTool
+            | ManagerError::UnknownCommand
             | ManagerError::InstallInProgress
             | ManagerError::Install(_)
-            | ManagerError::Tool(_)
+            | ManagerError::Command(_)
             | ManagerError::Store(_)),
         ) => Err(e.into()),
     }
 }
 
-/// Installs a built-in plugin's tool with mise: the request is the user's
+/// Installs a built-in plugin's command with mise: the request is the user's
 /// approval. Detached: an install that lost its client still finishes, and
 /// its result still updates the plugin.
-async fn install_plugin_tool(
+async fn install_plugin_command(
     State(s): State<AppState>,
     Path((id, name)): Path<(String, String)>,
 ) -> Result<Json<PluginStatus>, ApiError> {
     let plugins = s.plugins;
-    detached(async move { plugins.install_tool(&id, &name).await })
+    detached(async move { plugins.install_command(&id, &name).await })
         .await
         .map(Json)
 }
@@ -1505,7 +1507,7 @@ mod tests {
             FeedbackError::Invalid(_) => "Invalid",
             FeedbackError::UnsupportedFile(_) => "UnsupportedFile",
             FeedbackError::TooLarge(_) => "TooLarge",
-            FeedbackError::ToolMissing(_) => "ToolMissing",
+            FeedbackError::CommandMissing(_) => "CommandMissing",
             FeedbackError::SubmissionNotFound => "SubmissionNotFound",
             FeedbackError::NoGithubRemote => "NoGithubRemote",
             FeedbackError::GhNotReady(_) => "GhNotReady",
@@ -1608,9 +1610,9 @@ mod tests {
                 "the submission is larger than 100 MB",
             ),
             (
-                FeedbackError::ToolMissing("agent-browser is not installed".into()),
+                FeedbackError::CommandMissing("agent-browser is not installed".into()),
                 S::CONFLICT,
-                "tool_missing",
+                "command_missing",
                 "agent-browser is not installed",
             ),
             (
@@ -1717,8 +1719,8 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_that_failed_is_a_bad_gateway_with_its_own_sentence() {
-        use smithagents_plugin_host::ToolRunError as T;
+    fn a_command_that_failed_is_a_bad_gateway_with_its_own_sentence() {
+        use smithagents_plugin_host::CommandRunError as T;
         for e in [
             T::NotFound,
             T::NotStarted,
@@ -1729,17 +1731,17 @@ mod tests {
             T::Failed { status: None },
         ] {
             let message = e.to_string();
-            let api = ApiError::from(ManagerError::Tool(e));
+            let api = ApiError::from(ManagerError::Command(e));
             assert_eq!(
                 (api.status, api.code.as_ref()),
-                (StatusCode::BAD_GATEWAY, "tool_failed"),
+                (StatusCode::BAD_GATEWAY, "command_failed"),
                 "{message}"
             );
             assert_eq!(api.message, message);
         }
         assert_eq!(
-            ApiError::from(ManagerError::Tool(T::Failed { status: Some(1) })).message,
-            "the tool failed (exit status 1)"
+            ApiError::from(ManagerError::Command(T::Failed { status: Some(1) })).message,
+            "the command failed (exit status 1)"
         );
     }
 

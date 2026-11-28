@@ -18,10 +18,10 @@ pub enum PluginState {
     NeedsSettings {
         message: String,
     },
-    /// A command-line tool the plugin depends on is missing or too old, or
-    /// (for an installed plugin) its tools are not approved.
+    /// A command-line program the plugin depends on is missing or too old,
+    /// or (for an installed plugin) its commands are not approved.
     NeedsSetup {
-        tools: Vec<MissingTool>,
+        commands: Vec<MissingCommand>,
         message: String,
     },
     Failed {
@@ -32,9 +32,9 @@ pub enum PluginState {
     },
 }
 
-/// A tool a plugin needs, and how the user can get it.
+/// A command a plugin needs, and how the user can get it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct MissingTool {
+pub struct MissingCommand {
     /// The executable's name, such as `gh`.
     pub name: String,
     pub label: String,
@@ -43,7 +43,7 @@ pub struct MissingTool {
     /// A page that explains how to install it.
     pub install_url: Option<String>,
     /// Installer name to package spec, such as `brew` to `gh`. The daemon can
-    /// install a tool with a `mise` entry when asked to.
+    /// install a command with a `mise` entry when asked to.
     pub install: BTreeMap<String, String>,
 }
 
@@ -106,7 +106,7 @@ mod tests {
     #[test]
     fn needs_setup_on_the_wire() {
         let state = PluginState::NeedsSetup {
-            tools: vec![MissingTool {
+            commands: vec![MissingCommand {
                 name: "gh".into(),
                 label: "GitHub CLI".into(),
                 reason: "not installed".into(),
@@ -115,7 +115,7 @@ mod tests {
             }],
             message: "needs GitHub CLI (gh): not installed".into(),
         };
-        let json = r#"{"kind":"needs_setup","tools":[{"name":"gh","label":"GitHub CLI","reason":"not installed","install_url":"https://cli.github.com","install":{"brew":"gh"}}],"message":"needs GitHub CLI (gh): not installed"}"#;
+        let json = r#"{"kind":"needs_setup","commands":[{"name":"gh","label":"GitHub CLI","reason":"not installed","install_url":"https://cli.github.com","install":{"brew":"gh"}}],"message":"needs GitHub CLI (gh): not installed"}"#;
         assert_eq!(serde_json::to_string(&state).unwrap(), json);
         assert_eq!(serde_json::from_str::<PluginState>(json).unwrap(), state);
     }

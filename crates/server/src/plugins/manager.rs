@@ -3,12 +3,12 @@
 //!
 //! - [`schedule`]: one task wakes at the earliest due time and starts runs, at
 //!   most one per plugin; a semaphore keeps `max_concurrent` calls at once.
-//! - [`run`]: one run of one resource: settings, tools and secrets checks,
+//! - [`run`]: one run of one resource: settings, commands and secrets checks,
 //!   pages, outcome.
 //! - [`status`]: the [`PluginStatus`] the API and events carry.
-//! - [`tools`]: the command-line tools a built-in plugin depends on: checks
-//!   before runs (and, for a plugin without resources, when its status is
-//!   read), installs on request, secrets a tool prints, and runs for the
+//! - [`commands`]: the command-line programs a built-in plugin depends on:
+//!   checks before runs (and, for a plugin without resources, when its status
+//!   is read), installs on request, secrets a command prints, and runs for the
 //!   daemon's own code.
 //!
 //! Scheduling uses tokio's clock; the times it stores come from a wall clock,
@@ -17,10 +17,10 @@
 //! call would leave a stuck thread behind a plugin that looks healthy.
 //! Disabling, new settings and shutdown take effect between pages.
 
+mod commands;
 mod run;
 mod schedule;
 mod status;
-mod tools;
 
 pub(crate) use status::{clean_message, clean_text};
 
@@ -32,10 +32,10 @@ use std::time::Duration;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::Value;
 use smithagents_core::event::EventKind;
-use smithagents_core::plugin::{ItemsPage, MissingTool, PluginStatus};
+use smithagents_core::plugin::{ItemsPage, MissingCommand, PluginStatus};
 use smithagents_plugin_host::{
-    HostServices, HttpPolicy, InstallError, PluginRuntime, SecretSource, ServicesError, ToolFinder,
-    ToolRun, ToolRunError, ToolState,
+    CommandFinder, CommandRun, CommandRunError, CommandState, HostServices, HttpPolicy,
+    InstallError, PluginRuntime, SecretSource, ServicesError,
 };
 use smithagents_plugin_protocol::Manifest;
 use tokio::sync::{watch, Notify, Semaphore};
@@ -64,8 +64,8 @@ pub struct ManagerConfig {
     pub backoff_min: Duration,
     pub backoff_max: Duration,
     pub http: HttpPolicy,
-    /// Where built-in plugins' command-line tools are looked for.
-    pub tools: ToolFinder,
+    /// Where built-in plugins' command-line programs are looked for.
+    pub commands: CommandFinder,
 }
 
 impl Default for ManagerConfig {
@@ -76,7 +76,7 @@ impl Default for ManagerConfig {
             backoff_min: Duration::from_secs(30),
             backoff_max: Duration::from_secs(30 * 60),
             http: HttpPolicy::default(),
-            tools: ToolFinder::default(),
+            commands: CommandFinder::default(),
         }
     }
 }
@@ -101,21 +101,21 @@ pub enum ManagerError {
     Busy,
     #[error("invalid settings: {0}")]
     InvalidSettings(String),
-    /// Only a built-in plugin's tools are installed, checked on request or
+    /// Only a built-in plugin's commands are installed, checked on request or
     /// run.
-    #[error("the daemon does not install, check or run an installed plugin's tools")]
+    #[error("the daemon does not install, check or run an installed plugin's commands")]
     NotAllowed,
-    #[error("the plugin declares no such tool")]
-    UnknownTool,
+    #[error("the plugin declares no such command")]
+    UnknownCommand,
     /// Another install runs: one at a time in the whole daemon.
-    #[error("a command-line tool is being installed now")]
+    #[error("a command-line program is being installed now")]
     InstallInProgress,
     #[error(transparent)]
     Install(InstallError),
-    /// A declared tool ran and did not answer; see
-    /// [`PluginManager::run_tool`]. Carries nothing the tool printed.
+    /// A declared command ran and did not answer; see
+    /// [`PluginManager::run_command`]. Carries nothing the command printed.
     #[error(transparent)]
-    Tool(ToolRunError),
+    Command(CommandRunError),
     #[error(transparent)]
     Store(#[from] StoreError),
 }
@@ -145,8 +145,8 @@ struct Inner {
     wake: Arc<Notify>,
     /// Runs started and not yet ended.
     active: watch::Sender<usize>,
-    tools: ToolFinder,
-    /// An install runs; see [`tools::install`].
+    commands: CommandFinder,
+    /// An install runs; see [`commands::install`].
     installing: AtomicBool,
     next_token: AtomicU64,
     stopping: AtomicBool,
@@ -171,10 +171,10 @@ struct Managed {
     /// its rows; enabling it or giving it settings replaces them with fresh
     /// ones ([`Inner::repair`]) and clears this.
     unreadable_state: AtomicBool,
-    /// An installed plugin that declares command-line tools: running a
+    /// An installed plugin that declares command-line programs: running a
     /// program a third-party manifest names needs an approval that does not
     /// exist yet, so it never runs.
-    unapproved_tools: bool,
+    unapproved_commands: bool,
     live: Mutex<Live>,
     /// Serialises writes of the plugin's configuration.
     config_writes: tokio::sync::Mutex<()>,
@@ -202,8 +202,9 @@ struct Live {
     running: Option<Running>,
     /// In manifest order.
     resources: Vec<ResourceLive>,
-    /// The last check of the plugin's tools; see [`tools::missing_tools`].
-    tool_checks: tools::ToolChecks,
+    /// The last check of the plugin's commands; see
+    /// [`commands::missing_commands`].
+    command_checks: commands::CommandChecks,
 }
 
 /// What stops a plugin from syncing on schedule.
@@ -216,10 +217,10 @@ enum Problem {
     /// Until the settings change or it is enabled again; `sync_now` is
     /// refused meanwhile.
     NeedsSettings { message: String },
-    /// A tool is missing or too old. Until the settings change, it is
-    /// enabled again, `sync_now`, or a tool is installed.
+    /// A command is missing or too old. Until the settings change, it is
+    /// enabled again, `sync_now`, or a command is installed.
     NeedsSetup {
-        tools: Vec<MissingTool>,
+        commands: Vec<MissingCommand>,
         message: String,
     },
     /// Until the daemon restarts: a native call is stuck or crashed.
@@ -250,7 +251,7 @@ impl Managed {
 
     /// Loaded, and allowed to run.
     fn can_run(&self) -> bool {
-        self.loaded.is_ok() && !self.unapproved_tools && !self.is_unreadable()
+        self.loaded.is_ok() && !self.unapproved_commands && !self.is_unreadable()
     }
 
     fn has_resource(&self, kind: &str) -> bool {
@@ -308,14 +309,14 @@ impl Live {
     }
 
     /// New settings or enabling: forget failures, auth, settings and setup
-    /// problems and the last tool check (a stopped plugin stays stopped),
+    /// problems and the last command check (a stopped plugin stays stopped),
     /// and make everything due now.
     fn reset(&mut self, now: Instant, wall: DateTime<Utc>) {
         self.generation += 1;
         if !self.is_failed() {
             self.problem = None;
         }
-        self.tool_checks.forget();
+        self.command_checks.forget();
         for r in &mut self.resources {
             r.sync.failures = 0;
             r.sync.next_due_at = Some(wall);
@@ -400,7 +401,7 @@ impl PluginManager {
                 first
             })
             .collect();
-        let secrets = tools::with_tool_secrets(secrets, &plugins, &cfg.tools);
+        let secrets = commands::with_command_secrets(secrets, &plugins, &cfg.commands);
         let mut managed = BTreeMap::new();
         for plugin in plugins {
             let id = plugin.manifest.id.to_string();
@@ -420,7 +421,7 @@ impl PluginManager {
             permits: Arc::new(Semaphore::new(cfg.max_concurrent.max(1))),
             wake: Arc::new(Notify::new()),
             active,
-            tools: cfg.tools,
+            commands: cfg.commands,
             installing: AtomicBool::new(false),
             next_token: AtomicU64::new(1),
             stopping: AtomicBool::new(false),
@@ -533,7 +534,7 @@ impl PluginManager {
     }
 
     /// Queues a run of `resource`, even while the plugin needs auth or
-    /// setup; the run checks the plugin's tools again and resolves its
+    /// setup; the run checks the plugin's commands again and resolves its
     /// secrets anew (a fresh sign-in counts at once). `Busy` while that
     /// resource syncs; a run of another resource of the plugin finishes
     /// first. Refused while the plugin needs settings (with the reason), and
@@ -561,59 +562,67 @@ impl PluginManager {
             if let Some(r) = live.resource_mut(resource) {
                 r.forced = true;
             }
-            live.tool_checks.forget();
+            live.command_checks.forget();
         }
         self.inner.secrets.forget(&plugin.manifest.id);
         self.inner.wake.notify_one();
         Ok(())
     }
 
-    /// Installs one of a built-in plugin's tools with `mise use --global`,
-    /// then checks the plugin's tools again; when none is missing any more
+    /// Installs one of a built-in plugin's commands with `mise use --global`,
+    /// then checks the plugin's commands again; when none is missing any more
     /// the plugin is renewed as by enabling. Asking is the approval: nothing
     /// is installed otherwise. One install at a time in the whole daemon
     /// (`mise use --global` edits one global file). Refused for an installed
     /// plugin.
-    pub async fn install_tool(&self, id: &str, tool: &str) -> Result<PluginStatus, ManagerError> {
+    pub async fn install_command(
+        &self,
+        id: &str,
+        command: &str,
+    ) -> Result<PluginStatus, ManagerError> {
         let plugin = self.inner.plugin(id)?;
-        tools::install(&self.inner, plugin, tool).await?;
+        commands::install(&self.inner, plugin, command).await?;
         Ok(self.inner.publish_status(plugin).await)
     }
 
-    /// A fresh check of the tool `tool` that the built-in plugin `id`
+    /// A fresh check of the command `command` that the built-in plugin `id`
     /// declares (the status's cached check is neither read nor replaced).
-    /// Refused for an installed plugin (`NotAllowed`), a tool the plugin
-    /// does not declare (`UnknownTool`), and, as [`Self::run_tool`] is, while
-    /// the plugin is disabled or cannot run (`Disabled`): a tool that may
-    /// not run is not reported ready.
-    pub async fn tool_state(&self, id: &str, tool: &str) -> Result<ToolState, ManagerError> {
-        let plugin = self.inner.plugin(id)?;
-        let decl = tools::builtin_tool(plugin, tool)?;
-        self.inner.tools_usable(plugin)?;
-        Ok(self.inner.tools.check(decl).await)
-    }
-
-    /// Runs the tool `tool` that the built-in plugin `id` declares, for the
-    /// daemon's own code: `<tool> <args>` in `run.cwd`, found and run as
-    /// every tool is (no shell, no `SMITHAGENTS_*` variable, a timeout, at
-    /// most 64 KiB of output). The answer is the first line it printed. The
-    /// same refusals as [`Self::tool_state`]: disabling the plugin is the
-    /// user's off switch for its tools. A run that fails is
-    /// `ManagerError::Tool`, which carries nothing the tool printed.
-    pub async fn run_tool(
+    /// Refused for an installed plugin (`NotAllowed`), a command the plugin
+    /// does not declare (`UnknownCommand`), and, as [`Self::run_command`] is,
+    /// while the plugin is disabled or cannot run (`Disabled`): a command that
+    /// may not run is not reported ready.
+    pub async fn command_state(
         &self,
         id: &str,
-        tool: &str,
-        run: ToolRun<'_>,
+        command: &str,
+    ) -> Result<CommandState, ManagerError> {
+        let plugin = self.inner.plugin(id)?;
+        let decl = commands::builtin_command(plugin, command)?;
+        self.inner.commands_usable(plugin)?;
+        Ok(self.inner.commands.check(decl).await)
+    }
+
+    /// Runs the command `command` that the built-in plugin `id` declares, for
+    /// the daemon's own code: `<command> <args>` in `run.cwd`, found and run as
+    /// every command is (no shell, no `SMITHAGENTS_*` variable, a timeout, at
+    /// most 64 KiB of output). The answer is the first line it printed. The
+    /// same refusals as [`Self::command_state`]: disabling the plugin is the
+    /// user's off switch for its commands. A run that fails is
+    /// `ManagerError::Command`, which carries nothing the command printed.
+    pub async fn run_command(
+        &self,
+        id: &str,
+        command: &str,
+        run: CommandRun<'_>,
     ) -> Result<Option<String>, ManagerError> {
         let plugin = self.inner.plugin(id)?;
-        let decl = tools::builtin_tool(plugin, tool)?;
-        self.inner.tools_usable(plugin)?;
+        let decl = commands::builtin_command(plugin, command)?;
+        self.inner.commands_usable(plugin)?;
         self.inner
-            .tools
+            .commands
             .run(&decl.name, run)
             .await
-            .map_err(ManagerError::Tool)
+            .map_err(ManagerError::Command)
     }
 
     pub async fn items(
@@ -687,11 +696,11 @@ impl Inner {
         self.plugins.get(id).ok_or(ManagerError::UnknownPlugin)
     }
 
-    /// `Disabled` unless the plugin's tools may be checked or run for the
+    /// `Disabled` unless the plugin's commands may be checked or run for the
     /// daemon's code now: as for `sync_now`, it must be loaded and allowed to
     /// run, enabled, not stopped, and the manager not shut down. Installing
-    /// a tool, which the user asks for, does not ask this.
-    fn tools_usable(&self, plugin: &Managed) -> Result<(), ManagerError> {
+    /// a command, which the user asks for, does not ask this.
+    fn commands_usable(&self, plugin: &Managed) -> Result<(), ManagerError> {
         let live = plugin.live();
         if !plugin.can_run()
             || !live.enabled
@@ -871,16 +880,16 @@ async fn prepare(
         })
         .collect();
     let settings_error = settings::effective(&manifest, &config.settings).err();
-    let unapproved_tools = match origin {
+    let unapproved_commands = match origin {
         Origin::Builtin => false,
-        Origin::Installed => !manifest.tools.is_empty(),
+        Origin::Installed => !manifest.commands.is_empty(),
     };
     Ok(Managed {
         id,
         origin,
         loaded,
         unreadable_state: AtomicBool::new(unreadable_state),
-        unapproved_tools,
+        unapproved_commands,
         live: Mutex::new(Live {
             enabled: config.enabled,
             settings: config.settings,
@@ -889,7 +898,7 @@ async fn prepare(
             generation: 0,
             running: None,
             resources,
-            tool_checks: tools::ToolChecks::default(),
+            command_checks: commands::CommandChecks::default(),
         }),
         config_writes: tokio::sync::Mutex::new(()),
         sync_writes: tokio::sync::Mutex::new(()),

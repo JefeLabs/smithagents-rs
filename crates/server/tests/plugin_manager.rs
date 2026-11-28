@@ -21,11 +21,11 @@ use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::json;
 use smithagents_core::event::{Event, EventKind};
-use smithagents_core::plugin::{MissingTool, PluginState, PluginStatus, ResourceStatus};
+use smithagents_core::plugin::{MissingCommand, PluginState, PluginStatus, ResourceStatus};
 use smithagents_plugin_fixture::Fixture;
 use smithagents_plugin_host::{
-    CallError, CallHandle, ConfiguredSecrets, InstallError, LinkedRuntime, PluginRuntime, Secret,
-    SecretError, SecretSource, StaticSecrets, ToolFinder,
+    CallError, CallHandle, CommandFinder, ConfiguredSecrets, InstallError, LinkedRuntime,
+    PluginRuntime, Secret, SecretError, SecretSource, StaticSecrets,
 };
 use smithagents_plugin_protocol::{
     HostApi, HostMode, Item, Manifest, Plugin, PluginError, PluginId, SyncPage, SyncRequest,
@@ -2265,23 +2265,23 @@ async fn items_are_read_through_the_manager() {
 }
 
 // ---------------------------------------------------------------------------
-// Command-line tools
+// Command-line programs
 //
-// Every tool is a shell script the test writes into its own directory, which
+// Every command is a shell script the test writes into its own directory, which
 // is the manager's only search path: nothing installed on the machine is
 // found or run. Real processes run while the clock is frozen, so their 10 s
 // timeout cannot fire early.
 
-const GH_TOOL: &str = "[[tools]]\nname = \"gh\"\nlabel = \"GitHub CLI\"\n\
+const GH_COMMAND: &str = "[[commands]]\nname = \"gh\"\nlabel = \"GitHub CLI\"\n\
                        min_version = \"2.40.0\"\ninstall_url = \"https://cli.github.com\"\n\
                        install = { mise = \"gh\", brew = \"gh\" }\n";
 const GH_TOKEN: &str = "[[secrets]]\nkey = \"token\"\nlabel = \"GitHub sign-in\"\n\
                         help = \"Run: gh auth login\"\n\
-                        from_tool = { tool = \"gh\", args = [\"auth\", \"token\"] }\n";
+                        from_command = { command = \"gh\", args = [\"auth\", \"token\"] }\n";
 
-fn tools_cfg(dir: &Path) -> ManagerConfig {
+fn commands_cfg(dir: &Path) -> ManagerConfig {
     ManagerConfig {
-        tools: ToolFinder::new(vec![dir.to_path_buf()]),
+        commands: CommandFinder::new(vec![dir.to_path_buf()]),
         ..ManagerConfig::default()
     }
 }
@@ -2309,7 +2309,7 @@ fn fake_gh(dir: &Path, version_line: &str, auth: &str) {
     );
 }
 
-const SIGNED_IN: &str = "echo tool-5ecret";
+const SIGNED_IN: &str = "echo command-5ecret";
 
 /// Every run of the fake `gh`, as its arguments.
 fn gh_runs(dir: &Path) -> Vec<String> {
@@ -2336,7 +2336,7 @@ fn fake_mise(dir: &Path, then: &str) {
 fn installs_gh(dir: &Path) -> String {
     let gh = dir.join("gh");
     format!(
-        "printf '#!/bin/sh\\ncase \"$1\" in --version) echo gh version 2.41.0 ;; *) echo tool-5ecret ;; esac\\n' > '{0}'; chmod 755 '{0}'",
+        "printf '#!/bin/sh\\ncase \"$1\" in --version) echo gh version 2.41.0 ;; *) echo command-5ecret ;; esac\\n' > '{0}'; chmod 755 '{0}'",
         gh.display()
     )
 }
@@ -2348,8 +2348,8 @@ fn gh_hints() -> std::collections::BTreeMap<String, String> {
         .collect()
 }
 
-fn missing_gh(reason: &str) -> MissingTool {
-    MissingTool {
+fn missing_gh(reason: &str) -> MissingCommand {
+    MissingCommand {
         name: "gh".into(),
         label: "GitHub CLI".into(),
         reason: reason.into(),
@@ -2358,10 +2358,10 @@ fn missing_gh(reason: &str) -> MissingTool {
     }
 }
 
-/// The tools of a `NeedsSetup` state, and its message.
-fn needs_setup(state: &PluginState) -> (&[MissingTool], &str) {
+/// The commands of a `NeedsSetup` state, and its message.
+fn needs_setup(state: &PluginState) -> (&[MissingCommand], &str) {
     match state {
-        PluginState::NeedsSetup { tools, message } => (tools, message),
+        PluginState::NeedsSetup { commands, message } => (commands, message),
         other => panic!("expected NeedsSetup, got {other:?}"),
     }
 }
@@ -2376,26 +2376,26 @@ fn said(statuses: &[PluginStatus], events: &[EventKind]) -> String {
 }
 
 #[tokio::test]
-async fn a_builtin_plugin_with_a_missing_tool_needs_setup_and_is_not_called() {
+async fn a_builtin_plugin_with_a_missing_command_needs_setup_and_is_not_called() {
     let mut env = env().await;
     let dir = tempfile::tempdir().unwrap();
     let rt = Scripted::new(|req| ok(three_pages(req.cursor.as_deref())));
     let m = env
         .start_cfg(
             vec![builtin(
-                manifest("tooled", &[("items", 60)], GH_TOOL),
+                manifest("tooled", &[("items", 60)], GH_COMMAND),
                 rt.runtime(),
             )],
             no_secrets(),
-            tools_cfg(dir.path()),
+            commands_cfg(dir.path()),
         )
         .await;
     m.run_due().await;
 
     assert_eq!(rt.calls(), 0);
     let s = status(&m, "tooled").await;
-    let (tools, message) = needs_setup(&s.state);
-    assert_eq!(tools, [missing_gh("not installed")]);
+    let (commands, message) = needs_setup(&s.state);
+    assert_eq!(commands, [missing_gh("not installed")]);
     assert!(message.contains("GitHub CLI (gh)"), "{message}");
     assert!(message.contains("not installed"), "{message}");
     // The last event says so, and that nothing syncs.
@@ -2409,7 +2409,7 @@ async fn a_builtin_plugin_with_a_missing_tool_needs_setup_and_is_not_called() {
     m.run_due().await;
     assert_eq!(rt.calls(), 0);
 
-    // Once the tool is there, `sync_now` checks again and the plugin runs.
+    // Once the command is there, `sync_now` checks again and the plugin runs.
     fake_gh(dir.path(), "gh version 2.41.0 (2024-01-09)", SIGNED_IN);
     m.sync_now("tooled", "items").await.unwrap();
     m.run_due().await;
@@ -2418,7 +2418,7 @@ async fn a_builtin_plugin_with_a_missing_tool_needs_setup_and_is_not_called() {
 }
 
 #[tokio::test]
-async fn a_tool_too_old_or_without_a_readable_version_needs_setup_saying_why() {
+async fn a_command_too_old_or_without_a_readable_version_needs_setup_saying_why() {
     let env = env().await;
     let dir = tempfile::tempdir().unwrap();
     let rt = Scripted::new(|_| ok(page(vec![], None, true)));
@@ -2426,35 +2426,35 @@ async fn a_tool_too_old_or_without_a_readable_version_needs_setup_saying_why() {
     let m = env
         .start_cfg(
             vec![builtin(
-                manifest("aged", &[("items", 60)], GH_TOOL),
+                manifest("aged", &[("items", 60)], GH_COMMAND),
                 rt.runtime(),
             )],
             no_secrets(),
-            tools_cfg(dir.path()),
+            commands_cfg(dir.path()),
         )
         .await;
     m.run_due().await;
     let s = status(&m, "aged").await;
-    let (tools, message) = needs_setup(&s.state);
+    let (commands, message) = needs_setup(&s.state);
     assert_eq!(
-        tools,
+        commands,
         [missing_gh("older than the required version 2.40.0")]
     );
-    // What the tool printed is never repeated, not even its version.
+    // What the command printed is never repeated, not even its version.
     assert!(!message.contains("2.30.1"), "{message}");
 
     fake_gh(dir.path(), "gh development build", SIGNED_IN);
     m.set_settings("aged", json!({})).await.unwrap();
     m.run_due().await;
     let s = status(&m, "aged").await;
-    let (tools, message) = needs_setup(&s.state);
-    assert_eq!(tools, [missing_gh("could not read its version")]);
+    let (commands, message) = needs_setup(&s.state);
+    assert_eq!(commands, [missing_gh("could not read its version")]);
     assert!(!message.contains("development"), "{message}");
     assert_eq!(rt.calls(), 0);
 }
 
 #[tokio::test]
-async fn the_tool_check_is_kept_for_60_s_and_sync_now_settings_and_enabling_check_again() {
+async fn the_command_check_is_kept_for_60_s_and_sync_now_settings_and_enabling_check_again() {
     let env = env().await;
     let dir = tempfile::tempdir().unwrap();
     fake_gh(dir.path(), "gh version 2.41.0", SIGNED_IN);
@@ -2462,11 +2462,11 @@ async fn the_tool_check_is_kept_for_60_s_and_sync_now_settings_and_enabling_chec
     let m = env
         .start_cfg(
             vec![builtin(
-                manifest("cached", &[("a", 60), ("b", 60)], GH_TOOL),
+                manifest("cached", &[("a", 60), ("b", 60)], GH_COMMAND),
                 rt.runtime(),
             )],
             no_secrets(),
-            tools_cfg(dir.path()),
+            commands_cfg(dir.path()),
         )
         .await;
     let checks = || gh_runs(dir.path()).len();
@@ -2502,31 +2502,35 @@ async fn the_tool_check_is_kept_for_60_s_and_sync_now_settings_and_enabling_chec
 }
 
 #[tokio::test]
-async fn an_installed_plugin_declaring_a_tool_is_never_run() {
+async fn an_installed_plugin_declaring_a_command_is_never_run() {
     let env = env().await;
     let dir = tempfile::tempdir().unwrap();
-    // The tool is there, signed in, and new enough.
+    // The command is there, signed in, and new enough.
     fake_gh(dir.path(), "gh version 2.41.0", SIGNED_IN);
     let rt = Scripted::new(|req| ok(three_pages(req.cursor.as_deref())));
     let m = env
         .start_cfg(
             vec![installed(
-                manifest("third", &[("items", 60)], &format!("{GH_TOOL}{GH_TOKEN}")),
+                manifest(
+                    "third",
+                    &[("items", 60)],
+                    &format!("{GH_COMMAND}{GH_TOKEN}"),
+                ),
                 rt.runtime(),
             )],
             no_secrets(),
-            tools_cfg(dir.path()),
+            commands_cfg(dir.path()),
         )
         .await;
     let want = PluginState::NeedsSetup {
-        tools: vec![MissingTool {
+        commands: vec![MissingCommand {
             name: "gh".into(),
             label: "GitHub CLI".into(),
             reason: "needs approval".into(),
             install_url: None,
             install: Default::default(),
         }],
-        message: "command-line tools need approval, which is not built yet".into(),
+        message: "command-line programs need approval, which is not built yet".into(),
     };
 
     // Listed so even while disabled, and enabling does not change it.
@@ -2548,20 +2552,20 @@ async fn an_installed_plugin_declaring_a_tool_is_never_run() {
     assert_eq!(rt.calls(), 0);
     assert_eq!(status(&m, "third").await.state, want);
     assert!(matches!(
-        m.install_tool("third", "gh").await,
+        m.install_command("third", "gh").await,
         Err(ManagerError::NotAllowed)
     ));
-    // Its tool was neither checked nor asked for a secret.
+    // Its command was neither checked nor asked for a secret.
     assert_eq!(gh_runs(dir.path()), Vec::<String>::new());
 }
 
 #[tokio::test]
-async fn a_tool_backed_secret_signs_a_builtin_plugin_in_after_the_configured_sources() {
+async fn a_command_backed_secret_signs_a_builtin_plugin_in_after_the_configured_sources() {
     let mut env = env().await;
     let dir = tempfile::tempdir().unwrap();
     fake_gh(dir.path(), "gh version 2.41.0", SIGNED_IN);
     let rt = Scripted::new(|req| ok(three_pages(req.cursor.as_deref())));
-    let extra = format!("{GH_TOOL}{GH_TOKEN}");
+    let extra = format!("{GH_COMMAND}{GH_TOKEN}");
     let m = env
         .start_cfg(
             vec![builtin(
@@ -2569,7 +2573,7 @@ async fn a_tool_backed_secret_signs_a_builtin_plugin_in_after_the_configured_sou
                 rt.runtime(),
             )],
             no_secrets(),
-            tools_cfg(dir.path()),
+            commands_cfg(dir.path()),
         )
         .await;
     m.run_due().await;
@@ -2577,10 +2581,10 @@ async fn a_tool_backed_secret_signs_a_builtin_plugin_in_after_the_configured_sou
     assert_eq!(status(&m, "signed").await.state, PluginState::Ready);
     assert_eq!(gh_runs(dir.path()), ["--version", "auth token"]);
     let text = said(&m.list().await, &env.drain());
-    assert!(!text.contains("tool-5ecret"), "{text}");
+    assert!(!text.contains("command-5ecret"), "{text}");
     m.shutdown().await;
 
-    // A configured value wins: the tool is not asked.
+    // A configured value wins: the command is not asked.
     std::fs::remove_file(dir.path().join("gh.log")).unwrap();
     let m = env
         .start_cfg(
@@ -2589,7 +2593,7 @@ async fn a_tool_backed_secret_signs_a_builtin_plugin_in_after_the_configured_sou
                 rt.runtime(),
             )],
             secrets(&[("signed", "token", "s3cr3t-value")]),
-            tools_cfg(dir.path()),
+            commands_cfg(dir.path()),
         )
         .await;
     m.set_settings("signed", json!({})).await.unwrap();
@@ -2638,7 +2642,7 @@ fn logs() -> &'static Logs {
 }
 
 #[tokio::test]
-async fn a_tool_that_is_not_signed_in_needs_auth_with_its_help_and_none_of_its_output() {
+async fn a_command_that_is_not_signed_in_needs_auth_with_its_help_and_none_of_its_output() {
     let logs = logs();
     let mut env = env().await;
     let dir = tempfile::tempdir().unwrap();
@@ -2653,20 +2657,24 @@ async fn a_tool_that_is_not_signed_in_needs_auth_with_its_help_and_none_of_its_o
         .start_cfg(
             vec![
                 builtin(
-                    manifest("helped", &[("items", 60)], &format!("{GH_TOOL}{GH_TOKEN}")),
+                    manifest(
+                        "helped",
+                        &[("items", 60)],
+                        &format!("{GH_COMMAND}{GH_TOKEN}"),
+                    ),
                     rt.runtime(),
                 ),
                 builtin(
                     manifest(
                         "unhelped",
                         &[("items", 60)],
-                        &format!("{GH_TOOL}{without_help}"),
+                        &format!("{GH_COMMAND}{without_help}"),
                     ),
                     rt.runtime(),
                 ),
             ],
             no_secrets(),
-            tools_cfg(dir.path()),
+            commands_cfg(dir.path()),
         )
         .await;
     m.run_due().await;
@@ -2769,7 +2777,7 @@ async fn an_auth_error_and_each_renewal_drop_the_plugins_cached_secrets() {
 }
 
 #[tokio::test]
-async fn after_a_fresh_sign_in_the_next_run_asks_the_tool_again() {
+async fn after_a_fresh_sign_in_the_next_run_asks_the_command_again() {
     let env = env().await;
     let dir = tempfile::tempdir().unwrap();
     fake_gh(dir.path(), "gh version 2.41.0", "echo old-5ecret");
@@ -2786,11 +2794,15 @@ async fn after_a_fresh_sign_in_the_next_run_asks_the_tool_again() {
     let m = env
         .start_cfg(
             vec![builtin(
-                manifest("relogin", &[("items", 60)], &format!("{GH_TOOL}{GH_TOKEN}")),
+                manifest(
+                    "relogin",
+                    &[("items", 60)],
+                    &format!("{GH_COMMAND}{GH_TOKEN}"),
+                ),
                 rt.runtime(),
             )],
             no_secrets(),
-            tools_cfg(dir.path()),
+            commands_cfg(dir.path()),
         )
         .await;
     m.run_due().await;
@@ -2813,7 +2825,7 @@ async fn after_a_fresh_sign_in_the_next_run_asks_the_tool_again() {
 }
 
 #[tokio::test]
-async fn a_secrets_toml_entry_without_a_value_is_named_rather_than_the_tool() {
+async fn a_secrets_toml_entry_without_a_value_is_named_rather_than_the_command() {
     let env = env().await;
     let dir = tempfile::tempdir().unwrap();
     fake_gh(dir.path(), "gh version 2.41.0", SIGNED_IN);
@@ -2833,11 +2845,15 @@ async fn a_secrets_toml_entry_without_a_value_is_named_rather_than_the_tool() {
     let m = env
         .start_cfg(
             vec![builtin(
-                manifest("pinned", &[("items", 60)], &format!("{GH_TOOL}{GH_TOKEN}")),
+                manifest(
+                    "pinned",
+                    &[("items", 60)],
+                    &format!("{GH_COMMAND}{GH_TOKEN}"),
+                ),
                 rt.runtime(),
             )],
             configured,
-            tools_cfg(dir.path()),
+            commands_cfg(dir.path()),
         )
         .await;
     m.run_due().await;
@@ -2854,7 +2870,7 @@ async fn a_secrets_toml_entry_without_a_value_is_named_rather_than_the_tool() {
 }
 
 #[tokio::test]
-async fn installing_a_tool_runs_mise_and_the_plugin_runs_at_once() {
+async fn installing_a_command_runs_mise_and_the_plugin_runs_at_once() {
     let mut env = env().await;
     let dir = tempfile::tempdir().unwrap();
     fake_mise(dir.path(), &installs_gh(dir.path()));
@@ -2862,18 +2878,22 @@ async fn installing_a_tool_runs_mise_and_the_plugin_runs_at_once() {
     let m = env
         .start_cfg(
             vec![builtin(
-                manifest("tooled", &[("items", 60)], &format!("{GH_TOOL}{GH_TOKEN}")),
+                manifest(
+                    "tooled",
+                    &[("items", 60)],
+                    &format!("{GH_COMMAND}{GH_TOKEN}"),
+                ),
                 rt.runtime(),
             )],
             no_secrets(),
-            tools_cfg(dir.path()),
+            commands_cfg(dir.path()),
         )
         .await;
     m.run_due().await;
     needs_setup(&status(&m, "tooled").await.state);
     env.drain();
 
-    let s = m.install_tool("tooled", "gh").await.unwrap();
+    let s = m.install_command("tooled", "gh").await.unwrap();
 
     assert_eq!(s.state, PluginState::Ready);
     let log = std::fs::read_to_string(dir.path().join("mise.log")).unwrap();
@@ -2894,38 +2914,41 @@ async fn install_refusals() {
     let env = env().await;
     let dir = tempfile::tempdir().unwrap();
     let rt = Scripted::new(|_| ok(page(vec![], None, true)));
-    let hinted = "[[tools]]\nname = \"jq\"\nlabel = \"jq\"\ninstall = { brew = \"jq\" }\n";
+    let hinted = "[[commands]]\nname = \"jq\"\nlabel = \"jq\"\ninstall = { brew = \"jq\" }\n";
     let m = env
         .start_cfg(
             vec![
-                builtin(manifest("tooled", &[("items", 60)], GH_TOOL), rt.runtime()),
+                builtin(
+                    manifest("tooled", &[("items", 60)], GH_COMMAND),
+                    rt.runtime(),
+                ),
                 builtin(manifest("hinted", &[("items", 60)], hinted), rt.runtime()),
             ],
             no_secrets(),
-            tools_cfg(dir.path()),
+            commands_cfg(dir.path()),
         )
         .await;
     assert!(matches!(
-        m.install_tool("nope", "gh").await,
+        m.install_command("nope", "gh").await,
         Err(ManagerError::UnknownPlugin)
     ));
     assert!(matches!(
-        m.install_tool("tooled", "jq").await,
-        Err(ManagerError::UnknownTool)
+        m.install_command("tooled", "jq").await,
+        Err(ManagerError::UnknownCommand)
     ));
     assert!(matches!(
-        m.install_tool("hinted", "jq").await,
+        m.install_command("hinted", "jq").await,
         Err(ManagerError::Install(InstallError::NoMiseSpec))
     ));
     // No mise in the search path.
-    match m.install_tool("tooled", "gh").await {
+    match m.install_command("tooled", "gh").await {
         Err(ManagerError::Install(InstallError::MiseMissing { install_url })) => {
             assert_eq!(install_url, "https://mise.jdx.dev")
         }
         other => panic!("expected MiseMissing, got {other:?}"),
     }
     fake_mise(dir.path(), "echo out-5ecret; echo err-5ecret >&2; exit 3");
-    let err = m.install_tool("tooled", "gh").await.unwrap_err();
+    let err = m.install_command("tooled", "gh").await.unwrap_err();
     assert!(
         matches!(
             err,
@@ -2963,33 +2986,33 @@ async fn one_install_at_a_time_released_after_a_timeout_and_a_failure() {
     );
     let rt = Scripted::new(|_| ok(page(vec![], None, true)));
     let both = format!(
-        "{GH_TOOL}[[tools]]\nname = \"jq\"\nlabel = \"jq\"\ninstall = {{ mise = \"jq\" }}\n"
+        "{GH_COMMAND}[[commands]]\nname = \"jq\"\nlabel = \"jq\"\ninstall = {{ mise = \"jq\" }}\n"
     );
     let m = env
         .start_cfg(
             vec![
                 builtin(manifest("tooled", &[("items", 60)], &both), rt.runtime()),
-                builtin(manifest("also", &[("items", 60)], GH_TOOL), rt.runtime()),
+                builtin(manifest("also", &[("items", 60)], GH_COMMAND), rt.runtime()),
             ],
             no_secrets(),
-            tools_cfg(dir.path()),
+            commands_cfg(dir.path()),
         )
         .await;
     let first = {
         let m = m.clone();
-        tokio::spawn(async move { m.install_tool("tooled", "gh").await })
+        tokio::spawn(async move { m.install_command("tooled", "gh").await })
     };
     file_appears(started.clone()).await;
 
-    // Any install waits its turn: the same tool, for this or another
-    // plugin, and another tool (mise edits one global file).
-    for (id, tool) in [("tooled", "gh"), ("also", "gh"), ("tooled", "jq")] {
+    // Any install waits its turn: the same command, for this or another
+    // plugin, and another command (mise edits one global file).
+    for (id, command) in [("tooled", "gh"), ("also", "gh"), ("tooled", "jq")] {
         assert!(
             matches!(
-                m.install_tool(id, tool).await,
+                m.install_command(id, command).await,
                 Err(ManagerError::InstallInProgress)
             ),
-            "{id} {tool}"
+            "{id} {command}"
         );
     }
 
@@ -3005,14 +3028,14 @@ async fn one_install_at_a_time_released_after_a_timeout_and_a_failure() {
     fake_mise(dir.path(), "exit 3");
     for _ in 0..2 {
         assert!(matches!(
-            m.install_tool("tooled", "gh").await,
+            m.install_command("tooled", "gh").await,
             Err(ManagerError::Install(InstallError::Failed {
                 status: Some(3)
             }))
         ));
     }
     fake_mise(dir.path(), &installs_gh(dir.path()));
-    let s = m.install_tool("also", "gh").await.unwrap();
+    let s = m.install_command("also", "gh").await.unwrap();
     assert_eq!(s.state, PluginState::Ready);
 }
 
@@ -3042,11 +3065,11 @@ async fn a_check_that_ends_after_sync_now_does_not_overwrite_the_newer_one() {
     let m = env
         .start_cfg(
             vec![builtin(
-                manifest("racing", &[("a", 60), ("b", 60)], GH_TOOL),
+                manifest("racing", &[("a", 60), ("b", 60)], GH_COMMAND),
                 rt.runtime(),
             )],
             no_secrets(),
-            tools_cfg(dir.path()),
+            commands_cfg(dir.path()),
         )
         .await;
     // The run of `a` starts its check and waits in the old gh.

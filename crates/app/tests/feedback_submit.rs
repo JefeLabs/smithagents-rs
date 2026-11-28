@@ -56,8 +56,8 @@ use smithagents_app::views::rail::RailEntry;
 use smithagents_client::ClientError;
 use smithagents_core::agent::{Repo, SourceControl};
 use smithagents_core::feedback::{
-    AttachmentKind, FeedbackFailure, FeedbackKind, FeedbackSettings, FeedbackStep, FeedbackTargets,
-    IdeaOptions, SendAs, ToolReadiness,
+    AttachmentKind, CommandReadiness, FeedbackFailure, FeedbackKind, FeedbackSettings,
+    FeedbackStep, FeedbackTargets, IdeaOptions, SendAs,
 };
 use smithagents_core::ids::RepoId;
 use smithagents_core::intent::{Intent, IntentState, Phase};
@@ -765,7 +765,7 @@ fn the_issue_choice_is_disabled_with_its_reason(cx: &mut TestAppContext) {
     ] {
         click(cx, window, SUBMIT_BACK_ID);
         let mut answer = targets(&[(alpha.id, true, Some(false))], true, false);
-        answer.gh = ToolReadiness {
+        answer.gh = CommandReadiness {
             ready: false,
             reason: Some(reason.into()),
         };
@@ -2180,7 +2180,7 @@ fn a_refused_demo_video_is_unticked_and_the_targets_reload(cx: &mut TestAppConte
     // anything was made.
     opened.fake.queue_outcome(Err(api(
         409,
-        "tool_missing",
+        "command_missing",
         "agent-browser is not installed",
     )));
     click(cx, window, SUBMIT_CONFIRM_ID);
@@ -2239,7 +2239,7 @@ fn a_demo_video_comes_back_when_the_reloaded_targets_have_agent_browser(cx: &mut
     click(cx, window, IDEA_DEMO_ID);
     opened.fake.queue_outcome(Err(api(
         409,
-        "tool_missing",
+        "command_missing",
         "agent-browser is not installed",
     )));
     click(cx, window, SUBMIT_CONFIRM_ID);

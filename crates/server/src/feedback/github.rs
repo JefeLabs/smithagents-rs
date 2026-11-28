@@ -1,10 +1,10 @@
-//! The command-line tools of the feedback plugin as Submit sees them (is a
-//! tool ready, and if not, why) and the GitHub side of a submission, done
+//! The command-line programs of the feedback plugin as Submit sees them (is a
+//! command ready, and if not, why) and the GitHub side of a submission, done
 //! with `gh`: is it signed in, is a repository public, the issue, and an idea
 //! intent's draft pull request.
 //!
-//! Tools are only looked up and run through the plugin manager, so a plugin
-//! that is turned off or not running has no tool ready, and nothing runs.
+//! Commands are only looked up and run through the plugin manager, so a plugin
+//! that is turned off or not running has no command ready, and nothing runs.
 //! `gh` runs from a neutral directory (the daemon's home, never a
 //! repository) and is told the repository on every call that has one
 //! (`--repo=github.com/<owner>/<name>`). Every value from a user is joined to
@@ -25,9 +25,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use smithagents_core::feedback::{
-    FeedbackFailure, FeedbackKind, FeedbackStep, SubmissionId, ToolReadiness,
+    CommandReadiness, FeedbackFailure, FeedbackKind, FeedbackStep, SubmissionId,
 };
-use smithagents_plugin_host::{MissingReason, ToolRun, ToolRunError, ToolState};
+use smithagents_plugin_host::{CommandRun, CommandRunError, CommandState, MissingReason};
 
 use super::issue::github_repo;
 use crate::git::exit_status_text;
@@ -35,11 +35,11 @@ use crate::plugins::{ManagerError, PluginManager, FEEDBACK_PLUGIN_ID};
 
 pub const GH: &str = "gh";
 pub const AGENT_BROWSER: &str = "agent-browser";
-/// The reason of a tool that is not installed.
+/// The reason of a command that is not installed.
 pub const NOT_INSTALLED: &str = "not installed";
 /// The reason of a `gh` whose `gh auth status` failed.
 pub const NOT_SIGNED_IN: &str = "not signed in";
-/// The reason of a tool while the feedback plugin is disabled, failed to
+/// The reason of a command while the feedback plugin is disabled, failed to
 /// load or was stopped (the manager does not tell these apart).
 const TURNED_OFF: &str = "turned off or not running";
 
@@ -61,31 +61,34 @@ pub const GH_ENV: [(&str, &str); 5] = [
     ("GH_FORCE_TTY", ""),
 ];
 
-/// Whether the feedback plugin's `tool` is ready; otherwise the reason:
+/// Whether the feedback plugin's `command` is ready; otherwise the reason:
 /// `not installed`, `could not read its version`, `too old`, or `turned off
 /// or not running` while the plugin is disabled, failed to load or was
 /// stopped (the manager does not tell these apart).
-pub async fn tool_readiness(plugins: &PluginManager, tool: &str) -> ToolReadiness {
-    let reason = match plugins.tool_state(FEEDBACK_PLUGIN_ID, tool).await {
-        Ok(ToolState::Ready { .. }) => None,
-        Ok(ToolState::Missing {
+pub async fn command_readiness(plugins: &PluginManager, command: &str) -> CommandReadiness {
+    let reason = match plugins.command_state(FEEDBACK_PLUGIN_ID, command).await {
+        Ok(CommandState::Ready { .. }) => None,
+        Ok(CommandState::Missing {
             reason: MissingReason::NotFound,
         }) => Some(NOT_INSTALLED),
-        Ok(ToolState::Missing {
+        Ok(CommandState::Missing {
             reason: MissingReason::UnreadableVersion,
         }) => Some("could not read its version"),
-        Ok(ToolState::TooOld { .. }) => Some("too old"),
+        Ok(CommandState::TooOld { .. }) => Some("too old"),
         Err(ManagerError::Disabled) => Some(TURNED_OFF),
         Err(e) => {
-            tracing::error!(tool, "could not check a feedback tool: {e}");
+            tracing::error!(
+                command,
+                "could not check a command of the feedback plugin: {e}"
+            );
             Some("not available")
         }
     };
     not_ready(reason)
 }
 
-fn not_ready(reason: Option<&str>) -> ToolReadiness {
-    ToolReadiness {
+fn not_ready(reason: Option<&str>) -> CommandReadiness {
+    CommandReadiness {
         ready: reason.is_none(),
         reason: reason.map(str::to_owned),
     }
@@ -191,7 +194,7 @@ fn plain_name(name: &str) -> bool {
 }
 
 /// How `gh` runs: through the plugin manager (only the feedback plugin's
-/// declared tool, never while the plugin is off, without any `SMITHAGENTS_*`
+/// declared command, never while the plugin is off, without any `SMITHAGENTS_*`
 /// variable), in `cwd`, with [`GH_ENV`].
 #[derive(Clone, Copy)]
 pub struct Gh<'a> {
@@ -212,13 +215,13 @@ impl Gh<'_> {
         args: &[String],
         timeout: Duration,
     ) -> Result<Option<String>, ManagerError> {
-        let run = ToolRun {
+        let run = CommandRun {
             args,
             cwd: self.cwd,
             env: &GH_ENV,
             timeout,
         };
-        self.plugins.run_tool(FEEDBACK_PLUGIN_ID, GH, run).await
+        self.plugins.run_command(FEEDBACK_PLUGIN_ID, GH, run).await
     }
 }
 
@@ -226,20 +229,20 @@ fn args<const N: usize>(fixed: [&str; N]) -> Vec<String> {
     fixed.into_iter().map(str::to_owned).collect()
 }
 
-/// `gh` as Submit needs it: the plugin's tool ready (see
-/// [`tool_readiness`]) and signed in to github.com, which is `gh auth status
+/// `gh` as Submit needs it: the plugin's command ready (see
+/// [`command_readiness`]) and signed in to github.com, which is `gh auth status
 /// --hostname=github.com` succeeding within `gh.check_timeout` (a login on
 /// another host does not count either way); otherwise the reason, `not
 /// signed in` when that check failed.
-pub async fn gh_readiness(gh: &Gh<'_>) -> ToolReadiness {
-    let ready = tool_readiness(gh.plugins, GH).await;
+pub async fn gh_readiness(gh: &Gh<'_>) -> CommandReadiness {
+    let ready = command_readiness(gh.plugins, GH).await;
     if !ready.ready {
         return ready;
     }
     let check = args(["auth", "status", "--hostname=github.com"]);
     match gh.run(&check, gh.check_timeout).await {
         Ok(_) => ready,
-        Err(ManagerError::Tool(ToolRunError::NotFound)) => not_ready(Some(NOT_INSTALLED)),
+        Err(ManagerError::Command(CommandRunError::NotFound)) => not_ready(Some(NOT_INSTALLED)),
         Err(ManagerError::Disabled) => not_ready(Some(TURNED_OFF)),
         Err(_) => not_ready(Some(NOT_SIGNED_IN)),
     }
@@ -624,7 +627,7 @@ fn issue_failure(e: ManagerError) -> NotCreated {
 fn run_failure(making: Making, e: ManagerError) -> NotCreated {
     let at = |code: &str, message: String| failure_at(making.step, code, message);
     let (failure, unconfirmed) = match e {
-        ManagerError::Tool(ToolRunError::Timeout) => (
+        ManagerError::Command(CommandRunError::Timeout) => (
             at(
                 "gh_timeout",
                 format!("gh did not finish within {} seconds", GH_TIMEOUT.as_secs()),
@@ -632,12 +635,16 @@ fn run_failure(making: Making, e: ManagerError) -> NotCreated {
             true,
         ),
         // Ended by a signal.
-        ManagerError::Tool(ToolRunError::Failed { status: None }) => (failed(making, None), true),
+        ManagerError::Command(CommandRunError::Failed { status: None }) => {
+            (failed(making, None), true)
+        }
         // It ran; only its answer did not reach us.
-        ManagerError::Tool(ToolRunError::OutputLost) => (failed(making, None), true),
-        ManagerError::Tool(ToolRunError::Failed { status }) => (failed(making, status), false),
-        ManagerError::Tool(ToolRunError::TooMuchOutput) => (bad_answer(making), true),
-        ManagerError::Tool(ToolRunError::NotFound) => {
+        ManagerError::Command(CommandRunError::OutputLost) => (failed(making, None), true),
+        ManagerError::Command(CommandRunError::Failed { status }) => {
+            (failed(making, status), false)
+        }
+        ManagerError::Command(CommandRunError::TooMuchOutput) => (bad_answer(making), true),
+        ManagerError::Command(CommandRunError::NotFound) => {
             (at("gh_not_ready", not_ready_sentence(NOT_INSTALLED)), false)
         }
         ManagerError::Disabled => (at("gh_not_ready", not_ready_sentence(TURNED_OFF)), false),
@@ -655,9 +662,9 @@ fn run_failure(making: Making, e: ManagerError) -> NotCreated {
 /// A code for a `gh` run that failed, for a log.
 fn run_code(e: &ManagerError) -> &'static str {
     match e {
-        ManagerError::Tool(ToolRunError::Timeout) => "gh_timeout",
-        ManagerError::Tool(ToolRunError::NotFound) | ManagerError::Disabled => "gh_not_ready",
-        ManagerError::Tool(ToolRunError::TooMuchOutput) => "gh_bad_answer",
+        ManagerError::Command(CommandRunError::Timeout) => "gh_timeout",
+        ManagerError::Command(CommandRunError::NotFound) | ManagerError::Disabled => "gh_not_ready",
+        ManagerError::Command(CommandRunError::TooMuchOutput) => "gh_bad_answer",
         _ => "gh_failed",
     }
 }
@@ -716,31 +723,31 @@ mod tests {
         // issue all the same.
         let cases = [
             (
-                ManagerError::Tool(ToolRunError::Failed { status: Some(1) }),
+                ManagerError::Command(CommandRunError::Failed { status: Some(1) }),
                 "gh_failed",
                 "gh could not create the issue (exit status 1)",
                 false,
             ),
             (
-                ManagerError::Tool(ToolRunError::Failed { status: None }),
+                ManagerError::Command(CommandRunError::Failed { status: None }),
                 "gh_failed",
                 "gh could not create the issue (no exit status)",
                 true,
             ),
             (
-                ManagerError::Tool(ToolRunError::Timeout),
+                ManagerError::Command(CommandRunError::Timeout),
                 "gh_timeout",
                 "gh did not finish within 60 seconds",
                 true,
             ),
             (
-                ManagerError::Tool(ToolRunError::TooMuchOutput),
+                ManagerError::Command(CommandRunError::TooMuchOutput),
                 "gh_bad_answer",
                 "gh did not print the issue's address",
                 true,
             ),
             (
-                ManagerError::Tool(ToolRunError::NotFound),
+                ManagerError::Command(CommandRunError::NotFound),
                 "gh_not_ready",
                 "GitHub CLI (gh) is not installed",
                 false,
@@ -752,14 +759,14 @@ mod tests {
                 false,
             ),
             (
-                ManagerError::Tool(ToolRunError::NotStarted),
+                ManagerError::Command(CommandRunError::NotStarted),
                 "gh_failed",
                 "gh could not create the issue (no exit status)",
                 false,
             ),
             // gh ran, and may have made the issue before its answer was lost.
             (
-                ManagerError::Tool(ToolRunError::OutputLost),
+                ManagerError::Command(CommandRunError::OutputLost),
                 "gh_failed",
                 "gh could not create the issue (no exit status)",
                 true,
@@ -844,19 +851,19 @@ mod tests {
     fn pull_request_failures_are_fixed_sentences() {
         let cases = [
             (
-                ManagerError::Tool(ToolRunError::Failed { status: Some(1) }),
+                ManagerError::Command(CommandRunError::Failed { status: Some(1) }),
                 "gh_failed",
                 "gh could not open the pull request (exit status 1)",
                 false,
             ),
             (
-                ManagerError::Tool(ToolRunError::Timeout),
+                ManagerError::Command(CommandRunError::Timeout),
                 "gh_timeout",
                 "gh did not finish within 60 seconds",
                 true,
             ),
             (
-                ManagerError::Tool(ToolRunError::TooMuchOutput),
+                ManagerError::Command(CommandRunError::TooMuchOutput),
                 "gh_bad_answer",
                 "gh did not print the pull request's address",
                 true,

@@ -53,7 +53,7 @@ use smithagents_core::plugin::PluginState;
 use smithagents_core::VERSION;
 
 use common::{
-    claude_fixture, daemon_bin, fake_claude, fake_tools, git, github_repo_with_local_origin,
+    claude_fixture, daemon_bin, fake_claude, fake_commands, git, github_repo_with_local_origin,
     TestHome, GITHUB_REMOTE,
 };
 
@@ -148,7 +148,7 @@ struct Fx {
 async fn start(pass1: &Value, gh_controls: &[(&str, &str)]) -> Fx {
     let home = TestHome::new();
     let scratch = home.scratch().to_owned();
-    let (bin, gh_dir) = fake_tools(&scratch);
+    let (bin, gh_dir) = fake_commands(&scratch);
     for (file, text) in gh_controls {
         fs::write(gh_dir.join(file), text).unwrap();
     }
@@ -202,7 +202,7 @@ fn lead_path_with(bin: &Path) -> OsString {
     std::env::join_paths(dirs).unwrap()
 }
 
-/// The daemon finds the fakes before any real tool: `bin` is the first
+/// The daemon finds the fakes before any real command: `bin` is the first
 /// directory of `path`, and holds the fake `gh` and `agent-browser` as files
 /// the daemon trusts (this user's, mode 0755, in a directory only this user
 /// can write) and runs.

@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use chrono::{DateTime, TimeZone, Utc};
-use common::feedback::{multipart, png, request_json, FakeTools};
+use common::feedback::{multipart, png, request_json, FakeCommands};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use smithagents_core::agent::{Agent, Repo};
@@ -101,7 +101,7 @@ struct Fx {
     tmp: TempDir,
     state: AppState,
     harness: FakeHarness,
-    fake: FakeTools,
+    fake: FakeCommands,
     /// Minutes the service clock is past [`now`].
     minutes: Arc<AtomicI64>,
 }
@@ -171,14 +171,14 @@ async fn fixture_with(opts: Opts) -> Fx {
     if !polish {
         intents = intents.with_polish_runner(Arc::new(NoPolish));
     }
-    let fake = FakeTools::new(&tmp.path().join("fakes"), true, true);
+    let fake = FakeCommands::new(&tmp.path().join("fakes"), true, true);
     let plugins = PluginManager::start(
         store.clone(),
         bus.clone(),
         Arc::new(StaticSecrets(Default::default())),
         embedded_plugins(),
         ManagerConfig {
-            tools: fake.finder(),
+            commands: fake.finder(),
             ..ManagerConfig::default()
         },
     )

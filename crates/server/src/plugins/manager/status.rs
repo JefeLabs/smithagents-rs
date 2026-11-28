@@ -1,8 +1,8 @@
 //! What the API and events say about a plugin.
 
-use smithagents_core::plugin::{MissingTool, PluginState, PluginStatus, ResourceStatus};
+use smithagents_core::plugin::{MissingCommand, PluginState, PluginStatus, ResourceStatus};
 
-use super::{tools, Inner, Live, Managed, Problem, UNREADABLE_STATE};
+use super::{commands, Inner, Live, Managed, Problem, UNREADABLE_STATE};
 use crate::plugins::{settings, Origin};
 
 /// Messages shown to users are at most this long.
@@ -69,13 +69,13 @@ fn clean_state(state: PluginState) -> PluginState {
         PluginState::NeedsSettings { message } => PluginState::NeedsSettings {
             message: clean_message(&message),
         },
-        PluginState::NeedsSetup { tools, message } => PluginState::NeedsSetup {
-            tools: tools
+        PluginState::NeedsSetup { commands, message } => PluginState::NeedsSetup {
+            commands: commands
                 .into_iter()
-                .map(|t| MissingTool {
-                    label: clean_message(&t.label),
-                    reason: clean_message(&t.reason),
-                    ..t
+                .map(|c| MissingCommand {
+                    label: clean_message(&c.label),
+                    reason: clean_message(&c.reason),
+                    ..c
                 })
                 .collect(),
             message: clean_message(&message),
@@ -90,10 +90,10 @@ fn clean_state(state: PluginState) -> PluginState {
 }
 
 /// The plugin's state: unreadable stored state, a load failure, unapproved
-/// tools or a stop first
+/// commands or a stop first
 /// (enabling does not clear them), then disabled, then invalid settings, then
 /// a problem a run met. A plugin without resources never runs: see
-/// [`status`] for its tools.
+/// [`status`] for its commands.
 fn raw_state(plugin: &Managed, live: &Live) -> PluginState {
     if plugin.is_unreadable() {
         return PluginState::LoadFailed {
@@ -105,10 +105,10 @@ fn raw_state(plugin: &Managed, live: &Live) -> PluginState {
             message: message.clone(),
         };
     }
-    if plugin.unapproved_tools {
+    if plugin.unapproved_commands {
         return PluginState::NeedsSetup {
-            tools: tools::unapproved(&plugin.manifest),
-            message: tools::UNAPPROVED.to_string(),
+            commands: commands::unapproved(&plugin.manifest),
+            message: commands::UNAPPROVED.to_string(),
         };
     }
     if let Some(Problem::Failed { message }) = &live.problem {
@@ -133,8 +133,8 @@ fn raw_state(plugin: &Managed, live: &Live) -> PluginState {
         Some(Problem::NeedsSettings { message }) => PluginState::NeedsSettings {
             message: message.clone(),
         },
-        Some(Problem::NeedsSetup { tools, message }) => PluginState::NeedsSetup {
-            tools: tools.clone(),
+        Some(Problem::NeedsSetup { commands, message }) => PluginState::NeedsSetup {
+            commands: commands.clone(),
             message: message.clone(),
         },
         Some(Problem::Failed { message }) => PluginState::Failed {
@@ -143,9 +143,9 @@ fn raw_state(plugin: &Managed, live: &Live) -> PluginState {
     }
 }
 
-/// The plugin's status. A plugin with resources checks its tools before a
+/// The plugin's status. A plugin with resources checks its commands before a
 /// run, and its state says what the last run found. One without resources
-/// never runs, so when it would otherwise be ready, its tools are checked
+/// never runs, so when it would otherwise be ready, its commands are checked
 /// here (a check is trusted for 60 s): a missing one makes it `NeedsSetup`,
 /// which is advice and holds nothing back.
 pub(super) async fn status(inner: &Inner, plugin: &Managed) -> PluginStatus {
@@ -167,11 +167,11 @@ pub(super) async fn status(inner: &Inner, plugin: &Managed) -> PluginStatus {
     };
     let manifest = &plugin.manifest;
     if manifest.resources.is_empty() && state == PluginState::Ready {
-        let missing = tools::missing_tools(inner, plugin).await;
+        let missing = commands::missing_commands(inner, plugin).await;
         if !missing.is_empty() {
             state = PluginState::NeedsSetup {
-                message: tools::setup_message(&missing),
-                tools: missing,
+                message: commands::setup_message(&missing),
+                commands: missing,
             };
         }
     }

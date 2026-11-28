@@ -210,7 +210,7 @@ pub const GITHUB_REMOTE: &str = "https://github.com/smithagents-test-invalid/wid
 /// `<scratch>/bin/{gh,agent-browser}` (mode 0755, in a directory of mode
 /// 0755), and the fake `gh`'s control directory `<scratch>/gh` (what
 /// `FAKE_GH_DIR` names: its logs and control files). Returns both.
-pub fn fake_tools(scratch: &Path) -> (PathBuf, PathBuf) {
+pub fn fake_commands(scratch: &Path) -> (PathBuf, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
 
     let (bin, dir) = (scratch.join("bin"), scratch.join("gh"));

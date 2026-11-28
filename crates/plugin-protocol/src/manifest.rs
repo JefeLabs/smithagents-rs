@@ -99,7 +99,8 @@ fn is_plain_name(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-' || *c == b'_')
 }
 
-/// An installer's name in a tool's `install` table, such as `mise` or `brew`.
+/// An installer's name in a command's `install` table, such as `mise` or
+/// `brew`.
 fn is_installer(s: &str) -> bool {
     s.len() <= 32 && is_plain_name(s)
 }
@@ -151,11 +152,11 @@ pub struct SecretDecl {
     /// after [`Manifest::parse`] it is never empty.
     #[serde(default)]
     pub hosts: Vec<String>,
-    /// A declared tool that prints the value, used when neither
+    /// A declared command that prints the value, used when neither
     /// `secrets.toml` nor the environment provides one. Honoured only for
-    /// built-in plugins; the daemon runs the tool, never the plugin.
+    /// built-in plugins; the daemon runs the command, never the plugin.
     #[serde(default)]
-    pub from_tool: Option<ToolSource>,
+    pub from_command: Option<CommandSource>,
 }
 
 impl SecretDecl {
@@ -165,14 +166,14 @@ impl SecretDecl {
     }
 }
 
-/// `<tool> <args>`, run by the daemon without a shell; the first line it
+/// `<command> <args>`, run by the daemon without a shell; the first line it
 /// prints is the secret.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
-pub struct ToolSource {
-    /// The `name` of one of the manifest's `[[tools]]`.
-    pub tool: String,
+pub struct CommandSource {
+    /// The `name` of one of the manifest's `[[commands]]`.
+    pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
 }
@@ -182,14 +183,14 @@ pub struct ToolSource {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
-pub struct ToolDecl {
+pub struct CommandDecl {
     /// The executable's name, never a path: `^[a-z][a-z0-9_-]{0,31}$`.
     pub name: String,
     pub label: String,
     /// Compared with the first version `<name> --version` prints.
     #[serde(default)]
     pub min_version: Option<semver::Version>,
-    /// An `https` page that explains how to install the tool; after
+    /// An `https` page that explains how to install the command; after
     /// [`Manifest::parse`], in its normal URL form.
     #[serde(default)]
     pub install_url: Option<String>,
@@ -199,7 +200,7 @@ pub struct ToolDecl {
     pub install: BTreeMap<String, String>,
 }
 
-impl ToolDecl {
+impl CommandDecl {
     /// `^[a-z][a-z0-9_-]{0,31}$`: a bare executable name, which can never
     /// name a path.
     pub fn is_valid_name(name: &str) -> bool {
@@ -313,7 +314,7 @@ pub struct Manifest {
     #[serde(default)]
     pub hosts: Vec<String>,
     #[serde(default)]
-    pub tools: Vec<ToolDecl>,
+    pub commands: Vec<CommandDecl>,
     #[serde(default)]
     pub secrets: Vec<SecretDecl>,
     #[serde(default)]
@@ -369,20 +370,20 @@ pub enum ManifestError {
     BadInterval { kind: String, secs: u32 },
     #[error("setting {0:?}: default does not match its kind")]
     BadDefault(String),
-    #[error("tool name {0:?}: use a lower-case letter, then up to 31 lower-case letters, digits, '-' or '_'")]
-    BadToolName(String),
-    #[error("duplicate tool name {0:?}")]
-    DuplicateTool(String),
-    /// Names the tool only: the refused entry is file text.
+    #[error("command name {0:?}: use a lower-case letter, then up to 31 lower-case letters, digits, '-' or '_'")]
+    BadCommandName(String),
+    #[error("duplicate command name {0:?}")]
+    DuplicateCommand(String),
+    /// Names the command only: the refused entry is file text.
     #[error(
-        "tool {0:?}: an install entry is not a lower-case installer name with a plain package name"
+        "command {0:?}: an install entry is not a lower-case installer name with a plain package name"
     )]
     BadInstall(String),
-    /// Names the tool only: the refused address is file text.
-    #[error("tool {0:?}: install_url must be an https address of at most 2048 bytes")]
+    /// Names the command only: the refused address is file text.
+    #[error("command {0:?}: install_url must be an https address of at most 2048 bytes")]
     BadInstallUrl(String),
-    #[error("secret {key:?}: from_tool names {tool:?}, which is not one of the manifest's tools")]
-    UnknownTool { key: String, tool: String },
+    #[error("secret {key:?}: from_command names {command:?}, which is not one of the manifest's commands")]
+    UnknownCommand { key: String, command: String },
     /// Names the field only (with keys already checked): the refused text is
     /// file text.
     #[error("{field} must be 1 to {max} characters with no control characters")]
@@ -422,12 +423,12 @@ impl ManifestError {
                 "a resource interval is outside 60 to 86400 seconds"
             }
             ManifestError::BadDefault(_) => "a setting default does not match its kind",
-            ManifestError::BadToolName(_) => "a tool name is not a plain executable name",
-            ManifestError::DuplicateTool(_) => "a tool is declared twice",
-            ManifestError::BadInstall(_) => "a tool's install entry is not valid",
-            ManifestError::BadInstallUrl(_) => "a tool's install_url is not an https address",
-            ManifestError::UnknownTool { .. } => {
-                "a secret names a tool the plugin does not declare"
+            ManifestError::BadCommandName(_) => "a command name is not a plain executable name",
+            ManifestError::DuplicateCommand(_) => "a command is declared twice",
+            ManifestError::BadInstall(_) => "a command's install entry is not valid",
+            ManifestError::BadInstallUrl(_) => "a command's install_url is not an https address",
+            ManifestError::UnknownCommand { .. } => {
+                "a secret names a command the plugin does not declare"
             }
             ManifestError::BadText { .. } => {
                 "a name, label or help text is empty, too long or holds control characters"
@@ -489,7 +490,7 @@ impl Manifest {
     /// line, never the text: a manifest can hold what should not be shown),
     /// and one variant per rule the manifest breaks: a contract version this
     /// build does not load, a missing or unsafe entry file name, a host,
-    /// key, kind or tool name that is not valid, a duplicate, an interval
+    /// key, kind or command name that is not valid, a duplicate, an interval
     /// outside 60 to 86400 seconds, a default that does not match its kind.
     pub fn parse(toml_text: &str) -> Result<Manifest, ManifestError> {
         let mut m: Manifest = toml::from_str(toml_text).map_err(|e| ManifestError::Toml {
@@ -526,29 +527,27 @@ impl Manifest {
             .collect::<Result<_, _>>()?;
 
         let mut seen = HashSet::new();
-        for t in m.tools.iter_mut() {
-            if !ToolDecl::is_valid_name(&t.name) {
-                return Err(ManifestError::BadToolName(t.name.clone()));
+        for c in m.commands.iter_mut() {
+            if !CommandDecl::is_valid_name(&c.name) {
+                return Err(ManifestError::BadCommandName(c.name.clone()));
             }
-            if !seen.insert(t.name.clone()) {
-                return Err(ManifestError::DuplicateTool(t.name.clone()));
+            if !seen.insert(c.name.clone()) {
+                return Err(ManifestError::DuplicateCommand(c.name.clone()));
             }
-            check_text(&t.label, MAX_LABEL_CHARS, || {
-                format!("tool {:?} label", t.name)
+            check_text(&c.label, MAX_LABEL_CHARS, || {
+                format!("command {:?} label", c.name)
             })?;
             // Every entry, not only `mise`: a hint may be shown as a command
             // for the user to copy.
-            if !t
-                .install
-                .iter()
-                .all(|(installer, spec)| is_installer(installer) && ToolDecl::is_valid_spec(spec))
-            {
-                return Err(ManifestError::BadInstall(t.name.clone()));
+            if !c.install.iter().all(|(installer, spec)| {
+                is_installer(installer) && CommandDecl::is_valid_spec(spec)
+            }) {
+                return Err(ManifestError::BadInstall(c.name.clone()));
             }
-            if let Some(raw) = &t.install_url {
+            if let Some(raw) = &c.install_url {
                 let normal =
-                    install_url(raw).ok_or_else(|| ManifestError::BadInstallUrl(t.name.clone()))?;
-                t.install_url = Some(normal);
+                    install_url(raw).ok_or_else(|| ManifestError::BadInstallUrl(c.name.clone()))?;
+                c.install_url = Some(normal);
             }
         }
 
@@ -566,11 +565,11 @@ impl Manifest {
             if let Some(help) = &s.help {
                 check_text(help, MAX_HELP_CHARS, || format!("secret {:?} help", s.key))?;
             }
-            if let Some(source) = &s.from_tool {
-                if !m.tools.iter().any(|t| t.name == source.tool) {
-                    return Err(ManifestError::UnknownTool {
+            if let Some(source) = &s.from_command {
+                if !m.commands.iter().any(|c| c.name == source.command) {
+                    return Err(ManifestError::UnknownCommand {
                         key: s.key.clone(),
-                        tool: source.tool.clone(),
+                        command: source.command.clone(),
                     });
                 }
             }

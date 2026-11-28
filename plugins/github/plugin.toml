@@ -8,7 +8,7 @@ hosts = ["api.github.com"]
 
 # Sign-in only: the daemon asks `gh auth token` for the token when nothing
 # else provides one. All data comes over HTTPS through the host.
-[[tools]]
+[[commands]]
 name = "gh"
 label = "GitHub CLI"
 install_url = "https://cli.github.com"
@@ -18,7 +18,7 @@ install = { mise = "gh", brew = "gh" }
 key = "token"
 label = "GitHub sign-in"
 help = "Run: gh auth login"
-from_tool = { tool = "gh", args = ["auth", "token"] }
+from_command = { command = "gh", args = ["auth", "token"] }
 
 [[settings]]
 key = "repositories"

@@ -136,14 +136,14 @@ async fn a_client_lists_enables_syncs_and_reads_a_wasm_plugin() {
             .await
             .unwrap_err();
         not_found("sync of resource", odd, err);
-        let err = client.install_plugin_tool(odd, "gh").await.unwrap_err();
+        let err = client.install_plugin_command(odd, "gh").await.unwrap_err();
         not_found("install for", odd, err);
     }
-    // An installed plugin's tools are never installed, whatever the name (an
+    // An installed plugin's commands are never installed, whatever the name (an
     // encoded `/` stays in the name); `.` and `..` reach no route.
     for name in ["gh", "a/b"] {
         let refused = client
-            .install_plugin_tool("fixture-wasm", name)
+            .install_plugin_command("fixture-wasm", name)
             .await
             .unwrap_err();
         assert!(
@@ -153,7 +153,7 @@ async fn a_client_lists_enables_syncs_and_reads_a_wasm_plugin() {
     }
     for odd in ["..", "."] {
         let err = client
-            .install_plugin_tool("fixture-wasm", odd)
+            .install_plugin_command("fixture-wasm", odd)
             .await
             .unwrap_err();
         assert!(

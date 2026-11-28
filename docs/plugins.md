@@ -108,7 +108,7 @@ host = "dylib"                # "dylib" or "wasm"; "process" and "in-process" ar
 entry = "libsmithagents_plugin_github_dylib.dylib"   # a plain file name, no path
 hosts = ["api.github.com"]    # the only hosts the plugin may call
 
-[[tools]]                     # command-line programs the daemon runs (built-in plugins only)
+[[commands]]                  # command-line programs the daemon runs (built-in plugins only)
 name = "gh"
 label = "GitHub CLI"
 min_version = "2.40.0"        # optional
@@ -120,7 +120,7 @@ key = "token"
 label = "GitHub sign-in"
 help = "Run: gh auth login"   # optional
 hosts = ["api.github.com"]    # optional when the manifest has exactly one host
-from_tool = { tool = "gh", args = ["auth", "token"] }   # optional, built-in plugins only
+from_command = { command = "gh", args = ["auth", "token"] }   # optional, built-in plugins only
 
 [[settings]]
 key = "repositories"
@@ -143,13 +143,13 @@ daemon lists the directory as not loadable):
 | plugin id | `^[a-z][a-z0-9-]{1,31}$`, no `--`, no trailing `-` |
 | secret key | `^[a-z][a-z0-9-]{0,63}$`, no `--`, no trailing `-` |
 | setting key, resource kind | `^[a-z][a-z0-9_-]{0,63}$` |
-| tool name | `^[a-z][a-z0-9_-]{0,31}$`, a bare executable name, never a path |
+| command name | `^[a-z][a-z0-9_-]{0,31}$`, a bare executable name, never a path |
 | host | a plain DNS name in lower case: at least two labels of `[a-z0-9-]`, none starting or ending in `-`, the last starting with a letter, at most 253 characters. No IP literal in any spelling, no `localhost`, no wildcard, no port |
 | `entry` | a plain file name: no `/`, no `\`, no `..` |
 | `install_url` | `https`, at most 2048 bytes |
-| duplicates | a secret key, setting key, resource kind or tool name may appear once |
+| duplicates | a secret key, setting key, resource kind or command name may appear once |
 | `name`, every `label`, a secret's `help` | not blank, at most 128 characters (`help` 512), no control characters, line or paragraph separators or bidi marks |
-| `from_tool.tool` | must name one of the manifest's `[[tools]]` |
+| `from_command.command` | must name one of the manifest's `[[commands]]` |
 | a secret's `hosts` | each must be one of the manifest's `hosts`; may be left out only when the manifest has exactly one host |
 
 The id and the secret key rules are chosen so that the environment variable
@@ -215,12 +215,12 @@ looks for a value in this order:
    file is resolved only from its entry. **An entry is authoritative even when
    it resolves to nothing**: an empty variable or a command that prints
    nothing leaves the secret missing; the daemon does not fall through to the
-   variable below or to a tool.
+   variable below or to the secret's `from_command`.
 2. The environment variable `SMITHAGENTS_SECRET_<PLUGIN>__<KEY>`: upper case,
    `-` written as `_`, and a **double** underscore between the plugin and the
    key. For plugin `fixture-dylib` and key `api-key`:
    `SMITHAGENTS_SECRET_FIXTURE_DYLIB__API_KEY`.
-3. For a built-in plugin, the secret's `from_tool`, if it has one (see
+3. For a built-in plugin, the secret's `from_command`, if it has one (see
    [command-line tools](#command-line-tools)).
 
 `secrets.toml` must not be writable by group or others (the daemon refuses
@@ -258,13 +258,13 @@ own API token is held to the same rule.
 ## Command-line tools
 
 A built-in plugin may depend on a command-line program, declared with
-`[[tools]]`. The daemon, never the plugin, runs it. GitHub uses `gh` only to
-sign in: its `token` secret has `from_tool = { tool = "gh", args = ["auth",
-"token"] }`, so when no `secrets.toml` entry or environment variable gives a
-token, the daemon runs `gh auth token`. All GitHub data comes over HTTPS
-through the host.
+`[[commands]]`. The daemon, never the plugin, runs it. GitHub uses `gh` only
+to sign in: its `token` secret has `from_command = { command = "gh", args =
+["auth", "token"] }`, so when no `secrets.toml` entry or environment variable
+gives a token, the daemon runs `gh auth token`. All GitHub data comes over
+HTTPS through the host.
 
-- **Lookup.** A tool is found by its bare name in a fixed list of absolute
+- **Lookup.** A command is found by its bare name in a fixed list of absolute
   directories, never through a shell and never relative to the working
   directory: `PATH`, mise's shims directory (`MISE_DATA_DIR`, else
   `$XDG_DATA_HOME/mise`, else `~/.local/share/mise`, then `shims`),
@@ -272,44 +272,46 @@ through the host.
   only if it is a regular executable file owned by root or the current user
   and not writable by its group or by others. Symbolic links are followed (a
   Homebrew or mise command is a link); their target must pass.
-- **Version.** With `min_version`, the daemon runs `<tool> --version` and
+- **Version.** With `min_version`, the daemon runs `<command> --version` and
   compares the first version in the first line. Without `min_version` the
-  tool is not run to check it.
-- **State.** When a tool is missing or too old, the plugin's state is
-  `needs_setup`, naming the tool, why, its `install_url` and `install` hints.
-  Nothing runs until it is fixed. A manual sync checks again.
+  command is not run to check it.
+- **State.** When a command is missing or too old, the plugin's state is
+  `needs_setup`, naming the command, why, its `install_url` and `install`
+  hints. Nothing runs until it is fixed. A manual sync checks again.
 - **Installing.** Nothing is installed on its own. On an explicit request,
-  `POST /v1/plugins/{id}/tools/{name}/install` runs `mise use --global <spec>`
-  for the tool's `install.mise` entry (this installs the tool and adds it to
-  the user's global mise configuration, so it is on the user's `PATH` as
-  well). mise is never installed by the daemon; if it is missing the answer is
-  `mise_missing` with the page to install it from. One install runs at a time,
-  for at most 10 minutes. Only built-in plugins' tools can be installed.
-- **Environment.** Tool and command processes run with stdin closed and
-  stderr discarded, in a process group of their own that is killed on timeout
-  or when the output is too long, and with every `SMITHAGENTS_*` variable
-  removed from their environment (plugin secrets among them).
-- **Installed plugins.** `[[tools]]` and `from_tool` are honoured for
-  built-in plugins only. An installed plugin that declares a tool shows
-  `needs_setup`, because approving a third party's tools is not built yet.
+  `POST /v1/plugins/{id}/commands/{name}/install` runs `mise use --global
+  <spec>` for the command's `install.mise` entry (this installs the command
+  and adds it to the user's global mise configuration, so it is on the user's
+  `PATH` as well). mise is never installed by the daemon; if it is missing the
+  answer is `mise_missing` with the page to install it from. One install runs
+  at a time, for at most 10 minutes. Only built-in plugins' commands can be
+  installed.
+- **Environment.** Declared commands and `secrets.toml` commands run with
+  stdin closed and stderr discarded, in a process group of their own that is
+  killed on timeout or when the output is too long, and with every
+  `SMITHAGENTS_*` variable removed from their environment (plugin secrets
+  among them).
+- **Installed plugins.** `[[commands]]` and `from_command` are honoured for
+  built-in plugins only. An installed plugin that declares a command shows
+  `needs_setup`, because approving a third party's commands is not built yet.
 
-**Tools the daemon's own code runs.** A built-in plugin whose behaviour is
+**Commands the daemon's own code runs.** A built-in plugin whose behaviour is
 daemon code (today the [feedback plugin](#the-feedback-plugin)) has its
-tools run through the plugin manager (`run_tool`): only a tool that this
-built-in plugin's own manifest declares, with the given arguments, in a given
-directory (absolute; a relative one is refused), under the same rules as
-every tool above (lookup, no shell, stdin closed, stderr discarded, no
+commands run through the plugin manager (`run_command`): only a command that
+this built-in plugin's own manifest declares, with the given arguments, in a
+given directory (absolute; a relative one is refused), under the same rules as
+every command above (lookup, no shell, stdin closed, stderr discarded, no
 `SMITHAGENTS_*` variable, a timeout, at most 64 KiB of output, the first line
 returned). While the plugin is disabled, failed, or the daemon is stopping,
-its tools are refused and nothing runs; the feedback tool reports them as
-"turned off or not running". A run that fails carries nothing the tool
-printed: through the API it is `tool_failed` (502) with a fixed sentence
-such as "the tool failed (exit status 1)".
+its commands are refused and nothing runs; the feedback tool reports them as
+"turned off or not running". A run that fails carries nothing the command
+printed: through the API it is `command_failed` (502) with a fixed sentence
+such as "the command failed (exit status 1)".
 
-**A plugin without resources** never runs, so nothing checks its tools
-before a run. Its tools are checked when its status is read instead (a check
-is trusted for 60 seconds): a missing or too old one makes its state
-`needs_setup`, naming the tool, with the install hints. For such a plugin
+**A plugin without resources** never runs, so nothing checks its commands
+before a run. Its commands are checked when its status is read instead (a
+check is trusted for 60 seconds): a missing or too old one makes its state
+`needs_setup`, naming the command, with the install hints. For such a plugin
 this is advice and holds nothing back.
 
 ## Host modes and discovery
@@ -413,31 +415,31 @@ header `Authorization: Bearer <daemon token>`. Errors are JSON:
 | `PUT /v1/plugins/{id}/settings` | Replaces the settings (a JSON object, at most 64 KiB, checked against the manifest). |
 | `POST /v1/plugins/{id}/resources/{kind}/sync` | Queues a run of one resource now. |
 | `GET /v1/plugins/{id}/resources/{kind}/items?limit=&after=&q=` | One page of stored items (`limit` 1 to 200, default 50; `after` is the previous page's `next`; `q`, at most 256 characters, keeps the items whose title contains it: titles only, not `fields`). |
-| `POST /v1/plugins/{id}/tools/{name}/install` | Installs a built-in plugin's tool with mise (see above). |
+| `POST /v1/plugins/{id}/commands/{name}/install` | Installs a built-in plugin's command with mise (see above). |
 
 A plugin's status carries `id`, `name`, `version`, `host`, `builtin`,
 `enabled`, `state`, `hosts`, `secrets` (keys only), `settings` (fields) and
 `resources` (each with `item_count`, `last_run_at`, `last_ok_at`,
 `next_due_at`, `last_error`, `syncing`). `state` is an object with a `kind`:
 `disabled`, `ready`, `needs_auth` (names the missing secrets), `needs_settings`
-(a required setting is missing or invalid), `needs_setup` (a tool is missing or
-too old), `failed`, or `load_failed`. Messages in states and errors are
+(a required setting is missing or invalid), `needs_setup` (a command is missing
+or too old), `failed`, or `load_failed`. Messages in states and errors are
 cleaned of control characters and cut to 1 KiB.
 
 Error codes: `unauthorized` (401, missing or wrong token);
-`plugin_not_found`, `resource_not_found`, `tool_not_found` (404);
+`plugin_not_found`, `resource_not_found`, `command_not_found` (404);
 `invalid_settings` (400, settings the manifest refuses), `bad_cursor` (400,
 malformed `after`), `payload_too_large` (settings body over the limit),
-`no_installer` (400, the tool has no mise package); `not_allowed` (403,
-installing the tool of an installed plugin); `plugin_disabled` (409, a sync
-of a disabled plugin, including one whose stored state could not be read),
+`no_installer` (400, the command has no mise package); `not_allowed` (403,
+installing the command of an installed plugin); `plugin_disabled` (409, a
+sync of a disabled plugin, including one whose stored state could not be read),
 `sync_in_progress` (409, that resource is syncing
 now), `plugin_not_ready` (409, a sync of an enabled plugin that cannot run
-now: settings missing or invalid, `failed`, `load_failed`, or tools that need
-approval; the message says why), `install_in_progress` (409),
+now: settings missing or invalid, `failed`, `load_failed`, or commands that
+need approval; the message says why), `install_in_progress` (409),
 `mise_missing` (409); `install_failed` (502, mise failed or timed out);
-`tool_failed` (502, a command-line tool the daemon ran for a built-in plugin
-failed; a fixed sentence with an exit status at most); `internal` (500).
+`command_failed` (502, a command-line program the daemon ran for a built-in
+plugin failed; a fixed sentence with an exit status at most); `internal` (500).
 
 Events on `/v1/events` include `plugin_updated` (a status changed) and
 `resource_synced` (a run stored items: plugin, resource, counts).
@@ -477,8 +479,8 @@ Details that matter when something looks off:
   `SMITHAGENTS_SECRET_GITHUB__TOKEN`, the daemon runs `gh auth token` for the
   token. `gh` is used for sign-in only; the plugin makes no call through it. If
   `gh` is not installed the plugin shows `needs_setup` with the install hints,
-  and `POST /v1/plugins/github/tools/gh/install` installs it with mise on request. To
-  keep the token out of the `gh` store, use `secrets.toml` as shown in
+  and `POST /v1/plugins/github/commands/gh/install` installs it with mise on
+  request. To keep the token out of the `gh` store, use `secrets.toml` as shown in
   [secrets](#secrets) or the environment variable instead.
 - On a fresh home with no `repositories` setting, `github` is listed as a
   built-in and enabled, with state `needs_settings`. Nothing runs and nothing is
@@ -490,7 +492,7 @@ Details that matter when something looks off:
 [`docs/feedback.md`](feedback.md)). Its manifest is embedded in the daemon
 binary (host mode `in-process`); it is listed with `builtin: true`, starts
 enabled, and no plugin directory can take its id. It syncs nothing: it has no
-resources, hosts, secrets or settings, only two tools:
+resources, hosts, secrets or settings, only two commands:
 
 ```toml
 id = "feedback"
@@ -499,19 +501,19 @@ version = "0.1.0"
 contract = 1
 host = "in-process"
 
-[[tools]]
+[[commands]]
 name = "gh"
 label = "GitHub CLI"
 install_url = "https://cli.github.com"
 install = { mise = "gh", brew = "gh" }
 
-[[tools]]
+[[commands]]
 name = "agent-browser"
 label = "agent-browser"
 install = { mise = "npm:agent-browser" }
 ```
 
-- **`gh`** is the only tool the daemon runs for it: `gh auth status
+- **`gh`** is the only command the daemon runs for it: `gh auth status
   --hostname=github.com` (signed in?), `gh repo view` (is the repository
   public?), `gh label list`, `gh issue list` and `gh issue create` for "A
   GitHub issue", and `gh pr list` and `gh pr create --draft` for "Open pull
@@ -524,12 +526,12 @@ install = { mise = "npm:agent-browser" }
   (`--author=@me`).
 - **`agent-browser`** is only looked up: "Demo video" is offered while it is
   installed, and the idea intent's agent runs it.
-- **State.** `ready`, or `needs_setup` naming a missing tool. This is advice
+- **State.** `ready`, or `needs_setup` naming a missing command. This is advice
   (see [a plugin without resources](#command-line-tools)): capture, files and
-  the intent path work without either tool, and only the choices that need
-  one are unavailable. `POST /v1/plugins/feedback/tools/gh/install` and
-  `.../tools/agent-browser/install` install them with mise.
-- **Turned off** (`POST /v1/plugins/feedback/disable`), both tools are
+  the intent path work without either command, and only the choices that need
+  one are unavailable. `POST /v1/plugins/feedback/commands/gh/install` and
+  `.../commands/agent-browser/install` install them with mise.
+- **Turned off** (`POST /v1/plugins/feedback/disable`), both commands are
   refused; the app says "The feedback plugin is turned off or not running."
   and the intent path still works.
 - **What it pushes.** Nothing, except for an issue submission (`send_as:
@@ -607,8 +609,8 @@ message is a fixed sentence, never something git or `gh` printed):
   that its folder is still a git repository.": its folder is gone or no
   longer a git repository; whatever the submission is sent as),
   `default_branch_missing`, `git_identity_missing`, `no_free_name`,
-  `name_taken`, `folder_blocked`, `branch_blocked`, `tool_missing` (Demo video
-  without `agent-browser`); for an issue `no_github_remote`, `gh_not_ready`,
+  `name_taken`, `folder_blocked`, `branch_blocked`, `command_missing` (Demo
+  video without `agent-browser`); for an issue `no_github_remote`, `gh_not_ready`,
   `unpushed_commits` and `public_not_acknowledged`; for a plain intent to a
   repository whose `origin` is on GitHub `public_not_acknowledged`; for an
   idea package to one, `unpushed_commits` once the repository has been
@@ -809,20 +811,20 @@ object, or a bad `url` is refused as a whole and the run fails.
 Be aware before relying on these; they do not exist today.
 
 - Views for plugin data and a settings or sign-in screen in the app. Today a
-  plugin is configured, and a built-in plugin's tools are installed, through
-  the API (or `curl`) and `secrets.toml`; the manifest has no `views`.
+  plugin is configured, and a built-in plugin's commands are installed,
+  through the API (or `curl`) and `secrets.toml`; the manifest has no `views`.
 - Writes: proposals, approval, conflict detection and audit. During a sync a
   plugin can only read, and `POST` and friends are refused.
 - The Keeper as a secrets source (only `secrets.toml`, the environment and
-  `from_tool` exist).
+  `from_command` exist).
 - Action prompts.
 - A log tail or streaming resource kind.
 - The `process` host mode.
 - Signing: built-in libraries are not signed or notarized with our Team ID,
   and wasm plugins carry no publisher signature.
 - A marketplace and its permission prompt.
-- Approval of a third-party plugin's command-line tools: an installed plugin
-  that declares `[[tools]]` stays in `needs_setup`.
+- Approval of a third-party plugin's command-line programs: an installed
+  plugin that declares `[[commands]]` stays in `needs_setup`.
 - GitHub Enterprise hosts and webhook-driven freshness.
 - Deleting by scope: the issues and pull requests of a repository removed
   from GitHub's settings stay stored until the host can delete a scope of

@@ -1,4 +1,4 @@
-//! One run of one resource: check the settings, tools and secrets, fetch
+//! One run of one resource: check the settings, commands and secrets, fetch
 //! pages until the plugin is done or the page budget is spent, then record
 //! the outcome.
 
@@ -15,7 +15,7 @@ use smithagents_plugin_host::{CallError, CallPurpose};
 use smithagents_plugin_protocol::{HostMode, PluginError, SyncPage, SyncRequest};
 use tokio::time::Instant;
 
-use super::{clean_message, later, tools, wall_after, Inner, Loaded, Managed, Problem};
+use super::{clean_message, commands, later, wall_after, Inner, Loaded, Managed, Problem};
 use crate::intents::panic_text;
 use crate::plugins::settings;
 
@@ -120,7 +120,7 @@ struct Call<'a> {
 }
 
 /// Checks that the run may call the plugin. Settings that do not validate,
-/// missing or too old tools and missing secrets stop it before any call (the
+/// missing or too old commands and missing secrets stop it before any call (the
 /// plugin would only see a missing secret as an HTTP error).
 async fn ready<'a>(
     inner: &Inner,
@@ -141,14 +141,14 @@ async fn ready<'a>(
     };
     // The status already says NeedsSettings.
     let settings = settings::effective(&plugin.manifest, &stored).ok()?;
-    let missing_tools = tools::missing_tools(inner, plugin).await;
-    if !missing_tools.is_empty() {
-        let message = clean_message(&tools::setup_message(&missing_tools));
+    let missing_commands = commands::missing_commands(inner, plugin).await;
+    if !missing_commands.is_empty() {
+        let message = clean_message(&commands::setup_message(&missing_commands));
         tracing::warn!(plugin = %plugin.id, "{message}");
         let mut live = plugin.live();
         if live.generation == generation {
             live.problem = Some(Problem::NeedsSetup {
-                tools: missing_tools,
+                commands: missing_commands,
                 message,
             });
         }
@@ -156,7 +156,7 @@ async fn ready<'a>(
     }
     let missing = missing_secrets(inner, plugin).await;
     if !missing.is_empty() {
-        let message = clean_message(&tools::auth_message(
+        let message = clean_message(&commands::auth_message(
             inner.secrets.as_ref(),
             plugin,
             &missing,

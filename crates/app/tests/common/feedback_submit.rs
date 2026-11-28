@@ -13,8 +13,8 @@ use futures::FutureExt as _;
 use smithagents_app::link::{FeedbackCommands, IntentAnswer, LinkError};
 use smithagents_client::FeedbackFile;
 use smithagents_core::feedback::{
-    FeedbackOrigin, FeedbackOutcome, FeedbackRequest, FeedbackSettings, FeedbackTarget,
-    FeedbackTargets, IdeaPackage, SubmissionId, ToolReadiness,
+    CommandReadiness, FeedbackOrigin, FeedbackOutcome, FeedbackRequest, FeedbackSettings,
+    FeedbackTarget, FeedbackTargets, IdeaPackage, SubmissionId,
 };
 use smithagents_core::ids::{IntentId, RepoId};
 use smithagents_core::intent::{Intent, IntentState, Phase};
@@ -243,7 +243,7 @@ pub fn targets(
     gh: bool,
     agent_browser: bool,
 ) -> FeedbackTargets {
-    let readiness = |ready: bool| ToolReadiness {
+    let readiness = |ready: bool| CommandReadiness {
         ready,
         reason: (!ready).then(|| "not installed".to_owned()),
     };

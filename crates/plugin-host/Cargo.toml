@@ -29,7 +29,7 @@ wasmtime-wasi.workspace = true
 wasmtime-wasi-io.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-# Tool commands: the effective user (who may own what is run) and killing a
+# Running commands: the effective user (who may own what is run) and killing a
 # command's process group when it times out.
 rustix = { workspace = true, features = ["process"] }
 

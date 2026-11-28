@@ -29,9 +29,8 @@ use smithagents_app::view_models::{
 use smithagents_client::{ClientError, FeedbackFile};
 use smithagents_core::agent::{Repo, SourceControl};
 use smithagents_core::feedback::{
-    AttachmentKind as WireKind, FeedbackAttachment, FeedbackBox, FeedbackFailure, FeedbackKind,
-    FeedbackOutcome, FeedbackStep, FeedbackTarget, IdeaOptions, SendAs, SubmissionId,
-    ToolReadiness,
+    AttachmentKind as WireKind, CommandReadiness, FeedbackAttachment, FeedbackBox, FeedbackFailure,
+    FeedbackKind, FeedbackOutcome, FeedbackStep, FeedbackTarget, IdeaOptions, SendAs, SubmissionId,
 };
 use smithagents_core::ids::RepoId;
 use smithagents_core::intent::{IntentState, Phase};
@@ -76,15 +75,15 @@ fn target(has_github_remote: bool, is_public: Option<bool>) -> FeedbackTarget {
     }
 }
 
-fn ready() -> ToolReadiness {
-    ToolReadiness {
+fn ready() -> CommandReadiness {
+    CommandReadiness {
         ready: true,
         reason: None,
     }
 }
 
-fn not_ready(reason: Option<&str>) -> ToolReadiness {
-    ToolReadiness {
+fn not_ready(reason: Option<&str>) -> CommandReadiness {
+    CommandReadiness {
         ready: false,
         reason: reason.map(str::to_owned),
     }
@@ -122,7 +121,7 @@ fn attachment_phrases() {
 #[test]
 fn the_issue_choice_says_why_it_is_unavailable() {
     let with_remote = target(true, Some(false));
-    let reason = |target: Option<&FeedbackTarget>, gh: &ToolReadiness| {
+    let reason = |target: Option<&FeedbackTarget>, gh: &CommandReadiness| {
         issue_reason(target, gh).map(|reason| reason.into_owned())
     };
     assert_eq!(reason(None, &ready()).as_deref(), Some(NO_REMOTE_REASON));
@@ -573,9 +572,13 @@ fn error_sentences() {
         submit_error_text(&api(409, "issue_unconfirmed", "anything")),
         "GitHub has not confirmed whether the issue was created. Try again in a minute."
     );
-    // The only tool a submission needs is agent-browser, for a demo video.
+    // The only command a submission needs is agent-browser, for a demo video.
     assert_eq!(
-        submit_error_text(&api(409, "tool_missing", "agent-browser is not installed")),
+        submit_error_text(&api(
+            409,
+            "command_missing",
+            "agent-browser is not installed"
+        )),
         DEMO_MISSING_REASON
     );
 }
@@ -827,7 +830,7 @@ fn what_a_failed_send_leaves_under_its_id() {
         (413, "payload_too_large"),
         (409, "no_github_remote"),
         (409, "gh_not_ready"),
-        (409, "tool_missing"),
+        (409, "command_missing"),
         (409, "default_branch_missing"),
         (409, "git_identity_missing"),
         (409, "no_free_name"),

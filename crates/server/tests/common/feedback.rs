@@ -1,7 +1,7 @@
 //! Fake `gh` and `agent-browser` for the feedback tests: the scripts in
 //! `tests/bin`, copied into a test's own directory, which is the only place a
-//! [`ToolFinder`] from [`FakeTools::finder`] looks. Nothing installed on the
-//! machine is found or run. Also the pieces of a feedback upload: multipart
+//! [`CommandFinder`] from [`FakeCommands::finder`] looks. Nothing installed on
+//! the machine is found or run. Also the pieces of a feedback upload: multipart
 //! bodies, file contents and the request part.
 
 use std::fs;
@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 use smithagents_core::ids::{RepoId, SubmissionId};
-use smithagents_plugin_host::ToolFinder;
+use smithagents_plugin_host::CommandFinder;
 
 /// The boundary of every body [`multipart`] makes; no file the tests send
 /// holds it.
@@ -102,12 +102,12 @@ const FAKE_AGENT_BROWSER: &str =
 /// One test's fakes. `bin` holds `gh` and/or `agent-browser`; `dir` is the
 /// fake `gh`'s control directory (what `FAKE_GH_DIR` names; the fake falls
 /// back to `<bin>/../gh`, which is `dir`, when the variable is unset).
-pub struct FakeTools {
+pub struct FakeCommands {
     pub bin: PathBuf,
     pub dir: PathBuf,
 }
 
-impl FakeTools {
+impl FakeCommands {
     /// Copies the chosen fakes into `<root>/bin` (mode 0755) and creates
     /// `<root>/gh`. Called again with the same root, it adds fakes and keeps
     /// what the control directory holds.
@@ -125,12 +125,12 @@ impl FakeTools {
                 fs::set_permissions(&to, fs::Permissions::from_mode(0o755)).unwrap();
             }
         }
-        FakeTools { bin, dir }
+        FakeCommands { bin, dir }
     }
 
     /// A finder that searches `bin` only.
-    pub fn finder(&self) -> ToolFinder {
-        ToolFinder::new(vec![self.bin.clone()])
+    pub fn finder(&self) -> CommandFinder {
+        CommandFinder::new(vec![self.bin.clone()])
     }
 
     /// Every run of the fake `gh` so far, in order: its arguments joined by

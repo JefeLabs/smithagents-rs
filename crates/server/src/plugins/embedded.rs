@@ -1,7 +1,7 @@
 //! Built-in plugins compiled into the daemon: a manifest embedded in the
 //! binary and a runtime that never syncs. Such a plugin has no resources; it
-//! declares the command-line tools the daemon's own code runs for it (see
-//! [`PluginManager::run_tool`](super::PluginManager::run_tool)), and its
+//! declares the command-line programs the daemon's own code runs for it (see
+//! [`PluginManager::run_command`](super::PluginManager::run_command)), and its
 //! state says whether they are there.
 //!
 //! No directory can ask for this: discovery refuses the `in-process` host

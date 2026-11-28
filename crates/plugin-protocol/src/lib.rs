@@ -10,8 +10,8 @@
 //!   [`PluginError`], the HTTP types) have the shape the contract version
 //!   fixes ([`CONTRACT_VERSION`]). They change only with it.
 //! - What only the host side uses can grow without a new contract version:
-//!   [`Manifest`] and the declarations in it ([`SecretDecl`], [`ToolDecl`],
-//!   [`ToolSource`], [`SettingDecl`], [`ResourceDecl`]) can gain fields, and
+//!   [`Manifest`] and the declarations in it ([`SecretDecl`], [`CommandDecl`],
+//!   [`CommandSource`], [`SettingDecl`], [`ResourceDecl`]) can gain fields, and
 //!   [`SettingKind`], [`ManifestError`], [`SettingsError`] and
 //!   [`ContractError`] can gain variants. They are `#[non_exhaustive]`: code
 //!   outside this crate gets a manifest by parsing one, and matches the
@@ -37,8 +37,8 @@ pub mod wasm_guest;
 
 pub use envelope::{HostCall, HostReply, PluginCall, PluginReply};
 pub use manifest::{
-    HostMode, Manifest, ManifestError, PluginId, PluginIdError, ResourceDecl, SecretDecl,
-    SettingDecl, SettingKind, SettingsError, ToolDecl, ToolSource,
+    CommandDecl, CommandSource, HostMode, Manifest, ManifestError, PluginId, PluginIdError,
+    ResourceDecl, SecretDecl, SettingDecl, SettingKind, SettingsError,
 };
 pub use types::{
     Auth, ContractError, HostApi, HttpError, HttpMethod, HttpRequest, HttpResponse, Item, LogLevel,

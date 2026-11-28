@@ -28,7 +28,7 @@ use smithagents_core::plugin::{PluginState, PluginStatus};
 use smithagents_core::VERSION;
 use smithagents_plugin_github::GitHub;
 use smithagents_plugin_host::{
-    HttpPolicy, LinkedRuntime, PluginRuntime, StaticSecrets, ToolFinder,
+    CommandFinder, HttpPolicy, LinkedRuntime, PluginRuntime, StaticSecrets,
 };
 use smithagents_plugin_protocol::{
     HostApi, HttpError, HttpRequest, HttpResponse, LogLevel, Manifest, Plugin, PluginError,
@@ -220,7 +220,7 @@ async fn the_real_daemon_runs_packed_native_plugins_and_survives_a_panic() {
     assert_eq!(all[0].resources, [], "{:?}", all[0]);
 
     // GitHub has no repositories configured: it waits for settings and runs
-    // nothing (no tool, no request).
+    // nothing (no command, no request).
     let github = client.plugin("github").await.unwrap();
     assert!(
         matches!(github.state, PluginState::NeedsSettings { .. }),
@@ -553,8 +553,8 @@ struct Github {
 }
 
 /// The manager over the GitHub plugin (its own manifest) and the fake. The
-/// manifest keeps its declarations but not its `gh` tool: no command-line
-/// tool is looked for or run, and the secret comes from `StaticSecrets`.
+/// manifest keeps its declarations but not its `gh` command: no command-line
+/// program is looked for or run, and the secret comes from `StaticSecrets`.
 async fn github() -> Github {
     captured_log();
     let fake = FakeGitHub::start().await;
@@ -585,8 +585,8 @@ async fn github() -> Github {
 
     let mut manifest =
         Manifest::parse(include_str!("../../../plugins/github/plugin.toml")).unwrap();
-    manifest.tools.clear();
-    manifest.secrets[0].from_tool = None;
+    manifest.commands.clear();
+    manifest.secrets[0].from_command = None;
     let plugin: Arc<dyn Plugin> = Arc::new(AtFake {
         base: fake.base.clone(),
     });
@@ -603,7 +603,7 @@ async fn github() -> Github {
             ..HttpPolicy::default()
         },
         // Nothing is looked for anywhere.
-        tools: ToolFinder::new(vec![tmp.path().join("no-tools")]),
+        commands: CommandFinder::new(vec![tmp.path().join("no-commands")]),
         ..ManagerConfig::default()
     };
     let manager = PluginManager::start(
