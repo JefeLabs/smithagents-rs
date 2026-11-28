@@ -233,10 +233,12 @@ pub struct CpuWindow {
 
 impl CpuWindow {
     /// Keeps `percent` taken at `at`; drops samples older than [`CPU_WINDOW`]
-    /// before it.
+    /// before it, and those taken after it: the clock stepped back, and they
+    /// would stay in the mean for as long as the step.
     pub fn push(&mut self, at: DateTime<Utc>, percent: Option<f32>) {
         let oldest = at - CPU_WINDOW;
-        self.samples.retain(|&(taken, _)| taken >= oldest);
+        self.samples
+            .retain(|&(taken, _)| oldest <= taken && taken <= at);
         self.samples.push_back((at, percent));
     }
 
@@ -1090,6 +1092,29 @@ mod tests {
         let mut window = CpuWindow::default();
         window.push(now() - secs(61), Some(50.0));
         assert_eq!(window.mean(now()), None);
+    }
+
+    #[test]
+    fn after_the_clock_steps_back_cpu_is_the_mean_of_the_minute_before_the_new_time() {
+        // A busy minute, then the clock goes back an hour: the busy samples
+        // are not in the minute before the new time.
+        let mut window = CpuWindow::default();
+        for i in 0..12 {
+            window.push(now() - secs(55 - 5 * i), Some(100.0));
+        }
+        let back = now() - TimeDelta::hours(1);
+        window.push(back, Some(10.0));
+        assert_eq!(window.mean(back), Some(10.0));
+        assert_eq!(window.mean(back + secs(5)), Some(10.0));
+
+        // A step back shorter than the window keeps the samples up to the
+        // new time, and those taken at it.
+        let mut window = CpuWindow::default();
+        window.push(now() - secs(10), Some(80.0));
+        window.push(now() - secs(5), Some(50.0));
+        window.push(now(), Some(40.0));
+        window.push(now() - secs(5), Some(20.0));
+        assert_eq!(window.mean(now() - secs(5)), Some(50.0));
     }
 
     #[test]

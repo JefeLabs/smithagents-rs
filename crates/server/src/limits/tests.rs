@@ -55,6 +55,14 @@ fn disk_gib(free: u64, total: u64) -> DiskReading {
     }
 }
 
+/// The disk timeout of every test's monitor but where a hung read is given
+/// up on: no scripted read comes near it, so no result depends on how soon
+/// a loaded machine runs a read.
+const PATIENT: Duration = Duration::from_secs(120);
+
+/// The disk timeout of a handle that gives a hung read up on.
+const QUICK: Duration = Duration::from_millis(50);
+
 /// A monitor over an in-memory store, a machine with plenty free, a clock at
 /// [`now`] five hours behind UTC, and a temporary home.
 struct Fx {
@@ -84,7 +92,8 @@ async fn fx() -> Fx {
         home.clone(),
         Arc::new(probe.clone()),
         clock.clone(),
-    );
+    )
+    .with_disk_timeout(PATIENT);
     Fx {
         m,
         store,
@@ -107,6 +116,7 @@ impl Fx {
             Arc::new(self.probe.clone()),
             self.clock.clone(),
         )
+        .with_disk_timeout(PATIENT)
     }
 
     async fn set_limits(&self, limits: Limits) {
@@ -210,7 +220,10 @@ struct ThreadLog;
 
 impl std::io::Write for ThreadLog {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        CAPTURING.with(|capturing| {
+        // This subscriber serves every test of the binary: a line logged
+        // while a thread's locals are torn down is dropped, not a panic that
+        // would end the whole run.
+        let _ = CAPTURING.try_with(|capturing| {
             if let Some(log) = &*capturing.borrow() {
                 log.0.lock().unwrap().extend_from_slice(bytes);
             }
@@ -228,7 +241,7 @@ struct Capturing;
 
 impl Drop for Capturing {
     fn drop(&mut self) {
-        CAPTURING.with(|capturing| *capturing.borrow_mut() = None);
+        let _ = CAPTURING.try_with(|capturing| *capturing.borrow_mut() = None);
     }
 }
 
@@ -266,6 +279,44 @@ impl Log {
             .map(str::to_owned)
             .collect()
     }
+}
+
+/// Writes a line through [`ThreadLog`] when dropped, and sends whether the
+/// thread's capture was already torn down and whether the write went
+/// through without a panic.
+struct WritesWhenDropped(std::sync::mpsc::Sender<(bool, bool)>);
+
+impl Drop for WritesWhenDropped {
+    fn drop(&mut self) {
+        let capture_gone = CAPTURING.try_with(|_| ()).is_err();
+        let wrote = std::panic::catch_unwind(|| {
+            std::io::Write::write(&mut ThreadLog, b"logged at the thread's end\n").is_ok()
+        })
+        .unwrap_or(false);
+        let _ = self.0.send((capture_gone, wrote));
+    }
+}
+
+#[test]
+fn a_line_logged_while_a_threads_locals_are_torn_down_is_dropped() {
+    thread_local! {
+        static LAST: RefCell<Option<WritesWhenDropped>> = const { RefCell::new(None) };
+    }
+    let (sent, received) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        // A thread's locals are torn down newest first: the capture, then
+        // the line that writes at its drop.
+        LAST.with(|last| *last.borrow_mut() = Some(WritesWhenDropped(sent)));
+        CAPTURING.with(|capturing| capturing.borrow_mut().take());
+    })
+    .join()
+    .unwrap();
+    let (capture_gone, wrote) = received.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(
+        capture_gone,
+        "the line is written after the capture is gone"
+    );
+    assert!(wrote, "the line is dropped, not a panic");
 }
 
 #[tokio::test]
@@ -433,7 +484,7 @@ async fn nothing_free_is_a_reading_and_a_floor_holds_on_it() {
 #[tokio::test]
 async fn a_disk_that_does_not_answer_is_given_up_on() {
     let f = fx().await;
-    let m = f.m.clone().with_disk_timeout(Duration::from_millis(50));
+    let m = f.m.clone().with_disk_timeout(QUICK);
     f.set_limits(Limits {
         disk_min_free_gb: Some(10),
         ..Default::default()
@@ -462,9 +513,15 @@ async fn a_folder_whose_read_still_hangs_is_not_read_again_until_it_ends() {
     let repo = f.repo("on-a-dead-volume").await;
     let unhang = Unhang::hang(&f.probe, &repo.path);
 
-    f.m.sample_now().await;
+    // Given up on quickly once; the samples after it pass the hung folder
+    // by without waiting, so they keep the fixture's patience for the rest.
+    f.m.clone().with_disk_timeout(QUICK).sample_now().await;
     until("the hung read started", || {
         f.probe.disk_reads(&repo.path) == 1
+    })
+    .await;
+    until("the home's read of that sample ended", || {
+        f.m.disk_reads_running() == 1
     })
     .await;
     for _ in 0..4 {
@@ -490,6 +547,58 @@ async fn a_folder_whose_read_still_hangs_is_not_read_again_until_it_ends() {
     );
     let s = f.m.status().await.unwrap();
     assert_eq!(s.machine.disks[1].available_bytes, Some(500 * GIB));
+}
+
+#[tokio::test]
+async fn the_gate_answers_while_a_sample_waits_on_a_disk() {
+    let f = fx().await;
+    f.set_limits(Limits {
+        memory_min_free_gb: Some(4),
+        ..Default::default()
+    })
+    .await;
+    f.m.sample_now().await;
+    let unhang = Unhang::hang(&f.probe, &f.home);
+    f.probe.set_cpu(Some(42.0));
+    // The fixture's monitor waits two minutes on the hung read.
+    let sample = tokio::spawn({
+        let m = f.m.clone();
+        async move { m.sample_now().await }
+    });
+    until("the sample waits on its disk read", || {
+        f.probe.disk_reads(&f.home) == 2
+    })
+    .await;
+
+    let answer = Duration::from_secs(60);
+    let gate = tokio::time::timeout(answer, f.m.gate())
+        .await
+        .expect("the gate answers")
+        .unwrap();
+    assert_eq!(gate, StartGate::default());
+    let s = tokio::time::timeout(answer, f.m.status())
+        .await
+        .expect("the status answers")
+        .unwrap();
+    assert_eq!(
+        s.machine.cpu_percent,
+        Some(10.0),
+        "the last sample's readings, until this one ends"
+    );
+    tokio::time::timeout(answer, f.m.note_start())
+        .await
+        .expect("a start is noted");
+    assert_eq!(
+        f.m.gate().await.unwrap().all,
+        [Hold::Spacing {
+            until: now() + secs(60)
+        }]
+    );
+    assert!(!sample.is_finished(), "the sample still waits");
+
+    drop(unhang);
+    sample.await.unwrap();
+    assert_eq!(f.m.status().await.unwrap().machine.cpu_percent, Some(26.0));
 }
 
 /// A machine whose every read panics, counting its disk reads.
@@ -523,7 +632,8 @@ async fn a_read_that_panics_is_not_available_and_logged() {
         f.home.clone(),
         probe.clone(),
         f.clock.clone(),
-    );
+    )
+    .with_disk_timeout(PATIENT);
     let (log, _logging) = Log::capture();
 
     m.sample_now().await;
@@ -722,6 +832,41 @@ async fn a_clock_that_steps_back_spaces_starts_a_minute_at_most() {
     );
     f.clock.advance(secs(60));
     assert!(fresh.gate().await.unwrap().all.is_empty());
+}
+
+#[tokio::test]
+async fn a_busy_minute_before_the_clock_steps_back_does_not_hold_after_it() {
+    let f = fx().await;
+    f.set_limits(Limits {
+        cpu_max_percent: Some(85),
+        ..Default::default()
+    })
+    .await;
+    f.probe.set_cpu(Some(100.0));
+    for i in 0..12 {
+        f.clock.set(now() + secs(5 * i));
+        f.m.sample_now().await;
+    }
+    let s = f.m.status().await.unwrap();
+    assert!(
+        s.holds.iter().any(|h| matches!(h, Hold::Cpu { .. })),
+        "{:?}",
+        s.holds
+    );
+
+    let back = now() - TimeDelta::hours(1);
+    f.clock.set(back);
+    f.probe.set_cpu(Some(10.0));
+    f.m.sample_now().await;
+    let s = f.m.status().await.unwrap();
+    assert_eq!(s.machine.cpu_percent, Some(10.0));
+    // Only the minute of spacing a step back brings (see above).
+    assert_eq!(
+        s.holds,
+        [Hold::Spacing {
+            until: back + secs(60)
+        }]
+    );
 }
 
 #[tokio::test]

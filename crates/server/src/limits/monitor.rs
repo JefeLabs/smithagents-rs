@@ -123,6 +123,8 @@ impl LimitsMonitor {
     }
 
     /// How long a disk read may take before it is given up on (default 2 s).
+    /// It applies to the handle returned and the clones taken from it; a
+    /// clone taken before the call keeps the timeout it had.
     pub fn with_disk_timeout(self, timeout: Duration) -> Self {
         Self {
             disk_timeout: timeout,
