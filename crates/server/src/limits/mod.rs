@@ -8,11 +8,15 @@
 //! slows a turn already running.
 //!
 //! This module reads the time through a [`WallClock`] and the machine through
-//! a [`MachineProbe`], so tests decide both.
+//! a [`MachineProbe`], so tests decide both. The [`LimitsMonitor`] samples the
+//! machine, answers the queue's [`StartGate`] and publishes the status.
 
 pub mod clock;
+pub mod monitor;
 pub mod probe;
 pub mod rules;
+#[cfg(all(test, feature = "test-util"))]
+mod tests;
 
 use std::collections::HashSet;
 
@@ -22,6 +26,7 @@ use smithagents_core::limits::Hold;
 #[cfg(feature = "test-util")]
 pub use clock::FixedClock;
 pub use clock::{day_of, first_moment, week_of, Period, SystemClock, WallClock};
+pub use monitor::LimitsMonitor;
 #[cfg(feature = "test-util")]
 pub use probe::ScriptedProbe;
 pub use probe::{MachineProbe, SysinfoProbe};

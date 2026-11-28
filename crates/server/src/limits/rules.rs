@@ -22,7 +22,7 @@ pub const PLAN_RESET_MAX: TimeDelta = TimeDelta::days(8);
 /// When the queue tries again after a `rejected` reading whose reset time is
 /// not believed, counted from the reading.
 pub const PLAN_RETRY_AFTER: TimeDelta = TimeDelta::minutes(30);
-/// How long a reading with no reset time is shown.
+/// How long a reading with no reset time, or one not believed, is shown.
 pub const PLAN_SHOWN_MAX: TimeDelta = TimeDelta::days(8);
 /// The disks are read on the first sample and then every `DISKS_EVERY`-th:
 /// every 30 seconds, at one sample every 5.
@@ -160,6 +160,15 @@ fn spacing(
     })
 }
 
+/// The reading's reset time when it is believed: after the reading and at
+/// most [`PLAN_RESET_MAX`] after it. Holding and showing both go by it.
+fn believed_reset(reading: &PlanWindow) -> Option<DateTime<Utc>> {
+    let seen_at = reading.seen_at;
+    reading
+        .resets_at
+        .filter(|&reset| reset > seen_at && reset - seen_at <= PLAN_RESET_MAX)
+}
+
 /// The plan hold the newest reading makes (the later in `plan` of equal
 /// `seen_at`): none unless it is `rejected`, and none from its end on. Its
 /// end is its reset time; a reset time that is missing, not after the
@@ -171,11 +180,8 @@ pub fn plan_hold(plan: &[PlanWindow], now: DateTime<Utc>) -> Option<Hold> {
     if newest.status != PlanStatus::Rejected {
         return None;
     }
-    let seen_at = newest.seen_at;
-    let resets_at = newest
-        .resets_at
-        .filter(|&reset| reset > seen_at && reset - seen_at <= PLAN_RESET_MAX);
-    let until = resets_at.unwrap_or(seen_at + PLAN_RETRY_AFTER);
+    let resets_at = believed_reset(newest);
+    let until = resets_at.unwrap_or(newest.seen_at + PLAN_RETRY_AFTER);
     (now < until).then(|| Hold::Plan {
         window: newest.window.clone(),
         resets_at,
@@ -184,11 +190,13 @@ pub fn plan_hold(plan: &[PlanWindow], now: DateTime<Utc>) -> Option<Hold> {
 }
 
 /// The readings the status shows, by window name: each until its reset time
-/// passes, or for [`PLAN_SHOWN_MAX`] after it was read when it has none.
+/// passes when that is believed (as [`plan_hold`] believes it), else for
+/// [`PLAN_SHOWN_MAX`] after it was read. So a `plan` hold always names a
+/// window the status shows.
 pub fn shown_plan(plan: &[PlanWindow], now: DateTime<Utc>) -> Vec<PlanWindow> {
     let mut shown: Vec<PlanWindow> = plan
         .iter()
-        .filter(|w| match w.resets_at {
+        .filter(|w| match believed_reset(w) {
             Some(reset) => now < reset,
             None => now - w.seen_at < PLAN_SHOWN_MAX,
         })
@@ -813,16 +821,29 @@ mod tests {
     }
 
     #[test]
-    fn a_plan_reading_is_shown_until_its_reset_or_for_eight_days() {
+    fn a_plan_reading_is_shown_until_its_believed_reset_or_for_eight_days() {
         use PlanStatus::{Allowed, AllowedWarning, Rejected};
         // As the store gives them, the oldest first.
         let plan = vec![
+            // A reset 30 days ahead is not believed: shown 8 days, not 30.
+            reading(
+                "far_and_old",
+                Rejected,
+                "2026-11-19T15:04:05Z",
+                Some("2026-12-19T15:04:05Z"),
+            ),
             reading("unknown", Allowed, "2026-11-20T15:04:05Z", None),
             reading(
                 "seven_day_opus",
                 AllowedWarning,
                 "2026-11-20T15:04:06Z",
                 None,
+            ),
+            reading(
+                "far_reset",
+                Rejected,
+                "2026-11-27T15:04:05Z",
+                Some("2026-12-27T15:04:05Z"),
             ),
             reading(
                 "seven_day",
@@ -848,12 +869,77 @@ mod tests {
                 "2026-11-28T14:52:00Z",
                 Some("2026-11-28T17:40:00Z"),
             ),
+            // A reset before the reading is not believed: it has passed, yet
+            // the reading is shown.
+            reading(
+                "past_reset",
+                Rejected,
+                "2026-11-28T15:00:00Z",
+                Some("2026-11-28T14:00:00Z"),
+            ),
+            // A reset at the reading itself, the same.
+            reading(
+                "reset_at_reading",
+                Rejected,
+                "2026-11-28T15:01:00Z",
+                Some("2026-11-28T15:01:00Z"),
+            ),
         ];
         let shown = shown_plan(&plan, now());
         let names: Vec<&str> = shown.iter().map(|w| w.window.as_str()).collect();
-        assert_eq!(names, ["five_hour", "seven_day", "seven_day_opus"]);
-        assert_eq!(shown[0], plan[5]);
+        assert_eq!(
+            names,
+            [
+                "far_reset",
+                "five_hour",
+                "past_reset",
+                "reset_at_reading",
+                "seven_day",
+                "seven_day_opus"
+            ]
+        );
+        assert_eq!(shown[1], plan[7]);
         assert_eq!(shown_plan(&[], now()), []);
+    }
+
+    #[test]
+    fn a_plan_hold_always_names_a_window_that_is_shown() {
+        let seen = t("2026-11-28T14:52:00Z");
+        let mut held = 0;
+        for reset in [
+            None,
+            Some(seen),
+            Some(seen - TimeDelta::hours(1)),
+            Some(seen + TimeDelta::hours(3)),
+            Some(seen + TimeDelta::days(8)),
+            Some(seen + TimeDelta::days(8) + secs(1)),
+            Some(seen + TimeDelta::days(30)),
+        ] {
+            let plan = vec![PlanWindow {
+                window: "five_hour".into(),
+                status: PlanStatus::Rejected,
+                utilization: None,
+                resets_at: reset,
+                seen_at: seen,
+            }];
+            for at in [
+                seen,
+                seen + TimeDelta::minutes(29),
+                seen + TimeDelta::minutes(31),
+                seen + TimeDelta::hours(3) - secs(1),
+                seen + TimeDelta::days(8) - secs(1),
+            ] {
+                if let Some(Hold::Plan { window, .. }) = plan_hold(&plan, at) {
+                    held += 1;
+                    let shown = shown_plan(&plan, at);
+                    assert!(
+                        shown.iter().any(|w| w.window == window),
+                        "reset {reset:?}, at {at}: held by a window not shown"
+                    );
+                }
+            }
+        }
+        assert!(held > 10, "the table holds often enough to mean something");
     }
 
     #[test]

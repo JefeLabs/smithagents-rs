@@ -1,0 +1,551 @@
+//! The limits monitor: it samples the machine through the probe, reads the
+//! usage and the plan's readings from the store, asks the rules what holds,
+//! answers the queue's gate and publishes `limits_updated`.
+//!
+//! A sample replaces the readings when it ends, so the status and the gate
+//! never wait for a sample in progress. A disk that does not answer is given
+//! up on, and is not read again until that read ends: a read of a dead
+//! network volume blocks in the kernel for good, and each would keep a
+//! thread.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::iter;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use chrono::{DateTime, TimeDelta, Utc};
+use smithagents_core::event::EventKind;
+use smithagents_core::ids::RepoId;
+use smithagents_core::limits::{
+    DiskReading, DiskStatus, Hold, LimitsStatus, MachineStatus, MemoryReading, UsageStatus,
+};
+use tracing::{debug, info, warn};
+
+use super::rules::{self, CpuWindow, Inputs, Readings};
+use super::{day_of, week_of, MachineProbe, StartGate, WallClock};
+use crate::events::EventBus;
+use crate::intents::stored_agent_defaults;
+use crate::store::{Store, StoreError};
+
+/// How long a disk read may take before it is given up on.
+pub const DISK_TIMEOUT: Duration = Duration::from_secs(2);
+/// A status that differs from the last published only in the machine's
+/// numbers is published at most this often.
+const NUMBERS_EVERY: TimeDelta = TimeDelta::seconds(15);
+
+/// Watches the machine, the usage and the plan, and says what holds the
+/// queue. Clones share one monitor.
+#[derive(Clone)]
+pub struct LimitsMonitor {
+    inner: Arc<Inner>,
+    disk_timeout: Duration,
+}
+
+struct Inner {
+    store: Store,
+    bus: EventBus,
+    /// The daemon's home: its disk under the floor holds every intent.
+    home: PathBuf,
+    probe: Arc<dyn MachineProbe>,
+    clock: Arc<dyn WallClock>,
+    /// One sample at a time.
+    sampling: tokio::sync::Mutex<()>,
+    /// One status built and published at a time, so the last published is
+    /// the newest.
+    publishing: tokio::sync::Mutex<()>,
+    machine: Mutex<Machine>,
+    starts: Mutex<Starts>,
+    published: Mutex<Option<Published>>,
+    /// The kinds of the holds last logged.
+    held_by: Mutex<Vec<&'static str>>,
+    /// The disks (`None`: the home's) whose last read has not ended, given
+    /// up on or not.
+    reading: Arc<Mutex<HashSet<Option<RepoId>>>>,
+}
+
+/// The machine as last sampled.
+#[derive(Default)]
+struct Machine {
+    cpu: CpuWindow,
+    memory: Option<MemoryReading>,
+    /// The latest reading of the home's disk (`None`) and of each
+    /// repository's.
+    disks: HashMap<Option<RepoId>, Option<DiskReading>>,
+    /// Whether each reading can be taken, to log each change once.
+    availability: HashMap<Measure, Availability>,
+}
+
+/// When the monitor and the last intent's agent started.
+struct Starts {
+    monitor: DateTime<Utc>,
+    last: Option<DateTime<Utc>>,
+}
+
+/// The status last published, and when by the clock.
+struct Published {
+    status: LimitsStatus,
+    at: DateTime<Utc>,
+}
+
+impl LimitsMonitor {
+    /// A monitor that has taken no sample yet: every reading is not
+    /// available until the first.
+    pub fn new(
+        store: Store,
+        bus: EventBus,
+        home: PathBuf,
+        probe: Arc<dyn MachineProbe>,
+        clock: Arc<dyn WallClock>,
+    ) -> Self {
+        let started = clock.now();
+        Self {
+            inner: Arc::new(Inner {
+                store,
+                bus,
+                home,
+                probe,
+                clock,
+                sampling: tokio::sync::Mutex::new(()),
+                publishing: tokio::sync::Mutex::new(()),
+                machine: Mutex::default(),
+                starts: Mutex::new(Starts {
+                    monitor: started,
+                    last: None,
+                }),
+                published: Mutex::default(),
+                held_by: Mutex::default(),
+                reading: Arc::default(),
+            }),
+            disk_timeout: DISK_TIMEOUT,
+        }
+    }
+
+    /// How long a disk read may take before it is given up on (default 2 s).
+    pub fn with_disk_timeout(self, timeout: Duration) -> Self {
+        Self {
+            disk_timeout: timeout,
+            ..self
+        }
+    }
+
+    /// Takes one sample now (CPU, memory and every disk) and returns once the
+    /// status reflects it.
+    pub async fn sample_now(&self) {
+        let _one = self.inner.sampling.lock().await;
+        let at = self.inner.clock.now();
+        let (cpu, memory) = self.read_cpu_and_memory().await;
+        let disks = self.read_disks().await;
+        lock(&self.inner.machine).keep(at, cpu, memory, disks);
+        self.publish(false).await;
+    }
+
+    /// What the monitor knows now, holds included.
+    pub async fn status(&self) -> Result<LimitsStatus, StoreError> {
+        let inner = &self.inner;
+        let now = inner.clock.now();
+        let limits = stored_agent_defaults(&inner.store).await?.limits;
+        let (day, week) = (day_of(&*inner.clock, now), week_of(&*inner.clock, now));
+        let day = inner.store.usage_between(day.from, day.to).await?;
+        let week = inner.store.usage_between(week.from, week.to).await?;
+        let plan = inner.store.plan_windows().await?;
+        let repos = inner.store.list_repos().await?;
+
+        let (cpu_mean, memory, home_disk, repo_disks) = {
+            let machine = lock(&inner.machine);
+            let repo_disks: Vec<_> = repos
+                .iter()
+                .map(|repo| (repo.id, machine.disk(Some(repo.id))))
+                .collect();
+            (
+                machine.cpu.mean(now),
+                machine.memory,
+                machine.disk(None),
+                repo_disks,
+            )
+        };
+        let (last_start, started_at) = self.starts(now);
+        let holds = rules::holds(&Inputs {
+            now,
+            limits: &limits,
+            machine: Readings {
+                cpu_mean,
+                memory,
+                home_disk,
+                repo_disks: &repo_disks,
+            },
+            plan: &plan,
+            day: &day,
+            week: &week,
+            last_start,
+            started_at,
+        });
+        let disks = iter::once(disk_status(None, home_disk))
+            .chain(
+                repo_disks
+                    .iter()
+                    .map(|&(id, reading)| disk_status(Some(id), reading)),
+            )
+            .collect();
+        Ok(LimitsStatus {
+            at: now,
+            machine: MachineStatus {
+                cpu_percent: cpu_mean,
+                memory,
+                disks,
+            },
+            usage: UsageStatus { day, week },
+            plan: rules::shown_plan(&plan, now),
+            holds,
+        })
+    }
+
+    /// What may start now: the holds of [`Self::status`], split.
+    pub async fn gate(&self) -> Result<StartGate, StoreError> {
+        Ok(rules::split(&self.status().await?.holds))
+    }
+
+    /// An intent's agent was started now: spacing counts from here. Publishes at once.
+    pub async fn note_start(&self) {
+        let now = self.inner.clock.now();
+        lock(&self.inner.starts).last = Some(now);
+        self.publish(true).await;
+    }
+
+    /// The limits changed: publishes the status at once.
+    pub async fn refresh(&self) {
+        self.publish(true).await;
+    }
+
+    /// The last start and the monitor's own, never later than `now`. A clock
+    /// that stepped back brings them back to it for good, so starts are
+    /// spaced a minute from now at most, not for as long as the step.
+    fn starts(&self, now: DateTime<Utc>) -> (Option<DateTime<Utc>>, DateTime<Utc>) {
+        let mut starts = lock(&self.inner.starts);
+        starts.monitor = starts.monitor.min(now);
+        starts.last = starts.last.map(|last| last.min(now));
+        (starts.last, starts.monitor)
+    }
+
+    /// CPU and memory, read together on a blocking thread. A read that
+    /// panics is none of either.
+    async fn read_cpu_and_memory(&self) -> (Option<f32>, Option<MemoryReading>) {
+        let probe = Arc::clone(&self.inner.probe);
+        tokio::task::spawn_blocking(move || (probe.cpu_percent(), probe.memory()))
+            .await
+            .unwrap_or_else(|e| {
+                warn!(
+                    "reading {} and {} failed: {e}",
+                    Measure::Cpu,
+                    Measure::Memory
+                );
+                (None, None)
+            })
+    }
+
+    /// The home's disk and every repository's, read at once. When the
+    /// repositories cannot be listed only the home is read, and theirs keep
+    /// their last readings.
+    async fn read_disks(&self) -> Vec<(Option<RepoId>, Option<DiskReading>)> {
+        let mut folders = vec![(None, self.inner.home.clone())];
+        match self.inner.store.list_repos().await {
+            Ok(repos) => folders.extend(repos.into_iter().map(|r| (Some(r.id), r.path))),
+            Err(e) => warn!("the repositories' disks are not read: {e}"),
+        }
+        let reads = folders
+            .into_iter()
+            .map(|(disk, folder)| async move { (disk, self.read_disk(disk, folder).await) });
+        futures::future::join_all(reads).await
+    }
+
+    /// One disk, on a blocking thread, given up on after the disk timeout.
+    /// None while the disk's last read has not ended: no second read starts.
+    async fn read_disk(&self, disk: Option<RepoId>, folder: PathBuf) -> Option<DiskReading> {
+        let Some(running) = Running::start(&self.inner.reading, disk) else {
+            debug!(
+                "{} is not read: its last read has not ended",
+                Measure::Disk(disk)
+            );
+            return None;
+        };
+        let probe = Arc::clone(&self.inner.probe);
+        let read = tokio::task::spawn_blocking(move || {
+            // Ends with the read, also when it panics, or with the closure
+            // when it never runs.
+            let _running = running;
+            probe.disk(&folder)
+        });
+        match tokio::time::timeout(self.disk_timeout, read).await {
+            Ok(Ok(reading)) => reading,
+            Ok(Err(e)) => {
+                warn!("reading {} failed: {e}", Measure::Disk(disk));
+                None
+            }
+            Err(_) => {
+                debug!(
+                    "{} did not answer in {:?}",
+                    Measure::Disk(disk),
+                    self.disk_timeout
+                );
+                None
+            }
+        }
+    }
+
+    /// Builds the status and publishes it: `at_once`, or when [`due`]. A
+    /// store error is logged; when it kept a status from going out at once,
+    /// the next sample publishes whatever it finds.
+    async fn publish(&self, at_once: bool) {
+        let _one = self.inner.publishing.lock().await;
+        let status = match self.status().await {
+            Ok(status) => status,
+            Err(e) => {
+                warn!("the status of the limits cannot be built: {e}");
+                if at_once {
+                    *lock(&self.inner.published) = None;
+                }
+                return;
+            }
+        };
+        self.log_holds(&status.holds);
+        let mut published = lock(&self.inner.published);
+        if at_once || due(published.as_mut(), &status) {
+            self.inner
+                .bus
+                .publish(EventKind::LimitsUpdated(status.clone()));
+            *published = Some(Published {
+                at: status.at,
+                status,
+            });
+        }
+    }
+
+    /// Logs, once, a change in the kinds of the holds.
+    fn log_holds(&self, holds: &[Hold]) {
+        let kinds: Vec<&'static str> = holds.iter().map(kind).collect();
+        let mut held_by = lock(&self.inner.held_by);
+        if *held_by != kinds {
+            if kinds.is_empty() {
+                info!("no limit holds the queue");
+            } else {
+                info!("limits hold the queue: {}", kinds.join(", "));
+            }
+            *held_by = kinds;
+        }
+    }
+}
+
+#[cfg(test)]
+impl LimitsMonitor {
+    /// How many disk reads have not ended, given up on or not.
+    pub(super) fn disk_reads_running(&self) -> usize {
+        lock(&self.inner.reading).len()
+    }
+}
+
+impl Machine {
+    /// Keeps a sample's readings, and logs each that went or came back.
+    fn keep(
+        &mut self,
+        at: DateTime<Utc>,
+        cpu: Option<f32>,
+        memory: Option<MemoryReading>,
+        disks: Vec<(Option<RepoId>, Option<DiskReading>)>,
+    ) {
+        self.cpu.push(at, cpu);
+        self.note(Measure::Cpu, cpu.is_some());
+        self.memory = memory;
+        self.note(Measure::Memory, memory.is_some());
+        for (disk, reading) in disks {
+            self.disks.insert(disk, reading);
+            self.note(Measure::Disk(disk), reading.is_some());
+        }
+    }
+
+    fn disk(&self, disk: Option<RepoId>) -> Option<DiskReading> {
+        self.disks.get(&disk).copied().flatten()
+    }
+
+    fn note(&mut self, measure: Measure, taken: bool) {
+        let state = self
+            .availability
+            .entry(measure)
+            .or_insert(Availability::at_start(measure));
+        let (next, change) = state.after(taken);
+        *state = next;
+        match change {
+            Some(Change::Went) => {
+                info!("{measure} cannot be read; its limit holds nothing until it can")
+            }
+            Some(Change::Back) => info!("{measure} can be read again"),
+            None => {}
+        }
+    }
+}
+
+/// A reading the monitor takes, as the logs name it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Measure {
+    Cpu,
+    Memory,
+    /// The disk of the home (`None`) or of a repository's folder.
+    Disk(Option<RepoId>),
+}
+
+impl fmt::Display for Measure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Measure::Cpu => f.write_str("CPU use"),
+            Measure::Memory => f.write_str("free memory"),
+            Measure::Disk(None) => f.write_str("free disk space at the daemon's home"),
+            Measure::Disk(Some(id)) => {
+                write!(f, "free disk space at the folder of repository {id}")
+            }
+        }
+    }
+}
+
+/// Whether a reading can be taken, so each change is logged once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Availability {
+    /// Taken at the last sample; memory and the disks start so, so a first
+    /// sample without them is logged.
+    Available,
+    /// Not taken, and logged so.
+    Lost,
+    /// The CPU before its first sample: the probe has no CPU figure in its
+    /// first moments, and the daemon's first sample comes right after it is
+    /// made.
+    Starting,
+    /// The CPU not taken at its first sample, not logged.
+    Late,
+}
+
+/// A change of a reading to log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    Went,
+    Back,
+}
+
+impl Availability {
+    fn at_start(measure: Measure) -> Self {
+        match measure {
+            Measure::Cpu => Availability::Starting,
+            Measure::Memory | Measure::Disk(_) => Availability::Available,
+        }
+    }
+
+    /// The state after a sample that `taken` the reading or not, and the
+    /// change to log. A first figure is no return, and the CPU missing from
+    /// its first sample only is no loss.
+    fn after(self, taken: bool) -> (Self, Option<Change>) {
+        use Availability::{Available, Late, Lost, Starting};
+        match (self, taken) {
+            (Lost, true) => (Available, Some(Change::Back)),
+            (_, true) => (Available, None),
+            (Starting, false) => (Late, None),
+            (Available | Late, false) => (Lost, Some(Change::Went)),
+            (Lost, false) => (Lost, None),
+        }
+    }
+}
+
+/// Marks a disk's read as running until dropped.
+struct Running {
+    reading: Arc<Mutex<HashSet<Option<RepoId>>>>,
+    disk: Option<RepoId>,
+}
+
+impl Running {
+    /// `None` while the disk's last read is still running.
+    fn start(reading: &Arc<Mutex<HashSet<Option<RepoId>>>>, disk: Option<RepoId>) -> Option<Self> {
+        lock(reading).insert(disk).then(|| Running {
+            reading: Arc::clone(reading),
+            disk,
+        })
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        lock(&self.reading).remove(&self.disk);
+    }
+}
+
+/// Whether a status built after a sample is published: the first always;
+/// one whose holds, plan or usage changed at once; one in which only the
+/// machine's numbers moved once the last publish is [`NUMBERS_EVERY`] old.
+fn due(last: Option<&mut Published>, status: &LimitsStatus) -> bool {
+    let Some(last) = last else {
+        return true;
+    };
+    // A clock that stepped back: the last publish counts as now, so the
+    // numbers wait 15 s and not as long as the step.
+    last.at = last.at.min(status.at);
+    let old = &last.status;
+    let changed = old.plan != status.plan
+        || old.usage != status.usage
+        || !same_holds(&old.holds, &status.holds);
+    let moved = old.machine != status.machine || old.holds != status.holds;
+    changed || (moved && status.at - last.at >= NUMBERS_EVERY)
+}
+
+/// The same holds, whatever the machine's numbers in them.
+fn same_holds(a: &[Hold], b: &[Hold]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(a, b)| without_numbers(a) == without_numbers(b))
+}
+
+/// A hold with the machine's numbers taken out: what holds, not by how much.
+fn without_numbers(hold: &Hold) -> Hold {
+    match *hold {
+        Hold::Disk {
+            repo_id,
+            min_free_gb,
+            ..
+        } => Hold::Disk {
+            repo_id,
+            available_bytes: 0,
+            min_free_gb,
+        },
+        Hold::Memory { min_free_gb, .. } => Hold::Memory {
+            available_bytes: 0,
+            min_free_gb,
+        },
+        Hold::Cpu { max_percent, .. } => Hold::Cpu {
+            percent: 0.0,
+            max_percent,
+        },
+        ref other => other.clone(),
+    }
+}
+
+/// A hold's kind, as the wire names it.
+fn kind(hold: &Hold) -> &'static str {
+    match hold {
+        Hold::Plan { .. } => "plan",
+        Hold::TokensWeek { .. } => "tokens_week",
+        Hold::TokensDay { .. } => "tokens_day",
+        Hold::Disk { .. } => "disk",
+        Hold::Memory { .. } => "memory",
+        Hold::Cpu { .. } => "cpu",
+        Hold::Spacing { .. } => "spacing",
+    }
+}
+
+fn disk_status(repo_id: Option<RepoId>, reading: Option<DiskReading>) -> DiskStatus {
+    DiskStatus {
+        repo_id,
+        available_bytes: reading.map(|r| r.available_bytes),
+        total_bytes: reading.map(|r| r.total_bytes),
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    // Nothing under these locks can leave their state half written.
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
