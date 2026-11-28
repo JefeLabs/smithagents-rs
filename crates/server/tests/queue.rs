@@ -1567,9 +1567,96 @@ async fn with_every_limit_off_a_starved_machine_and_a_refusing_plan_hold_nothing
         let i = f.intent(slug, &[]).await;
         assert_eq!(f.svc.send(i.id).await.unwrap().state, IntentState::Sent);
     }
+    // One more waits for its dependency, so the pass asks what may start.
+    let base = f.intent("base", &[]).await;
+    let w = f.intent("w", &[base.id]).await;
+    assert_eq!(f.svc.send(w.id).await.unwrap().state, IntentState::Queued);
     f.sched().run_pass().await;
     assert_eq!(f.limits.waiting(), 0);
     assert!(f.limits.status().await.unwrap().holds.is_empty());
+}
+
+#[tokio::test]
+async fn with_every_limit_off_tables_the_limits_cannot_read_hold_no_start() {
+    let f = fx().await;
+    let base = f.intent("base", &[]).await;
+    let q = f.intent("q", &[base.id]).await;
+    assert_eq!(f.svc.send(q.id).await.unwrap().state, IntentState::Queued);
+    let x = f.intent("x", &[]).await;
+    let raw = raw_db(&f.db).await;
+    sqlx::query("DROP TABLE plan_windows")
+        .execute(&raw)
+        .await
+        .unwrap();
+
+    // Send starts x, and a pass starts q once its dependency is resolved:
+    // with every limit off, a start reads nothing of the limits.
+    assert_eq!(f.svc.send(x.id).await.unwrap().state, IntentState::Sent);
+    f.mark_resolved(base.id).await;
+    f.sched().run_pass().await;
+    assert_eq!(f.state(q.id).await, IntentState::Sent);
+    assert_eq!(f.limits.waiting(), 0);
+}
+
+#[tokio::test]
+async fn while_starts_are_spaced_send_does_not_pass_an_older_intent() {
+    let f = fx().await;
+    f.plenty().await;
+    f.set_limits(memory_floor(4)).await;
+    let (x, y, w) = (
+        f.intent("x", &[]).await,
+        f.intent("y", &[]).await,
+        f.intent("w", &[]).await,
+    );
+    let x = f.svc.send(x.id).await.unwrap();
+    assert_eq!(x.state, IntentState::Sent);
+    assert_eq!(f.svc.send(y.id).await.unwrap().state, IntentState::Queued);
+    f.wait_agent(x.agent_id.unwrap(), |a| a.state == AgentState::Done)
+        .await;
+    f.sched().run_pass().await;
+    assert_eq!(f.limits.waiting(), 1);
+
+    // The minute is up, and no sample has woken the queue yet: w, the
+    // newer, waits behind y.
+    f.later(60);
+    assert_eq!(f.svc.send(w.id).await.unwrap().state, IntentState::Queued);
+
+    // Send's own wake starts y; w waits a minute from y's start.
+    f.wait_sent(y.id).await;
+    f.sched().run_pass().await;
+    assert_eq!(
+        (f.state(w.id).await, f.limits.waiting()),
+        (IntentState::Queued, 1)
+    );
+}
+
+#[tokio::test]
+async fn the_plans_reset_time_ends_its_hold() {
+    let f = fx().await;
+    // The reading every test starts with refuses until its reset time.
+    f.set_limits(Limits {
+        hold_on_plan_limit: true,
+        ..Limits::default()
+    })
+    .await;
+    let x = f.intent("x", &[]).await;
+    assert_eq!(f.svc.send(x.id).await.unwrap().state, IntentState::Queued);
+    f.sched().run_pass().await;
+    assert_eq!(f.limits.waiting(), 1);
+    let reset = now() + TimeDelta::hours(1);
+    assert_eq!(
+        f.limits.status().await.unwrap().holds,
+        [Hold::Plan {
+            window: "five_hour".into(),
+            resets_at: Some(reset),
+            until: reset
+        }]
+    );
+
+    // The reset time passes: the next sample starts x, with no other call.
+    f.clock.set(reset + TimeDelta::seconds(1));
+    f.limits.sample_now().await;
+    f.wait_sent(x.id).await;
 }
 
 #[tokio::test]
@@ -1832,9 +1919,13 @@ async fn a_gate_that_cannot_read_the_store_starts_nothing() {
     assert_eq!(f.state(x.id).await, IntentState::Complete);
     assert_eq!(f.authors(x.id).await, [VersionAuthor::Seed]);
 
-    // With the plan's hold off, the gate is still not read: the queue
-    // starts nothing either.
-    f.set_limits(Limits::default()).await;
+    // With the plan's hold off but a token budget on (not reached), the
+    // gate is still asked and cannot be read: the queue starts nothing.
+    f.set_limits(Limits {
+        tokens_per_day: Some(5_000_000),
+        ..Limits::default()
+    })
+    .await;
     f.sched().run_pass().await;
     assert_eq!(f.state(q.id).await, IntentState::Queued);
     assert!(f.all_agents().await.is_empty());

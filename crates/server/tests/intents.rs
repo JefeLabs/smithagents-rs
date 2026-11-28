@@ -1348,6 +1348,44 @@ async fn a_polish_pass_runs_while_the_queue_is_held() {
     );
 }
 
+#[tokio::test]
+async fn send_with_every_limit_off_reads_nothing_of_the_limits() {
+    let f = file_fx(true).await;
+    let repo = f.repo("r1").await;
+    let x = f.complete_intent(&repo, None, None).await;
+    let raw = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(f.tmp.path().join("smithagents.db")),
+    )
+    .await
+    .unwrap();
+    sqlx::query("DROP TABLE plan_windows")
+        .execute(&raw)
+        .await
+        .unwrap();
+
+    // With a limit on, Send asks the limits, which cannot be read.
+    f.svc
+        .set_agent_defaults(AgentDefaults {
+            queue_limit: None,
+            limits: Limits {
+                tokens_per_day: Some(5_000_000),
+                ..Limits::default()
+            },
+        })
+        .await
+        .unwrap();
+    let err = f.svc.send(x.id).await.unwrap_err();
+    assert_eq!(err.code(), "store_error");
+    assert_eq!(f.svc.get(x.id).await.unwrap().state, IntentState::Complete);
+
+    // With every limit off it asks them nothing, and x starts.
+    f.svc
+        .set_agent_defaults(AgentDefaults::default())
+        .await
+        .unwrap();
+    assert_eq!(f.svc.send(x.id).await.unwrap().state, IntentState::Sent);
+}
+
 /// Pass 1 fails with whatever is scripted (or panics); retry then succeeds.
 async fn fail_pass_one_then_retry(f: &Fx, repo: &Repo) {
     let mut sub = f.bus.subscribe(None).unwrap();

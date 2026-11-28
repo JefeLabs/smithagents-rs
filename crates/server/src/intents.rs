@@ -45,8 +45,11 @@
 //! starts only when its accepted dependencies are resolved, its plain folder
 //! is not held, no hold is on every intent, its repository's disk is not
 //! under the floor, and a slot is free; an intent held by its folder or by
-//! its repository's disk takes no slot. A chat message, an agent the owner
-//! starts and a polish pass are never held.
+//! its repository's disk takes no slot. With every limit off a start asks
+//! the limits nothing, so nothing there can fail or hold it; while starts
+//! are spaced, the oldest ready intent is the one that may start. A chat
+//! message, an agent the owner starts, a polish pass and a turn in flight
+//! are never held.
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
@@ -76,7 +79,6 @@ use crate::brief::{self, DepSummary};
 use crate::events::EventBus;
 use crate::git::{self, GitError};
 use crate::harness::{Harness, HarnessError};
-use crate::limits::StartGate;
 use crate::paths::Paths;
 use crate::polish::{
     apply_pass1, apply_pass2, pass1_request, pass2_request, seed_from_transcript,
@@ -1032,26 +1034,35 @@ impl IntentService {
     }
 
     /// Which of `queued` may start now, as both the scheduler and Send decide
-    /// it: `next_startable` with the held folders (no limits), then, when the
-    /// gate has no hold on every intent, `next_startable` with the held
-    /// folders and the gate's repositories; with a hold on every intent,
-    /// none. `waiting` counts the ids of the first list that are not in the
-    /// second. No monitor: an open gate. A gate that cannot read the store is
-    /// the store's error, and nothing starts.
+    /// it: `next_startable` with the held folders (no limits); with every
+    /// limit off (or no monitor) that is all, and `waiting` is 0: the gate is
+    /// not asked, so nothing in the limits can fail or hold a start. Else,
+    /// when the gate has no hold on every intent, `next_startable` with the
+    /// held folders and the gate's repositories, of which only the first
+    /// while starts are spaced (so Send and the scheduler start the same,
+    /// oldest intent); with a hold on every intent, none. `waiting` counts
+    /// the ids of the first list that are not in the second. A gate that
+    /// cannot read the store is the store's error, and nothing starts.
     pub(crate) async fn startable(
         &self,
         queued: &[Intent],
         resolved: &HashSet<IntentId>,
     ) -> Result<Startable, IntentError> {
         let running = queue::running_count(&self.inner.agents);
-        let limit = self.agent_defaults().await?.queue_limit;
+        let AgentDefaults {
+            queue_limit: limit,
+            limits,
+        } = self.agent_defaults().await?;
         let mut held = self.held_folders().await?;
         let free = queue::next_startable(queued, resolved, running, limit, &held);
-        let gate = match self.inner.agents.limits() {
-            Some(limits) => limits.gate().await?,
-            None => StartGate::default(),
+        let Some(monitor) = self.inner.agents.limits().filter(|_| !limits.is_off()) else {
+            return Ok(Startable {
+                now: free,
+                waiting: 0,
+            });
         };
-        let now = if gate.all.is_empty() {
+        let gate = monitor.gate().await?;
+        let mut now = if gate.all.is_empty() {
             // A repository whose disk is under the floor waits as a held
             // folder does: its intents take no slot.
             held.extend(gate.repos);
@@ -1059,6 +1070,11 @@ impl IntentService {
         } else {
             Vec::new()
         };
+        if limits.spaces_starts() {
+            // One start, then a minute: the oldest ready intent is the one,
+            // whoever asks, and the others count as waiting.
+            now.truncate(1);
+        }
         let waiting = free.iter().filter(|id| !now.contains(id)).count();
         Ok(Startable { now, waiting })
     }

@@ -82,6 +82,26 @@ impl Limits {
         Ok(limits)
     }
 
+    /// Every limit is off: nothing holds the queue, and a start asks the
+    /// limits nothing. The one place that says so; it names every member,
+    /// so a limit added later cannot be left out.
+    pub fn is_off(&self) -> bool {
+        let Limits {
+            cpu_max_percent,
+            memory_min_free_gb,
+            disk_min_free_gb,
+            tokens_per_day,
+            tokens_per_week,
+            hold_on_plan_limit,
+        } = self;
+        cpu_max_percent.is_none()
+            && memory_min_free_gb.is_none()
+            && disk_min_free_gb.is_none()
+            && tokens_per_day.is_none()
+            && tokens_per_week.is_none()
+            && !hold_on_plan_limit
+    }
+
     /// A CPU, memory or disk limit, or the plan hold, is on: starts are
     /// spaced. A token budget alone spaces nothing.
     pub fn spaces_starts(&self) -> bool {
@@ -411,6 +431,36 @@ mod tests {
             },
         ] {
             assert!(machine.spaces_starts(), "{machine:?}");
+        }
+    }
+
+    #[test]
+    fn every_limit_off_is_off_and_any_one_on_is_not() {
+        assert!(Limits::default().is_off());
+        // Every member is named here: a limit added later fails to compile
+        // until it has its case below.
+        let Limits {
+            cpu_max_percent: _,
+            memory_min_free_gb: _,
+            disk_min_free_gb: _,
+            tokens_per_day: _,
+            tokens_per_week: _,
+            hold_on_plan_limit: _,
+        } = Limits::default();
+        let one = |f: fn(&mut Limits)| {
+            let mut l = Limits::default();
+            f(&mut l);
+            l
+        };
+        for on in [
+            one(|l| l.cpu_max_percent = Some(85)),
+            one(|l| l.memory_min_free_gb = Some(4)),
+            one(|l| l.disk_min_free_gb = Some(10)),
+            one(|l| l.tokens_per_day = Some(5_000)),
+            one(|l| l.tokens_per_week = Some(5_000)),
+            one(|l| l.hold_on_plan_limit = true),
+        ] {
+            assert!(!on.is_off(), "{on:?}");
         }
     }
 
