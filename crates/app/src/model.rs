@@ -294,7 +294,8 @@ impl ShellModel {
             EventKind::MessageAppended(_)
             | EventKind::TurnDelta { .. }
             | EventKind::PluginUpdated(_)
-            | EventKind::ResourceSynced { .. } => false,
+            | EventKind::ResourceSynced { .. }
+            | EventKind::LimitsUpdated(_) => false,
         }
     }
 

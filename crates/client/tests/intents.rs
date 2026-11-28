@@ -513,6 +513,7 @@ async fn agent_defaults_round_trip() {
     let first = fx.client.agent_defaults().await.unwrap();
     let set = smithagents_core::intent::AgentDefaults {
         queue_limit: Some(first.queue_limit.map_or(3, |n| n + 1)),
+        ..Default::default()
     };
     let echoed = fx.client.set_agent_defaults(set.clone()).await.unwrap();
     assert_eq!(echoed, set);

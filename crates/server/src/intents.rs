@@ -77,7 +77,7 @@ use crate::service::{AgentService, CreateAgentOptions, ServiceError};
 use crate::store::{Store, StoreError};
 
 /// Settings key of [`AgentDefaults`].
-const AGENT_DEFAULTS_KEY: &str = "agent_defaults";
+pub(crate) const AGENT_DEFAULTS_KEY: &str = "agent_defaults";
 /// Highest queue limit accepted (0 or none means no limit).
 const QUEUE_LIMIT_MAX: u32 = 64;
 /// Hex digits of the intent id appended to an intent branch name that is taken.
@@ -1360,18 +1360,16 @@ impl IntentService {
         Ok(intent)
     }
 
-    /// The stored agent defaults; a queue limit of 0 reads as none.
+    /// The stored agent defaults (see [`stored_agent_defaults`]).
     pub async fn agent_defaults(&self) -> Result<AgentDefaults, IntentError> {
-        let stored: Option<AgentDefaults> =
-            self.inner.store.get_setting(AGENT_DEFAULTS_KEY).await?;
-        let mut defaults = stored.unwrap_or_default();
-        defaults.queue_limit = defaults.queue_limit.filter(|&n| n > 0);
-        Ok(defaults)
+        Ok(stored_agent_defaults(&self.inner.store).await?)
     }
 
-    /// Stores the agent defaults and wakes the scheduler. A queue limit of 0
-    /// is stored as none (no limit); above [`QUEUE_LIMIT_MAX`] is `Invalid`.
-    /// Returns what was stored.
+    /// Stores the agent defaults and wakes the scheduler. A queue limit or a
+    /// limit of 0 is stored as none (off); a queue limit above
+    /// [`QUEUE_LIMIT_MAX`], or a limit outside its range, is `Invalid` and
+    /// nothing is stored. The record is replaced whole: a body without
+    /// `limits` turns every limit off. Returns what was stored.
     pub async fn set_agent_defaults(
         &self,
         defaults: AgentDefaults,
@@ -1384,7 +1382,11 @@ impl IntentService {
                     "queue limit must be 0 to {QUEUE_LIMIT_MAX} (0 or none means no limit)"
                 )));
             }
-            let defaults = AgentDefaults { queue_limit };
+            let limits = defaults.limits.validated().map_err(IntentError::Invalid)?;
+            let defaults = AgentDefaults {
+                queue_limit,
+                limits,
+            };
             svc.inner
                 .store
                 .set_setting(AGENT_DEFAULTS_KEY, &defaults)
@@ -1676,6 +1678,18 @@ impl IntentService {
             "slug collision".into(),
         )))
     }
+}
+
+/// The stored record: none is the default; a queue limit or a limit of 0
+/// reads as off, and a record stored before the limits existed reads as
+/// every limit off.
+pub(crate) async fn stored_agent_defaults(store: &Store) -> Result<AgentDefaults, StoreError> {
+    let stored: Option<AgentDefaults> = store.get_setting(AGENT_DEFAULTS_KEY).await?;
+    let stored = stored.unwrap_or_default();
+    Ok(AgentDefaults {
+        queue_limit: stored.queue_limit.filter(|&n| n > 0),
+        limits: stored.limits.without_zeros(),
+    })
 }
 
 async fn load_messages(

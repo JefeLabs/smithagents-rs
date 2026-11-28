@@ -219,6 +219,7 @@ async fn intents_and_defaults_arrive_before_connected() {
         .unwrap();
     let defaults = AgentDefaults {
         queue_limit: Some(2),
+        ..AgentDefaults::default()
     };
     other.set_agent_defaults(defaults.clone()).await.unwrap();
     let chosen = FeedbackSettings {
@@ -269,6 +270,7 @@ async fn setting_agent_defaults_answers_and_loads_them() {
     let (link, mut rx) = connected(&home).await;
     let defaults = AgentDefaults {
         queue_limit: Some(4),
+        ..AgentDefaults::default()
     };
     let answer = link.set_agent_defaults(defaults.clone()).await.unwrap();
     assert_eq!(answer, defaults);

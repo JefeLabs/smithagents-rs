@@ -150,6 +150,7 @@ fn agent_defaults_are_kept() {
     assert_eq!(model.agent_defaults(), None);
     let defaults = AgentDefaults {
         queue_limit: Some(3),
+        ..AgentDefaults::default()
     };
     let revision = model.revision();
     model.apply(Action::AgentDefaultsLoaded(defaults.clone()));

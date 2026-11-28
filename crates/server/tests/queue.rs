@@ -614,6 +614,7 @@ async fn limit_one_starts_queued_intents_one_at_a_time_in_queued_order() {
     f.svc
         .set_agent_defaults(AgentDefaults {
             queue_limit: Some(1),
+            ..AgentDefaults::default()
         })
         .await
         .unwrap();
@@ -671,6 +672,7 @@ async fn manual_agents_count_but_never_wait() {
     f.svc
         .set_agent_defaults(AgentDefaults {
             queue_limit: Some(1),
+            ..AgentDefaults::default()
         })
         .await
         .unwrap();
@@ -723,6 +725,7 @@ async fn a_resolved_intent_whose_agent_still_works_counts() {
     f.svc
         .set_agent_defaults(AgentDefaults {
             queue_limit: Some(1),
+            ..AgentDefaults::default()
         })
         .await
         .unwrap();
@@ -748,6 +751,7 @@ async fn raising_the_limit_starts_waiting_intents() {
     f.svc
         .set_agent_defaults(AgentDefaults {
             queue_limit: Some(1),
+            ..AgentDefaults::default()
         })
         .await
         .unwrap();
@@ -758,7 +762,10 @@ async fn raising_the_limit_starts_waiting_intents() {
     assert_eq!(f.svc.send(y.id).await.unwrap().state, IntentState::Queued);
 
     f.svc
-        .set_agent_defaults(AgentDefaults { queue_limit: None })
+        .set_agent_defaults(AgentDefaults {
+            queue_limit: None,
+            ..AgentDefaults::default()
+        })
         .await
         .unwrap();
     f.wait_sent(y.id).await;
@@ -770,6 +777,7 @@ async fn a_started_agent_counts_before_its_state_is_recorded() {
     f.svc
         .set_agent_defaults(AgentDefaults {
             queue_limit: Some(1),
+            ..AgentDefaults::default()
         })
         .await
         .unwrap();
@@ -799,6 +807,7 @@ async fn racing_sends_for_the_last_slot_start_one() {
     f.svc
         .set_agent_defaults(AgentDefaults {
             queue_limit: Some(1),
+            ..AgentDefaults::default()
         })
         .await
         .unwrap();
@@ -995,6 +1004,7 @@ async fn two_intents_on_one_folder(f: &Fx) -> (Repo, Intent, Intent) {
     f.svc
         .set_agent_defaults(AgentDefaults {
             queue_limit: Some(2),
+            ..AgentDefaults::default()
         })
         .await
         .unwrap();
@@ -1345,6 +1355,7 @@ async fn agent_defaults_validate_and_normalize_the_limit() {
         .svc
         .set_agent_defaults(AgentDefaults {
             queue_limit: Some(100),
+            ..AgentDefaults::default()
         })
         .await
         .unwrap_err();
@@ -1354,6 +1365,7 @@ async fn agent_defaults_validate_and_normalize_the_limit() {
         .svc
         .set_agent_defaults(AgentDefaults {
             queue_limit: Some(65),
+            ..AgentDefaults::default()
         })
         .await
         .unwrap_err();
@@ -1364,6 +1376,7 @@ async fn agent_defaults_validate_and_normalize_the_limit() {
         .svc
         .set_agent_defaults(AgentDefaults {
             queue_limit: Some(64),
+            ..AgentDefaults::default()
         })
         .await
         .unwrap();
@@ -1375,6 +1388,7 @@ async fn agent_defaults_validate_and_normalize_the_limit() {
         .svc
         .set_agent_defaults(AgentDefaults {
             queue_limit: Some(0),
+            ..AgentDefaults::default()
         })
         .await
         .unwrap();

@@ -22,6 +22,7 @@ use smithagents_app::views::settings::{
     QUEUE_LIMIT_HELP_ID, QUEUE_LIMIT_ID, QUEUE_LIMIT_LABEL, QUEUE_LIMIT_LABEL_ID,
 };
 use smithagents_core::intent::AgentDefaults;
+use smithagents_core::limits::Limits;
 
 struct Opened {
     window: WindowHandle<Root>,
@@ -33,11 +34,23 @@ struct Opened {
 /// Opens the shell, connected, with the defaults loaded as `limit` (or not
 /// loaded at all for `None`), and the Settings pane on screen.
 fn open(cx: &mut TestAppContext, defaults: Option<Option<u32>>) -> Opened {
+    open_with(
+        cx,
+        defaults.map(|queue_limit| AgentDefaults {
+            queue_limit,
+            ..AgentDefaults::default()
+        }),
+    )
+}
+
+/// Opens the shell, connected, with `defaults` loaded (or none at all), and
+/// the Settings pane on screen.
+fn open_with(cx: &mut TestAppContext, defaults: Option<AgentDefaults>) -> Opened {
     let fake = Rc::new(FakeIntents::default());
     let home = tempfile::tempdir().unwrap();
     let mut model = model_with(vec![], vec![], vec![]);
-    if let Some(queue_limit) = defaults {
-        model.apply(Action::AgentDefaultsLoaded(AgentDefaults { queue_limit }));
+    if let Some(defaults) = defaults {
+        model.apply(Action::AgentDefaultsLoaded(defaults));
     }
     let (window, shell) = open_shell_options(
         cx,
@@ -182,7 +195,8 @@ fn choosing_a_number_puts_it(cx: &mut TestAppContext) {
     assert_eq!(
         calls(&opened),
         [IntentCall::SetDefaults(AgentDefaults {
-            queue_limit: Some(4)
+            queue_limit: Some(4),
+            ..AgentDefaults::default()
         })]
     );
     assert_eq!(
@@ -201,6 +215,7 @@ fn choosing_a_number_puts_it(cx: &mut TestAppContext) {
         state.dispatch(
             Action::AgentDefaultsLoaded(AgentDefaults {
                 queue_limit: Some(4),
+                ..AgentDefaults::default()
             }),
             cx,
         )
@@ -217,7 +232,37 @@ fn choosing_no_limit_puts_null(cx: &mut TestAppContext) {
     choose(cx, &opened, None);
     assert_eq!(
         calls(&opened),
-        [IntentCall::SetDefaults(AgentDefaults { queue_limit: None })]
+        [IntentCall::SetDefaults(AgentDefaults {
+            queue_limit: None,
+            ..AgentDefaults::default()
+        })]
+    );
+}
+
+#[gpui_kit::test]
+fn choosing_a_queue_limit_keeps_the_limits(cx: &mut TestAppContext) {
+    // The record is replaced whole, so a change sends the limits the model
+    // has: sending none would turn every limit off.
+    let limits = Limits {
+        memory_min_free_gb: Some(8),
+        tokens_per_day: Some(5_000_000),
+        hold_on_plan_limit: true,
+        ..Limits::default()
+    };
+    let opened = open_with(
+        cx,
+        Some(AgentDefaults {
+            queue_limit: None,
+            limits: limits.clone(),
+        }),
+    );
+    choose(cx, &opened, Some(4));
+    assert_eq!(
+        calls(&opened),
+        [IntentCall::SetDefaults(AgentDefaults {
+            queue_limit: Some(4),
+            limits,
+        })]
     );
 }
 

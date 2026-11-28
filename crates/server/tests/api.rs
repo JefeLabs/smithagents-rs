@@ -1345,6 +1345,18 @@ async fn edit_and_drop_items() {
     assert_eq!(body["content"]["preconditions"][0]["status"], "dropped");
 }
 
+/// Every limit off, as the agent defaults carry it.
+fn limits_off() -> Value {
+    json!({
+        "cpu_max_percent": null,
+        "memory_min_free_gb": null,
+        "disk_min_free_gb": null,
+        "tokens_per_day": null,
+        "tokens_per_week": null,
+        "hold_on_plan_limit": false,
+    })
+}
+
 #[tokio::test]
 async fn agent_defaults_round_trip() {
     let fx = default_fx().await;
@@ -1352,29 +1364,43 @@ async fn agent_defaults_round_trip() {
         .call(Method::GET, "/v1/settings/agent-defaults", None)
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, json!({ "queue_limit": null }));
+    assert_eq!(body, json!({ "queue_limit": null, "limits": limits_off() }));
     let (status, body) = fx
         .call(
             Method::PUT,
             "/v1/settings/agent-defaults",
-            Some(json!({ "queue_limit": 2 })),
+            Some(json!({
+                "queue_limit": 2,
+                "limits": { "memory_min_free_gb": 4, "hold_on_plan_limit": true },
+            })),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body, json!({ "queue_limit": 2 }));
+    let stored = json!({
+        "queue_limit": 2,
+        "limits": {
+            "cpu_max_percent": null,
+            "memory_min_free_gb": 4,
+            "disk_min_free_gb": null,
+            "tokens_per_day": null,
+            "tokens_per_week": null,
+            "hold_on_plan_limit": true,
+        },
+    });
+    assert_eq!(body, stored);
     let (_, body) = fx
         .call(Method::GET, "/v1/settings/agent-defaults", None)
         .await;
-    assert_eq!(body, json!({ "queue_limit": 2 }));
+    assert_eq!(body, stored);
     let (status, body) = fx
         .call(
             Method::PUT,
             "/v1/settings/agent-defaults",
-            Some(json!({ "queue_limit": null })),
+            Some(json!({ "queue_limit": null, "limits": limits_off() })),
         )
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, json!({ "queue_limit": null }));
+    assert_eq!(body, json!({ "queue_limit": null, "limits": limits_off() }));
     let (status, body) = fx
         .call(
             Method::PUT,
@@ -1384,6 +1410,119 @@ async fn agent_defaults_round_trip() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_error(&body, "invalid");
+}
+
+#[tokio::test]
+async fn limits_out_of_range_are_invalid_and_nothing_is_stored() {
+    let fx = default_fx().await;
+    let (status, body) = fx
+        .call(
+            Method::PUT,
+            "/v1/settings/agent-defaults",
+            Some(json!({ "limits": { "cpu_max_percent": 80 } })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut stored = json!({ "queue_limit": null, "limits": limits_off() });
+    stored["limits"]["cpu_max_percent"] = json!(80);
+    assert_eq!(body, stored);
+    for (field, value, range) in [
+        ("cpu_max_percent", 9u64, "10 to 99"),
+        ("cpu_max_percent", 100, "10 to 99"),
+        ("memory_min_free_gb", 1025, "1 to 1024"),
+        ("disk_min_free_gb", 100_001, "1 to 100000"),
+        ("tokens_per_day", 999, "1000 to 1000000000000"),
+        (
+            "tokens_per_week",
+            1_000_000_000_001,
+            "1000 to 1000000000000",
+        ),
+    ] {
+        let (status, body) = fx
+            .call(
+                Method::PUT,
+                "/v1/settings/agent-defaults",
+                Some(json!({ "limits": { field: value } })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{field} {value}: {body}");
+        assert_error(&body, "invalid");
+        assert_eq!(
+            body["message"],
+            format!("{field} must be {range} (0 or null turns it off)"),
+        );
+        let (_, body) = fx
+            .call(Method::GET, "/v1/settings/agent-defaults", None)
+            .await;
+        assert_eq!(body, stored, "{field} {value}");
+    }
+    let (status, body) = fx
+        .call(
+            Method::PUT,
+            "/v1/settings/agent-defaults",
+            Some(json!({ "limits": { "cpu_max_percent": 0, "tokens_per_day": 0 } })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["limits"], limits_off());
+    let (_, body) = fx
+        .call(Method::GET, "/v1/settings/agent-defaults", None)
+        .await;
+    assert_eq!(body["limits"], limits_off());
+}
+
+#[tokio::test]
+async fn a_body_without_limits_turns_every_limit_off() {
+    let fx = default_fx().await;
+    let (status, body) = fx
+        .call(
+            Method::PUT,
+            "/v1/settings/agent-defaults",
+            Some(json!({ "limits": { "memory_min_free_gb": 4 } })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["limits"]["memory_min_free_gb"], 4);
+    let (status, body) = fx
+        .call(
+            Method::PUT,
+            "/v1/settings/agent-defaults",
+            Some(json!({ "queue_limit": 3 })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, json!({ "queue_limit": 3, "limits": limits_off() }));
+    let (_, body) = fx
+        .call(Method::GET, "/v1/settings/agent-defaults", None)
+        .await;
+    assert_eq!(body, json!({ "queue_limit": 3, "limits": limits_off() }));
+}
+
+#[tokio::test]
+async fn a_stored_record_without_limits_reads_as_every_limit_off() {
+    // As an older daemon stored it; a zero stored by hand reads as off too.
+    let fx = default_fx().await;
+    for (stored, queue_limit) in [
+        (json!({ "queue_limit": 3 }), json!(3)),
+        (
+            json!({ "queue_limit": 0, "limits": { "cpu_max_percent": 0, "tokens_per_week": 0 } }),
+            Value::Null,
+        ),
+    ] {
+        fx.state
+            .store
+            .set_setting("agent_defaults", &stored)
+            .await
+            .unwrap();
+        let (status, body) = fx
+            .call(Method::GET, "/v1/settings/agent-defaults", None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body,
+            json!({ "queue_limit": queue_limit, "limits": limits_off() })
+        );
+    }
 }
 
 #[tokio::test]

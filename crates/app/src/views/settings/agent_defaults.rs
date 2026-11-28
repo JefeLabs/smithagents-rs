@@ -55,8 +55,9 @@ pub fn queue_limit_item_id(limit: Option<u32>) -> ElementId {
 }
 
 impl SettingsPane {
-    /// Sends the new limit. Does nothing while a change is in flight or
-    /// without defaults to change.
+    /// Sends the new limit, in the defaults the model has (the daemon
+    /// replaces the whole record, so the limits go with it). Does nothing
+    /// while a change is in flight or without defaults to change.
     fn set_queue_limit(&mut self, limit: Option<u32>, window: &mut Window, cx: &mut Context<Self>) {
         if self.defaults_command.is_some() {
             tracing::debug!("a queue limit change is already in flight");
@@ -64,10 +65,18 @@ impl SettingsPane {
         }
         let (command, timeout) = {
             let state = self.state.read(cx);
+            let Some(defaults) = state.model().agent_defaults() else {
+                tracing::debug!("no agent defaults to change the queue limit of");
+                return;
+            };
+            let defaults = AgentDefaults {
+                queue_limit: limit,
+                ..defaults.clone()
+            };
             (
-                state.intent_commands().map(|commands| {
-                    commands.set_agent_defaults(AgentDefaults { queue_limit: limit })
-                }),
+                state
+                    .intent_commands()
+                    .map(|commands| commands.set_agent_defaults(defaults)),
                 state.command_timeout(),
             )
         };

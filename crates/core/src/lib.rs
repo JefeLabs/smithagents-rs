@@ -19,5 +19,6 @@ pub mod event;
 pub mod feedback;
 pub mod ids;
 pub mod intent;
+pub mod limits;
 pub mod palette;
 pub mod plugin;
