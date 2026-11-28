@@ -7,6 +7,12 @@
 //! fixtures does not wait on the `cargo test` that started it.
 //!
 //! Packed files are never group- or world-writable: discovery refuses those.
+//!
+//! Every pack in one process shares that build directory, and `cargo build`
+//! replaces the libraries it puts there even when nothing needed building:
+//! it removes each one and links it again. So a pack holds one lock from
+//! its first build until it has read what it packs, and another pack's build
+//! never runs while it reads. Writing the packed files needs no lock.
 
 use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
 use std::fs;
@@ -14,7 +20,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use smithagents_plugin_protocol::{HostMode, Manifest, ManifestError, CONTRACT_VERSION};
 
@@ -43,6 +49,16 @@ pub enum PackError {
     Build { status: String, stderr: String },
     #[error("plugin {id}: the packed manifest is invalid: {source}")]
     Manifest { id: String, source: ManifestError },
+}
+
+/// Held by a pack of this process from its first `cargo build` until it has
+/// read the files it packs into memory (see the module's documentation).
+static BUILD: Mutex<()> = Mutex::new(());
+
+/// [`BUILD`], whatever a pack that panicked while holding it left behind:
+/// it guards no data.
+fn hold_the_build() -> MutexGuard<'static, ()> {
+    BUILD.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 const WASM_TARGET: &str = "wasm32-wasip2";
@@ -261,49 +277,73 @@ fn pack_specs(opts: &PackOptions, specs: &[&Spec]) -> Result<Packed, PackError> 
             .collect()
     };
     let wasm = packages(HostMode::Wasm);
-    if !wasm.is_empty() {
-        let mut cmd = cargo_build(&root, opts.release);
-        cmd.args(["--target", WASM_TARGET]);
-        run(cmd, &wasm)?;
-    }
     let native = packages(HostMode::Dylib);
-    if !native.is_empty() {
-        run(cargo_build(&root, opts.release), &native)?;
-    }
 
-    let mut ids = Vec::new();
-    for spec in specs {
-        let (entry, out_dir, mode) = match spec.host {
-            HostMode::Wasm => (
-                format!("{}.wasm", spec.lib),
-                build_dir(&root).join(WASM_TARGET),
-                FILE_MODE,
-            ),
-            _ => (library_file(spec.lib), build_dir(&root), LIBRARY_MODE),
-        };
-        let artifact = out_dir.join(profile(opts.release)).join(&entry);
-        let manifest = manifest_text(spec, &entry);
-        let parsed = Manifest::parse(&manifest).map_err(|source| PackError::Manifest {
-            id: spec.id.to_string(),
-            source,
-        })?;
-        if parsed.entry.as_deref() != Some(entry.as_str()) {
-            return Err(PackError::Manifest {
+    // What each plugin packs, read while the build is held.
+    struct Built<'a> {
+        spec: &'a Spec,
+        entry: String,
+        mode: u32,
+        manifest: String,
+        parsed: Manifest,
+        bytes: Vec<u8>,
+    }
+    let built = {
+        let _build = hold_the_build();
+        if !wasm.is_empty() {
+            let mut cmd = cargo_build(&root, opts.release);
+            cmd.args(["--target", WASM_TARGET]);
+            run(cmd, &wasm)?;
+        }
+        if !native.is_empty() {
+            run(cargo_build(&root, opts.release), &native)?;
+        }
+        let mut built = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let (entry, out_dir, mode) = match spec.host {
+                HostMode::Wasm => (
+                    format!("{}.wasm", spec.lib),
+                    build_dir(&root).join(WASM_TARGET),
+                    FILE_MODE,
+                ),
+                _ => (library_file(spec.lib), build_dir(&root), LIBRARY_MODE),
+            };
+            let artifact = out_dir.join(profile(opts.release)).join(&entry);
+            let manifest = manifest_text(spec, &entry);
+            let parsed = Manifest::parse(&manifest).map_err(|source| PackError::Manifest {
                 id: spec.id.to_string(),
-                source: ManifestError::BadEntry(entry),
+                source,
+            })?;
+            if parsed.entry.as_deref() != Some(entry.as_str()) {
+                return Err(PackError::Manifest {
+                    id: spec.id.to_string(),
+                    source: ManifestError::BadEntry(entry),
+                });
+            }
+            let bytes = fs::read(&artifact).map_err(io_at(&artifact))?;
+            built.push(Built {
+                spec,
+                entry,
+                mode,
+                manifest,
+                parsed,
+                bytes,
             });
         }
+        built
+    };
 
-        let dir = opts.out_dir.join(spec.id);
+    let mut ids = Vec::new();
+    for b in built {
+        let dir = opts.out_dir.join(b.spec.id);
         fs::create_dir_all(&dir).map_err(io_at(&dir))?;
         // As for the plugins folder above: discovery refuses a plugin's
         // folder that others can write.
         keep_others_from_writing(&dir).map_err(io_at(&dir))?;
-        let bytes = fs::read(&artifact).map_err(io_at(&artifact))?;
-        write_atomic(&dir.join(&entry), &bytes, mode)?;
-        copy_icons(&parsed, &root.join(spec.dir), &dir, mode)?;
-        write_atomic(&dir.join("plugin.toml"), manifest.as_bytes(), FILE_MODE)?;
-        ids.push(spec.id.to_string());
+        write_atomic(&dir.join(&b.entry), &b.bytes, b.mode)?;
+        copy_icons(&b.parsed, &root.join(b.spec.dir), &dir, b.mode)?;
+        write_atomic(&dir.join("plugin.toml"), b.manifest.as_bytes(), FILE_MODE)?;
+        ids.push(b.spec.id.to_string());
     }
     Ok(Packed {
         dir: opts.out_dir.clone(),
@@ -383,19 +423,24 @@ pub fn pack_library(crate_dir: &Path, lib: &str, out_dir: &Path) -> Result<PathB
     let root = workspace_root();
     let name = crate_dir.file_name().unwrap_or(crate_dir.as_os_str());
     let copy = build_dir(&root).join("libraries").join(name);
-    copy_tree(&crate_dir.join("src"), &copy.join("src"))?;
-    copy_file(&crate_dir.join("Cargo.toml"), &copy.join("Cargo.toml"))?;
-    copy_file(&root.join("Cargo.lock"), &copy.join("Cargo.lock"))?;
-
-    let mut cmd = cargo_build(&root, true);
-    cmd.arg("--manifest-path")
-        .arg(copy.join("Cargo.toml"))
-        .arg("--offline");
-    run(cmd, &[])?;
-
     let file = library_file(lib);
-    let artifact = build_dir(&root).join(profile(true)).join(&file);
-    let bytes = fs::read(&artifact).map_err(io_at(&artifact))?;
+    let bytes = {
+        // From the copy of the sources, which the build reads, until the
+        // library is read.
+        let _build = hold_the_build();
+        copy_tree(&crate_dir.join("src"), &copy.join("src"))?;
+        copy_file(&crate_dir.join("Cargo.toml"), &copy.join("Cargo.toml"))?;
+        copy_file(&root.join("Cargo.lock"), &copy.join("Cargo.lock"))?;
+
+        let mut cmd = cargo_build(&root, true);
+        cmd.arg("--manifest-path")
+            .arg(copy.join("Cargo.toml"))
+            .arg("--offline");
+        run(cmd, &[])?;
+
+        let artifact = build_dir(&root).join(profile(true)).join(&file);
+        fs::read(&artifact).map_err(io_at(&artifact))?
+    };
     fs::create_dir_all(out_dir).map_err(io_at(out_dir))?;
     let packed = out_dir.join(file);
     write_atomic(&packed, &bytes, LIBRARY_MODE)?;

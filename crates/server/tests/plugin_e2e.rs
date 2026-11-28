@@ -31,7 +31,7 @@ use smithagents_plugin_host::{
     CommandFinder, HttpPolicy, LinkedRuntime, PluginRuntime, StaticSecrets,
 };
 use smithagents_plugin_protocol::{
-    HostApi, HttpError, HttpRequest, HttpResponse, LogLevel, Manifest, Plugin, PluginError,
+    HostApi, HttpError, HttpRequest, HttpResponse, Item, LogLevel, Manifest, Plugin, PluginError,
     SyncPage, SyncRequest,
 };
 use smithagents_plugins_tool::pack_fixtures_once;
@@ -44,7 +44,7 @@ use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{LoadedPlugin, ManagerConfig, Origin, PluginManager};
 use smithagents_server::queue::{Scheduler, SchedulerHandle};
 use smithagents_server::service::AgentService;
-use smithagents_server::store::Store;
+use smithagents_server::store::{PluginConfig, Store};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -560,10 +560,14 @@ struct Github {
 /// manifest keeps its declarations but not its `gh` command: no command-line
 /// program is looked for or run, and the secret comes from `StaticSecrets`.
 async fn github() -> Github {
+    github_on(Store::open_in_memory().await.unwrap()).await
+}
+
+/// [`github`] over `store`, which may hold what an older daemon stored.
+async fn github_on(store: Store) -> Github {
     captured_log();
     let fake = FakeGitHub::start().await;
     let tmp = TempDir::new().unwrap();
-    let store = Store::open_in_memory().await.unwrap();
     let bus = EventBus::new(1024);
     let events = bus.subscribe(None).unwrap().live;
     let paths = Paths {
@@ -965,6 +969,192 @@ async fn github_syncs_repositories_branches_issues_and_pull_requests_with_the_to
             "{}",
             request.target
         );
+    }
+    gh.assert_token_nowhere();
+}
+
+/// The GitHub manifest before its resources declared fields, as the daemon
+/// of today runs it.
+const UNTYPED_GITHUB: &str = r#"
+id = "github"
+name = "GitHub"
+version = "0.1.0"
+contract = 1
+host = "dylib"
+entry = "libsmithagents_plugin_github_dylib.dylib"
+hosts = ["api.github.com"]
+
+[[settings]]
+key = "repositories"
+label = "Repositories (owner/name)"
+kind = "list"
+required = true
+
+[[resources]]
+kind = "repository"
+label = "Repositories"
+interval_secs = 3600
+
+[[resources]]
+kind = "issue"
+label = "Issues"
+interval_secs = 300
+
+[[resources]]
+kind = "pull_request"
+label = "Pull requests"
+interval_secs = 300
+"#;
+
+/// One stored record as the plugin wrote it before its ids were identities.
+fn old_item(id: &str, title: &str, fields: Value) -> Item {
+    Item {
+        id: id.into(),
+        title: title.into(),
+        url: None,
+        updated_at: None,
+        version: None,
+        fields,
+    }
+}
+
+/// What a daemon of today holds for one configured repository: the plugin
+/// enabled with its setting; a repository, an issue and a pull request
+/// under the old ids, the last two naming the repository by its old id; the
+/// issue listing's cursor with a mark for the repository; and no stored
+/// fingerprint for any resource.
+async fn seed_an_older_daemons_records(store: &Store) {
+    let manifest = Manifest::parse(UNTYPED_GITHUB).unwrap();
+    store
+        .set_plugin_config(
+            "github",
+            &PluginConfig {
+                enabled: true,
+                settings: json!({ "repositories": [REPO] }),
+            },
+        )
+        .await
+        .unwrap();
+    let mark = r#"{"v":1,"repo":0,"next":null,"marks":{"octo-org/widgets":"2026-01-07T09:00:00Z"},"pending":null}"#;
+    let records = [
+        (
+            "repository",
+            old_item(
+                REPO,
+                REPO,
+                json!({"description": "Reusable widgets", "private": false,
+                       "default_branch": "main", "open_issues_count": 4,
+                       "stargazers_count": 12, "pushed_at": "2026-03-02T10:00:00Z",
+                       "archived": false}),
+            ),
+            None,
+        ),
+        (
+            "issue",
+            old_item(
+                "octo-org/widgets#1",
+                "Widget does not spin",
+                json!({"number": 1, "state": "closed", "state_reason": "completed",
+                       "author": "mona", "labels": ["bug"], "assignees": ["hubot"],
+                       "comments": 3, "created_at": "2026-01-01T09:00:00Z",
+                       "closed_at": "2026-01-05T09:00:00Z", "repository": REPO}),
+            ),
+            Some(mark),
+        ),
+        (
+            "pull_request",
+            old_item(
+                "octo-org/widgets#2",
+                "Add a pull request",
+                json!({"number": 2, "state": "open", "draft": false, "merged_at": null,
+                       "author": "hubot", "labels": [], "assignees": [],
+                       "requested_reviewers": [], "head_ref": "knob", "base_ref": "main",
+                       "created_at": "2026-01-02T09:00:00Z", "closed_at": null,
+                       "repository": REPO}),
+            ),
+            None,
+        ),
+    ];
+    for (resource, item, cursor) in records {
+        let page = SyncPage {
+            upserts: vec![item],
+            deletes: vec![],
+            next_cursor: cursor.map(str::to_string),
+            done: true,
+            snapshot_complete: false,
+        };
+        store
+            .apply_page(
+                "github",
+                resource,
+                "older-run",
+                &page,
+                Utc::now(),
+                None,
+                true,
+                &manifest,
+            )
+            .await
+            .unwrap();
+        let state = store.sync_state("github", resource).await.unwrap();
+        assert_eq!(state.schema, None, "{resource}");
+    }
+}
+
+#[tokio::test]
+async fn records_under_the_old_ids_go_with_the_old_repository_after_the_upgrade() {
+    // The upgrade every stored GitHub record goes through. At the start the
+    // stored values of the old issue and pull request are rebuilt, so their
+    // old `repository` value is now a parent reference; the repository
+    // listing starts over and completes, which removes the old repository
+    // record and, with it, every record whose parent it is.
+    let store = Store::open_in_memory().await.unwrap();
+    seed_an_older_daemons_records(&store).await;
+    let gh = github_on(store).await;
+    gh.fake.serve_fixtures();
+
+    // Under the old ids the counts would be 2 repositories, 3 issues and 4
+    // pull requests; the three pull requests of the fixture arrive in one
+    // page, so 3 means the old one is gone.
+    let done = gh
+        .until("the new records replaced the old", |p| {
+            item_counts(p)
+                == [
+                    ("repository".to_string(), 1),
+                    ("branch".to_string(), 2),
+                    ("issue".to_string(), 2),
+                    ("pull_request".to_string(), 3),
+                ]
+        })
+        .await;
+    assert_eq!(done["state"], json!({ "kind": "ready" }), "{done}");
+    assert_eq!(gh.item_ids("repository").await, [REPO_ID]);
+    assert_eq!(
+        gh.item_ids("issue").await,
+        [format!("{REPO_ID}#1"), format!("{REPO_ID}#3")]
+    );
+    assert_eq!(
+        gh.item_ids("pull_request").await,
+        [
+            format!("{REPO_ID}#7"),
+            format!("{REPO_ID}#8"),
+            format!("{REPO_ID}#9")
+        ]
+    );
+    assert_eq!(
+        gh.item_ids("branch").await,
+        [format!("{REPO_ID}@feat/x y"), format!("{REPO_ID}@main")]
+    );
+    // The issue listing started over rather than going on from the old
+    // mark, and every resource now has its fingerprint.
+    let targets: Vec<String> = gh.fake.seen().into_iter().map(|s| s.target).collect();
+    assert!(
+        targets.iter().any(|t| t == ISSUES),
+        "the issue listing did not start over: {targets:?}"
+    );
+    for resource in ["repository", "branch", "issue", "pull_request"] {
+        let state = gh.state.store.sync_state("github", resource).await.unwrap();
+        assert!(state.schema.is_some(), "{resource}");
     }
     gh.assert_token_nowhere();
 }
