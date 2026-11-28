@@ -478,7 +478,7 @@ git commit -m "feat(plugin-protocol): a resource declares typed fields, roles an
 ```rust
 /// A length of time as a filter writes it: `^[1-9][0-9]{0,3}(m|h|d|w)$`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Span { pub secs: u32 }
+pub struct Span { pub secs: u64 }  // u64 by a ruling during the build: a u32 cannot hold `9999w`
 impl Span { pub fn parse(text: &str) -> Option<Span>; }
 
 #[derive(Debug, Clone, PartialEq)]
