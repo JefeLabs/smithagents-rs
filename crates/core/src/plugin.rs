@@ -282,10 +282,15 @@ impl PluginStatus {
     /// the rest) but what [`Self::for_event`] leaves out, which is kept from
     /// `self`: each resource's `shape` and `fields`, matched by kind, and
     /// the plugin's `tools`, `views` and `not_honoured`. A resource `self`
-    /// does not have is taken as the event gives it.
+    /// does not have is taken as the event gives it. Each kept tool carries
+    /// the plugin's state, so it takes the event's, as the status route
+    /// would give it; nothing else about a tool changes.
     pub fn apply_event(&mut self, event: PluginStatus) {
         let held = std::mem::replace(self, event);
         self.tools = held.tools;
+        for tool in &mut self.tools {
+            tool.state = self.state.clone();
+        }
         self.views = held.views;
         self.not_honoured = held.not_honoured;
         let mut declared: BTreeMap<String, (Option<String>, Vec<FieldInfo>)> = held
@@ -492,7 +497,14 @@ mod tests {
         // What the event leaves out is the held status's.
         assert_eq!(issues.shape, full.resources[0].shape);
         assert_eq!(issues.fields, full.resources[0].fields);
-        assert_eq!(held.tools, full.tools);
+        // The held tools, each with the plugin's new state, as the status
+        // route would give them; nothing else about a tool changes.
+        let mut tools = full.tools.clone();
+        for tool in &mut tools {
+            tool.state = held.state.clone();
+        }
+        assert_eq!(held.tools, tools);
+        assert_ne!(held.tools, full.tools);
         assert_eq!(held.views, full.views);
         assert_eq!(held.not_honoured, full.not_honoured);
     }

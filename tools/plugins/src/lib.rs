@@ -11,8 +11,10 @@
 //! Every pack in one process shares that build directory, and `cargo build`
 //! replaces the libraries it puts there even when nothing needed building:
 //! it removes each one and links it again. So a pack holds one lock from
-//! its first build until it has read what it packs, and another pack's build
-//! never runs while it reads. Writing the packed files needs no lock.
+//! before its first build until it has read what it packs (a library's pack
+//! takes it before it copies the sources that build reads), and another
+//! pack's build never runs while it reads. Writing the packed files needs
+//! no lock.
 
 use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
 use std::fs;

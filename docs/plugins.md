@@ -240,9 +240,12 @@ the manifest can be judged from its own text.
 
 - **Refused**: the plugin does not load. No route lists it: the daemon
   writes a warning to its log with the directory and the rule broken, in a
-  fixed sentence that quotes nothing from the file and so names no
-  resource, view or field (`plugin.toml is not valid: a view lists the same
-  column or filter twice`). For the full message, which does name them,
+  fixed sentence that names no resource, view or field and quotes no text
+  of the manifest (`plugin.toml is not valid: a view lists the same column
+  or filter twice`). Beyond the rule it gives at most a line number (for
+  text that is not a manifest), the contract version (for one this build
+  does not load) or the host mode (for one that needs an entry file). For
+  the full message, which does name the resource, view or field,
   parse the file with `Manifest::parse` in a test of your own, as the
   plugin's tests can (see [checking](#typed-fields-roles-and-shapes)).
   This covers everything wrong within the file:
@@ -426,7 +429,8 @@ children = { resource = "branch", columns = ["title", "protected"] }
   its `filter`.
 - **`children`** names a resource whose parent `ref` points at the view's
   resource, with its own `columns` and an optional `sort`, under the same
-  rules. A row then expands to its children. One level only.
+  rules. A row is then to expand to its children in the app. One level
+  only.
 - A plugin declares at most 32 views.
 
 **The default view**, which a tool that names a `resource` opens: its id is
@@ -767,7 +771,7 @@ writable by group or others. Also:
 
 A directory that fails a check is skipped: no route lists it, and the
 daemon's log names the directory with a plain-sentence reason (for a
-manifest, the rule it broke and nothing from the file; see
+manifest, the rule it broke, naming no resource, view or field; see
 [the manifest](#the-manifest)). One bad plugin never stops the daemon or
 other plugins. A plugin that passes discovery but cannot be built into a
 runtime (for example, an entry file that is not a component) is listed with
