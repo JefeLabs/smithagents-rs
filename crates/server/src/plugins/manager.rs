@@ -40,8 +40,8 @@ use smithagents_plugin_host::{
     InstallError, PluginRuntime, SecretSource, ServicesError,
 };
 use smithagents_plugin_protocol::{
-    FieldType, Filter, FilterError, Manifest, ResourceDecl, SortDir, BUILT_IN_FIELDS,
-    FILTER_GRAMMAR,
+    FieldType, Filter, FilterError, IconDecl, Manifest, ResourceDecl, SortDecl, SortDir, ToolDecl,
+    BUILT_IN_FIELDS, FILTER_GRAMMAR,
 };
 use tokio::sync::{watch, Notify, Semaphore};
 use tokio::task::JoinHandle;
@@ -161,8 +161,8 @@ pub struct ItemsRequest {
     /// Text the title holds, ignoring case. Empty is no search.
     pub q: Option<String>,
     /// `field` (ascending), `field:asc` or `field:desc`, where `field` is
-    /// `title`, `updated_at` or a sortable field. `None` is `updated_at`,
-    /// descending.
+    /// `title`, `updated_at` or a sortable field. `None` is
+    /// [`SortDecl::default`], as for a view that declares no sort.
     pub sort: Option<String>,
     /// An object of field key to condition, as [`Filter::parse`] reads it.
     pub filter: Option<Value>,
@@ -243,6 +243,14 @@ struct Loaded {
     services: Arc<HostServices>,
 }
 
+/// An icon a plugin or a tool shows; see [`Managed::shown_icon`].
+enum ShownIcon<'a> {
+    /// A name from the app's catalog.
+    Name(&'a str),
+    /// A file that loaded.
+    File(&'a LoadedIcon),
+}
+
 /// The parts of a plugin that change. Never held across an `.await`.
 struct Live {
     enabled: bool,
@@ -314,10 +322,38 @@ impl Managed {
         self.unreadable_state.load(Ordering::SeqCst)
     }
 
-    /// The icon file of the tool `tool`, or with `None` of the plugin
-    /// itself, if it loaded.
-    fn loaded_icon(&self, tool: Option<&str>) -> Option<&LoadedIcon> {
-        self.icons.iter().find(|icon| icon.tool.as_deref() == tool)
+    /// The icon the plugin shows (`tool` `None`), or its tool `tool`: the
+    /// tool's own, else, when the tool names none or its file was refused,
+    /// the plugin's. `None` is no icon (the app draws its generic one). The
+    /// one rule for both the icon a status names and the file a route
+    /// serves, so that the two always agree.
+    fn shown_icon<'a>(&'a self, tool: Option<&'a ToolDecl>) -> Option<ShownIcon<'a>> {
+        let own = || self.declared_icon(self.manifest.icon.as_ref(), None);
+        match tool {
+            None => own(),
+            Some(t) => self
+                .declared_icon(t.icon.as_ref(), Some(&t.id))
+                .or_else(own),
+        }
+    }
+
+    /// What `decl` shows as the icon of `owner` (a tool's id, or `None` for
+    /// the plugin): a catalog name, or the file if it loaded. A file that
+    /// was refused, and a form this build does not know, show nothing.
+    fn declared_icon<'a>(
+        &'a self,
+        decl: Option<&'a IconDecl>,
+        owner: Option<&str>,
+    ) -> Option<ShownIcon<'a>> {
+        match decl? {
+            IconDecl::Name(name) => Some(ShownIcon::Name(name)),
+            IconDecl::File { .. } => self
+                .icons
+                .iter()
+                .find(|icon| icon.tool.as_deref() == owner)
+                .map(ShownIcon::File),
+            _ => None,
+        }
     }
 
     /// Clears `running` if run `token` still holds it.
@@ -571,23 +607,28 @@ impl PluginManager {
         }
     }
 
-    /// The icon file of the plugin `id` (`tool` `None`) or of its tool
-    /// `tool`: the file it names itself, if it loaded. A tool that names no
-    /// file, or one that was refused, shows the plugin's icon, but this
-    /// gives the tool's own only. `UnknownTool` for a tool the plugin does
-    /// not declare; `NoIconFile` for an icon that is a catalog name, absent,
-    /// or a refused file.
+    /// The icon file the plugin `id` (`tool` `None`) or its tool `tool`
+    /// shows, which is the one its status names: a tool that names no icon,
+    /// or whose file was refused, shows the plugin's. `UnknownTool` for a
+    /// tool the plugin does not declare; `NoIconFile` when what it shows is
+    /// a catalog name or no icon at all.
     pub fn icon(&self, id: &str, tool: Option<&str>) -> Result<LoadedIcon, ManagerError> {
         let plugin = self.inner.plugin(id)?;
-        if let Some(tool) = tool {
-            if !plugin.manifest.tools.iter().any(|t| t.id == tool) {
-                return Err(ManagerError::UnknownTool);
-            }
+        let tool = match tool {
+            None => None,
+            Some(tool) => Some(
+                plugin
+                    .manifest
+                    .tools
+                    .iter()
+                    .find(|t| t.id == tool)
+                    .ok_or(ManagerError::UnknownTool)?,
+            ),
+        };
+        match plugin.shown_icon(tool) {
+            Some(ShownIcon::File(icon)) => Ok(icon.clone()),
+            Some(ShownIcon::Name(_)) | None => Err(ManagerError::NoIconFile),
         }
-        plugin
-            .loaded_icon(tool)
-            .cloned()
-            .ok_or(ManagerError::NoIconFile)
     }
 
     /// Enabling also clears auth and settings problems and failures, drops
@@ -782,11 +823,11 @@ impl PluginManager {
             .manifest
             .resource(resource)
             .ok_or(ManagerError::UnknownResource)?;
-        let sort = req
-            .sort
-            .as_deref()
-            .map(|raw| parse_sort(decl, raw))
-            .transpose()?;
+        let default = SortDecl::default();
+        let sort = match req.sort.as_deref() {
+            Some(raw) => parse_sort(decl, raw)?,
+            None => (default.by.as_str(), default.dir),
+        };
         let filter = req
             .filter
             .as_ref()
@@ -987,7 +1028,8 @@ impl Inner {
 
     async fn publish_status(&self, plugin: &Managed) -> PluginStatus {
         let status = status::status(self, plugin).await;
-        self.bus.publish(EventKind::PluginUpdated(status.clone()));
+        self.bus
+            .publish(EventKind::PluginUpdated(status.clone().for_event()));
         status
     }
 }

@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{json, Value};
 use smithagents_core::plugin::ItemsPage;
-use smithagents_plugin_protocol::{Filter, Item, Manifest, ResourceDecl, SortDir, SyncPage};
+use smithagents_plugin_protocol::{
+    Filter, Item, Manifest, ResourceDecl, SortDecl, SortDir, SyncPage,
+};
 use smithagents_server::store::{ItemsQuery, PluginConfig, Store, StoreError, SyncState};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use sqlx::{ConnectOptions, Connection};
@@ -298,6 +300,28 @@ fn page(upserts: Vec<Item>, deletes: &[&str], cursor: Option<&str>) -> SyncPage 
 
 const AT: &str = "2026-11-26T10:00:00Z";
 
+/// The sort the daemon gives a listing that names none
+/// ([`SortDecl::default`]): the store itself has no default.
+const NEWEST_FIRST: (&str, SortDir) = ("updated_at", SortDir::Desc);
+
+/// A listing newest first, one item a page, with nothing else.
+fn listing<'a>() -> ItemsQuery<'a> {
+    ItemsQuery {
+        limit: 1,
+        after: None,
+        q: None,
+        sort: NEWEST_FIRST,
+        filter: None,
+        parent: None,
+    }
+}
+
+#[test]
+fn newest_first_is_the_one_default_sort() {
+    let default = SortDecl::default();
+    assert_eq!((default.by.as_str(), default.dir), NEWEST_FIRST);
+}
+
 /// Every id of `resource` in the order of a listing that names no sort.
 async fn ids(store: &Store, plugin: &str, resource: &str) -> Vec<String> {
     let decl = untyped_resource(resource);
@@ -307,7 +331,7 @@ async fn ids(store: &Store, plugin: &str, resource: &str) -> Vec<String> {
         let query = ItemsQuery {
             limit: 200,
             after: after.as_deref(),
-            ..ItemsQuery::default()
+            ..listing()
         };
         let p = store
             .list_items(plugin, &decl, &query, time(AT))
@@ -334,24 +358,24 @@ async fn list(
         limit,
         after,
         q,
-        ..ItemsQuery::default()
+        ..listing()
     };
     store
         .list_items("p", &untyped_resource(kind), &query, time(AT))
         .await
 }
 
-fn sort(key: &str, dir: SortDir) -> Option<(&str, SortDir)> {
-    Some((key, dir))
+fn sort(key: &str, dir: SortDir) -> (&str, SortDir) {
+    (key, dir)
 }
 
 /// A query with this sort, page size and token, and nothing else.
-fn q<'a>(sort: Option<(&'a str, SortDir)>, limit: u32, after: Option<&'a str>) -> ItemsQuery<'a> {
+fn q<'a>(sort: (&'a str, SortDir), limit: u32, after: Option<&'a str>) -> ItemsQuery<'a> {
     ItemsQuery {
         limit,
         after,
         sort,
-        ..ItemsQuery::default()
+        ..listing()
     }
 }
 
@@ -391,7 +415,7 @@ async fn walk_query(
 async fn walk(
     store: &Store,
     decl: &ResourceDecl,
-    sort: Option<(&str, SortDir)>,
+    sort: (&str, SortDir),
     limit: u32,
 ) -> Vec<String> {
     walk_query(store, decl, q(sort, limit, None), time(AT)).await
@@ -409,7 +433,7 @@ async fn matching_at(
     let query = ItemsQuery {
         limit: 50,
         filter: Some(&filter),
-        ..ItemsQuery::default()
+        ..listing()
     };
     walk_query(store, decl, query, now).await
 }
@@ -2134,7 +2158,7 @@ async fn parent_lists_one_records_children() {
     let query = ItemsQuery {
         limit: 1,
         parent: Some("r1"),
-        ..ItemsQuery::default()
+        ..listing()
     };
     assert_eq!(
         walk_query(&store, m.resource("branch").unwrap(), query, time(AT)).await,
@@ -2180,7 +2204,7 @@ async fn a_token_belongs_to_its_query() {
     // A token from before sorts and filters: `[updated_at, id]`.
     let old = hex(r#"["2026-11-26T10:00:00.000000000Z","a"]"#);
     let r = store
-        .list_items("p", decl, &q(None, 2, Some(&old)), now)
+        .list_items("p", decl, &q(NEWEST_FIRST, 2, Some(&old)), now)
         .await;
     assert!(matches!(r, Err(StoreError::BadCursor)), "{r:?}");
 
@@ -2194,7 +2218,7 @@ async fn a_token_belongs_to_its_query() {
     let first = ItemsQuery {
         limit: 1,
         filter: Some(&both),
-        ..ItemsQuery::default()
+        ..listing()
     };
     let first = store.list_items("p", decl, &first, now).await.unwrap();
     assert_eq!(first.items[0].id, "a");
@@ -2203,7 +2227,7 @@ async fn a_token_belongs_to_its_query() {
         limit: 1,
         after: Some(&token),
         filter: Some(&reordered),
-        ..ItemsQuery::default()
+        ..listing()
     };
     let rest = store.list_items("p", decl, &rest, now).await.unwrap();
     assert_eq!(rest.items[0].id, "d");
@@ -2215,11 +2239,11 @@ async fn a_token_belongs_to_its_plugin_and_resource() {
     let (store, issue) = store_with_fixture_issues().await;
     let now = time(AT);
     let first = store
-        .list_items("p", &issue, &q(None, 1, None), now)
+        .list_items("p", &issue, &q(NEWEST_FIRST, 1, None), now)
         .await
         .unwrap();
     let token = first.next.unwrap();
-    let same = q(None, 1, Some(&token));
+    let same = q(NEWEST_FIRST, 1, Some(&token));
     assert!(store.list_items("p", &issue, &same, now).await.is_ok());
     let m = typed_manifest();
     let r = store
@@ -2337,7 +2361,10 @@ async fn items_stored_before_their_fields_were_typed_still_list() {
         matching_at(&store, &decl, json!({"status": ["open"]}), time(AT)).await,
         Vec::<String>::new()
     );
-    assert_eq!(walk(&store, &decl, None, 2).await, ["i3", "i1", "i2"]);
+    assert_eq!(
+        walk(&store, &decl, NEWEST_FIRST, 2).await,
+        ["i3", "i1", "i2"]
+    );
 }
 
 #[tokio::test]
@@ -2392,7 +2419,7 @@ async fn a_query_its_declaration_does_not_allow_is_refused() {
     let query = ItemsQuery {
         limit: 10,
         filter: Some(&open),
-        ..ItemsQuery::default()
+        ..listing()
     };
     let r = store
         .list_items("p", m.resource("branch").unwrap(), &query, time(AT))
@@ -2412,7 +2439,7 @@ async fn a_query_its_declaration_does_not_allow_is_refused() {
     let query = ItemsQuery {
         limit: 10,
         filter: Some(&contains),
-        ..ItemsQuery::default()
+        ..listing()
     };
     assert!(refused(
         store.list_items("p", &issue, &query, time(AT)).await
@@ -2422,7 +2449,7 @@ async fn a_query_its_declaration_does_not_allow_is_refused() {
     let query = ItemsQuery {
         limit: 10,
         parent: Some("o1"),
-        ..ItemsQuery::default()
+        ..listing()
     };
     let r = store
         .list_items("p", m.resource("repository").unwrap(), &query, time(AT))

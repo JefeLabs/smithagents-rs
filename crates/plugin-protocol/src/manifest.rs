@@ -126,7 +126,7 @@ const MAX_ENUM_VALUES: usize = 64;
 /// Text the daemon shows as the manifest gives it: not blank, at most `max`
 /// characters, and no control character, line or paragraph separator or
 /// bidi mark (which could forge lines or reorder what a reader sees).
-fn is_shown_text(s: &str, max: usize) -> bool {
+pub(crate) fn is_shown_text(s: &str, max: usize) -> bool {
     let unsafe_char = |c: char| {
         c.is_control()
             || matches!(
@@ -591,6 +591,9 @@ pub enum ManifestError {
     /// The filter error names the field key, never a value.
     #[error("view {view:?}: where: {error}")]
     BadFilter { view: String, error: FilterError },
+    /// Names the view only: the refused text is file text.
+    #[error("view {view:?}: where holds a text that is blank or has a control, line separator or direction character")]
+    BadFilterText { view: String },
     #[error("view {view:?}: children: resource {resource:?} has no parent field that refers to the view's resource")]
     NotChildren { view: String, resource: String },
 }
@@ -693,6 +696,9 @@ impl ManifestError {
                 "a view offers a filter on a field that is not filterable"
             }
             ManifestError::BadFilter { .. } => "a view's preset filter is not valid",
+            ManifestError::BadFilterText { .. } => {
+                "a view's preset filter holds blank text or control characters"
+            }
             ManifestError::NotChildren { .. } => {
                 "a view's children are not records whose parent is the view's resource"
             }

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::filter::Filter;
-use crate::manifest::{is_dashed_name, Manifest, ManifestError, ResourceDecl};
+use crate::manifest::{is_dashed_name, is_shown_text, Manifest, ManifestError, ResourceDecl};
 use crate::tools::ToolDecl;
 
 /// The most views a plugin declares.
@@ -203,6 +203,9 @@ pub(crate) fn check_views(m: &Manifest) -> Result<(), ManifestError> {
                 view: v.id.clone(),
                 error,
             })?;
+            if !shows_as_text(raw) {
+                return Err(ManifestError::BadFilterText { view: v.id.clone() });
+            }
         }
         if let Some(children) = &v.children {
             let at = format!("view {:?} children", v.id);
@@ -219,6 +222,19 @@ pub(crate) fn check_views(m: &Manifest) -> Result<(), ManifestError> {
         }
     }
     Ok(())
+}
+
+/// Whether every text of a preset filter passes the check a label does:
+/// the app may show a preset's values as they are written. Its keys (field
+/// keys and condition names) and each text's length are checked by
+/// [`Filter::parse`].
+fn shows_as_text(value: &Value) -> bool {
+    match value {
+        Value::String(text) => is_shown_text(text, usize::MAX),
+        Value::Array(items) => items.iter().all(shows_as_text),
+        Value::Object(members) => members.values().all(shows_as_text),
+        Value::Null | Value::Bool(_) | Value::Number(_) => true,
+    }
 }
 
 /// `^[a-z][a-z0-9-]{0,31}$` with no `--` and no trailing `-`.

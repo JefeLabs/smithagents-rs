@@ -7,11 +7,11 @@ use smithagents_core::plugin::{
     ResourceStatus, RoleInfo, ShapeInfo, SortInfo, ToolInfo, ViewInfo, Vocabulary,
 };
 use smithagents_plugin_protocol::{
-    Category, EnumValue, FieldDecl, IconDecl, ResourceDecl, Role, Shape, SortDecl, Tone, ViewDecl,
+    Category, EnumValue, FieldDecl, ResourceDecl, Role, Shape, SortDecl, Tone, ViewDecl,
 };
 
-use super::{commands, Inner, Live, Managed, Problem, UNREADABLE_STATE};
-use crate::plugins::{settings, LoadedIcon, Origin};
+use super::{commands, Inner, Live, Managed, Problem, ShownIcon, UNREADABLE_STATE};
+use crate::plugins::{settings, Origin};
 
 /// Messages shown to users are at most this long.
 const MAX_MESSAGE_BYTES: usize = 1024;
@@ -223,7 +223,7 @@ pub(super) async fn status(inner: &Inner, plugin: &Managed) -> PluginStatus {
         secrets: manifest.secrets.iter().map(|s| s.key.clone()).collect(),
         settings: settings::fields(manifest),
         resources: statuses,
-        icon: plugin_icon(plugin),
+        icon: icon_ref(plugin.shown_icon(None)),
         tools: tool_infos(plugin, &state),
         views: manifest.views.iter().map(view_info).collect(),
         not_honoured: plugin.not_honoured.clone(),
@@ -238,28 +238,21 @@ pub(super) async fn tools(inner: &Inner, plugin: &Managed) -> Vec<ToolInfo> {
     tool_infos(plugin, &state)
 }
 
-/// The icon `decl` names: a catalog name, or a file if it loaded
-/// (`loaded`). A file that was refused, like a form this build does not
-/// know, is none.
-fn icon_ref(decl: Option<&IconDecl>, loaded: Option<&LoadedIcon>) -> Option<IconRef> {
-    match decl? {
-        IconDecl::Name(name) => Some(IconRef::Name { name: name.clone() }),
-        IconDecl::File { .. } => loaded.map(|icon| IconRef::File {
+/// A shown icon as the API names it: a file by its version.
+fn icon_ref(shown: Option<ShownIcon<'_>>) -> Option<IconRef> {
+    Some(match shown? {
+        ShownIcon::Name(name) => IconRef::Name {
+            name: name.to_owned(),
+        },
+        ShownIcon::File(icon) => IconRef::File {
             version: icon.version.clone(),
-        }),
-        _ => None,
-    }
+        },
+    })
 }
 
-/// The plugin's own icon.
-fn plugin_icon(plugin: &Managed) -> Option<IconRef> {
-    icon_ref(plugin.manifest.icon.as_ref(), plugin.loaded_icon(None))
-}
-
-/// The plugin's tools in the manifest's order, each with `state`. A tool
-/// that names no icon, or a file that was refused, shows the plugin's.
+/// The plugin's tools in the manifest's order, each with `state` and the
+/// icon it shows.
 fn tool_infos(plugin: &Managed, state: &PluginState) -> Vec<ToolInfo> {
-    let own = plugin_icon(plugin);
     let manifest = &plugin.manifest;
     manifest
         .tools
@@ -267,13 +260,12 @@ fn tool_infos(plugin: &Managed, state: &PluginState) -> Vec<ToolInfo> {
         .filter_map(|t| {
             // Every tool of a parsed manifest has one.
             let view = manifest.tool_view(t)?;
-            let icon = icon_ref(t.icon.as_ref(), plugin.loaded_icon(Some(&t.id)));
             Some(ToolInfo {
                 id: format!("{}:{}", plugin.id, t.id),
                 plugin_id: plugin.id.clone(),
                 tool_id: t.id.clone(),
                 label: t.label.clone(),
-                icon: icon.or_else(|| own.clone()),
+                icon: icon_ref(plugin.shown_icon(Some(t))),
                 placement: t.placement.name().to_owned(),
                 view: view_info(&view),
                 state: state.clone(),

@@ -879,9 +879,10 @@ const MAX_BOUND_VALUES: usize = 32_766;
 /// The value rows one insert writes, at eight bound values each.
 const VALUE_ROWS_PER_INSERT: usize = MAX_BOUND_VALUES / 8;
 
-/// What a listing of one resource asks for. The default is the listing
-/// that names no sort, filter or parent (newest first), one item a page.
-#[derive(Debug, Clone, Copy, Default)]
+/// What a listing of one resource asks for. It always names a sort: which
+/// sort a listing that names none gets is the caller's to say
+/// (`SortDecl::default` of the plugin contract).
+#[derive(Debug, Clone, Copy)]
 pub struct ItemsQuery<'a> {
     /// Clamped to 1 to 200.
     pub limit: u32,
@@ -889,9 +890,8 @@ pub struct ItemsQuery<'a> {
     pub after: Option<&'a str>,
     /// Text the title holds, ignoring case. Empty is no search.
     pub q: Option<&'a str>,
-    /// `title`, `updated_at` or a sortable field, and which way. `None` is
-    /// `updated_at`, descending.
-    pub sort: Option<(&'a str, SortDir)>,
+    /// `title`, `updated_at` or a sortable field, and which way.
+    pub sort: (&'a str, SortDir),
     /// Parsed against the resource that is listed.
     pub filter: Option<&'a Filter>,
     /// A record id: only the records whose parent field names it.
@@ -1820,10 +1820,8 @@ impl Store {
         now: DateTime<Utc>,
     ) -> Result<ItemsPage, StoreError> {
         let limit = query.limit.clamp(1, MAX_ITEMS_LIMIT);
-        let (by, dir) = match query.sort {
-            Some((key, dir)) => (SortBy::of(decl, key)?, dir),
-            None => (SortBy::Updated, SortDir::Desc),
-        };
+        let (sort_key, dir) = query.sort;
+        let by = SortBy::of(decl, sort_key)?;
         let q = query.q.filter(|q| !q.is_empty());
         let filter = query.filter.filter(|f| !f.is_empty());
         let key = PageKey {

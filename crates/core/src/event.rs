@@ -31,6 +31,9 @@ pub enum EventKind {
     },
     IntentCreated(Intent),
     IntentUpdated(Intent),
+    /// A plugin's state, counts or sync changed. Its status does not carry
+    /// what the plugin declares ([`PluginStatus::for_event`]): read the
+    /// status route for that, which never changes while the daemon runs.
     PluginUpdated(PluginStatus),
     ResourceSynced {
         plugin_id: String,

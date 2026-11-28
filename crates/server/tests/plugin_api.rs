@@ -17,7 +17,7 @@ use axum::response::Response;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use smithagents_core::event::{Event, EventKind};
-use smithagents_core::plugin::PluginState;
+use smithagents_core::plugin::{PluginState, PluginStatus};
 use smithagents_plugin_fixture::Fixture;
 use smithagents_plugin_host::{
     icon_version, CommandFinder, LinkedRuntime, PluginRuntime, StaticSecrets,
@@ -1348,10 +1348,17 @@ async fn a_tool_without_an_icon_takes_the_plugins_and_a_refused_file_falls_back(
     let tools = get(&fx, "/v1/tools").await;
     assert_eq!(tool(&tools, "b")["icon"], own);
 
-    // The tool routes serve a tool's own file only.
+    // A tool's route serves the file the tool shows: for one that names no
+    // icon, or whose file was refused, the plugin's.
     for id in ["a", "b"] {
-        let (status, body) = get_status(&fx, &format!("/v1/plugins/iconic/tools/{id}/icon")).await;
-        assert_error(status, &body, StatusCode::NOT_FOUND, "icon_not_found");
+        let r = raw_get(&fx, &format!("/v1/plugins/iconic/tools/{id}/icon")).await;
+        assert_eq!(r.status(), StatusCode::OK, "{id}");
+        assert_eq!(
+            r.headers()["etag"],
+            format!("\"{}\"", icon_version(PLAIN_SVG.as_bytes())),
+            "{id}"
+        );
+        assert_eq!(body_bytes(r).await, PLAIN_SVG.as_bytes(), "{id}");
     }
     let r = raw_get(&fx, "/v1/plugins/iconic/tools/c/icon").await;
     assert_eq!(r.status(), StatusCode::OK);
@@ -1371,13 +1378,40 @@ async fn a_tool_without_an_icon_takes_the_plugins_and_a_refused_file_falls_back(
         status["not_honoured"],
         json!(["icon for the plugin: the file is larger than 32 KiB"])
     );
-    for path in ["/v1/plugins/bare/icon", "/v1/plugins/bare/tools/named/icon"] {
+    // A catalog name, or nothing (the plugin's own file was refused).
+    for path in [
+        "/v1/plugins/bare/icon",
+        "/v1/plugins/bare/tools/named/icon",
+        "/v1/plugins/bare/tools/plain/icon",
+    ] {
         let (status, body) = get_status(&fx, path).await;
         assert_error(status, &body, StatusCode::NOT_FOUND, "icon_not_found");
     }
     for path in ["/v1/plugins/nope/icon", "/v1/plugins/nope/tools/a/icon"] {
         let (status, body) = get_status(&fx, path).await;
         assert_error(status, &body, StatusCode::NOT_FOUND, "plugin_not_found");
+    }
+
+    // Whatever a tool shows, its route agrees: a file's version is the ETag
+    // of the bytes served, and anything else is no file.
+    for tool in get(&fx, "/v1/tools").await.as_array().unwrap() {
+        let path = format!(
+            "/v1/plugins/{}/tools/{}/icon",
+            tool["plugin_id"].as_str().unwrap(),
+            tool["tool_id"].as_str().unwrap()
+        );
+        let r = raw_get(&fx, &path).await;
+        match tool["icon"]["kind"].as_str() {
+            Some("file") => {
+                assert_eq!(r.status(), StatusCode::OK, "{path}");
+                assert_eq!(
+                    r.headers()["etag"],
+                    format!("\"{}\"", tool["icon"]["version"].as_str().unwrap()),
+                    "{path}"
+                );
+            }
+            _ => assert_eq!(r.status(), StatusCode::NOT_FOUND, "{path}"),
+        }
     }
 }
 
@@ -1433,6 +1467,60 @@ async fn what_is_not_honoured_is_cleaned_and_capped() {
 }
 
 #[tokio::test]
+async fn an_events_status_leaves_out_what_the_plugin_declares() {
+    let fx = typed_fixture().await;
+    fx.post("/v1/plugins/typed/disable").await;
+    let events = fx.drain();
+    let updates: Vec<&PluginStatus> = events
+        .iter()
+        .filter_map(|e| match e {
+            EventKind::PluginUpdated(s) if s.id == "typed" => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        updates.len() >= 2,
+        "the syncs' and the disable's: {events:?}"
+    );
+    for status in &updates {
+        assert!(
+            status.tools.is_empty() && status.views.is_empty() && status.not_honoured.is_empty(),
+            "{status:?}"
+        );
+        assert!(
+            status
+                .resources
+                .iter()
+                .all(|r| r.fields.is_empty() && r.shape.is_none()),
+            "{status:?}"
+        );
+        let size = serde_json::to_string(&EventKind::PluginUpdated((*status).clone()))
+            .unwrap()
+            .len();
+        assert!(size < 2048, "{size} bytes");
+    }
+    // What changes stays: the state, the counts, the icon.
+    let last = updates.last().unwrap();
+    assert!(!last.enabled);
+    assert_eq!(last.state, PluginState::Disabled);
+    let issue = last.resources.iter().find(|r| r.kind == "issue").unwrap();
+    assert_eq!(issue.item_count, 4);
+    assert!(issue.last_ok_at.is_some());
+    assert!(last.icon.is_some());
+
+    // The route still carries everything.
+    let route = get(&fx, "/v1/plugins/typed").await;
+    assert_eq!(route["tools"].as_array().unwrap().len(), 2);
+    assert_eq!(route["views"].as_array().unwrap().len(), 1);
+    assert!(!route["not_honoured"].as_array().unwrap().is_empty());
+    assert_eq!(resource(&route, "issue")["shape"], "ticket");
+    assert!(!resource(&route, "issue")["fields"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
 async fn icons_are_served_as_svg_with_a_version() {
     let fx = typed_fixture().await;
     let r = raw_get(&fx, "/v1/plugins/typed/icon").await;
@@ -1449,9 +1537,12 @@ async fn icons_are_served_as_svg_with_a_version() {
     // A catalog name.
     let (status, body) = get_status(&fx, "/v1/plugins/typed/tools/branches/icon").await;
     assert_error(status, &body, StatusCode::NOT_FOUND, "icon_not_found");
-    // No icon named: the plugin's own is not served for it.
-    let (status, body) = get_status(&fx, "/v1/plugins/typed/tools/issues/icon").await;
-    assert_error(status, &body, StatusCode::NOT_FOUND, "icon_not_found");
+    // No icon named: the tool shows the plugin's, and its route serves it.
+    let r = raw_get(&fx, "/v1/plugins/typed/tools/issues/icon").await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()["content-type"], "image/svg+xml; charset=utf-8");
+    assert_eq!(r.headers()["etag"], format!("\"{}\"", fx.icon_version));
+    assert_eq!(body_bytes(r).await, PLAIN_SVG.as_bytes());
     let (status, body) = get_status(&fx, "/v1/plugins/typed/tools/nope/icon").await;
     assert_error(status, &body, StatusCode::NOT_FOUND, "tool_not_found");
 }
@@ -1577,6 +1668,15 @@ async fn a_token_is_refused_when_the_query_changes_and_bad_input_says_why() {
     assert_eq!(ids_of(&same), ["b"]);
     let unsorted = get(&fx, "/v1/plugins/typed/resources/issue/items?limit=1").await;
     let unsorted = unsorted["next"].as_str().unwrap();
+    // No sort is the default sort: the same query, so its token goes on.
+    let newest = get(
+        &fx,
+        &format!(
+            "/v1/plugins/typed/resources/issue/items?limit=1&sort=updated_at:desc&after={unsorted}"
+        ),
+    )
+    .await;
+    assert_eq!(ids_of(&newest), ["b"]);
     for other in [
         format!(
             "/v1/plugins/typed/resources/issue/items?sort=comments&limit=1&filter={}&after={next}",
@@ -1673,11 +1773,29 @@ async fn every_refused_listing_is_a_bad_request_and_says_little() {
         assert_error(s, &b, StatusCode::BAD_REQUEST, code);
         assert_eq!(b["message"], message);
     }
-    // At the limits, the same parameters are read.
-    let (s, b) = get_status(&fx, &format!("{issues}?sort={}", "s".repeat(128))).await;
+    // At each cap the parameter is read, and refused or answered on its
+    // merits; one byte more is refused for its length.
+    let at_cap = "s".repeat(128);
+    let (s, b) = get_status(&fx, &format!("{issues}?sort={at_cap}")).await;
     assert_error(s, &b, StatusCode::BAD_REQUEST, "invalid_sort");
+    assert_eq!(b["message"], format!("cannot sort by {at_cap}"));
+    let (s, b) = get_status(&fx, &format!("{issues}?sort={at_cap}s")).await;
+    assert_error(s, &b, StatusCode::BAD_REQUEST, "invalid_sort");
+    assert_eq!(b["message"], "sort is at most 128 bytes");
+
+    let filter = |id_bytes: usize| json!({"repository": "r".repeat(id_bytes)});
+    assert_eq!(filter(4079).to_string().len(), 4096);
+    let page = get(&fx, &format!("{issues}?filter={}", enc(filter(4079)))).await;
+    assert_eq!(ids_of(&page), Vec::<String>::new());
+    let (s, b) = get_status(&fx, &format!("{issues}?filter={}", enc(filter(4080)))).await;
+    assert_error(s, &b, StatusCode::BAD_REQUEST, "invalid_filter");
+    assert_eq!(b["message"], "filter is at most 4096 bytes");
+
     let page = get(&fx, &format!("{issues}?parent={}", "p".repeat(4096))).await;
     assert_eq!(ids_of(&page), Vec::<String>::new());
+    let (s, b) = get_status(&fx, &format!("{issues}?parent={}", "p".repeat(4097))).await;
+    assert_error(s, &b, StatusCode::BAD_REQUEST, "invalid_filter");
+    assert_eq!(b["message"], "parent is at most 4096 bytes");
 
     // A key the caller made up is echoed, cleaned and capped: the answer
     // stays small.

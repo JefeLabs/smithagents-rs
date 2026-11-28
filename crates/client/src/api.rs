@@ -618,10 +618,11 @@ impl Client {
         self.icon(self.plugin_url(&[id, "icon"], &[])?).await
     }
 
-    /// The icon file the tool names itself, as [`Self::plugin_icon`]. A
-    /// tool that names none shows the plugin's icon, which this does not
-    /// give: it fails with `icon_not_found`, and with `tool_not_found` for a
-    /// tool the plugin does not declare.
+    /// The icon file the tool shows, as [`Self::plugin_icon`]: its own, or,
+    /// when it names none or its file was refused, the plugin's. Its version
+    /// is the one the tool's `icon` names. Fails with `icon_not_found` when
+    /// the tool shows a catalog name or no icon, and with `tool_not_found`
+    /// for a tool the plugin does not declare.
     pub async fn tool_icon(&self, id: &str, tool: &str) -> Result<(Vec<u8>, String), ClientError> {
         self.icon(self.plugin_url(&[id, "tools", tool, "icon"], &[])?)
             .await

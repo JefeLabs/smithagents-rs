@@ -848,6 +848,32 @@ fn each_rule_refuses_with_its_own_error() {
         &["title"],
         "where = { status = [\"open\"], updated_at = { newer_than = \"3d\" } }",
     )));
+    // A preset's text may be shown, as a label is: none blank, and none
+    // with a control, line separator or direction character.
+    for (resource, preset) in [
+        ("issue", r#"where = { status = ["open\u0007"] }"#),
+        ("issue", r#"where = { labels = ["ui", "b\u202Eug"] }"#),
+        ("issue", r#"where = { labels = ["  "] }"#),
+        ("branch", r#"where = { repository = "r1\u2028" }"#),
+    ] {
+        assert_eq!(
+            refused(with(&view("v", resource, &["title"], preset))),
+            E::BadFilterText { view: "v".into() },
+            "{preset}"
+        );
+    }
+    parses(&with(&view(
+        "v",
+        "issue",
+        &["title"],
+        r#"where = { status = ["open", "in review"], labels = ["good first issue"] }"#,
+    )));
+    parses(&with(&view(
+        "v",
+        "branch",
+        &["title"],
+        r#"where = { repository = "github.com/octo/alpha" }"#,
+    )));
 
     // Children.
     for (parent, child) in [("issue", "branch"), ("repository", "issue")] {
@@ -874,7 +900,11 @@ fn each_rule_refuses_with_its_own_error() {
         kinds.insert(std::mem::discriminant(e));
         rules.insert(rule);
     }
-    assert_eq!(kinds.len(), 18, "every rule of the task, and BadText");
+    assert_eq!(
+        kinds.len(),
+        19,
+        "every rule of the task, BadText, and the preset's text"
+    );
     assert_eq!(rules.len(), kinds.len(), "{rules:?}");
 }
 

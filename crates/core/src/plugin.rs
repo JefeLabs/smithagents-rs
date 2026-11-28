@@ -156,7 +156,8 @@ pub struct ToolInfo {
     pub tool_id: String,
     pub label: String,
     /// The tool's own icon, else the plugin's, else none (the app's generic
-    /// one). A file that was refused counts as none named.
+    /// one). A file that was refused counts as none named. A file shown
+    /// here is the one `GET /v1/plugins/{id}/tools/{tool}/icon` serves.
     pub icon: Option<IconRef>,
     /// `bottom` or `right`.
     pub placement: String,
@@ -224,6 +225,10 @@ pub struct SettingField {
     pub required: bool,
 }
 
+/// A plugin as `GET /v1/plugins/{id}` shows it. A `plugin_updated` event
+/// carries one without what the plugin declares ([`Self::for_event`]): an
+/// event's status does not carry declarations; read the status route for
+/// them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PluginStatus {
     pub id: String,
@@ -251,6 +256,24 @@ pub struct PluginStatus {
     /// the daemon does not know, then icon files that were refused.
     #[serde(default)]
     pub not_honoured: Vec<String>,
+}
+
+impl PluginStatus {
+    /// The status as a `plugin_updated` event carries it: without what the
+    /// plugin declares and never changes while the daemon runs, which is
+    /// many times the rest (each resource's `fields` and `shape`, and the
+    /// plugin's `tools`, `views` and `not_honoured`). Its state, counts,
+    /// syncs, errors and icon stay.
+    pub fn for_event(mut self) -> PluginStatus {
+        for resource in &mut self.resources {
+            resource.shape = None;
+            resource.fields = Vec::new();
+        }
+        self.tools = Vec::new();
+        self.views = Vec::new();
+        self.not_honoured = Vec::new();
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -309,8 +332,8 @@ mod tests {
         assert_eq!(serde_json::from_str::<PluginStatus>(&json).unwrap(), status);
     }
 
-    #[test]
-    fn what_a_plugin_declares_on_the_wire() {
+    /// [`OLDER_STATUS`] with every member a newer daemon adds set.
+    fn declared_status() -> PluginStatus {
         let sort = SortInfo {
             by: "updated_at".into(),
             dir: "desc".into(),
@@ -363,7 +386,12 @@ mod tests {
             to: None,
             parent: false,
         }];
+        status
+    }
 
+    #[test]
+    fn what_a_plugin_declares_on_the_wire() {
+        let status = declared_status();
         let value = serde_json::to_value(&status).unwrap();
         assert_eq!(
             value["icon"],
@@ -382,5 +410,25 @@ mod tests {
             serde_json::from_value::<PluginStatus>(value).unwrap(),
             status
         );
+    }
+
+    #[test]
+    fn an_events_status_leaves_out_what_the_plugin_declares() {
+        let status = declared_status();
+        let event = status.clone().for_event();
+        assert!(event.tools.is_empty() && event.views.is_empty());
+        assert!(event.not_honoured.is_empty());
+        assert_eq!(event.resources[0].shape, None);
+        assert!(event.resources[0].fields.is_empty());
+
+        // Everything else is the status's.
+        let mut rest = status;
+        rest.tools.clear();
+        rest.views.clear();
+        rest.not_honoured.clear();
+        rest.resources[0].shape = None;
+        rest.resources[0].fields.clear();
+        assert_eq!(event, rest);
+        assert!(event.icon.is_some());
     }
 }
