@@ -24,12 +24,18 @@ runs for a plugin.
 ## How it works
 
 Each plugin declares **resources**: kinds of records it can list (for GitHub:
-`repository`, `issue`, `pull_request`). For each resource the daemon calls the
-plugin's `sync` function with a cursor and the user's settings. The plugin
-answers with one page: items to store (`upserts`), ids to remove (`deletes`),
-the next cursor, and whether the listing is done. The daemon keeps calling
-until the listing is done (at most 20 pages per run), then waits for the
-resource's `interval_secs` before the next run.
+`repository`, `branch`, `issue`, `pull_request`). For each resource the daemon
+calls the plugin's `sync` function with a cursor and the user's settings. The
+plugin answers with one page: items to store (`upserts`), ids to remove
+(`deletes`), the next cursor, and whether the listing is done. The daemon
+keeps calling until the listing is done (at most 20 pages per run), then waits
+for the resource's `interval_secs` before the next run.
+
+A resource may declare its items' fields with types, so that the daemon can
+check them, sort and filter by them, and a plugin may put **tools** on the
+app's icon rail, each opening a **view** of one resource. All of this is
+declared in the manifest and read by the daemon only: the contract stays at
+version 1, and a plugin's code returns the same `Item`s as before.
 
 A plugin never touches the network, the disk or a secret directly. Its only
 line to the world is the host's `http` function. The host checks every request
