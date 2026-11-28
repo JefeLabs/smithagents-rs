@@ -11,12 +11,15 @@
 //!   fixes ([`CONTRACT_VERSION`]). They change only with it.
 //! - What only the host side uses can grow without a new contract version:
 //!   [`Manifest`] and the declarations in it ([`SecretDecl`], [`CommandDecl`],
-//!   [`CommandSource`], [`SettingDecl`], [`ResourceDecl`]) can gain fields, and
-//!   [`SettingKind`], [`ManifestError`], [`SettingsError`] and
+//!   [`CommandSource`], [`SettingDecl`], [`ResourceDecl`], [`FieldDecl`],
+//!   [`EnumValue`]) can gain fields, and [`SettingKind`], [`FieldType`], the
+//!   vocabulary ([`Role`], [`Shape`], [`Category`], [`Tone`]),
+//!   [`ManifestNote`], [`ManifestError`], [`SettingsError`] and
 //!   [`ContractError`] can gain variants. They are `#[non_exhaustive]`: code
 //!   outside this crate gets a manifest by parsing one, and matches the
 //!   enums with a wildcard arm. Where every variant needs an answer, the
-//!   answer is a method here ([`ManifestError::rule`], [`SettingKind::name`]).
+//!   answer is a method here ([`ManifestError::rule`], [`SettingKind::name`],
+//!   [`FieldType::name`], [`Role::name`] and the like).
 //! - [`HostApi`] is implemented by hosts. A method added to it later gets a
 //!   default body, so a host written against an older build still compiles.
 //!
@@ -29,21 +32,25 @@
 #[cfg(feature = "dylib")]
 pub mod dylib;
 mod envelope;
+mod fields;
 mod manifest;
 mod types;
+mod vocabulary;
 #[cfg(feature = "wasm-guest")]
 #[doc(hidden)]
 pub mod wasm_guest;
 
 pub use envelope::{HostCall, HostReply, PluginCall, PluginReply};
+pub use fields::{EnumValue, FieldDecl, FieldType, BUILT_IN_FIELDS};
 pub use manifest::{
-    CommandDecl, CommandSource, HostMode, Manifest, ManifestError, PluginId, PluginIdError,
-    ResourceDecl, SecretDecl, SettingDecl, SettingKind, SettingsError,
+    CommandDecl, CommandSource, HostMode, Manifest, ManifestError, ManifestNote, PluginId,
+    PluginIdError, ResourceDecl, SecretDecl, SettingDecl, SettingKind, SettingsError,
 };
 pub use types::{
     Auth, ContractError, HostApi, HttpError, HttpMethod, HttpRequest, HttpResponse, Item, LogLevel,
     Plugin, PluginError, SyncPage, SyncRequest,
 };
+pub use vocabulary::{Category, Role, Shape, Tone};
 // The crates whose types appear in the contract, at the versions it uses:
 // `Item::updated_at`, `Manifest::version`, `SyncRequest::settings`.
 pub use {chrono, semver, serde_json};

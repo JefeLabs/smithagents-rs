@@ -5,6 +5,8 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::fields::{FieldDecl, FieldType, BUILT_IN_FIELDS};
+use crate::vocabulary::{Category, Role, Shape};
 use crate::{CONTRACT_VERSION, MIN_CONTRACT_VERSION};
 
 /// A plugin's id: `^[a-z][a-z0-9-]{1,31}$` with no `--` and no trailing `-`.
@@ -109,6 +111,14 @@ fn is_installer(s: &str) -> bool {
 const MAX_LABEL_CHARS: usize = 128;
 /// The most characters of a secret's `help`.
 const MAX_HELP_CHARS: usize = 512;
+/// The most fields a resource declares.
+const MAX_FIELDS: usize = 64;
+/// The most sortable fields of a resource, and the most filterable ones:
+/// each costs storage and an index.
+const MAX_SORTABLE: usize = 8;
+const MAX_FILTERABLE: usize = 8;
+/// The most values an enum field lists.
+const MAX_ENUM_VALUES: usize = 64;
 
 /// Text the daemon shows as the manifest gives it: not blank, at most `max`
 /// characters, and no control character, line or paragraph separator or
@@ -293,6 +303,36 @@ pub struct ResourceDecl {
     pub label: String,
     /// 60 to 86 400.
     pub interval_secs: u32,
+    /// What the resource is: a [`Shape`] by name. A known shape needs the
+    /// roles [`Shape::needs`] names; one this build does not know loads and
+    /// is noted.
+    #[serde(default)]
+    pub shape: Option<String>,
+    /// The typed members of its items' `fields`, in the manifest's order.
+    #[serde(default)]
+    pub fields: Vec<FieldDecl>,
+}
+
+impl ResourceDecl {
+    /// The declared field `key`. The members every item has
+    /// ([`BUILT_IN_FIELDS`]) are never declared.
+    pub fn field(&self, key: &str) -> Option<&FieldDecl> {
+        self.fields.iter().find(|f| f.key == key)
+    }
+
+    /// The `ref` whose `parent` is set: after [`Manifest::parse`], at most
+    /// one, and following parents never leads back to this resource.
+    pub fn parent_field(&self) -> Option<&FieldDecl> {
+        self.fields.iter().find(|f| f.parent)
+    }
+
+    /// The field with `role`: after [`Manifest::parse`], at most one, of a
+    /// type the role accepts.
+    pub fn role_field(&self, role: Role) -> Option<&FieldDecl> {
+        self.fields
+            .iter()
+            .find(|f| f.role.as_deref() == Some(role.name()))
+    }
 }
 
 /// A plugin's `plugin.toml`. [`Manifest::parse`] builds a checked one, and
@@ -321,6 +361,60 @@ pub struct Manifest {
     pub settings: Vec<SettingDecl>,
     #[serde(default)]
     pub resources: Vec<ResourceDecl>,
+    /// What loaded but is not honoured, filled by [`Manifest::parse`]. Never
+    /// read from the file.
+    #[serde(skip)]
+    pub notes: Vec<ManifestNote>,
+}
+
+/// What a manifest names that this build loads but does not honour: a word
+/// of the host's vocabulary it does not know, which a newer build may. The
+/// set of variants can grow. `Display` is one sentence, which names the
+/// resource, the field and the word.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ManifestNote {
+    UnknownRole {
+        resource: String,
+        field: String,
+        role: String,
+    },
+    UnknownShape {
+        resource: String,
+        shape: String,
+    },
+    UnknownCategory {
+        resource: String,
+        field: String,
+        category: String,
+    },
+}
+
+impl fmt::Display for ManifestNote {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ManifestNote::UnknownRole {
+                resource,
+                field,
+                role,
+            } => write!(
+                f,
+                "resource {resource:?}: field {field:?} has the role {role:?}, which this build does not know, so it is ignored"
+            ),
+            ManifestNote::UnknownShape { resource, shape } => write!(
+                f,
+                "resource {resource:?} has the shape {shape:?}, which this build does not know, so it is ignored"
+            ),
+            ManifestNote::UnknownCategory {
+                resource,
+                field,
+                category,
+            } => write!(
+                f,
+                "resource {resource:?}: field {field:?} has a value of the category {category:?}, which this build does not know, so it is ignored"
+            ),
+        }
+    }
 }
 
 fn line_suffix(line: &Option<usize>) -> String {
@@ -388,6 +482,46 @@ pub enum ManifestError {
     /// file text.
     #[error("{field} must be 1 to {max} characters with no control characters")]
     BadText { field: String, max: usize },
+    #[error("resource {resource:?}: field key {field:?}: use a lower-case letter, then up to 63 lower-case letters, digits or '_'")]
+    BadFieldKey { resource: String, field: String },
+    #[error("resource {resource:?}: field key {field:?} is a member of every item, which is never declared")]
+    ReservedFieldKey { resource: String, field: String },
+    #[error("resource {resource:?}: duplicate field key {field:?}")]
+    DuplicateField { resource: String, field: String },
+    #[error("resource {resource:?} declares more than {max} fields", max = MAX_FIELDS)]
+    TooManyFields { resource: String },
+    #[error("resource {resource:?} has more than {max} sortable fields", max = MAX_SORTABLE)]
+    TooManySortable { resource: String },
+    #[error(
+        "resource {resource:?} has more than {max} filterable fields, counting those with the status or health role and the parent",
+        max = MAX_FILTERABLE
+    )]
+    TooManyFilterable { resource: String },
+    #[error("resource {resource:?}: field {field:?} is tags, which cannot be sortable")]
+    TagsNotSortable { resource: String, field: String },
+    #[error("resource {resource:?}: field {field:?} lists values but is not an enum")]
+    ValuesOnlyForEnum { resource: String, field: String },
+    #[error("resource {resource:?}: field {field:?} lists more than {max} values", max = MAX_ENUM_VALUES)]
+    TooManyEnumValues { resource: String, field: String },
+    /// Names the field only: the repeated value is file text.
+    #[error("resource {resource:?}: field {field:?} lists a value twice")]
+    DuplicateEnumValue { resource: String, field: String },
+    #[error("resource {resource:?}: field {field:?}: a ref needs `to`, and only a ref may have `to` or `parent`")]
+    RefNeedsTo { resource: String, field: String },
+    #[error(
+        "resource {resource:?}: field {field:?} refers to a resource the manifest does not declare"
+    )]
+    UnknownRefResource { resource: String, field: String },
+    #[error("resource {resource:?} has more than one parent field")]
+    TwoParents { resource: String },
+    #[error("resource {resource:?}: following its parent fields leads back to it")]
+    ParentCycle { resource: String },
+    #[error("resource {resource:?}: field {field:?} has a role its type cannot carry")]
+    RoleWrongType { resource: String, field: String },
+    #[error("resource {resource:?}: field {field:?} has a role an earlier field already has")]
+    DuplicateRole { resource: String, field: String },
+    #[error("resource {resource:?}: its shape needs a field with the {} role", .role.name())]
+    ShapeNeedsRole { resource: String, role: Role },
 }
 
 impl ManifestError {
@@ -432,6 +566,35 @@ impl ManifestError {
             }
             ManifestError::BadText { .. } => {
                 "a name, label or help text is empty, too long or holds control characters"
+            }
+            ManifestError::BadFieldKey { .. } => "a field key is not valid",
+            ManifestError::ReservedFieldKey { .. } => {
+                "a field key is one every item already has"
+            }
+            ManifestError::DuplicateField { .. } => "a field key is declared twice in a resource",
+            ManifestError::TooManyFields { .. } => "a resource declares more than 64 fields",
+            ManifestError::TooManySortable { .. } => {
+                "a resource has more than 8 sortable fields"
+            }
+            ManifestError::TooManyFilterable { .. } => {
+                "a resource has more than 8 filterable fields"
+            }
+            ManifestError::TagsNotSortable { .. } => "a tags field cannot be sortable",
+            ManifestError::ValuesOnlyForEnum { .. } => "only an enum field may list values",
+            ManifestError::TooManyEnumValues { .. } => "an enum field lists more than 64 values",
+            ManifestError::DuplicateEnumValue { .. } => "an enum field lists a value twice",
+            ManifestError::RefNeedsTo { .. } => {
+                "a ref field must name the resource it points at, and only a ref field may name one or be a parent"
+            }
+            ManifestError::UnknownRefResource { .. } => {
+                "a ref field points at a resource the plugin does not declare"
+            }
+            ManifestError::TwoParents { .. } => "a resource has more than one parent field",
+            ManifestError::ParentCycle { .. } => "a resource's parent fields lead back to it",
+            ManifestError::RoleWrongType { .. } => "a field has a role its type cannot carry",
+            ManifestError::DuplicateRole { .. } => "two fields of a resource have the same role",
+            ManifestError::ShapeNeedsRole { .. } => {
+                "a resource's shape needs a role none of its fields has"
             }
         }
     }
@@ -491,7 +654,11 @@ impl Manifest {
     /// and one variant per rule the manifest breaks: a contract version this
     /// build does not load, a missing or unsafe entry file name, a host,
     /// key, kind or command name that is not valid, a duplicate, an interval
-    /// outside 60 to 86400 seconds, a default that does not match its kind.
+    /// outside 60 to 86400 seconds, a default that does not match its kind,
+    /// and each rule a resource's fields, roles and shape break.
+    ///
+    /// A role, shape or category this build does not know is not an error:
+    /// the manifest loads, and [`Manifest::notes`] says what was ignored.
     pub fn parse(toml_text: &str) -> Result<Manifest, ManifestError> {
         let mut m: Manifest = toml::from_str(toml_text).map_err(|e| ManifestError::Toml {
             line: e.span().map(|span| {
@@ -626,7 +793,13 @@ impl Manifest {
                 });
             }
         }
+        check_fields(&mut m)?;
         Ok(m)
+    }
+
+    /// The resource of `kind`.
+    pub fn resource(&self, kind: &str) -> Option<&ResourceDecl> {
+        self.resources.iter().find(|r| r.kind == kind)
     }
 
     /// Checks user-supplied settings against the declarations and returns
@@ -662,5 +835,237 @@ impl Manifest {
             }
         }
         Ok(Value::Object(out))
+    }
+}
+
+/// Checks every resource's fields and shape, makes filterable the fields a
+/// role or a parent implies, and records what loaded but is not honoured.
+/// Runs once the resource kinds are checked.
+fn check_fields(m: &mut Manifest) -> Result<(), ManifestError> {
+    let kinds: HashSet<String> = m.resources.iter().map(|r| r.kind.clone()).collect();
+    let mut notes = Vec::new();
+    for r in m.resources.iter_mut() {
+        check_resource_fields(r, &kinds, &mut notes)?;
+    }
+    for r in &m.resources {
+        // A loop the walk meets that does not pass through `r` is refused
+        // when the walk starts from one of its own resources.
+        let mut seen = HashSet::new();
+        let mut at = r.kind.as_str();
+        while let Some(up) = m
+            .resource(at)
+            .and_then(ResourceDecl::parent_field)
+            .and_then(|f| f.to.as_deref())
+        {
+            if up == r.kind {
+                return Err(ManifestError::ParentCycle {
+                    resource: r.kind.clone(),
+                });
+            }
+            if !seen.insert(up) {
+                break;
+            }
+            at = up;
+        }
+    }
+    m.notes = notes;
+    Ok(())
+}
+
+/// [`check_fields`] for one resource; `kinds` are the manifest's resource
+/// kinds.
+fn check_resource_fields(
+    r: &mut ResourceDecl,
+    kinds: &HashSet<String>,
+    notes: &mut Vec<ManifestNote>,
+) -> Result<(), ManifestError> {
+    let resource = || r.kind.clone();
+    if r.fields.len() > MAX_FIELDS {
+        return Err(ManifestError::TooManyFields {
+            resource: resource(),
+        });
+    }
+    let mut keys = HashSet::new();
+    let mut roles = HashSet::new();
+    let mut has_parent = false;
+    for f in &r.fields {
+        let field = || f.key.clone();
+        if !FieldDecl::is_valid_key(&f.key) {
+            return Err(ManifestError::BadFieldKey {
+                resource: resource(),
+                field: field(),
+            });
+        }
+        if BUILT_IN_FIELDS.contains(&f.key.as_str()) {
+            return Err(ManifestError::ReservedFieldKey {
+                resource: resource(),
+                field: field(),
+            });
+        }
+        if !keys.insert(f.key.as_str()) {
+            return Err(ManifestError::DuplicateField {
+                resource: resource(),
+                field: field(),
+            });
+        }
+        check_text(&f.label, MAX_LABEL_CHARS, || {
+            format!("resource {:?} field {:?} label", r.kind, f.key)
+        })?;
+        if f.ty == FieldType::Tags && f.sortable {
+            return Err(ManifestError::TagsNotSortable {
+                resource: resource(),
+                field: field(),
+            });
+        }
+        if f.ty == FieldType::Ref {
+            let Some(to) = &f.to else {
+                return Err(ManifestError::RefNeedsTo {
+                    resource: resource(),
+                    field: field(),
+                });
+            };
+            if !kinds.contains(to) {
+                return Err(ManifestError::UnknownRefResource {
+                    resource: resource(),
+                    field: field(),
+                });
+            }
+        } else if f.to.is_some() || f.parent {
+            return Err(ManifestError::RefNeedsTo {
+                resource: resource(),
+                field: field(),
+            });
+        }
+        if f.parent {
+            if has_parent {
+                return Err(ManifestError::TwoParents {
+                    resource: resource(),
+                });
+            }
+            has_parent = true;
+        }
+        check_enum_values(&r.kind, f, notes)?;
+        if let Some(name) = &f.role {
+            match Role::parse(name) {
+                Some(role) if !role.accepts(f.ty) => {
+                    return Err(ManifestError::RoleWrongType {
+                        resource: resource(),
+                        field: field(),
+                    });
+                }
+                Some(role) => {
+                    if !roles.insert(role) {
+                        return Err(ManifestError::DuplicateRole {
+                            resource: resource(),
+                            field: field(),
+                        });
+                    }
+                }
+                None => add_note(
+                    notes,
+                    ManifestNote::UnknownRole {
+                        resource: resource(),
+                        field: field(),
+                        role: name.clone(),
+                    },
+                ),
+            }
+        }
+    }
+    if let Some(name) = &r.shape {
+        match Shape::parse(name) {
+            Some(shape) => {
+                if let Some(&role) = shape
+                    .needs()
+                    .iter()
+                    .find(|&&role| r.role_field(role).is_none())
+                {
+                    return Err(ManifestError::ShapeNeedsRole {
+                        resource: resource(),
+                        role,
+                    });
+                }
+            }
+            None => add_note(
+                notes,
+                ManifestNote::UnknownShape {
+                    resource: resource(),
+                    shape: name.clone(),
+                },
+            ),
+        }
+    }
+    // Whatever the manifest says, and counted toward the limit.
+    for f in &mut r.fields {
+        let by_role = f
+            .role
+            .as_deref()
+            .and_then(Role::parse)
+            .is_some_and(|role| matches!(role, Role::Status | Role::Health));
+        f.filterable |= by_role || f.parent;
+    }
+    if r.fields.iter().filter(|f| f.sortable).count() > MAX_SORTABLE {
+        return Err(ManifestError::TooManySortable {
+            resource: resource(),
+        });
+    }
+    if r.fields.iter().filter(|f| f.filterable).count() > MAX_FILTERABLE {
+        return Err(ManifestError::TooManyFilterable {
+            resource: resource(),
+        });
+    }
+    Ok(())
+}
+
+/// The checks of a field's `values`, of resource `kind`.
+fn check_enum_values(
+    kind: &str,
+    f: &FieldDecl,
+    notes: &mut Vec<ManifestNote>,
+) -> Result<(), ManifestError> {
+    let at = || (kind.to_owned(), f.key.clone());
+    if f.values.is_empty() {
+        return Ok(());
+    }
+    if f.ty != FieldType::Enum {
+        let (resource, field) = at();
+        return Err(ManifestError::ValuesOnlyForEnum { resource, field });
+    }
+    if f.values.len() > MAX_ENUM_VALUES {
+        let (resource, field) = at();
+        return Err(ManifestError::TooManyEnumValues { resource, field });
+    }
+    let mut seen = HashSet::new();
+    for (n, v) in f.values.iter().enumerate() {
+        // Named by its place: the value is file text.
+        let value = || format!("resource {kind:?} field {:?} value {}", f.key, n + 1);
+        check_text(&v.value, MAX_LABEL_CHARS, value)?;
+        check_text(&v.label, MAX_LABEL_CHARS, || value() + " label")?;
+        if !seen.insert(v.value.as_str()) {
+            let (resource, field) = at();
+            return Err(ManifestError::DuplicateEnumValue { resource, field });
+        }
+        if let Some(category) = &v.category {
+            if Category::parse(category).is_none() {
+                let (resource, field) = at();
+                add_note(
+                    notes,
+                    ManifestNote::UnknownCategory {
+                        resource,
+                        field,
+                        category: category.clone(),
+                    },
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Adds `note` unless it is there already: several values of one field may
+/// name the same unknown category.
+fn add_note(notes: &mut Vec<ManifestNote>, note: ManifestNote) {
+    if !notes.contains(&note) {
+        notes.push(note);
     }
 }
