@@ -20,7 +20,7 @@
 
 **Hard rules**
 - Work only in `.worktrees/resource-limits` on `feat/resource-limits`. Never push, open a pull request, run `gh`, merge, force, amend, `git reset --hard` or bare `git stash`. Never install anything. Never stop or signal a process you did not start.
-- One new crate dependency: `sysinfo` in `crates/server` only, as `default-features = false, features = ["system"]`. Take the newest version that builds on the workspace's toolchain when Task 4 runs, and read that version's own documentation in the Cargo registry folder before using it (the names below are those of 0.31; follow the version you take). `fs2` is already a dependency of the daemon.
+- One new crate dependency: `sysinfo` in `crates/server` only, as `default-features = false, features = ["system"]`. Its version is `0.31.4`, the one already in `Cargo.lock` (through GPUI), so the lock gains no second copy and nothing is downloaded; read that version's documentation in the Cargo registry folder before using it (the names below are those of 0.31). `fs2` is already a dependency of the daemon.
 - Migration `0007_limits.sql`. D1 takes `0006` on another branch; if the order of merges changes, the coordinator renames the file.
 - `smithagents_core::PROTOCOL` becomes `3`: the number on `main` (`2`) plus one, which the coordinator sets again after the rebase.
 
@@ -59,7 +59,7 @@
 
 ## Decisions made while planning
 
-1. **`sysinfo`'s version.** The design pins 0.31.4 (the copy already in `Cargo.lock`, through GPUI); the coordinator's decision 10 says the newest that builds. This plan follows decision 10. Cost if wrong: a second copy of `sysinfo` in the lock file, and API names that differ from the design's (the implementer follows the version's docs).
+1. **`sysinfo`'s version: 0.31.4, as the coordinator ruled.** The design pins it (the copy already in `Cargo.lock`, through GPUI); decision 10 said the newest that builds, and is amended to "the version already in the lock when there is one". So the lock keeps one copy and nothing is downloaded. A newer version is a change behind the probe's trait.
 2. **The probe's methods take `&self`, and the trait is `Send + Sync`** (the design wrote `&mut self` and `Send`). A disk read that hangs must not hold a lock the CPU and memory reads need, and a test keeps a handle on the `ScriptedProbe` it gave the monitor. `SysinfoProbe` keeps its `System` behind its own mutex. Cost if wrong: none outside `limits/`.
 3. **One connection point: `AgentService::set_limits`.** The intent service and the scheduler reach the monitor through the agent service they already hold, the route through `AppState.service`; no test that builds services by hand changes unless it wants limits. A router whose agent service has no monitor (only such tests) answers `GET /v1/limits` with 503 `limits_unavailable`; the daemon always connects one.
 4. **Recording goes through the monitor** (`record_turn`, `record_polish`, `record_plan`), stamped with its clock, so the rows of a test with a `FixedClock` fall in that clock's periods. Without a monitor nothing is recorded.
@@ -642,7 +642,7 @@ The wire types of the whole part, the limits in the agent defaults with their va
   #[test]
   fn sysinfo_answers_are_possible() {
       let probe = SysinfoProbe::new();
-      std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL); // or the version's equivalent
+      std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
       if let Some(p) = probe.cpu_percent() { assert!((0.0..=100.0).contains(&p)); }
       if let Some(m) = probe.memory() { assert!(m.available_bytes <= m.total_bytes && m.total_bytes > 0); }
       let dir = tempfile::tempdir().unwrap();
@@ -660,7 +660,7 @@ The wire types of the whole part, the limits in the agent defaults with their va
 
 - [ ] **Step 2: Run them and see them fail** — `cargo test -p smithagents-server --lib limits 2>&1 | tail -20`. Expected: `could not find limits`.
 
-- [ ] **Step 3: Add `sysinfo`** to `crates/server/Cargo.toml` as under Global Constraints, then write `clock.rs` and `probe.rs` as under Interfaces, and `limits/mod.rs` with the module doc (what the limits are, the words "limit" and "hold") and the re-exports.
+- [ ] **Step 3: Add `sysinfo`** to `crates/server/Cargo.toml` at `0.31.4`, as under Global Constraints (`Cargo.lock` keeps its one copy), then write `clock.rs` and `probe.rs` as under Interfaces, and `limits/mod.rs` with the module doc (what the limits are, the words "limit" and "hold") and the re-exports.
 
 - [ ] **Step 4: Run the full check.** Expected: clean.
 
