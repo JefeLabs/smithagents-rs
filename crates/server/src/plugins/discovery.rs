@@ -477,10 +477,12 @@ fn read_icon(dir: &Path, path: &str) -> Result<Vec<u8>, String> {
 /// Why an icon's path is refused before anything is opened.
 const NOT_PLAIN: &str = "its path is not a plain path inside the plugin directory";
 
-/// Whether every part of `path` is a name: none empty, `.` or `..`. The
-/// manifest's rules keep these out already; the walk does not count on it.
+/// Whether every part of `path` is a name: none empty (nor the path), `.`
+/// or `..`, and none holding a backslash or a NUL byte. The manifest's rules
+/// keep these out already; the walk does not count on it.
 fn is_plain_path(path: &str) -> bool {
-    path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+    path.split('/')
+        .all(|part| !matches!(part, "" | "." | "..") && !part.contains(['\\', '\0']))
 }
 
 /// Opens `path`, a relative path of plain names, inside `dir`: each part is
@@ -686,6 +688,10 @@ mod tests {
             "/icons/inside.svg",
             "icons/",
             "",
+            "icons\\inside.svg",
+            "icons\\..\\..\\outside.svg",
+            "icons/inside.svg\0",
+            "icons\0/inside.svg",
         ] {
             assert_eq!(
                 read_icon(&dir, path),
