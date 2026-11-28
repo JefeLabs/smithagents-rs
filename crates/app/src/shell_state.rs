@@ -677,6 +677,16 @@ impl ShellState {
         self.tabs.shutdown();
     }
 
+    /// Drops the link and the task that pumps its actions: the link thread
+    /// stops and commands answer as offline. The daemon keeps running.
+    pub(crate) fn stop_link(&mut self) {
+        if self.link.is_some() {
+            tracing::debug!("stopping the daemon link");
+        }
+        self._pump = None;
+        self.link = None;
+    }
+
     /// Positions the web tabs at the center's new rectangle.
     fn set_tab_bounds(&mut self, rect: PixelRect) {
         self.tabs.on_bounds(rect);

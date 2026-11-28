@@ -1,0 +1,147 @@
+//! Helpers for the headless tests of the window's root view (`app_root`):
+//! opening the root in a test window, a recording web engine, and shells
+//! with no daemon link.
+
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use gpui_kit::base::Root;
+use gpui_kit::{
+    px, size, App, AppContext as _, Bounds, Entity, Point, TestAppContext, WindowBounds,
+    WindowHandle, WindowOptions,
+};
+use raw_window_handle::HasWindowHandle;
+use smithagents_app::app_root::{AppRoot, AppRootOptions, ShellFactory};
+use smithagents_app::app_state::AppStateStore;
+use smithagents_app::feedback::draft::DraftStore;
+use smithagents_app::feedback::state::FeedbackOptions;
+use smithagents_app::layout_store::LayoutStore;
+use smithagents_app::model::{Action, Connection, ShellModel};
+use smithagents_app::shell::{ShellOptions, TabHostFactory};
+use smithagents_app::tabs::SharedHost;
+use smithagents_center_host::{
+    CenterTabHost, ExternalUrl, HostError, PageBoot, PixelRect, RecordingHost, TabId, TabSpec,
+};
+use smithagents_core::agent::Agent;
+use smithagents_theme::state::ThemeState;
+use smithagents_theme::tokens::Appearance;
+
+use super::ui::{fake_connection, FakeAppearance};
+
+/// Opens the root from `options` in a 1200x800 test window, after
+/// `gpui_kit::init` and `smithagents_app::shell::init`.
+pub fn open_root(
+    cx: &mut TestAppContext,
+    options: AppRootOptions,
+) -> (WindowHandle<Root>, Entity<AppRoot>) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        smithagents_app::shell::init(cx);
+        let bounds = Bounds {
+            origin: Point::default(),
+            size: size(px(1200.), px(800.)),
+        };
+        let window_options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            ..Default::default()
+        };
+        let (window, root) = gpui_kit::open_window(window_options, cx, |window, cx| {
+            cx.new(|cx| AppRoot::new(options, window, cx))
+        })
+        .expect("open the root window");
+        (window.downcast::<Root>().expect("Base Root"), root)
+    })
+}
+
+/// A counting engine factory over a shared [`RecordingHost`]: (factory,
+/// host, times built).
+pub fn recording_engine() -> (TabHostFactory, Rc<RefCell<RecordingHost>>, Rc<Cell<usize>>) {
+    engine_on(RecordingHost::default())
+}
+
+/// A counting engine factory over `host`, shared: (factory, host, times
+/// built).
+pub fn engine_on<H: CenterTabHost + 'static>(
+    host: H,
+) -> (TabHostFactory, Rc<RefCell<H>>, Rc<Cell<usize>>) {
+    let host = SharedHost::new(host);
+    let handle = host.handle();
+    let built = Rc::new(Cell::new(0));
+    let count = built.clone();
+    let factory: TabHostFactory = Box::new(move |_: &mut App| {
+        count.set(count.get() + 1);
+        Box::new(host) as Box<dyn CenterTabHost>
+    });
+    (factory, handle, built)
+}
+
+/// A shell factory with no link: each shell is connected (a Snapshot with
+/// `agents(folder)`, then Connected), answers [`fake_connection`], sees a
+/// dark [`FakeAppearance`], keeps its layout in `app_home` and its
+/// `app-state.json` and draft in its folder. The Vec lists the folders it
+/// was asked for, in order.
+pub fn offline_shells(
+    app_home: &Path,
+    agents: impl Fn(&Path) -> Vec<Agent> + 'static,
+) -> (ShellFactory, Rc<RefCell<Vec<PathBuf>>>) {
+    let folders = Rc::new(RefCell::new(Vec::new()));
+    let asked = folders.clone();
+    let app_home = app_home.to_owned();
+    let factory: ShellFactory = Box::new(move |folder: &Path| {
+        asked.borrow_mut().push(folder.to_owned());
+        let mut model = ShellModel::new();
+        model.apply(Action::Snapshot {
+            agents: agents(folder),
+            repos: vec![],
+            latest_seq: 1,
+        });
+        model.apply(Action::ConnectionChanged(Connection::Connected));
+        ShellOptions {
+            model,
+            layout: Some(LayoutStore::new(&app_home)),
+            app_state: Some(AppStateStore::new(folder)),
+            system_appearance: Some(FakeAppearance::new(Appearance::Dark)),
+            connection_info: Some(fake_connection()),
+            feedback: Some(FeedbackOptions {
+                store: Some(DraftStore::new(folder)),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    });
+    (factory, folders)
+}
+
+/// A web engine with no window to draw in: its `attach` fails with
+/// `HostError::Engine("no window")`. Every call is recorded.
+#[derive(Default)]
+pub struct NoWindowHost(pub RecordingHost);
+
+impl CenterTabHost for NoWindowHost {
+    fn attach(&mut self, window: &dyn HasWindowHandle) -> Result<(), HostError> {
+        self.0.attach(window)?;
+        Err(HostError::Engine("no window".into()))
+    }
+    fn open(&mut self, spec: TabSpec, boot: PageBoot) -> Result<(), HostError> {
+        self.0.open(spec, boot)
+    }
+    fn close(&mut self, id: TabId) {
+        self.0.close(id)
+    }
+    fn show(&mut self, id: TabId) {
+        self.0.show(id)
+    }
+    fn set_bounds(&mut self, rect: PixelRect) {
+        self.0.set_bounds(rect)
+    }
+    fn push_theme(&mut self, state: &ThemeState) {
+        self.0.push_theme(state)
+    }
+    fn open_external(&mut self, url: &ExternalUrl) {
+        self.0.open_external(url)
+    }
+    fn shutdown(&mut self) {
+        self.0.shutdown()
+    }
+}

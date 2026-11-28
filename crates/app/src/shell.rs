@@ -1,4 +1,5 @@
-//! The main window's root view.
+//! The main window's shell, under its root view
+//! ([`AppRoot`](crate::app_root::AppRoot)).
 //!
 //! Layout, top to bottom: the title bar, the main row, and the status bar
 //! ([`status_bar`](crate::views::status_bar)) across the full width. The main
@@ -28,11 +29,15 @@
 //! window (title bar, panes, dock and rail) as the root's last child. When
 //! it closes, the Feedback pane is shown.
 //!
-//! The center tabs' web engine is a [`CenterTabHost`] ([`ShellOptions::tab_host`],
-//! [`PlaceholderHost`] by default). The shell attaches it to the window once;
-//! the state feeds it the center's rectangle and every theme change itself;
-//! the shell shows a notification when a tab does not open
-//! ([`ShellEvent::TabOpenFailed`]).
+//! The center tabs go to a [`CenterTabHost`] ([`ShellOptions::tab_host`],
+//! [`PlaceholderHost`] by default). In the app the root view owns the web
+//! engine ([`Engine`](crate::engine::Engine)), which outlives the shell: the
+//! shell's host is its [`ShellTabs`](crate::engine::ShellTabs) on that
+//! engine, whose attach answers the engine's one attach and whose shutdown
+//! ([`Shell::shut_down`]) closes only this shell's tabs. A shell built alone
+//! (the tests) owns its host and shuts it down. The state feeds the host the
+//! center's rectangle and every theme change itself; the shell shows a
+//! notification when a tab does not open ([`ShellEvent::TabOpenFailed`]).
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -210,7 +215,8 @@ pub(crate) fn quit_app(cx: &mut App) {
     });
 }
 
-/// Builds the center tabs' web engine. It runs once, in [`Shell::new`],
+/// Builds the center tabs' web engine. It runs once, in [`Shell::new`] or,
+/// for the app's engine, in [`AppRoot::new`](crate::app_root::AppRoot::new),
 /// after the GPUI app exists (an engine such as CEF must be created then).
 pub type TabHostFactory = Box<dyn FnOnce(&mut App) -> Box<dyn CenterTabHost>>;
 
@@ -253,6 +259,8 @@ pub struct ShellOptions {
     /// shell is built); `None` is [`PlaceholderHost`], which draws nothing
     /// and logs. Tests inject a recording host (through
     /// [`SharedHost`](crate::tabs::SharedHost) to keep a handle on it).
+    /// Under the root view it is the shell's host on the window's engine
+    /// ([`Engine::shell_host`](crate::engine::Engine::shell_host)).
     pub tab_host: Option<TabHostFactory>,
     /// Where chat pages load from; `None` is [`DEFAULT_PAGE_ORIGIN`]. The app
     /// passes `SMITHAGENTS_WEB_ORIGIN` when set, in debug builds only (see
@@ -293,7 +301,7 @@ impl Render for LeftPaneResize {
     }
 }
 
-/// The root view of the main window.
+/// The main window's shell, under its root view.
 pub struct Shell {
     state: Entity<ShellState>,
     dock: Entity<DockArea>,
@@ -605,17 +613,12 @@ impl Shell {
             // The app quits (a signal, or the system's own Quit) with the
             // window still open.
             cx.on_app_quit(|this, cx| {
-                this.pending_save = None;
-                this.save_layout(cx);
-                this.shut_down_tabs(cx);
+                this.shut_down(cx);
                 async {}
             }),
             // Closing the window (and Quit, which closes it first) releases
             // the shell before the app quits.
-            cx.on_release(|this, cx| {
-                this.save_layout(cx);
-                this.shut_down_tabs(cx);
-            }),
+            cx.on_release(|this, cx| this.shut_down(cx)),
         ];
 
         let focus = cx.focus_handle();
@@ -686,6 +689,17 @@ impl Shell {
         annotator.update(cx, |annotator, cx| annotator.release(window, cx));
         self.focus.focus(window, cx);
         cx.notify();
+    }
+
+    /// Ends this shell's work; harmless to call again. Saves the layout now
+    /// (a debounced save is dropped), shuts its tabs down (on
+    /// [`ShellTabs`](crate::engine::ShellTabs): closes them on the engine)
+    /// and stops its daemon link (the daemon keeps running).
+    pub fn shut_down(&mut self, cx: &mut App) {
+        self.pending_save = None;
+        self.save_layout(cx);
+        self.shut_down_tabs(cx);
+        self.state.update(cx, |state, _| state.stop_link());
     }
 
     /// Shuts the tab host down (once, whichever of quit and close comes
