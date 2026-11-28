@@ -88,6 +88,14 @@ if [ -n "$FAKE_CLAUDE_STDERR" ]; then
 fi
 if [ -n "$sleep_secs" ]; then
   # detach fds so an orphaned sleep cannot hold the daemon's pipes open
-  sleep "$sleep_secs" >/dev/null 2>&1 </dev/null
+  if [ -n "$FAKE_CLAUDE_TERM_FILE" ]; then
+    # Waited for with `wait`, which a trapped SIGTERM ends at once. Behind a
+    # foreground sleep the trap waits for the sleep to end, and a SIGTERM that
+    # arrives while the sleep is being started can miss it.
+    sleep "$sleep_secs" >/dev/null 2>&1 </dev/null &
+    wait $!
+  else
+    sleep "$sleep_secs" >/dev/null 2>&1 </dev/null
+  fi
 fi
 exit "$exit_code"
