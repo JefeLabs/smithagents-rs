@@ -178,6 +178,31 @@ async fn folded(store: &FileStore, kind: &str, item_id: &str, field: &str) -> Ve
     rows
 }
 
+type StoredValue = (
+    String,
+    String,
+    String,
+    i64,
+    Option<f64>,
+    Option<String>,
+    Option<String>,
+);
+
+/// Every value row of the plugin `p`, every column but the plugin's, in
+/// key order.
+async fn all_value_rows(store: &FileStore) -> Vec<StoredValue> {
+    let mut conn = store.connect().await;
+    let rows = sqlx::query_as(
+        "SELECT resource, item_id, field, ord, num, text, text_fold FROM resource_item_values \
+         WHERE plugin_id = 'p' ORDER BY resource, item_id, field, ord",
+    )
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    rows
+}
+
 async fn count_value_rows(store: &FileStore, kind: &str) -> i64 {
     let mut conn = store.connect().await;
     let n = sqlx::query_scalar(
@@ -845,6 +870,63 @@ async fn a_failing_cursor_write_rolls_back_the_upserts_and_deletes() {
     );
 }
 
+/// As above, with a delete that walked from a repository to its branches
+/// before the cursor write failed: the repository, its branches and every
+/// value row of theirs come back.
+#[tokio::test]
+async fn a_failing_cursor_write_restores_a_deleted_parent_its_children_and_their_values() {
+    let (store, m) = store_and_three_level_manifest().await;
+    let repository = |id: &str| fields_item(id, json!({"org": "o1"}));
+    let branch = |id: &str, repository: &str| fields_item(id, json!({ "repository": repository }));
+    apply(
+        &store,
+        &m,
+        "repository",
+        vec![repository("r1"), repository("r2")],
+        &[],
+    )
+    .await;
+    apply(
+        &store,
+        &m,
+        "branch",
+        vec![branch("b1", "r1"), branch("b2", "r1"), branch("b3", "r2")],
+        &[],
+    )
+    .await;
+    let values = all_value_rows(&store).await;
+    // r1 and r2 by their org, b1 to b3 by their repository.
+    assert_eq!(values.len(), 5);
+
+    let mut conn = store.connect().await;
+    for sql in [
+        "CREATE TRIGGER no_cursor_insert BEFORE INSERT ON resource_sync \
+         BEGIN SELECT RAISE(ABORT, 'no cursor'); END",
+        "CREATE TRIGGER no_cursor_update BEFORE UPDATE ON resource_sync \
+         BEGIN SELECT RAISE(ABORT, 'no cursor'); END",
+    ] {
+        sqlx::query(sql).execute(&mut conn).await.unwrap();
+    }
+    conn.close().await.unwrap();
+
+    let err = store
+        .apply_page(
+            "p",
+            "repository",
+            "r1",
+            &page(vec![], &["r1"], Some("c1")),
+            time(AT),
+            None,
+            false,
+            &m,
+        )
+        .await;
+    assert!(matches!(err, Err(StoreError::Sqlx(_))), "{err:?}");
+    assert_eq!(ids(&store, "p", "repository").await, ["r1", "r2"]);
+    assert_eq!(ids(&store, "p", "branch").await, ["b1", "b2", "b3"]);
+    assert_eq!(all_value_rows(&store).await, values);
+}
+
 #[tokio::test]
 async fn q_escapes_like_wildcards_and_ignores_case() {
     let store = Store::open_in_memory().await.unwrap();
@@ -1426,4 +1508,99 @@ async fn delete_resource_removes_its_value_rows() {
     assert_eq!(store.delete_resource("p", "issue").await.unwrap(), 1);
     assert_eq!(count_value_rows(&store, "issue").await, 0);
     assert_eq!(count_value_rows(&store, "branch").await, 1);
+}
+
+#[tokio::test]
+async fn one_complete_listing_removes_thousands_of_parents_with_their_descendants() {
+    const ORGS: u32 = 2500;
+    let (store, m) = store_and_three_level_manifest().await;
+    // Each org has two repositories, and each repository one branch; "kept"
+    // has one of each.
+    let orgs = (0..ORGS)
+        .map(|o| format!("o{o}"))
+        .chain(["kept".to_string()])
+        .map(|o| fields_item(&o, json!({})))
+        .collect();
+    let repositories = (0..ORGS)
+        .flat_map(|o| (0..2).map(move |r| (format!("o{o}-r{r}"), format!("o{o}"))))
+        .chain([("kept-r".to_string(), "kept".to_string())])
+        .map(|(r, o)| fields_item(&r, json!({ "org": o })))
+        .collect();
+    let branches = (0..ORGS)
+        .flat_map(|o| (0..2).map(move |r| (format!("o{o}-r{r}-b"), format!("o{o}-r{r}"))))
+        .chain([("kept-b".to_string(), "kept-r".to_string())])
+        .map(|(b, r)| fields_item(&b, json!({ "repository": r })))
+        .collect();
+    apply(&store, &m, "org", orgs, &[]).await;
+    apply(&store, &m, "repository", repositories, &[]).await;
+    apply(&store, &m, "branch", branches, &[]).await;
+    assert_eq!(store.count_items("p", "branch").await.unwrap(), 5001);
+
+    // A whole listing "L2" returns only "kept".
+    store
+        .apply_page(
+            "p",
+            "org",
+            "L2",
+            &page(vec![fields_item("kept", json!({}))], &[], None),
+            time(AT),
+            None,
+            false,
+            &m,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.delete_unseen("p", "org", "L2", &m).await.unwrap(),
+        ORGS
+    );
+    assert_eq!(ids(&store, "p", "org").await, ["kept"]);
+    assert_eq!(ids(&store, "p", "repository").await, ["kept-r"]);
+    assert_eq!(ids(&store, "p", "branch").await, ["kept-b"]);
+    let value = |resource: &str, item: &str, field: &str, parent: &str| {
+        let parent = Some(parent.to_string());
+        (
+            resource.to_string(),
+            item.to_string(),
+            field.to_string(),
+            0,
+            None,
+            parent.clone(),
+            parent,
+        )
+    };
+    assert_eq!(
+        all_value_rows(&store).await,
+        vec![
+            value("branch", "kept-b", "repository", "kept-r"),
+            value("repository", "kept-r", "org", "kept"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_changed_upsert_into_an_undeclared_resource_clears_its_value_rows() {
+    let (store, typed) = store_and_typed_manifest().await;
+    apply(
+        &store,
+        &typed,
+        "issue",
+        vec![fields_item("i1", json!({"comments": 3}))],
+        &[],
+    )
+    .await;
+    // This manifest has no `issue`: nothing of the item is indexed.
+    let other = three_level_manifest();
+    assert_eq!(
+        apply(
+            &store,
+            &other,
+            "issue",
+            vec![fields_item("i1", json!({"comments": 4}))],
+            &[]
+        )
+        .await,
+        (1, 0)
+    );
+    assert!(value_rows(&store, "issue", "i1").await.is_empty());
 }

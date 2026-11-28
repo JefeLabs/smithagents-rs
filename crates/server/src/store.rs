@@ -974,8 +974,13 @@ fn children_of<'m>(manifest: &'m Manifest, kind: &str) -> Vec<(&'m str, &'m str)
 
 /// Deletes the items `item_ids` of `resource` with their value rows, then
 /// the items of `manifest`'s resources whose parent is one of them, and
-/// theirs in turn. A child is found by the value row of its parent field.
-/// Returns how many items of `resource` itself were removed.
+/// theirs in turn. It works a resource at a time, each statement taking all
+/// of that resource's ids at once, so how many statements it runs depends
+/// on the manifest's parent chains, never on how many items go. A child is
+/// found by the value row of its parent field: one whose parent value does
+/// not fit the `ref` type has no such row, so it is not found, and stays
+/// until a complete listing of its own resource removes it. Returns how
+/// many items of `resource` itself were removed.
 async fn delete_with_children(
     conn: &mut SqliteConnection,
     id: &str,
@@ -984,43 +989,52 @@ async fn delete_with_children(
     manifest: &Manifest,
 ) -> Result<u32, StoreError> {
     let mut removed = 0u64;
-    // `Manifest::parse` refuses a parent cycle, so the walk ends, and it
-    // never comes back to `resource`.
+    // `Manifest::parse` refuses a parent cycle, so the walk goes down each
+    // chain of resources once, whatever the stored values hold, and never
+    // comes back to `resource`.
     let mut pending = vec![(resource, item_ids)];
     while let Some((kind, item_ids)) = pending.pop() {
-        for item_id in &item_ids {
-            let n = sqlx::query(
-                "DELETE FROM resource_items WHERE plugin_id = ? AND resource = ? AND item_id = ?",
+        if item_ids.is_empty() {
+            continue;
+        }
+        // One bound JSON array, read with `json_each`: a level can hold
+        // more ids than SQLite takes parameters.
+        let ids = serde_json::to_string(&item_ids).map_err(corrupt)?;
+        let n = sqlx::query(
+            "DELETE FROM resource_items WHERE plugin_id = ? AND resource = ? \
+             AND item_id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(id)
+        .bind(kind)
+        .bind(&ids)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+        if kind == resource {
+            removed += n;
+        }
+        sqlx::query(
+            "DELETE FROM resource_item_values WHERE plugin_id = ? AND resource = ? \
+             AND item_id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(id)
+        .bind(kind)
+        .bind(&ids)
+        .execute(&mut *conn)
+        .await?;
+        for (child, field) in children_of(manifest, kind) {
+            let children: Vec<String> = sqlx::query_scalar(
+                "SELECT item_id FROM resource_item_values \
+                 WHERE plugin_id = ? AND resource = ? AND field = ? \
+                 AND text IN (SELECT value FROM json_each(?))",
             )
             .bind(id)
-            .bind(kind)
-            .bind(item_id)
-            .execute(&mut *conn)
-            .await?
-            .rows_affected();
-            if kind == resource {
-                removed += n;
-            }
-            delete_values(conn, id, kind, item_id).await?;
-        }
-        for (child, field) in children_of(manifest, kind) {
-            let mut found = Vec::new();
-            for parent in &item_ids {
-                let ids: Vec<String> = sqlx::query_scalar(
-                    "SELECT item_id FROM resource_item_values \
-                     WHERE plugin_id = ? AND resource = ? AND field = ? AND text = ?",
-                )
-                .bind(id)
-                .bind(child)
-                .bind(field)
-                .bind(parent)
-                .fetch_all(&mut *conn)
-                .await?;
-                found.extend(ids);
-            }
-            if !found.is_empty() {
-                pending.push((child, found));
-            }
+            .bind(child)
+            .bind(field)
+            .bind(&ids)
+            .fetch_all(&mut *conn)
+            .await?;
+            pending.push((child, children));
         }
     }
     u32::try_from(removed).map_err(corrupt)
