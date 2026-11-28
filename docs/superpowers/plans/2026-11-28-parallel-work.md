@@ -18,8 +18,8 @@ Last updated 2026-11-28.
 
 | Track | Part | State | Branch | Worktree | Taken by | Waits for |
 |---|---|---|---|---|---|---|
-| Folder mode | source control optional per repository | merged into `main` on this machine on 2026-11-28; not pushed | (merged) | (removed) | `smithagents-rs-51` | the owner: push `main` |
-| D1 | plugin typed data and tools in the daemon | design approved, plan written (`plans/2026-11-28-plugin-typed-data-and-tools.md`, not committed yet) | `feat/plugin-typed-data` | `.worktrees/plugin-typed-data` | nobody yet | nothing: it can start from `main` |
+| Folder mode | source control optional per repository | merged and pushed, 2026-11-28 | (merged) | (removed) | `smithagents-rs-51` | nothing |
+| D1 | plugin typed data and tools in the daemon | being built since 2026-11-28, task by task with a review after each (`plans/2026-11-28-plugin-typed-data-and-tools.md`) | `feat/plugin-typed-data` | `.worktrees/plugin-typed-data` | `smithagents-rs-51` | nothing |
 | C1 | resource and usage limits | facts gathered, no design | `design/resource-limits` | `.worktrees/resource-limits` | nobody yet | a design the owner approves |
 | B1 | several Workspaces and remote runtimes | decisions recorded, no design | `design/remote-runtimes` | `.worktrees/remote-runtimes` | nobody yet | a design the owner approves |
 | A1 | secrets service and the agent environment | decisions recorded, no design | `design/secrets-service` | `.worktrees/secrets-service` | nobody yet | D1 merged |
@@ -79,8 +79,6 @@ Take a number here before you write the file that uses it.
 4. A branch is merged with a merge commit pinned to the commit that was
    checked, and only when the owner says so.
 
-Until `main` is pushed, "`main`" here means the `main` of this machine's
-checkout, which is ahead of `origin/main` by folder mode.
 
 ## Rules every track follows
 
@@ -106,10 +104,12 @@ checkout, which is ahead of `origin/main` by folder mode.
 
 ## Open with the owner
 
-- Pushing `main`: folder mode is merged on this machine only.
-- Who builds D1, and when it starts.
-- The plugin plan and its design are not committed: they sit untracked in the
-  root checkout.
+- The plugin design names the owner's own command-line tools. Whether those
+  names may appear in this public repository is to be confirmed before the
+  D1 branch is pushed.
+- The root checkout still holds untracked copies of the plugin plan and its
+  design; they are committed on the D1 branch and the copies go when it
+  merges.
 - Folder mode's queue rule: an intent holds its plain folder until it is
   resolved or its agent is closed (built), or only while an agent is
   mid-turn.
