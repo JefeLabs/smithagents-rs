@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::fields::{FieldDecl, FieldType, BUILT_IN_FIELDS};
+use crate::filter::FilterError;
+use crate::tools::{self, IconDecl, ToolDecl, MAX_TOOLS};
+use crate::views::{self, ViewDecl, MAX_COLUMNS, MAX_VIEWS};
 use crate::vocabulary::{Category, Role, Shape};
 use crate::{CONTRACT_VERSION, MIN_CONTRACT_VERSION};
 
@@ -82,7 +85,7 @@ impl fmt::Display for HostMode {
 /// `^[a-z][a-z0-9-]*$` with no `--` and no trailing `-`. Upper-cased with `-`
 /// as `_`, such names never contain `__` nor end in `_`, so
 /// `SMITHAGENTS_SECRET_<PLUGIN>__<KEY>` names one plugin and key only.
-fn is_dashed_name(s: &str) -> bool {
+pub(crate) fn is_dashed_name(s: &str) -> bool {
     let b = s.as_bytes();
     b.first().is_some_and(u8::is_ascii_lowercase)
         && b.iter()
@@ -108,7 +111,7 @@ fn is_installer(s: &str) -> bool {
 }
 
 /// The most characters of the plugin's `name` and of any `label`.
-const MAX_LABEL_CHARS: usize = 128;
+pub(crate) const MAX_LABEL_CHARS: usize = 128;
 /// The most characters of a secret's `help`.
 const MAX_HELP_CHARS: usize = 512;
 /// The most fields a resource declares.
@@ -135,7 +138,11 @@ fn is_shown_text(s: &str, max: usize) -> bool {
 }
 
 /// `Ok` if `text` may be shown; else the error naming `field`.
-fn check_text(text: &str, max: usize, field: impl FnOnce() -> String) -> Result<(), ManifestError> {
+pub(crate) fn check_text(
+    text: &str,
+    max: usize,
+    field: impl FnOnce() -> String,
+) -> Result<(), ManifestError> {
     if is_shown_text(text, max) {
         Ok(())
     } else {
@@ -351,6 +358,9 @@ pub struct Manifest {
     /// File name inside the plugin directory; required for dylib and wasm.
     #[serde(default)]
     pub entry: Option<String>,
+    /// The plugin's own icon, which a tool without one uses.
+    #[serde(default)]
+    pub icon: Option<IconDecl>,
     #[serde(default)]
     pub hosts: Vec<String>,
     #[serde(default)]
@@ -361,6 +371,13 @@ pub struct Manifest {
     pub settings: Vec<SettingDecl>,
     #[serde(default)]
     pub resources: Vec<ResourceDecl>,
+    /// The entries the plugin puts on the app's icon rail, in the order the
+    /// rail shows them.
+    #[serde(default)]
+    pub tools: Vec<ToolDecl>,
+    /// How its tools show its resources.
+    #[serde(default)]
+    pub views: Vec<ViewDecl>,
     /// What loaded but is not honoured, filled by [`Manifest::parse`]. Never
     /// read from the file.
     #[serde(skip)]
@@ -419,6 +436,14 @@ impl fmt::Display for ManifestNote {
 
 fn line_suffix(line: &Option<usize>) -> String {
     line.map(|n| format!(" (line {n})")).unwrap_or_default()
+}
+
+/// Whose icon a [`ManifestError::BadIcon`] is: a tool's, or the plugin's.
+fn icon_owner(tool: &Option<String>) -> String {
+    match tool {
+        Some(id) => format!("tool {id:?}"),
+        None => "the plugin".to_owned(),
+    }
 }
 
 /// Why a `plugin.toml` was refused.
@@ -522,6 +547,52 @@ pub enum ManifestError {
     DuplicateRole { resource: String, field: String },
     #[error("resource {resource:?}: its shape needs a field with the {} role", .role.name())]
     ShapeNeedsRole { resource: String, role: Role },
+    #[error("tool id {0:?}: use a lower-case letter, then up to 31 lower-case letters, digits or single '-', not ending in '-'")]
+    BadToolId(String),
+    #[error("duplicate tool id {0:?}")]
+    DuplicateToolId(String),
+    #[error("the manifest declares more than {max} tools", max = MAX_TOOLS)]
+    TooManyTools,
+    #[error("tool {0:?} must name exactly one of a view and a resource")]
+    ToolNeedsOneTarget(String),
+    #[error("tool {tool:?}: view {view:?} is not one of the manifest's views")]
+    UnknownView { tool: String, view: String },
+    /// `at` says what names the resource: `tool "<id>"`, `view "<id>"` or
+    /// `view "<id>" children`, with the id already checked.
+    #[error("{at}: resource {resource:?} is not one of the manifest's resources")]
+    UnknownViewResource { at: String, resource: String },
+    /// Names whose icon it is only (`None` for the plugin's own): the refused
+    /// icon is file text.
+    #[error(
+        "the icon of {} is neither a catalog name (a lower-case letter, then up to 63 lower-case letters, digits or '-') nor a file (a relative path of 1 to 3 parts of letters, digits, '.', '_' or '-', none starting with '.', ending in .svg, at most 128 bytes)",
+        icon_owner(.tool)
+    )]
+    BadIcon { tool: Option<String> },
+    #[error("view id {0:?}: use a lower-case letter, then up to 31 lower-case letters, digits or single '-', not ending in '-'")]
+    BadViewId(String),
+    #[error("duplicate view id {0:?}")]
+    DuplicateView(String),
+    #[error("the manifest declares more than {max} views", max = MAX_VIEWS)]
+    TooManyViews,
+    /// `at` is `view "<id>"` or `view "<id>" children` here and in the
+    /// variants below that have it.
+    #[error("{at} has no columns")]
+    NoColumns { at: String },
+    #[error("{at} has more than {max} columns", max = MAX_COLUMNS)]
+    TooManyColumns { at: String },
+    #[error(
+        "{at}: column {column:?} is neither a field of its resource nor title, url or updated_at"
+    )]
+    UnknownColumn { at: String, column: String },
+    #[error("{at}: sort by {field:?}: it is neither a sortable field of its resource nor title or updated_at")]
+    NotSortable { at: String, field: String },
+    #[error("view {view:?}: filters names {field:?}, which is neither a filterable field of its resource nor updated_at")]
+    NotFilterable { view: String, field: String },
+    /// The filter error names the field key, never a value.
+    #[error("view {view:?}: where: {error}")]
+    BadFilter { view: String, error: FilterError },
+    #[error("view {view:?}: children: resource {resource:?} has no parent field that refers to the view's resource")]
+    NotChildren { view: String, resource: String },
 }
 
 impl ManifestError {
@@ -596,6 +667,35 @@ impl ManifestError {
             ManifestError::ShapeNeedsRole { .. } => {
                 "a resource's shape needs a role none of its fields has"
             }
+            ManifestError::BadToolId(_) => "a tool id is not valid",
+            ManifestError::DuplicateToolId(_) => "a tool id is declared twice",
+            ManifestError::TooManyTools => "the plugin declares more than 16 tools",
+            ManifestError::ToolNeedsOneTarget(_) => {
+                "a tool must name exactly one of a view and a resource"
+            }
+            ManifestError::UnknownView { .. } => "a tool names a view the plugin does not declare",
+            ManifestError::UnknownViewResource { .. } => {
+                "a tool or view names a resource the plugin does not declare"
+            }
+            ManifestError::BadIcon { .. } => {
+                "an icon is neither a valid catalog name nor a valid icon file path"
+            }
+            ManifestError::BadViewId(_) => "a view id is not valid",
+            ManifestError::DuplicateView(_) => "a view id is declared twice",
+            ManifestError::TooManyViews => "the plugin declares more than 32 views",
+            ManifestError::NoColumns { .. } => "a view has no columns",
+            ManifestError::TooManyColumns { .. } => "a view has more than 16 columns",
+            ManifestError::UnknownColumn { .. } => {
+                "a view's column is not a field of the resource it shows"
+            }
+            ManifestError::NotSortable { .. } => "a view sorts by a field that is not sortable",
+            ManifestError::NotFilterable { .. } => {
+                "a view offers a filter on a field that is not filterable"
+            }
+            ManifestError::BadFilter { .. } => "a view's preset filter is not valid",
+            ManifestError::NotChildren { .. } => {
+                "a view's children are not records whose parent is the view's resource"
+            }
         }
     }
 }
@@ -655,7 +755,8 @@ impl Manifest {
     /// build does not load, a missing or unsafe entry file name, a host,
     /// key, kind or command name that is not valid, a duplicate, an interval
     /// outside 60 to 86400 seconds, a default that does not match its kind,
-    /// and each rule a resource's fields, roles and shape break.
+    /// each rule a resource's fields, roles and shape break, and each rule a
+    /// view, a tool or an icon breaks.
     ///
     /// A role, shape or category this build does not know is not an error:
     /// the manifest loads, and [`Manifest::notes`] says what was ignored.
@@ -794,6 +895,8 @@ impl Manifest {
             }
         }
         check_fields(&mut m)?;
+        views::check_views(&m)?;
+        tools::check_tools(&m)?;
         Ok(m)
     }
 

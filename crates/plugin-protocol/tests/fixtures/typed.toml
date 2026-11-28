@@ -3,6 +3,7 @@ name = "Typed"
 version = "0.1.0"
 contract = 1
 host = "in-process"
+icon = { file = "icons/plugin.svg" }
 
 [[resources]]
 kind = "repository"
@@ -86,3 +87,20 @@ label = "Repository"
 type = "ref"
 to = "repository"
 parent = true
+
+[[views]]
+id = "issues"
+resource = "issue"
+columns = ["title", "status", "labels", "comments", "updated_at"]
+filters = ["status", "labels"]
+
+[[tools]]
+id = "issues"
+label = "Issues"
+view = "issues"
+
+[[tools]]
+id = "branches"
+label = "Branches"
+icon = "git-branch"
+resource = "branch"
