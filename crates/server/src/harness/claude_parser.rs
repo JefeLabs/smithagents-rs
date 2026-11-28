@@ -1,7 +1,9 @@
 //! Parser for `claude -p --output-format stream-json --verbose
 //! --include-partial-messages` lines.
 
+use chrono::{DateTime, Utc};
 use serde_json::Value;
+use smithagents_core::limits::{PlanStatus, RateLimitReading, TurnUsage};
 
 use super::HarnessEvent;
 
@@ -12,6 +14,11 @@ pub enum ParseError {
 }
 
 const SUMMARY_MAX_CHARS: usize = 80;
+/// The longest plan window name kept as written.
+const WINDOW_MAX_CHARS: usize = 40;
+/// A reset time of this many or more is in milliseconds, not seconds (in
+/// seconds it would be past the year 5000).
+const RESET_MILLIS_FROM: f64 = 1e11;
 
 /// Parse one stream-json line into at most one event.
 ///
@@ -27,7 +34,9 @@ pub fn parse_line(line: &str) -> Result<Option<HarnessEvent>, ParseError> {
     Ok(parse_events(line)?.into_iter().next())
 }
 
-/// Like [`parse_line`] but returns every event the line yields.
+/// Like [`parse_line`] but returns every event the line yields. A `result`
+/// line yields its [`HarnessEvent::Usage`] (when it has one) before its
+/// [`HarnessEvent::TurnCompleted`].
 pub fn parse_events(line: &str) -> Result<Vec<HarnessEvent>, ParseError> {
     let v: Value = serde_json::from_str(line)?;
     let str_at = |v: &Value, key: &str| v.get(key).and_then(Value::as_str).map(str::to_owned);
@@ -80,17 +89,118 @@ pub fn parse_events(line: &str) -> Result<Vec<HarnessEvent>, ParseError> {
                     .collect()
             })
             .unwrap_or_default(),
-        Some("result") => match str_at(&v, "session_id") {
-            Some(session_id) => vec![HarnessEvent::TurnCompleted {
-                session_id,
-                is_error: v.get("is_error").and_then(Value::as_bool).unwrap_or(false),
-                result_text: str_at(&v, "result"),
-            }],
-            None => Vec::new(),
+        // The usage is reported whether or not the turn can complete.
+        Some("result") => usage_of(&v)
+            .map(HarnessEvent::Usage)
+            .into_iter()
+            .chain(
+                str_at(&v, "session_id").map(|session_id| HarnessEvent::TurnCompleted {
+                    session_id,
+                    is_error: v.get("is_error").and_then(Value::as_bool).unwrap_or(false),
+                    result_text: str_at(&v, "result"),
+                }),
+            )
+            .collect(),
+        // The spelling of this line is not documented: one that cannot be
+        // read is skipped, never failing the turn.
+        Some("rate_limit_event") => match rate_limit_of(&v) {
+            Some(reading) => vec![HarnessEvent::RateLimit(reading)],
+            None => {
+                tracing::debug!(
+                    info = ?v.get("rate_limit_info"),
+                    "skipping a rate-limit line that cannot be read"
+                );
+                Vec::new()
+            }
         },
         _ => Vec::new(),
     };
     Ok(events)
+}
+
+/// A result object's usage: `usage.input_tokens`, `usage.output_tokens`,
+/// `usage.cache_creation_input_tokens`, `usage.cache_read_input_tokens` (a missing or
+/// non-integer count is 0) and `total_cost_usd` (a finite number >= 0, else `None`).
+/// `None` when the object has neither a `usage` object nor a cost.
+pub fn usage_of(result: &Value) -> Option<TurnUsage> {
+    let usage = result.get("usage").filter(|u| u.is_object());
+    let cost_usd = result
+        .get("total_cost_usd")
+        .and_then(Value::as_f64)
+        .filter(|c| c.is_finite() && *c >= 0.0);
+    if usage.is_none() && cost_usd.is_none() {
+        return None;
+    }
+    let count = |key: &str| {
+        usage
+            .and_then(|u| u.get(key))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    Some(TurnUsage {
+        input_tokens: count("input_tokens"),
+        output_tokens: count("output_tokens"),
+        cache_creation_tokens: count("cache_creation_input_tokens"),
+        cache_read_tokens: count("cache_read_input_tokens"),
+        cost_usd,
+    })
+}
+
+/// The reading under a `rate_limit_event` line's `rate_limit_info`; `None` when it
+/// cannot be read (no such object, or a status that is not one of the three).
+///
+/// Each value is looked for in both spellings, the camelCase key first; the
+/// other is read when the first is missing or cannot be read.
+pub fn rate_limit_of(line: &Value) -> Option<RateLimitReading> {
+    let info = line.get("rate_limit_info").filter(|i| i.is_object())?;
+    let status = match info.get("status").and_then(Value::as_str)? {
+        "allowed" => PlanStatus::Allowed,
+        "allowed_warning" => PlanStatus::AllowedWarning,
+        "rejected" => PlanStatus::Rejected,
+        _ => return None,
+    };
+    Some(RateLimitReading {
+        status,
+        window: first_read(info, ["rateLimitType", "rate_limit_type"], window_name)
+            .unwrap_or_else(|| "unknown".to_owned()),
+        resets_at: first_read(info, ["resetsAt", "resets_at"], reset_time),
+        utilization: info
+            .get("utilization")
+            .and_then(Value::as_f64)
+            .filter(|u| u.is_finite())
+            .map(|u| u.clamp(0.0, 1.0)),
+    })
+}
+
+/// The value of the first of `keys` in `object` that `read` can read.
+fn first_read<T>(object: &Value, keys: [&str; 2], read: impl Fn(&Value) -> Option<T>) -> Option<T> {
+    keys.into_iter()
+        .find_map(|key| object.get(key).and_then(&read))
+}
+
+/// A plan window's name: 1 to 40 of `a-z`, `0-9` and `_`.
+fn window_name(v: &Value) -> Option<String> {
+    v.as_str()
+        .filter(|name| {
+            (1..=WINDOW_MAX_CHARS).contains(&name.len())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        })
+        .map(str::to_owned)
+}
+
+/// A reset time: a finite number of at least 0, of seconds since 1970 to the
+/// millisecond, or of milliseconds from [`RESET_MILLIS_FROM`] on.
+fn reset_time(v: &Value) -> Option<DateTime<Utc>> {
+    let n = v.as_f64().filter(|n| n.is_finite() && *n >= 0.0)?;
+    let millis = if n >= RESET_MILLIS_FROM {
+        n
+    } else {
+        n * 1000.0
+    };
+    // A number too large for a time saturates, and is then refused.
+    DateTime::from_timestamp_millis(millis.round() as i64)
 }
 
 /// The `type` field of an optional JSON object.
@@ -123,9 +233,251 @@ fn summarize_input(input: &Value) -> String {
 
 #[cfg(test)]
 mod tests {
+    use chrono::{DateTime, Utc};
+    use smithagents_core::limits::{PlanStatus, RateLimitReading, TurnUsage};
+
     use super::*;
 
     const SID: &str = "e878731e-acb9-4f03-83cb-9e255971ab46";
+    const RESET: i64 = 1_795_887_600; // 2026-11-28T17:40:00Z
+
+    fn t(s: &str) -> DateTime<Utc> {
+        s.parse().unwrap()
+    }
+
+    /// A result line of a turn that went well, with `fields` added.
+    fn result_with(fields: &str) -> String {
+        format!(
+            r#"{{"type":"result","is_error":false,"result":"ok","session_id":"{SID}"{fields}}}"#
+        )
+    }
+
+    fn completed() -> HarnessEvent {
+        HarnessEvent::TurnCompleted {
+            session_id: SID.into(),
+            is_error: false,
+            result_text: Some("ok".into()),
+        }
+    }
+
+    /// What a rate-limit line whose `rate_limit_info` is `info` yields.
+    fn reading(info: &str) -> Option<RateLimitReading> {
+        let line = format!(r#"{{"type":"rate_limit_event","rate_limit_info":{info}}}"#);
+        match parse_events(&line).unwrap().as_slice() {
+            [] => None,
+            [HarnessEvent::RateLimit(reading)] => Some(reading.clone()),
+            other => panic!("{line} yields {other:?}"),
+        }
+    }
+
+    /// The reading of a `rejected` line with `fields` added.
+    fn rejected_with(fields: &str) -> RateLimitReading {
+        let info = format!(r#"{{"status":"rejected"{fields}}}"#);
+        reading(&info).unwrap_or_else(|| panic!("{info} is not read"))
+    }
+
+    #[test]
+    fn a_result_line_reports_its_usage_before_completing() {
+        let line = format!(
+            r#"{{"type":"result","is_error":false,"result":"ok","session_id":"{SID}","total_cost_usd":0.5,"usage":{{"input_tokens":10,"output_tokens":20,"cache_creation_input_tokens":30,"cache_read_input_tokens":40}}}}"#
+        );
+        assert_eq!(
+            parse_events(&line).unwrap(),
+            [
+                HarnessEvent::Usage(TurnUsage {
+                    input_tokens: 10,
+                    output_tokens: 20,
+                    cache_creation_tokens: 30,
+                    cache_read_tokens: 40,
+                    cost_usd: Some(0.5),
+                }),
+                completed(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_missing_count_is_zero_and_a_line_with_neither_reports_no_usage() {
+        let events = |fields: &str| parse_events(&result_with(fields)).unwrap();
+        assert_eq!(
+            events(r#","usage":{"output_tokens":5}"#),
+            [
+                HarnessEvent::Usage(TurnUsage {
+                    output_tokens: 5,
+                    ..Default::default()
+                }),
+                completed(),
+            ]
+        );
+        assert_eq!(
+            events(r#","total_cost_usd":0.01"#),
+            [
+                HarnessEvent::Usage(TurnUsage {
+                    cost_usd: Some(0.01),
+                    ..Default::default()
+                }),
+                completed(),
+            ]
+        );
+        assert_eq!(events(""), [completed()]);
+        assert_eq!(
+            events(
+                r#","usage":{"input_tokens":-3,"output_tokens":"x","cache_read_input_tokens":2.5}"#
+            ),
+            [HarnessEvent::Usage(TurnUsage::default()), completed()]
+        );
+
+        // A cost is a finite number of at least 0; a usage is an object.
+        assert_eq!(
+            usage_of(&serde_json::json!({"usage": {}, "total_cost_usd": -1})),
+            Some(TurnUsage::default())
+        );
+        for neither in [
+            serde_json::json!({"total_cost_usd": -0.5}),
+            serde_json::json!({"total_cost_usd": "0.5"}),
+            serde_json::json!({"usage": null, "total_cost_usd": null}),
+            serde_json::json!({"usage": "lots"}),
+        ] {
+            assert_eq!(usage_of(&neither), None, "{neither}");
+        }
+    }
+
+    #[test]
+    fn an_error_result_reports_its_usage_too() {
+        let line = format!(
+            r#"{{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"{SID}","total_cost_usd":0.0012,"usage":{{"input_tokens":3,"cache_read_input_tokens":11800}}}}"#
+        );
+        let usage = HarnessEvent::Usage(TurnUsage {
+            input_tokens: 3,
+            cache_read_tokens: 11_800,
+            cost_usd: Some(0.0012),
+            ..Default::default()
+        });
+        assert_eq!(
+            parse_events(&line).unwrap(),
+            [
+                usage.clone(),
+                HarnessEvent::TurnCompleted {
+                    session_id: SID.into(),
+                    is_error: true,
+                    result_text: None,
+                },
+            ]
+        );
+
+        // Without a session id the turn cannot complete, but its usage is
+        // still reported.
+        let no_session = line.replace(&format!(r#""session_id":"{SID}","#), "");
+        assert_eq!(parse_events(&no_session).unwrap(), [usage]);
+    }
+
+    #[test]
+    fn a_rate_limit_line_is_read_in_either_spelling() {
+        let camel = format!(
+            r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"rejected","resetsAt":{RESET},"rateLimitType":"five_hour","utilization":0.97}}}}"#
+        );
+        let snake = format!(
+            r#"{{"type":"rate_limit_event","rate_limit_info":{{"status":"rejected","resets_at":{RESET},"rate_limit_type":"five_hour","utilization":0.97}}}}"#
+        );
+        let expected = HarnessEvent::RateLimit(RateLimitReading {
+            status: PlanStatus::Rejected,
+            window: "five_hour".into(),
+            resets_at: Some(t("2026-11-28T17:40:00Z")),
+            utilization: Some(0.97),
+        });
+        assert_eq!(
+            parse_events(&camel).unwrap(),
+            std::slice::from_ref(&expected)
+        );
+        assert_eq!(parse_events(&snake).unwrap(), [expected]);
+
+        // Every status the CLI names is read.
+        for (status, read) in [
+            ("allowed", PlanStatus::Allowed),
+            ("allowed_warning", PlanStatus::AllowedWarning),
+            ("rejected", PlanStatus::Rejected),
+        ] {
+            let info = format!(r#"{{"status":"{status}"}}"#);
+            assert_eq!(reading(&info).map(|r| r.status), Some(read), "{info}");
+        }
+
+        // The camelCase key is read first; the other spelling is read when
+        // the first cannot be.
+        let both = rejected_with(
+            r#","rateLimitType":"five_hour","rate_limit_type":"seven_day","resetsAt":1795887600,"resets_at":1"#,
+        );
+        assert_eq!(both.window, "five_hour");
+        assert_eq!(both.resets_at, Some(t("2026-11-28T17:40:00Z")));
+        let fallback = rejected_with(
+            r#","rateLimitType":"Five Hour","rate_limit_type":"seven_day","resetsAt":"soon","resets_at":1795887600"#,
+        );
+        assert_eq!(fallback.window, "seven_day");
+        assert_eq!(fallback.resets_at, Some(t("2026-11-28T17:40:00Z")));
+    }
+
+    #[test]
+    fn a_reset_time_in_milliseconds_is_read_as_such() {
+        let reset = |value: &str| rejected_with(&format!(r#","resetsAt":{value}"#)).resets_at;
+        assert_eq!(reset("1795887600000"), Some(t("2026-11-28T17:40:00Z")));
+        assert_eq!(reset("1795887600.5"), Some(t("2026-11-28T17:40:00.500Z")));
+        assert_eq!(
+            rejected_with(r#","resets_at":1795887600000"#).resets_at,
+            Some(t("2026-11-28T17:40:00Z"))
+        );
+        // 10^11 is where seconds end and milliseconds begin.
+        assert_eq!(
+            reset("99999999999"),
+            DateTime::from_timestamp(99_999_999_999, 0)
+        );
+        assert_eq!(
+            reset("100000000000"),
+            DateTime::from_timestamp(100_000_000, 0)
+        );
+        assert_eq!(reset("0"), DateTime::from_timestamp(0, 0));
+    }
+
+    #[test]
+    fn what_cannot_be_read_is_left_out() {
+        // The line itself.
+        assert_eq!(reading(r#"{"status":"blocked"}"#), None);
+        assert_eq!(reading(r#"{"status":"REJECTED"}"#), None);
+        assert_eq!(reading("{}"), None);
+        assert_eq!(reading("null"), None);
+        assert_eq!(reading(r#""rejected""#), None);
+        assert_eq!(parse_events(r#"{"type":"rate_limit_event"}"#).unwrap(), []);
+
+        // The window.
+        let window = |fields: &str| rejected_with(fields).window;
+        assert_eq!(window(r#","rateLimitType":"Five Hour""#), "unknown");
+        assert_eq!(
+            window(&format!(r#","rateLimitType":"{}""#, "a".repeat(41))),
+            "unknown"
+        );
+        assert_eq!(window(r#","rateLimitType":"""#), "unknown");
+        assert_eq!(window(r#","rateLimitType":5"#), "unknown");
+        assert_eq!(window(""), "unknown");
+        assert_eq!(
+            window(r#","rateLimitType":"seven_day_opus""#),
+            "seven_day_opus"
+        );
+        let forty = "a".repeat(40);
+        assert_eq!(window(&format!(r#","rate_limit_type":"{forty}""#)), forty);
+
+        // The reset time.
+        let reset = |fields: &str| rejected_with(fields).resets_at;
+        assert_eq!(reset(r#","resetsAt":"soon""#), None);
+        assert_eq!(reset(r#","resetsAt":-5"#), None);
+        assert_eq!(reset(r#","resetsAt":null"#), None);
+        assert_eq!(reset(r#","resetsAt":1e300"#), None);
+        assert_eq!(reset(""), None);
+
+        // The share used.
+        let used = |fields: &str| rejected_with(fields).utilization;
+        assert_eq!(used(r#","utilization":1.7"#), Some(1.0));
+        assert_eq!(used(r#","utilization":-0.2"#), Some(0.0));
+        assert_eq!(used(r#","utilization":"x""#), None);
+        assert_eq!(used(""), None);
+    }
 
     #[test]
     fn parses_system_init_to_session_started() {
@@ -344,6 +696,11 @@ mod tests {
                 text("a short README."),
                 HarnessEvent::TextBlockStarted,
                 text("It has one heading."),
+                // That result line has `"total_cost_usd":0` and no `usage`.
+                HarnessEvent::Usage(TurnUsage {
+                    cost_usd: Some(0.0),
+                    ..Default::default()
+                }),
                 HarnessEvent::TurnCompleted {
                     session_id: "5d1c1e5a-0f3b-4c7e-9a52-7b0f3e9d2c41".into(),
                     is_error: false,
@@ -359,7 +716,7 @@ mod tests {
         let events: Vec<HarnessEvent> = raw
             .lines()
             .filter(|l| !l.trim().is_empty())
-            .filter_map(|l| parse_line(l).expect("fixture line parses"))
+            .flat_map(|l| parse_events(l).expect("fixture line parses"))
             .collect();
         assert!(matches!(
             events.first(),
@@ -372,6 +729,20 @@ mod tests {
                 ..
             })
         ));
+        assert_eq!(
+            events[events.len() - 2],
+            HarnessEvent::Usage(TurnUsage {
+                input_tokens: 2,
+                output_tokens: 13,
+                cache_creation_tokens: 22_678,
+                cache_read_tokens: 12_067,
+                cost_usd: Some(0.0920527),
+            })
+        );
+        // The captured rate-limit line has had its content removed.
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, HarnessEvent::RateLimit(_))));
         let text: String = events
             .iter()
             .filter_map(|e| match e {

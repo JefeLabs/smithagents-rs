@@ -798,6 +798,7 @@ impl AgentService {
                 HarnessEvent::Failed { message } => {
                     return self.record_failure(id, reply.take(), &message).await;
                 }
+                HarnessEvent::Usage(_) | HarnessEvent::RateLimit(_) => {}
             }
         }
     }

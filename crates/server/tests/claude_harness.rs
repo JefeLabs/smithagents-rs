@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
+use smithagents_core::limits::{PlanStatus, RateLimitReading, TurnUsage};
 use smithagents_server::harness::claude::ClaudeCodeHarness;
 use smithagents_server::harness::{
     Harness, HarnessError, HarnessEvent, StructuredRequest, TurnRequest,
@@ -11,6 +12,12 @@ use smithagents_server::harness::{
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/claude_stream_hello.jsonl"
+);
+/// A turn the plan refuses: an init line, a `rejected` rate-limit line and an
+/// error result with usage, written by hand.
+const RATE_LIMITED: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/claude_stream_rate_limited.jsonl"
 );
 
 /// How long a test waits for what it is about to happen: a file the fake
@@ -203,6 +210,38 @@ async fn streams_events_from_fixture() {
     assert!(!events
         .iter()
         .any(|e| matches!(e, HarnessEvent::Failed { .. })));
+}
+
+#[tokio::test]
+async fn a_refused_turn_reports_the_plan_and_its_usage() {
+    let env = setup(&[("FAKE_CLAUDE_FIXTURE", RATE_LIMITED)]);
+    let events = collect(&env, req(env.dir.path(), None)).await;
+    let session_id = "7c2e4b19-3d5a-4f8e-a6b1-0e9d2c7f4a53";
+    assert_eq!(
+        events,
+        [
+            HarnessEvent::SessionStarted {
+                session_id: session_id.into()
+            },
+            HarnessEvent::RateLimit(RateLimitReading {
+                status: PlanStatus::Rejected,
+                window: "five_hour".into(),
+                resets_at: Some("2026-11-28T17:40:00Z".parse().unwrap()),
+                utilization: Some(1.0),
+            }),
+            HarnessEvent::Usage(TurnUsage {
+                input_tokens: 3,
+                cache_read_tokens: 11_800,
+                cost_usd: Some(0.0012),
+                ..Default::default()
+            }),
+            HarnessEvent::TurnCompleted {
+                session_id: session_id.into(),
+                is_error: true,
+                result_text: Some("The plan's limit is reached.".into()),
+            },
+        ]
+    );
 }
 
 #[tokio::test]
@@ -717,7 +756,7 @@ async fn structured_run_passes_flags_and_prompt_on_stdin() {
     r.system_prompt_append = Some("terse".into());
     let res = env.harness.run_structured(r).await.unwrap();
     assert_eq!(res.value, serde_json::json!({"title":"probe","count":2}));
-    assert_eq!(res.cost_usd, Some(0.007));
+    assert_eq!(res.usage.and_then(|u| u.cost_usd), Some(0.007));
     let args = std::fs::read_to_string(env.args_file()).unwrap();
     // The exact argv, one entry per line. `-p` is a flag (the prompt goes to
     // stdin); the entry after `--json-schema` is the schema itself; and
