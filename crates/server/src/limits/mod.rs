@@ -12,6 +12,12 @@
 
 pub mod clock;
 pub mod probe;
+pub mod rules;
+
+use std::collections::HashSet;
+
+use smithagents_core::ids::RepoId;
+use smithagents_core::limits::Hold;
 
 #[cfg(feature = "test-util")]
 pub use clock::FixedClock;
@@ -19,3 +25,12 @@ pub use clock::{day_of, first_moment, week_of, Period, SystemClock, WallClock};
 #[cfg(feature = "test-util")]
 pub use probe::ScriptedProbe;
 pub use probe::{MachineProbe, SysinfoProbe};
+
+/// What may start now: the answer both places that decide a start ask for.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StartGate {
+    /// Holds on every queued intent. Not empty: nothing starts.
+    pub all: Vec<Hold>,
+    /// Repositories whose disk is under the floor.
+    pub repos: HashSet<RepoId>,
+}
