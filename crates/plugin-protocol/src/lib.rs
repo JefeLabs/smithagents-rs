@@ -51,7 +51,7 @@ pub use envelope::{HostCall, HostReply, PluginCall, PluginReply};
 pub use fields::{
     unix_secs, EnumValue, FieldDecl, FieldError, FieldType, IndexValue, BUILT_IN_FIELDS,
 };
-pub use filter::{Condition, Filter, FilterError, Span, FILTER_GRAMMAR};
+pub use filter::{Condition, Filter, FilterError, Span, FILTER_GRAMMAR, MAX_FILTER_BYTES};
 pub use manifest::{
     CommandDecl, CommandSource, HostMode, Manifest, ManifestError, ManifestNote, PluginId,
     PluginIdError, ResourceDecl, SecretDecl, SettingDecl, SettingKind, SettingsError,

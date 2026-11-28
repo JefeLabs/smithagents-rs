@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::fields::{FieldDecl, FieldType, BUILT_IN_FIELDS};
-use crate::filter::FilterError;
+use crate::filter::{FilterError, MAX_FILTER_BYTES};
 use crate::tools::{self, IconDecl, ToolDecl, MAX_TOOLS};
 use crate::views::{self, ViewDecl, MAX_COLUMNS, MAX_VIEWS};
 use crate::vocabulary::{Category, Role, Shape};
@@ -584,6 +584,14 @@ pub enum ManifestError {
         "{at}: column {column:?} is neither a field of its resource nor title, url or updated_at"
     )]
     UnknownColumn { at: String, column: String },
+    /// `list` is `columns` or `filters`; `key` is one the list may name,
+    /// already checked.
+    #[error("{at}: {key:?} appears twice in its {list}")]
+    DuplicateViewEntry {
+        at: String,
+        list: &'static str,
+        key: String,
+    },
     #[error("{at}: sort by {field:?}: it is neither a sortable field of its resource nor title or updated_at")]
     NotSortable { at: String, field: String },
     #[error("view {view:?}: filters names {field:?}, which is neither a filterable field of its resource nor updated_at")]
@@ -594,6 +602,8 @@ pub enum ManifestError {
     /// Names the view only: the refused text is file text.
     #[error("view {view:?}: where holds a text that is blank or has a control, line separator or direction character")]
     BadFilterText { view: String },
+    #[error("view {view:?}: where is longer than {max} bytes as compact JSON", max = MAX_FILTER_BYTES)]
+    FilterTooLong { view: String },
     #[error("view {view:?}: children: resource {resource:?} has no parent field that refers to the view's resource")]
     NotChildren { view: String, resource: String },
 }
@@ -639,7 +649,7 @@ impl ManifestError {
                 "a secret names a command the plugin does not declare"
             }
             ManifestError::BadText { .. } => {
-                "a name, label or help text is empty, too long or holds control characters"
+                "a name, label, value or help text is empty, too long or holds control characters"
             }
             ManifestError::BadFieldKey { .. } => "a field key is not valid",
             ManifestError::ReservedFieldKey { .. } => {
@@ -691,6 +701,9 @@ impl ManifestError {
             ManifestError::UnknownColumn { .. } => {
                 "a view's column is not a field of the resource it shows"
             }
+            ManifestError::DuplicateViewEntry { .. } => {
+                "a view lists the same column or filter twice"
+            }
             ManifestError::NotSortable { .. } => "a view sorts by a field that is not sortable",
             ManifestError::NotFilterable { .. } => {
                 "a view offers a filter on a field that is not filterable"
@@ -698,6 +711,9 @@ impl ManifestError {
             ManifestError::BadFilter { .. } => "a view's preset filter is not valid",
             ManifestError::BadFilterText { .. } => {
                 "a view's preset filter holds blank text or control characters"
+            }
+            ManifestError::FilterTooLong { .. } => {
+                "a view's preset filter is longer than 4096 bytes as compact JSON"
             }
             ManifestError::NotChildren { .. } => {
                 "a view's children are not records whose parent is the view's resource"
@@ -1176,5 +1192,46 @@ fn check_enum_values(
 fn add_note(notes: &mut Vec<ManifestNote>, note: ManifestNote) {
     if !notes.contains(&note) {
         notes.push(note);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_rule_sentences_state_the_limits_in_force() {
+        let resource = String::new;
+        let field = String::new;
+        for (e, limit) in [
+            (
+                ManifestError::TooManyFields {
+                    resource: resource(),
+                },
+                MAX_FIELDS,
+            ),
+            (
+                ManifestError::TooManySortable {
+                    resource: resource(),
+                },
+                MAX_SORTABLE,
+            ),
+            (
+                ManifestError::TooManyFilterable {
+                    resource: resource(),
+                },
+                MAX_FILTERABLE,
+            ),
+            (
+                ManifestError::TooManyEnumValues {
+                    resource: resource(),
+                    field: field(),
+                },
+                MAX_ENUM_VALUES,
+            ),
+        ] {
+            let rule = e.rule();
+            assert!(rule.contains(&format!(" {limit} ")), "{rule}");
+        }
     }
 }

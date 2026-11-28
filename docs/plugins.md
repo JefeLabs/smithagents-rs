@@ -207,7 +207,7 @@ daemon lists the directory as not loadable):
 | host | a plain DNS name in lower case: at least two labels of `[a-z0-9-]`, none starting or ending in `-`, the last starting with a letter, at most 253 characters. No IP literal in any spelling, no `localhost`, no wildcard, no port |
 | `entry` | a plain file name: no `/`, no `\`, no `..` |
 | `install_url` | `https`, at most 2048 bytes |
-| duplicates | a secret key, setting key, resource kind, command name, tool id or view id may appear once; a field key once in its resource, an enum value once in its field, and a known role once in a resource |
+| duplicates | a secret key, setting key, resource kind, command name, tool id or view id may appear once; a field key once in its resource, an enum value once in its field, a known role once in a resource, a column once in a view or in its children, and an offered filter once in its view |
 | `name`, every `label`, a secret's `help`, an enum `value` | not blank, at most 128 characters (`help` 512), no control characters, line or paragraph separators or bidi marks |
 | `type`, `tone`, `placement`, a sort's `dir` | one of the words listed in this guide; any other refuses the manifest |
 | `from_command.command` | must name one of the manifest's `[[commands]]` |
@@ -249,7 +249,8 @@ the manifest can be judged from its own text.
   both, or one that is not there; a view of a resource that is not there,
   with no columns or an undeclared one, a sort on a field that is not
   sortable, a filter on one that is not filterable, a `where` that does not
-  fit its fields or holds text a label could not, or children that are not
+  fit its fields, holds text a label could not, or is longer than 4096
+  bytes as compact JSON, or children that are not
   the view resource's children; an icon that is neither a catalog name nor
   a valid file path.
 - **Loaded, and reported** in the plugin status's `not_honoured`, one
@@ -290,6 +291,10 @@ they come, and nothing in them is checked.
   listing reads an item's JSON to sort or filter. A `tags` field cannot be
   sortable. A field with the `status` or `health` role, and the parent
   `ref`, are filterable whatever the manifest says, and count toward the 8.
+- A `text`, `enum` or `link` value longer than 1024 bytes fits its type and
+  is stored and returned with its record, but is not indexed: it reads as
+  "no value" for sorting and filtering, and is not among the field's values
+  (`.../values`). A `ref` is indexed up to its own 4096 bytes.
 - An `enum` lists at most 64 `values`. Each has a `label`, an optional
   `tone` (`ok`, `warn`, `error`, `info` or `neutral`; the theme maps a tone
   to a colour, and a plugin never names a colour) and an optional
@@ -398,7 +403,9 @@ children = { resource = "branch", columns = ["title", "protected"] }
   resource, or `updated_at`.
 - **`where`** is a preset filter, in the grammar below. Its texts are
   screened like a label (not blank, no control characters, line or paragraph
-  separators or bidi marks), since the app may show them as written.
+  separators or bidi marks), since the app may show them as written. As
+  compact JSON it is at most 4096 bytes, the most the items route takes as
+  its `filter`.
 - **`children`** names a resource whose parent `ref` points at the view's
   resource, with its own `columns` and an optional `sort`, under the same
   rules. A row then expands to its children. One level only.
@@ -1240,9 +1247,11 @@ Do not paste it into a bug report; it is not in the daemon's log by design.
 | Values of an enum field; one value or label | 64; 128 characters |
 | A `tags` value | 50 tags, each at most 128 characters |
 | A `ref` value | 1 to 4096 bytes |
+| An indexed `text`, `enum` or `link` value | 1024 bytes; a longer one is stored but reads as no value in sorts and filters |
 | Icon file | 32 KiB, elements nested at most 64 deep |
 | Icon file path; catalog icon name | 128 bytes, 1 to 3 parts of at most 64 bytes; 64 bytes |
 | Conditions of a filter | 8 |
+| A view's `where`, as compact JSON | 4096 bytes |
 | An `enum` or `tags` condition | 50 values, each at most 128 characters |
 | A `contains` condition; a `ref` condition | 256 characters; 4096 bytes |
 | A span (`older_than`, `newer_than`) | `1m` to `9999w` |

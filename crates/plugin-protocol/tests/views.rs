@@ -488,6 +488,22 @@ fn at_children(id: &str) -> String {
     format!("view {id:?} children")
 }
 
+/// A preset on the issue's `labels` whose compact JSON is `bytes` long:
+/// values of `x`, at most 128 characters each.
+fn labels_preset(bytes: usize) -> String {
+    // `{"labels":[...]}`, each value quoted, a comma between two.
+    let mut room = bytes - r#"{"labels":[]}"#.len();
+    let mut values: Vec<String> = Vec::new();
+    while room > 0 {
+        let quotes_and_comma = if values.is_empty() { 2 } else { 3 };
+        let len = (room - quotes_and_comma).min(128);
+        values.push("x".repeat(len));
+        room -= len + quotes_and_comma;
+    }
+    assert_eq!(json!({ "labels": values }).to_string().len(), bytes);
+    format!("where = {{ labels = {} }}", json!(values))
+}
+
 #[test]
 fn each_rule_refuses_with_its_own_error() {
     use ManifestError as E;
@@ -740,6 +756,27 @@ fn each_rule_refuses_with_its_own_error() {
         },
         "a column of the parent is not one of the children's"
     );
+    assert_eq!(
+        refused(with(&view("v", "issue", &["title", "status", "title"], ""))),
+        E::DuplicateViewEntry {
+            at: at_view("v"),
+            list: "columns",
+            key: "title".into()
+        }
+    );
+    assert_eq!(
+        refused(with(&view(
+            "v",
+            "repository",
+            &["title"],
+            "children = { resource = \"branch\", columns = [\"protected\", \"title\", \"protected\"] }"
+        ))),
+        E::DuplicateViewEntry {
+            at: at_children("v"),
+            list: "columns",
+            key: "protected".into()
+        }
+    );
     parses(&with(&view(
         "v",
         "issue",
@@ -806,6 +843,19 @@ fn each_rule_refuses_with_its_own_error() {
             }
         );
     }
+    assert_eq!(
+        refused(with(&view(
+            "v",
+            "issue",
+            &["title"],
+            "filters = [\"status\", \"labels\", \"status\"]"
+        ))),
+        E::DuplicateViewEntry {
+            at: at_view("v"),
+            list: "filters",
+            key: "status".into()
+        }
+    );
     parses(&with(&view(
         "v",
         "issue",
@@ -874,6 +924,22 @@ fn each_rule_refuses_with_its_own_error() {
         &["title"],
         r#"where = { repository = "github.com/octo/alpha" }"#,
     )));
+    // A preset is at most what the items route takes as its `filter`.
+    parses(&with(&view(
+        "v",
+        "issue",
+        &["title"],
+        &labels_preset(MAX_FILTER_BYTES),
+    )));
+    assert_eq!(
+        refused(with(&view(
+            "v",
+            "issue",
+            &["title"],
+            &labels_preset(MAX_FILTER_BYTES + 1)
+        ))),
+        E::FilterTooLong { view: "v".into() }
+    );
 
     // Children.
     for (parent, child) in [("issue", "branch"), ("repository", "issue")] {
@@ -902,8 +968,8 @@ fn each_rule_refuses_with_its_own_error() {
     }
     assert_eq!(
         kinds.len(),
-        19,
-        "every rule of the task, BadText, and the preset's text"
+        21,
+        "every rule of the task, BadText, the preset's text, a list's repeat and the preset's size"
     );
     assert_eq!(rules.len(), kinds.len(), "{rules:?}");
 }

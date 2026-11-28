@@ -41,6 +41,7 @@ use smithagents_core::plugin::{
     Catalog, ItemsPage, PluginState, PluginStatus, ToolInfo, ValuesPage,
 };
 use smithagents_plugin_host::InstallError;
+use smithagents_plugin_protocol::MAX_FILTER_BYTES;
 use subtle::ConstantTimeEq;
 use tokio::sync::broadcast::{self, error::RecvError};
 use tower_http::cors::{Any, CorsLayer};
@@ -440,9 +441,9 @@ const MAX_ITEMS_LIMIT: u32 = 200;
 const MAX_QUERY_CHARS: usize = 256;
 /// A listing's `sort` is at most this long: a refusal of it quotes it.
 const MAX_SORT_BYTES: usize = 128;
-/// A listing's `filter` (once decoded) is at most this long.
-const MAX_FILTER_BYTES: usize = 4096;
-/// A listing's `parent`, a record id, is at most this long.
+/// A listing's `parent`, a record id, is at most this long. Its `filter`
+/// (once decoded) is at most [`MAX_FILTER_BYTES`] long, the bound a view's
+/// preset is held to as well.
 const MAX_PARENT_BYTES: usize = 4096;
 /// An icon is served as an SVG document in UTF-8: the charset given here
 /// wins over an `encoding` the file declares, which the daemon's check of

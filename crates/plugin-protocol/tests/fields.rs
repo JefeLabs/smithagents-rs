@@ -190,6 +190,29 @@ fn an_unknown_role_shape_or_category_loads_and_is_noted() {
 }
 
 #[test]
+fn an_unknown_role_does_not_satisfy_a_known_shape() {
+    // `Status` is not the `status` role: the field loads with a note...
+    let state = field("state", "enum", "role = \"Status\"");
+    let m = Manifest::parse(&(base() + &resource("issue", "") + &state)).unwrap();
+    assert_eq!(
+        m.notes,
+        [ManifestNote::UnknownRole {
+            resource: "issue".into(),
+            field: "state".into(),
+            role: "Status".into()
+        }]
+    );
+    // ...and a ticket still lacks the role it needs.
+    assert_eq!(
+        refusal(&(base() + &resource("issue", "shape = \"ticket\"") + &state)),
+        ManifestError::ShapeNeedsRole {
+            resource: "issue".into(),
+            role: Role::Status
+        }
+    );
+}
+
+#[test]
 fn a_category_unknown_on_several_values_of_one_field_is_noted_once() {
     let text = base()
         + &resource("issue", "")

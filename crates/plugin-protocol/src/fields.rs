@@ -16,6 +16,12 @@ const MAX_TAGS: usize = 50;
 const MAX_TAG_CHARS: usize = 128;
 /// The bytes of a `ref` value: the most an item's id may have.
 const MAX_REF_BYTES: usize = 4096;
+/// The most bytes of a `text`, `enum` or `link` value that is kept for
+/// queries. A longer one fits its type and stays in the record, but is not
+/// indexed: a sort would put it whole in a page token, and a field's values
+/// list would hold it. A `ref` has [`MAX_REF_BYTES`] instead, since a
+/// child must still be found by its parent's id.
+const MAX_INDEXED_TEXT_BYTES: usize = 1024;
 
 /// What a field's value is. A later build may know more types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -204,6 +210,14 @@ fn fitted(ty: FieldType, value: &Value) -> Option<Fitted<'_>> {
     }
 }
 
+/// Whether `text`, the value of a field of type `ty`, is a `text`, `enum` or
+/// `link` value longer than [`MAX_INDEXED_TEXT_BYTES`]. A `ref`'s limit is
+/// applied by [`fitted`]; a tag's is in characters, and far below.
+fn too_long_to_index(ty: FieldType, text: &str) -> bool {
+    matches!(ty, FieldType::Text | FieldType::Enum | FieldType::Link)
+        && text.len() > MAX_INDEXED_TEXT_BYTES
+}
+
 /// What [`ResourceDecl::fingerprint`] covers of one field.
 #[derive(Serialize)]
 struct StoredField<'a> {
@@ -258,7 +272,8 @@ impl ResourceDecl {
     /// The values of the indexed fields ([`FieldDecl::indexed`]), in the
     /// order they are declared. A value that does not fit its type, as
     /// [`ResourceDecl::check_item`] judges it, is left out: it reads as "no
-    /// value". This never fails.
+    /// value". So is a `text`, `enum` or `link` value longer than 1024
+    /// bytes, which fits. This never fails.
     pub fn index_values(&self, item: &Item) -> Vec<IndexValue> {
         let mut values = Vec::new();
         for f in self.fields.iter().filter(|f| f.indexed()) {
@@ -273,6 +288,7 @@ impl ResourceDecl {
             };
             match fitted {
                 Fitted::Num(n) => values.push(value(0, Some(n), None)),
+                Fitted::Text(t) if too_long_to_index(f.ty, t) => {}
                 Fitted::Text(t) => values.push(value(0, None, Some(t))),
                 // At most 50 tags: the position fits.
                 Fitted::Tags(tags) => values.extend(

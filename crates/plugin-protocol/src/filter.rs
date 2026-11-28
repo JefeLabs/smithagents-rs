@@ -17,6 +17,11 @@ use crate::manifest::ResourceDecl;
 /// not raise it.
 pub const FILTER_GRAMMAR: u32 = 1;
 
+/// The most bytes of a filter as JSON: the items route's `filter`, and a
+/// view's `where` written as compact JSON, so that every preset a manifest
+/// loads can be sent to the route as it is.
+pub const MAX_FILTER_BYTES: usize = 4096;
+
 /// The conditions one filter may hold.
 const MAX_CONDITIONS: usize = 8;
 /// The values a [`Condition::AnyOf`] may list.

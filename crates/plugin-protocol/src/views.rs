@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::filter::Filter;
+use crate::filter::{Filter, MAX_FILTER_BYTES};
 use crate::manifest::{is_dashed_name, is_shown_text, Manifest, ManifestError, ResourceDecl};
 use crate::tools::ToolDecl;
 
@@ -198,6 +198,7 @@ pub(crate) fn check_views(m: &Manifest) -> Result<(), ManifestError> {
                 field: key.clone(),
             });
         }
+        check_once(&v.filters, &at, "filters")?;
         if let Some(raw) = &v.filter {
             Filter::parse(raw, r).map_err(|error| ManifestError::BadFilter {
                 view: v.id.clone(),
@@ -205,6 +206,10 @@ pub(crate) fn check_views(m: &Manifest) -> Result<(), ManifestError> {
             })?;
             if !shows_as_text(raw) {
                 return Err(ManifestError::BadFilterText { view: v.id.clone() });
+            }
+            // As a client sends it to the items route: compact JSON.
+            if raw.to_string().len() > MAX_FILTER_BYTES {
+                return Err(ManifestError::FilterTooLong { view: v.id.clone() });
             }
         }
         if let Some(children) = &v.children {
@@ -264,10 +269,23 @@ fn check_columns(r: &ResourceDecl, columns: &[String], at: &str) -> Result<(), M
         return Err(ManifestError::TooManyColumns { at: at.to_owned() });
     }
     let shown = |key: &str| BUILT_IN_COLUMNS.contains(&key) || r.field(key).is_some();
-    match columns.iter().find(|key| !shown(key)) {
-        Some(key) => Err(ManifestError::UnknownColumn {
+    if let Some(key) = columns.iter().find(|key| !shown(key)) {
+        return Err(ManifestError::UnknownColumn {
             at: at.to_owned(),
             column: key.clone(),
+        });
+    }
+    check_once(columns, at, "columns")
+}
+
+/// That no key of the list `list` of the view part `at` is there twice.
+fn check_once(keys: &[String], at: &str, list: &'static str) -> Result<(), ManifestError> {
+    let mut seen = HashSet::new();
+    match keys.iter().find(|key| !seen.insert(key.as_str())) {
+        Some(key) => Err(ManifestError::DuplicateViewEntry {
+            at: at.to_owned(),
+            list,
+            key: key.clone(),
         }),
         None => Ok(()),
     }
@@ -308,6 +326,12 @@ mod tests {
         states(
             ManifestError::TooManyColumns { at: String::new() },
             MAX_COLUMNS,
+        );
+        states(
+            ManifestError::FilterTooLong {
+                view: String::new(),
+            },
+            MAX_FILTER_BYTES,
         );
     }
 }

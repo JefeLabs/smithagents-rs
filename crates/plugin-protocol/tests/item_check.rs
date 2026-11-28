@@ -224,6 +224,56 @@ fn index_values_cover_indexed_fields_only() {
 }
 
 #[test]
+fn an_indexed_link_is_kept_and_tags_or_a_ref_that_do_not_fit_are_not() {
+    let mut r = typed_resource();
+    field_mut(&mut r, "home").filterable = true;
+    let link = r.index_values(&item(json!({ "home": "https://example.com/x" })));
+    let rows: Vec<_> = link
+        .iter()
+        .map(|x| (x.field.as_str(), x.ord, x.num, x.text.as_deref()))
+        .collect();
+    assert_eq!(rows, [("home", 0, None, Some("https://example.com/x"))]);
+    // As `check_item` refuses them: 51 tags, and an empty ref.
+    let tags = json!({ "labels": vec!["x"; 51] });
+    assert!(r.index_values(&item(tags)).is_empty());
+    assert!(r
+        .index_values(&item(json!({ "repository": "" })))
+        .is_empty());
+}
+
+#[test]
+fn a_text_enum_or_link_value_over_1024_bytes_is_accepted_but_not_indexed() {
+    let mut r = typed_resource();
+    // The fixture's link is not indexed; here it filters.
+    field_mut(&mut r, "home").filterable = true;
+    let link = |bytes: usize| format!("https://example.com/{}", "x".repeat(bytes - 20));
+    for (key, at_limit, over) in [
+        ("summary", "s".repeat(1024), "s".repeat(1025)),
+        // In bytes: 512 two-byte characters are 1024 bytes.
+        ("summary", "é".repeat(512), "é".repeat(512) + "s"),
+        ("status", "e".repeat(1024), "e".repeat(1025)),
+        ("home", link(1024), link(1025)),
+    ] {
+        assert_eq!(at_limit.len(), 1024);
+        assert_eq!(over.len(), 1025);
+        let one = |text: &str| {
+            let fields = [(key.to_owned(), json!(text))].into_iter().collect();
+            item(Value::Object(fields))
+        };
+        let kept = r.index_values(&one(&at_limit));
+        assert_eq!(kept.len(), 1, "{key}");
+        assert_eq!(kept[0].text.as_deref(), Some(at_limit.as_str()));
+        // Too long to sort or filter by, but the record is kept, with it.
+        assert_eq!(r.check_item(&one(&over)), Ok(()), "{key}");
+        assert!(r.index_values(&one(&over)).is_empty(), "{key}");
+    }
+    // A ref keeps its own limit: a parent must still be found by it.
+    let parent = r.index_values(&item(json!({ "repository": "r".repeat(4096) })));
+    assert_eq!(parent.len(), 1);
+    assert_eq!(parent[0].text.as_ref().map(String::len), Some(4096));
+}
+
+#[test]
 fn each_type_keeps_its_value_as_a_number_or_as_text() {
     let r = typed_resource();
     let v = r.index_values(&item(json!({
