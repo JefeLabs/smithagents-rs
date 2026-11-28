@@ -27,6 +27,7 @@ pub mod theme_adapter;
 pub mod update;
 pub mod view_models;
 pub mod views;
+pub mod workspaces;
 
 use std::sync::Arc;
 
