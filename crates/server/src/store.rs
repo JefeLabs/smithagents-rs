@@ -1605,7 +1605,9 @@ impl Store {
             .bind(&item.id)
             .fetch_optional(&mut *tx)
             .await?;
-            // Relies on serde_json's sorted-key maps (no `preserve_order`): equal values serialise equally.
+            // Compares the text: serde_json is built with `preserve_order`
+            // here, so an item whose `fields` members arrive in another
+            // order counts as changed and is rewritten.
             let unchanged = match &existing {
                 Some(r) => {
                     r.try_get::<String, _>("title")? == item.title

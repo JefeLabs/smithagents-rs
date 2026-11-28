@@ -51,8 +51,10 @@ pub enum PackError {
     Manifest { id: String, source: ManifestError },
 }
 
-/// Held by a pack of this process from its first `cargo build` until it has
-/// read the files it packs into memory (see the module's documentation).
+/// Held by a pack of this process from before its first `cargo build` until
+/// it has read the files it packs into memory (see the module's
+/// documentation). [`pack_library`] takes it before it copies the sources
+/// its build reads, which another pack of the same crate would copy over.
 static BUILD: Mutex<()> = Mutex::new(());
 
 /// [`BUILD`], whatever a pack that panicked while holding it left behind:

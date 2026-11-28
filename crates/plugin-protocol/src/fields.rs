@@ -306,7 +306,10 @@ impl ResourceDecl {
     /// not indexed counts too, since its type decides which items are
     /// refused. Empty when the resource declares no fields. Labels, tones,
     /// roles and categories do not change it, nor the order the fields are
-    /// declared in.
+    /// declared in; except that a `status` or `health` role makes its field
+    /// filterable after [`Manifest::parse`](crate::Manifest::parse), so
+    /// giving one of those roles to a field the manifest does not mark
+    /// filterable, or taking it from one, does.
     ///
     /// The text is compact JSON, the same whichever features this crate is
     /// built with. It identifies a declaration; it is not meant to be parsed
