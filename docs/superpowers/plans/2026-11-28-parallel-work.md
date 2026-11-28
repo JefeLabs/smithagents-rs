@@ -19,11 +19,11 @@ Last updated 2026-11-28.
 | Track | Part | State | Branch | Worktree | Taken by | Waits for |
 |---|---|---|---|---|---|---|
 | Folder mode | source control optional per repository | merged and pushed, 2026-11-28 | (merged) | (removed) | `smithagents-rs-51` | nothing |
-| D1 | plugin typed data and tools in the daemon | being built since 2026-11-28, task by task with a review after each (`plans/2026-11-28-plugin-typed-data-and-tools.md`) | `feat/plugin-typed-data` | `.worktrees/plugin-typed-data` | `smithagents-rs-51` | nothing |
-| C1 | resource and usage limits | facts gathered, no design | `design/resource-limits` | `.worktrees/resource-limits` | nobody yet | a design the owner approves |
-| B1 | several Workspaces and remote runtimes | decisions recorded, no design | `design/remote-runtimes` | `.worktrees/remote-runtimes` | nobody yet | a design the owner approves |
-| A1 | secrets service and the agent environment | decisions recorded, no design | `design/secrets-service` | `.worktrees/secrets-service` | nobody yet | D1 merged |
-| D2 to D7, A2, A3, B2, B3 | see the roadmap | not started | | | | the part before each |
+| D1 | plugin typed data and tools in the daemon | merged into `main`, 2026-11-28 (`plans/2026-11-28-plugin-typed-data-and-tools.md`) | (merged) | (removed) | `smithagents-rs-51` | nothing |
+| C1 | resource and usage limits | designed and planned (`specs/2026-11-28-resource-and-usage-limits-design.md`; plans `2026-11-28-resource-limits-daemon.md`, then `2026-11-28-resource-limits-app.md`); the daemon's plan is being built, task by task with a review after each | `feat/resource-limits` | `.worktrees/resource-limits` | `smithagents-rs-51` | nothing |
+| B1 | several Workspaces and remote runtimes | designed and planned (`specs/2026-11-28-workspaces-and-remote-runtimes-design.md`; plans `2026-11-28-several-workspaces.md`, `2026-11-28-a-remote-daemon.md`, `2026-11-28-install-over-ssh.md`); not built | `feat/remote-runtimes` | `.worktrees/remote-runtimes` | `smithagents-rs-51` | a build slot |
+| A1 | secrets service and the agent environment | designed (`specs/2026-11-28-secrets-service-design.md`); no plan yet | `feat/secrets-service` | `.worktrees/secrets-service` | `smithagents-rs-51` | its plans, written against `main` now that D1 is merged |
+| D2 to D7, A2, A3, B2, B3 | see the roadmap | not started; D2's plan begins with one fix carried over from D1 (restart a child resource's listing when a parent's removal takes its records) | | | | the part before each |
 
 Branch and worktree names are reserved, not made: make them when the work
 starts, from `main` as it is then.
@@ -65,8 +65,8 @@ Take a number here before you write the file that uses it.
 
 | Thing | In use | Reserved | Rule |
 |---|---|---|---|
-| Database migrations (`crates/server/migrations`) | `0001` to `0005` on `main` (`0005_source_control` is folder mode's) | `0006` for D1; `0007` for C1 | A migration's number is final once it is on `main`. An unmerged branch renames its file if another branch merged first; a development database made from the unmerged branch is then thrown away. |
-| `smithagents_core::PROTOCOL` | `2` on `main` (folder mode) | none | It goes up by one, at merge time, in every branch that changes what goes over the wire incompatibly: rebase, then take `main`'s number plus one. |
+| Database migrations (`crates/server/migrations`) | `0001` to `0006` on `main` (`0006_plugin_fields` is D1's) | `0007` for C1 | A migration's number is final once it is on `main`. An unmerged branch renames its file if another branch merged first; a development database made from the unmerged branch is then thrown away. A file that was only added is not noticed by an incremental build: rebuild `crates/server` from clean before the last full check of a merge. |
+| `smithagents_core::PROTOCOL` | `3` on `main` (D1: a renamed route and error codes) | none | It goes up by one, at merge time, in every branch that changes what goes over the wire incompatibly: rebase, then take `main`'s number plus one. C1 and A1 each will. |
 | Plugin contract version | `1` | `2` for D3 (actions) | D1 keeps it at 1 on purpose. |
 | Error codes | the nine of folder mode (see its plan) | | A code is never reused with another meaning. Search `status_and_code` before adding one. |
 
@@ -89,6 +89,9 @@ Take a number here before you write the file that uses it.
   `cargo fmt --all --check`, `cargo themegen check`, and no test
   `smithagentsd` left running. Before starting one, look for another
   (`pgrep -fl 'cargo test --workspace'`) and wait for it.
+- Only one full check runs on this machine at a time; the check script takes
+  its turn by itself. Never wait for another check with `pgrep` on its
+  command line: two waiters see each other and wait for ever.
 - Known flakes, not yours to fix in passing: the `smithagents-plugin-protocol`
   lib tests rarely abort inside `stabby` under load; wall-clock tests in
   `crates/server/tests/claude_harness.rs`.
@@ -105,13 +108,12 @@ Take a number here before you write the file that uses it.
 ## Open with the owner
 
 - The plugin design names the owner's own command-line tools. Whether those
-  names may appear in this public repository is to be confirmed before the
-  D1 branch is pushed.
-- The root checkout still holds untracked copies of the plugin plan and its
-  design; they are committed on the D1 branch and the copies go when it
-  merges.
-- Folder mode's queue rule: an intent holds its plain folder until it is
-  resolved or its agent is closed (built), or only while an agent is
-  mid-turn.
-- C1: limits set by the owner (the working assumption) or worked out by the
-  daemon; the token budget per day or per week (the owner asked for either).
+  names may appear in this public repository is the owner's to say, and
+  nothing is pushed until they have. Documents written since 2026-11-28 do
+  not name them.
+- On 2026-11-28 the owner asked for the whole roadmap to be built and its
+  decisions made for them. Every decision made in their place is listed for
+  them to verify, at the end of each design ("Calls made for the owner") and
+  in the coordinator's own record; among them: folder mode's queue rule stays
+  as built, the owner sets the limits of C1, and one Workspace on several
+  runtimes is one home runtime and workers.
