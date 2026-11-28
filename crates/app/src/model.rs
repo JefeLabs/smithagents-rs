@@ -1,5 +1,6 @@
 //! GPUI-free shell state: the agent list, open tabs, selection, the
-//! connection, the intents and the agent defaults, driven by [`Action`]s.
+//! connection, the intents, the agent defaults and the limits status, driven
+//! by [`Action`]s.
 //! Applying one returns the [`Effect`]s the view layer must carry out. Chat
 //! content is not kept here; it belongs to the web tab.
 
@@ -10,6 +11,7 @@ use smithagents_core::event::{Event, EventKind};
 use smithagents_core::feedback::FeedbackSettings;
 use smithagents_core::ids::{AgentId, IntentId};
 use smithagents_core::intent::{AgentDefaults, Intent};
+use smithagents_core::limits::LimitsStatus;
 
 /// State of the link to the daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -58,6 +60,10 @@ pub enum Action {
     AgentDefaultsLoaded(AgentDefaults),
     /// The feedback settings, as loaded at connect or as a change answers them.
     FeedbackSettingsLoaded(FeedbackSettings),
+    /// The daemon's limits status, as loaded at connect and read again every
+    /// 15 seconds while connected: replaces the status, as a
+    /// `limits_updated` event does.
+    LimitsLoaded(LimitsStatus),
 }
 
 /// Work for the view layer after an action.
@@ -84,6 +90,7 @@ pub struct ShellModel {
     intents_loaded: bool,
     agent_defaults: Option<AgentDefaults>,
     feedback_settings: Option<FeedbackSettings>,
+    limits: Option<LimitsStatus>,
     /// Counts the changes to what the shell draws from the model.
     revision: u64,
 }
@@ -159,11 +166,17 @@ impl ShellModel {
         self.feedback_settings.as_ref()
     }
 
+    /// The daemon's limits status, once loaded; kept across a reconnect.
+    pub fn limits(&self) -> Option<&LimitsStatus> {
+        self.limits.as_ref()
+    }
+
     /// Counts the changes to what the shell draws from the model: the agents,
-    /// the repositories, the selection, the tabs, the connection, the intents
-    /// and the agent defaults. An action that leaves it unchanged (a streamed
-    /// chunk, a replayed event, an older copy of an intent, chat content the
-    /// web tab shows) needs no redraw.
+    /// the repositories, the selection, the tabs, the connection, the intents,
+    /// the agent defaults and the limits status. An action that leaves it
+    /// unchanged (a streamed chunk, a replayed event, an older copy of an
+    /// intent, an equal limits status, chat content the web tab shows) needs
+    /// no redraw.
     pub fn revision(&self) -> u64 {
         self.revision
     }
@@ -250,6 +263,7 @@ impl ShellModel {
                 self.feedback_settings = Some(settings);
                 changed
             }
+            Action::LimitsLoaded(status) => self.replace_limits(status),
         };
         if changed {
             self.revision += 1;
@@ -290,13 +304,21 @@ impl ShellModel {
             EventKind::IntentCreated(intent) | EventKind::IntentUpdated(intent) => {
                 self.upsert_intent(intent)
             }
+            EventKind::LimitsUpdated(status) => self.replace_limits(status),
             // Chat content belongs to the web tab.
             EventKind::MessageAppended(_)
             | EventKind::TurnDelta { .. }
             | EventKind::PluginUpdated(_)
-            | EventKind::ResourceSynced { .. }
-            | EventKind::LimitsUpdated(_) => false,
+            | EventKind::ResourceSynced { .. } => false,
         }
+    }
+
+    /// Stores `status` in place of the one the model has; returns whether it
+    /// differs from it.
+    fn replace_limits(&mut self, status: LimitsStatus) -> bool {
+        let changed = self.limits.as_ref() != Some(&status);
+        self.limits = Some(status);
+        changed
     }
 
     /// Stores `intent`, or replaces the stored copy unless that one changed

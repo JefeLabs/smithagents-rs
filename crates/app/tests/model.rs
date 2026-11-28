@@ -3,6 +3,7 @@ use smithagents_app::model::{Action, Connection, Effect, ShellModel};
 use smithagents_core::agent::{Agent, AgentState, Repo, SourceControl};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::{AgentId, RepoId};
+use smithagents_core::limits::{LimitsStatus, MachineStatus, PeriodUsage, UsageStatus};
 use smithagents_core::palette::AgentColor;
 
 fn t(min: u32) -> DateTime<Utc> {
@@ -596,4 +597,54 @@ fn reverting_an_open_gives_back_the_active_tab_and_the_selection() {
     assert_eq!(effects, vec![Effect::CloseCenterTab(a.id)]);
     assert_eq!((m.active_tab(), m.selected()), (None, None));
     assert!(m.tabs().is_empty());
+}
+
+/// A limits status whose CPU mean is `cpu`; nothing else is known or used.
+fn status(cpu: Option<f64>) -> LimitsStatus {
+    let period = PeriodUsage {
+        from: t(0),
+        to: t(59),
+        counted_tokens: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_creation_tokens: 0,
+        cache_read_tokens: 0,
+        cost_usd: None,
+        runs: 0,
+    };
+    LimitsStatus {
+        at: t(30),
+        machine: MachineStatus {
+            cpu_percent: cpu,
+            memory: None,
+            disks: vec![],
+        },
+        usage: UsageStatus {
+            day: period.clone(),
+            week: period,
+        },
+        plan: vec![],
+        holds: vec![],
+    }
+}
+
+#[test]
+fn the_limits_status_is_loaded_then_replaced_by_its_event() {
+    let mut m = ShellModel::new();
+    m.apply(snapshot(vec![], 5));
+    assert_eq!(m.limits(), None);
+    let first = status(Some(42.0));
+    let r0 = m.revision();
+    m.apply(Action::LimitsLoaded(first.clone()));
+    assert_eq!((m.limits(), m.revision()), (Some(&first), r0 + 1));
+    m.apply(ev(6, EventKind::LimitsUpdated(first.clone())));
+    assert_eq!(m.revision(), r0 + 1, "an equal status changes nothing");
+    let second = status(Some(43.0));
+    m.apply(ev(7, EventKind::LimitsUpdated(second.clone())));
+    assert_eq!((m.limits(), m.revision()), (Some(&second), r0 + 2));
+    // A read that brings the same status again changes nothing either.
+    m.apply(Action::LimitsLoaded(second.clone()));
+    assert_eq!(m.revision(), r0 + 2);
+    m.apply(Action::ConnectionChanged(Connection::Reconnecting));
+    assert_eq!(m.limits(), Some(&second), "kept across a reconnect");
 }

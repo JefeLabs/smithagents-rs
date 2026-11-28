@@ -18,6 +18,7 @@ use smithagents_core::ids::IntentId;
 use smithagents_core::intent::{
     AgentDefaults, CreateIntentRequest, Intent, IntentKind, IntentState, SeedInput,
 };
+use smithagents_core::limits::{Limits, LimitsStatus};
 use tokio::sync::mpsc::Receiver;
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -76,10 +77,10 @@ fn client_for(home: &TestHome) -> Client {
 }
 
 /// What follows a snapshot: the intent list, the agent defaults, the feedback
-/// settings, then `Connected`. Returns the three loads.
+/// settings, the limits status, then `Connected`. Returns the four loads.
 async fn loads_then_connected(
     rx: &mut Receiver<Action>,
-) -> (Vec<Intent>, AgentDefaults, FeedbackSettings) {
+) -> (Vec<Intent>, AgentDefaults, FeedbackSettings, LimitsStatus) {
     let intents = match next(rx, "intents").await {
         Action::IntentsLoaded(intents) => intents,
         other => panic!("expected the intents, got {other:?}"),
@@ -92,11 +93,15 @@ async fn loads_then_connected(
         Action::FeedbackSettingsLoaded(settings) => settings,
         other => panic!("expected the feedback settings, got {other:?}"),
     };
+    let limits = match next(rx, "limits status").await {
+        Action::LimitsLoaded(status) => status,
+        other => panic!("expected the limits status, got {other:?}"),
+    };
     assert_eq!(
         next(rx, "connected").await,
         Action::ConnectionChanged(Connection::Connected)
     );
-    (intents, defaults, feedback)
+    (intents, defaults, feedback, limits)
 }
 
 async fn connected(home: &TestHome) -> (DaemonLink, Receiver<Action>) {
@@ -119,10 +124,14 @@ async fn snapshot_then_connected() {
         }
         other => panic!("expected a snapshot, got {other:?}"),
     }
-    let (intents, defaults, feedback) = loads_then_connected(&mut rx).await;
+    let (intents, defaults, feedback, limits) = loads_then_connected(&mut rx).await;
     assert!(intents.is_empty());
     assert_eq!(defaults, AgentDefaults::default());
     assert_eq!(feedback, FeedbackSettings::default());
+    // Only what does not depend on the machine: with every limit off
+    // nothing holds, and nothing has run yet.
+    assert!(limits.holds.is_empty() && limits.plan.is_empty());
+    assert_eq!(limits.usage.day.runs, 0);
     let info = link.connection_info().expect("connection info");
     let lock = read_lockfile(home.path()).unwrap().unwrap();
     assert_eq!(info, (lock.port, lock.token));
@@ -233,7 +242,7 @@ async fn intents_and_defaults_arrive_before_connected() {
         next(&mut rx, "snapshot").await,
         Action::Snapshot { .. }
     ));
-    let (intents, loaded, feedback) = loads_then_connected(&mut rx).await;
+    let (intents, loaded, feedback, _) = loads_then_connected(&mut rx).await;
     let ids: Vec<IntentId> = intents.iter().map(|i| i.id).collect();
     assert_eq!(ids, [created.id]);
     assert_eq!(loaded, defaults);
@@ -280,6 +289,47 @@ async fn setting_agent_defaults_answers_and_loads_them() {
     })
     .await;
     assert_eq!(loaded, defaults);
+}
+
+#[tokio::test]
+async fn changing_a_limit_brings_a_limits_event() {
+    let home = TestHome::new();
+    let (link, mut rx) = connected(&home).await;
+    let defaults = AgentDefaults {
+        limits: Limits {
+            tokens_per_day: Some(5_000_000),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    link.set_agent_defaults(defaults).await.unwrap();
+    until(&mut rx, "LimitsUpdated", |a| match a {
+        Action::Event(e) if matches!(e.kind, EventKind::LimitsUpdated(_)) => Some(()),
+        _ => None,
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_limits_status_is_read_again_while_connected() {
+    // No event says that the machine's numbers moved: the link reads the
+    // status again on its own, here every 100 ms instead of every 15 s.
+    let home = TestHome::new();
+    let mut cfg = config(&home);
+    cfg.limits_interval = Duration::from_millis(100);
+    let (_link, mut rx) = DaemonLink::start(cfg);
+    until(&mut rx, "connected", |a| {
+        (*a == Action::ConnectionChanged(Connection::Connected)).then_some(())
+    })
+    .await;
+    for read in ["a second read", "a third read"] {
+        let status = until(&mut rx, read, |a| match a {
+            Action::LimitsLoaded(status) => Some(status.clone()),
+            _ => None,
+        })
+        .await;
+        assert!(status.holds.is_empty(), "{status:?}");
+    }
 }
 
 #[tokio::test]
