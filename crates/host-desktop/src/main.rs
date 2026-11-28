@@ -2,8 +2,8 @@
 
 use std::path::PathBuf;
 
-use smithagents_app::link::LinkConfig;
 use smithagents_app::tabs::PlaceholderHost;
+use smithagents_app::AppConfig;
 
 /// The daemon's executable. It sits next to this one: in a dev build both
 /// land in `target/<profile>/`. `cargo run -p host-desktop` does not build
@@ -12,20 +12,29 @@ const DAEMON_BIN: &str = "smithagentsd";
 
 fn main() {
     init_logging();
-    // The same home rule the daemon uses, made absolute like the daemon does.
-    let home = smithagents_core::daemon::home_from_env();
-    let home = std::path::absolute(&home).unwrap_or(home);
+    // The app home: the same home rule the daemon uses, made absolute like
+    // the daemon does. It is the `local` Workspace's daemon home.
+    let app_home = smithagents_core::daemon::home_from_env();
+    let app_home = std::path::absolute(&app_home).unwrap_or(app_home);
     let daemon_bin = daemon_bin();
-    tracing::info!("home {}, daemon {}", home.display(), daemon_bin.display());
+    tracing::info!(
+        "home {}, daemon {}",
+        app_home.display(),
+        daemon_bin.display()
+    );
     // The daemon reports `smithagents_core::VERSION`; the link refuses any
     // other version, so both sides use the same constant. It refuses another
     // `smithagents_core::PROTOCOL` as well, which is what tells two builds of
     // one version apart.
-    let config = LinkConfig::new(home, daemon_bin, smithagents_core::VERSION.to_owned());
+    let app = AppConfig {
+        app_home,
+        daemon_bin,
+        version: smithagents_core::VERSION.to_owned(),
+    };
     // The chat tabs' web engine, built once the GPUI app exists: a
     // placeholder that draws nothing and logs (at debug) until the real
     // engine lands.
-    smithagents_app::run(config, |_| Box::new(PlaceholderHost))
+    smithagents_app::run(app, |_| Box::new(PlaceholderHost))
 }
 
 fn daemon_bin() -> PathBuf {

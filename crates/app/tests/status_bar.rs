@@ -436,12 +436,12 @@ fn the_connection_text_wins_over_a_transient_message(cx: &mut TestAppContext) {
     });
     assert_eq!(
         message(cx, window).as_deref(),
-        Some("Reconnecting to the local daemon…")
+        Some("Reconnecting to Local…")
     );
     set_status(cx, &state, StatusMessage::info("other"));
     assert_eq!(
         message(cx, window).as_deref(),
-        Some("Reconnecting to the local daemon…")
+        Some("Reconnecting to Local…")
     );
     state.update(cx, |state, cx| {
         state.dispatch(Action::ConnectionChanged(Connection::Connected), cx)

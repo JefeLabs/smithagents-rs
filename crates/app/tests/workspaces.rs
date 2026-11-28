@@ -11,6 +11,7 @@ use smithagents_app::workspaces::{
     workspace_folder, Entry, Workspace, WorkspaceId, WorkspaceList, WorkspacesStore,
     LIST_SET_ASIDE_TEXT, SET_ASIDE_FILE, WORKSPACES_FILE,
 };
+use smithagents_app::{shell_options, AppConfig};
 
 const A: &str = "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11";
 const B: &str = "0d3f8a52-9a4e-4f1b-8c2d-5e6f7a8b9c0d";
@@ -278,6 +279,82 @@ fn a_workspace_folder_never_leaves_the_workspaces_folder() {
     ] {
         assert_eq!(WorkspaceId::parse(text), None, "{text:?}");
     }
+}
+
+#[test]
+fn a_workspace_keeps_its_daemon_and_its_app_files_in_its_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let app = AppConfig {
+        app_home: home.clone(),
+        daemon_bin: "/path/to/smithagentsd".into(),
+        version: "0.1.0".into(),
+    };
+    let folder = workspace_folder(&home, &WorkspaceId::random());
+    let options = shell_options(&app, &folder);
+    let link = options.link.as_ref().unwrap();
+    assert_eq!(link.home, folder);
+    assert_eq!(link.daemon_bin, Path::new("/path/to/smithagentsd"));
+    assert_eq!(link.version, "0.1.0");
+    assert_eq!(
+        options.app_state.as_ref().unwrap().path(),
+        folder.join("app-state.json")
+    );
+    let feedback = options.feedback.as_ref().unwrap();
+    assert_eq!(
+        feedback.store.as_ref().unwrap().dir(),
+        folder.join("feedback").join("draft")
+    );
+    assert!(feedback.capturer.is_none() && feedback.picker.is_none());
+    assert_eq!(options.page_origin, None);
+    assert_eq!(
+        options.layout.as_ref().unwrap().path(),
+        home.join("app-layout.json")
+    );
+    assert_eq!(
+        options.settings.as_ref().unwrap().path(),
+        home.join("app-settings.json")
+    );
+    assert_eq!(options.workspace_name, None, "the root names the Workspace");
+    assert_eq!(fs::read_dir(&home).unwrap().count(), 0, "nothing is made");
+}
+
+#[test]
+fn local_keeps_every_path_the_app_used_before_there_were_several() {
+    // A person who upgrades finds their daemon, their agents and their app
+    // files where they were: all in the app home.
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let app = AppConfig {
+        app_home: home.clone(),
+        daemon_bin: "/path/to/smithagentsd".into(),
+        version: "0.1.0".into(),
+    };
+    let options = shell_options(&app, &workspace_folder(&home, &WorkspaceId::local()));
+    assert_eq!(options.link.as_ref().unwrap().home, home);
+    assert_eq!(
+        options.app_state.as_ref().unwrap().path(),
+        home.join("app-state.json")
+    );
+    assert_eq!(
+        options
+            .feedback
+            .as_ref()
+            .unwrap()
+            .store
+            .as_ref()
+            .unwrap()
+            .dir(),
+        home.join("feedback").join("draft")
+    );
+    assert_eq!(
+        options.layout.as_ref().unwrap().path(),
+        home.join("app-layout.json")
+    );
+    assert_eq!(
+        options.settings.as_ref().unwrap().path(),
+        home.join("app-settings.json")
+    );
 }
 
 #[test]

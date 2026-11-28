@@ -122,10 +122,7 @@ fn the_banner_shows_until_the_link_is_connected(cx: &mut TestAppContext) {
 
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
-        assert_eq!(
-            window.find(BANNER_ID).label(),
-            Some("Connecting to the local daemon…")
-        );
+        assert_eq!(window.find(BANNER_ID).label(), Some("Connecting to Local…"));
         assert!(window.find(EMPTY_HINT_ID).visible(), "no tab is open");
     })
     .unwrap();
@@ -137,7 +134,7 @@ fn the_banner_shows_until_the_link_is_connected(cx: &mut TestAppContext) {
         window.render_frame(cx);
         assert_eq!(
             window.find(BANNER_ID).label(),
-            Some("Reconnecting to the local daemon…")
+            Some("Reconnecting to Local…")
         );
     })
     .unwrap();
@@ -835,7 +832,7 @@ fn the_link_error_is_polled_only_while_disconnected(cx: &mut TestAppContext) {
             .unwrap_or_default()
             .to_owned();
         assert!(
-            label.starts_with("Reconnecting to the local daemon…\ncould not start "),
+            label.starts_with("Reconnecting to Local…\ncould not start "),
             "{label}"
         );
         assert!(label.contains("smithagentsd"), "{label}");

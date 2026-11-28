@@ -2,10 +2,11 @@
 //!
 //! [`run`] opens the main window: under the Kit's `Root`, the window's root
 //! view ([`app_root::AppRoot`]), which owns the web engine
-//! ([`engine::Engine`]) and holds the docked [`shell::Shell`], connected to
-//! the local daemon through a [`link::DaemonLink`], with its chat tabs
-//! ([`tabs::TabManager`]) on that engine. `host-desktop` stays a thin `main`
-//! that builds the [`link::LinkConfig`], picks the engine and calls [`run`].
+//! ([`engine::Engine`]) and the list of Workspaces ([`workspaces`]), and holds
+//! the docked [`shell::Shell`] of the open Workspace, connected to its daemon
+//! through a [`link::DaemonLink`], with its chat tabs ([`tabs::TabManager`])
+//! on that engine. `host-desktop` stays a thin `main` that builds the
+//! [`AppConfig`], picks the engine and calls [`run`].
 
 pub mod app_root;
 pub mod app_state;
@@ -29,6 +30,7 @@ pub mod view_models;
 pub mod views;
 pub mod workspaces;
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui_kit::component::TitleBar;
@@ -46,7 +48,6 @@ use crate::feedback::draft::DraftStore;
 use crate::feedback::state::{native_file_picker, FeedbackOptions};
 use crate::layout_store::{restored_window_bounds, LayoutStore, MIN_WINDOW_SIZE};
 use crate::link::LinkConfig;
-use crate::model::ShellModel;
 use crate::settings::AppSettingsStore;
 use crate::shell::{ShellOptions, TabHostFactory};
 use crate::tabs::{page_origin_from, PAGE_ORIGIN_ENV};
@@ -54,11 +55,55 @@ use crate::tabs::{page_origin_from, PAGE_ORIGIN_ENV};
 /// The main window's title.
 pub const WINDOW_TITLE: &str = "SmithAgents";
 
+/// What the app runs with. `host-desktop` builds it from the process's
+/// environment; tests pass their own.
+#[derive(Debug, Clone)]
+pub struct AppConfig {
+    /// Where the app keeps its files (`SMITHAGENTS_HOME` or `~/.smithagents`,
+    /// made absolute): the list of Workspaces, the files every Workspace
+    /// shares, and every Workspace's folder
+    /// ([`workspace_folder`](workspaces::workspace_folder)). It is `local`'s
+    /// folder and daemon home.
+    pub app_home: PathBuf,
+    /// The daemon's executable, which a Workspace's link starts when no
+    /// daemon runs in its folder.
+    pub daemon_bin: PathBuf,
+    /// The daemon version this app expects.
+    pub version: String,
+}
+
+/// The shell of the Workspace whose folder is `folder`: its link
+/// (`LinkConfig::new(folder, daemon_bin, version)`), `app-state.json` and
+/// the feedback draft in `folder`, the layout and the appearance settings in
+/// the app home. No page origin, capturer or file picker: `run`'s factory
+/// adds those to what this returns.
+///
+/// The one place a Workspace's paths are decided. For `local`, whose folder
+/// is the app home, every path is the one the app used before there were
+/// several Workspaces.
+pub fn shell_options(app: &AppConfig, folder: &Path) -> ShellOptions {
+    ShellOptions {
+        link: Some(LinkConfig::new(
+            folder.to_owned(),
+            app.daemon_bin.clone(),
+            app.version.clone(),
+        )),
+        layout: Some(LayoutStore::new(&app.app_home)),
+        settings: Some(AppSettingsStore::new(&app.app_home)),
+        app_state: Some(AppStateStore::new(folder)),
+        feedback: Some(FeedbackOptions {
+            store: Some(DraftStore::new(folder)),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
 /// Runs the app until it quits; never returns.
 ///
-/// `link` says where the daemon's home is (the app keeps its own files,
-/// such as `app-layout.json` and the feedback draft, there too) and how to
-/// start the daemon.
+/// `app` says where the app keeps its files (the list of Workspaces, and
+/// each Workspace's folder, which is its daemon's home and holds its own app
+/// files) and how to start a daemon; the Workspace opened last opens.
 /// `tab_host` builds the web engine for the chat tabs
 /// ([`tabs::PlaceholderHost`] until a real one lands); it runs once the GPUI
 /// app exists, as the main window's root view is built, and the root owns
@@ -74,7 +119,7 @@ pub const WINDOW_TITLE: &str = "SmithAgents";
 /// SIGTERM or SIGINT; each closes the window first, so the layout is saved
 /// the same way. The daemon keeps running either way.
 pub fn run(
-    link: LinkConfig,
+    app: AppConfig,
     tab_host: impl FnOnce(&mut App) -> Box<dyn CenterTabHost> + 'static,
 ) -> ! {
     gpui_kit::application()
@@ -89,7 +134,7 @@ pub fn run(
             quit_on_termination_signals(cx);
             // The shell applies the saved theme as it opens, before the first
             // frame (the Kit's forced light default never paints).
-            if let Err(e) = open_main_window(link, Box::new(tab_host), cx) {
+            if let Err(e) = open_main_window(app, Box::new(tab_host), cx) {
                 eprintln!("smithagents: cannot open the main window: {e:#}");
                 std::process::exit(1);
             }
@@ -102,7 +147,7 @@ pub fn run(
 }
 
 fn open_main_window(
-    link: LinkConfig,
+    app: AppConfig,
     tab_host: TabHostFactory,
     cx: &mut App,
 ) -> gpui_kit::Result<()> {
@@ -111,7 +156,7 @@ fn open_main_window(
         cfg!(debug_assertions),
     );
     tracing::info!(%page_origin, "chat pages load from this origin");
-    let app_home = link.home.clone();
+    let app_home = app.app_home.clone();
     let layout = LayoutStore::new(&app_home);
     // The saved place, on its display if that display is still attached.
     let placed = layout.load_window().and_then(|saved| {
@@ -130,42 +175,17 @@ fn open_main_window(
         ),
     };
     let options = main_window_options(Some(window_bounds), display_id);
-    let shells: ShellFactory = {
-        let app_home = app_home.clone();
-        Box::new(move |folder| ShellOptions {
-            model: ShellModel::new(),
-            link: Some(LinkConfig {
-                home: folder.to_owned(),
-                ..link.clone()
-            }),
-            layout: Some(LayoutStore::new(&app_home)),
-            settings: Some(AppSettingsStore::new(&app_home)),
-            system_appearance: None,
-            theme_set: None,
-            commands: None,
-            app_state: Some(AppStateStore::new(folder)),
-            command_timeout: None,
-            updater: None,
-            info_status_duration: None,
-            // The root puts the shell on its engine.
-            tab_host: None,
-            page_origin: Some(page_origin.clone()),
-            connection_info: None,
-            link_failure: None,
-            intent_commands: None,
-            feedback_commands: None,
-            clock: None,
-            // The only place the real capturer and the system's file
-            // dialog are made: tests bring fakes.
-            feedback: Some(FeedbackOptions {
-                store: Some(DraftStore::new(folder)),
-                capturer: Some(Arc::new(XcapCapturer::new())),
-                picker: Some(native_file_picker()),
-                frame_hop: None,
-                picture_timeout: None,
-            }),
-        })
-    };
+    let shells: ShellFactory = Box::new(move |folder| {
+        let mut options = shell_options(&app, folder);
+        options.page_origin = Some(page_origin.clone());
+        // The only place the real capturer and the system's file dialog are
+        // made: tests bring fakes.
+        if let Some(feedback) = options.feedback.as_mut() {
+            feedback.capturer = Some(Arc::new(XcapCapturer::new()));
+            feedback.picker = Some(native_file_picker());
+        }
+        options
+    });
     gpui_kit::open_window(options, cx, |window, cx| {
         cx.new(|cx| {
             AppRoot::new(

@@ -45,6 +45,7 @@ use crate::view_models::{
     LeftPaneMode, SettingsSection, StatusKind, StatusMessage, OPEN_CHAT_FAILED,
 };
 use crate::views::rail::RailEntry;
+use crate::workspaces::LOCAL_NAME;
 
 /// How often the link's last error is re-read while the link is not
 /// connected: it changes the error between retries without sending an action.
@@ -127,6 +128,8 @@ pub enum ShellEvent {
 
 pub struct ShellState {
     model: ShellModel,
+    /// The open Workspace's name, which the banner and the status bar say.
+    workspace_name: String,
     /// The left pane is never hidden: expanded or compact.
     left_pane: LeftPaneLayout,
     /// Effects not yet carried out, oldest first; drained through `tabs`
@@ -212,6 +215,7 @@ impl ShellState {
         );
         let mut state = Self {
             model,
+            workspace_name: LOCAL_NAME.to_owned(),
             left_pane,
             effects: VecDeque::new(),
             tabs,
@@ -249,6 +253,16 @@ impl ShellState {
 
     pub fn model(&self) -> &ShellModel {
         &self.model
+    }
+
+    /// The open Workspace's name ([`LOCAL_NAME`] unless set).
+    pub fn workspace_name(&self) -> &str {
+        &self.workspace_name
+    }
+
+    /// Names the open Workspace (while the shell is built).
+    pub(crate) fn set_workspace_name(&mut self, name: String) {
+        self.workspace_name = name;
     }
 
     /// The left pane's mode and remembered expanded width.
@@ -694,13 +708,18 @@ impl ShellState {
 
     /// The connection banner, or `None` while connected.
     pub fn banner(&self) -> Option<BannerVm> {
-        connection_banner(&self.model.connection(), self.link_error.as_ref())
+        connection_banner(
+            &self.workspace_name,
+            &self.model.connection(),
+            self.link_error.as_ref(),
+        )
     }
 
     /// What the status bar's center shows: the connection's status while not
     /// connected, else the transient message.
     pub fn status_message(&self) -> Option<StatusMessage> {
         status_to_show(
+            &self.workspace_name,
             &self.model.connection(),
             self.link_error.as_ref(),
             self.status.as_ref(),
@@ -727,6 +746,12 @@ impl ShellState {
         self.status_set_offline = self.model.connection() != Connection::Connected;
         self.status = Some(message);
         cx.notify();
+    }
+
+    /// A status that the connection coming up does not clear: it is about the app.
+    pub fn set_lasting_status(&mut self, message: StatusMessage, cx: &mut Context<Self>) {
+        self.set_status(message, cx);
+        self.status_set_offline = false;
     }
 
     pub fn clear_status(&mut self, cx: &mut Context<Self>) {

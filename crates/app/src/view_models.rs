@@ -43,20 +43,23 @@ pub fn version_mismatch_text(running: &str, expected: &str) -> String {
     )
 }
 
-/// The connection banner, or `None` when connected.
+/// The connection banner of the Workspace named `workspace`, or `None` when
+/// connected.
 ///
 /// A version mismatch reads as its own error sentence
 /// ([`version_mismatch_text`]), not as a reconnect. Otherwise the first line
-/// says what the link is doing; a non-blank failure (the link's last connect
-/// error) follows, trimmed, on a second line, as a warning.
+/// says what the link is doing, naming the Workspace; a non-blank failure
+/// (the link's last connect error) follows, trimmed, on a second line, as a
+/// warning.
 pub fn connection_banner(
+    workspace: &str,
     connection: &Connection,
     failure: Option<&LinkFailure>,
 ) -> Option<BannerVm> {
     let headline = match connection {
         Connection::Connected => return None,
-        Connection::Connecting => "Connecting to the local daemon…",
-        Connection::Reconnecting => "Reconnecting to the local daemon…",
+        Connection::Connecting => format!("Connecting to {workspace}…"),
+        Connection::Reconnecting => format!("Reconnecting to {workspace}…"),
     };
     if let Some(LinkFailure::VersionMismatch { running, expected }) = failure {
         return Some(BannerVm {
@@ -67,7 +70,7 @@ pub fn connection_banner(
     let error = failure.map(LinkFailure::message);
     let text = match error.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
         Some(error) => format!("{headline}\n{error}"),
-        None => headline.to_owned(),
+        None => headline,
     };
     Some(BannerVm {
         text,
@@ -76,8 +79,12 @@ pub fn connection_banner(
 }
 
 /// The text of [`connection_banner`].
-pub fn banner_text(connection: &Connection, failure: Option<&LinkFailure>) -> Option<String> {
-    connection_banner(connection, failure).map(|banner| banner.text)
+pub fn banner_text(
+    workspace: &str,
+    connection: &Connection,
+    failure: Option<&LinkFailure>,
+) -> Option<String> {
+    connection_banner(workspace, connection, failure).map(|banner| banner.text)
 }
 
 // ---- Status bar --------------------------------------------------------------
@@ -122,11 +129,12 @@ impl StatusMessage {
 /// one), which a transient message never replaces; otherwise the transient
 /// message, if any.
 pub fn status_to_show(
+    workspace: &str,
     connection: &Connection,
     failure: Option<&LinkFailure>,
     transient: Option<&StatusMessage>,
 ) -> Option<StatusMessage> {
-    match connection_banner(connection, failure) {
+    match connection_banner(workspace, connection, failure) {
         Some(banner) => {
             let line = banner.text.replacen('\n', ": ", 1);
             Some(match banner.severity {

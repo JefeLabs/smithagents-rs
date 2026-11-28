@@ -289,6 +289,9 @@ pub struct ShellOptions {
     /// The feedback draft's directory, capturer, file picker and frame hop;
     /// `None` is [`FeedbackOptions::default`], which reaches none of them.
     pub feedback: Option<FeedbackOptions>,
+    /// The open Workspace's name, for the banner; `None` is
+    /// [`LOCAL_NAME`](crate::workspaces::LOCAL_NAME).
+    pub workspace_name: Option<String>,
 }
 
 /// The drag payload of the left pane's resize handle; draws nothing.
@@ -365,6 +368,7 @@ impl Shell {
             feedback_commands,
             clock,
             feedback,
+            workspace_name,
         } = options;
         let link = link.map(DaemonLink::start);
         let tab_host = match tab_host {
@@ -402,6 +406,9 @@ impl Shell {
         );
         let state = cx.new(|cx| {
             let mut state = ShellState::new(model, appearance, link, left, commands, app_state, cx);
+            if let Some(name) = workspace_name {
+                state.set_workspace_name(name);
+            }
             if let Some(timeout) = command_timeout {
                 state.set_command_timeout(timeout);
             }
