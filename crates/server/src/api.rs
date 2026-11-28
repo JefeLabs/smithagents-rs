@@ -37,8 +37,11 @@ use smithagents_core::intent::{
     AgentDefaults, AnswerInput, CreateIntentRequest, Intent, IntentFilter, IntentState,
     IntentVersion, Patch, ReviewAction,
 };
-use smithagents_core::plugin::{ItemsPage, PluginState, PluginStatus};
+use smithagents_core::plugin::{
+    Catalog, ItemsPage, PluginState, PluginStatus, ToolInfo, ValuesPage,
+};
 use smithagents_plugin_host::InstallError;
+use smithagents_plugin_protocol::MAX_FILTER_BYTES;
 use subtle::ConstantTimeEq;
 use tokio::sync::broadcast::{self, error::RecvError};
 use tower_http::cors::{Any, CorsLayer};
@@ -47,7 +50,7 @@ use crate::events::{BusError, EventBus, Subscription};
 use crate::feedback::{upload, FeedbackError, FeedbackService};
 use crate::git;
 use crate::intents::{IntentError, IntentService};
-use crate::plugins::{clean_message, ManagerError, PluginManager};
+use crate::plugins::{clean_message, ItemsRequest, LoadedIcon, ManagerError, PluginManager};
 use crate::service::{AgentService, ServiceError};
 use crate::store::{Store, StoreError};
 use crate::ui_stream::{Chunk, DONE_SSE, STREAM_HEADER};
@@ -118,7 +121,11 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/feedback/{submission_id}/retry", post(retry_feedback))
         .route("/v1/plugins", get(list_plugins))
+        .route("/v1/tools", get(list_tools))
+        .route("/v1/catalog", get(catalog))
         .route("/v1/plugins/{id}", get(get_plugin))
+        .route("/v1/plugins/{id}/icon", get(plugin_icon))
+        .route("/v1/plugins/{id}/tools/{tool}/icon", get(tool_icon))
         .route("/v1/plugins/{id}/enable", post(enable_plugin))
         .route("/v1/plugins/{id}/disable", post(disable_plugin))
         .route(
@@ -131,8 +138,12 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/plugins/{id}/resources/{kind}/items", get(plugin_items))
         .route(
-            "/v1/plugins/{id}/tools/{name}/install",
-            post(install_plugin_tool),
+            "/v1/plugins/{id}/resources/{kind}/values",
+            get(plugin_values),
+        )
+        .route(
+            "/v1/plugins/{id}/commands/{name}/install",
+            post(install_plugin_command),
         )
         .route("/v1/events", get(events))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -296,27 +307,53 @@ impl From<ManagerError> for ApiError {
             ManagerError::NotAllowed => Self::new(
                 S::FORBIDDEN,
                 "not_allowed",
-                "only a built-in plugin's command-line tools can be installed",
+                "only a built-in plugin's command-line programs can be installed",
+            ),
+            ManagerError::UnknownCommand => Self::new(
+                S::NOT_FOUND,
+                "command_not_found",
+                "the plugin declares no such command",
             ),
             ManagerError::UnknownTool => Self::new(
                 S::NOT_FOUND,
                 "tool_not_found",
                 "the plugin declares no such tool",
             ),
+            ManagerError::NoIconFile => Self::new(
+                S::NOT_FOUND,
+                "icon_not_found",
+                "this icon is not a file the daemon serves: it is a catalog name, \
+                 none is named, or its file was refused",
+            ),
             ManagerError::InstallInProgress => Self::new(
                 S::CONFLICT,
                 "install_in_progress",
-                "a command-line tool is being installed now; try again when it ends",
+                "a command-line program is being installed now; try again when it ends",
             ),
             ManagerError::Install(e) => install_error(e),
-            // A fixed sentence with an exit status at most: nothing the tool
+            // A fixed sentence with an exit status at most: nothing the command
             // printed.
-            ManagerError::Tool(e) => {
-                Self::new(S::BAD_GATEWAY, "tool_failed", clean_message(&e.to_string()))
-            }
+            ManagerError::Command(e) => Self::new(
+                S::BAD_GATEWAY,
+                "command_failed",
+                clean_message(&e.to_string()),
+            ),
+            e @ ManagerError::InvalidSort(_) => Self::new(
+                S::BAD_REQUEST,
+                "invalid_sort",
+                clean_message(&e.to_string()),
+            ),
+            ManagerError::InvalidFilter(e) => Self::new(
+                S::BAD_REQUEST,
+                "invalid_filter",
+                clean_message(&e.to_string()),
+            ),
             ManagerError::Store(StoreError::BadCursor) => {
                 Self::new(S::BAD_REQUEST, "bad_cursor", "malformed items cursor")
             }
+            // Includes `BadQuery`: the manager checks a listing before the
+            // store sees it, so a listing the store refuses after those
+            // checks is the daemon's fault, and logged as one.
             ManagerError::Store(e) => {
                 tracing::error!("plugin request failed: {e}");
                 Self::new(S::INTERNAL_SERVER_ERROR, "internal", "internal error")
@@ -333,7 +370,7 @@ fn install_error(e: InstallError) -> ApiError {
         InstallError::NoMiseSpec => (
             S::BAD_REQUEST,
             "no_installer",
-            "the tool has no mise package to install; see its install hints".to_owned(),
+            "the command has no mise package to install; see its install hints".to_owned(),
         ),
         InstallError::MiseMissing { install_url } => (
             S::CONFLICT,
@@ -402,9 +439,57 @@ const MAX_SETTINGS_BYTES: usize = 64 * 1024;
 const DEFAULT_ITEMS_LIMIT: u32 = 50;
 const MAX_ITEMS_LIMIT: u32 = 200;
 const MAX_QUERY_CHARS: usize = 256;
+/// A listing's `sort` is at most this long: a refusal of it quotes it.
+const MAX_SORT_BYTES: usize = 128;
+/// A listing's `parent`, a record id, is at most this long. Its `filter`
+/// (once decoded) is at most [`MAX_FILTER_BYTES`] long, the bound a view's
+/// preset is held to as well.
+const MAX_PARENT_BYTES: usize = 4096;
+/// An icon is served as an SVG document in UTF-8: the charset given here
+/// wins over an `encoding` the file declares, which the daemon's check of
+/// it does not read.
+const ICON_CONTENT_TYPE: &str = "image/svg+xml; charset=utf-8";
+/// Nothing an icon holds may load or run, should a browser ever open it
+/// as a document: it gets no origin and no scripts.
+const ICON_POLICY: &str = "default-src 'none'; sandbox";
 
 async fn list_plugins(State(s): State<AppState>) -> Json<Vec<PluginStatus>> {
     Json(s.plugins.list().await)
+}
+
+async fn list_tools(State(s): State<AppState>) -> Json<Vec<ToolInfo>> {
+    Json(s.plugins.tools().await)
+}
+
+async fn catalog(State(s): State<AppState>) -> Json<Catalog> {
+    Json(s.plugins.catalog().await)
+}
+
+async fn plugin_icon(
+    State(s): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    Ok(icon_response(s.plugins.icon(&id, None)?))
+}
+
+async fn tool_icon(
+    State(s): State<AppState>,
+    Path((id, tool)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    Ok(icon_response(s.plugins.icon(&id, Some(&tool))?))
+}
+
+/// The bytes of an icon file, which a plugin's author wrote: never sniffed
+/// as another type, never able to load or run anything, and tagged with
+/// their version to cache by.
+fn icon_response(icon: LoadedIcon) -> Response {
+    let headers = [
+        (header::CONTENT_TYPE, ICON_CONTENT_TYPE.to_owned()),
+        (header::ETAG, format!("\"{}\"", icon.version)),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
+        (header::CONTENT_SECURITY_POLICY, ICON_POLICY.to_owned()),
+    ];
+    (headers, icon.bytes.to_vec()).into_response()
 }
 
 async fn get_plugin(
@@ -524,24 +609,28 @@ async fn sync_plugin_resource(
             | ManagerError::UnknownResource
             | ManagerError::Busy
             | ManagerError::NotAllowed
+            | ManagerError::UnknownCommand
             | ManagerError::UnknownTool
+            | ManagerError::NoIconFile
             | ManagerError::InstallInProgress
             | ManagerError::Install(_)
-            | ManagerError::Tool(_)
+            | ManagerError::Command(_)
+            | ManagerError::InvalidSort(_)
+            | ManagerError::InvalidFilter(_)
             | ManagerError::Store(_)),
         ) => Err(e.into()),
     }
 }
 
-/// Installs a built-in plugin's tool with mise: the request is the user's
+/// Installs a built-in plugin's command with mise: the request is the user's
 /// approval. Detached: an install that lost its client still finishes, and
 /// its result still updates the plugin.
-async fn install_plugin_tool(
+async fn install_plugin_command(
     State(s): State<AppState>,
     Path((id, name)): Path<(String, String)>,
 ) -> Result<Json<PluginStatus>, ApiError> {
     let plugins = s.plugins;
-    detached(async move { plugins.install_tool(&id, &name).await })
+    detached(async move { plugins.install_command(&id, &name).await })
         .await
         .map(Json)
 }
@@ -551,8 +640,23 @@ struct ItemsQuery {
     limit: Option<u32>,
     after: Option<String>,
     q: Option<String>,
+    sort: Option<String>,
+    /// A JSON object, as text.
+    filter: Option<String>,
+    parent: Option<String>,
 }
 
+fn invalid_sort(message: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, "invalid_sort", message)
+}
+
+fn invalid_filter(message: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::BAD_REQUEST, "invalid_filter", message)
+}
+
+/// The listing's `sort`, `filter` and `parent` are bounded before they are
+/// read, since a refusal may quote them; the manager checks them against the
+/// resource's declared fields.
 async fn plugin_items(
     State(s): State<AppState>,
     Path((id, kind)): Path<(String, String)>,
@@ -569,16 +673,62 @@ async fn plugin_items(
             format!("q is at most {MAX_QUERY_CHARS} characters"),
         ));
     }
+    if q.sort.as_ref().is_some_and(|t| t.len() > MAX_SORT_BYTES) {
+        return Err(invalid_sort(format!(
+            "sort is at most {MAX_SORT_BYTES} bytes"
+        )));
+    }
+    if q.filter
+        .as_ref()
+        .is_some_and(|t| t.len() > MAX_FILTER_BYTES)
+    {
+        return Err(invalid_filter(format!(
+            "filter is at most {MAX_FILTER_BYTES} bytes"
+        )));
+    }
+    if q.parent
+        .as_ref()
+        .is_some_and(|t| t.len() > MAX_PARENT_BYTES)
+    {
+        return Err(invalid_filter(format!(
+            "parent is at most {MAX_PARENT_BYTES} bytes"
+        )));
+    }
+    let filter = q
+        .filter
+        .as_deref()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .transpose()
+        .map_err(|_| invalid_filter("filter is not JSON"))?;
     let limit = q
         .limit
         .unwrap_or(DEFAULT_ITEMS_LIMIT)
         .clamp(1, MAX_ITEMS_LIMIT);
-    let text = q.q.as_deref().filter(|t| !t.is_empty());
-    let page = s
-        .plugins
-        .items(&id, &kind, limit, q.after.as_deref(), text)
-        .await?;
+    let req = ItemsRequest {
+        limit,
+        after: q.after,
+        q: q.q.filter(|t| !t.is_empty()),
+        sort: q.sort,
+        filter,
+        parent: q.parent,
+    };
+    let page = s.plugins.items(&id, &kind, req).await?;
     Ok(Json(page))
+}
+
+#[derive(Deserialize)]
+struct ValuesQuery {
+    field: String,
+}
+
+async fn plugin_values(
+    State(s): State<AppState>,
+    Path((id, kind)): Path<(String, String)>,
+    uri: Uri,
+) -> Result<Json<ValuesPage>, ApiError> {
+    let q: ValuesQuery = query(&uri)?;
+    let (values, more) = s.plugins.values(&id, &kind, &q.field).await?;
+    Ok(Json(ValuesPage { values, more }))
 }
 
 // ------------------------------------------------------------- extractors
@@ -1505,7 +1655,7 @@ mod tests {
             FeedbackError::Invalid(_) => "Invalid",
             FeedbackError::UnsupportedFile(_) => "UnsupportedFile",
             FeedbackError::TooLarge(_) => "TooLarge",
-            FeedbackError::ToolMissing(_) => "ToolMissing",
+            FeedbackError::CommandMissing(_) => "CommandMissing",
             FeedbackError::SubmissionNotFound => "SubmissionNotFound",
             FeedbackError::NoGithubRemote => "NoGithubRemote",
             FeedbackError::GhNotReady(_) => "GhNotReady",
@@ -1608,9 +1758,9 @@ mod tests {
                 "the submission is larger than 100 MB",
             ),
             (
-                FeedbackError::ToolMissing("agent-browser is not installed".into()),
+                FeedbackError::CommandMissing("agent-browser is not installed".into()),
                 S::CONFLICT,
-                "tool_missing",
+                "command_missing",
                 "agent-browser is not installed",
             ),
             (
@@ -1717,8 +1867,8 @@ mod tests {
     }
 
     #[test]
-    fn a_tool_that_failed_is_a_bad_gateway_with_its_own_sentence() {
-        use smithagents_plugin_host::ToolRunError as T;
+    fn a_command_that_failed_is_a_bad_gateway_with_its_own_sentence() {
+        use smithagents_plugin_host::CommandRunError as T;
         for e in [
             T::NotFound,
             T::NotStarted,
@@ -1729,17 +1879,17 @@ mod tests {
             T::Failed { status: None },
         ] {
             let message = e.to_string();
-            let api = ApiError::from(ManagerError::Tool(e));
+            let api = ApiError::from(ManagerError::Command(e));
             assert_eq!(
                 (api.status, api.code.as_ref()),
-                (StatusCode::BAD_GATEWAY, "tool_failed"),
+                (StatusCode::BAD_GATEWAY, "command_failed"),
                 "{message}"
             );
             assert_eq!(api.message, message);
         }
         assert_eq!(
-            ApiError::from(ManagerError::Tool(T::Failed { status: Some(1) })).message,
-            "the tool failed (exit status 1)"
+            ApiError::from(ManagerError::Command(T::Failed { status: Some(1) })).message,
+            "the command failed (exit status 1)"
         );
     }
 

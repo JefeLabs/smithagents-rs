@@ -1,4 +1,4 @@
-//! Command-line tools a built-in plugin depends on: finding them, checking
+//! Command-line programs a built-in plugin depends on: finding them, checking
 //! their version, installing one through mise when the user asks, and
 //! running one for the daemon's own code.
 //!
@@ -12,7 +12,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use smithagents_plugin_protocol::ToolDecl;
+use smithagents_plugin_protocol::CommandDecl;
 
 use crate::secrets::{run_command, RunError, Stdout, COMMAND_TIMEOUT};
 
@@ -24,7 +24,7 @@ const INSTALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 /// What a check found.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ToolState {
+pub enum CommandState {
     /// Found at `path`. `version` is read only when the declaration sets a
     /// `min_version`, and is then at least that.
     Ready {
@@ -49,12 +49,12 @@ pub enum MissingReason {
     UnreadableVersion,
 }
 
-/// Why [`ToolFinder::install`] did not install the tool. Carries nothing
+/// Why [`CommandFinder::install`] did not install the command. Carries nothing
 /// mise printed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum InstallError {
     /// The declaration has no valid `install.mise` spec.
-    #[error("the tool has no mise package to install")]
+    #[error("the command has no mise package to install")]
     NoMiseSpec,
     #[error("mise is not installed (see {install_url})")]
     MiseMissing { install_url: String },
@@ -73,68 +73,68 @@ fn exit_text(status: &Option<i32>) -> String {
     }
 }
 
-/// One run of a tool by [`ToolFinder::run`]: `<tool> <args>` in `cwd`, with
-/// `env` added to the daemon's environment (any `SMITHAGENTS_*` variable,
+/// One run of a command by [`CommandFinder::run`]: `<command> <args>` in `cwd`,
+/// with `env` added to the daemon's environment (any `SMITHAGENTS_*` variable,
 /// the daemon's or one given here, is left out), stopped after `timeout` on
 /// tokio's clock.
 #[derive(Debug, Clone, Copy)]
-pub struct ToolRun<'a> {
-    /// Each one reaches the tool as one argument, as it is (no shell). An
+pub struct CommandRun<'a> {
+    /// Each one reaches the command as one argument, as it is (no shell). An
     /// argument that starts with `-` is read as an option, so a value that
     /// comes from a user must be joined to its option (`--title=<value>`)
     /// or follow `--`, never stand alone.
     pub args: &'a [String],
     /// Where it runs: an absolute path (a relative or empty one is refused
-    /// with [`ToolRunError::NotStarted`] before anything starts, since it
-    /// would depend on the daemon's own working directory). A tool found
+    /// with [`CommandRunError::NotStarted`] before anything starts, since it
+    /// would depend on the daemon's own working directory). A command found
     /// through mise's shims picks its version from the mise configuration of
-    /// this directory and its parents: when the tool does not need a
+    /// this directory and its parents: when the command does not need a
     /// repository, prefer a neutral directory.
     pub cwd: &'a Path,
     pub env: &'a [(&'a str, &'a str)],
     pub timeout: Duration,
 }
 
-/// Why [`ToolFinder::run`] has no answer. Carries nothing the tool printed:
-/// its messages are fixed sentences with an exit status at most.
+/// Why [`CommandFinder::run`] has no answer. Carries nothing the command
+/// printed: its messages are fixed sentences with an exit status at most.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum ToolRunError {
+pub enum CommandRunError {
     /// No usable executable of that name in the search path.
-    #[error("the tool is not installed")]
+    #[error("the command is not installed")]
     NotFound,
     /// It could not be started (its directory is not absolute, or the
     /// system refused): nothing ran.
-    #[error("the tool could not be started")]
+    #[error("the command could not be started")]
     NotStarted,
     /// It started, but its output could not be read or its end could not be
     /// awaited: whatever it does may have been done all the same.
-    #[error("the tool started, but its answer was lost")]
+    #[error("the command started, but its answer was lost")]
     OutputLost,
-    #[error("the tool did not finish in time")]
+    #[error("the command did not finish in time")]
     Timeout,
     /// It printed more than 64 KiB.
-    #[error("the tool printed more than 64 KiB")]
+    #[error("the command printed more than 64 KiB")]
     TooMuchOutput,
     /// `status` is its exit code; `None` when it was ended by a signal.
-    #[error("the tool failed ({})", exit_text(.status))]
+    #[error("the command failed ({})", exit_text(.status))]
     Failed { status: Option<i32> },
 }
 
-/// Finds tools in a fixed list of directories. The daemon uses
-/// [`ToolFinder::default`]; tests give their own directories.
+/// Finds commands in a fixed list of directories. The daemon uses
+/// [`CommandFinder::default`]; tests give their own directories.
 #[derive(Debug, Clone)]
-pub struct ToolFinder {
+pub struct CommandFinder {
     dirs: Vec<PathBuf>,
 }
 
-impl Default for ToolFinder {
+impl Default for CommandFinder {
     /// `PATH`, then mise's shims directory, `/opt/homebrew/bin`,
-    /// `/usr/local/bin` and `~/.local/bin`: the places a tool the user
+    /// `/usr/local/bin` and `~/.local/bin`: the places a command the user
     /// installed is found even when the daemon was started without the
     /// shell's `PATH`.
-    fn default() -> ToolFinder {
+    fn default() -> CommandFinder {
         let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
-        ToolFinder::new(default_dirs(
+        CommandFinder::new(default_dirs(
             var("PATH"),
             var("HOME").map(PathBuf::from),
             var("MISE_DATA_DIR").map(PathBuf::from),
@@ -166,17 +166,17 @@ fn default_dirs(
     dirs
 }
 
-impl ToolFinder {
+impl CommandFinder {
     /// Searches `dirs` in order. Relative directories are dropped: they
     /// would depend on the daemon's working directory.
-    pub fn new(dirs: Vec<PathBuf>) -> ToolFinder {
+    pub fn new(dirs: Vec<PathBuf>) -> CommandFinder {
         let mut kept: Vec<PathBuf> = Vec::with_capacity(dirs.len());
         for dir in dirs {
             if dir.is_absolute() && !kept.contains(&dir) {
                 kept.push(dir);
             }
         }
-        ToolFinder { dirs: kept }
+        CommandFinder { dirs: kept }
     }
 
     /// The directories searched, in order.
@@ -185,12 +185,12 @@ impl ToolFinder {
     }
 
     /// The first `<dir>/<name>` that is a regular executable file not
-    /// writable by others. `name` must be a bare tool name as the manifest
+    /// writable by others. `name` must be a bare command name as the manifest
     /// allows (so never a path). The path is returned as found, not with its
     /// links resolved: a shim decides what to run from the name it was
     /// called by.
     pub fn find(&self, name: &str) -> Option<PathBuf> {
-        if !ToolDecl::is_valid_name(name) {
+        if !CommandDecl::is_valid_name(name) {
             return None;
         }
         self.dirs
@@ -200,37 +200,33 @@ impl ToolFinder {
             .find(|path| is_trusted_executable(path))
     }
 
-    /// Whether the tool is there and, when the declaration sets a
-    /// `min_version`, new enough: compared with the first version in the
-    /// first line `<name> --version` prints. Without a `min_version` the tool
-    /// is not run.
-    pub async fn check(&self, decl: &ToolDecl) -> ToolState {
+    /// Whether the command is there and, when the declaration sets a
+    /// `min_version`, new enough: compared with the first version in the first
+    /// line `<name> --version` prints. Without a `min_version` the command is
+    /// not run.
+    pub async fn check(&self, decl: &CommandDecl) -> CommandState {
         let Some(path) = self.find(&decl.name) else {
-            return ToolState::Missing {
+            return CommandState::Missing {
                 reason: MissingReason::NotFound,
             };
         };
         let Some(min) = &decl.min_version else {
-            return ToolState::Ready {
+            return CommandState::Ready {
                 path,
                 version: None,
             };
         };
         let args = ["--version".to_string()];
-        let line = run_command(
-            tool_command(&path, &args),
-            COMMAND_TIMEOUT,
-            Stdout::FirstLine,
-        )
-        .await
-        .ok()
-        .flatten();
+        let line = run_command(command_at(&path, &args), COMMAND_TIMEOUT, Stdout::FirstLine)
+            .await
+            .ok()
+            .flatten();
         match line.as_deref().and_then(first_version) {
-            None => ToolState::Missing {
+            None => CommandState::Missing {
                 reason: MissingReason::UnreadableVersion,
             },
-            Some(found) if found < *min => ToolState::TooOld { found },
-            Some(found) => ToolState::Ready {
+            Some(found) if found < *min => CommandState::TooOld { found },
+            Some(found) => CommandState::Ready {
                 path,
                 version: Some(found),
             },
@@ -238,21 +234,21 @@ impl ToolFinder {
     }
 
     /// Runs `mise use --global <spec>` for the declaration's `install.mise`
-    /// spec (installing the tool and adding it to the user's global mise
+    /// spec (installing the command and adding it to the user's global mise
     /// configuration, so it is on the user's `PATH` too), then checks the
-    /// tool again. mise's output is discarded; it may run for 10 minutes.
+    /// command again. mise's output is discarded; it may run for 10 minutes.
     /// Run only when the user asks for it.
-    pub async fn install(&self, decl: &ToolDecl) -> Result<ToolState, InstallError> {
+    pub async fn install(&self, decl: &CommandDecl) -> Result<CommandState, InstallError> {
         let spec = decl
             .install
             .get("mise")
-            .filter(|spec| ToolDecl::is_valid_spec(spec))
+            .filter(|spec| CommandDecl::is_valid_spec(spec))
             .ok_or(InstallError::NoMiseSpec)?;
         let mise = self.find("mise").ok_or_else(|| InstallError::MiseMissing {
             install_url: MISE_INSTALL_URL.to_string(),
         })?;
         let args = ["use".to_string(), "--global".to_string(), spec.clone()];
-        match run_command(tool_command(&mise, &args), INSTALL_TIMEOUT, Stdout::Discard).await {
+        match run_command(command_at(&mise, &args), INSTALL_TIMEOUT, Stdout::Discard).await {
             Ok(_) => Ok(self.check(decl).await),
             Err(RunError::Status(status)) => Err(InstallError::Failed {
                 status: status.code(),
@@ -268,18 +264,22 @@ impl ToolFinder {
         }
     }
 
-    /// Runs `<name> <args>` in `run.cwd` (absolute; see [`ToolRun`]) as
+    /// Runs `<name> <args>` in `run.cwd` (absolute; see [`CommandRun`]) as
     /// [`run_command`] runs every command, with `run.env` added; the answer
     /// is the first line it printed, trimmed (`None` when that is empty).
-    /// `name` is found as [`ToolFinder::find`] finds it. The caller decides
-    /// which tools may run: the daemon allows only those a built-in plugin
+    /// `name` is found as [`CommandFinder::find`] finds it. The caller decides
+    /// which commands may run: the daemon allows only those a built-in plugin
     /// declares.
-    pub async fn run(&self, name: &str, run: ToolRun<'_>) -> Result<Option<String>, ToolRunError> {
-        let path = self.find(name).ok_or(ToolRunError::NotFound)?;
+    pub async fn run(
+        &self,
+        name: &str,
+        run: CommandRun<'_>,
+    ) -> Result<Option<String>, CommandRunError> {
+        let path = self.find(name).ok_or(CommandRunError::NotFound)?;
         if !run.cwd.is_absolute() {
-            // `name` is a bare tool name now. The directory is not logged.
-            tracing::warn!(tool = %name, "a tool was asked to run in a relative directory");
-            return Err(ToolRunError::NotStarted);
+            // `name` is a bare command name now. The directory is not logged.
+            tracing::warn!(command = %name, "a command was asked to run in a relative directory");
+            return Err(CommandRunError::NotStarted);
         }
         let mut cmd = tokio::process::Command::new(&path);
         cmd.args(run.args).current_dir(run.cwd);
@@ -292,43 +292,43 @@ impl ToolFinder {
         }
         match run_command(cmd, run.timeout, Stdout::FirstLine).await {
             Ok(line) => Ok(line),
-            Err(RunError::Status(status)) => Err(ToolRunError::Failed {
+            Err(RunError::Status(status)) => Err(CommandRunError::Failed {
                 status: status.code(),
             }),
             Err(RunError::Spawn(e)) => {
                 // The kind only: the system's message may name paths.
-                tracing::warn!(tool = %name, kind = ?e.kind(), "a tool could not be started");
-                Err(ToolRunError::NotStarted)
+                tracing::warn!(command = %name, kind = ?e.kind(), "a command could not be started");
+                Err(CommandRunError::NotStarted)
             }
             Err(RunError::Lost(e)) => {
-                tracing::warn!(tool = %name, kind = ?e.kind(), "a tool's answer was lost after it started");
-                Err(ToolRunError::OutputLost)
+                tracing::warn!(command = %name, kind = ?e.kind(), "a command's answer was lost after it started");
+                Err(CommandRunError::OutputLost)
             }
-            Err(RunError::Timeout) => Err(ToolRunError::Timeout),
-            Err(RunError::TooMuchOutput) => Err(ToolRunError::TooMuchOutput),
+            Err(RunError::Timeout) => Err(CommandRunError::Timeout),
+            Err(RunError::TooMuchOutput) => Err(CommandRunError::TooMuchOutput),
         }
     }
 }
 
-/// Whether the tool is installed; see [`ToolFinder::find`].
-pub fn find_tool(name: &str) -> Option<PathBuf> {
-    ToolFinder::default().find(name)
+/// Whether the command is installed; see [`CommandFinder::find`].
+pub fn find_command(name: &str) -> Option<PathBuf> {
+    CommandFinder::default().find(name)
 }
 
-/// See [`ToolFinder::check`].
-pub async fn check_tool(decl: &ToolDecl) -> ToolState {
-    ToolFinder::default().check(decl).await
+/// See [`CommandFinder::check`].
+pub async fn check_command(decl: &CommandDecl) -> CommandState {
+    CommandFinder::default().check(decl).await
 }
 
-/// See [`ToolFinder::install`].
-pub async fn install_tool(decl: &ToolDecl) -> Result<ToolState, InstallError> {
-    ToolFinder::default().install(decl).await
+/// See [`CommandFinder::install`].
+pub async fn install_command(decl: &CommandDecl) -> Result<CommandState, InstallError> {
+    CommandFinder::default().install(decl).await
 }
 
-/// `path` with `args`, run from the file system root: a tool (mise above
+/// `path` with `args`, run from the file system root: a command (mise above
 /// all, which reads the configuration files of the directory it runs in)
 /// must not depend on whichever directory the daemon was started from.
-pub(crate) fn tool_command(path: &Path, args: &[String]) -> tokio::process::Command {
+pub(crate) fn command_at(path: &Path, args: &[String]) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new(path);
     cmd.args(args);
     #[cfg(unix)]
@@ -444,7 +444,7 @@ mod tests {
     #[test]
     fn relative_entries_of_the_default_path_are_dropped() {
         let path = std::env::join_paths(["", ".", "bin", "/usr/bin"]).unwrap();
-        let finder = ToolFinder::new(default_dirs(Some(path), None, Some("rel".into()), None));
+        let finder = CommandFinder::new(default_dirs(Some(path), None, Some("rel".into()), None));
         assert_eq!(
             finder.dirs(),
             ["/usr/bin", "/opt/homebrew/bin", "/usr/local/bin"].map(PathBuf::from)
@@ -498,7 +498,7 @@ mod tests {
         );
         assert_eq!(v("node v20.1.0").as_deref(), Some("20.1.0"));
         assert_eq!(
-            v("tool 1.2.3-rc.1, then 4.5.6").as_deref(),
+            v("command 1.2.3-rc.1, then 4.5.6").as_deref(),
             Some("1.2.3-rc.1")
         );
         assert_eq!(v("git version 2.39"), None);

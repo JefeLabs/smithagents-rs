@@ -1,12 +1,20 @@
 //! Packs SmithAgents plugins: builds each plugin crate and writes
-//! `<out>/<id>/plugin.toml` beside the entry file, the layout the daemon
-//! discovers.
+//! `<out>/<id>/plugin.toml` beside the entry file and the icon files the
+//! manifest names, the layout the daemon discovers.
 //!
 //! Builds run `$CARGO` (else `cargo`) with `--target-dir target/plugin-pack`,
 //! apart from the workspace's own target directory, so a test that packs the
 //! fixtures does not wait on the `cargo test` that started it.
 //!
 //! Packed files are never group- or world-writable: discovery refuses those.
+//!
+//! Every pack in one process shares that build directory, and `cargo build`
+//! replaces the libraries it puts there even when nothing needed building:
+//! it removes each one and links it again. So a pack holds one lock from
+//! before its first build until it has read what it packs (a library's pack
+//! takes it before it copies the sources that build reads), and another
+//! pack's build never runs while it reads. Writing the packed files needs
+//! no lock.
 
 use std::env::consts::{DLL_PREFIX, DLL_SUFFIX};
 use std::fs;
@@ -14,7 +22,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use smithagents_plugin_protocol::{HostMode, Manifest, ManifestError, CONTRACT_VERSION};
 
@@ -45,6 +53,18 @@ pub enum PackError {
     Manifest { id: String, source: ManifestError },
 }
 
+/// Held by a pack of this process from before its first `cargo build` until
+/// it has read the files it packs into memory (see the module's
+/// documentation). [`pack_library`] takes it before it copies the sources
+/// its build reads, which another pack of the same crate would copy over.
+static BUILD: Mutex<()> = Mutex::new(());
+
+/// [`BUILD`], whatever a pack that panicked while holding it left behind:
+/// it guards no data.
+fn hold_the_build() -> MutexGuard<'static, ()> {
+    BUILD.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 const WASM_TARGET: &str = "wasm32-wasip2";
 /// Manifests and WebAssembly components.
 const FILE_MODE: u32 = 0o644;
@@ -55,6 +75,9 @@ const LIBRARY_MODE: u32 = 0o755;
 struct Spec {
     id: &'static str,
     name: &'static str,
+    /// The plugin's crate directory, from the workspace root: the icon files
+    /// its manifest names are copied from here.
+    dir: &'static str,
     /// The Cargo package that builds the entry file.
     package: &'static str,
     /// The package's library name: the entry file is `<lib>.wasm` for
@@ -174,6 +197,7 @@ const PLUGINS: &[Spec] = &[
     Spec {
         id: "fixture-dylib",
         name: "Fixture (native)",
+        dir: "plugins/fixture-dylib",
         package: "smithagents-plugin-fixture-dylib",
         lib: "smithagents_plugin_fixture_dylib",
         host: HostMode::Dylib,
@@ -183,6 +207,7 @@ const PLUGINS: &[Spec] = &[
     Spec {
         id: "fixture-wasm",
         name: "Fixture (WebAssembly)",
+        dir: "plugins/fixture-wasm",
         package: "smithagents-plugin-fixture-wasm",
         lib: "smithagents_plugin_fixture_wasm",
         host: HostMode::Wasm,
@@ -192,6 +217,7 @@ const PLUGINS: &[Spec] = &[
     Spec {
         id: "fixture-wasm-fs",
         name: "Fixture that reads files (WebAssembly)",
+        dir: "plugins/fixture-wasm-fs",
         package: "smithagents-plugin-fixture-wasm-fs",
         lib: "smithagents_plugin_fixture_wasm_fs",
         host: HostMode::Wasm,
@@ -201,6 +227,7 @@ const PLUGINS: &[Spec] = &[
     Spec {
         id: "github",
         name: "GitHub",
+        dir: "plugins/github",
         package: "smithagents-plugin-github-dylib",
         lib: "smithagents_plugin_github_dylib",
         host: HostMode::Dylib,
@@ -223,14 +250,20 @@ fn build_dir(root: &Path) -> PathBuf {
     root.join("target").join("plugin-pack")
 }
 
-/// Builds the plugins and writes `<out>/<id>/plugin.toml` and the entry file
-/// for each. Files are replaced atomically, so packing while another process
-/// reads the same directory is safe.
+/// Builds the plugins and writes `<out>/<id>/plugin.toml`, the entry file
+/// and the icon files the manifest names for each. Files are replaced
+/// atomically, so packing while another process reads the same directory is
+/// safe.
 pub fn pack(opts: &PackOptions) -> Result<Packed, PackError> {
     let specs: Vec<&Spec> = PLUGINS
         .iter()
         .filter(|s| opts.fixtures || !s.fixture)
         .collect();
+    pack_specs(opts, &specs)
+}
+
+/// [`pack`] for `specs`, whatever `opts.fixtures` says.
+fn pack_specs(opts: &PackOptions, specs: &[&Spec]) -> Result<Packed, PackError> {
     let root = workspace_root();
 
     // Before anything is built: `create_dir_all` leaves the mode to the
@@ -248,48 +281,73 @@ pub fn pack(opts: &PackOptions) -> Result<Packed, PackError> {
             .collect()
     };
     let wasm = packages(HostMode::Wasm);
-    if !wasm.is_empty() {
-        let mut cmd = cargo_build(&root, opts.release);
-        cmd.args(["--target", WASM_TARGET]);
-        run(cmd, &wasm)?;
-    }
     let native = packages(HostMode::Dylib);
-    if !native.is_empty() {
-        run(cargo_build(&root, opts.release), &native)?;
-    }
 
-    let mut ids = Vec::new();
-    for spec in specs {
-        let (entry, out_dir, mode) = match spec.host {
-            HostMode::Wasm => (
-                format!("{}.wasm", spec.lib),
-                build_dir(&root).join(WASM_TARGET),
-                FILE_MODE,
-            ),
-            _ => (library_file(spec.lib), build_dir(&root), LIBRARY_MODE),
-        };
-        let artifact = out_dir.join(profile(opts.release)).join(&entry);
-        let manifest = manifest_text(spec, &entry);
-        let parsed = Manifest::parse(&manifest).map_err(|source| PackError::Manifest {
-            id: spec.id.to_string(),
-            source,
-        })?;
-        if parsed.entry.as_deref() != Some(entry.as_str()) {
-            return Err(PackError::Manifest {
+    // What each plugin packs, read while the build is held.
+    struct Built<'a> {
+        spec: &'a Spec,
+        entry: String,
+        mode: u32,
+        manifest: String,
+        parsed: Manifest,
+        bytes: Vec<u8>,
+    }
+    let built = {
+        let _build = hold_the_build();
+        if !wasm.is_empty() {
+            let mut cmd = cargo_build(&root, opts.release);
+            cmd.args(["--target", WASM_TARGET]);
+            run(cmd, &wasm)?;
+        }
+        if !native.is_empty() {
+            run(cargo_build(&root, opts.release), &native)?;
+        }
+        let mut built = Vec::with_capacity(specs.len());
+        for spec in specs {
+            let (entry, out_dir, mode) = match spec.host {
+                HostMode::Wasm => (
+                    format!("{}.wasm", spec.lib),
+                    build_dir(&root).join(WASM_TARGET),
+                    FILE_MODE,
+                ),
+                _ => (library_file(spec.lib), build_dir(&root), LIBRARY_MODE),
+            };
+            let artifact = out_dir.join(profile(opts.release)).join(&entry);
+            let manifest = manifest_text(spec, &entry);
+            let parsed = Manifest::parse(&manifest).map_err(|source| PackError::Manifest {
                 id: spec.id.to_string(),
-                source: ManifestError::BadEntry(entry),
+                source,
+            })?;
+            if parsed.entry.as_deref() != Some(entry.as_str()) {
+                return Err(PackError::Manifest {
+                    id: spec.id.to_string(),
+                    source: ManifestError::BadEntry(entry),
+                });
+            }
+            let bytes = fs::read(&artifact).map_err(io_at(&artifact))?;
+            built.push(Built {
+                spec,
+                entry,
+                mode,
+                manifest,
+                parsed,
+                bytes,
             });
         }
+        built
+    };
 
-        let dir = opts.out_dir.join(spec.id);
+    let mut ids = Vec::new();
+    for b in built {
+        let dir = opts.out_dir.join(b.spec.id);
         fs::create_dir_all(&dir).map_err(io_at(&dir))?;
         // As for the plugins folder above: discovery refuses a plugin's
         // folder that others can write.
         keep_others_from_writing(&dir).map_err(io_at(&dir))?;
-        let bytes = fs::read(&artifact).map_err(io_at(&artifact))?;
-        write_atomic(&dir.join(&entry), &bytes, mode)?;
-        write_atomic(&dir.join("plugin.toml"), manifest.as_bytes(), FILE_MODE)?;
-        ids.push(spec.id.to_string());
+        write_atomic(&dir.join(&b.entry), &b.bytes, b.mode)?;
+        copy_icons(&b.parsed, &root.join(b.spec.dir), &dir, b.mode)?;
+        write_atomic(&dir.join("plugin.toml"), b.manifest.as_bytes(), FILE_MODE)?;
+        ids.push(b.spec.id.to_string());
     }
     Ok(Packed {
         dir: opts.out_dir.clone(),
@@ -369,19 +427,24 @@ pub fn pack_library(crate_dir: &Path, lib: &str, out_dir: &Path) -> Result<PathB
     let root = workspace_root();
     let name = crate_dir.file_name().unwrap_or(crate_dir.as_os_str());
     let copy = build_dir(&root).join("libraries").join(name);
-    copy_tree(&crate_dir.join("src"), &copy.join("src"))?;
-    copy_file(&crate_dir.join("Cargo.toml"), &copy.join("Cargo.toml"))?;
-    copy_file(&root.join("Cargo.lock"), &copy.join("Cargo.lock"))?;
-
-    let mut cmd = cargo_build(&root, true);
-    cmd.arg("--manifest-path")
-        .arg(copy.join("Cargo.toml"))
-        .arg("--offline");
-    run(cmd, &[])?;
-
     let file = library_file(lib);
-    let artifact = build_dir(&root).join(profile(true)).join(&file);
-    let bytes = fs::read(&artifact).map_err(io_at(&artifact))?;
+    let bytes = {
+        // From the copy of the sources, which the build reads, until the
+        // library is read.
+        let _build = hold_the_build();
+        copy_tree(&crate_dir.join("src"), &copy.join("src"))?;
+        copy_file(&crate_dir.join("Cargo.toml"), &copy.join("Cargo.toml"))?;
+        copy_file(&root.join("Cargo.lock"), &copy.join("Cargo.lock"))?;
+
+        let mut cmd = cargo_build(&root, true);
+        cmd.arg("--manifest-path")
+            .arg(copy.join("Cargo.toml"))
+            .arg("--offline");
+        run(cmd, &[])?;
+
+        let artifact = build_dir(&root).join(profile(true)).join(&file);
+        fs::read(&artifact).map_err(io_at(&artifact))?
+    };
     fs::create_dir_all(out_dir).map_err(io_at(out_dir))?;
     let packed = out_dir.join(file);
     write_atomic(&packed, &bytes, LIBRARY_MODE)?;
@@ -482,6 +545,27 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), PackError> {
     Ok(())
 }
 
+/// Copies every icon file `manifest` names from the plugin's crate directory
+/// `from` into its packed folder `to`, at the same relative path, with
+/// `mode`. A folder made on the way is kept from others' writing, as
+/// discovery requires. A named file that does not exist fails the pack.
+fn copy_icons(manifest: &Manifest, from: &Path, to: &Path, mode: u32) -> Result<(), PackError> {
+    for (_, file) in manifest.icon_files() {
+        let source = from.join(file);
+        let bytes = fs::read(&source).map_err(io_at(&source))?;
+        let mut folder = to.to_path_buf();
+        if let Some((folders, _)) = file.rsplit_once('/') {
+            for part in folders.split('/') {
+                folder.push(part);
+                fs::create_dir_all(&folder).map_err(io_at(&folder))?;
+                keep_others_from_writing(&folder).map_err(io_at(&folder))?;
+            }
+        }
+        write_atomic(&to.join(file), &bytes, mode)?;
+    }
+    Ok(())
+}
+
 fn copy_file(from: &Path, to: &Path) -> Result<(), PackError> {
     let bytes = fs::read(from).map_err(io_at(from))?;
     write_atomic(to, &bytes, FILE_MODE)
@@ -566,6 +650,151 @@ mod entry_tests {
             with_entry(text, "new.so"),
             "id = \"x\"\nentry = \"new.so\"\nhosts = []\n[[settings]]\nentry = \"kept\"\n"
         );
+    }
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+
+    const PLAIN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0h1v1z"/></svg>"#;
+
+    /// A plugin's manifest whose own icon is `plugin`, with one tool whose
+    /// icon is `tool`.
+    fn manifest(plugin: &str, tool: &str) -> Manifest {
+        Manifest::parse(&format!(
+            r#"id = "iconic"
+name = "Iconic"
+version = "0.1.0"
+contract = 1
+host = "wasm"
+entry = "iconic.wasm"
+icon = {{ file = "{plugin}" }}
+
+[[resources]]
+kind = "items"
+label = "Items"
+interval_secs = 60
+
+[[tools]]
+id = "items"
+label = "Items"
+resource = "items"
+icon = {{ file = "{tool}" }}
+"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn icon_files_are_packed_beside_the_entry_with_its_mode() {
+        let source = tempfile::tempdir().unwrap();
+        let packed = tempfile::tempdir().unwrap();
+        fs::create_dir_all(source.path().join("icons/tools")).unwrap();
+        fs::write(source.path().join("icons/plugin.svg"), PLAIN).unwrap();
+        fs::write(source.path().join("icons/tools/items.svg"), b"<svg/>").unwrap();
+        // A folder others can write, left by an earlier, laxer run.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let icons = packed.path().join("icons");
+            fs::create_dir(&icons).unwrap();
+            fs::set_permissions(&icons, fs::Permissions::from_mode(0o777)).unwrap();
+        }
+
+        let m = manifest("icons/plugin.svg", "icons/tools/items.svg");
+        copy_icons(&m, source.path(), packed.path(), LIBRARY_MODE).unwrap();
+
+        assert_eq!(
+            fs::read(packed.path().join("icons/plugin.svg")).unwrap(),
+            PLAIN.as_bytes()
+        );
+        assert_eq!(
+            fs::read(packed.path().join("icons/tools/items.svg")).unwrap(),
+            b"<svg/>"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &str| {
+                fs::metadata(packed.path().join(p))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777
+            };
+            assert_eq!(mode("icons/plugin.svg"), LIBRARY_MODE);
+            assert_eq!(mode("icons/tools/items.svg"), LIBRARY_MODE);
+            // As for the plugin's folder: nobody else may write the icons'.
+            assert_eq!(mode("icons"), 0o755);
+            assert_eq!(mode("icons/tools") & 0o022, 0);
+        }
+    }
+
+    #[test]
+    fn a_named_icon_file_that_does_not_exist_fails_the_pack() {
+        let source = tempfile::tempdir().unwrap();
+        let packed = tempfile::tempdir().unwrap();
+        fs::create_dir_all(source.path().join("icons")).unwrap();
+        fs::write(source.path().join("icons/plugin.svg"), PLAIN).unwrap();
+
+        let m = manifest("icons/plugin.svg", "icons/missing.svg");
+        let err = copy_icons(&m, source.path(), packed.path(), FILE_MODE).unwrap_err();
+
+        match err {
+            PackError::Io { path, source: e } => {
+                assert_eq!(path, source.path().join("icons/missing.svg"));
+                assert_eq!(e.kind(), io::ErrorKind::NotFound);
+            }
+            other => panic!("{other}"),
+        }
+    }
+
+    /// The native fixture's code under a manifest that names an icon file,
+    /// which `tests/fixtures/iconic` holds.
+    const ICONIC: Spec = Spec {
+        id: "iconic",
+        name: "Iconic",
+        dir: "tools/plugins/tests/fixtures/iconic",
+        package: "smithagents-plugin-fixture-dylib",
+        lib: "smithagents_plugin_fixture_dylib",
+        host: HostMode::Dylib,
+        manifest: ManifestSource::Generated(&[
+            "icon = { file = \"icons/plugin.svg\" }\n",
+            FIXTURE_DECLS,
+            FIXTURE_DYLIB_ONLY,
+        ]),
+        fixture: true,
+    };
+
+    #[test]
+    fn pack_copies_the_icon_files_a_manifest_names() {
+        let out = tempfile::tempdir().unwrap();
+        let opts = PackOptions {
+            release: true,
+            out_dir: out.path().to_path_buf(),
+            fixtures: true,
+        };
+
+        let packed = pack_specs(&opts, &[&ICONIC]).unwrap();
+
+        assert_eq!(packed.ids, ["iconic"]);
+        let dir = out.path().join("iconic");
+        let manifest = Manifest::parse(&fs::read_to_string(dir.join("plugin.toml")).unwrap());
+        assert_eq!(manifest.unwrap().icon_files(), [(None, "icons/plugin.svg")]);
+        let source = workspace_root().join(ICONIC.dir).join("icons/plugin.svg");
+        assert_eq!(
+            fs::read(dir.join("icons/plugin.svg")).unwrap(),
+            fs::read(source).unwrap()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &str| fs::metadata(dir.join(p)).unwrap().permissions().mode() & 0o777;
+            // The entry file's mode, a native library's here.
+            assert_eq!(mode("icons/plugin.svg"), LIBRARY_MODE);
+            assert_eq!(mode("icons"), 0o755);
+        }
     }
 }
 

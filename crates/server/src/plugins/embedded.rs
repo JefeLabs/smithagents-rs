@@ -1,7 +1,7 @@
 //! Built-in plugins compiled into the daemon: a manifest embedded in the
 //! binary and a runtime that never syncs. Such a plugin has no resources; it
-//! declares the command-line tools the daemon's own code runs for it (see
-//! [`PluginManager::run_tool`](super::PluginManager::run_tool)), and its
+//! declares the command-line programs the daemon's own code runs for it (see
+//! [`PluginManager::run_command`](super::PluginManager::run_command)), and its
 //! state says whether they are there.
 //!
 //! No directory can ask for this: discovery refuses the `in-process` host
@@ -16,6 +16,7 @@ use async_trait::async_trait;
 use smithagents_plugin_host::{CallError, CallHandle, PluginRuntime};
 use smithagents_plugin_protocol::{HostMode, Manifest, SyncPage, SyncRequest};
 
+use super::discovery::icon_note;
 use super::{LoadedPlugin, Origin};
 
 /// The feedback tool's plugin: `gh` for issues and pull requests,
@@ -38,6 +39,8 @@ pub fn embedded_plugins() -> Vec<LoadedPlugin> {
         .iter()
         .filter_map(|(id, text)| match Manifest::parse(text) {
             Ok(manifest) if manifest.id.as_ref() == *id => Some(LoadedPlugin {
+                icons: Vec::new(),
+                notes: icon_notes(&manifest),
                 manifest,
                 origin: Origin::Builtin,
                 runtime: Ok(Arc::new(NothingToSync)),
@@ -51,6 +54,21 @@ pub fn embedded_plugins() -> Vec<LoadedPlugin> {
                 tracing::error!(plugin = %id, "an embedded plugin manifest is not valid: {e}");
                 None
             }
+        })
+        .collect()
+}
+
+/// An embedded plugin has no directory: every icon file its manifest names
+/// is refused, with a note.
+fn icon_notes(manifest: &Manifest) -> Vec<String> {
+    manifest
+        .icon_files()
+        .into_iter()
+        .map(|(tool, _)| {
+            icon_note(
+                tool,
+                "a plugin compiled into the daemon cannot ship an icon file",
+            )
         })
         .collect()
 }
@@ -79,5 +97,56 @@ impl PluginRuntime for NothingToSync {
         Err(CallError::Contract {
             message: "this plugin has nothing to sync".to_string(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_icon_file_an_embedded_plugin_names_is_a_note() {
+        let manifest = Manifest::parse(
+            r#"id = "inline"
+name = "Inline"
+version = "0.1.0"
+contract = 1
+host = "in-process"
+icon = { file = "icons/plugin.svg" }
+
+[[resources]]
+kind = "items"
+label = "Items"
+interval_secs = 60
+
+[[tools]]
+id = "files"
+label = "Files"
+resource = "items"
+icon = { file = "icons/files.svg" }
+
+[[tools]]
+id = "named"
+label = "Named"
+resource = "items"
+icon = "folder"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            icon_notes(&manifest),
+            [
+                "icon for the plugin: a plugin compiled into the daemon cannot ship an icon file",
+                "icon for files: a plugin compiled into the daemon cannot ship an icon file",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_embedded_plugins_carry_no_icon_and_no_note() {
+        for plugin in embedded_plugins() {
+            assert!(plugin.icons.is_empty());
+            assert!(plugin.notes.is_empty(), "{:?}", plugin.notes);
+        }
     }
 }

@@ -3,7 +3,7 @@
 #
 # FAKE_GH_DIR names its control directory. When it is unset, the directory is
 # `<directory of this script>/../gh`: the layout `tests/common/feedback.rs`
-# (`FakeTools`) makes, so a test needs no process-wide variable.
+# (`FakeCommands`) makes, so a test needs no process-wide variable.
 #
 # Every run appends "$*" as one line to `calls.log`, its environment to
 # `env.log` and its working directory (physical) to `cwd.log`. Then:

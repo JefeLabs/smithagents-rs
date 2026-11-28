@@ -9,12 +9,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use smithagents_plugin_protocol::{PluginId, SecretDecl, ToolSource};
+use smithagents_plugin_protocol::{CommandSource, PluginId, SecretDecl};
 use tokio::io::AsyncReadExt;
 
-use crate::tools::{tool_command, ToolFinder};
+use crate::commands::{command_at, CommandFinder};
 
-/// How long a command that prints a secret, or a tool's version, may run.
+/// How long a command that prints a secret, or its own version, may run.
 pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 
@@ -194,26 +194,26 @@ impl ValueCache {
 }
 
 /// Secrets from `inner` (the daemon passes [`ConfiguredSecrets`]: the file,
-/// then the environment) and, for the plugin and key pairs registered here
-/// when `inner` has no value and no explicit entry for them, from a
-/// command-line tool: `<tool> <args>` found by the [`ToolFinder`] and run
-/// like a `secrets.toml` command. An error of `inner` is returned as it is,
-/// and an explicit entry that resolves to nothing leaves the secret missing:
-/// the tool papers over neither.
+/// then the environment) and, for the plugin and key pairs registered here when
+/// `inner` has no value and no explicit entry for them, from a command-line
+/// program: `<command> <args>` found by the [`CommandFinder`] and run like a
+/// `secrets.toml` command. An error of `inner` is returned as it is, and an
+/// explicit entry that resolves to nothing leaves the secret missing: the
+/// command papers over neither.
 ///
-/// Only the daemon registers anything: a plugin's manifest asks for a tool
-/// with `from_tool`, and the daemon honours that for built-in plugins only.
-/// Values the tool printed are cached for five minutes.
-pub struct ToolSecrets {
+/// Only the daemon registers anything: a plugin's manifest asks for a command
+/// with `from_command`, and the daemon honours that for built-in plugins only.
+/// Values the command printed are cached for five minutes.
+pub struct CommandSecrets {
     inner: Arc<dyn SecretSource>,
-    finder: ToolFinder,
-    sources: HashMap<Key, ToolSource>,
+    finder: CommandFinder,
+    sources: HashMap<Key, CommandSource>,
     cache: ValueCache,
 }
 
-impl ToolSecrets {
-    pub fn new(inner: Arc<dyn SecretSource>, finder: ToolFinder) -> ToolSecrets {
-        ToolSecrets {
+impl CommandSecrets {
+    pub fn new(inner: Arc<dyn SecretSource>, finder: CommandFinder) -> CommandSecrets {
+        CommandSecrets {
             inner,
             finder,
             sources: HashMap::new(),
@@ -222,14 +222,14 @@ impl ToolSecrets {
     }
 
     /// `source` provides `plugin`'s secret `key` when `inner` has none.
-    pub fn register(&mut self, plugin: &PluginId, key: &str, source: ToolSource) {
+    pub fn register(&mut self, plugin: &PluginId, key: &str, source: CommandSource) {
         self.sources
             .insert((plugin.to_string(), key.to_string()), source);
     }
 }
 
 #[async_trait]
-impl SecretSource for ToolSecrets {
+impl SecretSource for CommandSecrets {
     async fn get(&self, plugin: &PluginId, key: &str) -> Result<Option<Secret>, SecretError> {
         if let Some(secret) = self.inner.get(plugin, key).await? {
             return Ok(Some(secret));
@@ -244,11 +244,11 @@ impl SecretSource for ToolSecrets {
         if let Some(secret) = self.cache.get(&id) {
             return Ok(Some(secret));
         }
-        // A tool that is not installed provides nothing.
-        let Some(path) = self.finder.find(&source.tool) else {
+        // A command that is not installed provides nothing.
+        let Some(path) = self.finder.find(&source.command) else {
             return Ok(None);
         };
-        let resolved = command_secret(tool_command(&path, &source.args), &source.tool).await?;
+        let resolved = command_secret(command_at(&path, &source.args), &source.command).await?;
         if let Some(secret) = &resolved {
             self.cache.remember(id, secret);
         }

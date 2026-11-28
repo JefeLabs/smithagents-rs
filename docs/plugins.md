@@ -7,22 +7,35 @@ local API. This guide describes what is built today, how to write a plugin
 against it, and what is not built yet.
 
 Contents: [how it works](#how-it-works), [the contract](#the-contract),
-[the manifest](#the-manifest), [HTTP policy](#http-policy),
-[secrets](#secrets), [command-line tools](#command-line-tools),
+[the manifest](#the-manifest),
+[typed fields, roles and shapes](#typed-fields-roles-and-shapes),
+[views and filters](#views-and-filters), [icons](#icons),
+[HTTP policy](#http-policy), [secrets](#secrets), [commands](#commands),
 [host modes and discovery](#host-modes-and-discovery),
 [the API](#the-api), [the GitHub plugin](#the-github-plugin),
-[the feedback plugin](#the-feedback-plugin), [packing](#packing-plugins), [checking with curl](#checking-with-curl),
-[limits](#limits), [not built yet](#not-built-yet).
+[the feedback plugin](#the-feedback-plugin), [packing](#packing-plugins),
+[checking with curl](#checking-with-curl), [limits](#limits),
+[not built yet](#not-built-yet).
+
+Words: a **tool** is an entry on the app's icon rail (a plugin's tools open
+views of its records); a **command** is a command-line program the daemon
+runs for a plugin.
 
 ## How it works
 
 Each plugin declares **resources**: kinds of records it can list (for GitHub:
-`repository`, `issue`, `pull_request`). For each resource the daemon calls the
-plugin's `sync` function with a cursor and the user's settings. The plugin
-answers with one page: items to store (`upserts`), ids to remove (`deletes`),
-the next cursor, and whether the listing is done. The daemon keeps calling
-until the listing is done (at most 20 pages per run), then waits for the
-resource's `interval_secs` before the next run.
+`repository`, `branch`, `issue`, `pull_request`). For each resource the daemon
+calls the plugin's `sync` function with a cursor and the user's settings. The
+plugin answers with one page: items to store (`upserts`), ids to remove
+(`deletes`), the next cursor, and whether the listing is done. The daemon
+keeps calling until the listing is done (at most 20 pages per run), then waits
+for the resource's `interval_secs` before the next run.
+
+A resource may declare its items' fields with types, so that the daemon can
+check them, sort and filter by them, and a plugin may put **tools** on the
+app's icon rail, each opening a **view** of one resource. All of this is
+declared in the manifest and read by the daemon only: the contract stays at
+version 1, and a plugin's code returns the same `Item`s as before.
 
 A plugin never touches the network, the disk or a secret directly. Its only
 line to the world is the host's `http` function. The host checks every request
@@ -80,7 +93,10 @@ given) ends the run with an error.
 
 `Item.url`, when present, must be an absolute `http` or `https` URL with a
 host, written plainly (no spaces or control characters). A page that breaks a
-limit or a shape rule is refused as a whole; see [limits](#limits).
+limit or a shape rule is refused as a whole; see [limits](#limits). When the
+resource declares typed fields, every declared member of an item's `fields`
+must fit its type too: see
+[typed fields](#typed-fields-roles-and-shapes).
 
 Errors a plugin returns (`PluginError`): `Auth` (the daemon shows the plugin
 as needing sign-in, drops the secret values it cached for the plugin, and
@@ -106,9 +122,10 @@ version = "0.1.0"             # semantic version
 contract = 1                  # the contract version this plugin was written for
 host = "dylib"                # "dylib" or "wasm"; "process" and "in-process" are not loadable
 entry = "libsmithagents_plugin_github_dylib.dylib"   # a plain file name, no path
+icon = "github"               # optional: a catalog name, or { file = "icons/github.svg" }
 hosts = ["api.github.com"]    # the only hosts the plugin may call
 
-[[tools]]                     # command-line programs the daemon runs (built-in plugins only)
+[[commands]]                  # command-line programs the daemon runs (built-in plugins only)
 name = "gh"
 label = "GitHub CLI"
 min_version = "2.40.0"        # optional
@@ -120,7 +137,7 @@ key = "token"
 label = "GitHub sign-in"
 help = "Run: gh auth login"   # optional
 hosts = ["api.github.com"]    # optional when the manifest has exactly one host
-from_tool = { tool = "gh", args = ["auth", "token"] }   # optional, built-in plugins only
+from_command = { command = "gh", args = ["auth", "token"] }   # optional, built-in plugins only
 
 [[settings]]
 key = "repositories"
@@ -130,26 +147,70 @@ required = true               # optional
 default = []                  # optional; must match the kind
 
 [[resources]]
+kind = "repository"
+label = "Repositories"
+interval_secs = 3600          # 60 to 86400
+
+[[resources]]
 kind = "issue"
 label = "Issues"
-interval_secs = 300           # 60 to 86400
+interval_secs = 300
+shape = "ticket"              # optional: what the resource is
+
+[[resources.fields]]          # optional: the typed members of its items' `fields`
+key = "status"
+label = "Status"
+type = "enum"                 # text, number, bool, datetime, enum, tags, link or ref
+role = "status"               # optional: what the field is
+sortable = false              # optional, default false
+filterable = true             # optional, default false (the status role implies it)
+values = [                    # an enum's known values
+  { value = "open", label = "Open", tone = "ok", category = "todo" },
+  { value = "completed", label = "Completed", tone = "neutral", category = "done" },
+]
+
+[[resources.fields]]
+key = "repository"
+label = "Repository"
+type = "ref"
+to = "repository"             # the resource a ref points at
+parent = true                 # optional: this ref names the record's parent
+
+[[tools]]                     # an entry on the app's icon rail
+id = "issues"                 # its full id is "github:issues"
+label = "Issues"
+icon = "circle-dot"           # optional; without one, the plugin's icon
+placement = "bottom"          # optional: "bottom" (the default) or "right"
+view = "issues"               # or: resource = "issue", for its default view
+
+[[views]]
+id = "issues"
+resource = "issue"
+columns = ["title", "status", "updated_at"]
+sort = { by = "updated_at", dir = "desc" }   # optional; this is the default
+filters = ["status", "repository"]           # optional: the filters it offers
+where = { status = ["open"] }                # optional: a preset filter
 ```
 
-Names the parser enforces (a manifest that breaks one is rejected, and the
-daemon lists the directory as not loadable):
+Names the parser enforces (a manifest that breaks one is refused, and the
+plugin does not load; where the reason goes is said below):
 
 | What | Rule |
 | --- | --- |
 | plugin id | `^[a-z][a-z0-9-]{1,31}$`, no `--`, no trailing `-` |
 | secret key | `^[a-z][a-z0-9-]{0,63}$`, no `--`, no trailing `-` |
 | setting key, resource kind | `^[a-z][a-z0-9_-]{0,63}$` |
-| tool name | `^[a-z][a-z0-9_-]{0,31}$`, a bare executable name, never a path |
+| command name | `^[a-z][a-z0-9_-]{0,31}$`, a bare executable name, never a path |
+| field key | `^[a-z][a-z0-9_]{0,63}$`, and not `id`, `title`, `url` or `updated_at`, which every item has |
+| tool id, view id | `^[a-z][a-z0-9-]{0,31}$`, no `--`, no trailing `-` |
+| icon | a catalog name, `^[a-z][a-z0-9-]{0,63}$`, or `{ file = "<path>" }`: see [icons](#icons) |
 | host | a plain DNS name in lower case: at least two labels of `[a-z0-9-]`, none starting or ending in `-`, the last starting with a letter, at most 253 characters. No IP literal in any spelling, no `localhost`, no wildcard, no port |
 | `entry` | a plain file name: no `/`, no `\`, no `..` |
 | `install_url` | `https`, at most 2048 bytes |
-| duplicates | a secret key, setting key, resource kind or tool name may appear once |
-| `name`, every `label`, a secret's `help` | not blank, at most 128 characters (`help` 512), no control characters, line or paragraph separators or bidi marks |
-| `from_tool.tool` | must name one of the manifest's `[[tools]]` |
+| duplicates | a secret key, setting key, resource kind, command name, tool id or view id may appear once; a field key once in its resource, an enum value once in its field, a known role once in a resource, a column once in a view or in its children, and an offered filter once in its view |
+| `name`, every `label`, a secret's `help`, an enum `value` | not blank, at most 128 characters (`help` 512), no control characters, line or paragraph separators or bidi marks |
+| `type`, `tone`, `placement`, a sort's `dir` | one of the words listed in this guide; any other refuses the manifest |
+| `from_command.command` | must name one of the manifest's `[[commands]]` |
 | a secret's `hosts` | each must be one of the manifest's `hosts`; may be left out only when the manifest has exactly one host |
 
 The id and the secret key rules are chosen so that the environment variable
@@ -160,6 +221,330 @@ refused.
 The scheduler starts a resource's next run `interval_secs` after the last one
 (sooner after a failure, per the back-off above, and later after a rate
 limit); a manual sync (`POST .../sync`) queues a run at once.
+
+**Tools.** A plugin declares up to 16 tools, the entries it is to have on
+the app's icon rail (the app does not show them yet: see
+[not built yet](#not-built-yet)). A tool's full id is
+`<plugin id>:<tool id>` (`github:issues`), by which the app is to remember
+the open tool, so never change a tool's id once it has shipped. A tool
+names exactly one of `view` (a `[[views]]` id) or `resource` (a kind, whose
+[default view](#views-and-filters) it opens). `placement` says where the
+app is to open the view: `bottom` (the bottom pane, the default) or `right`
+(the right pane, for a small tool). A tool without an `icon` shows the
+plugin's (see [icons](#icons)).
+`GET /v1/tools` lists them in the rail's order: the enabled plugins by name,
+ignoring case, then by id; each plugin's tools in manifest order.
+
+**What refuses a manifest, and what is only reported.** The line is whether
+the manifest can be judged from its own text.
+
+- **Refused**: the plugin does not load. No route lists it: the daemon
+  writes a warning to its log with the directory and the rule broken, in a
+  fixed sentence that names no resource, view or field and quotes no text
+  of the manifest (`plugin.toml is not valid: a view lists the same column
+  or filter twice`). Beyond the rule it gives at most a line number (for
+  text that is not a manifest), the contract version (for one this build
+  does not load) or the host mode (for one that needs an entry file). For
+  the full message, which does name the resource, view or field,
+  parse the file with `Manifest::parse` in a test of your own, as the
+  plugin's tests can (see [checking](#typed-fields-roles-and-shapes)).
+  This covers everything wrong within the file:
+  an unknown key in any table; an unknown field `type`, `tone`,
+  `placement` or sort `dir`; a duplicate; a limit exceeded; a field key that
+  every item already has; `values` on a field that is not an `enum`, or
+  `to` or `parent` on one that is not a `ref`; a `ref` without `to`, or
+  whose `to` is not a resource of the manifest; two parent refs in a
+  resource, or parents that lead back to where they started; a sortable
+  `tags` field; a known role on a field of a type it cannot carry; a known
+  shape without the roles it needs; a tool that names no view or resource,
+  both, or one that is not there; a view of a resource that is not there,
+  with no columns or an undeclared one, a sort on a field that is not
+  sortable, a filter on one that is not filterable, a `where` that does not
+  fit its fields, holds text a label could not, or is longer than 4096
+  bytes as compact JSON, or children that are not
+  the view resource's children; an icon that is neither a catalog name nor
+  a valid file path.
+- **Loaded, and reported** in the plugin status's `not_honoured`, one
+  sentence each: what depends on the daemon rather than on the file. A role,
+  shape or category this build does not know is ignored, so a plugin can use
+  a word a newer daemon knows and still load on an older one; an icon file
+  that is missing or fails its check is not shown (see [icons](#icons)).
+  For example: `resource "issue": field "mood" has the role "mood", which
+  this build does not know, so it is ignored`.
+
+## Typed fields, roles and shapes
+
+A resource may declare the members of its items' `fields` with
+`[[resources.fields]]`, so that they can be columns, sorts and filters. A
+resource that declares none behaves as before: its `fields` are stored as
+they come, and nothing in them is checked.
+
+| Type | Value in `fields` | Notes |
+| --- | --- | --- |
+| `text` | a string | |
+| `number` | a finite number | |
+| `bool` | `true` or `false` | |
+| `datetime` | an RFC 3339 string | Compared as an instant, whatever its offset. |
+| `enum` | a string | `values` lists the known ones. A value it does not list is kept, and a filter can name it: services add states. |
+| `tags` | an array of strings | At most 50, each at most 128 characters. |
+| `link` | an absolute `http` or `https` URL | Written plainly, by the rule `Item.url` has. |
+| `ref` | the id of a record of this plugin | A string of 1 to 4096 bytes. `to` names the resource it points at. |
+
+- Every declared field is optional in a record: an absent key and `null`
+  both mean "no value". Keys in `fields` that are not declared are stored
+  and returned as they are, but cannot be a column, a sort or a filter.
+- `id`, `title`, `url` and `updated_at` are members of every item and are
+  never declared. A view may show `title`, `url` and `updated_at`, sort by
+  `title` or `updated_at`, and filter on `updated_at`.
+- `sortable` and `filterable` say how a field can be listed. A resource has
+  at most 64 fields, of which at most 8 sortable and 8 filterable: the
+  daemon keeps the values of those fields apart and indexed, so that no
+  listing reads an item's JSON to sort or filter. A `tags` field cannot be
+  sortable. A field with the `status` or `health` role, and the parent
+  `ref`, are filterable whatever the manifest says, and count toward the 8.
+- A `text`, `enum` or `link` value longer than 1024 bytes fits its type and
+  is stored and returned with its record, but is not indexed: it reads as
+  "no value" for sorting and filtering, and is not among the field's values
+  (`.../values`). A `ref` is indexed up to its own 4096 bytes.
+- An `enum` lists at most 64 `values`. Each has a `label`, an optional
+  `tone` (`ok`, `warn`, `error`, `info` or `neutral`; the theme maps a tone
+  to a colour, and a plugin never names a colour) and an optional
+  `category` (below).
+
+**Checking.** Every page a plugin returns is checked against its resource's
+declared fields before anything of it is stored. One value that does not fit
+refuses the whole page: none of its items, deletes or cursor is stored, the
+run ends with an error that names the item and the field but never the value
+(`item "github.com/octo/alpha#7": field "labels" is not tags`), and the next
+run, after the usual back-off, asks for the same page again. So a plugin
+must cut what it forwards to the limits itself: at most 50 tags of at most
+128 characters each, a `ref` of at most 4096 bytes, and a `link` only when it
+is a plain web address. The GitHub plugin keeps the first 50 labels and cuts
+each to 128 characters, so one record never stops a listing. A plugin's
+tests can parse its own `plugin.toml` with `Manifest::parse` and check its
+records with `ResourceDecl::check_item`, as `plugins/github/tests/manifest.rs`
+does.
+
+**Roles** say what a field is. A role is optional, and a known role appears
+at most once in a resource.
+
+| Role | Field type | Meaning |
+| --- | --- | --- |
+| `status` | enum | Where a piece of work stands. Its values carry a `category`. |
+| `health` | enum | Whether something is well. Its values' `tone` carries the meaning (`ok`, `warn`, `error`). |
+| `reference` | text | What people call the record: `#123`, `PROJ-12`. |
+| `body` | text | The long description. |
+| `author`, `assignee` | text or tags | People, by the service's own names. |
+| `labels` | tags | |
+| `repository` | text or ref | A repository's identity: `<host>/<owner>/<name>` in lower case, with no scheme and no `.git`. |
+| `branch`, `base_branch` | text | |
+| `worktree` | text | An absolute path on the daemon's host. |
+| `created_at`, `closed_at` | datetime | |
+
+**Shapes** say what a resource is, and which roles its fields must have.
+
+| Shape | Needs the roles | For example |
+| --- | --- | --- |
+| `ticket` | `status` | An issue, a ticket. |
+| `change` | `status`, `repository`, `branch` | A pull request. |
+| `repository` | `repository` | |
+| `branch` | `repository`, `branch` | |
+| `monitor` | `health` | A monitor of a service, a build. |
+
+**Categories** are `todo`, `doing`, `done` and `dropped`: where a `status`
+value stands, in words every plugin shares. A plugin never maps its fields
+onto another plugin's, only onto these words, which the daemon owns and lists
+in `GET /v1/catalog`. Today the daemon checks them, reports the ones it does
+not know, and makes `status` and `health` fields filterable; the features
+that read them across plugins are [not built yet](#not-built-yet).
+
+**The parent rule.** A `ref` with `parent = true` names the record's parent,
+a record of the resource its `to` names. A resource has at most one, and
+following parents never leads back to where it started.
+
+- Deleting a record deletes its children, and theirs in turn: when a page's
+  `deletes` name it, and when a complete listing (`snapshot_complete`) of its
+  resource no longer returns it. So the GitHub plugin's branches, issues and
+  pull requests go with their repository.
+- A child is found by its stored parent value. One stored before the field
+  was declared is found too once the rebuild at the next start (below) has
+  read its value, if that value fits the `ref` type. A child whose parent
+  value does not fit (a number, an empty string, or a string over 4096
+  bytes) has none, so it is not removed with its parent, only by its own
+  resource's next complete listing.
+- A known limit: when a complete listing removes a parent, its children go
+  at once, but the cursor of the children's resource is not reset. A
+  plugin that keeps a mark in that cursor and lists only what changed since
+  it will not list those children again until they change, should the
+  parent come back while the old mark holds, and nothing reports it. The
+  [GitHub plugin](#the-github-plugin) says when that can happen to it.
+- A view can show a record's children, and the items route lists them with
+  `parent=<id>` (see [views and filters](#views-and-filters)).
+
+**When a declaration changes.** The daemon remembers, per resource, which
+fields it keeps values for: each field's key, type, `sortable`, `filterable`,
+`to` and `parent` (labels, tones, roles, categories and the order of the
+fields do not count, except where a role makes a field filterable: giving
+a `status` or `health` role to a field not marked filterable, or taking it
+away, changes the declaration). When a new version of a plugin declares
+other fields, the daemon, at its next start, rebuilds the resource's stored
+values from its stored items, then lists the resource again from the start:
+it drops the cursor and makes the resource due at once. Stored items stay
+listed meanwhile; a value of theirs that does not fit its new type reads as
+"no value" (it sorts last and matches no filter) until the listing replaces
+the item. The rebuild reads every stored item of the resource, so a very
+large store makes that start slower; a rebuild that fails is logged and
+tried again at the next start. A resource the manifest no longer declares
+is removed at the start, with its items.
+
+## Views and filters
+
+A view says how a tool shows one resource:
+
+```toml
+[[views]]
+id = "repos"                  # ^[a-z][a-z0-9-]{0,31}$, no "--", no trailing "-"
+resource = "repository"
+columns = ["title", "default_branch", "stars", "updated_at"]
+sort = { by = "stars", dir = "desc" }
+filters = ["private", "archived"]
+where = { archived = false }
+children = { resource = "branch", columns = ["title", "protected"] }
+```
+
+- **Columns** are field keys, in order, 1 to 16: declared fields of the
+  resource, `title`, `url` or `updated_at`. A view sets no widths and no
+  colours: how the app is to draw a cell follows from its field's type (a
+  tone chip for an enum, chips for tags, a relative time for a datetime).
+- **`sort`** is the order the view opens in: a sortable field, `title` or
+  `updated_at`, with `dir` `asc` or `desc` (`desc` when left out). Without
+  one, a view sorts by `updated_at`, newest first; so does a listing that
+  names no sort.
+- **`filters`** are the filters the view offers: filterable fields of the
+  resource, or `updated_at`.
+- **`where`** is a preset filter, in the grammar below. Its texts are
+  screened like a label (not blank, no control characters, line or paragraph
+  separators or bidi marks), since the app may show them as written. As
+  compact JSON it is at most 4096 bytes, the most the items route takes as
+  its `filter`.
+- **`children`** names a resource whose parent `ref` points at the view's
+  resource, with its own `columns` and an optional `sort`, under the same
+  rules. A row is then to expand to its children in the app. One level
+  only.
+- A plugin declares at most 32 views.
+
+**The default view**, which a tool that names a `resource` opens: its id is
+the resource's kind; its columns are `title`, the resource's declared fields
+in order, and `updated_at`, at most 8 in all (so the first six fields); it
+sorts by `updated_at`, newest first; it has no preset filter and offers every
+filterable field.
+
+A view is a description. The daemon serves it in the plugin's status and in
+`GET /v1/tools`, and a client lists its records through the items route
+with the view's sort and preset (`sort=<by>:<dir>`, `filter=<where as
+JSON>`), and a row's children with `parent=<row id>` on the children's
+resource.
+
+**The filter grammar.** One grammar serves a view's `where` and the items
+route's `filter`. A filter is an object of field key to condition, all of
+which must hold: there is no "or" between fields and no expression (a need
+for more is a reason for a second view). It holds at most 8 conditions, each
+on a filterable field of the resource or on `updated_at`. An item with no
+value for a field matches no condition on it.
+
+The examples use the [GitHub plugin](#the-github-plugin)'s fields where it
+has a filterable one of the type: `status` of a pull request, `labels`,
+`author` and `repository` of an issue, `archived` of a repository. It has
+no filterable `link`, `number` or `datetime` field but `updated_at` (its
+`comments` and `created_at` sort but do not filter), so the `homepage`,
+`comments` and `created_at` examples assume a resource that declares them
+filterable: sent for the GitHub plugin's `issue`, they answer 400
+`invalid_filter`.
+
+| Field type | Condition | Matches | Example |
+| --- | --- | --- | --- |
+| `enum` | an array of 1 to 50 values, each at most 128 characters | the value is one of them, exactly | `{"status": ["open", "draft"]}` |
+| `tags` | the same | one of the item's tags is one of them | `{"labels": ["bug", "ui"]}` |
+| `bool` | `true` or `false` | the value | `{"archived": false}` |
+| `text` | `{"contains": "..."}`, 1 to 256 characters | the value holds the text, ignoring case | `{"author": {"contains": "octo"}}` |
+| `link` | the same | the same | `{"homepage": {"contains": "example.com"}}` |
+| `number` | `{"min": n, "max": n}`, one bound or both | within the bounds, both included | `{"comments": {"min": 5}}` |
+| `datetime` (and `updated_at`) | an object with one or more of `after`, `before` (times) and `older_than`, `newer_than` (spans) | `after` includes its instant and `before` does not; `older_than` is before now less the span, `newer_than` at or after it | `{"updated_at": {"newer_than": "7d"}}`, `{"created_at": {"after": "2026-01-01T00:00:00Z"}}` |
+| `ref` | a record id, 1 to 4096 bytes | the value is that id | `{"repository": "github.com/octo/alpha"}` |
+
+- A time is an RFC 3339 string. In a TOML `where`, write it quoted: a bare
+  TOML date is not a string, and the manifest is refused.
+- A span is 1 to 9999 followed by `m` (minutes), `h`, `d` or `w`: `1m` to
+  `9999w`. It is measured back from the time of the query.
+- `contains` compares lower-cased text. Lower-casing treats a Greek capital
+  sigma (`Σ`) by its place in a word, so a text that starts or ends with one
+  can miss a value that holds it.
+- In a manifest the same filter is written in TOML:
+  `where = { status = ["open"], updated_at = { newer_than = "30d" } }`.
+
+## Icons
+
+A plugin may have an icon, and each tool one of its own, in two forms:
+
+- **A catalog name**: `icon = "git-pull-request"`, a name from the app's
+  icon catalog in the catalog's own spelling (Lucide, kebab case),
+  `^[a-z][a-z0-9-]{0,63}$`. The catalog lives in the app: the daemon does not
+  know it and checks only the name's form. For a name the catalog does not
+  have, the app is to draw its fallback.
+- **A file**: `icon = { file = "icons/github.svg" }`, an SVG file in the
+  plugin's directory. Its path is relative: 1 to 3 parts of
+  `[A-Za-z0-9._-]{1,64}`, none starting with `.`, ending in `.svg`, at most
+  128 bytes in all. `cargo plugins pack` copies the files a manifest names
+  beside the entry file.
+
+An icon file is read once, when the daemon discovers the plugin, through the
+plugin's directory only. It is meant to be drawn as one shape in the theme's
+icon colour, so colours in it do not count, and it must hold plain shapes
+only. The daemon refuses a file when:
+
+- the file, or a directory on its path, is a symbolic link; it is not a
+  regular file; or the file or a directory it is read through is not owned
+  by the daemon's user or root, or is writable by group or others;
+- it is larger than 32 KiB, or is not UTF-8 XML with an `svg` root element
+  (a DTD is refused, so no entity is ever expanded);
+- an element is not in the SVG namespace (`http://www.w3.org/2000/svg`) or
+  is not one of `svg`, `g`, `path`, `circle`, `ellipse`, `rect`, `line`,
+  `polyline`, `polygon`, `title` and `desc` (so no `script`, `style`,
+  `image`, `use`, `a` or `foreignObject`);
+- elements nest more than 64 deep;
+- an attribute is an event handler (its name starts with `on`, in any case);
+- an `href` attribute, with or without a prefix, does not start with `#`;
+- an attribute's value holds a backslash or a quote, or a `url(` (in any
+  case) that does not go on with `#`: nothing may refer outside the file;
+- a text, a comment or a processing instruction holds `<`, or an
+  `xml-stylesheet` instruction names a style sheet.
+
+**A refused file never stops the plugin.** The plugin loads without that
+icon, and its status's `not_honoured` says whose icon it was and why:
+`icon for issues: it is a symbolic link`, `icon for the plugin: the file is
+larger than 32 KiB`. A plugin compiled into the daemon has no directory, so
+every icon file its manifest names is refused.
+
+**Fallback.** A tool without an icon, or whose file was refused, shows the
+plugin's icon. A plugin without one, or whose file was refused, shows none
+(its `icon` is `null`), for which the app is to draw its generic plugin
+icon.
+
+**Serving.** The status and `GET /v1/tools` name an icon as
+`{"kind": "name", "name": "circle-dot"}` or
+`{"kind": "file", "version": "<16 hex digits>"}`. The version changes when
+the file's bytes do: cache by it. `GET /v1/plugins/{id}/icon` serves the
+plugin's own file, and `GET /v1/plugins/{id}/tools/{tool}/icon` the file the
+tool shows (its own, else its plugin's), so a client needs one address per
+tool. Both answer with `Content-Type: image/svg+xml; charset=utf-8`, an
+`ETag` of the version, `X-Content-Type-Options: nosniff` and
+`Content-Security-Policy: default-src 'none'; sandbox`, so nothing in the
+file can load or run even if a browser opens it. Each route answers 404
+`icon_not_found` when what it would serve is a catalog name or no icon: the
+plugin's route when the plugin names a catalog name, none, or a file that
+was refused; a tool's route when what the tool shows, by the fallback
+above, is a catalog name or none. So a tool whose own file was refused
+answers 200 with its plugin's file when that loaded.
 
 ## HTTP policy
 
@@ -215,13 +600,13 @@ looks for a value in this order:
    file is resolved only from its entry. **An entry is authoritative even when
    it resolves to nothing**: an empty variable or a command that prints
    nothing leaves the secret missing; the daemon does not fall through to the
-   variable below or to a tool.
+   variable below or to the secret's `from_command`.
 2. The environment variable `SMITHAGENTS_SECRET_<PLUGIN>__<KEY>`: upper case,
    `-` written as `_`, and a **double** underscore between the plugin and the
    key. For plugin `fixture-dylib` and key `api-key`:
    `SMITHAGENTS_SECRET_FIXTURE_DYLIB__API_KEY`.
-3. For a built-in plugin, the secret's `from_tool`, if it has one (see
-   [command-line tools](#command-line-tools)).
+3. For a built-in plugin, the secret's `from_command`, if it has one (see
+   [commands](#commands)).
 
 `secrets.toml` must not be writable by group or others (the daemon refuses
 it otherwise): `chmod 600 ~/.smithagents/secrets.toml`. It holds pointers, not
@@ -255,16 +640,16 @@ No secret value appears in a log line, an error message, an event, an API
 response or a `Debug` output, and a plugin never receives one. The daemon's
 own API token is held to the same rule.
 
-## Command-line tools
+## Commands
 
 A built-in plugin may depend on a command-line program, declared with
-`[[tools]]`. The daemon, never the plugin, runs it. GitHub uses `gh` only to
-sign in: its `token` secret has `from_tool = { tool = "gh", args = ["auth",
-"token"] }`, so when no `secrets.toml` entry or environment variable gives a
-token, the daemon runs `gh auth token`. All GitHub data comes over HTTPS
-through the host.
+`[[commands]]`. The daemon, never the plugin, runs it. GitHub uses `gh` only
+to sign in: its `token` secret has `from_command = { command = "gh", args =
+["auth", "token"] }`, so when no `secrets.toml` entry or environment variable
+gives a token, the daemon runs `gh auth token`. All GitHub data comes over
+HTTPS through the host.
 
-- **Lookup.** A tool is found by its bare name in a fixed list of absolute
+- **Lookup.** A command is found by its bare name in a fixed list of absolute
   directories, never through a shell and never relative to the working
   directory: `PATH`, mise's shims directory (`MISE_DATA_DIR`, else
   `$XDG_DATA_HOME/mise`, else `~/.local/share/mise`, then `shims`),
@@ -272,44 +657,46 @@ through the host.
   only if it is a regular executable file owned by root or the current user
   and not writable by its group or by others. Symbolic links are followed (a
   Homebrew or mise command is a link); their target must pass.
-- **Version.** With `min_version`, the daemon runs `<tool> --version` and
+- **Version.** With `min_version`, the daemon runs `<command> --version` and
   compares the first version in the first line. Without `min_version` the
-  tool is not run to check it.
-- **State.** When a tool is missing or too old, the plugin's state is
-  `needs_setup`, naming the tool, why, its `install_url` and `install` hints.
-  Nothing runs until it is fixed. A manual sync checks again.
+  command is not run to check it.
+- **State.** When a command is missing or too old, the plugin's state is
+  `needs_setup`, naming the command, why, its `install_url` and `install`
+  hints. Nothing runs until it is fixed. A manual sync checks again.
 - **Installing.** Nothing is installed on its own. On an explicit request,
-  `POST /v1/plugins/{id}/tools/{name}/install` runs `mise use --global <spec>`
-  for the tool's `install.mise` entry (this installs the tool and adds it to
-  the user's global mise configuration, so it is on the user's `PATH` as
-  well). mise is never installed by the daemon; if it is missing the answer is
-  `mise_missing` with the page to install it from. One install runs at a time,
-  for at most 10 minutes. Only built-in plugins' tools can be installed.
-- **Environment.** Tool and command processes run with stdin closed and
-  stderr discarded, in a process group of their own that is killed on timeout
-  or when the output is too long, and with every `SMITHAGENTS_*` variable
-  removed from their environment (plugin secrets among them).
-- **Installed plugins.** `[[tools]]` and `from_tool` are honoured for
-  built-in plugins only. An installed plugin that declares a tool shows
-  `needs_setup`, because approving a third party's tools is not built yet.
+  `POST /v1/plugins/{id}/commands/{name}/install` runs `mise use --global
+  <spec>` for the command's `install.mise` entry (this installs the command
+  and adds it to the user's global mise configuration, so it is on the user's
+  `PATH` as well). mise is never installed by the daemon; if it is missing the
+  answer is `mise_missing` with the page to install it from. One install runs
+  at a time, for at most 10 minutes. Only built-in plugins' commands can be
+  installed.
+- **Environment.** Declared commands and `secrets.toml` commands run with
+  stdin closed and stderr discarded, in a process group of their own that is
+  killed on timeout or when the output is too long, and with every
+  `SMITHAGENTS_*` variable removed from their environment (plugin secrets
+  among them).
+- **Installed plugins.** `[[commands]]` and `from_command` are honoured for
+  built-in plugins only. An installed plugin that declares a command shows
+  `needs_setup`, because approving a third party's commands is not built yet.
 
-**Tools the daemon's own code runs.** A built-in plugin whose behaviour is
+**Commands the daemon's own code runs.** A built-in plugin whose behaviour is
 daemon code (today the [feedback plugin](#the-feedback-plugin)) has its
-tools run through the plugin manager (`run_tool`): only a tool that this
-built-in plugin's own manifest declares, with the given arguments, in a given
-directory (absolute; a relative one is refused), under the same rules as
-every tool above (lookup, no shell, stdin closed, stderr discarded, no
+commands run through the plugin manager (`run_command`): only a command that
+this built-in plugin's own manifest declares, with the given arguments, in a
+given directory (absolute; a relative one is refused), under the same rules as
+every command above (lookup, no shell, stdin closed, stderr discarded, no
 `SMITHAGENTS_*` variable, a timeout, at most 64 KiB of output, the first line
 returned). While the plugin is disabled, failed, or the daemon is stopping,
-its tools are refused and nothing runs; the feedback tool reports them as
-"turned off or not running". A run that fails carries nothing the tool
-printed: through the API it is `tool_failed` (502) with a fixed sentence
-such as "the tool failed (exit status 1)".
+its commands are refused and nothing runs; the feedback tool reports them as
+"turned off or not running". A run that fails carries nothing the command
+printed: through the API it is `command_failed` (502) with a fixed sentence
+such as "the command failed (exit status 1)".
 
-**A plugin without resources** never runs, so nothing checks its tools
-before a run. Its tools are checked when its status is read instead (a check
-is trusted for 60 seconds): a missing or too old one makes its state
-`needs_setup`, naming the tool, with the install hints. For such a plugin
+**A plugin without resources** never runs, so nothing checks its commands
+before a run. Its commands are checked when its status is read instead (a
+check is trusted for 60 seconds): a missing or too old one makes its state
+`needs_setup`, naming the command, with the install hints. For such a plugin
 this is advice and holds nothing back.
 
 ## Host modes and discovery
@@ -382,94 +769,204 @@ writable by group or others. Also:
   on macOS a `DYLD_LIBRARY_PATH` makes the system's loader look there first
   for a file of the same name.)
 
-A directory that fails a check is skipped and listed with a plain-sentence
-reason; one bad plugin never stops the daemon or other plugins. A plugin that
-passes discovery but cannot be built into a runtime (for example, an entry
-file that is not a component) is listed with state `load_failed`. So is a
-plugin one of whose stored rows (its configuration or a resource's sync
-state) holds a value the daemon cannot decode at start ("this plugin's stored
-state could not be read"): it is listed as disabled, its settings read as the
-manifest's defaults, and the daemon neither runs it nor writes over those
-rows; disabling it changes nothing. **Enabling it, or saving its settings,
-repairs it:** in one transaction its configuration is replaced (enabled with
-the manifest's defaults, or the saved settings with the origin's usual
-enabled state: built-in on, installed off) and its sync state is dropped, so
-it starts again from no cursor. Its stored items stay until its next
-complete listing reconciles them. Any other database error while reading a
-plugin's rows still stops the daemon at start.
+A directory that fails a check is skipped: no route lists it, and the
+daemon's log names the directory with a plain-sentence reason (for a
+manifest, the rule it broke, naming no resource, view or field; see
+[the manifest](#the-manifest)). One bad plugin never stops the daemon or
+other plugins. A plugin that passes discovery but cannot be built into a
+runtime (for example, an entry file that is not a component) is listed with
+state `load_failed`. So is a plugin one of whose stored rows (its
+configuration or a resource's sync state) holds a value the daemon cannot
+decode at start ("this plugin's stored state could not be read"): it is
+listed as disabled, its settings read as the manifest's defaults, and the
+daemon neither runs it nor writes over those rows; disabling it changes
+nothing. **Enabling it, or saving its settings, repairs it:** in one
+transaction its configuration is replaced (enabled with the manifest's
+defaults, or the saved settings with the origin's usual enabled state:
+built-in on, installed off) and its sync state is dropped, so it starts
+again from no cursor. Its stored items stay until its next complete listing
+reconciles them. Any other database error while reading a plugin's rows
+still stops the daemon at start.
 
 ## The API
 
-All routes are under `/v1/plugins`, on the daemon's loopback port, with the
-header `Authorization: Bearer <daemon token>`. Errors are JSON:
+The routes are on the daemon's loopback port, with the header
+`Authorization: Bearer <daemon token>`. Errors are JSON:
 `{"error": "<code>", "message": "<text>"}`.
 
 | Route | What it does |
 | --- | --- |
 | `GET /v1/plugins` | Every plugin, sorted by id. |
 | `GET /v1/plugins/{id}` | One plugin's status. |
+| `GET /v1/tools` | The tools of every enabled plugin, in the rail's order: plugins by name, ignoring case, then by id; then each plugin's tools in manifest order. Each has `id` (`<plugin id>:<tool id>`), `plugin_id`, `tool_id`, `label`, `icon`, `placement`, `view` (the view it opens, its sort filled in) and the plugin's `state`. |
+| `GET /v1/catalog` | Everything that can be composed: `filter_grammar` (the version of the filter grammar the daemon reads, now `1`), `plugins` (every enabled plugin, sorted by id, with `id`, `name`, `state`, `resources` as in its status, and `views`), and `vocabulary` (each role with the field types that may carry it, each shape with the roles it needs, the categories and the tones). |
+| `GET /v1/plugins/{id}/icon` | The plugin's own icon file (see [icons](#icons)). |
+| `GET /v1/plugins/{id}/tools/{tool}/icon` | The icon file the tool shows: its own, else its plugin's. |
 | `POST /v1/plugins/{id}/enable`, `.../disable` | Turns it on or off; enabling starts a sync. |
 | `GET /v1/plugins/{id}/settings` | The settings as the user gave them. |
 | `PUT /v1/plugins/{id}/settings` | Replaces the settings (a JSON object, at most 64 KiB, checked against the manifest). |
 | `POST /v1/plugins/{id}/resources/{kind}/sync` | Queues a run of one resource now. |
-| `GET /v1/plugins/{id}/resources/{kind}/items?limit=&after=&q=` | One page of stored items (`limit` 1 to 200, default 50; `after` is the previous page's `next`; `q`, at most 256 characters, keeps the items whose title contains it: titles only, not `fields`). |
-| `POST /v1/plugins/{id}/tools/{name}/install` | Installs a built-in plugin's tool with mise (see above). |
+| `GET /v1/plugins/{id}/resources/{kind}/items?limit=&after=&q=&sort=&filter=&parent=` | One page of stored items, as `{"items": [...], "next": <token or null>}` (below). |
+| `GET /v1/plugins/{id}/resources/{kind}/values?field=` | The distinct values of a filterable `text`, `enum`, `tags`, `link` or `ref` field, for a filter's menu: `{"values": [...], "more": <bool>}`, at most 200, ordered by their lower-cased text; a `tags` field gives each tag once. |
+| `POST /v1/plugins/{id}/commands/{name}/install` | Installs a built-in plugin's command with mise (see above). |
+
+**Listing items.** The items route takes:
+
+- `limit`: 1 to 200, default 50.
+- `sort`: `<key>` (ascending), `<key>:asc` or `<key>:desc`, where the key is
+  `title`, `updated_at` or a sortable field; at most 128 bytes. Without one,
+  `updated_at`, newest first. Items without a value for the key come last in
+  both directions, and ties go by id, so paging neither skips nor repeats an
+  item. A `title` compares ignoring the case of ASCII letters; a `text`,
+  `enum`, `link` or `ref` field by its lower-cased text; a `bool` as 0 or 1.
+- `filter`: a filter in the [grammar](#views-and-filters), as JSON (URL
+  encoded in the query string), at most 4096 bytes.
+- `parent`: a record id, at most 4096 bytes: only the records whose parent
+  `ref` names it. Only a resource with a parent field takes one.
+- `q`: at most 256 characters; keeps the items whose title contains it,
+  ignoring the case of ASCII letters: titles only, not `fields`.
+- `after`: the `next` token of the page before. A token is opaque and
+  belongs to its plugin, resource and query (sort, direction, filter,
+  `parent` and `q`): used with another, it answers 400 `bad_cursor`, never
+  items in the wrong order, and so does a token from a build before sorts
+  and filters. Filters that select the same items share their tokens: the
+  values of an `enum` or `tags` condition count sorted and once each, so
+  `{"status": ["open", "draft"]}` pages with the tokens of
+  `{"status": ["draft", "open", "open"]}`.
 
 A plugin's status carries `id`, `name`, `version`, `host`, `builtin`,
-`enabled`, `state`, `hosts`, `secrets` (keys only), `settings` (fields) and
-`resources` (each with `item_count`, `last_run_at`, `last_ok_at`,
-`next_due_at`, `last_error`, `syncing`). `state` is an object with a `kind`:
-`disabled`, `ready`, `needs_auth` (names the missing secrets), `needs_settings`
-(a required setting is missing or invalid), `needs_setup` (a tool is missing or
-too old), `failed`, or `load_failed`. Messages in states and errors are
-cleaned of control characters and cut to 1 KiB.
+`enabled`, `state`, `hosts`, `secrets` (keys only), `settings` (fields),
+`resources`, `icon`, `tools` (as `GET /v1/tools` gives them), `views` (those
+it declares, each sort filled in) and `not_honoured` (what loaded but is not
+honoured, a sentence each: words the daemon does not know, then icon files
+it refused). Each resource has `kind`, `label`, `item_count`, `last_run_at`,
+`last_ok_at`, `next_due_at`, `last_error`, `syncing`, `shape` and `fields`
+(each with `key`, `label`, `type`, `role`, `sortable`, `filterable`, `values`,
+`to` and `parent`); a shape, role or category the daemon does not know is
+left out there. `state` is an object with a `kind`: `disabled`, `ready`,
+`needs_auth` (names the missing secrets), `needs_settings` (a required
+setting is missing or invalid), `needs_setup` (a command is missing or too
+old), `failed`, or `load_failed`. Messages in states and errors are cleaned
+of control characters and cut to 1 KiB.
 
 Error codes: `unauthorized` (401, missing or wrong token);
-`plugin_not_found`, `resource_not_found`, `tool_not_found` (404);
-`invalid_settings` (400, settings the manifest refuses), `bad_cursor` (400,
-malformed `after`), `payload_too_large` (settings body over the limit),
-`no_installer` (400, the tool has no mise package); `not_allowed` (403,
-installing the tool of an installed plugin); `plugin_disabled` (409, a sync
-of a disabled plugin, including one whose stored state could not be read),
-`sync_in_progress` (409, that resource is syncing
-now), `plugin_not_ready` (409, a sync of an enabled plugin that cannot run
-now: settings missing or invalid, `failed`, `load_failed`, or tools that need
-approval; the message says why), `install_in_progress` (409),
-`mise_missing` (409); `install_failed` (502, mise failed or timed out);
-`tool_failed` (502, a command-line tool the daemon ran for a built-in plugin
-failed; a fixed sentence with an exit status at most); `internal` (500).
+`plugin_not_found`, `resource_not_found`, `command_not_found`,
+`tool_not_found` (a tool the plugin does not declare), `icon_not_found` (what
+the route would serve is a catalog name or no icon: for the plugin's route
+also a file that was refused; a tool whose own file was refused serves its
+plugin's file, see [icons](#icons))
+(404); `invalid_settings` (400, settings the manifest refuses), `bad_cursor`
+(400, an `after` that is malformed or belongs to another query),
+`invalid_sort` (400, a sort that is not `title`, `updated_at` or a sortable
+field, with a way other than `asc` or `desc`, or over 128 bytes),
+`invalid_filter` (400, a filter that is not JSON, over 4096 bytes, or not
+in the grammar for the resource's fields; a `parent` on a resource without a
+parent field, or over 4096 bytes; a `values` field that is not a filterable
+`text`, `enum`, `tags`, `link` or `ref` field), `invalid` (400, a `q` over 256
+characters), `bad_request` (400, a query string that cannot be read, such as
+`limit=x`, or a values request without `field`), `payload_too_large`
+(settings body over the limit), `no_installer` (400, the command has no mise
+package); `not_allowed` (403, installing the command of an installed
+plugin); `plugin_disabled` (409, a sync of a disabled plugin, including one
+whose stored state could not be read), `sync_in_progress` (409, that
+resource is syncing now), `plugin_not_ready` (409, a sync of an enabled
+plugin that cannot run now: settings missing or invalid, `failed`,
+`load_failed`, or commands that need approval; the message says why),
+`install_in_progress` (409), `mise_missing` (409); `install_failed` (502,
+mise failed or timed out); `command_failed` (502, a command-line program the
+daemon ran for a built-in plugin failed; a fixed sentence with an exit status
+at most); `internal` (500; also a listing that the daemon's own checks
+allowed and its store refused, which is a fault of the daemon, logged as
+one, and never of the request).
 
-Events on `/v1/events` include `plugin_updated` (a status changed) and
-`resource_synced` (a run stored items: plugin, resource, counts).
+Events on `/v1/events` include `plugin_updated` (a plugin's state, counts or
+syncs changed) and `resource_synced` (a run stored items: plugin, resource,
+counts). The status inside `plugin_updated` leaves out what the plugin
+declares, which does not change while the daemon runs: each resource's
+`shape` and `fields`, and the plugin's `tools`, `views` and `not_honoured`.
+A client reads those from `GET /v1/plugins/{id}` (or `GET /v1/tools`) and
+takes state, counts and errors from the events.
 
 ## The GitHub plugin
 
-`plugins/github` reads, and never writes, three resources for the repositories
-the user lists:
+`plugins/github` reads, and never writes, four resources for the
+repositories the user lists. A repository's id, and the `repository` value
+of every record under it, is `github.com/<owner>/<name>` in lower case
+(`github.com/octo/alpha`); every record but a repository is its child, by a
+parent `ref` named `repository`.
 
-| Resource | Interval | Items |
+| Resource | Interval | Shape | Items |
+| --- | --- | --- | --- |
+| `repository` | 1 hour | `repository` | One per repository, titled with its name as written in settings. Fields: `repository` (its id; role `repository`), `description` (cut to 2 KiB), `private` and `archived` (bool, filterable), `default_branch` (text), `open_issues` and `stars` (number, sortable), `pushed_at` (datetime, sortable). A complete listing. |
+| `branch` | 10 minutes | `branch` | Every branch of each repository, titled with its name. Id `<repository id>@<branch name>`; `url` is the branch's page; `version` is its commit; no `updated_at`. Fields: `repository` (the parent), `branch` (role `branch`), `protected` (bool, filterable), `commit`. A complete listing, so a branch deleted on GitHub goes at the next one. A branch without a name, or with one over 1 KiB, is skipped. |
+| `issue` | 5 minutes | `ticket` | Issues (pull requests that the issues endpoint also lists are skipped). Id `<repository id>#<number>`; `version` is `updated_at`. Fields: `repository` (the parent), `number` (sortable), `reference` (`#<number>`; role `reference`), `status` (below), `author` (text, filterable), `assignees` and `labels` (tags, filterable), `comments` (sortable), `body` (role `body`, cut to 16 KiB on a character boundary), `created_at` (sortable), `closed_at`. |
+| `pull_request` | 5 minutes | `change` | Pull requests. Id `<repository id>#<number>`; `version` is `updated_at`. Fields: `repository`, `number`, `reference`, `status`, `author`, `assignees` and `labels` as for an issue; `reviewers` (the requested ones; tags, filterable); `branch` and `base_branch` (the head and base branch names; roles `branch` and `base_branch`); `created_at` (sortable), `closed_at`, `merged_at`. |
+
+Every value is made to fit its declared type: at most 50 labels, assignees
+or reviewers, each cut to 128 characters, and a value GitHub leaves out or
+gives in another form is left out, so one record never stops a listing.
+
+The `status` of an issue or a pull request:
+
+| Resource | Value | Tone | Category | When |
+| --- | --- | --- | --- | --- |
+| `issue` | `open` | `ok` | `todo` | The issue is open. |
+| `issue` | `completed` | `neutral` | `done` | Closed as completed, with no reason, or with a reason the plugin does not know. |
+| `issue` | `not_planned` | `neutral` | `dropped` | Closed as not planned. |
+| `issue` | `duplicate` | `neutral` | `dropped` | Closed as a duplicate. |
+| `pull_request` | `draft` | `neutral` | `doing` | Open, as a draft. |
+| `pull_request` | `open` | `ok` | `doing` | Open. |
+| `pull_request` | `merged` | `info` | `done` | GitHub gives it a merge time. |
+| `pull_request` | `closed` | `neutral` | `dropped` | Closed without a merge. |
+
+Its icon is the catalog name `github`, and it has three tools. None of its
+views declares a sort, so each opens newest update first (branches have no
+update time, so they list by id).
+
+| Tool | Icon | Opens |
 | --- | --- | --- |
-| `repository` | 1 hour | One item per repository: description, private and archived flags, default branch, open-issue and star counts, push time. A complete listing: the `repository` item of a repository removed from settings is deleted (its issues and pull requests are not; see below). |
-| `issue` | 5 minutes | Issues (pull requests that the issues endpoint also lists are skipped). Id `owner/name#number`; `version` is `updated_at`; fields include state, author, labels, assignees, comment count. Bodies are not stored. |
-| `pull_request` | 5 minutes | Pull requests with state, draft and merged flags, author, labels, requested reviewers, head and base branch names. |
+| `github:pulls` (Pull requests) | `git-pull-request` | The view `pulls` of `pull_request`: columns `reference`, `title`, `status`, `author`, `branch`, `updated_at`; filters `status`, `author`, `labels`, `repository`; preset `status` open or draft. |
+| `github:issues` (Issues) | `circle-dot` | The view `issues` of `issue`: columns `reference`, `title`, `status`, `author`, `labels`, `comments`, `updated_at`; filters `status`, `author`, `assignees`, `labels`, `repository`; preset `status` open. |
+| `github:repos` (Repositories) | `git-branch` | The view `repos` of `repository`: columns `title`, `default_branch`, `open_issues`, `stars`, `pushed_at`; filters `private`, `archived`; each row expands to its branches (`title`, `protected`, `commit`). |
 
 Details that matter when something looks off:
 
 - Setting `repositories` is a list of `owner/name`; names are checked, case
   folded for duplicates, sorted, and at most **50 repositories** are accepted.
-- **A repository removed from `repositories` keeps its issues and pull
-  requests.** They are listed by update time, never as a complete snapshot,
-  so nothing deletes them, and the host cannot yet delete items by
-  repository. They stay stored until a host-side delete-by-scope exists.
+- **A repository removed from `repositories` goes with everything under
+  it.** The next complete `repository` listing no longer sees it, so its
+  record is deleted, and with it, by the
+  [parent rule](#typed-fields-roles-and-shapes), its branches, issues and
+  pull requests. (Issues and pull requests are listed by update time, never
+  as a complete snapshot, so nothing else deletes them.) A known limit:
+  their resources' cursors keep each repository's mark, and removing the
+  records does not reset them. So if a repository is removed and added
+  again before the issue and the pull-request listings have each stored a
+  page under the shorter list, its old marks still hold, only its issues
+  and pull requests updated since then come back, and nothing reports it.
+- **Upgrading from a build before typed fields.** That build stored
+  records under other ids (`octo/alpha`, `octo/alpha#7`). At the first start
+  of the new build every resource's declaration has changed, so each is
+  listed again from the start, and the old records are listed beside the new
+  ones until the first complete repository listing after the upgrade: it
+  removes the old repository records, and their issues and pull requests
+  with them. The records of a repository that was removed from settings
+  before the upgrade have no repository record left to go with: they stay
+  until the plugin's stored data is reset, which no route does yet.
 - Issues and pull requests are listed **newest update first**
-  (`sort=updated&direction=desc`), bounded by `since` after the first run. A
-  change that lands while a listing is being read can then only repeat an item
-  at a page boundary, never skip one. Each repository's `since` mark is
-  committed only when its listing has been read to the end.
+  (`sort=updated&direction=desc`), and after a repository's first listing
+  only back to its mark, the newest update time the last one read. Issues
+  are asked for with `since` set to the mark. The pull requests endpoint
+  takes no `since`: pull requests are read until the first one updated
+  strictly before the mark (one updated in the mark's own second is read
+  again), and the listing stops there. A change that lands while a listing
+  is being read can then only repeat an item at a page boundary, never skip
+  one. Each repository's mark is committed only when its listing has been
+  read to the end.
 - Next pages are followed from the `Link` header only when they are on
   `api.github.com`. A `rel="next"` link anywhere else is an **error**, not a
   quiet stop: stopping would commit a mark over pages that were never read.
-- Status mapping: 401 is `needs_auth`; 403 or 429 with `Retry-After` or
+- HTTP status mapping: 401 is `needs_auth`; 403 or 429 with `Retry-After` or
   `X-RateLimit-Remaining: 0` is a rate limit, waiting until the reset time
   (kept between one minute and one hour); 404 and a moved repository are
   settings errors naming the repository.
@@ -477,8 +974,8 @@ Details that matter when something looks off:
   `SMITHAGENTS_SECRET_GITHUB__TOKEN`, the daemon runs `gh auth token` for the
   token. `gh` is used for sign-in only; the plugin makes no call through it. If
   `gh` is not installed the plugin shows `needs_setup` with the install hints,
-  and `POST /v1/plugins/github/tools/gh/install` installs it with mise on request. To
-  keep the token out of the `gh` store, use `secrets.toml` as shown in
+  and `POST /v1/plugins/github/commands/gh/install` installs it with mise on
+  request. To keep the token out of the `gh` store, use `secrets.toml` as shown in
   [secrets](#secrets) or the environment variable instead.
 - On a fresh home with no `repositories` setting, `github` is listed as a
   built-in and enabled, with state `needs_settings`. Nothing runs and nothing is
@@ -490,7 +987,7 @@ Details that matter when something looks off:
 [`docs/feedback.md`](feedback.md)). Its manifest is embedded in the daemon
 binary (host mode `in-process`); it is listed with `builtin: true`, starts
 enabled, and no plugin directory can take its id. It syncs nothing: it has no
-resources, hosts, secrets or settings, only two tools:
+resources, hosts, secrets or settings, only two commands:
 
 ```toml
 id = "feedback"
@@ -499,19 +996,19 @@ version = "0.1.0"
 contract = 1
 host = "in-process"
 
-[[tools]]
+[[commands]]
 name = "gh"
 label = "GitHub CLI"
 install_url = "https://cli.github.com"
 install = { mise = "gh", brew = "gh" }
 
-[[tools]]
+[[commands]]
 name = "agent-browser"
 label = "agent-browser"
 install = { mise = "npm:agent-browser" }
 ```
 
-- **`gh`** is the only tool the daemon runs for it: `gh auth status
+- **`gh`** is the only command the daemon runs for it: `gh auth status
   --hostname=github.com` (signed in?), `gh repo view` (is the repository
   public?), `gh label list`, `gh issue list` and `gh issue create` for "A
   GitHub issue", and `gh pr list` and `gh pr create --draft` for "Open pull
@@ -524,12 +1021,12 @@ install = { mise = "npm:agent-browser" }
   (`--author=@me`).
 - **`agent-browser`** is only looked up: "Demo video" is offered while it is
   installed, and the idea intent's agent runs it.
-- **State.** `ready`, or `needs_setup` naming a missing tool. This is advice
-  (see [a plugin without resources](#command-line-tools)): capture, files and
-  the intent path work without either tool, and only the choices that need
-  one are unavailable. `POST /v1/plugins/feedback/tools/gh/install` and
-  `.../tools/agent-browser/install` install them with mise.
-- **Turned off** (`POST /v1/plugins/feedback/disable`), both tools are
+- **State.** `ready`, or `needs_setup` naming a missing command. This is advice
+  (see [a plugin without resources](#commands)): capture, files and
+  the intent path work without either command, and only the choices that need
+  one are unavailable. `POST /v1/plugins/feedback/commands/gh/install` and
+  `.../commands/agent-browser/install` install them with mise.
+- **Turned off** (`POST /v1/plugins/feedback/disable`), both commands are
   refused; the app says "The feedback plugin is turned off or not running."
   and the intent path still works.
 - **What it pushes.** Nothing, except for an issue submission (`send_as:
@@ -607,8 +1104,8 @@ message is a fixed sentence, never something git or `gh` printed):
   that its folder is still a git repository.": its folder is gone or no
   longer a git repository; whatever the submission is sent as),
   `default_branch_missing`, `git_identity_missing`, `no_free_name`,
-  `name_taken`, `folder_blocked`, `branch_blocked`, `tool_missing` (Demo video
-  without `agent-browser`); for an issue `no_github_remote`, `gh_not_ready`,
+  `name_taken`, `folder_blocked`, `branch_blocked`, `command_missing` (Demo
+  video without `agent-browser`); for an issue `no_github_remote`, `gh_not_ready`,
   `unpushed_commits` and `public_not_acknowledged`; for a plain intent to a
   repository whose `origin` is on GitHub `public_not_acknowledged`; for an
   idea package to one, `unpushed_commits` once the repository has been
@@ -717,6 +1214,9 @@ Details:
   whatever the source `plugin.toml` says, and checks the result with the
   manifest parser. That is why `plugins/github/plugin.toml` names the macOS
   file: it is the source form, and the packed form says what is on disk.
+- The icon files a manifest names are copied from the plugin's crate
+  directory to the same path beside the entry file, with the entry file's
+  mode. A named file that does not exist fails the pack.
 - Files are replaced atomically (a daemon reading the directory sees the old
   file or the new, never a part) and given explicit modes: manifest and wasm
   files `0644`, libraries `0755`. They are never group- or world-writable,
@@ -760,6 +1260,13 @@ curl -s -X PUT -H "Authorization: Bearer $token" -H 'Content-Type: application/j
   -d '{"repositories": ["owner/name"]}' "http://127.0.0.1:$port/v1/plugins/github/settings"
 curl -s -H "Authorization: Bearer $token" \
   "http://127.0.0.1:$port/v1/plugins/github/resources/issue/items?limit=5" | jq '.items[].title'
+
+# The tools, then open issues labelled "bug", most commented first.
+curl -s -H "Authorization: Bearer $token" "http://127.0.0.1:$port/v1/tools" | jq '.[].id'
+curl -s -G -H "Authorization: Bearer $token" \
+  --data-urlencode 'filter={"status": ["open"], "labels": ["bug"]}' \
+  --data-urlencode 'sort=comments:desc' \
+  "http://127.0.0.1:$port/v1/plugins/github/resources/issue/items" | jq '.items[].title'
 ```
 
 Treat the token like a password: it grants full control of the local daemon.
@@ -786,6 +1293,23 @@ Do not paste it into a bug report; it is not in the daemon's log by design.
 | Wasm component file | 64 MiB |
 | Log lines per call | 100, then one warning; the rest are dropped |
 | One log line | 2 KiB |
+| Tools per plugin | 16 |
+| Views per plugin; columns of a view or of its children; columns of a default view | 32; 16; 8 |
+| Fields per resource; of them sortable; of them filterable (the implied ones included) | 64; 8; 8 |
+| Values of an enum field; one value or label | 64; 128 characters |
+| A `tags` value | 50 tags, each at most 128 characters |
+| A `ref` value | 1 to 4096 bytes |
+| An indexed `text`, `enum` or `link` value | 1024 bytes; a longer one is stored but reads as no value in sorts and filters |
+| Icon file | 32 KiB, elements nested at most 64 deep |
+| Icon file path; catalog icon name | 128 bytes, 1 to 3 parts of at most 64 bytes; 64 bytes |
+| Conditions of a filter | 8 |
+| A view's `where`, as compact JSON | 4096 bytes |
+| An `enum` or `tags` condition | 50 values, each at most 128 characters |
+| A `contains` condition; a `ref` condition | 256 characters; 4096 bytes |
+| A span (`older_than`, `newer_than`) | `1m` to `9999w` |
+| Listing request: `sort`; `filter`; `parent`; `q`; `limit` | 128 bytes; 4096 bytes; 4096 bytes; 256 characters; 1 to 200 (default 50) |
+| Values of a field (`.../values`) | 200 |
+| GitHub: issue `body`; repository `description`; its other text fields | 16 KiB; 2 KiB; 1 KiB |
 | Feedback: attachments per submission | 10 |
 | Feedback: one image (a screenshot and its annotated picture each count as one) | 10 MiB |
 | Feedback: one video | 50 MiB |
@@ -802,28 +1326,39 @@ The feedback sentences print sizes as "MB" (`10 MB`, `100 MB`); they are
 binary megabytes, as in this table.
 
 A page over a limit, with a duplicate id, an empty id, `fields` that is not an
-object, or a bad `url` is refused as a whole and the run fails.
+object, a bad `url`, or a value that does not fit its declared field is
+refused as a whole and the run fails.
 
 ## Not built yet
 
 Be aware before relying on these; they do not exist today.
 
-- Views for plugin data and a settings or sign-in screen in the app. Today a
-  plugin is configured, and a built-in plugin's tools are installed, through
-  the API (or `curl`) and `secrets.toml`; the manifest has no `views`.
-- Writes: proposals, approval, conflict detection and audit. During a sync a
-  plugin can only read, and `POST` and friends are refused.
+- The app's side of plugin data: plugin tools on the icon rail, the table
+  view with its sorting, filter chips and children, icons drawn from the
+  catalog at run time, and a settings or sign-in screen. The daemon declares
+  and serves tools, views, icons and records; the app shows none of them
+  yet. Today a plugin is configured, and a built-in plugin's commands are
+  installed, through the API (or `curl`) and `secrets.toml`.
+- Actions: a plugin's writes, with proposals, approval, conflict detection
+  and audit, and the host's own actions on records of a shape. During a sync
+  a plugin can only read, and `POST` and friends are refused.
+- Command-bound resources (`host = "command"`): records listed by running a
+  command rather than by the plugin's code.
+- Monitors and alerts over a filter, and records of one shape across every
+  plugin (`GET /v1/records?shape=`).
+- The Workspace's overrides of the vocabulary (a field, a role or a
+  category that the manifest does not give), and links from records to
+  agents and intents.
+- Prompt-based operations: a prompt sent to a new agent from records or an
+  alert.
+- Resetting a plugin's stored records: no route clears them.
 - The Keeper as a secrets source (only `secrets.toml`, the environment and
-  `from_tool` exist).
-- Action prompts.
+  `from_command` exist).
 - A log tail or streaming resource kind.
 - The `process` host mode.
 - Signing: built-in libraries are not signed or notarized with our Team ID,
   and wasm plugins carry no publisher signature.
 - A marketplace and its permission prompt.
-- Approval of a third-party plugin's command-line tools: an installed plugin
-  that declares `[[tools]]` stays in `needs_setup`.
+- Approval of a third-party plugin's command-line programs: an installed
+  plugin that declares `[[commands]]` stays in `needs_setup`.
 - GitHub Enterprise hosts and webhook-driven freshness.
-- Deleting by scope: the issues and pull requests of a repository removed
-  from GitHub's settings stay stored until the host can delete a scope of
-  items.

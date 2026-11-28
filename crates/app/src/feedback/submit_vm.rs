@@ -10,8 +10,8 @@ use std::borrow::Cow;
 use smithagents_client::{ClientError, FeedbackFile};
 use smithagents_core::agent::Repo;
 use smithagents_core::feedback::{
-    AttachmentKind as WireKind, FeedbackAttachment, FeedbackKind, FeedbackOutcome, FeedbackTarget,
-    IdeaOptions, SendAs, ToolReadiness,
+    AttachmentKind as WireKind, CommandReadiness, FeedbackAttachment, FeedbackKind,
+    FeedbackOutcome, FeedbackTarget, IdeaOptions, SendAs,
 };
 use smithagents_core::ids::RepoId;
 
@@ -56,10 +56,11 @@ pub const KINDS: [FeedbackKind; 3] = [
 /// `FeedbackService::github_of` (`origin_unreadable`: git cannot read the
 /// repository, its folder gone or no longer a git repository; asked by
 /// `FeedbackService::precheck`, also through `require_github`),
-/// `FeedbackService::require_tool` (`tool_missing`, also an idea package's
-/// demo video without `agent-browser`), `FeedbackService::check_publication`
-/// (which runs before a commit is made or one left by a stopped daemon is
-/// taken up, so nothing is recorded under the id when it refuses):
+/// `FeedbackService::require_command` (`command_missing`, also an idea
+/// package's demo video without `agent-browser`),
+/// `FeedbackService::check_publication` (which runs before a commit is made or
+/// one left by a stopped daemon is taken up, so nothing is recorded under the
+/// id when it refuses):
 /// `unpushed_commits` from `repo::require_published_default_branch` (for an
 /// issue: the default branch has commits `origin` has not got, or nothing
 /// was ever fetched; for an idea package to a GitHub repository: the same,
@@ -80,7 +81,7 @@ pub const NOTHING_MADE_CODES: [&str; 15] = [
     "no_github_remote",
     "gh_not_ready",
     "origin_unreadable",
-    TOOL_MISSING,
+    COMMAND_MISSING,
     "default_branch_missing",
     "git_identity_missing",
     "no_free_name",
@@ -96,9 +97,9 @@ pub const NOTHING_MADE_CODES: [&str; 15] = [
 /// app asks ([`maybe_public_warning`]) and sends again with it.
 pub const PUBLIC_NOT_ACKNOWLEDGED: &str = "public_not_acknowledged";
 
-/// The daemon's code when a tool the submission needs is not ready: only
+/// The daemon's code when a command the submission needs is not ready: only
 /// `agent-browser`, for an idea package's demo video.
-pub const TOOL_MISSING: &str = "tool_missing";
+pub const COMMAND_MISSING: &str = "command_missing";
 
 /// The daemon's code when the submission's repository is a plain folder
 /// (`FeedbackService::submit`'s `refuse_plain`, before anything runs). For a
@@ -167,7 +168,7 @@ pub fn first_send_failure(error: &LinkError) -> SendFailure {
 
 /// How many characters of a daemon's message a line shows.
 const MESSAGE_CHARS: usize = 300;
-/// How many characters of the daemon's reason for a tool a line shows.
+/// How many characters of the daemon's reason for a command a line shows.
 const REASON_CHARS: usize = 120;
 /// The daemon's reason when `gh auth status` failed, and when `gh` is not
 /// installed.
@@ -219,7 +220,7 @@ fn bounded_to(text: &str, chars: usize) -> String {
 /// the feedback plugin off, or any other reason in the daemon's words.
 pub fn issue_reason(
     target: Option<&FeedbackTarget>,
-    gh: &ToolReadiness,
+    gh: &CommandReadiness,
 ) -> Option<Cow<'static, str>> {
     if !target.is_some_and(|target| target.has_github_remote) {
         return Some(NO_REMOTE_REASON.into());
@@ -391,7 +392,7 @@ fn feedback_code_text(code: &str) -> Option<&'static str> {
         "submission_not_found" => NOTHING_CREATED_TEXT,
         "issue_unconfirmed" => ISSUE_UNCONFIRMED_TEXT,
         "repo_not_found" => REPO_GONE_TEXT,
-        TOOL_MISSING => DEMO_MISSING_REASON,
+        COMMAND_MISSING => DEMO_MISSING_REASON,
         NEEDS_SOURCE_CONTROL => NEEDS_SOURCE_CONTROL_TEXT,
         _ => return None,
     })

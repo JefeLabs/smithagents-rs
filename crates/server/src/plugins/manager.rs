@@ -3,12 +3,12 @@
 //!
 //! - [`schedule`]: one task wakes at the earliest due time and starts runs, at
 //!   most one per plugin; a semaphore keeps `max_concurrent` calls at once.
-//! - [`run`]: one run of one resource: settings, tools and secrets checks,
+//! - [`run`]: one run of one resource: settings, commands and secrets checks,
 //!   pages, outcome.
 //! - [`status`]: the [`PluginStatus`] the API and events carry.
-//! - [`tools`]: the command-line tools a built-in plugin depends on: checks
-//!   before runs (and, for a plugin without resources, when its status is
-//!   read), installs on request, secrets a tool prints, and runs for the
+//! - [`commands`]: the command-line programs a built-in plugin depends on:
+//!   checks before runs (and, for a plugin without resources, when its status
+//!   is read), installs on request, secrets a command prints, and runs for the
 //!   daemon's own code.
 //!
 //! Scheduling uses tokio's clock; the times it stores come from a wall clock,
@@ -17,10 +17,10 @@
 //! call would leave a stuck thread behind a plugin that looks healthy.
 //! Disabling, new settings and shutdown take effect between pages.
 
+mod commands;
 mod run;
 mod schedule;
 mod status;
-mod tools;
 
 pub(crate) use status::{clean_message, clean_text};
 
@@ -32,19 +32,24 @@ use std::time::Duration;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::Value;
 use smithagents_core::event::EventKind;
-use smithagents_core::plugin::{ItemsPage, MissingTool, PluginStatus};
-use smithagents_plugin_host::{
-    HostServices, HttpPolicy, InstallError, PluginRuntime, SecretSource, ServicesError, ToolFinder,
-    ToolRun, ToolRunError, ToolState,
+use smithagents_core::plugin::{
+    Catalog, CatalogPlugin, ItemsPage, MissingCommand, PluginStatus, ToolInfo,
 };
-use smithagents_plugin_protocol::Manifest;
+use smithagents_plugin_host::{
+    CommandFinder, CommandRun, CommandRunError, CommandState, HostServices, HttpPolicy,
+    InstallError, PluginRuntime, SecretSource, ServicesError,
+};
+use smithagents_plugin_protocol::{
+    FieldType, Filter, FilterError, IconDecl, Manifest, ResourceDecl, SortDecl, SortDir, ToolDecl,
+    BUILT_IN_FIELDS, FILTER_GRAMMAR,
+};
 use tokio::sync::{watch, Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use super::{settings, Origin};
+use super::{settings, LoadedIcon, Origin};
 use crate::events::EventBus;
-use crate::store::{PluginConfig, Store, StoreError, SyncState};
+use crate::store::{ItemsQuery, PluginConfig, Store, StoreError, SyncState};
 
 /// How long `shutdown` waits for runs in flight.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
@@ -53,6 +58,12 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const MAX_DELAY: Duration = Duration::from_secs(u32::MAX as u64);
 /// The load failure of a plugin whose rows the store could not read at start.
 pub(super) const UNREADABLE_STATE: &str = "this plugin's stored state could not be read";
+/// The most values [`PluginManager::values`] gives.
+const MAX_VALUES: u32 = 200;
+/// What a listing's `parent` is called in a refusal of it.
+const PARENT: &str = "parent";
+/// The members of every item a listing sorts by without a declaration.
+const BUILT_IN_SORTS: [&str; 2] = ["title", "updated_at"];
 
 #[derive(Debug, Clone)]
 pub struct ManagerConfig {
@@ -64,8 +75,8 @@ pub struct ManagerConfig {
     pub backoff_min: Duration,
     pub backoff_max: Duration,
     pub http: HttpPolicy,
-    /// Where built-in plugins' command-line tools are looked for.
-    pub tools: ToolFinder,
+    /// Where built-in plugins' command-line programs are looked for.
+    pub commands: CommandFinder,
 }
 
 impl Default for ManagerConfig {
@@ -76,7 +87,7 @@ impl Default for ManagerConfig {
             backoff_min: Duration::from_secs(30),
             backoff_max: Duration::from_secs(30 * 60),
             http: HttpPolicy::default(),
-            tools: ToolFinder::default(),
+            commands: CommandFinder::default(),
         }
     }
 }
@@ -86,6 +97,11 @@ pub struct LoadedPlugin {
     pub manifest: Manifest,
     pub origin: Origin,
     pub runtime: Result<Arc<dyn PluginRuntime>, String>,
+    /// The icon files that loaded ([`Discovered::icons`](super::Discovered::icons)).
+    pub icons: Vec<LoadedIcon>,
+    /// What loaded but is not honoured, such as an icon file that was
+    /// refused ([`Discovered::notes`](super::Discovered::notes)).
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -101,23 +117,57 @@ pub enum ManagerError {
     Busy,
     #[error("invalid settings: {0}")]
     InvalidSettings(String),
-    /// Only a built-in plugin's tools are installed, checked on request or
+    /// Only a built-in plugin's commands are installed, checked on request or
     /// run.
-    #[error("the daemon does not install, check or run an installed plugin's tools")]
+    #[error("the daemon does not install, check or run an installed plugin's commands")]
     NotAllowed,
+    #[error("the plugin declares no such command")]
+    UnknownCommand,
+    /// A rail tool the plugin does not declare.
     #[error("the plugin declares no such tool")]
     UnknownTool,
+    /// The icon asked for is a catalog name, is absent, or is a file that
+    /// was refused when the plugin loaded.
+    #[error("this icon is not a file")]
+    NoIconFile,
     /// Another install runs: one at a time in the whole daemon.
-    #[error("a command-line tool is being installed now")]
+    #[error("a command-line program is being installed now")]
     InstallInProgress,
     #[error(transparent)]
     Install(InstallError),
-    /// A declared tool ran and did not answer; see
-    /// [`PluginManager::run_tool`]. Carries nothing the tool printed.
+    /// A declared command ran and did not answer; see
+    /// [`PluginManager::run_command`]. Carries nothing the command printed.
     #[error(transparent)]
-    Tool(ToolRunError),
+    Command(CommandRunError),
+    /// A listing's sort is not `title`, `updated_at` or a sortable field of
+    /// the resource, or its way is neither `asc` nor `desc`.
+    #[error("cannot sort by {0}")]
+    InvalidSort(String),
+    /// A listing's filter or parent, or a field whose values are asked for,
+    /// that the resource's declared fields do not allow.
+    #[error(transparent)]
+    InvalidFilter(FilterError),
     #[error(transparent)]
     Store(#[from] StoreError),
+}
+
+/// What a caller asks of a listing, as text from a request.
+#[derive(Debug, Default, Clone)]
+pub struct ItemsRequest {
+    /// Clamped to 1 to 200.
+    pub limit: u32,
+    /// The `next` token of an earlier page of the same query.
+    pub after: Option<String>,
+    /// Text the title holds, ignoring case. Empty is no search.
+    pub q: Option<String>,
+    /// `field` (ascending), `field:asc` or `field:desc`, where `field` is
+    /// `title`, `updated_at` or a sortable field. `None` is
+    /// [`SortDecl::default`], as for a view that declares no sort.
+    pub sort: Option<String>,
+    /// An object of field key to condition, as [`Filter::parse`] reads it.
+    pub filter: Option<Value>,
+    /// A record id: only the records whose parent field names it.
+    pub parent: Option<String>,
 }
 
 /// Where the manager reads the time it stores and publishes.
@@ -145,8 +195,8 @@ struct Inner {
     wake: Arc<Notify>,
     /// Runs started and not yet ended.
     active: watch::Sender<usize>,
-    tools: ToolFinder,
-    /// An install runs; see [`tools::install`].
+    commands: CommandFinder,
+    /// An install runs; see [`commands::install`].
     installing: AtomicBool,
     next_token: AtomicU64,
     stopping: AtomicBool,
@@ -166,15 +216,20 @@ struct Managed {
     manifest: Manifest,
     origin: Origin,
     loaded: Result<Loaded, String>,
+    /// The icon files that loaded ([`LoadedPlugin::icons`]).
+    icons: Vec<LoadedIcon>,
+    /// What loaded but is not honoured: the manifest's notes, then the load
+    /// notes, each through [`clean_message`].
+    not_honoured: Vec<String>,
     /// Its stored configuration or sync state could not be read at start.
     /// While set it shows as `LoadFailed`, never runs, and nothing writes
     /// its rows; enabling it or giving it settings replaces them with fresh
     /// ones ([`Inner::repair`]) and clears this.
     unreadable_state: AtomicBool,
-    /// An installed plugin that declares command-line tools: running a
+    /// An installed plugin that declares command-line programs: running a
     /// program a third-party manifest names needs an approval that does not
     /// exist yet, so it never runs.
-    unapproved_tools: bool,
+    unapproved_commands: bool,
     live: Mutex<Live>,
     /// Serialises writes of the plugin's configuration.
     config_writes: tokio::sync::Mutex<()>,
@@ -186,6 +241,14 @@ struct Managed {
 struct Loaded {
     runtime: Arc<dyn PluginRuntime>,
     services: Arc<HostServices>,
+}
+
+/// An icon a plugin or a tool shows; see [`Managed::shown_icon`].
+enum ShownIcon<'a> {
+    /// A name from the app's catalog.
+    Name(&'a str),
+    /// A file that loaded.
+    File(&'a LoadedIcon),
 }
 
 /// The parts of a plugin that change. Never held across an `.await`.
@@ -202,8 +265,9 @@ struct Live {
     running: Option<Running>,
     /// In manifest order.
     resources: Vec<ResourceLive>,
-    /// The last check of the plugin's tools; see [`tools::missing_tools`].
-    tool_checks: tools::ToolChecks,
+    /// The last check of the plugin's commands; see
+    /// [`commands::missing_commands`].
+    command_checks: commands::CommandChecks,
 }
 
 /// What stops a plugin from syncing on schedule.
@@ -216,10 +280,10 @@ enum Problem {
     /// Until the settings change or it is enabled again; `sync_now` is
     /// refused meanwhile.
     NeedsSettings { message: String },
-    /// A tool is missing or too old. Until the settings change, it is
-    /// enabled again, `sync_now`, or a tool is installed.
+    /// A command is missing or too old. Until the settings change, it is
+    /// enabled again, `sync_now`, or a command is installed.
     NeedsSetup {
-        tools: Vec<MissingTool>,
+        commands: Vec<MissingCommand>,
         message: String,
     },
     /// Until the daemon restarts: a native call is stuck or crashed.
@@ -250,16 +314,46 @@ impl Managed {
 
     /// Loaded, and allowed to run.
     fn can_run(&self) -> bool {
-        self.loaded.is_ok() && !self.unapproved_tools && !self.is_unreadable()
-    }
-
-    fn has_resource(&self, kind: &str) -> bool {
-        self.manifest.resources.iter().any(|r| r.kind == kind)
+        self.loaded.is_ok() && !self.unapproved_commands && !self.is_unreadable()
     }
 
     /// Its stored state could not be read and has not been replaced yet.
     fn is_unreadable(&self) -> bool {
         self.unreadable_state.load(Ordering::SeqCst)
+    }
+
+    /// The icon the plugin shows (`tool` `None`), or its tool `tool`: the
+    /// tool's own, else, when the tool names none or its file was refused,
+    /// the plugin's. `None` is no icon (the app draws its generic one). The
+    /// one rule for both the icon a status names and the file a route
+    /// serves, so that the two always agree.
+    fn shown_icon<'a>(&'a self, tool: Option<&'a ToolDecl>) -> Option<ShownIcon<'a>> {
+        let own = || self.declared_icon(self.manifest.icon.as_ref(), None);
+        match tool {
+            None => own(),
+            Some(t) => self
+                .declared_icon(t.icon.as_ref(), Some(&t.id))
+                .or_else(own),
+        }
+    }
+
+    /// What `decl` shows as the icon of `owner` (a tool's id, or `None` for
+    /// the plugin): a catalog name, or the file if it loaded. A file that
+    /// was refused, and a form this build does not know, show nothing.
+    fn declared_icon<'a>(
+        &'a self,
+        decl: Option<&'a IconDecl>,
+        owner: Option<&str>,
+    ) -> Option<ShownIcon<'a>> {
+        match decl? {
+            IconDecl::Name(name) => Some(ShownIcon::Name(name)),
+            IconDecl::File { .. } => self
+                .icons
+                .iter()
+                .find(|icon| icon.tool.as_deref() == owner)
+                .map(ShownIcon::File),
+            _ => None,
+        }
     }
 
     /// Clears `running` if run `token` still holds it.
@@ -308,14 +402,14 @@ impl Live {
     }
 
     /// New settings or enabling: forget failures, auth, settings and setup
-    /// problems and the last tool check (a stopped plugin stays stopped),
+    /// problems and the last command check (a stopped plugin stays stopped),
     /// and make everything due now.
     fn reset(&mut self, now: Instant, wall: DateTime<Utc>) {
         self.generation += 1;
         if !self.is_failed() {
             self.problem = None;
         }
-        self.tool_checks.forget();
+        self.command_checks.forget();
         for r in &mut self.resources {
             r.sync.failures = 0;
             r.sync.next_due_at = Some(wall);
@@ -353,11 +447,29 @@ fn services_failure(e: &ServicesError) -> &'static str {
     }
 }
 
+/// A listing's sort, `field`, `field:asc` or `field:desc`, where `field` is
+/// `title`, `updated_at` or a sortable field of `decl`. Without a way it is
+/// ascending.
+fn parse_sort<'r>(decl: &ResourceDecl, raw: &'r str) -> Result<(&'r str, SortDir), ManagerError> {
+    let (key, dir) = match raw.split_once(':') {
+        None => (raw, SortDir::Asc),
+        Some((key, "asc")) => (key, SortDir::Asc),
+        Some((key, "desc")) => (key, SortDir::Desc),
+        Some(_) => return Err(ManagerError::InvalidSort(raw.to_owned())),
+    };
+    if !BUILT_IN_SORTS.contains(&key) && !decl.field(key).is_some_and(|f| f.sortable) {
+        return Err(ManagerError::InvalidSort(key.to_owned()));
+    }
+    Ok((key, dir))
+}
+
 impl PluginManager {
     /// Loads every plugin's configuration and sync state, then starts the
-    /// scheduler. A plugin whose runtime failed to load, or one of whose
-    /// stored rows cannot be decoded, is kept, as `LoadFailed`, and the
-    /// others start as usual. Any other store error fails the start.
+    /// scheduler. A resource whose declared fields changed since its values
+    /// were stored has them rebuilt and lists again from the beginning. A
+    /// plugin whose runtime failed to load, or one of whose stored rows
+    /// cannot be decoded, is kept, as `LoadFailed`, and the others start as
+    /// usual. Any other store error fails the start.
     pub async fn start(
         store: Store,
         bus: EventBus,
@@ -400,7 +512,7 @@ impl PluginManager {
                 first
             })
             .collect();
-        let secrets = tools::with_tool_secrets(secrets, &plugins, &cfg.tools);
+        let secrets = commands::with_command_secrets(secrets, &plugins, &cfg.commands);
         let mut managed = BTreeMap::new();
         for plugin in plugins {
             let id = plugin.manifest.id.to_string();
@@ -420,7 +532,7 @@ impl PluginManager {
             permits: Arc::new(Semaphore::new(cfg.max_concurrent.max(1))),
             wake: Arc::new(Notify::new()),
             active,
-            tools: cfg.tools,
+            commands: cfg.commands,
             installing: AtomicBool::new(false),
             next_token: AtomicU64::new(1),
             stopping: AtomicBool::new(false),
@@ -449,6 +561,74 @@ impl PluginManager {
     pub async fn get(&self, id: &str) -> Option<PluginStatus> {
         let plugin = self.inner.plugins.get(id)?;
         Some(status::status(&self.inner, plugin).await)
+    }
+
+    /// The tools of every enabled plugin, in the rail's order: plugins by
+    /// name compared without case, then by id; each plugin's tools in its
+    /// manifest's order, each with the plugin's state.
+    pub async fn tools(&self) -> Vec<ToolInfo> {
+        let mut plugins: Vec<&Managed> = self
+            .inner
+            .plugins
+            .values()
+            .filter(|plugin| plugin.live().enabled)
+            .collect();
+        plugins
+            .sort_by_cached_key(|plugin| (plugin.manifest.name.to_lowercase(), plugin.id.clone()));
+        let mut out = Vec::new();
+        for plugin in plugins {
+            out.extend(status::tools(&self.inner, plugin).await);
+        }
+        out
+    }
+
+    /// Everything that can be composed: every enabled plugin, sorted by id,
+    /// with its resources and their fields and its views; and the
+    /// vocabulary.
+    pub async fn catalog(&self) -> Catalog {
+        let mut plugins = Vec::new();
+        for plugin in self.inner.plugins.values() {
+            if !plugin.live().enabled {
+                continue;
+            }
+            let status = status::status(&self.inner, plugin).await;
+            plugins.push(CatalogPlugin {
+                id: status.id,
+                name: status.name,
+                state: status.state,
+                resources: status.resources,
+                views: status.views,
+            });
+        }
+        Catalog {
+            filter_grammar: FILTER_GRAMMAR,
+            plugins,
+            vocabulary: status::vocabulary(),
+        }
+    }
+
+    /// The icon file the plugin `id` (`tool` `None`) or its tool `tool`
+    /// shows, which is the one its status names: a tool that names no icon,
+    /// or whose file was refused, shows the plugin's. `UnknownTool` for a
+    /// tool the plugin does not declare; `NoIconFile` when what it shows is
+    /// a catalog name or no icon at all.
+    pub fn icon(&self, id: &str, tool: Option<&str>) -> Result<LoadedIcon, ManagerError> {
+        let plugin = self.inner.plugin(id)?;
+        let tool = match tool {
+            None => None,
+            Some(tool) => Some(
+                plugin
+                    .manifest
+                    .tools
+                    .iter()
+                    .find(|t| t.id == tool)
+                    .ok_or(ManagerError::UnknownTool)?,
+            ),
+        };
+        match plugin.shown_icon(tool) {
+            Some(ShownIcon::File(icon)) => Ok(icon.clone()),
+            Some(ShownIcon::Name(_)) | None => Err(ManagerError::NoIconFile),
+        }
     }
 
     /// Enabling also clears auth and settings problems and failures, drops
@@ -533,7 +713,7 @@ impl PluginManager {
     }
 
     /// Queues a run of `resource`, even while the plugin needs auth or
-    /// setup; the run checks the plugin's tools again and resolves its
+    /// setup; the run checks the plugin's commands again and resolves its
     /// secrets anew (a fresh sign-in counts at once). `Busy` while that
     /// resource syncs; a run of another resource of the plugin finishes
     /// first. Refused while the plugin needs settings (with the reason), and
@@ -561,77 +741,165 @@ impl PluginManager {
             if let Some(r) = live.resource_mut(resource) {
                 r.forced = true;
             }
-            live.tool_checks.forget();
+            live.command_checks.forget();
         }
         self.inner.secrets.forget(&plugin.manifest.id);
         self.inner.wake.notify_one();
         Ok(())
     }
 
-    /// Installs one of a built-in plugin's tools with `mise use --global`,
-    /// then checks the plugin's tools again; when none is missing any more
+    /// Installs one of a built-in plugin's commands with `mise use --global`,
+    /// then checks the plugin's commands again; when none is missing any more
     /// the plugin is renewed as by enabling. Asking is the approval: nothing
     /// is installed otherwise. One install at a time in the whole daemon
     /// (`mise use --global` edits one global file). Refused for an installed
     /// plugin.
-    pub async fn install_tool(&self, id: &str, tool: &str) -> Result<PluginStatus, ManagerError> {
+    pub async fn install_command(
+        &self,
+        id: &str,
+        command: &str,
+    ) -> Result<PluginStatus, ManagerError> {
         let plugin = self.inner.plugin(id)?;
-        tools::install(&self.inner, plugin, tool).await?;
+        commands::install(&self.inner, plugin, command).await?;
         Ok(self.inner.publish_status(plugin).await)
     }
 
-    /// A fresh check of the tool `tool` that the built-in plugin `id`
+    /// A fresh check of the command `command` that the built-in plugin `id`
     /// declares (the status's cached check is neither read nor replaced).
-    /// Refused for an installed plugin (`NotAllowed`), a tool the plugin
-    /// does not declare (`UnknownTool`), and, as [`Self::run_tool`] is, while
-    /// the plugin is disabled or cannot run (`Disabled`): a tool that may
-    /// not run is not reported ready.
-    pub async fn tool_state(&self, id: &str, tool: &str) -> Result<ToolState, ManagerError> {
-        let plugin = self.inner.plugin(id)?;
-        let decl = tools::builtin_tool(plugin, tool)?;
-        self.inner.tools_usable(plugin)?;
-        Ok(self.inner.tools.check(decl).await)
-    }
-
-    /// Runs the tool `tool` that the built-in plugin `id` declares, for the
-    /// daemon's own code: `<tool> <args>` in `run.cwd`, found and run as
-    /// every tool is (no shell, no `SMITHAGENTS_*` variable, a timeout, at
-    /// most 64 KiB of output). The answer is the first line it printed. The
-    /// same refusals as [`Self::tool_state`]: disabling the plugin is the
-    /// user's off switch for its tools. A run that fails is
-    /// `ManagerError::Tool`, which carries nothing the tool printed.
-    pub async fn run_tool(
+    /// Refused for an installed plugin (`NotAllowed`), a command the plugin
+    /// does not declare (`UnknownCommand`), and, as [`Self::run_command`] is,
+    /// while the plugin is disabled or cannot run (`Disabled`): a command that
+    /// may not run is not reported ready.
+    pub async fn command_state(
         &self,
         id: &str,
-        tool: &str,
-        run: ToolRun<'_>,
-    ) -> Result<Option<String>, ManagerError> {
+        command: &str,
+    ) -> Result<CommandState, ManagerError> {
         let plugin = self.inner.plugin(id)?;
-        let decl = tools::builtin_tool(plugin, tool)?;
-        self.inner.tools_usable(plugin)?;
-        self.inner
-            .tools
-            .run(&decl.name, run)
-            .await
-            .map_err(ManagerError::Tool)
+        let decl = commands::builtin_command(plugin, command)?;
+        self.inner.commands_usable(plugin)?;
+        Ok(self.inner.commands.check(decl).await)
     }
 
+    /// Runs the command `command` that the built-in plugin `id` declares, for
+    /// the daemon's own code: `<command> <args>` in `run.cwd`, found and run as
+    /// every command is (no shell, no `SMITHAGENTS_*` variable, a timeout, at
+    /// most 64 KiB of output). The answer is the first line it printed. The
+    /// same refusals as [`Self::command_state`]: disabling the plugin is the
+    /// user's off switch for its commands. A run that fails is
+    /// `ManagerError::Command`, which carries nothing the command printed.
+    pub async fn run_command(
+        &self,
+        id: &str,
+        command: &str,
+        run: CommandRun<'_>,
+    ) -> Result<Option<String>, ManagerError> {
+        let plugin = self.inner.plugin(id)?;
+        let decl = commands::builtin_command(plugin, command)?;
+        self.inner.commands_usable(plugin)?;
+        self.inner
+            .commands
+            .run(&decl.name, run)
+            .await
+            .map_err(ManagerError::Command)
+    }
+
+    /// One page of a resource's items, as `req` asks. The request is checked
+    /// against the resource's declared fields before the store sees it: a
+    /// sort they do not allow is `InvalidSort`, and a filter, or a parent on
+    /// a resource without a parent field, is `InvalidFilter`. A request that
+    /// passes these checks and that the store refuses all the same
+    /// ([`StoreError::BadQuery`]) shows the checks and the store disagree,
+    /// a fault of the daemon, not of the request: it is logged and returned
+    /// as `ManagerError::Store`.
     pub async fn items(
         &self,
         id: &str,
         resource: &str,
-        limit: u32,
-        after: Option<&str>,
-        q: Option<&str>,
+        req: ItemsRequest,
     ) -> Result<ItemsPage, ManagerError> {
         let plugin = self.inner.plugin(id)?;
-        if !plugin.has_resource(resource) {
-            return Err(ManagerError::UnknownResource);
+        let decl = plugin
+            .manifest
+            .resource(resource)
+            .ok_or(ManagerError::UnknownResource)?;
+        let default = SortDecl::default();
+        let sort = match req.sort.as_deref() {
+            Some(raw) => parse_sort(decl, raw)?,
+            None => (default.by.as_str(), default.dir),
+        };
+        let filter = req
+            .filter
+            .as_ref()
+            .map(|raw| Filter::parse(raw, decl))
+            .transpose()
+            .map_err(ManagerError::InvalidFilter)?;
+        if req.parent.is_some() && decl.parent_field().is_none() {
+            return Err(ManagerError::InvalidFilter(FilterError::UnknownField(
+                PARENT.to_owned(),
+            )));
+        }
+        let query = ItemsQuery {
+            limit: req.limit,
+            after: req.after.as_deref(),
+            q: req.q.as_deref(),
+            sort,
+            filter: filter.as_ref(),
+            parent: req.parent.as_deref(),
+        };
+        let page = self
+            .inner
+            .store
+            .list_items(id, decl, &query, self.inner.now())
+            .await;
+        if let Err(StoreError::BadQuery(reason)) = &page {
+            // The reason quotes nothing from the request.
+            tracing::error!(plugin = %id, resource, "the store refused a listing its checks allowed: {reason}");
+        }
+        Ok(page?)
+    }
+
+    /// The distinct values of a filterable text, enum, tags, link or ref
+    /// field, for a filter's menu: at most 200, and whether there are more.
+    /// An undeclared field is `InvalidFilter(UnknownField)`; one that is not
+    /// filterable, is of another type, or is a member every item has, is
+    /// `InvalidFilter(NotFilterable)`.
+    pub async fn values(
+        &self,
+        id: &str,
+        resource: &str,
+        field: &str,
+    ) -> Result<(Vec<String>, bool), ManagerError> {
+        let plugin = self.inner.plugin(id)?;
+        let decl = plugin
+            .manifest
+            .resource(resource)
+            .ok_or(ManagerError::UnknownResource)?;
+        let refused =
+            |e: fn(String) -> FilterError| ManagerError::InvalidFilter(e(field.to_owned()));
+        let Some(f) = decl.field(field) else {
+            return Err(if BUILT_IN_FIELDS.contains(&field) {
+                refused(FilterError::NotFilterable)
+            } else {
+                refused(FilterError::UnknownField)
+            });
+        };
+        let listed = f.filterable
+            && matches!(
+                f.ty,
+                FieldType::Text
+                    | FieldType::Enum
+                    | FieldType::Tags
+                    | FieldType::Link
+                    | FieldType::Ref
+            );
+        if !listed {
+            return Err(refused(FilterError::NotFilterable));
         }
         Ok(self
             .inner
             .store
-            .list_items(id, resource, limit, after, q)
+            .distinct_values(id, &decl.kind, &f.key, MAX_VALUES)
             .await?)
     }
 
@@ -687,11 +955,11 @@ impl Inner {
         self.plugins.get(id).ok_or(ManagerError::UnknownPlugin)
     }
 
-    /// `Disabled` unless the plugin's tools may be checked or run for the
+    /// `Disabled` unless the plugin's commands may be checked or run for the
     /// daemon's code now: as for `sync_now`, it must be loaded and allowed to
     /// run, enabled, not stopped, and the manager not shut down. Installing
-    /// a tool, which the user asks for, does not ask this.
-    fn tools_usable(&self, plugin: &Managed) -> Result<(), ManagerError> {
+    /// a command, which the user asks for, does not ask this.
+    fn commands_usable(&self, plugin: &Managed) -> Result<(), ManagerError> {
         let live = plugin.live();
         if !plugin.can_run()
             || !live.enabled
@@ -760,7 +1028,8 @@ impl Inner {
 
     async fn publish_status(&self, plugin: &Managed) -> PluginStatus {
         let status = status::status(self, plugin).await;
-        self.bus.publish(EventKind::PluginUpdated(status.clone()));
+        self.bus
+            .publish(EventKind::PluginUpdated(status.clone().for_event()));
         status
     }
 }
@@ -773,12 +1042,15 @@ struct Stored {
 }
 
 /// Creates the plugin's configuration if absent, drops the stored resources
-/// its manifest no longer declares, and reads the rest.
+/// its manifest no longer declares, reads the rest, and then brings each
+/// one's stored values in line with its declared fields
+/// ([`apply_declaration`]), the time `now` being when it is due.
 async fn read_stored(
     store: &Store,
     id: &str,
     manifest: &Manifest,
     origin: Origin,
+    now: DateTime<Utc>,
 ) -> Result<Stored, StoreError> {
     let config = match store.plugin_config(id).await? {
         Some(config) => config,
@@ -801,7 +1073,49 @@ async fn read_stored(
     for decl in &manifest.resources {
         syncs.push(store.sync_state(id, &decl.kind).await?);
     }
+    // Only once every row was read: nothing is written for a plugin one of
+    // whose rows cannot be.
+    for (decl, sync) in manifest.resources.iter().zip(&mut syncs) {
+        apply_declaration(store, id, decl, sync, now).await?;
+    }
     Ok(Stored { config, syncs })
+}
+
+/// When the fields `decl` declares are not those its stored values were
+/// kept for (the stored fingerprint; none counts as no fields), rebuilds
+/// the values from the stored items, and only then restarts the listing,
+/// which records the new fingerprint and makes the resource due at `now`;
+/// `sync` is read again, so that no later save of it puts the old cursor
+/// back. A rebuild that fails is logged and changes nothing else: the old
+/// fingerprint stays, and the next start tries again. This runs before the
+/// scheduler starts, so no run of the resource writes values meanwhile.
+async fn apply_declaration(
+    store: &Store,
+    id: &str,
+    decl: &ResourceDecl,
+    sync: &mut SyncState,
+    now: DateTime<Utc>,
+) -> Result<(), StoreError> {
+    let fingerprint = decl.fingerprint();
+    if sync.schema.as_deref().unwrap_or_default() == fingerprint {
+        return Ok(());
+    }
+    let kind = &decl.kind;
+    match store.rebuild_values(id, decl).await {
+        Ok(items) => {
+            store.restart_listing(id, kind, &fingerprint, now).await?;
+            *sync = store.sync_state(id, kind).await?;
+            tracing::info!(plugin = %id, resource = %kind, items, "the resource's declared fields changed: rebuilt its values and restarted its listing");
+        }
+        // The error may quote what an item holds.
+        Err(e) if is_unreadable_row(&e) => {
+            tracing::error!(plugin = %id, resource = %kind, "cannot rebuild the values of the resource's declared fields, as a stored item cannot be read; the next start tries again");
+        }
+        Err(e) => {
+            tracing::error!(plugin = %id, resource = %kind, "cannot rebuild the values of the resource's declared fields; the next start tries again: {e}");
+        }
+    }
+    Ok(())
 }
 
 /// A value in one of the plugin's own rows that cannot be decoded, as
@@ -828,9 +1142,12 @@ async fn prepare(
         manifest,
         origin,
         runtime,
+        icons,
+        notes,
     } = plugin;
     let id = manifest.id.to_string();
-    let (stored, unreadable_state) = match read_stored(store, &id, &manifest, origin).await {
+    let (stored, unreadable_state) = match read_stored(store, &id, &manifest, origin, clock()).await
+    {
         Ok(stored) => (stored, false),
         Err(e) if is_unreadable_row(&e) => {
             // The error may quote what the row holds: the id only.
@@ -871,16 +1188,26 @@ async fn prepare(
         })
         .collect();
     let settings_error = settings::effective(&manifest, &config.settings).err();
-    let unapproved_tools = match origin {
+    let unapproved_commands = match origin {
         Origin::Builtin => false,
-        Origin::Installed => !manifest.tools.is_empty(),
+        Origin::Installed => !manifest.commands.is_empty(),
     };
+    // A note about a word the host does not know quotes the manifest, at
+    // any length.
+    let not_honoured = manifest
+        .notes
+        .iter()
+        .map(|note| clean_message(&note.to_string()))
+        .chain(notes.iter().map(|note| clean_message(note)))
+        .collect();
     Ok(Managed {
         id,
         origin,
         loaded,
+        icons,
+        not_honoured,
         unreadable_state: AtomicBool::new(unreadable_state),
-        unapproved_tools,
+        unapproved_commands,
         live: Mutex::new(Live {
             enabled: config.enabled,
             settings: config.settings,
@@ -889,7 +1216,7 @@ async fn prepare(
             generation: 0,
             running: None,
             resources,
-            tool_checks: tools::ToolChecks::default(),
+            command_checks: commands::CommandChecks::default(),
         }),
         config_writes: tokio::sync::Mutex::new(()),
         sync_writes: tokio::sync::Mutex::new(()),

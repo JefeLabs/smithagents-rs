@@ -1,4 +1,7 @@
-//! Plugin status and resource item types served by the API and carried by events.
+//! Plugin status and resource item types served by the API and carried by
+//! events: what a plugin declares (tools, icons, views, typed fields), the
+//! catalog of everything that can be composed, and pages of items and of a
+//! field's values.
 
 use std::collections::BTreeMap;
 
@@ -18,10 +21,10 @@ pub enum PluginState {
     NeedsSettings {
         message: String,
     },
-    /// A command-line tool the plugin depends on is missing or too old, or
-    /// (for an installed plugin) its tools are not approved.
+    /// A command-line program the plugin depends on is missing or too old,
+    /// or (for an installed plugin) its commands are not approved.
     NeedsSetup {
-        tools: Vec<MissingTool>,
+        commands: Vec<MissingCommand>,
         message: String,
     },
     Failed {
@@ -32,9 +35,9 @@ pub enum PluginState {
     },
 }
 
-/// A tool a plugin needs, and how the user can get it.
+/// A command a plugin needs, and how the user can get it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct MissingTool {
+pub struct MissingCommand {
     /// The executable's name, such as `gh`.
     pub name: String,
     pub label: String,
@@ -43,7 +46,7 @@ pub struct MissingTool {
     /// A page that explains how to install it.
     pub install_url: Option<String>,
     /// Installer name to package spec, such as `brew` to `gh`. The daemon can
-    /// install a tool with a `mise` entry when asked to.
+    /// install a command with a `mise` entry when asked to.
     pub install: BTreeMap<String, String>,
 }
 
@@ -57,6 +60,161 @@ pub struct ResourceStatus {
     pub next_due_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
     pub syncing: bool,
+    /// What the resource is (`ticket`, `change`, ...), when it says and the
+    /// daemon knows the shape.
+    #[serde(default)]
+    pub shape: Option<String>,
+    /// Its typed fields, in the manifest's order.
+    #[serde(default)]
+    pub fields: Vec<FieldInfo>,
+}
+
+/// An icon: a name from the app's catalog, which the app draws (or its
+/// fallback for a name it does not have), or a file the daemon serves, by a
+/// version that changes when its bytes do. On the wire:
+/// `{"kind": "name", "name": ...}` or `{"kind": "file", "version": ...}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum IconRef {
+    Name { name: String },
+    File { version: String },
+}
+
+/// A value an `enum` field is known to take.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnumValueInfo {
+    pub value: String,
+    pub label: String,
+    /// `ok`, `warn`, `error`, `info` or `neutral`.
+    pub tone: Option<String>,
+    /// `todo`, `doing`, `done` or `dropped`, for a `status` field.
+    pub category: Option<String>,
+}
+
+/// A typed field of a resource's items.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldInfo {
+    /// Its key in an item's `fields`.
+    pub key: String,
+    pub label: String,
+    /// `text`, `number`, `bool`, `datetime`, `enum`, `tags`, `link` or `ref`.
+    #[serde(rename = "type")]
+    pub ty: String,
+    /// A role of the catalog's vocabulary; a role the daemon does not know
+    /// is not shown (the plugin's `not_honoured` says so).
+    pub role: Option<String>,
+    pub sortable: bool,
+    pub filterable: bool,
+    /// An `enum` field's known values.
+    pub values: Vec<EnumValueInfo>,
+    /// A `ref` field's resource kind.
+    pub to: Option<String>,
+    /// Whether this `ref` names the record's parent.
+    pub parent: bool,
+}
+
+/// A sort: a field key, `title` or `updated_at`, and `asc` or `desc`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SortInfo {
+    pub by: String,
+    pub dir: String,
+}
+
+/// The records a view's row expands to: those of `resource` whose parent is
+/// the row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChildrenInfo {
+    pub resource: String,
+    pub columns: Vec<String>,
+    pub sort: Option<SortInfo>,
+}
+
+/// How a tool shows one resource.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ViewInfo {
+    /// A declared view's id, or for a resource's default view its kind.
+    pub id: String,
+    pub resource: String,
+    /// Field keys, `title`, `url` or `updated_at`, in order.
+    pub columns: Vec<String>,
+    /// The default sort, filled in when the view declares none.
+    pub sort: SortInfo,
+    /// The filters the view offers.
+    pub filters: Vec<String>,
+    /// A preset filter, in the filter grammar of `Catalog::filter_grammar`.
+    #[serde(rename = "where")]
+    pub filter: Option<serde_json::Value>,
+    pub children: Option<ChildrenInfo>,
+}
+
+/// An entry a plugin puts on the app's icon rail.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolInfo {
+    /// `<plugin id>:<tool id>`, which never changes once shipped.
+    pub id: String,
+    pub plugin_id: String,
+    pub tool_id: String,
+    pub label: String,
+    /// The tool's own icon, else the plugin's, else none (the app's generic
+    /// one). A file that was refused counts as none named. A file shown
+    /// here is the one `GET /v1/plugins/{id}/tools/{tool}/icon` serves.
+    pub icon: Option<IconRef>,
+    /// `bottom` or `right`.
+    pub placement: String,
+    pub view: ViewInfo,
+    /// The plugin's state.
+    pub state: PluginState,
+}
+
+/// The distinct values of a field, for a filter's menu.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValuesPage {
+    pub values: Vec<String>,
+    /// There are more than were given.
+    pub more: bool,
+}
+
+/// A role of the vocabulary, and the field types that may carry it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleInfo {
+    pub name: String,
+    pub types: Vec<String>,
+}
+
+/// A shape of the vocabulary, and the roles its resource's fields must have.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShapeInfo {
+    pub name: String,
+    pub needs: Vec<String>,
+}
+
+/// The words the daemon owns, which every plugin maps its own fields onto.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Vocabulary {
+    pub roles: Vec<RoleInfo>,
+    pub shapes: Vec<ShapeInfo>,
+    pub categories: Vec<String>,
+    pub tones: Vec<String>,
+}
+
+/// An enabled plugin, as the catalog describes it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CatalogPlugin {
+    pub id: String,
+    pub name: String,
+    pub state: PluginState,
+    pub resources: Vec<ResourceStatus>,
+    /// The views it declares.
+    pub views: Vec<ViewInfo>,
+}
+
+/// Everything that can be composed: `GET /v1/catalog`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Catalog {
+    /// The version of the filter grammar the daemon reads.
+    pub filter_grammar: u32,
+    pub plugins: Vec<CatalogPlugin>,
+    pub vocabulary: Vocabulary,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -67,6 +225,11 @@ pub struct SettingField {
     pub required: bool,
 }
 
+/// A plugin as `GET /v1/plugins/{id}` shows it. A `plugin_updated` event
+/// carries one without what the plugin declares ([`Self::for_event`]): no
+/// resource's `fields` or `shape`, and no `tools`, `views` or
+/// `not_honoured`. Read the status route for those, and merge an event
+/// into it with [`Self::apply_event`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PluginStatus {
     pub id: String,
@@ -80,6 +243,68 @@ pub struct PluginStatus {
     pub secrets: Vec<String>,
     pub settings: Vec<SettingField>,
     pub resources: Vec<ResourceStatus>,
+    /// The plugin's own icon; none for none named or a file that was
+    /// refused.
+    #[serde(default)]
+    pub icon: Option<IconRef>,
+    /// The entries it puts on the icon rail, in the manifest's order.
+    #[serde(default)]
+    pub tools: Vec<ToolInfo>,
+    /// The views it declares (not the default views of its tools).
+    #[serde(default)]
+    pub views: Vec<ViewInfo>,
+    /// What loaded but is not honoured, and why: words of the vocabulary
+    /// the daemon does not know, then icon files that were refused.
+    #[serde(default)]
+    pub not_honoured: Vec<String>,
+}
+
+impl PluginStatus {
+    /// The status as a `plugin_updated` event carries it: without what the
+    /// plugin declares and never changes while the daemon runs, which is
+    /// many times the rest (each resource's `fields` and `shape`, and the
+    /// plugin's `tools`, `views` and `not_honoured`). Its state, counts,
+    /// syncs, errors and icon stay.
+    pub fn for_event(mut self) -> PluginStatus {
+        for resource in &mut self.resources {
+            resource.shape = None;
+            resource.fields = Vec::new();
+        }
+        self.tools = Vec::new();
+        self.views = Vec::new();
+        self.not_honoured = Vec::new();
+        self
+    }
+
+    /// Takes in the status a `plugin_updated` event carries, `self` being
+    /// the full status a client holds (from `GET /v1/plugins/{id}`).
+    /// Everything comes from `event` (state, counts, syncs, errors, icon and
+    /// the rest) but what [`Self::for_event`] leaves out, which is kept from
+    /// `self`: each resource's `shape` and `fields`, matched by kind, and
+    /// the plugin's `tools`, `views` and `not_honoured`. A resource `self`
+    /// does not have is taken as the event gives it. Each kept tool carries
+    /// the plugin's state, so it takes the event's, as the status route
+    /// would give it; nothing else about a tool changes.
+    pub fn apply_event(&mut self, event: PluginStatus) {
+        let held = std::mem::replace(self, event);
+        self.tools = held.tools;
+        for tool in &mut self.tools {
+            tool.state = self.state.clone();
+        }
+        self.views = held.views;
+        self.not_honoured = held.not_honoured;
+        let mut declared: BTreeMap<String, (Option<String>, Vec<FieldInfo>)> = held
+            .resources
+            .into_iter()
+            .map(|r| (r.kind, (r.shape, r.fields)))
+            .collect();
+        for resource in &mut self.resources {
+            if let Some((shape, fields)) = declared.remove(&resource.kind) {
+                resource.shape = shape;
+                resource.fields = fields;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -106,7 +331,7 @@ mod tests {
     #[test]
     fn needs_setup_on_the_wire() {
         let state = PluginState::NeedsSetup {
-            tools: vec![MissingTool {
+            commands: vec![MissingCommand {
                 name: "gh".into(),
                 label: "GitHub CLI".into(),
                 reason: "not installed".into(),
@@ -115,8 +340,188 @@ mod tests {
             }],
             message: "needs GitHub CLI (gh): not installed".into(),
         };
-        let json = r#"{"kind":"needs_setup","tools":[{"name":"gh","label":"GitHub CLI","reason":"not installed","install_url":"https://cli.github.com","install":{"brew":"gh"}}],"message":"needs GitHub CLI (gh): not installed"}"#;
+        let json = r#"{"kind":"needs_setup","commands":[{"name":"gh","label":"GitHub CLI","reason":"not installed","install_url":"https://cli.github.com","install":{"brew":"gh"}}],"message":"needs GitHub CLI (gh): not installed"}"#;
         assert_eq!(serde_json::to_string(&state).unwrap(), json);
         assert_eq!(serde_json::from_str::<PluginState>(json).unwrap(), state);
+    }
+
+    /// A status as a daemon built before tools, views and typed fields sent
+    /// it.
+    const OLDER_STATUS: &str = r#"{"id":"github","name":"GitHub","version":"1.0.0","host":"wasm","builtin":true,"enabled":true,"state":{"kind":"ready"},"hosts":["api.github.com"],"secrets":[],"settings":[],"resources":[{"kind":"issues","label":"Issues","item_count":4,"last_run_at":null,"last_ok_at":null,"next_due_at":null,"last_error":null,"syncing":false}]}"#;
+
+    #[test]
+    fn a_status_from_an_older_daemon_still_reads_and_round_trips() {
+        let status: PluginStatus = serde_json::from_str(OLDER_STATUS).unwrap();
+        assert_eq!(status.icon, None);
+        assert!(status.tools.is_empty());
+        assert!(status.views.is_empty());
+        assert!(status.not_honoured.is_empty());
+        assert_eq!(status.resources[0].shape, None);
+        assert!(status.resources[0].fields.is_empty());
+
+        let json = serde_json::to_string(&status).unwrap();
+        assert_eq!(serde_json::from_str::<PluginStatus>(&json).unwrap(), status);
+    }
+
+    /// [`OLDER_STATUS`] with every member a newer daemon adds set.
+    fn declared_status() -> PluginStatus {
+        let sort = SortInfo {
+            by: "updated_at".into(),
+            dir: "desc".into(),
+        };
+        let view = ViewInfo {
+            id: "issues".into(),
+            resource: "issue".into(),
+            columns: vec!["title".into()],
+            sort: sort.clone(),
+            filters: vec!["status".into()],
+            filter: Some(serde_json::json!({"status": ["open"]})),
+            children: Some(ChildrenInfo {
+                resource: "comment".into(),
+                columns: vec!["title".into()],
+                sort: Some(sort),
+            }),
+        };
+        let mut status: PluginStatus = serde_json::from_str(OLDER_STATUS).unwrap();
+        status.icon = Some(IconRef::File {
+            version: "00ff00ff00ff00ff".into(),
+        });
+        status.tools = vec![ToolInfo {
+            id: "github:issues".into(),
+            plugin_id: "github".into(),
+            tool_id: "issues".into(),
+            label: "Issues".into(),
+            icon: Some(IconRef::Name {
+                name: "circle-dot".into(),
+            }),
+            placement: "bottom".into(),
+            view: view.clone(),
+            state: PluginState::Ready,
+        }];
+        status.views = vec![view];
+        status.not_honoured = vec!["a note".into()];
+        status.resources[0].shape = Some("ticket".into());
+        status.resources[0].fields = vec![FieldInfo {
+            key: "status".into(),
+            label: "Status".into(),
+            ty: "enum".into(),
+            role: Some("status".into()),
+            sortable: false,
+            filterable: true,
+            values: vec![EnumValueInfo {
+                value: "open".into(),
+                label: "Open".into(),
+                tone: Some("ok".into()),
+                category: Some("todo".into()),
+            }],
+            to: None,
+            parent: false,
+        }];
+        status
+    }
+
+    #[test]
+    fn what_a_plugin_declares_on_the_wire() {
+        let status = declared_status();
+        let value = serde_json::to_value(&status).unwrap();
+        assert_eq!(
+            value["icon"],
+            serde_json::json!({"kind": "file", "version": "00ff00ff00ff00ff"})
+        );
+        assert_eq!(
+            value["tools"][0]["icon"],
+            serde_json::json!({"kind": "name", "name": "circle-dot"})
+        );
+        assert_eq!(
+            value["views"][0]["where"],
+            serde_json::json!({"status": ["open"]})
+        );
+        assert_eq!(value["resources"][0]["fields"][0]["type"], "enum");
+        assert_eq!(
+            serde_json::from_value::<PluginStatus>(value).unwrap(),
+            status
+        );
+    }
+
+    #[test]
+    fn an_events_status_leaves_out_what_the_plugin_declares() {
+        let status = declared_status();
+        let event = status.clone().for_event();
+        assert!(event.tools.is_empty() && event.views.is_empty());
+        assert!(event.not_honoured.is_empty());
+        assert_eq!(event.resources[0].shape, None);
+        assert!(event.resources[0].fields.is_empty());
+
+        // Everything else is the status's.
+        let mut rest = status;
+        rest.tools.clear();
+        rest.views.clear();
+        rest.not_honoured.clear();
+        rest.resources[0].shape = None;
+        rest.resources[0].fields.clear();
+        assert_eq!(event, rest);
+        assert!(event.icon.is_some());
+    }
+
+    #[test]
+    fn an_events_status_merged_into_the_full_one_gives_it_back() {
+        let full = declared_status();
+        let mut held = full.clone();
+        held.apply_event(full.clone().for_event());
+        assert_eq!(held, full);
+    }
+
+    #[test]
+    fn a_merged_event_brings_its_state_and_counts_and_keeps_the_declarations() {
+        let full = declared_status();
+        let mut event = full.clone().for_event();
+        event.state = PluginState::Failed {
+            message: "down".into(),
+        };
+        event.resources[0].item_count = 9;
+        event.resources[0].syncing = true;
+        event.resources[0].last_error = Some("timed out".into());
+
+        let mut held = full.clone();
+        held.apply_event(event);
+        assert_eq!(
+            held.state,
+            PluginState::Failed {
+                message: "down".into()
+            }
+        );
+        let issues = &held.resources[0];
+        assert_eq!(issues.item_count, 9);
+        assert!(issues.syncing);
+        assert_eq!(issues.last_error.as_deref(), Some("timed out"));
+        // What the event leaves out is the held status's.
+        assert_eq!(issues.shape, full.resources[0].shape);
+        assert_eq!(issues.fields, full.resources[0].fields);
+        // The held tools, each with the plugin's new state, as the status
+        // route would give them; nothing else about a tool changes.
+        let mut tools = full.tools.clone();
+        for tool in &mut tools {
+            tool.state = held.state.clone();
+        }
+        assert_eq!(held.tools, tools);
+        assert_ne!(held.tools, full.tools);
+        assert_eq!(held.views, full.views);
+        assert_eq!(held.not_honoured, full.not_honoured);
+    }
+
+    #[test]
+    fn a_resource_the_held_status_lacks_is_taken_as_it_comes() {
+        let full = declared_status();
+        let mut event = full.clone().for_event();
+        let mut added = event.resources[0].clone();
+        added.kind = "pulls".into();
+        added.item_count = 2;
+        event.resources.push(added.clone());
+
+        let mut held = full.clone();
+        held.apply_event(event);
+        assert_eq!(held.resources.len(), 2);
+        assert_eq!(held.resources[0], full.resources[0]);
+        assert_eq!(held.resources[1], added);
     }
 }

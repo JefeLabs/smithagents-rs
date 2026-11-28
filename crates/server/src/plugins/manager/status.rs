@@ -1,8 +1,16 @@
-//! What the API and events say about a plugin.
+//! What the API and events say about a plugin: its state, and what it
+//! declares (tools, icons, views, typed fields), in the wire types of
+//! `smithagents_core::plugin`.
 
-use smithagents_core::plugin::{MissingTool, PluginState, PluginStatus, ResourceStatus};
+use smithagents_core::plugin::{
+    ChildrenInfo, EnumValueInfo, FieldInfo, IconRef, MissingCommand, PluginState, PluginStatus,
+    ResourceStatus, RoleInfo, ShapeInfo, SortInfo, ToolInfo, ViewInfo, Vocabulary,
+};
+use smithagents_plugin_protocol::{
+    Category, EnumValue, FieldDecl, ResourceDecl, Role, Shape, SortDecl, Tone, ViewDecl,
+};
 
-use super::{tools, Inner, Live, Managed, Problem, UNREADABLE_STATE};
+use super::{commands, Inner, Live, Managed, Problem, ShownIcon, UNREADABLE_STATE};
 use crate::plugins::{settings, Origin};
 
 /// Messages shown to users are at most this long.
@@ -69,13 +77,13 @@ fn clean_state(state: PluginState) -> PluginState {
         PluginState::NeedsSettings { message } => PluginState::NeedsSettings {
             message: clean_message(&message),
         },
-        PluginState::NeedsSetup { tools, message } => PluginState::NeedsSetup {
-            tools: tools
+        PluginState::NeedsSetup { commands, message } => PluginState::NeedsSetup {
+            commands: commands
                 .into_iter()
-                .map(|t| MissingTool {
-                    label: clean_message(&t.label),
-                    reason: clean_message(&t.reason),
-                    ..t
+                .map(|c| MissingCommand {
+                    label: clean_message(&c.label),
+                    reason: clean_message(&c.reason),
+                    ..c
                 })
                 .collect(),
             message: clean_message(&message),
@@ -90,10 +98,10 @@ fn clean_state(state: PluginState) -> PluginState {
 }
 
 /// The plugin's state: unreadable stored state, a load failure, unapproved
-/// tools or a stop first
+/// commands or a stop first
 /// (enabling does not clear them), then disabled, then invalid settings, then
 /// a problem a run met. A plugin without resources never runs: see
-/// [`status`] for its tools.
+/// [`settle_state`] for its commands.
 fn raw_state(plugin: &Managed, live: &Live) -> PluginState {
     if plugin.is_unreadable() {
         return PluginState::LoadFailed {
@@ -105,10 +113,10 @@ fn raw_state(plugin: &Managed, live: &Live) -> PluginState {
             message: message.clone(),
         };
     }
-    if plugin.unapproved_tools {
+    if plugin.unapproved_commands {
         return PluginState::NeedsSetup {
-            tools: tools::unapproved(&plugin.manifest),
-            message: tools::UNAPPROVED.to_string(),
+            commands: commands::unapproved(&plugin.manifest),
+            message: commands::UNAPPROVED.to_string(),
         };
     }
     if let Some(Problem::Failed { message }) = &live.problem {
@@ -133,8 +141,8 @@ fn raw_state(plugin: &Managed, live: &Live) -> PluginState {
         Some(Problem::NeedsSettings { message }) => PluginState::NeedsSettings {
             message: message.clone(),
         },
-        Some(Problem::NeedsSetup { tools, message }) => PluginState::NeedsSetup {
-            tools: tools.clone(),
+        Some(Problem::NeedsSetup { commands, message }) => PluginState::NeedsSetup {
+            commands: commands.clone(),
             message: message.clone(),
         },
         Some(Problem::Failed { message }) => PluginState::Failed {
@@ -143,13 +151,28 @@ fn raw_state(plugin: &Managed, live: &Live) -> PluginState {
     }
 }
 
-/// The plugin's status. A plugin with resources checks its tools before a
-/// run, and its state says what the last run found. One without resources
-/// never runs, so when it would otherwise be ready, its tools are checked
-/// here (a check is trusted for 60 s): a missing one makes it `NeedsSetup`,
-/// which is advice and holds nothing back.
+/// `state` as the status shows it. A plugin with resources checks its
+/// commands before a run, and its state says what the last run found. One
+/// without resources never runs, so when it would otherwise be ready, its
+/// commands are checked here (a check is trusted for 60 s): a missing one
+/// makes it `NeedsSetup`, which is advice and holds nothing back. Every
+/// message is cleaned.
+async fn settle_state(inner: &Inner, plugin: &Managed, state: PluginState) -> PluginState {
+    if plugin.manifest.resources.is_empty() && state == PluginState::Ready {
+        let missing = commands::missing_commands(inner, plugin).await;
+        if !missing.is_empty() {
+            return clean_state(PluginState::NeedsSetup {
+                message: commands::setup_message(&missing),
+                commands: missing,
+            });
+        }
+    }
+    clean_state(state)
+}
+
+/// The plugin's status; its state as [`settle_state`] says.
 pub(super) async fn status(inner: &Inner, plugin: &Managed) -> PluginStatus {
-    let (enabled, mut state, resources) = {
+    let (enabled, state, resources) = {
         let live = plugin.live();
         let running = live.running.as_ref().map(|r| r.kind.as_str());
         let resources: Vec<_> = live
@@ -166,16 +189,7 @@ pub(super) async fn status(inner: &Inner, plugin: &Managed) -> PluginStatus {
         (live.enabled, raw_state(plugin, &live), resources)
     };
     let manifest = &plugin.manifest;
-    if manifest.resources.is_empty() && state == PluginState::Ready {
-        let missing = tools::missing_tools(inner, plugin).await;
-        if !missing.is_empty() {
-            state = PluginState::NeedsSetup {
-                message: tools::setup_message(&missing),
-                tools: missing,
-            };
-        }
-    }
-    let state = clean_state(state);
+    let state = settle_state(inner, plugin, state).await;
     let mut statuses = Vec::with_capacity(resources.len());
     for (decl, (kind, sync, syncing)) in manifest.resources.iter().zip(resources) {
         let item_count = match inner.store.count_items(&plugin.id, &kind).await {
@@ -194,6 +208,8 @@ pub(super) async fn status(inner: &Inner, plugin: &Managed) -> PluginStatus {
             next_due_at: sync.next_due_at,
             last_error: sync.last_error.as_deref().map(clean_message),
             syncing,
+            shape: known_shape(decl),
+            fields: decl.fields.iter().map(field_info).collect(),
         });
     }
     PluginStatus {
@@ -203,11 +219,154 @@ pub(super) async fn status(inner: &Inner, plugin: &Managed) -> PluginStatus {
         host: manifest.host.to_string(),
         builtin: plugin.origin == Origin::Builtin,
         enabled,
-        state,
         hosts: manifest.hosts.clone(),
         secrets: manifest.secrets.iter().map(|s| s.key.clone()).collect(),
         settings: settings::fields(manifest),
         resources: statuses,
+        icon: icon_ref(plugin.shown_icon(None)),
+        tools: tool_infos(plugin, &state),
+        views: manifest.views.iter().map(view_info).collect(),
+        not_honoured: plugin.not_honoured.clone(),
+        state,
+    }
+}
+
+/// The plugin's tools, each with the plugin's state as its status shows it.
+pub(super) async fn tools(inner: &Inner, plugin: &Managed) -> Vec<ToolInfo> {
+    let state = raw_state(plugin, &plugin.live());
+    let state = settle_state(inner, plugin, state).await;
+    tool_infos(plugin, &state)
+}
+
+/// A shown icon as the API names it: a file by its version.
+fn icon_ref(shown: Option<ShownIcon<'_>>) -> Option<IconRef> {
+    Some(match shown? {
+        ShownIcon::Name(name) => IconRef::Name {
+            name: name.to_owned(),
+        },
+        ShownIcon::File(icon) => IconRef::File {
+            version: icon.version.clone(),
+        },
+    })
+}
+
+/// The plugin's tools in the manifest's order, each with `state` and the
+/// icon it shows.
+fn tool_infos(plugin: &Managed, state: &PluginState) -> Vec<ToolInfo> {
+    let manifest = &plugin.manifest;
+    manifest
+        .tools
+        .iter()
+        .filter_map(|t| {
+            // Every tool of a parsed manifest has one.
+            let view = manifest.tool_view(t)?;
+            Some(ToolInfo {
+                id: format!("{}:{}", plugin.id, t.id),
+                plugin_id: plugin.id.clone(),
+                tool_id: t.id.clone(),
+                label: t.label.clone(),
+                icon: icon_ref(plugin.shown_icon(Some(t))),
+                placement: t.placement.name().to_owned(),
+                view: view_info(&view),
+                state: state.clone(),
+            })
+        })
+        .collect()
+}
+
+/// A view, with its sort and its children's filled in when they declare
+/// none.
+fn view_info(v: &ViewDecl) -> ViewInfo {
+    ViewInfo {
+        id: v.id.clone(),
+        resource: v.resource.clone(),
+        columns: v.columns.clone(),
+        sort: sort_info(&v.sort_or_default()),
+        filters: v.filters.clone(),
+        filter: v.filter.clone(),
+        children: v.children.as_ref().map(|c| ChildrenInfo {
+            resource: c.resource.clone(),
+            columns: c.columns.clone(),
+            sort: Some(sort_info(&c.sort_or_default())),
+        }),
+    }
+}
+
+fn sort_info(sort: &SortDecl) -> SortInfo {
+    SortInfo {
+        by: sort.by.clone(),
+        dir: sort.dir.name().to_owned(),
+    }
+}
+
+/// The resource's shape, if the daemon knows it. One it does not know is
+/// not honoured, which the plugin's notes say, and is not shown: a word
+/// from the manifest at any length.
+fn known_shape(r: &ResourceDecl) -> Option<String> {
+    let shape = r.shape.as_deref().and_then(Shape::parse)?;
+    Some(shape.name().to_owned())
+}
+
+/// A field; a role or a category the daemon does not know is not shown, as
+/// for [`known_shape`].
+fn field_info(f: &FieldDecl) -> FieldInfo {
+    FieldInfo {
+        key: f.key.clone(),
+        label: f.label.clone(),
+        ty: f.ty.name().to_owned(),
+        role: f
+            .role
+            .as_deref()
+            .and_then(Role::parse)
+            .map(|role| role.name().to_owned()),
+        sortable: f.sortable,
+        filterable: f.filterable,
+        values: f.values.iter().map(enum_value_info).collect(),
+        to: f.to.clone(),
+        parent: f.parent,
+    }
+}
+
+fn enum_value_info(v: &EnumValue) -> EnumValueInfo {
+    EnumValueInfo {
+        value: v.value.clone(),
+        label: v.label.clone(),
+        tone: v.tone.map(|tone| tone.name().to_owned()),
+        category: v
+            .category
+            .as_deref()
+            .and_then(Category::parse)
+            .map(|category| category.name().to_owned()),
+    }
+}
+
+/// Every word of the vocabulary this build knows, in the order it
+/// declares them.
+pub(super) fn vocabulary() -> Vocabulary {
+    Vocabulary {
+        roles: Role::ALL
+            .iter()
+            .map(|role| RoleInfo {
+                name: role.name().to_owned(),
+                types: role.types().iter().map(|ty| ty.name().to_owned()).collect(),
+            })
+            .collect(),
+        shapes: Shape::ALL
+            .iter()
+            .map(|shape| ShapeInfo {
+                name: shape.name().to_owned(),
+                needs: shape
+                    .needs()
+                    .iter()
+                    .map(|role| role.name().to_owned())
+                    .collect(),
+            })
+            .collect(),
+        categories: Category::ALL.iter().map(|c| c.name().to_owned()).collect(),
+        tones: Tone::ALL
+            .iter()
+            .map(|tone| tone.name().to_owned())
+            .collect(),
     }
 }
 

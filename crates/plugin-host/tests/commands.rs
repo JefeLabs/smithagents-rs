@@ -1,4 +1,4 @@
-//! Command-line tools: finding them on an injected search path, checking
+//! Command-line programs: finding them on an injected search path, checking
 //! their version, installing them through a fake `mise`, and using one as a
 //! secret source. Every executable here is a shell script the test writes
 //! into a temporary directory; nothing installed on the machine is found or
@@ -15,10 +15,11 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use smithagents_plugin_host::{
-    ConfiguredSecrets, InstallError, MissingReason, Secret, SecretError, SecretSource,
-    StaticSecrets, ToolFinder, ToolRun, ToolRunError, ToolSecrets, ToolState, MISE_INSTALL_URL,
+    CommandFinder, CommandRun, CommandRunError, CommandSecrets, CommandState, ConfiguredSecrets,
+    InstallError, MissingReason, Secret, SecretError, SecretSource, StaticSecrets,
+    MISE_INSTALL_URL,
 };
-use smithagents_plugin_protocol::{PluginId, ToolDecl, ToolSource};
+use smithagents_plugin_protocol::{CommandDecl, CommandSource, PluginId};
 use tempfile::TempDir;
 
 fn set_mode(path: &Path, mode: u32) {
@@ -50,9 +51,9 @@ fn gh_runs(dir: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// A tool as a manifest declares it. `ToolDecl` can gain fields, so it is
+/// A command as a manifest declares it. `CommandDecl` can gain fields, so it is
 /// read here, as a manifest is, and not written out.
-fn decl(name: &str, min_version: Option<&str>, install: &[(&str, &str)]) -> ToolDecl {
+fn decl(name: &str, min_version: Option<&str>, install: &[(&str, &str)]) -> CommandDecl {
     let install: HashMap<&str, &str> = install.iter().copied().collect();
     serde_json::from_value(serde_json::json!({
         "name": name,
@@ -64,18 +65,18 @@ fn decl(name: &str, min_version: Option<&str>, install: &[(&str, &str)]) -> Tool
     .unwrap()
 }
 
-fn finder(dir: &TempDir) -> ToolFinder {
-    ToolFinder::new(vec![dir.path().to_path_buf()])
+fn finder(dir: &TempDir) -> CommandFinder {
+    CommandFinder::new(vec![dir.path().to_path_buf()])
 }
 
 // ---------------------------------------------------------------- finding
 
 #[test]
-fn a_tool_is_found_only_in_the_listed_directories_first_match_first() {
+fn a_command_is_found_only_in_the_listed_directories_first_match_first() {
     let (a, b) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let in_b = script(b.path(), "gh", "exit 0");
 
-    let both = ToolFinder::new(vec![a.path().into(), b.path().into()]);
+    let both = CommandFinder::new(vec![a.path().into(), b.path().into()]);
     assert_eq!(both.find("gh"), Some(in_b));
     assert_eq!(finder(&a).find("gh"), None);
 
@@ -127,7 +128,7 @@ fn only_a_regular_executable_file_not_writable_by_others_counts() {
 #[test]
 fn relative_directories_are_never_searched() {
     let dir = TempDir::new().unwrap();
-    let f = ToolFinder::new(vec![
+    let f = CommandFinder::new(vec![
         PathBuf::from("."),
         PathBuf::from(""),
         PathBuf::from("bin"),
@@ -139,23 +140,23 @@ fn relative_directories_are_never_searched() {
 // ---------------------------------------------------------------- checking
 
 #[tokio::test]
-async fn a_missing_tool_is_missing() {
+async fn a_missing_command_is_missing() {
     let dir = TempDir::new().unwrap();
     assert_eq!(
         finder(&dir).check(&decl("gh", Some("2.40.0"), &[])).await,
-        ToolState::Missing {
+        CommandState::Missing {
             reason: MissingReason::NotFound
         }
     );
 }
 
 #[tokio::test]
-async fn without_a_min_version_a_found_tool_is_ready_and_is_not_run() {
+async fn without_a_min_version_a_found_command_is_ready_and_is_not_run() {
     let dir = TempDir::new().unwrap();
     let path = fake_gh(dir.path(), "gh version 2.41.0\\n");
     assert_eq!(
         finder(&dir).check(&decl("gh", None, &[])).await,
-        ToolState::Ready {
+        CommandState::Ready {
             path,
             version: None
         }
@@ -172,7 +173,7 @@ async fn the_first_semver_of_the_version_line_is_compared() {
     );
     assert_eq!(
         finder(&dir).check(&decl("gh", Some("2.40.0"), &[])).await,
-        ToolState::Ready {
+        CommandState::Ready {
             path,
             version: Some(semver::Version::new(2, 41, 0))
         }
@@ -183,10 +184,10 @@ async fn the_first_semver_of_the_version_line_is_compared() {
 #[tokio::test]
 async fn a_leading_v_is_read_and_an_equal_version_is_enough() {
     let dir = TempDir::new().unwrap();
-    fake_gh(dir.path(), "tool v2.40.0, built today\\n");
+    fake_gh(dir.path(), "command v2.40.0, built today\\n");
     assert!(matches!(
         finder(&dir).check(&decl("gh", Some("2.40.0"), &[])).await,
-        ToolState::Ready { version: Some(v), .. } if v == semver::Version::new(2, 40, 0)
+        CommandState::Ready { version: Some(v), .. } if v == semver::Version::new(2, 40, 0)
     ));
 }
 
@@ -196,7 +197,7 @@ async fn an_older_version_is_too_old() {
     fake_gh(dir.path(), "gh version 2.30.1 (2023-05-01)\\n");
     assert_eq!(
         finder(&dir).check(&decl("gh", Some("2.40.0"), &[])).await,
-        ToolState::TooOld {
+        CommandState::TooOld {
             found: semver::Version::new(2, 30, 1)
         }
     );
@@ -209,23 +210,23 @@ async fn a_version_that_cannot_be_read_is_missing_only_when_a_minimum_is_set() {
     let f = finder(&dir);
     assert_eq!(
         f.check(&decl("gh", Some("2.40.0"), &[])).await,
-        ToolState::Missing {
+        CommandState::Missing {
             reason: MissingReason::UnreadableVersion
         }
     );
     assert_eq!(
         f.check(&decl("gh", None, &[])).await,
-        ToolState::Ready {
+        CommandState::Ready {
             path,
             version: None
         }
     );
 
-    // Neither is a version the tool failed to print.
+    // Neither is a version the command failed to print.
     script(dir.path(), "gh", "echo 'gh version 2.41.0'; exit 1");
     assert_eq!(
         f.check(&decl("gh", Some("2.40.0"), &[])).await,
-        ToolState::Missing {
+        CommandState::Missing {
             reason: MissingReason::UnreadableVersion
         }
     );
@@ -280,7 +281,7 @@ async fn install_runs_mise_use_global_with_the_spec_then_checks_again() {
     );
     assert_eq!(
         state,
-        ToolState::Ready {
+        CommandState::Ready {
             path: dir.path().join("gh"),
             version: Some(semver::Version::new(2, 41, 0))
         }
@@ -302,7 +303,7 @@ async fn the_spec_reaches_mise_as_one_argument() {
     // mise succeeded but put nothing on the search path.
     assert_eq!(
         state,
-        ToolState::Missing {
+        CommandState::Missing {
             reason: MissingReason::NotFound
         }
     );
@@ -388,12 +389,13 @@ fn id(s: &str) -> PluginId {
     s.parse().unwrap()
 }
 
-fn gh_token() -> ToolSource {
-    serde_json::from_value(serde_json::json!({ "tool": "gh", "args": ["auth", "token"] })).unwrap()
+fn gh_token() -> CommandSource {
+    serde_json::from_value(serde_json::json!({ "command": "gh", "args": ["auth", "token"] }))
+        .unwrap()
 }
 
-fn tool_secrets(dir: &TempDir, inner: Arc<dyn SecretSource>, plugin: &str) -> ToolSecrets {
-    let mut secrets = ToolSecrets::new(inner, finder(dir));
+fn command_secrets(dir: &TempDir, inner: Arc<dyn SecretSource>, plugin: &str) -> CommandSecrets {
+    let mut secrets = CommandSecrets::new(inner, finder(dir));
     secrets.register(&id(plugin), "token", gh_token());
     secrets
 }
@@ -411,106 +413,109 @@ async fn value(source: &dyn SecretSource, plugin: &str, key: &str) -> Option<Str
 }
 
 #[tokio::test]
-async fn a_registered_tool_supplies_the_secret_from_its_first_line() {
+async fn a_registered_command_supplies_the_secret_from_its_first_line() {
     let dir = TempDir::new().unwrap();
-    fake_gh(dir.path(), "  tool-5ecret  \\nsecond line\\n");
-    let secrets = tool_secrets(&dir, nothing(), "tool-plug");
+    fake_gh(dir.path(), "  command-5ecret  \\nsecond line\\n");
+    let secrets = command_secrets(&dir, nothing(), "command-plug");
 
     assert_eq!(
-        value(&secrets, "tool-plug", "token").await.as_deref(),
-        Some("tool-5ecret")
+        value(&secrets, "command-plug", "token").await.as_deref(),
+        Some("command-5ecret")
     );
     assert_eq!(gh_runs(dir.path()), ["auth token"]);
 }
 
 #[tokio::test]
-async fn the_tool_value_is_cached() {
+async fn the_command_value_is_cached() {
     let dir = TempDir::new().unwrap();
-    fake_gh(dir.path(), "tool-5ecret\\n");
-    let secrets = tool_secrets(&dir, nothing(), "cache-tool");
+    fake_gh(dir.path(), "command-5ecret\\n");
+    let secrets = command_secrets(&dir, nothing(), "cache-command");
     for _ in 0..3 {
         assert_eq!(
-            value(&secrets, "cache-tool", "token").await.as_deref(),
-            Some("tool-5ecret")
+            value(&secrets, "cache-command", "token").await.as_deref(),
+            Some("command-5ecret")
         );
     }
     assert_eq!(gh_runs(dir.path()).len(), 1);
 }
 
 #[tokio::test]
-async fn configured_sources_win_over_the_tool() {
+async fn configured_sources_win_over_the_command() {
     let dir = TempDir::new().unwrap();
-    fake_gh(dir.path(), "tool-5ecret\\n");
+    fake_gh(dir.path(), "command-5ecret\\n");
 
     // Any inner source: here fixed values.
     let fixed: Arc<dyn SecretSource> = Arc::new(StaticSecrets(
-        [(("fixed-tool".into(), "token".into()), "fixed-5ecret".into())]
-            .into_iter()
-            .collect(),
+        [(
+            ("fixed-command".into(), "token".into()),
+            "fixed-5ecret".into(),
+        )]
+        .into_iter()
+        .collect(),
     ));
-    let secrets = tool_secrets(&dir, fixed, "fixed-tool");
+    let secrets = command_secrets(&dir, fixed, "fixed-command");
     assert_eq!(
-        value(&secrets, "fixed-tool", "token").await.as_deref(),
+        value(&secrets, "fixed-command", "token").await.as_deref(),
         Some("fixed-5ecret")
     );
 
     // secrets.toml.
-    std::env::set_var("SMITHAGENTS_TEST_TOOL_FILE_ENTRY_9W2", "file-5ecret");
+    std::env::set_var("SMITHAGENTS_TEST_COMMAND_FILE_ENTRY_9W2", "file-5ecret");
     let home = TempDir::new().unwrap();
     let path = home.path().join("secrets.toml");
     fs::write(
         &path,
-        "[file-tool]\ntoken = { env = \"SMITHAGENTS_TEST_TOOL_FILE_ENTRY_9W2\" }\n",
+        "[file-command]\ntoken = { env = \"SMITHAGENTS_TEST_COMMAND_FILE_ENTRY_9W2\" }\n",
     )
     .unwrap();
     set_mode(&path, 0o600);
     let configured: Arc<dyn SecretSource> = Arc::new(ConfiguredSecrets::load(home.path()).unwrap());
-    let secrets = tool_secrets(&dir, configured, "file-tool");
+    let secrets = command_secrets(&dir, configured, "file-command");
     assert_eq!(
-        value(&secrets, "file-tool", "token").await.as_deref(),
+        value(&secrets, "file-command", "token").await.as_deref(),
         Some("file-5ecret")
     );
 
     // The environment fallback.
-    std::env::set_var("SMITHAGENTS_SECRET_ENV_TOOL__TOKEN", "env-5ecret");
-    let secrets = tool_secrets(&dir, Arc::new(ConfiguredSecrets::default()), "env-tool");
+    std::env::set_var("SMITHAGENTS_SECRET_ENV_COMMAND__TOKEN", "env-5ecret");
+    let secrets = command_secrets(&dir, Arc::new(ConfiguredSecrets::default()), "env-command");
     assert_eq!(
-        value(&secrets, "env-tool", "token").await.as_deref(),
+        value(&secrets, "env-command", "token").await.as_deref(),
         Some("env-5ecret")
     );
 
-    assert_eq!(gh_runs(dir.path()), Vec::<String>::new(), "the tool ran");
+    assert_eq!(gh_runs(dir.path()), Vec::<String>::new(), "the command ran");
 }
 
 #[tokio::test]
-async fn only_a_registered_plugin_and_key_run_the_tool() {
+async fn only_a_registered_plugin_and_key_run_the_command() {
     let dir = TempDir::new().unwrap();
-    fake_gh(dir.path(), "tool-5ecret\\n");
-    let secrets = tool_secrets(&dir, nothing(), "reg-tool");
+    fake_gh(dir.path(), "command-5ecret\\n");
+    let secrets = command_secrets(&dir, nothing(), "reg-command");
 
-    assert_eq!(value(&secrets, "other-tool", "token").await, None);
-    assert_eq!(value(&secrets, "reg-tool", "other").await, None);
+    assert_eq!(value(&secrets, "other-command", "token").await, None);
+    assert_eq!(value(&secrets, "reg-command", "other").await, None);
     assert_eq!(gh_runs(dir.path()), Vec::<String>::new());
 }
 
 #[tokio::test]
-async fn a_tool_that_is_not_found_provides_nothing() {
+async fn a_command_that_is_not_found_provides_nothing() {
     let dir = TempDir::new().unwrap();
-    let secrets = tool_secrets(&dir, nothing(), "gone-tool");
-    assert_eq!(value(&secrets, "gone-tool", "token").await, None);
+    let secrets = command_secrets(&dir, nothing(), "gone-command");
+    assert_eq!(value(&secrets, "gone-command", "token").await, None);
 }
 
 #[tokio::test]
-async fn a_failing_tool_is_an_error_that_carries_none_of_its_output() {
+async fn a_failing_command_is_an_error_that_carries_none_of_its_output() {
     let dir = TempDir::new().unwrap();
     script(
         dir.path(),
         "gh",
         "echo out-5ecret; echo err-5ecret >&2; exit 4",
     );
-    let secrets = tool_secrets(&dir, nothing(), "fail-tool");
+    let secrets = command_secrets(&dir, nothing(), "fail-command");
 
-    let err = secrets.get(&id("fail-tool"), "token").await.unwrap_err();
+    let err = secrets.get(&id("fail-command"), "token").await.unwrap_err();
 
     assert!(matches!(err, SecretError::Command { .. }), "{err:?}");
     for text in [format!("{err:?}"), err.to_string()] {
@@ -519,8 +524,8 @@ async fn a_failing_tool_is_an_error_that_carries_none_of_its_output() {
 
     // Printing nothing is no secret either.
     script(dir.path(), "gh", "exit 0");
-    let secrets = tool_secrets(&dir, nothing(), "empty-tool");
-    assert_eq!(value(&secrets, "empty-tool", "token").await, None);
+    let secrets = command_secrets(&dir, nothing(), "empty-command");
+    assert_eq!(value(&secrets, "empty-command", "token").await, None);
 }
 
 /// A source that cannot resolve anything.
@@ -536,12 +541,15 @@ impl SecretSource for Broken {
 }
 
 #[tokio::test]
-async fn an_error_of_the_configured_sources_is_not_papered_over_by_the_tool() {
+async fn an_error_of_the_configured_sources_is_not_papered_over_by_the_command() {
     let dir = TempDir::new().unwrap();
-    fake_gh(dir.path(), "tool-5ecret\\n");
-    let secrets = tool_secrets(&dir, Arc::new(Broken), "broken-tool");
+    fake_gh(dir.path(), "command-5ecret\\n");
+    let secrets = command_secrets(&dir, Arc::new(Broken), "broken-command");
 
-    let err = secrets.get(&id("broken-tool"), "token").await.unwrap_err();
+    let err = secrets
+        .get(&id("broken-command"), "token")
+        .await
+        .unwrap_err();
 
     assert!(matches!(err, SecretError::NotUnicode { .. }), "{err:?}");
     assert_eq!(gh_runs(dir.path()), Vec::<String>::new());
@@ -588,7 +596,7 @@ fn env_names(path: &Path) -> Vec<String> {
 
 // J1: no SMITHAGENTS_* variable reaches a program the daemon runs.
 #[tokio::test]
-async fn no_smithagents_variable_reaches_a_tool_or_mise() {
+async fn no_smithagents_variable_reaches_a_command_or_mise() {
     std::env::set_var("SMITHAGENTS_SECRET_ENV_LEAK__TOKEN", "leak-5ecret");
     std::env::set_var("SMITHAGENTS_TEST_OTHER_J1", "other-5ecret");
     let dir = TempDir::new().unwrap();
@@ -599,7 +607,7 @@ async fn no_smithagents_variable_reaches_a_tool_or_mise() {
         &format!(
             "case \"$1\" in\n\
              --version) env > '{d}/gh-version.env'; echo gh version 2.41.0 ;;\n\
-             auth) env > '{d}/gh-auth.env'; echo tool-token ;;\n\
+             auth) env > '{d}/gh-auth.env'; echo command-token ;;\n\
              esac"
         ),
     );
@@ -607,10 +615,10 @@ async fn no_smithagents_variable_reaches_a_tool_or_mise() {
     let f = finder(&dir);
 
     f.check(&decl("gh", Some("2.40.0"), &[])).await;
-    let secrets = tool_secrets(&dir, nothing(), "env-leak");
+    let secrets = command_secrets(&dir, nothing(), "env-leak");
     assert_eq!(
         value(&secrets, "env-leak", "token").await.as_deref(),
-        Some("tool-token")
+        Some("command-token")
     );
     f.install(&decl("gh", None, &[("mise", "gh")]))
         .await
@@ -638,7 +646,7 @@ fn a_directory_others_can_write_is_not_searched() {
         script(&dir, "gh", "exit 0");
         set_mode(&dir, mode);
         assert_eq!(
-            ToolFinder::new(vec![dir.clone()]).find("gh"),
+            CommandFinder::new(vec![dir.clone()]).find("gh"),
             None,
             "{mode:o}"
         );
@@ -648,7 +656,7 @@ fn a_directory_others_can_write_is_not_searched() {
     fs::create_dir(&mine).unwrap();
     let gh = script(&mine, "gh", "exit 0");
     set_mode(&mine, 0o775);
-    assert_eq!(ToolFinder::new(vec![mine]).find("gh"), Some(gh));
+    assert_eq!(CommandFinder::new(vec![mine]).find("gh"), Some(gh));
 }
 
 #[test]
@@ -711,12 +719,12 @@ async fn more_than_64_kib_of_output_is_refused() {
     );
     assert_eq!(
         finder(&dir).check(&decl("gh", Some("2.40.0"), &[])).await,
-        ToolState::Missing {
+        CommandState::Missing {
             reason: MissingReason::UnreadableVersion
         }
     );
-    let secrets = tool_secrets(&dir, nothing(), "big-tool");
-    let err = secrets.get(&id("big-tool"), "token").await.unwrap_err();
+    let secrets = command_secrets(&dir, nothing(), "big-command");
+    let err = secrets.get(&id("big-command"), "token").await.unwrap_err();
     assert!(matches!(err, SecretError::TooMuchOutput { .. }), "{err:?}");
     assert!(!format!("{err:?} {err}").contains("xxxx"), "{err}");
 
@@ -728,35 +736,35 @@ async fn more_than_64_kib_of_output_is_refused() {
     );
     assert!(matches!(
         finder(&dir).check(&decl("gh", Some("2.40.0"), &[])).await,
-        ToolState::Ready { .. }
+        CommandState::Ready { .. }
     ));
 }
 
 // J6: an explicit secrets.toml entry decides alone.
 #[tokio::test]
-async fn an_explicit_entry_that_resolves_to_nothing_is_missing_without_env_or_tool() {
-    std::env::set_var("SMITHAGENTS_SECRET_EXPLICIT_TOOL__TOKEN", "env-5ecret");
+async fn an_explicit_entry_that_resolves_to_nothing_is_missing_without_env_or_command() {
+    std::env::set_var("SMITHAGENTS_SECRET_EXPLICIT_COMMAND__TOKEN", "env-5ecret");
     let dir = TempDir::new().unwrap();
-    fake_gh(dir.path(), "tool-5ecret\\n");
+    fake_gh(dir.path(), "command-5ecret\\n");
     let home = TempDir::new().unwrap();
     let path = home.path().join("secrets.toml");
     fs::write(
         &path,
-        "[explicit-tool]\ntoken = { env = \"SMITHAGENTS_TEST_NEVER_SET_J6\" }\n\
-         [empty-tool]\ntoken = { command = [\"true\"] }\n",
+        "[explicit-command]\ntoken = { env = \"SMITHAGENTS_TEST_NEVER_SET_J6\" }\n\
+         [empty-command]\ntoken = { command = [\"true\"] }\n",
     )
     .unwrap();
     set_mode(&path, 0o600);
     let configured: Arc<dyn SecretSource> = Arc::new(ConfiguredSecrets::load(home.path()).unwrap());
-    let mut secrets = ToolSecrets::new(Arc::clone(&configured), finder(&dir));
-    secrets.register(&id("explicit-tool"), "token", gh_token());
-    secrets.register(&id("empty-tool"), "token", gh_token());
+    let mut secrets = CommandSecrets::new(Arc::clone(&configured), finder(&dir));
+    secrets.register(&id("explicit-command"), "token", gh_token());
+    secrets.register(&id("empty-command"), "token", gh_token());
 
-    assert_eq!(value(&secrets, "explicit-tool", "token").await, None);
-    assert_eq!(value(&secrets, "empty-tool", "token").await, None);
-    assert_eq!(gh_runs(dir.path()), Vec::<String>::new(), "the tool ran");
-    assert!(configured.is_explicit(&id("explicit-tool"), "token"));
-    assert!(!configured.is_explicit(&id("explicit-tool"), "other"));
+    assert_eq!(value(&secrets, "explicit-command", "token").await, None);
+    assert_eq!(value(&secrets, "empty-command", "token").await, None);
+    assert_eq!(gh_runs(dir.path()), Vec::<String>::new(), "the command ran");
+    assert!(configured.is_explicit(&id("explicit-command"), "token"));
+    assert!(!configured.is_explicit(&id("explicit-command"), "other"));
 }
 
 // J7: a mise that cannot start is logged with the OS error kind.
@@ -815,8 +823,8 @@ async fn a_mise_that_cannot_start_is_logged_with_its_error_kind() {
 // ---------------------------------------------------------------- running
 
 /// A run of `args` in `cwd` with the given variables and a 10 s timeout.
-fn run_in<'a>(args: &'a [String], cwd: &'a Path, env: &'a [(&'a str, &'a str)]) -> ToolRun<'a> {
-    ToolRun {
+fn run_in<'a>(args: &'a [String], cwd: &'a Path, env: &'a [(&'a str, &'a str)]) -> CommandRun<'a> {
+    CommandRun {
         args,
         cwd,
         env,
@@ -826,9 +834,9 @@ fn run_in<'a>(args: &'a [String], cwd: &'a Path, env: &'a [(&'a str, &'a str)]) 
 
 #[tokio::test]
 async fn run_returns_the_first_line_and_runs_in_the_given_directory() {
-    let (tools, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
-    script(tools.path(), "here", "pwd; echo second");
-    let f = finder(&tools);
+    let (commands, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    script(commands.path(), "here", "pwd; echo second");
+    let f = finder(&commands);
 
     let line = f.run("here", run_in(&[], work.path(), &[])).await;
 
@@ -836,7 +844,7 @@ async fn run_returns_the_first_line_and_runs_in_the_given_directory() {
     assert_eq!(line, Ok(Some(want.display().to_string())));
 
     // Printing nothing is no line.
-    script(tools.path(), "quiet", "exit 0");
+    script(commands.path(), "quiet", "exit 0");
     assert_eq!(
         f.run("quiet", run_in(&[], work.path(), &[])).await,
         Ok(None)
@@ -845,13 +853,13 @@ async fn run_returns_the_first_line_and_runs_in_the_given_directory() {
 
 #[tokio::test]
 async fn run_passes_each_argument_as_it_is_without_a_shell() {
-    let (tools, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
-    script(tools.path(), "args", "printf '%s|' \"$@\"; echo");
+    let (commands, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    script(commands.path(), "args", "printf '%s|' \"$@\"; echo");
     let args: Vec<String> = ["a b", "$HOME", "--title=x; rm -rf ~", "*"]
         .map(String::from)
         .to_vec();
 
-    let line = finder(&tools)
+    let line = finder(&commands)
         .run("args", run_in(&args, work.path(), &[]))
         .await;
 
@@ -863,19 +871,23 @@ async fn run_passes_each_argument_as_it_is_without_a_shell() {
 
 #[tokio::test]
 async fn run_refuses_a_directory_that_is_not_absolute() {
-    let tools = TempDir::new().unwrap();
-    let ran = tools.path().join("ran");
-    script(tools.path(), "mark", &format!("touch '{}'", ran.display()));
-    let f = finder(&tools);
+    let commands = TempDir::new().unwrap();
+    let ran = commands.path().join("ran");
+    script(
+        commands.path(),
+        "mark",
+        &format!("touch '{}'", ran.display()),
+    );
+    let f = finder(&commands);
 
     for cwd in ["", ".", "work", "./work", "../work"] {
         assert_eq!(
             f.run("mark", run_in(&[], Path::new(cwd), &[])).await,
-            Err(ToolRunError::NotStarted),
+            Err(CommandRunError::NotStarted),
             "{cwd:?}"
         );
     }
-    assert!(!ran.exists(), "the tool ran");
+    assert!(!ran.exists(), "the command ran");
 }
 
 /// An environment variable set for one test's length, under a name no
@@ -895,20 +907,27 @@ impl Drop for EnvVar {
     }
 }
 
-// Review Focus 3: a tool the daemon runs never sees a `SMITHAGENTS_*`
+// Review Focus 3: a command the daemon runs never sees a `SMITHAGENTS_*`
 // variable, neither the daemon's own nor one a caller passes.
 #[tokio::test]
 async fn run_strips_smithagents_variables_and_passes_the_given_ones() {
-    let _secret = EnvVar::set("SMITHAGENTS_SECRET_TOOL_RUN_TEST_Q7__LEAK", "LEAK-secret");
-    let (tools, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let _secret = EnvVar::set(
+        "SMITHAGENTS_SECRET_COMMAND_RUN_TEST_Q7__LEAK",
+        "LEAK-secret",
+    );
+    let (commands, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let out = work.path().join("env.txt");
-    script(tools.path(), "dump", &format!("env > '{}'", out.display()));
+    script(
+        commands.path(),
+        "dump",
+        &format!("env > '{}'", out.display()),
+    );
     let given = [
         ("GH_PROMPT_DISABLED", "1"),
         ("SMITHAGENTS_GIVEN_RUN_TEST", "LEAK-given"),
     ];
 
-    finder(&tools)
+    finder(&commands)
         .run("dump", run_in(&[], work.path(), &given))
         .await
         .unwrap();
@@ -926,43 +945,43 @@ async fn run_strips_smithagents_variables_and_passes_the_given_ones() {
 
 #[tokio::test]
 async fn run_errors_carry_no_output() {
-    let (tools, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let (commands, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     script(
-        tools.path(),
+        commands.path(),
         "noisy",
         "echo LEAK-out; echo LEAK-err >&2; exit 3",
     );
-    let f = finder(&tools);
+    let f = finder(&commands);
 
     let err = f
         .run("noisy", run_in(&[], work.path(), &[]))
         .await
         .unwrap_err();
-    assert_eq!(err, ToolRunError::Failed { status: Some(3) });
+    assert_eq!(err, CommandRunError::Failed { status: Some(3) });
     for text in [format!("{err:?}"), err.to_string()] {
         assert!(!text.contains("LEAK"), "{text}");
     }
     assert!(err.to_string().contains("exit status 3"), "{err}");
 
-    // Not found, or not a bare tool name: nothing runs.
+    // Not found, or not a bare command name: nothing runs.
     for name in ["absent", "../noisy", "/bin/sh", ""] {
         assert_eq!(
             f.run(name, run_in(&[], work.path(), &[])).await,
-            Err(ToolRunError::NotFound),
+            Err(CommandRunError::NotFound),
             "{name:?}"
         );
     }
 
-    // A directory that does not exist: the tool cannot start there.
+    // A directory that does not exist: the command cannot start there.
     let gone = work.path().join("gone");
     assert_eq!(
         f.run("noisy", run_in(&[], &gone, &[])).await,
-        Err(ToolRunError::NotStarted)
+        Err(CommandRunError::NotStarted)
     );
 
     // More than 64 KiB of output.
     script(
-        tools.path(),
+        commands.path(),
         "big",
         "head -c 70000 /dev/zero | tr '\\0' 'x'; echo",
     );
@@ -970,17 +989,17 @@ async fn run_errors_carry_no_output() {
         .run("big", run_in(&[], work.path(), &[]))
         .await
         .unwrap_err();
-    assert_eq!(err, ToolRunError::TooMuchOutput);
+    assert_eq!(err, CommandRunError::TooMuchOutput);
     assert!(!format!("{err:?} {err}").contains("xxxx"), "{err}");
 
     // Too slow.
-    script(tools.path(), "slow", "sleep 5");
+    script(commands.path(), "slow", "sleep 5");
     let started = std::time::Instant::now();
-    let slow = ToolRun {
+    let slow = CommandRun {
         timeout: Duration::from_millis(100),
         ..run_in(&[], work.path(), &[])
     };
-    assert_eq!(f.run("slow", slow).await, Err(ToolRunError::Timeout));
+    assert_eq!(f.run("slow", slow).await, Err(CommandRunError::Timeout));
     assert!(
         started.elapsed() < Duration::from_secs(4),
         "{:?}",

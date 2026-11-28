@@ -172,7 +172,7 @@ pub fn effective_meta_repo(stored: Option<RepoId>, repos: &[Repo]) -> Option<Rep
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolReadiness {
+pub struct CommandReadiness {
     pub ready: bool,
     pub reason: Option<String>,
 }
@@ -188,8 +188,8 @@ pub struct FeedbackTarget {
 pub struct FeedbackTargets {
     pub repos: Vec<FeedbackTarget>,
     pub meta_repo_id: Option<RepoId>,
-    pub gh: ToolReadiness,
-    pub agent_browser: ToolReadiness,
+    pub gh: CommandReadiness,
+    pub agent_browser: CommandReadiness,
 }
 
 #[cfg(test)]

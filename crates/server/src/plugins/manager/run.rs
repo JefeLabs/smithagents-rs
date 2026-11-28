@@ -1,6 +1,6 @@
-//! One run of one resource: check the settings, tools and secrets, fetch
-//! pages until the plugin is done or the page budget is spent, then record
-//! the outcome.
+//! One run of one resource: check the settings, commands and secrets, fetch
+//! pages, each checked against the resource's declared fields, until the
+//! plugin is done or the page budget is spent, then record the outcome.
 
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::Ordering;
@@ -12,10 +12,10 @@ use futures::FutureExt;
 use serde_json::Value;
 use smithagents_core::event::EventKind;
 use smithagents_plugin_host::{CallError, CallPurpose};
-use smithagents_plugin_protocol::{HostMode, PluginError, SyncPage, SyncRequest};
+use smithagents_plugin_protocol::{FieldError, HostMode, PluginError, SyncPage, SyncRequest};
 use tokio::time::Instant;
 
-use super::{clean_message, later, tools, wall_after, Inner, Loaded, Managed, Problem};
+use super::{clean_message, commands, later, wall_after, Inner, Loaded, Managed, Problem};
 use crate::intents::panic_text;
 use crate::plugins::settings;
 
@@ -57,6 +57,9 @@ enum End {
     Interrupted,
     Call(CallError),
     NoProgress,
+    /// A page held a value that does not fit its declared field; nothing of
+    /// that page was stored.
+    Fields(FieldError),
     /// The store refused a page; the message is the host's own.
     Store(String),
     Panicked(String),
@@ -120,7 +123,7 @@ struct Call<'a> {
 }
 
 /// Checks that the run may call the plugin. Settings that do not validate,
-/// missing or too old tools and missing secrets stop it before any call (the
+/// missing or too old commands and missing secrets stop it before any call (the
 /// plugin would only see a missing secret as an HTTP error).
 async fn ready<'a>(
     inner: &Inner,
@@ -141,14 +144,14 @@ async fn ready<'a>(
     };
     // The status already says NeedsSettings.
     let settings = settings::effective(&plugin.manifest, &stored).ok()?;
-    let missing_tools = tools::missing_tools(inner, plugin).await;
-    if !missing_tools.is_empty() {
-        let message = clean_message(&tools::setup_message(&missing_tools));
+    let missing_commands = commands::missing_commands(inner, plugin).await;
+    if !missing_commands.is_empty() {
+        let message = clean_message(&commands::setup_message(&missing_commands));
         tracing::warn!(plugin = %plugin.id, "{message}");
         let mut live = plugin.live();
         if live.generation == generation {
             live.problem = Some(Problem::NeedsSetup {
-                tools: missing_tools,
+                commands: missing_commands,
                 message,
             });
         }
@@ -156,7 +159,7 @@ async fn ready<'a>(
     }
     let missing = missing_secrets(inner, plugin).await;
     if !missing.is_empty() {
-        let message = clean_message(&tools::auth_message(
+        let message = clean_message(&commands::auth_message(
             inner.secrets.as_ref(),
             plugin,
             &missing,
@@ -221,6 +224,8 @@ async fn fetch(
         (Some(_), Some(id)) => (id.clone(), call.listing_from_start),
         (Some(_), None) => (new_id(), call.listing_from_start),
     };
+    // The run's kind comes from the manifest, which declares it.
+    let decl = plugin.manifest.resource(kind);
     for _ in 0..inner.pages_per_run {
         if interrupted(inner, plugin, call.generation) {
             return End::Interrupted;
@@ -238,6 +243,14 @@ async fn fetch(
         if !page.done && page.next_cursor == cursor {
             return End::NoProgress;
         }
+        // A page with a value that does not fit is not stored at all: not
+        // its other items, nor its deletes, nor its cursor, so the next run
+        // asks for the same page again.
+        if let Some(decl) = decl {
+            if let Err(e) = page.upserts.iter().try_for_each(|i| decl.check_item(i)) {
+                return End::Fields(e);
+            }
+        }
         if let Err(e) = store_page(inner, plugin, kind, &listing_id, whole, &page, progress).await {
             return End::Store(e);
         }
@@ -245,7 +258,7 @@ async fn fetch(
             if page.snapshot_complete && whole {
                 match inner
                     .store
-                    .delete_unseen(&plugin.id, kind, &listing_id)
+                    .delete_unseen(&plugin.id, kind, &listing_id, &plugin.manifest)
                     .await
                 {
                     Ok(n) => progress.deleted = progress.deleted.saturating_add(n),
@@ -292,6 +305,7 @@ async fn store_page(
             inner.now(),
             next_id,
             next_from_start,
+            &plugin.manifest,
         )
         .await
         .map_err(|e| format!("cannot store the page: {e}"))?;
@@ -358,6 +372,8 @@ fn effect(end: End, mode: HostMode) -> Effect {
             problem: None,
         },
         End::NoProgress => failed(NO_PROGRESS.into(), Next::Backoff, None),
+        // Names an item id and a field key, both the plugin's.
+        End::Fields(e) => failed(clean_message(&e.to_string()), Next::Backoff, None),
         End::Store(message) | End::Panicked(message) => {
             failed(clean_message(&message), Next::Backoff, None)
         }

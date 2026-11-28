@@ -5,25 +5,27 @@
 //! named by a request's `auth` are resolved from a [`SecretSource`] and added
 //! by the host, so a plugin never sees a secret value.
 
+mod commands;
 mod dylib;
 mod http;
+mod icon;
 mod linked;
 mod runtime;
 mod secrets;
 mod services;
-mod tools;
 mod wasm;
 
+pub use commands::{
+    check_command, find_command, install_command, CommandFinder, CommandRun, CommandRunError,
+    CommandState, InstallError, MissingReason, MISE_INSTALL_URL,
+};
 pub use dylib::{builtin_plugins_dir, DylibRuntime};
 pub use http::HttpPolicy;
+pub use icon::{check_svg, icon_version, IconError, MAX_ICON_BYTES};
 pub use linked::LinkedRuntime;
 pub use runtime::{CallError, LoadError, PluginRuntime};
 pub use secrets::{
-    ConfiguredSecrets, Secret, SecretError, SecretSource, StaticSecrets, ToolSecrets,
+    CommandSecrets, ConfiguredSecrets, Secret, SecretError, SecretSource, StaticSecrets,
 };
 pub use services::{CallHandle, CallPurpose, HostServices, ServicesError};
-pub use tools::{
-    check_tool, find_tool, install_tool, InstallError, MissingReason, ToolFinder, ToolRun,
-    ToolRunError, ToolState, MISE_INSTALL_URL,
-};
 pub use wasm::{WasmEngine, WasmLimits, WasmRuntime};

@@ -6,34 +6,50 @@ use smithagents_plugin_protocol::{HostApi, Item, PluginError, SyncPage};
 use crate::cursor::{keep_newest, normalize_ts, Cursor};
 use crate::http::{refused_next, Next};
 use crate::{
-    http, labels, logins, nested, opt_str, parse_time, plausible, scalar, truncate_title, web_url,
-    Upserts, MAX_ENTRIES,
+    datetime, fields, http, identity, labels, logins, nested, opt_str, parse_time, plausible,
+    truncate_title, web_url, Upserts, MAX_ENTRIES,
 };
 
+/// Where the change stands: merged once GitHub gives it a merge time,
+/// otherwise a draft, open or closed. None when `state` is neither open nor
+/// closed.
+fn status(entry: &Value) -> Option<&'static str> {
+    if opt_str(entry, "merged_at").is_some() {
+        return Some("merged");
+    }
+    match opt_str(entry, "state")? {
+        "open" if entry.get("draft").and_then(Value::as_bool) == Some(true) => Some("draft"),
+        "open" => Some("open"),
+        "closed" => Some("closed"),
+        _ => None,
+    }
+}
+
 fn item(repo: &str, entry: &Value) -> Option<Item> {
-    let number = entry.get("number")?.as_u64()?;
+    let n = entry.get("number")?.as_u64()?;
     let updated = opt_str(entry, "updated_at");
+    let parent = identity(repo);
     Some(Item {
-        id: format!("{repo}#{number}"),
+        id: format!("{parent}#{n}"),
         title: truncate_title(opt_str(entry, "title").unwrap_or("(no title)")),
         url: web_url(entry),
         updated_at: updated.and_then(parse_time),
         version: updated.map(str::to_string).filter(|v| v.len() <= 1024),
-        fields: json!({
-            "number": number,
-            "state": scalar(entry, "state", 1024),
-            "draft": scalar(entry, "draft", 0),
-            "merged_at": scalar(entry, "merged_at", 1024),
-            "author": nested(entry, "user", "login"),
-            "labels": labels(entry),
-            "assignees": logins(entry, "assignees"),
-            "requested_reviewers": logins(entry, "requested_reviewers"),
-            "head_ref": nested(entry, "head", "ref"),
-            "base_ref": nested(entry, "base", "ref"),
-            "created_at": scalar(entry, "created_at", 1024),
-            "closed_at": scalar(entry, "closed_at", 1024),
-            "repository": repo,
-        }),
+        fields: fields([
+            ("repository", Some(json!(parent))),
+            ("number", Some(json!(n))),
+            ("reference", Some(json!(format!("#{n}")))),
+            ("status", status(entry).map(|s| json!(s))),
+            ("author", nested(entry, "user", "login")),
+            ("assignees", logins(entry, "assignees")),
+            ("labels", labels(entry)),
+            ("reviewers", logins(entry, "requested_reviewers")),
+            ("branch", nested(entry, "head", "ref")),
+            ("base_branch", nested(entry, "base", "ref")),
+            ("created_at", datetime(entry, "created_at")),
+            ("closed_at", datetime(entry, "closed_at")),
+            ("merged_at", datetime(entry, "merged_at")),
+        ]),
     })
 }
 

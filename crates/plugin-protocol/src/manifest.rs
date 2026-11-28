@@ -5,6 +5,11 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::fields::{FieldDecl, FieldType, BUILT_IN_FIELDS};
+use crate::filter::{FilterError, MAX_FILTER_BYTES};
+use crate::tools::{self, IconDecl, ToolDecl, MAX_TOOLS};
+use crate::views::{self, ViewDecl, MAX_COLUMNS, MAX_VIEWS};
+use crate::vocabulary::{Category, Role, Shape};
 use crate::{CONTRACT_VERSION, MIN_CONTRACT_VERSION};
 
 /// A plugin's id: `^[a-z][a-z0-9-]{1,31}$` with no `--` and no trailing `-`.
@@ -80,7 +85,7 @@ impl fmt::Display for HostMode {
 /// `^[a-z][a-z0-9-]*$` with no `--` and no trailing `-`. Upper-cased with `-`
 /// as `_`, such names never contain `__` nor end in `_`, so
 /// `SMITHAGENTS_SECRET_<PLUGIN>__<KEY>` names one plugin and key only.
-fn is_dashed_name(s: &str) -> bool {
+pub(crate) fn is_dashed_name(s: &str) -> bool {
     let b = s.as_bytes();
     b.first().is_some_and(u8::is_ascii_lowercase)
         && b.iter()
@@ -99,20 +104,29 @@ fn is_plain_name(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-' || *c == b'_')
 }
 
-/// An installer's name in a tool's `install` table, such as `mise` or `brew`.
+/// An installer's name in a command's `install` table, such as `mise` or
+/// `brew`.
 fn is_installer(s: &str) -> bool {
     s.len() <= 32 && is_plain_name(s)
 }
 
 /// The most characters of the plugin's `name` and of any `label`.
-const MAX_LABEL_CHARS: usize = 128;
+pub(crate) const MAX_LABEL_CHARS: usize = 128;
 /// The most characters of a secret's `help`.
 const MAX_HELP_CHARS: usize = 512;
+/// The most fields a resource declares.
+const MAX_FIELDS: usize = 64;
+/// The most sortable fields of a resource, and the most filterable ones:
+/// each costs storage and an index.
+const MAX_SORTABLE: usize = 8;
+const MAX_FILTERABLE: usize = 8;
+/// The most values an enum field lists.
+const MAX_ENUM_VALUES: usize = 64;
 
 /// Text the daemon shows as the manifest gives it: not blank, at most `max`
 /// characters, and no control character, line or paragraph separator or
 /// bidi mark (which could forge lines or reorder what a reader sees).
-fn is_shown_text(s: &str, max: usize) -> bool {
+pub(crate) fn is_shown_text(s: &str, max: usize) -> bool {
     let unsafe_char = |c: char| {
         c.is_control()
             || matches!(
@@ -124,7 +138,11 @@ fn is_shown_text(s: &str, max: usize) -> bool {
 }
 
 /// `Ok` if `text` may be shown; else the error naming `field`.
-fn check_text(text: &str, max: usize, field: impl FnOnce() -> String) -> Result<(), ManifestError> {
+pub(crate) fn check_text(
+    text: &str,
+    max: usize,
+    field: impl FnOnce() -> String,
+) -> Result<(), ManifestError> {
     if is_shown_text(text, max) {
         Ok(())
     } else {
@@ -151,11 +169,11 @@ pub struct SecretDecl {
     /// after [`Manifest::parse`] it is never empty.
     #[serde(default)]
     pub hosts: Vec<String>,
-    /// A declared tool that prints the value, used when neither
+    /// A declared command that prints the value, used when neither
     /// `secrets.toml` nor the environment provides one. Honoured only for
-    /// built-in plugins; the daemon runs the tool, never the plugin.
+    /// built-in plugins; the daemon runs the command, never the plugin.
     #[serde(default)]
-    pub from_tool: Option<ToolSource>,
+    pub from_command: Option<CommandSource>,
 }
 
 impl SecretDecl {
@@ -165,14 +183,14 @@ impl SecretDecl {
     }
 }
 
-/// `<tool> <args>`, run by the daemon without a shell; the first line it
+/// `<command> <args>`, run by the daemon without a shell; the first line it
 /// prints is the secret.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
-pub struct ToolSource {
-    /// The `name` of one of the manifest's `[[tools]]`.
-    pub tool: String,
+pub struct CommandSource {
+    /// The `name` of one of the manifest's `[[commands]]`.
+    pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
 }
@@ -182,14 +200,14 @@ pub struct ToolSource {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
-pub struct ToolDecl {
+pub struct CommandDecl {
     /// The executable's name, never a path: `^[a-z][a-z0-9_-]{0,31}$`.
     pub name: String,
     pub label: String,
     /// Compared with the first version `<name> --version` prints.
     #[serde(default)]
     pub min_version: Option<semver::Version>,
-    /// An `https` page that explains how to install the tool; after
+    /// An `https` page that explains how to install the command; after
     /// [`Manifest::parse`], in its normal URL form.
     #[serde(default)]
     pub install_url: Option<String>,
@@ -199,7 +217,7 @@ pub struct ToolDecl {
     pub install: BTreeMap<String, String>,
 }
 
-impl ToolDecl {
+impl CommandDecl {
     /// `^[a-z][a-z0-9_-]{0,31}$`: a bare executable name, which can never
     /// name a path.
     pub fn is_valid_name(name: &str) -> bool {
@@ -292,6 +310,36 @@ pub struct ResourceDecl {
     pub label: String,
     /// 60 to 86 400.
     pub interval_secs: u32,
+    /// What the resource is: a [`Shape`] by name. A known shape needs the
+    /// roles [`Shape::needs`] names; one this build does not know loads and
+    /// is noted.
+    #[serde(default)]
+    pub shape: Option<String>,
+    /// The typed members of its items' `fields`, in the manifest's order.
+    #[serde(default)]
+    pub fields: Vec<FieldDecl>,
+}
+
+impl ResourceDecl {
+    /// The declared field `key`. The members every item has
+    /// ([`BUILT_IN_FIELDS`]) are never declared.
+    pub fn field(&self, key: &str) -> Option<&FieldDecl> {
+        self.fields.iter().find(|f| f.key == key)
+    }
+
+    /// The `ref` whose `parent` is set: after [`Manifest::parse`], at most
+    /// one, and following parents never leads back to this resource.
+    pub fn parent_field(&self) -> Option<&FieldDecl> {
+        self.fields.iter().find(|f| f.parent)
+    }
+
+    /// The field with `role`: after [`Manifest::parse`], at most one, of a
+    /// type the role accepts.
+    pub fn role_field(&self, role: Role) -> Option<&FieldDecl> {
+        self.fields
+            .iter()
+            .find(|f| f.role.as_deref() == Some(role.name()))
+    }
 }
 
 /// A plugin's `plugin.toml`. [`Manifest::parse`] builds a checked one, and
@@ -310,20 +358,92 @@ pub struct Manifest {
     /// File name inside the plugin directory; required for dylib and wasm.
     #[serde(default)]
     pub entry: Option<String>,
+    /// The plugin's own icon, which a tool without one uses.
+    #[serde(default)]
+    pub icon: Option<IconDecl>,
     #[serde(default)]
     pub hosts: Vec<String>,
     #[serde(default)]
-    pub tools: Vec<ToolDecl>,
+    pub commands: Vec<CommandDecl>,
     #[serde(default)]
     pub secrets: Vec<SecretDecl>,
     #[serde(default)]
     pub settings: Vec<SettingDecl>,
     #[serde(default)]
     pub resources: Vec<ResourceDecl>,
+    /// The entries the plugin puts on the app's icon rail, in the order the
+    /// rail shows them.
+    #[serde(default)]
+    pub tools: Vec<ToolDecl>,
+    /// How its tools show its resources.
+    #[serde(default)]
+    pub views: Vec<ViewDecl>,
+    /// What loaded but is not honoured, filled by [`Manifest::parse`]. Never
+    /// read from the file.
+    #[serde(skip)]
+    pub notes: Vec<ManifestNote>,
+}
+
+/// What a manifest names that this build loads but does not honour: a word
+/// of the host's vocabulary it does not know, which a newer build may. The
+/// set of variants can grow. `Display` is one sentence, which names the
+/// resource, the field and the word.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ManifestNote {
+    UnknownRole {
+        resource: String,
+        field: String,
+        role: String,
+    },
+    UnknownShape {
+        resource: String,
+        shape: String,
+    },
+    UnknownCategory {
+        resource: String,
+        field: String,
+        category: String,
+    },
+}
+
+impl fmt::Display for ManifestNote {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ManifestNote::UnknownRole {
+                resource,
+                field,
+                role,
+            } => write!(
+                f,
+                "resource {resource:?}: field {field:?} has the role {role:?}, which this build does not know, so it is ignored"
+            ),
+            ManifestNote::UnknownShape { resource, shape } => write!(
+                f,
+                "resource {resource:?} has the shape {shape:?}, which this build does not know, so it is ignored"
+            ),
+            ManifestNote::UnknownCategory {
+                resource,
+                field,
+                category,
+            } => write!(
+                f,
+                "resource {resource:?}: field {field:?} has a value of the category {category:?}, which this build does not know, so it is ignored"
+            ),
+        }
+    }
 }
 
 fn line_suffix(line: &Option<usize>) -> String {
     line.map(|n| format!(" (line {n})")).unwrap_or_default()
+}
+
+/// Whose icon a [`ManifestError::BadIcon`] is: a tool's, or the plugin's.
+fn icon_owner(tool: &Option<String>) -> String {
+    match tool {
+        Some(id) => format!("tool {id:?}"),
+        None => "the plugin".to_owned(),
+    }
 }
 
 /// Why a `plugin.toml` was refused.
@@ -369,24 +489,123 @@ pub enum ManifestError {
     BadInterval { kind: String, secs: u32 },
     #[error("setting {0:?}: default does not match its kind")]
     BadDefault(String),
-    #[error("tool name {0:?}: use a lower-case letter, then up to 31 lower-case letters, digits, '-' or '_'")]
-    BadToolName(String),
-    #[error("duplicate tool name {0:?}")]
-    DuplicateTool(String),
-    /// Names the tool only: the refused entry is file text.
+    #[error("command name {0:?}: use a lower-case letter, then up to 31 lower-case letters, digits, '-' or '_'")]
+    BadCommandName(String),
+    #[error("duplicate command name {0:?}")]
+    DuplicateCommand(String),
+    /// Names the command only: the refused entry is file text.
     #[error(
-        "tool {0:?}: an install entry is not a lower-case installer name with a plain package name"
+        "command {0:?}: an install entry is not a lower-case installer name with a plain package name"
     )]
     BadInstall(String),
-    /// Names the tool only: the refused address is file text.
-    #[error("tool {0:?}: install_url must be an https address of at most 2048 bytes")]
+    /// Names the command only: the refused address is file text.
+    #[error("command {0:?}: install_url must be an https address of at most 2048 bytes")]
     BadInstallUrl(String),
-    #[error("secret {key:?}: from_tool names {tool:?}, which is not one of the manifest's tools")]
-    UnknownTool { key: String, tool: String },
+    #[error("secret {key:?}: from_command names {command:?}, which is not one of the manifest's commands")]
+    UnknownCommand { key: String, command: String },
     /// Names the field only (with keys already checked): the refused text is
     /// file text.
     #[error("{field} must be 1 to {max} characters with no control characters")]
     BadText { field: String, max: usize },
+    #[error("resource {resource:?}: field key {field:?}: use a lower-case letter, then up to 63 lower-case letters, digits or '_'")]
+    BadFieldKey { resource: String, field: String },
+    #[error("resource {resource:?}: field key {field:?} is a member of every item, which is never declared")]
+    ReservedFieldKey { resource: String, field: String },
+    #[error("resource {resource:?}: duplicate field key {field:?}")]
+    DuplicateField { resource: String, field: String },
+    #[error("resource {resource:?} declares more than {max} fields", max = MAX_FIELDS)]
+    TooManyFields { resource: String },
+    #[error("resource {resource:?} has more than {max} sortable fields", max = MAX_SORTABLE)]
+    TooManySortable { resource: String },
+    #[error(
+        "resource {resource:?} has more than {max} filterable fields, counting those with the status or health role and the parent",
+        max = MAX_FILTERABLE
+    )]
+    TooManyFilterable { resource: String },
+    #[error("resource {resource:?}: field {field:?} is tags, which cannot be sortable")]
+    TagsNotSortable { resource: String, field: String },
+    #[error("resource {resource:?}: field {field:?} lists values but is not an enum")]
+    ValuesOnlyForEnum { resource: String, field: String },
+    #[error("resource {resource:?}: field {field:?} lists more than {max} values", max = MAX_ENUM_VALUES)]
+    TooManyEnumValues { resource: String, field: String },
+    /// Names the field only: the repeated value is file text.
+    #[error("resource {resource:?}: field {field:?} lists a value twice")]
+    DuplicateEnumValue { resource: String, field: String },
+    #[error("resource {resource:?}: field {field:?}: a ref needs `to`, and only a ref may have `to` or `parent`")]
+    RefNeedsTo { resource: String, field: String },
+    #[error(
+        "resource {resource:?}: field {field:?} refers to a resource the manifest does not declare"
+    )]
+    UnknownRefResource { resource: String, field: String },
+    #[error("resource {resource:?} has more than one parent field")]
+    TwoParents { resource: String },
+    #[error("resource {resource:?}: following its parent fields leads back to it")]
+    ParentCycle { resource: String },
+    #[error("resource {resource:?}: field {field:?} has a role its type cannot carry")]
+    RoleWrongType { resource: String, field: String },
+    #[error("resource {resource:?}: field {field:?} has a role an earlier field already has")]
+    DuplicateRole { resource: String, field: String },
+    #[error("resource {resource:?}: its shape needs a field with the {} role", .role.name())]
+    ShapeNeedsRole { resource: String, role: Role },
+    #[error("tool id {0:?}: use a lower-case letter, then up to 31 lower-case letters, digits or single '-', not ending in '-'")]
+    BadToolId(String),
+    #[error("duplicate tool id {0:?}")]
+    DuplicateToolId(String),
+    #[error("the manifest declares more than {max} tools", max = MAX_TOOLS)]
+    TooManyTools,
+    #[error("tool {0:?} must name exactly one of a view and a resource")]
+    ToolNeedsOneTarget(String),
+    #[error("tool {tool:?}: view {view:?} is not one of the manifest's views")]
+    UnknownView { tool: String, view: String },
+    /// `at` says what names the resource: `tool "<id>"`, `view "<id>"` or
+    /// `view "<id>" children`, with the id already checked.
+    #[error("{at}: resource {resource:?} is not one of the manifest's resources")]
+    UnknownViewResource { at: String, resource: String },
+    /// Names whose icon it is only (`None` for the plugin's own): the refused
+    /// icon is file text.
+    #[error(
+        "the icon of {} is neither a catalog name (a lower-case letter, then up to 63 lower-case letters, digits or '-') nor a file (a relative path of 1 to 3 parts of letters, digits, '.', '_' or '-', none starting with '.', ending in .svg, at most 128 bytes)",
+        icon_owner(.tool)
+    )]
+    BadIcon { tool: Option<String> },
+    #[error("view id {0:?}: use a lower-case letter, then up to 31 lower-case letters, digits or single '-', not ending in '-'")]
+    BadViewId(String),
+    #[error("duplicate view id {0:?}")]
+    DuplicateView(String),
+    #[error("the manifest declares more than {max} views", max = MAX_VIEWS)]
+    TooManyViews,
+    /// `at` is `view "<id>"` or `view "<id>" children` here and in the
+    /// variants below that have it.
+    #[error("{at} has no columns")]
+    NoColumns { at: String },
+    #[error("{at} has more than {max} columns", max = MAX_COLUMNS)]
+    TooManyColumns { at: String },
+    #[error(
+        "{at}: column {column:?} is neither a field of its resource nor title, url or updated_at"
+    )]
+    UnknownColumn { at: String, column: String },
+    /// `list` is `columns` or `filters`; `key` is one the list may name,
+    /// already checked.
+    #[error("{at}: {key:?} appears twice in its {list}")]
+    DuplicateViewEntry {
+        at: String,
+        list: &'static str,
+        key: String,
+    },
+    #[error("{at}: sort by {field:?}: it is neither a sortable field of its resource nor title or updated_at")]
+    NotSortable { at: String, field: String },
+    #[error("view {view:?}: filters names {field:?}, which is neither a filterable field of its resource nor updated_at")]
+    NotFilterable { view: String, field: String },
+    /// The filter error names the field key, never a value.
+    #[error("view {view:?}: where: {error}")]
+    BadFilter { view: String, error: FilterError },
+    /// Names the view only: the refused text is file text.
+    #[error("view {view:?}: where holds a text that is blank or has a control, line separator or direction character")]
+    BadFilterText { view: String },
+    #[error("view {view:?}: where is longer than {max} bytes as compact JSON", max = MAX_FILTER_BYTES)]
+    FilterTooLong { view: String },
+    #[error("view {view:?}: children: resource {resource:?} has no parent field that refers to the view's resource")]
+    NotChildren { view: String, resource: String },
 }
 
 impl ManifestError {
@@ -422,15 +641,82 @@ impl ManifestError {
                 "a resource interval is outside 60 to 86400 seconds"
             }
             ManifestError::BadDefault(_) => "a setting default does not match its kind",
-            ManifestError::BadToolName(_) => "a tool name is not a plain executable name",
-            ManifestError::DuplicateTool(_) => "a tool is declared twice",
-            ManifestError::BadInstall(_) => "a tool's install entry is not valid",
-            ManifestError::BadInstallUrl(_) => "a tool's install_url is not an https address",
-            ManifestError::UnknownTool { .. } => {
-                "a secret names a tool the plugin does not declare"
+            ManifestError::BadCommandName(_) => "a command name is not a plain executable name",
+            ManifestError::DuplicateCommand(_) => "a command is declared twice",
+            ManifestError::BadInstall(_) => "a command's install entry is not valid",
+            ManifestError::BadInstallUrl(_) => "a command's install_url is not an https address",
+            ManifestError::UnknownCommand { .. } => {
+                "a secret names a command the plugin does not declare"
             }
             ManifestError::BadText { .. } => {
-                "a name, label or help text is empty, too long or holds control characters"
+                "a name, label, value or help text is empty, too long or holds control characters"
+            }
+            ManifestError::BadFieldKey { .. } => "a field key is not valid",
+            ManifestError::ReservedFieldKey { .. } => {
+                "a field key is one every item already has"
+            }
+            ManifestError::DuplicateField { .. } => "a field key is declared twice in a resource",
+            ManifestError::TooManyFields { .. } => "a resource declares more than 64 fields",
+            ManifestError::TooManySortable { .. } => {
+                "a resource has more than 8 sortable fields"
+            }
+            ManifestError::TooManyFilterable { .. } => {
+                "a resource has more than 8 filterable fields"
+            }
+            ManifestError::TagsNotSortable { .. } => "a tags field cannot be sortable",
+            ManifestError::ValuesOnlyForEnum { .. } => "only an enum field may list values",
+            ManifestError::TooManyEnumValues { .. } => "an enum field lists more than 64 values",
+            ManifestError::DuplicateEnumValue { .. } => "an enum field lists a value twice",
+            ManifestError::RefNeedsTo { .. } => {
+                "a ref field must name the resource it points at, and only a ref field may name one or be a parent"
+            }
+            ManifestError::UnknownRefResource { .. } => {
+                "a ref field points at a resource the plugin does not declare"
+            }
+            ManifestError::TwoParents { .. } => "a resource has more than one parent field",
+            ManifestError::ParentCycle { .. } => "a resource's parent fields lead back to it",
+            ManifestError::RoleWrongType { .. } => "a field has a role its type cannot carry",
+            ManifestError::DuplicateRole { .. } => "two fields of a resource have the same role",
+            ManifestError::ShapeNeedsRole { .. } => {
+                "a resource's shape needs a role none of its fields has"
+            }
+            ManifestError::BadToolId(_) => "a tool id is not valid",
+            ManifestError::DuplicateToolId(_) => "a tool id is declared twice",
+            ManifestError::TooManyTools => "the plugin declares more than 16 tools",
+            ManifestError::ToolNeedsOneTarget(_) => {
+                "a tool must name exactly one of a view and a resource"
+            }
+            ManifestError::UnknownView { .. } => "a tool names a view the plugin does not declare",
+            ManifestError::UnknownViewResource { .. } => {
+                "a tool or view names a resource the plugin does not declare"
+            }
+            ManifestError::BadIcon { .. } => {
+                "an icon is neither a valid catalog name nor a valid icon file path"
+            }
+            ManifestError::BadViewId(_) => "a view id is not valid",
+            ManifestError::DuplicateView(_) => "a view id is declared twice",
+            ManifestError::TooManyViews => "the plugin declares more than 32 views",
+            ManifestError::NoColumns { .. } => "a view has no columns",
+            ManifestError::TooManyColumns { .. } => "a view has more than 16 columns",
+            ManifestError::UnknownColumn { .. } => {
+                "a view's column is not a field of the resource it shows"
+            }
+            ManifestError::DuplicateViewEntry { .. } => {
+                "a view lists the same column or filter twice"
+            }
+            ManifestError::NotSortable { .. } => "a view sorts by a field that is not sortable",
+            ManifestError::NotFilterable { .. } => {
+                "a view offers a filter on a field that is not filterable"
+            }
+            ManifestError::BadFilter { .. } => "a view's preset filter is not valid",
+            ManifestError::BadFilterText { .. } => {
+                "a view's preset filter holds blank text or control characters"
+            }
+            ManifestError::FilterTooLong { .. } => {
+                "a view's preset filter is longer than 4096 bytes as compact JSON"
+            }
+            ManifestError::NotChildren { .. } => {
+                "a view's children are not records whose parent is the view's resource"
             }
         }
     }
@@ -489,8 +775,13 @@ impl Manifest {
     /// line, never the text: a manifest can hold what should not be shown),
     /// and one variant per rule the manifest breaks: a contract version this
     /// build does not load, a missing or unsafe entry file name, a host,
-    /// key, kind or tool name that is not valid, a duplicate, an interval
-    /// outside 60 to 86400 seconds, a default that does not match its kind.
+    /// key, kind or command name that is not valid, a duplicate, an interval
+    /// outside 60 to 86400 seconds, a default that does not match its kind,
+    /// each rule a resource's fields, roles and shape break, and each rule a
+    /// view, a tool or an icon breaks.
+    ///
+    /// A role, shape or category this build does not know is not an error:
+    /// the manifest loads, and [`Manifest::notes`] says what was ignored.
     pub fn parse(toml_text: &str) -> Result<Manifest, ManifestError> {
         let mut m: Manifest = toml::from_str(toml_text).map_err(|e| ManifestError::Toml {
             line: e.span().map(|span| {
@@ -526,29 +817,27 @@ impl Manifest {
             .collect::<Result<_, _>>()?;
 
         let mut seen = HashSet::new();
-        for t in m.tools.iter_mut() {
-            if !ToolDecl::is_valid_name(&t.name) {
-                return Err(ManifestError::BadToolName(t.name.clone()));
+        for c in m.commands.iter_mut() {
+            if !CommandDecl::is_valid_name(&c.name) {
+                return Err(ManifestError::BadCommandName(c.name.clone()));
             }
-            if !seen.insert(t.name.clone()) {
-                return Err(ManifestError::DuplicateTool(t.name.clone()));
+            if !seen.insert(c.name.clone()) {
+                return Err(ManifestError::DuplicateCommand(c.name.clone()));
             }
-            check_text(&t.label, MAX_LABEL_CHARS, || {
-                format!("tool {:?} label", t.name)
+            check_text(&c.label, MAX_LABEL_CHARS, || {
+                format!("command {:?} label", c.name)
             })?;
             // Every entry, not only `mise`: a hint may be shown as a command
             // for the user to copy.
-            if !t
-                .install
-                .iter()
-                .all(|(installer, spec)| is_installer(installer) && ToolDecl::is_valid_spec(spec))
-            {
-                return Err(ManifestError::BadInstall(t.name.clone()));
+            if !c.install.iter().all(|(installer, spec)| {
+                is_installer(installer) && CommandDecl::is_valid_spec(spec)
+            }) {
+                return Err(ManifestError::BadInstall(c.name.clone()));
             }
-            if let Some(raw) = &t.install_url {
+            if let Some(raw) = &c.install_url {
                 let normal =
-                    install_url(raw).ok_or_else(|| ManifestError::BadInstallUrl(t.name.clone()))?;
-                t.install_url = Some(normal);
+                    install_url(raw).ok_or_else(|| ManifestError::BadInstallUrl(c.name.clone()))?;
+                c.install_url = Some(normal);
             }
         }
 
@@ -566,11 +855,11 @@ impl Manifest {
             if let Some(help) = &s.help {
                 check_text(help, MAX_HELP_CHARS, || format!("secret {:?} help", s.key))?;
             }
-            if let Some(source) = &s.from_tool {
-                if !m.tools.iter().any(|t| t.name == source.tool) {
-                    return Err(ManifestError::UnknownTool {
+            if let Some(source) = &s.from_command {
+                if !m.commands.iter().any(|c| c.name == source.command) {
+                    return Err(ManifestError::UnknownCommand {
                         key: s.key.clone(),
-                        tool: source.tool.clone(),
+                        command: source.command.clone(),
                     });
                 }
             }
@@ -627,7 +916,15 @@ impl Manifest {
                 });
             }
         }
+        check_fields(&mut m)?;
+        views::check_views(&m)?;
+        tools::check_tools(&m)?;
         Ok(m)
+    }
+
+    /// The resource of `kind`.
+    pub fn resource(&self, kind: &str) -> Option<&ResourceDecl> {
+        self.resources.iter().find(|r| r.kind == kind)
     }
 
     /// Checks user-supplied settings against the declarations and returns
@@ -663,5 +960,278 @@ impl Manifest {
             }
         }
         Ok(Value::Object(out))
+    }
+}
+
+/// Checks every resource's fields and shape, makes filterable the fields a
+/// role or a parent implies, and records what loaded but is not honoured.
+/// Runs once the resource kinds are checked.
+fn check_fields(m: &mut Manifest) -> Result<(), ManifestError> {
+    let kinds: HashSet<String> = m.resources.iter().map(|r| r.kind.clone()).collect();
+    let mut notes = Vec::new();
+    for r in m.resources.iter_mut() {
+        check_resource_fields(r, &kinds, &mut notes)?;
+    }
+    for r in &m.resources {
+        // A loop the walk meets that does not pass through `r` is refused
+        // when the walk starts from one of its own resources.
+        let mut seen = HashSet::new();
+        let mut at = r.kind.as_str();
+        while let Some(up) = m
+            .resource(at)
+            .and_then(ResourceDecl::parent_field)
+            .and_then(|f| f.to.as_deref())
+        {
+            if up == r.kind {
+                return Err(ManifestError::ParentCycle {
+                    resource: r.kind.clone(),
+                });
+            }
+            if !seen.insert(up) {
+                break;
+            }
+            at = up;
+        }
+    }
+    m.notes = notes;
+    Ok(())
+}
+
+/// [`check_fields`] for one resource; `kinds` are the manifest's resource
+/// kinds.
+fn check_resource_fields(
+    r: &mut ResourceDecl,
+    kinds: &HashSet<String>,
+    notes: &mut Vec<ManifestNote>,
+) -> Result<(), ManifestError> {
+    let resource = || r.kind.clone();
+    if r.fields.len() > MAX_FIELDS {
+        return Err(ManifestError::TooManyFields {
+            resource: resource(),
+        });
+    }
+    let mut keys = HashSet::new();
+    let mut roles = HashSet::new();
+    let mut has_parent = false;
+    for f in &r.fields {
+        let field = || f.key.clone();
+        if !FieldDecl::is_valid_key(&f.key) {
+            return Err(ManifestError::BadFieldKey {
+                resource: resource(),
+                field: field(),
+            });
+        }
+        if BUILT_IN_FIELDS.contains(&f.key.as_str()) {
+            return Err(ManifestError::ReservedFieldKey {
+                resource: resource(),
+                field: field(),
+            });
+        }
+        if !keys.insert(f.key.as_str()) {
+            return Err(ManifestError::DuplicateField {
+                resource: resource(),
+                field: field(),
+            });
+        }
+        check_text(&f.label, MAX_LABEL_CHARS, || {
+            format!("resource {:?} field {:?} label", r.kind, f.key)
+        })?;
+        if f.ty == FieldType::Tags && f.sortable {
+            return Err(ManifestError::TagsNotSortable {
+                resource: resource(),
+                field: field(),
+            });
+        }
+        if f.ty == FieldType::Ref {
+            let Some(to) = &f.to else {
+                return Err(ManifestError::RefNeedsTo {
+                    resource: resource(),
+                    field: field(),
+                });
+            };
+            if !kinds.contains(to) {
+                return Err(ManifestError::UnknownRefResource {
+                    resource: resource(),
+                    field: field(),
+                });
+            }
+        } else if f.to.is_some() || f.parent {
+            return Err(ManifestError::RefNeedsTo {
+                resource: resource(),
+                field: field(),
+            });
+        }
+        if f.parent {
+            if has_parent {
+                return Err(ManifestError::TwoParents {
+                    resource: resource(),
+                });
+            }
+            has_parent = true;
+        }
+        check_enum_values(&r.kind, f, notes)?;
+        if let Some(name) = &f.role {
+            match Role::parse(name) {
+                Some(role) if !role.accepts(f.ty) => {
+                    return Err(ManifestError::RoleWrongType {
+                        resource: resource(),
+                        field: field(),
+                    });
+                }
+                Some(role) => {
+                    if !roles.insert(role) {
+                        return Err(ManifestError::DuplicateRole {
+                            resource: resource(),
+                            field: field(),
+                        });
+                    }
+                }
+                None => add_note(
+                    notes,
+                    ManifestNote::UnknownRole {
+                        resource: resource(),
+                        field: field(),
+                        role: name.clone(),
+                    },
+                ),
+            }
+        }
+    }
+    if let Some(name) = &r.shape {
+        match Shape::parse(name) {
+            Some(shape) => {
+                if let Some(&role) = shape
+                    .needs()
+                    .iter()
+                    .find(|&&role| r.role_field(role).is_none())
+                {
+                    return Err(ManifestError::ShapeNeedsRole {
+                        resource: resource(),
+                        role,
+                    });
+                }
+            }
+            None => add_note(
+                notes,
+                ManifestNote::UnknownShape {
+                    resource: resource(),
+                    shape: name.clone(),
+                },
+            ),
+        }
+    }
+    // Whatever the manifest says, and counted toward the limit.
+    for f in &mut r.fields {
+        let by_role = f
+            .role
+            .as_deref()
+            .and_then(Role::parse)
+            .is_some_and(|role| matches!(role, Role::Status | Role::Health));
+        f.filterable |= by_role || f.parent;
+    }
+    if r.fields.iter().filter(|f| f.sortable).count() > MAX_SORTABLE {
+        return Err(ManifestError::TooManySortable {
+            resource: resource(),
+        });
+    }
+    if r.fields.iter().filter(|f| f.filterable).count() > MAX_FILTERABLE {
+        return Err(ManifestError::TooManyFilterable {
+            resource: resource(),
+        });
+    }
+    Ok(())
+}
+
+/// The checks of a field's `values`, of resource `kind`.
+fn check_enum_values(
+    kind: &str,
+    f: &FieldDecl,
+    notes: &mut Vec<ManifestNote>,
+) -> Result<(), ManifestError> {
+    let at = || (kind.to_owned(), f.key.clone());
+    if f.values.is_empty() {
+        return Ok(());
+    }
+    if f.ty != FieldType::Enum {
+        let (resource, field) = at();
+        return Err(ManifestError::ValuesOnlyForEnum { resource, field });
+    }
+    if f.values.len() > MAX_ENUM_VALUES {
+        let (resource, field) = at();
+        return Err(ManifestError::TooManyEnumValues { resource, field });
+    }
+    let mut seen = HashSet::new();
+    for (n, v) in f.values.iter().enumerate() {
+        // Named by its place: the value is file text.
+        let value = || format!("resource {kind:?} field {:?} value {}", f.key, n + 1);
+        check_text(&v.value, MAX_LABEL_CHARS, value)?;
+        check_text(&v.label, MAX_LABEL_CHARS, || value() + " label")?;
+        if !seen.insert(v.value.as_str()) {
+            let (resource, field) = at();
+            return Err(ManifestError::DuplicateEnumValue { resource, field });
+        }
+        if let Some(category) = &v.category {
+            if Category::parse(category).is_none() {
+                let (resource, field) = at();
+                add_note(
+                    notes,
+                    ManifestNote::UnknownCategory {
+                        resource,
+                        field,
+                        category: category.clone(),
+                    },
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Adds `note` unless it is there already: several values of one field may
+/// name the same unknown category.
+fn add_note(notes: &mut Vec<ManifestNote>, note: ManifestNote) {
+    if !notes.contains(&note) {
+        notes.push(note);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_rule_sentences_state_the_limits_in_force() {
+        let resource = String::new;
+        let field = String::new;
+        for (e, limit) in [
+            (
+                ManifestError::TooManyFields {
+                    resource: resource(),
+                },
+                MAX_FIELDS,
+            ),
+            (
+                ManifestError::TooManySortable {
+                    resource: resource(),
+                },
+                MAX_SORTABLE,
+            ),
+            (
+                ManifestError::TooManyFilterable {
+                    resource: resource(),
+                },
+                MAX_FILTERABLE,
+            ),
+            (
+                ManifestError::TooManyEnumValues {
+                    resource: resource(),
+                    field: field(),
+                },
+                MAX_ENUM_VALUES,
+            ),
+        ] {
+            let rule = e.rule();
+            assert!(rule.contains(&format!(" {limit} ")), "{rule}");
+        }
     }
 }

@@ -1,3 +1,3 @@
 #!/bin/sh
-# Test double for `agent-browser`: found on the tool path, does nothing.
+# Test double for `agent-browser`: found on the command path, does nothing.
 exit 0

@@ -84,8 +84,8 @@ fn check_github(dir: &Path) {
     assert_eq!(manifest.id.as_ref(), "github");
     assert_eq!(manifest.host, HostMode::Dylib);
     assert_eq!(manifest.hosts, ["api.github.com"]);
-    assert_eq!(manifest.tools[0].name, "gh");
-    assert_eq!(manifest.resources.len(), 3);
+    assert_eq!(manifest.commands[0].name, "gh");
+    assert_eq!(manifest.resources.len(), 4);
     let entry = format!("{DLL_PREFIX}smithagents_plugin_github_dylib{DLL_SUFFIX}");
     assert_eq!(manifest.entry.as_deref(), Some(entry.as_str()));
     // Everything but the entry line is the source file's text.

@@ -3,7 +3,7 @@
 //! link hands it to the UI as `Action::IntentUpserted` before answering).
 //! No window is opened.
 //!
-//! The daemon finds its tools through `PATH` first: the fake `gh` and
+//! The daemon finds its commands through `PATH` first: the fake `gh` and
 //! `agent-browser` from `crates/server/tests/bin` are copied into a
 //! directory that leads the daemon's `PATH` (checked before it starts), so a
 //! real `gh` on this machine is never run. `claude` is
@@ -37,7 +37,7 @@ const HELLO_FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../server/tests/fixtures/claude_stream_hello.jsonl"
 );
-const FAKE_TOOLS: [(&str, &str); 2] = [
+const FAKE_COMMANDS: [(&str, &str); 2] = [
     (
         concat!(env!("CARGO_MANIFEST_DIR"), "/../server/tests/bin/fake-gh"),
         "gh",
@@ -57,13 +57,13 @@ async fn within<T>(what: &str, fut: impl Future<Output = T>) -> T {
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
 }
 
-/// `<scratch>/tools/bin` with the fake `gh` and `agent-browser` (the fake
-/// `gh` keeps its logs in `<scratch>/tools/gh`).
-fn fake_tools(scratch: &Path) -> PathBuf {
-    let bin = scratch.join("tools").join("bin");
+/// `<scratch>/commands/bin` with the fake `gh` and `agent-browser` (the fake
+/// `gh` keeps its logs in `<scratch>/commands/gh`).
+fn fake_commands(scratch: &Path) -> PathBuf {
+    let bin = scratch.join("commands").join("bin");
     fs::create_dir_all(&bin).unwrap();
-    fs::create_dir_all(scratch.join("tools").join("gh")).unwrap();
-    for (source, name) in FAKE_TOOLS {
+    fs::create_dir_all(scratch.join("commands").join("gh")).unwrap();
+    for (source, name) in FAKE_COMMANDS {
         let to = bin.join(name);
         fs::copy(source, &to).unwrap();
         fs::set_permissions(&to, fs::Permissions::from_mode(0o755)).unwrap();
@@ -72,14 +72,14 @@ fn fake_tools(scratch: &Path) -> PathBuf {
     bin
 }
 
-fn config(home: &TestHome, tools: &Path) -> LinkConfig {
+fn config(home: &TestHome, commands: &Path) -> LinkConfig {
     let mut config = LinkConfig::new(
         home.path().to_owned(),
         daemon_bin().to_owned(),
         env!("CARGO_PKG_VERSION").to_owned(),
     );
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let mut dirs = vec![tools.to_owned()];
+    let mut dirs = vec![commands.to_owned()];
     dirs.extend(std::env::split_paths(&path));
     config.spawn = SpawnOptions {
         args: vec![
@@ -117,7 +117,7 @@ async fn until_connected(rx: &mut Receiver<Action>, model: &mut ShellModel) {
 async fn the_created_intent_is_in_the_model_when_the_answer_arrives() {
     // `home` outlives the link: its drop stops the daemon, on every exit.
     let home = TestHome::new();
-    let tools = fake_tools(home.scratch());
+    let commands = fake_commands(home.scratch());
     let repo_dir = home.scratch().join("repo");
     init_repo(&repo_dir);
     git(&repo_dir, &["config", "user.name", "Test User"]);
@@ -128,7 +128,7 @@ async fn the_created_intent_is_in_the_model_when_the_answer_arrives() {
     fs::write(&shot, png(32, 24)).unwrap();
     fs::write(&annotated, png(32, 24)).unwrap();
 
-    let (link, mut rx) = DaemonLink::start(config(&home, &tools));
+    let (link, mut rx) = DaemonLink::start(config(&home, &commands));
     let mut model = ShellModel::new();
     until_connected(&mut rx, &mut model).await;
     let repo = within(

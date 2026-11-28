@@ -1,0 +1,4 @@
+[
+ {"name":"main","commit":{"sha":"1f0c3a9e5b7d2c4e6a8b0d1f3e5c7a9b2d4f6e8a"},"protected":true},
+ {"name":"feat/x y","commit":{"sha":"2a1d4b0f6c8e3d5f7b9c1e2a4f6d8b0c3e5a7f9b"},"protected":false}
+]

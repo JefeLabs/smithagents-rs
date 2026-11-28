@@ -18,31 +18,45 @@ fn lists_one_repository_per_call_and_completes_the_snapshot_on_the_last() {
     assert!(!first.done && !first.snapshot_complete);
     assert_eq!(first.upserts.len(), 1);
     let item = &first.upserts[0];
-    assert_eq!(item.id, "octo-org/gadgets");
+    assert_eq!(item.id, "github.com/octo-org/gadgets");
+    assert_eq!(item.title, "octo-org/gadgets");
     assert_eq!(
         item.url.as_deref(),
         Some("https://github.com/octo-org/gadgets")
     );
-    assert_eq!(item.fields["private"], json!(true));
-    assert_eq!(item.fields["archived"], json!(true));
-    assert_eq!(item.fields["default_branch"], json!("trunk"));
-    assert_eq!(item.fields["description"], json!(null));
+    // GitHub's null description is left out.
+    assert_eq!(
+        item.fields,
+        json!({
+            "repository": "github.com/octo-org/gadgets",
+            "private": true,
+            "archived": true,
+            "default_branch": "trunk",
+            "open_issues": 0,
+            "stars": 0,
+            "pushed_at": "2026-02-01T08:00:00Z",
+        })
+    );
 
     let second = sync(&host, "repository", first.next_cursor.as_deref(), s.clone()).unwrap();
     assert_eq!(host.urls(), [GADGETS, WIDGETS]);
     assert!(second.done && second.snapshot_complete);
     let item = &second.upserts[0];
-    assert_eq!(item.id, "octo-org/widgets");
+    assert_eq!(item.id, "github.com/octo-org/widgets");
+    assert_eq!(
+        item.fields["repository"],
+        json!("github.com/octo-org/widgets")
+    );
     assert_eq!(item.fields["description"], json!("Reusable widgets"));
-    assert_eq!(item.fields["open_issues_count"], json!(4));
-    assert_eq!(item.fields["stargazers_count"], json!(12));
+    assert_eq!(item.fields["open_issues"], json!(4));
+    assert_eq!(item.fields["stars"], json!(12));
     assert_eq!(item.fields["pushed_at"], json!("2026-03-02T10:00:00Z"));
     assert_all_standard(&host);
 
     // After `done` the next call begins a fresh listing at the first repository.
     let third = sync(&host, "repository", second.next_cursor.as_deref(), s).unwrap();
     assert_eq!(host.urls().last().unwrap(), GADGETS);
-    assert_eq!(third.upserts[0].id, "octo-org/gadgets");
+    assert_eq!(third.upserts[0].id, "github.com/octo-org/gadgets");
     assert!(!third.snapshot_complete);
 }
 
@@ -84,10 +98,13 @@ fn an_empty_list_is_an_empty_done_page() {
         "the user listed nothing: a complete empty listing"
     );
     assert!(host.requests().is_empty());
+    let page = sync(&host, "branch", None, settings(&[])).unwrap();
+    assert!(page.upserts.is_empty() && page.done && page.snapshot_complete);
     for resource in ["issue", "pull_request"] {
         let page = sync(&host, resource, None, settings(&[])).unwrap();
         assert!(page.done && !page.snapshot_complete, "{resource}");
     }
+    assert!(host.requests().is_empty());
 }
 
 #[test]
@@ -95,10 +112,13 @@ fn the_manifest_parses() {
     let m = Manifest::parse(include_str!("../plugin.toml")).unwrap();
     assert_eq!(m.id.to_string(), "github");
     assert_eq!(m.hosts, ["api.github.com"]);
-    assert_eq!(m.tools[0].name, "gh");
+    assert_eq!(m.commands[0].name, "gh");
     let secret = &m.secrets[0];
     assert_eq!(secret.key, "token");
-    assert_eq!(secret.from_tool.as_ref().unwrap().args, ["auth", "token"]);
+    assert_eq!(
+        secret.from_command.as_ref().unwrap().args,
+        ["auth", "token"]
+    );
     let kinds: Vec<_> = m
         .resources
         .iter()
@@ -106,7 +126,12 @@ fn the_manifest_parses() {
         .collect();
     assert_eq!(
         kinds,
-        [("repository", 3600), ("issue", 300), ("pull_request", 300)]
+        [
+            ("repository", 3600),
+            ("branch", 600),
+            ("issue", 300),
+            ("pull_request", 300)
+        ]
     );
 }
 
@@ -119,6 +144,7 @@ fn a_long_description_is_capped_and_nested_values_are_not_copied() {
     let page = sync(&host, "repository", None, settings(&["octo-org/widgets"])).unwrap();
     let f = &page.upserts[0].fields;
     assert_eq!(f["description"].as_str().unwrap().len(), 2048);
-    assert_eq!(f["default_branch"], json!(null));
-    assert_eq!(f["stargazers_count"], json!(null));
+    assert!(f.get("default_branch").is_none());
+    assert!(f.get("stars").is_none());
+    assert_eq!(f["private"], json!(false));
 }

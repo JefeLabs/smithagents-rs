@@ -4,11 +4,12 @@ version = "0.1.0"
 contract = 1
 host = "dylib"
 entry = "libsmithagents_plugin_github_dylib.dylib"
+icon = "github"
 hosts = ["api.github.com"]
 
 # Sign-in only: the daemon asks `gh auth token` for the token when nothing
 # else provides one. All data comes over HTTPS through the host.
-[[tools]]
+[[commands]]
 name = "gh"
 label = "GitHub CLI"
 install_url = "https://cli.github.com"
@@ -18,7 +19,7 @@ install = { mise = "gh", brew = "gh" }
 key = "token"
 label = "GitHub sign-in"
 help = "Run: gh auth login"
-from_tool = { tool = "gh", args = ["auth", "token"] }
+from_command = { command = "gh", args = ["auth", "token"] }
 
 [[settings]]
 key = "repositories"
@@ -26,17 +27,308 @@ label = "Repositories (owner/name)"
 kind = "list"
 required = true
 
+# A repository's id, and the `repository` value of every record under it,
+# is `github.com/<owner>/<name>` in lower case.
 [[resources]]
 kind = "repository"
 label = "Repositories"
 interval_secs = 3600
+shape = "repository"
 
+[[resources.fields]]
+key = "repository"
+label = "Repository"
+type = "text"
+role = "repository"
+
+[[resources.fields]]
+key = "description"
+label = "Description"
+type = "text"
+
+[[resources.fields]]
+key = "private"
+label = "Private"
+type = "bool"
+filterable = true
+
+[[resources.fields]]
+key = "archived"
+label = "Archived"
+type = "bool"
+filterable = true
+
+[[resources.fields]]
+key = "default_branch"
+label = "Default branch"
+type = "text"
+
+[[resources.fields]]
+key = "open_issues"
+label = "Open issues"
+type = "number"
+sortable = true
+
+[[resources.fields]]
+key = "stars"
+label = "Stars"
+type = "number"
+sortable = true
+
+[[resources.fields]]
+key = "pushed_at"
+label = "Pushed"
+type = "datetime"
+sortable = true
+
+# A branch's id is `<repository id>@<branch name>`.
+[[resources]]
+kind = "branch"
+label = "Branches"
+interval_secs = 600
+shape = "branch"
+
+[[resources.fields]]
+key = "repository"
+label = "Repository"
+type = "ref"
+to = "repository"
+parent = true
+role = "repository"
+
+[[resources.fields]]
+key = "branch"
+label = "Branch"
+type = "text"
+role = "branch"
+
+[[resources.fields]]
+key = "protected"
+label = "Protected"
+type = "bool"
+filterable = true
+
+[[resources.fields]]
+key = "commit"
+label = "Commit"
+type = "text"
+
+# An issue's id is `<repository id>#<number>`.
 [[resources]]
 kind = "issue"
 label = "Issues"
 interval_secs = 300
+shape = "ticket"
 
+[[resources.fields]]
+key = "repository"
+label = "Repository"
+type = "ref"
+to = "repository"
+parent = true
+role = "repository"
+
+[[resources.fields]]
+key = "number"
+label = "Number"
+type = "number"
+sortable = true
+
+[[resources.fields]]
+key = "reference"
+label = "Reference"
+type = "text"
+role = "reference"
+
+[[resources.fields]]
+key = "status"
+label = "Status"
+type = "enum"
+role = "status"
+values = [
+  { value = "open", label = "Open", tone = "ok", category = "todo" },
+  { value = "completed", label = "Completed", tone = "neutral", category = "done" },
+  { value = "not_planned", label = "Not planned", tone = "neutral", category = "dropped" },
+  { value = "duplicate", label = "Duplicate", tone = "neutral", category = "dropped" },
+]
+
+[[resources.fields]]
+key = "author"
+label = "Author"
+type = "text"
+role = "author"
+filterable = true
+
+[[resources.fields]]
+key = "assignees"
+label = "Assignees"
+type = "tags"
+role = "assignee"
+filterable = true
+
+[[resources.fields]]
+key = "labels"
+label = "Labels"
+type = "tags"
+role = "labels"
+filterable = true
+
+[[resources.fields]]
+key = "comments"
+label = "Comments"
+type = "number"
+sortable = true
+
+[[resources.fields]]
+key = "body"
+label = "Body"
+type = "text"
+role = "body"
+
+[[resources.fields]]
+key = "created_at"
+label = "Created"
+type = "datetime"
+role = "created_at"
+sortable = true
+
+[[resources.fields]]
+key = "closed_at"
+label = "Closed"
+type = "datetime"
+role = "closed_at"
+
+# A pull request's id is `<repository id>#<number>`.
 [[resources]]
 kind = "pull_request"
 label = "Pull requests"
 interval_secs = 300
+shape = "change"
+
+[[resources.fields]]
+key = "repository"
+label = "Repository"
+type = "ref"
+to = "repository"
+parent = true
+role = "repository"
+
+[[resources.fields]]
+key = "number"
+label = "Number"
+type = "number"
+sortable = true
+
+[[resources.fields]]
+key = "reference"
+label = "Reference"
+type = "text"
+role = "reference"
+
+[[resources.fields]]
+key = "status"
+label = "Status"
+type = "enum"
+role = "status"
+values = [
+  { value = "draft", label = "Draft", tone = "neutral", category = "doing" },
+  { value = "open", label = "Open", tone = "ok", category = "doing" },
+  { value = "merged", label = "Merged", tone = "info", category = "done" },
+  { value = "closed", label = "Closed", tone = "neutral", category = "dropped" },
+]
+
+[[resources.fields]]
+key = "author"
+label = "Author"
+type = "text"
+role = "author"
+filterable = true
+
+[[resources.fields]]
+key = "assignees"
+label = "Assignees"
+type = "tags"
+role = "assignee"
+filterable = true
+
+[[resources.fields]]
+key = "labels"
+label = "Labels"
+type = "tags"
+role = "labels"
+filterable = true
+
+[[resources.fields]]
+key = "reviewers"
+label = "Reviewers"
+type = "tags"
+filterable = true
+
+[[resources.fields]]
+key = "branch"
+label = "Branch"
+type = "text"
+role = "branch"
+
+[[resources.fields]]
+key = "base_branch"
+label = "Base branch"
+type = "text"
+role = "base_branch"
+
+[[resources.fields]]
+key = "created_at"
+label = "Created"
+type = "datetime"
+role = "created_at"
+sortable = true
+
+[[resources.fields]]
+key = "closed_at"
+label = "Closed"
+type = "datetime"
+role = "closed_at"
+
+[[resources.fields]]
+key = "merged_at"
+label = "Merged"
+type = "datetime"
+
+[[tools]]
+id = "pulls"
+label = "Pull requests"
+icon = "git-pull-request"
+view = "pulls"
+
+[[tools]]
+id = "issues"
+label = "Issues"
+icon = "circle-dot"
+view = "issues"
+
+[[tools]]
+id = "repos"
+label = "Repositories"
+icon = "git-branch"
+view = "repos"
+
+[[views]]
+id = "pulls"
+resource = "pull_request"
+columns = ["reference", "title", "status", "author", "branch", "updated_at"]
+filters = ["status", "author", "labels", "repository"]
+where = { status = ["open", "draft"] }
+
+[[views]]
+id = "issues"
+resource = "issue"
+columns = ["reference", "title", "status", "author", "labels", "comments", "updated_at"]
+filters = ["status", "author", "assignees", "labels", "repository"]
+where = { status = ["open"] }
+
+[[views]]
+id = "repos"
+resource = "repository"
+columns = ["title", "default_branch", "open_issues", "stars", "pushed_at"]
+filters = ["private", "archived"]
+children = { resource = "branch", columns = ["title", "protected", "commit"] }

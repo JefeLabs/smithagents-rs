@@ -417,7 +417,7 @@ impl DaemonLink {
         })
     }
 
-    /// The repositories Submit can choose from and the tools' readiness.
+    /// The repositories Submit can choose from and the commands' readiness.
     pub fn feedback_targets(
         &self,
     ) -> impl Future<Output = Result<FeedbackTargets, LinkError>> + Send + 'static {

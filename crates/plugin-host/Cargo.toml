@@ -17,6 +17,7 @@ chrono.workspace = true
 # Plugins reach public HTTPS APIs, so this crate adds a rustls backend; the
 # workspace entry stays TLS-free for the loopback-only client.
 reqwest = { workspace = true, features = ["rustls"] }
+roxmltree.workspace = true
 semver.workspace = true
 serde_json.workspace = true
 stabby.workspace = true
@@ -29,7 +30,7 @@ wasmtime-wasi.workspace = true
 wasmtime-wasi-io.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-# Tool commands: the effective user (who may own what is run) and killing a
+# Running commands: the effective user (who may own what is run) and killing a
 # command's process group when it times out.
 rustix = { workspace = true, features = ["process"] }
 

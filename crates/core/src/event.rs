@@ -31,6 +31,12 @@ pub enum EventKind {
     },
     IntentCreated(Intent),
     IntentUpdated(Intent),
+    /// A plugin's state, counts or sync changed. Its status leaves out what
+    /// the plugin declares ([`PluginStatus::for_event`]): each resource's
+    /// `fields` and `shape`, and the plugin's `tools`, `views` and
+    /// `not_honoured` (the notes). Read those from the status route, where
+    /// they never change while the daemon runs, and merge the event in with
+    /// [`PluginStatus::apply_event`].
     PluginUpdated(PluginStatus),
     ResourceSynced {
         plugin_id: String,
@@ -183,11 +189,17 @@ mod tests {
                 next_due_at: None,
                 last_error: None,
                 syncing: false,
+                shape: None,
+                fields: vec![],
             }],
+            icon: None,
+            tools: vec![],
+            views: vec![],
+            not_honoured: vec![],
         }
     }
 
-    const PLUGIN_JSON: &str = r#"{"id":"github","name":"GitHub","version":"1.0.0","host":"wasm","builtin":true,"enabled":true,"state":{"kind":"needs_auth","missing":["token"],"message":"add a token"},"hosts":["api.github.com"],"secrets":["token"],"settings":[{"key":"org","label":"Org","kind":"string","required":false}],"resources":[{"kind":"issues","label":"Issues","item_count":4,"last_run_at":"2026-11-26T08:00:00Z","last_ok_at":null,"next_due_at":null,"last_error":null,"syncing":false}]}"#;
+    const PLUGIN_JSON: &str = r#"{"id":"github","name":"GitHub","version":"1.0.0","host":"wasm","builtin":true,"enabled":true,"state":{"kind":"needs_auth","missing":["token"],"message":"add a token"},"hosts":["api.github.com"],"secrets":["token"],"settings":[{"key":"org","label":"Org","kind":"string","required":false}],"resources":[{"kind":"issues","label":"Issues","item_count":4,"last_run_at":"2026-11-26T08:00:00Z","last_ok_at":null,"next_due_at":null,"last_error":null,"syncing":false,"shape":null,"fields":[]}],"icon":null,"tools":[],"views":[],"not_honoured":[]}"#;
 
     /// One event of every kind, with the exact JSON the daemon sends for it.
     fn every_kind() -> Vec<(EventKind, String)> {

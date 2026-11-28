@@ -1,7 +1,9 @@
 //! The plugin routes of the daemon API, over a manager running the linked
 //! fixture plugin in real time: success shapes, every error code, the token
-//! check, events, paging, installing command-line tools, and that no secret
-//! value reaches a response or an event.
+//! check, events, paging, installing command-line programs, that no secret
+//! value reaches a response or an event, and what a plugin declares: tools,
+//! icons, views, typed fields, sorted and filtered listings, a field's
+//! values and the catalog.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicUsize;
@@ -11,20 +13,25 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
+use axum::response::Response;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use smithagents_core::event::{Event, EventKind};
-use smithagents_core::plugin::PluginState;
+use smithagents_core::plugin::{PluginState, PluginStatus};
 use smithagents_plugin_fixture::Fixture;
-use smithagents_plugin_host::{LinkedRuntime, PluginRuntime, StaticSecrets, ToolFinder};
-use smithagents_plugin_protocol::{HostApi, Manifest, Plugin, PluginError, SyncPage, SyncRequest};
+use smithagents_plugin_host::{
+    icon_version, CommandFinder, LinkedRuntime, PluginRuntime, StaticSecrets,
+};
+use smithagents_plugin_protocol::{
+    HostApi, Item, Manifest, Plugin, PluginError, SyncPage, SyncRequest,
+};
 use smithagents_server::api::{router, AppState};
 use smithagents_server::events::EventBus;
 use smithagents_server::feedback::FeedbackService;
 use smithagents_server::harness::fake::FakeHarness;
 use smithagents_server::intents::IntentService;
 use smithagents_server::paths::Paths;
-use smithagents_server::plugins::{LoadedPlugin, ManagerConfig, Origin, PluginManager};
+use smithagents_server::plugins::{LoadedIcon, LoadedPlugin, ManagerConfig, Origin, PluginManager};
 use smithagents_server::queue::{Scheduler, SchedulerHandle};
 use smithagents_server::service::AgentService;
 use smithagents_server::store::Store;
@@ -67,6 +74,8 @@ fn loaded(manifest: Manifest, plugin: Arc<dyn Plugin>) -> LoadedPlugin {
         manifest,
         origin: Origin::Installed,
         runtime: Ok(runtime),
+        icons: Vec::new(),
+        notes: Vec::new(),
     }
 }
 
@@ -86,6 +95,8 @@ struct Fx {
     gate_started: Mutex<mpsc::Receiver<()>>,
     gate_release: mpsc::Sender<()>,
     _sched: SchedulerHandle,
+    /// The version of the typed plugin's own icon ([`typed_fixture`]).
+    icon_version: String,
 }
 
 async fn fixture() -> Fx {
@@ -120,6 +131,8 @@ async fn fixture() -> Fx {
                     manifest: manifest("broken", ""),
                     origin: Origin::Installed,
                     runtime: Err("the entry file is not a component".into()),
+                    icons: Vec::new(),
+                    notes: Vec::new(),
                 },
             ]
         },
@@ -202,6 +215,7 @@ async fn app(
         gate_started: Mutex::new(started_rx),
         gate_release: release_tx,
         _sched: sched,
+        icon_version: String::new(),
     }
 }
 
@@ -281,6 +295,78 @@ fn assert_error(status: StatusCode, body: &Value, want: StatusCode, code: &str) 
     assert_eq!(status, want, "{body}");
     assert_eq!(body["error"], code, "{body}");
     assert!(body["message"].is_string(), "{body}");
+}
+
+/// `GET path`, which must answer 200: its body.
+async fn get(fx: &Fx, path: &str) -> Value {
+    let (status, body) = fx.get(path).await;
+    assert_eq!(status, StatusCode::OK, "{path}: {body}");
+    body
+}
+
+/// `GET path`: its status and body.
+async fn get_status(fx: &Fx, path: &str) -> (StatusCode, Value) {
+    fx.get(path).await
+}
+
+/// `GET path`: the whole response, headers and all.
+async fn raw_get(fx: &Fx, path: &str) -> Response {
+    let req = Request::builder()
+        .uri(path)
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    router(fx.state.clone()).oneshot(req).await.unwrap()
+}
+
+/// The bytes of a response's body.
+async fn body_bytes(r: Response) -> Vec<u8> {
+    r.into_body().collect().await.unwrap().to_bytes().to_vec()
+}
+
+/// `value`'s JSON text, percent-encoded for a query string.
+fn enc(value: Value) -> String {
+    value
+        .to_string()
+        .bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                char::from(b).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// The ids of a page of items, in order.
+fn ids_of(page: &Value) -> Vec<String> {
+    page["items"]
+        .as_array()
+        .unwrap_or_else(|| panic!("not a page: {page}"))
+        .iter()
+        .map(|i| i["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// The entry of `resources` for `kind`, in a plugin's status or a catalog's
+/// plugin.
+fn resource<'v>(plugin: &'v Value, kind: &str) -> &'v Value {
+    plugin["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["kind"] == kind)
+        .unwrap_or_else(|| panic!("no resource {kind}: {plugin}"))
+}
+
+/// The entry of a list of tools whose `tool_id` is `id`.
+fn tool<'v>(tools: &'v Value, id: &str) -> &'v Value {
+    tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["tool_id"] == id)
+        .unwrap_or_else(|| panic!("no tool {id}: {tools}"))
 }
 
 fn item_count(plugin: &Value) -> u64 {
@@ -570,7 +656,15 @@ async fn every_plugin_route_needs_the_token() {
         (Method::PUT, "/v1/plugins/fixture/settings"),
         (Method::POST, "/v1/plugins/fixture/resources/items/sync"),
         (Method::GET, "/v1/plugins/fixture/resources/items/items"),
-        (Method::POST, "/v1/plugins/fixture/tools/gh/install"),
+        (Method::POST, "/v1/plugins/fixture/commands/gh/install"),
+        (Method::GET, "/v1/tools"),
+        (Method::GET, "/v1/catalog"),
+        (Method::GET, "/v1/plugins/fixture/icon"),
+        (Method::GET, "/v1/plugins/fixture/tools/items/icon"),
+        (
+            Method::GET,
+            "/v1/plugins/fixture/resources/items/values?field=x",
+        ),
     ];
     for (method, uri) in routes {
         for auth in [None, Some("Bearer wrong")] {
@@ -597,6 +691,8 @@ async fn no_response_or_event_holds_a_secret_value() {
     fx.get("/v1/plugins/fixture").await;
     fx.get("/v1/plugins/fixture/settings").await;
     fx.get("/v1/plugins/fixture/resources/items/items").await;
+    fx.get("/v1/tools").await;
+    fx.get("/v1/catalog").await;
     fx.call(
         Method::PUT,
         "/v1/plugins/fixture/settings",
@@ -641,17 +737,17 @@ async fn a_client_that_drops_an_enable_request_does_not_cancel_it() {
         .any(|e| matches!(e, EventKind::PluginUpdated(s) if s.id == "fixture" && s.enabled)));
 }
 
-// ------------------------------------------------------------------ tools
+// ------------------------------------------------------------------ commands
 //
 // The manager's only search path is the test's own directory, holding a
 // fake `mise` the test writes: nothing installed on the machine is found or
 // run.
 
-/// A tool named `name` whose mise spec is its name.
-fn tool(name: &str) -> String {
+/// A command named `name` whose mise spec is its name.
+fn command(name: &str) -> String {
     format!(
-        "[[tools]]\nname = \"{name}\"\nlabel = \"Tool {name}\"\n\
-         install_url = \"https://tools.example.com\"\n\
+        "[[commands]]\nname = \"{name}\"\nlabel = \"Command {name}\"\n\
+         install_url = \"https://commands.example.com\"\n\
          install = {{ mise = \"{name}\", brew = \"{name}\" }}\n"
     )
 }
@@ -681,23 +777,23 @@ fn mise_log(dir: &Path, spec: &str) -> String {
     std::fs::read_to_string(dir.join(format!("mise-{spec}.log"))).unwrap_or_default()
 }
 
-/// Built-in plugins each needing one tool, a built-in one with install hints
-/// but no mise spec, and an installed one declaring a tool.
-async fn tool_app(dir: &Path) -> Fx {
-    let hinted = "[[tools]]\nname = \"jq\"\nlabel = \"jq\"\ninstall = { brew = \"jq\" }\n";
+/// Built-in plugins each needing one command, a built-in one with install hints
+/// but no mise spec, and an installed one declaring a command.
+async fn command_app(dir: &Path) -> Fx {
+    let hinted = "[[commands]]\nname = \"jq\"\nlabel = \"jq\"\ninstall = { brew = \"jq\" }\n";
     app(
         |_gate| {
             vec![
-                builtin(manifest("tooled", &tool("gh")), Arc::new(Fixture)),
-                builtin(manifest("failing", &tool("fail")), Arc::new(Fixture)),
-                builtin(manifest("waiting", &tool("slow")), Arc::new(Fixture)),
+                builtin(manifest("needs-gh", &command("gh")), Arc::new(Fixture)),
+                builtin(manifest("failing", &command("fail")), Arc::new(Fixture)),
+                builtin(manifest("waiting", &command("slow")), Arc::new(Fixture)),
                 builtin(manifest("hinted", hinted), Arc::new(Fixture)),
-                loaded(manifest("third", &tool("gh")), Arc::new(Fixture)),
+                loaded(manifest("third", &command("gh")), Arc::new(Fixture)),
             ]
         },
         StaticSecrets(Default::default()),
         ManagerConfig {
-            tools: ToolFinder::new(vec![dir.to_path_buf()]),
+            commands: CommandFinder::new(vec![dir.to_path_buf()]),
             ..ManagerConfig::default()
         },
     )
@@ -762,35 +858,35 @@ fn logs() -> &'static Logs {
 }
 
 #[tokio::test]
-async fn installing_a_tool_runs_mise_use_global_and_the_plugin_becomes_ready() {
+async fn installing_a_command_runs_mise_use_global_and_the_plugin_becomes_ready() {
     let dir = TempDir::new().unwrap();
     fake_mise(dir.path());
-    let fx = tool_app(dir.path()).await;
+    let fx = command_app(dir.path()).await;
     let before = fx
-        .until("tooled", "needs setup", |p| {
+        .until("needs-gh", "needs setup", |p| {
             p["state"]["kind"] == "needs_setup"
         })
         .await;
     assert_eq!(
-        before["state"]["tools"],
+        before["state"]["commands"],
         json!([{
             "name": "gh",
-            "label": "Tool gh",
+            "label": "Command gh",
             "reason": "not installed",
-            "install_url": "https://tools.example.com/",
+            "install_url": "https://commands.example.com/",
             "install": {"brew": "gh", "mise": "gh"},
         }]),
         "{before}"
     );
     assert_eq!(item_count(&before), 0);
 
-    let (status, body) = fx.post("/v1/plugins/tooled/tools/gh/install").await;
+    let (status, body) = fx.post("/v1/plugins/needs-gh/commands/gh/install").await;
 
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["id"], "tooled");
+    assert_eq!(body["id"], "needs-gh");
     assert_eq!(body["state"], json!({"kind": "ready"}), "{body}");
     assert_eq!(mise_log(dir.path(), "gh"), "use\n--global\ngh\n");
-    fx.until("tooled", "its six items", |p| item_count(p) == 6)
+    fx.until("needs-gh", "its six items", |p| item_count(p) == 6)
         .await;
 }
 
@@ -799,9 +895,9 @@ async fn a_failing_install_answers_with_its_exit_status_and_nothing_mise_printed
     let logs = logs();
     let dir = TempDir::new().unwrap();
     fake_mise(dir.path());
-    let fx = tool_app(dir.path()).await;
+    let fx = command_app(dir.path()).await;
 
-    let (status, body) = fx.post("/v1/plugins/failing/tools/fail/install").await;
+    let (status, body) = fx.post("/v1/plugins/failing/commands/fail/install").await;
 
     assert_error(status, &body, StatusCode::BAD_GATEWAY, "install_failed");
     assert_eq!(body["message"], "mise failed with exit status 3", "{body}");
@@ -811,7 +907,8 @@ async fn a_failing_install_answers_with_its_exit_status_and_nothing_mise_printed
     fx.drain();
     let logged = logs.text();
     assert!(
-        logged.contains("the tool was not installed: mise failed (exit status 3) plugin=failing"),
+        logged
+            .contains("the command was not installed: mise failed (exit status 3) plugin=failing"),
         "{logged}"
     );
     for text in fx.seen.lock().unwrap().iter().chain([&logged]) {
@@ -823,10 +920,10 @@ async fn a_failing_install_answers_with_its_exit_status_and_nothing_mise_printed
 async fn install_refusals_say_why() {
     // No mise in the search path.
     let dir = TempDir::new().unwrap();
-    let fx = tool_app(dir.path()).await;
-    let install = |id: &str, tool: &str| format!("/v1/plugins/{id}/tools/{tool}/install");
+    let fx = command_app(dir.path()).await;
+    let install = |id: &str, command: &str| format!("/v1/plugins/{id}/commands/{command}/install");
 
-    let (status, body) = fx.post(&install("tooled", "gh")).await;
+    let (status, body) = fx.post(&install("needs-gh", "gh")).await;
     assert_error(status, &body, StatusCode::CONFLICT, "mise_missing");
     assert!(
         body["message"]
@@ -843,8 +940,8 @@ async fn install_refusals_say_why() {
     assert_error(status, &body, StatusCode::FORBIDDEN, "not_allowed");
     let (status, body) = fx.post(&install("nope", "gh")).await;
     assert_error(status, &body, StatusCode::NOT_FOUND, "plugin_not_found");
-    let (status, body) = fx.post(&install("tooled", "jq")).await;
-    assert_error(status, &body, StatusCode::NOT_FOUND, "tool_not_found");
+    let (status, body) = fx.post(&install("needs-gh", "jq")).await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "command_not_found");
 
     // The installed plugin is listed as needing approval and never ran.
     let (status, body) = fx.post("/v1/plugins/third/enable").await;
@@ -853,11 +950,15 @@ async fn install_refusals_say_why() {
     assert_error(status, &body, StatusCode::CONFLICT, "plugin_not_ready");
     assert_eq!(
         body["message"],
-        "command-line tools need approval, which is not built yet"
+        "command-line programs need approval, which is not built yet"
     );
     let (_, third) = fx.get("/v1/plugins/third").await;
     assert_eq!(third["state"]["kind"], "needs_setup", "{third}");
-    assert_eq!(third["state"]["tools"][0]["install"], json!({}), "{third}");
+    assert_eq!(
+        third["state"]["commands"][0]["install"],
+        json!({}),
+        "{third}"
+    );
     assert_eq!(item_count(&third), 0);
 }
 
@@ -865,13 +966,13 @@ async fn install_refusals_say_why() {
 async fn a_second_install_waits_for_the_first_to_end() {
     let dir = TempDir::new().unwrap();
     fake_mise(dir.path());
-    let fx = tool_app(dir.path()).await;
-    let uri = "/v1/plugins/waiting/tools/slow/install";
+    let fx = command_app(dir.path()).await;
+    let uri = "/v1/plugins/waiting/commands/slow/install";
     let first = tokio::spawn(router(fx.state.clone()).oneshot(install_request(uri)));
     file_appears(dir.path().join("started-slow")).await;
 
-    // The same tool, and any other: one install at a time.
-    for other in [uri, "/v1/plugins/tooled/tools/gh/install"] {
+    // The same command, and any other: one install at a time.
+    for other in [uri, "/v1/plugins/needs-gh/commands/gh/install"] {
         let (status, body) = fx.post(other).await;
         assert_error(status, &body, StatusCode::CONFLICT, "install_in_progress");
     }
@@ -892,14 +993,906 @@ async fn a_client_that_drops_an_install_request_does_not_cancel_it() {
 
     let dir = TempDir::new().unwrap();
     fake_mise(dir.path());
-    let fx = tool_app(dir.path()).await;
-    let pending =
-        router(fx.state.clone()).oneshot(install_request("/v1/plugins/tooled/tools/gh/install"));
+    let fx = command_app(dir.path()).await;
+    let pending = router(fx.state.clone())
+        .oneshot(install_request("/v1/plugins/needs-gh/commands/gh/install"));
     let _ = pending.now_or_never();
 
-    fx.until("tooled", "six items after a dropped install", |p| {
+    fx.until("needs-gh", "six items after a dropped install", |p| {
         item_count(p) == 6
     })
     .await;
     assert_eq!(mise_log(dir.path(), "gh"), "use\n--global\ngh\n");
+}
+
+// ------------------------------------------------------ what a plugin declares
+//
+// The plugin is the typed test fixture, built in, so it is enabled at once and
+// syncs: its four issues, the branches `r1@main` (under `r1`) and `r2@main`
+// (under `r2`), and the repositories `r1` and `r2`. Its own icon file is
+// handed over as discovery hands over one that passed its check.
+
+/// Plain shapes: icon files that pass the daemon's check.
+const PLAIN_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 4h16v16H4z"/></svg>"#;
+const ROUND_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></svg>"#;
+
+fn typed_manifest() -> Manifest {
+    Manifest::parse(include_str!(
+        "../../plugin-protocol/tests/fixtures/typed.toml"
+    ))
+    .unwrap()
+}
+
+/// An icon file that loaded: `tool`'s, or with `None` the plugin's own.
+fn loaded_icon(tool: Option<&str>, svg: &str) -> LoadedIcon {
+    LoadedIcon {
+        tool: tool.map(str::to_owned),
+        bytes: svg.as_bytes().into(),
+        version: icon_version(svg.as_bytes()),
+    }
+}
+
+fn record(id: &str, fields: Value) -> Item {
+    Item {
+        id: id.into(),
+        title: format!("Record {id}"),
+        url: None,
+        updated_at: None,
+        version: None,
+        fields,
+    }
+}
+
+/// The typed fixture's records, each resource on one complete page.
+struct Typed;
+
+impl Plugin for Typed {
+    fn sync(&self, _: &dyn HostApi, req: SyncRequest) -> Result<SyncPage, PluginError> {
+        let upserts = match req.resource.as_str() {
+            "repository" => vec![record("r1", json!({})), record("r2", json!({}))],
+            "branch" => vec![
+                record("r1@main", json!({"repository": "r1"})),
+                record("r2@main", json!({"repository": "r2"})),
+            ],
+            "issue" => vec![
+                record(
+                    "a",
+                    json!({"status": "open", "labels": ["bug"], "private": true, "comments": 0,
+                           "summary": "Crash on save", "created_at": "2026-01-10T00:00:00Z",
+                           "repository": "r1"}),
+                ),
+                record(
+                    "b",
+                    json!({"status": "closed", "labels": ["ui", "bug"], "private": false,
+                           "comments": 5, "summary": "typo",
+                           "created_at": "2026-03-10T00:00:00Z", "repository": "r2"}),
+                ),
+                record(
+                    "c",
+                    json!({"status": "triaged-by-robot", "labels": [], "private": false,
+                           "comments": 12, "summary": "crash at start",
+                           "created_at": "2026-03-10T00:00:00Z", "repository": "r2"}),
+                ),
+                record(
+                    "d",
+                    json!({"status": "open", "labels": ["ui"], "repository": "r1"}),
+                ),
+            ],
+            _ => vec![],
+        };
+        Ok(SyncPage {
+            upserts,
+            deletes: vec![],
+            next_cursor: None,
+            done: true,
+            snapshot_complete: true,
+        })
+    }
+}
+
+/// The typed fixture plugin, with its own icon loaded, every record synced.
+async fn typed_fixture() -> Fx {
+    let plugin = LoadedPlugin {
+        icons: vec![loaded_icon(None, PLAIN_SVG)],
+        ..builtin(typed_manifest(), Arc::new(Typed))
+    };
+    let mut fx = app(
+        move |_gate| vec![plugin],
+        StaticSecrets(Default::default()),
+        ManagerConfig::default(),
+    )
+    .await;
+    fx.icon_version = icon_version(PLAIN_SVG.as_bytes());
+    fx.until("typed", "every record", |p| {
+        [("repository", 2), ("branch", 2), ("issue", 4)]
+            .into_iter()
+            .all(|(kind, n)| resource(p, kind)["item_count"] == n)
+    })
+    .await;
+    fx
+}
+
+/// A manifest named `name` with one resource, `items`; `extra` goes before
+/// the tables and `tables` after it (its fields, tools).
+fn with_tools(id: &str, name: &str, extra: &str, tables: &str) -> Manifest {
+    Manifest::parse(&format!(
+        "id = \"{id}\"\nname = \"{name}\"\nversion = \"1.0.0\"\ncontract = 1\n\
+         host = \"in-process\"\n{extra}\n\
+         [[resources]]\nkind = \"items\"\nlabel = \"Items\"\ninterval_secs = 3600\n\n{tables}"
+    ))
+    .unwrap()
+}
+
+/// A tool `id` on `items`; `extra` is more of its lines.
+fn tool_decl(id: &str, extra: &str) -> String {
+    format!("[[tools]]\nid = \"{id}\"\nlabel = \"Tool {id}\"\nresource = \"items\"\n{extra}\n")
+}
+
+#[tokio::test]
+async fn a_plugins_status_carries_what_it_declares() {
+    let fx = typed_fixture().await;
+    let body = get(&fx, "/v1/plugins/typed").await;
+    assert_eq!(
+        body["icon"],
+        json!({"kind": "file", "version": fx.icon_version})
+    );
+    assert_eq!(body["tools"][0]["id"], "typed:issues");
+    assert_eq!(
+        body["tools"][0]["view"]["sort"],
+        json!({"by": "updated_at", "dir": "desc"})
+    );
+    assert_eq!(
+        body["tools"][1]["icon"],
+        json!({"kind": "name", "name": "git-branch"})
+    );
+    assert_eq!(body["tools"][1]["id"], "typed:branches");
+    // The default view of a resource.
+    assert_eq!(body["tools"][1]["view"]["id"], "branch");
+    assert_eq!(
+        body["tools"][0]["icon"],
+        json!({"kind": "file", "version": fx.icon_version}),
+        "the plugin's own"
+    );
+    let issue = resource(&body, "issue");
+    assert_eq!(issue["shape"], "ticket");
+    assert_eq!(
+        issue["fields"][0],
+        json!({"key": "status", "label": "Status", "type": "enum", "role": "status",
+        "sortable": false, "filterable": true, "to": null, "parent": false,
+        "values": [{"value": "open", "label": "Open", "tone": "ok", "category": "todo"},
+                   {"value": "closed", "label": "Closed", "tone": null, "category": "done"}]})
+    );
+    assert!(body["not_honoured"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|n| n.as_str().unwrap().contains("mood")));
+
+    // The rest of a tool, and the whole of a declared and of a default view.
+    let issues = &body["tools"][0];
+    assert_eq!(
+        (
+            &issues["plugin_id"],
+            &issues["tool_id"],
+            &issues["label"],
+            &issues["placement"],
+            &issues["state"],
+        ),
+        (
+            &json!("typed"),
+            &json!("issues"),
+            &json!("Issues"),
+            &json!("bottom"),
+            &json!({"kind": "ready"}),
+        )
+    );
+    let declared = json!({"id": "issues", "resource": "issue",
+        "columns": ["title", "status", "labels", "comments", "updated_at"],
+        "sort": {"by": "updated_at", "dir": "desc"}, "filters": ["status", "labels"],
+        "where": null, "children": null});
+    assert_eq!(issues["view"], declared);
+    assert_eq!(
+        body["tools"][1]["view"],
+        json!({"id": "branch", "resource": "branch",
+            "columns": ["title", "repository", "updated_at"],
+            "sort": {"by": "updated_at", "dir": "desc"}, "filters": ["repository"],
+            "where": null, "children": null})
+    );
+    // `views` holds the declared views only.
+    assert_eq!(body["views"], json!([declared]));
+
+    // A parent ref, implied filterable; an unknown role is not shown as one.
+    assert_eq!(
+        resource(&body, "branch")["fields"][0],
+        json!({"key": "repository", "label": "Repository", "type": "ref", "role": null,
+            "sortable": false, "filterable": true, "values": [], "to": "repository",
+            "parent": true})
+    );
+    let plain = issue["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["key"] == "plain")
+        .unwrap();
+    assert_eq!(plain["role"], Value::Null, "{plain}");
+    assert_eq!(resource(&body, "repository")["shape"], Value::Null);
+    assert_eq!(resource(&body, "repository")["fields"], json!([]));
+
+    // The list carries the same.
+    let listed = get(&fx, "/v1/plugins").await;
+    assert_eq!(listed[0]["tools"], body["tools"]);
+}
+
+#[tokio::test]
+async fn tools_lists_enabled_plugins_in_rail_order() {
+    let fx = app(
+        |_gate| {
+            vec![
+                builtin(
+                    with_tools(
+                        "zeta",
+                        "Zeta",
+                        "",
+                        &(tool_decl("first", "") + &tool_decl("second", "placement = \"right\"")),
+                    ),
+                    Arc::new(Fixture),
+                ),
+                builtin(
+                    with_tools("alpha", "alpha", "", &tool_decl("one", "")),
+                    Arc::new(Fixture),
+                ),
+                // Its id sorts first and its name in the middle: the rail
+                // goes by name.
+                builtin(
+                    with_tools("aardvark", "Middle", "", &tool_decl("only", "")),
+                    Arc::new(Fixture),
+                ),
+                // Installed, so disabled.
+                loaded(
+                    with_tools("third", "Third", "", &tool_decl("hidden", "")),
+                    Arc::new(Fixture),
+                ),
+            ]
+        },
+        StaticSecrets(Default::default()),
+        ManagerConfig::default(),
+    )
+    .await;
+    let ids = |tools: &Value| -> Vec<String> {
+        tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let tools = get(&fx, "/v1/tools").await;
+    assert_eq!(
+        ids(&tools),
+        ["alpha:one", "aardvark:only", "zeta:first", "zeta:second"]
+    );
+    assert_eq!(tool(&tools, "second")["placement"], "right");
+    assert_eq!(tool(&tools, "second")["plugin_id"], "zeta");
+
+    // Enabled, the third plugin's tool takes its place; each tool carries its
+    // plugin's state.
+    fx.post("/v1/plugins/third/enable").await;
+    let tools = get(&fx, "/v1/tools").await;
+    assert_eq!(
+        ids(&tools),
+        [
+            "alpha:one",
+            "aardvark:only",
+            "third:hidden",
+            "zeta:first",
+            "zeta:second"
+        ]
+    );
+    let third = get(&fx, "/v1/plugins/third").await;
+    assert_eq!(tool(&tools, "hidden")["state"], third["state"]);
+}
+
+#[tokio::test]
+async fn a_tool_without_an_icon_takes_the_plugins_and_a_refused_file_falls_back() {
+    // Review Focus 5.
+    const REFUSED: &str = "icon for b: it holds a script or an event handler";
+    let iconic = LoadedPlugin {
+        icons: vec![
+            loaded_icon(None, PLAIN_SVG),
+            loaded_icon(Some("c"), ROUND_SVG),
+        ],
+        notes: vec![REFUSED.into()],
+        ..builtin(
+            with_tools(
+                "iconic",
+                "Iconic",
+                "icon = { file = \"icons/plugin.svg\" }",
+                &(tool_decl("a", "")
+                    + &tool_decl("b", "icon = { file = \"icons/b.svg\" }")
+                    + &tool_decl("c", "icon = { file = \"icons/c.svg\" }")),
+            ),
+            Arc::new(Fixture),
+        )
+    };
+    // Its own icon file was refused: a tool without one has none either.
+    let bare = LoadedPlugin {
+        notes: vec!["icon for the plugin: the file is larger than 32 KiB".into()],
+        ..builtin(
+            with_tools(
+                "bare",
+                "Bare",
+                "icon = { file = \"icons/plugin.svg\" }",
+                &(tool_decl("named", "icon = \"folder\"") + &tool_decl("plain", "")),
+            ),
+            Arc::new(Fixture),
+        )
+    };
+    let fx = app(
+        move |_gate| vec![iconic, bare],
+        StaticSecrets(Default::default()),
+        ManagerConfig::default(),
+    )
+    .await;
+    let own = json!({"kind": "file", "version": icon_version(PLAIN_SVG.as_bytes())});
+
+    let status = get(&fx, "/v1/plugins/iconic").await;
+    assert_eq!(status["icon"], own);
+    assert_eq!(tool(&status["tools"], "a")["icon"], own, "no icon named");
+    assert_eq!(tool(&status["tools"], "b")["icon"], own, "a refused file");
+    assert_eq!(
+        tool(&status["tools"], "c")["icon"],
+        json!({"kind": "file", "version": icon_version(ROUND_SVG.as_bytes())}),
+        "its own file"
+    );
+    assert_eq!(status["not_honoured"], json!([REFUSED]));
+    let tools = get(&fx, "/v1/tools").await;
+    assert_eq!(tool(&tools, "b")["icon"], own);
+
+    // A tool's route serves the file the tool shows: for one that names no
+    // icon, or whose file was refused, the plugin's.
+    for id in ["a", "b"] {
+        let r = raw_get(&fx, &format!("/v1/plugins/iconic/tools/{id}/icon")).await;
+        assert_eq!(r.status(), StatusCode::OK, "{id}");
+        assert_eq!(
+            r.headers()["etag"],
+            format!("\"{}\"", icon_version(PLAIN_SVG.as_bytes())),
+            "{id}"
+        );
+        assert_eq!(body_bytes(r).await, PLAIN_SVG.as_bytes(), "{id}");
+    }
+    let r = raw_get(&fx, "/v1/plugins/iconic/tools/c/icon").await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(body_bytes(r).await, ROUND_SVG.as_bytes());
+    let r = raw_get(&fx, "/v1/plugins/iconic/icon").await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(body_bytes(r).await, PLAIN_SVG.as_bytes());
+
+    let status = get(&fx, "/v1/plugins/bare").await;
+    assert_eq!(status["icon"], Value::Null);
+    assert_eq!(
+        tool(&status["tools"], "named")["icon"],
+        json!({"kind": "name", "name": "folder"})
+    );
+    assert_eq!(tool(&status["tools"], "plain")["icon"], Value::Null);
+    assert_eq!(
+        status["not_honoured"],
+        json!(["icon for the plugin: the file is larger than 32 KiB"])
+    );
+    // A catalog name, or nothing (the plugin's own file was refused).
+    for path in [
+        "/v1/plugins/bare/icon",
+        "/v1/plugins/bare/tools/named/icon",
+        "/v1/plugins/bare/tools/plain/icon",
+    ] {
+        let (status, body) = get_status(&fx, path).await;
+        assert_error(status, &body, StatusCode::NOT_FOUND, "icon_not_found");
+    }
+    for path in ["/v1/plugins/nope/icon", "/v1/plugins/nope/tools/a/icon"] {
+        let (status, body) = get_status(&fx, path).await;
+        assert_error(status, &body, StatusCode::NOT_FOUND, "plugin_not_found");
+    }
+
+    // Whatever a tool shows, its route agrees: a file's version is the ETag
+    // of the bytes served, and anything else is no file.
+    for tool in get(&fx, "/v1/tools").await.as_array().unwrap() {
+        let path = format!(
+            "/v1/plugins/{}/tools/{}/icon",
+            tool["plugin_id"].as_str().unwrap(),
+            tool["tool_id"].as_str().unwrap()
+        );
+        let r = raw_get(&fx, &path).await;
+        match tool["icon"]["kind"].as_str() {
+            Some("file") => {
+                assert_eq!(r.status(), StatusCode::OK, "{path}");
+                assert_eq!(
+                    r.headers()["etag"],
+                    format!("\"{}\"", tool["icon"]["version"].as_str().unwrap()),
+                    "{path}"
+                );
+            }
+            _ => assert_eq!(r.status(), StatusCode::NOT_FOUND, "{path}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn what_is_not_honoured_is_cleaned_and_capped() {
+    // A role the host does not know, quoted whole by the manifest's note,
+    // then a load note holding control and direction characters.
+    let role = format!("mood{}", "x".repeat(3000));
+    let manifest = with_tools(
+        "noted",
+        "Noted",
+        "",
+        &format!(
+            "[[resources.fields]]\nkey = \"feel\"\nlabel = \"Feel\"\ntype = \"text\"\nrole = \"{role}\"\n"
+        ),
+    );
+    let plugin = LoadedPlugin {
+        notes: vec![format!(
+            "icon for b: \u{1b}[31mred\u{202e}{}",
+            "y".repeat(2000)
+        )],
+        ..builtin(manifest, Arc::new(Fixture))
+    };
+    let fx = app(
+        move |_gate| vec![plugin],
+        StaticSecrets(Default::default()),
+        ManagerConfig::default(),
+    )
+    .await;
+    let status = get(&fx, "/v1/plugins/noted").await;
+    let notes: Vec<&str> = status["not_honoured"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n.as_str().unwrap())
+        .collect();
+    assert_eq!(notes.len(), 2, "{notes:?}");
+    assert!(notes[0].contains("moodxxx"), "{}", notes[0]);
+    assert!(
+        notes[1].starts_with("icon for b:  [31mred "),
+        "{}",
+        notes[1]
+    );
+    for note in notes {
+        assert!(note.len() <= 1024 && note.ends_with('…'), "{note}");
+        assert!(
+            !note.chars().any(|c| c.is_control() || c == '\u{202e}'),
+            "{note}"
+        );
+    }
+    // The unknown role is not served as one.
+    assert_eq!(resource(&status, "items")["fields"][0]["role"], Value::Null);
+}
+
+#[tokio::test]
+async fn an_events_status_leaves_out_what_the_plugin_declares() {
+    let fx = typed_fixture().await;
+    fx.post("/v1/plugins/typed/disable").await;
+    let events = fx.drain();
+    let updates: Vec<&PluginStatus> = events
+        .iter()
+        .filter_map(|e| match e {
+            EventKind::PluginUpdated(s) if s.id == "typed" => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        updates.len() >= 2,
+        "the syncs' and the disable's: {events:?}"
+    );
+    for status in &updates {
+        assert!(
+            status.tools.is_empty() && status.views.is_empty() && status.not_honoured.is_empty(),
+            "{status:?}"
+        );
+        assert!(
+            status
+                .resources
+                .iter()
+                .all(|r| r.fields.is_empty() && r.shape.is_none()),
+            "{status:?}"
+        );
+        let size = serde_json::to_string(&EventKind::PluginUpdated((*status).clone()))
+            .unwrap()
+            .len();
+        assert!(size < 2048, "{size} bytes");
+    }
+    // What changes stays: the state, the counts, the icon.
+    let last = updates.last().unwrap();
+    assert!(!last.enabled);
+    assert_eq!(last.state, PluginState::Disabled);
+    let issue = last.resources.iter().find(|r| r.kind == "issue").unwrap();
+    assert_eq!(issue.item_count, 4);
+    assert!(issue.last_ok_at.is_some());
+    assert!(last.icon.is_some());
+
+    // The route still carries everything.
+    let route = get(&fx, "/v1/plugins/typed").await;
+    assert_eq!(route["tools"].as_array().unwrap().len(), 2);
+    assert_eq!(route["views"].as_array().unwrap().len(), 1);
+    assert!(!route["not_honoured"].as_array().unwrap().is_empty());
+    assert_eq!(resource(&route, "issue")["shape"], "ticket");
+    assert!(!resource(&route, "issue")["fields"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn icons_are_served_as_svg_with_a_version() {
+    let fx = typed_fixture().await;
+    let r = raw_get(&fx, "/v1/plugins/typed/icon").await;
+    assert_eq!(r.status(), StatusCode::OK);
+    // The charset overrides any `encoding=` the file declares.
+    assert_eq!(r.headers()["content-type"], "image/svg+xml; charset=utf-8");
+    assert_eq!(r.headers()["etag"], format!("\"{}\"", fx.icon_version));
+    assert_eq!(r.headers()["x-content-type-options"], "nosniff");
+    assert_eq!(
+        r.headers()["content-security-policy"],
+        "default-src 'none'; sandbox"
+    );
+    assert_eq!(body_bytes(r).await, PLAIN_SVG.as_bytes());
+    // A catalog name.
+    let (status, body) = get_status(&fx, "/v1/plugins/typed/tools/branches/icon").await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "icon_not_found");
+    // No icon named: the tool shows the plugin's, and its route serves it.
+    let r = raw_get(&fx, "/v1/plugins/typed/tools/issues/icon").await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()["content-type"], "image/svg+xml; charset=utf-8");
+    assert_eq!(r.headers()["etag"], format!("\"{}\"", fx.icon_version));
+    assert_eq!(body_bytes(r).await, PLAIN_SVG.as_bytes());
+    let (status, body) = get_status(&fx, "/v1/plugins/typed/tools/nope/icon").await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "tool_not_found");
+}
+
+#[tokio::test]
+async fn a_tools_icon_file_has_the_same_headers() {
+    let plugin = LoadedPlugin {
+        icons: vec![loaded_icon(Some("drawn"), ROUND_SVG)],
+        ..builtin(
+            with_tools(
+                "drawn",
+                "Drawn",
+                "",
+                &tool_decl("drawn", "icon = { file = \"icons/drawn.svg\" }"),
+            ),
+            Arc::new(Fixture),
+        )
+    };
+    let fx = app(
+        move |_gate| vec![plugin],
+        StaticSecrets(Default::default()),
+        ManagerConfig::default(),
+    )
+    .await;
+    let r = raw_get(&fx, "/v1/plugins/drawn/tools/drawn/icon").await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let version = icon_version(ROUND_SVG.as_bytes());
+    for (name, value) in [
+        ("content-type", "image/svg+xml; charset=utf-8".to_owned()),
+        ("etag", format!("\"{version}\"")),
+        ("x-content-type-options", "nosniff".to_owned()),
+        (
+            "content-security-policy",
+            "default-src 'none'; sandbox".to_owned(),
+        ),
+    ] {
+        assert_eq!(r.headers()[name], value, "{name}");
+    }
+    assert_eq!(body_bytes(r).await, ROUND_SVG.as_bytes());
+    // No icon of its own and none named for the plugin.
+    let (status, body) = get_status(&fx, "/v1/plugins/drawn/icon").await;
+    assert_error(status, &body, StatusCode::NOT_FOUND, "icon_not_found");
+}
+
+#[tokio::test]
+async fn items_sort_filter_and_parent() {
+    let fx = typed_fixture().await;
+    let sorted = get(
+        &fx,
+        "/v1/plugins/typed/resources/issue/items?sort=comments:desc&limit=2",
+    )
+    .await;
+    assert_eq!(ids_of(&sorted), ["c", "b"]);
+    let filtered = get(
+        &fx,
+        &format!(
+            "/v1/plugins/typed/resources/issue/items?filter={}",
+            enc(json!({"status": ["open"]}))
+        ),
+    )
+    .await;
+    assert_eq!(ids_of(&filtered), ["a", "d"]);
+    let children = get(&fx, "/v1/plugins/typed/resources/branch/items?parent=r1").await;
+    assert_eq!(ids_of(&children), ["r1@main"]);
+
+    // All three at once, a page at a time.
+    let path = format!(
+        "/v1/plugins/typed/resources/issue/items?sort=comments:desc&filter={}&parent=r2&limit=1",
+        enc(json!({"private": false}))
+    );
+    let first = get(&fx, &path).await;
+    assert_eq!(ids_of(&first), ["c"]);
+    let rest = get(
+        &fx,
+        &format!("{path}&after={}", first["next"].as_str().unwrap()),
+    )
+    .await;
+    assert_eq!(ids_of(&rest), ["b"]);
+    assert_eq!(rest["next"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_token_is_refused_when_the_query_changes_and_bad_input_says_why() {
+    // Review Focus 4.
+    let fx = typed_fixture().await;
+    let first = get(
+        &fx,
+        "/v1/plugins/typed/resources/issue/items?sort=comments&limit=1",
+    )
+    .await;
+    let next = first["next"].as_str().unwrap();
+    let (s, b) = get_status(
+        &fx,
+        &format!("/v1/plugins/typed/resources/issue/items?sort=comments:desc&limit=1&after={next}"),
+    )
+    .await;
+    assert_error(s, &b, StatusCode::BAD_REQUEST, "bad_cursor");
+    let (s, b) = get_status(&fx, "/v1/plugins/typed/resources/issue/items?sort=summary").await;
+    assert_error(s, &b, StatusCode::BAD_REQUEST, "invalid_sort");
+    let (s, b) = get_status(
+        &fx,
+        "/v1/plugins/typed/resources/issue/items?filter=%7Bnot-json",
+    )
+    .await;
+    assert_error(s, &b, StatusCode::BAD_REQUEST, "invalid_filter");
+    let (s, b) = get_status(
+        &fx,
+        &format!(
+            "/v1/plugins/typed/resources/issue/items?filter={}",
+            enc(json!({"nope": true}))
+        ),
+    )
+    .await;
+    assert_error(s, &b, StatusCode::BAD_REQUEST, "invalid_filter");
+
+    // The same token with the same query goes on; with another filter or
+    // parent it is refused, and so is a token of another resource.
+    let same = get(
+        &fx,
+        &format!("/v1/plugins/typed/resources/issue/items?sort=comments&limit=1&after={next}"),
+    )
+    .await;
+    assert_eq!(ids_of(&same), ["b"]);
+    let unsorted = get(&fx, "/v1/plugins/typed/resources/issue/items?limit=1").await;
+    let unsorted = unsorted["next"].as_str().unwrap();
+    // No sort is the default sort: the same query, so its token goes on.
+    let newest = get(
+        &fx,
+        &format!(
+            "/v1/plugins/typed/resources/issue/items?limit=1&sort=updated_at:desc&after={unsorted}"
+        ),
+    )
+    .await;
+    assert_eq!(ids_of(&newest), ["b"]);
+    for other in [
+        format!(
+            "/v1/plugins/typed/resources/issue/items?sort=comments&limit=1&filter={}&after={next}",
+            enc(json!({"private": false}))
+        ),
+        format!(
+            "/v1/plugins/typed/resources/issue/items?sort=comments&limit=1&parent=r1&after={next}"
+        ),
+        format!("/v1/plugins/typed/resources/branch/items?limit=1&after={unsorted}"),
+    ] {
+        let (s, b) = get_status(&fx, &other).await;
+        assert_error(s, &b, StatusCode::BAD_REQUEST, "bad_cursor");
+    }
+}
+
+#[tokio::test]
+async fn every_refused_listing_is_a_bad_request_and_says_little() {
+    // The checks come before the store: nothing a caller sends reaches a
+    // query the store refuses, which would be a fault of the daemon.
+    let fx = typed_fixture().await;
+    let issues = "/v1/plugins/typed/resources/issue/items";
+    let cases: Vec<(String, &str)> = vec![
+        (format!("{issues}?sort=labels"), "invalid_sort"),
+        (format!("{issues}?sort=comments:sideways"), "invalid_sort"),
+        (format!("{issues}?sort=home"), "invalid_sort"),
+        (format!("{issues}?sort="), "invalid_sort"),
+        (
+            format!("{issues}?filter={}", enc(json!(["open"]))),
+            "invalid_filter",
+        ),
+        (
+            format!(
+                "{issues}?filter={}",
+                enc(json!({"plain": {"contains": "x"}}))
+            ),
+            "invalid_filter",
+        ),
+        (
+            format!("{issues}?filter={}", enc(json!({"comments": ["many"]}))),
+            "invalid_filter",
+        ),
+        (
+            format!("{issues}?filter={}", enc(json!({"updated_at": true}))),
+            "invalid_filter",
+        ),
+        (
+            format!(
+                "{issues}?filter={}",
+                enc(json!({"title": {"contains": "x"}}))
+            ),
+            "invalid_filter",
+        ),
+        (
+            "/v1/plugins/typed/resources/repository/items?parent=r1".to_owned(),
+            "invalid_filter",
+        ),
+    ];
+    for (path, code) in cases {
+        let (s, b) = get_status(&fx, &path).await;
+        assert_error(s, &b, StatusCode::BAD_REQUEST, code);
+    }
+    // Too long, or not JSON: refused before anything reads them.
+    for (path, code, message) in [
+        (
+            format!("{issues}?sort={}", "s".repeat(129)),
+            "invalid_sort",
+            "sort is at most 128 bytes",
+        ),
+        (
+            format!(
+                "{issues}?filter={}",
+                enc(json!({"summary": {"contains": "x".repeat(4100)}}))
+            ),
+            "invalid_filter",
+            "filter is at most 4096 bytes",
+        ),
+        (
+            format!("{issues}?parent={}", "p".repeat(4097)),
+            "invalid_filter",
+            "parent is at most 4096 bytes",
+        ),
+        (
+            format!("{issues}?filter="),
+            "invalid_filter",
+            "filter is not JSON",
+        ),
+        (
+            format!("{issues}?filter=%7Bnot-json"),
+            "invalid_filter",
+            "filter is not JSON",
+        ),
+    ] {
+        let (s, b) = get_status(&fx, &path).await;
+        assert_error(s, &b, StatusCode::BAD_REQUEST, code);
+        assert_eq!(b["message"], message);
+    }
+    // At each cap the parameter is read, and refused or answered on its
+    // merits; one byte more is refused for its length.
+    let at_cap = "s".repeat(128);
+    let (s, b) = get_status(&fx, &format!("{issues}?sort={at_cap}")).await;
+    assert_error(s, &b, StatusCode::BAD_REQUEST, "invalid_sort");
+    assert_eq!(b["message"], format!("cannot sort by {at_cap}"));
+    let (s, b) = get_status(&fx, &format!("{issues}?sort={at_cap}s")).await;
+    assert_error(s, &b, StatusCode::BAD_REQUEST, "invalid_sort");
+    assert_eq!(b["message"], "sort is at most 128 bytes");
+
+    let filter = |id_bytes: usize| json!({"repository": "r".repeat(id_bytes)});
+    assert_eq!(filter(4079).to_string().len(), 4096);
+    let page = get(&fx, &format!("{issues}?filter={}", enc(filter(4079)))).await;
+    assert_eq!(ids_of(&page), Vec::<String>::new());
+    let (s, b) = get_status(&fx, &format!("{issues}?filter={}", enc(filter(4080)))).await;
+    assert_error(s, &b, StatusCode::BAD_REQUEST, "invalid_filter");
+    assert_eq!(b["message"], "filter is at most 4096 bytes");
+
+    let page = get(&fx, &format!("{issues}?parent={}", "p".repeat(4096))).await;
+    assert_eq!(ids_of(&page), Vec::<String>::new());
+    let (s, b) = get_status(&fx, &format!("{issues}?parent={}", "p".repeat(4097))).await;
+    assert_error(s, &b, StatusCode::BAD_REQUEST, "invalid_filter");
+    assert_eq!(b["message"], "parent is at most 4096 bytes");
+
+    // A key the caller made up is echoed, cleaned and capped: the answer
+    // stays small.
+    let key = format!("{}\u{7}", "k".repeat(4000));
+    let filter = json!({ key: true });
+    assert!(filter.to_string().len() <= 4096);
+    let r = raw_get(&fx, &format!("{issues}?filter={}", enc(filter))).await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    let body = body_bytes(r).await;
+    assert!(body.len() < 1200, "{}", body.len());
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["error"], "invalid_filter");
+    let message = body["message"].as_str().unwrap();
+    assert!(message.len() <= 1024 && message.ends_with('…'), "{message}");
+    assert!(!message.chars().any(char::is_control), "{message}");
+}
+
+#[tokio::test]
+async fn values_and_the_catalog() {
+    let fx = typed_fixture().await;
+    assert_eq!(
+        get(&fx, "/v1/plugins/typed/resources/issue/values?field=labels").await,
+        json!({"values": ["bug", "ui"], "more": false})
+    );
+    let catalog = get(&fx, "/v1/catalog").await;
+    assert_eq!(catalog["filter_grammar"], 1);
+    assert_eq!(
+        resource(&catalog["plugins"][0], "issue")["fields"][0]["key"],
+        "status"
+    );
+    assert_eq!(catalog["plugins"][0]["views"][0]["id"], "issues");
+    assert!(catalog["vocabulary"]["roles"]
+        .as_array()
+        .unwrap()
+        .contains(&json!({"name": "status", "types": ["enum"]})));
+    assert!(catalog["vocabulary"]["shapes"]
+        .as_array()
+        .unwrap()
+        .contains(&json!({"name": "change", "needs": ["status", "repository", "branch"]})));
+    assert_eq!(
+        catalog["vocabulary"]["categories"],
+        json!(["todo", "doing", "done", "dropped"])
+    );
+
+    // The rest of the vocabulary and of the plugin.
+    assert!(catalog["vocabulary"]["roles"]
+        .as_array()
+        .unwrap()
+        .contains(&json!({"name": "repository", "types": ["text", "ref"]})));
+    assert_eq!(
+        catalog["vocabulary"]["tones"],
+        json!(["ok", "warn", "error", "info", "neutral"])
+    );
+    let typed = &catalog["plugins"][0];
+    assert_eq!(
+        (&typed["id"], &typed["name"], &typed["state"]),
+        (&json!("typed"), &json!("Typed"), &json!({"kind": "ready"}))
+    );
+    assert_eq!(resource(typed, "issue")["item_count"], 4);
+    assert_eq!(resource(typed, "issue")["shape"], "ticket");
+
+    // Values of an enum; refusals.
+    assert_eq!(
+        get(&fx, "/v1/plugins/typed/resources/issue/values?field=status").await,
+        json!({"values": ["closed", "open", "triaged-by-robot"], "more": false})
+    );
+    for (path, status, code) in [
+        (
+            "issue/values?field=nope",
+            StatusCode::BAD_REQUEST,
+            "invalid_filter",
+        ),
+        (
+            "issue/values?field=comments",
+            StatusCode::BAD_REQUEST,
+            "invalid_filter",
+        ),
+        (
+            "issue/values?field=title",
+            StatusCode::BAD_REQUEST,
+            "invalid_filter",
+        ),
+        ("issue/values", StatusCode::BAD_REQUEST, "bad_request"),
+        (
+            "nope/values?field=labels",
+            StatusCode::NOT_FOUND,
+            "resource_not_found",
+        ),
+    ] {
+        let (s, b) = get_status(&fx, &format!("/v1/plugins/typed/resources/{path}")).await;
+        assert_error(s, &b, status, code);
+    }
+    let (s, b) = get_status(&fx, "/v1/plugins/nope/resources/issue/values?field=labels").await;
+    assert_error(s, &b, StatusCode::NOT_FOUND, "plugin_not_found");
+
+    // Disabled plugins are left out.
+    fx.post("/v1/plugins/typed/disable").await;
+    assert_eq!(get(&fx, "/v1/catalog").await["plugins"], json!([]));
+    assert_eq!(get(&fx, "/v1/tools").await, json!([]));
 }

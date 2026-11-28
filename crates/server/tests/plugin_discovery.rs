@@ -5,6 +5,8 @@ use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+use smithagents_plugin_host::{icon_version, MAX_ICON_BYTES};
 use smithagents_plugin_host::{LoadError, WasmEngine};
 use smithagents_plugin_protocol::HostMode;
 use smithagents_plugins_tool::{pack_fixtures_once, BuiltinScratch};
@@ -566,7 +568,7 @@ fn each_manifest_error_has_its_own_plain_sentence() {
         ),
         (
             "[[resources]]\nkind = \"items\"\nlabel = \"a\\u001b[2Jb\"\ninterval_secs = 60\n",
-            "plugin.toml is not valid: a name, label or help text is empty, too long or holds control characters",
+            "plugin.toml is not valid: a name, label, value or help text is empty, too long or holds control characters",
         ),
     ];
     for (extra, expected) in cases {
@@ -597,6 +599,141 @@ fn a_symlinked_plugins_root_is_rejected() {
             "the plugins directory is a symbolic link"
         );
     }
+}
+
+#[cfg(unix)]
+const PLAIN_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 4h16v16H4z"/></svg>"#;
+
+/// The manifest lines of a plugin whose own icon is `icons/plugin.svg`, with
+/// one resource and a tool per name in `tools`, each with the icon file
+/// `icons/<name>.svg`.
+#[cfg(unix)]
+fn with_icons(tools: &[&str]) -> String {
+    let mut extra = String::from(
+        "icon = { file = \"icons/plugin.svg\" }\n\n[[resources]]\nkind = \"items\"\nlabel = \"Items\"\ninterval_secs = 60\n",
+    );
+    for tool in tools {
+        extra.push_str(&format!(
+            "\n[[tools]]\nid = \"{tool}\"\nlabel = \"Tool\"\nresource = \"items\"\nicon = {{ file = \"icons/{tool}.svg\" }}\n"
+        ));
+    }
+    extra
+}
+
+/// Writes `dir/icons/<name>` with mode 0644, its folder with mode 0755.
+#[cfg(unix)]
+fn write_icon(dir: &Path, name: &str, text: &str) -> PathBuf {
+    let icons = dir.join("icons");
+    fs::create_dir_all(&icons).unwrap();
+    chmod(&icons, 0o755);
+    let path = icons.join(name);
+    fs::write(&path, text).unwrap();
+    chmod(&path, 0o644);
+    path
+}
+
+#[cfg(unix)]
+#[test]
+fn a_good_icon_is_loaded_and_a_bad_one_is_a_note_not_a_rejection() {
+    // Review Focus 5
+    let tmp = tempfile::tempdir().unwrap();
+    let outside = tmp.path().join("outside.svg");
+    fs::write(&outside, PLAIN_SVG).unwrap();
+    chmod(&outside, 0o644);
+    let installed = tmp.path().join("installed");
+    let dir = plain_plugin(
+        &installed,
+        "iconic",
+        &with_icons(&["linked", "loose", "scripted"]),
+    );
+    write_icon(&dir, "plugin.svg", PLAIN_SVG);
+    symlink(&outside, dir.join("icons").join("linked.svg")).unwrap();
+    let loose = write_icon(&dir, "loose.svg", PLAIN_SVG);
+    chmod(&loose, 0o646);
+    write_icon(
+        &dir,
+        "scripted.svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>"#,
+    );
+
+    let (found, rejected) = discover(None, &installed);
+
+    assert!(rejected.is_empty(), "{rejected:?}");
+    let d = &found[0];
+    assert_eq!(d.icons().len(), 1);
+    assert_eq!(d.icons()[0].tool, None);
+    assert_eq!(&*d.icons()[0].bytes, PLAIN_SVG.as_bytes());
+    assert_eq!(d.icons()[0].version, icon_version(PLAIN_SVG.as_bytes()));
+    assert_eq!(d.notes().len(), 3);
+    assert!(d.notes().iter().any(|n| n.contains("symbolic link")));
+    assert!(d.notes().iter().any(|n| n.contains("script")));
+    assert_eq!(
+        d.notes(),
+        [
+            "icon for linked: it is a symbolic link",
+            "icon for loose: the file is writable by other users",
+            "icon for scripted: it holds a script or an event handler",
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_icon_too_large_missing_or_behind_a_linked_folder_is_a_note() {
+    let tmp = tempfile::tempdir().unwrap();
+    let installed = tmp.path().join("installed");
+    let extra = with_icons(&["big", "gone"]).replace("icons/plugin.svg", "icons/deep/plugin.svg");
+    let dir = plain_plugin(&installed, "iconic", &extra);
+    // The plugin's own icon is under a folder that links out of the plugin.
+    let elsewhere = tmp.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    chmod(&elsewhere, 0o755);
+    fs::write(elsewhere.join("plugin.svg"), PLAIN_SVG).unwrap();
+    chmod(&elsewhere.join("plugin.svg"), 0o644);
+    write_icon(&dir, "big.svg", &" ".repeat(MAX_ICON_BYTES + 1));
+    symlink(&elsewhere, dir.join("icons").join("deep")).unwrap();
+
+    let (found, rejected) = discover(None, &installed);
+
+    assert!(rejected.is_empty(), "{rejected:?}");
+    assert!(found[0].icons().is_empty());
+    assert_eq!(
+        found[0].notes(),
+        [
+            "icon for the plugin: a directory on its path is a symbolic link",
+            "icon for big: the file is larger than 32 KiB",
+            "icon for gone: the file does not exist",
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_icon_in_a_folder_others_can_write_is_a_note() {
+    let tmp = tempfile::tempdir().unwrap();
+    let installed = tmp.path().join("installed");
+    let dir = plain_plugin(&installed, "iconic", &with_icons(&["inner"]));
+    write_icon(&dir, "plugin.svg", PLAIN_SVG);
+    write_icon(&dir, "inner.svg", PLAIN_SVG);
+    for mode in [0o777, 0o775, 0o757] {
+        chmod(&dir.join("icons"), mode);
+
+        let (found, rejected) = discover(None, &installed);
+
+        assert!(rejected.is_empty(), "{rejected:?}");
+        assert!(found[0].icons().is_empty(), "{mode:o}");
+        assert_eq!(
+            found[0].notes(),
+            [
+                "icon for the plugin: a directory holding the icon is writable by other users",
+                "icon for inner: a directory holding the icon is writable by other users",
+            ]
+        );
+    }
+    chmod(&dir.join("icons"), 0o755);
+    let (found, _) = discover(None, &installed);
+    assert_eq!(found[0].icons().len(), 2);
+    assert!(found[0].notes().is_empty(), "{:?}", found[0].notes());
 }
 
 #[cfg(unix)]

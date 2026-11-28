@@ -23,8 +23,8 @@ use smithagents_core::intent::{CreateIntentRequest, Intent, SeedInput};
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 use self::github::{
-    body_failure, create_issue, find_issue, gh_readiness, is_public, label_for, not_ready_sentence,
-    tool_readiness, Gh, GithubRepo, NotCreated, AGENT_BROWSER, GH_TIMEOUT, NOT_INSTALLED,
+    body_failure, command_readiness, create_issue, find_issue, gh_readiness, is_public, label_for,
+    not_ready_sentence, Gh, GithubRepo, NotCreated, AGENT_BROWSER, GH_TIMEOUT, NOT_INSTALLED,
     VISIBILITY_TIMEOUT,
 };
 use self::issue::{
@@ -139,9 +139,9 @@ pub enum FeedbackError {
     /// A part, the request or the whole submission is over its limit.
     #[error("{0}")]
     TooLarge(String),
-    /// A command-line tool the submission needs is not ready.
+    /// A command-line program the submission needs is not ready.
     #[error("{0}")]
-    ToolMissing(String),
+    CommandMissing(String),
     /// No submission is recorded under the id.
     #[error("no such submission")]
     SubmissionNotFound,
@@ -225,7 +225,7 @@ impl FeedbackError {
             Self::Invalid(_) => "invalid",
             Self::UnsupportedFile(_) => "unsupported_file",
             Self::TooLarge(_) => "payload_too_large",
-            Self::ToolMissing(_) => "tool_missing",
+            Self::CommandMissing(_) => "command_missing",
             Self::SubmissionNotFound => "submission_not_found",
             Self::NoGithubRemote => "no_github_remote",
             Self::GhNotReady(_) => "gh_not_ready",
@@ -251,7 +251,7 @@ impl FeedbackError {
             | Self::NameTaken
             | Self::FolderBlocked(_)
             | Self::BranchBlocked(_)
-            | Self::ToolMissing(_)
+            | Self::CommandMissing(_)
             | Self::NoGithubRemote
             | Self::GhNotReady(_)
             | Self::NotAnIdea
@@ -440,7 +440,7 @@ impl FeedbackService {
         plugins: PluginManager,
         paths: Paths,
     ) -> Self {
-        // A tool runs only in an absolute directory. The home is one unless
+        // A command runs only in an absolute directory. The home is one unless
         // no home directory was found; then it is made absolute here.
         let gh_dir = std::path::absolute(&paths.home).unwrap_or_else(|_| PathBuf::from("/"));
         Self {
@@ -694,7 +694,7 @@ impl FeedbackService {
             repos: targets,
             meta_repo_id: effective_meta_repo(stored.and_then(|s| s.meta_repo_id), &repos),
             gh: ready,
-            agent_browser: tool_readiness(&self.parts.plugins, AGENT_BROWSER).await,
+            agent_browser: command_readiness(&self.parts.plugins, AGENT_BROWSER).await,
         })
     }
 
@@ -909,7 +909,7 @@ impl FeedbackService {
             return Ok(submission);
         }
         if request.idea.is_some_and(|idea| idea.demo_video) {
-            self.require_tool(AGENT_BROWSER).await?;
+            self.require_command(AGENT_BROWSER).await?;
         }
 
         let created = (self.clock)();
@@ -1106,15 +1106,15 @@ impl FeedbackService {
         self.save_record(s, step).await.is_ok() || self.save_record(s, step).await.is_ok()
     }
 
-    /// `ToolMissing` unless the feedback plugin's `tool` is ready.
-    async fn require_tool(&self, tool: &str) -> Result<(), FeedbackError> {
-        match tool_readiness(&self.parts.plugins, tool).await.reason {
+    /// `CommandMissing` unless the feedback plugin's `command` is ready.
+    async fn require_command(&self, command: &str) -> Result<(), FeedbackError> {
+        match command_readiness(&self.parts.plugins, command).await.reason {
             None => Ok(()),
-            Some(reason) if reason == NOT_INSTALLED => Err(FeedbackError::ToolMissing(format!(
-                "{tool} is not installed"
+            Some(reason) if reason == NOT_INSTALLED => Err(FeedbackError::CommandMissing(format!(
+                "{command} is not installed"
             ))),
-            Some(reason) => Err(FeedbackError::ToolMissing(format!(
-                "{tool} is not ready: {reason}"
+            Some(reason) => Err(FeedbackError::CommandMissing(format!(
+                "{command} is not ready: {reason}"
             ))),
         }
     }

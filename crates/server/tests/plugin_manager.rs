@@ -21,18 +21,19 @@ use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::json;
 use smithagents_core::event::{Event, EventKind};
-use smithagents_core::plugin::{MissingTool, PluginState, PluginStatus, ResourceStatus};
+use smithagents_core::plugin::{MissingCommand, PluginState, PluginStatus, ResourceStatus};
 use smithagents_plugin_fixture::Fixture;
 use smithagents_plugin_host::{
-    CallError, CallHandle, ConfiguredSecrets, InstallError, LinkedRuntime, PluginRuntime, Secret,
-    SecretError, SecretSource, StaticSecrets, ToolFinder,
+    CallError, CallHandle, CommandFinder, ConfiguredSecrets, InstallError, LinkedRuntime,
+    PluginRuntime, Secret, SecretError, SecretSource, StaticSecrets,
 };
 use smithagents_plugin_protocol::{
-    HostApi, HostMode, Item, Manifest, Plugin, PluginError, PluginId, SyncPage, SyncRequest,
+    FilterError, HostApi, HostMode, Item, Manifest, Plugin, PluginError, PluginId, SyncPage,
+    SyncRequest,
 };
 use smithagents_server::events::EventBus;
 use smithagents_server::plugins::{
-    LoadedPlugin, ManagerConfig, ManagerError, Origin, PluginManager, WallClock,
+    ItemsRequest, LoadedPlugin, ManagerConfig, ManagerError, Origin, PluginManager, WallClock,
 };
 use smithagents_server::store::{PluginConfig, Store, StoreError};
 use tokio::sync::{broadcast, Semaphore};
@@ -75,7 +76,12 @@ struct Env {
 
 async fn env() -> Env {
     // Opened before pausing: the pool's connect has a timer of its own.
-    let store = Store::open_in_memory().await.unwrap();
+    env_on(Store::open_in_memory().await.unwrap())
+}
+
+/// [`env`] over `store`, which the caller opened before this pauses the
+/// clock.
+fn env_on(store: Store) -> Env {
     tokio::time::pause();
     let frozen = freeze();
     let bus = EventBus::new(4096);
@@ -222,6 +228,8 @@ fn builtin(manifest: Manifest, runtime: Arc<dyn PluginRuntime>) -> LoadedPlugin 
         manifest,
         origin: Origin::Builtin,
         runtime: Ok(runtime),
+        icons: Vec::new(),
+        notes: Vec::new(),
     }
 }
 
@@ -269,6 +277,14 @@ fn updates<'a>(events: &'a [EventKind], id: &str) -> Vec<&'a PluginStatus> {
             _ => None,
         })
         .collect()
+}
+
+/// A listing of `n` items a page in the default order.
+fn limit(n: u32) -> ItemsRequest {
+    ItemsRequest {
+        limit: n,
+        ..ItemsRequest::default()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -652,7 +668,7 @@ async fn a_snapshot_that_spans_runs_deletes_only_what_the_whole_listing_missed()
     assert_eq!(count().await.unwrap(), 24);
     assert_eq!(synced(&env.drain()), [ev("big", "items", 0, 1)]);
     let ids: Vec<String> = m
-        .items("big", "items", 200, None, None)
+        .items("big", "items", limit(200))
         .await
         .unwrap()
         .items
@@ -1158,6 +1174,8 @@ async fn a_plugin_that_failed_to_load_is_listed_and_never_runs() {
             manifest: manifest("broken", &[("items", 60)], ""),
             origin: Origin::Installed,
             runtime: Err("cannot load:\nbad module".into()),
+            icons: Vec::new(),
+            notes: Vec::new(),
         }])
         .await;
     m.set_enabled("broken", true).await.unwrap();
@@ -1497,6 +1515,7 @@ async fn new_settings_repair_an_unreadable_plugin_and_keep_its_items() {
             Utc::now(),
             Some("l0"),
             true,
+            &manifest("mended", &[("items", 60)], ""),
         )
         .await
         .unwrap();
@@ -1632,7 +1651,7 @@ async fn a_resource_removed_from_the_manifest_loses_its_items_at_the_next_start(
         ["kept"]
     );
     assert!(matches!(
-        m.items("shrinks", "dropped", 10, None, None).await,
+        m.items("shrinks", "dropped", limit(10)).await,
         Err(ManagerError::UnknownResource)
     ));
 }
@@ -1851,7 +1870,7 @@ async fn a_listing_resumed_after_a_restart_deletes_what_disappeared_upstream() {
     m.run_due().await;
     assert_eq!(second.cursors(), [Some("1".to_string()), Some("2".into())]);
     let ids: Vec<String> = m
-        .items("resumes", "items", 50, None, None)
+        .items("resumes", "items", limit(50))
         .await
         .unwrap()
         .items
@@ -2237,51 +2256,700 @@ async fn items_are_read_through_the_manager() {
         )])
         .await;
     m.run_due().await;
-    let first = m.items("fixture", "items", 4, None, None).await.unwrap();
+    let first = m.items("fixture", "items", limit(4)).await.unwrap();
     assert_eq!(first.items.len(), 4);
     let rest = m
-        .items("fixture", "items", 4, first.next.as_deref(), None)
+        .items(
+            "fixture",
+            "items",
+            ItemsRequest {
+                after: first.next.clone(),
+                ..limit(4)
+            },
+        )
         .await
         .unwrap();
     assert_eq!(rest.items.len(), 2);
     assert_eq!(rest.next, None);
     let found = m
-        .items("fixture", "items", 10, None, Some("item-3"))
+        .items(
+            "fixture",
+            "items",
+            ItemsRequest {
+                q: Some("item-3".into()),
+                ..limit(10)
+            },
+        )
         .await
         .unwrap();
     assert_eq!(found.items.len(), 1);
     assert!(matches!(
-        m.items("fixture", "items", 4, Some("zz"), None).await,
+        m.items(
+            "fixture",
+            "items",
+            ItemsRequest {
+                after: Some("zz".into()),
+                ..limit(4)
+            }
+        )
+        .await,
         Err(ManagerError::Store(StoreError::BadCursor))
     ));
     assert!(matches!(
-        m.items("nope", "items", 4, None, None).await,
+        m.items("nope", "items", limit(4)).await,
         Err(ManagerError::UnknownPlugin)
     ));
     assert!(matches!(
-        m.items("fixture", "nope", 4, None, None).await,
+        m.items("fixture", "nope", limit(4)).await,
         Err(ManagerError::UnknownResource)
     ));
 }
 
 // ---------------------------------------------------------------------------
-// Command-line tools
+// Declared fields
 //
-// Every tool is a shell script the test writes into its own directory, which
+// The plugin is the typed test fixture: its `issue` sorts by `comments` and
+// `created_at`, filters on every field but `home` and `plain`, and has
+// `repository` as its parent; `repository` declares no fields.
+
+fn typed_manifest() -> Manifest {
+    Manifest::parse(include_str!(
+        "../../plugin-protocol/tests/fixtures/typed.toml"
+    ))
+    .unwrap()
+}
+
+/// The fingerprint of the typed fixture's `issue`.
+fn issue_fingerprint() -> String {
+    typed_manifest().resource("issue").unwrap().fingerprint()
+}
+
+/// The typed fixture's plugin as it was before it declared any field.
+fn untyped_manifest() -> Manifest {
+    manifest(
+        "typed",
+        &[("repository", 60), ("branch", 60), ("issue", 60)],
+        "",
+    )
+}
+
+fn issue(id: &str, fields: serde_json::Value) -> Item {
+    Item {
+        id: id.into(),
+        title: format!("Issue {id}"),
+        url: None,
+        updated_at: None,
+        version: None,
+        fields,
+    }
+}
+
+/// The four issues of the typed fixture's table, none with an `updated_at`.
+fn fixture_issues() -> Vec<Item> {
+    vec![
+        issue(
+            "a",
+            json!({"status": "open", "labels": ["bug"], "private": true, "comments": 0,
+                   "summary": "Crash on save", "created_at": "2026-01-10T00:00:00Z",
+                   "repository": "r1"}),
+        ),
+        issue(
+            "b",
+            json!({"status": "closed", "labels": ["ui", "bug"], "private": false, "comments": 5,
+                   "summary": "typo", "created_at": "2026-03-10T00:00:00Z", "repository": "r2"}),
+        ),
+        issue(
+            "c",
+            json!({"status": "triaged-by-robot", "labels": [], "private": false, "comments": 12,
+                   "summary": "crash at start", "created_at": "2026-03-10T00:00:00Z",
+                   "repository": "r2"}),
+        ),
+        issue(
+            "d",
+            json!({"status": "open", "labels": ["ui"], "repository": "r1"}),
+        ),
+    ]
+}
+
+/// The fixture's issues on two pages, `a` and `b` (cursor "1") then `c` and
+/// `d` (cursor "2"), then a done page with none; every other resource is
+/// one empty, done page.
+fn typed_pages(req: &SyncRequest) -> SyncPage {
+    if req.resource != "issue" {
+        return page(vec![], None, true);
+    }
+    let issues = fixture_issues();
+    match req.cursor.as_deref() {
+        None => page(issues[..2].to_vec(), Some("1"), false),
+        Some("1") => page(issues[2..].to_vec(), Some("2"), false),
+        _ => page(vec![], None, true),
+    }
+}
+
+/// The fixture's issues on one done page, and every other resource empty.
+fn typed_listing(req: &SyncRequest, issues: Vec<Item>) -> SyncPage {
+    match req.resource.as_str() {
+        "issue" => page(issues, None, true),
+        _ => page(vec![], None, true),
+    }
+}
+
+/// Two pages a run: a run of [`typed_pages`] stops with the cursor "2".
+fn two_pages_a_run() -> ManagerConfig {
+    ManagerConfig {
+        pages_per_run: 2,
+        ..ManagerConfig::default()
+    }
+}
+
+/// [`typed_pages`], each reply held until `gate` gives a permit.
+fn gated_pages(gate: &Arc<Semaphore>) -> Arc<Scripted> {
+    let (gate, watch) = (gate.clone(), DropWatch::default());
+    Scripted::new(move |req| gated(&gate, &watch, typed_pages(&req)))
+}
+
+/// The cursors the plugin was asked for `issue` with, in order.
+fn issue_cursors(rt: &Scripted) -> Vec<Option<String>> {
+    rt.requests()
+        .into_iter()
+        .filter(|r| r.resource == "issue")
+        .map(|r| r.cursor)
+        .collect()
+}
+
+/// The ids of one page of the typed plugin's `issue`, as `req` asks.
+async fn issue_ids(m: &PluginManager, req: ItemsRequest) -> Vec<String> {
+    m.items("typed", "issue", req)
+        .await
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|i| i.id)
+        .collect()
+}
+
+/// Up to 50 items sorted by `sort`.
+fn sorted(sort: &str) -> ItemsRequest {
+    ItemsRequest {
+        sort: Some(sort.into()),
+        ..limit(50)
+    }
+}
+
+/// Up to 50 items that `filter` selects.
+fn filtered(filter: serde_json::Value) -> ItemsRequest {
+    ItemsRequest {
+        filter: Some(filter),
+        ..limit(50)
+    }
+}
+
+/// Up to 50 items whose parent is `parent`.
+fn children_of(parent: &str) -> ItemsRequest {
+    ItemsRequest {
+        parent: Some(parent.into()),
+        ..limit(50)
+    }
+}
+
+/// A linked plugin that answers every `issue` request with one page, and
+/// any other resource with an empty, done page.
+struct OnePage(SyncPage);
+
+impl Plugin for OnePage {
+    fn sync(&self, _: &dyn HostApi, req: SyncRequest) -> Result<SyncPage, PluginError> {
+        Ok(match req.resource.as_str() {
+            "issue" => self.0.clone(),
+            _ => page(vec![], None, true),
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_page_with_a_value_of_the_wrong_type_fails_the_run_and_stores_nothing() {
+    let env = env().await;
+    let issues = vec![
+        issue("good", json!({"comments": 3})),
+        issue("bad", json!({"comments": "many"})),
+    ];
+    let runtime = LinkedRuntime::new(Arc::new(OnePage(page(issues, None, true))), secs(60));
+    let m = env
+        .start(vec![builtin(typed_manifest(), Arc::new(runtime))])
+        .await;
+    m.run_due().await;
+
+    let s = status(&m, "typed").await;
+    let r = resource(&s, "issue");
+    assert_eq!(r.item_count, 0);
+    let error = r.last_error.as_deref().unwrap();
+    assert!(
+        error.contains("comments") && error.contains("number"),
+        "{error}"
+    );
+    // As after any other failure the plugin reports: it backs off.
+    assert_eq!(r.next_due_at, Some(env.at(30)));
+    assert_eq!(
+        env.store
+            .sync_state("typed", "issue")
+            .await
+            .unwrap()
+            .failures,
+        1
+    );
+    assert_eq!(s.state, PluginState::Ready);
+}
+
+#[tokio::test]
+async fn the_error_of_a_refused_page_is_cleaned_and_capped() {
+    let env = env().await;
+    // An id of almost 4 KiB, the most the contract allows, with a line
+    // break, an escape sequence and a bidi override.
+    let bad = Item {
+        title: "Bad".into(),
+        ..issue(
+            &format!("bad\nline\u{1b}[31m\u{202e}{}", "é".repeat(2000)),
+            json!({"comments": "many"}),
+        )
+    };
+    let rt = Scripted::new(move |req| ok(typed_listing(&req, vec![bad.clone()])));
+    let m = env
+        .start(vec![builtin(typed_manifest(), rt.runtime())])
+        .await;
+    m.run_due().await;
+
+    let s = status(&m, "typed").await;
+    let error = resource(&s, "issue").last_error.clone().unwrap();
+    assert!(error.starts_with("item \"bad"), "{error}");
+    assert!(error.len() <= 1024, "{} bytes", error.len());
+    assert!(error.ends_with('…'), "{error}");
+    assert!(!error.chars().any(char::is_control), "{error:?}");
+    assert!(!error.contains('\u{202e}'), "{error:?}");
+    let stored = env.store.sync_state("typed", "issue").await.unwrap();
+    assert_eq!(stored.last_error.as_deref(), Some(error.as_str()));
+}
+
+#[tokio::test]
+async fn a_refused_page_deletes_nothing_and_is_asked_for_again() {
+    let env = env().await;
+    let rt = Scripted::new(|req| {
+        ok(match (req.resource.as_str(), req.cursor.as_deref()) {
+            ("issue", None) => page(vec![issue("old", json!({}))], Some("1"), false),
+            // It deletes `old`, and its second item's `created_at` is no time.
+            ("issue", Some("1")) => SyncPage {
+                deletes: vec!["old".into()],
+                ..page(
+                    vec![
+                        issue("good", json!({})),
+                        issue("bad", json!({"created_at": "yesterday"})),
+                    ],
+                    Some("2"),
+                    false,
+                )
+            },
+            _ => page(vec![], None, true),
+        })
+    });
+    let m = env
+        .start(vec![builtin(typed_manifest(), rt.runtime())])
+        .await;
+    m.run_due().await;
+
+    assert_eq!(issue_ids(&m, limit(50)).await, ["old"]);
+    let state = env.store.sync_state("typed", "issue").await.unwrap();
+    assert_eq!(state.cursor.as_deref(), Some("1"));
+    assert_eq!(state.failures, 1);
+    let error = state.last_error.unwrap();
+    assert!(
+        error.contains("bad") && error.contains("created_at") && error.contains("datetime"),
+        "{error}"
+    );
+
+    // The retry asks for the refused page again.
+    env.advance(secs(30)).await;
+    m.run_due().await;
+    assert_eq!(
+        issue_cursors(&rt),
+        [None, Some("1".into()), Some("1".into())]
+    );
+    assert_eq!(issue_ids(&m, limit(50)).await, ["old"]);
+}
+
+#[tokio::test]
+async fn a_changed_declaration_restarts_the_listing_and_rebuilds_the_values() {
+    // Review Focus 1: a plugin gains typed fields while untyped items are
+    // stored. Its untyped version stores the four issues and stops with a
+    // cursor.
+    let env = env().await;
+    let untyped = Scripted::new(|req| ok(typed_pages(&req)));
+    let m = env
+        .start_cfg(
+            vec![builtin(untyped_manifest(), untyped.runtime())],
+            no_secrets(),
+            two_pages_a_run(),
+        )
+        .await;
+    m.run_due().await;
+    let before = env.store.sync_state("typed", "issue").await.unwrap();
+    assert_eq!(
+        (before.cursor.as_deref(), before.schema.as_deref()),
+        (Some("2"), None)
+    );
+    m.shutdown().await;
+
+    // Its typed version answers nothing until the gate opens, so what
+    // follows sees only what the start did.
+    let gate = Arc::new(Semaphore::new(0));
+    let typed = gated_pages(&gate);
+    let m = env
+        .start_cfg(
+            vec![builtin(typed_manifest(), typed.runtime())],
+            no_secrets(),
+            two_pages_a_run(),
+        )
+        .await;
+    let state = env.store.sync_state("typed", "issue").await.unwrap();
+    assert_eq!(state.cursor, None);
+    assert_eq!(state.listing_id, None);
+    assert_eq!(state.schema.as_deref(), Some(issue_fingerprint().as_str()));
+    assert!(state.next_due_at.unwrap() <= env.now());
+    // The stored issues sort and filter by their values already.
+    assert_eq!(
+        issue_ids(&m, sorted("comments:desc")).await,
+        ["c", "b", "a", "d"]
+    );
+    assert_eq!(
+        issue_ids(&m, filtered(json!({"status": ["open"]}))).await,
+        ["a", "d"]
+    );
+
+    // And the listing starts again from the beginning.
+    gate.add_permits(100);
+    m.run_due().await;
+    assert_eq!(issue_cursors(&typed), [None, Some("1".into())]);
+}
+
+#[tokio::test]
+async fn an_unchanged_declaration_restarts_nothing() {
+    let env = env().await;
+    let rt = Scripted::new(|req| ok(typed_pages(&req)));
+    let start = || {
+        env.start_cfg(
+            vec![builtin(typed_manifest(), rt.runtime())],
+            no_secrets(),
+            two_pages_a_run(),
+        )
+    };
+    let m = start().await;
+    m.run_due().await;
+    let stored = env.store.sync_state("typed", "issue").await.unwrap();
+    assert_eq!(stored.cursor.as_deref(), Some("2"));
+    assert_eq!(stored.schema.as_deref(), Some(issue_fingerprint().as_str()));
+    m.shutdown().await;
+
+    let m = start().await;
+    assert_eq!(
+        env.store.sync_state("typed", "issue").await.unwrap(),
+        stored
+    );
+    // When it is due, the listing goes on from the stored cursor.
+    env.advance(secs(60)).await;
+    m.run_due().await;
+    assert_eq!(
+        issue_cursors(&rt),
+        [None, Some("1".into()), Some("2".into())]
+    );
+}
+
+#[tokio::test]
+async fn an_untyped_resource_without_a_stored_fingerprint_keeps_its_listing() {
+    // As a daemon from before fingerprints left it: halfway through a
+    // listing, and no fingerprint stored.
+    let env = env().await;
+    let older = || manifest("older", &[("items", 60)], "");
+    env.store
+        .apply_page(
+            "older",
+            "items",
+            "l0",
+            &page(items(1..3), Some("1"), false),
+            env.now(),
+            Some("l0"),
+            true,
+            &older(),
+        )
+        .await
+        .unwrap();
+    let gate = Arc::new(Semaphore::new(0));
+    let rt = {
+        let (gate, watch) = (gate.clone(), DropWatch::default());
+        Scripted::new(move |req| gated(&gate, &watch, three_pages(req.cursor.as_deref())))
+    };
+    let m = env.start(vec![builtin(older(), rt.runtime())]).await;
+
+    let state = env.store.sync_state("older", "items").await.unwrap();
+    assert_eq!(
+        (
+            state.cursor.as_deref(),
+            state.listing_id.as_deref(),
+            state.schema
+        ),
+        (Some("1"), Some("l0"), None)
+    );
+    gate.add_permits(100);
+    m.run_due().await;
+    assert_eq!(rt.cursors()[0].as_deref(), Some("1"));
+}
+
+#[tokio::test]
+async fn a_failed_rebuild_keeps_the_stored_fingerprint_and_the_next_start_tries_again() {
+    logs();
+    let fs = file_store().await;
+    let env = env_on(fs.store.clone());
+    let untyped = Scripted::new(|req| ok(typed_pages(&req)));
+    let m = env
+        .start_cfg(
+            vec![builtin(untyped_manifest(), untyped.runtime())],
+            no_secrets(),
+            two_pages_a_run(),
+        )
+        .await;
+    m.run_due().await;
+    m.shutdown().await;
+    let stored = env.store.sync_state("typed", "issue").await.unwrap();
+
+    // The database refuses every value row, so the rebuild of `issue` fails.
+    fs.exec(
+        "CREATE TRIGGER refuse_values BEFORE INSERT ON resource_item_values \
+         BEGIN SELECT RAISE(ABORT, 'refused for a test'); END",
+    )
+    .await;
+    let typed = Scripted::new(|req| ok(typed_pages(&req)));
+    let m = env
+        .start_cfg(
+            vec![builtin(typed_manifest(), typed.runtime())],
+            no_secrets(),
+            two_pages_a_run(),
+        )
+        .await;
+    // The start goes on, and `issue` keeps its listing and its fingerprint.
+    assert_eq!(status(&m, "typed").await.state, PluginState::Ready);
+    assert_eq!(
+        env.store.sync_state("typed", "issue").await.unwrap(),
+        stored
+    );
+    let lines = daemon_log_lines();
+    assert!(
+        lines.iter().any(|l| l.contains("ERROR")
+            && l.contains("plugin=typed")
+            && l.contains("resource=issue")
+            && l.contains("rebuild")),
+        "{lines:?}"
+    );
+    m.shutdown().await;
+
+    // Once the database takes value rows again, the next start rebuilds
+    // them and restarts the listing.
+    fs.exec("DROP TRIGGER refuse_values").await;
+    let gate = Arc::new(Semaphore::new(0));
+    let again = gated_pages(&gate);
+    let m = env
+        .start_cfg(
+            vec![builtin(typed_manifest(), again.runtime())],
+            no_secrets(),
+            two_pages_a_run(),
+        )
+        .await;
+    let state = env.store.sync_state("typed", "issue").await.unwrap();
+    assert_eq!(
+        (state.cursor, state.schema),
+        (None, Some(issue_fingerprint()))
+    );
+    assert_eq!(
+        issue_ids(&m, sorted("comments:desc")).await,
+        ["c", "b", "a", "d"]
+    );
+    gate.add_permits(100);
+    m.run_due().await;
+    assert_eq!(issue_cursors(&again), [None, Some("1".into())]);
+}
+
+#[tokio::test]
+async fn items_sorts_filters_and_lists_children_as_declared() {
+    let env = env().await;
+    let rt = Scripted::new(|req| ok(typed_listing(&req, fixture_issues())));
+    let m = env
+        .start(vec![builtin(typed_manifest(), rt.runtime())])
+        .await;
+    m.run_due().await;
+
+    for (sort, ids) in [
+        ("comments:desc", ["c", "b", "a", "d"]),
+        ("comments", ["a", "b", "c", "d"]),
+        ("comments:asc", ["a", "b", "c", "d"]),
+        ("title:desc", ["d", "c", "b", "a"]),
+    ] {
+        assert_eq!(issue_ids(&m, sorted(sort)).await, ids, "{sort}");
+    }
+    assert_eq!(
+        issue_ids(&m, filtered(json!({"status": ["open"]}))).await,
+        ["a", "d"]
+    );
+    assert_eq!(issue_ids(&m, children_of("r2")).await, ["b", "c"]);
+    let all = ItemsRequest {
+        sort: Some("comments:desc".into()),
+        filter: Some(json!({"labels": ["bug"]})),
+        parent: Some("r2".into()),
+        ..limit(50)
+    };
+    assert_eq!(issue_ids(&m, all).await, ["b"]);
+
+    // Review Focus 4: a token is good only for the query it was made for.
+    let first = m
+        .items(
+            "typed",
+            "issue",
+            ItemsRequest {
+                limit: 1,
+                ..sorted("comments")
+            },
+        )
+        .await
+        .unwrap();
+    let reused = ItemsRequest {
+        after: first.next,
+        ..sorted("comments:desc")
+    };
+    assert!(matches!(
+        m.items("typed", "issue", reused).await,
+        Err(ManagerError::Store(StoreError::BadCursor))
+    ));
+
+    assert_eq!(
+        m.values("typed", "issue", "labels").await.unwrap(),
+        (vec!["bug".to_string(), "ui".into()], false)
+    );
+    assert_eq!(
+        m.values("typed", "issue", "status").await.unwrap().0,
+        ["closed", "open", "triaged-by-robot"]
+    );
+}
+
+#[tokio::test]
+async fn items_refuses_what_the_manifest_does_not_allow() {
+    let env = env().await;
+    let rt = Scripted::new(|req| ok(typed_listing(&req, vec![])));
+    let m = env
+        .start(vec![builtin(typed_manifest(), rt.runtime())])
+        .await;
+    let e = |resource: &'static str, req: ItemsRequest| {
+        let m = &m;
+        async move { m.items("typed", resource, req).await.unwrap_err() }
+    };
+
+    assert!(
+        matches!(e("issue", sorted("summary")).await, ManagerError::InvalidSort(f) if f == "summary")
+    );
+    assert!(matches!(
+        e("issue", sorted("comments:sideways")).await,
+        ManagerError::InvalidSort(f) if f == "comments:sideways"
+    ));
+    assert!(
+        matches!(e("issue", sorted("labels")).await, ManagerError::InvalidSort(f) if f == "labels")
+    );
+    assert!(
+        matches!(e("issue", sorted("nope:desc")).await, ManagerError::InvalidSort(f) if f == "nope")
+    );
+    assert_eq!(
+        ManagerError::InvalidSort("summary".into()).to_string(),
+        "cannot sort by summary"
+    );
+    assert!(matches!(
+        e("issue", filtered(json!({"plain": {"contains": "x"}}))).await,
+        ManagerError::InvalidFilter(FilterError::NotFilterable(_))
+    ));
+    assert!(matches!(
+        e("issue", filtered(json!({"nope": true}))).await,
+        ManagerError::InvalidFilter(FilterError::UnknownField(f)) if f == "nope"
+    ));
+    assert!(matches!(
+        e("issue", filtered(json!(["open"]))).await,
+        ManagerError::InvalidFilter(FilterError::NotAnObject)
+    ));
+    assert!(matches!(
+        e("repository", children_of("r1")).await,
+        ManagerError::InvalidFilter(FilterError::UnknownField(f)) if f == "parent"
+    ));
+
+    // `values` lists only a filterable text, enum, tags, link or ref field.
+    for field in [
+        "comments",
+        "created_at",
+        "private",
+        "home",
+        "plain",
+        "title",
+        "updated_at",
+    ] {
+        assert!(
+            matches!(
+                m.values("typed", "issue", field).await,
+                Err(ManagerError::InvalidFilter(FilterError::NotFilterable(f))) if f == field
+            ),
+            "{field}"
+        );
+    }
+    assert!(matches!(
+        m.values("typed", "issue", "nope").await,
+        Err(ManagerError::InvalidFilter(FilterError::UnknownField(f))) if f == "nope"
+    ));
+    assert!(matches!(
+        m.values("typed", "nope", "labels").await,
+        Err(ManagerError::UnknownResource)
+    ));
+    assert!(matches!(
+        m.values("nope", "issue", "labels").await,
+        Err(ManagerError::UnknownPlugin)
+    ));
+}
+
+#[tokio::test]
+async fn values_lists_at_most_two_hundred() {
+    let env = env().await;
+    let rt = Scripted::new(|req| {
+        let issues = (0..201)
+            .map(|n| issue(&format!("i{n}"), json!({"summary": format!("s{n:03}")})))
+            .collect();
+        ok(typed_listing(&req, issues))
+    });
+    let m = env
+        .start(vec![builtin(typed_manifest(), rt.runtime())])
+        .await;
+    m.run_due().await;
+
+    let (values, more) = m.values("typed", "issue", "summary").await.unwrap();
+    assert_eq!(values.len(), 200);
+    assert_eq!((values[0].as_str(), values[199].as_str()), ("s000", "s199"));
+    assert!(more);
+}
+
+// ---------------------------------------------------------------------------
+// Command-line programs
+//
+// Every command is a shell script the test writes into its own directory, which
 // is the manager's only search path: nothing installed on the machine is
 // found or run. Real processes run while the clock is frozen, so their 10 s
 // timeout cannot fire early.
 
-const GH_TOOL: &str = "[[tools]]\nname = \"gh\"\nlabel = \"GitHub CLI\"\n\
+const GH_COMMAND: &str = "[[commands]]\nname = \"gh\"\nlabel = \"GitHub CLI\"\n\
                        min_version = \"2.40.0\"\ninstall_url = \"https://cli.github.com\"\n\
                        install = { mise = \"gh\", brew = \"gh\" }\n";
 const GH_TOKEN: &str = "[[secrets]]\nkey = \"token\"\nlabel = \"GitHub sign-in\"\n\
                         help = \"Run: gh auth login\"\n\
-                        from_tool = { tool = \"gh\", args = [\"auth\", \"token\"] }\n";
+                        from_command = { command = \"gh\", args = [\"auth\", \"token\"] }\n";
 
-fn tools_cfg(dir: &Path) -> ManagerConfig {
+fn commands_cfg(dir: &Path) -> ManagerConfig {
     ManagerConfig {
-        tools: ToolFinder::new(vec![dir.to_path_buf()]),
+        commands: CommandFinder::new(vec![dir.to_path_buf()]),
         ..ManagerConfig::default()
     }
 }
@@ -2309,7 +2977,7 @@ fn fake_gh(dir: &Path, version_line: &str, auth: &str) {
     );
 }
 
-const SIGNED_IN: &str = "echo tool-5ecret";
+const SIGNED_IN: &str = "echo command-5ecret";
 
 /// Every run of the fake `gh`, as its arguments.
 fn gh_runs(dir: &Path) -> Vec<String> {
@@ -2336,7 +3004,7 @@ fn fake_mise(dir: &Path, then: &str) {
 fn installs_gh(dir: &Path) -> String {
     let gh = dir.join("gh");
     format!(
-        "printf '#!/bin/sh\\ncase \"$1\" in --version) echo gh version 2.41.0 ;; *) echo tool-5ecret ;; esac\\n' > '{0}'; chmod 755 '{0}'",
+        "printf '#!/bin/sh\\ncase \"$1\" in --version) echo gh version 2.41.0 ;; *) echo command-5ecret ;; esac\\n' > '{0}'; chmod 755 '{0}'",
         gh.display()
     )
 }
@@ -2348,8 +3016,8 @@ fn gh_hints() -> std::collections::BTreeMap<String, String> {
         .collect()
 }
 
-fn missing_gh(reason: &str) -> MissingTool {
-    MissingTool {
+fn missing_gh(reason: &str) -> MissingCommand {
+    MissingCommand {
         name: "gh".into(),
         label: "GitHub CLI".into(),
         reason: reason.into(),
@@ -2358,10 +3026,10 @@ fn missing_gh(reason: &str) -> MissingTool {
     }
 }
 
-/// The tools of a `NeedsSetup` state, and its message.
-fn needs_setup(state: &PluginState) -> (&[MissingTool], &str) {
+/// The commands of a `NeedsSetup` state, and its message.
+fn needs_setup(state: &PluginState) -> (&[MissingCommand], &str) {
     match state {
-        PluginState::NeedsSetup { tools, message } => (tools, message),
+        PluginState::NeedsSetup { commands, message } => (commands, message),
         other => panic!("expected NeedsSetup, got {other:?}"),
     }
 }
@@ -2376,31 +3044,33 @@ fn said(statuses: &[PluginStatus], events: &[EventKind]) -> String {
 }
 
 #[tokio::test]
-async fn a_builtin_plugin_with_a_missing_tool_needs_setup_and_is_not_called() {
+async fn a_builtin_plugin_with_a_missing_command_needs_setup_and_is_not_called() {
     let mut env = env().await;
     let dir = tempfile::tempdir().unwrap();
     let rt = Scripted::new(|req| ok(three_pages(req.cursor.as_deref())));
     let m = env
         .start_cfg(
             vec![builtin(
-                manifest("tooled", &[("items", 60)], GH_TOOL),
+                manifest("needs-gh", &[("items", 60)], GH_COMMAND),
                 rt.runtime(),
             )],
             no_secrets(),
-            tools_cfg(dir.path()),
+            commands_cfg(dir.path()),
         )
         .await;
     m.run_due().await;
 
     assert_eq!(rt.calls(), 0);
-    let s = status(&m, "tooled").await;
-    let (tools, message) = needs_setup(&s.state);
-    assert_eq!(tools, [missing_gh("not installed")]);
+    let s = status(&m, "needs-gh").await;
+    let (commands, message) = needs_setup(&s.state);
+    assert_eq!(commands, [missing_gh("not installed")]);
     assert!(message.contains("GitHub CLI (gh)"), "{message}");
     assert!(message.contains("not installed"), "{message}");
     // The last event says so, and that nothing syncs.
     let events = env.drain();
-    let last = *updates(&events, "tooled").last().expect("a PluginUpdated");
+    let last = *updates(&events, "needs-gh")
+        .last()
+        .expect("a PluginUpdated");
     assert_eq!(last.state, s.state);
     assert!(!resource(last, "items").syncing, "{last:?}");
 
@@ -2409,16 +3079,16 @@ async fn a_builtin_plugin_with_a_missing_tool_needs_setup_and_is_not_called() {
     m.run_due().await;
     assert_eq!(rt.calls(), 0);
 
-    // Once the tool is there, `sync_now` checks again and the plugin runs.
+    // Once the command is there, `sync_now` checks again and the plugin runs.
     fake_gh(dir.path(), "gh version 2.41.0 (2024-01-09)", SIGNED_IN);
-    m.sync_now("tooled", "items").await.unwrap();
+    m.sync_now("needs-gh", "items").await.unwrap();
     m.run_due().await;
     assert_eq!(rt.calls(), 3);
-    assert_eq!(status(&m, "tooled").await.state, PluginState::Ready);
+    assert_eq!(status(&m, "needs-gh").await.state, PluginState::Ready);
 }
 
 #[tokio::test]
-async fn a_tool_too_old_or_without_a_readable_version_needs_setup_saying_why() {
+async fn a_command_too_old_or_without_a_readable_version_needs_setup_saying_why() {
     let env = env().await;
     let dir = tempfile::tempdir().unwrap();
     let rt = Scripted::new(|_| ok(page(vec![], None, true)));
@@ -2426,35 +3096,35 @@ async fn a_tool_too_old_or_without_a_readable_version_needs_setup_saying_why() {
     let m = env
         .start_cfg(
             vec![builtin(
-                manifest("aged", &[("items", 60)], GH_TOOL),
+                manifest("aged", &[("items", 60)], GH_COMMAND),
                 rt.runtime(),
             )],
             no_secrets(),
-            tools_cfg(dir.path()),
+            commands_cfg(dir.path()),
         )
         .await;
     m.run_due().await;
     let s = status(&m, "aged").await;
-    let (tools, message) = needs_setup(&s.state);
+    let (commands, message) = needs_setup(&s.state);
     assert_eq!(
-        tools,
+        commands,
         [missing_gh("older than the required version 2.40.0")]
     );
-    // What the tool printed is never repeated, not even its version.
+    // What the command printed is never repeated, not even its version.
     assert!(!message.contains("2.30.1"), "{message}");
 
     fake_gh(dir.path(), "gh development build", SIGNED_IN);
     m.set_settings("aged", json!({})).await.unwrap();
     m.run_due().await;
     let s = status(&m, "aged").await;
-    let (tools, message) = needs_setup(&s.state);
-    assert_eq!(tools, [missing_gh("could not read its version")]);
+    let (commands, message) = needs_setup(&s.state);
+    assert_eq!(commands, [missing_gh("could not read its version")]);
     assert!(!message.contains("development"), "{message}");
     assert_eq!(rt.calls(), 0);
 }
 
 #[tokio::test]
-async fn the_tool_check_is_kept_for_60_s_and_sync_now_settings_and_enabling_check_again() {
+async fn the_command_check_is_kept_for_60_s_and_sync_now_settings_and_enabling_check_again() {
     let env = env().await;
     let dir = tempfile::tempdir().unwrap();
     fake_gh(dir.path(), "gh version 2.41.0", SIGNED_IN);
@@ -2462,11 +3132,11 @@ async fn the_tool_check_is_kept_for_60_s_and_sync_now_settings_and_enabling_chec
     let m = env
         .start_cfg(
             vec![builtin(
-                manifest("cached", &[("a", 60), ("b", 60)], GH_TOOL),
+                manifest("cached", &[("a", 60), ("b", 60)], GH_COMMAND),
                 rt.runtime(),
             )],
             no_secrets(),
-            tools_cfg(dir.path()),
+            commands_cfg(dir.path()),
         )
         .await;
     let checks = || gh_runs(dir.path()).len();
@@ -2502,31 +3172,35 @@ async fn the_tool_check_is_kept_for_60_s_and_sync_now_settings_and_enabling_chec
 }
 
 #[tokio::test]
-async fn an_installed_plugin_declaring_a_tool_is_never_run() {
+async fn an_installed_plugin_declaring_a_command_is_never_run() {
     let env = env().await;
     let dir = tempfile::tempdir().unwrap();
-    // The tool is there, signed in, and new enough.
+    // The command is there, signed in, and new enough.
     fake_gh(dir.path(), "gh version 2.41.0", SIGNED_IN);
     let rt = Scripted::new(|req| ok(three_pages(req.cursor.as_deref())));
     let m = env
         .start_cfg(
             vec![installed(
-                manifest("third", &[("items", 60)], &format!("{GH_TOOL}{GH_TOKEN}")),
+                manifest(
+                    "third",
+                    &[("items", 60)],
+                    &format!("{GH_COMMAND}{GH_TOKEN}"),
+                ),
                 rt.runtime(),
             )],
             no_secrets(),
-            tools_cfg(dir.path()),
+            commands_cfg(dir.path()),
         )
         .await;
     let want = PluginState::NeedsSetup {
-        tools: vec![MissingTool {
+        commands: vec![MissingCommand {
             name: "gh".into(),
             label: "GitHub CLI".into(),
             reason: "needs approval".into(),
             install_url: None,
             install: Default::default(),
         }],
-        message: "command-line tools need approval, which is not built yet".into(),
+        message: "command-line programs need approval, which is not built yet".into(),
     };
 
     // Listed so even while disabled, and enabling does not change it.
@@ -2548,20 +3222,20 @@ async fn an_installed_plugin_declaring_a_tool_is_never_run() {
     assert_eq!(rt.calls(), 0);
     assert_eq!(status(&m, "third").await.state, want);
     assert!(matches!(
-        m.install_tool("third", "gh").await,
+        m.install_command("third", "gh").await,
         Err(ManagerError::NotAllowed)
     ));
-    // Its tool was neither checked nor asked for a secret.
+    // Its command was neither checked nor asked for a secret.
     assert_eq!(gh_runs(dir.path()), Vec::<String>::new());
 }
 
 #[tokio::test]
-async fn a_tool_backed_secret_signs_a_builtin_plugin_in_after_the_configured_sources() {
+async fn a_command_backed_secret_signs_a_builtin_plugin_in_after_the_configured_sources() {
     let mut env = env().await;
     let dir = tempfile::tempdir().unwrap();
     fake_gh(dir.path(), "gh version 2.41.0", SIGNED_IN);
     let rt = Scripted::new(|req| ok(three_pages(req.cursor.as_deref())));
-    let extra = format!("{GH_TOOL}{GH_TOKEN}");
+    let extra = format!("{GH_COMMAND}{GH_TOKEN}");
     let m = env
         .start_cfg(
             vec![builtin(
@@ -2569,7 +3243,7 @@ async fn a_tool_backed_secret_signs_a_builtin_plugin_in_after_the_configured_sou
                 rt.runtime(),
             )],
             no_secrets(),
-            tools_cfg(dir.path()),
+            commands_cfg(dir.path()),
         )
         .await;
     m.run_due().await;
@@ -2577,10 +3251,10 @@ async fn a_tool_backed_secret_signs_a_builtin_plugin_in_after_the_configured_sou
     assert_eq!(status(&m, "signed").await.state, PluginState::Ready);
     assert_eq!(gh_runs(dir.path()), ["--version", "auth token"]);
     let text = said(&m.list().await, &env.drain());
-    assert!(!text.contains("tool-5ecret"), "{text}");
+    assert!(!text.contains("command-5ecret"), "{text}");
     m.shutdown().await;
 
-    // A configured value wins: the tool is not asked.
+    // A configured value wins: the command is not asked.
     std::fs::remove_file(dir.path().join("gh.log")).unwrap();
     let m = env
         .start_cfg(
@@ -2589,7 +3263,7 @@ async fn a_tool_backed_secret_signs_a_builtin_plugin_in_after_the_configured_sou
                 rt.runtime(),
             )],
             secrets(&[("signed", "token", "s3cr3t-value")]),
-            tools_cfg(dir.path()),
+            commands_cfg(dir.path()),
         )
         .await;
     m.set_settings("signed", json!({})).await.unwrap();
@@ -2638,7 +3312,7 @@ fn logs() -> &'static Logs {
 }
 
 #[tokio::test]
-async fn a_tool_that_is_not_signed_in_needs_auth_with_its_help_and_none_of_its_output() {
+async fn a_command_that_is_not_signed_in_needs_auth_with_its_help_and_none_of_its_output() {
     let logs = logs();
     let mut env = env().await;
     let dir = tempfile::tempdir().unwrap();
@@ -2653,20 +3327,24 @@ async fn a_tool_that_is_not_signed_in_needs_auth_with_its_help_and_none_of_its_o
         .start_cfg(
             vec![
                 builtin(
-                    manifest("helped", &[("items", 60)], &format!("{GH_TOOL}{GH_TOKEN}")),
+                    manifest(
+                        "helped",
+                        &[("items", 60)],
+                        &format!("{GH_COMMAND}{GH_TOKEN}"),
+                    ),
                     rt.runtime(),
                 ),
                 builtin(
                     manifest(
                         "unhelped",
                         &[("items", 60)],
-                        &format!("{GH_TOOL}{without_help}"),
+                        &format!("{GH_COMMAND}{without_help}"),
                     ),
                     rt.runtime(),
                 ),
             ],
             no_secrets(),
-            tools_cfg(dir.path()),
+            commands_cfg(dir.path()),
         )
         .await;
     m.run_due().await;
@@ -2769,7 +3447,7 @@ async fn an_auth_error_and_each_renewal_drop_the_plugins_cached_secrets() {
 }
 
 #[tokio::test]
-async fn after_a_fresh_sign_in_the_next_run_asks_the_tool_again() {
+async fn after_a_fresh_sign_in_the_next_run_asks_the_command_again() {
     let env = env().await;
     let dir = tempfile::tempdir().unwrap();
     fake_gh(dir.path(), "gh version 2.41.0", "echo old-5ecret");
@@ -2786,11 +3464,15 @@ async fn after_a_fresh_sign_in_the_next_run_asks_the_tool_again() {
     let m = env
         .start_cfg(
             vec![builtin(
-                manifest("relogin", &[("items", 60)], &format!("{GH_TOOL}{GH_TOKEN}")),
+                manifest(
+                    "relogin",
+                    &[("items", 60)],
+                    &format!("{GH_COMMAND}{GH_TOKEN}"),
+                ),
                 rt.runtime(),
             )],
             no_secrets(),
-            tools_cfg(dir.path()),
+            commands_cfg(dir.path()),
         )
         .await;
     m.run_due().await;
@@ -2813,7 +3495,7 @@ async fn after_a_fresh_sign_in_the_next_run_asks_the_tool_again() {
 }
 
 #[tokio::test]
-async fn a_secrets_toml_entry_without_a_value_is_named_rather_than_the_tool() {
+async fn a_secrets_toml_entry_without_a_value_is_named_rather_than_the_command() {
     let env = env().await;
     let dir = tempfile::tempdir().unwrap();
     fake_gh(dir.path(), "gh version 2.41.0", SIGNED_IN);
@@ -2833,11 +3515,15 @@ async fn a_secrets_toml_entry_without_a_value_is_named_rather_than_the_tool() {
     let m = env
         .start_cfg(
             vec![builtin(
-                manifest("pinned", &[("items", 60)], &format!("{GH_TOOL}{GH_TOKEN}")),
+                manifest(
+                    "pinned",
+                    &[("items", 60)],
+                    &format!("{GH_COMMAND}{GH_TOKEN}"),
+                ),
                 rt.runtime(),
             )],
             configured,
-            tools_cfg(dir.path()),
+            commands_cfg(dir.path()),
         )
         .await;
     m.run_due().await;
@@ -2854,7 +3540,7 @@ async fn a_secrets_toml_entry_without_a_value_is_named_rather_than_the_tool() {
 }
 
 #[tokio::test]
-async fn installing_a_tool_runs_mise_and_the_plugin_runs_at_once() {
+async fn installing_a_command_runs_mise_and_the_plugin_runs_at_once() {
     let mut env = env().await;
     let dir = tempfile::tempdir().unwrap();
     fake_mise(dir.path(), &installs_gh(dir.path()));
@@ -2862,31 +3548,35 @@ async fn installing_a_tool_runs_mise_and_the_plugin_runs_at_once() {
     let m = env
         .start_cfg(
             vec![builtin(
-                manifest("tooled", &[("items", 60)], &format!("{GH_TOOL}{GH_TOKEN}")),
+                manifest(
+                    "needs-gh",
+                    &[("items", 60)],
+                    &format!("{GH_COMMAND}{GH_TOKEN}"),
+                ),
                 rt.runtime(),
             )],
             no_secrets(),
-            tools_cfg(dir.path()),
+            commands_cfg(dir.path()),
         )
         .await;
     m.run_due().await;
-    needs_setup(&status(&m, "tooled").await.state);
+    needs_setup(&status(&m, "needs-gh").await.state);
     env.drain();
 
-    let s = m.install_tool("tooled", "gh").await.unwrap();
+    let s = m.install_command("needs-gh", "gh").await.unwrap();
 
     assert_eq!(s.state, PluginState::Ready);
     let log = std::fs::read_to_string(dir.path().join("mise.log")).unwrap();
     assert_eq!(log, "use\n--global\ngh\n");
     let events = env.drain();
     assert_eq!(
-        updates(&events, "tooled").last().unwrap().state,
+        updates(&events, "needs-gh").last().unwrap().state,
         PluginState::Ready
     );
     // Due now, without a sync_now.
     m.run_due().await;
     assert_eq!(rt.calls(), 3);
-    assert_eq!(status(&m, "tooled").await.state, PluginState::Ready);
+    assert_eq!(status(&m, "needs-gh").await.state, PluginState::Ready);
 }
 
 #[tokio::test]
@@ -2894,38 +3584,41 @@ async fn install_refusals() {
     let env = env().await;
     let dir = tempfile::tempdir().unwrap();
     let rt = Scripted::new(|_| ok(page(vec![], None, true)));
-    let hinted = "[[tools]]\nname = \"jq\"\nlabel = \"jq\"\ninstall = { brew = \"jq\" }\n";
+    let hinted = "[[commands]]\nname = \"jq\"\nlabel = \"jq\"\ninstall = { brew = \"jq\" }\n";
     let m = env
         .start_cfg(
             vec![
-                builtin(manifest("tooled", &[("items", 60)], GH_TOOL), rt.runtime()),
+                builtin(
+                    manifest("needs-gh", &[("items", 60)], GH_COMMAND),
+                    rt.runtime(),
+                ),
                 builtin(manifest("hinted", &[("items", 60)], hinted), rt.runtime()),
             ],
             no_secrets(),
-            tools_cfg(dir.path()),
+            commands_cfg(dir.path()),
         )
         .await;
     assert!(matches!(
-        m.install_tool("nope", "gh").await,
+        m.install_command("nope", "gh").await,
         Err(ManagerError::UnknownPlugin)
     ));
     assert!(matches!(
-        m.install_tool("tooled", "jq").await,
-        Err(ManagerError::UnknownTool)
+        m.install_command("needs-gh", "jq").await,
+        Err(ManagerError::UnknownCommand)
     ));
     assert!(matches!(
-        m.install_tool("hinted", "jq").await,
+        m.install_command("hinted", "jq").await,
         Err(ManagerError::Install(InstallError::NoMiseSpec))
     ));
     // No mise in the search path.
-    match m.install_tool("tooled", "gh").await {
+    match m.install_command("needs-gh", "gh").await {
         Err(ManagerError::Install(InstallError::MiseMissing { install_url })) => {
             assert_eq!(install_url, "https://mise.jdx.dev")
         }
         other => panic!("expected MiseMissing, got {other:?}"),
     }
     fake_mise(dir.path(), "echo out-5ecret; echo err-5ecret >&2; exit 3");
-    let err = m.install_tool("tooled", "gh").await.unwrap_err();
+    let err = m.install_command("needs-gh", "gh").await.unwrap_err();
     assert!(
         matches!(
             err,
@@ -2963,33 +3656,33 @@ async fn one_install_at_a_time_released_after_a_timeout_and_a_failure() {
     );
     let rt = Scripted::new(|_| ok(page(vec![], None, true)));
     let both = format!(
-        "{GH_TOOL}[[tools]]\nname = \"jq\"\nlabel = \"jq\"\ninstall = {{ mise = \"jq\" }}\n"
+        "{GH_COMMAND}[[commands]]\nname = \"jq\"\nlabel = \"jq\"\ninstall = {{ mise = \"jq\" }}\n"
     );
     let m = env
         .start_cfg(
             vec![
-                builtin(manifest("tooled", &[("items", 60)], &both), rt.runtime()),
-                builtin(manifest("also", &[("items", 60)], GH_TOOL), rt.runtime()),
+                builtin(manifest("needs-gh", &[("items", 60)], &both), rt.runtime()),
+                builtin(manifest("also", &[("items", 60)], GH_COMMAND), rt.runtime()),
             ],
             no_secrets(),
-            tools_cfg(dir.path()),
+            commands_cfg(dir.path()),
         )
         .await;
     let first = {
         let m = m.clone();
-        tokio::spawn(async move { m.install_tool("tooled", "gh").await })
+        tokio::spawn(async move { m.install_command("needs-gh", "gh").await })
     };
     file_appears(started.clone()).await;
 
-    // Any install waits its turn: the same tool, for this or another
-    // plugin, and another tool (mise edits one global file).
-    for (id, tool) in [("tooled", "gh"), ("also", "gh"), ("tooled", "jq")] {
+    // Any install waits its turn: the same command, for this or another
+    // plugin, and another command (mise edits one global file).
+    for (id, command) in [("needs-gh", "gh"), ("also", "gh"), ("needs-gh", "jq")] {
         assert!(
             matches!(
-                m.install_tool(id, tool).await,
+                m.install_command(id, command).await,
                 Err(ManagerError::InstallInProgress)
             ),
-            "{id} {tool}"
+            "{id} {command}"
         );
     }
 
@@ -3005,14 +3698,14 @@ async fn one_install_at_a_time_released_after_a_timeout_and_a_failure() {
     fake_mise(dir.path(), "exit 3");
     for _ in 0..2 {
         assert!(matches!(
-            m.install_tool("tooled", "gh").await,
+            m.install_command("needs-gh", "gh").await,
             Err(ManagerError::Install(InstallError::Failed {
                 status: Some(3)
             }))
         ));
     }
     fake_mise(dir.path(), &installs_gh(dir.path()));
-    let s = m.install_tool("also", "gh").await.unwrap();
+    let s = m.install_command("also", "gh").await.unwrap();
     assert_eq!(s.state, PluginState::Ready);
 }
 
@@ -3042,11 +3735,11 @@ async fn a_check_that_ends_after_sync_now_does_not_overwrite_the_newer_one() {
     let m = env
         .start_cfg(
             vec![builtin(
-                manifest("racing", &[("a", 60), ("b", 60)], GH_TOOL),
+                manifest("racing", &[("a", 60), ("b", 60)], GH_COMMAND),
                 rt.runtime(),
             )],
             no_secrets(),
-            tools_cfg(dir.path()),
+            commands_cfg(dir.path()),
         )
         .await;
     // The run of `a` starts its check and waits in the old gh.

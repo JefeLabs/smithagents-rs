@@ -1,10 +1,10 @@
-//! The `feedback` built-in plugin: a manifest compiled into the daemon with
-//! two command-line tools and no resources, whose state is advice from a tool
+//! The `feedback` built-in plugin: a manifest compiled into the daemon with two
+//! command-line programs and no resources, whose state is advice from a command
 //! check made when its status is read; and the manager's runner for the
-//! declared tools of a built-in plugin.
+//! declared commands of a built-in plugin.
 //!
-//! Every tool is a fake from `tests/bin` on the manager's only search path
-//! ([`FakeTools`]): no real `gh`, `mise` or `agent-browser` is found or run.
+//! Every command is a fake from `tests/bin` on the manager's only search path
+//! ([`FakeCommands`]): no real `gh`, `mise` or `agent-browser` is found or run.
 #![cfg(unix)]
 
 mod common;
@@ -16,11 +16,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use common::feedback::FakeTools;
-use smithagents_core::plugin::{MissingTool, PluginState, PluginStatus};
+use common::feedback::FakeCommands;
+use smithagents_core::plugin::{MissingCommand, PluginState, PluginStatus};
 use smithagents_plugin_host::{
-    CallError, CallHandle, CallPurpose, HostServices, HttpPolicy, MissingReason, PluginRuntime,
-    SecretSource, StaticSecrets, ToolRun, ToolRunError, ToolState,
+    CallError, CallHandle, CallPurpose, CommandRun, CommandRunError, CommandState, HostServices,
+    HttpPolicy, MissingReason, PluginRuntime, SecretSource, StaticSecrets,
 };
 use smithagents_plugin_protocol::{HostMode, Manifest, SyncPage, SyncRequest};
 use smithagents_server::events::EventBus;
@@ -65,14 +65,14 @@ fn no_secrets() -> Arc<dyn SecretSource> {
     Arc::new(StaticSecrets(Default::default()))
 }
 
-async fn start(store: Store, plugins: Vec<LoadedPlugin>, fake: &FakeTools) -> PluginManager {
+async fn start(store: Store, plugins: Vec<LoadedPlugin>, fake: &FakeCommands) -> PluginManager {
     PluginManager::start(
         store,
         EventBus::new(256),
         no_secrets(),
         plugins,
         ManagerConfig {
-            tools: fake.finder(),
+            commands: fake.finder(),
             ..ManagerConfig::default()
         },
     )
@@ -81,7 +81,7 @@ async fn start(store: Store, plugins: Vec<LoadedPlugin>, fake: &FakeTools) -> Pl
 }
 
 /// A manager holding the embedded plugins only.
-async fn embedded_only(fake: &FakeTools) -> PluginManager {
+async fn embedded_only(fake: &FakeCommands) -> PluginManager {
     let store = Store::open_in_memory().await.unwrap();
     start(store, embedded_plugins(), fake).await
 }
@@ -90,10 +90,12 @@ async fn status(m: &PluginManager, id: &str) -> PluginStatus {
     m.get(id).await.expect("plugin listed")
 }
 
-/// The names of the tools a `NeedsSetup` state lists; empty for any other.
+/// The names of the commands a `NeedsSetup` state lists; empty for any other.
 fn missing(state: &PluginState) -> Vec<String> {
     match state {
-        PluginState::NeedsSetup { tools, .. } => tools.iter().map(|t| t.name.clone()).collect(),
+        PluginState::NeedsSetup { commands, .. } => {
+            commands.iter().map(|c| c.name.clone()).collect()
+        }
         _ => Vec::new(),
     }
 }
@@ -119,8 +121,8 @@ fn args(list: &[&str]) -> Vec<String> {
 }
 
 /// `args` in `cwd`, with no extra variables and a 10 s timeout.
-fn run<'a>(args: &'a [String], cwd: &'a Path) -> ToolRun<'a> {
-    ToolRun {
+fn run<'a>(args: &'a [String], cwd: &'a Path) -> CommandRun<'a> {
+    CommandRun {
         args,
         cwd,
         env: &[],
@@ -144,8 +146,8 @@ fn hints(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         .collect()
 }
 
-fn missing_gh() -> MissingTool {
-    MissingTool {
+fn missing_gh() -> MissingCommand {
+    MissingCommand {
         name: "gh".into(),
         label: "GitHub CLI".into(),
         reason: "not installed".into(),
@@ -154,8 +156,8 @@ fn missing_gh() -> MissingTool {
     }
 }
 
-fn missing_agent_browser() -> MissingTool {
-    MissingTool {
+fn missing_agent_browser() -> MissingCommand {
+    MissingCommand {
         name: "agent-browser".into(),
         label: "agent-browser".into(),
         reason: "not installed".into(),
@@ -197,7 +199,7 @@ impl PluginRuntime for Quiet {
     }
 }
 
-const GH_TOOL: &str = "[[tools]]\nname = \"gh\"\nlabel = \"GitHub CLI\"\n";
+const GH_COMMAND: &str = "[[commands]]\nname = \"gh\"\nlabel = \"GitHub CLI\"\n";
 
 /// A manifest with one host, one resource `items` synced hourly, and `extra`.
 fn manifest(id: &str, extra: &str) -> Manifest {
@@ -214,6 +216,8 @@ fn plugin(manifest: Manifest, origin: Origin, runtime: Arc<Quiet>) -> LoadedPlug
         manifest,
         origin,
         runtime: Ok(runtime),
+        icons: Vec::new(),
+        notes: Vec::new(),
     }
 }
 
@@ -222,7 +226,7 @@ fn plugin(manifest: Manifest, origin: Origin, runtime: Arc<Quiet>) -> LoadedPlug
 fn with_third_party() -> Vec<LoadedPlugin> {
     let mut plugins = embedded_plugins();
     plugins.push(plugin(
-        manifest("third-party", GH_TOOL),
+        manifest("third-party", GH_COMMAND),
         Origin::Installed,
         Arc::default(),
     ));
@@ -233,7 +237,7 @@ fn with_third_party() -> Vec<LoadedPlugin> {
 // The plugin
 
 #[test]
-fn the_feedback_manifest_has_two_tools_and_no_resources() {
+fn the_feedback_manifest_has_two_commands_and_no_resources() {
     let m = Manifest::parse(MANIFEST).unwrap();
 
     assert_eq!(m.id.as_ref(), FEEDBACK_PLUGIN_ID);
@@ -241,9 +245,9 @@ fn the_feedback_manifest_has_two_tools_and_no_resources() {
     assert_eq!(m.name, "Feedback");
     assert_eq!(m.host, HostMode::InProcess);
     assert_eq!(m.entry, None);
-    let names: Vec<&str> = m.tools.iter().map(|t| t.name.as_str()).collect();
+    let names: Vec<&str> = m.commands.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, ["gh", "agent-browser"]);
-    let (gh, browser) = (&m.tools[0], &m.tools[1]);
+    let (gh, browser) = (&m.commands[0], &m.commands[1]);
     assert_eq!(gh.label, "GitHub CLI");
     assert_eq!(gh.install_url.as_deref(), Some("https://cli.github.com/"));
     assert_eq!(gh.install, hints(&[("mise", "gh"), ("brew", "gh")]));
@@ -251,7 +255,7 @@ fn the_feedback_manifest_has_two_tools_and_no_resources() {
     assert_eq!(browser.install_url, None);
     assert_eq!(browser.install["mise"], "npm:agent-browser");
     assert_eq!(browser.install.len(), 1);
-    assert!(m.tools.iter().all(|t| t.min_version.is_none()));
+    assert!(m.commands.iter().all(|c| c.min_version.is_none()));
     assert!(m.resources.is_empty());
     assert!(m.hosts.is_empty());
     assert!(m.secrets.is_empty());
@@ -291,7 +295,7 @@ async fn its_runtime_has_nothing_to_sync() {
 #[tokio::test]
 async fn it_is_listed_as_a_ready_built_in_plugin() {
     let root = TempDir::new().unwrap();
-    let fake = FakeTools::new(root.path(), true, true);
+    let fake = FakeCommands::new(root.path(), true, true);
     let m = embedded_only(&fake).await;
 
     let s = status(&m, FEEDBACK_PLUGIN_ID).await;
@@ -306,21 +310,21 @@ async fn it_is_listed_as_a_ready_built_in_plugin() {
     assert!(s.hosts.is_empty() && s.secrets.is_empty() && s.settings.is_empty());
     assert_eq!(s.state, PluginState::Ready);
     assert_eq!(m.list().await, [s]);
-    // Reading the status only looks for the tools; none was run.
+    // Reading the status only looks for the commands; none was run.
     assert_eq!(fake.calls(), Vec::<String>::new());
 }
 
 #[tokio::test]
-async fn missing_tools_are_advice() {
+async fn missing_commands_are_advice() {
     let root = TempDir::new().unwrap();
-    let m = embedded_only(&FakeTools::new(root.path(), false, false)).await;
+    let m = embedded_only(&FakeCommands::new(root.path(), false, false)).await;
 
     let s = status(&m, FEEDBACK_PLUGIN_ID).await;
     assert!(s.enabled);
     assert_eq!(
         s.state,
         PluginState::NeedsSetup {
-            tools: vec![missing_gh(), missing_agent_browser()],
+            commands: vec![missing_gh(), missing_agent_browser()],
             message: "needs GitHub CLI (gh): not installed; \
                       needs agent-browser (agent-browser): not installed"
                 .into(),
@@ -332,18 +336,18 @@ async fn missing_tools_are_advice() {
 
     // Only `gh`.
     let root = TempDir::new().unwrap();
-    let fake = FakeTools::new(root.path(), true, false);
+    let fake = FakeCommands::new(root.path(), true, false);
     let m = embedded_only(&fake).await;
     assert_eq!(
         status(&m, FEEDBACK_PLUGIN_ID).await.state,
         PluginState::NeedsSetup {
-            tools: vec![missing_agent_browser()],
+            commands: vec![missing_agent_browser()],
             message: "needs agent-browser (agent-browser): not installed".into(),
         }
     );
-    // Advice only: the tool that is there runs.
+    // Advice only: the command that is there runs.
     let work = TempDir::new().unwrap();
-    m.run_tool(
+    m.run_command(
         FEEDBACK_PLUGIN_ID,
         "gh",
         run(&args(&["auth", "status"]), work.path()),
@@ -354,19 +358,19 @@ async fn missing_tools_are_advice() {
 }
 
 #[tokio::test]
-async fn the_state_follows_the_tools_without_a_restart() {
+async fn the_state_follows_the_commands_without_a_restart() {
     let (store, _frozen) = paused_store().await;
     let root = TempDir::new().unwrap();
     let m = start(
         store,
         embedded_plugins(),
-        &FakeTools::new(root.path(), false, true),
+        &FakeCommands::new(root.path(), false, true),
     )
     .await;
     assert_eq!(missing(&status(&m, FEEDBACK_PLUGIN_ID).await.state), ["gh"]);
 
     // Installed by hand: the check is trusted for 60 s, then made again.
-    FakeTools::new(root.path(), true, true);
+    FakeCommands::new(root.path(), true, true);
     assert_eq!(missing(&status(&m, FEEDBACK_PLUGIN_ID).await.state), ["gh"]);
     tokio::time::advance(61 * SECOND).await;
     assert_eq!(
@@ -381,10 +385,10 @@ async fn the_state_follows_the_tools_without_a_restart() {
 }
 
 #[tokio::test]
-async fn installing_a_tool_checks_again_at_once_and_leaves_no_problem_behind() {
+async fn installing_a_command_checks_again_at_once_and_leaves_no_problem_behind() {
     let (store, _frozen) = paused_store().await;
     let root = TempDir::new().unwrap();
-    let fake = FakeTools::new(root.path(), false, true);
+    let fake = FakeCommands::new(root.path(), false, true);
     let log = root.path().join("mise.log");
     let mise = |then: &str| {
         script(
@@ -398,7 +402,7 @@ async fn installing_a_tool_checks_again_at_once_and_leaves_no_problem_behind() {
 
     // mise succeeds but puts nothing on the path: still missing...
     mise("exit 0");
-    let s = m.install_tool(FEEDBACK_PLUGIN_ID, "gh").await.unwrap();
+    let s = m.install_command(FEEDBACK_PLUGIN_ID, "gh").await.unwrap();
     assert_eq!(missing(&s.state), ["gh"]);
     assert_eq!(
         std::fs::read_to_string(&log).unwrap(),
@@ -406,7 +410,7 @@ async fn installing_a_tool_checks_again_at_once_and_leaves_no_problem_behind() {
     );
     // ... but nothing holds that answer: once `gh` is there, the next check
     // finds it.
-    FakeTools::new(root.path(), true, true);
+    FakeCommands::new(root.path(), true, true);
     tokio::time::advance(61 * SECOND).await;
     assert_eq!(
         status(&m, FEEDBACK_PLUGIN_ID).await.state,
@@ -422,7 +426,7 @@ async fn installing_a_tool_checks_again_at_once_and_leaves_no_problem_behind() {
         "cp '{FAKE_GH}' '{0}'; chmod 755 '{0}'",
         gh.display()
     ));
-    let s = m.install_tool(FEEDBACK_PLUGIN_ID, "gh").await.unwrap();
+    let s = m.install_command(FEEDBACK_PLUGIN_ID, "gh").await.unwrap();
     assert_eq!(s.state, PluginState::Ready);
     assert_eq!(fake.calls(), Vec::<String>::new());
 }
@@ -430,7 +434,7 @@ async fn installing_a_tool_checks_again_at_once_and_leaves_no_problem_behind() {
 #[tokio::test]
 async fn an_embedded_id_wins_over_a_directory_plugin() {
     let root = TempDir::new().unwrap();
-    let fake = FakeTools::new(root.path(), true, true);
+    let fake = FakeCommands::new(root.path(), true, true);
     // Nothing else, the embedded plugins come first.
     let ids = |plugins: &[LoadedPlugin]| -> Vec<String> {
         plugins.iter().map(|p| p.manifest.id.to_string()).collect()
@@ -463,14 +467,14 @@ async fn an_embedded_id_wins_over_a_directory_plugin() {
 }
 
 // ---------------------------------------------------------------------------
-// Running a declared tool
+// Running a declared command
 
-/// Disabling the plugin is the user's off switch for its tools: none is run
+/// Disabling the plugin is the user's off switch for its commands: none is run
 /// or reported ready. Installing one still works.
 #[tokio::test]
-async fn a_disabled_plugin_runs_and_reports_no_tool() {
+async fn a_disabled_plugin_runs_and_reports_no_command() {
     let root = TempDir::new().unwrap();
-    let fake = FakeTools::new(root.path(), true, true);
+    let fake = FakeCommands::new(root.path(), true, true);
     let installs = root.path().join("mise.log");
     script(
         &fake.bin,
@@ -484,20 +488,20 @@ async fn a_disabled_plugin_runs_and_reports_no_tool() {
     m.set_enabled(FEEDBACK_PLUGIN_ID, false).await.unwrap();
 
     let answer = m
-        .run_tool(FEEDBACK_PLUGIN_ID, "gh", run(&auth, work.path()))
+        .run_command(FEEDBACK_PLUGIN_ID, "gh", run(&auth, work.path()))
         .await;
     assert!(matches!(answer, Err(ManagerError::Disabled)), "{answer:?}");
-    let state = m.tool_state(FEEDBACK_PLUGIN_ID, "gh").await;
+    let state = m.command_state(FEEDBACK_PLUGIN_ID, "gh").await;
     assert!(matches!(state, Err(ManagerError::Disabled)), "{state:?}");
     // What is never allowed is still refused as such.
     assert!(matches!(
-        m.run_tool(FEEDBACK_PLUGIN_ID, "mise", run(&auth, work.path()))
+        m.run_command(FEEDBACK_PLUGIN_ID, "mise", run(&auth, work.path()))
             .await,
-        Err(ManagerError::UnknownTool)
+        Err(ManagerError::UnknownCommand)
     ));
     assert_eq!(fake.calls(), Vec::<String>::new());
     // An install is the user's own request: it runs while disabled.
-    let s = m.install_tool(FEEDBACK_PLUGIN_ID, "gh").await.unwrap();
+    let s = m.install_command(FEEDBACK_PLUGIN_ID, "gh").await.unwrap();
     assert_eq!(s.state, PluginState::Disabled);
     assert_eq!(
         std::fs::read_to_string(&installs).unwrap(),
@@ -506,12 +510,12 @@ async fn a_disabled_plugin_runs_and_reports_no_tool() {
 
     // Enabled again, both work.
     m.set_enabled(FEEDBACK_PLUGIN_ID, true).await.unwrap();
-    m.run_tool(FEEDBACK_PLUGIN_ID, "gh", run(&auth, work.path()))
+    m.run_command(FEEDBACK_PLUGIN_ID, "gh", run(&auth, work.path()))
         .await
         .unwrap();
     assert_eq!(
-        m.tool_state(FEEDBACK_PLUGIN_ID, "gh").await.unwrap(),
-        ToolState::Ready {
+        m.command_state(FEEDBACK_PLUGIN_ID, "gh").await.unwrap(),
+        CommandState::Ready {
             path: fake.bin.join("gh"),
             version: None
         }
@@ -521,7 +525,7 @@ async fn a_disabled_plugin_runs_and_reports_no_tool() {
     // After shutdown nothing runs either.
     m.shutdown().await;
     assert!(matches!(
-        m.run_tool(FEEDBACK_PLUGIN_ID, "gh", run(&auth, work.path()))
+        m.run_command(FEEDBACK_PLUGIN_ID, "gh", run(&auth, work.path()))
             .await,
         Err(ManagerError::Disabled)
     ));
@@ -529,9 +533,9 @@ async fn a_disabled_plugin_runs_and_reports_no_tool() {
 }
 
 #[tokio::test]
-async fn run_tool_runs_only_declared_tools_of_built_in_plugins() {
+async fn run_command_runs_only_declared_commands_of_built_in_plugins() {
     let root = TempDir::new().unwrap();
-    let fake = FakeTools::new(root.path(), true, true);
+    let fake = FakeCommands::new(root.path(), true, true);
     // On the same path, but declared by no built-in plugin.
     let ran = root.path().join("mise-ran");
     script(&fake.bin, "mise", &format!("touch '{}'", ran.display()));
@@ -541,10 +545,10 @@ async fn run_tool_runs_only_declared_tools_of_built_in_plugins() {
 
     let auth = args(&["auth", "status"]);
     let answer = m
-        .run_tool(
+        .run_command(
             FEEDBACK_PLUGIN_ID,
             "gh",
-            ToolRun {
+            CommandRun {
                 env: &[("GH_PROMPT_DISABLED", "1")],
                 ..run(&auth, work.path())
             },
@@ -555,10 +559,10 @@ async fn run_tool_runs_only_declared_tools_of_built_in_plugins() {
     let env = fake.read("env.log").unwrap();
     assert!(env.lines().any(|l| l == "GH_PROMPT_DISABLED=1"), "{env}");
 
-    // The answer is the first line the tool printed.
+    // The answer is the first line the command printed.
     fake.set("visibility", "PUBLIC");
     let answer = m
-        .run_tool(
+        .run_command(
             FEEDBACK_PLUGIN_ID,
             "gh",
             run(&args(&["repo", "view"]), work.path()),
@@ -568,37 +572,37 @@ async fn run_tool_runs_only_declared_tools_of_built_in_plugins() {
 
     // Refused before anything runs.
     let refused = [
-        (FEEDBACK_PLUGIN_ID, "mise", "UnknownTool"),
-        (FEEDBACK_PLUGIN_ID, "../bin/gh", "UnknownTool"),
+        (FEEDBACK_PLUGIN_ID, "mise", "UnknownCommand"),
+        (FEEDBACK_PLUGIN_ID, "../bin/gh", "UnknownCommand"),
         ("nope", "gh", "UnknownPlugin"),
         ("third-party", "gh", "NotAllowed"),
     ];
-    for (id, tool, want) in refused {
+    for (id, command, want) in refused {
         let err = m
-            .run_tool(id, tool, run(&auth, work.path()))
+            .run_command(id, command, run(&auth, work.path()))
             .await
             .unwrap_err();
         let got = match err {
-            ManagerError::UnknownTool => "UnknownTool",
+            ManagerError::UnknownCommand => "UnknownCommand",
             ManagerError::UnknownPlugin => "UnknownPlugin",
             ManagerError::NotAllowed => "NotAllowed",
-            other => panic!("{id} {tool}: {other:?}"),
+            other => panic!("{id} {command}: {other:?}"),
         };
-        assert_eq!(got, want, "{id} {tool}");
+        assert_eq!(got, want, "{id} {command}");
     }
     assert!(!ran.exists(), "mise ran");
     assert_eq!(fake.calls(), ["auth status", "repo view"]);
 
-    // A failure carries an exit status, never what the tool printed.
+    // A failure carries an exit status, never what the command printed.
     fake.set("fail", "auth status");
     let err = m
-        .run_tool(FEEDBACK_PLUGIN_ID, "gh", run(&auth, work.path()))
+        .run_command(FEEDBACK_PLUGIN_ID, "gh", run(&auth, work.path()))
         .await
         .unwrap_err();
     assert!(
         matches!(
             err,
-            ManagerError::Tool(ToolRunError::Failed { status: Some(1) })
+            ManagerError::Command(CommandRunError::Failed { status: Some(1) })
         ),
         "{err:?}"
     );
@@ -606,71 +610,71 @@ async fn run_tool_runs_only_declared_tools_of_built_in_plugins() {
 }
 
 #[tokio::test]
-async fn tool_state_reports_a_missing_tool() {
+async fn command_state_reports_a_missing_command() {
     let root = TempDir::new().unwrap();
-    let fake = FakeTools::new(root.path(), true, false);
+    let fake = FakeCommands::new(root.path(), true, false);
     let store = Store::open_in_memory().await.unwrap();
     let m = start(store, with_third_party(), &fake).await;
 
     assert_eq!(
-        m.tool_state(FEEDBACK_PLUGIN_ID, "gh").await.unwrap(),
-        ToolState::Ready {
+        m.command_state(FEEDBACK_PLUGIN_ID, "gh").await.unwrap(),
+        CommandState::Ready {
             path: fake.bin.join("gh"),
             version: None
         }
     );
     assert_eq!(
-        m.tool_state(FEEDBACK_PLUGIN_ID, "agent-browser")
+        m.command_state(FEEDBACK_PLUGIN_ID, "agent-browser")
             .await
             .unwrap(),
-        ToolState::Missing {
+        CommandState::Missing {
             reason: MissingReason::NotFound
         }
     );
     // A fresh check each time, not the status's cached one.
     let _ = status(&m, FEEDBACK_PLUGIN_ID).await;
-    FakeTools::new(root.path(), true, true);
+    FakeCommands::new(root.path(), true, true);
     assert_eq!(
-        m.tool_state(FEEDBACK_PLUGIN_ID, "agent-browser")
+        m.command_state(FEEDBACK_PLUGIN_ID, "agent-browser")
             .await
             .unwrap(),
-        ToolState::Ready {
+        CommandState::Ready {
             path: fake.bin.join("agent-browser"),
             version: None
         }
     );
 
     assert!(matches!(
-        m.tool_state(FEEDBACK_PLUGIN_ID, "mise").await,
-        Err(ManagerError::UnknownTool)
+        m.command_state(FEEDBACK_PLUGIN_ID, "mise").await,
+        Err(ManagerError::UnknownCommand)
     ));
     assert!(matches!(
-        m.tool_state("nope", "gh").await,
+        m.command_state("nope", "gh").await,
         Err(ManagerError::UnknownPlugin)
     ));
     assert!(matches!(
-        m.tool_state("third-party", "gh").await,
+        m.command_state("third-party", "gh").await,
         Err(ManagerError::NotAllowed)
     ));
-    // Checking a tool without a minimum version runs nothing.
+    // Checking a command without a minimum version runs nothing.
     assert_eq!(fake.calls(), Vec::<String>::new());
 }
 
 // ---------------------------------------------------------------------------
 // Plugins with resources
 
-/// A plugin that syncs keeps checking its tools before its runs only: its
+/// A plugin that syncs keeps checking its commands before its runs only: its
 /// status is not a check. (The `plugin_manager` and `plugin_api` suites run
 /// unchanged.)
 #[tokio::test]
 async fn plugins_with_resources_are_unchanged() {
     let (store, _frozen) = paused_store().await;
     let root = TempDir::new().unwrap();
-    let fake = FakeTools::new(root.path(), true, true);
+    let fake = FakeCommands::new(root.path(), true, true);
     let synced = Arc::new(Quiet::default());
     let mut plugins = embedded_plugins();
     plugins.push(plugin(
-        manifest("synced", GH_TOOL),
+        manifest("synced", GH_COMMAND),
         Origin::Builtin,
         synced.clone(),
     ));

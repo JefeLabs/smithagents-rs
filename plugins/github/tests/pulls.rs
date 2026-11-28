@@ -1,4 +1,6 @@
 mod common;
+use std::collections::HashMap;
+
 use common::*;
 use serde_json::json;
 
@@ -16,26 +18,34 @@ fn lists_pull_requests_with_merged_closed_and_draft_states() {
     assert!(page.done && !page.snapshot_complete);
     assert_eq!(page.upserts.len(), 3);
     let merged = &page.upserts[0];
-    assert_eq!(merged.id, "octo-org/widgets#9");
+    assert_eq!(merged.id, "github.com/octo-org/widgets#9");
     assert_eq!(
         merged.url.as_deref(),
         Some("https://github.com/octo-org/widgets/pull/9")
     );
-    assert_eq!(merged.fields["state"], json!("closed"));
-    assert_eq!(merged.fields["merged_at"], json!("2026-03-01T12:00:00Z"));
-    assert_eq!(merged.fields["draft"], json!(false));
-    assert_eq!(merged.fields["requested_reviewers"], json!(["hubot"]));
-    assert_eq!(merged.fields["head_ref"], json!("spin-fast"));
-    assert_eq!(merged.fields["base_ref"], json!("main"));
-    assert_eq!(merged.fields["author"], json!("mona"));
-    assert_eq!(merged.fields["labels"], json!(["perf"]));
-    assert_eq!(merged.fields["repository"], json!("octo-org/widgets"));
+    assert_eq!(
+        merged.fields,
+        json!({
+            "repository": "github.com/octo-org/widgets",
+            "number": 9,
+            "reference": "#9",
+            "status": "merged",
+            "author": "mona",
+            "assignees": [],
+            "labels": ["perf"],
+            "reviewers": ["hubot"],
+            "branch": "spin-fast",
+            "base_branch": "main",
+            "created_at": "2026-02-27T09:00:00Z",
+            "closed_at": "2026-03-01T12:00:00Z",
+            "merged_at": "2026-03-01T12:00:00Z",
+        })
+    );
     let draft = &page.upserts[1];
-    assert_eq!(draft.fields["draft"], json!(true));
-    assert_eq!(draft.fields["state"], json!("open"));
+    assert_eq!(draft.fields["status"], json!("draft"));
     let closed = &page.upserts[2];
-    assert_eq!(closed.fields["state"], json!("closed"));
-    assert_eq!(closed.fields["merged_at"], json!(null));
+    assert_eq!(closed.fields["status"], json!("closed"));
+    assert!(closed.fields.get("merged_at").is_none());
     assert_eq!(
         cursor_json(&page)["marks"]["octo-org/widgets"],
         json!("2026-03-01T12:00:00Z")
@@ -60,7 +70,13 @@ fn stops_after_the_mark_and_does_not_follow_the_next_page() {
     let page = sync(&host, "pull_request", Some(cursor), s()).unwrap();
     // #9 is newer; #8 is equal to the mark and read again; #7 is older: stop.
     let ids: Vec<_> = page.upserts.iter().map(|i| i.id.as_str()).collect();
-    assert_eq!(ids, ["octo-org/widgets#9", "octo-org/widgets#8"]);
+    assert_eq!(
+        ids,
+        [
+            "github.com/octo-org/widgets#9",
+            "github.com/octo-org/widgets#8"
+        ]
+    );
     assert!(page.done);
     assert_eq!(host.urls(), [FIRST]);
 }
@@ -180,9 +196,9 @@ fn an_entry_without_a_usable_updated_at_is_kept_and_moves_nothing() {
     assert_eq!(
         ids,
         [
-            "octo-org/widgets#5",
-            "octo-org/widgets#4",
-            "octo-org/widgets#3"
+            "github.com/octo-org/widgets#5",
+            "github.com/octo-org/widgets#4",
+            "github.com/octo-org/widgets#3"
         ]
     );
     assert_eq!(
@@ -205,6 +221,39 @@ fn a_refused_next_link_is_an_error_for_pull_requests_too() {
         smithagents_plugin_protocol::PluginError::Other { .. }
     ));
     assert_eq!(host.urls(), [FIRST]);
+}
+
+#[test]
+fn a_pull_requests_status_covers_draft_open_merged_and_closed() {
+    let url = "https://api.github.com/repos/octo/alpha/pulls?state=all&sort=updated&direction=desc&per_page=100";
+    let host = Scripted::new().ok(url, fixture("pulls_states.json"));
+    let page = sync(&host, "pull_request", None, settings(&["octo/alpha"])).unwrap();
+    let by_number: HashMap<u64, &serde_json::Value> = page
+        .upserts
+        .iter()
+        .map(|i| (i.fields["number"].as_u64().unwrap(), &i.fields))
+        .collect();
+    assert_eq!(by_number[&1]["status"], "draft");
+    assert_eq!(by_number[&2]["status"], "open");
+    assert_eq!(by_number[&3]["status"], "merged");
+    assert_eq!(by_number[&4]["status"], "closed");
+    // `branch` is the head ref, `base_branch` the base.
+    assert_eq!(by_number[&2]["branch"], "fix/splash");
+    assert_eq!(by_number[&2]["base_branch"], "release/1.0");
+    assert_eq!(by_number[&2]["reference"], "#2");
+    assert_eq!(by_number[&1]["reviewers"], json!(["dev-b"]));
+    assert_eq!(page.upserts[0].id, "github.com/octo/alpha#1");
+    for fields in by_number.values() {
+        for raw in [
+            "state",
+            "draft",
+            "head_ref",
+            "base_ref",
+            "requested_reviewers",
+        ] {
+            assert!(fields.get(raw).is_none(), "{raw} in {fields}");
+        }
+    }
 }
 
 #[test]

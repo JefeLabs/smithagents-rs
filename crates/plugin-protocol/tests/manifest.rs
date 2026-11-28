@@ -63,7 +63,7 @@ fn sample_parses() {
     }));
     assert_eq!(m.secrets, vec![secret]);
     assert_eq!(m.secrets[0].help, None);
-    assert_eq!(m.secrets[0].from_tool, None);
+    assert_eq!(m.secrets[0].from_command, None);
     assert_eq!(m.settings.len(), 1);
     assert_eq!(m.settings[0].kind, SettingKind::List);
     assert!(m.settings[0].required);
@@ -365,13 +365,13 @@ fn bad_text(field: &str, max: usize) -> ManifestError {
 fn names_labels_and_help_are_plain_short_text() {
     let long = "x".repeat(129);
     let long_help = "x".repeat(513);
-    // (the text replaced in TOOLS_SAMPLE, the field the error names, its cap)
+    // (text replaced in COMMANDS_SAMPLE, the field the error names, its cap)
     let fields = [
         ("name = \"GitHub\"", "name = \"{}\"", "name", 128),
         (
             "label = \"GitHub CLI\"",
             "label = \"{}\"",
-            "tool \"gh\" label",
+            "command \"gh\" label",
             128,
         ),
         (
@@ -399,12 +399,12 @@ fn names_labels_and_help_are_plain_short_text() {
             "bidi \\u202e",
             "sep \\u2028",
         ] {
-            let text = TOOLS_SAMPLE.replace(from, &to.replace("{}", bad));
+            let text = COMMANDS_SAMPLE.replace(from, &to.replace("{}", bad));
             assert_eq!(err(&text), bad_text(field, max), "{field}: {bad:?}");
         }
         // The cap itself is fine, counted in characters, not bytes.
         let at_cap = "é".repeat(max);
-        let text = TOOLS_SAMPLE.replace(from, &to.replace("{}", &at_cap));
+        let text = COMMANDS_SAMPLE.replace(from, &to.replace("{}", &at_cap));
         Manifest::parse(&text).unwrap();
     }
 
@@ -419,15 +419,15 @@ fn names_labels_and_help_are_plain_short_text() {
 
 #[test]
 fn a_bad_text_error_never_quotes_the_text() {
-    let text = TOOLS_SAMPLE.replace("name = \"GitHub\"", "name = \"SECRET-ish\\u0007\"");
+    let text = COMMANDS_SAMPLE.replace("name = \"GitHub\"", "name = \"SECRET-ish\\u0007\"");
     let e = err(&text);
     assert!(!e.to_string().contains("SECRET-ish"), "{e}");
     assert!(!format!("{e:?}").contains("SECRET-ish"), "{e:?}");
 }
 
-// ------------------------------------------------------------------ tools
+// --------------------------------------------------------------- commands
 
-const TOOLS_SAMPLE: &str = r#"
+const COMMANDS_SAMPLE: &str = r#"
 id = "github"
 name = "GitHub"
 version = "0.1.0"
@@ -436,7 +436,7 @@ host = "dylib"
 entry = "libsmithagents_plugin_github.dylib"
 hosts = ["api.github.com"]
 
-[[tools]]
+[[commands]]
 name = "gh"
 label = "GitHub CLI"
 min_version = "2.40.0"
@@ -447,13 +447,13 @@ install = { mise = "gh", brew = "gh" }
 key = "token"
 label = "GitHub sign-in"
 help = "Run: gh auth login"
-from_tool = { tool = "gh", args = ["auth", "token"] }
+from_command = { command = "gh", args = ["auth", "token"] }
 "#;
 
 #[test]
-fn the_tools_sample_parses() {
-    let m = Manifest::parse(TOOLS_SAMPLE).unwrap();
-    let tool: ToolDecl = decl(json!({
+fn the_commands_sample_parses() {
+    let m = Manifest::parse(COMMANDS_SAMPLE).unwrap();
+    let command: CommandDecl = decl(json!({
         "name": "gh",
         "label": "GitHub CLI",
         "min_version": "2.40.0",
@@ -461,52 +461,56 @@ fn the_tools_sample_parses() {
         "install_url": "https://cli.github.com/",
         "install": { "brew": "gh", "mise": "gh" },
     }));
-    assert_eq!(m.tools, vec![tool]);
-    assert_eq!(m.tools[0].min_version, Some(semver::Version::new(2, 40, 0)));
-    let source: ToolSource = decl(json!({ "tool": "gh", "args": ["auth", "token"] }));
-    assert_eq!(m.secrets[0].from_tool, Some(source));
+    assert_eq!(m.commands, vec![command]);
+    assert_eq!(
+        m.commands[0].min_version,
+        Some(semver::Version::new(2, 40, 0))
+    );
+    let source: CommandSource = decl(json!({ "command": "gh", "args": ["auth", "token"] }));
+    assert_eq!(m.secrets[0].from_command, Some(source));
     assert_eq!(m.secrets[0].help.as_deref(), Some("Run: gh auth login"));
 }
 
 #[test]
-fn tools_are_optional_and_so_are_their_details() {
+fn commands_are_optional_and_so_are_their_details() {
     let m = Manifest::parse(SAMPLE).unwrap();
-    assert!(m.tools.is_empty());
-    assert_eq!(m.secrets[0].from_tool, None);
+    assert!(m.commands.is_empty());
+    assert_eq!(m.secrets[0].from_command, None);
 
-    let bare = with("", "[[tools]]\nname = \"jq\"\nlabel = \"jq\"\n");
+    let bare = with("", "[[commands]]\nname = \"jq\"\nlabel = \"jq\"\n");
     let m = Manifest::parse(&bare).unwrap();
-    assert_eq!(m.tools[0].min_version, None);
-    assert_eq!(m.tools[0].install_url, None);
-    assert!(m.tools[0].install.is_empty());
+    assert_eq!(m.commands[0].min_version, None);
+    assert_eq!(m.commands[0].install_url, None);
+    assert!(m.commands[0].install.is_empty());
 
-    let no_args = TOOLS_SAMPLE.replace(", args = [\"auth\", \"token\"]", "");
+    let no_args = COMMANDS_SAMPLE.replace(", args = [\"auth\", \"token\"]", "");
     let m = Manifest::parse(&no_args).unwrap();
     assert_eq!(
-        m.secrets[0].from_tool.as_ref().unwrap().args,
+        m.secrets[0].from_command.as_ref().unwrap().args,
         Vec::<String>::new()
     );
 }
 
 #[test]
-fn from_tool_must_name_a_declared_tool() {
-    let text = TOOLS_SAMPLE.replace("tool = \"gh\"", "tool = \"hub\"");
+fn from_command_must_name_a_declared_command() {
+    let text = COMMANDS_SAMPLE.replace("command = \"gh\"", "command = \"hub\"");
     assert_eq!(
         err(&text),
-        ManifestError::UnknownTool {
+        ManifestError::UnknownCommand {
             key: "token".into(),
-            tool: "hub".into()
+            command: "hub".into()
         }
     );
-    let undeclared = TOOLS_SAMPLE.replace("[[tools]]\nname = \"gh\"", "[[tools]]\nname = \"jq\"");
+    let undeclared =
+        COMMANDS_SAMPLE.replace("[[commands]]\nname = \"gh\"", "[[commands]]\nname = \"jq\"");
     assert!(matches!(
         err(&undeclared),
-        ManifestError::UnknownTool { .. }
+        ManifestError::UnknownCommand { .. }
     ));
 }
 
 #[test]
-fn a_tool_name_is_a_bare_executable_name() {
+fn a_command_name_is_a_bare_executable_name() {
     let long = "g".repeat(33);
     for name in [
         "bin/gh",
@@ -520,35 +524,35 @@ fn a_tool_name_is_a_bare_executable_name() {
         "",
         &long,
     ] {
-        let text = TOOLS_SAMPLE
+        let text = COMMANDS_SAMPLE
             .replace("name = \"gh\"", &format!("name = {name:?}"))
-            .replace("tool = \"gh\"", &format!("tool = {name:?}"));
+            .replace("command = \"gh\"", &format!("command = {name:?}"));
         assert_eq!(
             err(&text),
-            ManifestError::BadToolName(name.into()),
+            ManifestError::BadCommandName(name.into()),
             "{name:?}"
         );
     }
     let longest = "g".repeat(32);
-    for name in ["g", "gh", "my_tool-2", "a-", "a__b", &longest] {
-        let text = TOOLS_SAMPLE
+    for name in ["g", "gh", "my_cmd-2", "a-", "a__b", &longest] {
+        let text = COMMANDS_SAMPLE
             .replace("name = \"gh\"", &format!("name = {name:?}"))
-            .replace("tool = \"gh\"", &format!("tool = {name:?}"));
-        assert_eq!(Manifest::parse(&text).unwrap().tools[0].name, name);
+            .replace("command = \"gh\"", &format!("command = {name:?}"));
+        assert_eq!(Manifest::parse(&text).unwrap().commands[0].name, name);
     }
 }
 
 #[test]
-fn tool_names_are_unique() {
-    let text = format!("{TOOLS_SAMPLE}\n[[tools]]\nname = \"gh\"\nlabel = \"Again\"\n");
-    assert_eq!(err(&text), ManifestError::DuplicateTool("gh".into()));
+fn command_names_are_unique() {
+    let text = format!("{COMMANDS_SAMPLE}\n[[commands]]\nname = \"gh\"\nlabel = \"Again\"\n");
+    assert_eq!(err(&text), ManifestError::DuplicateCommand("gh".into()));
 }
 
 #[test]
 fn a_bad_min_version_is_refused() {
     for v in ["2.40", "latest", "v2.40.0", ""] {
         let text =
-            TOOLS_SAMPLE.replace("min_version = \"2.40.0\"", &format!("min_version = {v:?}"));
+            COMMANDS_SAMPLE.replace("min_version = \"2.40.0\"", &format!("min_version = {v:?}"));
         assert!(matches!(err(&text), ManifestError::Toml { .. }), "{v:?}");
     }
 }
@@ -570,7 +574,7 @@ fn install_specs_are_plain_package_names() {
         &long,
     ] {
         for installer in ["mise", "brew"] {
-            let text = TOOLS_SAMPLE.replace(
+            let text = COMMANDS_SAMPLE.replace(
                 "install = { mise = \"gh\", brew = \"gh\" }",
                 &format!("install = {{ {installer} = {spec:?} }}"),
             );
@@ -597,18 +601,18 @@ fn install_specs_are_plain_package_names() {
         "A1._:/@-",
         &longest,
     ] {
-        let text = TOOLS_SAMPLE.replace(
+        let text = COMMANDS_SAMPLE.replace(
             "install = { mise = \"gh\", brew = \"gh\" }",
             &format!("install = {{ mise = {spec:?} }}"),
         );
         assert_eq!(
-            Manifest::parse(&text).unwrap().tools[0].install["mise"],
+            Manifest::parse(&text).unwrap().commands[0].install["mise"],
             spec,
             "{spec:?}"
         );
     }
     for installer in ["Brew", "1brew", "br ew", "\"\""] {
-        let text = TOOLS_SAMPLE.replace("brew = \"gh\"", &format!("{installer} = \"gh\""));
+        let text = COMMANDS_SAMPLE.replace("brew = \"gh\"", &format!("{installer} = \"gh\""));
         assert!(
             matches!(
                 Manifest::parse(&text),
@@ -638,7 +642,7 @@ fn an_install_url_is_an_https_url() {
         "https://cli.github.com/\\n",
         "https://cli.github.com\\r",
     ] {
-        let text = TOOLS_SAMPLE.replace("https://cli.github.com", url);
+        let text = COMMANDS_SAMPLE.replace("https://cli.github.com", url);
         assert_eq!(
             err(&text),
             ManifestError::BadInstallUrl("gh".into()),
@@ -646,7 +650,7 @@ fn an_install_url_is_an_https_url() {
         );
     }
     let long = format!("https://cli.github.com/{}", "a".repeat(2048));
-    let text = TOOLS_SAMPLE.replace("https://cli.github.com", &long);
+    let text = COMMANDS_SAMPLE.replace("https://cli.github.com", &long);
     assert_eq!(err(&text), ManifestError::BadInstallUrl("gh".into()));
     for (given, stored) in [
         (
@@ -659,9 +663,9 @@ fn an_install_url_is_an_https_url() {
             "https://cli.github.com/b?x=1",
         ),
     ] {
-        let ok = TOOLS_SAMPLE.replace("https://cli.github.com", given);
+        let ok = COMMANDS_SAMPLE.replace("https://cli.github.com", given);
         assert_eq!(
-            Manifest::parse(&ok).unwrap().tools[0]
+            Manifest::parse(&ok).unwrap().commands[0]
                 .install_url
                 .as_deref(),
             Some(stored),
@@ -671,14 +675,35 @@ fn an_install_url_is_an_https_url() {
 }
 
 #[test]
-fn unknown_keys_are_rejected_in_tools_and_from_tool() {
-    let tool = TOOLS_SAMPLE.replace(
+fn unknown_keys_are_rejected_in_commands_and_from_command() {
+    let command = COMMANDS_SAMPLE.replace(
         "label = \"GitHub CLI\"",
         "label = \"GitHub CLI\"\npath = \"/bin/gh\"",
     );
-    assert!(matches!(err(&tool), ManifestError::Toml { .. }));
-    let source = TOOLS_SAMPLE.replace("tool = \"gh\",", "tool = \"gh\", shell = true,");
+    assert!(matches!(err(&command), ManifestError::Toml { .. }));
+    let source = COMMANDS_SAMPLE.replace("command = \"gh\",", "command = \"gh\", shell = true,");
     assert!(matches!(err(&source), ManifestError::Toml { .. }));
+}
+
+/// The smallest valid manifest with one host, for a test to add tables to.
+const BASE: &str = "id = \"github\"\nname = \"GitHub\"\nversion = \"0.1.0\"\ncontract = 1\n\
+                    host = \"in-process\"\nhosts = [\"api.github.com\"]\n\n";
+
+#[test]
+fn commands_are_declared_with_commands_and_the_old_key_is_refused() {
+    let new = BASE.to_owned()
+        + "[[commands]]\nname = \"gh\"\nlabel = \"GitHub CLI\"\n\n\
+           [[secrets]]\nkey = \"token\"\nlabel = \"Sign-in\"\n\
+           from_command = { command = \"gh\", args = [\"auth\", \"token\"] }\n";
+    let m = Manifest::parse(&new).unwrap();
+    assert_eq!(m.commands[0].name, "gh");
+    assert_eq!(m.secrets[0].from_command.as_ref().unwrap().command, "gh");
+
+    let old = BASE.to_owned() + "[[tools]]\nname = \"gh\"\nlabel = \"GitHub CLI\"\n";
+    assert!(matches!(
+        Manifest::parse(&old),
+        Err(ManifestError::Toml { .. })
+    ));
 }
 
 fn settings_manifest() -> Manifest {
