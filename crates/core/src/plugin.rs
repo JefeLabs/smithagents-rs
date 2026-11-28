@@ -226,9 +226,10 @@ pub struct SettingField {
 }
 
 /// A plugin as `GET /v1/plugins/{id}` shows it. A `plugin_updated` event
-/// carries one without what the plugin declares ([`Self::for_event`]): an
-/// event's status does not carry declarations; read the status route for
-/// them.
+/// carries one without what the plugin declares ([`Self::for_event`]): no
+/// resource's `fields` or `shape`, and no `tools`, `views` or
+/// `not_honoured`. Read the status route for those, and merge an event
+/// into it with [`Self::apply_event`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PluginStatus {
     pub id: String,
@@ -273,6 +274,31 @@ impl PluginStatus {
         self.views = Vec::new();
         self.not_honoured = Vec::new();
         self
+    }
+
+    /// Takes in the status a `plugin_updated` event carries, `self` being
+    /// the full status a client holds (from `GET /v1/plugins/{id}`).
+    /// Everything comes from `event` (state, counts, syncs, errors, icon and
+    /// the rest) but what [`Self::for_event`] leaves out, which is kept from
+    /// `self`: each resource's `shape` and `fields`, matched by kind, and
+    /// the plugin's `tools`, `views` and `not_honoured`. A resource `self`
+    /// does not have is taken as the event gives it.
+    pub fn apply_event(&mut self, event: PluginStatus) {
+        let held = std::mem::replace(self, event);
+        self.tools = held.tools;
+        self.views = held.views;
+        self.not_honoured = held.not_honoured;
+        let mut declared: BTreeMap<String, (Option<String>, Vec<FieldInfo>)> = held
+            .resources
+            .into_iter()
+            .map(|r| (r.kind, (r.shape, r.fields)))
+            .collect();
+        for resource in &mut self.resources {
+            if let Some((shape, fields)) = declared.remove(&resource.kind) {
+                resource.shape = shape;
+                resource.fields = fields;
+            }
+        }
     }
 }
 
@@ -430,5 +456,60 @@ mod tests {
         rest.resources[0].fields.clear();
         assert_eq!(event, rest);
         assert!(event.icon.is_some());
+    }
+
+    #[test]
+    fn an_events_status_merged_into_the_full_one_gives_it_back() {
+        let full = declared_status();
+        let mut held = full.clone();
+        held.apply_event(full.clone().for_event());
+        assert_eq!(held, full);
+    }
+
+    #[test]
+    fn a_merged_event_brings_its_state_and_counts_and_keeps_the_declarations() {
+        let full = declared_status();
+        let mut event = full.clone().for_event();
+        event.state = PluginState::Failed {
+            message: "down".into(),
+        };
+        event.resources[0].item_count = 9;
+        event.resources[0].syncing = true;
+        event.resources[0].last_error = Some("timed out".into());
+
+        let mut held = full.clone();
+        held.apply_event(event);
+        assert_eq!(
+            held.state,
+            PluginState::Failed {
+                message: "down".into()
+            }
+        );
+        let issues = &held.resources[0];
+        assert_eq!(issues.item_count, 9);
+        assert!(issues.syncing);
+        assert_eq!(issues.last_error.as_deref(), Some("timed out"));
+        // What the event leaves out is the held status's.
+        assert_eq!(issues.shape, full.resources[0].shape);
+        assert_eq!(issues.fields, full.resources[0].fields);
+        assert_eq!(held.tools, full.tools);
+        assert_eq!(held.views, full.views);
+        assert_eq!(held.not_honoured, full.not_honoured);
+    }
+
+    #[test]
+    fn a_resource_the_held_status_lacks_is_taken_as_it_comes() {
+        let full = declared_status();
+        let mut event = full.clone().for_event();
+        let mut added = event.resources[0].clone();
+        added.kind = "pulls".into();
+        added.item_count = 2;
+        event.resources.push(added.clone());
+
+        let mut held = full.clone();
+        held.apply_event(event);
+        assert_eq!(held.resources.len(), 2);
+        assert_eq!(held.resources[0], full.resources[0]);
+        assert_eq!(held.resources[1], added);
     }
 }
