@@ -53,10 +53,12 @@ pub enum IconError {
 /// may be an event handler (`on…`) or an `href` that does not start with
 /// `#`, and no attribute's value may hold a backslash or a quote (with which
 /// CSS can name an address without `url(`) or a `url(` that does not go on
-/// with `#`. No text may hold `<`, which would be markup once the bytes are
-/// put into an HTML page, and no style sheet may be named before the
-/// document. Names are compared without their namespace prefix, and `on`,
-/// `href` and `url(` in any case, as HTML and CSS read them.
+/// with `#`. No text, comment or processing instruction may hold `<`, which
+/// would be markup once the bytes are put into an HTML page (whose parser
+/// ends a comment or an instruction sooner than XML does), and no style
+/// sheet may be named before the document. Names are compared without their
+/// namespace prefix, and `on`, `href` and `url(` in any case, as HTML and
+/// CSS read them.
 pub fn check_svg(bytes: &[u8]) -> Result<(), IconError> {
     if bytes.len() > MAX_ICON_BYTES {
         return Err(IconError::TooLarge);
@@ -86,13 +88,18 @@ fn check_node(node: Node, depth: usize) -> Result<(), IconError> {
             node.children()
                 .try_for_each(|child| check_node(child, depth + 1))
         }
-        NodeType::Text if node.text().is_some_and(|text| text.contains('<')) => {
+        // A comment's text is its content.
+        NodeType::Text | NodeType::Comment
+            if node.text().is_some_and(|text| text.contains('<')) =>
+        {
             Err(IconError::Script)
         }
-        NodeType::PI if node.pi().is_some_and(|pi| pi.target == "xml-stylesheet") => {
-            Err(IconError::Reference)
-        }
-        NodeType::Root | NodeType::Text | NodeType::PI | NodeType::Comment => Ok(()),
+        NodeType::PI => match node.pi() {
+            Some(pi) if pi.target == "xml-stylesheet" => Err(IconError::Reference),
+            Some(pi) if pi.value.is_some_and(|value| value.contains('<')) => Err(IconError::Script),
+            _ => Ok(()),
+        },
+        NodeType::Root | NodeType::Text | NodeType::Comment => Ok(()),
     }
 }
 

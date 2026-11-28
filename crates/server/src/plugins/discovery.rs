@@ -497,15 +497,15 @@ fn open_inside(dir: &Path, path: &str) -> Result<fs::File, String> {
         return Err(NOT_PLAIN.into());
     }
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let unreadable = || "the plugin directory cannot be read".to_string();
-    let mut at = fs::File::from(
-        open(dir, flags | OFlags::DIRECTORY, Mode::empty()).map_err(|_| unreadable())?,
-    );
+    let unreadable = |holder: &str| format!("{holder} cannot be read");
     let mut holder = "the plugin directory";
+    let mut at = fs::File::from(
+        open(dir, flags | OFlags::DIRECTORY, Mode::empty()).map_err(|_| unreadable(holder))?,
+    );
     let mut walked = dir.to_path_buf();
     let mut parts = path.split('/').peekable();
     while let Some(part) = parts.next() {
-        let meta = at.metadata().map_err(|_| unreadable())?;
+        let meta = at.metadata().map_err(|_| unreadable(holder))?;
         trust(&meta, holder)?;
         holder = "a directory holding the icon";
         walked.push(part);

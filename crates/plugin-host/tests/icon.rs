@@ -142,6 +142,33 @@ fn markup_in_text_is_refused() {
 }
 
 #[test]
+fn markup_in_a_comment_or_an_instruction_is_refused() {
+    // An HTML parser ends `<!-->`, `<!--->` and `<?` at the first `>`, so
+    // what XML reads as their content would be markup.
+    for inner in [
+        "<title><!--></title><img src=x onerror=alert(1)>--></title>",
+        "<title><!---></title><img src=x onerror=alert(1)>--></title>",
+        "<?x ><img src=x onerror=alert(1)>?>",
+        "<title><?x ><img src=x onerror=alert(1)>?></title>",
+    ] {
+        assert_eq!(
+            check_svg(svg(inner).as_bytes()),
+            Err(IconError::Script),
+            "{inner}"
+        );
+    }
+    // Before the document too.
+    let before = format!("<!-- <img src=x onerror=alert(1)> -->{}", svg(""));
+    assert_eq!(check_svg(before.as_bytes()), Err(IconError::Script));
+    // What an editor leaves passes.
+    let generated = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- Generator: Some Editor 1.0, SVG Export -->\n{}",
+        svg("<!-- the outline --><path d=\"M0 0\"/><?editor keep?>")
+    );
+    assert_eq!(check_svg(generated.as_bytes()), Ok(()));
+}
+
+#[test]
 fn every_element_is_an_svg_element() {
     assert_eq!(
         check_svg(br#"<svg><path d="M0 0"/></svg>"#),
