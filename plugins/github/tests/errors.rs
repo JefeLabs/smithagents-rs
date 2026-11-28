@@ -221,7 +221,7 @@ fn malformed_settings_are_settings_errors_before_any_request() {
         settings(&[""]),
     ];
     for s in bad {
-        for resource in ["repository", "issue", "pull_request"] {
+        for resource in ["repository", "branch", "issue", "pull_request"] {
             let err = sync(&host, resource, None, s.clone()).unwrap_err();
             assert!(matches!(err, PluginError::Settings { .. }), "{s} {err:?}");
         }
@@ -259,7 +259,7 @@ fn a_list_whose_cursor_could_not_fit_is_refused_before_any_request() {
         .collect();
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     let host = Scripted::new();
-    for resource in ["repository", "issue", "pull_request"] {
+    for resource in ["repository", "branch", "issue", "pull_request"] {
         match sync(&host, resource, None, settings(&refs)).unwrap_err() {
             PluginError::Settings { message } => {
                 assert!(message.contains("remove some"), "{message}")

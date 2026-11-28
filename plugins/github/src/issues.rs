@@ -13,31 +13,48 @@ use smithagents_plugin_protocol::{HostApi, Item, PluginError, SyncPage};
 use crate::cursor::{keep_newest, normalize_ts, Cursor};
 use crate::http::{refused_next, Next};
 use crate::{
-    http, labels, logins, nested, opt_str, parse_time, plausible, scalar, truncate_title, web_url,
-    Upserts, MAX_ENTRIES,
+    datetime, fields, http, identity, labels, logins, nested, number, opt_str, parse_time,
+    plausible, string, truncate_title, web_url, Upserts, MAX_BODY, MAX_ENTRIES,
 };
 
+/// Where the issue stands: open, or closed as completed, not planned or a
+/// duplicate. A closed issue without a reason, or with one this plugin does
+/// not know, was completed. None when `state` is neither open nor closed.
+fn status(entry: &Value) -> Option<&'static str> {
+    match opt_str(entry, "state")? {
+        "open" => Some("open"),
+        "closed" => Some(match opt_str(entry, "state_reason") {
+            Some("not_planned") => "not_planned",
+            Some("duplicate") => "duplicate",
+            _ => "completed",
+        }),
+        _ => None,
+    }
+}
+
 fn item(repo: &str, entry: &Value) -> Option<Item> {
-    let number = entry.get("number")?.as_u64()?;
+    let n = entry.get("number")?.as_u64()?;
     let updated = opt_str(entry, "updated_at");
+    let parent = identity(repo);
     Some(Item {
-        id: format!("{repo}#{number}"),
+        id: format!("{parent}#{n}"),
         title: truncate_title(opt_str(entry, "title").unwrap_or("(no title)")),
         url: web_url(entry),
         updated_at: updated.and_then(parse_time),
         version: updated.map(str::to_string).filter(|v| v.len() <= 1024),
-        fields: json!({
-            "number": number,
-            "state": scalar(entry, "state", 1024),
-            "state_reason": scalar(entry, "state_reason", 1024),
-            "author": nested(entry, "user", "login"),
-            "labels": labels(entry),
-            "assignees": logins(entry, "assignees"),
-            "comments": scalar(entry, "comments", 0),
-            "created_at": scalar(entry, "created_at", 1024),
-            "closed_at": scalar(entry, "closed_at", 1024),
-            "repository": repo,
-        }),
+        fields: fields([
+            ("repository", Some(json!(parent))),
+            ("number", Some(json!(n))),
+            ("reference", Some(json!(format!("#{n}")))),
+            ("status", status(entry).map(|s| json!(s))),
+            ("author", nested(entry, "user", "login")),
+            ("assignees", logins(entry, "assignees")),
+            ("labels", labels(entry)),
+            ("comments", number(entry, "comments")),
+            ("body", string(entry, "body", MAX_BODY)),
+            ("created_at", datetime(entry, "created_at")),
+            ("closed_at", datetime(entry, "closed_at")),
+        ]),
     })
 }
 

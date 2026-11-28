@@ -1,4 +1,6 @@
 mod common;
+use std::collections::HashMap;
+
 use common::*;
 use serde_json::json;
 
@@ -29,24 +31,29 @@ fn follows_link_pages_skips_pull_requests_and_sends_since_on_the_next_run() {
     assert!(!p1.done && !p1.snapshot_complete);
     assert_eq!(p1.upserts.len(), 1, "the pull request entry is skipped");
     let issue = &p1.upserts[0];
-    assert_eq!(issue.id, "octo-org/widgets#1");
+    assert_eq!(issue.id, "github.com/octo-org/widgets#1");
     assert_eq!(issue.title, "Widget does not spin");
     assert_eq!(
         issue.url.as_deref(),
         Some("https://github.com/octo-org/widgets/issues/1")
     );
     assert_eq!(issue.version.as_deref(), Some("2026-01-05T09:00:00Z"));
-    assert_eq!(issue.fields["state"], json!("closed"));
-    assert_eq!(issue.fields["state_reason"], json!("completed"));
-    assert_eq!(issue.fields["author"], json!("mona"));
-    assert_eq!(issue.fields["labels"], json!(["bug", "help wanted"]));
-    assert_eq!(issue.fields["assignees"], json!(["hubot"]));
-    assert_eq!(issue.fields["comments"], json!(3));
-    assert_eq!(issue.fields["closed_at"], json!("2026-01-05T09:00:00Z"));
-    assert_eq!(issue.fields["repository"], json!("octo-org/widgets"));
-    assert!(!serde_json::to_string(&issue.fields)
-        .unwrap()
-        .contains("secret-looking"));
+    assert_eq!(
+        issue.fields,
+        json!({
+            "repository": "github.com/octo-org/widgets",
+            "number": 1,
+            "reference": "#1",
+            "status": "completed",
+            "author": "mona",
+            "assignees": ["hubot"],
+            "labels": ["bug", "help wanted"],
+            "comments": 3,
+            "body": "The widget stops after one turn.",
+            "created_at": "2026-01-01T09:00:00Z",
+            "closed_at": "2026-01-05T09:00:00Z",
+        })
+    );
 
     // Mid-repository the newest timestamp is carried as pending, not committed.
     let mid = cursor_json(&p1);
@@ -56,7 +63,10 @@ fn follows_link_pages_skips_pull_requests_and_sends_since_on_the_next_run() {
 
     let p2 = sync(&host, "issue", p1.next_cursor.as_deref(), s()).unwrap();
     assert!(p2.done && !p2.snapshot_complete);
-    assert_eq!(p2.upserts[0].id, "octo-org/widgets#3");
+    assert_eq!(p2.upserts[0].id, "github.com/octo-org/widgets#3");
+    // Open, and GitHub gave no closing time: the key is left out.
+    assert_eq!(p2.upserts[0].fields["status"], json!("open"));
+    assert!(p2.upserts[0].fields.get("closed_at").is_none());
     assert_eq!(host.urls(), [FIRST, PAGE2]);
 
     // The mark is the newest updated_at seen, including the skipped pull request's.
@@ -184,7 +194,7 @@ fn a_hostile_next_url_in_the_cursor_is_ignored() {
 }
 
 #[test]
-fn a_hundred_long_issues_stay_within_the_contract_and_bodies_are_not_stored() {
+fn a_hundred_long_issues_stay_within_the_contract() {
     let long = "x".repeat(10_000);
     let entries: Vec<_> = (1..=100)
         .map(|n| {
@@ -208,10 +218,11 @@ fn a_hundred_long_issues_stay_within_the_contract_and_bodies_are_not_stored() {
     let page = sync(&host, "issue", None, s()).unwrap();
     assert_eq!(page.upserts.len(), 100);
     assert!(page.upserts.iter().all(|i| i.title.chars().count() == 512));
+    // A body under 16 KiB is kept whole.
     assert!(page
         .upserts
         .iter()
-        .all(|i| !serde_json::to_string(&i.fields).unwrap().contains("xxxx")));
+        .all(|i| i.fields["body"].as_str() == Some(long.as_str())));
 }
 
 #[test]
@@ -343,9 +354,9 @@ fn a_page_shifted_by_one_between_pages_loses_nothing() {
     assert_eq!(
         all,
         [
-            "octo-org/widgets#3",
-            "octo-org/widgets#4",
-            "octo-org/widgets#5"
+            "github.com/octo-org/widgets#3",
+            "github.com/octo-org/widgets#4",
+            "github.com/octo-org/widgets#5"
         ]
     );
     assert!(b.done);
@@ -394,34 +405,36 @@ fn a_response_cannot_make_an_invalid_page() {
     let host = Scripted::new().ok_json(FIRST, &dup);
     assert_eq!(
         ids(&sync(&host, "issue", None, s()).unwrap()),
-        ["octo-org/widgets#1", "octo-org/widgets#2"]
+        [
+            "github.com/octo-org/widgets#1",
+            "github.com/octo-org/widgets#2"
+        ]
     );
 
-    // Nested values are not copied and long strings are capped at 1 KiB.
+    // Nested values are not copied, and long strings are capped at 1 KiB.
     let mut odd = entry(1, "2026-01-02T00:00:00Z");
     odd["state"] = json!({"deep": [1, 2, 3]});
     odd["comments"] = json!([1]);
-    odd["state_reason"] = json!("y".repeat(5000));
     odd["user"] = json!({"login": "z".repeat(5000)});
     let host = Scripted::new().ok_json(FIRST, &json!([odd]));
     let page = sync(&host, "issue", None, s()).unwrap();
     let f = &page.upserts[0].fields;
-    assert_eq!(f["state"], json!(null));
-    assert_eq!(f["comments"], json!(null));
-    assert_eq!(f["state_reason"].as_str().unwrap().len(), 1024);
+    assert!(f.get("status").is_none());
+    assert!(f.get("comments").is_none());
     assert_eq!(f["author"].as_str().unwrap().len(), 1024);
 
     // An item whose fields still exceed 64 KiB is dropped; the others stay.
+    // Each tag list is at its limit of 50 tags of 128 four-byte characters.
+    let tag = |i: usize| format!("{i:02}{}", "\u{1d11e}".repeat(126));
     let mut big = entry(1, "2026-01-02T00:00:00Z");
-    big["labels"] = json!((0..100)
-        .map(|i| json!({"name": format!("{i}{}", "l".repeat(1000))}))
+    big["labels"] = json!((0..50).map(|i| json!({"name": tag(i)})).collect::<Vec<_>>());
+    big["assignees"] = json!((0..50)
+        .map(|i| json!({"login": tag(i)}))
         .collect::<Vec<_>>());
-    big["assignees"] = json!((0..100)
-        .map(|_| json!({"login": "a".repeat(1000)}))
-        .collect::<Vec<_>>());
+    big["body"] = json!("b".repeat(20_000));
     let host = Scripted::new().ok_json(FIRST, &json!([big, entry(2, "2026-01-01T00:00:00Z")]));
     let page = sync(&host, "issue", None, s()).unwrap();
-    assert_eq!(ids(&page), ["octo-org/widgets#2"]);
+    assert_eq!(ids(&page), ["github.com/octo-org/widgets#2"]);
 }
 
 #[test]
@@ -446,6 +459,95 @@ fn an_implausible_updated_at_does_not_move_the_mark_but_the_item_is_kept() {
     assert!(cursor_json(&page)["marks"]
         .get("octo-org/widgets")
         .is_none());
+}
+
+const ALPHA: &str = "https://api.github.com/repos/octo/alpha/issues?state=all&sort=updated&direction=desc&per_page=100";
+
+/// The issues of `issues_states.json`, listed for `octo/alpha`.
+fn sync_issues_fixture() -> smithagents_plugin_protocol::SyncPage {
+    let host = Scripted::new().ok(ALPHA, fixture("issues_states.json"));
+    sync(&host, "issue", None, settings(&["octo/alpha"])).unwrap()
+}
+
+/// Each item's `fields`, by its `number`.
+fn fields_by_number(
+    page: &smithagents_plugin_protocol::SyncPage,
+) -> HashMap<u64, serde_json::Value> {
+    page.upserts
+        .iter()
+        .map(|i| (i.fields["number"].as_u64().unwrap(), i.fields.clone()))
+        .collect()
+}
+
+#[test]
+fn an_issues_status_comes_from_its_state_and_reason() {
+    let by_id = fields_by_number(&sync_issues_fixture());
+    assert_eq!(by_id[&1]["status"], "open");
+    assert_eq!(by_id[&2]["status"], "completed"); // closed, state_reason null
+    assert_eq!(by_id[&3]["status"], "not_planned");
+    assert_eq!(by_id[&4]["status"], "duplicate");
+    assert_eq!(by_id[&1]["reference"], "#1");
+    assert_eq!(by_id[&1]["repository"], "github.com/octo/alpha");
+    assert_eq!(by_id[&1]["body"], "It stops at the splash screen.");
+    for fields in by_id.values() {
+        for raw in ["state", "state_reason"] {
+            assert!(fields.get(raw).is_none(), "{raw} in {fields}");
+        }
+    }
+    // GitHub's null body and absent body are both "no value".
+    assert!(by_id[&2].get("body").is_none());
+    assert!(by_id[&4].get("body").is_none());
+}
+
+#[test]
+fn a_closed_issue_with_a_reason_this_plugin_does_not_know_is_completed() {
+    let mut e = entry(1, "2026-01-02T00:00:00Z");
+    e["state"] = json!("closed");
+    e["state_reason"] = json!("reopened");
+    let mut odd = entry(2, "2026-01-01T00:00:00Z");
+    odd["state"] = json!("locked");
+    let host = Scripted::new().ok_json(FIRST, &json!([e, odd]));
+    let page = sync(&host, "issue", None, s()).unwrap();
+    assert_eq!(page.upserts[0].fields["status"], "completed");
+    assert!(page.upserts[1].fields.get("status").is_none());
+}
+
+#[test]
+fn ids_and_repository_values_are_lower_case_identities() {
+    let issues = "https://api.github.com/repos/Octo/Alpha/issues?state=all&sort=updated&direction=desc&per_page=100";
+    let repo = "https://api.github.com/repos/Octo/Alpha";
+    let host = Scripted::new()
+        .ok(issues, fixture("issues_states.json"))
+        .ok(repo, fixture("repo_widgets.json"));
+    let s = settings(&["Octo/Alpha"]);
+
+    let page = sync(&host, "issue", None, s.clone()).unwrap();
+    assert_eq!(page.upserts[0].id, "github.com/octo/alpha#1");
+    assert_eq!(
+        page.upserts[0].fields["repository"],
+        "github.com/octo/alpha"
+    );
+
+    let page = sync(&host, "repository", None, s).unwrap();
+    let repository = &page.upserts[0];
+    assert_eq!(repository.id, "github.com/octo/alpha");
+    assert_eq!(repository.fields["repository"], "github.com/octo/alpha");
+    // The title stays as the user wrote it.
+    assert_eq!(repository.title, "Octo/Alpha");
+}
+
+#[test]
+fn a_long_body_is_cut_to_sixteen_kib_on_a_character_boundary() {
+    // One byte, then two-byte characters: byte 16 384 falls inside one.
+    let body = format!("a{}", "é".repeat(20_000));
+    let mut e = entry(1, "2026-01-02T00:00:00Z");
+    e["body"] = json!(body);
+    let host = Scripted::new().ok_json(FIRST, &json!([e]));
+    let page = sync(&host, "issue", None, s()).unwrap();
+    let cut = page.upserts[0].fields["body"].as_str().unwrap();
+    assert_eq!(cut.len(), 16 * 1024 - 1);
+    assert!(body.starts_with(cut));
+    assert!(cut.ends_with('é'));
 }
 
 #[test]

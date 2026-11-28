@@ -313,6 +313,9 @@ const ISSUES_PAGE2: &str = "/repositories/1/issues?page=2";
 const ISSUES_SINCE: &str = "/repos/octo-org/widgets/issues?state=all&sort=updated&direction=desc&per_page=100&since=2026-01-07T09:00:00Z";
 const PULLS: &str =
     "/repos/octo-org/widgets/pulls?state=all&sort=updated&direction=desc&per_page=100";
+const BRANCHES: &str = "/repos/octo-org/widgets/branches?per_page=100";
+/// The repository's id, and the `repository` value of every record under it.
+const REPO_ID: &str = "github.com/octo-org/widgets";
 
 #[derive(Clone)]
 struct Reply {
@@ -415,6 +418,7 @@ impl FakeGitHub {
         self.route(ISSUES_PAGE2, Reply::ok(fixture_file("issues_page2.json")));
         self.route(ISSUES_SINCE, Reply::ok(b"[]".to_vec()));
         self.route(PULLS, Reply::ok(fixture_file("pulls_widgets.json")));
+        self.route(BRANCHES, Reply::ok(fixture_file("branches_page1.json")));
     }
 }
 
@@ -765,17 +769,40 @@ fn bearer() -> String {
     format!("Bearer {TOKEN}")
 }
 
+/// The ids of a listing's items, in its order.
+fn ids_of(page: &Value) -> Vec<String> {
+    page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+/// `text` percent-encoded for a query string.
+fn percent(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                char::from(b).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
 #[tokio::test]
-async fn github_syncs_repositories_issues_and_pull_requests_with_the_token_attached() {
+async fn github_syncs_repositories_branches_issues_and_pull_requests_with_the_token_attached() {
     let gh = github().await;
     gh.fake.serve_fixtures();
     gh.start_syncing().await;
 
     let done = gh
-        .until("all three resources synced", |p| {
+        .until("all four resources synced", |p| {
             item_counts(p)
                 == [
                     ("repository".to_string(), 1),
+                    ("branch".to_string(), 2),
                     ("issue".to_string(), 2),
                     ("pull_request".to_string(), 3),
                 ]
@@ -783,20 +810,32 @@ async fn github_syncs_repositories_issues_and_pull_requests_with_the_token_attac
         .await;
     assert_eq!(done["state"], json!({ "kind": "ready" }), "{done}");
     assert_eq!(done["builtin"], true);
+    assert_eq!(done["not_honoured"], json!([]), "{done}");
 
-    assert_eq!(gh.item_ids("repository").await, [REPO]);
+    assert_eq!(gh.item_ids("repository").await, [REPO_ID]);
     // The pull request that the issues endpoint also lists is skipped.
     assert_eq!(
         gh.item_ids("issue").await,
-        ["octo-org/widgets#1", "octo-org/widgets#3"]
+        [format!("{REPO_ID}#1"), format!("{REPO_ID}#3")]
     );
     assert_eq!(
         gh.item_ids("pull_request").await,
         [
-            "octo-org/widgets#7",
-            "octo-org/widgets#8",
-            "octo-org/widgets#9"
+            format!("{REPO_ID}#7"),
+            format!("{REPO_ID}#8"),
+            format!("{REPO_ID}#9")
         ]
+    );
+    // A branch's parent `ref` is its repository's id, byte for byte.
+    let branches = gh
+        .get(&format!(
+            "/v1/plugins/github/resources/branch/items?parent={}",
+            percent(REPO_ID)
+        ))
+        .await;
+    assert_eq!(
+        ids_of(&branches),
+        [format!("{REPO_ID}@feat/x y"), format!("{REPO_ID}@main")]
     );
     let issues = gh
         .get("/v1/plugins/github/resources/issue/items?q=spin")
@@ -806,6 +845,82 @@ async fn github_syncs_repositories_issues_and_pull_requests_with_the_token_attac
         issues["items"][0]["url"],
         "https://github.com/octo-org/widgets/issues/1"
     );
+
+    // Sorted by a declared field and filtered on the status the plugin
+    // derives: the merged and the closed pull request, lowest number first.
+    let finished = gh
+        .get(&format!(
+            "/v1/plugins/github/resources/pull_request/items?sort=number&filter={}",
+            percent(&json!({ "status": ["merged", "closed"] }).to_string())
+        ))
+        .await;
+    assert_eq!(
+        ids_of(&finished),
+        [format!("{REPO_ID}#7"), format!("{REPO_ID}#9")]
+    );
+    assert_eq!(finished["items"][1]["fields"]["status"], "merged");
+
+    // The plugin's three tools, each opening one of its views, and its
+    // resources and views in the catalog.
+    let tools = gh.get("/v1/tools").await;
+    let shown: Vec<(&str, &Value, &str)> = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| {
+            (
+                t["id"].as_str().unwrap(),
+                &t["icon"],
+                t["view"]["id"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (
+                "github:pulls",
+                &json!({"kind": "name", "name": "git-pull-request"}),
+                "pulls"
+            ),
+            (
+                "github:issues",
+                &json!({"kind": "name", "name": "circle-dot"}),
+                "issues"
+            ),
+            (
+                "github:repos",
+                &json!({"kind": "name", "name": "git-branch"}),
+                "repos"
+            ),
+        ]
+    );
+    assert_eq!(
+        tools[0]["view"]["where"],
+        json!({ "status": ["open", "draft"] })
+    );
+    assert_eq!(tools[2]["view"]["children"]["resource"], "branch");
+    let catalog = gh.get("/v1/catalog").await;
+    let github = catalog["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == "github")
+        .unwrap();
+    let kinds: Vec<&str> = github["resources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["repository", "branch", "issue", "pull_request"]);
+    let views: Vec<&str> = github["views"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(views, ["pulls", "issues", "repos"]);
 
     // The next run of the issue listing asks only for what changed since the
     // newest update it saw, and keeps what it has.
@@ -831,7 +946,13 @@ async fn github_syncs_repositories_issues_and_pull_requests_with_the_token_attac
     // Every request, whichever page, carried the token.
     let seen = gh.fake.seen();
     let targets: Vec<_> = seen.iter().map(|s| s.target.as_str()).collect();
-    for wanted in [ISSUES, ISSUES_PAGE2, PULLS, "/repos/octo-org/widgets"] {
+    for wanted in [
+        ISSUES,
+        ISSUES_PAGE2,
+        PULLS,
+        BRANCHES,
+        "/repos/octo-org/widgets",
+    ] {
         assert!(
             targets.contains(&wanted),
             "{wanted} not requested: {targets:?}"

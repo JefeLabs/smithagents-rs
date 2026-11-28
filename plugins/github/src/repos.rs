@@ -4,25 +4,31 @@ use serde_json::{json, Value};
 use smithagents_plugin_protocol::{HostApi, Item, PluginError, SyncPage};
 
 use crate::cursor::{normalize_ts, Cursor};
-use crate::{http, opt_str, parse_time, scalar, truncate_title, web_url, MAX_DESCRIPTION};
+use crate::{
+    boolean, datetime, fields, http, identity, number, opt_str, parse_time, string, truncate_title,
+    web_url, MAX_DESCRIPTION, MAX_TEXT,
+};
 
 fn item(repo: &str, body: &Value) -> Item {
     let updated = opt_str(body, "updated_at");
+    let id = identity(repo);
     Item {
-        id: repo.to_string(),
+        id: id.clone(),
+        // The title is the name as the user wrote it.
         title: truncate_title(repo),
         url: web_url(body),
         updated_at: updated.and_then(parse_time),
         version: updated.and_then(normalize_ts),
-        fields: json!({
-            "description": scalar(body, "description", MAX_DESCRIPTION),
-            "private": scalar(body, "private", 0),
-            "default_branch": scalar(body, "default_branch", 1024),
-            "open_issues_count": scalar(body, "open_issues_count", 0),
-            "stargazers_count": scalar(body, "stargazers_count", 0),
-            "pushed_at": scalar(body, "pushed_at", 1024),
-            "archived": scalar(body, "archived", 0),
-        }),
+        fields: fields([
+            ("repository", Some(json!(id))),
+            ("description", string(body, "description", MAX_DESCRIPTION)),
+            ("private", boolean(body, "private")),
+            ("archived", boolean(body, "archived")),
+            ("default_branch", string(body, "default_branch", MAX_TEXT)),
+            ("open_issues", number(body, "open_issues_count")),
+            ("stars", number(body, "stargazers_count")),
+            ("pushed_at", datetime(body, "pushed_at")),
+        ]),
     }
 }
 
