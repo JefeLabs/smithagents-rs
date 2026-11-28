@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use smithagents_core::agent::{Agent, ChatMessage, Repo, Role};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::AgentId;
+use smithagents_core::limits::{DiskReading, MemoryReading, GIB};
 use smithagents_core::palette::palette;
 use smithagents_plugin_host::StaticSecrets;
 use smithagents_server::api::{router, AppState};
@@ -20,6 +21,7 @@ use smithagents_server::feedback::FeedbackService;
 use smithagents_server::harness::fake::FakeHarness;
 use smithagents_server::harness::HarnessEvent;
 use smithagents_server::intents::IntentService;
+use smithagents_server::limits::{FixedClock, LimitsMonitor, ScriptedProbe};
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{ManagerConfig, PluginManager};
 use smithagents_server::queue::{Scheduler, SchedulerHandle};
@@ -37,13 +39,40 @@ struct Fx {
     tmp: TempDir,
     state: AppState,
     harness: FakeHarness,
+    /// The limits monitor, connected to the agent service as the daemon
+    /// connects one, the machine it reads (nothing is readable until a test
+    /// scripts it) and its clock. Every limit is off until a test sets one.
+    probe: ScriptedProbe,
+    limits: LimitsMonitor,
+    clock: Arc<FixedClock>,
     /// Keeps the queue scheduler running for the fixture's lifetime.
     _sched: SchedulerHandle,
 }
 
+/// How a fixture differs from the one every test runs against.
+#[derive(Default)]
+struct Setup {
+    /// The store is a file, as the daemon keeps it, so a test can reach it
+    /// through a connection of its own.
+    file_db: bool,
+    /// The limits monitor is not connected, as in a router a test builds by
+    /// hand.
+    no_limits: bool,
+}
+
 async fn fixture(harness: FakeHarness, bus_capacity: usize) -> Fx {
+    fixture_with(harness, bus_capacity, Setup::default()).await
+}
+
+async fn fixture_with(harness: FakeHarness, bus_capacity: usize, setup: Setup) -> Fx {
     let tmp = TempDir::new().unwrap();
-    let store = Store::open_in_memory().await.unwrap();
+    let store = if setup.file_db {
+        Store::open(&tmp.path().join("smithagents.db"))
+            .await
+            .unwrap()
+    } else {
+        Store::open_in_memory().await.unwrap()
+    };
     let bus = EventBus::new(bus_capacity);
     let paths = Paths {
         home: tmp.path().join("home"),
@@ -56,6 +85,21 @@ async fn fixture(harness: FakeHarness, bus_capacity: usize) -> Fx {
         paths.clone(),
         Duration::from_secs(3600),
     );
+    let probe = ScriptedProbe::default();
+    let clock = Arc::new(FixedClock::new(
+        "2026-11-28T15:04:05Z".parse().unwrap(),
+        chrono::FixedOffset::west_opt(5 * 3600).unwrap(),
+    ));
+    let limits = LimitsMonitor::new(
+        store.clone(),
+        bus.clone(),
+        paths.home.clone(),
+        Arc::new(probe.clone()),
+        clock.clone(),
+    );
+    if !setup.no_limits {
+        service.set_limits(limits.clone());
+    }
     let intents = IntentService::new(
         store.clone(),
         bus.clone(),
@@ -96,6 +140,9 @@ async fn fixture(harness: FakeHarness, bus_capacity: usize) -> Fx {
         tmp,
         state,
         harness,
+        probe,
+        limits,
+        clock,
         _sched: sched,
     }
 }
@@ -981,6 +1028,7 @@ async fn intent_routes_require_a_token() {
         (Method::POST, format!("/v1/intents/{id}/send")),
         (Method::GET, "/v1/settings/agent-defaults".to_owned()),
         (Method::PUT, "/v1/settings/agent-defaults".to_owned()),
+        (Method::GET, "/v1/limits".to_owned()),
     ] {
         let req = Request::builder()
             .method(method)
@@ -1523,6 +1571,168 @@ async fn a_stored_record_without_limits_reads_as_every_limit_off() {
             json!({ "queue_limit": queue_limit, "limits": limits_off() })
         );
     }
+}
+
+// ---------------------------------------------------------------- limits
+
+impl Fx {
+    /// Stores `limits` in the agent defaults, with no queue limit.
+    async fn set_limits(&self, limits: Value) {
+        let (status, body) = self
+            .call(
+                Method::PUT,
+                "/v1/settings/agent-defaults",
+                Some(json!({ "limits": limits })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    async fn agents(&self) -> Value {
+        let (status, body) = self.call(Method::GET, "/v1/agents", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    }
+}
+
+#[tokio::test]
+async fn limits_answer_what_the_monitor_knows() {
+    let fx = default_fx().await;
+    let (status, body) = fx.call(Method::GET, "/v1/limits", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["at"], "2026-11-28T15:04:05Z");
+    assert_eq!(
+        body["machine"],
+        json!({"cpu_percent": null, "memory": null,
+            "disks": [{"repo_id": null, "available_bytes": null, "total_bytes": null}]})
+    );
+    assert_eq!(
+        body["usage"]["day"],
+        json!({"from": "2026-11-28T05:00:00Z", "to": "2026-11-29T05:00:00Z",
+            "counted_tokens": 0, "input_tokens": 0, "output_tokens": 0, "cache_creation_tokens": 0,
+            "cache_read_tokens": 0, "cost_usd": null, "runs": 0})
+    );
+    assert_eq!(
+        (body["plan"].clone(), body["holds"].clone()),
+        (json!([]), json!([]))
+    );
+
+    fx.probe.set_cpu(Some(42.0));
+    fx.probe.set_memory(Some(MemoryReading {
+        available_bytes: 6_549_825_126,
+        total_bytes: 17_179_869_184,
+    }));
+    fx.probe.set_disk(
+        &fx.tmp.path().join("home"),
+        Some(DiskReading {
+            available_bytes: 128_849_018_880,
+            total_bytes: 494_384_795_648,
+        }),
+    );
+    fx.limits.sample_now().await;
+    fx.set_limits(json!({ "memory_min_free_gb": 8 })).await;
+    let (status, body) = fx.call(Method::GET, "/v1/limits", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["machine"],
+        json!({"cpu_percent": 42.0,
+            "memory": {"available_bytes": 6_549_825_126u64, "total_bytes": 17_179_869_184u64},
+            "disks": [{"repo_id": null, "available_bytes": 128_849_018_880u64,
+                "total_bytes": 494_384_795_648u64}]})
+    );
+    assert_eq!(
+        body["holds"],
+        json!([{"kind": "memory", "available_bytes": 6549825126u64, "min_free_gb": 8}])
+    );
+
+    // Each answer is built when it is asked for, from the last sample: the
+    // time moves on, and the machine's numbers wait for the next sample.
+    fx.probe.set_memory(Some(MemoryReading {
+        available_bytes: 16 * GIB,
+        total_bytes: 17_179_869_184,
+    }));
+    fx.clock.advance(chrono::TimeDelta::seconds(10));
+    let (status, later) = fx.call(Method::GET, "/v1/limits", None).await;
+    assert_eq!(status, StatusCode::OK, "{later}");
+    assert_eq!(later["at"], "2026-11-28T15:04:15Z");
+    assert_eq!(
+        (later["machine"].clone(), later["holds"].clone()),
+        (body["machine"].clone(), body["holds"].clone())
+    );
+}
+
+#[tokio::test]
+async fn limits_are_unavailable_where_no_monitor_is_connected() {
+    let setup = Setup {
+        no_limits: true,
+        ..Setup::default()
+    };
+    let fx = fixture_with(FakeHarness::scripted(vec![]), 1024, setup).await;
+    let (status, body) = fx.call(Method::GET, "/v1/limits", None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_error(&body, "limits_unavailable");
+    assert_eq!(body["message"], "this daemon does not measure limits");
+}
+
+#[tokio::test]
+async fn send_under_a_hold_queues_the_intent_with_no_start_error() {
+    let fx = default_fx().await;
+    let repo = fx.add_repo().await;
+    let intent = fx.complete_intent(&repo, "Faster builds", &[]).await;
+    let id = intent["id"].as_str().unwrap();
+    fx.probe.set_memory(Some(MemoryReading {
+        available_bytes: GIB,
+        total_bytes: 16 * GIB,
+    }));
+    fx.limits.sample_now().await;
+    fx.set_limits(json!({ "memory_min_free_gb": 8 })).await;
+
+    // A hold is not an error: the intent waits in the queue.
+    let (status, body) = fx
+        .call(Method::POST, &format!("/v1/intents/{id}/send"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "queued", "{body}");
+    assert_eq!(body.get("last_start_error"), Some(&Value::Null), "{body}");
+    assert_eq!(fx.agents().await, json!([]));
+    let (_, limits) = fx.call(Method::GET, "/v1/limits", None).await;
+    assert_eq!(limits["holds"][0]["kind"], "memory", "{limits}");
+}
+
+#[tokio::test]
+async fn with_a_limit_on_a_store_the_gate_cannot_read_is_a_500_and_nothing_starts() {
+    let setup = Setup {
+        file_db: true,
+        ..Setup::default()
+    };
+    let fx = fixture_with(FakeHarness::scripted(vec![]), 1024, setup).await;
+    let repo = fx.add_repo().await;
+    let intent = fx.complete_intent(&repo, "Faster builds", &[]).await;
+    let id = intent["id"].as_str().unwrap();
+    fx.set_limits(json!({ "tokens_per_day": 5_000_000 })).await;
+    let raw = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(fx.tmp.path().join("smithagents.db")),
+    )
+    .await
+    .unwrap();
+    sqlx::query("DROP TABLE plan_windows")
+        .execute(&raw)
+        .await
+        .unwrap();
+
+    let (status, body) = fx
+        .call(Method::POST, &format!("/v1/intents/{id}/send"), None)
+        .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_error(&body, "store_error");
+    let after = fx.get_intent(id).await;
+    assert_eq!(after["state"], "complete", "{after}");
+    assert_eq!(after["last_start_error"], Value::Null, "{after}");
+    assert_eq!(fx.agents().await, json!([]));
+
+    let (status, body) = fx.call(Method::GET, "/v1/limits", None).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_error(&body, "store_error");
 }
 
 #[tokio::test]

@@ -63,8 +63,8 @@
 2. **The probe's methods take `&self`, and the trait is `Send + Sync`** (the design wrote `&mut self` and `Send`). A disk read that hangs must not hold a lock the CPU and memory reads need, and a test keeps a handle on the `ScriptedProbe` it gave the monitor. `SysinfoProbe` keeps its `System` behind its own mutex. Cost if wrong: none outside `limits/`.
 3. **One connection point: `AgentService::set_limits`.** The intent service and the scheduler reach the monitor through the agent service they already hold, the route through `AppState.service`; no test that builds services by hand changes unless it wants limits. A router whose agent service has no monitor (only such tests) answers `GET /v1/limits` with 503 `limits_unavailable`; the daemon always connects one.
 4. **Recording goes through the monitor** (`record_turn`, `record_polish`, `record_plan`), stamped with its clock, so the rows of a test with a `FixedClock` fall in that clock's periods. Without a monitor nothing is recorded.
-5. **Tests move a `FixedClock` and call `sample_now`; they never pause tokio's clock around the monitor.** The store's SQLite connection runs on its own thread, so paused tokio time would jump past its queries. Sample times, spacing, periods and the 15-second rule all use the wall clock; tokio's clock only paces the sampler. The cadence is covered by a unit test of its counting rule (`Cadence`).
-6. **The daemon takes one sample before the scheduler's first pass**, so memory and disk floors are judged on readings at start. `SysinfoProbe::new` takes the starting point the first CPU reading needs; the design's "first CPU call is thrown away" lives there.
+5. **Tests move a `FixedClock` and call `sample_now`; they never pause tokio's clock around the monitor.** The store's SQLite connection runs on its own thread, so paused tokio time would jump past its queries. Sample times, spacing and periods all use the wall clock; tokio's clock only paces the sampler. The cadence is covered by a unit test of its counting rule (`Cadence`).
+6. **While some limit is on (or the limits cannot be read), the daemon takes one sample before the scheduler's first pass and waits for it** (`sample_at_start`), so memory and disk floors are judged on readings at start. With every limit off nothing is decided on the readings: the start waits for none, and the sampler takes the first at once in the background. `SysinfoProbe::new` takes the starting point the first CPU reading needs; the design's "first CPU call is thrown away" lives there.
 7. **CPU is "not available" when its latest sample is.** Otherwise it is the mean of the available samples of the last 60 seconds.
 8. **One row per plan window**, replaced by each newer reading; "removed when its reset time passes" is a filter on what the status shows. Equal `seen_at` times are ordered by when the row was written.
 9. **Every disk is listed** in the status (the home, then each repository in the store's order), its numbers `null` while its reading is not available; a period's `cost_usd` is `null` when none of its runs reported a cost.
@@ -1186,7 +1186,8 @@ Pure functions from readings, limits, usage, plan readings and times to holds. E
   // server::limits
   pub const SAMPLE_EVERY: Duration;          // 5 s
   impl LimitsMonitor {
-      /// Samples every SAMPLE_EVERY, the first one period from now, the disks when
+      /// Samples every SAMPLE_EVERY, the first one period from now (at once when the
+      /// monitor has taken no sample yet), the disks when
       /// `Cadence::disks_due`; missed ticks are skipped (`MissedTickBehavior::Skip`).
       /// A sample that panics is logged and the next one runs.
       pub fn spawn_sampler(&self) -> SamplerHandle;
@@ -1195,7 +1196,7 @@ Pure functions from readings, limits, usage, plan readings and times to holds. E
   pub struct SamplerHandle { .. }
   impl SamplerHandle { pub async fn shutdown(self); }
   ```
-- `smithagentsd::run`, in this order: the monitor over `SysinfoProbe::new()` and `SystemClock`; `service.set_limits(monitor.clone())`; one `monitor.sample_now()`; the intent service and `recover` as today; `Scheduler::start`; `monitor.set_kicker(scheduler.kicker())`; `monitor.spawn_sampler()`. The idle closure adds `monitor.waiting()`. After `serve`, the sampler is shut down before the scheduler.
+- `smithagentsd::run`, in this order: the monitor over `SysinfoProbe::new()` and `SystemClock`; `service.set_limits(monitor.clone())`; `monitor.sample_at_start()`, which takes one sample and waits for it only while some limit is on (or the limits cannot be read); the intent service and `recover` as today; `Scheduler::start`; `monitor.set_kicker(scheduler.kicker())`; `monitor.spawn_sampler()`. The idle closure adds `monitor.waiting()`. After `serve`, the sampler is shut down before the scheduler.
 
 - [ ] **Step 1: Write the failing test**
 

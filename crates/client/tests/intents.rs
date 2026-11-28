@@ -520,6 +520,17 @@ async fn agent_defaults_round_trip() {
     assert_eq!(fx.client.agent_defaults().await.unwrap(), set);
 }
 
+/// A real daemon reads the real machine: nothing here depends on its numbers.
+#[tokio::test]
+async fn limits_say_nothing_is_held_and_nothing_used_yet() {
+    let fx = start().await;
+    let s = fx.client.limits().await.unwrap();
+    assert!(s.holds.is_empty() && s.plan.is_empty(), "{s:?}");
+    assert_eq!((s.usage.day.runs, s.usage.week.runs), (0, 0));
+    assert!(s.usage.day.from <= s.at && s.at < s.usage.day.to, "{s:?}");
+    assert_eq!(s.machine.disks[0].repo_id, None);
+}
+
 #[tokio::test]
 async fn missing_intent_is_a_typed_error() {
     let fx = start().await;
