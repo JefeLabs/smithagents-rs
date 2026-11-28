@@ -179,6 +179,7 @@ fn an_unreadable_file_is_set_aside_and_the_list_starts_over() {
         let mut store = WorkspacesStore::new(home);
         let loaded = store.load();
         assert_eq!(loaded.notice.as_deref(), Some(LIST_SET_ASIDE_TEXT), "{text}");
+        assert!(!store.is_held(), "{text}");
         assert_eq!(
             fs::read_to_string(home.join(SET_ASIDE_FILE)).unwrap(),
             text
@@ -217,6 +218,7 @@ fn a_list_that_cannot_be_set_aside_is_never_written_over() {
         "{notice}"
     );
     assert_eq!(loaded.list, WorkspaceList::local_only());
+    assert!(store.is_held());
     assert!(store.save(&loaded.list).is_err());
     assert_eq!(
         fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap(),
@@ -350,6 +352,10 @@ fn local_keeps_every_path_the_app_used_before_there_were_several() {
     assert_eq!(
         options.layout.as_ref().unwrap().path(),
         home.join("app-layout.json")
+    );
+    assert_eq!(
+        options.layout.as_ref().unwrap().window_path(),
+        home.join("app-window.json")
     );
     assert_eq!(
         options.settings.as_ref().unwrap().path(),

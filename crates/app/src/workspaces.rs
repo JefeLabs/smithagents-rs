@@ -300,6 +300,12 @@ impl WorkspacesStore {
         self.app_home.join(WORKSPACES_FILE)
     }
 
+    /// The last [`WorkspacesStore::load`] could neither read the file nor
+    /// set it aside, so [`WorkspacesStore::save`] refuses.
+    pub fn is_held(&self) -> bool {
+        self.held
+    }
+
     /// Never fails. Missing file: local alone, no notice, nothing written. Unreadable: renamed
     /// to SET_ASIDE_FILE, local alone, notice LIST_SET_ASIDE_TEXT; when the rename fails, the
     /// file stays, the notice is "The list of Workspaces could not be read or set aside

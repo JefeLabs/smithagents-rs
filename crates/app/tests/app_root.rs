@@ -10,17 +10,23 @@ mod common;
 
 use std::cell::RefCell;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
+use common::feedback::{act, capture_now, FeedbackSetup};
+use common::feedback_submit::{outcome_with_issue, targets, FakeFeedback};
+use common::intents::{model_with, FakeIntents};
 use common::root::{engine_on, offline_shells, open_root, recording_engine, NoWindowHost};
 use common::ui::{agent, open_shell_options, FakeAppearance};
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{px, App, AppContext as _, Entity, TestAppContext, WindowHandle};
+use gpui_kit::{px, size, App, AppContext as _, ElementId, Entity, TestAppContext, WindowHandle};
 use serde_json::{json, Value};
 use smithagents_app::app_root::{AppRoot, AppRootOptions, ShellFactory};
+use smithagents_app::app_state::AppStateStore;
+use smithagents_app::feedback::draft::DraftStore;
 use smithagents_app::layout_store::{saved_left_pane, LayoutStore};
 use smithagents_app::link::LinkConfig;
 use smithagents_app::model::{Action, Connection, ShellModel};
@@ -29,17 +35,25 @@ use smithagents_app::shell_state::ShellState;
 use smithagents_app::tabs::SharedHost;
 use smithagents_app::view_models::LeftPaneMode;
 use smithagents_app::views::banner::BANNER_ID;
+use smithagents_app::views::feedback::{FEEDBACK_SUBMIT_ID, SUBMIT_CONFIRM_ID, SUBMIT_IDEA_ID};
+use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::status_bar::{STATUS_BAR_ID, STATUS_MESSAGE_ID};
 use smithagents_app::workspaces::{
-    WorkspaceId, LIST_SET_ASIDE_TEXT, SET_ASIDE_FILE, WORKSPACES_FILE,
+    workspace_folder, WorkspaceId, LIST_SET_ASIDE_TEXT, SET_ASIDE_FILE, WORKSPACES_FILE,
 };
 use smithagents_app::{shell_options, AppConfig};
 use smithagents_center_host::{CenterTabHost, HostCall, RecordingHost, TabId};
-use smithagents_core::agent::Agent;
+use smithagents_core::agent::{Agent, Repo, SourceControl};
+use smithagents_core::feedback::FeedbackSettings;
+use smithagents_core::ids::RepoId;
 use smithagents_theme::tokens::Appearance;
 
 /// Studio's id in the lists the tests write.
 const STUDIO: &str = "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11";
+
+fn studio() -> WorkspaceId {
+    WorkspaceId::parse(STUDIO).unwrap()
+}
 
 /// Writes `<home>/workspaces.json`: local, then Studio; `last_opened` as given.
 fn write_list(home: &Path, last_opened: Value) {
@@ -127,6 +141,118 @@ fn open(cx: &mut TestAppContext, home: &Path, agents: Vec<Agent>) -> Opened {
     );
     frame(cx, window);
     Opened { window, root, host }
+}
+
+/// For a test whose shells have links: a link's thread hands its first
+/// failure to the shell's task from outside the test's scheduler, at a time
+/// of its own, which GPUI would otherwise report as a test that is not
+/// deterministic.
+fn allow_link_threads(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+}
+
+/// Shells as the app builds them ([`shell_options`]) with a daemon that does
+/// not exist: each link fails to start it on its own thread, then waits an
+/// hour before it tries again.
+fn missing_daemon_shells(home: &Path) -> ShellFactory {
+    let app = AppConfig {
+        app_home: home.to_owned(),
+        daemon_bin: home.join("bin").join("smithagentsd"),
+        version: smithagents_core::VERSION.to_owned(),
+    };
+    Box::new(move |folder: &Path| {
+        let mut options = shell_options(&app, folder);
+        let link = options.link.as_mut().expect("a Workspace has a link");
+        // One failed start, then a long wait: the test never sees a retry.
+        link.backoff_min = Duration::from_secs(3600);
+        link.backoff_max = Duration::from_secs(3600);
+        options.system_appearance = Some(FakeAppearance::new(Appearance::Dark));
+        options
+    })
+}
+
+/// The list local (agent Mercury) and Studio (agent Venus), with local open,
+/// in a root over a recording engine with offline shells.
+struct TwoOpened {
+    window: WindowHandle<Root>,
+    root: Entity<AppRoot>,
+    host: Rc<RefCell<RecordingHost>>,
+    /// The folders the factory was asked for, in order.
+    folders: Rc<RefCell<Vec<PathBuf>>>,
+    mercury: Agent,
+    venus: Agent,
+}
+
+fn open_two(cx: &mut TestAppContext, home: &Path) -> TwoOpened {
+    write_list(home, Value::Null);
+    let (mercury, venus) = (agent("Mercury"), agent("Venus"));
+    let local = home.to_owned();
+    let (in_local, in_studio) = (mercury.clone(), venus.clone());
+    let (shells, folders) = offline_shells(home, move |folder| {
+        if folder == local {
+            vec![in_local.clone()]
+        } else {
+            vec![in_studio.clone()]
+        }
+    });
+    let (tab_host, host, _) = recording_engine();
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.to_owned(),
+            tab_host: Some(tab_host),
+            shells,
+        },
+    );
+    frame(cx, window);
+    TwoOpened {
+        window,
+        root,
+        host,
+        folders,
+        mercury,
+        venus,
+    }
+}
+
+/// Opens Workspace `id` in the root's window, then draws a frame.
+fn open_workspace(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    root: &Entity<AppRoot>,
+    id: &WorkspaceId,
+) {
+    cx.update_window(window.into(), |_, window, cx| {
+        root.update(cx, |root, cx| root.open_workspace(id, window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    frame(cx, window);
+}
+
+/// Each call in a few words: `open 1 Mercury`, `show 1`, `close 1`.
+fn kinds(calls: Vec<HostCall>) -> Vec<String> {
+    calls
+        .iter()
+        .map(|call| match call {
+            HostCall::Attach => "attach".to_owned(),
+            HostCall::Open { spec, .. } => format!("open {} {}", spec.id.0, spec.title),
+            HostCall::Close(id) => format!("close {}", id.0),
+            HostCall::Show(id) => format!("show {}", id.0),
+            HostCall::SetBounds(_) => "bounds".to_owned(),
+            HostCall::PushTheme(_) => "theme".to_owned(),
+            HostCall::OpenExternal(url) => format!("external {}", url.as_str()),
+            HostCall::Shutdown => "shutdown".to_owned(),
+        })
+        .collect()
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+}
+
+fn right_entry(cx: &mut TestAppContext, root: &Entity<AppRoot>) -> RailEntry {
+    shell_state(cx, root).read_with(cx, |state, _| state.right_entry())
 }
 
 #[gpui_kit::test]
@@ -299,34 +425,20 @@ fn shutting_a_shell_down_stops_its_link_and_does_it_once(cx: &mut TestAppContext
 
 #[gpui_kit::test]
 fn the_app_opens_the_workspace_it_had_open_last(cx: &mut TestAppContext) {
+    allow_link_threads(cx);
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_owned();
     write_list(&home, json!(STUDIO));
-    let app = AppConfig {
-        app_home: home.clone(),
-        // A daemon that does not exist: the link fails to start it.
-        daemon_bin: home.join("bin").join("smithagentsd"),
-        version: smithagents_core::VERSION.to_owned(),
-    };
-    let shells: ShellFactory = Box::new(move |folder: &Path| {
-        let mut options = shell_options(&app, folder);
-        let link = options.link.as_mut().expect("a Workspace has a link");
-        // One failed start, then a long wait: the test never sees a retry.
-        link.backoff_min = Duration::from_secs(3600);
-        link.backoff_max = Duration::from_secs(3600);
-        options.system_appearance = Some(FakeAppearance::new(Appearance::Dark));
-        options
-    });
     let (tab_host, _, _) = recording_engine();
     let (window, root) = open_root(
         cx,
         AppRootOptions {
             app_home: home.clone(),
             tab_host: Some(tab_host),
-            shells,
+            shells: missing_daemon_shells(&home),
         },
     );
-    assert_eq!(open_id(cx, &root), WorkspaceId::parse(STUDIO).unwrap());
+    assert_eq!(open_id(cx, &root), studio());
     let state = shell_state(cx, &root);
     assert_eq!(
         state.read_with(cx, |state, _| state.workspace_name().to_owned()),
@@ -469,4 +581,327 @@ fn a_list_that_cannot_be_set_aside_is_said_once_connected_and_kept(cx: &mut Test
         "{not json",
         "the owner's file stays where it was"
     );
+}
+
+#[gpui_kit::test]
+fn switching_closes_the_first_workspaces_tabs_and_never_reuses_an_id(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened {
+        window,
+        root,
+        host,
+        mercury,
+        venus,
+        ..
+    } = open_two(cx, dir.path());
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::OpenTab(mercury.id), cx)
+    });
+
+    open_workspace(cx, window, &root, &studio());
+    let state = shell_state(cx, &root);
+    state.update(cx, |state, cx| {
+        state.dispatch(Action::OpenTab(venus.id), cx)
+    });
+
+    let after_attach = || {
+        let calls = host.borrow().calls().to_vec();
+        assert_eq!(calls[0], HostCall::Attach, "attached once, by the root");
+        kinds(without_bounds(calls[1..].to_vec()))
+    };
+    assert_eq!(
+        after_attach(),
+        [
+            "open 1 Mercury",
+            "show 1",
+            "close 1",
+            "open 2 Venus",
+            "show 2"
+        ]
+    );
+    assert_eq!(shutdowns(&host), 0);
+
+    drop((state, root));
+    cx.quit();
+    // Venus's tab is the new shell's first, as Mercury's was the old one's:
+    // it closes as the engine's tab 2, and tab 1 hears nothing more.
+    assert_eq!(after_attach()[5..], ["close 2", "shutdown"]);
+    assert_eq!(shutdowns(&host), 1);
+    assert_eq!(host.borrow().calls().last(), Some(&HostCall::Shutdown));
+}
+
+#[gpui_kit::test]
+fn switching_drops_the_first_shell_and_stops_its_link(cx: &mut TestAppContext) {
+    allow_link_threads(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list(&home, Value::Null);
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells: missing_daemon_shells(&home),
+        },
+    );
+    frame(cx, window);
+    let first = root.read_with(cx, |root, cx| root.shell().read(cx).state().downgrade());
+    // The first link fails to start the missing daemon, then waits an hour
+    // before it tries again: the switch does not wait for that.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while first.upgrade().unwrap().read_with(cx, |state, _| {
+        state.link().expect("a link").last_failure().is_none()
+    }) {
+        assert!(Instant::now() < deadline, "the first link never failed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    open_workspace(cx, window, &root, &studio());
+
+    assert!(
+        first.upgrade().is_none(),
+        "the first shell's state, and its link, are gone"
+    );
+    assert_eq!(open_id(cx, &root), studio());
+    let new_state = shell_state(cx, &root);
+    assert_eq!(
+        new_state.read_with(cx, |state, _| state.workspace_name().to_owned()),
+        "Studio"
+    );
+    assert!(!new_state.read_with(cx, |state, _| state.link().unwrap().is_finished()));
+}
+
+#[gpui_kit::test]
+fn the_layout_is_saved_before_the_next_workspace_opens(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened { window, root, .. } = open_two(cx, dir.path());
+    // A change whose save is still debounced when the switch comes: only
+    // the root's shutdown of the shell, before the next one is built,
+    // writes it in time (the old shell's own release comes after).
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.set_left_pane_mode(LeftPaneMode::Compact, cx)
+    });
+
+    open_workspace(cx, window, &root, &studio());
+
+    let new_state = shell_state(cx, &root);
+    assert_eq!(
+        new_state.read_with(cx, |state, _| state.left_pane_mode()),
+        LeftPaneMode::Compact
+    );
+}
+
+#[gpui_kit::test]
+fn each_workspace_keeps_its_own_app_state(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let TwoOpened { window, root, .. } = open_two(cx, &home);
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.set_right_entry(RailEntry::Intents, cx)
+    });
+
+    open_workspace(cx, window, &root, &studio());
+    assert_eq!(right_entry(cx, &root), RailEntry::Settings);
+
+    open_workspace(cx, window, &root, &WorkspaceId::local());
+    assert_eq!(right_entry(cx, &root), RailEntry::Intents);
+    assert_eq!(
+        AppStateStore::new(&home).load().right_pane,
+        Some(RailEntry::Intents)
+    );
+    let studio_folder = workspace_folder(&home, &studio());
+    assert_eq!(AppStateStore::new(&studio_folder).load().right_pane, None);
+}
+
+/// A repository with git at `path`.
+fn git_repo(path: &str) -> Repo {
+    let at: DateTime<Utc> = "2026-11-20T09:00:00Z".parse().unwrap();
+    Repo {
+        id: RepoId::new(),
+        path: path.into(),
+        source_control: Some(SourceControl::Git {
+            default_branch: "main".into(),
+        }),
+        created_at: at,
+    }
+}
+
+/// Clicks the element `id` on a fresh frame, then draws the next one.
+fn click(cx: &mut TestAppContext, window: WindowHandle<Root>, id: impl Into<ElementId>) {
+    let id = id.into();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(id, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    frame(cx, window);
+}
+
+#[gpui_kit::test]
+fn a_feedback_upload_cut_off_by_a_switch_leaves_its_draft(cx: &mut TestAppContext) {
+    let setup = Rc::new(FeedbackSetup::new());
+    let home = setup.home.path().to_owned();
+    write_list(&home, Value::Null);
+    let alpha = git_repo("/work/alpha");
+    // Every shell sends its feedback to one fake, which answers a submit
+    // only when the test does.
+    let fake = Rc::new(FakeFeedback::default());
+    let (mut offline, _) = offline_shells(&home, |_| vec![]);
+    let (repo, commands, feedback_setup) = (alpha.clone(), fake.clone(), setup.clone());
+    let shells: ShellFactory = Box::new(move |folder: &Path| {
+        let mut model = model_with(vec![], vec![], vec![repo.clone()]);
+        model.apply(Action::FeedbackSettingsLoaded(FeedbackSettings {
+            meta_repo_id: Some(repo.id),
+        }));
+        let mut feedback = feedback_setup.options().feedback.expect("feedback options");
+        feedback.store = Some(DraftStore::new(folder));
+        ShellOptions {
+            model,
+            feedback: Some(feedback),
+            feedback_commands: Some(commands.clone()),
+            intent_commands: Some(Rc::new(FakeIntents::default())),
+            ..offline(folder)
+        }
+    });
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+        },
+    );
+    // Tall enough for the whole Submit screen.
+    cx.simulate_window_resize(window.into(), size(px(1200.), px(1400.)));
+    frame(cx, window);
+
+    // In local: one screenshot, then the Submit screen, "Fix the zoom", sent.
+    click(cx, window, RailEntry::Feedback.element_id());
+    let feedback = root.read_with(cx, |root, cx| root.shell().read(cx).feedback().clone());
+    capture_now(cx, window, &feedback, &setup);
+    act(cx, window, &feedback, |feedback, _, cx| {
+        feedback.finish_annotating(cx)
+    });
+    drop(feedback);
+    frame(cx, window);
+    fake.queue_targets(Ok(targets(&[(alpha.id, false, None)], true, false)));
+    click(cx, window, FEEDBACK_SUBMIT_ID);
+    click(cx, window, SUBMIT_IDEA_ID);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.input("Fix the zoom", cx)
+    })
+    .unwrap();
+    frame(cx, window);
+    click(cx, window, SUBMIT_CONFIRM_ID);
+    assert_eq!(fake.outcomes_waiting(), 1);
+    let sent = fake.submits()[0].0.submission_id;
+
+    open_workspace(cx, window, &root, &studio());
+    // A complete answer naming the issue made: had it reached local's
+    // Submit screen, the draft would be deleted.
+    fake.answer_outcome(Ok(outcome_with_issue(
+        sent,
+        alpha.id,
+        "https://github.com/octo/alpha/issues/1",
+    )));
+    cx.run_until_parked();
+    let draft = home.join("feedback").join("draft");
+    assert!(
+        draft.join("draft.json").is_file() && draft.join("submission.json").is_file(),
+        "an answer that reached no shell deleted nothing"
+    );
+
+    open_workspace(cx, window, &root, &WorkspaceId::local());
+    let feedback = root.read_with(cx, |root, cx| root.shell().read(cx).feedback().clone());
+    feedback.read_with(cx, |feedback, _| {
+        assert!(!feedback.submitting());
+        assert_eq!(feedback.draft().main_idea, "Fix the zoom");
+        assert_eq!(
+            feedback.pending().map(|pending| pending.submission_id),
+            Some(sent),
+            "Submit sends it again under the same id"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn opening_records_last_opened_and_the_open_one_rebuilds_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let TwoOpened {
+        window,
+        root,
+        folders,
+        ..
+    } = open_two(cx, &home);
+    let written = fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap();
+    let shell = root.read_with(cx, |root, _| root.shell().clone());
+
+    open_workspace(cx, window, &root, &WorkspaceId::local());
+    assert_eq!(root.read_with(cx, |root, _| root.shell().clone()), shell);
+    assert_eq!(folders.borrow().len(), 1);
+
+    // An id the list does not hold.
+    open_workspace(cx, window, &root, &WorkspaceId::random());
+    assert_eq!(root.read_with(cx, |root, _| root.shell().clone()), shell);
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    assert_eq!(folders.borrow().len(), 1);
+    assert_eq!(
+        fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap(),
+        written,
+        "nothing is written"
+    );
+
+    open_workspace(cx, window, &root, &studio());
+    assert_eq!(
+        *folders.borrow(),
+        vec![home.clone(), workspace_folder(&home, &studio())]
+    );
+    let json = read_json(&home.join(WORKSPACES_FILE));
+    assert_eq!(json["last_opened"], STUDIO);
+    assert_eq!(json["workspaces"].as_array().map(Vec::len), Some(2));
+}
+
+#[gpui_kit::test]
+fn a_list_that_cannot_be_saved_still_switches_and_says_so(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list(&home, Value::Null);
+    // Shells that start out connecting, as the app's do.
+    let (mut offline, _) = offline_shells(&home, |_| vec![]);
+    let shells: ShellFactory = Box::new(move |folder: &Path| ShellOptions {
+        model: ShellModel::new(),
+        ..offline(folder)
+    });
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+        },
+    );
+    // The list's file becomes a folder holding a file: no save can replace it.
+    let file = home.join(WORKSPACES_FILE);
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    fs::write(file.join("kept"), "").unwrap();
+
+    open_workspace(cx, window, &root, &studio());
+
+    assert_eq!(open_id(cx, &root), studio());
+    assert_eq!(status_text(cx, window), "Connecting to Studio…");
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::ConnectionChanged(Connection::Connected), cx)
+    });
+    let shown = status_text(cx, window);
+    assert!(
+        shown.starts_with("Could not save the list of Workspaces: "),
+        "{shown}"
+    );
+    assert!(file.join("kept").is_file());
 }
