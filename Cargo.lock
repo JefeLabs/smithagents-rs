@@ -7893,6 +7893,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "reqwest",
+ "roxmltree 0.21.2",
  "rustix 1.1.6",
  "semver",
  "serde_json",

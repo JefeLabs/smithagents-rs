@@ -67,6 +67,8 @@ fn loaded(manifest: Manifest, plugin: Arc<dyn Plugin>) -> LoadedPlugin {
         manifest,
         origin: Origin::Installed,
         runtime: Ok(runtime),
+        icons: Vec::new(),
+        notes: Vec::new(),
     }
 }
 
@@ -120,6 +122,8 @@ async fn fixture() -> Fx {
                     manifest: manifest("broken", ""),
                     origin: Origin::Installed,
                     runtime: Err("the entry file is not a component".into()),
+                    icons: Vec::new(),
+                    notes: Vec::new(),
                 },
             ]
         },

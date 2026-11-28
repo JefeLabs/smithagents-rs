@@ -44,7 +44,7 @@ use tokio::sync::{watch, Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use super::{settings, Origin};
+use super::{settings, LoadedIcon, Origin};
 use crate::events::EventBus;
 use crate::store::{ItemsQuery, PluginConfig, Store, StoreError, SyncState};
 
@@ -94,6 +94,11 @@ pub struct LoadedPlugin {
     pub manifest: Manifest,
     pub origin: Origin,
     pub runtime: Result<Arc<dyn PluginRuntime>, String>,
+    /// The icon files that loaded ([`Discovered::icons`](super::Discovered::icons)).
+    pub icons: Vec<LoadedIcon>,
+    /// What loaded but is not honoured, such as an icon file that was
+    /// refused ([`Discovered::notes`](super::Discovered::notes)).
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1011,6 +1016,7 @@ async fn prepare(
         manifest,
         origin,
         runtime,
+        ..
     } = plugin;
     let id = manifest.id.to_string();
     let (stored, unreadable_state) = match read_stored(store, &id, &manifest, origin, clock()).await

@@ -228,6 +228,8 @@ fn builtin(manifest: Manifest, runtime: Arc<dyn PluginRuntime>) -> LoadedPlugin 
         manifest,
         origin: Origin::Builtin,
         runtime: Ok(runtime),
+        icons: Vec::new(),
+        notes: Vec::new(),
     }
 }
 
@@ -1172,6 +1174,8 @@ async fn a_plugin_that_failed_to_load_is_listed_and_never_runs() {
             manifest: manifest("broken", &[("items", 60)], ""),
             origin: Origin::Installed,
             runtime: Err("cannot load:\nbad module".into()),
+            icons: Vec::new(),
+            notes: Vec::new(),
         }])
         .await;
     m.set_enabled("broken", true).await.unwrap();

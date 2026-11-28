@@ -8,6 +8,7 @@
 mod commands;
 mod dylib;
 mod http;
+mod icon;
 mod linked;
 mod runtime;
 mod secrets;
@@ -20,6 +21,7 @@ pub use commands::{
 };
 pub use dylib::{builtin_plugins_dir, DylibRuntime};
 pub use http::HttpPolicy;
+pub use icon::{check_svg, icon_version, IconError, MAX_ICON_BYTES};
 pub use linked::LinkedRuntime;
 pub use runtime::{CallError, LoadError, PluginRuntime};
 pub use secrets::{

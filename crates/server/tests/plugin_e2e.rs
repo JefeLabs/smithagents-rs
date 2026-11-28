@@ -614,6 +614,8 @@ async fn github() -> Github {
             manifest,
             origin: Origin::Builtin,
             runtime: Ok(runtime),
+            icons: Vec::new(),
+            notes: Vec::new(),
         }],
         cfg,
     )

@@ -1,6 +1,6 @@
 //! Packs SmithAgents plugins: builds each plugin crate and writes
-//! `<out>/<id>/plugin.toml` beside the entry file, the layout the daemon
-//! discovers.
+//! `<out>/<id>/plugin.toml` beside the entry file and the icon files the
+//! manifest names, the layout the daemon discovers.
 //!
 //! Builds run `$CARGO` (else `cargo`) with `--target-dir target/plugin-pack`,
 //! apart from the workspace's own target directory, so a test that packs the
@@ -55,6 +55,9 @@ const LIBRARY_MODE: u32 = 0o755;
 struct Spec {
     id: &'static str,
     name: &'static str,
+    /// The plugin's crate directory, from the workspace root: the icon files
+    /// its manifest names are copied from here.
+    dir: &'static str,
     /// The Cargo package that builds the entry file.
     package: &'static str,
     /// The package's library name: the entry file is `<lib>.wasm` for
@@ -174,6 +177,7 @@ const PLUGINS: &[Spec] = &[
     Spec {
         id: "fixture-dylib",
         name: "Fixture (native)",
+        dir: "plugins/fixture-dylib",
         package: "smithagents-plugin-fixture-dylib",
         lib: "smithagents_plugin_fixture_dylib",
         host: HostMode::Dylib,
@@ -183,6 +187,7 @@ const PLUGINS: &[Spec] = &[
     Spec {
         id: "fixture-wasm",
         name: "Fixture (WebAssembly)",
+        dir: "plugins/fixture-wasm",
         package: "smithagents-plugin-fixture-wasm",
         lib: "smithagents_plugin_fixture_wasm",
         host: HostMode::Wasm,
@@ -192,6 +197,7 @@ const PLUGINS: &[Spec] = &[
     Spec {
         id: "fixture-wasm-fs",
         name: "Fixture that reads files (WebAssembly)",
+        dir: "plugins/fixture-wasm-fs",
         package: "smithagents-plugin-fixture-wasm-fs",
         lib: "smithagents_plugin_fixture_wasm_fs",
         host: HostMode::Wasm,
@@ -201,6 +207,7 @@ const PLUGINS: &[Spec] = &[
     Spec {
         id: "github",
         name: "GitHub",
+        dir: "plugins/github",
         package: "smithagents-plugin-github-dylib",
         lib: "smithagents_plugin_github_dylib",
         host: HostMode::Dylib,
@@ -288,6 +295,7 @@ pub fn pack(opts: &PackOptions) -> Result<Packed, PackError> {
         keep_others_from_writing(&dir).map_err(io_at(&dir))?;
         let bytes = fs::read(&artifact).map_err(io_at(&artifact))?;
         write_atomic(&dir.join(&entry), &bytes, mode)?;
+        copy_icons(&parsed, &root.join(spec.dir), &dir, mode)?;
         write_atomic(&dir.join("plugin.toml"), manifest.as_bytes(), FILE_MODE)?;
         ids.push(spec.id.to_string());
     }
@@ -482,6 +490,27 @@ fn copy_tree(from: &Path, to: &Path) -> Result<(), PackError> {
     Ok(())
 }
 
+/// Copies every icon file `manifest` names from the plugin's crate directory
+/// `from` into its packed folder `to`, at the same relative path, with
+/// `mode`. A folder made on the way is kept from others' writing, as
+/// discovery requires. A named file that does not exist fails the pack.
+fn copy_icons(manifest: &Manifest, from: &Path, to: &Path, mode: u32) -> Result<(), PackError> {
+    for (_, file) in manifest.icon_files() {
+        let source = from.join(file);
+        let bytes = fs::read(&source).map_err(io_at(&source))?;
+        let mut folder = to.to_path_buf();
+        if let Some((folders, _)) = file.rsplit_once('/') {
+            for part in folders.split('/') {
+                folder.push(part);
+                fs::create_dir_all(&folder).map_err(io_at(&folder))?;
+                keep_others_from_writing(&folder).map_err(io_at(&folder))?;
+            }
+        }
+        write_atomic(&to.join(file), &bytes, mode)?;
+    }
+    Ok(())
+}
+
 fn copy_file(from: &Path, to: &Path) -> Result<(), PackError> {
     let bytes = fs::read(from).map_err(io_at(from))?;
     write_atomic(to, &bytes, FILE_MODE)
@@ -566,6 +595,104 @@ mod entry_tests {
             with_entry(text, "new.so"),
             "id = \"x\"\nentry = \"new.so\"\nhosts = []\n[[settings]]\nentry = \"kept\"\n"
         );
+    }
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+
+    const PLAIN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0h1v1z"/></svg>"#;
+
+    /// A plugin's manifest whose own icon is `plugin`, with one tool whose
+    /// icon is `tool`.
+    fn manifest(plugin: &str, tool: &str) -> Manifest {
+        Manifest::parse(&format!(
+            r#"id = "iconic"
+name = "Iconic"
+version = "0.1.0"
+contract = 1
+host = "wasm"
+entry = "iconic.wasm"
+icon = {{ file = "{plugin}" }}
+
+[[resources]]
+kind = "items"
+label = "Items"
+interval_secs = 60
+
+[[tools]]
+id = "items"
+label = "Items"
+resource = "items"
+icon = {{ file = "{tool}" }}
+"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn icon_files_are_packed_beside_the_entry_with_its_mode() {
+        let source = tempfile::tempdir().unwrap();
+        let packed = tempfile::tempdir().unwrap();
+        fs::create_dir_all(source.path().join("icons/tools")).unwrap();
+        fs::write(source.path().join("icons/plugin.svg"), PLAIN).unwrap();
+        fs::write(source.path().join("icons/tools/items.svg"), b"<svg/>").unwrap();
+        // A folder others can write, left by an earlier, laxer run.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let icons = packed.path().join("icons");
+            fs::create_dir(&icons).unwrap();
+            fs::set_permissions(&icons, fs::Permissions::from_mode(0o777)).unwrap();
+        }
+
+        let m = manifest("icons/plugin.svg", "icons/tools/items.svg");
+        copy_icons(&m, source.path(), packed.path(), LIBRARY_MODE).unwrap();
+
+        assert_eq!(
+            fs::read(packed.path().join("icons/plugin.svg")).unwrap(),
+            PLAIN.as_bytes()
+        );
+        assert_eq!(
+            fs::read(packed.path().join("icons/tools/items.svg")).unwrap(),
+            b"<svg/>"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &str| {
+                fs::metadata(packed.path().join(p))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777
+            };
+            assert_eq!(mode("icons/plugin.svg"), LIBRARY_MODE);
+            assert_eq!(mode("icons/tools/items.svg"), LIBRARY_MODE);
+            // As for the plugin's folder: nobody else may write the icons'.
+            assert_eq!(mode("icons"), 0o755);
+            assert_eq!(mode("icons/tools") & 0o022, 0);
+        }
+    }
+
+    #[test]
+    fn a_named_icon_file_that_does_not_exist_fails_the_pack() {
+        let source = tempfile::tempdir().unwrap();
+        let packed = tempfile::tempdir().unwrap();
+        fs::create_dir_all(source.path().join("icons")).unwrap();
+        fs::write(source.path().join("icons/plugin.svg"), PLAIN).unwrap();
+
+        let m = manifest("icons/plugin.svg", "icons/missing.svg");
+        let err = copy_icons(&m, source.path(), packed.path(), FILE_MODE).unwrap_err();
+
+        match err {
+            PackError::Io { path, source: e } => {
+                assert_eq!(path, source.path().join("icons/missing.svg"));
+                assert_eq!(e.kind(), io::ErrorKind::NotFound);
+            }
+            other => panic!("{other}"),
+        }
     }
 }
 

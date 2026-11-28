@@ -43,6 +43,8 @@ tower-http = { version = "0.7.1", features = ["cors"] }
 tower = "0.5.3"
 http-body-util = "0.1.5"
 regex = "1.13.2"
+# Already in the lock through GPUI's SVG stack; checks plugin icon files.
+roxmltree = "0.21"
 ignore = "0.4.35"
 # Native UI: gpui-kit re-exports GPUI (the `gpui-pre` snapshot it pins with `=`)
 # plus gpui-component. Releases break APIs weekly: pin exactly, upgrade on purpose.

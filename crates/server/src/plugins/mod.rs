@@ -6,7 +6,9 @@ mod embedded;
 mod manager;
 mod settings;
 
-pub use discovery::{builtin_plugins_dir, discover, load_runtime, Discovered, Origin, Rejected};
+pub use discovery::{
+    builtin_plugins_dir, discover, load_runtime, Discovered, LoadedIcon, Origin, Rejected,
+};
 pub use embedded::{embedded_first, embedded_plugins, FEEDBACK_PLUGIN_ID};
 #[cfg(feature = "test-util")]
 pub use manager::WallClock;

@@ -324,6 +324,8 @@ async fn start_plugins(
             manifest: d.manifest().clone(),
             origin: d.origin(),
             runtime,
+            icons: d.icons().to_vec(),
+            notes: d.notes().to_vec(),
         });
     }
     let plugins = embedded_first(discovered);

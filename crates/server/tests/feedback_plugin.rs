@@ -216,6 +216,8 @@ fn plugin(manifest: Manifest, origin: Origin, runtime: Arc<Quiet>) -> LoadedPlug
         manifest,
         origin,
         runtime: Ok(runtime),
+        icons: Vec::new(),
+        notes: Vec::new(),
     }
 }
 

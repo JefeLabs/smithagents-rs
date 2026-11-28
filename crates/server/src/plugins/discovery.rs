@@ -11,6 +11,10 @@
 //! `plugin.toml`, the entry file, and for built-in plugins also the built-in
 //! root and the directories a symlinked entry passes through) must be owned
 //! by the current user or root and not writable by group or others.
+//!
+//! Icon files are read as well, through the plugin directory only, and
+//! checked to hold plain shapes. One that fails is left out with a note; it
+//! never rejects the plugin.
 
 use std::fs;
 use std::io::Read;
@@ -19,10 +23,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use smithagents_plugin_host::{
-    DylibRuntime, LoadError, PluginRuntime, WasmEngine, WasmLimits, WasmRuntime,
+    check_svg, icon_version, DylibRuntime, IconError, LoadError, PluginRuntime, WasmEngine,
+    WasmLimits, WasmRuntime, MAX_ICON_BYTES,
 };
 use smithagents_plugin_protocol::{HostMode, Manifest, ManifestError};
 
+use super::clean_message;
 use super::embedded::embedded_ids;
 
 /// The longest a single call into a loaded plugin may take.
@@ -55,6 +61,18 @@ fn file_id(meta: &fs::Metadata) -> FileId {
     }
 }
 
+/// An icon file of a plugin, read and checked when the plugin was
+/// discovered.
+#[derive(Debug, Clone)]
+pub struct LoadedIcon {
+    /// The tool whose icon it is, or `None` for the plugin's own.
+    pub tool: Option<String>,
+    /// The file's bytes, plain shapes only.
+    pub bytes: Arc<[u8]>,
+    /// Changes when the bytes do.
+    pub version: String,
+}
+
 /// A plugin that passed discovery. Only [`discover`] makes one, so `origin`
 /// cannot be forged.
 #[derive(Debug, Clone)]
@@ -66,6 +84,8 @@ pub struct Discovered {
     entry_path: PathBuf,
     entry_id: FileId,
     dir_id: FileId,
+    icons: Vec<LoadedIcon>,
+    notes: Vec<String>,
 }
 
 impl Discovered {
@@ -85,6 +105,17 @@ impl Discovered {
     /// `load_runtime` loads.
     pub fn entry_path(&self) -> &Path {
         &self.entry_path
+    }
+
+    /// The icon files that loaded, in the order the manifest names them.
+    pub fn icons(&self) -> &[LoadedIcon] {
+        &self.icons
+    }
+
+    /// What loaded but is not honoured: each icon file that was refused, and
+    /// why. Plain sentences that quote nothing from a file.
+    pub fn notes(&self) -> &[String] {
+        &self.notes
     }
 
     pub fn into_manifest(self) -> Manifest {
@@ -282,6 +313,7 @@ fn check_dir(
         _ => {}
     }
     let (entry_path, entry_id) = check_entry(dir, &manifest, origin)?;
+    let (icons, notes) = load_icons(dir, &manifest);
     Ok(Discovered {
         manifest,
         dir: dir.to_path_buf(),
@@ -289,6 +321,8 @@ fn check_dir(
         entry_path,
         entry_id,
         dir_id: file_id(meta),
+        icons,
+        notes,
     })
 }
 
@@ -385,6 +419,119 @@ fn check_entry(
         }
     }
     Ok((real_entry, file_id(&meta)))
+}
+
+/// Reads and checks every icon file the manifest names. One that fails is
+/// left out, and a note says why.
+fn load_icons(dir: &Path, manifest: &Manifest) -> (Vec<LoadedIcon>, Vec<String>) {
+    let mut icons = Vec::new();
+    let mut notes = Vec::new();
+    for (tool, path) in manifest.icon_files() {
+        let checked = read_icon(dir, path)
+            .and_then(|bytes| check_svg(&bytes).map(|()| bytes).map_err(|e| e.to_string()));
+        match checked {
+            Ok(bytes) => icons.push(LoadedIcon {
+                tool: tool.map(str::to_string),
+                version: icon_version(&bytes),
+                bytes: bytes.into(),
+            }),
+            Err(reason) => notes.push(icon_note(tool, &reason)),
+        }
+    }
+    (icons, notes)
+}
+
+/// The note for an icon file that is not loaded: whose icon it is and why.
+pub(super) fn icon_note(tool: Option<&str>, reason: &str) -> String {
+    let whose = tool.unwrap_or("the plugin");
+    clean_message(&format!("icon for {whose}: {reason}"))
+}
+
+/// Reads the icon file at `path`, relative to the plugin directory `dir`,
+/// if it is a regular file that passes [`trust`] and holds at most
+/// [`MAX_ICON_BYTES`]. Reads no more than that and one byte.
+fn read_icon(dir: &Path, path: &str) -> Result<Vec<u8>, String> {
+    let file = open_inside(dir, path)?;
+    let unreadable = || "the file cannot be read".to_string();
+    let meta = file.metadata().map_err(|_| unreadable())?;
+    if !meta.is_file() {
+        return Err("the file is not a regular file".into());
+    }
+    trust(&meta, "the file")?;
+    let too_large = || IconError::TooLarge.to_string();
+    if meta.len() > MAX_ICON_BYTES as u64 {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    // The file may have grown since the check: read one byte past the limit.
+    (&file)
+        .take(MAX_ICON_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| unreadable())?;
+    if bytes.len() > MAX_ICON_BYTES {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
+/// Opens `path`, a relative path of plain names, inside `dir`: each part is
+/// opened from the directory before it without following a symbolic link,
+/// so the file opened is inside `dir` whatever changes on disk meanwhile.
+#[cfg(unix)]
+fn open_inside(dir: &Path, path: &str) -> Result<fs::File, String> {
+    use rustix::fs::{open, openat, Mode, OFlags};
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut at = open(dir, flags | OFlags::DIRECTORY, Mode::empty())
+        .map_err(|_| "the plugin directory cannot be read".to_string())?;
+    let mut walked = dir.to_path_buf();
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        walked.push(part);
+        let last = parts.peek().is_none();
+        // Not blocking on a pipe in place of the file.
+        let flags = flags
+            | if last {
+                OFlags::NONBLOCK
+            } else {
+                OFlags::DIRECTORY
+            };
+        at = openat(&at, part, flags, Mode::empty()).map_err(|_| not_opened(&walked, last))?;
+    }
+    Ok(fs::File::from(at))
+}
+
+/// [`open_inside`] where a part cannot be opened from the one before it:
+/// each part is looked at first, and a symbolic link is refused.
+#[cfg(not(unix))]
+fn open_inside(dir: &Path, path: &str) -> Result<fs::File, String> {
+    let mut walked = dir.to_path_buf();
+    let mut parts = path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        walked.push(part);
+        let last = parts.peek().is_none();
+        match fs::symlink_metadata(&walked) {
+            Ok(meta) if !meta.file_type().is_symlink() && (last || meta.is_dir()) => {}
+            _ => return Err(not_opened(&walked, last)),
+        }
+    }
+    fs::File::open(&walked).map_err(|_| not_opened(&walked, true))
+}
+
+/// Why the part of an icon's path that ends at `walked` could not be
+/// opened, from what is there now. `last` is whether it is the file itself.
+fn not_opened(walked: &Path, last: bool) -> String {
+    match fs::symlink_metadata(walked) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            if last {
+                "it is a symbolic link".into()
+            } else {
+                "a directory on its path is a symbolic link".into()
+            }
+        }
+        Ok(meta) if !last && !meta.is_dir() => "the file does not exist".into(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "the file does not exist".into(),
+        _ => "the file cannot be read".into(),
+    }
 }
 
 /// Why a file may not be trusted with code, if it may not.
