@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use smithagents_plugin_loader::LoadedPlugin;
-use smithagents_plugin_protocol::dylib::{BoxedDylibHost, DylibHost};
+use smithagents_plugin_protocol::dylib::{boxed_host, DylibHost};
 use smithagents_plugin_protocol::{
     HostCall, HostMode, HostReply, PluginCall, PluginReply, SyncPage, SyncRequest,
 };
@@ -53,10 +53,9 @@ impl DylibRuntime {
     /// the loader opens nothing from anywhere else, whoever asks.
     pub fn load(path: &Path, call_timeout: Duration) -> Result<DylibRuntime, LoadError> {
         let calls = Arc::new(LiveCalls::default());
-        let host: BoxedDylibHost = stabby::boxed::Box::new(HostSide {
+        let host = boxed_host(HostSide {
             calls: Arc::clone(&calls),
-        })
-        .into();
+        });
         let plugin = smithagents_plugin_loader::load(path, host).map_err(|e| LoadError::Dylib {
             message: e.to_string(),
         })?;
