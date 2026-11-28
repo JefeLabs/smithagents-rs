@@ -29,15 +29,16 @@ const UPDATED_AT: &str = "updated_at";
 /// minutes, hours, days or weeks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Span {
-    pub secs: u32,
+    /// A `u64`: the longest span, `9999w`, is more seconds than a `u32`
+    /// holds.
+    pub secs: u64,
 }
 
 impl Span {
-    /// `None` for text not of that form, and for a span of weeks whose
-    /// seconds do not fit in a `u32` (more than `7101w`).
+    /// `None` for text not of that form.
     pub fn parse(text: &str) -> Option<Span> {
         let (unit, digits) = text.as_bytes().split_last()?;
-        let unit_secs: u32 = match unit {
+        let unit_secs: u64 = match unit {
             b'm' => 60,
             b'h' => 3_600,
             b'd' => 86_400,
@@ -50,10 +51,13 @@ impl Span {
         {
             return None;
         }
+        // At most 9999 of at most 604 800 seconds: no overflow.
         let count = digits
             .iter()
-            .fold(0u32, |n, d| n * 10 + u32::from(d - b'0'));
-        count.checked_mul(unit_secs).map(|secs| Span { secs })
+            .fold(0u64, |n, d| n * 10 + u64::from(d - b'0'));
+        Some(Span {
+            secs: count * unit_secs,
+        })
     }
 }
 
@@ -126,8 +130,9 @@ impl Filter {
     }
 
     /// The same text for the same filter, whatever order its keys came in:
-    /// compact JSON with the field keys in order, times in UTC and spans in
-    /// seconds. It identifies a filter; it is not meant to be parsed back.
+    /// compact JSON with the field keys in order, times in UTC, spans in
+    /// seconds, and the values of each `AnyOf` sorted and listed once. It
+    /// identifies a filter; it is not meant to be parsed back.
     pub fn canonical(&self) -> String {
         let object: Map<String, Value> = self
             .conditions
@@ -273,7 +278,9 @@ fn condition(key: &str, ty: FieldType, value: &Value) -> Result<Condition, Filte
             };
             let span =
                 |text: &str| Span::parse(text).ok_or_else(|| FilterError::BadSpan(key.to_owned()));
-            for (name, bound) in object {
+            // In key order, as in `Filter::parse`, so that two bad members
+            // give the same error however they were written.
+            for (name, bound) in object.iter().collect::<BTreeMap<_, _>>() {
                 // A TOML date literal reaches here as an object, not a string.
                 let text = bound.as_str().ok_or_else(wrong)?;
                 match name.as_str() {
@@ -304,11 +311,12 @@ fn condition(key: &str, ty: FieldType, value: &Value) -> Result<Condition, Filte
     }
 }
 
-/// `condition` in the grammar's own form, except that times are in UTC and
-/// spans are seconds, so that equal conditions always give equal text. The
-/// members of an object are listed in alphabetical order: a JSON object keeps
-/// the order it is built in or sorts its keys, depending on how the crate
-/// was built, and either way this gives the same text.
+/// `condition` in the grammar's own form, except that times are in UTC,
+/// spans are seconds, and the values of an `AnyOf` are sorted and listed
+/// once, so that conditions that select the same items give the same text.
+/// The members of an object are listed in alphabetical order: a JSON object
+/// keeps the order it is built in or sorts its keys, depending on how the
+/// crate was built, and either way this gives the same text.
 fn canonical_condition(condition: &Condition) -> Value {
     let object = |members: Vec<(&str, Option<Value>)>| {
         Value::Object(
@@ -323,7 +331,12 @@ fn canonical_condition(condition: &Condition) -> Value {
     };
     let span = |s: &Option<Span>| s.map(|s| Value::from(s.secs));
     match condition {
-        Condition::AnyOf(values) => Value::from(values.clone()),
+        Condition::AnyOf(values) => {
+            let mut values: Vec<&str> = values.iter().map(String::as_str).collect();
+            values.sort_unstable();
+            values.dedup();
+            Value::from(values)
+        }
         Condition::Is(b) => Value::Bool(*b),
         Condition::Contains(text) => object(vec![("contains", Some(Value::from(text.clone())))]),
         Condition::Range { min, max } => object(vec![

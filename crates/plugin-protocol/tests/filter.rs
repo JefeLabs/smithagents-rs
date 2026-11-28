@@ -399,6 +399,56 @@ fn the_same_filter_is_refused_the_same_way_whatever_its_key_order() {
 }
 
 #[test]
+fn a_time_with_two_bad_members_is_refused_the_same_way_whatever_their_order() {
+    let r = typed_resource();
+    let e = |v| Filter::parse(&v, &r).unwrap_err();
+    // `after` comes first in key order, whichever is written first.
+    let bad_time = FilterError::BadTime("created_at".into());
+    assert_eq!(
+        e(json!({"created_at": {"older_than": "3 days", "after": "yesterday"}})),
+        bad_time
+    );
+    assert_eq!(
+        e(json!({"created_at": {"after": "yesterday", "older_than": "3 days"}})),
+        bad_time
+    );
+    assert_eq!(
+        e(json!({"created_at": {"since": "3d", "after": "x"}})),
+        bad_time
+    );
+    assert_eq!(
+        e(json!({"created_at": {"after": "x", "since": "3d"}})),
+        bad_time
+    );
+}
+
+#[test]
+fn canonical_text_ignores_the_order_and_repeats_of_values() {
+    let r = typed_resource();
+    let parse = |v| Filter::parse(&v, &r).unwrap();
+    let c = |v| parse(v).canonical();
+    assert_eq!(
+        c(json!({"status": ["open", "draft"]})),
+        c(json!({"status": ["draft", "open"]}))
+    );
+    assert_eq!(
+        c(json!({"labels": ["bug", "ui", "bug"]})),
+        c(json!({"labels": ["ui", "bug"]}))
+    );
+    assert_eq!(
+        c(json!({"status": ["open", "open"]})),
+        r#"{"status":["open"]}"#
+    );
+    // The condition itself keeps what the caller wrote.
+    let f = parse(json!({"labels": ["ui", "bug", "ui"]}));
+    let (_, labels) = f.conditions().next().unwrap();
+    assert_eq!(
+        labels,
+        &Condition::AnyOf(vec!["ui".into(), "bug".into(), "ui".into()])
+    );
+}
+
+#[test]
 fn spans() {
     assert_eq!(Span::parse("90m"), Some(Span { secs: 5400 }));
     assert_eq!(Span::parse("2w"), Some(Span { secs: 1_209_600 }));
@@ -412,14 +462,25 @@ fn spans() {
 }
 
 #[test]
-fn a_span_of_weeks_that_does_not_fit_in_seconds_is_refused() {
-    // 7101 weeks fits in a u32 of seconds; 7102 do not.
+fn the_longest_span_of_each_unit_parses() {
+    assert_eq!(Span::parse("9999m"), Some(Span { secs: 599_940 }));
+    assert_eq!(Span::parse("9999h"), Some(Span { secs: 35_996_400 }));
+    assert_eq!(Span::parse("9999d"), Some(Span { secs: 863_913_600 }));
+    // More seconds than a u32 holds.
     assert_eq!(
-        Span::parse("7101w"),
+        Span::parse("9999w"),
         Some(Span {
-            secs: 7101 * 604_800
+            secs: 6_047_395_200
         })
     );
-    assert_eq!(Span::parse("7102w"), None);
-    assert_eq!(Span::parse("9999w"), None);
+}
+
+#[test]
+fn canonical_text_writes_any_span_in_seconds() {
+    let f = Filter::parse(
+        &json!({"updated_at": {"older_than": "9999w"}}),
+        &typed_resource(),
+    )
+    .unwrap();
+    assert_eq!(f.canonical(), r#"{"updated_at":{"older_than":6047395200}}"#);
 }
