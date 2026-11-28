@@ -1497,6 +1497,7 @@ async fn new_settings_repair_an_unreadable_plugin_and_keep_its_items() {
             Utc::now(),
             Some("l0"),
             true,
+            &manifest("mended", &[("items", 60)], ""),
         )
         .await
         .unwrap();

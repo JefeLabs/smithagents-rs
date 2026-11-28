@@ -1,14 +1,224 @@
 //! Plugin configuration, sync state and resource items in the store.
 
+use std::ops::Deref;
+use std::path::PathBuf;
+
 use chrono::{DateTime, Utc};
 use serde_json::json;
-use smithagents_plugin_protocol::{Item, SyncPage};
+use smithagents_plugin_protocol::{Item, Manifest, SyncPage};
 use smithagents_server::store::{PluginConfig, Store, StoreError, SyncState};
-use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use sqlx::{ConnectOptions, Connection};
 
 fn time(s: &str) -> DateTime<Utc> {
     s.parse().unwrap()
+}
+
+/// The typed test fixture: `branch` and `issue` have `repository` as their
+/// parent, and `home` and `plain` are the fields of `issue` that are not
+/// indexed.
+fn typed_manifest() -> Manifest {
+    Manifest::parse(include_str!(
+        "../../plugin-protocol/tests/fixtures/typed.toml"
+    ))
+    .unwrap()
+}
+
+/// What every manifest of this file but the typed one says before its
+/// resources, after its id.
+const HEAD: &str = "name = \"Test\"\nversion = \"0.1.0\"\ncontract = 1\nhost = \"in-process\"\n";
+
+/// A plugin whose `issue` declares no fields.
+fn untyped_manifest() -> Manifest {
+    Manifest::parse(&format!(
+        "id = \"untyped\"\n{HEAD}\n[[resources]]\nkind = \"issue\"\nlabel = \"Issues\"\n\
+         interval_secs = 60\n"
+    ))
+    .unwrap()
+}
+
+/// `org`, then `repository` with an `org` parent, then `branch` with a
+/// `repository` parent.
+fn three_level_manifest() -> Manifest {
+    let mut toml = format!("id = \"levels\"\n{HEAD}");
+    for (kind, parent) in [
+        ("org", None),
+        ("repository", Some("org")),
+        ("branch", Some("repository")),
+    ] {
+        toml.push_str(&format!(
+            "\n[[resources]]\nkind = \"{kind}\"\nlabel = \"{kind}\"\ninterval_secs = 60\n"
+        ));
+        if let Some(parent) = parent {
+            toml.push_str(&format!(
+                "\n[[resources.fields]]\nkey = \"{parent}\"\nlabel = \"{parent}\"\n\
+                 type = \"ref\"\nto = \"{parent}\"\nparent = true\n"
+            ));
+        }
+    }
+    Manifest::parse(&toml).unwrap()
+}
+
+/// A store in a file, so that a test can read its tables through a
+/// connection of its own.
+struct FileStore {
+    _dir: tempfile::TempDir,
+    db: PathBuf,
+    store: Store,
+}
+
+impl Deref for FileStore {
+    type Target = Store;
+
+    fn deref(&self) -> &Store {
+        &self.store
+    }
+}
+
+impl FileStore {
+    async fn connect(&self) -> SqliteConnection {
+        SqliteConnectOptions::new()
+            .filename(&self.db)
+            .connect()
+            .await
+            .unwrap()
+    }
+}
+
+async fn file_store() -> FileStore {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("s.db");
+    let store = Store::open(&db).await.unwrap();
+    FileStore {
+        _dir: dir,
+        db,
+        store,
+    }
+}
+
+async fn store_and_typed_manifest() -> (FileStore, Manifest) {
+    (file_store().await, typed_manifest())
+}
+
+async fn store_and_untyped_manifest() -> (FileStore, Manifest) {
+    (file_store().await, untyped_manifest())
+}
+
+async fn store_and_three_level_manifest() -> (FileStore, Manifest) {
+    (file_store().await, three_level_manifest())
+}
+
+fn fields_item(id: &str, fields: serde_json::Value) -> Item {
+    Item {
+        id: id.into(),
+        title: id.to_uppercase(),
+        url: None,
+        updated_at: None,
+        version: None,
+        fields,
+    }
+}
+
+/// Stores one page of `kind` for the plugin `p`, outside any listing.
+async fn apply(
+    store: &Store,
+    m: &Manifest,
+    kind: &str,
+    upserts: Vec<Item>,
+    deletes: &[&str],
+) -> (u32, u32) {
+    store
+        .apply_page(
+            "p",
+            kind,
+            "run",
+            &page(upserts, deletes, None),
+            time(AT),
+            None,
+            false,
+            m,
+        )
+        .await
+        .unwrap()
+}
+
+type ValueRow = (String, i64, Option<f64>, Option<String>);
+
+/// The value rows of one item of the plugin `p`: field, position, number
+/// and text, by field and position.
+async fn value_rows(store: &FileStore, kind: &str, item_id: &str) -> Vec<ValueRow> {
+    let mut conn = store.connect().await;
+    let rows = sqlx::query_as(
+        "SELECT field, ord, num, text FROM resource_item_values \
+         WHERE plugin_id = 'p' AND resource = ? AND item_id = ? ORDER BY field, ord",
+    )
+    .bind(kind)
+    .bind(item_id)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    rows
+}
+
+/// The `text_fold` column of one item's rows for `field`, by position.
+async fn folded(store: &FileStore, kind: &str, item_id: &str, field: &str) -> Vec<String> {
+    let mut conn = store.connect().await;
+    let rows = sqlx::query_scalar(
+        "SELECT text_fold FROM resource_item_values \
+         WHERE plugin_id = 'p' AND resource = ? AND item_id = ? AND field = ? ORDER BY ord",
+    )
+    .bind(kind)
+    .bind(item_id)
+    .bind(field)
+    .fetch_all(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    rows
+}
+
+async fn count_value_rows(store: &FileStore, kind: &str) -> i64 {
+    let mut conn = store.connect().await;
+    let n = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM resource_item_values WHERE plugin_id = 'p' AND resource = ?",
+    )
+    .bind(kind)
+    .fetch_one(&mut conn)
+    .await
+    .unwrap();
+    conn.close().await.unwrap();
+    n
+}
+
+/// Orgs `o1` and `o2`; repositories `r1` and `r2` under `o1`; branches `b1`
+/// and `b2` under `r1`, and `other-org-branch` under a repository of `o2`
+/// that is not stored.
+async fn seed_three_levels(store: &Store, m: &Manifest) {
+    let org = |id: &str| fields_item(id, json!({}));
+    let repository = |id: &str, org: &str| fields_item(id, json!({ "org": org }));
+    let branch = |id: &str, repository: &str| fields_item(id, json!({ "repository": repository }));
+    apply(store, m, "org", vec![org("o1"), org("o2")], &[]).await;
+    apply(
+        store,
+        m,
+        "repository",
+        vec![repository("r1", "o1"), repository("r2", "o1")],
+        &[],
+    )
+    .await;
+    apply(
+        store,
+        m,
+        "branch",
+        vec![
+            branch("b1", "r1"),
+            branch("b2", "r1"),
+            branch("other-org-branch", "o2-repository"),
+        ],
+        &[],
+    )
+    .await;
 }
 
 fn item(id: &str, title: &str, updated: Option<&str>) -> Item {
@@ -97,6 +307,8 @@ async fn sync_state_defaults_and_round_trips() {
         failures: 3,
         listing_id: Some("listing-1".into()),
         listing_from_start: true,
+        // Only `restart_listing` records it.
+        schema: None,
     };
     store.save_sync_state("p", "issues", &s).await.unwrap();
     assert_eq!(store.sync_state("p", "issues").await.unwrap(), s);
@@ -135,6 +347,7 @@ async fn three_pages_read_back_in_order_across_two_list_pages() {
                 time(AT),
                 None,
                 false,
+                &untyped_manifest(),
             )
             .await
             .unwrap();
@@ -197,6 +410,7 @@ async fn a_page_stores_its_listing_with_its_cursor() {
             time(AT),
             Some("l1"),
             true,
+            &untyped_manifest(),
         )
         .await
         .unwrap();
@@ -213,6 +427,7 @@ async fn a_page_stores_its_listing_with_its_cursor() {
             time(AT),
             None,
             false,
+            &untyped_manifest(),
         )
         .await
         .unwrap();
@@ -236,6 +451,7 @@ async fn a_page_stores_its_listing_with_its_cursor() {
             time(AT),
             Some("l2"),
             false,
+            &untyped_manifest(),
         )
         .await
         .unwrap();
@@ -260,6 +476,7 @@ async fn limit_is_clamped() {
             time(AT),
             None,
             false,
+            &untyped_manifest(),
         )
         .await
         .unwrap();
@@ -283,20 +500,44 @@ async fn reapplying_an_identical_page_changes_nothing_but_the_run() {
     );
     assert_eq!(
         store
-            .apply_page("p", "r", "run1", &p, time(AT), None, false)
+            .apply_page(
+                "p",
+                "r",
+                "run1",
+                &p,
+                time(AT),
+                None,
+                false,
+                &untyped_manifest()
+            )
             .await
             .unwrap(),
         (2, 0)
     );
     assert_eq!(
         store
-            .apply_page("p", "r", "run2", &p, time(AT), None, false)
+            .apply_page(
+                "p",
+                "r",
+                "run2",
+                &p,
+                time(AT),
+                None,
+                false,
+                &untyped_manifest()
+            )
             .await
             .unwrap(),
         (0, 0)
     );
     // The unchanged rows carry run2 now, so run2 leaves them alone.
-    assert_eq!(store.delete_unseen("p", "r", "run2").await.unwrap(), 0);
+    assert_eq!(
+        store
+            .delete_unseen("p", "r", "run2", &untyped_manifest())
+            .await
+            .unwrap(),
+        0
+    );
     assert_eq!(store.count_items("p", "r").await.unwrap(), 2);
 }
 
@@ -313,6 +554,7 @@ async fn each_changed_column_counts_once() {
             time(AT),
             None,
             false,
+            &untyped_manifest(),
         )
         .await
         .unwrap();
@@ -349,7 +591,8 @@ async fn each_changed_column_counts_once() {
                     &page(vec![v], &[], None),
                     time(AT),
                     None,
-                    false
+                    false,
+                    &untyped_manifest()
                 )
                 .await
                 .unwrap(),
@@ -366,6 +609,7 @@ async fn each_changed_column_counts_once() {
                 time(AT),
                 None,
                 false,
+                &untyped_manifest(),
             )
             .await
             .unwrap();
@@ -384,6 +628,7 @@ async fn deletes_remove_rows_and_count_only_existing() {
             time(AT),
             None,
             false,
+            &untyped_manifest(),
         )
         .await
         .unwrap();
@@ -396,6 +641,7 @@ async fn deletes_remove_rows_and_count_only_existing() {
             time(AT),
             None,
             false,
+            &untyped_manifest(),
         )
         .await
         .unwrap();
@@ -423,6 +669,7 @@ async fn delete_unseen_removes_exactly_the_untouched_rows() {
             time(AT),
             None,
             false,
+            &untyped_manifest(),
         )
         .await
         .unwrap();
@@ -436,6 +683,7 @@ async fn delete_unseen_removes_exactly_the_untouched_rows() {
             time(AT),
             None,
             false,
+            &untyped_manifest(),
         )
         .await
         .unwrap();
@@ -448,10 +696,17 @@ async fn delete_unseen_removes_exactly_the_untouched_rows() {
             time(AT),
             None,
             false,
+            &untyped_manifest(),
         )
         .await
         .unwrap();
-    assert_eq!(store.delete_unseen("p", "r", "new").await.unwrap(), 1);
+    assert_eq!(
+        store
+            .delete_unseen("p", "r", "new", &untyped_manifest())
+            .await
+            .unwrap(),
+        1
+    );
     assert_eq!(ids(&store, "p", "r").await, ["a", "b"]);
     assert_eq!(ids(&store, "q", "r").await, ["z"]);
 }
@@ -459,29 +714,30 @@ async fn delete_unseen_removes_exactly_the_untouched_rows() {
 /// The failing statement is a trigger, created through a second connection to
 /// the same file, that aborts the insert of the item `boom`. It fires on the
 /// second upsert of the page every time, so the rollback is deterministic.
+/// The first upsert's value rows are written before it, and the delete of
+/// `keep` would remove `keep`'s after it.
 #[tokio::test]
 async fn a_failing_statement_rolls_the_whole_page_back() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("s.db");
-    let store = Store::open(&db).await.unwrap();
+    let (store, m) = store_and_typed_manifest().await;
     store
         .apply_page(
             "p",
-            "r",
+            "issue",
             "r0",
-            &page(vec![item("keep", "K", None)], &[], Some("c0")),
+            &page(
+                vec![fields_item("keep", json!({"comments": 1}))],
+                &[],
+                Some("c0"),
+            ),
             time(AT),
             None,
             false,
+            &m,
         )
         .await
         .unwrap();
 
-    let mut conn = SqliteConnectOptions::new()
-        .filename(&db)
-        .connect()
-        .await
-        .unwrap();
+    let mut conn = store.connect().await;
     sqlx::query(
         "CREATE TRIGGER boom BEFORE INSERT ON resource_items WHEN NEW.item_id = 'boom' \
          BEGIN SELECT RAISE(ABORT, 'boom'); END",
@@ -492,19 +748,33 @@ async fn a_failing_statement_rolls_the_whole_page_back() {
     conn.close().await.unwrap();
 
     let bad = page(
-        vec![item("fresh", "F", None), item("boom", "B", None)],
+        vec![
+            fields_item("fresh", json!({"comments": 2, "status": "open"})),
+            fields_item("boom", json!({"comments": 3})),
+        ],
         &["keep"],
         Some("c1"),
     );
     let err = store
-        .apply_page("p", "r", "r1", &bad, time(AT), None, false)
+        .apply_page("p", "issue", "r1", &bad, time(AT), None, false, &m)
         .await;
     assert!(matches!(err, Err(StoreError::Sqlx(_))), "{err:?}");
-    assert_eq!(ids(&store, "p", "r").await, ["keep"]);
+    assert_eq!(ids(&store, "p", "issue").await, ["keep"]);
     assert_eq!(
-        store.sync_state("p", "r").await.unwrap().cursor.as_deref(),
+        store
+            .sync_state("p", "issue")
+            .await
+            .unwrap()
+            .cursor
+            .as_deref(),
         Some("c0")
     );
+    assert!(value_rows(&store, "issue", "fresh").await.is_empty());
+    assert_eq!(
+        value_rows(&store, "issue", "keep").await,
+        vec![("comments".into(), 0, Some(1.0), None)]
+    );
+    assert_eq!(count_value_rows(&store, "issue").await, 1);
 }
 
 /// The last statement of the page, the cursor write, fails: the trigger aborts
@@ -524,6 +794,7 @@ async fn a_failing_cursor_write_rolls_back_the_upserts_and_deletes() {
             time(AT),
             Some("r0"),
             true,
+            &untyped_manifest(),
         )
         .await
         .unwrap();
@@ -550,7 +821,16 @@ async fn a_failing_cursor_write_rolls_back_the_upserts_and_deletes() {
     );
     let before = store.sync_state("p", "r").await.unwrap();
     let err = store
-        .apply_page("p", "r", "r1", &bad, time(AT), Some("r1"), false)
+        .apply_page(
+            "p",
+            "r",
+            "r1",
+            &bad,
+            time(AT),
+            Some("r1"),
+            false,
+            &untyped_manifest(),
+        )
         .await;
     assert!(matches!(err, Err(StoreError::Sqlx(_))), "{err:?}");
     assert_eq!(store.sync_state("p", "r").await.unwrap(), before);
@@ -588,6 +868,7 @@ async fn q_escapes_like_wildcards_and_ignores_case() {
             time(AT),
             None,
             false,
+            &untyped_manifest(),
         )
         .await
         .unwrap();
@@ -627,6 +908,7 @@ async fn q_applies_across_pages() {
             time(AT),
             None,
             false,
+            &untyped_manifest(),
         )
         .await
         .unwrap();
@@ -665,6 +947,7 @@ async fn plugins_with_the_same_resource_kind_do_not_mix() {
                 time(AT),
                 None,
                 false,
+                &untyped_manifest(),
             )
             .await
             .unwrap();
@@ -682,7 +965,10 @@ async fn plugins_with_the_same_resource_kind_do_not_mix() {
         Some("b")
     );
     assert_eq!(
-        store.delete_unseen("one", "issues", "other").await.unwrap(),
+        store
+            .delete_unseen("one", "issues", "other", &untyped_manifest())
+            .await
+            .unwrap(),
         1
     );
     assert_eq!(ids(&store, "two", "issues").await, ["b"]);
@@ -701,6 +987,7 @@ async fn delete_resource_clears_items_and_state() {
                 time(AT),
                 None,
                 false,
+                &untyped_manifest(),
             )
             .await
             .unwrap();
@@ -735,6 +1022,7 @@ async fn resetting_a_plugins_state_replaces_its_config_and_sync_rows_but_keeps_i
                     time(AT),
                     Some("r"),
                     true,
+                    &untyped_manifest(),
                 )
                 .await
                 .unwrap();
@@ -784,6 +1072,7 @@ async fn known_resources_includes_state_only_and_item_only_kinds_once() {
             time(AT),
             None,
             false,
+            &untyped_manifest(),
         )
         .await
         .unwrap();
@@ -796,6 +1085,7 @@ async fn known_resources_includes_state_only_and_item_only_kinds_once() {
             time(AT),
             None,
             false,
+            &untyped_manifest(),
         )
         .await
         .unwrap();
@@ -850,4 +1140,290 @@ async fn migrating_from_a_database_at_0002_keeps_existing_rows() {
         .await
         .unwrap();
     assert!(store.plugin_config("p").await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn values_are_written_for_indexed_fields_and_follow_the_item() {
+    // The typed test fixture; "plain" is not indexed.
+    let (store, m) = store_and_typed_manifest().await;
+    apply(
+        &store,
+        &m,
+        "issue",
+        vec![fields_item(
+            "i1",
+            json!({"status": "open", "comments": 3, "plain": "s"}),
+        )],
+        &[],
+    )
+    .await;
+    assert_eq!(
+        value_rows(&store, "issue", "i1").await,
+        vec![
+            ("comments".into(), 0, Some(3.0), None),
+            ("status".into(), 0, None, Some("open".into()))
+        ]
+    );
+    apply(
+        &store,
+        &m,
+        "issue",
+        vec![fields_item("i1", json!({"status": "closed"}))],
+        &[],
+    )
+    .await;
+    assert_eq!(
+        value_rows(&store, "issue", "i1").await,
+        vec![("status".into(), 0, None, Some("closed".into()))]
+    );
+    apply(&store, &m, "issue", vec![], &["i1"]).await;
+    assert!(value_rows(&store, "issue", "i1").await.is_empty());
+}
+
+#[tokio::test]
+async fn a_tag_is_a_row_of_its_own_with_a_folded_copy() {
+    let (store, m) = store_and_typed_manifest().await;
+    apply(
+        &store,
+        &m,
+        "issue",
+        vec![fields_item(
+            "i1",
+            json!({"labels": ["UI", "bug"], "summary": "Crash on Save"}),
+        )],
+        &[],
+    )
+    .await;
+    assert_eq!(
+        value_rows(&store, "issue", "i1").await,
+        vec![
+            ("labels".into(), 0, None, Some("UI".into())),
+            ("labels".into(), 1, None, Some("bug".into())),
+            ("summary".into(), 0, None, Some("Crash on Save".into())),
+        ]
+    );
+    assert_eq!(folded(&store, "issue", "i1", "labels").await, ["ui", "bug"]);
+    assert_eq!(
+        folded(&store, "issue", "i1", "summary").await,
+        ["crash on save"]
+    );
+}
+
+#[tokio::test]
+async fn an_unchanged_upsert_leaves_its_value_rows() {
+    let (store, typed) = store_and_typed_manifest().await;
+    let i1 = fields_item("i1", json!({"comments": 3}));
+    apply(&store, &typed, "issue", vec![i1.clone()], &[]).await;
+    // Under a manifest that indexes nothing, the same item is unchanged, so
+    // its rows are not rewritten.
+    assert_eq!(
+        apply(&store, &untyped_manifest(), "issue", vec![i1], &[]).await,
+        (0, 0)
+    );
+    assert_eq!(
+        value_rows(&store, "issue", "i1").await,
+        vec![("comments".into(), 0, Some(3.0), None)]
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_parent_deletes_its_children_and_theirs() {
+    // org <- repository <- branch
+    let (store, m) = store_and_three_level_manifest().await;
+    seed_three_levels(&store, &m).await;
+    // Only the org itself counts.
+    assert_eq!(apply(&store, &m, "org", vec![], &["o1"]).await, (0, 1));
+    assert_eq!(ids(&store, "p", "org").await, ["o2"]);
+    assert_eq!(ids(&store, "p", "repository").await, Vec::<String>::new());
+    assert_eq!(ids(&store, "p", "branch").await, vec!["other-org-branch"]);
+    assert_eq!(count_value_rows(&store, "repository").await, 0);
+    assert_eq!(count_value_rows(&store, "branch").await, 1);
+}
+
+#[tokio::test]
+async fn a_complete_listing_removes_the_children_of_what_it_no_longer_returns() {
+    let (store, m) = store_and_three_level_manifest().await;
+    let repository = |id: &str| fields_item(id, json!({"org": "o1"}));
+    let branch = |id: &str, repository: &str| fields_item(id, json!({ "repository": repository }));
+    apply(
+        &store,
+        &m,
+        "repository",
+        vec![repository("r1"), repository("r2")],
+        &[],
+    )
+    .await;
+    apply(
+        &store,
+        &m,
+        "branch",
+        vec![branch("b1", "r1"), branch("b2", "r2"), branch("b3", "r2")],
+        &[],
+    )
+    .await;
+    // A whole listing "L2" returns only r1.
+    store
+        .apply_page(
+            "p",
+            "repository",
+            "L2",
+            &page(vec![repository("r1")], &[], None),
+            time(AT),
+            None,
+            false,
+            &m,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .delete_unseen("p", "repository", "L2", &m)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(ids(&store, "p", "repository").await, ["r1"]);
+    assert_eq!(ids(&store, "p", "branch").await, ["b1"]);
+    assert_eq!(count_value_rows(&store, "repository").await, 1);
+    assert_eq!(count_value_rows(&store, "branch").await, 1);
+}
+
+#[tokio::test]
+async fn rebuild_values_follows_a_new_declaration() {
+    // Review Focus 1
+    let (store, untyped) = store_and_untyped_manifest().await;
+    apply(
+        &store,
+        &untyped,
+        "issue",
+        vec![
+            fields_item("i1", json!({"comments": 3})),
+            fields_item("i2", json!({"comments": "many"})),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(count_value_rows(&store, "issue").await, 0);
+    // comments: number, sortable
+    let typed = typed_manifest();
+    assert_eq!(
+        store
+            .rebuild_values("p", typed.resource("issue").unwrap())
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        value_rows(&store, "issue", "i1").await,
+        vec![("comments".into(), 0, Some(3.0), None)]
+    );
+    assert!(
+        value_rows(&store, "issue", "i2").await.is_empty(),
+        "a value that no longer fits reads as none"
+    );
+}
+
+#[tokio::test]
+async fn rebuild_values_rewrites_every_batch_and_only_its_resource() {
+    let (store, typed) = store_and_typed_manifest().await;
+    // Three batches: 500, 500 and 1.
+    let issues = (0..1001)
+        .map(|n| fields_item(&format!("i{n:04}"), json!({ "comments": n })))
+        .collect();
+    apply(&store, &typed, "issue", issues, &[]).await;
+    apply(
+        &store,
+        &typed,
+        "branch",
+        vec![fields_item("b1", json!({"repository": "r1"}))],
+        &[],
+    )
+    .await;
+    assert_eq!(count_value_rows(&store, "issue").await, 1001);
+
+    let untyped = untyped_manifest();
+    let rebuilt = store
+        .rebuild_values("p", untyped.resource("issue").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(rebuilt, 1001);
+    assert_eq!(count_value_rows(&store, "issue").await, 0);
+    assert_eq!(count_value_rows(&store, "branch").await, 1);
+
+    let rebuilt = store
+        .rebuild_values("p", typed.resource("issue").unwrap())
+        .await
+        .unwrap();
+    assert_eq!(rebuilt, 1001);
+    assert_eq!(count_value_rows(&store, "issue").await, 1001);
+    assert_eq!(
+        value_rows(&store, "issue", "i1000").await,
+        vec![("comments".into(), 0, Some(1000.0), None)]
+    );
+}
+
+#[tokio::test]
+async fn restart_listing_forgets_the_cursor_and_records_the_fingerprint() {
+    let store = Store::open_in_memory().await.unwrap();
+    store
+        .apply_page(
+            "p",
+            "issue",
+            "l1",
+            &page(vec![], &[], Some("c1")),
+            time(AT),
+            Some("l1"),
+            true,
+            &typed_manifest(),
+        )
+        .await
+        .unwrap();
+    let t = time("2026-11-26T12:00:00Z");
+    store.restart_listing("p", "issue", "fp", t).await.unwrap();
+    let state = store.sync_state("p", "issue").await.unwrap();
+    assert_eq!(state.cursor, None);
+    assert_eq!(state.listing_id, None);
+    assert_eq!(state.next_due_at, Some(t));
+    assert_eq!(state.schema.as_deref(), Some("fp"));
+
+    // The manager saves the state it holds, which may predate the restart:
+    // the fingerprint stays as recorded.
+    let held = SyncState {
+        failures: 1,
+        ..SyncState::default()
+    };
+    store.save_sync_state("p", "issue", &held).await.unwrap();
+    let state = store.sync_state("p", "issue").await.unwrap();
+    assert_eq!(state.failures, 1);
+    assert_eq!(state.schema.as_deref(), Some("fp"));
+
+    // A resource with no state yet gets a row.
+    store.restart_listing("p", "branch", "", t).await.unwrap();
+    let state = store.sync_state("p", "branch").await.unwrap();
+    assert_eq!(state.next_due_at, Some(t));
+    assert_eq!(state.schema.as_deref(), Some(""));
+}
+
+#[tokio::test]
+async fn delete_resource_removes_its_value_rows() {
+    let (store, m) = store_and_typed_manifest().await;
+    apply(
+        &store,
+        &m,
+        "issue",
+        vec![fields_item("i1", json!({"comments": 1}))],
+        &[],
+    )
+    .await;
+    apply(
+        &store,
+        &m,
+        "branch",
+        vec![fields_item("b1", json!({"repository": "r1"}))],
+        &[],
+    )
+    .await;
+    assert_eq!(store.delete_resource("p", "issue").await.unwrap(), 1);
+    assert_eq!(count_value_rows(&store, "issue").await, 0);
+    assert_eq!(count_value_rows(&store, "branch").await, 1);
 }

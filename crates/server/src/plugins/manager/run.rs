@@ -245,7 +245,7 @@ async fn fetch(
             if page.snapshot_complete && whole {
                 match inner
                     .store
-                    .delete_unseen(&plugin.id, kind, &listing_id)
+                    .delete_unseen(&plugin.id, kind, &listing_id, &plugin.manifest)
                     .await
                 {
                     Ok(n) => progress.deleted = progress.deleted.saturating_add(n),
@@ -292,6 +292,7 @@ async fn store_page(
             inner.now(),
             next_id,
             next_from_start,
+            &plugin.manifest,
         )
         .await
         .map_err(|e| format!("cannot store the page: {e}"))?;

@@ -10,8 +10,10 @@ use smithagents_core::feedback::{FeedbackRequest, SubmissionId};
 use smithagents_core::ids::{AgentId, IntentId, MessageId, RepoId};
 use smithagents_core::intent::{Intent, IntentFilter, IntentVersion};
 use smithagents_core::plugin::{ItemsPage, ResourceItem};
-use smithagents_plugin_protocol::SyncPage;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow};
+use smithagents_plugin_protocol::{IndexValue, Item, Manifest, ResourceDecl, SyncPage};
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqlitePoolOptions, SqliteRow,
+};
 use sqlx::{Row, SqlitePool};
 
 #[derive(Debug, thiserror::Error)]
@@ -849,9 +851,16 @@ pub struct SyncState {
     /// page. Without: the last listing ended, so the next one starts at the
     /// beginning. False when not known.
     pub listing_from_start: bool,
+    /// The fingerprint of the field declarations the resource was last
+    /// restarted for ([`Store::restart_listing`], which alone writes it);
+    /// `None` when none was recorded.
+    pub schema: Option<String>,
 }
 
 const MAX_ITEMS_LIMIT: u32 = 200;
+
+/// Items [`Store::rebuild_values`] rewrites per transaction.
+const REBUILD_BATCH: u32 = 500;
 
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
@@ -891,6 +900,130 @@ fn decode_cursor(token: &str) -> Result<(Option<String>, String), StoreError> {
         return Ok((Some(ts(t)), id));
     }
     Ok((None, id))
+}
+
+/// An item as [`Store::apply_page`] stored it.
+fn stored_item(r: &SqliteRow) -> Result<Item, StoreError> {
+    Ok(Item {
+        id: r.try_get("item_id")?,
+        title: r.try_get("title")?,
+        url: r.try_get("url")?,
+        updated_at: opt_ts(r, "source_updated_at")?,
+        version: r.try_get("version")?,
+        fields: serde_json::from_str(r.try_get("fields_json")?).map_err(corrupt)?,
+    })
+}
+
+/// Replaces the value rows of one item with `values`.
+async fn replace_values(
+    conn: &mut SqliteConnection,
+    id: &str,
+    resource: &str,
+    item_id: &str,
+    values: &[IndexValue],
+) -> Result<(), StoreError> {
+    delete_values(conn, id, resource, item_id).await?;
+    for v in values {
+        sqlx::query(
+            "INSERT INTO resource_item_values (plugin_id, resource, item_id, field, ord, num, \
+             text, text_fold) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(resource)
+        .bind(item_id)
+        .bind(&v.field)
+        .bind(i64::from(v.ord))
+        .bind(v.num)
+        .bind(v.text.as_deref())
+        .bind(v.text.as_deref().map(str::to_lowercase))
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+async fn delete_values(
+    conn: &mut SqliteConnection,
+    id: &str,
+    resource: &str,
+    item_id: &str,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "DELETE FROM resource_item_values WHERE plugin_id = ? AND resource = ? AND item_id = ?",
+    )
+    .bind(id)
+    .bind(resource)
+    .bind(item_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// The resources of `manifest` whose parent field points at `kind`, each
+/// with that field's key.
+fn children_of<'m>(manifest: &'m Manifest, kind: &str) -> Vec<(&'m str, &'m str)> {
+    manifest
+        .resources
+        .iter()
+        .filter_map(|r| {
+            let parent = r.parent_field()?;
+            (parent.to.as_deref() == Some(kind)).then_some((r.kind.as_str(), parent.key.as_str()))
+        })
+        .collect()
+}
+
+/// Deletes the items `item_ids` of `resource` with their value rows, then
+/// the items of `manifest`'s resources whose parent is one of them, and
+/// theirs in turn. A child is found by the value row of its parent field.
+/// Returns how many items of `resource` itself were removed.
+async fn delete_with_children(
+    conn: &mut SqliteConnection,
+    id: &str,
+    resource: &str,
+    item_ids: Vec<String>,
+    manifest: &Manifest,
+) -> Result<u32, StoreError> {
+    let mut removed = 0u64;
+    // `Manifest::parse` refuses a parent cycle, so the walk ends, and it
+    // never comes back to `resource`.
+    let mut pending = vec![(resource, item_ids)];
+    while let Some((kind, item_ids)) = pending.pop() {
+        for item_id in &item_ids {
+            let n = sqlx::query(
+                "DELETE FROM resource_items WHERE plugin_id = ? AND resource = ? AND item_id = ?",
+            )
+            .bind(id)
+            .bind(kind)
+            .bind(item_id)
+            .execute(&mut *conn)
+            .await?
+            .rows_affected();
+            if kind == resource {
+                removed += n;
+            }
+            delete_values(conn, id, kind, item_id).await?;
+        }
+        for (child, field) in children_of(manifest, kind) {
+            let mut found = Vec::new();
+            for parent in &item_ids {
+                let ids: Vec<String> = sqlx::query_scalar(
+                    "SELECT item_id FROM resource_item_values \
+                     WHERE plugin_id = ? AND resource = ? AND field = ? AND text = ?",
+                )
+                .bind(id)
+                .bind(child)
+                .bind(field)
+                .bind(parent)
+                .fetch_all(&mut *conn)
+                .await?;
+                found.extend(ids);
+            }
+            if !found.is_empty() {
+                pending.push((child, found));
+            }
+        }
+    }
+    u32::try_from(removed).map_err(corrupt)
 }
 
 fn like_pattern(q: &str) -> String {
@@ -977,12 +1110,14 @@ impl Store {
                 failures: u32::try_from(r.try_get::<i64, _>("failures")?).map_err(corrupt)?,
                 listing_id: r.try_get("listing_id")?,
                 listing_from_start: r.try_get::<i64, _>("listing_from_start")? != 0,
+                schema: r.try_get("schema")?,
             })
         })
         .transpose()
         .map(Option::unwrap_or_default)
     }
 
+    /// Writes `s`, except `schema`: the stored one stays as it is.
     pub async fn save_sync_state(
         &self,
         id: &str,
@@ -1018,8 +1153,11 @@ impl Store {
     /// state that goes with it (`listing_id`, `listing_from_start`, stored as
     /// given). Returns `(upserted, deleted)`, counting only rows that changed.
     /// An unchanged row still takes the new `run_id` (so `delete_unseen` keeps
-    /// it) but keeps its `synced_at`. The page is assumed validated by the
-    /// runtime.
+    /// it) but keeps its `synced_at` and its value rows. A changed one gets
+    /// the value rows `manifest` indexes for it in place of its old ones. A
+    /// deleted one takes its value rows with it, and its children in
+    /// `manifest`'s other resources, and theirs; the counts are of this
+    /// resource's rows only. The page is assumed validated by the runtime.
     #[allow(clippy::too_many_arguments)]
     pub async fn apply_page(
         &self,
@@ -1030,7 +1168,9 @@ impl Store {
         at: DateTime<Utc>,
         listing_id: Option<&str>,
         listing_from_start: bool,
+        manifest: &Manifest,
     ) -> Result<(u32, u32), StoreError> {
+        let decl = manifest.resource(resource);
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let mut upserted = 0u32;
         for item in &page.upserts {
@@ -1090,22 +1230,13 @@ impl Store {
                 .bind(run_id)
                 .execute(&mut *tx)
                 .await?;
+                let values = decl.map(|d| d.index_values(item)).unwrap_or_default();
+                replace_values(&mut tx, id, resource, &item.id, &values).await?;
                 upserted += 1;
             }
         }
-        let mut deleted = 0u32;
-        for item_id in &page.deletes {
-            let n = sqlx::query(
-                "DELETE FROM resource_items WHERE plugin_id = ? AND resource = ? AND item_id = ?",
-            )
-            .bind(id)
-            .bind(resource)
-            .bind(item_id)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-            deleted += u32::try_from(n).map_err(corrupt)?;
-        }
+        let deleted =
+            delete_with_children(&mut tx, id, resource, page.deletes.clone(), manifest).await?;
         sqlx::query(
             "INSERT INTO resource_sync (plugin_id, resource, cursor, listing_id, \
              listing_from_start) VALUES (?, ?, ?, ?, ?) \
@@ -1123,26 +1254,95 @@ impl Store {
         Ok((upserted, deleted))
     }
 
-    /// Removes the resource's rows that the run `run_id` did not touch.
+    /// One transaction: removes the resource's rows that the listing
+    /// `listing_id` did not touch, each as a delete of [`Store::apply_page`]
+    /// removes it, with its value rows and its children. Returns how many of
+    /// this resource's rows it removed.
     pub async fn delete_unseen(
         &self,
         id: &str,
         resource: &str,
-        run_id: &str,
+        listing_id: &str,
+        manifest: &Manifest,
     ) -> Result<u32, StoreError> {
-        let n = sqlx::query(
-            "DELETE FROM resource_items WHERE plugin_id = ? AND resource = ? AND run_id <> ?",
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let unseen: Vec<String> = sqlx::query_scalar(
+            "SELECT item_id FROM resource_items WHERE plugin_id = ? AND resource = ? AND run_id <> ?",
         )
         .bind(id)
         .bind(resource)
-        .bind(run_id)
-        .execute(&self.pool)
-        .await?
-        .rows_affected();
-        u32::try_from(n).map_err(corrupt)
+        .bind(listing_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        let n = delete_with_children(&mut tx, id, resource, unseen, manifest).await?;
+        tx.commit().await?;
+        Ok(n)
     }
 
-    /// Removes the resource's items and its sync state; returns the item count removed.
+    /// Rewrites every value row of the resource from its stored items, in
+    /// batches of 500, each batch one transaction. Returns the items read.
+    pub async fn rebuild_values(&self, id: &str, decl: &ResourceDecl) -> Result<u64, StoreError> {
+        let mut read = 0u64;
+        // Item ids are never empty (the contract refuses one), so every id
+        // sorts after the first batch's "".
+        let mut after = String::new();
+        loop {
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            let rows = sqlx::query(
+                "SELECT item_id, title, url, source_updated_at, version, fields_json \
+                 FROM resource_items WHERE plugin_id = ? AND resource = ? AND item_id > ? \
+                 ORDER BY item_id LIMIT ?",
+            )
+            .bind(id)
+            .bind(&decl.kind)
+            .bind(&after)
+            .bind(i64::from(REBUILD_BATCH))
+            .fetch_all(&mut *tx)
+            .await?;
+            for r in &rows {
+                let item = stored_item(r)?;
+                replace_values(&mut tx, id, &decl.kind, &item.id, &decl.index_values(&item))
+                    .await?;
+            }
+            tx.commit().await?;
+            read += rows.len() as u64;
+            match rows.last() {
+                Some(last) if rows.len() == REBUILD_BATCH as usize => {
+                    after = last.try_get("item_id")?;
+                }
+                _ => return Ok(read),
+            }
+        }
+    }
+
+    /// Forgets the cursor and the listing, makes the resource due at `now`, and
+    /// records `fingerprint` in `resource_sync.schema`. One statement.
+    pub async fn restart_listing(
+        &self,
+        id: &str,
+        resource: &str,
+        fingerprint: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        // With no cursor and no listing, the next listing starts at the
+        // beginning, as after one that ended.
+        sqlx::query(
+            "INSERT INTO resource_sync (plugin_id, resource, cursor, listing_id, \
+             listing_from_start, next_due_at, schema) VALUES (?, ?, NULL, NULL, 1, ?, ?) \
+             ON CONFLICT (plugin_id, resource) DO UPDATE SET cursor = NULL, listing_id = NULL, \
+             listing_from_start = 1, next_due_at = excluded.next_due_at, schema = excluded.schema",
+        )
+        .bind(id)
+        .bind(resource)
+        .bind(ts(now))
+        .bind(fingerprint)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Removes the resource's items, their value rows and its sync state;
+    /// returns the item count removed.
     pub async fn delete_resource(&self, id: &str, resource: &str) -> Result<u32, StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let n = sqlx::query("DELETE FROM resource_items WHERE plugin_id = ? AND resource = ?")
@@ -1151,6 +1351,11 @@ impl Store {
             .execute(&mut *tx)
             .await?
             .rows_affected();
+        sqlx::query("DELETE FROM resource_item_values WHERE plugin_id = ? AND resource = ?")
+            .bind(id)
+            .bind(resource)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query("DELETE FROM resource_sync WHERE plugin_id = ? AND resource = ?")
             .bind(id)
             .bind(resource)
