@@ -18,7 +18,7 @@ use smithagents_core::intent::{
     ItemStatus, Patch, Phase, Question, QuestionOption, ReviewAction, SeedInput, SeedSource,
     VersionAuthor,
 };
-use smithagents_core::limits::TurnUsage;
+use smithagents_core::limits::{PlanStatus, RateLimitReading, TurnUsage};
 use smithagents_server::brief::{compose, PLAIN_SYSTEM_APPEND};
 use smithagents_server::events::{EventBus, Subscription};
 use smithagents_server::harness::fake::FakeHarness;
@@ -161,8 +161,14 @@ struct Fx {
     svc: IntentService,
     runner: Arc<Recorder>,
     h: Arc<TestHarness>,
-    /// The limits monitor connected to `agents`, over a machine with plenty
-    /// free, and its clock.
+    /// The limits monitor connected to `agents`, the machine it reads and
+    /// its clock. Every limit is off, over a machine with nothing free and a
+    /// plan that refuses: what holds nothing must hold no test of intents.
+    #[expect(
+        dead_code,
+        reason = "kept for the tests that change the machine; none does yet"
+    )]
+    probe: ScriptedProbe,
     limits: LimitsMonitor,
     clock: Arc<FixedClock>,
 }
@@ -206,18 +212,21 @@ async fn build(real_runner: bool, file_db: bool) -> Fx {
         paths.clone(),
         Duration::from_secs(3600),
     );
+    let probe = ScriptedProbe::starved();
     let clock = Arc::new(FixedClock::new(
-        "2026-11-28T15:04:05Z".parse().unwrap(),
+        now(),
         chrono::FixedOffset::west_opt(5 * 3600).unwrap(),
     ));
     let limits = LimitsMonitor::new(
         store.clone(),
         bus.clone(),
         paths.home.clone(),
-        Arc::new(ScriptedProbe::plenty()),
+        Arc::new(probe.clone()),
         clock.clone(),
     );
     agents.set_limits(limits.clone());
+    limits.record_plan(&refusing_plan()).await.unwrap();
+    limits.sample_now().await;
     let runner = Arc::new(Recorder::default());
     let mut svc = IntentService::new(
         store.clone(),
@@ -238,8 +247,25 @@ async fn build(real_runner: bool, file_db: bool) -> Fx {
         svc,
         runner,
         h,
+        probe,
         limits,
         clock,
+    }
+}
+
+/// The time of the limits monitor's clock when a test starts.
+fn now() -> chrono::DateTime<chrono::Utc> {
+    "2026-11-28T15:04:05Z".parse().unwrap()
+}
+
+/// The plan's reading every test starts with: the five-hour window refused
+/// for another hour.
+fn refusing_plan() -> RateLimitReading {
+    RateLimitReading {
+        status: PlanStatus::Rejected,
+        window: "five_hour".into(),
+        resets_at: Some(now() + chrono::TimeDelta::hours(1)),
+        utilization: Some(1.0),
     }
 }
 

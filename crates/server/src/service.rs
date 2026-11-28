@@ -3053,6 +3053,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_result_without_a_session_id_still_records_its_usage_once() {
+        // What the harness yields for a `result` line with no session id: its
+        // usage, and no `TurnCompleted`; the stream then ends.
+        let fx = fixture(vec![vec![started("s1"), HarnessEvent::Usage(usage(5))]]).await;
+        let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
+
+        assert_eq!(run_one_turn(&fx, &fx.svc, agent.id).await, AgentState::Dead);
+        assert_eq!(
+            fx.messages(agent.id).await.last().unwrap(),
+            &(Role::Assistant, format!("{FAILURE_PREFIX}{STREAM_ENDED}"))
+        );
+        assert_eq!(
+            fx.store.run_usage_rows().await.unwrap(),
+            [turn_row(&fx, &agent, usage(5))]
+        );
+    }
+
+    #[tokio::test]
     async fn a_report_after_the_result_is_recorded_and_usage_once_per_run() {
         let fx = fixture(vec![
             // The usage comes only after the result.

@@ -42,10 +42,11 @@ const WAIT: Duration = Duration::from_secs(10);
 const NEVER_QUIET: Duration = Duration::from_secs(3600);
 
 /// Turn harness under test control: a turn is one `TurnCompleted` (or
-/// `Failed` after [`Self::die_next`]), with a `Usage` report before the
-/// `TurnCompleted` while [`Self::report_usage`] is set. While [`Self::hold`]
-/// is on, a turn started from then waits for a [`Self::release`] before its
-/// events, so its agent stays `Working` (or `Quiet`).
+/// `Failed` after [`Self::die_next`]), with a plan's reading before the
+/// `TurnCompleted` while [`Self::report_plan`] is set, and then a `Usage`
+/// report while [`Self::report_usage`] is set. While [`Self::hold`] is on, a
+/// turn started from then waits for a [`Self::release`] before its events,
+/// so its agent stays `Working` (or `Quiet`).
 struct GateHarness {
     held: AtomicBool,
     gate: Arc<Semaphore>,
@@ -53,6 +54,7 @@ struct GateHarness {
     /// Turns the harness was asked to run.
     turns: AtomicUsize,
     usage: Mutex<Option<TurnUsage>>,
+    plan: Mutex<Option<RateLimitReading>>,
 }
 
 impl GateHarness {
@@ -63,6 +65,7 @@ impl GateHarness {
             die: Arc::new(AtomicUsize::new(0)),
             turns: AtomicUsize::new(0),
             usage: Mutex::new(None),
+            plan: Mutex::new(None),
         }
     }
 
@@ -70,6 +73,12 @@ impl GateHarness {
     /// `TurnCompleted`.
     fn report_usage(&self, usage: Option<TurnUsage>) {
         *self.usage.lock().unwrap() = usage;
+    }
+
+    /// While set, each turn started from now on reports `reading` of the
+    /// plan before its `TurnCompleted`.
+    fn report_plan(&self, reading: Option<RateLimitReading>) {
+        *self.plan.lock().unwrap() = reading;
     }
 
     /// Waits until the harness has been asked to run `n` turns, so a hold
@@ -115,6 +124,7 @@ impl Harness for GateHarness {
         self.turns.fetch_add(1, Ordering::SeqCst);
         let die = self.die.clone();
         let usage = *self.usage.lock().unwrap();
+        let plan = self.plan.lock().unwrap().clone();
         Ok(stream::once(async move {
             if let Some(gate) = gate {
                 gate.acquire().await.unwrap().forget();
@@ -127,9 +137,9 @@ impl Harness for GateHarness {
                     message: "the agent died".into(),
                 }]
             } else {
-                usage
-                    .map(HarnessEvent::Usage)
+                plan.map(HarnessEvent::RateLimit)
                     .into_iter()
+                    .chain(usage.map(HarnessEvent::Usage))
                     .chain([HarnessEvent::TurnCompleted {
                         session_id: "s1".into(),
                         is_error: false,
@@ -1348,8 +1358,89 @@ async fn failed_save_after_the_start_closes_the_agent() {
     assert_eq!(agent.branch, Some(format!("intent/x-{}", hex6(x.id))));
 }
 
+// ---------------------------------------------------------------- recording
+
+/// The usage the recording tests' turns report.
+fn a_usage() -> TurnUsage {
+    TurnUsage {
+        input_tokens: 2,
+        output_tokens: 13,
+        cache_creation_tokens: 22_678,
+        cache_read_tokens: 12_067,
+        cost_usd: Some(0.0920527),
+    }
+}
+
+/// The plan's reading the recording tests' turns report: the seven-day
+/// window close to its limit.
+fn a_warning() -> RateLimitReading {
+    RateLimitReading {
+        status: PlanStatus::AllowedWarning,
+        window: "seven_day".into(),
+        resets_at: Some(now() + TimeDelta::days(3)),
+        utilization: Some(0.91),
+    }
+}
+
+impl Fx {
+    /// `reading` as the store keeps it when the monitor's clock saw it.
+    fn window(&self, reading: RateLimitReading) -> PlanWindow {
+        PlanWindow {
+            window: reading.window,
+            status: reading.status,
+            utilization: reading.utilization,
+            resets_at: reading.resets_at,
+            seen_at: self.clock.now(),
+        }
+    }
+
+    /// `chat`'s usage row for [`a_usage`], stamped by the monitor's clock.
+    fn usage_row(&self, chat: &Agent) -> RunUsageRow {
+        RunUsageRow {
+            kind: RunKind::Turn,
+            agent_id: Some(chat.id),
+            intent_id: None,
+            ended_at: self.clock.now(),
+            usage: a_usage(),
+        }
+    }
+
+    /// Sends `text` to `chat`, waits for its turn to end and checks that it
+    /// ended `Done`, its reply kept.
+    async fn chat_turn(&self, chat: &Agent, text: &str) {
+        self.agents
+            .send_message(chat.id, text.into())
+            .await
+            .unwrap();
+        wait_running(&self.agents, 0).await;
+        assert_eq!(self.agent(chat.id).await.state, AgentState::Done);
+        let last = self.messages(chat.id).await.pop().unwrap();
+        assert_eq!((last.role, last.text.as_str()), (Role::Assistant, "done"));
+    }
+}
+
 #[tokio::test]
-async fn usage_that_cannot_be_saved_does_not_fail_the_turn() {
+async fn a_turns_usage_and_plan_reading_are_stored() {
+    let f = fx().await;
+    f.h.report_usage(Some(a_usage()));
+    f.h.report_plan(Some(a_warning()));
+    let chat = f.agents.create_agent(f.repo.id).await.unwrap();
+
+    f.chat_turn(&chat, "hello").await;
+
+    assert_eq!(
+        f.store.run_usage_rows().await.unwrap(),
+        [f.usage_row(&chat)]
+    );
+    assert_eq!(
+        f.store.plan_windows().await.unwrap(),
+        [f.window(refusing_plan()), f.window(a_warning())]
+    );
+    assert_eq!(f.limits.status().await.unwrap().usage.day.runs, 1);
+}
+
+#[tokio::test]
+async fn usage_and_a_reading_that_cannot_be_saved_do_not_fail_the_turn() {
     let f = fx().await;
     let raw = raw_db(&f.db).await;
     for refuse in [
@@ -1360,69 +1451,34 @@ async fn usage_that_cannot_be_saved_does_not_fail_the_turn() {
     ] {
         sqlx::query(refuse).execute(&raw).await.unwrap();
     }
-    let usage = TurnUsage {
-        input_tokens: 2,
-        output_tokens: 13,
-        cache_creation_tokens: 22_678,
-        cache_read_tokens: 12_067,
-        cost_usd: Some(0.0920527),
-    };
-    f.h.report_usage(Some(usage));
+    f.h.report_usage(Some(a_usage()));
+    f.h.report_plan(Some(a_warning()));
     let chat = f.agents.create_agent(f.repo.id).await.unwrap();
 
-    f.agents
-        .send_message(chat.id, "hello".into())
-        .await
-        .unwrap();
-    wait_running(&f.agents, 0).await;
-    assert_eq!(f.agent(chat.id).await.state, AgentState::Done);
-    let texts = |messages: Vec<ChatMessage>| {
-        messages
-            .into_iter()
-            .map(|m| (m.role, m.text))
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(
-        texts(f.messages(chat.id).await),
-        [
-            (Role::User, "hello".to_string()),
-            (Role::Assistant, "done".to_string())
-        ]
-    );
+    f.chat_turn(&chat, "hello").await;
+
     let rows = f.store.run_usage_rows().await.unwrap();
     assert!(rows.is_empty(), "{rows:?}");
     // Only the reading every test starts with.
-    let plan = PlanWindow {
-        window: "five_hour".into(),
-        status: PlanStatus::Rejected,
-        utilization: Some(1.0),
-        resets_at: Some(now() + TimeDelta::hours(1)),
-        seen_at: f.clock.now(),
-    };
-    assert_eq!(f.store.plan_windows().await.unwrap(), [plan]);
+    assert_eq!(
+        f.store.plan_windows().await.unwrap(),
+        [f.window(refusing_plan())]
+    );
 
-    // With the store taking rows again, the next turn's usage is saved,
-    // stamped by the monitor's clock and counted in its day.
+    // With the store taking rows again, the next turn's are saved: the
+    // triggers alone kept them out.
     for drop in ["DROP TRIGGER refuse_usage", "DROP TRIGGER refuse_plan"] {
         sqlx::query(drop).execute(&raw).await.unwrap();
     }
-    f.agents
-        .send_message(chat.id, "again".into())
-        .await
-        .unwrap();
-    wait_running(&f.agents, 0).await;
-    assert_eq!(f.agent(chat.id).await.state, AgentState::Done);
+    f.chat_turn(&chat, "again").await;
     assert_eq!(
         f.store.run_usage_rows().await.unwrap(),
-        [RunUsageRow {
-            kind: RunKind::Turn,
-            agent_id: Some(chat.id),
-            intent_id: None,
-            ended_at: f.clock.now(),
-            usage,
-        }]
+        [f.usage_row(&chat)]
     );
-    assert_eq!(f.limits.status().await.unwrap().usage.day.runs, 1);
+    assert_eq!(
+        f.store.plan_windows().await.unwrap(),
+        [f.window(refusing_plan()), f.window(a_warning())]
+    );
 }
 
 // ------------------------------------------------------------------ resolve
