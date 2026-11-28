@@ -474,18 +474,38 @@ fn read_icon(dir: &Path, path: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// Why an icon's path is refused before anything is opened.
+const NOT_PLAIN: &str = "its path is not a plain path inside the plugin directory";
+
+/// Whether every part of `path` is a name: none empty, `.` or `..`. The
+/// manifest's rules keep these out already; the walk does not count on it.
+fn is_plain_path(path: &str) -> bool {
+    path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+}
+
 /// Opens `path`, a relative path of plain names, inside `dir`: each part is
 /// opened from the directory before it without following a symbolic link,
 /// so the file opened is inside `dir` whatever changes on disk meanwhile.
+/// Each directory it is opened from must pass [`trust`], so nobody else can
+/// change what it holds.
 #[cfg(unix)]
 fn open_inside(dir: &Path, path: &str) -> Result<fs::File, String> {
     use rustix::fs::{open, openat, Mode, OFlags};
+    if !is_plain_path(path) {
+        return Err(NOT_PLAIN.into());
+    }
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut at = open(dir, flags | OFlags::DIRECTORY, Mode::empty())
-        .map_err(|_| "the plugin directory cannot be read".to_string())?;
+    let unreadable = || "the plugin directory cannot be read".to_string();
+    let mut at = fs::File::from(
+        open(dir, flags | OFlags::DIRECTORY, Mode::empty()).map_err(|_| unreadable())?,
+    );
+    let mut holder = "the plugin directory";
     let mut walked = dir.to_path_buf();
     let mut parts = path.split('/').peekable();
     while let Some(part) = parts.next() {
+        let meta = at.metadata().map_err(|_| unreadable())?;
+        trust(&meta, holder)?;
+        holder = "a directory holding the icon";
         walked.push(part);
         let last = parts.peek().is_none();
         // Not blocking on a pipe in place of the file.
@@ -495,15 +515,20 @@ fn open_inside(dir: &Path, path: &str) -> Result<fs::File, String> {
             } else {
                 OFlags::DIRECTORY
             };
-        at = openat(&at, part, flags, Mode::empty()).map_err(|_| not_opened(&walked, last))?;
+        at = fs::File::from(
+            openat(&at, part, flags, Mode::empty()).map_err(|_| not_opened(&walked, last))?,
+        );
     }
-    Ok(fs::File::from(at))
+    Ok(at)
 }
 
 /// [`open_inside`] where a part cannot be opened from the one before it:
 /// each part is looked at first, and a symbolic link is refused.
 #[cfg(not(unix))]
 fn open_inside(dir: &Path, path: &str) -> Result<fs::File, String> {
+    if !is_plain_path(path) {
+        return Err(NOT_PLAIN.into());
+    }
     let mut walked = dir.to_path_buf();
     let mut parts = path.split('/').peekable();
     while let Some(part) = parts.next() {
@@ -632,5 +657,42 @@ mod tests {
         assert_eq!(distrust_for(501, 0o757, 501), Some(Distrust::Writable));
         assert_eq!(distrust_for(0, 0o777, 501), Some(Distrust::Writable));
         assert_eq!(distrust_for(502, 0o777, 501), Some(Distrust::Owner));
+    }
+
+    #[test]
+    fn the_walk_to_an_icon_takes_plain_names_only() {
+        use std::os::unix::fs::PermissionsExt;
+        // The manifest keeps these out; the walk does not count on it.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugin");
+        fs::create_dir_all(dir.join("icons")).unwrap();
+        for (path, mode) in [
+            (tmp.path().to_path_buf(), 0o755),
+            (dir.clone(), 0o755),
+            (dir.join("icons"), 0o755),
+        ] {
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        for file in [tmp.path().join("outside.svg"), dir.join("icons/inside.svg")] {
+            fs::write(&file, b"<svg/>").unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        for path in [
+            "../outside.svg",
+            "icons/../../outside.svg",
+            "./icons/inside.svg",
+            "icons/./inside.svg",
+            "icons//inside.svg",
+            "/icons/inside.svg",
+            "icons/",
+            "",
+        ] {
+            assert_eq!(
+                read_icon(&dir, path),
+                Err("its path is not a plain path inside the plugin directory".into()),
+                "{path}"
+            );
+        }
+        assert_eq!(read_icon(&dir, "icons/inside.svg"), Ok(b"<svg/>".to_vec()));
     }
 }

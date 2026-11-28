@@ -709,6 +709,35 @@ fn an_icon_too_large_missing_or_behind_a_linked_folder_is_a_note() {
 
 #[cfg(unix)]
 #[test]
+fn an_icon_in_a_folder_others_can_write_is_a_note() {
+    let tmp = tempfile::tempdir().unwrap();
+    let installed = tmp.path().join("installed");
+    let dir = plain_plugin(&installed, "iconic", &with_icons(&["inner"]));
+    write_icon(&dir, "plugin.svg", PLAIN_SVG);
+    write_icon(&dir, "inner.svg", PLAIN_SVG);
+    for mode in [0o777, 0o775, 0o757] {
+        chmod(&dir.join("icons"), mode);
+
+        let (found, rejected) = discover(None, &installed);
+
+        assert!(rejected.is_empty(), "{rejected:?}");
+        assert!(found[0].icons().is_empty(), "{mode:o}");
+        assert_eq!(
+            found[0].notes(),
+            [
+                "icon for the plugin: a directory holding the icon is writable by other users",
+                "icon for inner: a directory holding the icon is writable by other users",
+            ]
+        );
+    }
+    chmod(&dir.join("icons"), 0o755);
+    let (found, _) = discover(None, &installed);
+    assert_eq!(found[0].icons().len(), 2);
+    assert!(found[0].notes().is_empty(), "{:?}", found[0].notes());
+}
+
+#[cfg(unix)]
+#[test]
 fn a_symlinked_builtin_root_keeps_every_installed_plugin_out() {
     // The built-in ids behind the link are never read, so none is reserved:
     // an installed plugin could take one. None loads.

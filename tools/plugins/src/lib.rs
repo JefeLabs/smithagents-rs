@@ -230,14 +230,20 @@ fn build_dir(root: &Path) -> PathBuf {
     root.join("target").join("plugin-pack")
 }
 
-/// Builds the plugins and writes `<out>/<id>/plugin.toml` and the entry file
-/// for each. Files are replaced atomically, so packing while another process
-/// reads the same directory is safe.
+/// Builds the plugins and writes `<out>/<id>/plugin.toml`, the entry file
+/// and the icon files the manifest names for each. Files are replaced
+/// atomically, so packing while another process reads the same directory is
+/// safe.
 pub fn pack(opts: &PackOptions) -> Result<Packed, PackError> {
     let specs: Vec<&Spec> = PLUGINS
         .iter()
         .filter(|s| opts.fixtures || !s.fixture)
         .collect();
+    pack_specs(opts, &specs)
+}
+
+/// [`pack`] for `specs`, whatever `opts.fixtures` says.
+fn pack_specs(opts: &PackOptions, specs: &[&Spec]) -> Result<Packed, PackError> {
     let root = workspace_root();
 
     // Before anything is built: `create_dir_all` leaves the mode to the
@@ -692,6 +698,53 @@ icon = {{ file = "{tool}" }}
                 assert_eq!(e.kind(), io::ErrorKind::NotFound);
             }
             other => panic!("{other}"),
+        }
+    }
+
+    /// The native fixture's code under a manifest that names an icon file,
+    /// which `tests/fixtures/iconic` holds.
+    const ICONIC: Spec = Spec {
+        id: "iconic",
+        name: "Iconic",
+        dir: "tools/plugins/tests/fixtures/iconic",
+        package: "smithagents-plugin-fixture-dylib",
+        lib: "smithagents_plugin_fixture_dylib",
+        host: HostMode::Dylib,
+        manifest: ManifestSource::Generated(&[
+            "icon = { file = \"icons/plugin.svg\" }\n",
+            FIXTURE_DECLS,
+            FIXTURE_DYLIB_ONLY,
+        ]),
+        fixture: true,
+    };
+
+    #[test]
+    fn pack_copies_the_icon_files_a_manifest_names() {
+        let out = tempfile::tempdir().unwrap();
+        let opts = PackOptions {
+            release: true,
+            out_dir: out.path().to_path_buf(),
+            fixtures: true,
+        };
+
+        let packed = pack_specs(&opts, &[&ICONIC]).unwrap();
+
+        assert_eq!(packed.ids, ["iconic"]);
+        let dir = out.path().join("iconic");
+        let manifest = Manifest::parse(&fs::read_to_string(dir.join("plugin.toml")).unwrap());
+        assert_eq!(manifest.unwrap().icon_files(), [(None, "icons/plugin.svg")]);
+        let source = workspace_root().join(ICONIC.dir).join("icons/plugin.svg");
+        assert_eq!(
+            fs::read(dir.join("icons/plugin.svg")).unwrap(),
+            fs::read(source).unwrap()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &str| fs::metadata(dir.join(p)).unwrap().permissions().mode() & 0o777;
+            // The entry file's mode, a native library's here.
+            assert_eq!(mode("icons/plugin.svg"), LIBRARY_MODE);
+            assert_eq!(mode("icons"), 0o755);
         }
     }
 }

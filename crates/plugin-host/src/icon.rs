@@ -1,16 +1,22 @@
 //! Icon files a plugin ships. The app draws them and the daemon serves their
-//! bytes, so a file is checked to hold plain shapes only: nothing that runs,
-//! loads something else, or styles the shapes.
+//! bytes, so a file is checked to hold plain shapes only: no script or event
+//! handler, no reference to anything outside the file, and no style sheet.
 
 use std::hash::{DefaultHasher, Hasher};
 
-use roxmltree::{Document, Node, ParsingOptions};
+use roxmltree::{Document, Node, NodeType, ParsingOptions};
 
 /// The largest icon file.
 pub const MAX_ICON_BYTES: usize = 32 * 1024;
 
 /// The most characters of an element's name an [`IconError::Element`] keeps.
 const MAX_NAME_CHARS: usize = 32;
+
+/// The deepest elements may nest, the root being the first level.
+const MAX_DEPTH: usize = 64;
+
+/// The namespace every element must be in.
+const SVG_NAMESPACE: &str = "http://www.w3.org/2000/svg";
 
 /// The elements an icon may hold: shapes, groups of them, and text that
 /// describes them.
@@ -27,24 +33,30 @@ pub enum IconError {
     TooLarge,
     #[error("the file is not an SVG document")]
     NotSvg,
-    /// An element that is not a plain shape, by its local name.
+    /// An element that is not a plain shape, or not in the SVG namespace, by
+    /// its local name.
     #[error("it holds a {0} element, and only plain shapes are allowed")]
     Element(String),
     #[error("it refers to something outside the file")]
     Reference,
     #[error("it holds a script or an event handler")]
     Script,
+    #[error("it nests elements more than 64 deep")]
+    TooDeep,
 }
 
 /// Plain shapes only. The file must be UTF-8 XML of at most
 /// [`MAX_ICON_BYTES`], with no DTD (so no entity is ever expanded) and an
-/// `svg` root; every element must be `svg`, `g`, `path`, `circle`,
-/// `ellipse`, `rect`, `line`, `polyline`, `polygon`, `title` or `desc`; no
-/// attribute may be an event handler (`on…`), an `href` that does not start
-/// with `#`, or hold a `url(` that does not go on with `#`; and no style
-/// sheet may be named before the document. Names are compared without their
-/// namespace, and `on`, `href` and `url(` in any case, as HTML and CSS read
-/// them.
+/// `svg` root, with elements nested at most 64 deep. Every element must be
+/// in the SVG namespace and be `svg`, `g`, `path`, `circle`, `ellipse`,
+/// `rect`, `line`, `polyline`, `polygon`, `title` or `desc`. No attribute
+/// may be an event handler (`on…`) or an `href` that does not start with
+/// `#`, and no attribute's value may hold a backslash or a quote (with which
+/// CSS can name an address without `url(`) or a `url(` that does not go on
+/// with `#`. No text may hold `<`, which would be markup once the bytes are
+/// put into an HTML page, and no style sheet may be named before the
+/// document. Names are compared without their namespace prefix, and `on`,
+/// `href` and `url(` in any case, as HTML and CSS read them.
 pub fn check_svg(bytes: &[u8]) -> Result<(), IconError> {
     if bytes.len() > MAX_ICON_BYTES {
         return Err(IconError::TooLarge);
@@ -53,29 +65,46 @@ pub fn check_svg(bytes: &[u8]) -> Result<(), IconError> {
     // The default options refuse a DTD.
     let doc = Document::parse_with_options(text, ParsingOptions::default())
         .map_err(|_| IconError::NotSvg)?;
-    if doc.root_element().tag_name().name() != "svg" {
+    let root = doc.root_element().tag_name();
+    if root.name() != "svg" || root.namespace() != Some(SVG_NAMESPACE) {
         return Err(IconError::NotSvg);
     }
-    for node in doc.descendants() {
-        if node.pi().is_some_and(|pi| pi.target == "xml-stylesheet") {
-            return Err(IconError::Reference);
-        }
-        if node.is_element() {
+    doc.root()
+        .children()
+        .try_for_each(|node| check_node(node, 1))
+}
+
+/// `node`, at `depth` elements deep if it is an element, and what it holds.
+/// Recurses at most [`MAX_DEPTH`] deep.
+fn check_node(node: Node, depth: usize) -> Result<(), IconError> {
+    match node.node_type() {
+        NodeType::Element => {
+            if depth > MAX_DEPTH {
+                return Err(IconError::TooDeep);
+            }
             check_element(node)?;
+            node.children()
+                .try_for_each(|child| check_node(child, depth + 1))
         }
+        NodeType::Text if node.text().is_some_and(|text| text.contains('<')) => {
+            Err(IconError::Script)
+        }
+        NodeType::PI if node.pi().is_some_and(|pi| pi.target == "xml-stylesheet") => {
+            Err(IconError::Reference)
+        }
+        NodeType::Root | NodeType::Text | NodeType::PI | NodeType::Comment => Ok(()),
     }
-    Ok(())
 }
 
 /// One element and its attributes.
 fn check_element(node: Node) -> Result<(), IconError> {
-    let name = node.tag_name().name();
-    if name == "script" {
+    let name = node.tag_name();
+    if name.name() == "script" {
         return Err(IconError::Script);
     }
-    if !PLAIN_ELEMENTS.contains(&name) {
+    if name.namespace() != Some(SVG_NAMESPACE) || !PLAIN_ELEMENTS.contains(&name.name()) {
         return Err(IconError::Element(
-            name.chars().take(MAX_NAME_CHARS).collect(),
+            name.name().chars().take(MAX_NAME_CHARS).collect(),
         ));
     }
     for attr in node.attributes() {
@@ -83,11 +112,13 @@ fn check_element(node: Node) -> Result<(), IconError> {
         if name.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("on")) {
             return Err(IconError::Script);
         }
+        // As the parser decoded it: entities and character references are
+        // already what they stand for.
         let value = attr.value();
         if name.eq_ignore_ascii_case("href") && !value.starts_with('#') {
             return Err(IconError::Reference);
         }
-        if refers_outside(value) {
+        if value.contains(['\\', '\'', '"']) || refers_outside(value) {
             return Err(IconError::Reference);
         }
     }

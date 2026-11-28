@@ -105,6 +105,85 @@ fn a_reference_is_found_however_it_is_written() {
 }
 
 #[test]
+fn css_cannot_name_an_outside_resource_without_url() {
+    // A CSS escape spells `url(` without the text, and these functions take
+    // a quoted address: no plain shape needs a backslash or a quote.
+    for attr in [
+        r#"fill="\75 rl(https://example.com/x)""#,
+        r#"style="mask-image:u\rl(https://example.com/x)""#,
+        r#"style="mask-image:image-set('https://example.com/x' 1x)""#,
+        r#"style="mask-image:src(&quot;https://example.com/x&quot;)""#,
+        r#"style='mask-image:image("https://example.com/x")'"#,
+    ] {
+        assert_eq!(
+            check_svg(svg(&format!(r#"<path d="M0 0" {attr}/>"#)).as_bytes()),
+            Err(IconError::Reference),
+            "{attr}"
+        );
+    }
+}
+
+#[test]
+fn markup_in_text_is_refused() {
+    // Markup once the bytes are put into an HTML page.
+    assert_eq!(
+        check_svg(
+            svg("<title><![CDATA[</title><img src=x onerror=alert(1)>]]></title>").as_bytes()
+        ),
+        Err(IconError::Script)
+    );
+    assert_eq!(
+        check_svg(
+            svg("<title>Branches</title><desc>A branch &amp; its parent</desc><path d=\"M0 0\"/>")
+                .as_bytes()
+        ),
+        Ok(())
+    );
+}
+
+#[test]
+fn every_element_is_an_svg_element() {
+    assert_eq!(
+        check_svg(br#"<svg><path d="M0 0"/></svg>"#),
+        Err(IconError::NotSvg)
+    );
+    assert_eq!(
+        check_svg(br#"<svg xmlns="https://example.com/ns"><path d="M0 0"/></svg>"#),
+        Err(IconError::NotSvg)
+    );
+    assert_eq!(
+        check_svg(svg(r#"<x:path xmlns:x="https://example.com/ns" d="M0 0"/>"#).as_bytes()),
+        Err(IconError::Element("path".into()))
+    );
+    assert_eq!(
+        check_svg(svg(r#"<g xmlns=""><path d="M0 0"/></g>"#).as_bytes()),
+        Err(IconError::Element("g".into()))
+    );
+}
+
+#[test]
+fn elements_nest_at_most_64_deep() {
+    // `svg` and `levels - 1` groups inside it.
+    let nested = |levels: usize| {
+        svg(&format!(
+            "{}{}",
+            "<g>".repeat(levels - 1),
+            "</g>".repeat(levels - 1)
+        ))
+    };
+    assert_eq!(check_svg(nested(64).as_bytes()), Ok(()));
+    assert_eq!(check_svg(nested(65).as_bytes()), Err(IconError::TooDeep));
+    assert_eq!(
+        IconError::TooDeep.to_string(),
+        "it nests elements more than 64 deep"
+    );
+    // As deep as the size limit allows.
+    let deepest = nested(4_500);
+    assert!(deepest.len() <= MAX_ICON_BYTES);
+    assert_eq!(check_svg(deepest.as_bytes()), Err(IconError::TooDeep));
+}
+
+#[test]
 fn an_element_name_is_kept_short() {
     let long = "a".repeat(200);
     let err = check_svg(svg(&format!("<{long}/>")).as_bytes()).unwrap_err();
