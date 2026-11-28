@@ -1,0 +1,88 @@
+id = "typed"
+name = "Typed"
+version = "0.1.0"
+contract = 1
+host = "in-process"
+
+[[resources]]
+kind = "repository"
+label = "Repositories"
+interval_secs = 60
+
+[[resources]]
+kind = "branch"
+label = "Branches"
+interval_secs = 60
+
+[[resources.fields]]
+key = "repository"
+label = "Repository"
+type = "ref"
+to = "repository"
+parent = true
+
+[[resources]]
+kind = "issue"
+label = "Issues"
+interval_secs = 60
+shape = "ticket"
+
+[[resources.fields]]
+key = "status"
+label = "Status"
+type = "enum"
+role = "status"
+values = [
+  { value = "open", label = "Open", tone = "ok", category = "todo" },
+  { value = "closed", label = "Closed", category = "done" },
+]
+
+[[resources.fields]]
+key = "labels"
+label = "Labels"
+type = "tags"
+filterable = true
+
+[[resources.fields]]
+key = "private"
+label = "Private"
+type = "bool"
+filterable = true
+
+[[resources.fields]]
+key = "comments"
+label = "Comments"
+type = "number"
+sortable = true
+filterable = true
+
+[[resources.fields]]
+key = "summary"
+label = "Summary"
+type = "text"
+filterable = true
+
+[[resources.fields]]
+key = "created_at"
+label = "Created"
+type = "datetime"
+sortable = true
+filterable = true
+
+[[resources.fields]]
+key = "home"
+label = "Home page"
+type = "link"
+
+[[resources.fields]]
+key = "plain"
+label = "Plain"
+type = "text"
+role = "mood"
+
+[[resources.fields]]
+key = "repository"
+label = "Repository"
+type = "ref"
+to = "repository"
+parent = true

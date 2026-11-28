@@ -13,13 +13,14 @@
 //!   [`Manifest`] and the declarations in it ([`SecretDecl`], [`CommandDecl`],
 //!   [`CommandSource`], [`SettingDecl`], [`ResourceDecl`], [`FieldDecl`],
 //!   [`EnumValue`]) can gain fields, and [`SettingKind`], [`FieldType`], the
-//!   vocabulary ([`Role`], [`Shape`], [`Category`], [`Tone`]),
-//!   [`ManifestNote`], [`ManifestError`], [`SettingsError`] and
-//!   [`ContractError`] can gain variants. They are `#[non_exhaustive]`: code
-//!   outside this crate gets a manifest by parsing one, and matches the
-//!   enums with a wildcard arm. Where every variant needs an answer, the
-//!   answer is a method here ([`ManifestError::rule`], [`SettingKind::name`],
-//!   [`FieldType::name`], [`Role::name`] and the like).
+//!   vocabulary ([`Role`], [`Shape`], [`Category`], [`Tone`]), a filter's
+//!   [`Condition`], [`ManifestNote`], [`ManifestError`], [`FilterError`],
+//!   [`SettingsError`] and [`ContractError`] can gain variants. They are
+//!   `#[non_exhaustive]`: code outside this crate gets a manifest (or a
+//!   [`Filter`]) by parsing one, and matches the enums with a wildcard arm.
+//!   Where every variant needs an answer, the answer is a method here
+//!   ([`ManifestError::rule`], [`SettingKind::name`], [`FieldType::name`],
+//!   [`Role::name`] and the like).
 //! - [`HostApi`] is implemented by hosts. A method added to it later gets a
 //!   default body, so a host written against an older build still compiles.
 //!
@@ -33,6 +34,7 @@
 pub mod dylib;
 mod envelope;
 mod fields;
+mod filter;
 mod manifest;
 mod types;
 mod vocabulary;
@@ -42,6 +44,7 @@ pub mod wasm_guest;
 
 pub use envelope::{HostCall, HostReply, PluginCall, PluginReply};
 pub use fields::{EnumValue, FieldDecl, FieldType, BUILT_IN_FIELDS};
+pub use filter::{Condition, Filter, FilterError, Span};
 pub use manifest::{
     CommandDecl, CommandSource, HostMode, Manifest, ManifestError, ManifestNote, PluginId,
     PluginIdError, ResourceDecl, SecretDecl, SettingDecl, SettingKind, SettingsError,
