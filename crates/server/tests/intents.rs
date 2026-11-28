@@ -18,6 +18,7 @@ use smithagents_core::intent::{
     ItemStatus, Patch, Phase, Question, QuestionOption, ReviewAction, SeedInput, SeedSource,
     VersionAuthor,
 };
+use smithagents_core::limits::TurnUsage;
 use smithagents_server::brief::{compose, PLAIN_SYSTEM_APPEND};
 use smithagents_server::events::{EventBus, Subscription};
 use smithagents_server::harness::fake::FakeHarness;
@@ -25,10 +26,11 @@ use smithagents_server::harness::{
     Harness, HarnessError, HarnessEvent, StructuredRequest, StructuredResult, TurnRequest,
 };
 use smithagents_server::intents::{CreateExtras, IntentError, IntentService, PolishRunner};
+use smithagents_server::limits::{FixedClock, LimitsMonitor, ScriptedProbe, WallClock};
 use smithagents_server::paths::Paths;
 use smithagents_server::polish::MAX_SEED_BYTES;
 use smithagents_server::service::AgentService;
-use smithagents_server::store::Store;
+use smithagents_server::store::{RunKind, Store};
 use tempfile::TempDir;
 use tokio::sync::Semaphore;
 
@@ -159,6 +161,10 @@ struct Fx {
     svc: IntentService,
     runner: Arc<Recorder>,
     h: Arc<TestHarness>,
+    /// The limits monitor connected to `agents`, over a machine with plenty
+    /// free, and its clock.
+    limits: LimitsMonitor,
+    clock: Arc<FixedClock>,
 }
 
 /// Service whose polish runner only records starts (nothing polishes).
@@ -200,6 +206,18 @@ async fn build(real_runner: bool, file_db: bool) -> Fx {
         paths.clone(),
         Duration::from_secs(3600),
     );
+    let clock = Arc::new(FixedClock::new(
+        "2026-11-28T15:04:05Z".parse().unwrap(),
+        chrono::FixedOffset::west_opt(5 * 3600).unwrap(),
+    ));
+    let limits = LimitsMonitor::new(
+        store.clone(),
+        bus.clone(),
+        paths.home.clone(),
+        Arc::new(ScriptedProbe::plenty()),
+        clock.clone(),
+    );
+    agents.set_limits(limits.clone());
     let runner = Arc::new(Recorder::default());
     let mut svc = IntentService::new(
         store.clone(),
@@ -220,6 +238,8 @@ async fn build(real_runner: bool, file_db: bool) -> Fx {
         svc,
         runner,
         h,
+        limits,
+        clock,
     }
 }
 
@@ -1217,6 +1237,54 @@ async fn polish_model_is_passed_to_the_harness() {
         models,
         [Some("haiku".to_string()), Some("haiku".to_string())]
     );
+}
+
+#[tokio::test]
+async fn each_polish_pass_records_its_usage_for_the_intent() {
+    let f = real_fx().await;
+    let repo = f.repo("r1").await;
+    let usage = TurnUsage {
+        input_tokens: 1_200,
+        output_tokens: 340,
+        cache_creation_tokens: 5_000,
+        cache_read_tokens: 18_000,
+        cost_usd: Some(0.021),
+    };
+    f.h.fake.set_structured_usage(Some(usage));
+    f.h.script(vec![pass1("Faster builds", 0), empty_pass2()]);
+    let i = f.text_intent(&repo).await;
+    f.wait_phase(i.id, Phase::Review).await;
+
+    let rows = f.store.run_usage_rows().await.unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.kind, r.agent_id, r.intent_id))
+            .collect::<Vec<_>>(),
+        [
+            (RunKind::Polish, None, Some(i.id)),
+            (RunKind::Polish, None, Some(i.id))
+        ]
+    );
+    assert!(
+        rows.iter()
+            .all(|r| r.usage == usage && r.ended_at == f.clock.now()),
+        "{rows:?}"
+    );
+
+    // A pass whose output is then refused (unusable output) still leaves its row.
+    f.h.script(vec![Ok(
+        json!({"title": "  ", "kind": "bug", "current_behavior": "", "questions": []}),
+    )]);
+    let refused = f.text_intent(&repo).await;
+    f.wait(refused.id, is_failed).await;
+    let rows = f.store.run_usage_rows().await.unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r.intent_id).collect::<Vec<_>>(),
+        [Some(i.id), Some(i.id), Some(refused.id)]
+    );
+    // The monitor counts all three in its day.
+    let day = f.limits.status().await.unwrap().usage.day;
+    assert_eq!(day.runs, 3);
 }
 
 /// Pass 1 fails with whatever is scripted (or panics); retry then succeeds.

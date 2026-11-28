@@ -5,11 +5,11 @@ mod common;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use futures::stream::{self, BoxStream, StreamExt};
 use smithagents_core::agent::{AddSourceControl, Agent, AgentState, ChatMessage, Repo, Role};
 use smithagents_core::event::EventKind;
@@ -18,6 +18,7 @@ use smithagents_core::intent::{
     AgentDefaults, Content, Intent, IntentKind, IntentState, IntentVersion, Item, ItemStatus,
     Phase, Seed, SeedSource, VersionAuthor,
 };
+use smithagents_core::limits::{PlanStatus, PlanWindow, RateLimitReading, TurnUsage};
 use smithagents_server::brief::{compose, DepSummary};
 use smithagents_server::events::EventBus;
 use smithagents_server::git::GitError;
@@ -25,10 +26,11 @@ use smithagents_server::harness::{
     Harness, HarnessError, HarnessEvent, StructuredRequest, StructuredResult, TurnRequest,
 };
 use smithagents_server::intents::{IntentError, IntentService, PolishRunner};
+use smithagents_server::limits::{FixedClock, LimitsMonitor, ScriptedProbe, WallClock};
 use smithagents_server::paths::Paths;
 use smithagents_server::queue::{Scheduler, SchedulerHandle};
 use smithagents_server::service::{AgentService, CreateAgentOptions, ServiceError};
-use smithagents_server::store::Store;
+use smithagents_server::store::{RunKind, RunUsageRow, Store};
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::SqlitePool;
 use tempfile::TempDir;
@@ -39,16 +41,18 @@ const WAIT: Duration = Duration::from_secs(10);
 /// A `quiet_after` no test reaches unless it means to.
 const NEVER_QUIET: Duration = Duration::from_secs(3600);
 
-/// Turn harness under test control: every turn is one event, `TurnCompleted`
-/// (or `Failed` after [`Self::die_next`]). While [`Self::hold`] is on, a
-/// turn started from then waits for a [`Self::release`] before that event,
-/// so its agent stays `Working` (or `Quiet`).
+/// Turn harness under test control: a turn is one `TurnCompleted` (or
+/// `Failed` after [`Self::die_next`]), with a `Usage` report before the
+/// `TurnCompleted` while [`Self::report_usage`] is set. While [`Self::hold`]
+/// is on, a turn started from then waits for a [`Self::release`] before its
+/// events, so its agent stays `Working` (or `Quiet`).
 struct GateHarness {
     held: AtomicBool,
     gate: Arc<Semaphore>,
     die: Arc<AtomicUsize>,
     /// Turns the harness was asked to run.
     turns: AtomicUsize,
+    usage: Mutex<Option<TurnUsage>>,
 }
 
 impl GateHarness {
@@ -58,7 +62,14 @@ impl GateHarness {
             gate: Arc::new(Semaphore::new(0)),
             die: Arc::new(AtomicUsize::new(0)),
             turns: AtomicUsize::new(0),
+            usage: Mutex::new(None),
         }
+    }
+
+    /// While set, each turn started from now on reports `usage` before its
+    /// `TurnCompleted`.
+    fn report_usage(&self, usage: Option<TurnUsage>) {
+        *self.usage.lock().unwrap() = usage;
     }
 
     /// Waits until the harness has been asked to run `n` turns, so a hold
@@ -103,25 +114,32 @@ impl Harness for GateHarness {
         let gate = self.held.load(Ordering::SeqCst).then(|| self.gate.clone());
         self.turns.fetch_add(1, Ordering::SeqCst);
         let die = self.die.clone();
+        let usage = *self.usage.lock().unwrap();
         Ok(stream::once(async move {
             if let Some(gate) = gate {
                 gate.acquire().await.unwrap().forget();
             }
-            if die
+            let events = if die
                 .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                 .is_ok()
             {
-                HarnessEvent::Failed {
+                vec![HarnessEvent::Failed {
                     message: "the agent died".into(),
-                }
+                }]
             } else {
-                HarnessEvent::TurnCompleted {
-                    session_id: "s1".into(),
-                    is_error: false,
-                    result_text: Some("done".into()),
-                }
-            }
+                usage
+                    .map(HarnessEvent::Usage)
+                    .into_iter()
+                    .chain([HarnessEvent::TurnCompleted {
+                        session_id: "s1".into(),
+                        is_error: false,
+                        result_text: Some("done".into()),
+                    }])
+                    .collect()
+            };
+            stream::iter(events)
         })
+        .flatten()
         .boxed())
     }
 
@@ -151,6 +169,16 @@ struct Fx {
     sched: Option<SchedulerHandle>,
     repo: Repo,
     repo_dir: PathBuf,
+    /// The limits monitor connected to `agents`, the machine it reads and
+    /// its clock. Every limit is off, over a machine with nothing free and a
+    /// plan that refuses: what holds nothing must hold no test of the queue.
+    #[expect(
+        dead_code,
+        reason = "kept for the tests that change the machine; none does yet"
+    )]
+    probe: ScriptedProbe,
+    clock: Arc<FixedClock>,
+    limits: LimitsMonitor,
 }
 
 async fn fx() -> Fx {
@@ -158,7 +186,8 @@ async fn fx() -> Fx {
 }
 
 /// A file database (as the daemon uses), one registered repository, an
-/// intent service and a running scheduler.
+/// intent service, a limits monitor over a starved machine with a refusing
+/// plan (every limit off) and a running scheduler.
 async fn fx_with(quiet_after: Duration) -> Fx {
     let tmp = TempDir::new().unwrap();
     let db = tmp.path().join("smithagents.db");
@@ -183,6 +212,21 @@ async fn fx_with(quiet_after: Duration) -> Fx {
         .await
         .unwrap();
     let svc = service(&store, &bus, &h, &agents, &paths);
+    let probe = ScriptedProbe::starved();
+    let clock = Arc::new(FixedClock::new(
+        now(),
+        FixedOffset::west_opt(5 * 3600).unwrap(),
+    ));
+    let limits = LimitsMonitor::new(
+        store.clone(),
+        bus.clone(),
+        paths.home.clone(),
+        Arc::new(probe.clone()),
+        clock.clone(),
+    );
+    agents.set_limits(limits.clone());
+    limits.record_plan(&refusing_plan()).await.unwrap();
+    limits.sample_now().await;
     let sched = Scheduler::start(svc.clone(), agents.clone(), store.clone(), bus.clone());
     Fx {
         tmp,
@@ -196,6 +240,25 @@ async fn fx_with(quiet_after: Duration) -> Fx {
         sched: Some(sched),
         repo,
         repo_dir,
+        probe,
+        clock,
+        limits,
+    }
+}
+
+/// The time of the limits monitor's clock when a test starts.
+fn now() -> DateTime<Utc> {
+    "2026-11-28T15:04:05Z".parse().unwrap()
+}
+
+/// The plan's reading every test starts with: the five-hour window refused
+/// for another hour.
+fn refusing_plan() -> RateLimitReading {
+    RateLimitReading {
+        status: PlanStatus::Rejected,
+        window: "five_hour".into(),
+        resets_at: Some(now() + TimeDelta::hours(1)),
+        utilization: Some(1.0),
     }
 }
 
@@ -1283,6 +1346,83 @@ async fn failed_save_after_the_start_closes_the_agent() {
     assert_eq!(sent.last_start_error, None);
     let agent = f.agent(sent.agent_id.unwrap()).await;
     assert_eq!(agent.branch, Some(format!("intent/x-{}", hex6(x.id))));
+}
+
+#[tokio::test]
+async fn usage_that_cannot_be_saved_does_not_fail_the_turn() {
+    let f = fx().await;
+    let raw = raw_db(&f.db).await;
+    for refuse in [
+        "CREATE TRIGGER refuse_usage BEFORE INSERT ON run_usage \
+         BEGIN SELECT RAISE(ABORT, 'injected failure'); END",
+        "CREATE TRIGGER refuse_plan BEFORE INSERT ON plan_windows \
+         BEGIN SELECT RAISE(ABORT, 'injected failure'); END",
+    ] {
+        sqlx::query(refuse).execute(&raw).await.unwrap();
+    }
+    let usage = TurnUsage {
+        input_tokens: 2,
+        output_tokens: 13,
+        cache_creation_tokens: 22_678,
+        cache_read_tokens: 12_067,
+        cost_usd: Some(0.0920527),
+    };
+    f.h.report_usage(Some(usage));
+    let chat = f.agents.create_agent(f.repo.id).await.unwrap();
+
+    f.agents
+        .send_message(chat.id, "hello".into())
+        .await
+        .unwrap();
+    wait_running(&f.agents, 0).await;
+    assert_eq!(f.agent(chat.id).await.state, AgentState::Done);
+    let texts = |messages: Vec<ChatMessage>| {
+        messages
+            .into_iter()
+            .map(|m| (m.role, m.text))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        texts(f.messages(chat.id).await),
+        [
+            (Role::User, "hello".to_string()),
+            (Role::Assistant, "done".to_string())
+        ]
+    );
+    let rows = f.store.run_usage_rows().await.unwrap();
+    assert!(rows.is_empty(), "{rows:?}");
+    // Only the reading every test starts with.
+    let plan = PlanWindow {
+        window: "five_hour".into(),
+        status: PlanStatus::Rejected,
+        utilization: Some(1.0),
+        resets_at: Some(now() + TimeDelta::hours(1)),
+        seen_at: f.clock.now(),
+    };
+    assert_eq!(f.store.plan_windows().await.unwrap(), [plan]);
+
+    // With the store taking rows again, the next turn's usage is saved,
+    // stamped by the monitor's clock and counted in its day.
+    for drop in ["DROP TRIGGER refuse_usage", "DROP TRIGGER refuse_plan"] {
+        sqlx::query(drop).execute(&raw).await.unwrap();
+    }
+    f.agents
+        .send_message(chat.id, "again".into())
+        .await
+        .unwrap();
+    wait_running(&f.agents, 0).await;
+    assert_eq!(f.agent(chat.id).await.state, AgentState::Done);
+    assert_eq!(
+        f.store.run_usage_rows().await.unwrap(),
+        [RunUsageRow {
+            kind: RunKind::Turn,
+            agent_id: Some(chat.id),
+            intent_id: None,
+            ended_at: f.clock.now(),
+            usage,
+        }]
+    );
+    assert_eq!(f.limits.status().await.unwrap().usage.day.runs, 1);
 }
 
 // ------------------------------------------------------------------ resolve

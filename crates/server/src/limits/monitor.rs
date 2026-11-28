@@ -17,9 +17,10 @@ use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use smithagents_core::event::EventKind;
-use smithagents_core::ids::RepoId;
+use smithagents_core::ids::{AgentId, IntentId, RepoId};
 use smithagents_core::limits::{
-    DiskReading, DiskStatus, Hold, LimitsStatus, MachineStatus, MemoryReading, UsageStatus,
+    DiskReading, DiskStatus, Hold, LimitsStatus, MachineStatus, MemoryReading, PlanWindow,
+    RateLimitReading, TurnUsage, UsageStatus,
 };
 use tracing::{debug, info, warn};
 
@@ -27,7 +28,7 @@ use super::rules::{self, CpuWindow, Inputs, Readings};
 use super::{day_of, week_of, MachineProbe, StartGate, WallClock};
 use crate::events::EventBus;
 use crate::intents::stored_agent_defaults;
-use crate::store::{Store, StoreError};
+use crate::store::{RunKind, RunUsageRow, Store, StoreError};
 
 /// How long a disk read may take before it is given up on.
 pub const DISK_TIMEOUT: Duration = Duration::from_secs(2);
@@ -218,6 +219,60 @@ impl LimitsMonitor {
     /// The limits changed: publishes the status at once.
     pub async fn refresh(&self) {
         self.publish(true).await;
+    }
+
+    /// Saves a turn's usage, stamped with the monitor's clock.
+    pub async fn record_turn(
+        &self,
+        agent_id: AgentId,
+        intent_id: Option<IntentId>,
+        usage: &TurnUsage,
+    ) -> Result<(), StoreError> {
+        self.record_run(RunKind::Turn, Some(agent_id), intent_id, usage)
+            .await
+    }
+
+    /// Saves a polish pass's usage, stamped with the monitor's clock.
+    pub async fn record_polish(
+        &self,
+        intent_id: IntentId,
+        usage: &TurnUsage,
+    ) -> Result<(), StoreError> {
+        self.record_run(RunKind::Polish, None, Some(intent_id), usage)
+            .await
+    }
+
+    /// Saves the reading as its window's newest, `seen_at` the clock's now.
+    pub async fn record_plan(&self, reading: &RateLimitReading) -> Result<(), StoreError> {
+        self.inner
+            .store
+            .save_plan_window(&PlanWindow {
+                window: reading.window.clone(),
+                status: reading.status,
+                utilization: reading.utilization,
+                resets_at: reading.resets_at,
+                seen_at: self.inner.clock.now(),
+            })
+            .await
+    }
+
+    async fn record_run(
+        &self,
+        kind: RunKind,
+        agent_id: Option<AgentId>,
+        intent_id: Option<IntentId>,
+        usage: &TurnUsage,
+    ) -> Result<(), StoreError> {
+        self.inner
+            .store
+            .insert_run_usage(&RunUsageRow {
+                kind,
+                agent_id,
+                intent_id,
+                ended_at: self.inner.clock.now(),
+                usage: *usage,
+            })
+            .await
     }
 
     /// The last start and the monitor's own, never later than `now`. A clock
