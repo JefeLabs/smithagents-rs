@@ -83,7 +83,11 @@ impl MachineProbe for SysinfoProbe {
     fn memory(&self) -> Option<MemoryReading> {
         let mut system = self.system();
         system.refresh_memory_specifics(MemoryRefreshKind::new().with_ram());
-        memory_reading(system.available_memory(), system.total_memory())
+        memory_reading(
+            system.available_memory(),
+            system.used_memory(),
+            system.total_memory(),
+        )
     }
 
     fn disk(&self, path: &Path) -> Option<DiskReading> {
@@ -105,12 +109,19 @@ fn cpu_reading(since_made: Duration, cpus: usize, percent: f32) -> Option<f32> {
     Some(percent.clamp(0.0, 100.0))
 }
 
-/// Memory's numbers as a reading: `None` when the total is 0, or when not
-/// one byte is available. A machine with no free memory at all could not be
-/// running this daemon; `sysinfo` leaves the figure at its starting 0 when
-/// the read fails, so a failed read is the likely cause.
-fn memory_reading(available_bytes: u64, total_bytes: u64) -> Option<MemoryReading> {
-    (total_bytes > 0 && available_bytes > 0).then_some(MemoryReading {
+/// Memory's numbers as a reading: `None` when the total is 0, or when both
+/// the available and the used memory are 0, the starting values `sysinfo`
+/// keeps when its first read fails (a machine that is running uses some).
+/// Nothing available while some is used is a reading: on macOS the figure is
+/// derived and is 0 under heavy memory pressure, when a memory floor must
+/// hold.
+fn memory_reading(
+    available_bytes: u64,
+    used_bytes: u64,
+    total_bytes: u64,
+) -> Option<MemoryReading> {
+    let unread = available_bytes == 0 && used_bytes == 0;
+    (total_bytes > 0 && !unread).then_some(MemoryReading {
         available_bytes,
         total_bytes,
     })
@@ -297,14 +308,25 @@ mod tests {
     #[test]
     fn numbers_a_failed_read_leaves_are_no_reading() {
         assert_eq!(
-            memory_reading(16 * GIB, 32 * GIB),
+            memory_reading(16 * GIB, 16 * GIB, 32 * GIB),
             Some(MemoryReading {
                 available_bytes: 16 * GIB,
                 total_bytes: 32 * GIB,
             })
         );
-        assert_eq!(memory_reading(0, 32 * GIB), None);
-        assert_eq!(memory_reading(16 * GIB, 0), None);
+        // Nothing available under heavy pressure is a reading, the one a
+        // memory floor holds on; nothing available and nothing used is the
+        // starting 0 of a read that failed.
+        assert_eq!(
+            memory_reading(0, 32 * GIB, 32 * GIB),
+            Some(MemoryReading {
+                available_bytes: 0,
+                total_bytes: 32 * GIB,
+            })
+        );
+        assert_eq!(memory_reading(0, 0, 32 * GIB), None);
+        assert_eq!(memory_reading(16 * GIB, 16 * GIB, 0), None);
+        assert_eq!(memory_reading(0, 0, 0), None);
         // A full disk is a reading; a disk with no size is not.
         assert_eq!(
             disk_reading(0, 1000 * GIB),

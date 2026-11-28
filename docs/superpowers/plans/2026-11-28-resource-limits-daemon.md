@@ -606,7 +606,7 @@ The wire types of the whole part, the limits in the agent defaults with their va
       pub fn disk_reads(&self, folder: &Path) -> usize;
   }
   ```
-- `SysinfoProbe`: a `sysinfo::System` behind a `Mutex`; `new` refreshes CPU usage once. `cpu_percent` refreshes CPU usage and reads the global figure: `None` until more than `sysinfo::MINIMUM_CPU_UPDATE_INTERVAL` (200 ms) has passed since the probe was made (a sooner refresh is ignored and the figure is the average since boot), when the CPU list is empty, or when the figure is not finite; else clamped to 0..=100. `memory` refreshes memory: `None` when the total is 0 or the available memory exactly 0 (a failed read leaves it at 0), else available and total. `disk` is `fs2::statvfs(path)` (`available_space`, `total_space`), `None` on an error or when the total is 0 (some network and FUSE volumes report zeros). A poisoned mutex is taken over (`unwrap_or_else(|e| e.into_inner())`), as elsewhere in the daemon.
+- `SysinfoProbe`: a `sysinfo::System` behind a `Mutex`; `new` refreshes CPU usage once. `cpu_percent` refreshes CPU usage and reads the global figure: `None` until more than `sysinfo::MINIMUM_CPU_UPDATE_INTERVAL` (200 ms) has passed since the probe was made (a sooner refresh is ignored and the figure is the average since boot), when the CPU list is empty, or when the figure is not finite; else clamped to 0..=100. `memory` refreshes memory: `None` when the total is 0, or when the available and the used memory are both 0 (the starting values a failed first read leaves), else available and total; 0 available with some used is a reading (on macOS the figure is 0 under heavy memory pressure, when a memory floor must hold). `disk` is `fs2::statvfs(path)` (`available_space`, `total_space`), `None` on an error or when the total is 0 (some network and FUSE volumes report zeros). A poisoned mutex is taken over (`unwrap_or_else(|e| e.into_inner())`), as elsewhere in the daemon.
 - `SystemClock::start_of` is `first_moment(date, |n| Local.from_local_datetime(&n).map(|t| t.with_timezone(&Utc)))`; `FixedClock` resolves with its offset.
 
 - [ ] **Step 1: Write the failing tests**
@@ -643,7 +643,10 @@ The wire types of the whole part, the limits in the agent defaults with their va
   #[test]
   fn sysinfo_answers_are_possible() {
       let probe = SysinfoProbe::new();
-      std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+      let early = probe.cpu_percent();
+      // timed after the call: if too little time has passed even now, too little had when it answered
+      if probe.made.elapsed() <= MINIMUM_CPU_UPDATE_INTERVAL { assert_eq!(early, None); }
+      std::thread::sleep(MINIMUM_CPU_UPDATE_INTERVAL.saturating_sub(probe.made.elapsed()) + Duration::from_millis(1));
       if let Some(p) = probe.cpu_percent() { assert!((0.0..=100.0).contains(&p)); }
       if let Some(m) = probe.memory() { assert!(m.available_bytes <= m.total_bytes && m.total_bytes > 0); }
       let dir = tempfile::tempdir().unwrap();
