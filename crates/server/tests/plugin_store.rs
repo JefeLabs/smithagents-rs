@@ -3,10 +3,11 @@
 use std::ops::Deref;
 use std::path::PathBuf;
 
-use chrono::{DateTime, Utc};
-use serde_json::json;
-use smithagents_plugin_protocol::{Item, Manifest, SyncPage};
-use smithagents_server::store::{PluginConfig, Store, StoreError, SyncState};
+use chrono::{DateTime, TimeDelta, Utc};
+use serde_json::{json, Value};
+use smithagents_core::plugin::ItemsPage;
+use smithagents_plugin_protocol::{Filter, Item, Manifest, ResourceDecl, SortDir, SyncPage};
+use smithagents_server::store::{ItemsQuery, PluginConfig, Store, StoreError, SyncState};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use sqlx::{ConnectOptions, Connection};
 
@@ -24,6 +25,12 @@ fn typed_manifest() -> Manifest {
     .unwrap()
 }
 
+/// The typed test fixture's `issue`: `comments` and `created_at` sort;
+/// every field but `home` and `plain` filters.
+fn typed_resource() -> ResourceDecl {
+    typed_manifest().resource("issue").unwrap().clone()
+}
+
 /// What every manifest of this file but the typed one says before its
 /// resources, after its id.
 const HEAD: &str = "name = \"Test\"\nversion = \"0.1.0\"\ncontract = 1\nhost = \"in-process\"\n";
@@ -33,6 +40,28 @@ fn untyped_manifest() -> Manifest {
     Manifest::parse(&format!(
         "id = \"untyped\"\n{HEAD}\n[[resources]]\nkind = \"issue\"\nlabel = \"Issues\"\n\
          interval_secs = 60\n"
+    ))
+    .unwrap()
+}
+
+/// A resource of kind `kind` that declares no fields.
+fn untyped_resource(kind: &str) -> ResourceDecl {
+    Manifest::parse(&format!(
+        "id = \"untyped\"\n{HEAD}\n[[resources]]\nkind = \"{kind}\"\nlabel = \"{kind}\"\n\
+         interval_secs = 60\n"
+    ))
+    .unwrap()
+    .resource(kind)
+    .unwrap()
+    .clone()
+}
+
+/// A plugin with one resource, `kind`, that declares the one field `field`
+/// (the body of its TOML table).
+fn one_field_manifest(kind: &str, field: &str) -> Manifest {
+    Manifest::parse(&format!(
+        "id = \"one\"\n{HEAD}\n[[resources]]\nkind = \"{kind}\"\nlabel = \"{kind}\"\n\
+         interval_secs = 60\n\n[[resources.fields]]\n{field}"
     ))
     .unwrap()
 }
@@ -269,12 +298,19 @@ fn page(upserts: Vec<Item>, deletes: &[&str], cursor: Option<&str>) -> SyncPage 
 
 const AT: &str = "2026-11-26T10:00:00Z";
 
+/// Every id of `resource` in the order of a listing that names no sort.
 async fn ids(store: &Store, plugin: &str, resource: &str) -> Vec<String> {
+    let decl = untyped_resource(resource);
     let mut out = vec![];
     let mut after: Option<String> = None;
     loop {
+        let query = ItemsQuery {
+            limit: 200,
+            after: after.as_deref(),
+            ..ItemsQuery::default()
+        };
         let p = store
-            .list_items(plugin, resource, 200, after.as_deref(), None)
+            .list_items(plugin, &decl, &query, time(AT))
             .await
             .unwrap();
         out.extend(p.items.into_iter().map(|i| i.id));
@@ -283,6 +319,146 @@ async fn ids(store: &Store, plugin: &str, resource: &str) -> Vec<String> {
             None => return out,
         }
     }
+}
+
+/// One page of the plugin `p`'s `kind`, as a listing that names no sort,
+/// filter or parent gives it: newest first.
+async fn list(
+    store: &Store,
+    kind: &str,
+    limit: u32,
+    after: Option<&str>,
+    q: Option<&str>,
+) -> Result<ItemsPage, StoreError> {
+    let query = ItemsQuery {
+        limit,
+        after,
+        q,
+        ..ItemsQuery::default()
+    };
+    store
+        .list_items("p", &untyped_resource(kind), &query, time(AT))
+        .await
+}
+
+fn sort(key: &str, dir: SortDir) -> Option<(&str, SortDir)> {
+    Some((key, dir))
+}
+
+/// A query with this sort, page size and token, and nothing else.
+fn q<'a>(sort: Option<(&'a str, SortDir)>, limit: u32, after: Option<&'a str>) -> ItemsQuery<'a> {
+    ItemsQuery {
+        limit,
+        after,
+        sort,
+        ..ItemsQuery::default()
+    }
+}
+
+/// Every id `query` lists for the plugin `p`, page after page from the
+/// first, measured from `now`.
+async fn walk_query(
+    store: &Store,
+    decl: &ResourceDecl,
+    query: ItemsQuery<'_>,
+    now: DateTime<Utc>,
+) -> Vec<String> {
+    let mut seen = vec![];
+    let mut after: Option<String> = None;
+    for _ in 0..100 {
+        let page = store
+            .list_items(
+                "p",
+                decl,
+                &ItemsQuery {
+                    after: after.as_deref(),
+                    ..query
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        seen.extend(page.items.into_iter().map(|i| i.id));
+        match page.next {
+            Some(n) => after = Some(n),
+            None => return seen,
+        }
+    }
+    panic!("the listing did not end; it gave {seen:?}");
+}
+
+/// Every id a listing sorted by `sort` gives, `limit` at a time.
+async fn walk(
+    store: &Store,
+    decl: &ResourceDecl,
+    sort: Option<(&str, SortDir)>,
+    limit: u32,
+) -> Vec<String> {
+    walk_query(store, decl, q(sort, limit, None), time(AT)).await
+}
+
+/// The ids, in the default order, of the records of `decl` that `raw`
+/// selects, measured from `now`.
+async fn matching_at(
+    store: &Store,
+    decl: &ResourceDecl,
+    raw: Value,
+    now: DateTime<Utc>,
+) -> Vec<String> {
+    let filter = Filter::parse(&raw, decl).unwrap();
+    let query = ItemsQuery {
+        limit: 50,
+        filter: Some(&filter),
+        ..ItemsQuery::default()
+    };
+    walk_query(store, decl, query, now).await
+}
+
+/// A store holding `issue` records with these `comments` (`None`: no
+/// value), and the typed `issue`.
+async fn store_with_issues(comments: &[(&str, Option<i64>)]) -> (Store, ResourceDecl) {
+    let store = Store::open_in_memory().await.unwrap();
+    let issues = comments
+        .iter()
+        .map(|(id, n)| fields_item(id, json!({ "comments": n })))
+        .collect();
+    apply(&store, &typed_manifest(), "issue", issues, &[]).await;
+    (store, typed_resource())
+}
+
+/// The four issues of the typed test fixture's table, none with an
+/// `updated_at`.
+async fn store_with_fixture_issues() -> (Store, ResourceDecl) {
+    let store = Store::open_in_memory().await.unwrap();
+    let issues = vec![
+        fields_item(
+            "a",
+            json!({"status": "open", "labels": ["bug"], "private": true, "comments": 0,
+                   "summary": "Crash on save", "created_at": "2026-01-10T00:00:00Z",
+                   "repository": "r1"}),
+        ),
+        fields_item(
+            "b",
+            json!({"status": "closed", "labels": ["ui", "bug"], "private": false, "comments": 5,
+                   "summary": "typo", "created_at": "2026-03-10T00:00:00Z", "repository": "r2"}),
+        ),
+        fields_item(
+            "c",
+            json!({"status": "triaged-by-robot", "labels": [], "private": false, "comments": 12,
+                   "summary": "crash at start", "created_at": "2026-03-10T00:00:00Z",
+                   "repository": "r2"}),
+        ),
+        fields_item(
+            "d",
+            json!({"status": "open", "labels": ["ui"], "repository": "r1"}),
+        ),
+    ];
+    apply(&store, &typed_manifest(), "issue", issues, &[]).await;
+    (store, typed_resource())
+}
+
+fn hex(text: &str) -> String {
+    text.bytes().map(|b| format!("{b:02x}")).collect()
 }
 
 #[tokio::test]
@@ -383,13 +559,10 @@ async fn three_pages_read_back_in_order_across_two_list_pages() {
     );
     assert_eq!(store.count_items("p", "r").await.unwrap(), 7);
 
-    let first = store.list_items("p", "r", 4, None, None).await.unwrap();
+    let first = list(&store, "r", 4, None, None).await.unwrap();
     assert_eq!(first.items.len(), 4);
     let next = first.next.clone().expect("more items");
-    let second = store
-        .list_items("p", "r", 4, Some(&next), None)
-        .await
-        .unwrap();
+    let second = list(&store, "r", 4, Some(&next), None).await.unwrap();
     assert_eq!(second.items.len(), 3);
     assert!(second.next.is_none());
     let got: Vec<_> = first
@@ -409,10 +582,7 @@ async fn three_pages_read_back_in_order_across_two_list_pages() {
     let mut seen = vec![];
     let mut after: Option<String> = None;
     loop {
-        let p = store
-            .list_items("p", "r", 1, after.as_deref(), None)
-            .await
-            .unwrap();
+        let p = list(&store, "r", 1, after.as_deref(), None).await.unwrap();
         seen.extend(p.items.into_iter().map(|i| i.id));
         match p.next {
             Some(n) => after = Some(n),
@@ -505,13 +675,10 @@ async fn limit_is_clamped() {
         )
         .await
         .unwrap();
-    let p = store.list_items("p", "r", 0, None, None).await.unwrap();
+    let p = list(&store, "r", 0, None, None).await.unwrap();
     assert_eq!(p.items.len(), 1);
     assert!(p.next.is_some());
-    let p = store
-        .list_items("p", "r", 100_000, None, None)
-        .await
-        .unwrap();
+    let p = list(&store, "r", 100_000, None, None).await.unwrap();
     assert_eq!(p.items.len(), 3);
 }
 
@@ -860,7 +1027,7 @@ async fn a_failing_cursor_write_rolls_back_the_upserts_and_deletes() {
     assert!(matches!(err, Err(StoreError::Sqlx(_))), "{err:?}");
     assert_eq!(store.sync_state("p", "r").await.unwrap(), before);
     assert_eq!(before.listing_id.as_deref(), Some("r0"));
-    let page = store.list_items("p", "r", 10, None, None).await.unwrap();
+    let page = list(&store, "r", 10, None, None).await.unwrap();
     assert_eq!(page.items.len(), 1);
     assert_eq!(page.items[0].id, "keep");
     assert_eq!(page.items[0].title, "K");
@@ -957,8 +1124,7 @@ async fn q_escapes_like_wildcards_and_ignores_case() {
     let q = |q: &'static str| {
         let store = store.clone();
         async move {
-            store
-                .list_items("p", "r", 50, None, Some(q))
+            list(&store, "r", 50, None, Some(q))
                 .await
                 .unwrap()
                 .items
@@ -994,13 +1160,9 @@ async fn q_applies_across_pages() {
         )
         .await
         .unwrap();
-    let a = store
-        .list_items("p", "r", 3, None, Some("MATCH"))
-        .await
-        .unwrap();
+    let a = list(&store, "r", 3, None, Some("MATCH")).await.unwrap();
     assert_eq!(a.items.len(), 3);
-    let b = store
-        .list_items("p", "r", 3, a.next.as_deref(), Some("MATCH"))
+    let b = list(&store, "r", 3, a.next.as_deref(), Some("MATCH"))
         .await
         .unwrap();
     assert_eq!(b.items.len(), 2);
@@ -1011,7 +1173,7 @@ async fn q_applies_across_pages() {
 async fn a_malformed_cursor_is_an_error_not_a_panic() {
     let store = Store::open_in_memory().await.unwrap();
     for bad in ["", "zz", "abc", "00", "7b7d", "5b5d", "ff"] {
-        let r = store.list_items("p", "r", 10, Some(bad), None).await;
+        let r = list(&store, "r", 10, Some(bad), None).await;
         assert!(matches!(r, Err(StoreError::BadCursor)), "{bad:?}: {r:?}");
     }
 }
@@ -1603,4 +1765,545 @@ async fn a_changed_upsert_into_an_undeclared_resource_clears_its_value_rows() {
         (1, 0)
     );
     assert!(value_rows(&store, "issue", "i1").await.is_empty());
+}
+
+#[tokio::test]
+async fn sorts_by_a_field_with_nulls_last_both_ways() {
+    let (store, decl) =
+        store_with_issues(&[("a", Some(3)), ("b", None), ("c", Some(1)), ("d", Some(2))]).await;
+    assert_eq!(
+        walk(&store, &decl, sort("comments", SortDir::Asc), 10).await,
+        ["c", "d", "a", "b"]
+    );
+    assert_eq!(
+        walk(&store, &decl, sort("comments", SortDir::Desc), 10).await,
+        ["a", "d", "c", "b"]
+    );
+}
+
+#[tokio::test]
+async fn title_text_and_datetime_fields_sort_by_their_values() {
+    // The title ignores case; "Alpha" and "alpha" tie, so their ids decide.
+    let store = Store::open_in_memory().await.unwrap();
+    let titled = |id: &str, title: &str| Item {
+        title: title.into(),
+        ..fields_item(id, json!({}))
+    };
+    apply(
+        &store,
+        &typed_manifest(),
+        "issue",
+        vec![
+            titled("1", "beta"),
+            titled("2", "Alpha"),
+            titled("3", "alpha"),
+            titled("4", "Gamma"),
+        ],
+        &[],
+    )
+    .await;
+    let issue = typed_resource();
+    assert_eq!(
+        walk(&store, &issue, sort("title", SortDir::Asc), 1).await,
+        ["2", "3", "1", "4"]
+    );
+    assert_eq!(
+        walk(&store, &issue, sort("title", SortDir::Desc), 1).await,
+        ["4", "1", "2", "3"]
+    );
+
+    // A datetime by its instant: b and c share one.
+    let (store, issue) = store_with_fixture_issues().await;
+    assert_eq!(
+        walk(&store, &issue, sort("created_at", SortDir::Desc), 1).await,
+        ["b", "c", "a", "d"]
+    );
+    assert_eq!(
+        walk(&store, &issue, sort("created_at", SortDir::Asc), 1).await,
+        ["a", "b", "c", "d"]
+    );
+
+    // A text field by its lower-cased copy: by its own text, "Beta" would
+    // come first.
+    let manifest = one_field_manifest(
+        "note",
+        "key = \"name\"\nlabel = \"Name\"\ntype = \"text\"\nsortable = true\n",
+    );
+    let note = manifest.resource("note").unwrap();
+    let store = Store::open_in_memory().await.unwrap();
+    apply(
+        &store,
+        &manifest,
+        "note",
+        vec![
+            fields_item("n1", json!({"name": "Beta"})),
+            fields_item("n2", json!({"name": "alpha"})),
+            fields_item("n3", json!({"name": "gamma"})),
+            fields_item("n4", json!({})),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(
+        walk(&store, note, sort("name", SortDir::Asc), 1).await,
+        ["n2", "n1", "n3", "n4"]
+    );
+    assert_eq!(
+        walk(&store, note, sort("name", SortDir::Desc), 1).await,
+        ["n3", "n1", "n2", "n4"]
+    );
+}
+
+#[tokio::test]
+async fn ties_and_missing_values_page_without_skipping_or_repeating() {
+    // Review Focus 3: five with comments = 1, two with none; page size 2.
+    let (store, decl) = store_with_issues(&[
+        ("n2", None),
+        ("i3", Some(1)),
+        ("i1", Some(1)),
+        ("n1", None),
+        ("i5", Some(1)),
+        ("i2", Some(1)),
+        ("i4", Some(1)),
+    ])
+    .await;
+    let all = ["i1", "i2", "i3", "i4", "i5", "n1", "n2"];
+    assert_eq!(
+        walk(&store, &decl, sort("comments", SortDir::Asc), 2).await,
+        all
+    );
+    assert_eq!(
+        walk(&store, &decl, sort("comments", SortDir::Desc), 2).await,
+        all
+    );
+}
+
+#[tokio::test]
+async fn each_condition_selects_what_it_says() {
+    let (store, decl) = store_with_fixture_issues().await;
+    let matching = |raw: Value| matching_at(&store, &decl, raw, time(AT));
+    assert_eq!(matching(json!({"status": ["open"]})).await, ["a", "d"]);
+    // Review Focus 2: a value the manifest does not list.
+    assert_eq!(
+        matching(json!({"status": ["triaged-by-robot"]})).await,
+        ["c"]
+    );
+    // Any tag matches.
+    assert_eq!(matching(json!({"labels": ["bug"]})).await, ["a", "b"]);
+    assert_eq!(matching(json!({"private": true})).await, ["a"]);
+    // d has no value.
+    assert_eq!(matching(json!({"private": false})).await, ["b", "c"]);
+    assert_eq!(
+        matching(json!({"comments": {"min": 5, "max": 11}})).await,
+        ["b"]
+    );
+    assert_eq!(matching(json!({"comments": {"max": 0}})).await, ["a"]);
+    // Ignoring case.
+    assert_eq!(
+        matching(json!({"summary": {"contains": "CRASH"}})).await,
+        ["a", "c"]
+    );
+    // A wildcard of LIKE is a plain character.
+    assert_eq!(
+        matching(json!({"summary": {"contains": "_"}})).await,
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        matching(json!({"created_at": {"after": "2026-02-01T00:00:00Z"}})).await,
+        ["b", "c"]
+    );
+    assert_eq!(matching(json!({"repository": "r2"})).await, ["b", "c"]);
+    // Both must hold.
+    assert_eq!(
+        matching(json!({"status": ["open"], "labels": ["bug"]})).await,
+        ["a"]
+    );
+}
+
+#[tokio::test]
+async fn older_than_is_measured_from_now() {
+    // `now` has a fraction of a second, and "edge" is exactly three days
+    // before it: not older than three days, so newer.
+    let now = time("2026-11-26T10:00:00.123456789Z");
+    let store = Store::open_in_memory().await.unwrap();
+    let issue = |id: &str, ago: Option<TimeDelta>| {
+        let at = ago.map(|ago| now - ago);
+        Item {
+            updated_at: at,
+            ..fields_item(id, json!({ "created_at": at.map(|t| t.to_rfc3339()) }))
+        }
+    };
+    apply(
+        &store,
+        &typed_manifest(),
+        "issue",
+        vec![
+            issue("old", Some(TimeDelta::days(10))),
+            issue("recent", Some(TimeDelta::days(1))),
+            issue("edge", Some(TimeDelta::days(3))),
+            issue("none", None),
+        ],
+        &[],
+    )
+    .await;
+    let decl = typed_resource();
+    for field in ["updated_at", "created_at"] {
+        assert_eq!(
+            matching_at(&store, &decl, json!({ field: {"older_than": "3d"} }), now).await,
+            ["old"],
+            "{field}"
+        );
+        // Newest first.
+        assert_eq!(
+            matching_at(&store, &decl, json!({ field: {"newer_than": "3d"} }), now).await,
+            ["recent", "edge"],
+            "{field}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_time_bound_holds_its_own_instant_after_and_not_before() {
+    let (t1, t2) = ("2026-05-01T12:00:00.25Z", "2026-05-01T12:00:00.5Z");
+    let store = Store::open_in_memory().await.unwrap();
+    let issue = |id: &str, at: &str| Item {
+        updated_at: Some(time(at)),
+        ..fields_item(id, json!({ "created_at": at }))
+    };
+    apply(
+        &store,
+        &typed_manifest(),
+        "issue",
+        vec![issue("x", t1), issue("y", t2)],
+        &[],
+    )
+    .await;
+    let decl = typed_resource();
+    let matching = |raw: Value| matching_at(&store, &decl, raw, time(AT));
+    for field in ["updated_at", "created_at"] {
+        // Newest first.
+        assert_eq!(
+            matching(json!({ field: {"after": t1} })).await,
+            ["y", "x"],
+            "{field}"
+        );
+        assert_eq!(
+            matching(json!({ field: {"before": t2} })).await,
+            ["x"],
+            "{field}"
+        );
+        // The same instant written with an offset.
+        assert_eq!(
+            matching(json!({ field: {"after": "2026-05-01T14:00:00.5+02:00"} })).await,
+            ["y"],
+            "{field}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_span_reaching_before_the_calendar_begins_leaves_nothing_older() {
+    // 9999 weeks before `now` is before the first instant chrono holds.
+    let now = DateTime::<Utc>::MIN_UTC + TimeDelta::days(1);
+    let store = Store::open_in_memory().await.unwrap();
+    apply(
+        &store,
+        &typed_manifest(),
+        "issue",
+        vec![
+            Item {
+                updated_at: Some(time(AT)),
+                ..fields_item("dated", json!({ "created_at": AT }))
+            },
+            fields_item("undated", json!({})),
+        ],
+        &[],
+    )
+    .await;
+    let decl = typed_resource();
+    for field in ["updated_at", "created_at"] {
+        assert_eq!(
+            matching_at(
+                &store,
+                &decl,
+                json!({ field: {"newer_than": "9999w"} }),
+                now
+            )
+            .await,
+            ["dated"],
+            "{field}"
+        );
+        assert_eq!(
+            matching_at(
+                &store,
+                &decl,
+                json!({ field: {"older_than": "9999w"} }),
+                now
+            )
+            .await,
+            Vec::<String>::new(),
+            "{field}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn parent_lists_one_records_children() {
+    let store = Store::open_in_memory().await.unwrap();
+    let m = typed_manifest();
+    let branch = |id: &str, repository: &str| fields_item(id, json!({ "repository": repository }));
+    apply(
+        &store,
+        &m,
+        "branch",
+        vec![
+            branch("r1@main", "r1"),
+            branch("r2@main", "r2"),
+            branch("r1@dev", "r1"),
+        ],
+        &[],
+    )
+    .await;
+    let query = ItemsQuery {
+        limit: 1,
+        parent: Some("r1"),
+        ..ItemsQuery::default()
+    };
+    assert_eq!(
+        walk_query(&store, m.resource("branch").unwrap(), query, time(AT)).await,
+        ["r1@dev", "r1@main"]
+    );
+}
+
+#[tokio::test]
+async fn a_token_belongs_to_its_query() {
+    // Review Focus 4
+    let (store, decl) = store_with_fixture_issues().await;
+    let (decl, now) = (&decl, time(AT));
+    let open_only = Filter::parse(&json!({"status": ["open"]}), decl).unwrap();
+    let first = store
+        .list_items("p", decl, &q(sort("comments", SortDir::Asc), 2, None), now)
+        .await
+        .unwrap();
+    let token = first.next.unwrap();
+    let same = q(sort("comments", SortDir::Asc), 2, Some(&token));
+    assert!(store.list_items("p", decl, &same, now).await.is_ok());
+
+    let refused = [
+        q(sort("comments", SortDir::Desc), 2, Some(&token)),
+        q(sort("created_at", SortDir::Asc), 2, Some(&token)),
+        ItemsQuery {
+            filter: Some(&open_only),
+            ..same
+        },
+        ItemsQuery {
+            parent: Some("r1"),
+            ..same
+        },
+        ItemsQuery {
+            q: Some("crash"),
+            ..same
+        },
+    ];
+    for other in &refused {
+        let r = store.list_items("p", decl, other, now).await;
+        assert!(matches!(r, Err(StoreError::BadCursor)), "{other:?}: {r:?}");
+    }
+
+    // A token from before sorts and filters: `[updated_at, id]`.
+    let old = hex(r#"["2026-11-26T10:00:00.000000000Z","a"]"#);
+    let r = store
+        .list_items("p", decl, &q(None, 2, Some(&old)), now)
+        .await;
+    assert!(matches!(r, Err(StoreError::BadCursor)), "{r:?}");
+
+    // The same filter written in another order is the same query.
+    let both = Filter::parse(&json!({"status": ["open"], "labels": ["ui", "bug"]}), decl).unwrap();
+    let reordered = Filter::parse(
+        &json!({"labels": ["bug", "ui", "bug"], "status": ["open"]}),
+        decl,
+    )
+    .unwrap();
+    let first = ItemsQuery {
+        limit: 1,
+        filter: Some(&both),
+        ..ItemsQuery::default()
+    };
+    let first = store.list_items("p", decl, &first, now).await.unwrap();
+    assert_eq!(first.items[0].id, "a");
+    let token = first.next.unwrap();
+    let rest = ItemsQuery {
+        limit: 1,
+        after: Some(&token),
+        filter: Some(&reordered),
+        ..ItemsQuery::default()
+    };
+    let rest = store.list_items("p", decl, &rest, now).await.unwrap();
+    assert_eq!(rest.items[0].id, "d");
+}
+
+#[tokio::test]
+async fn a_forged_token_is_refused() {
+    let (store, decl) = store_with_fixture_issues().await;
+    let first = store
+        .list_items(
+            "p",
+            &decl,
+            &q(sort("comments", SortDir::Asc), 1, None),
+            time(AT),
+        )
+        .await
+        .unwrap();
+    let token = first.next.unwrap();
+    // The token's text, with its last value replaced by one of another kind.
+    let text = String::from_utf8(
+        (0..token.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&token[i..i + 2], 16).unwrap())
+            .collect(),
+    )
+    .unwrap();
+    let mut json: Value = serde_json::from_str(&text).unwrap();
+    let last = json
+        .as_object_mut()
+        .unwrap()
+        .values_mut()
+        .find(|v| v.get("num").is_some())
+        .expect("a number's last value");
+    *last = json!({"text": "0"});
+    let forged = hex(&json.to_string());
+    let r = store
+        .list_items(
+            "p",
+            &decl,
+            &q(sort("comments", SortDir::Asc), 1, Some(&forged)),
+            time(AT),
+        )
+        .await;
+    assert!(matches!(r, Err(StoreError::BadCursor)), "{r:?}");
+}
+
+#[tokio::test]
+async fn items_stored_before_their_fields_were_typed_still_list() {
+    // Review Focus 1: applied under an untyped manifest, queried under the
+    // typed one, with no rebuild in between.
+    let store = Store::open_in_memory().await.unwrap();
+    let issue = |id: &str, updated: Option<&str>| Item {
+        updated_at: updated.map(time),
+        ..fields_item(id, json!({"status": "open", "comments": 3}))
+    };
+    apply(
+        &store,
+        &untyped_manifest(),
+        "issue",
+        vec![
+            issue("i1", Some("2026-11-01T00:00:00Z")),
+            issue("i2", None),
+            issue("i3", Some("2026-11-05T00:00:00Z")),
+        ],
+        &[],
+    )
+    .await;
+    let decl = typed_resource();
+    for dir in [SortDir::Asc, SortDir::Desc] {
+        assert_eq!(
+            walk(&store, &decl, sort("comments", dir), 2).await,
+            ["i1", "i2", "i3"]
+        );
+    }
+    assert_eq!(
+        matching_at(&store, &decl, json!({"status": ["open"]}), time(AT)).await,
+        Vec::<String>::new()
+    );
+    assert_eq!(walk(&store, &decl, None, 2).await, ["i3", "i1", "i2"]);
+}
+
+#[tokio::test]
+async fn distinct_values_are_ordered_and_capped() {
+    let store = Store::open_in_memory().await.unwrap();
+    apply(
+        &store,
+        &typed_manifest(),
+        "issue",
+        vec![
+            fields_item("x1", json!({"labels": ["bug", "ui"], "status": "open"})),
+            fields_item("x2", json!({"labels": ["Docs", "bug"]})),
+        ],
+        &[],
+    )
+    .await;
+    let values = |limit| store.distinct_values("p", "issue", "labels", limit);
+    let (all, more) = values(10).await.unwrap();
+    assert_eq!(all, ["bug", "Docs", "ui"]);
+    assert!(!more);
+    let (first, more) = values(2).await.unwrap();
+    assert_eq!(first, ["bug", "Docs"]);
+    assert!(more);
+    let (exact, more) = values(3).await.unwrap();
+    assert_eq!(exact.len(), 3);
+    assert!(!more);
+    // Another field's values are its own.
+    let (status, _) = store
+        .distinct_values("p", "issue", "status", 10)
+        .await
+        .unwrap();
+    assert_eq!(status, ["open"]);
+}
+
+#[tokio::test]
+async fn a_query_its_declaration_does_not_allow_is_refused() {
+    let (store, issue) = store_with_fixture_issues().await;
+    let m = typed_manifest();
+    let refused = |r: Result<ItemsPage, StoreError>| matches!(r, Err(StoreError::BadQuery(_)));
+
+    // `summary` and `labels` filter but do not sort; `home` does neither;
+    // `nope` is not a field.
+    for key in ["summary", "labels", "home", "nope"] {
+        let r = store
+            .list_items("p", &issue, &q(sort(key, SortDir::Asc), 10, None), time(AT))
+            .await;
+        assert!(refused(r), "{key}");
+    }
+
+    // A filter checked against `issue` does not fit `branch`.
+    let open = Filter::parse(&json!({"status": ["open"]}), &issue).unwrap();
+    let query = ItemsQuery {
+        limit: 10,
+        filter: Some(&open),
+        ..ItemsQuery::default()
+    };
+    let r = store
+        .list_items("p", m.resource("branch").unwrap(), &query, time(AT))
+        .await;
+    assert!(refused(r));
+
+    // Nor one whose field has another type there.
+    let text_comments = one_field_manifest(
+        "issue",
+        "key = \"comments\"\nlabel = \"Comments\"\ntype = \"text\"\nfilterable = true\n",
+    );
+    let contains = Filter::parse(
+        &json!({"comments": {"contains": "1"}}),
+        text_comments.resource("issue").unwrap(),
+    )
+    .unwrap();
+    let query = ItemsQuery {
+        limit: 10,
+        filter: Some(&contains),
+        ..ItemsQuery::default()
+    };
+    assert!(refused(
+        store.list_items("p", &issue, &query, time(AT)).await
+    ));
+
+    // `repository` has no parent field.
+    let query = ItemsQuery {
+        limit: 10,
+        parent: Some("o1"),
+        ..ItemsQuery::default()
+    };
+    let r = store
+        .list_items("p", m.resource("repository").unwrap(), &query, time(AT))
+        .await;
+    assert!(refused(r));
 }

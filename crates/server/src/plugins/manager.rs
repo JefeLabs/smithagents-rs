@@ -44,7 +44,7 @@ use tokio::time::Instant;
 
 use super::{settings, Origin};
 use crate::events::EventBus;
-use crate::store::{PluginConfig, Store, StoreError, SyncState};
+use crate::store::{ItemsQuery, PluginConfig, Store, StoreError, SyncState};
 
 /// How long `shutdown` waits for runs in flight.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
@@ -252,10 +252,6 @@ impl Managed {
     /// Loaded, and allowed to run.
     fn can_run(&self) -> bool {
         self.loaded.is_ok() && !self.unapproved_commands && !self.is_unreadable()
-    }
-
-    fn has_resource(&self, kind: &str) -> bool {
-        self.manifest.resources.iter().any(|r| r.kind == kind)
     }
 
     /// Its stored state could not be read and has not been replaced yet.
@@ -634,13 +630,20 @@ impl PluginManager {
         q: Option<&str>,
     ) -> Result<ItemsPage, ManagerError> {
         let plugin = self.inner.plugin(id)?;
-        if !plugin.has_resource(resource) {
-            return Err(ManagerError::UnknownResource);
-        }
+        let decl = plugin
+            .manifest
+            .resource(resource)
+            .ok_or(ManagerError::UnknownResource)?;
+        let query = ItemsQuery {
+            limit,
+            after,
+            q,
+            ..ItemsQuery::default()
+        };
         Ok(self
             .inner
             .store
-            .list_items(id, resource, limit, after, q)
+            .list_items(id, decl, &query, self.inner.now())
             .await?)
     }
 

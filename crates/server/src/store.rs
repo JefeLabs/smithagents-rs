@@ -4,17 +4,20 @@ use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
+use serde::{Deserialize, Serialize};
 use smithagents_core::agent::{Agent, AgentState, ChatMessage, Repo, Role, SourceControl};
 use smithagents_core::feedback::{FeedbackRequest, SubmissionId};
 use smithagents_core::ids::{AgentId, IntentId, MessageId, RepoId};
 use smithagents_core::intent::{Intent, IntentFilter, IntentVersion};
 use smithagents_core::plugin::{ItemsPage, ResourceItem};
-use smithagents_plugin_protocol::{IndexValue, Item, Manifest, ResourceDecl, SyncPage};
+use smithagents_plugin_protocol::{
+    Condition, FieldType, Filter, IndexValue, Item, Manifest, ResourceDecl, SortDir, Span, SyncPage,
+};
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqlitePoolOptions, SqliteRow,
 };
-use sqlx::{Row, SqlitePool};
+use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -28,6 +31,11 @@ pub enum StoreError {
     Conflict(String),
     #[error("malformed items cursor")]
     BadCursor,
+    /// A listing asked for a sort, filter or parent that the resource's
+    /// declaration does not allow. A caller checks a request against the
+    /// manifest before it gets here.
+    #[error("the resource's fields do not allow this listing: {0}")]
+    BadQuery(&'static str),
     #[error("corrupt stored value: {0}")]
     Corrupt(String),
     #[error("database file: {0}")]
@@ -862,6 +870,352 @@ const MAX_ITEMS_LIMIT: u32 = 200;
 /// Items [`Store::rebuild_values`] rewrites per transaction.
 const REBUILD_BATCH: u32 = 500;
 
+/// What a listing of one resource asks for. The default is the listing
+/// that names no sort, filter or parent (newest first), one item a page.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ItemsQuery<'a> {
+    /// Clamped to 1 to 200.
+    pub limit: u32,
+    /// The `next` token of an earlier page of the same query.
+    pub after: Option<&'a str>,
+    /// Text the title holds, ignoring case. Empty is no search.
+    pub q: Option<&'a str>,
+    /// `title`, `updated_at` or a sortable field, and which way. `None` is
+    /// `updated_at`, descending.
+    pub sort: Option<(&'a str, SortDir)>,
+    /// Parsed against the resource that is listed.
+    pub filter: Option<&'a Filter>,
+    /// A record id: only the records whose parent field names it.
+    pub parent: Option<&'a str>,
+}
+
+/// The two members of every item that sort without a declaration;
+/// `updated_at` also filters.
+const TITLE: &str = "title";
+const UPDATED_AT: &str = "updated_at";
+
+// The reasons of `StoreError::BadQuery`. None quotes the request.
+const NOT_SORTABLE: &str = "the sort is not title, updated_at or a sortable field";
+const NOT_FILTERABLE: &str = "a condition names a field that is not filterable";
+const UNFIT_CONDITION: &str = "a condition does not fit its field's type";
+const NO_PARENT: &str = "the resource has no parent field";
+
+/// What a listing is ordered by.
+#[derive(Debug, Clone, Copy)]
+enum SortBy<'d> {
+    Title,
+    Updated,
+    /// A declared number, bool or datetime: its value row's `num`.
+    Num(&'d str),
+    /// A declared text, enum, link or ref: its value row's `text_fold`.
+    Text(&'d str),
+}
+
+impl<'d> SortBy<'d> {
+    /// `key` as `decl` sorts it. The field key it keeps is the manifest's.
+    fn of(decl: &'d ResourceDecl, key: &str) -> Result<SortBy<'d>, StoreError> {
+        match key {
+            TITLE => return Ok(SortBy::Title),
+            UPDATED_AT => return Ok(SortBy::Updated),
+            _ => {}
+        }
+        let field = decl
+            .field(key)
+            .filter(|f| f.sortable)
+            .ok_or(StoreError::BadQuery(NOT_SORTABLE))?;
+        match field.ty {
+            FieldType::Number | FieldType::Bool | FieldType::Datetime => {
+                Ok(SortBy::Num(&field.key))
+            }
+            FieldType::Text | FieldType::Enum | FieldType::Link | FieldType::Ref => {
+                Ok(SortBy::Text(&field.key))
+            }
+            // `tags` (a manifest that sorts one is refused), or a type this
+            // build does not know.
+            _ => Err(StoreError::BadQuery(NOT_SORTABLE)),
+        }
+    }
+
+    /// The sort as a page token names it.
+    fn key(self) -> &'d str {
+        match self {
+            SortBy::Title => TITLE,
+            SortBy::Updated => UPDATED_AT,
+            SortBy::Num(key) | SortBy::Text(key) => key,
+        }
+    }
+
+    /// The declared field whose value row the listing joins as `s`.
+    fn field(self) -> Option<&'d str> {
+        match self {
+            SortBy::Num(key) | SortBy::Text(key) => Some(key),
+            SortBy::Title | SortBy::Updated => None,
+        }
+    }
+
+    /// The sort value in the listing's statement, where `i` is the item.
+    fn column(self) -> &'static str {
+        match self {
+            SortBy::Title => "i.title",
+            SortBy::Updated => "i.source_updated_at",
+            SortBy::Num(_) => "s.num",
+            SortBy::Text(_) => "s.text_fold",
+        }
+    }
+
+    /// How the sort value compares: a title ignores case, as its index does.
+    fn collation(self) -> &'static str {
+        match self {
+            SortBy::Title => " COLLATE NOCASE",
+            SortBy::Updated | SortBy::Num(_) | SortBy::Text(_) => "",
+        }
+    }
+}
+
+/// What a page token belongs to: two queries with the same key list the
+/// same items in the same order.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PageKey {
+    sort: String,
+    dir: SortDir,
+    /// [`Filter::canonical`]; `None` for no filter or an empty one.
+    filter: Option<String>,
+    parent: Option<String>,
+    /// `None` for no search or an empty one.
+    q: Option<String>,
+}
+
+/// A sort value as a page token keeps it: as the listing compares it.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SortValue {
+    Text(String),
+    /// An `f64`'s bits: JSON does not give every `f64` back exactly.
+    Num(u64),
+}
+
+/// The opaque `next` token is hex of this as JSON. One made before sorts
+/// and filters (`[updated_at, id]`) does not parse as it.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PageToken {
+    key: PageKey,
+    /// The last row's sort value; `None` when it has none.
+    last: Option<SortValue>,
+    /// The last row's id.
+    id: String,
+}
+
+/// The `next` token after the row `id` with the sort value `last`.
+fn encode_token(key: PageKey, last: Option<SortValue>, id: String) -> Result<String, StoreError> {
+    let json = serde_json::to_vec(&PageToken { key, last, id }).map_err(corrupt)?;
+    Ok(hex(&json))
+}
+
+/// Parses a token from a client for the query `key`, sorted by `by`: the
+/// last row's sort value and id. Anything that is not what `encode_token`
+/// makes for this query, including a value of a kind `by` does not compare
+/// or a timestamp that does not parse, is `BadCursor`.
+fn decode_token(
+    token: &str,
+    key: &PageKey,
+    by: SortBy<'_>,
+) -> Result<(Option<SortValue>, String), StoreError> {
+    let bytes = unhex(token).ok_or(StoreError::BadCursor)?;
+    let token: PageToken = serde_json::from_slice(&bytes).map_err(|_| StoreError::BadCursor)?;
+    if token.key != *key {
+        return Err(StoreError::BadCursor);
+    }
+    let last = match (by, token.last) {
+        (SortBy::Title | SortBy::Text(_), Some(SortValue::Text(text))) => {
+            Some(SortValue::Text(text))
+        }
+        // Re-normalised, so that the stored column's format is what gets
+        // compared.
+        (SortBy::Updated, Some(SortValue::Text(text))) => {
+            let t = parse_ts(&text).map_err(|_| StoreError::BadCursor)?;
+            Some(SortValue::Text(ts(t)))
+        }
+        (SortBy::Num(_), Some(SortValue::Num(bits))) if f64::from_bits(bits).is_finite() => {
+            Some(SortValue::Num(bits))
+        }
+        // Every item has a title, so only the others can be without one.
+        (SortBy::Updated | SortBy::Num(_) | SortBy::Text(_), None) => None,
+        _ => return Err(StoreError::BadCursor),
+    };
+    Ok((last, token.id))
+}
+
+fn push_sort_value(sql: &mut QueryBuilder<Sqlite>, value: &SortValue) {
+    match value {
+        SortValue::Text(text) => sql.push_bind(text.clone()),
+        SortValue::Num(bits) => sql.push_bind(f64::from_bits(*bits)),
+    };
+}
+
+/// `t` on the scale of a datetime field's stored `num` ([`IndexValue::num`]):
+/// Unix seconds with their fraction, computed as the value rows' are, so
+/// that a value at a bound compares equal to it.
+fn unix_secs(t: DateTime<Utc>) -> f64 {
+    t.timestamp() as f64 + f64::from(t.timestamp_subsec_nanos()) / 1e9
+}
+
+/// Which side of its instant a time bound keeps.
+#[derive(Debug, Clone, Copy)]
+enum Side {
+    AtOrAfter,
+    Before,
+}
+
+/// How a column holds a time: `source_updated_at` as [`ts`] text, a value
+/// row's `num` as [`unix_secs`].
+#[derive(Debug, Clone, Copy)]
+enum Scale {
+    Text,
+    Secs,
+}
+
+/// The bounds of a `Time` condition: `after` keeps what is at or after its
+/// instant and `before` what is strictly before it; `older_than = S` is
+/// before `now - S` and `newer_than = S` at or after it. An instant before
+/// the first one chrono holds is `None`, before everything.
+fn time_bounds(
+    after: Option<DateTime<Utc>>,
+    before: Option<DateTime<Utc>>,
+    older_than: Option<Span>,
+    newer_than: Option<Span>,
+    now: DateTime<Utc>,
+) -> Vec<(Side, Option<DateTime<Utc>>)> {
+    // A span is at most 9999 weeks, but `now` can be any instant.
+    let back = |span: Span| {
+        let secs = i64::try_from(span.secs).ok()?;
+        now.checked_sub_signed(TimeDelta::try_seconds(secs)?)
+    };
+    [
+        after.map(|t| (Side::AtOrAfter, Some(t))),
+        before.map(|t| (Side::Before, Some(t))),
+        older_than.map(|s| (Side::Before, back(s))),
+        newer_than.map(|s| (Side::AtOrAfter, back(s))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+/// Appends ` AND ` and each bound on `column`. A column without a value is
+/// on neither side of any bound.
+fn push_time_bounds(
+    sql: &mut QueryBuilder<Sqlite>,
+    column: &str,
+    scale: Scale,
+    bounds: Vec<(Side, Option<DateTime<Utc>>)>,
+) {
+    for (side, at) in bounds {
+        sql.push(" AND ");
+        let Some(at) = at else {
+            // Every value is at or after an instant before everything; none
+            // is before it.
+            match side {
+                Side::AtOrAfter => sql.push(column).push(" IS NOT NULL"),
+                Side::Before => sql.push("FALSE"),
+            };
+            continue;
+        };
+        sql.push(column).push(match side {
+            Side::AtOrAfter => " >= ",
+            Side::Before => " < ",
+        });
+        match scale {
+            Scale::Text => sql.push_bind(ts(at)),
+            Scale::Secs => sql.push_bind(unix_secs(at)),
+        };
+    }
+}
+
+/// The start of a condition on one value row of the item `i`: the field
+/// key is bound after it, then the row's own conditions, then `)`.
+const VALUE_EXISTS: &str = " AND EXISTS (SELECT 1 FROM resource_item_values f \
+     WHERE f.plugin_id = i.plugin_id AND f.resource = i.resource AND f.item_id = i.item_id \
+     AND f.field = ";
+
+/// Appends ` AND ` and what `condition` asks of the field `key` of `decl`.
+/// The field key bound is the manifest's.
+fn push_condition(
+    sql: &mut QueryBuilder<Sqlite>,
+    decl: &ResourceDecl,
+    key: &str,
+    condition: &Condition,
+    now: DateTime<Utc>,
+) -> Result<(), StoreError> {
+    if key == UPDATED_AT {
+        let Condition::Time {
+            after,
+            before,
+            older_than,
+            newer_than,
+        } = condition
+        else {
+            return Err(StoreError::BadQuery(UNFIT_CONDITION));
+        };
+        let bounds = time_bounds(*after, *before, *older_than, *newer_than, now);
+        push_time_bounds(sql, "i.source_updated_at", Scale::Text, bounds);
+        return Ok(());
+    }
+    let field = decl
+        .field(key)
+        .filter(|f| f.filterable)
+        .ok_or(StoreError::BadQuery(NOT_FILTERABLE))?;
+    sql.push(VALUE_EXISTS).push_bind(field.key.as_str());
+    match (field.ty, condition) {
+        // One value row per tag: any of them may match.
+        (FieldType::Enum | FieldType::Tags, Condition::AnyOf(values)) => {
+            sql.push(" AND f.text IN (");
+            let mut list = sql.separated(", ");
+            for value in values {
+                list.push_bind(value.as_str());
+            }
+            list.push_unseparated(")");
+        }
+        (FieldType::Bool, Condition::Is(b)) => {
+            sql.push(" AND f.num = ").push_bind(f64::from(u8::from(*b)));
+        }
+        (FieldType::Text | FieldType::Link, Condition::Contains(needle)) => {
+            sql.push(" AND f.text_fold LIKE ")
+                .push_bind(like_pattern(&needle.to_lowercase()))
+                .push(" ESCAPE '\\'");
+        }
+        (FieldType::Number, Condition::Range { min, max }) => {
+            if let Some(min) = min {
+                sql.push(" AND f.num >= ").push_bind(*min);
+            }
+            if let Some(max) = max {
+                sql.push(" AND f.num <= ").push_bind(*max);
+            }
+        }
+        (
+            FieldType::Datetime,
+            Condition::Time {
+                after,
+                before,
+                older_than,
+                newer_than,
+            },
+        ) => {
+            let bounds = time_bounds(*after, *before, *older_than, *newer_than, now);
+            push_time_bounds(sql, "f.num", Scale::Secs, bounds);
+        }
+        (FieldType::Ref, Condition::Ref(id)) => {
+            sql.push(" AND f.text = ").push_bind(id.as_str());
+        }
+        // A filter parsed against another declaration, or a condition this
+        // build does not know: refused, never read as matching everything.
+        _ => return Err(StoreError::BadQuery(UNFIT_CONDITION)),
+    }
+    sql.push(")");
+    Ok(())
+}
+
 fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     bytes.iter().fold(String::new(), |mut s, b| {
@@ -878,28 +1232,6 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
         .chunks(2)
         .map(|p| u8::from_str_radix(std::str::from_utf8(p).ok()?, 16).ok())
         .collect()
-}
-
-/// The opaque `next` token: hex of the JSON `[source_updated_at | null, item_id]`
-/// of the last row on the page.
-fn encode_cursor(updated: Option<&str>, item_id: &str) -> Result<String, StoreError> {
-    let json = serde_json::to_vec(&(updated, item_id)).map_err(corrupt)?;
-    Ok(hex(&json))
-}
-
-/// Parses a token from a client. Anything that is not exactly what
-/// `encode_cursor` makes, including a timestamp that does not parse, is
-/// `BadCursor`.
-fn decode_cursor(token: &str) -> Result<(Option<String>, String), StoreError> {
-    let bytes = unhex(token).ok_or(StoreError::BadCursor)?;
-    let (updated, id): (Option<String>, String) =
-        serde_json::from_slice(&bytes).map_err(|_| StoreError::BadCursor)?;
-    if let Some(u) = &updated {
-        // Re-normalise so the stored column's format is what gets compared.
-        let t = parse_ts(u).map_err(|_| StoreError::BadCursor)?;
-        return Ok((Some(ts(t)), id));
-    }
-    Ok((None, id))
 }
 
 /// An item as [`Store::apply_page`] stored it.
@@ -1379,67 +1711,195 @@ impl Store {
         u32::try_from(n).map_err(corrupt)
     }
 
-    /// Items newest first (`source_updated_at` descending, rows without one
-    /// last, ties by id). `after` is a `next` token from an earlier page of the
-    /// same query; one that this store did not make is `BadCursor`.
+    /// One page of the items of `decl`'s resource, ordered by the sort
+    /// value, then by id; items without a value come last in both
+    /// directions. A title compares ignoring case; a text, enum, link or
+    /// ref field by its lower-cased copy; a number, bool or datetime field
+    /// by its number; `updated_at` by `source_updated_at`.
+    ///
+    /// Every condition of the filter, the parent and `q` must hold, and an
+    /// item without a value for a field matches no condition on it. A time
+    /// condition's `after` keeps what is at or after its instant and
+    /// `before` what is strictly before it; `older_than = S` is before
+    /// `now - S`, and `newer_than = S` at or after it.
+    ///
+    /// The statement takes every value from the request as a bind; the
+    /// field keys it binds are the manifest's. It finds the page's ids
+    /// from the columns before `fields_json`, so that no JSON is read but
+    /// the page's own.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::BadCursor`] for an `after` that this store did not
+    /// make for this query: the same sort, direction, filter, parent and
+    /// `q`. [`StoreError::BadQuery`] for a sort, condition or parent that
+    /// `decl` does not allow.
     pub async fn list_items(
         &self,
         id: &str,
-        resource: &str,
-        limit: u32,
-        after: Option<&str>,
-        q: Option<&str>,
+        decl: &ResourceDecl,
+        query: &ItemsQuery<'_>,
+        now: DateTime<Utc>,
     ) -> Result<ItemsPage, StoreError> {
-        let limit = limit.clamp(1, MAX_ITEMS_LIMIT);
-        let after = after.map(decode_cursor).transpose()?;
-        // One static statement for every combination: `?3` says whether there
-        // is a cursor, `?4` whether it sits in the rows without a date.
-        let (has_after, after_null, after_ts, after_id) = match &after {
-            Some((Some(t), i)) => (1_i64, 0_i64, Some(t.as_str()), Some(i.as_str())),
-            Some((None, i)) => (1, 1, None, Some(i.as_str())),
-            None => (0, 0, None, None),
+        let limit = query.limit.clamp(1, MAX_ITEMS_LIMIT);
+        let (by, dir) = match query.sort {
+            Some((key, dir)) => (SortBy::of(decl, key)?, dir),
+            None => (SortBy::Updated, SortDir::Desc),
         };
+        let q = query.q.filter(|q| !q.is_empty());
+        let filter = query.filter.filter(|f| !f.is_empty());
+        let key = PageKey {
+            sort: by.key().to_owned(),
+            dir,
+            filter: filter.map(Filter::canonical),
+            parent: query.parent.map(str::to_owned),
+            q: q.map(str::to_owned),
+        };
+        let after = query
+            .after
+            .map(|token| decode_token(token, &key, by))
+            .transpose()?;
+        let (order, past) = match dir {
+            SortDir::Asc => (" ASC", " > "),
+            SortDir::Desc => (" DESC", " < "),
+        };
+        let compared = format!("{}{}", by.column(), by.collation());
+
+        let mut sql = QueryBuilder::<Sqlite>::new(
+            "SELECT o.item_id, o.title, o.url, o.source_updated_at, o.version, o.fields_json, \
+             o.synced_at, p.sort_value FROM (SELECT i.item_id AS item_id, ",
+        );
+        sql.push(by.column())
+            .push(" AS sort_value FROM resource_items i");
+        if let Some(field) = by.field() {
+            // A sortable field is never `tags`, so it has one value row at
+            // most, at position 0.
+            sql.push(
+                " LEFT JOIN resource_item_values s ON s.plugin_id = i.plugin_id \
+                 AND s.resource = i.resource AND s.item_id = i.item_id AND s.ord = 0 \
+                 AND s.field = ",
+            )
+            .push_bind(field);
+        }
+        sql.push(" WHERE i.plugin_id = ")
+            .push_bind(id)
+            .push(" AND i.resource = ")
+            .push_bind(decl.kind.as_str());
+        if let Some(q) = q {
+            sql.push(" AND i.title LIKE ")
+                .push_bind(like_pattern(q))
+                .push(" ESCAPE '\\'");
+        }
+        for (field, condition) in filter.into_iter().flat_map(Filter::conditions) {
+            push_condition(&mut sql, decl, field, condition, now)?;
+        }
+        if let Some(parent) = query.parent {
+            let field = decl.parent_field().ok_or(StoreError::BadQuery(NO_PARENT))?;
+            sql.push(VALUE_EXISTS)
+                .push_bind(field.key.as_str())
+                .push(" AND f.text = ")
+                .push_bind(parent)
+                .push(")");
+        }
+        match &after {
+            // Further on than the last row, or tied with it at a later id,
+            // or without a value: those come last either way.
+            Some((Some(value), after_id)) => {
+                sql.push(" AND (").push(&compared).push(past);
+                push_sort_value(&mut sql, value);
+                sql.push(" OR (").push(&compared).push(" = ");
+                push_sort_value(&mut sql, value);
+                sql.push(" AND i.item_id > ")
+                    .push_bind(after_id.as_str())
+                    .push(") OR ")
+                    .push(by.column())
+                    .push(" IS NULL)");
+            }
+            Some((None, after_id)) => {
+                sql.push(" AND ")
+                    .push(by.column())
+                    .push(" IS NULL AND i.item_id > ")
+                    .push_bind(after_id.as_str());
+            }
+            None => {}
+        }
+        sql.push(" ORDER BY ")
+            .push(&compared)
+            .push(order)
+            .push(" NULLS LAST, i.item_id LIMIT ")
+            .push_bind(i64::from(limit) + 1);
+        // The order again: a join does not keep the order of its rows.
+        sql.push(") p JOIN resource_items o ON o.plugin_id = ")
+            .push_bind(id)
+            .push(" AND o.resource = ")
+            .push_bind(decl.kind.as_str())
+            .push(" AND o.item_id = p.item_id ORDER BY p.sort_value")
+            .push(by.collation())
+            .push(order)
+            .push(" NULLS LAST, p.item_id");
+        let rows = sql.build().fetch_all(&self.pool).await?;
+
+        let page = &rows[..rows.len().min(limit as usize)];
+        let next = match page.last() {
+            Some(r) if rows.len() > page.len() => {
+                let last = match by {
+                    SortBy::Num(_) => r
+                        .try_get::<Option<f64>, _>("sort_value")?
+                        .map(|n| SortValue::Num(n.to_bits())),
+                    SortBy::Title | SortBy::Updated | SortBy::Text(_) => r
+                        .try_get::<Option<String>, _>("sort_value")?
+                        .map(SortValue::Text),
+                };
+                Some(encode_token(key, last, r.try_get("item_id")?)?)
+            }
+            _ => None,
+        };
+        let items = page
+            .iter()
+            .map(|r| {
+                let updated: Option<String> = r.try_get("source_updated_at")?;
+                Ok(ResourceItem {
+                    id: r.try_get("item_id")?,
+                    title: r.try_get("title")?,
+                    url: r.try_get("url")?,
+                    updated_at: updated.as_deref().map(parse_ts).transpose()?,
+                    version: r.try_get("version")?,
+                    fields: serde_json::from_str(r.try_get("fields_json")?).map_err(corrupt)?,
+                    synced_at: parse_ts(r.try_get("synced_at")?)?,
+                })
+            })
+            .collect::<Result<_, StoreError>>()?;
+        Ok(ItemsPage { items, next })
+    }
+
+    /// The distinct `text` values of the field `field` of `resource`, a
+    /// tag at a time, in `text_fold` order (ties by `text`), at most
+    /// `limit`; the bool says there are more.
+    pub async fn distinct_values(
+        &self,
+        id: &str,
+        resource: &str,
+        field: &str,
+        limit: u32,
+    ) -> Result<(Vec<String>, bool), StoreError> {
         let rows = sqlx::query(
-            "SELECT item_id, title, url, source_updated_at, version, fields_json, synced_at \
-             FROM resource_items WHERE plugin_id = ?1 AND resource = ?2 \
-             AND (?3 = 0 \
-                  OR (?4 = 1 AND source_updated_at IS NULL AND item_id > ?6) \
-                  OR (?4 = 0 AND (source_updated_at IS NULL OR source_updated_at < ?5 \
-                                  OR (source_updated_at = ?5 AND item_id > ?6)))) \
-             AND (?7 IS NULL OR title LIKE ?7 ESCAPE '\\') \
-             ORDER BY source_updated_at DESC NULLS LAST, item_id LIMIT ?8",
+            "SELECT DISTINCT text_fold, text FROM resource_item_values \
+             WHERE plugin_id = ? AND resource = ? AND field = ? AND text IS NOT NULL \
+             ORDER BY text_fold, text LIMIT ?",
         )
         .bind(id)
         .bind(resource)
-        .bind(has_after)
-        .bind(after_null)
-        .bind(after_ts)
-        .bind(after_id)
-        .bind(q.map(like_pattern))
+        .bind(field)
         .bind(i64::from(limit) + 1)
         .fetch_all(&self.pool)
         .await?;
-
         let more = rows.len() > limit as usize;
-        let mut items = Vec::with_capacity(rows.len().min(limit as usize));
-        let mut next = None;
-        for r in rows.iter().take(limit as usize) {
-            let item_id: String = r.try_get("item_id")?;
-            let updated: Option<String> = r.try_get("source_updated_at")?;
-            if more {
-                next = Some(encode_cursor(updated.as_deref(), &item_id)?);
-            }
-            items.push(ResourceItem {
-                id: item_id,
-                title: r.try_get("title")?,
-                url: r.try_get("url")?,
-                updated_at: updated.as_deref().map(parse_ts).transpose()?,
-                version: r.try_get("version")?,
-                fields: serde_json::from_str(r.try_get("fields_json")?).map_err(corrupt)?,
-                synced_at: parse_ts(r.try_get("synced_at")?)?,
-            });
-        }
-        Ok(ItemsPage { items, next })
+        let values = rows
+            .iter()
+            .take(limit as usize)
+            .map(|r| r.try_get("text"))
+            .collect::<Result<_, _>>()?;
+        Ok((values, more))
     }
 
     pub async fn count_items(&self, id: &str, resource: &str) -> Result<u64, StoreError> {
