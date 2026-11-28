@@ -1879,6 +1879,20 @@ async fn ties_and_missing_values_page_without_skipping_or_repeating() {
 }
 
 #[tokio::test]
+async fn a_page_among_the_valueless_does_not_bring_back_a_later_id_with_a_value() {
+    // Review Focus 3: the valueless ids sort before the one with a value,
+    // and the second page starts among them.
+    let (store, decl) = store_with_issues(&[("a", None), ("b", None), ("c", Some(1))]).await;
+    for dir in [SortDir::Asc, SortDir::Desc] {
+        assert_eq!(
+            walk(&store, &decl, sort("comments", dir), 1).await,
+            ["c", "a", "b"],
+            "{dir:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn each_condition_selects_what_it_says() {
     let (store, decl) = store_with_fixture_issues().await;
     let matching = |raw: Value| matching_at(&store, &decl, raw, time(AT));
@@ -2143,6 +2157,61 @@ async fn a_token_belongs_to_its_query() {
 }
 
 #[tokio::test]
+async fn a_token_belongs_to_its_plugin_and_resource() {
+    // The default sort: the same query on any resource of any plugin.
+    let (store, issue) = store_with_fixture_issues().await;
+    let now = time(AT);
+    let first = store
+        .list_items("p", &issue, &q(None, 1, None), now)
+        .await
+        .unwrap();
+    let token = first.next.unwrap();
+    let same = q(None, 1, Some(&token));
+    assert!(store.list_items("p", &issue, &same, now).await.is_ok());
+    let m = typed_manifest();
+    let r = store
+        .list_items("p", m.resource("branch").unwrap(), &same, now)
+        .await;
+    assert!(matches!(r, Err(StoreError::BadCursor)), "{r:?}");
+    let r = store.list_items("q", &issue, &same, now).await;
+    assert!(matches!(r, Err(StoreError::BadCursor)), "{r:?}");
+}
+
+#[tokio::test]
+async fn a_token_stays_small_whatever_its_query_holds() {
+    // A filter of 50 values of 75 characters, near the 4096 bytes the API
+    // takes, and a parent.
+    let (store, decl) = store_with_fixture_issues().await;
+    let values: Vec<String> = (0..49)
+        .map(|n| format!("{n:02}{}", "x".repeat(73)))
+        .chain(["open".to_string()])
+        .collect();
+    let raw = json!({ "status": values });
+    assert!(raw.to_string().len() > 3_800, "{}", raw.to_string().len());
+    let filter = Filter::parse(&raw, &decl).unwrap();
+    let query = ItemsQuery {
+        filter: Some(&filter),
+        parent: Some("r1"),
+        ..q(sort("comments", SortDir::Asc), 1, None)
+    };
+    let first = store
+        .list_items("p", &decl, &query, time(AT))
+        .await
+        .unwrap();
+    assert_eq!(first.items[0].id, "a");
+    let token = first.next.unwrap();
+    assert!(token.len() < 300, "{} bytes", token.len());
+    // The same query goes on from it.
+    let rest = ItemsQuery {
+        after: Some(&token),
+        ..query
+    };
+    let rest = store.list_items("p", &decl, &rest, time(AT)).await.unwrap();
+    let ids: Vec<_> = rest.items.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!((ids, rest.next), (vec!["d"], None));
+}
+
+#[tokio::test]
 async fn a_forged_token_is_refused() {
     let (store, decl) = store_with_fixture_issues().await;
     let first = store
@@ -2306,4 +2375,114 @@ async fn a_query_its_declaration_does_not_allow_is_refused() {
         .list_items("p", m.resource("repository").unwrap(), &query, time(AT))
         .await;
     assert!(refused(r));
+}
+
+#[tokio::test]
+async fn the_same_ids_in_other_resources_and_plugins_stay_out_of_a_sort_and_a_filter() {
+    // `issue` and `task` both declare `comments`; `x` is an issue and a
+    // task of `p`, and an issue of `q`, with other counts in each.
+    let comments = "\n[[resources.fields]]\nkey = \"comments\"\nlabel = \"Comments\"\n\
+                    type = \"number\"\nsortable = true\nfilterable = true\n";
+    let manifest = Manifest::parse(&format!(
+        "id = \"two\"\n{HEAD}\n[[resources]]\nkind = \"issue\"\nlabel = \"Issues\"\n\
+         interval_secs = 60\n{comments}\n[[resources]]\nkind = \"task\"\nlabel = \"Tasks\"\n\
+         interval_secs = 60\n{comments}"
+    ))
+    .unwrap();
+    let store = Store::open_in_memory().await.unwrap();
+    let counted = |id: &str, n: i64| fields_item(id, json!({ "comments": n }));
+    apply(
+        &store,
+        &manifest,
+        "issue",
+        vec![counted("x", 5), counted("y", 1)],
+        &[],
+    )
+    .await;
+    apply(
+        &store,
+        &manifest,
+        "task",
+        vec![counted("x", 100), counted("z", 3)],
+        &[],
+    )
+    .await;
+    store
+        .apply_page(
+            "q",
+            "issue",
+            "run",
+            &page(vec![counted("x", 50), counted("w", 2)], &[], None),
+            time(AT),
+            None,
+            false,
+            &manifest,
+        )
+        .await
+        .unwrap();
+
+    let issue = manifest.resource("issue").unwrap();
+    for (dir, order) in [(SortDir::Asc, ["y", "x"]), (SortDir::Desc, ["x", "y"])] {
+        assert_eq!(walk(&store, issue, sort("comments", dir), 1).await, order);
+    }
+    // Each row carries its own count.
+    let page = store
+        .list_items(
+            "p",
+            issue,
+            &q(sort("comments", SortDir::Asc), 10, None),
+            time(AT),
+        )
+        .await
+        .unwrap();
+    let counts: Vec<_> = page
+        .items
+        .iter()
+        .map(|i| i.fields["comments"].clone())
+        .collect();
+    assert_eq!(counts, [json!(1), json!(5)]);
+    let matching = |raw: Value| matching_at(&store, issue, raw, time(AT));
+    assert_eq!(
+        matching(json!({"comments": {"min": 10}})).await,
+        Vec::<String>::new()
+    );
+    assert_eq!(matching(json!({"comments": {"min": 4}})).await, ["x"]);
+}
+
+#[tokio::test]
+async fn a_condition_holding_quotes_and_percent_signs_matches_them_literally() {
+    let store = Store::open_in_memory().await.unwrap();
+    apply(
+        &store,
+        &typed_manifest(),
+        "issue",
+        vec![
+            fields_item(
+                "s1",
+                json!({"summary": "Save 50% 'now'", "status": "won't fix",
+                       "repository": "o'brien/50%"}),
+            ),
+            fields_item(
+                "s2",
+                json!({"summary": "Save 50x 'now'", "status": "won%t fix",
+                       "repository": "o'brien/50x"}),
+            ),
+            fields_item(
+                "s3",
+                json!({"summary": "Save 50% now", "status": "won't fix'",
+                       "repository": "obrien/50%"}),
+            ),
+        ],
+        &[],
+    )
+    .await;
+    let decl = typed_resource();
+    let matching = |raw: Value| matching_at(&store, &decl, raw, time(AT));
+    assert_eq!(
+        matching(json!({"summary": {"contains": "50% 'now"}})).await,
+        ["s1"]
+    );
+    assert_eq!(matching(json!({"status": ["won't fix"]})).await, ["s1"]);
+    assert_eq!(matching(json!({"status": ["won%t fix"]})).await, ["s2"]);
+    assert_eq!(matching(json!({"repository": "o'brien/50%"})).await, ["s1"]);
 }

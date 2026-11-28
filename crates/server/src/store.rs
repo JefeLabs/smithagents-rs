@@ -6,13 +6,15 @@ use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use smithagents_core::agent::{Agent, AgentState, ChatMessage, Repo, Role, SourceControl};
 use smithagents_core::feedback::{FeedbackRequest, SubmissionId};
 use smithagents_core::ids::{AgentId, IntentId, MessageId, RepoId};
 use smithagents_core::intent::{Intent, IntentFilter, IntentVersion};
 use smithagents_core::plugin::{ItemsPage, ResourceItem};
 use smithagents_plugin_protocol::{
-    Condition, FieldType, Filter, IndexValue, Item, Manifest, ResourceDecl, SortDir, Span, SyncPage,
+    unix_secs, Condition, FieldType, Filter, IndexValue, Item, Manifest, ResourceDecl, SortDir,
+    Span, SyncPage,
 };
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqlitePoolOptions, SqliteRow,
@@ -963,27 +965,49 @@ impl<'d> SortBy<'d> {
         }
     }
 
-    /// How the sort value compares: a title ignores case, as its index does.
-    fn collation(self) -> &'static str {
+    /// [`SortBy::column`] as it compares: a title ignores case, as its
+    /// index does.
+    fn compared(self) -> &'static str {
         match self {
-            SortBy::Title => " COLLATE NOCASE",
-            SortBy::Updated | SortBy::Num(_) | SortBy::Text(_) => "",
+            SortBy::Title => "i.title COLLATE NOCASE",
+            SortBy::Updated | SortBy::Num(_) | SortBy::Text(_) => self.column(),
+        }
+    }
+
+    /// The same for the page's own rows, `p`, which hold the sort value as
+    /// `sort_value`.
+    fn page_compared(self) -> &'static str {
+        match self {
+            SortBy::Title => "p.sort_value COLLATE NOCASE",
+            SortBy::Updated | SortBy::Num(_) | SortBy::Text(_) => "p.sort_value",
         }
     }
 }
 
 /// What a page token belongs to: two queries with the same key list the
 /// same items in the same order.
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct PageKey {
-    sort: String,
+#[derive(Debug, Serialize)]
+struct PageKey<'a> {
+    plugin: &'a str,
+    resource: &'a str,
+    sort: &'a str,
     dir: SortDir,
     /// [`Filter::canonical`]; `None` for no filter or an empty one.
     filter: Option<String>,
-    parent: Option<String>,
+    parent: Option<&'a str>,
     /// `None` for no search or an empty one.
-    q: Option<String>,
+    q: Option<&'a str>,
+}
+
+impl PageKey<'_> {
+    /// The hex of the SHA-256 of the key as JSON, which a page token holds
+    /// in place of the key: a filter can be kilobytes long. The JSON is of
+    /// a struct, whose members are written in the order they are declared,
+    /// so the text, and the digest, are the same in every build.
+    fn digest(&self) -> Result<String, StoreError> {
+        let json = serde_json::to_vec(self).map_err(corrupt)?;
+        Ok(hex(&Sha256::digest(&json)))
+    }
 }
 
 /// A sort value as a page token keeps it: as the listing compares it.
@@ -996,35 +1020,38 @@ enum SortValue {
 }
 
 /// The opaque `next` token is hex of this as JSON. One made before sorts
-/// and filters (`[updated_at, id]`) does not parse as it.
+/// and filters (`[updated_at, id]`) does not hold the digest of any key.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PageToken {
-    key: PageKey,
+    /// [`PageKey::digest`] of the query the token was made for.
+    key: String,
     /// The last row's sort value; `None` when it has none.
     last: Option<SortValue>,
     /// The last row's id.
     id: String,
 }
 
-/// The `next` token after the row `id` with the sort value `last`.
-fn encode_token(key: PageKey, last: Option<SortValue>, id: String) -> Result<String, StoreError> {
+/// The `next` token of the query whose key has the digest `key`, after the
+/// row `id` with the sort value `last`.
+fn encode_token(key: String, last: Option<SortValue>, id: String) -> Result<String, StoreError> {
     let json = serde_json::to_vec(&PageToken { key, last, id }).map_err(corrupt)?;
     Ok(hex(&json))
 }
 
-/// Parses a token from a client for the query `key`, sorted by `by`: the
-/// last row's sort value and id. Anything that is not what `encode_token`
-/// makes for this query, including a value of a kind `by` does not compare
-/// or a timestamp that does not parse, is `BadCursor`.
+/// Parses a token from a client for the query whose key has the digest
+/// `key`, sorted by `by`: the last row's sort value and id. Anything that
+/// is not what `encode_token` makes for this query, including a value of a
+/// kind `by` does not compare or a timestamp that does not parse, is
+/// `BadCursor`.
 fn decode_token(
     token: &str,
-    key: &PageKey,
+    key: &str,
     by: SortBy<'_>,
 ) -> Result<(Option<SortValue>, String), StoreError> {
     let bytes = unhex(token).ok_or(StoreError::BadCursor)?;
     let token: PageToken = serde_json::from_slice(&bytes).map_err(|_| StoreError::BadCursor)?;
-    if token.key != *key {
+    if token.key != key {
         return Err(StoreError::BadCursor);
     }
     let last = match (by, token.last) {
@@ -1054,13 +1081,6 @@ fn push_sort_value(sql: &mut QueryBuilder<Sqlite>, value: &SortValue) {
     };
 }
 
-/// `t` on the scale of a datetime field's stored `num` ([`IndexValue::num`]):
-/// Unix seconds with their fraction, computed as the value rows' are, so
-/// that a value at a bound compares equal to it.
-fn unix_secs(t: DateTime<Utc>) -> f64 {
-    t.timestamp() as f64 + f64::from(t.timestamp_subsec_nanos()) / 1e9
-}
-
 /// Which side of its instant a time bound keeps.
 #[derive(Debug, Clone, Copy)]
 enum Side {
@@ -1069,7 +1089,7 @@ enum Side {
 }
 
 /// How a column holds a time: `source_updated_at` as [`ts`] text, a value
-/// row's `num` as [`unix_secs`].
+/// row's `num` as [`unix_secs`], which is how the value rows are written.
 #[derive(Debug, Clone, Copy)]
 enum Scale {
     Text,
@@ -1107,7 +1127,7 @@ fn time_bounds(
 /// on neither side of any bound.
 fn push_time_bounds(
     sql: &mut QueryBuilder<Sqlite>,
-    column: &str,
+    column: &'static str,
     scale: Scale,
     bounds: Vec<(Side, Option<DateTime<Utc>>)>,
 ) {
@@ -1128,7 +1148,7 @@ fn push_time_bounds(
         });
         match scale {
             Scale::Text => sql.push_bind(ts(at)),
-            Scale::Secs => sql.push_bind(unix_secs(at)),
+            Scale::Secs => sql.push_bind(unix_secs(&at)),
         };
     }
 }
@@ -1731,9 +1751,9 @@ impl Store {
     /// # Errors
     ///
     /// [`StoreError::BadCursor`] for an `after` that this store did not
-    /// make for this query: the same sort, direction, filter, parent and
-    /// `q`. [`StoreError::BadQuery`] for a sort, condition or parent that
-    /// `decl` does not allow.
+    /// make for this query: the same plugin, resource, sort, direction,
+    /// filter, parent and `q`. [`StoreError::BadQuery`] for a sort,
+    /// condition or parent that `decl` does not allow.
     pub async fn list_items(
         &self,
         id: &str,
@@ -1749,21 +1769,24 @@ impl Store {
         let q = query.q.filter(|q| !q.is_empty());
         let filter = query.filter.filter(|f| !f.is_empty());
         let key = PageKey {
-            sort: by.key().to_owned(),
+            plugin: id,
+            resource: &decl.kind,
+            sort: by.key(),
             dir,
             filter: filter.map(Filter::canonical),
-            parent: query.parent.map(str::to_owned),
-            q: q.map(str::to_owned),
-        };
+            parent: query.parent,
+            q,
+        }
+        .digest()?;
         let after = query
             .after
             .map(|token| decode_token(token, &key, by))
             .transpose()?;
-        let (order, past) = match dir {
+        let (order, past): (&'static str, &'static str) = match dir {
             SortDir::Asc => (" ASC", " > "),
             SortDir::Desc => (" DESC", " < "),
         };
-        let compared = format!("{}{}", by.column(), by.collation());
+        let compared = by.compared();
 
         let mut sql = QueryBuilder::<Sqlite>::new(
             "SELECT o.item_id, o.title, o.url, o.source_updated_at, o.version, o.fields_json, \
@@ -1805,9 +1828,9 @@ impl Store {
             // Further on than the last row, or tied with it at a later id,
             // or without a value: those come last either way.
             Some((Some(value), after_id)) => {
-                sql.push(" AND (").push(&compared).push(past);
+                sql.push(" AND (").push(compared).push(past);
                 push_sort_value(&mut sql, value);
-                sql.push(" OR (").push(&compared).push(" = ");
+                sql.push(" OR (").push(compared).push(" = ");
                 push_sort_value(&mut sql, value);
                 sql.push(" AND i.item_id > ")
                     .push_bind(after_id.as_str())
@@ -1824,7 +1847,7 @@ impl Store {
             None => {}
         }
         sql.push(" ORDER BY ")
-            .push(&compared)
+            .push(compared)
             .push(order)
             .push(" NULLS LAST, i.item_id LIMIT ")
             .push_bind(i64::from(limit) + 1);
@@ -1833,8 +1856,8 @@ impl Store {
             .push_bind(id)
             .push(" AND o.resource = ")
             .push_bind(decl.kind.as_str())
-            .push(" AND o.item_id = p.item_id ORDER BY p.sort_value")
-            .push(by.collation())
+            .push(" AND o.item_id = p.item_id ORDER BY ")
+            .push(by.page_compared())
             .push(order)
             .push(" NULLS LAST, p.item_id");
         let rows = sql.build().fetch_all(&self.pool).await?;

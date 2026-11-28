@@ -2,7 +2,7 @@
 //! `fields` can be a column, a sort or a filter. A resource that declares
 //! none behaves as before.
 
-use chrono::DateTime;
+use chrono::{DateTime, TimeZone};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -156,6 +156,16 @@ pub struct IndexValue {
     pub text: Option<String>,
 }
 
+/// An instant as the [`IndexValue::num`] of a `datetime` value holds it:
+/// Unix seconds with their fraction, whatever its offset. A store puts a
+/// filter's time bounds on this scale with it too, so that a value at a
+/// bound compares equal to the bound.
+pub fn unix_secs<Tz: TimeZone>(t: &DateTime<Tz>) -> f64 {
+    // The seconds from 1970 to any time chrono can hold are fewer than
+    // 2^53, so an `f64` holds them exactly.
+    t.timestamp() as f64 + f64::from(t.timestamp_subsec_nanos()) / 1e9
+}
+
 /// What a value that fits its field's type keeps for queries.
 enum Fitted<'a> {
     Num(f64),
@@ -179,12 +189,7 @@ fn fitted(ty: FieldType, value: &Value) -> Option<Fitted<'_>> {
         FieldType::Bool => value.as_bool().map(|b| Fitted::Num(f64::from(u8::from(b)))),
         FieldType::Datetime => {
             let time = DateTime::parse_from_rfc3339(value.as_str()?).ok()?;
-            // The seconds from 1970 to any time chrono can hold are fewer
-            // than 2^53, so an `f64` holds them exactly.
-            let secs = time.timestamp() as f64;
-            Some(Fitted::Num(
-                secs + f64::from(time.timestamp_subsec_nanos()) / 1e9,
-            ))
+            Some(Fitted::Num(unix_secs(&time)))
         }
         FieldType::Tags => {
             let tags = value.as_array().filter(|tags| tags.len() <= MAX_TAGS)?;

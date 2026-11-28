@@ -28,6 +28,9 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 fs2 = "0.4.3"
 subtle = "2.6.1"
 rand = "0.10.4"
+# Already in the lock through other crates; the store's page tokens carry a
+# digest of the query they belong to.
+sha2 = "0.10.9"
 # The client speaks plain HTTP to 127.0.0.1 only: no TLS backend, no OS proxy settings.
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "multipart", "stream"] }
 tokio-tungstenite = "0.30.0"

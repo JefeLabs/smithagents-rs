@@ -256,6 +256,16 @@ fn each_type_keeps_its_value_as_a_number_or_as_text() {
 }
 
 #[test]
+fn an_instant_is_unix_seconds_with_their_fraction_whatever_its_offset() {
+    let t = chrono::DateTime::parse_from_rfc3339("1970-01-01T02:00:01.25+02:00").unwrap();
+    assert_eq!(unix_secs(&t), 1.25);
+    assert_eq!(unix_secs(&t.with_timezone(&chrono::Utc)), 1.25);
+    // Before 1970 the fraction still counts forward from its second.
+    let before = chrono::DateTime::parse_from_rfc3339("1969-12-31T23:59:59.25Z").unwrap();
+    assert_eq!(unix_secs(&before), -0.75);
+}
+
+#[test]
 fn the_fingerprint_follows_what_is_stored_and_nothing_else() {
     let a = typed_resource();
     let mut relabelled = a.clone(); // change a label, a tone, a role and a category

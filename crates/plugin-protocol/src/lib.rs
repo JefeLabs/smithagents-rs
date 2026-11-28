@@ -48,7 +48,9 @@ mod vocabulary;
 pub mod wasm_guest;
 
 pub use envelope::{HostCall, HostReply, PluginCall, PluginReply};
-pub use fields::{EnumValue, FieldDecl, FieldError, FieldType, IndexValue, BUILT_IN_FIELDS};
+pub use fields::{
+    unix_secs, EnumValue, FieldDecl, FieldError, FieldType, IndexValue, BUILT_IN_FIELDS,
+};
 pub use filter::{Condition, Filter, FilterError, Span};
 pub use manifest::{
     CommandDecl, CommandSource, HostMode, Manifest, ManifestError, ManifestNote, PluginId,
