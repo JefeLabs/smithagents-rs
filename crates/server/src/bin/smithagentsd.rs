@@ -29,6 +29,7 @@ use smithagents_server::lifecycle::{
     acquire_instance_lock, generate_instance_id, generate_token, remove_lockfile, write_lockfile,
     IdleMonitor, LockError,
 };
+use smithagents_server::limits::{LimitsMonitor, SysinfoProbe, SystemClock};
 use smithagents_server::paths::{ensure_private_real_dir, Paths};
 use smithagents_server::plugins::{
     builtin_plugins_dir, discover, embedded_first, load_runtime, LoadedPlugin, ManagerConfig,
@@ -218,6 +219,21 @@ async fn run(paths: &Paths, opts: Options) -> Result<(), Box<dyn Error>> {
         paths.clone(),
         QUIET_AFTER,
     );
+    // Connected before anything can run a turn: a turn reads the monitor
+    // once, at its start, and one started earlier would record nothing.
+    let limits = LimitsMonitor::new(
+        store.clone(),
+        bus.clone(),
+        paths.home.clone(),
+        Arc::new(SysinfoProbe::new()),
+        Arc::new(SystemClock),
+    );
+    service.set_limits(limits.clone());
+    // The gate answers from the last sample and never waits for one, and
+    // before the first a memory or disk floor holds nothing: the scheduler's
+    // first pass is judged on this one. A disk read is given up on after its
+    // timeout, so it ends.
+    limits.sample_now().await;
     let intents = IntentService::new(
         store.clone(),
         bus.clone(),
@@ -235,6 +251,9 @@ async fn run(paths: &Paths, opts: Options) -> Result<(), Box<dyn Error>> {
     // Runs a first pass at once, so queued intents whose dependencies
     // resolved while the daemon was down start now.
     let scheduler = Scheduler::start(intents.clone(), service.clone(), store.clone(), bus.clone());
+    // From here a sample wakes the queue while a limit holds intents.
+    limits.set_kicker(scheduler.kicker());
+    let sampler = limits.spawn_sampler();
     let plugins = start_plugins(paths, &store, &bus).await?;
     let ws_clients = Arc::new(AtomicUsize::new(0));
     let feedback = FeedbackService::new(
@@ -275,10 +294,12 @@ async fn run(paths: &Paths, opts: Options) -> Result<(), Box<dyn Error>> {
     );
 
     // A submission whose client went away still runs: the daemon stopping
-    // under it would leave a commit without its record.
+    // under it would leave a commit without its record. An intent a limit
+    // holds waits for the hold to end, often by the clock alone: a daemon
+    // that went away would start it only when next started.
     let running_submissions = state.feedback.clone();
     let idle = IdleMonitor::new(opts.idle_timeout, ws_clients, move || {
-        service.running_agent_count() + running_submissions.running_submissions()
+        service.running_agent_count() + running_submissions.running_submissions() + limits.waiting()
     });
     let stop = async move {
         tokio::select! {
@@ -287,6 +308,9 @@ async fn run(paths: &Paths, opts: Options) -> Result<(), Box<dyn Error>> {
         }
     };
     let served = serve(listener, router(state), stop).await;
+    // No sample wakes the scheduler once it has stopped; a sample in
+    // progress is cut short, a disk read that hangs left to its thread.
+    sampler.shutdown().await;
     // Let a pass in progress finish before the runtime goes away.
     scheduler.shutdown().await;
     plugins.shutdown().await;

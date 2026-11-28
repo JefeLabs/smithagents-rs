@@ -26,7 +26,7 @@ use smithagents_core::limits::Hold;
 #[cfg(feature = "test-util")]
 pub use clock::FixedClock;
 pub use clock::{day_of, first_moment, week_of, Period, SystemClock, WallClock};
-pub use monitor::LimitsMonitor;
+pub use monitor::{LimitsMonitor, SamplerHandle, SAMPLE_EVERY};
 #[cfg(feature = "test-util")]
 pub use probe::ScriptedProbe;
 pub use probe::{MachineProbe, SysinfoProbe};

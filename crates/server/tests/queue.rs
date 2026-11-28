@@ -29,6 +29,7 @@ use smithagents_server::harness::{
     Harness, HarnessError, HarnessEvent, StructuredRequest, StructuredResult, TurnRequest,
 };
 use smithagents_server::intents::{IntentError, IntentService, PolishRunner};
+use smithagents_server::limits::rules::Cadence;
 use smithagents_server::limits::{FixedClock, LimitsMonitor, ScriptedProbe, WallClock};
 use smithagents_server::paths::Paths;
 use smithagents_server::queue::{Scheduler, SchedulerHandle};
@@ -1929,6 +1930,108 @@ async fn a_gate_that_cannot_read_the_store_starts_nothing() {
     f.sched().run_pass().await;
     assert_eq!(f.state(q.id).await, IntentState::Queued);
     assert!(f.all_agents().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_hold_that_ends_between_two_disk_samples_ends_at_the_next_sample() {
+    let f = fx().await;
+    // The reading every test starts with refuses until its reset time.
+    f.set_limits(Limits {
+        hold_on_plan_limit: true,
+        ..Limits::default()
+    })
+    .await;
+    let x = f.intent("x", &[]).await;
+    assert_eq!(f.svc.send(x.id).await.unwrap().state, IntentState::Queued);
+    f.sched().run_pass().await;
+    assert_eq!(f.limits.waiting(), 1);
+
+    // The sampler's first sample reads the disks; the pass it wakes is over
+    // before the clock moves.
+    let mut cadence = Cadence::default();
+    let home = &f.paths.home;
+    let read = f.probe.disk_reads(home);
+    f.limits.sample_next(&mut cadence).await;
+    assert_eq!(f.probe.disk_reads(home), read + 1);
+    f.sched().run_pass().await;
+    assert_eq!(f.state(x.id).await, IntentState::Queued);
+
+    // The reset time passes long before the disks are due again: the next
+    // sample, of CPU and memory only, starts x with no other call.
+    f.clock
+        .set(now() + TimeDelta::hours(1) + TimeDelta::seconds(1));
+    f.limits.sample_next(&mut cadence).await;
+    assert_eq!(f.probe.disk_reads(home), read + 1, "no disk was read");
+    f.wait_sent(x.id).await;
+}
+
+#[tokio::test]
+async fn after_a_failed_pass_an_intent_counts_as_waiting_while_a_limit_is_on() {
+    let f = fx().await;
+    // A budget far from reached: the gate is asked, and holds nothing.
+    f.set_limits(Limits {
+        tokens_per_day: Some(5_000_000),
+        ..Limits::default()
+    })
+    .await;
+    let base = f.intent("base", &[]).await;
+    let q = f.intent("q", &[base.id]).await;
+    assert_eq!(f.svc.send(q.id).await.unwrap().state, IntentState::Queued);
+    f.sched().run_pass().await;
+    assert_eq!(f.limits.waiting(), 0, "q waits for its dependency alone");
+
+    // The gate cannot read the store, and the pass that would start q fails.
+    let raw = raw_db(&f.db).await;
+    sqlx::query("ALTER TABLE plan_windows RENAME TO plan_windows_away")
+        .execute(&raw)
+        .await
+        .unwrap();
+    f.mark_resolved(base.id).await;
+    f.sched().run_pass().await;
+    assert_eq!(f.state(q.id).await, IntentState::Queued);
+    assert_eq!(
+        f.limits.waiting(),
+        1,
+        "a limit may hold q: the daemon stays up for it"
+    );
+
+    // The store reads again: the next sample runs the pass, which starts q.
+    sqlx::query("ALTER TABLE plan_windows_away RENAME TO plan_windows")
+        .execute(&raw)
+        .await
+        .unwrap();
+    f.limits.sample_now().await;
+    f.wait_sent(q.id).await;
+    f.sched().run_pass().await;
+    assert_eq!(f.limits.waiting(), 0);
+}
+
+#[tokio::test]
+async fn after_a_failed_pass_with_every_limit_off_nothing_counts_as_waiting() {
+    let f = fx().await;
+    // The machine has no memory free: the floor holds x.
+    f.set_limits(memory_floor(4)).await;
+    let x = f.intent("x", &[]).await;
+    assert_eq!(f.svc.send(x.id).await.unwrap().state, IntentState::Queued);
+    f.sched().run_pass().await;
+    assert_eq!(f.limits.waiting(), 1);
+
+    // Every limit is turned off, and each pass that would start x panics.
+    let panicking = Arc::new(AtomicBool::new(true));
+    let armed = panicking.clone();
+    f.svc.set_start_hook(Some(Arc::new(move |_id| {
+        if armed.load(Ordering::SeqCst) {
+            panic!("test start panic");
+        }
+    })));
+    f.set_limits(Limits::default()).await;
+    f.sched().run_pass().await;
+    assert_eq!(f.state(x.id).await, IntentState::Queued);
+    assert_eq!(f.limits.waiting(), 0, "as before there were limits");
+
+    panicking.store(false, Ordering::SeqCst);
+    f.sched().kick();
+    f.wait_sent(x.id).await;
 }
 
 // ------------------------------------------------------------------ resolve

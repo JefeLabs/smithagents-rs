@@ -6,15 +6,20 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
-use serde_json::Value;
+use chrono::{TimeDelta, Utc};
+use serde_json::{json, Value};
 use smithagents_client::ClientError;
 use smithagents_core::agent::{AddSourceControl, Agent, AgentState, Repo, SourceControl};
 use smithagents_core::daemon::{read_lockfile, DaemonInfo};
-use smithagents_core::ids::{AgentId, RepoId};
+use smithagents_core::ids::{AgentId, IntentId, ItemId, RepoId};
+use smithagents_core::intent::{
+    AgentDefaults, Content, Intent, IntentKind, IntentState, IntentVersion, Item, ItemStatus,
+    Phase, Seed, SeedSource, VersionAuthor,
+};
+use smithagents_core::limits::{PlanStatus, PlanWindow};
 use smithagents_core::palette::palette;
 use smithagents_server::paths::Paths;
-use smithagents_server::store::Store;
+use smithagents_server::store::{RunKind, Store};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -203,7 +208,9 @@ async fn daemon_writes_lockfile_and_serves_health() {
     assert_eq!(health["version"], smithagents_core::VERSION);
     assert_eq!(health["protocol"], smithagents_core::PROTOCOL);
     assert_eq!(health["running_agents"], 0);
-    assert_eq!(health["latest_seq"], 0);
+    // The only event yet: the first status of the limits, which the daemon
+    // publishes once it has sampled the machine at start.
+    assert_eq!(health["latest_seq"], 1);
     let instance_id = health["instance_id"].as_str().unwrap();
     assert_eq!(instance_id.len(), 16, "{health}");
     assert!(instance_id.chars().all(|c| c.is_ascii_hexdigit()));
@@ -907,4 +914,219 @@ async fn a_new_repository_without_a_git_identity_is_refused_and_leaves_no_folder
 
     assert_eq!(client.list_repos().await.unwrap(), vec![]);
     assert!(daemon.exited().is_none(), "log:\n{}", daemon.log_text());
+}
+
+// ------------------------------------------------------------------- limits
+//
+// These daemons read the real machine, so no test decides anything on its
+// numbers: every limit is off, or set where no machine's reading crosses it.
+
+/// A home whose database holds, before any daemon starts, a plain
+/// repository on `<tmp>/folder`, a `Queued` intent on it with no
+/// dependency, the agent defaults `defaults` and the plan's reading `plan`.
+/// Returns the home and the intent's id.
+async fn home_with_a_queued_intent(
+    tmp: &Path,
+    defaults: Value,
+    plan: Option<PlanWindow>,
+) -> (PathBuf, IntentId) {
+    let paths = Paths {
+        home: tmp.join("home"),
+    };
+    paths.ensure_dirs().unwrap();
+    let store = Store::open(&paths.db_path()).await.unwrap();
+    let folder = tmp.join("folder");
+    std::fs::create_dir_all(&folder).unwrap();
+    let repo = Repo {
+        id: RepoId::new(),
+        path: std::fs::canonicalize(&folder).unwrap(),
+        source_control: None,
+        created_at: Utc::now(),
+    };
+    store.insert_repo(&repo).await.unwrap();
+    let now = Utc::now();
+    let content = Content {
+        title: "Smooth zoom".into(),
+        kind: IntentKind::Task,
+        current_behavior: "The zoom stutters".into(),
+        questions: vec![],
+        preconditions: vec![],
+        criteria: vec![Item {
+            id: ItemId::new(),
+            text: "The zoom is smooth".into(),
+            status: ItemStatus::Accepted,
+            edited: false,
+            intent_ref: None,
+            fixed: false,
+        }],
+        stories: vec![],
+        depends_on: vec![],
+    };
+    let intent = Intent {
+        id: IntentId::new(),
+        repo_id: repo.id,
+        slug: "smooth-zoom".into(),
+        state: IntentState::Queued,
+        phase: Phase::Review,
+        seed: Seed {
+            kind: None,
+            source: SeedSource::Text,
+            text: "the zoom stutters".into(),
+        },
+        content: content.clone(),
+        agent_id: None,
+        created_at: now,
+        updated_at: now,
+        queued_at: Some(now),
+        sent_at: None,
+        resolved_at: None,
+        last_start_error: None,
+        base_branch: None,
+        origin: None,
+    };
+    let first = IntentVersion {
+        intent_id: intent.id,
+        version: 1,
+        author: VersionAuthor::Seed,
+        content,
+        at: now,
+    };
+    store.insert_intent(&intent, &first).await.unwrap();
+    store
+        .set_setting("agent_defaults", &defaults)
+        .await
+        .unwrap();
+    if let Some(plan) = plan {
+        store.save_plan_window(&plan).await.unwrap();
+    }
+    (paths.home, intent.id)
+}
+
+/// A daemon over `home` that exits after a second without work, whose
+/// agents' turns say hello and report their usage.
+fn spawn_idle_after_a_second(tmp: &Path, home: &Path) -> Daemon {
+    Daemon::spawn_with_env(
+        tmp,
+        "daemon",
+        home,
+        &["--idle-timeout-secs", "1"],
+        None,
+        &[("FAKE_CLAUDE_FIXTURE", Some(OsStr::new(HELLO_TURN)))],
+    )
+}
+
+/// The state of intent `id` in the database of `home`.
+async fn stored_state(home: &Path, id: IntentId) -> IntentState {
+    let store = Store::open(&Paths { home: home.into() }.db_path())
+        .await
+        .unwrap();
+    store.get_intent(id).await.unwrap().unwrap().state
+}
+
+/// Well past its idle timeout the daemon is up and intent `id` still
+/// waits; once every limit is turned off, the intent starts, its turn ends
+/// and the daemon exits as idle.
+async fn stays_up_until_every_limit_is_off(daemon: &mut Daemon, home: &Path, id: IntentId) {
+    let info = daemon.wait_for_lockfile(home).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(
+        daemon.exited().is_none(),
+        "exited while an intent waited; log:\n{}",
+        daemon.log_text()
+    );
+    let client = smithagents_client::Client::new(&info);
+    let waiting = client.get_intent(id).await.unwrap();
+    assert_eq!(
+        (waiting.state, waiting.last_start_error),
+        (IntentState::Queued, None),
+        "log:\n{}",
+        daemon.log_text()
+    );
+
+    client
+        .set_agent_defaults(AgentDefaults::default())
+        .await
+        .unwrap();
+    let status = daemon.wait_exit(PATIENCE).await.unwrap_or_else(|| {
+        panic!(
+            "no exit once the intent could start; log:\n{}",
+            daemon.log_text()
+        )
+    });
+    assert_eq!(status.code(), Some(0), "log:\n{}", daemon.log_text());
+    assert_eq!(stored_state(home, id).await, IntentState::Sent);
+}
+
+#[tokio::test]
+async fn an_intent_held_only_by_a_limit_keeps_an_idle_daemon_up() {
+    let tmp = tempfile::tempdir().unwrap();
+    // The plan refuses for another hour: a hold no reading of the machine
+    // decides.
+    let now = Utc::now();
+    let refused = PlanWindow {
+        window: "five_hour".into(),
+        status: PlanStatus::Rejected,
+        utilization: Some(1.0),
+        resets_at: Some(now + TimeDelta::hours(1)),
+        seen_at: now,
+    };
+    let (home, id) = home_with_a_queued_intent(
+        tmp.path(),
+        json!({"queue_limit": null, "limits": {"hold_on_plan_limit": true}}),
+        Some(refused),
+    )
+    .await;
+    let mut daemon = spawn_idle_after_a_second(tmp.path(), &home);
+    stays_up_until_every_limit_is_off(&mut daemon, &home, id).await;
+}
+
+/// The queue's first pass is judged on a sample of the machine that has
+/// ended: before one, a memory floor holds nothing, and the intent would
+/// start at once.
+#[tokio::test]
+async fn the_first_pass_of_the_queue_waits_for_a_sample_of_the_machine() {
+    let tmp = tempfile::tempdir().unwrap();
+    // No machine that runs these tests has 1024 GB of memory free: once
+    // memory is read, this floor holds.
+    let (home, id) = home_with_a_queued_intent(
+        tmp.path(),
+        json!({"queue_limit": null, "limits": {"memory_min_free_gb": 1024}}),
+        None,
+    )
+    .await;
+    let mut daemon = spawn_idle_after_a_second(tmp.path(), &home);
+    stays_up_until_every_limit_is_off(&mut daemon, &home, id).await;
+}
+
+/// The limits monitor is connected before the queue's first pass: a turn
+/// reads it once, at its start, so a turn that pass starts records its
+/// usage.
+#[tokio::test]
+async fn a_turn_the_first_pass_starts_records_its_usage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (home, id) =
+        home_with_a_queued_intent(tmp.path(), json!({"queue_limit": null}), None).await;
+    let mut daemon = spawn_idle_after_a_second(tmp.path(), &home);
+    let status = daemon.wait_exit(PATIENCE).await.unwrap_or_else(|| {
+        panic!(
+            "no exit once the intent's turn ended; log:\n{}",
+            daemon.log_text()
+        )
+    });
+    assert_eq!(status.code(), Some(0), "log:\n{}", daemon.log_text());
+
+    let store = Store::open(&Paths { home }.db_path()).await.unwrap();
+    assert_eq!(
+        store.get_intent(id).await.unwrap().unwrap().state,
+        IntentState::Sent
+    );
+    let rows = store.run_usage_rows().await.unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.kind, r.intent_id))
+            .collect::<Vec<_>>(),
+        [(RunKind::Turn, Some(id))],
+        "log:\n{}",
+        daemon.log_text()
+    );
 }

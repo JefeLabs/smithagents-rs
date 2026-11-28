@@ -93,7 +93,9 @@ async fn ensure_starts_daemon_when_none_running() {
         assert_eq!(health.pid, info.pid);
         assert_eq!(health.version, VERSION);
         assert_eq!(health.running_agents, 0);
-        assert_eq!(health.latest_seq, 0);
+        // The only event yet: the first status of the limits, published
+        // once the daemon has sampled the machine at start.
+        assert_eq!(health.latest_seq, 1);
         assert_eq!(health.instance_id.len(), 16, "{health:?}");
         assert!(health.instance_id.chars().all(|c| c.is_ascii_hexdigit()));
 
@@ -793,7 +795,8 @@ async fn restarted_daemon_rejects_a_seq_from_before_the_restart() {
         client.create_agent(repo.id).await.unwrap();
         client.create_agent(repo.id).await.unwrap();
         let before = client.health().await.unwrap();
-        assert_eq!(before.latest_seq, 2, "{before:?}");
+        // The first status of the limits, then the two agents.
+        assert_eq!(before.latest_seq, 3, "{before:?}");
         // The latest seq is a valid position on this daemon.
         drop(client.events(Some(before.latest_seq)).await.unwrap());
         drop(client);
@@ -803,7 +806,8 @@ async fn restarted_daemon_rejects_a_seq_from_before_the_restart() {
         let after = client.health().await.unwrap();
         assert_ne!(after.pid, before.pid, "the daemon was not restarted");
         assert_ne!(after.instance_id, before.instance_id);
-        assert_eq!(after.latest_seq, 0);
+        // Its own first status of the limits.
+        assert_eq!(after.latest_seq, 1);
 
         // Resuming from the old daemon's seq would silently skip events.
         let err = within("events", client.events(Some(before.latest_seq)))
@@ -817,7 +821,7 @@ async fn restarted_daemon_rejects_a_seq_from_before_the_restart() {
         let mut events = within("events", client.events(None)).await.unwrap();
         client.create_agent(repo.id).await.unwrap();
         let next = next_event(&mut events).await.expect("stream ended");
-        assert_eq!(next.seq, 1);
+        assert_eq!(next.seq, 2);
     })
     .await;
 }
@@ -841,8 +845,10 @@ async fn events_stream_yields_agent_created() {
         let created = next_event(&mut live).await.expect("stream ended");
         assert_eq!(created.kind, EventKind::AgentCreated(agent.clone()));
 
-        // A later subscriber replays the retained events after `since`.
-        let mut replay = client.events(Some(0)).await.unwrap();
+        // A later subscriber replays the retained events after `since`
+        // (before the agent, the daemon published the first status of its
+        // limits).
+        let mut replay = client.events(Some(created.seq - 1)).await.unwrap();
         let replayed = next_event(&mut replay).await.expect("stream ended");
         assert_eq!(replayed, created);
     })

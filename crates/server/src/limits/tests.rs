@@ -1010,3 +1010,20 @@ async fn a_change_of_the_holds_is_logged_once() {
     f.m.sample_now().await;
     assert_eq!(log.lines("no limit holds the queue").len(), 1);
 }
+
+#[tokio::test]
+async fn dropping_the_sampler_stops_it() {
+    let f = fx().await;
+    let sampler = f.m.spawn_sampler();
+    let task = sampler.task();
+    assert!(!task.is_finished(), "it samples until it is stopped");
+    drop(sampler);
+    until("the dropped sampler's task ended", || task.is_finished()).await;
+
+    let other = f.m.spawn_sampler();
+    let task = other.task();
+    tokio::time::timeout(Duration::from_secs(10), other.shutdown())
+        .await
+        .expect("shutdown returns");
+    assert!(task.is_finished());
+}

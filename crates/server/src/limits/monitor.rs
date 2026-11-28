@@ -6,7 +6,8 @@
 //! reset time comes, the minute of spacing passes), so the queue's scheduler
 //! tells the monitor after each pass how many intents a limit kept waiting,
 //! and while there are any the monitor wakes the scheduler after every
-//! sample.
+//! sample. The daemon samples in the background
+//! ([`LimitsMonitor::spawn_sampler`]), every [`SAMPLE_EVERY`].
 //!
 //! A sample replaces the readings when it ends, so the status and the gate
 //! never wait for a sample in progress. A disk that does not answer is given
@@ -17,29 +18,38 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::iter;
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
+use futures::FutureExt;
 use smithagents_core::event::EventKind;
 use smithagents_core::ids::{AgentId, IntentId, RepoId};
 use smithagents_core::limits::{
     DiskReading, DiskStatus, Hold, LimitsStatus, MachineStatus, MemoryReading, PlanWindow,
     RateLimitReading, TurnUsage, UsageStatus,
 };
-use tracing::{debug, info, warn};
+use tokio::task::JoinHandle;
+use tokio::time::MissedTickBehavior;
+use tracing::{debug, error, info, warn};
 
-use super::rules::{self, CpuWindow, Inputs, Readings};
+use super::rules::{self, Cadence, CpuWindow, Inputs, Readings};
 use super::{day_of, week_of, MachineProbe, StartGate, WallClock};
 use crate::events::EventBus;
-use crate::intents::stored_agent_defaults;
+use crate::intents::{panic_text, stored_agent_defaults};
 use crate::queue::Kicker;
 use crate::store::{RunKind, RunUsageRow, Store, StoreError};
 
 /// How long a disk read may take before it is given up on.
 pub const DISK_TIMEOUT: Duration = Duration::from_secs(2);
+/// How often the background sampler samples CPU and memory; the disks are
+/// read on its first sample and then every [`DISKS_EVERY`]-th.
+///
+/// [`DISKS_EVERY`]: super::rules::DISKS_EVERY
+pub const SAMPLE_EVERY: Duration = Duration::from_secs(5);
 /// A status that differs from the last published only in the machine's
 /// numbers is published at most this often.
 const NUMBERS_EVERY: TimeDelta = TimeDelta::seconds(15);
@@ -152,15 +162,59 @@ impl LimitsMonitor {
     /// ([`Self::waiting`]), it then wakes the queue's scheduler, which starts
     /// those the sample let go.
     pub async fn sample_now(&self) {
+        self.sample(true).await;
+    }
+
+    /// Takes the sampler's next sample: CPU and memory, and the disks when
+    /// `cadence` says they are due (the others keep their last readings);
+    /// then, as [`Self::sample_now`], wakes the scheduler while a limit keeps
+    /// intents waiting. [`Self::spawn_sampler`] takes one every
+    /// [`SAMPLE_EVERY`].
+    pub async fn sample_next(&self, cadence: &mut Cadence) {
+        self.sample(cadence.disks_due()).await;
+    }
+
+    /// The one way a sample is taken. The wake is here, so a hold that ends
+    /// by the clock (a new day, the plan's reset time, the minute of
+    /// spacing) lets its intents go within one sample, whether that sample
+    /// reads the disks or not.
+    async fn sample(&self, disks: bool) {
         let _one = self.inner.sampling.lock().await;
         let at = self.inner.clock.now();
         let (cpu, memory) = self.read_cpu_and_memory().await;
-        let disks = self.read_disks().await;
+        let disks = if disks {
+            self.read_disks().await
+        } else {
+            Vec::new()
+        };
         lock(&self.inner.machine).keep(at, cpu, memory, disks);
         self.publish(false).await;
         if self.waiting() > 0 {
             self.kick_queue();
         }
+    }
+
+    /// Samples in the background for as long as the handle lives: every
+    /// [`SAMPLE_EVERY`], the first one period from now, through
+    /// [`Self::sample_next`]. A tick missed while a sample ran long is
+    /// skipped, never made up. A sample that panics is logged, and the next
+    /// one runs.
+    pub fn spawn_sampler(&self) -> SamplerHandle {
+        let monitor = self.clone();
+        let task = tokio::spawn(async move {
+            let mut every =
+                tokio::time::interval_at(tokio::time::Instant::now() + SAMPLE_EVERY, SAMPLE_EVERY);
+            every.set_missed_tick_behavior(MissedTickBehavior::Skip);
+            let mut cadence = Cadence::default();
+            loop {
+                every.tick().await;
+                let sample = AssertUnwindSafe(monitor.sample_next(&mut cadence));
+                if let Err(panic) = sample.catch_unwind().await {
+                    error!("a sample of the machine panicked: {}", panic_text(&*panic));
+                }
+            }
+        });
+        SamplerHandle { task: Some(task) }
     }
 
     /// Connects the queue's scheduler, which a sample wakes while a limit
@@ -176,8 +230,24 @@ impl LimitsMonitor {
         self.inner.waiting.store(intents, Ordering::SeqCst);
     }
 
-    /// The count of the scheduler's last pass ([`Self::set_waiting`]); 0
-    /// before its first.
+    /// The scheduler's pass failed, so the count it would have set is not
+    /// known. While a limit is on, or the limits cannot be read, at least one
+    /// intent counts as waiting: a local daemon does not exit as idle with
+    /// intents a limit may hold, and the next sample runs the pass again.
+    /// With every limit off, none does, as before there were limits.
+    pub async fn pass_failed(&self) {
+        match stored_agent_defaults(&self.inner.store).await {
+            Ok(defaults) if defaults.limits.is_off() => self.set_waiting(0),
+            _ => {
+                self.inner.waiting.fetch_max(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// The count of the scheduler's last pass ([`Self::set_waiting`]), at
+    /// least 1 after a failed pass unless every limit is off
+    /// ([`Self::pass_failed`]); 0 before the first. A local daemon counts it
+    /// as running, so it does not exit as idle while a limit holds intents.
     pub fn waiting(&self) -> usize {
         self.inner.waiting.load(Ordering::SeqCst)
     }
@@ -443,6 +513,44 @@ impl LimitsMonitor {
     /// How many disk reads have not ended, given up on or not.
     pub(super) fn disk_reads_running(&self) -> usize {
         lock(&self.inner.reading).len()
+    }
+}
+
+/// Owns the sampler task ([`LimitsMonitor::spawn_sampler`]): dropping it
+/// stops sampling, as [`Self::shutdown`] does.
+pub struct SamplerHandle {
+    task: Option<JoinHandle<()>>,
+}
+
+impl SamplerHandle {
+    /// Stops sampling and returns once the task has ended. A sample in
+    /// progress is cut short: a disk read that never returns is left to its
+    /// thread, and holds up no shutdown.
+    pub async fn shutdown(mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+            if let Err(e) = task.await {
+                if e.is_panic() {
+                    error!("the limits sampler panicked: {e}");
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn task(&self) -> tokio::task::AbortHandle {
+        self.task
+            .as_ref()
+            .expect("the task runs until the handle stops it")
+            .abort_handle()
+    }
+}
+
+impl Drop for SamplerHandle {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
     }
 }
 

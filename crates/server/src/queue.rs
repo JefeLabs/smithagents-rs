@@ -17,14 +17,14 @@
 //! frees a slot and the folder its turn held, and `AgentClosed` events, since
 //! closing an agent left attached to an intent lets that intent start, and
 //! closing the agent of a sent intent frees its folder. A pass tells the
-//! limits monitor how many intents a limit kept waiting; while any do, the
-//! monitor kicks the scheduler after each sample, so an intent starts within
-//! a sample of its hold's end with no other call. Triggers that arrive
-//! while a pass runs coalesce into one more pass after it, so none is lost
-//! and passes never overlap. Each pass also holds the intent service's start lock, which
-//! `IntentService::send` takes too, so the limit is checked and used
-//! atomically by both. A pass that panics is logged and the scheduler keeps
-//! running.
+//! limits monitor how many intents a limit kept waiting (a pass that fails,
+//! that it failed); while any do, the monitor kicks the scheduler after each
+//! sample, so an intent starts within a sample of its hold's end with no
+//! other call. Triggers that arrive while a pass runs coalesce into one more
+//! pass after it, so none is lost and passes never overlap. Each pass also
+//! holds the intent service's start lock, which `IntentService::send` takes
+//! too, so the limit is checked and used atomically by both. A pass that
+//! panics is logged and the scheduler keeps running.
 //!
 //! The slot rule (spec: "Agents working at once"): `running` counts every
 //! agent with a turn in flight (`Working` or `Quiet`), whatever started it:
@@ -273,12 +273,25 @@ impl Scheduler {
     /// One pass; errors are logged, and the next trigger tries again. A panic
     /// (in a start, say) is caught and logged too, so it cannot end the
     /// scheduler task; the locks the pass held are released as it unwinds.
+    /// A pass that fails tells the limits monitor so, since the count it
+    /// would have reported is not known.
     async fn pass(&self) {
         let _starts = self.intents.lock_starts().await;
-        match AssertUnwindSafe(self.start_ready()).catch_unwind().await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::warn!("queue pass failed: {e}"),
-            Err(panic) => tracing::error!("queue pass panicked: {}", panic_text(&*panic)),
+        let failed = match AssertUnwindSafe(self.start_ready()).catch_unwind().await {
+            Ok(Ok(())) => false,
+            Ok(Err(e)) => {
+                tracing::warn!("queue pass failed: {e}");
+                true
+            }
+            Err(panic) => {
+                tracing::error!("queue pass panicked: {}", panic_text(&*panic));
+                true
+            }
+        };
+        if failed {
+            if let Some(limits) = self.agents.limits() {
+                limits.pass_failed().await;
+            }
         }
     }
 
