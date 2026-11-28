@@ -872,6 +872,13 @@ const MAX_ITEMS_LIMIT: u32 = 200;
 /// Items [`Store::rebuild_values`] rewrites per transaction.
 const REBUILD_BATCH: u32 = 500;
 
+/// The most values one statement may bind: `SQLITE_MAX_VARIABLE_NUMBER`
+/// in SQLite 3.32 and later, which the bundled SQLite is.
+const MAX_BOUND_VALUES: usize = 32_766;
+
+/// The value rows one insert writes, at eight bound values each.
+const VALUE_ROWS_PER_INSERT: usize = MAX_BOUND_VALUES / 8;
+
 /// What a listing of one resource asks for. The default is the listing
 /// that names no sort, filter or parent (newest first), one item a page.
 #[derive(Debug, Clone, Copy, Default)]
@@ -1294,6 +1301,53 @@ async fn replace_values(
     Ok(())
 }
 
+/// Replaces the value rows of several items of `resource`, each given with
+/// its rows: one delete for all of their ids, bound as one JSON array read
+/// with `json_each`, then inserts of up to [`VALUE_ROWS_PER_INSERT`] rows
+/// each: one statement, and one more for each such number of rows, never
+/// one per item or per value.
+async fn replace_many_values(
+    conn: &mut SqliteConnection,
+    id: &str,
+    resource: &str,
+    items: &[(String, Vec<IndexValue>)],
+) -> Result<(), StoreError> {
+    let ids: Vec<&str> = items.iter().map(|(item_id, _)| item_id.as_str()).collect();
+    sqlx::query(
+        "DELETE FROM resource_item_values WHERE plugin_id = ? AND resource = ? \
+         AND item_id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(id)
+    .bind(resource)
+    .bind(serde_json::to_string(&ids).map_err(corrupt)?)
+    .execute(&mut *conn)
+    .await?;
+    let rows: Vec<(&str, &IndexValue)> = items
+        .iter()
+        .flat_map(|(item_id, values)| values.iter().map(move |v| (item_id.as_str(), v)))
+        .collect();
+    for chunk in rows.chunks(VALUE_ROWS_PER_INSERT) {
+        let mut sql = QueryBuilder::<Sqlite>::new(
+            "INSERT INTO resource_item_values (plugin_id, resource, item_id, field, ord, num, \
+             text, text_fold) ",
+        );
+        sql.push_values(chunk, |mut row, &(item_id, v)| {
+            row.push_bind(id)
+                .push_bind(resource)
+                .push_bind(item_id)
+                .push_bind(v.field.as_str())
+                .push_bind(i64::from(v.ord))
+                .push_bind(v.num)
+                .push_bind(v.text.as_deref())
+                .push_bind(v.text.as_deref().map(str::to_lowercase));
+        });
+        // The text changes with the number of rows: not worth keeping
+        // prepared.
+        sql.build().persistent(false).execute(&mut *conn).await?;
+    }
+    Ok(())
+}
+
 async fn delete_values(
     conn: &mut SqliteConnection,
     id: &str,
@@ -1646,7 +1700,9 @@ impl Store {
     }
 
     /// Rewrites every value row of the resource from its stored items, in
-    /// batches of 500, each batch one transaction. Returns the items read.
+    /// batches of 500, each batch one transaction of one delete and as few
+    /// inserts as SQLite's limit on bound values allows. Returns the items
+    /// read.
     pub async fn rebuild_values(&self, id: &str, decl: &ResourceDecl) -> Result<u64, StoreError> {
         let mut read = 0u64;
         // Item ids are never empty (the contract refuses one), so every id
@@ -1665,11 +1721,13 @@ impl Store {
             .bind(i64::from(REBUILD_BATCH))
             .fetch_all(&mut *tx)
             .await?;
+            let mut items = Vec::with_capacity(rows.len());
             for r in &rows {
                 let item = stored_item(r)?;
-                replace_values(&mut tx, id, &decl.kind, &item.id, &decl.index_values(&item))
-                    .await?;
+                let values = decl.index_values(&item);
+                items.push((item.id, values));
             }
+            replace_many_values(&mut tx, id, &decl.kind, &items).await?;
             tx.commit().await?;
             read += rows.len() as u64;
             match rows.last() {

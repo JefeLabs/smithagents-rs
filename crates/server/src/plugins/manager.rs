@@ -59,10 +59,8 @@ pub(super) const UNREADABLE_STATE: &str = "this plugin's stored state could not 
 const MAX_VALUES: u32 = 200;
 /// What a listing's `parent` is called in a refusal of it.
 const PARENT: &str = "parent";
-/// The member of every item a listing is ordered by when it names no sort.
-const UPDATED_AT: &str = "updated_at";
 /// The members of every item a listing sorts by without a declaration.
-const BUILT_IN_SORTS: [&str; 2] = ["title", UPDATED_AT];
+const BUILT_IN_SORTS: [&str; 2] = ["title", "updated_at"];
 
 #[derive(Debug, Clone)]
 pub struct ManagerConfig {
@@ -403,22 +401,6 @@ fn parse_sort<'r>(decl: &ResourceDecl, raw: &'r str) -> Result<(&'r str, SortDir
     Ok((key, dir))
 }
 
-/// The refusal of a listing whose checks passed and that the store refused
-/// all the same. The sort and the parent are checked as the store checks
-/// them, so a condition of the filter is what it refused, when there is a
-/// filter: the first one, in key order, is named, since the store does not
-/// say which.
-fn refusal(query: &ItemsQuery<'_>) -> ManagerError {
-    if let Some((key, _)) = query.filter.and_then(|f| f.conditions().next()) {
-        return ManagerError::InvalidFilter(FilterError::NotFilterable(key.to_owned()));
-    }
-    if query.parent.is_some() {
-        return ManagerError::InvalidFilter(FilterError::UnknownField(PARENT.to_owned()));
-    }
-    let sort = query.sort.map_or(UPDATED_AT, |(key, _)| key);
-    ManagerError::InvalidSort(sort.to_owned())
-}
-
 impl PluginManager {
     /// Loads every plugin's configuration and sync state, then starts the
     /// scheduler. A resource whose declared fields changed since its values
@@ -695,7 +677,11 @@ impl PluginManager {
     /// One page of a resource's items, as `req` asks. The request is checked
     /// against the resource's declared fields before the store sees it: a
     /// sort they do not allow is `InvalidSort`, and a filter, or a parent on
-    /// a resource without a parent field, is `InvalidFilter`.
+    /// a resource without a parent field, is `InvalidFilter`. A request that
+    /// passes these checks and that the store refuses all the same
+    /// ([`StoreError::BadQuery`]) shows the checks and the store disagree,
+    /// a fault of the daemon, not of the request: it is logged and returned
+    /// as `ManagerError::Store`.
     pub async fn items(
         &self,
         id: &str,
@@ -731,22 +717,16 @@ impl PluginManager {
             filter: filter.as_ref(),
             parent: req.parent.as_deref(),
         };
-        match self
+        let page = self
             .inner
             .store
             .list_items(id, decl, &query, self.inner.now())
-            .await
-        {
-            Err(StoreError::BadQuery(reason)) => {
-                // The checks above and the store disagree about what the
-                // declaration allows, which is a bug; it is still the
-                // request that cannot be answered. The reason quotes
-                // nothing from the request.
-                tracing::error!(plugin = %id, resource, "the store refused a listing its checks allowed: {reason}");
-                Err(refusal(&query))
-            }
-            page => Ok(page?),
+            .await;
+        if let Err(StoreError::BadQuery(reason)) = &page {
+            // The reason quotes nothing from the request.
+            tracing::error!(plugin = %id, resource, "the store refused a listing its checks allowed: {reason}");
         }
+        Ok(page?)
     }
 
     /// The distinct values of a filterable text, enum, tags, link or ref

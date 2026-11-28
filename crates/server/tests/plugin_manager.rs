@@ -2496,6 +2496,35 @@ async fn a_page_with_a_value_of_the_wrong_type_fails_the_run_and_stores_nothing(
 }
 
 #[tokio::test]
+async fn the_error_of_a_refused_page_is_cleaned_and_capped() {
+    let env = env().await;
+    // An id of almost 4 KiB, the most the contract allows, with a line
+    // break, an escape sequence and a bidi override.
+    let bad = Item {
+        title: "Bad".into(),
+        ..issue(
+            &format!("bad\nline\u{1b}[31m\u{202e}{}", "é".repeat(2000)),
+            json!({"comments": "many"}),
+        )
+    };
+    let rt = Scripted::new(move |req| ok(typed_listing(&req, vec![bad.clone()])));
+    let m = env
+        .start(vec![builtin(typed_manifest(), rt.runtime())])
+        .await;
+    m.run_due().await;
+
+    let s = status(&m, "typed").await;
+    let error = resource(&s, "issue").last_error.clone().unwrap();
+    assert!(error.starts_with("item \"bad"), "{error}");
+    assert!(error.len() <= 1024, "{} bytes", error.len());
+    assert!(error.ends_with('…'), "{error}");
+    assert!(!error.chars().any(char::is_control), "{error:?}");
+    assert!(!error.contains('\u{202e}'), "{error:?}");
+    let stored = env.store.sync_state("typed", "issue").await.unwrap();
+    assert_eq!(stored.last_error.as_deref(), Some(error.as_str()));
+}
+
+#[tokio::test]
 async fn a_refused_page_deletes_nothing_and_is_asked_for_again() {
     let env = env().await;
     let rt = Scripted::new(|req| {
@@ -2712,7 +2741,6 @@ async fn a_failed_rebuild_keeps_the_stored_fingerprint_and_the_next_start_tries_
             && l.contains("rebuild")),
         "{lines:?}"
     );
-    m.run_due().await;
     m.shutdown().await;
 
     // Once the database takes value rows again, the next start rebuilds
@@ -2819,7 +2847,7 @@ async fn items_refuses_what_the_manifest_does_not_allow() {
     );
     assert!(matches!(
         e("issue", sorted("comments:sideways")).await,
-        ManagerError::InvalidSort(_)
+        ManagerError::InvalidSort(f) if f == "comments:sideways"
     ));
     assert!(
         matches!(e("issue", sorted("labels")).await, ManagerError::InvalidSort(f) if f == "labels")

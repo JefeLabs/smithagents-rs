@@ -1607,6 +1607,59 @@ async fn rebuild_values_rewrites_every_batch_and_only_its_resource() {
 }
 
 #[tokio::test]
+async fn a_rebuild_leaves_the_rows_that_storing_the_same_items_leaves() {
+    // Three batches (500, 500 and 201) of issues with a value for every
+    // indexed field, three tags, text in mixed case, a time with a
+    // fraction; every hundredth one has a `comments` that does not fit.
+    let issues: Vec<Item> = (0..1201usize)
+        .map(|n| {
+            let comments = if n % 100 == 0 {
+                json!("many")
+            } else {
+                json!(n)
+            };
+            let status = ["open", "Closed", "Triaged"][n % 3];
+            fields_item(
+                &format!("i{n:04}"),
+                json!({"status": status, "private": n % 2 == 0,
+                       "labels": [format!("Bug{}", n % 7), format!("ui{}", n % 5), "Été"],
+                       "comments": comments, "summary": format!("Crash N°{n} ÉCRAN"),
+                       "created_at": format!("2026-01-{:02}T10:00:00.{n:09}Z", n % 28 + 1),
+                       "repository": format!("r{}", n % 9), "home": "https://example.com/a"}),
+            )
+        })
+        .collect();
+    let typed = typed_manifest();
+
+    // As storing them under the typed declaration leaves them.
+    let stored = file_store().await;
+    for chunk in issues.chunks(500) {
+        apply(&stored, &typed, "issue", chunk.to_vec(), &[]).await;
+    }
+    let expected = all_value_rows(&stored).await;
+    assert_eq!(expected.len(), 1201 * 9 - 13);
+
+    // Stored under a declaration that indexes only `home`, then rebuilt.
+    let rebuilt = file_store().await;
+    let older = one_field_manifest(
+        "issue",
+        "key = \"home\"\nlabel = \"Home\"\ntype = \"link\"\nfilterable = true\n",
+    );
+    for chunk in issues.chunks(500) {
+        apply(&rebuilt, &older, "issue", chunk.to_vec(), &[]).await;
+    }
+    assert_eq!(count_value_rows(&rebuilt, "issue").await, 1201);
+    assert_eq!(
+        rebuilt
+            .rebuild_values("p", typed.resource("issue").unwrap())
+            .await
+            .unwrap(),
+        1201
+    );
+    assert_eq!(all_value_rows(&rebuilt).await, expected);
+}
+
+#[tokio::test]
 async fn restart_listing_forgets_the_cursor_and_records_the_fingerprint() {
     let store = Store::open_in_memory().await.unwrap();
     store
