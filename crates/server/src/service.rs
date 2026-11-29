@@ -715,15 +715,9 @@ impl AgentService {
         self.start_turn(id, text, env, reservation).await
     }
 
-    /// `send_message` with an environment resolved already (an intent's start).
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "an intent's start resolves the environment once and passes it here, in the \
-                      task that wires the agent's environment into a start"
-        )
-    )]
+    /// `send_message` with an environment resolved already: an intent's
+    /// start resolves it once, before it makes anything, and gives it to its
+    /// agent's first message, which does not ask the source again.
     pub(crate) async fn send_message_with(
         &self,
         id: AgentId,

@@ -915,6 +915,80 @@ async fn a_refused_message_is_logged_by_its_class_and_the_log_holds_no_name() {
     }
 }
 
+// The route's table: Send is refused as a message is, and nothing of the
+// start is made.
+#[tokio::test]
+async fn send_is_refused_while_the_environment_does_not_resolve_and_nothing_starts() {
+    let fx = default_fx().await;
+    let repo = fx.add_repo().await;
+    let intent = fx.complete_intent(&repo, "Faster builds", &[]).await;
+    let id = intent["id"].as_str().unwrap();
+    fx.env.fail(ENV_UNRESOLVED);
+
+    let (status, body) = fx
+        .call(Method::POST, &format!("/v1/intents/{id}/send"), None)
+        .await;
+
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        body,
+        json!({ "error": "agent_env_unresolved", "message": ENV_UNRESOLVED })
+    );
+    let after = fx.get_intent(id).await;
+    assert_eq!(after["state"], "complete", "{after}");
+    assert_eq!(
+        after["last_start_error"],
+        format!("could not start the agent: {ENV_UNRESOLVED}").as_str()
+    );
+    assert!(
+        fx.state.store.list_agents(true).await.unwrap().is_empty(),
+        "no agent was made, not even one closed again"
+    );
+}
+
+/// A source that panics, holding a made-up token in its message.
+struct PanickingEnv;
+
+/// What [`PanickingEnv`] panics with.
+const PANIC_HELD: &str = "ghp_a1ApiPanicFake5ecret00000000000000000";
+
+#[async_trait]
+impl AgentEnvSource for PanickingEnv {
+    async fn agent_env(&self) -> Result<AgentEnv, String> {
+        panic!("the source panicked holding {PANIC_HELD}")
+    }
+}
+
+// The source runs inside the route's own task: a panic there is answered
+// 500 and logged as a fixed text, never with its message.
+#[tokio::test]
+async fn a_service_task_that_panics_is_logged_without_its_message() {
+    let logs = logs();
+    let fx = fixture(FakeHarness::scripted(vec![]), 1024).await;
+    let agent = fx.create_agent(&fx.add_repo().await).await;
+    fx.state.service.set_agent_env(Arc::new(PanickingEnv));
+
+    let (status, body) = fx
+        .call(
+            Method::POST,
+            &format!("/v1/agents/{}/messages", agent.id),
+            Some(json!({ "text": "hi" })),
+        )
+        .await;
+
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_error(&body, "internal");
+    let text = logs.text();
+    assert!(
+        text.lines()
+            .any(|line| line.contains("service task failed") && line.contains("panicked=true")),
+        "the failure is logged"
+    );
+    for held in [PANIC_HELD, "a1ApiPanicFake", "the source panicked"] {
+        assert!(!text.contains(held), "{held:?} is in the log");
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn an_event_that_cannot_be_written_as_json_is_left_out() {

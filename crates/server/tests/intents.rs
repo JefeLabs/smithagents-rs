@@ -45,6 +45,56 @@ impl PolishRunner for Recorder {
     }
 }
 
+/// Captured log output.
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logs {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Logs {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+
+    /// The lines that hold every one of `texts`.
+    fn lines_with(&self, texts: &[&str]) -> Vec<String> {
+        self.text()
+            .lines()
+            .filter(|line| texts.iter().all(|text| line.contains(text)))
+            .map(str::to_owned)
+            .collect()
+    }
+}
+
+/// Everything this test binary logs from the moment a test first asks, from
+/// every test and every thread, at every level, as in `api.rs`: a line
+/// logged off the test's thread (a polish job's, a start's, the
+/// scheduler's) is seen too, so a search for what must never be logged
+/// covers the whole log.
+fn logs() -> &'static Logs {
+    static LOGS: std::sync::OnceLock<Logs> = std::sync::OnceLock::new();
+    LOGS.get_or_init(|| {
+        let logs = Logs::default();
+        let sink = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || sink.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).expect("the only global subscriber");
+        logs
+    })
+}
+
 /// `FakeHarness` plus two test controls for structured runs: a gate that
 /// holds each run until released, and panics injected inside `run_structured`.
 struct TestHarness {
@@ -1477,10 +1527,18 @@ async fn a_pass_that_could_not_start_says_what_is_missing() {
 
 #[tokio::test]
 async fn panic_inside_the_harness_fails_and_retry_succeeds() {
+    let logs = logs();
     let f = real_fx().await;
     let repo = f.repo("r1").await;
     f.h.panic_next();
     fail_pass_one_then_retry(&f, &repo).await;
+    // A panic's message can hold anything the pass held: the log says only
+    // that it panicked.
+    assert!(!logs.lines_with(&["polish pass panicked"]).is_empty());
+    assert_eq!(
+        logs.lines_with(&["test harness panic inside run_structured"]),
+        Vec::<String>::new()
+    );
 }
 
 #[tokio::test]
@@ -3299,4 +3357,766 @@ async fn send_on_a_held_folder_queues() {
     assert_eq!(b.agent_id, None);
     assert_eq!(f.store.get_intent(b.id).await.unwrap().unwrap(), b);
     assert_eq!(f.store.list_agents(true).await.unwrap().len(), 1);
+}
+
+// ------------------------------------------------- the agent's environment
+
+/// An intent's start and a polish pass over the real secrets service of a
+/// scratch home, whose `[agent_env]` gives one variable from a command that
+/// prints a file of the test's own: empty, so the variable does not
+/// resolve, until a test writes a value there and a check reads it.
+#[cfg(unix)]
+mod agent_env {
+    use std::collections::VecDeque;
+    use std::os::unix::fs::PermissionsExt;
+
+    use futures::stream::{self, StreamExt};
+    use smithagents_core::agent::AgentState;
+    use smithagents_core::intent::{Content, IntentVersion, Seed};
+    use smithagents_plugin_host::{CommandFinder, Secret};
+    use smithagents_server::queue::{Scheduler, SchedulerHandle};
+    use smithagents_server::secrets::{AgentEnv, AgentEnvSource, CheckScope, SecretsService};
+    use smithagents_server::service::ServiceError;
+
+    use super::*;
+
+    /// A made-up value.
+    const VALUE: &str = "ghx-12345-5ecret";
+    /// Why a start, a pass or a message is refused while `GH_TOKEN`'s
+    /// command prints nothing.
+    const UNRESOLVED: &str = "the agent's environment could not be put together: GH_TOKEN \
+                              (its command printed nothing). See Settings, Secrets.";
+    /// What the log gives for it.
+    const CLASS: &str = "the agent's environment could not be put together";
+    /// Upper bound for anything the tests wait on; only guards against a hang.
+    const PATIENCE: Duration = Duration::from_secs(10);
+
+    /// Turns that wait while [`EnvHarness::hold`] is on, then play the next
+    /// scripted turn, or end at once; structured runs answer from the fake's
+    /// script. Every turn's request is recorded.
+    struct EnvHarness {
+        fake: FakeHarness,
+        held: AtomicBool,
+        gate: Arc<Semaphore>,
+        turns: Mutex<VecDeque<Vec<HarnessEvent>>>,
+        requests: Mutex<Vec<TurnRequest>>,
+    }
+
+    impl EnvHarness {
+        fn new() -> Self {
+            EnvHarness {
+                fake: FakeHarness::scripted(vec![]),
+                held: AtomicBool::new(false),
+                gate: Arc::new(Semaphore::new(0)),
+                turns: Mutex::new(VecDeque::new()),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+
+        /// Turns started from now on wait for [`EnvHarness::release`].
+        fn hold(&self) {
+            self.held.store(true, Ordering::SeqCst);
+        }
+
+        /// Lets the turn that waits go on, and holds no turn after it.
+        fn release(&self) {
+            self.held.store(false, Ordering::SeqCst);
+            self.gate.add_permits(1);
+        }
+
+        /// The next turn plays `events`.
+        fn script_turn(&self, events: Vec<HarnessEvent>) {
+            self.turns.lock().unwrap().push_back(events);
+        }
+
+        /// The request of the first turn run in `cwd`, once one is (a turn
+        /// runs on its own task, after its message is kept).
+        async fn turn_in(&self, cwd: &Path) -> TurnRequest {
+            let deadline = tokio::time::Instant::now() + PATIENCE;
+            loop {
+                let first = self
+                    .requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r.cwd == cwd)
+                    .cloned();
+                if let Some(request) = first {
+                    return request;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "no turn ran in {}",
+                    cwd.display()
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    fn completed() -> HarnessEvent {
+        HarnessEvent::TurnCompleted {
+            session_id: "s1".into(),
+            is_error: false,
+            result_text: Some("done".into()),
+        }
+    }
+
+    #[async_trait]
+    impl Harness for EnvHarness {
+        async fn run_turn(
+            &self,
+            req: TurnRequest,
+        ) -> Result<BoxStream<'static, HarnessEvent>, HarnessError> {
+            self.requests.lock().unwrap().push(req);
+            let gate = self
+                .held
+                .load(Ordering::SeqCst)
+                .then(|| Arc::clone(&self.gate));
+            let events = self
+                .turns
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| vec![completed()]);
+            Ok(stream::once(async move {
+                if let Some(gate) = gate {
+                    gate.acquire().await.unwrap().forget();
+                }
+                stream::iter(events)
+            })
+            .flatten()
+            .boxed())
+        }
+
+        async fn run_structured(
+            &self,
+            req: StructuredRequest,
+        ) -> Result<StructuredResult, HarnessError> {
+            self.fake.run_structured(req).await
+        }
+    }
+
+    /// The secrets service as the agent service's source, counting how often
+    /// it is asked for the agent's environment.
+    struct Counted {
+        secrets: SecretsService,
+        asked: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl AgentEnvSource for Counted {
+        async fn agent_env(&self) -> Result<AgentEnv, String> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            self.secrets.agent_env().await
+        }
+    }
+
+    struct EnvFx {
+        tmp: TempDir,
+        store: Store,
+        paths: Paths,
+        agents: AgentService,
+        intents: IntentService,
+        secrets: SecretsService,
+        source: Arc<Counted>,
+        h: Arc<EnvHarness>,
+        sched: SchedulerHandle,
+        /// What the variable's command prints.
+        value: PathBuf,
+    }
+
+    /// The agent service, the intent service (polishing on its own) and a
+    /// running scheduler, as the daemon connects them, over a scratch home
+    /// whose `secrets.toml` gives `name` what `cat` prints of the value
+    /// file, which is empty.
+    async fn env_fx(name: &str) -> EnvFx {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open_in_memory().await.unwrap();
+        let bus = EventBus::new(4096);
+        let paths = Paths {
+            home: tmp.path().join("home"),
+        };
+        paths.ensure_dirs().unwrap();
+        let value = tmp.path().join("value");
+        std::fs::write(&value, "").unwrap();
+        let file = paths.secrets_path();
+        std::fs::write(
+            &file,
+            format!(
+                "[agent_env]\n{name} = {{ command = [\"sh\", \"-c\", \"cat '{}'\"] }}\n",
+                value.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let secrets = SecretsService::new(&paths, &[], CommandFinder::new(Vec::new()), bus.clone());
+        let source = Arc::new(Counted {
+            secrets: secrets.clone(),
+            asked: AtomicUsize::new(0),
+        });
+        let h = Arc::new(EnvHarness::new());
+        let agents = AgentService::new(
+            store.clone(),
+            bus.clone(),
+            h.clone(),
+            paths.clone(),
+            Duration::from_secs(3600),
+        );
+        agents.set_agent_env(source.clone());
+        let intents = IntentService::new(
+            store.clone(),
+            bus.clone(),
+            h.clone(),
+            agents.clone(),
+            paths.clone(),
+        );
+        let sched = Scheduler::start(intents.clone(), agents.clone(), store.clone(), bus);
+        EnvFx {
+            tmp,
+            store,
+            paths,
+            agents,
+            intents,
+            secrets,
+            source,
+            h,
+            sched,
+            value,
+        }
+    }
+
+    /// The message of a failed pass, if the intent is in one.
+    fn failed_with(intent: &Intent) -> Option<&str> {
+        match &intent.phase {
+            Phase::Failed { message, .. } => Some(message),
+            _ => None,
+        }
+    }
+
+    fn text_seed(repo: &Repo) -> CreateIntentRequest {
+        CreateIntentRequest {
+            kind: None,
+            repo_id: Some(repo.id),
+            seed: SeedInput::Text("make it faster".into()),
+        }
+    }
+
+    impl EnvFx {
+        /// The variable's command prints `text` from its next run on.
+        fn write_value(&self, text: &str) {
+            std::fs::write(&self.value, text).unwrap();
+        }
+
+        /// A check of the agent's environment: it drops what the command
+        /// answered and runs it again.
+        async fn check(&self) {
+            self.secrets.check(CheckScope::AgentEnv).await.unwrap();
+        }
+
+        /// How often the agent's environment was asked for.
+        fn asked(&self) -> usize {
+            self.source.asked.load(Ordering::SeqCst)
+        }
+
+        async fn git_repo(&self, name: &str) -> (Repo, PathBuf) {
+            let dir = self.tmp.path().join(name);
+            common::init_repo(&dir);
+            let repo = self
+                .agents
+                .add_repo(&dir, AddSourceControl::Git)
+                .await
+                .unwrap();
+            (repo, dir)
+        }
+
+        async fn plain_repo(&self, name: &str) -> Repo {
+            let dir = self.tmp.path().join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            self.agents
+                .add_repo(&dir, AddSourceControl::None)
+                .await
+                .unwrap()
+        }
+
+        /// A `Complete` intent stored as it is (no pass runs), with one
+        /// accepted criterion and an accepted dependency on each of `deps`.
+        async fn complete(&self, repo: &Repo, slug: &str, deps: &[IntentId]) -> Intent {
+            let accepted = |text: &str, target: Option<IntentId>| Item {
+                id: ItemId::new(),
+                text: text.into(),
+                status: ItemStatus::Accepted,
+                edited: false,
+                intent_ref: target,
+                fixed: false,
+            };
+            let content = Content {
+                title: format!("Title of {slug}"),
+                kind: IntentKind::Task,
+                current_behavior: String::new(),
+                questions: vec![],
+                preconditions: vec![],
+                criteria: vec![accepted("it is fast", None)],
+                stories: vec![],
+                depends_on: deps
+                    .iter()
+                    .map(|d| accepted("must land first", Some(*d)))
+                    .collect(),
+            };
+            let now = chrono::Utc::now();
+            let intent = Intent {
+                id: IntentId::new(),
+                repo_id: repo.id,
+                slug: slug.into(),
+                state: IntentState::Complete,
+                phase: Phase::Review,
+                seed: Seed {
+                    kind: None,
+                    source: SeedSource::Text,
+                    text: "seed".into(),
+                },
+                content: content.clone(),
+                agent_id: None,
+                created_at: now,
+                updated_at: now,
+                queued_at: None,
+                sent_at: None,
+                resolved_at: None,
+                last_start_error: None,
+                base_branch: None,
+                origin: None,
+            };
+            let first = IntentVersion {
+                intent_id: intent.id,
+                version: 1,
+                author: VersionAuthor::Seed,
+                content,
+                at: now,
+            };
+            self.store.insert_intent(&intent, &first).await.unwrap();
+            intent
+        }
+
+        async fn get(&self, id: IntentId) -> Intent {
+            self.store.get_intent(id).await.unwrap().unwrap()
+        }
+
+        /// Marks `id` `Resolved` in the store, by no call that would wake
+        /// the scheduler.
+        async fn mark_resolved(&self, id: IntentId) {
+            let mut intent = self.get(id).await;
+            intent.state = IntentState::Resolved;
+            intent.resolved_at = Some(chrono::Utc::now());
+            self.store.save_intent(&intent).await.unwrap();
+        }
+
+        async fn wait_intent(&self, id: IntentId, pred: impl Fn(&Intent) -> bool) -> Intent {
+            let deadline = tokio::time::Instant::now() + PATIENCE;
+            loop {
+                let intent = self.get(id).await;
+                if pred(&intent) {
+                    return intent;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out; the intent is {:?} in {:?}, last_start_error {:?}",
+                    intent.state,
+                    intent.phase,
+                    intent.last_start_error
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        async fn wait_agent(&self, id: AgentId, pred: impl Fn(&Agent) -> bool) -> Agent {
+            let deadline = tokio::time::Instant::now() + PATIENCE;
+            loop {
+                let agent = self.store.get_agent(id).await.unwrap().unwrap();
+                if pred(&agent) {
+                    return agent;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out; the agent is {:?}",
+                    agent.state
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        /// Nothing of a start is left for `intent`: no agent of it, no
+        /// branch `intent/*` and no worktree beside the checkout in the
+        /// repository at `dir`, and no worktree folder under the home.
+        async fn assert_nothing_made(&self, intent: IntentId, dir: &Path) {
+            let agents = self.store.list_agents(true).await.unwrap();
+            assert!(
+                agents.iter().all(|a| a.intent_id != Some(intent)),
+                "{agents:?}"
+            );
+            assert_eq!(git_out(dir, &["branch", "--list", "intent/*"]), "");
+            let worktrees = git_out(dir, &["worktree", "list", "--porcelain"]);
+            assert_eq!(worktrees.matches("worktree ").count(), 1, "{worktrees}");
+            if let Ok(repos) = std::fs::read_dir(self.paths.worktrees_dir()) {
+                for repo_dir in repos {
+                    let repo_dir = repo_dir.unwrap().path();
+                    let left: Vec<_> = std::fs::read_dir(&repo_dir).unwrap().collect();
+                    assert!(left.is_empty(), "{left:?} in {}", repo_dir.display());
+                }
+            }
+        }
+    }
+
+    // Review Focus 3: a start whose variable does not resolve, on its first
+    // try and its tenth, leaves no agent, worktree or branch, and the intent
+    // starts after a check finds the variable resolving, with no other step.
+    #[tokio::test]
+    async fn an_intent_whose_environment_does_not_resolve_leaves_nothing_and_starts_after_a_check()
+    {
+        let logs = logs();
+        let fx = env_fx("GH_TOKEN").await;
+        let (repo, dir) = fx.git_repo("r1").await;
+        let x = fx.complete(&repo, "fix-login", &[]).await;
+        let start_error = format!("could not start the agent: {UNRESOLVED}");
+
+        let asked = fx.asked();
+        let err = fx.intents.send(x.id).await.unwrap_err();
+
+        let (status, code) = err.status_and_code();
+        assert_eq!((status.as_u16(), code), (409, "agent_env_unresolved"));
+        assert_eq!(err.to_string(), UNRESOLVED);
+        assert_eq!(fx.asked(), asked + 1, "asked once, by the start");
+        let intent = fx.get(x.id).await;
+        assert_eq!(intent.state, IntentState::Complete);
+        assert_eq!(
+            intent.last_start_error.as_deref(),
+            Some(start_error.as_str())
+        );
+        let authors: Vec<_> = fx
+            .intents
+            .versions(x.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|v| v.author)
+            .collect();
+        assert_eq!(authors, [VersionAuthor::Seed]);
+        fx.assert_nothing_made(x.id, &dir).await;
+
+        // Queued behind a running turn (one at a time), whose message was
+        // given the variable while it resolved; it does not any more.
+        fx.write_value(&format!("{VALUE}\n"));
+        fx.check().await;
+        let folder = fx.plain_repo("folder").await;
+        let other = fx.agents.create_agent(folder.id).await.unwrap();
+        fx.h.hold();
+        fx.agents.send_message(other.id, "hi".into()).await.unwrap();
+        fx.write_value("");
+        fx.check().await;
+        fx.intents
+            .set_agent_defaults(AgentDefaults {
+                queue_limit: Some(1),
+                ..AgentDefaults::default()
+            })
+            .await
+            .unwrap();
+        let queued = fx.intents.send(x.id).await.unwrap();
+        assert_eq!(
+            (queued.state, queued.last_start_error.as_deref()),
+            (IntentState::Queued, None)
+        );
+
+        // The turn ends: the scheduler starts the intent, which fails alike.
+        fx.h.release();
+        let failed = fx.wait_intent(x.id, |i| i.last_start_error.is_some()).await;
+        assert_eq!(
+            (failed.state, failed.last_start_error.as_deref()),
+            (IntentState::Queued, Some(start_error.as_str()))
+        );
+        // Nine more passes: still queued with that error, nothing made.
+        for _ in 0..9 {
+            fx.sched.run_pass().await;
+        }
+        let still = fx.get(x.id).await;
+        assert_eq!(
+            (still.state, still.last_start_error.as_deref()),
+            (IntentState::Queued, Some(start_error.as_str()))
+        );
+        fx.assert_nothing_made(x.id, &dir).await;
+        // At warn when the error was new (Send's start, and the first pass's
+        // once Send queued it), at debug while it repeats.
+        let id = format!("intent_id={}", x.id);
+        let line = format!("could not start the intent's agent: {CLASS}");
+        assert_eq!(logs.lines_with(&["WARN", &id, &line]).len(), 2);
+        assert!(logs.lines_with(&["DEBUG", &id, &line]).len() >= 9);
+
+        // A check that finds the variable resolving starts the intent, with
+        // no other call.
+        fx.write_value(&format!("{VALUE}\n"));
+        let asked = fx.asked();
+        fx.check().await;
+        let sent = fx.wait_intent(x.id, |i| i.state == IntentState::Sent).await;
+        assert_eq!(sent.last_start_error, None);
+        let agent = fx
+            .store
+            .get_agent(sent.agent_id.unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(agent.intent_id, Some(x.id));
+        assert_eq!(agent.branch.as_deref(), Some("intent/fix-login"));
+        // Asked once for the start: the first message is given what the
+        // start resolved, and does not ask again.
+        let brief = fx.h.turn_in(&agent.worktree_path).await;
+        assert_eq!(brief.env.get("GH_TOKEN").map(Secret::expose), Some(VALUE));
+        assert_eq!(fx.asked(), asked + 1);
+    }
+
+    #[tokio::test]
+    async fn a_polish_pass_does_not_start_without_its_environment_and_its_answer_is_masked() {
+        let logs = logs();
+        let fx = env_fx("GH_TOKEN").await;
+        let (repo, _dir) = fx.git_repo("r1").await;
+
+        let created = fx.intents.create(text_seed(&repo)).await.unwrap();
+
+        let failed = fx.wait_intent(created.id, is_failed).await;
+        assert_eq!(
+            failure(&failed),
+            (1, format!("polish pass 1 could not start: {UNRESOLVED}"))
+        );
+        assert!(
+            fx.h.fake.structured_calls().is_empty(),
+            "the harness was asked for nothing"
+        );
+
+        // The variable resolves: the retried pass is given it, what it
+        // answers is masked before anything reads it, and pass 2 fails
+        // printing it.
+        fx.write_value(&format!("{VALUE}\n"));
+        fx.check().await;
+        fx.h.fake.script_structured(vec![
+            Ok(json!({
+                "title": format!("Fix {VALUE}"),
+                "kind": "bug",
+                "current_behavior": format!("It prints {VALUE} at start"),
+                "questions": [],
+            })),
+            Err(HarnessError::Failed(format!(
+                "claude exited with exit status: 1; stderr: token {VALUE}"
+            ))),
+        ]);
+        let asked = fx.asked();
+        fx.intents.retry_polish(created.id).await.unwrap();
+        let failed = fx
+            .wait_intent(created.id, |i| {
+                matches!(i.phase, Phase::Failed { pass: 2, .. })
+            })
+            .await;
+
+        assert_eq!(
+            failure(&failed),
+            (
+                2,
+                "polish pass 2 failed in the claude CLI; retry".to_owned()
+            )
+        );
+        assert_eq!(failed.content.title, "Fix [GH_TOKEN]");
+        assert_eq!(
+            failed.content.current_behavior,
+            "It prints [GH_TOKEN] at start"
+        );
+        assert_eq!(fx.asked(), asked + 2, "each pass asks again");
+        let calls = fx.h.fake.structured_calls();
+        assert_eq!(calls.len(), 2);
+        for call in &calls {
+            assert_eq!(call.env.get("GH_TOKEN").map(Secret::expose), Some(VALUE));
+        }
+        for version in fx.intents.versions(created.id).await.unwrap() {
+            let saved = serde_json::to_string(&version.content).unwrap();
+            assert!(!saved.contains("5ecret"), "{saved}");
+        }
+        // The log gives the class for the first failure and the harness's
+        // failure masked, naming no variable.
+        let id = format!("intent_id={}", created.id);
+        assert_eq!(
+            logs.lines_with(&[&id, &format!("polish pass failed: {CLASS}")])
+                .len(),
+            1
+        );
+        assert_eq!(
+            logs.lines_with(&[
+                &id,
+                "polish pass failed: harness run failed: claude exited with exit status: 1; \
+                 stderr: token [secret]"
+            ])
+            .len(),
+            1
+        );
+        let text = logs.text();
+        for held in ["5ecret", "GH_TOKEN"] {
+            assert!(!text.contains(held), "{held:?} is in the log");
+        }
+    }
+
+    // The plan's bullet "The log lines that exist already": a token pasted
+    // as a variable's name in `secrets.toml` (every sentence of the agent's
+    // environment names it) reaches no line of the log, whatever fails for
+    // it: a start, a polish pass, a queued intent's start in a pass of the
+    // scheduler, and a message; nor does the value, once it resolves and a
+    // turn and a pass print it. The log searched is the whole log: every
+    // test's and every thread's, at every level.
+    #[tokio::test]
+    async fn neither_a_name_of_the_agents_environment_nor_a_value_reaches_the_log() {
+        let logs = logs();
+        let pasted = "ghp_a1IntentsEnvFake5ecret000000000000000";
+        let value = "ghx-a1-intents-env-5ecret";
+        let fx = env_fx(pasted).await;
+        let (repo, _dir) = fx.git_repo("r1").await;
+
+        // A start.
+        let x = fx.complete(&repo, "x", &[]).await;
+        let err = fx.intents.send(x.id).await.unwrap_err();
+        assert!(err.to_string().contains(pasted), "{err}");
+        // A polish pass.
+        let p = fx.intents.create(text_seed(&repo)).await.unwrap();
+        let failed = fx.wait_intent(p.id, is_failed).await;
+        assert!(failure(&failed).1.contains(pasted), "{failed:?}");
+        // A queued intent's start in a pass: y waits for z, which is then
+        // resolved behind the scheduler's back.
+        let z = fx.complete(&repo, "z", &[]).await;
+        let y = fx.complete(&repo, "y", &[z.id]).await;
+        let queued = fx.intents.send(y.id).await.unwrap();
+        assert_eq!(queued.state, IntentState::Queued);
+        fx.mark_resolved(z.id).await;
+        fx.sched.run_pass().await;
+        let waiting = fx.get(y.id).await;
+        assert_eq!(waiting.state, IntentState::Queued);
+        assert!(
+            waiting
+                .last_start_error
+                .as_deref()
+                .is_some_and(|e| e.contains(pasted)),
+            "{waiting:?}"
+        );
+        // A message.
+        let folder = fx.plain_repo("folder").await;
+        let agent = fx.agents.create_agent(folder.id).await.unwrap();
+        let refused = fx
+            .agents
+            .send_message(agent.id, "hi".into())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&refused, ServiceError::AgentEnvUnresolved(s) if s.contains(pasted)),
+            "{refused:?}"
+        );
+
+        // The value resolves: y starts, and its turn prints the value.
+        fx.h.script_turn(vec![
+            HarnessEvent::AssistantText {
+                text: format!("the token is {value}"),
+            },
+            HarnessEvent::ToolUse {
+                name: "Bash".into(),
+                summary: format!("echo {value}"),
+            },
+            HarnessEvent::Failed {
+                message: format!("claude exited with exit status: 1; stderr: {value}"),
+            },
+        ]);
+        fx.write_value(&format!("{value}\n"));
+        fx.check().await;
+        let sent = fx.wait_intent(y.id, |i| i.state == IntentState::Sent).await;
+        let y_agent = sent.agent_id.unwrap();
+        fx.wait_agent(y_agent, |a| a.state == AgentState::Dead)
+            .await;
+        let kept = fx.store.list_messages(y_agent, 0, 100).await.unwrap();
+        assert!(kept.iter().all(|m| !m.text.contains(value)), "{kept:?}");
+        assert!(
+            kept.iter().any(|m| m.text.contains(&format!("[{pasted}]"))),
+            "{kept:?}"
+        );
+
+        // A pass prints it: as a kind that is no kind, in the harness's
+        // failure, and as the id of a dependency.
+        fx.h.fake.script_structured(vec![Ok(json!({
+            "title": format!("Fix {value}"),
+            "kind": value,
+            "current_behavior": "",
+            "questions": [],
+        }))]);
+        fx.intents.retry_polish(p.id).await.unwrap();
+        fx.wait_intent(p.id, |i| {
+            failed_with(i)
+                == Some("polish pass 1 got output from the model that could not be used; retry")
+        })
+        .await;
+        fx.h.fake
+            .script_structured(vec![Err(HarnessError::Failed(format!(
+                "claude exited with exit status: 1; stderr: {value}"
+            )))]);
+        fx.intents.retry_polish(p.id).await.unwrap();
+        fx.wait_intent(p.id, |i| {
+            failed_with(i) == Some("polish pass 1 failed in the claude CLI; retry")
+        })
+        .await;
+        fx.h.fake.script_structured(vec![
+            Ok(json!({
+                "title": format!("Fix {value}"),
+                "kind": "bug",
+                "current_behavior": "",
+                "questions": [],
+            })),
+            Ok(json!({
+                "preconditions": [],
+                "acceptance_criteria": [format!("{value} is gone")],
+                "stories": [],
+                "depends_on": [{"intent_id": value, "reason": "it must land first"}],
+            })),
+        ]);
+        fx.intents.retry_polish(p.id).await.unwrap();
+        let reviewed = fx.wait_intent(p.id, |i| i.phase == Phase::Review).await;
+        assert_eq!(reviewed.content.title, format!("Fix [{pasted}]"));
+
+        let text = logs.text();
+        for held in [pasted, "a1IntentsEnvFake", value, "a1-intents-env"] {
+            assert!(!text.contains(held), "{held:?} is in the log");
+        }
+        // Each line was written, so the search above means something.
+        let on = |id: IntentId| format!("intent_id={id}");
+        let lines = [
+            (
+                on(x.id),
+                format!("could not start the intent's agent: {CLASS}"),
+            ),
+            (
+                on(y.id),
+                format!("could not start the intent's agent: {CLASS}"),
+            ),
+            (
+                on(y.id),
+                format!("could not start a queued intent: {CLASS}"),
+            ),
+            (on(p.id), format!("polish pass failed: {CLASS}")),
+            (
+                on(p.id),
+                "polish pass failed: invalid polish output: unknown kind Some(\"[secret]\")"
+                    .to_owned(),
+            ),
+            (
+                on(p.id),
+                "polish pass failed: harness run failed: claude exited with exit status: 1; \
+                 stderr: [secret]"
+                    .to_owned(),
+            ),
+            (on(p.id), "candidate=[secret]".to_owned()),
+            (format!("agent_id={}", agent.id), CLASS.to_owned()),
+        ];
+        for (field, line) in &lines {
+            assert!(
+                !logs.lines_with(&[field, line]).is_empty(),
+                "no line with {field} holds {line:?}"
+            );
+        }
+    }
 }

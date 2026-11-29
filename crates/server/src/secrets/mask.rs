@@ -151,8 +151,19 @@ impl Masker {
 
     /// As [`Masker::mask`], but each value, and each part of one, becomes
     /// `[secret]`: for a text that is logged, which never names a variable.
+    /// A mark `[NAME]` that [`Masker::mask`] puts in for one of these values
+    /// becomes `[secret]` too, so a text made from one masked already (an
+    /// error that quotes a polish pass's masked answer) names none either.
     pub(crate) fn mask_for_log(&self, text: &str) -> String {
-        self.masked(text, false, Mask::Log)
+        let mut logged = self.masked(text, false, Mask::Log);
+        for (name, _) in &self.values {
+            let mut mark = String::new();
+            Mask::Name.put(&mut mark, name);
+            if logged.contains(&mark) {
+                logged = logged.replace(&mark, LOGGED_MASK);
+            }
+        }
+        logged
     }
 
     /// `text` masked as `mask` says. A tool's summary (`summary`) that ends
@@ -329,14 +340,6 @@ impl Masker {
     /// key with no value in it keeps itself; a masked key that comes out as
     /// a key already there takes the first of `KEY (2)`, `KEY (3)`, … that
     /// is not, so no entry is lost and the entries masked alike say so.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "a polish pass's answer is masked by the task that wires the agent's \
-                      environment into the polish passes"
-        )
-    )]
     pub(crate) fn mask_json(&self, value: &mut Value) {
         if self.is_empty() {
             return;
@@ -1695,6 +1698,24 @@ mod tests {
         }
         let none = Masker::new(&AgentEnv::default());
         assert_eq!(none.mask_for_log("ghx-12345-5ecret"), "ghx-12345-5ecret");
+    }
+
+    #[test]
+    fn a_text_masked_already_is_logged_without_its_marks() {
+        let m = masker();
+        // An error made from a polish pass's masked answer quotes its marks.
+        let quoted = format!("unknown kind {:?}", Some(m.mask("ghx-12345-5ecret")));
+        assert_eq!(quoted, "unknown kind Some(\"[GH_TOKEN]\")");
+        assert_eq!(m.mask_for_log(&quoted), "unknown kind Some(\"[secret]\")");
+        // Masked once or twice, a text is logged alike.
+        let text = format!("a ghx-12345-5ecret b npm-5ecret-longer{STDERR_TAIL}…5ecret tail");
+        assert_eq!(m.mask_for_log(&m.mask(&text)), m.mask_for_log(&text));
+        // A mark of a variable it masks no value of is text like any other:
+        // the 7-byte value is too short to be masked, and no `[OTHER]` is put in.
+        assert_eq!(
+            m.mask_for_log("[SHORT] [OTHER] [GH_TOKEN"),
+            "[SHORT] [OTHER] [GH_TOKEN"
+        );
     }
 
     /// Drops `value` one level at a time.

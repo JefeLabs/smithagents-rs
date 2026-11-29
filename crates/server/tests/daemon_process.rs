@@ -890,6 +890,96 @@ async fn a_plain_folder_is_worked_in_without_git() {
     assert!(daemon.exited().is_none(), "log:\n{}", daemon.log_text());
 }
 
+// The daemon connects its secrets service to its agents: a message is
+// refused while a variable of `[agent_env]` does not resolve, and once a
+// check finds it resolving the next turn is given it. The daemon's log
+// holds neither the variable's name nor its value.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_daemon_gives_its_agents_the_environment_its_secrets_file_names() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let value = tmp.path().join("value");
+    std::fs::write(&value, "").unwrap();
+    let file = home.join("secrets.toml");
+    std::fs::write(
+        &file,
+        format!(
+            "[agent_env]\nA1_DAEMON_AGENT_TOKEN = {{ command = [\"sh\", \"-c\", \"cat '{}'\"] }}\n",
+            value.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let given = tmp.path().join("given");
+    let no_git = tmp.path().join("no-such-git");
+    let mut daemon = Daemon::spawn_with_env(
+        tmp.path(),
+        "daemon",
+        &home,
+        &["--git-bin", no_git.to_str().unwrap()],
+        None,
+        &[
+            ("FAKE_CLAUDE_FIXTURE", Some(OsStr::new(HELLO_TURN))),
+            (
+                "FAKE_CLAUDE_ENV_VALUES",
+                Some(OsStr::new("A1_DAEMON_AGENT_TOKEN")),
+            ),
+            ("FAKE_CLAUDE_ENV_VALUES_FILE", Some(given.as_os_str())),
+        ],
+    );
+    let info = daemon.wait_for_lockfile(&home).await;
+    let client = smithagents_client::Client::new(&info);
+    let folder = tmp.path().join("folder");
+    std::fs::create_dir_all(&folder).unwrap();
+    let plain = client
+        .add_repo(&folder, AddSourceControl::None)
+        .await
+        .unwrap();
+    let agent = client.create_agent(plain.id).await.unwrap();
+
+    match client.send_message(agent.id, "hello").await {
+        Err(ClientError::Api {
+            status,
+            code,
+            message,
+        }) => assert_eq!(
+            (status, code.as_str(), message.as_str()),
+            (
+                409,
+                "agent_env_unresolved",
+                "the agent's environment could not be put together: A1_DAEMON_AGENT_TOKEN \
+                 (its command printed nothing). See Settings, Secrets."
+            )
+        ),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert!(client.messages(agent.id, 0).await.unwrap().is_empty());
+
+    std::fs::write(&value, "ghx-a1-daemon-5ecret\n").unwrap();
+    client.check_agent_env().await.unwrap();
+    client.send_message(agent.id, "hello").await.unwrap();
+    let ended = turn_ended(&client, &daemon, agent.id).await;
+    assert_eq!(ended.state, AgentState::Done, "log:\n{}", daemon.log_text());
+    assert_eq!(
+        std::fs::read_to_string(&given).unwrap(),
+        "A1_DAEMON_AGENT_TOKEN=ghx-a1-daemon-5ecret\n"
+    );
+    let log = daemon.log_text();
+    assert!(
+        log.contains("the agent's environment could not be put together"),
+        "{log}"
+    );
+    for held in ["A1_DAEMON_AGENT_TOKEN", "5ecret"] {
+        assert!(!log.contains(held), "{held:?} is in the log:\n{log}");
+    }
+    assert!(daemon.exited().is_none(), "log:\n{log}");
+}
+
 /// A daemon whose HOME is the test's own, `<tmp>/user-home`, holding
 /// `gitconfig` as its `.gitconfig`: git's identity is the test's, not this
 /// machine's. Nothing else names one: the system's configuration is not

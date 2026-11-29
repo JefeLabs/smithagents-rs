@@ -236,6 +236,11 @@ async fn run(paths: &Paths, opts: Options) -> Result<(), Box<dyn Error>> {
     // given up on after its timeout, so it ends). With every limit off none
     // is waited for; the sampler takes the first at once.
     limits.sample_at_start().await;
+    // Connected before anything can start an agent or a polish pass, as the
+    // limits monitor is: every turn, start and pass asks it for the agent's
+    // environment, and the scheduler's first pass may start a queued intent.
+    let (plugins, secrets) = start_plugins(paths, &store, &bus).await?;
+    service.set_agent_env(Arc::new(secrets.clone()));
     let intents = IntentService::new(
         store.clone(),
         bus.clone(),
@@ -256,7 +261,6 @@ async fn run(paths: &Paths, opts: Options) -> Result<(), Box<dyn Error>> {
     // From here a sample wakes the queue while a limit holds intents.
     limits.set_kicker(scheduler.kicker());
     let sampler = limits.spawn_sampler();
-    let (plugins, secrets) = start_plugins(paths, &store, &bus).await?;
     let ws_clients = Arc::new(AtomicUsize::new(0));
     let feedback = FeedbackService::new(
         store.clone(),

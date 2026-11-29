@@ -285,7 +285,8 @@ where
     match tokio::spawn(fut).await {
         Ok(result) => result.map_err(Into::into),
         Err(e) => {
-            tracing::error!("service task failed: {e}");
+            // A panic's message can hold anything the task held: never logged.
+            tracing::error!(panicked = e.is_panic(), "service task failed");
             Err(ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal",
