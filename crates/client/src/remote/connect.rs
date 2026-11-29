@@ -5,16 +5,23 @@
 //! restarts of the daemon. Each [`Connector::connect`] runs the design's six
 //! steps:
 //!
-//! 1. **Again, if possible.** After a connect that succeeded, health through
-//!    the relay as it stands, with the token of that connect (5 s). The same
-//!    pid answering, with this app's version and protocol: done, with no SSH.
-//!    Anything else goes on to step 2, which reads the lockfile again:
-//!    another daemon of the home (it restarted: the old token is answered
-//!    401 and its connection closed, or the old HTTPS port or loopback port
-//!    is closed, or answers with another certificate), a forward whose `ssh`
-//!    died (its socket refuses at once) or whose connection hangs (the 5 s
-//!    pass), or the lockfile's pid answering with another version or
-//!    protocol.
+//! 1. **Again, if possible.** After a connect that succeeded over pinned
+//!    HTTPS: health through the relay as it stands, with the token of that
+//!    connect (5 s). The same pid answering, with this app's version and
+//!    protocol: done, with no SSH. Anything else goes on to step 2, which
+//!    reads the lockfile again: another daemon of the home (it restarted: its
+//!    certificate is new, so the relay sends the old one's port nothing, or
+//!    the old port is closed), a port that cannot be reached any more, or
+//!    the lockfile's pid answering with another version or protocol.
+//!
+//!    After a connect that succeeded over a port-forward, nothing proves who
+//!    answers the remote's port: when the daemon is gone, any process there
+//!    can take its port and answer health with its pid, version and
+//!    protocol. So the relay carries nothing while step 2 checks, and the
+//!    forward is kept only when the check finds a running daemon with the
+//!    same pid at the same port: then health through it (5 s), as step 6.
+//!    Anything else (another daemon, none, a forward whose `ssh` died or
+//!    whose connection hangs) goes on to step 4, with the lockfile just read.
 //! 2. **Check** over SSH ([`Remote::check`]).
 //! 3. **Decide.** No daemon there: NotInstalled; one that cannot be used:
 //!    Unusable; another version or protocol ([`version_order`]): Older or
@@ -44,9 +51,10 @@
 //! The relay is switched to it before the forward before goes (and switched
 //! to HTTPS before a forward is let go of), so the relay never carries to a
 //! socket that was removed: a path in a shared temporary folder that was let
-//! go of could be taken by another program. A connect that fails leaves the
-//! relay with no upstream and holds no forward. Dropping the Connector stops
-//! the relay, then the forward.
+//! go of could be taken by another program. A connect that fails, or is
+//! dropped before it ends, leaves the relay with no upstream and holds no
+//! forward (and no daemon it knows: the next connect runs every step).
+//! Dropping the Connector stops the relay, then the forward.
 //!
 //! Nothing here logs or shows the token, the fingerprint or a forward's
 //! socket path.
@@ -185,6 +193,25 @@ impl Drop for Connector {
     }
 }
 
+/// A connect under way. Dropped before it succeeded (it failed, or its
+/// future was dropped half way), it leaves nothing half-open: no
+/// connection is carried until a connect succeeds, no `ssh` is left
+/// running, and no daemon is known.
+struct Connecting<'a> {
+    connector: &'a mut Connector,
+    succeeded: bool,
+}
+
+impl Drop for Connecting<'_> {
+    fn drop(&mut self) {
+        if !self.succeeded {
+            self.connector.relay.set_upstream(None);
+            self.connector.forward = None;
+            self.connector.known = None;
+        }
+    }
+}
+
 /// Why one health request through the relay did not pass.
 enum Unhealthy {
     /// The lockfile's pid answered with another version or protocol than
@@ -235,41 +262,58 @@ impl Connector {
         self.relay.port()
     }
 
-    /// The design's six steps; see the module's documentation.
+    /// The design's six steps; see the module's documentation. A connect
+    /// that fails, or whose future is dropped before it ends, keeps nothing
+    /// it set.
     pub async fn connect(&mut self) -> Result<Connected, RemoteError> {
-        let connected = self.steps().await;
-        match &connected {
-            Ok(_) => self.not_answering = 0,
-            Err(_) => {
-                // Nothing half-open is kept: no connection is carried until
-                // a connect succeeds, and no `ssh` is left running.
-                self.relay.set_upstream(None);
-                self.forward = None;
-            }
+        let mut connecting = Connecting {
+            connector: self,
+            succeeded: false,
+        };
+        let connected = connecting.connector.steps().await;
+        if connected.is_ok() {
+            connecting.connector.not_answering = 0;
+            connecting.succeeded = true;
         }
         connected
     }
 
     async fn steps(&mut self) -> Result<Connected, RemoteError> {
         // 1. Again, if possible.
-        if let Some(known) = self.known.take() {
-            let client = self.client_for(&known.info);
-            match self.health(&client, known.info.pid).await {
-                Ok(health) => {
-                    let connected = connected(client, &known.info, known.path.clone(), health);
-                    self.known = Some(known);
-                    return Ok(connected);
+        let mut behind_the_forward = None;
+        match self.known.take() {
+            Some(known) if matches!(known.path, PathInUse::Https { .. }) => {
+                let client = self.client_for(&known.info);
+                match self.health(&client, known.info.pid).await {
+                    Ok(health) => {
+                        let connected = connected(client, &known.info, known.path.clone(), health);
+                        self.known = Some(known);
+                        return Ok(connected);
+                    }
+                    Err(why) => tracing::debug!(
+                        "the daemon did not answer as at the last connect ({why}); \
+                         reading its lockfile again over SSH"
+                    ),
                 }
-                Err(why) => tracing::debug!(
-                    "the daemon did not answer as at the last connect ({why}); \
-                     reading its lockfile again over SSH"
-                ),
             }
+            Some(known) => {
+                // Nothing is carried to the forward until the check says
+                // the daemon behind it is still the one.
+                self.relay.set_upstream(None);
+                behind_the_forward = Some(known);
+            }
+            None => {}
         }
         let mut read_again = true;
         loop {
             // 2 and 3.
             let info = self.lockfile().await?;
+            // 1, over a forward: the same daemon, behind the forward kept.
+            if let Some(known) = behind_the_forward.take() {
+                if let Some(connected) = self.again_behind_the_forward(known, &info).await? {
+                    return Ok(connected);
+                }
+            }
             // 4 and 5.
             let mut path = self.open_path(&info).await?;
             // 6.
@@ -317,6 +361,45 @@ impl Connector {
                         in_a_row: self.not_answering,
                     });
                 }
+            }
+        }
+    }
+
+    /// Step 1 over a forward, once the check has read `info`: when it is the
+    /// daemon `known` names (the same pid at the same port) and the forward
+    /// is still held, the relay carries to that forward again and health is
+    /// asked through it. `None` when it is another daemon, or did not
+    /// answer: the steps go on from step 4.
+    async fn again_behind_the_forward(
+        &mut self,
+        known: Known,
+        info: &DaemonInfo,
+    ) -> Result<Option<Connected>, RemoteError> {
+        let same = (known.info.pid, known.info.port) == (info.pid, info.port);
+        let socket = match &self.forward {
+            Some(forward) if same => forward.socket().to_owned(),
+            _ => {
+                tracing::debug!("another daemon runs there now; opening its path");
+                return Ok(None);
+            }
+        };
+        self.relay.set_upstream(Some(Upstream::Plain { socket }));
+        let client = self.client_for(info);
+        match self.health(&client, info.pid).await {
+            Ok(health) => {
+                let connected = connected(client, info, known.path.clone(), health);
+                self.known = Some(Known {
+                    info: info.clone(),
+                    path: known.path,
+                });
+                Ok(Some(connected))
+            }
+            Err(Unhealthy::Version(e)) => Err(e),
+            Err(why) => {
+                tracing::debug!(
+                    "the daemon did not answer through the forward kept ({why}); opening its path again"
+                );
+                Ok(None)
             }
         }
     }

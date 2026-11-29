@@ -430,6 +430,8 @@ pub enum Forwards {
     AsAsked,
     /// The forward fails with this error.
     Fails(RemoteError),
+    /// The forward never becomes ready: its future never ends.
+    Hangs,
 }
 
 /// A [`Remote`] whose answers a test queues and which records what it was
@@ -626,6 +628,7 @@ impl Remote for ScriptedRemote {
             match how {
                 Forwards::AsAsked => Ok(self.open_forward(remote_port)),
                 Forwards::Fails(e) => Err(e),
+                Forwards::Hangs => std::future::pending().await,
             }
         })
     }

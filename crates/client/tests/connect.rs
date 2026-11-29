@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use smithagents_client::remote::{
     CheckReport, ConnectLimits, Connected, Connector, DaemonFound, ForwardReason, HttpsListen,
-    PathInUse, Remote, RemoteError, Route, SshRemote,
+    PathInUse, Remote, RemoteConfig, RemoteError, Route, SshRemote,
 };
 use smithagents_client::{Client, ClientError, SpawnOptions};
 use smithagents_core::daemon::{
@@ -31,8 +31,8 @@ use tokio::net::TcpListener;
 
 use common::{
     an_agent_answers, check_report, connect_patiently, daemon_bin, echo, ensure_ready, fake_claude,
-    free_port, scripted_config, stop_daemon, Answers, Asked, FakeRemote, Forwards, ScriptedRemote,
-    TestHome, TlsServer,
+    free_port, pid_alive, scripted_config, shell_script, stop_daemon, Answers, Asked, FakeRemote,
+    Forwards, ScriptedRemote, ServerStream, TestHome, TlsServer,
 };
 
 /// Bounds each wait: a hang is a failure, not a stuck run.
@@ -275,15 +275,22 @@ async fn a_port_closed_at_accept_cannot_be_reached() {
 #[tokio::test]
 async fn a_port_answered_by_something_else_uses_the_forward_and_never_sees_the_token() {
     let (_home, info) = daemon().await;
-    // Another certificate; the daemon's certificate without its key; no
-    // TLS 1.3. The lockfile names the daemon's real fingerprint.
+    // Another certificate than the lockfile's (the daemon's real one); the
+    // lockfile's certificate shown by a server that signs with another key;
+    // no TLS 1.3.
     for answers in [
         Answers::LikeADaemon,
         Answers::WithoutTheKey,
         Answers::Tls12Only,
     ] {
         let impostor = TlsServer::start(answers, echo).await;
-        let remote = https_remote(&on_tls_port(&info, impostor.port));
+        let mut lockfile = on_tls_port(&info, impostor.port);
+        if answers == Answers::WithoutTheKey {
+            // The certificate passes the fingerprint: its handshake's
+            // signature is what is refused.
+            lockfile.tls.as_mut().unwrap().fingerprint = impostor.fingerprint.clone();
+        }
+        let remote = https_remote(&lockfile);
         let mut c = connector(&remote).await;
 
         let connected = connect(&mut c).await.unwrap();
@@ -389,25 +396,98 @@ async fn always_the_forward_asks_no_route_and_makes_no_tls_connection() {
     assert_eq!(decoy.accepted.load(Ordering::SeqCst), 0);
 }
 
+/// Over pinned HTTPS: the certificate proves the daemon, and the same pid
+/// answering is done with no SSH.
 #[tokio::test]
 async fn a_connected_link_comes_back_without_ssh() {
     let (_home, info) = daemon().await;
-    for remote in [https_remote(&info), forward_remote(&info)] {
-        let mut c = connector(&remote).await;
-        let first = connect(&mut c).await.unwrap();
-        let calls = remote.asked().len();
-        let open = remote.open_forwards();
+    let remote = https_remote(&info);
+    let mut c = connector(&remote).await;
+    let first = connect(&mut c).await.unwrap();
+    let calls = remote.asked().len();
 
-        let second = connect(&mut c).await.unwrap();
+    let second = connect(&mut c).await.unwrap();
+    assert_eq!(
+        remote.asked().len(),
+        calls,
+        "the same pid answered: no check"
+    );
+    assert_eq!(second.path, first.path);
+    assert_eq!((second.pid, &second.token), (first.pid, &first.token));
+    assert_eq!(second.client.health().await.unwrap().pid, info.pid);
+}
+
+/// Over a forward, nothing proves who answers the remote's port: the check
+/// says first that the daemon behind it is the same, at the same port, and
+/// the forward is kept.
+#[tokio::test]
+async fn over_a_forward_a_link_comes_back_after_one_check_on_the_same_forward() {
+    let (_home, info) = daemon().await;
+    let remote = forward_remote(&info);
+    let mut c = connector(&remote).await;
+    let first = connect(&mut c).await.unwrap();
+
+    let second = connect(&mut c).await.unwrap();
+    assert_eq!(
+        remote.asked(),
+        [Asked::Check, Asked::Forward(info.port), Asked::Check],
+        "one check, and no new forward"
+    );
+    assert_eq!(remote.open_forwards(), 1);
+    assert_eq!(second.path, first.path);
+    assert_eq!((second.pid, &second.token), (first.pid, &first.token));
+    assert_eq!(second.client.health().await.unwrap().pid, info.pid);
+}
+
+/// When the daemon behind a forward is gone, whatever takes its port on
+/// that machine can answer health as it did: the same pid, version and
+/// protocol. The check finds another lockfile (or none, and the start
+/// another daemon), and that process is sent nothing more.
+#[tokio::test]
+async fn a_process_that_took_a_dead_daemons_port_behind_the_forward_is_sent_nothing() {
+    let this = DaemonVersion::this_build();
+    for (what, pid) in [
+        ("another daemon runs", 5151),
+        ("none runs, and one is started", 5151),
+        ("the same pid, at another port", 4242),
+    ] {
+        // The daemon, then what took its port: it answers as the daemon did.
+        let old = HealthServer::start().await;
+        old.healthy(4242, &this);
+        let remote = forward_remote(&old.lockfile(4242));
+        let mut c = connector(&remote).await;
+        connect(&mut c).await.unwrap();
+        let sent = old.requests();
+
+        let new = HealthServer::start().await;
+        new.healthy(pid, &this);
+        let mut expected = vec![Asked::Check, Asked::Forward(old.port), Asked::Check];
+        if what.starts_with("none") {
+            remote.answer_checks(vec![Ok(check_report(
+                DaemonFound::Found(this.clone()),
+                None,
+            ))]);
+            remote.answer_starts(vec![Ok(new.lockfile(pid))]);
+            expected.push(Asked::Start);
+        } else {
+            remote.answer_checks(vec![running(&new.lockfile(pid))]);
+        }
+        expected.push(Asked::Forward(new.port));
+
+        let connected = connect(&mut c).await.unwrap();
+        assert_eq!(connected.pid, pid, "{what}");
+        assert_eq!(remote.asked(), expected, "{what}");
+        assert_eq!(connected.client.health().await.unwrap().pid, pid, "{what}");
         assert_eq!(
-            remote.asked().len(),
-            calls,
-            "the same pid answered: no check"
+            remote.open_forwards(),
+            1,
+            "{what}: the old forward was let go of"
         );
-        assert_eq!(remote.open_forwards(), open, "the same forward");
-        assert_eq!(second.path, first.path);
-        assert_eq!((second.pid, &second.token), (first.pid, &first.token));
-        assert_eq!(second.client.health().await.unwrap().pid, info.pid);
+        assert_eq!(
+            old.requests(),
+            sent,
+            "{what}: the old port was sent a request"
+        );
     }
 }
 
@@ -660,10 +740,12 @@ async fn a_forward_that_fails_is_answered_as_it_is() {
 /// A plain HTTP server on 127.0.0.1 standing for a daemon's loopback port
 /// (reached through a scripted forward): it answers each request with the
 /// answer set, a status and a body, and closes; with none set (as at its
-/// start), it closes without answering.
+/// start), it closes without answering. It counts the connections it
+/// accepts.
 struct HealthServer {
     port: u16,
     answer: Arc<Mutex<Option<(u16, String)>>>,
+    accepted: Arc<AtomicUsize>,
 }
 
 impl HealthServer {
@@ -672,8 +754,11 @@ impl HealthServer {
         let port = listener.local_addr().unwrap().port();
         let answer: Arc<Mutex<Option<(u16, String)>>> = Arc::new(Mutex::new(None));
         let current = Arc::clone(&answer);
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&accepted);
         tokio::spawn(async move {
             while let Ok((mut tcp, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
                 let current = Arc::clone(&current);
                 tokio::spawn(async move {
                     let mut head = Vec::new();
@@ -696,7 +781,17 @@ impl HealthServer {
                 });
             }
         });
-        Self { port, answer }
+        Self {
+            port,
+            answer,
+            accepted,
+        }
+    }
+
+    /// The connections it accepted so far: one per request, each closed
+    /// after its answer.
+    fn requests(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
     }
 
     /// From now on, health answers 200 for `pid` and `version`.
@@ -843,8 +938,8 @@ async fn health_needs_the_lockfiles_pid_with_this_apps_version_and_protocol() {
         [Asked::Check, forward, Asked::Check, forward]
     );
 
-    // Step 1 is not fooled by the pid either: the same pid answering with
-    // another protocol is not done, and the steps run.
+    // Back on the forward kept after the check, the same pid answering with
+    // another protocol is not taken either: final.
     server.healthy(4242, &this);
     connect(&mut c).await.unwrap();
     server.healthy(4242, &older);
@@ -853,7 +948,7 @@ async fn health_needs_the_lockfiles_pid_with_this_apps_version_and_protocol() {
         connect(&mut c).await.unwrap_err(),
         RemoteError::Older { .. }
     ));
-    assert_eq!(remote.asked()[before..], [Asked::Check, forward]);
+    assert_eq!(remote.asked()[before..], [Asked::Check]);
 }
 
 /// The daemon restarted after the check: its token is not the one read.
@@ -955,9 +1050,178 @@ async fn a_remote_daemon_works_end_to_end_over_the_port_forward() {
     assert_eq!(connected.pid, info.pid);
     an_agent_answers(&connected.client, &fake.scratch().join("project"), &fake).await;
 
-    // Back without SSH: the forward is still up.
+    // Back after one check, on the same forward.
     let calls = fake.ssh().calls().len();
     let again = connect(&mut c).await.unwrap();
-    assert_eq!(fake.ssh().calls().len(), calls);
+    let after = fake.ssh().calls();
+    assert_eq!(after.len(), calls + 1, "one SSH call");
+    let check = after.last().unwrap();
+    assert!(
+        check.last().is_some_and(|c| c.starts_with("sh -c ")) && !check.iter().any(|a| a == "-N"),
+        "the call was not a check"
+    );
     assert_eq!(again.client.health().await.unwrap().pid, info.pid);
+}
+
+/// The argument for a script, in single quotes (a test's path holds none).
+fn quoted(path: &std::path::Path) -> String {
+    let text = path.to_str().unwrap();
+    assert!(!text.contains('\''), "a path with a quote");
+    format!("'{text}'")
+}
+
+/// Until `ready` holds, 60 s at most.
+async fn until(what: &str, ready: impl Fn() -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    while !ready() {
+        assert!(
+            Instant::now() < deadline,
+            "{what} did not come within {PATIENCE:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Until the process `pid`, one this test started, is gone (60 s at most;
+/// then it is killed, and the test fails).
+async fn until_gone(what: &str, pid: u32) {
+    let deadline = Instant::now() + PATIENCE;
+    while pid_alive(pid) {
+        if Instant::now() >= deadline {
+            if let Some(pid) = i32::try_from(pid)
+                .ok()
+                .and_then(rustix::process::Pid::from_raw)
+            {
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+            }
+            panic!("{what} was not stopped");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// A connect dropped half way (the link gave up on it) leaves nothing set:
+/// the relay carries nothing, and no forward is held.
+#[tokio::test]
+async fn a_connect_dropped_half_way_leaves_nothing_set() {
+    // It shows the lockfile's certificate, then answers nothing.
+    let silent = TlsServer::start(
+        Answers::LikeADaemon,
+        |mut stream: ServerStream| async move {
+            let mut buf = [0u8; 1024];
+            while let Ok(1..) = stream.read(&mut buf).await {}
+        },
+    )
+    .await;
+    let server = HealthServer::start().await;
+    server.healthy(4242, &DaemonVersion::this_build());
+    let lockfile = DaemonInfo {
+        tls: Some(TlsEndpoint {
+            port: silent.port,
+            fingerprint: silent.fingerprint.clone(),
+        }),
+        ..server.lockfile(4242)
+    };
+    let remote = https_remote(&lockfile);
+    let mut c = connector(&remote).await;
+    // Dropped while its health waits over HTTPS: the probe and the
+    // health's own connection have been accepted.
+    tokio::select! {
+        answer = c.connect() => panic!("the connect ended: {:?}", answer.map(|c| c.pid)),
+        () = until("the health over HTTPS", || silent.accepted.load(Ordering::SeqCst) >= 2) => {}
+    }
+    // The relay carries nothing now: a connection to it is closed at once,
+    // and the server is reached no more.
+    let mut local = tokio::net::TcpStream::connect(("127.0.0.1", c.relay_port()))
+        .await
+        .unwrap();
+    let mut buf = [0u8; 1];
+    let read = within("the relay to close it", local.read(&mut buf)).await;
+    assert!(
+        matches!(read, Ok(0)) || read.is_err(),
+        "the relay carried it"
+    );
+    assert_eq!(silent.accepted.load(Ordering::SeqCst), 2);
+
+    // Dropped while it opens a new forward: it holds no forward.
+    let remote = forward_remote(&server.lockfile(4242));
+    let mut c = connector(&remote).await;
+    connect(&mut c).await.unwrap();
+    remote.kill_forwards();
+    remote.forward_as(Forwards::Hangs);
+    tokio::select! {
+        answer = c.connect() => panic!("the connect ended: {:?}", answer.map(|c| c.pid)),
+        () = until("a second forward", || remote.asked().len() == 4) => {}
+    }
+    assert_eq!(
+        remote.asked(),
+        [
+            Asked::Check,
+            Asked::Forward(server.port),
+            Asked::Check,
+            Asked::Forward(server.port)
+        ]
+    );
+    assert_eq!(remote.open_forwards(), 0);
+}
+
+/// The same with `fake-ssh`: a connect dropped while its new forward never
+/// becomes ready leaves no `ssh` running, neither that one nor the forward
+/// it held.
+#[tokio::test]
+async fn a_connect_dropped_while_a_forward_is_not_ready_leaves_no_ssh() {
+    let fake = FakeRemote::new();
+    // An `ssh` whose every forward after the first hangs (and every call
+    // after that one): fake-ssh hangs once its control file says so.
+    let seen = fake.scratch().join("forwarded-once");
+    let hang = fake.ssh().control_dir().join("hang");
+    let program = shell_script(
+        &fake.scratch().join("ssh-that-forwards-once"),
+        &format!(
+            "for a in \"$@\"; do if [ \"$a\" = -N ]; then \
+             if [ -e {seen} ]; then : > {hang}; else : > {seen}; fi; fi; done\n\
+             exec {ssh} \"$@\"",
+            seen = quoted(&seen),
+            hang = quoted(&hang),
+            ssh = quoted(fake.ssh().program()),
+        ),
+    );
+    let config = RemoteConfig {
+        ssh_program: program,
+        ..fake.config(None)
+    };
+    let mut c = Connector::start(
+        Arc::new(SshRemote::new(config)),
+        DaemonVersion::this_build(),
+    )
+    .await
+    .unwrap();
+    connect_patiently(&mut c, &fake).await;
+    let calls = fake.ssh().calls();
+    let at = calls
+        .iter()
+        .position(|call| call.iter().any(|a| a == "-N"))
+        .unwrap();
+    let first = fake.ssh().pid(at).expect("the forward's pid");
+    assert!(pid_alive(first));
+
+    // The daemon stops: the next connect starts another, and its new
+    // forward never becomes ready.
+    let home = fake.daemon_home();
+    tokio::task::spawn_blocking(move || stop_daemon(&home))
+        .await
+        .unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        tokio::select! {
+            answer = c.connect() => match answer {
+                Err(RemoteError::DidNotStart { exit: None, .. }) if Instant::now() < deadline => {}
+                other => panic!("the connect ended: {:?}", other.map(|c| c.pid)),
+            },
+            () = until("the forward that hangs", || fake.ssh().hang_pid().is_some()) => break,
+        }
+    }
+    let hanging = fake.ssh().hang_pid().unwrap();
+    until_gone("the forward that never became ready", hanging).await;
+    until_gone("the forward the connector held", first).await;
 }
