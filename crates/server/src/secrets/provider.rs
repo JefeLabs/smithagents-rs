@@ -97,9 +97,11 @@ impl Provider {
 
 /// Resolves `reference` with the provider `provider`, by this module's
 /// rules and sentences. `reference` is a [`Pointer`](super::pointer::Pointer)'s,
-/// so it passed `is_reference` (when the file was read, or in the `PUT`
+/// so it passed the reference rule (when the file was read, or in the `PUT`
 /// route): it reaches the command as the one argument `{reference}` stands
-/// for.
+/// for. [`SecretsCommand::args_for`] checks the same rule again; a
+/// reference it refused would run nothing, and be answered as the command
+/// not started.
 ///
 /// Waits for [`SecretsService::connect`], for at most [`CONNECT_WAIT`].
 /// Runs the provider's command for the reference once at most, and nothing
@@ -119,6 +121,11 @@ pub(crate) async fn resolve_reference(
         return unknown(provider);
     };
     let name = plugin.name.as_str();
+    // Made before anything runs, so a refused reference runs nothing: not
+    // the version check, nor a command for the provider's own secrets.
+    let Some(args) = role.binding.args_for(reference) else {
+        return not_started(name);
+    };
     let Some(view) = connected(inner).await else {
         return turned_off(name);
     };
@@ -147,7 +154,6 @@ pub(crate) async fn resolve_reference(
     if !view.commands_usable(provider.as_ref()) {
         return turned_off(name);
     }
-    let args = role.binding.args_for(reference);
     let run = CommandRun {
         args: &args,
         cwd: &inner.home,
@@ -262,6 +268,15 @@ fn command_log(state: &CommandState) -> &'static str {
     }
 }
 
+/// `NAME could not be started`.
+fn not_started(name: &str) -> Outcome {
+    Outcome::logged_as(
+        SecretState::Failed,
+        format!("{name} could not be started"),
+        LOG_NOT_STARTED,
+    )
+}
+
 fn nothing_at(name: &str) -> Outcome {
     Outcome::logged_as(
         SecretState::Empty,
@@ -316,16 +331,14 @@ fn answered(
             format!("{name} did not answer within {} s", binding.timeout_secs),
             LOG_NO_ANSWER,
         ),
-        Err(CommandRunError::NotStarted) => {
-            failed(format!("{name} could not be started"), LOG_NOT_STARTED)
-        }
+        Err(CommandRunError::NotStarted) => not_started(name),
         Err(CommandRunError::OutputLost) => failed(format!("{name}'s answer was lost"), LOG_LOST),
         // Found by the check just before the run, and gone since.
         Err(CommandRunError::NotFound) => match not_installed(name, role) {
             Some(sentence) => {
                 Outcome::logged_as(SecretState::Unavailable, sentence, LOG_NOT_INSTALLED)
             }
-            None => failed(format!("{name} could not be started"), LOG_NOT_STARTED),
+            None => not_started(name),
         },
     }
 }

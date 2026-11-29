@@ -918,7 +918,7 @@ fn the_fake_vault_manifest_parses() {
         ),
         (&[3][..], &[4][..])
     );
-    assert_eq!(cmd.args_for("team/x"), ["get", "team/x"]);
+    assert_eq!(cmd.args_for("team/x").unwrap(), ["get", "team/x"]);
     assert_eq!(cmd.args, ["get", REFERENCE_PLACEHOLDER], "args are kept");
 
     let bare = VAULT
@@ -1285,19 +1285,20 @@ fn a_reference_is_one_whole_argument_whatever_it_holds() {
     .unwrap();
     for reference in [
         "{reference}",
-        "-x",
-        "--help",
         "a b  c",
         "\"double\" and 'single'",
         "$(touch pwned)",
         "`id`; rm -rf x",
-        "line\nbreak",
-        "",
+        "x -y --z",
+        "@file",
     ] {
         // Never split, joined or read again: the very text, as one argument.
-        assert_eq!(binding(&plain).args_for(reference), ["get", reference]);
         assert_eq!(
-            binding(&ended).args_for(reference),
+            binding(&plain).args_for(reference).unwrap(),
+            ["get", reference]
+        );
+        assert_eq!(
+            binding(&ended).args_for(reference).unwrap(),
             ["get", "--", reference]
         );
     }
@@ -1310,7 +1311,7 @@ fn a_reference_is_one_whole_argument_whatever_it_holds() {
     }));
     assert_eq!(unchecked.timeout_secs, 10);
     assert_eq!(
-        unchecked.args_for("team/x"),
+        unchecked.args_for("team/x").unwrap(),
         [
             "--ref={reference}",
             "{reference}{reference}",
@@ -1322,7 +1323,48 @@ fn a_reference_is_one_whole_argument_whatever_it_holds() {
     // An argument that merely looks like the placeholder is an argument.
     let lookalike = VAULT.replace("\"{reference}\"]", "\"{REFERENCE}\", \"{reference}\"]");
     let m = Manifest::parse(&lookalike).unwrap();
-    assert_eq!(binding(&m).args_for("r"), ["get", "{REFERENCE}", "r"]);
+    assert_eq!(
+        binding(&m).args_for("r").unwrap(),
+        ["get", "{REFERENCE}", "r"]
+    );
+}
+
+// The one rule for a reference, which the daemon checks where it reads one
+// and `args_for` checks again: what could be read as an option, or is not
+// one line of text, is never given to the command, `--` or not.
+#[test]
+fn args_for_refuses_what_the_reference_rule_refuses() {
+    let plain = Manifest::parse(VAULT).unwrap();
+    let ended = Manifest::parse(&VAULT.replace(
+        "args = [\"get\", \"{reference}\"]",
+        "args = [\"get\", \"--\", \"{reference}\"]",
+    ))
+    .unwrap();
+    let too_long = "r".repeat(1025);
+    for refused in [
+        "",
+        "-x",
+        "--help",
+        "-",
+        "line\nbreak",
+        "tab\there",
+        "nul\0here",
+        "esc\u{1b}[31m",
+        "del\u{7f}",
+        too_long.as_str(),
+    ] {
+        assert!(!SecretsCommand::is_reference(refused), "{refused:?}");
+        assert_eq!(binding(&plain).args_for(refused), None, "{refused:?}");
+        assert_eq!(binding(&ended).args_for(refused), None, "{refused:?}");
+    }
+    // Characters are counted, not bytes; a `-` inside is not a prefix.
+    for given in ["r".repeat(1024), "é".repeat(1024), "a-b".into(), "x".into()] {
+        assert!(SecretsCommand::is_reference(&given), "{given:?}");
+        assert_eq!(
+            binding(&plain).args_for(&given).unwrap(),
+            ["get", given.as_str()]
+        );
+    }
 }
 
 #[test]

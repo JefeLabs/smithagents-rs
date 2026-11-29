@@ -347,6 +347,8 @@ const MAX_REFERENCE_EXAMPLE_CHARS: usize = 128;
 /// characters of each, as for a label.
 const MAX_PROVIDER_ARGS: usize = 16;
 const MAX_PROVIDER_ARG_CHARS: usize = MAX_LABEL_CHARS;
+/// The most characters of a reference a provider's command is given.
+const MAX_REFERENCE_CHARS: usize = 1024;
 /// The seconds one run of a provider's command may take.
 const PROVIDER_TIMEOUT_SECS: std::ops::RangeInclusive<u32> = 1..=60;
 /// The exit codes a provider's command may give a meaning to: any but 0,
@@ -365,9 +367,11 @@ pub struct SecretsCommand {
     /// Its arguments. After [`Manifest::parse`], exactly one of them is
     /// [`REFERENCE_PLACEHOLDER`], no other holds it, and there are at most 16,
     /// each 1 to 128 characters with no control character. Nothing is added
-    /// to them: the daemon refuses a reference that begins with `-`, and an
-    /// author whose command reads options after its other arguments may
-    /// write `--` before the placeholder.
+    /// to them: [`SecretsCommand::args_for`] refuses a reference that begins
+    /// with `-`, and an author whose command reads options after its other
+    /// arguments may write `--` before the placeholder. That is the only
+    /// prefix refused: check the command for any other it reads (`@file`
+    /// response files, `+opt`) before binding the role to it.
     #[serde(default)]
     pub args: Vec<String>,
     /// The longest one run may take: 1 to 60 seconds, 10 when left out.
@@ -388,13 +392,31 @@ fn default_provider_timeout() -> u32 {
 }
 
 impl SecretsCommand {
-    /// `args` with the whole argument `{reference}` replaced by `reference`.
-    /// The reference is put in as it is, never split, joined or read again,
-    /// so it reaches the command as one argument whatever it holds. An
+    /// Whether `text` may be a reference: 1 to 1024 characters, no control
+    /// character, and not beginning with `-`, so a provider's command never
+    /// reads it as an option. The one rule for a reference: the daemon
+    /// checks it where a reference is read (`secrets.toml`, the `PUT`
+    /// route), and [`SecretsCommand::args_for`] again before one is given
+    /// to a command.
+    pub fn is_reference(text: &str) -> bool {
+        (1..=MAX_REFERENCE_CHARS).contains(&text.chars().count())
+            && !text.starts_with('-')
+            && !text.chars().any(char::is_control)
+    }
+
+    /// `args` with the whole argument `{reference}` replaced by `reference`,
+    /// or `None` when [`SecretsCommand::is_reference`] refuses it: a
+    /// reference that could be read as an option is never given. The
+    /// reference is put in as it is, never split, joined or read again, so
+    /// it reaches the command as one argument whatever else it holds. An
     /// argument that only contains the placeholder is kept as it is (which
     /// [`Manifest::parse`] refuses).
-    pub fn args_for(&self, reference: &str) -> Vec<String> {
-        self.args
+    pub fn args_for(&self, reference: &str) -> Option<Vec<String>> {
+        if !SecretsCommand::is_reference(reference) {
+            return None;
+        }
+        let args = self
+            .args
             .iter()
             .map(|arg| {
                 if arg == REFERENCE_PLACEHOLDER {
@@ -403,7 +425,8 @@ impl SecretsCommand {
                     arg.clone()
                 }
             })
-            .collect()
+            .collect();
+        Some(args)
     }
 }
 
