@@ -1909,7 +1909,7 @@ fn block_the_list(home: &Path) {
 }
 
 #[gpui_kit::test]
-fn creating_a_workspace_saves_it_first_then_opens_it(cx: &mut TestAppContext) {
+fn creating_a_workspace_makes_its_folder_and_saves_it_then_opens_it(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_owned();
     let TwoOpened {
