@@ -1484,3 +1484,160 @@ fn the_service_s_futures_can_be_sent() {
     sendable(fx.svc.remove_pointer("plain-plug", "token"));
     sendable(fx.svc.clone());
 }
+
+/// Waits until `log` has `n` lines while `task` runs. No deadline of its
+/// own: a command that never starts ends by its own 10 s limit, and then
+/// `task` does, which fails the test.
+async fn until_lines<T>(log: &Path, n: usize, task: &tokio::task::JoinHandle<T>) {
+    while lines(log).len() < n {
+        assert!(!task.is_finished(), "it ended before {n} lines were logged");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+// Fix round 1, F1: the resolution that began last sets the state. A run
+// waits on a slow, signed-out command; the owner signs in and checks; the
+// check answers ok; then the old run ends signed out, and changes nothing.
+#[tokio::test]
+async fn a_resolution_that_began_before_a_newer_one_does_not_overwrite_its_state() {
+    let fx = Fixture::new(&[]);
+    let (go, first) = (fx.scratch.join("go"), fx.scratch.join("first"));
+    // Only the first run (the one that makes `first`) waits, and is signed
+    // out; every later one is signed in.
+    fx.gh(&format!(
+        "if mkdir '{first}' 2>/dev/null; then\n\
+         until [ -e '{go}' ]; do sleep 0.02; done\nexit 1\nfi\necho gh-5ecret",
+        first = first.display(),
+        go = go.display()
+    ));
+    let svc = fx.svc.clone();
+    let old = tokio::spawn(async move { svc.resolve(&id("fixture-gh"), "token").await });
+    until_lines(&fx.scratch.join("gh.log"), 1, &old).await;
+
+    let o = fx
+        .svc
+        .check(CheckScope::Plugin("fixture-gh".into()))
+        .await
+        .unwrap();
+    assert_eq!(secret(&o, "fixture-gh", "token").state, SecretState::Ok);
+    let updates = fx.updates();
+
+    fs::write(&go, "").unwrap();
+    // The old run's caller gets its own answer.
+    assert_eq!(
+        old.await.unwrap().unwrap_err(),
+        Unresolved("GitHub CLI is not signed in. Run: gh auth login".into())
+    );
+    let o = fx.svc.overview().await;
+    assert_eq!(secret(&o, "fixture-gh", "token").state, SecretState::Ok);
+    assert_eq!(fx.updates(), updates, "nothing follows the old run's end");
+    assert_eq!(fx.gh_runs().len(), 2);
+}
+
+// Fix round 1, F2 (a ruling): what the file's sentence decided is not shown
+// once the file can be used, or cannot for another reason; the next
+// resolution replaces it as usual.
+#[tokio::test]
+async fn a_secret_failed_by_the_file_is_unchecked_once_the_file_is_fixed() {
+    let fx = Fixture::new(&[]);
+    let others_can_write = "secrets.toml cannot be used: it is writable by group or others";
+    fx.write("[other-plug]\nkey = { env = \"X\" }\n", 0o666);
+    assert_eq!(
+        fx.svc
+            .resolve(&id("fixture-gh"), "token")
+            .await
+            .unwrap_err(),
+        Unresolved(others_can_write.into())
+    );
+    let gh = secret(&fx.svc.overview().await, "fixture-gh", "token").clone();
+    assert_eq!(
+        (gh.state, gh.message.as_deref()),
+        (SecretState::Failed, Some(others_can_write))
+    );
+    assert!(gh.checked_at.is_some());
+
+    // Unusable for another reason: the old reason is not shown.
+    fx.write("[other-plug]\nkey = \"x\n", 0o600);
+    let o = fx.svc.overview().await;
+    assert_eq!(o.file.state, FileState::Unusable);
+    let gh = secret(&o, "fixture-gh", "token");
+    assert_eq!(
+        (gh.state, gh.message.as_deref(), gh.checked_at),
+        (SecretState::Unchecked, None, None)
+    );
+    fx.svc
+        .resolve(&id("fixture-gh"), "token")
+        .await
+        .unwrap_err();
+
+    // Fixed, and the same origin: unchecked, beside a file that is ok.
+    let updates = fx.updates();
+    fx.write("[other-plug]\nkey = { env = \"X\" }\n", 0o600);
+    let o = fx.svc.overview().await;
+    assert_eq!(o.file.state, FileState::Ok);
+    let gh = secret(&o, "fixture-gh", "token");
+    assert_eq!(gh.origin, plugin_command());
+    assert_eq!(
+        (gh.state, gh.message.as_deref(), gh.checked_at),
+        (SecretState::Unchecked, None, None)
+    );
+    assert_eq!(fx.updates(), updates + 1, "the change of the file");
+    // The next resolution is shown.
+    fx.svc
+        .resolve(&id("fixture-gh"), "token")
+        .await
+        .unwrap_err();
+    let gh = secret(&fx.svc.overview().await, "fixture-gh", "token").clone();
+    assert_eq!(
+        (gh.state, gh.message.as_deref()),
+        (
+            SecretState::Unavailable,
+            Some("needs GitHub CLI (gh): not installed")
+        )
+    );
+}
+
+// Fix round 1, F3: a check resolves four secrets at a time. Each command
+// logs its start and waits for a file of its own; each step waits on what
+// the commands logged, never on time passing.
+#[tokio::test]
+async fn a_check_resolves_four_secrets_at_a_time() {
+    let keys = ["k1", "k2", "k3", "k4", "k5"];
+    let fx = Fixture::with(vec![plain_plugin("five-keys", &keys)]);
+    let log = fx.scratch.join("starts.log");
+    let go = |key: &str| fx.scratch.join(format!("go-{key}"));
+    let mut text = String::from("[five-keys]\n");
+    for key in keys {
+        text.push_str(&format!(
+            "{key} = {{ command = [\"sh\", \"-c\", \"echo start-{key} >> '{log}'; \
+             until [ -e '{go}' ]; do sleep 0.02; done; echo end-{key} >> '{log}'; echo {key}-5ecret\"] }}\n",
+            log = log.display(),
+            go = go(key).display()
+        ));
+    }
+    fx.write(&text, 0o600);
+    let svc = fx.svc.clone();
+    let check =
+        tokio::spawn(async move { svc.check(CheckScope::Plugin("five-keys".into())).await });
+
+    until_lines(&log, 4, &check).await;
+    let started = lines(&log);
+    assert_eq!(started.len(), 4, "{started:?}");
+    let released = started[0].trim_start_matches("start-").to_string();
+    fs::write(go(&released), "").unwrap();
+    until_lines(&log, 6, &check).await;
+    let logged = lines(&log);
+    assert_eq!(
+        logged[4..],
+        [format!("end-{released}"), "start-k5".to_string()],
+        "the fifth starts when one of the four has ended: {logged:?}"
+    );
+
+    for key in keys {
+        fs::write(go(key), "").unwrap();
+    }
+    let o = check.await.unwrap().unwrap();
+    for key in keys {
+        assert_eq!(secret(&o, "five-keys", key).state, SecretState::Ok, "{key}");
+    }
+}

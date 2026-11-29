@@ -24,6 +24,7 @@ mod resolve;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
@@ -102,6 +103,9 @@ struct Inner {
     /// What the last resolution of each `(plugin, key)` found. Never held
     /// across an `.await`.
     found: Mutex<HashMap<(String, String), Found>>,
+    /// The next resolution's ticket, taken under the file's lock when its
+    /// plan is made: the order the resolutions began in.
+    tickets: AtomicU64,
     bus: EventBus,
     /// Taken for a whole check: one check at a time.
     checking: tokio::sync::Mutex<()>,
@@ -131,11 +135,26 @@ struct Declared {
 
 /// What the last resolution of a plugin's secret found, and when.
 struct Found {
+    /// When the resolution began, in the order of [`Inner::tickets`]: a
+    /// record is replaced only by one that began later.
+    ticket: u64,
     origin: SecretOrigin,
     state: SecretState,
     /// Why there is no value; `None` when there is one.
     sentence: Option<String>,
+    /// The file could not be used, and `sentence` is the file's.
+    by_the_file: bool,
     at: DateTime<Utc>,
+}
+
+impl Found {
+    /// Whether the overview shows this record for a secret whose origin is
+    /// `origin` now, while the file's sentence is `unusable` (`None` while
+    /// the file can be used): only what was found under that origin, and
+    /// what the file's sentence decided only while that sentence stands.
+    fn shown(&self, origin: &SecretOrigin, unusable: Option<&str>) -> bool {
+        self.origin == *origin && (!self.by_the_file || self.sentence.as_deref() == unusable)
+    }
 }
 
 /// How a plugin's secret is resolved under the file as it was read.
@@ -177,6 +196,7 @@ impl SecretsService {
                 file: Mutex::new(SecretsFile::new(paths.secrets_path())),
                 memory: Memory::new(finder),
                 found: Mutex::default(),
+                tickets: AtomicU64::new(0),
                 bus,
                 checking: tokio::sync::Mutex::new(()),
                 writing: Arc::new(tokio::sync::Mutex::new(())),
@@ -324,18 +344,17 @@ fn own_command(manifest: &Manifest, decl: &SecretDecl) -> Option<Source> {
 }
 
 impl Declared {
-    /// The secret's status under `origin`: what `found` says when it was
-    /// found under that origin, else `unchecked`.
-    fn status(&self, origin: SecretOrigin, found: Option<&Found>) -> SecretStatus {
-        let found = found.filter(|found| found.origin == origin);
+    /// The secret's status under `origin`: what `shown` says, else
+    /// `unchecked`.
+    fn status(&self, origin: SecretOrigin, shown: Option<&Found>) -> SecretStatus {
         SecretStatus {
             key: self.key.clone(),
             label: self.label.clone(),
             help: self.help.clone(),
             origin,
-            state: found.map_or(SecretState::Unchecked, |found| found.state),
-            message: found.and_then(|found| found.sentence.clone()),
-            checked_at: found.map(|found| found.at),
+            state: shown.map_or(SecretState::Unchecked, |found| found.state),
+            message: shown.and_then(|found| found.sentence.clone()),
+            checked_at: shown.map(|found| found.at),
         }
     }
 }
@@ -398,7 +417,11 @@ impl Inner {
         plugin: &Plugin,
         decl: &Declared,
     ) -> (SecretStatus, Result<Secret, Unresolved>) {
-        let plan = self.with_file(|file| plan(file.current(), plugin, decl));
+        let (ticket, plan) = self.with_file(|file| {
+            let ticket = self.tickets.fetch_add(1, Ordering::Relaxed);
+            (ticket, plan(file.current(), plugin, decl))
+        });
+        let by_the_file = matches!(plan, Plan::Unusable { .. });
         let (origin, outcome) = match plan {
             Plan::Unusable { origin, sentence } => (
                 origin,
@@ -429,12 +452,14 @@ impl Inner {
             }
         };
         let found = Found {
+            ticket,
             origin,
             state,
             sentence: answer
                 .as_ref()
                 .err()
                 .map(|Unresolved(sentence)| sentence.clone()),
+            by_the_file,
             at: Utc::now(),
         };
         let status = decl.status(found.origin.clone(), Some(&found));
@@ -442,18 +467,24 @@ impl Inner {
         (status, answer)
     }
 
-    /// Keeps `found` as the secret's last state, and publishes when the state
-    /// or the sentence the overview showed for its origin changed: what was
-    /// found under another origin showed as `unchecked`, which no resolution
-    /// finds.
+    /// Keeps `found` as the secret's last state, unless a resolution that
+    /// began later has recorded already (one that took a memory before a
+    /// drop can end after a newer one), and publishes when the state or the
+    /// sentence the overview showed for its origin changed: what was found
+    /// under another origin showed as `unchecked`, which no resolution finds.
     fn record(&self, plugin: &Plugin, decl: &Declared, found: Found) {
         let changed = {
             let mut all = lock(&self.found);
             let key = (plugin.id.to_string(), decl.key.clone());
-            let same = all.get(&key).is_some_and(|was| {
+            let was = all.get(&key);
+            if was.is_some_and(|was| was.ticket > found.ticket) {
+                return;
+            }
+            let same = was.is_some_and(|was| {
                 was.origin == found.origin
                     && was.state == found.state
                     && was.sentence == found.sentence
+                    && was.by_the_file == found.by_the_file
             });
             all.insert(key, found);
             !same
@@ -484,8 +515,13 @@ impl Inner {
     }
 
     fn overview(&self) -> SecretsOverview {
-        let (file, origins, unused) = self.with_file(|file| {
+        let (file, unusable, origins, unused) = self.with_file(|file| {
             let read = file.current();
+            // The file's sentence while it cannot be used.
+            let unusable = match read {
+                FileRead::Unusable(sentence) => Some(sentence.clone()),
+                FileRead::Missing | FileRead::Read(_) => None,
+            };
             let origins: Vec<Vec<SecretOrigin>> = self
                 .plugins
                 .values()
@@ -497,7 +533,7 @@ impl Inner {
                         .collect()
                 })
                 .collect();
-            (file.status(), origins, self.unused(read))
+            (file.status(), unusable, origins, self.unused(read))
         });
         let found = lock(&self.found);
         let plugins = self
@@ -514,7 +550,10 @@ impl Inner {
                     .zip(origins)
                     .map(|(decl, origin)| {
                         let key = (plugin.id.to_string(), decl.key.clone());
-                        decl.status(origin, found.get(&key))
+                        let shown = found
+                            .get(&key)
+                            .filter(|found| found.shown(&origin, unusable.as_deref()));
+                        decl.status(origin, shown)
                     })
                     .collect(),
             })
