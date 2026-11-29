@@ -82,6 +82,12 @@ pub enum ServiceError {
     /// The repository has no local branch of the name to start from.
     #[error("the repository has no local branch of that name")]
     BranchNotFound,
+    /// The branch to start from is in a partial clone that lacks some of
+    /// its files, and they are not fetched for it.
+    #[error(
+        "the branch's files are not all on this computer: fetch the branch in that repository, then try again"
+    )]
+    BranchNotFetched,
 }
 
 impl ServiceError {
@@ -113,6 +119,7 @@ impl ServiceError {
             Self::Store(_) => (S::INTERNAL_SERVER_ERROR, "store_error"),
             Self::InvalidBranch => (S::BAD_REQUEST, "invalid_branch"),
             Self::BranchNotFound => (S::CONFLICT, "branch_not_found"),
+            Self::BranchNotFetched => (S::CONFLICT, "branch_not_fetched"),
         }
     }
 }
@@ -654,9 +661,14 @@ impl AgentService {
     /// exactly so ([`git::local_branch_commit`]): a tag, a remote-tracking
     /// branch, a commit id or another spelling of a branch is never taken.
     /// The agent's branch is cut from the commit read then, so git never
-    /// reads the name again, and its checkout runs no hook and downloads
-    /// nothing through Git LFS ([`git::Checkout::Untrusted`]): the content
-    /// is someone else's. The local branch does not move and is checked out
+    /// reads the name again. The content is someone else's, so its checkout
+    /// ([`git::Checkout::Untrusted`]) runs no hook, from the hooks folder or
+    /// from configuration, starts no file-system monitor, runs no git
+    /// transport and downloads nothing through Git LFS. A partial clone
+    /// that lacks some of the branch's files is `BranchNotFetched`, and
+    /// nothing is left of the agent. What still runs on the content is the
+    /// repository's own filters (each given a file's content) and git's own
+    /// conversions. The local branch does not move and is checked out
     /// nowhere; the agent's branch and folder are named as every agent's,
     /// with nothing of `base`. What git prints when the worktree cannot be
     /// made can quote the content's paths: the answer is a fixed sentence,
@@ -686,6 +698,7 @@ impl AgentService {
         self.create_agent_at(repo_id, CreateAgentOptions::default(), Some(commit))
             .await
             .map_err(|e| match e {
+                ServiceError::Git(GitError::NotFetched) => ServiceError::BranchNotFetched,
                 ServiceError::Git(GitError::Command { stderr }) => {
                     // At most 256 characters: enough to tell a full disk
                     // from a filter that failed.

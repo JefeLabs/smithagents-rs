@@ -68,6 +68,11 @@ pub enum GitError {
     NotRepoRoot,
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    /// A checkout of a partial clone needed files that are not in the
+    /// repository, and was not allowed to fetch them
+    /// ([`Checkout::Untrusted`]).
+    #[error("the commit's files are not all in the repository, and none may be fetched")]
+    NotFetched,
 }
 
 /// `exit status <n>`, or `no exit status` for a process killed by a signal.
@@ -499,13 +504,27 @@ pub enum Checkout {
     /// As the repository's configuration says: its hooks run, and its
     /// filters, Git LFS's included.
     Configured,
-    /// For content someone else may have written: no hook runs (the hooks
-    /// folder is `/dev/null`, a device and never a folder, so no hook can
-    /// be in it), and Git LFS downloads nothing (`GIT_LFS_SKIP_SMUDGE=1`:
-    /// its files stay pointer files until someone runs `git lfs pull`).
-    /// The repository's other filters still run.
+    /// For content someone else may have written, nothing of the
+    /// repository's runs or reaches outside but its filters:
+    /// - No hook runs: the hooks folder is `/dev/null`, a device and never
+    ///   a folder, so no hook can be in it, and every hook defined in
+    ///   configuration is off ([`configured_hooks_off`]).
+    /// - No file-system monitor is started (`core.fsmonitor=false`).
+    /// - No git transport runs: a partial clone does not fetch the files it
+    ///   lacks (`GIT_NO_LAZY_FETCH=1`); the checkout fails instead
+    ///   ([`GitError::NotFetched`]).
+    /// - Git LFS downloads nothing (`GIT_LFS_SKIP_SMUDGE=1`): its files stay
+    ///   pointer files until someone runs `git lfs pull`.
+    ///
+    /// What still runs on the content: the filters the repository's
+    /// configuration defines and its `.gitattributes` choose (each is
+    /// given a file's content; Git LFS's passes pointers through), and
+    /// git's own conversions (line endings, `ident`, encodings).
     Untrusted,
 }
+
+/// What git says when a partial clone lacks an object it may not fetch.
+const LAZY_FETCH_DISABLED: &str = "lazy fetching disabled";
 
 impl Checkout {
     /// The git command `args` for a checkout of this kind.
@@ -513,13 +532,20 @@ impl Checkout {
         match self {
             Checkout::Configured => git_command(cwd, args),
             Checkout::Untrusted => {
-                let all: Vec<&str> = ["-c", "core.hooksPath=/dev/null"]
-                    .iter()
-                    .chain(args)
-                    .copied()
-                    .collect();
+                let hooks_off = configured_hooks_off();
+                let all: Vec<&str> = [
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "core.fsmonitor=false",
+                ]
+                .into_iter()
+                .chain(hooks_off.iter().map(String::as_str))
+                .chain(args.iter().copied())
+                .collect();
                 let mut cmd = git_command(cwd, &all);
-                cmd.env("GIT_LFS_SKIP_SMUDGE", "1");
+                cmd.env("GIT_LFS_SKIP_SMUDGE", "1")
+                    .env("GIT_NO_LAZY_FETCH", "1");
                 cmd
             }
         }
@@ -593,7 +619,15 @@ pub async fn create_worktree_with(
     if out.status.success() {
         return Ok(dir);
     }
-    Err(worktree_add_failure(stderr_of(&out), branch, &dir))
+    let stderr = stderr_of(&out);
+    if checkout == Checkout::Untrusted && stderr.contains(LAZY_FETCH_DISABLED) {
+        // git took the unfinished folder and its registration back itself;
+        // the branch it made first is taken back here, while it holds
+        // nothing `base` does not.
+        let _ = delete_branch_made_from(repo_root, branch, base).await;
+        return Err(GitError::NotFetched);
+    }
+    Err(worktree_add_failure(stderr, branch, &dir))
 }
 
 /// Whether `git worktree add` would refuse `dir`: a file, a link to nothing,
@@ -745,7 +779,9 @@ pub(crate) async fn bounded<T>(
 
 /// Configuration given ahead of the repository's own: no hook, file-system
 /// monitor or signing program runs, no background maintenance starts, and a
-/// sparse checkout of the user's does not narrow what is committed.
+/// sparse checkout of the user's does not narrow what is committed. The
+/// hooks folder is off here; hooks defined in configuration are off through
+/// [`configured_hooks_off`], which [`isolated_command`] adds.
 const ISOLATED_CONFIG: [&str; 14] = [
     "-c",
     "core.hooksPath=/dev/null",
@@ -793,7 +829,58 @@ const UNWANTED_ENV: [&str; 18] = [
 /// looking through the daemon's environment.
 const INHERITED_CONFIG_PREFIXES: [&[u8]; 2] = [b"GIT_CONFIG_KEY_", b"GIT_CONFIG_VALUE_"];
 
-/// [`git_command`] with [`ISOLATED_CONFIG`] and without [`UNWANTED_ENV`]; no
+/// Every hook event git documents, in the order of `githooks(5)` of git
+/// 2.56.1. A hook runs for one of these from the hooks folder
+/// (`core.hooksPath`) or from git's configuration (`hook.<name>.event` and
+/// `hook.<name>.command`, `git help hook`); [`configured_hooks_off`]
+/// switches the second kind off for each.
+const HOOK_EVENTS: [&str; 28] = [
+    "applypatch-msg",
+    "pre-applypatch",
+    "post-applypatch",
+    "pre-commit",
+    "pre-merge-commit",
+    "prepare-commit-msg",
+    "commit-msg",
+    "post-commit",
+    "pre-rebase",
+    "post-checkout",
+    "post-merge",
+    "pre-push",
+    "pre-receive",
+    "update",
+    "proc-receive",
+    "post-receive",
+    "post-update",
+    "reference-transaction",
+    "push-to-checkout",
+    "pre-auto-gc",
+    "post-rewrite",
+    "sendemail-validate",
+    "fsmonitor-watchman",
+    "p4-changelist",
+    "p4-prepare-changelist",
+    "p4-post-changelist",
+    "p4-pre-submit",
+    "post-index-change",
+];
+
+/// `-c hook.<event>.enabled=false` for every event of [`HOOK_EVENTS`]: git
+/// documents it as "no hooks fire for that event, regardless of any
+/// per-hook settings", so no hook defined in any configuration (the
+/// system's, the user's or the repository's) runs. The hooks folder is
+/// another setting (`core.hooksPath`), and both are needed. A git that runs
+/// no hook from configuration (2.50.1 as Apple ships it is one) takes these
+/// settings and does nothing with them.
+fn configured_hooks_off() -> Vec<String> {
+    HOOK_EVENTS
+        .iter()
+        .flat_map(|event| ["-c".to_owned(), format!("hook.{event}.enabled=false")])
+        .collect()
+}
+
+/// [`git_command`] with [`ISOLATED_CONFIG`] and [`configured_hooks_off`],
+/// and without [`UNWANTED_ENV`]; no
 /// editor (`GIT_EDITOR=:` is git's "start none"); paths are never patterns
 /// (`GIT_LITERAL_PATHSPECS`); no replacement or graft the user made
 /// (`git replace`) changes what a commit's history is
@@ -801,7 +888,13 @@ const INHERITED_CONFIG_PREFIXES: [&[u8]; 2] = [b"GIT_CONFIG_KEY_", b"GIT_CONFIG_
 /// program asks a person for a credential: an empty `GIT_ASKPASS` stops git
 /// looking for one, and Git Credential Manager is told not to open a window.
 fn isolated_command(cwd: &Path, args: &[&str]) -> Command {
-    let all: Vec<&str> = ISOLATED_CONFIG.iter().chain(args).copied().collect();
+    let hooks_off = configured_hooks_off();
+    let all: Vec<&str> = ISOLATED_CONFIG
+        .iter()
+        .copied()
+        .chain(hooks_off.iter().map(String::as_str))
+        .chain(args.iter().copied())
+        .collect();
     let mut cmd = git_command(cwd, &all);
     cmd.env("GIT_EDITOR", ":")
         .env("GIT_ASKPASS", "")
@@ -2244,6 +2337,12 @@ mod tests {
             let at = args.iter().position(|a| a == setting).expect(setting);
             assert_eq!(args[at - 1], "-c");
         }
+        // No hook defined in configuration either, for any event.
+        for event in HOOK_EVENTS {
+            let setting = format!("hook.{event}.enabled=false");
+            let at = args.iter().position(|a| *a == setting).expect(&setting);
+            assert_eq!(args[at - 1], "-c");
+        }
         assert_eq!(args.last().map(String::as_str), Some("commit"));
         let envs: std::collections::HashMap<_, _> = cmd.as_std().get_envs().collect();
         let val = |k: &str| envs.get(std::ffi::OsStr::new(k)).copied();
@@ -3206,6 +3305,118 @@ mod tests {
                     "{name}, packed: {packed}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn an_untrusted_checkout_runs_no_hook_monitor_or_fetch() {
+        let args = ["worktree", "add", "--", "dir", "commit"];
+        let cmd = Checkout::Untrusted.command(Path::new("."), &args);
+        let mut want: Vec<String> = [
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+        ]
+        .map(String::from)
+        .into();
+        for event in HOOK_EVENTS {
+            want.extend(["-c".to_owned(), format!("hook.{event}.enabled=false")]);
+        }
+        want.extend(args.map(String::from));
+        assert_eq!(args_of(&cmd), want);
+        let envs: std::collections::HashMap<_, _> = cmd.as_std().get_envs().collect();
+        let val = |k: &str| envs.get(std::ffi::OsStr::new(k)).copied();
+        let set = |v: &'static str| Some(Some(std::ffi::OsStr::new(v)));
+        assert_eq!(val("GIT_LFS_SKIP_SMUDGE"), set("1"));
+        assert_eq!(val("GIT_NO_LAZY_FETCH"), set("1"));
+        assert_eq!(val("GIT_TERMINAL_PROMPT"), set("0"));
+        // Every other checkout is the command it always was.
+        let envs_of = |cmd: &Command| -> Vec<(std::ffi::OsString, Option<std::ffi::OsString>)> {
+            cmd.as_std()
+                .get_envs()
+                .map(|(k, v)| (k.to_owned(), v.map(ToOwned::to_owned)))
+                .collect()
+        };
+        let configured = Checkout::Configured.command(Path::new("."), &args);
+        let plain = git_command(Path::new("."), &args);
+        assert_eq!(args_of(&configured), args.map(String::from));
+        assert_eq!(envs_of(&configured), envs_of(&plain));
+        // The list of githooks(5): each event once, the checkout's among them.
+        let events: std::collections::HashSet<&str> = HOOK_EVENTS.into_iter().collect();
+        assert_eq!(events.len(), HOOK_EVENTS.len());
+        for event in [
+            "post-checkout",
+            "reference-transaction",
+            "post-index-change",
+        ] {
+            assert!(events.contains(event), "{event}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_feedback_tools_commit_runs_no_hook_defined_in_configuration() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        init_repo(&repo, "main");
+        g(&repo, &["config", "user.name", "Test User"]);
+        g(&repo, &["config", "user.email", "test@example.invalid"]);
+        let dir = tmp.path().join("wt");
+        let tip = g(&repo, &["rev-parse", "main"]);
+        add_detached_worktree(&repo, &dir, &tip, "a test")
+            .await
+            .unwrap();
+        // Hooks defined in the repository's own configuration, each noting
+        // that it ran. `--no-verify` already keeps `pre-commit` and
+        // `commit-msg` from the tool's commit; the others it does not.
+        let events = [
+            "pre-commit",
+            "prepare-commit-msg",
+            "commit-msg",
+            "post-commit",
+            "reference-transaction",
+            "post-index-change",
+        ];
+        let ran = |event: &str| tmp.path().join(format!("{event}-ran"));
+        for event in events {
+            g(
+                &repo,
+                &["config", &format!("hook.note-{event}.event"), event],
+            );
+            g(
+                &repo,
+                &[
+                    "config",
+                    &format!("hook.note-{event}.command"),
+                    &format!("touch '{}'", ran(event).display()),
+                ],
+            );
+        }
+        std::fs::write(dir.join("f.txt"), "f\n").unwrap();
+        commit_paths(&dir, &["f.txt"], "m").await.unwrap();
+        let by_the_tool: Vec<&str> = events.into_iter().filter(|e| ran(e).exists()).collect();
+        assert!(by_the_tool.is_empty(), "{by_the_tool:?} ran");
+        // A commit made by hand there runs them, where this git runs hooks
+        // defined in configuration at all.
+        g(&dir, &["commit", "-q", "--allow-empty", "-m", "by hand"]);
+        if ran("post-commit").exists() {
+            for event in [
+                "pre-commit",
+                "prepare-commit-msg",
+                "commit-msg",
+                "post-commit",
+                "reference-transaction",
+            ] {
+                assert!(
+                    ran(event).exists(),
+                    "{event} did not run on a commit by hand"
+                );
+            }
+        } else {
+            eprintln!(
+                "this git runs no hook defined in configuration: the arguments that switch \
+                 them off are checked by isolated_commands_run_no_hook_monitor_signer_editor_or_askpass"
+            );
         }
     }
 }

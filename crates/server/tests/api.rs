@@ -3097,6 +3097,23 @@ async fn a_start_from_a_branch_runs_no_hook_and_downloads_nothing() {
     ] {
         common::git(&w.dir, args);
     }
+    // And hooks defined in the repository's own configuration (`git help
+    // hook`), which the hooks folder does not hold.
+    let configured = [
+        "post-checkout",
+        "reference-transaction",
+        "post-index-change",
+    ];
+    let configured_ran = |event: &str| fx.tmp.path().join(format!("{event}-configured-ran"));
+    for event in configured {
+        let command = format!("touch '{}'", configured_ran(event).display());
+        for args in [
+            &["config", &format!("hook.note-{event}.event"), event][..],
+            &["config", &format!("hook.note-{event}.command"), &command],
+        ] {
+            common::git(&w.dir, args);
+        }
+    }
 
     let (status, agent) = fx.agent_from(id.clone(), "from/stranger").await;
     assert_eq!(status, StatusCode::OK, "{agent}");
@@ -3107,6 +3124,12 @@ async fn a_start_from_a_branch_runs_no_hook_and_downloads_nothing() {
     );
     for hook in ["post-checkout", "reference-transaction"] {
         assert!(!ran(hook).exists(), "{hook} ran");
+    }
+    for event in configured {
+        assert!(
+            !configured_ran(event).exists(),
+            "the configured {event} ran"
+        );
     }
     assert_eq!(std::fs::read_to_string(&noted).unwrap(), "skip=1\n");
 
@@ -3121,6 +3144,22 @@ async fn a_start_from_a_branch_runs_no_hook_and_downloads_nothing() {
         .await;
     assert_eq!(status, StatusCode::OK, "{agent}");
     assert!(ran("post-checkout").exists());
+    if configured
+        .iter()
+        .any(|event| configured_ran(event).exists())
+    {
+        for event in configured {
+            assert!(
+                configured_ran(event).exists(),
+                "the configured {event} did not run"
+            );
+        }
+    } else {
+        eprintln!(
+            "this git runs no hook defined in configuration: the arguments that switch them \
+             off are checked by git::tests::an_untrusted_checkout_runs_no_hook_monitor_or_fetch"
+        );
+    }
     let inherited = std::env::var("GIT_LFS_SKIP_SMUDGE").unwrap_or_default();
     assert_eq!(
         std::fs::read_to_string(&noted).unwrap(),
@@ -3175,4 +3214,122 @@ async fn a_failed_checkout_says_why_in_one_bounded_line_of_the_log() {
         "{text}"
     );
     assert!(!text.contains(&"y".repeat(300)), "{text}");
+}
+
+#[tokio::test]
+async fn a_start_from_a_partial_clones_branch_fetches_nothing() {
+    let fx = default_fx().await;
+    let tmp = fx.tmp.path();
+    // The origin, a repository of the test's own. A clone that leaves the
+    // files' content behind needs it to allow filters
+    // (`uploadpack.allowFilter`), and a `file://` address: from a plain
+    // path git copies every object and ignores the filter.
+    let origin = tmp.join("origin");
+    common::init_repo(&origin);
+    for (branch, file) in [("main", "a.txt"), ("feat/files", "b.txt")] {
+        if branch != "main" {
+            common::git(&origin, &["checkout", "-q", "-b", branch]);
+        }
+        std::fs::write(origin.join(file), file).unwrap();
+        common::git(&origin, &["add", file]);
+        common::git(&origin, &["commit", "-q", "-m", file]);
+    }
+    common::git(&origin, &["checkout", "-q", "main"]);
+    common::git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+    let url = format!("file://{}", origin.display());
+    common::git(
+        tmp,
+        &[
+            "clone",
+            "-q",
+            "--filter=blob:none",
+            "--no-checkout",
+            &url,
+            "partial",
+        ],
+    );
+    let clone = tmp.join("partial");
+    common::git(&clone, &["branch", "-q", "feat/files", "origin/feat/files"]);
+    // Any fetch from the origin would start this instead of git's own
+    // `upload-pack`: it notes that it ran, and fails.
+    let fetched = tmp.join("origin-was-fetched-from");
+    let tripwire = tmp.join("upload-pack-tripwire");
+    executable(
+        &tripwire,
+        &format!("#!/bin/sh\necho ran >> '{}'\nexit 1\n", fetched.display()),
+    );
+    common::git(
+        &clone,
+        &[
+            "config",
+            "remote.origin.uploadpack",
+            tripwire.to_str().unwrap(),
+        ],
+    );
+    let (status, repo) = fx
+        .call(
+            Method::POST,
+            "/v1/repos",
+            Some(json!({ "path": clone, "source_control": "git" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{repo}");
+    let repo: Repo = serde_json::from_value(repo).unwrap();
+    // The branch's files that are not on this computer, read without
+    // fetching them.
+    let missing = || {
+        let out = std::process::Command::new("git")
+            .args([
+                "rev-list",
+                "--objects",
+                "--missing=print",
+                "refs/heads/feat/files",
+            ])
+            .current_dir(&clone)
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env_remove("GIT_DIR")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|line| line.starts_with('?'))
+            .count()
+    };
+    assert_eq!(missing(), 2);
+
+    let (status, body) = fx.agent_from(json!(repo.id), "feat/files").await;
+    assert_eq!(
+        (status, body),
+        (
+            StatusCode::CONFLICT,
+            json!({
+                "error": "branch_not_fetched",
+                "message": "the branch's files are not all on this computer: fetch the branch in that repository, then try again",
+            })
+        )
+    );
+    // Nothing was fetched, and nothing is left: no agent, no branch, no
+    // folder.
+    assert_eq!(missing(), 2);
+    assert!(!fetched.exists(), "the origin was fetched from");
+    let (_, agents) = fx.call(Method::GET, "/v1/agents", None).await;
+    assert_eq!(agents, json!([]));
+    assert_eq!(
+        git_out(
+            &clone,
+            &["for-each-ref", "--format=%(refname)", "refs/heads"]
+        ),
+        "refs/heads/feat/files\nrefs/heads/main"
+    );
+    let listed = git_out(&clone, &["worktree", "list", "--porcelain"]);
+    assert_eq!(listed.matches("worktree ").count(), 1, "{listed}");
+    let folders = Paths {
+        home: tmp.join("home"),
+    }
+    .repo_worktrees_dir(&repo);
+    let left = std::fs::read_dir(&folders)
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(left, 0, "{}", folders.display());
 }
