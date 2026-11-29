@@ -676,11 +676,11 @@ declaration changed). A field with no value is left out. A newer copy of the
 record, read by a table, shows at once; a record a refresh no longer lists
 keeps its last copy; the detail closes when its tool is no longer listed or
 its plugin is turned off. A record's texts are drawn whole up to 65,536
-characters together (a record the daemon accepts has at most 64 KiB of
-`fields`), its title up to 512 and its first 64 fields; past a bound, a
-text ends with `… (<n> more characters)`. `Other fields` is drawn up to
-65,536 characters and 16 levels deep, a container deeper still as `{…}` or
-`[…]`.
+characters and 2,000 lines together (a record the daemon accepts has at
+most 64 KiB of `fields`), its title up to 512 and its first 64 fields; past
+a bound, a text ends with `… (<n> more characters)`. `Other fields` is
+drawn up to 65,536 characters and 16 levels deep, a container deeper still
+as `{…}` or `[…]`.
 
 **What opens.** A table's cells open nothing. In the detail, the record's
 `url` and a `link` field's value are links only when they are an absolute

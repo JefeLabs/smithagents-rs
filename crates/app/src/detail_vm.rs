@@ -16,9 +16,9 @@
 //!   [`smithagents_core::text::hidden`]) becomes a space, as the rail's
 //!   cleaning makes them, so none can reorder or hide the app's words around
 //!   it. The texts of one record together are at most
-//!   [`MAX_DETAIL_TEXT_CHARS`] characters; a text past
-//!   what is left of that is cut, and the line `… (N more characters)`
-//!   follows it. The address is at most [`MAX_CELL_CHARS`], the most a link
+//!   [`MAX_DETAIL_TEXT_CHARS`] characters and [`MAX_DETAIL_LINES`] lines; a
+//!   text past what is left of either is cut, and the line `… (N more
+//!   characters)` follows it. The address is at most [`MAX_CELL_CHARS`], the most a link
 //!   that opens can be.
 //! - **Chips** are the table's: an enum's label, and at most
 //!   [`MAX_CHIPS`](crate::table_vm::MAX_CHIPS) tags and one that counts the
@@ -59,6 +59,9 @@ pub const MAX_DETAIL_FIELDS: usize = 64;
 /// together. The daemon holds a record's `fields` to 64 KiB of JSON, so the
 /// texts of a record it accepted are drawn whole.
 pub const MAX_DETAIL_TEXT_CHARS: usize = 65_536;
+/// The most lines of a record's texts a detail draws, all of them together:
+/// the pane lays out each line, and is not virtualized.
+pub const MAX_DETAIL_LINES: usize = 2_000;
 /// The most characters of "Other fields" drawn.
 pub const MAX_OTHER_CHARS: usize = 65_536;
 /// How deep "Other fields" writes a container out; one deeper is `{…}` or
@@ -152,7 +155,10 @@ pub fn record_detail(item: &ResourceItem, fields: &[FieldInfo], offset: FixedOff
         }
     }
     let values = item.fields.as_object();
-    let mut budget = MAX_DETAIL_TEXT_CHARS;
+    let mut budget = Budget {
+        chars: MAX_DETAIL_TEXT_CHARS,
+        lines: MAX_DETAIL_LINES,
+    };
     let mut shown = Vec::new();
     let mut not_shown: HashSet<&str> = HashSet::new();
     for field in order {
@@ -182,7 +188,10 @@ pub fn record_detail(item: &ResourceItem, fields: &[FieldInfo], offset: FixedOff
             }
         }
     }
-    let mut address_budget = MAX_CELL_CHARS;
+    let mut address_budget = Budget {
+        chars: MAX_CELL_CHARS,
+        lines: MAX_DETAIL_LINES,
+    };
     if let Some(text) = item
         .url
         .as_deref()
@@ -243,7 +252,7 @@ fn field_value(
     column: &ColumnVm,
     fields: &[FieldInfo],
     offset: FixedOffset,
-    budget: &mut usize,
+    budget: &mut Budget,
 ) -> Fit {
     // The time `cell` counts an age to; no value drawn here is an age.
     let now = item.synced_at;
@@ -295,10 +304,17 @@ fn own_field(key: &str, label: &str, text: String) -> DetailFieldVm {
     }
 }
 
+/// What is left of what a detail's texts may draw.
+struct Budget {
+    chars: usize,
+    lines: usize,
+}
+
 /// `text` as the detail shows a value (the module's cleaning), trimmed, and
-/// cut to what is left of `budget`, which it takes from; `None` when nothing
-/// of it is left to show.
-fn shown_lines(text: &str, budget: &mut usize) -> Option<String> {
+/// cut where what is left of `budget`'s characters or its lines ends,
+/// whichever ends first; it takes what it keeps from `budget`, and all of
+/// it once cut. `None` when nothing of it is left to show.
+fn shown_lines(text: &str, budget: &mut Budget) -> Option<String> {
     let mut cleaned = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -316,15 +332,31 @@ fn shown_lines(text: &str, budget: &mut usize) -> Option<String> {
     if cleaned.is_empty() {
         return None;
     }
-    let total = cleaned.chars().count();
-    if total <= *budget {
-        *budget -= total;
-        return Some(cleaned.to_owned());
+    // Each character kept takes one from the characters, and each line
+    // break kept one more line than the one the text starts on.
+    let mut kept = String::new();
+    let (mut kept_chars, mut lines) = (0usize, 1usize);
+    let mut whole = budget.lines > 0;
+    if whole {
+        for c in cleaned.chars() {
+            if kept_chars == budget.chars || (c == '\n' && lines == budget.lines) {
+                whole = false;
+                break;
+            }
+            lines += usize::from(c == '\n');
+            kept_chars += 1;
+            kept.push(c);
+        }
     }
-    let kept: String = cleaned.chars().take(*budget).collect();
+    if whole {
+        budget.chars -= kept_chars;
+        budget.lines -= lines;
+        return Some(kept);
+    }
+    let total = cleaned.chars().count();
     let kept = kept.trim_end();
     let note = more_text(total - kept.chars().count());
-    *budget = 0;
+    *budget = Budget { chars: 0, lines: 0 };
     Some(if kept.is_empty() {
         note
     } else {

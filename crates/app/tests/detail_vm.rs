@@ -14,7 +14,7 @@ use common::tools::{github_status, item};
 use serde_json::{json, Map, Value};
 use smithagents_app::detail_vm::{
     detail_link, more_text, record_detail, DetailFieldVm, DetailValue, DetailVm, MAX_DETAIL_FIELDS,
-    MAX_DETAIL_TEXT_CHARS, MAX_OTHER_CHARS, MAX_OTHER_DEPTH, MAX_TITLE_CHARS,
+    MAX_DETAIL_LINES, MAX_DETAIL_TEXT_CHARS, MAX_OTHER_CHARS, MAX_OTHER_DEPTH, MAX_TITLE_CHARS,
 };
 use smithagents_app::intent_vm::created_text;
 use smithagents_app::table_vm::{MAX_CELL_CHARS, MAX_CHIPS};
@@ -322,6 +322,44 @@ fn the_texts_of_one_record_share_one_bound() {
     );
     // Nothing is left for the third: it says so.
     assert_eq!(text(&field(&d, "c").value), more_text(10));
+}
+
+#[test]
+fn the_texts_of_one_record_share_a_bound_on_their_lines_too() {
+    assert_eq!(MAX_DETAIL_LINES, 2_000);
+    let fields = vec![declared("a", "A", "text"), declared("b", "B", "text")];
+    // 65,536 line breaks, far under the characters' bound once cut: the
+    // lines end first.
+    let body = "x\n".repeat(65_536);
+    let it = item("x", "Tall", json!({ "a": body, "b": "after" }));
+    let d = record_detail(&it, &fields, utc());
+    let a = text(&field(&d, "a").value);
+    let (kept, note) = a.rsplit_once('\n').unwrap();
+    assert_eq!(kept.lines().count(), MAX_DETAIL_LINES);
+    assert!(kept.lines().all(|line| line == "x"));
+    // The note counts the characters not shown, as for the characters'
+    // bound.
+    let left = body.trim_end().chars().count() - kept.chars().count();
+    assert_eq!(note, more_text(left));
+    // Nothing is left for the next text: it says so.
+    assert_eq!(text(&field(&d, "b").value), more_text(5));
+
+    // Two texts of 1,000 lines each fit; a third line more does not.
+    let thousand = vec!["y"; 1_000].join("\n");
+    let fields3 = vec![
+        declared("a", "A", "text"),
+        declared("b", "B", "text"),
+        declared("c", "C", "text"),
+    ];
+    let it = item(
+        "x",
+        "Even",
+        json!({ "a": thousand, "b": thousand, "c": "z" }),
+    );
+    let d = record_detail(&it, &fields3, utc());
+    assert_eq!(text(&field(&d, "a").value), thousand);
+    assert_eq!(text(&field(&d, "b").value), thousand);
+    assert_eq!(text(&field(&d, "c").value), more_text(1));
 }
 
 #[test]
