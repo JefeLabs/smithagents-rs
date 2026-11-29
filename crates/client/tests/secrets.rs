@@ -1,6 +1,8 @@
 //! Secrets through the client, against the real `smithagentsd`: the four
-//! calls on the installed wasm fixture's `token`, and the process-level proof
-//! that no secret's value reaches the daemon's log, an answer or an event.
+//! calls on the installed wasm fixture's `token`, the process-level proof
+//! that no secret's value reaches the daemon's log, an answer or an event,
+//! and that a check alone brings back a plugin held for a missing secret
+//! (which needs the daemon to connect its secrets service to its manager).
 //!
 //! Every program the daemon runs here is a script the test wrote. A check is
 //! only ever asked for the fixture, never of everything (`{}`): a built-in
@@ -739,7 +741,9 @@ async fn no_value_reaches_the_daemon_s_log_an_answer_or_an_event() {
         .await;
 
     // Fixed by hand, the file is used at once, and the app's edit keeps the
-    // owner's comment. A run that has the value goes on.
+    // owner's comment. The plugin, held since the file's sentence, comes
+    // back at a check alone: the daemon has connected its secrets service
+    // to its plugin manager, or a check would renew nothing.
     d.write_file(&format!("{HEADER}\n\n# The owner's note.\n"));
     let status = client
         .set_plugin_secret(FIXTURE, "token", &env("A1_CLIENT_LEAK_VAR"))
@@ -756,8 +760,12 @@ async fn no_value_reaches_the_daemon_s_log_an_answer_or_an_event() {
             "{HEADER}\n\n# The owner's note.\n\n[fixture-wasm]\ntoken = {{ env = \"A1_CLIENT_LEAK_VAR\" }}\n"
         )
     );
-    client.sync_plugin_resource(FIXTURE, "items").await.unwrap();
-    d.plugin_until("six items", |s| {
+    let o = d.check().await;
+    assert_eq!(
+        (token(&o).state, token(&o).message.as_deref()),
+        (SecretState::Ok, None)
+    );
+    d.plugin_until("six items after a check", |s| {
         s.state == PluginState::Ready && s.resources[0].item_count == 6
     })
     .await;
