@@ -858,8 +858,9 @@ fn an_ssh_entry_keeps_the_keys_this_version_does_not_know() {
 }
 
 #[test]
-fn an_ssh_entry_that_does_not_validate_makes_the_list_unreadable() {
+fn an_ssh_entry_this_version_cannot_read_is_kept_as_read_and_never_opened() {
     let local = json!({"id": "local", "name": "Local", "runtime": {"kind": "local"}});
+    let studio = json!({"id": B, "name": "Studio", "runtime": {"kind": "local"}});
     let with = |key: &str, value: Value| {
         let mut runtime = ssh_runtime_json();
         runtime.as_object_mut().unwrap().insert(key.into(), value);
@@ -870,7 +871,9 @@ fn an_ssh_entry_that_does_not_validate_makes_the_list_unreadable() {
         runtime.as_object_mut().unwrap().remove(key);
         runtime
     };
-    let entry = |runtime: Value| json!({"id": A, "name": "build box", "runtime": runtime});
+    // An extra key first, so the order of an entry's keys is seen kept.
+    let entry =
+        |runtime: Value| json!({"pinned": 1, "id": A, "name": "build box", "runtime": runtime});
     let mut bad: Vec<Value> = [
         ("destination", json!("-oProxyCommand=x")),
         ("destination", json!("dev@build example")),
@@ -903,11 +906,76 @@ fn an_ssh_entry_that_does_not_validate_makes_the_list_unreadable() {
         bad.push(entry(without(key)));
     }
     bad.push(json!({"id": A, "name": "  ", "runtime": ssh_runtime_json()}));
-    bad.push(json!({"id": "local", "name": "Local", "runtime": ssh_runtime_json()}));
     for entry in bad {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
-        // The ssh entry first when it is `local`'s own.
+        let file = json!({"version": 1, "last_opened": A,
+            "workspaces": [local, entry, studio]});
+        write_file(home, &file);
+        let mut store = WorkspacesStore::new(home);
+        let loaded = store.load();
+
+        // Not set aside: the other Workspaces are there as before.
+        assert_eq!(loaded.notice, None, "{entry}");
+        assert!(!home.join(SET_ASIDE_FILE).exists(), "{entry}");
+        let mut list = loaded.list;
+        assert_eq!(
+            names(&list),
+            ["Local", entry["name"].as_str().unwrap(), "Studio"]
+        );
+        assert!(list.workspace(&id(B)).is_some(), "Studio opens");
+        // Kept, and never opened or edited.
+        assert!(
+            matches!(&list.entries()[1], Entry::Unreadable { id: kept, name, .. }
+                if *kept == id(A) && name == entry["name"].as_str().unwrap()),
+            "{entry}: {:?}",
+            list.entries()[1]
+        );
+        assert_eq!(list.workspace(&id(A)), None, "{entry}");
+        assert_eq!(list.at_launch(), &Workspace::local(), "{entry}");
+        assert!(!list.update(&id(A), "x".into(), Runtime::Local));
+        assert!(!list.update(
+            &id(A),
+            "x".into(),
+            Runtime::Ssh(SshRuntime::new(build_example()))
+        ));
+        list.set_last_opened(&id(A));
+
+        // Written back as read, value for value and its keys in order, with
+        // the list's other changes.
+        list.add_local("New".into());
+        list.set_last_opened(&id(B));
+        store.save(&list).unwrap();
+        let written = read_json(&store.path());
+        assert_eq!(written["workspaces"][1], entry);
+        assert_eq!(keys(&written["workspaces"][1]), keys(&entry));
+        assert_eq!(
+            keys(&written["workspaces"][1]["runtime"]),
+            keys(&entry["runtime"])
+        );
+        assert_eq!(written["last_opened"], B);
+        assert_eq!(
+            names(&store.load().list),
+            ["Local", "build box", "Studio", "New"].map(|name| if name == "build box" {
+                entry["name"].as_str().unwrap()
+            } else {
+                name
+            })
+        );
+        // Removed like any other.
+        assert!(list.remove(&id(A)));
+        assert_eq!(names(&list), ["Local", "Studio", "New"]);
+    }
+
+    // What is still set aside: one that runs here but says ssh, and one
+    // without a name in text.
+    for entry in [
+        json!({"id": "local", "name": "Local", "runtime": ssh_runtime_json()}),
+        json!({"id": A, "name": 7, "runtime": with("port", json!(0))}),
+        json!({"id": A, "runtime": with("port", json!(0))}),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
         let workspaces = if entry["id"] == "local" {
             json!([entry])
         } else {
@@ -993,7 +1061,10 @@ fn an_ssh_workspace_gets_a_remote_link_and_keeps_its_app_files_here() {
         data_path: DataPathChoice::PortForward,
         ..ssh
     };
-    assert_eq!(forward.remote_config(Path::new("ssh")).https, None);
+    assert_eq!(
+        forward.remote_config(Path::new("/path/to/fake-ssh")).https,
+        None
+    );
 
     // Its app files are on this computer, in its folder.
     assert_eq!(

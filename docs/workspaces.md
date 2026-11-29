@@ -22,6 +22,7 @@ Under the heading "Workspaces" and the sentence "A Workspace groups repositories
 | Another Workspace | **Edit…** and **Remove…** |
 | The open Workspace | both disabled, under "Open another Workspace first." |
 | "Needs a newer SmithAgents" | **Remove…** only, and no **Open**: a newer SmithAgents wrote an entry of a kind this version does not know. It is kept in the list as it is, never opened and never edited. |
+| "This version of SmithAgents cannot read this Workspace." | **Remove…** only, and no **Open**: a Workspace on another machine with a value this version refuses (a newer SmithAgents may have written it, or a hand edit), or a blank name. It is kept in the list as it is, never opened, never edited and never handed to `ssh`. |
 
 **Edit…** opens a form with the Workspace's name, where it runs as a line (a Workspace never moves between this computer and another machine), and, for one on another machine, its SSH fields filled in ([below](#a-workspace-on-another-machine)); **Save** stores them, **Cancel** or Escape closes the form and keeps what was there. The open Workspace cannot be edited, so Local can be renamed once there is another Workspace to open.
 
@@ -58,11 +59,11 @@ What a field refuses, under it; nothing is created or saved while one shows:
 - The listen address: "Enter an IP address, such as 0.0.0.0."
 - The address this computer connects to: "Enter a host name or an IP address."
 
-With "Always an SSH port-forward" the HTTPS port and the Advanced fields are hidden and not checked; the list keeps the values they started with.
+With "Always an SSH port-forward" the HTTPS port and the Advanced fields are hidden and not checked. A value typed in one of them before choosing the port-forward is saved when the field would take it; one it would refuse is dropped without a word, and the value saved before (for a new Workspace, the default) is kept.
 
-**What is kept.** The list keeps the destination, the SSH port, the folder and the connection's choices: never a token, a certificate fingerprint, a password or a key. The daemon's token and its certificate's fingerprint are read over SSH each time the app connects. **Remove…** says "The daemon and everything in \<folder\> on \<destination\> stay as they are.": nothing on that machine is touched, and the Workspace's folder on this computer stays, as for any Workspace.
+**What is kept.** The list keeps the destination, the SSH port, the folder and the connection's choices: never a token, a certificate fingerprint, a password or a key. The daemon's token and its certificate's fingerprint are read over SSH each time the app connects. **Remove…** says "The daemon and everything in \<folder\> on \<destination\> stay as they are. The daemon keeps running there until you stop it.": nothing on that machine is touched, and the Workspace's folder on this computer stays, as for any Workspace.
 
-**Opening it** checks that machine over SSH, starts its daemon there when none runs, and connects: over HTTPS to the daemon's own port, checking that its certificate is the one read over SSH, or through an SSH port-forward when that port cannot be reached or "Always an SSH port-forward" was chosen. The banner says "Connecting to \<name\>…" meanwhile. What fails is said in the banner: a failure that needs you (no `ssh` on this computer, no SmithAgents daemon on that machine, a daemon of another version, a port already in use) stops trying until you open the Workspace again; an SSH failure, a time-out or a daemon that does not answer is tried again, waiting longer each time, up to 30 seconds.
+**Opening it** checks that machine over SSH, starts its daemon there when none runs, and connects: over HTTPS to the daemon's own port, checking that its certificate is the one read over SSH, or through an SSH port-forward when that port cannot be reached or "Always an SSH port-forward" was chosen. The banner says "Connecting to \<name\>…" meanwhile. What fails is said in the banner: a failure that needs you (no `ssh` on this computer, no SmithAgents daemon on that machine, a daemon of another version, a port already in use) stops trying until you open the Workspace again; an SSH failure, a time-out or a daemon that does not answer is tried again, waiting longer each time, up to 30 seconds. Opening the open Workspace does nothing, so to try again, open another Workspace, then this one. The same goes for "Choose another HTTPS port for this Workspace.": **Edit…** is refused on the open Workspace, so open another one, edit this one's **HTTPS port**, then open it again.
 
 ## What a new Workspace starts without
 
@@ -84,6 +85,8 @@ Opening another Workspace closes the shell of the one you leave: its layout is s
 
 **A switch or a quit does not stop a daemon.** It keeps running, and keeps working through its queue, until it has been idle for ten minutes: no app connected to it, no agent working, no Feedback submission running and no intent waiting for a limit to end. Then it stops by itself. Opening its Workspace again before then connects to it as it is. So the daemons of two Workspaces can work at the same time, and a Workspace you switched away from goes on with the intents it had queued.
 
+**A daemon on another machine never stops by itself.** The app starts it so that it does not stop when idle: it keeps running after a switch, a quit or a **Remove…**, until you stop it or that machine restarts. With HTTPS chosen it keeps listening on its port there (7443 on `0.0.0.0` unless you chose others) all that time; it answers nothing without its Workspace's token.
+
 To stop a daemon by hand, send it SIGTERM. It writes its process id to `<home>/run/daemon.json`:
 
 ```sh
@@ -93,11 +96,19 @@ kill "$(jq -r .pid "$home/run/daemon.json")"
 
 It then stops as it does when idle: it stops answering, lets a pass of the queue in progress end, stops its plugins and removes `run/daemon.json`. No `run/daemon.json` means it is not running. Stop it only while none of its agents is working, unless you mean to cut that work off. The open Workspace's daemon is started again by the app, which reconnects to it.
 
+A daemon on another machine is stopped the same way, there: its process id is in `run/daemon.json` of the Workspace's folder on that machine. Log in with `ssh`, then run, in `sh` or `bash` (start `sh` first if your login shell is another; `jq` may not be there, so `sed` reads the id):
+
+```sh
+ssh dev@build.example
+# then, on that machine; the folder is ~/.smithagents unless you chose another
+kill "$(sed -n 's/.*"pid":\([0-9]*\).*/\1/p' ~/.smithagents/run/daemon.json)"
+```
+
 ## Removing a Workspace
 
-**Remove…** asks first: "Remove \<name\> from this app?", "Its folder, /path/to/folder, stays on disk with its intents and chats. Work it has queued keeps running until it is done." (for a Workspace on another machine, "The daemon and everything in \<folder\> on \<destination\> stay as they are."). **Cancel** is the default; Enter and Escape cancel.
+**Remove…** asks first: "Remove \<name\> from this app?", "Its folder, /path/to/folder, stays on disk with its intents and chats. Work it has queued keeps running until it is done." (for a Workspace on another machine, "The daemon and everything in \<folder\> on \<destination\> stay as they are. The daemon keeps running there until you stop it."). **Cancel** is the default; Enter and Escape cancel.
 
-**Removing deletes nothing.** It takes the Workspace out of the list only: its folder, its daemon home, database, worktrees and app files stay as they are. Its daemon, if it is running, is not stopped: it works through what it has queued, unseen, and stops once idle ([switching and quitting](#switching-and-quitting) says how to stop it sooner). The app has no way to add a folder back; you can, by hand.
+**Removing deletes nothing.** It takes the Workspace out of the list only: its folder, its daemon home, database, worktrees and app files stay as they are. Its daemon, if it is running, is not stopped: it works through what it has queued, unseen, and stops once idle ([switching and quitting](#switching-and-quitting) says how to stop it sooner). A daemon on another machine never stops by itself, and with HTTPS chosen it keeps listening on its port: stop it by hand, as that section says. The app has no way to add a folder back; you can, by hand.
 
 **To bring a Workspace back**, quit SmithAgents (the app writes the whole list at every switch, and would write over your change), then add an entry to the `workspaces` list of `~/.smithagents/app-workspaces.json`, with the folder's name as its id:
 
@@ -151,6 +162,7 @@ A daemon home holds the daemon's database (`smithagents.db`), its agents' worktr
 
 - `local` is always in the list, first when the file lacks it, named "Local".
 - A runtime is `local` or `ssh`. An `ssh` runtime has the form's fields: `destination`, `port` (`null`: SSH decides), `home` (the folder on that machine), `data_path` (`auto`: HTTPS, else the port-forward; `port_forward`: always the port-forward), `https_port`, `https_listen` and `https_address` (`null`: the host `ssh` reaches). `port` and `https_address` may be left out. An older SmithAgents, which knows only `local`, lists such an entry as "Needs a newer SmithAgents" and keeps it as it is.
+- An `ssh` entry with a value this version refuses (a value the form would refuse, a missing key, a third word for `data_path`), or with a blank name, is not set aside with the file: it is listed as "This version of SmithAgents cannot read this Workspace.", kept and written back as it is, and never opened. The app's log names it by its place in the list, its id and the key, never by a value.
 - Every other id is a UUID in lower case with hyphens; it is the name of the Workspace's folder.
 - `last_opened` is the Workspace opened at launch: when it names no Workspace this version opens, Local opens.
 - Nothing in the file is a secret: no token, fingerprint, password or key.
@@ -158,7 +170,7 @@ A daemon home holds the daemon's database (`smithagents.db`), its agents' worktr
 
 ## When the list cannot be read
 
-**A file the app reads and cannot understand is set aside.** That is a file that is not JSON or not an object; one whose `version` is not 1; one with no `workspaces` list; an entry with no id, or an id that is neither `local` nor a UUID in lower case, or the id of an earlier entry; an entry that is not an object; an entry with no `runtime.kind`; `local` of another kind; an entry without a name in text (one of a newer kind too), or an entry of kind `local` or `ssh` whose name is blank; an `ssh` entry with a value the form would refuse, or without one of its other keys; or a `last_opened` that is neither an id nor `null`. The app renames the file to `app-workspaces.json.unreadable`, beside it, starts with Local alone, and says "The list of Workspaces could not be read. It was set aside as app-workspaces.json.unreadable." in the status bar and, for as long as it runs, on the start page. Nothing else is touched: every Workspace's folder, daemon and data is still there. At the next launch nothing more is said, since there is no unreadable file any more.
+**A file the app reads and cannot understand is set aside.** That is a file that is not JSON or not an object; one whose `version` is not 1; one with no `workspaces` list; an entry with no id, or an id that is neither `local` nor a UUID in lower case, or the id of an earlier entry; an entry that is not an object; an entry with no `runtime.kind`; `local` of another kind; an entry without a name in text (one of a newer kind or of kind `ssh` too), or an entry of kind `local` whose name is blank; or a `last_opened` that is neither an id nor `null`. The app renames the file to `app-workspaces.json.unreadable`, beside it, starts with Local alone, and says "The list of Workspaces could not be read. It was set aside as app-workspaces.json.unreadable." in the status bar and, for as long as it runs, on the start page. Nothing else is touched: every Workspace's folder, daemon and data is still there. At the next launch nothing more is said, since there is no unreadable file any more.
 
 To recover, quit SmithAgents and repair `app-workspaces.json.unreadable`: run from a terminal, the app's log says why it could not be read, naming the entry by its place in the list and its id. Then rename it back to `app-workspaces.json`, or, if the app has written a new list since (it does at the first switch or create), copy the entries you want into that one. A Workspace left out can be brought back as [above](#removing-a-workspace).
 

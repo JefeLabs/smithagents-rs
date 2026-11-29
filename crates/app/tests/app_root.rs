@@ -82,6 +82,7 @@ use smithagents_app::workspace_vm::{
     ADDRESS_INVALID, DESTINATION_HELP, DESTINATION_INVALID, DESTINATION_REQUIRED, EDIT_LABEL,
     FORWARD_CHOICE, FORWARD_HELP, HOME_CHARACTERS_INVALID, HOME_HELP, HOME_INVALID, HTTPS_CHOICE,
     HTTPS_HELP, LISTEN_INVALID, OPEN_ANOTHER_FIRST, PAGE_INTRO, PORT_INVALID, REMOVE_LABEL,
+    UNREADABLE_TEXT,
 };
 use smithagents_app::workspaces::{
     workspace_folder, Runtime, SshRuntime, Workspace, WorkspaceId, LIST_READ_ONLY_TEXT,
@@ -4382,7 +4383,8 @@ fn editing_an_ssh_workspace_keeps_its_runtime(cx: &mut TestAppContext) {
     ask_to_remove(cx, window, &far());
     assert_eq!(
         label(cx, window, REMOVE_DESCRIPTION_ID),
-        "The daemon and everything in ~/.smithagents on dev@build.example stay as they are."
+        "The daemon and everything in ~/.smithagents on dev@build.example stay as they are. \
+         The daemon keeps running there until you stop it."
     );
 }
 
@@ -4536,4 +4538,284 @@ fn reopening_a_stopped_workspace_drops_its_old_link_first(cx: &mut TestAppContex
     }
     let list = fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap();
     assert!(!list.contains(token.expose()));
+}
+
+#[gpui_kit::test]
+fn ssh_entries_this_version_cannot_read_are_kept_and_never_reach_ssh(cx: &mut TestAppContext) {
+    // Local, a good Workspace on the fake remote (no daemon there: its link
+    // checks, then stops), and eight SSH entries this version cannot read,
+    // each marked with "bad" where a leak to ssh would show it.
+    allow_link_threads(cx);
+    let fake = FakeRemote::without_daemon();
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let mut runtime = far_runtime();
+    runtime["port"] = Value::Null;
+    runtime["data_path"] = json!("port_forward");
+    runtime["https_address"] = Value::Null;
+    write_list_with_far(&home, runtime.clone(), Value::Null);
+    let variant = |destination: Value, key: &str, value: Value| {
+        let mut bad = runtime.clone();
+        bad["destination"] = destination;
+        if !key.is_empty() {
+            bad[key] = value;
+        }
+        bad
+    };
+    let mut missing = variant(Value::Null, "home", json!("~/bad-missing"));
+    missing.as_object_mut().unwrap().remove("destination");
+    let bad_runtimes = [
+        variant(json!("dev@bad-port-zero.example"), "port", json!(0)),
+        variant(json!("dev@bad-port-big.example"), "port", json!(70000)),
+        variant(json!("dev@bad-port-text.example"), "port", json!("22")),
+        variant(json!("-oProxyCommand=bad"), "", Value::Null),
+        variant(json!("dev@bad example"), "", Value::Null),
+        variant(json!("dev@bad-home.example"), "home", json!("~/bad's")),
+        variant(
+            json!("dev@bad-path.example"),
+            "data_path",
+            json!("sometimes"),
+        ),
+        missing,
+    ];
+    let bad: Vec<(WorkspaceId, Value)> = bad_runtimes
+        .into_iter()
+        .enumerate()
+        .map(|(n, runtime)| {
+            let id = WorkspaceId::random();
+            let entry = json!({"id": id.as_str(), "name": format!("bad {n}"), "runtime": runtime});
+            (id, entry)
+        })
+        .collect();
+    let mut list = read_json(&home.join(WORKSPACES_FILE));
+    list["workspaces"]
+        .as_array_mut()
+        .unwrap()
+        .extend(bad.iter().map(|(_, entry)| entry.clone()));
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+
+    let app = AppConfig {
+        app_home: home.clone(),
+        daemon_bin: home.join("bin").join("smithagentsd"),
+        version: smithagents_core::VERSION.to_owned(),
+        ssh_program: fake.ssh().program().to_owned(),
+    };
+    let (mut offline, _) = offline_shells(&home, |_| vec![]);
+    let shells: ShellFactory = Box::new(
+        move |workspace: &Workspace, folder: &Path| match &workspace.runtime {
+            Runtime::Local => offline(workspace, folder),
+            Runtime::Ssh(_) => ShellOptions {
+                system_appearance: Some(FakeAppearance::new(Appearance::Dark)),
+                ..shell_options(&app, workspace, folder)
+            },
+        },
+    );
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+    );
+    frame(cx, window);
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    assert_eq!(
+        root.read_with(cx, |root, _| root.list().entries().len()),
+        11
+    );
+
+    // Each is listed with its line, and has no way to open it.
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    for (n, (id, _)) in bad.iter().enumerate() {
+        assert_eq!(
+            row_texts(cx, window, id),
+            [format!("bad {n}"), UNREADABLE_TEXT.to_owned()]
+        );
+    }
+    assert_eq!(
+        row_texts(cx, window, &far()),
+        ["build box", "dev@build.example", "Open"]
+    );
+    press(cx, window, "escape");
+
+    // The good ones open; a bad one never does, nor is it edited.
+    open_workspace(cx, window, &root, &far());
+    assert_eq!(open_id(cx, &root), far());
+    let state = shell_state(cx, &root);
+    let deadline = Instant::now() + READY_PATIENCE;
+    while !state.read_with(cx, |state, _| {
+        matches!(
+            state.link().expect("a link").last_failure(),
+            Some(LinkFailure::Stopped { .. })
+        )
+    }) {
+        assert!(Instant::now() < deadline, "the good link never checked");
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    for (id, _) in &bad {
+        open_workspace(cx, window, &root, id);
+        assert_eq!(open_id(cx, &root), far(), "a bad entry is never opened");
+        let edited = root.update(cx, |root, cx| {
+            root.edit_workspace(
+                id,
+                "x".into(),
+                Runtime::Ssh(SshRuntime::new(build_example())),
+                cx,
+            )
+        });
+        assert!(edited.is_err(), "{edited:?}");
+    }
+    open_workspace(cx, window, &root, &WorkspaceId::local());
+    let created = cx
+        .update_window(window.into(), |_, window, cx| {
+            root.update(cx, |root, cx| {
+                root.create_workspace("New".into(), Runtime::Local, window, cx)
+            })
+        })
+        .unwrap()
+        .expect("created");
+
+    // Every bad entry is still in the file, as it was, after the switches
+    // and the create.
+    let json = read_json(&home.join(WORKSPACES_FILE));
+    let written = json["workspaces"].as_array().unwrap();
+    assert_eq!(written.len(), 12);
+    for (id, entry) in &bad {
+        let kept = written
+            .iter()
+            .find(|written| written["id"] == id.as_str())
+            .expect("the bad entry is kept");
+        assert_eq!(kept, entry);
+        let keys =
+            |value: &Value| -> Vec<String> { value.as_object().unwrap().keys().cloned().collect() };
+        assert_eq!(keys(kept), keys(entry));
+        assert_eq!(keys(&kept["runtime"]), keys(&entry["runtime"]));
+    }
+    assert_eq!(json["last_opened"], created.as_str());
+
+    // ssh was run for the good one, and never with anything of a bad one.
+    let calls = fake.ssh().calls();
+    assert!(!calls.is_empty(), "the good Workspace was checked");
+    for call in &calls {
+        assert!(
+            call.iter().any(|argument| argument == "dev@build.example"),
+            "{call:?}"
+        );
+        assert!(
+            !call.iter().any(|argument| argument.contains("bad")),
+            "{call:?}"
+        );
+    }
+}
+
+/// The element `id` on a fresh frame: whether it has the focus, and whether
+/// it is drawn wholly inside the page's visible part.
+fn focused_and_shown(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: &'static str,
+) -> (bool, bool) {
+    let mut seen = (false, false);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let Some(element) = window.try_find(id) else {
+            return;
+        };
+        let page = window.find(PAGE_ID).bounds();
+        let bounds = element.bounds();
+        let inside = bounds.top() >= page.top() && bounds.bottom() <= page.bottom();
+        seen = (element.focused() == Some(true), inside);
+    })
+    .unwrap();
+    seen
+}
+
+#[gpui_kit::test]
+fn at_the_apps_window_size_the_page_shows_the_focused_field_and_the_first_refusal(
+    cx: &mut TestAppContext,
+) {
+    // 1200x760, the app's own size: the New form with its SSH fields is
+    // taller than the page.
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let (shells, _, _) = offline_shells_asked(&home, |_| vec![]);
+    let (tab_host, _, _) = recording_engine();
+    let (window, _root) = open_root_sized(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+        (1200., 760.),
+    );
+    frame(cx, window);
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    click(cx, window, NEW_WORKSPACE_ID);
+    click(cx, window, WHERE_SSH_ID);
+    assert!(
+        !focused_and_shown(cx, window, CREATE_ID).1,
+        "Create Workspace starts below the page's visible part"
+    );
+
+    // From the name to Create Workspace by Tab: each stop is drawn in view.
+    fill(cx, window, NAME_INPUT_ID, "build box");
+    let stops = [
+        WHERE_LOCAL_ID,
+        WHERE_SSH_ID,
+        DESTINATION_INPUT_ID,
+        SSH_PORT_INPUT_ID,
+        HOME_INPUT_ID,
+        CONNECTION_HTTPS_ID,
+        HTTPS_PORT_INPUT_ID,
+        CONNECTION_FORWARD_ID,
+        LISTEN_INPUT_ID,
+        ADDRESS_INPUT_ID,
+        CANCEL_FORM_ID,
+        CREATE_ID,
+    ];
+    for id in stops {
+        press(cx, window, "tab");
+        assert_eq!(
+            focused_and_shown(cx, window, id),
+            (true, true),
+            "{id}: focused, and in view"
+        );
+        match id {
+            DESTINATION_INPUT_ID => type_text(cx, window, "dev@build.example"),
+            ADDRESS_INPUT_ID => type_text(cx, window, "-x"),
+            _ => {}
+        }
+    }
+
+    // Back up to the name by Shift-Tab, each stop in view again.
+    for id in stops.iter().rev().skip(1).copied().chain([NAME_INPUT_ID]) {
+        press(cx, window, "shift-tab");
+        assert_eq!(
+            focused_and_shown(cx, window, id),
+            (true, true),
+            "{id}: focused, and in view"
+        );
+    }
+    assert!(!focused_and_shown(cx, window, ADDRESS_INPUT_ID).1);
+
+    // Enter in the name: the only refusal is under the address, below the
+    // page's visible part. The page shows it, and the address has the focus.
+    press(cx, window, "enter");
+    assert_eq!(label(cx, window, ADDRESS_ERROR_ID), ADDRESS_INVALID);
+    assert!(
+        focused_and_shown(cx, window, ADDRESS_ERROR_ID).1,
+        "the refusal is in view"
+    );
+    assert_eq!(
+        focused_and_shown(cx, window, ADDRESS_INPUT_ID),
+        (true, true)
+    );
 }

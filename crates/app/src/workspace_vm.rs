@@ -37,6 +37,9 @@ pub const BACK_TO_IT_LABEL: &str = "Back to it";
 pub const THIS_COMPUTER: &str = "This computer";
 /// The line of an entry of a kind this version does not know.
 pub const NEWER_KIND_TEXT: &str = "Needs a newer SmithAgents";
+/// The line of an entry of a kind this version knows (a Workspace on another
+/// machine) whose values it cannot read.
+pub const UNREADABLE_TEXT: &str = "This version of SmithAgents cannot read this Workspace.";
 
 /// The page's button that opens the New form, and the form's title.
 pub const NEW_WORKSPACE_LABEL: &str = "New Workspace";
@@ -133,10 +136,12 @@ pub fn remove_title(name: &str) -> String {
 }
 
 /// The question's text for a Workspace on another machine: nothing there is
-/// touched. One function, so a later part can add its sentence after it.
+/// touched, and its daemon, started never to stop by itself, keeps running.
+/// One function, so a later part can add its sentence after it.
 pub fn remove_ssh_text(ssh: &SshRuntime) -> String {
     format!(
-        "The daemon and everything in {} on {} stay as they are.",
+        "The daemon and everything in {} on {} stay as they are. The daemon keeps running \
+         there until you stop it.",
         ssh.home.as_str(),
         ssh.destination.as_str()
     )
@@ -296,7 +301,7 @@ pub fn row_menu(entry: &Entry, open: &WorkspaceId) -> RowMenuVm {
                 reason: is_open.then_some(OPEN_ANOTHER_FIRST),
             }
         }
-        Entry::Newer { .. } => RowMenuVm {
+        Entry::Newer { .. } | Entry::Unreadable { .. } => RowMenuVm {
             edit: None,
             remove: Some(true),
             reason: None,
@@ -353,11 +358,15 @@ pub fn workspace_rows(list: &WorkspaceList, open: &WorkspaceId) -> Vec<Workspace
                         menu,
                     }
                 }
-                Entry::Newer { .. } => WorkspaceRowVm {
+                Entry::Newer { .. } | Entry::Unreadable { .. } => WorkspaceRowVm {
                     id,
                     name,
                     edit_name,
-                    line: NEWER_KIND_TEXT.to_owned(),
+                    line: match entry {
+                        Entry::Newer { .. } => NEWER_KIND_TEXT,
+                        _ => UNREADABLE_TEXT,
+                    }
+                    .to_owned(),
                     runtime: None,
                     is_open: false,
                     open_label: None,
@@ -482,7 +491,7 @@ pub fn card_choices(list: &WorkspaceList, open: &WorkspaceId) -> Vec<CardChoiceV
                 name: shown_name_or_id(&workspace.name, &workspace.id),
                 checked: &workspace.id == open,
             }),
-            Entry::Newer { .. } => None,
+            Entry::Newer { .. } | Entry::Unreadable { .. } => None,
         })
         .collect()
 }

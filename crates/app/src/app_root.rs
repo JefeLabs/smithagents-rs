@@ -84,7 +84,7 @@ use crate::view_models::StatusMessage;
 use crate::views::workspaces::{CloseForm, PageEvent, WorkspaceCard, WorkspacesPage};
 use crate::workspace_vm::{
     folder_failed_text, save_failed_text, shown_name_or_id, validate_name, workspace_rows,
-    ADDRESS_INVALID, NEWER_KIND_TEXT, OPEN_ANOTHER_FIRST, PORT_INVALID,
+    ADDRESS_INVALID, NEWER_KIND_TEXT, OPEN_ANOTHER_FIRST, PORT_INVALID, UNREADABLE_TEXT,
 };
 use crate::workspaces::{
     make_workspace_folder, save_for_switch, workspace_folder, Entry, LoadedList, Runtime,
@@ -583,6 +583,7 @@ impl AppRoot {
             return Err(match entry {
                 Some(Entry::Known(_)) => SAME_RUNTIME_TEXT,
                 Some(Entry::Newer { .. }) => NEWER_KIND_TEXT,
+                Some(Entry::Unreadable { .. }) => UNREADABLE_TEXT,
                 None => NOT_LISTED_TEXT,
             }
             .to_owned());

@@ -30,23 +30,38 @@
 //! fields give what they hold when it passes, else what the form started
 //! with.
 //!
+//! The form can be taller than the page, which scrolls: each part of it
+//! that holds a place the focus can be (a field with its caption, its text
+//! and its refusal; a choice with its text; the buttons) is scrolled into
+//! view when the focus enters it, by Tab or Shift-Tab too, and a refused
+//! submit gives the focus to the first field refused and scrolls it, its
+//! refusal with it, into view ([`WorkspacesPage::reveal`]).
+//!
+//! The two choices are radio groups drawn on gpui-base's `Radio`, as the
+//! Settings pane's are: each says its place in the group, and the group
+//! says it runs top to bottom. Each choice is a Tab stop; Enter or Space
+//! chooses the focused one (no arrow keys yet: the kit has none).
+//!
 //! Escape in the form closes it ([`CloseForm`]). The text box handles
 //! Escape and passes it on, so the form binds it in [`FORM_KEY_CONTEXT`],
 //! deeper than the page's: Escape closes the form and leaves the page; the
 //! next one closes the page.
 
+use std::cell::Cell;
 use std::net::IpAddr;
+use std::rc::Rc;
 
+use gpui_kit::base::Radio;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::label::Label;
-use gpui_kit::component::radio::Radio;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, App, AppContext as _, Context, ElementId, Entity, FontWeight, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
+    canvas, div, px, rems, transparent_black, App, AppContext as _, Bounds, Context, ElementId,
+    Entity, FocusHandle, FontWeight, Hsla, InteractiveElement as _, IntoElement, Orientation,
+    ParentElement, Pixels, Role, SharedString, StatefulInteractiveElement as _, Styled,
+    Subscription, TestSupportExt as _, Window,
 };
 
 use super::{PageEvent, WorkspacesPage};
@@ -156,11 +171,64 @@ enum FieldName {
     Address,
 }
 
+/// Room left below a refused field when it is scrolled into view before
+/// its refusal is first drawn: the refusal is one line of small text.
+const REFUSAL_ROOM: Pixels = px(24.);
+
+/// Where a part of the form was drawn in the last frame, in the window.
+#[derive(Clone, Default)]
+struct Drawn(Rc<Cell<Option<Bounds<Pixels>>>>);
+
+/// A part of the form that holds one place the focus can be: the page
+/// scrolls it into view when the focus enters it.
+struct Part {
+    /// Tracked on the part (never a Tab stop itself): the focus of the
+    /// control inside is in it.
+    focus: FocusHandle,
+    drawn: Drawn,
+    _focus_in: Subscription,
+}
+
+impl Part {
+    fn new(window: &mut Window, cx: &mut Context<WorkspacesPage>) -> Self {
+        let focus = cx.focus_handle();
+        let drawn = Drawn::default();
+        let at = drawn.clone();
+        let focus_in = cx.on_focus_in(&focus, window, move |page, _, cx| {
+            page.reveal(at.0.get(), px(0.), cx)
+        });
+        Self {
+            focus,
+            drawn,
+            _focus_in: focus_in,
+        }
+    }
+
+    /// `content`, as this part: where it is drawn is kept, and the focus in
+    /// it is seen.
+    fn wrap(&self, content: impl IntoElement) -> impl IntoElement {
+        let drawn = self.drawn.0.clone();
+        div()
+            .relative()
+            .track_focus(&self.focus)
+            .child(content)
+            .child(
+                canvas(move |bounds, _, _| drawn.set(Some(bounds)), |_, _, _, _| {})
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+            )
+    }
+}
+
 /// A text field and the sentence under it.
 struct Field {
     input: Entity<InputState>,
     /// Why what it holds was refused, until it changes.
     error: Option<&'static str>,
+    /// The field with its caption, its text and its refusal.
+    part: Part,
     _events: Subscription,
 }
 
@@ -183,19 +251,19 @@ impl Field {
             };
             state.default_value(value)
         });
-        let events =
-            cx.subscribe_in(
-                &input,
-                window,
-                move |page, _, event: &InputEvent, _, cx| match event {
-                    InputEvent::PressEnter { .. } => page.submit_form(cx),
-                    InputEvent::Change => page.field_changed(name, cx),
-                    InputEvent::Focus | InputEvent::Blur => {}
-                },
-            );
+        let events = cx.subscribe_in(
+            &input,
+            window,
+            move |page, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => page.submit_form(window, cx),
+                InputEvent::Change => page.field_changed(name, cx),
+                InputEvent::Focus | InputEvent::Blur => {}
+            },
+        );
         Self {
             input,
             error: None,
+            part: Part::new(window, cx),
             _events: events,
         }
     }
@@ -256,6 +324,12 @@ pub(super) struct WorkspaceForm {
     started: (u16, IpAddr, Option<String>),
     /// Why the last create or save failed.
     error: Option<String>,
+    /// The parts that hold a choice (with its text), and the buttons.
+    where_local: Part,
+    where_ssh: Part,
+    https_choice: Part,
+    forward_choice: Part,
+    buttons: Part,
 }
 
 impl WorkspaceForm {
@@ -343,6 +417,11 @@ impl WorkspaceForm {
             ),
             started,
             error: None,
+            where_local: Part::new(window, cx),
+            where_ssh: Part::new(window, cx),
+            https_choice: Part::new(window, cx),
+            forward_choice: Part::new(window, cx),
+            buttons: Part::new(window, cx),
         }
     }
 
@@ -374,6 +453,21 @@ impl WorkspaceForm {
             FieldName::Listen => &mut self.listen,
             FieldName::Address => &mut self.address,
         }
+    }
+
+    /// The first field, top to bottom, whose refusal shows.
+    fn first_refused(&self) -> Option<&Field> {
+        [
+            &self.name,
+            &self.destination,
+            &self.ssh_port,
+            &self.home,
+            &self.https_port,
+            &self.listen,
+            &self.address,
+        ]
+        .into_iter()
+        .find(|field| field.error.is_some())
     }
 
     /// The name and the runtime the shown fields make, each checked; `None`
@@ -430,8 +524,13 @@ impl WorkspaceForm {
     pub(super) fn render(&self, cx: &Context<WorkspacesPage>) -> impl IntoElement {
         let theme = cx.theme();
         let paint = Paint {
+            foreground: theme.foreground,
             muted: theme.muted_foreground,
             danger: theme.danger,
+            primary: theme.primary,
+            primary_foreground: theme.primary_foreground,
+            input: theme.input,
+            ring: theme.ring,
         };
         let (border, foreground) = (theme.border, theme.foreground);
         let (title, primary_id, primary_label): (SharedString, _, _) = match &self.kind {
@@ -441,7 +540,7 @@ impl WorkspaceForm {
         let is_new = matches!(self.kind, FormKind::New);
         // Where a Workspace runs is chosen when it is made.
         let where_it_runs = if is_new {
-            self.where_choice(cx).into_any_element()
+            self.where_choice(&paint, cx).into_any_element()
         } else {
             Label::new(if self.ssh {
                 ANOTHER_MACHINE
@@ -480,60 +579,59 @@ impl WorkspaceForm {
             )
             .when(self.ssh, |this| this.child(self.ssh_fields(&paint, cx)))
             .child(
-                h_flex()
-                    .w_full()
-                    .gap_2()
-                    .justify_end()
-                    .child(
-                        Button::new(CANCEL_FORM_ID)
-                            .label(CANCEL_LABEL)
-                            .outline()
-                            .small()
-                            .on_click(cx.listener(|page, _, _, cx| page.close_form(cx))),
-                    )
-                    .child(
-                        Button::new(primary_id)
-                            .label(primary_label)
-                            .primary()
-                            .small()
-                            .on_click(cx.listener(|page, _, _, cx| page.submit_form(cx))),
-                    ),
+                self.buttons.wrap(
+                    v_flex()
+                        .gap_3()
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .justify_end()
+                                .child(
+                                    Button::new(CANCEL_FORM_ID)
+                                        .label(CANCEL_LABEL)
+                                        .outline()
+                                        .small()
+                                        .on_click(
+                                            cx.listener(|page, _, _, cx| page.close_form(cx)),
+                                        ),
+                                )
+                                .child(
+                                    Button::new(primary_id)
+                                        .label(primary_label)
+                                        .primary()
+                                        .small()
+                                        .on_click(cx.listener(|page, _, window, cx| {
+                                            page.submit_form(window, cx)
+                                        })),
+                                ),
+                        )
+                        .when_some(self.error.clone(), |this, text| {
+                            this.child(status(FORM_ERROR_ID, text, paint.danger))
+                        }),
+                ),
             )
-            .when_some(self.error.clone(), |this, text| {
-                this.child(status(FORM_ERROR_ID, text, paint.danger))
-            })
     }
 
     /// The New form's choice of where the Workspace runs.
-    fn where_choice(&self, cx: &Context<WorkspacesPage>) -> impl IntoElement {
-        v_flex()
-            .id(WHERE_ID)
-            .role(Role::RadioGroup)
-            .test_support()
-            .aria_label(WHERE_LABEL)
-            .gap_1p5()
-            .child(
-                Radio::new(WHERE_LOCAL_ID)
-                    .label(THIS_COMPUTER)
-                    .small()
-                    .checked(!self.ssh)
-                    .on_click(cx.listener(|page, checked: &bool, _, cx| {
-                        if *checked {
-                            page.choose_where(false, cx)
-                        }
-                    })),
-            )
-            .child(
-                Radio::new(WHERE_SSH_ID)
-                    .label(ANOTHER_MACHINE)
-                    .small()
-                    .checked(self.ssh)
-                    .on_click(cx.listener(|page, checked: &bool, _, cx| {
-                        if *checked {
-                            page.choose_where(true, cx)
-                        }
-                    })),
-            )
+    fn where_choice(&self, paint: &Paint, cx: &Context<WorkspacesPage>) -> impl IntoElement {
+        let (here, there) = (cx.entity().downgrade(), cx.entity().downgrade());
+        radio_group(WHERE_ID, WHERE_LABEL)
+            .gap_1()
+            .child(self.where_local.wrap(
+                choice(WHERE_LOCAL_ID, THIS_COMPUTER, !self.ssh, (1, 2), paint).on_change(
+                    move |_, _, _, cx| {
+                        let _ = here.update(cx, |page, cx| page.choose_where(false, cx));
+                    },
+                ),
+            ))
+            .child(self.where_ssh.wrap(
+                choice(WHERE_SSH_ID, ANOTHER_MACHINE, self.ssh, (2, 2), paint).on_change(
+                    move |_, _, _, cx| {
+                        let _ = there.update(cx, |page, cx| page.choose_where(true, cx));
+                    },
+                ),
+            ))
     }
 
     /// The fields of a Workspace on another machine, in the design's order.
@@ -591,24 +689,23 @@ impl WorkspaceForm {
     /// HTTPS, with its port while it is chosen, or always the port-forward;
     /// each choice with its text under it.
     fn connection_choice(&self, paint: &Paint, cx: &Context<WorkspacesPage>) -> impl IntoElement {
-        v_flex()
-            .id(CONNECTION_ID)
-            .role(Role::RadioGroup)
-            .test_support()
-            .aria_label(CONNECTION_LABEL)
+        let (https, forward) = (cx.entity().downgrade(), cx.entity().downgrade());
+        radio_group(CONNECTION_ID, CONNECTION_LABEL)
             .gap_1p5()
             .child(
-                Radio::new(CONNECTION_HTTPS_ID)
-                    .label(HTTPS_CHOICE)
-                    .small()
-                    .checked(self.https)
-                    .on_click(cx.listener(|page, checked: &bool, _, cx| {
-                        if *checked {
-                            page.choose_connection(true, cx)
-                        }
-                    })),
+                self.https_choice.wrap(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            choice(CONNECTION_HTTPS_ID, HTTPS_CHOICE, self.https, (1, 2), paint)
+                                .on_change(move |_, _, _, cx| {
+                                    let _ = https
+                                        .update(cx, |page, cx| page.choose_connection(true, cx));
+                                }),
+                        )
+                        .child(help(HTTPS_HELP_ID, HTTPS_HELP, paint.muted)),
+                ),
             )
-            .child(help(HTTPS_HELP_ID, HTTPS_HELP, paint.muted))
             .when(self.https, |this| {
                 this.child(div().pl_6().child(port_field(
                     &self.https_port,
@@ -617,17 +714,25 @@ impl WorkspaceForm {
                 )))
             })
             .child(
-                Radio::new(CONNECTION_FORWARD_ID)
-                    .label(FORWARD_CHOICE)
-                    .small()
-                    .checked(!self.https)
-                    .on_click(cx.listener(|page, checked: &bool, _, cx| {
-                        if *checked {
-                            page.choose_connection(false, cx)
-                        }
-                    })),
+                self.forward_choice.wrap(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            choice(
+                                CONNECTION_FORWARD_ID,
+                                FORWARD_CHOICE,
+                                !self.https,
+                                (2, 2),
+                                paint,
+                            )
+                            .on_change(move |_, _, _, cx| {
+                                let _ = forward
+                                    .update(cx, |page, cx| page.choose_connection(false, cx));
+                            }),
+                        )
+                        .child(help(FORWARD_HELP_ID, FORWARD_HELP, paint.muted)),
+                ),
             )
-            .child(help(FORWARD_HELP_ID, FORWARD_HELP, paint.muted))
     }
 }
 
@@ -636,27 +741,43 @@ impl WorkspacesPage {
     /// the page says [`PageEvent::Create`] (the New form) or
     /// [`PageEvent::Edit`] (the Edit form) with the name trimmed and the
     /// runtime the fields make.
-    pub(super) fn submit_form(&mut self, cx: &mut Context<Self>) {
+    ///
+    /// On a refusal the first field refused, top to bottom, takes the focus
+    /// and is scrolled into view with room for its refusal below it.
+    pub(super) fn submit_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(form) = self.form.as_mut() else {
             return;
         };
         form.error = None;
-        match form.read(cx) {
-            Some((name, runtime)) => match &form.kind {
+        let event = match form.read(cx) {
+            Some((name, runtime)) => Some(match &form.kind {
                 FormKind::New => {
                     tracing::debug!("create, from the start page");
-                    cx.emit(PageEvent::Create { name, runtime });
+                    PageEvent::Create { name, runtime }
                 }
                 FormKind::Edit { id, .. } => {
                     tracing::debug!(workspace = %id, "edit, from the start page");
-                    cx.emit(PageEvent::Edit {
+                    PageEvent::Edit {
                         id: id.clone(),
                         name,
                         runtime,
-                    });
+                    }
                 }
-            },
-            None => tracing::debug!("a field of the form is refused"),
+            }),
+            None => {
+                tracing::debug!("a field of the form is refused");
+                None
+            }
+        };
+        let refused = form
+            .first_refused()
+            .map(|field| (field.input.clone(), field.part.drawn.0.get()));
+        if let Some((input, drawn)) = refused {
+            input.update(cx, |input, cx| input.focus(window, cx));
+            self.reveal(drawn, REFUSAL_ROOM, cx);
+        }
+        if let Some(event) = event {
+            cx.emit(event);
         }
         cx.notify();
     }
@@ -688,10 +809,74 @@ impl WorkspacesPage {
     }
 }
 
-/// The colours the form's lines are drawn in.
+/// The colours the form's lines and choices are drawn in.
 struct Paint {
+    foreground: Hsla,
     muted: Hsla,
     danger: Hsla,
+    /// A chosen choice's ring and fill, and its dot.
+    primary: Hsla,
+    primary_foreground: Hsla,
+    /// A choice's ring while it is not chosen.
+    input: Hsla,
+    /// The keyboard focus ring.
+    ring: Hsla,
+}
+
+/// A radio group, `label` its accessible name, whose choices run top to
+/// bottom, as the kit's own group says.
+fn radio_group(id: &'static str, label: &'static str) -> impl IntoElement + ParentElement + Styled {
+    v_flex()
+        .id(id)
+        .role(Role::RadioGroup)
+        .test_support()
+        .aria_label(label)
+        .aria_orientation(Orientation::Vertical)
+}
+
+/// One choice of a radio group, its place `(position, of)` in the group:
+/// the ring (filled when `checked`) and `label`, which is also its name.
+fn choice(
+    id: &'static str,
+    label: &'static str,
+    checked: bool,
+    (position, of): (usize, usize),
+    paint: &Paint,
+) -> Radio {
+    let ring = paint.ring;
+    Radio::new(id)
+        .checked(checked)
+        .accessibility_label(label)
+        .set_position(position, of)
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_1()
+        .py_0p5()
+        .rounded_md()
+        .border_1()
+        .border_color(transparent_black())
+        .focus_visible(move |style| style.border_color(ring))
+        .child(
+            div()
+                .flex_none()
+                .size(rems(1.))
+                .rounded_full()
+                .border_1()
+                .border_color(if checked { paint.primary } else { paint.input })
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(checked, |this| {
+                    this.bg(paint.primary).child(
+                        div()
+                            .size(rems(0.375))
+                            .rounded_full()
+                            .bg(paint.primary_foreground),
+                    )
+                }),
+        )
+        .child(Label::new(label).text_sm().text_color(paint.foreground))
 }
 
 /// `field` under its caption, `(caption, its input's id, its refusal's id)`,
@@ -715,7 +900,7 @@ fn port_field(
 }
 
 /// [`text_field`], its input `width` wide when given, else as wide as the
-/// form.
+/// form; the whole of it is the field's [`Part`].
 fn field_of(
     field: &Field,
     (label, input_id, error_id): (&'static str, &'static str, &'static str),
@@ -727,21 +912,23 @@ fn field_of(
         .id(input_id)
         .aria_label(label)
         .small();
-    v_flex()
-        .gap_1p5()
-        .child(caption(label, paint.muted))
-        .child(match width {
-            Some(width) => div().w(width).child(input),
-            None => div().w_full().child(input),
-        })
-        .when_some(help_text, |this, (id, text)| {
-            this.child(help(id, text, paint.muted))
-        })
-        // The input has no way to point at its error, so the line is a
-        // status that announces itself.
-        .when_some(field.error, |this, text| {
-            this.child(status(error_id, text, paint.danger))
-        })
+    field.part.wrap(
+        v_flex()
+            .gap_1p5()
+            .child(caption(label, paint.muted))
+            .child(match width {
+                Some(width) => div().w(width).child(input),
+                None => div().w_full().child(input),
+            })
+            .when_some(help_text, |this, (id, text)| {
+                this.child(help(id, text, paint.muted))
+            })
+            // The input has no way to point at its error, so the line is a
+            // status that announces itself.
+            .when_some(field.error, |this, text| {
+                this.child(status(error_id, text, paint.danger))
+            }),
+    )
 }
 
 /// The small muted text over a field.
@@ -769,4 +956,80 @@ fn status(id: &'static str, text: impl Into<SharedString>, color: Hsla) -> impl 
         .text_xs()
         .text_color(color)
         .child(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use gpui_kit::{
+        accesskit, canvas, Context, Element as _, IntoElement, Orientation, Render,
+        RenderOnce as _, Role, TestAppContext, Window,
+    };
+
+    use super::*;
+
+    fn paint() -> Paint {
+        Paint {
+            foreground: Hsla::default(),
+            muted: Hsla::default(),
+            danger: Hsla::default(),
+            primary: Hsla::default(),
+            primary_foreground: Hsla::default(),
+            input: Hsla::default(),
+            ring: Hsla::default(),
+        }
+    }
+
+    #[test]
+    fn a_choice_is_a_vertical_radio_group() {
+        let mut node = accesskit::Node::new(Role::RadioGroup);
+        radio_group(CONNECTION_ID, CONNECTION_LABEL)
+            .into_element()
+            .write_a11y_info(&mut node);
+        assert_eq!(node.orientation(), Some(Orientation::Vertical));
+        assert_eq!(node.label(), Some(CONNECTION_LABEL));
+    }
+
+    /// Draws `choice` (its place `position` of 2) in a canvas and keeps what
+    /// it tells assistive technology.
+    struct Probe {
+        position: usize,
+        node: Rc<RefCell<Option<accesskit::Node>>>,
+    }
+
+    impl Render for Probe {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let (position, kept) = (self.position, self.node.clone());
+            canvas(
+                move |_, window, cx| {
+                    let mut node = accesskit::Node::new(Role::RadioButton);
+                    choice(WHERE_SSH_ID, ANOTHER_MACHINE, true, (position, 2), &paint())
+                        .render(window, cx)
+                        .into_element()
+                        .write_a11y_info(&mut node);
+                    *kept.borrow_mut() = Some(node);
+                },
+                |_, _, _, _| {},
+            )
+        }
+    }
+
+    #[gpui_kit::test]
+    fn each_choice_says_its_place_in_its_group(cx: &mut TestAppContext) {
+        for position in [1, 2] {
+            let node = Rc::new(RefCell::new(None));
+            let kept = node.clone();
+            let (_, cx) = cx.add_window_view(move |_, _| Probe {
+                position,
+                node: kept,
+            });
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let node = node.borrow_mut().take().expect("the choice was drawn");
+            assert_eq!(node.position_in_set(), Some(position));
+            assert_eq!(node.size_of_set(), Some(2));
+            assert_eq!(node.label(), Some(ANOTHER_MACHINE));
+        }
+    }
 }

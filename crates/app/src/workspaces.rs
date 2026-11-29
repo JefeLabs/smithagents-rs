@@ -26,10 +26,13 @@
 //! - A runtime is `local` (this computer) or `ssh` (another machine,
 //!   [`SshRuntime`]). An `ssh` entry holds what its keys say and nothing
 //!   else: each value is checked as it is read, as the form checks it (a
-//!   destination and a home by the client's own parsers, ports 1 to 65535),
-//!   and one that does not pass makes the file unreadable, as any entry of a
-//!   known kind that cannot be understood does. `port` and `https_address`
-//!   may be `null` or left out.
+//!   destination and a home by the client's own parsers, ports 1 to 65535).
+//!   `port` and `https_address` may be `null` or left out. One with a value
+//!   that does not pass, or a blank name, is kept exactly as read
+//!   ([`Entry::Unreadable`]), as an entry of a newer kind is: a later
+//!   version may write a value this one refuses, and the owner's other
+//!   Workspaces must not be lost for it. It is never opened or edited, and
+//!   nothing of it reaches `ssh`; it may be removed.
 //! - An entry whose `runtime.kind` this version does not know is kept exactly
 //!   as read ([`Entry::Newer`]) and written back unchanged. It is never opened
 //!   and never edited; it may be removed. An older SmithAgents that knows
@@ -334,20 +337,27 @@ pub enum Entry {
         name: String,
         raw: Value,
     },
+    /// A Workspace on another machine whose values this version cannot read
+    /// (or whose name is blank), kept exactly as read, as a newer kind is.
+    Unreadable {
+        id: WorkspaceId,
+        name: String,
+        raw: Value,
+    },
 }
 
 impl Entry {
     pub fn id(&self) -> &WorkspaceId {
         match self {
             Entry::Known(workspace) => &workspace.id,
-            Entry::Newer { id, .. } => id,
+            Entry::Newer { id, .. } | Entry::Unreadable { id, .. } => id,
         }
     }
 
     pub fn name(&self) -> &str {
         match self {
             Entry::Known(workspace) => &workspace.name,
-            Entry::Newer { name, .. } => name,
+            Entry::Newer { name, .. } | Entry::Unreadable { name, .. } => name,
         }
     }
 }
@@ -367,7 +377,8 @@ pub struct WorkspaceList {
 /// known kind and of its `runtime`. An object is kept only when it holds
 /// such a key, whole, with the keys this version writes set to `null` to
 /// mark their places; an entry's `runtime` is kept inside it the same way.
-/// An entry of a newer kind is kept whole in [`Entry::Newer`] instead.
+/// An entry of a newer kind is kept whole in [`Entry::Newer`] instead, and
+/// one this version cannot read in [`Entry::Unreadable`].
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Unknown {
     /// The file's object.
@@ -868,9 +879,11 @@ fn parse_list(bytes: &[u8]) -> Result<WorkspaceList, String> {
     })
 }
 
-/// One entry, at `place` in the file: of kind `local` or `ssh` with a
-/// non-blank name (an `ssh` one with every value valid, [`parse_ssh`]), or of
-/// a kind this version does not know with any string name (kept whole, as
+/// One entry, at `place` in the file: of kind `local` with a non-blank name;
+/// of kind `ssh` with a non-blank name and every value valid
+/// ([`parse_ssh`]), else with any string name kept whole as read
+/// ([`Entry::Unreadable`], logged by its place, its id and the key); or of a
+/// kind this version does not know with any string name (kept whole, as
 /// read). Like [`parse_list`]'s, the error holds only `place` and the id.
 fn parse_entry(place: &str, item: &Value) -> Result<Entry, String> {
     let Value::Object(fields) = item else {
@@ -901,18 +914,35 @@ fn parse_entry(place: &str, item: &Value) -> Result<Entry, String> {
     } else if id.is_local() {
         Err(format!("{place} ({id}) does not run on this computer"))
     } else if kind == SSH_KIND {
+        let any_name = name.ok_or_else(|| format!("{place} ({id}) has no name"))?;
         let ssh = fields
             .get("runtime")
             .and_then(Value::as_object)
             // Never: its kind was read from it.
             .ok_or("kind")
-            .and_then(parse_ssh)
-            .map_err(|key| format!("{place} ({id}) has no valid runtime.{key}"))?;
-        Ok(Entry::Known(Workspace {
-            name: known_name()?,
-            id,
-            runtime: Runtime::Ssh(ssh),
-        }))
+            .and_then(parse_ssh);
+        match (ssh, known_name()) {
+            (Ok(ssh), Ok(name)) => Ok(Entry::Known(Workspace {
+                name,
+                id,
+                runtime: Runtime::Ssh(ssh),
+            })),
+            (ssh, _) => {
+                let why = match ssh {
+                    Err(key) => format!("no valid runtime.{key}"),
+                    Ok(_) => "a blank name".to_owned(),
+                };
+                tracing::warn!(
+                    "{place} ({id}) of the list of Workspaces has {why}: \
+                     it is kept as it is and not opened"
+                );
+                Ok(Entry::Unreadable {
+                    id,
+                    name: any_name.to_owned(),
+                    raw: item.clone(),
+                })
+            }
+        }
     } else {
         let name = name.ok_or_else(|| format!("{place} ({id}) has no name"))?;
         Ok(Entry::Newer {
@@ -1077,7 +1107,7 @@ fn list_file(list: &WorkspaceList) -> Value {
                 )
             }
             // Written back exactly as read.
-            Entry::Newer { raw, .. } => raw.clone(),
+            Entry::Newer { raw, .. } | Entry::Unreadable { raw, .. } => raw.clone(),
         })
         .collect();
     let last_opened = list

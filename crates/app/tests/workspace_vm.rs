@@ -26,7 +26,7 @@ use smithagents_app::workspace_vm::{
     NAME_LABEL, NAME_REQUIRED, NAME_TOO_LONG, NEWER_KIND_TEXT, NEWER_REMOVE_TEXT,
     NEW_WORKSPACE_ITEM, NEW_WORKSPACE_LABEL, OPEN_ANOTHER_FIRST, OPEN_LABEL, PAGE_INTRO,
     PAGE_TITLE, PORT_INVALID, REMOVE_BUTTON, REMOVE_LABEL, SAVE_LABEL, SSH_PORT_LABEL,
-    THIS_COMPUTER, WHERE_LABEL, WORKSPACES_ITEM,
+    THIS_COMPUTER, UNREADABLE_TEXT, WHERE_LABEL, WORKSPACES_ITEM,
 };
 use smithagents_app::workspaces::{
     Runtime, SshRuntime, Workspace, WorkspaceId, WorkspaceList, WorkspacesStore, WORKSPACES_FILE,
@@ -695,7 +695,8 @@ fn the_ssh_fields_refuse_with_the_designs_sentences() {
     let ssh = build_example();
     assert_eq!(
         remove_ssh_text(&ssh),
-        "The daemon and everything in ~/.smithagents on dev@build.example stay as they are."
+        "The daemon and everything in ~/.smithagents on dev@build.example stay as they are. \
+         The daemon keeps running there until you stop it."
     );
 }
 
@@ -777,4 +778,38 @@ fn an_ssh_workspace_is_listed_by_its_destination() {
     let vm = card_vm(&workspace, &Connection::Connected, None);
     assert_eq!(vm.line, "dev@build.example");
     assert_eq!(vm.tooltip, "build box\ndev@build.example");
+}
+
+#[test]
+fn an_ssh_entry_this_version_cannot_read_has_its_own_line_and_only_remove() {
+    let list = list_of(json!([
+        {"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "build box", "runtime": {"kind": "ssh",
+            "destination": "dev@build.example", "port": 0, "home": "~/.smithagents",
+            "data_path": "auto", "https_port": 7443, "https_listen": "0.0.0.0",
+            "https_address": null}},
+        {"id": NEWER, "name": "far", "runtime": {"kind": "orbital"}},
+    ]));
+    assert_eq!(
+        UNREADABLE_TEXT,
+        "This version of SmithAgents cannot read this Workspace."
+    );
+    let rows = workspace_rows(&list, &WorkspaceId::local());
+    assert_eq!(
+        rows[1],
+        row(
+            &id(STUDIO),
+            "build box",
+            (UNREADABLE_TEXT, None),
+            (false, None),
+            menu(None, Some(true), None)
+        )
+    );
+    // An unknown kind keeps its own sentence.
+    assert_eq!(rows[2].line, NEWER_KIND_TEXT);
+    let choices: Vec<WorkspaceId> = card_choices(&list, &WorkspaceId::local())
+        .into_iter()
+        .map(|choice| choice.id)
+        .collect();
+    assert_eq!(choices, [WorkspaceId::local()], "neither is offered");
 }

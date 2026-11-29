@@ -49,8 +49,8 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, Anchor, Context, ElementId, EventEmitter, FocusHandle, Focusable, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, Role,
+    div, point, px, Anchor, Bounds, Context, ElementId, EventEmitter, FocusHandle, Focusable, Hsla,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Role, ScrollHandle,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, WeakEntity, Window,
 };
 
@@ -127,9 +127,15 @@ pub enum PageEvent {
     Remove(WorkspaceId),
 }
 
+/// The room kept around a part of the form scrolled into view.
+const REVEAL_MARGIN: Pixels = px(8.);
+
 /// The start page. It shows what it was last given ([`WorkspacesPage::set_list`]).
 pub struct WorkspacesPage {
     focus: FocusHandle,
+    /// The page's scroll position: the open form scrolls its parts into
+    /// view with it ([`WorkspacesPage::reveal`]).
+    scroll: ScrollHandle,
     /// The app home, for the folder the question before a remove names.
     app_home: PathBuf,
     rows: Vec<WorkspaceRowVm>,
@@ -148,6 +154,7 @@ impl WorkspacesPage {
     pub fn new(app_home: PathBuf, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
             focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
             app_home,
             rows: Vec::new(),
             open_name: String::new(),
@@ -267,6 +274,38 @@ impl WorkspacesPage {
         self.open_name = open_name;
         self.remove_error = None;
         cx.notify();
+    }
+
+    /// Scrolls the page the least that shows all of `target`, where a part
+    /// of the form was drawn in the last frame, with `room` more below it
+    /// and a small margin around it; its top when it is taller than the
+    /// page. Nothing when it was not drawn yet or is in view already.
+    fn reveal(&mut self, target: Option<Bounds<Pixels>>, room: Pixels, cx: &mut Context<Self>) {
+        let Some(target) = target else {
+            return;
+        };
+        let view = self.scroll.bounds();
+        let offset = self.scroll.offset();
+        let (top, bottom) = (
+            target.top() - REVEAL_MARGIN,
+            target.bottom() + room + REVEAL_MARGIN,
+        );
+        // How far the page's content moves up: enough for the bottom, but
+        // never so far that the top leaves the view.
+        let mut shift = px(0.);
+        if bottom > view.bottom() {
+            shift = bottom - view.bottom();
+        }
+        if top - shift < view.top() {
+            shift = top - view.top();
+        }
+        // The page clamps it to what it can scroll as it is drawn.
+        let y = (offset.y - shift).min(px(0.));
+        if y != offset.y {
+            tracing::trace!("scrolling the start page to show the focused part of the form");
+            self.scroll.set_offset(point(offset.x, y));
+            cx.notify();
+        }
     }
 
     /// Says `notice` once, above the rows: what loading the list at launch
@@ -450,6 +489,7 @@ impl Render for WorkspacesPage {
             .track_focus(&self.focus)
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .bg(background)
             .text_color(foreground)
             .child(
