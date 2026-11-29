@@ -1,8 +1,9 @@
 //! The main window's root view ([`AppRoot`]): it builds the web engine once,
 //! attaches it to the window, builds the one shell on it, and shuts the
 //! shell and then the engine down when the window closes or the app quits.
-//! It switches Workspaces, and shows the start page (the list of Workspaces)
-//! over the open one. Headless (`#[gpui_kit::test]`): no real window, no
+//! It switches Workspaces, shows the start page (the list of Workspaces)
+//! over the open one, and creates, renames and removes Workspaces from it.
+//! Headless (`#[gpui_kit::test]`): no real window, no
 //! daemon.
 //!
 //! Kit names are imported one by one: with `test-support` on, a glob import
@@ -11,6 +12,7 @@
 mod common;
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -26,10 +28,10 @@ use common::root::{engine_on, offline_shells, open_root, recording_engine, NoWin
 use common::ui::{agent, allow_link_threads, open_shell_options, theme_state, FakeAppearance};
 use gpui_kit::base::Root;
 use gpui_kit::component::WindowExt as _;
-use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{
     px, size, App, AppContext as _, ElementId, Entity, KeyDownEvent, KeyUpEvent, Keystroke,
-    PlatformInput, RenderImage, TestAppContext, WindowHandle,
+    MouseButton, PlatformInput, RenderImage, Role, TestAppContext, WindowHandle,
 };
 use serde_json::{json, Value};
 use smithagents_app::app_root::{AppRoot, AppRootOptions, ShellFactory, ShowWorkspaces};
@@ -49,11 +51,13 @@ use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::status_bar::{STATUS_BAR_ID, STATUS_MESSAGE_ID};
 use smithagents_app::views::title_bar::{TITLE_BAR_ID, TITLE_TEXT_ID};
 use smithagents_app::views::workspaces::{
-    workspace_open_id, workspace_row_id, BACK_ID, CANCEL_FORM_ID, CREATE_ID, FORM_ERROR_ID,
-    FORM_ID, FORM_TITLE_ID, HEADING_ID, INTRO_ID, NAME_ERROR_ID, NAME_INPUT_ID, NEW_WORKSPACE_ID,
-    NOTICE_ID, PAGE_ID, ROW_LINE_ID, ROW_NAME_ID, WHERE_ID,
+    workspace_menu_id, workspace_open_id, workspace_row_id, BACK_ID, CANCEL_FORM_ID, CREATE_ID,
+    FORM_ERROR_ID, FORM_ID, FORM_TITLE_ID, HEADING_ID, INTRO_ID, NAME_ERROR_ID, NAME_INPUT_ID,
+    NEW_WORKSPACE_ID, NOTICE_ID, PAGE_ID, REMOVE_CANCEL_ID, REMOVE_CONFIRM_ID,
+    REMOVE_DESCRIPTION_ID, REMOVE_ERROR_ID, REMOVE_TITLE_ID, ROW_LINE_ID, ROW_NAME_ID, SAVE_ID,
+    WHERE_ID,
 };
-use smithagents_app::workspace_vm::PAGE_INTRO;
+use smithagents_app::workspace_vm::{EDIT_LABEL, OPEN_ANOTHER_FIRST, PAGE_INTRO, REMOVE_LABEL};
 use smithagents_app::workspaces::{
     workspace_folder, WorkspaceId, LIST_READ_ONLY_TEXT, LIST_SET_ASIDE_TEXT, SET_ASIDE_FILE,
     WORKSPACES_FILE,
@@ -2309,4 +2313,627 @@ fn a_switch_in_a_second_app_process_works_and_writes_nothing(cx: &mut TestAppCon
         LIST_READ_ONLY_TEXT,
         "the new shell says it"
     );
+}
+
+// ---- Edit and Remove ------------------------------------------------------
+
+/// Opens the menu of Workspace `id`'s row, by its button.
+fn open_row_menu(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &WorkspaceId) {
+    click(cx, window, workspace_menu_id(id));
+}
+
+/// What the open menu reads, top to bottom: its line above the items, when
+/// it has one, then its items.
+fn menu_lines(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Vec<String> {
+    let mut lines = Vec::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        lines = window
+            .within("popup-menu")
+            .find_all_by_role(Role::MenuItem)
+            .into_iter()
+            .map(reads)
+            .collect();
+    })
+    .unwrap();
+    lines
+}
+
+/// Chooses the item `label` of the open menu: a click where it is drawn.
+fn choose_in_menu(cx: &mut TestAppContext, window: WindowHandle<Root>, label: &str) {
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let at = window
+            .within("popup-menu")
+            .find_by_label(label)
+            .bounds()
+            .center();
+        window.pointer_down(at, MouseButton::Left, cx);
+        window.pointer_up(at, MouseButton::Left, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    frame(cx, window);
+}
+
+fn menu_open(cx: &mut TestAppContext, window: WindowHandle<Root>) -> bool {
+    drawn(cx, window, "popup-menu")
+}
+
+/// `Remove…` in Workspace `id`'s row menu: the question is open.
+fn ask_to_remove(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &WorkspaceId) {
+    open_row_menu(cx, window, id);
+    choose_in_menu(cx, window, REMOVE_LABEL);
+    assert!(dialog_open(cx, window), "the question is asked");
+}
+
+/// `Edit…` in Workspace `id`'s row menu: the Edit form is open.
+fn edit(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &WorkspaceId) {
+    open_row_menu(cx, window, id);
+    choose_in_menu(cx, window, EDIT_LABEL);
+    assert!(drawn(cx, window, FORM_ID), "the form is open");
+}
+
+/// Whether the element `id` has the focus, on a fresh frame.
+fn has_focus(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) -> bool {
+    let mut focused = false;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        focused = window.find(id).focused() == Some(true);
+    })
+    .unwrap();
+    focused
+}
+
+/// The names in a list's file, in its order.
+fn names(json: &Value) -> Vec<String> {
+    json["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// The names in the root's list, in its order.
+fn listed_names(cx: &mut TestAppContext, root: &Entity<AppRoot>) -> Vec<String> {
+    root.read_with(cx, |root, _| {
+        root.list()
+            .entries()
+            .iter()
+            .map(|entry| entry.name().to_owned())
+            .collect()
+    })
+}
+
+/// Everything under `dir` but the list's own file, by its path from `dir`:
+/// a file with its bytes, a folder with `None`.
+fn every_file_with_its_bytes(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    fn walk(base: &Path, dir: &Path, found: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.strip_prefix(base).unwrap().to_owned();
+            if path.is_dir() {
+                found.insert(name, None);
+                walk(base, &path, found);
+            } else {
+                found.insert(name, Some(fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let mut found = BTreeMap::new();
+    walk(dir, dir, &mut found);
+    found.remove(Path::new(WORKSPACES_FILE));
+    found
+}
+
+/// The list local, Studio, then two entries of a newer kind: `build box`
+/// and one whose name is empty.
+fn write_list_with_newer(home: &Path) -> [Value; 2] {
+    write_list(home, Value::Null);
+    let newer = [
+        json!({"id": NEWER, "name": "build box", "runtime": {"kind": "orbital", "at": "x"}}),
+        json!({"id": BLANK, "name": "", "runtime": {"kind": "orbital"}}),
+    ];
+    let mut list = read_json(&home.join(WORKSPACES_FILE));
+    list["workspaces"]
+        .as_array_mut()
+        .unwrap()
+        .extend(newer.iter().cloned());
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+    newer
+}
+
+#[gpui_kit::test]
+fn removing_a_workspace_deletes_nothing_on_disk(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list(&home, Value::Null);
+    let studio_folder = workspace_folder(&home, &studio());
+    for (file, bytes) in [
+        ("app-state.json", "{}"),
+        ("feedback/draft/draft.json", "{}"),
+        ("run/daemon.log", "a line\n"),
+        ("marker", "kept"),
+    ] {
+        let path = studio_folder.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    let TwoOpened { window, root, .. } = open_listed(cx, &home);
+    activate(cx, window);
+    let before = every_file_with_its_bytes(&home);
+    assert!(before.contains_key(
+        Path::new("workspaces")
+            .join(STUDIO)
+            .join("marker")
+            .as_path()
+    ));
+
+    press(cx, window, "cmd-shift-o");
+    ask_to_remove(cx, window, &studio());
+    assert_eq!(
+        label(cx, window, REMOVE_TITLE_ID),
+        "Remove Studio from this app?"
+    );
+    assert_eq!(
+        label(cx, window, REMOVE_DESCRIPTION_ID),
+        format!(
+            "Its folder, {}, stays on disk with its intents and chats.",
+            studio_folder.display()
+        )
+    );
+    assert_eq!(label(cx, window, REMOVE_CANCEL_ID), "Cancel");
+    assert_eq!(label(cx, window, REMOVE_CONFIRM_ID), "Remove");
+    click(cx, window, REMOVE_CONFIRM_ID);
+
+    assert!(!dialog_open(cx, window));
+    assert_eq!(names(&read_json(&home.join(WORKSPACES_FILE))), ["Local"]);
+    assert_eq!(every_file_with_its_bytes(&home), before);
+    assert_eq!(listed_names(cx, &root), ["Local"]);
+    // The page stays, and lists what is left.
+    assert!(page_shown(cx, &root));
+    assert_eq!(rows_drawn(cx, window), 1);
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+}
+
+#[gpui_kit::test]
+fn remove_asks_first_and_enter_cancels(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let TwoOpened { window, root, .. } = open_two(cx, &home);
+    let written = fs::read(home.join(WORKSPACES_FILE)).unwrap();
+    // The question closes at once: no frame of its exit follows.
+    cx.update(|cx| cx.set_reduce_motion(true));
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    ask_to_remove(cx, window, &studio());
+    cx.run_until_parked();
+    assert!(
+        has_focus(cx, window, REMOVE_CANCEL_ID),
+        "the question keeps the focus, on Cancel"
+    );
+
+    press_alone(cx, window, "enter");
+
+    assert!(
+        !shell_has_keys_now(cx, window),
+        "the shell under the page has the keys"
+    );
+    assert!(page_shown(cx, &root));
+    assert!(!dialog_open(cx, window));
+    assert_eq!(
+        row_texts(cx, window, &studio()),
+        ["Studio", "This computer", "Open"]
+    );
+    assert_eq!(listed_names(cx, &root), ["Local", "Studio"]);
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+}
+
+#[gpui_kit::test]
+fn escape_closes_the_remove_question_and_not_the_page(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let TwoOpened { window, root, .. } = open_two(cx, &home);
+    let written = fs::read(home.join(WORKSPACES_FILE)).unwrap();
+    cx.update(|cx| cx.set_reduce_motion(true));
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    ask_to_remove(cx, window, &studio());
+
+    press_alone(cx, window, "escape");
+
+    assert!(
+        !shell_has_keys_now(cx, window),
+        "the shell under the page has the keys"
+    );
+    assert!(page_shown(cx, &root));
+    assert!(!dialog_open(cx, window));
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+    // The page has the keys: the next Escape closes it.
+    press(cx, window, "escape");
+    assert!(!page_shown(cx, &root));
+    assert_eq!(listed_names(cx, &root), ["Local", "Studio"]);
+}
+
+#[gpui_kit::test]
+fn the_open_workspace_cannot_be_edited_or_removed_and_local_is_never_removed(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let written = write_studio_last(&home);
+    let TwoOpened { window, root, .. } = open_listed(cx, &home);
+    activate(cx, window);
+    assert_eq!(open_id(cx, &root), studio());
+    press(cx, window, "cmd-shift-o");
+
+    open_row_menu(cx, window, &studio());
+    assert_eq!(
+        menu_lines(cx, window),
+        [OPEN_ANOTHER_FIRST, "Edit…", "Remove…"]
+    );
+    // Both are disabled: choosing them does nothing, and the menu stays.
+    choose_in_menu(cx, window, EDIT_LABEL);
+    choose_in_menu(cx, window, REMOVE_LABEL);
+    assert!(menu_open(cx, window));
+    assert!(!drawn(cx, window, FORM_ID));
+    assert!(!dialog_open(cx, window));
+    press(cx, window, "escape");
+    assert!(!menu_open(cx, window));
+    assert!(page_shown(cx, &root), "Escape closed the menu only");
+
+    // Local's menu: Edit…, which works, and no Remove….
+    open_row_menu(cx, window, &WorkspaceId::local());
+    assert_eq!(menu_lines(cx, window), ["Edit…"]);
+    choose_in_menu(cx, window, EDIT_LABEL);
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit Local");
+
+    assert!(root
+        .update(cx, |root, cx| root.remove_workspace(&studio(), cx))
+        .is_err());
+    assert!(root
+        .update(cx, |root, cx| root
+            .remove_workspace(&WorkspaceId::local(), cx))
+        .is_err());
+    assert!(root
+        .update(cx, |root, cx| root.rename_workspace(
+            &studio(),
+            "Lab".into(),
+            cx
+        ))
+        .is_err());
+    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 2);
+    assert_eq!(listed_names(cx, &root), ["Local", "Studio"]);
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+    assert_eq!(rows_drawn(cx, window), 2);
+}
+
+#[gpui_kit::test]
+fn editing_renames_and_saves(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let TwoOpened { window, root, .. } = open_two(cx, &home);
+    let written = fs::read(home.join(WORKSPACES_FILE)).unwrap();
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+
+    edit(cx, window, &studio());
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit Studio");
+    assert_eq!(name_field(cx, window), ("Studio".to_owned(), true));
+    assert_eq!(label(cx, window, SAVE_ID), "Save");
+    assert_eq!(label(cx, window, CANCEL_FORM_ID), "Cancel");
+    assert!(!drawn(cx, window, WHERE_ID), "where it runs is not edited");
+    assert!(
+        !drawn(cx, window, NEW_WORKSPACE_ID),
+        "the form takes its place"
+    );
+
+    // A blank name is refused under the field, and nothing is saved.
+    press(cx, window, "cmd-a");
+    type_text(cx, window, "   ");
+    click(cx, window, SAVE_ID);
+    assert_eq!(label(cx, window, NAME_ERROR_ID), "Enter a name");
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+    assert_eq!(listed_names(cx, &root), ["Local", "Studio"]);
+
+    // ⇧⌘O keeps the form and what was typed.
+    press(cx, window, "cmd-shift-o");
+    assert_eq!(name_field(cx, window), ("   ".to_owned(), true));
+
+    press(cx, window, "cmd-a");
+    type_text(cx, window, " Lab ");
+    click(cx, window, SAVE_ID);
+
+    assert_eq!(
+        names(&read_json(&home.join(WORKSPACES_FILE))),
+        ["Local", "Lab"]
+    );
+    assert_eq!(listed_names(cx, &root), ["Local", "Lab"]);
+    assert_eq!(
+        row_texts(cx, window, &studio()),
+        ["Lab", "This computer", "Open"]
+    );
+    assert!(!drawn(cx, window, FORM_ID));
+    assert!(page_shown(cx, &root));
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    // The keys are with the page: Escape closes it.
+    press(cx, window, "escape");
+    assert!(!page_shown(cx, &root));
+
+    // The root checks the name again, with Create's check.
+    let renamed = root.update(cx, |root, cx| {
+        root.rename_workspace(&studio(), " \n ".into(), cx)
+    });
+    assert_eq!(renamed, Err("Enter a name".to_owned()));
+    let renamed = root.update(cx, |root, cx| {
+        root.rename_workspace(&studio(), " Annex\n wing ".into(), cx)
+    });
+    assert_eq!(renamed, Ok(()));
+    assert_eq!(
+        names(&read_json(&home.join(WORKSPACES_FILE))),
+        ["Local", "Annex wing"]
+    );
+}
+
+#[gpui_kit::test]
+fn escape_closes_the_edit_form_then_the_page(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let TwoOpened { window, root, .. } = open_two(cx, &home);
+    let written = fs::read(home.join(WORKSPACES_FILE)).unwrap();
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    edit(cx, window, &studio());
+    type_text(cx, window, " B");
+
+    press(cx, window, "escape");
+    assert!(!drawn(cx, window, FORM_ID));
+    assert!(page_shown(cx, &root));
+    assert!(drawn(cx, window, NEW_WORKSPACE_ID));
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+
+    press(cx, window, "escape");
+    assert!(!page_shown(cx, &root));
+}
+
+#[gpui_kit::test]
+fn the_edit_form_and_the_question_name_a_workspace_as_its_row_does(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let list = json!({"version": 1, "last_opened": null,
+        "workspaces": [{"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+                       {"id": STUDIO, "name": "  Studio\nnorth ", "runtime": {"kind": "local"}}]});
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+    let TwoOpened { window, .. } = open_listed(cx, &home);
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    assert_eq!(row_texts(cx, window, &studio())[0], "Studio north");
+
+    edit(cx, window, &studio());
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit Studio north");
+    assert_eq!(name_field(cx, window).0, "Studio north");
+    ask_to_remove(cx, window, &studio());
+    assert_eq!(
+        label(cx, window, REMOVE_TITLE_ID),
+        "Remove Studio north from this app?"
+    );
+}
+
+#[gpui_kit::test]
+fn an_entry_of_a_newer_kind_can_only_be_removed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let [_, blank_entry] = write_list_with_newer(&home);
+    let (newer, blank) = (
+        WorkspaceId::parse(NEWER).unwrap(),
+        WorkspaceId::parse(BLANK).unwrap(),
+    );
+    let TwoOpened { window, root, .. } = open_listed(cx, &home);
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    assert_eq!(
+        row_texts(cx, window, &newer),
+        ["build box", "Needs a newer SmithAgents"],
+        "no Open"
+    );
+
+    open_row_menu(cx, window, &newer);
+    assert_eq!(menu_lines(cx, window), ["Remove…"]);
+    choose_in_menu(cx, window, REMOVE_LABEL);
+    assert_eq!(
+        label(cx, window, REMOVE_TITLE_ID),
+        "Remove build box from this app?"
+    );
+    assert_eq!(
+        label(cx, window, REMOVE_DESCRIPTION_ID),
+        "Nothing on disk is deleted."
+    );
+    click(cx, window, REMOVE_CONFIRM_ID);
+
+    let json = read_json(&home.join(WORKSPACES_FILE));
+    let ids: Vec<&str> = json["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["local", STUDIO, BLANK]);
+    assert_eq!(json["workspaces"][2], blank_entry, "kept as read");
+    assert_eq!(rows_drawn(cx, window), 3);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(workspace_row_id(&newer)).is_none());
+    })
+    .unwrap();
+
+    // An empty name: the row and the question show its id. It is never
+    // edited.
+    assert_eq!(row_texts(cx, window, &blank)[0], BLANK);
+    ask_to_remove(cx, window, &blank);
+    assert_eq!(
+        label(cx, window, REMOVE_TITLE_ID),
+        format!("Remove {BLANK} from this app?")
+    );
+    press(cx, window, "escape");
+    assert!(!dialog_open(cx, window));
+    assert!(root
+        .update(cx, |root, cx| root.rename_workspace(
+            &blank,
+            "Annex".into(),
+            cx
+        ))
+        .is_err());
+    assert_eq!(
+        read_json(&home.join(WORKSPACES_FILE))["workspaces"][2],
+        blank_entry
+    );
+}
+
+#[gpui_kit::test]
+fn the_remove_question_gives_the_focus_back_to_the_open_form(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list(&home, Value::Null);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let TwoOpened { window, root, .. } = open_form(cx, &home);
+    type_text(cx, window, "Stu");
+
+    for key in ["enter", "escape"] {
+        ask_to_remove(cx, window, &studio());
+        press_alone(cx, window, key);
+        assert!(!shell_has_keys_now(cx, window), "{key}");
+        assert_eq!(name_field(cx, window), ("Stu".to_owned(), true), "{key}");
+    }
+    ask_to_remove(cx, window, &studio());
+    click(cx, window, REMOVE_CONFIRM_ID);
+    assert_eq!(listed_names(cx, &root), ["Local"]);
+    assert_eq!(name_field(cx, window), ("Stu".to_owned(), true), "removed");
+
+    // Escape closes the form only.
+    press(cx, window, "escape");
+    assert!(!drawn(cx, window, FORM_ID));
+    assert!(page_shown(cx, &root));
+}
+
+#[gpui_kit::test]
+fn removing_the_workspace_being_edited_closes_its_form(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let TwoOpened { window, root, .. } = open_two(cx, &home);
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    edit(cx, window, &studio());
+
+    ask_to_remove(cx, window, &studio());
+    click(cx, window, REMOVE_CONFIRM_ID);
+
+    assert_eq!(listed_names(cx, &root), ["Local"]);
+    assert!(!drawn(cx, window, FORM_ID), "nothing left to edit");
+    assert!(page_shown(cx, &root));
+    press(cx, window, "escape");
+    assert!(!page_shown(cx, &root), "the page has the keys");
+}
+
+#[gpui_kit::test]
+fn a_rename_that_cannot_be_saved_is_taken_back(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let TwoOpened { window, root, .. } = open_two(cx, &home);
+    activate(cx, window);
+    // After the root opened: the save's rename fails.
+    block_the_list(&home);
+    press(cx, window, "cmd-shift-o");
+    edit(cx, window, &studio());
+    press(cx, window, "cmd-a");
+    type_text(cx, window, "Lab");
+
+    click(cx, window, SAVE_ID);
+
+    let said = label(cx, window, FORM_ERROR_ID);
+    assert!(
+        said.starts_with("Could not save the list of Workspaces: "),
+        "{said}"
+    );
+    assert_eq!(listed_names(cx, &root), ["Local", "Studio"]);
+    assert_eq!(row_texts(cx, window, &studio())[0], "Studio");
+    assert!(home.join(WORKSPACES_FILE).join("kept").is_file());
+    // The form stays, with what was typed.
+    assert_eq!(name_field(cx, window).0, "Lab");
+    assert!(page_shown(cx, &root));
+}
+
+#[gpui_kit::test]
+fn a_remove_that_cannot_be_saved_is_taken_back(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let TwoOpened { window, root, .. } = open_two(cx, &home);
+    activate(cx, window);
+    block_the_list(&home);
+    press(cx, window, "cmd-shift-o");
+    ask_to_remove(cx, window, &studio());
+
+    click(cx, window, REMOVE_CONFIRM_ID);
+
+    let said = label(cx, window, REMOVE_ERROR_ID);
+    assert!(
+        said.starts_with("Could not save the list of Workspaces: "),
+        "{said}"
+    );
+    assert_eq!(listed_names(cx, &root), ["Local", "Studio"]);
+    assert_eq!(rows_drawn(cx, window), 2);
+    assert_eq!(
+        row_texts(cx, window, &studio()),
+        ["Studio", "This computer", "Open"]
+    );
+    assert!(home.join(WORKSPACES_FILE).join("kept").is_file());
+    // The sentence goes with the page.
+    press(cx, window, "escape");
+    press(cx, window, "cmd-shift-o");
+    assert!(!drawn(cx, window, REMOVE_ERROR_ID));
+}
+
+#[gpui_kit::test]
+fn an_edit_in_a_second_app_process_is_refused_and_changes_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list(&home, Value::Null);
+    let written = fs::read(home.join(WORKSPACES_FILE)).unwrap();
+    let TwoOpened { window, root, .. } = open_listed_with(cx, &home, true);
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    edit(cx, window, &studio());
+    press(cx, window, "cmd-a");
+    type_text(cx, window, "Lab");
+
+    click(cx, window, SAVE_ID);
+
+    assert_eq!(label(cx, window, FORM_ERROR_ID), LIST_READ_ONLY_TEXT);
+    assert_eq!(listed_names(cx, &root), ["Local", "Studio"]);
+    assert_eq!(row_texts(cx, window, &studio())[0], "Studio");
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+    assert!(drawn(cx, window, FORM_ID), "the form stays");
+}
+
+#[gpui_kit::test]
+fn a_remove_in_a_second_app_process_is_refused_and_changes_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list(&home, Value::Null);
+    let written = fs::read(home.join(WORKSPACES_FILE)).unwrap();
+    let TwoOpened { window, root, .. } = open_listed_with(cx, &home, true);
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    ask_to_remove(cx, window, &studio());
+
+    click(cx, window, REMOVE_CONFIRM_ID);
+
+    assert_eq!(label(cx, window, REMOVE_ERROR_ID), LIST_READ_ONLY_TEXT);
+    assert_eq!(listed_names(cx, &root), ["Local", "Studio"]);
+    assert_eq!(rows_drawn(cx, window), 2);
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+    assert!(root
+        .update(cx, |root, cx| root.remove_workspace(&studio(), cx))
+        .is_err());
+    assert_eq!(listed_names(cx, &root), ["Local", "Studio"]);
 }

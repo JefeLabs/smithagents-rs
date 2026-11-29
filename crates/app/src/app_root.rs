@@ -34,10 +34,17 @@
 //! ([`AppRoot::create_workspace`]): its folder is made, then the list is
 //! saved with it, then it opens.
 //!
+//! A row's menu renames a Workspace ([`AppRoot::rename_workspace`]) or
+//! removes it ([`AppRoot::remove_workspace`]) from the list. Removing deletes
+//! nothing on disk: its folder, daemon home, database and app files stay.
+//! Neither acts on the open Workspace, `local` is never removed, and a save
+//! that fails takes the change back. The page lists the Workspaces again
+//! after each.
+//!
 //! In an app process that does not hold the app home's lock
 //! ([`AppRootOptions::list_read_only`]) the list is read and shown as
-//! always and Workspaces open, but nothing is saved to the list, a create is
-//! refused, and the shells and the page say so.
+//! always and Workspaces open, but nothing is saved to the list, a create,
+//! a rename and a remove are refused, and the shells and the page say so.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -58,6 +65,7 @@ use crate::view_models::StatusMessage;
 use crate::views::workspaces::{CloseForm, PageEvent, WorkspacesPage};
 use crate::workspace_vm::{
     folder_failed_text, save_failed_text, shown_name_or_id, validate_name, workspace_rows,
+    NEWER_KIND_TEXT, OPEN_ANOTHER_FIRST,
 };
 use crate::workspaces::{
     make_workspace_folder, save_for_switch, workspace_folder, LoadedList, Workspace, WorkspaceId,
@@ -77,6 +85,11 @@ gpui_kit::actions!(
 
 /// Key context of the root view, for its key bindings.
 pub const KEY_CONTEXT: &str = "SmithAgentsApp";
+
+/// Why `local` is never removed: the row menu has no `Remove…` for it.
+const LOCAL_STAYS_TEXT: &str = "This Workspace is built in and cannot be removed.";
+/// Why a Workspace that is not in the list is neither renamed nor removed.
+const NOT_LISTED_TEXT: &str = "That Workspace is no longer in the list.";
 
 /// cmd-shift-o: ShowWorkspaces (KEY_CONTEXT); escape: CloseWorkspaces (the page's context).
 /// Escape in the page's New form is CloseForm, in the form's context: it is
@@ -189,7 +202,7 @@ impl AppRoot {
         if let Some(notice) = notice {
             say_lasting(&shell, notice, cx);
         }
-        let page = cx.new(|cx| WorkspacesPage::new(window, cx));
+        let page = cx.new(|cx| WorkspacesPage::new(app_home.clone(), window, cx));
         let shell_area = cx.focus_handle();
 
         let subscriptions = vec![
@@ -292,11 +305,12 @@ impl AppRoot {
     /// What had the focus is remembered, for the way back.
     ///
     /// The page says once, above the rows, that the list's changes are not
-    /// saved when the list could not be read or set aside: the status bar
-    /// that says it too is under the page.
+    /// saved when the store refuses to save it (it could not be read or set
+    /// aside, or another app process holds it): the status bar that says it
+    /// too is under the page.
     ///
-    /// Shown again while it is shown, the page keeps its New form, what was
-    /// typed in it and a focus already on the page.
+    /// Shown again while it is shown, the page keeps its open form (New or
+    /// Edit), what was typed in it and a focus already on the page.
     pub fn show_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         tracing::debug!(workspace = %self.open_id, "showing the start page");
         self.list_on_page(cx);
@@ -330,7 +344,7 @@ impl AppRoot {
 
     /// Shows the chat pages again and gives the focus back to what had it
     /// when the page was shown, when that is still drawn; else to the
-    /// shell. The New form closes with the page.
+    /// shell. The open form closes with the page.
     pub fn hide_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         tracing::debug!(workspace = %self.open_id, "closing the start page");
         self.page_shown = false;
@@ -350,7 +364,9 @@ impl AppRoot {
 
     /// `Open` (or `Back to it`, which opens nothing) then closes the page;
     /// `Back` closes it; `Create` creates a Workspace, whose failure the
-    /// form says, the page and the form staying. This runs after the page's
+    /// form says, the page and the form staying. `Rename` closes the Edit
+    /// form once saved, else the form says why; `Remove` leaves the page
+    /// shown, which says why when it failed. This runs after the page's
     /// update, never inside the shell's, so the switch may drop the shell.
     /// After a switch the new shell has the focus: what had it before was
     /// the old shell's.
@@ -368,6 +384,19 @@ impl AppRoot {
             PageEvent::Create { name } => {
                 if let Err(text) = self.create_workspace(name.clone(), window, cx) {
                     self.page.update(cx, |page, cx| page.form_failed(text, cx));
+                }
+            }
+            PageEvent::Rename { id, name } => {
+                let renamed = self.rename_workspace(id, name.clone(), cx);
+                self.page.update(cx, |page, cx| match renamed {
+                    Ok(()) => page.close_form(cx),
+                    Err(text) => page.form_failed(text, cx),
+                });
+            }
+            PageEvent::Remove(id) => {
+                if let Err(text) = self.remove_workspace(id, cx) {
+                    self.page
+                        .update(cx, |page, cx| page.remove_failed(text, cx));
                 }
             }
         }
@@ -435,6 +464,100 @@ impl AppRoot {
         Ok(id)
     }
 
+    /// Renames Workspace `id` to `name`, checked and trimmed again
+    /// ([`validate_name`]), and saves the list through the store that loaded
+    /// it; the page lists the Workspaces again. Nothing on disk but
+    /// `workspaces.json` is touched. Refused, changing nothing:
+    ///
+    /// - in an app process that does not hold the app home's lock, with
+    ///   [`LIST_READ_ONLY_TEXT`];
+    /// - on the open Workspace, with [`OPEN_ANOTHER_FIRST`];
+    /// - a name the check refuses, with its sentence;
+    /// - an entry of a newer kind, which is never edited.
+    ///
+    /// A save that fails (it always does on a list that could not be read
+    /// or set aside) takes the new name back and answers
+    /// [`save_failed_text`].
+    pub fn rename_workspace(
+        &mut self,
+        id: &WorkspaceId,
+        name: String,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.store.is_read_only() {
+            tracing::info!(workspace = %id, "not renaming: another app process holds the list");
+            return Err(LIST_READ_ONLY_TEXT.to_owned());
+        }
+        if *id == self.open_id {
+            return Err(OPEN_ANOTHER_FIRST.to_owned());
+        }
+        let name = validate_name(&name).map_err(str::to_owned)?;
+        let before = self.list.clone();
+        if !self.list.rename(id, name) {
+            let listed = self.list.entries().iter().any(|entry| entry.id() == id);
+            return Err(if listed {
+                NEWER_KIND_TEXT
+            } else {
+                NOT_LISTED_TEXT
+            }
+            .to_owned());
+        }
+        tracing::info!(workspace = %id, "renaming a Workspace");
+        self.save_change(before, cx)
+    }
+
+    /// Takes Workspace `id` out of the list and saves it through the store
+    /// that loaded it; the page lists the Workspaces again. Only the list
+    /// changes: nothing on disk but `workspaces.json` is touched, so its
+    /// folder, daemon home, database and app files all stay. Refused,
+    /// changing nothing:
+    ///
+    /// - in an app process that does not hold the app home's lock, with
+    ///   [`LIST_READ_ONLY_TEXT`];
+    /// - on the open Workspace, with [`OPEN_ANOTHER_FIRST`];
+    /// - on `local`, which is never removed.
+    ///
+    /// A save that fails puts the entry back where it was and answers
+    /// [`save_failed_text`].
+    pub fn remove_workspace(
+        &mut self,
+        id: &WorkspaceId,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.store.is_read_only() {
+            tracing::info!(workspace = %id, "not removing: another app process holds the list");
+            return Err(LIST_READ_ONLY_TEXT.to_owned());
+        }
+        if *id == self.open_id {
+            return Err(OPEN_ANOTHER_FIRST.to_owned());
+        }
+        if id.is_local() {
+            return Err(LOCAL_STAYS_TEXT.to_owned());
+        }
+        let before = self.list.clone();
+        if !self.list.remove(id) {
+            return Err(NOT_LISTED_TEXT.to_owned());
+        }
+        tracing::info!(workspace = %id, "removing a Workspace from the list; its folder stays");
+        self.save_change(before, cx)
+    }
+
+    /// Saves the list just changed, through the one store that loaded it;
+    /// when that fails the list is `before` again. Either way the page lists
+    /// the Workspaces as they are now.
+    fn save_change(&mut self, before: WorkspaceList, cx: &mut Context<Self>) -> Result<(), String> {
+        let saved = self.store.save(&self.list);
+        if let Err(e) = &saved {
+            tracing::warn!(
+                "cannot save the list of Workspaces to {}: {e}",
+                self.store.path().display()
+            );
+            self.list = before;
+        }
+        self.list_on_page(cx);
+        saved.map_err(|e| save_failed_text(&e))
+    }
+
     fn on_show_workspaces(
         &mut self,
         _: &ShowWorkspaces,
@@ -468,9 +591,10 @@ impl AppRoot {
     /// then builds the new one from the factory with its folder and name (a shell takes the
     /// focus as it is built).
     ///
-    /// A list that could not be read or set aside is not saved: the new
-    /// shell says its notice instead, once. Both texts are lasting statuses,
-    /// which the connection coming up does not clear.
+    /// A list the store refuses to save (it could not be read or set aside,
+    /// or another app process holds it) is not saved: the new shell says
+    /// its notice instead, once. Both texts are lasting statuses, which the
+    /// connection coming up does not clear.
     ///
     /// The old shell's shutdown saves its layout, so the new shell reads it,
     /// takes its pictures out of the window's atlas, closes its tabs on the

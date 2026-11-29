@@ -10,34 +10,44 @@
 //! From the top: `Back to <name>` (the open Workspace's); the heading and
 //! the sentence that says what a Workspace is, with `New Workspace` beside
 //! them; the notice of a list whose changes are not saved (when there is
-//! one); the New form while it is open; then one row per Workspace: its
-//! name, where it runs, and `Open` (`Back to it` on the open one, no button
-//! on an entry of a newer kind).
+//! one); the New or Edit form while one is open; why the last remove
+//! failed (when it did); then one row per Workspace: its name, where it
+//! runs, `Open` (`Back to it` on the open one, no button on an entry of a
+//! newer kind), and its menu ([`row_menu`](crate::workspace_vm::row_menu)):
+//! `Edit…`, which opens the Edit form, and `Remove…`, which asks first
+//! ([`remove`]).
 
 mod form;
+mod remove;
 
 pub use form::{
     CloseForm, CANCEL_FORM_ID, CREATE_ID, FORM_ERROR_ID, FORM_ID, FORM_KEY_CONTEXT, FORM_TITLE_ID,
-    NAME_ERROR_ID, NAME_INPUT_ID, WHERE_ID,
+    NAME_ERROR_ID, NAME_INPUT_ID, SAVE_ID, WHERE_ID,
 };
+pub use remove::{REMOVE_CANCEL_ID, REMOVE_CONFIRM_ID, REMOVE_DESCRIPTION_ID, REMOVE_TITLE_ID};
+
+use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, Context, ElementId, EventEmitter, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Role, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, Window,
+    div, px, Anchor, Context, ElementId, EventEmitter, FocusHandle, Focusable, Hsla,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, Role,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, WeakEntity, Window,
 };
 
 use crate::views::pane_heading;
 use crate::workspace_vm::{
-    back_label, WorkspaceRowVm, NEW_WORKSPACE_LABEL, PAGE_INTRO, PAGE_TITLE,
+    back_label, remove_local_text, WorkspaceRowVm, EDIT_LABEL, NEWER_REMOVE_TEXT,
+    NEW_WORKSPACE_LABEL, PAGE_INTRO, PAGE_TITLE, REMOVE_LABEL,
 };
-use crate::workspaces::WorkspaceId;
-use form::NewForm;
+use crate::workspaces::{workspace_folder, Runtime, WorkspaceId};
+use form::WorkspaceForm;
+use remove::confirm_remove;
 
 /// Key context of the page, for its key bindings (Escape closes it, see
 /// [`crate::app_root::init`]).
@@ -53,6 +63,9 @@ pub const BACK_ID: &str = "workspaces-back";
 /// Element id of the notice of a list whose changes are not saved (a
 /// status; absent when there is none).
 pub const NOTICE_ID: &str = "workspaces-notice";
+/// Element id of why the last remove failed, above the rows (a status;
+/// absent when there is nothing to say).
+pub const REMOVE_ERROR_ID: &str = "workspace-remove-error";
 /// Element id of the list of rows.
 pub const LIST_ID: &str = "workspaces-list";
 /// Element id of a row's name, inside the row ([`workspace_row_id`]).
@@ -72,6 +85,11 @@ pub fn workspace_open_id(id: &WorkspaceId) -> ElementId {
     ElementId::Name(format!("workspace-open-{id}").into())
 }
 
+/// Element id of the button that opens Workspace `id`'s row menu.
+pub fn workspace_menu_id(id: &WorkspaceId) -> ElementId {
+    ElementId::Name(format!("workspace-menu-{id}").into())
+}
+
 /// What the owner chose on the page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PageEvent {
@@ -82,35 +100,67 @@ pub enum PageEvent {
     /// The New form's `Create Workspace`, with a name already checked and
     /// trimmed ([`crate::workspace_vm::validate_name`]).
     Create { name: String },
+    /// The Edit form's `Save`, with a name checked and trimmed as Create's.
+    Rename { id: WorkspaceId, name: String },
+    /// The question's `Remove`: Workspace `id` leaves the list.
+    Remove(WorkspaceId),
 }
 
 /// The start page. It shows what it was last given ([`WorkspacesPage::set_list`]).
 pub struct WorkspacesPage {
     focus: FocusHandle,
+    /// The app home, for the folder the question before a remove names.
+    app_home: PathBuf,
     rows: Vec<WorkspaceRowVm>,
     /// The open Workspace's name, for the way back.
     open_name: String,
     /// The notice of a list whose changes are not saved.
     notice: Option<String>,
-    /// The New form, while it is open.
-    form: Option<NewForm>,
+    /// The New or the Edit form, while one is open.
+    form: Option<WorkspaceForm>,
+    /// Why the last remove failed, until the rows are given again.
+    remove_error: Option<String>,
 }
 
 impl WorkspacesPage {
-    pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// The page of the Workspaces of `app_home`; the root gives it its rows.
+    pub fn new(app_home: PathBuf, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         Self {
             focus: cx.focus_handle(),
+            app_home,
             rows: Vec::new(),
             open_name: String::new(),
             notice: None,
             form: None,
+            remove_error: None,
         }
     }
 
-    /// The New form: an empty name, focused.
+    /// The New form: an empty name, focused. It takes the place of a form
+    /// already open.
     pub fn open_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         tracing::debug!("opening the New Workspace form");
-        let form = NewForm::new(window, cx);
+        let form = WorkspaceForm::new(window, cx);
+        self.show_form(form, window, cx);
+    }
+
+    /// The Edit form of Workspace `id`: the title "Edit <name>", the name
+    /// filled in and focused, "Save" and "Cancel". `name` is the
+    /// Workspace's name as its row shows it. It takes the place of a form
+    /// already open.
+    pub fn open_edit(
+        &mut self,
+        id: &WorkspaceId,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        tracing::debug!(workspace = %id, "opening the Edit form");
+        let form = WorkspaceForm::edit(id.clone(), name, window, cx);
+        self.show_form(form, window, cx);
+    }
+
+    fn show_form(&mut self, form: WorkspaceForm, window: &mut Window, cx: &mut Context<Self>) {
         form.focus(window, cx);
         self.form = Some(form);
         cx.notify();
@@ -123,11 +173,24 @@ impl WorkspacesPage {
                 form.set_error(text);
                 cx.notify();
             }
-            None => tracing::debug!("a create failed with no form open"),
+            None => tracing::debug!("a create or a rename failed with no form open"),
         }
     }
 
-    /// Gives the focus to the New form's name field while the form is open,
+    /// Says `text` above the rows: why the remove the question confirmed
+    /// failed. It goes when the rows are given again.
+    pub fn remove_failed(&mut self, text: String, cx: &mut Context<Self>) {
+        self.remove_error = Some(text);
+        cx.notify();
+    }
+
+    /// The question's `Remove`: the page says [`PageEvent::Remove`].
+    fn remove_confirmed(&mut self, id: WorkspaceId, cx: &mut Context<Self>) {
+        tracing::debug!(workspace = %id, "remove, from the start page");
+        cx.emit(PageEvent::Remove(id));
+    }
+
+    /// Gives the focus to the open form's name field while a form is open,
     /// else to the page.
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         match &self.form {
@@ -136,26 +199,35 @@ impl WorkspacesPage {
         }
     }
 
-    /// Closes the New form, if it is open, and forgets what was typed in it.
+    /// Closes the open form, if there is one, and forgets what was typed in
+    /// it.
     ///
     /// When the focus was in the form, the root gives it to the page (its
     /// focus-lost guard).
     pub fn close_form(&mut self, cx: &mut Context<Self>) {
         if self.form.take().is_some() {
-            tracing::debug!("closing the New Workspace form");
+            tracing::debug!("closing the start page's form");
             cx.notify();
         }
     }
 
-    /// The rows, and the open Workspace's name for its Back button.
+    /// The rows, and the open Workspace's name for its Back button. What
+    /// was said of a failed remove goes, and so does the Edit form of a
+    /// Workspace no longer listed.
     pub fn set_list(
         &mut self,
         rows: Vec<WorkspaceRowVm>,
         open_name: String,
         cx: &mut Context<Self>,
     ) {
+        let edited = self.form.as_ref().and_then(WorkspaceForm::edits);
+        if edited.is_some_and(|id| !rows.iter().any(|row| &row.id == id)) {
+            tracing::debug!("the Workspace being edited is no longer listed");
+            self.form = None;
+        }
         self.rows = rows;
         self.open_name = open_name;
+        self.remove_error = None;
         cx.notify();
     }
 
@@ -212,7 +284,75 @@ impl WorkspacesPage {
                     ),
             )
             .children(open)
+            .child(self.row_menu_button(row, theme.foreground, cx))
     }
+
+    /// The button that opens `row`'s menu, which opens the Edit form or the
+    /// question before a remove. Both open after the menu has closed and
+    /// handed the focus back, so they keep the focus they take.
+    fn row_menu_button(
+        &self,
+        row: &WorkspaceRowVm,
+        foreground: Hsla,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let page = cx.entity().downgrade();
+        let row = row.clone();
+        let remove_text = match &row.runtime {
+            Some(Runtime::Local) => remove_local_text(&workspace_folder(&self.app_home, &row.id)),
+            None => NEWER_REMOVE_TEXT.to_owned(),
+        };
+        Button::new(workspace_menu_id(&row.id))
+            .icon(Icon::new(IconName::Ellipsis).text_color(foreground))
+            .ghost()
+            .small()
+            .accessibility_label(format!("{} menu", row.name))
+            // At the row's right end: the menu opens to the left.
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                row_menu_items(menu, &row, &remove_text, &page)
+            })
+    }
+}
+
+/// `row`'s menu: the line that says why its items are disabled, when they
+/// are, then `Edit…` and `Remove…` as [`WorkspaceRowVm::menu`] has them.
+/// `remove_text` is what the question says stays on disk.
+fn row_menu_items(
+    mut menu: PopupMenu,
+    row: &WorkspaceRowVm,
+    remove_text: &str,
+    page: &WeakEntity<WorkspacesPage>,
+) -> PopupMenu {
+    if let Some(reason) = row.menu.reason {
+        menu = menu.label(reason);
+    }
+    if let Some(enabled) = row.menu.edit {
+        let (page, id, name) = (page.clone(), row.id.clone(), row.name.clone());
+        menu = menu.item(PopupMenuItem::new(EDIT_LABEL).disabled(!enabled).on_click(
+            move |_, window, cx| {
+                let (page, id, name) = (page.clone(), id.clone(), name.clone());
+                window.defer(cx, move |window, cx| {
+                    let _ = page.update(cx, |page, cx| page.open_edit(&id, &name, window, cx));
+                });
+            },
+        ));
+    }
+    if let Some(enabled) = row.menu.remove {
+        let (page, id, name) = (page.clone(), row.id.clone(), row.name.clone());
+        let text = remove_text.to_owned();
+        menu = menu.item(
+            PopupMenuItem::new(REMOVE_LABEL)
+                .disabled(!enabled)
+                .on_click(move |_, window, cx| {
+                    let (page, id, name, text) =
+                        (page.clone(), id.clone(), name.clone(), text.clone());
+                    window.defer(cx, move |window, cx| {
+                        confirm_remove(page, id, &name, text, window, cx)
+                    });
+                }),
+        );
+    }
+    menu
 }
 
 impl Focusable for WorkspacesPage {
@@ -236,6 +376,16 @@ impl Render for WorkspacesPage {
                 .aria_label(text.clone())
                 .text_sm()
                 .text_color(foreground)
+                .child(text)
+        });
+        let remove_error = self.remove_error.clone().map(|text| {
+            div()
+                .id(REMOVE_ERROR_ID)
+                .role(Role::Status)
+                .test_support()
+                .aria_label(text.clone())
+                .text_sm()
+                .text_color(theme.danger)
                 .child(text)
         });
         let rows: Vec<_> = self.rows.iter().map(|row| self.row(row, cx)).collect();
@@ -300,6 +450,7 @@ impl Render for WorkspacesPage {
                     )
                     .children(notice)
                     .children(form)
+                    .children(remove_error)
                     .child(
                         v_flex()
                             .id(LIST_ID)

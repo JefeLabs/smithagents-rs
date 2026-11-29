@@ -1,6 +1,8 @@
 //! What the start page shows for the list of Workspaces
-//! ([`crate::views::workspaces`]), its New form's texts, and how a name is
-//! checked ([`validate_name`]) and shown ([`shown_name`]). Pure: no GPUI.
+//! ([`crate::views::workspaces`]): its rows and each row's menu
+//! ([`row_menu`]), the texts of its New and Edit forms and of the question
+//! before a remove, and how a name is checked ([`validate_name`]) and shown
+//! ([`shown_name`]). Pure: no GPUI.
 
 use std::io;
 use std::path::Path;
@@ -35,6 +37,37 @@ pub const CANCEL_LABEL: &str = "Cancel";
 pub const NAME_REQUIRED: &str = "Enter a name";
 /// Under the name field: the name is longer than [`MAX_NAME_CHARS`].
 pub const NAME_TOO_LONG: &str = "A name has at most 60 characters.";
+
+/// A row menu's item that opens the Edit form.
+pub const EDIT_LABEL: &str = "Edit…";
+/// A row menu's item that asks before removing the Workspace.
+pub const REMOVE_LABEL: &str = "Remove…";
+/// The line above the open Workspace's menu items, which are disabled.
+pub const OPEN_ANOTHER_FIRST: &str = "Open another Workspace first.";
+/// The Edit form's primary button.
+pub const SAVE_LABEL: &str = "Save";
+/// The question's button that removes the Workspace from the list.
+pub const REMOVE_BUTTON: &str = "Remove";
+/// The question's text for an entry of a kind this version does not know.
+pub const NEWER_REMOVE_TEXT: &str = "Nothing on disk is deleted.";
+
+/// The Edit form's title, `name` being the Workspace's as shown.
+pub fn edit_title(name: &str) -> String {
+    format!("Edit {name}")
+}
+
+/// The question before a remove, `name` being the Workspace's as shown.
+pub fn remove_title(name: &str) -> String {
+    format!("Remove {name} from this app?")
+}
+
+/// The question's text for a Workspace on this computer: its folder stays.
+pub fn remove_local_text(folder: &Path) -> String {
+    format!(
+        "Its folder, {}, stays on disk with its intents and chats.",
+        folder.display()
+    )
+}
 
 /// The trimmed name, or the sentence under the field.
 ///
@@ -104,6 +137,39 @@ pub fn runtime_line(runtime: &Runtime) -> &'static str {
     }
 }
 
+/// The items of a row's menu: `None`, not in the menu; `Some(enabled)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowMenuVm {
+    /// [`EDIT_LABEL`].
+    pub edit: Option<bool>,
+    /// [`REMOVE_LABEL`].
+    pub remove: Option<bool>,
+    /// The line above the items, which says why they are disabled.
+    pub reason: Option<&'static str>,
+}
+
+/// The menu of `entry`'s row, `open` being the open Workspace: `local` can
+/// be edited, never removed; another Workspace this version opens can be
+/// edited and removed; on the open one both are disabled, under
+/// [`OPEN_ANOTHER_FIRST`]. An entry of a newer kind can only be removed.
+pub fn row_menu(entry: &Entry, open: &WorkspaceId) -> RowMenuVm {
+    match entry {
+        Entry::Known(workspace) => {
+            let is_open = &workspace.id == open;
+            RowMenuVm {
+                edit: Some(!is_open),
+                remove: (!workspace.id.is_local()).then_some(!is_open),
+                reason: is_open.then_some(OPEN_ANOTHER_FIRST),
+            }
+        }
+        Entry::Newer { .. } => RowMenuVm {
+            edit: None,
+            remove: Some(true),
+            reason: None,
+        },
+    }
+}
+
 /// One row of the page: a Workspace of the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceRowVm {
@@ -113,9 +179,13 @@ pub struct WorkspaceRowVm {
     pub name: String,
     /// Where it runs, or [`NEWER_KIND_TEXT`].
     pub line: String,
+    /// Where it runs; `None` for an entry of a newer kind.
+    pub runtime: Option<Runtime>,
     pub is_open: bool,
     /// OPEN_LABEL, BACK_TO_IT_LABEL on the open one, None for a newer kind.
     pub open_label: Option<&'static str>,
+    /// Its menu ([`row_menu`]).
+    pub menu: RowMenuVm,
 }
 
 /// One row per entry of `list`, in its order; `open` is the open Workspace.
@@ -125,6 +195,7 @@ pub fn workspace_rows(list: &WorkspaceList, open: &WorkspaceId) -> Vec<Workspace
         .map(|entry| {
             let id = entry.id().clone();
             let name = shown_name_or_id(entry.name(), &id);
+            let menu = row_menu(entry, open);
             match entry {
                 Entry::Known(workspace) => {
                     let is_open = &workspace.id == open;
@@ -132,20 +203,24 @@ pub fn workspace_rows(list: &WorkspaceList, open: &WorkspaceId) -> Vec<Workspace
                         id,
                         name,
                         line: runtime_line(&workspace.runtime).to_owned(),
+                        runtime: Some(workspace.runtime.clone()),
                         is_open,
                         open_label: Some(if is_open {
                             BACK_TO_IT_LABEL
                         } else {
                             OPEN_LABEL
                         }),
+                        menu,
                     }
                 }
                 Entry::Newer { .. } => WorkspaceRowVm {
                     id,
                     name,
                     line: NEWER_KIND_TEXT.to_owned(),
+                    runtime: None,
                     is_open: false,
                     open_label: None,
+                    menu,
                 },
             }
         })

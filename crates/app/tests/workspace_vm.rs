@@ -1,8 +1,8 @@
 //! The start page's texts and rows ([`workspace_rows`]): one row per
 //! Workspace, the open one saying "Back to it", one of a newer kind with no
-//! way to open it; how a name is checked ([`validate_name`]) and shown
-//! ([`shown_name`]). Pure: no GPUI. Every list is read from a scratch app
-//! home.
+//! way to open it; each row's menu ([`row_menu`]); how a name is checked
+//! ([`validate_name`]) and shown ([`shown_name`]). Pure: no GPUI. Every list
+//! is read from a scratch app home.
 
 use std::fs;
 use std::io;
@@ -10,10 +10,12 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 use smithagents_app::workspace_vm::{
-    back_label, folder_failed_text, runtime_line, save_failed_text, shown_name, shown_name_or_id,
-    validate_name, workspace_rows, WorkspaceRowVm, BACK_TO_IT_LABEL, CANCEL_LABEL, CREATE_LABEL,
-    NAME_LABEL, NAME_REQUIRED, NAME_TOO_LONG, NEWER_KIND_TEXT, NEW_WORKSPACE_LABEL, OPEN_LABEL,
-    PAGE_INTRO, PAGE_TITLE, THIS_COMPUTER, WHERE_LABEL,
+    back_label, edit_title, folder_failed_text, remove_local_text, remove_title, row_menu,
+    runtime_line, save_failed_text, shown_name, shown_name_or_id, validate_name, workspace_rows,
+    RowMenuVm, WorkspaceRowVm, BACK_TO_IT_LABEL, CANCEL_LABEL, CREATE_LABEL, EDIT_LABEL,
+    NAME_LABEL, NAME_REQUIRED, NAME_TOO_LONG, NEWER_KIND_TEXT, NEWER_REMOVE_TEXT,
+    NEW_WORKSPACE_LABEL, OPEN_ANOTHER_FIRST, OPEN_LABEL, PAGE_INTRO, PAGE_TITLE, REMOVE_BUTTON,
+    REMOVE_LABEL, SAVE_LABEL, THIS_COMPUTER, WHERE_LABEL,
 };
 use smithagents_app::workspaces::{
     Runtime, WorkspaceId, WorkspaceList, WorkspacesStore, WORKSPACES_FILE,
@@ -40,16 +42,28 @@ fn list_of(workspaces: Value) -> WorkspaceList {
 fn row(
     id: &WorkspaceId,
     name: &str,
-    line: &str,
-    is_open: bool,
-    open_label: Option<&'static str>,
+    (line, runtime): (&str, Option<Runtime>),
+    (is_open, open_label): (bool, Option<&'static str>),
+    menu: RowMenuVm,
 ) -> WorkspaceRowVm {
     WorkspaceRowVm {
         id: id.clone(),
         name: name.to_owned(),
         line: line.to_owned(),
+        runtime,
         is_open,
         open_label,
+        menu,
+    }
+}
+
+/// A row's menu: `Edit…` and `Remove…` (`None`: not in it; `Some(enabled)`),
+/// and the line above them.
+fn menu(edit: Option<bool>, remove: Option<bool>, reason: Option<&'static str>) -> RowMenuVm {
+    RowMenuVm {
+        edit,
+        remove,
+        reason,
     }
 }
 
@@ -61,17 +75,30 @@ fn the_rows_say_which_workspace_is_open_and_which_cannot_be() {
         {"id": NEWER, "name": "build box", "runtime": {"kind": "orbital"}},
     ]));
     let (local, studio, newer) = (WorkspaceId::local(), id(STUDIO), id(NEWER));
+    let here = || ("This computer", Some(Runtime::Local));
     assert_eq!(
         workspace_rows(&list, &studio),
         vec![
-            row(&local, "Local", "This computer", false, Some("Open")),
-            row(&studio, "Studio", "This computer", true, Some("Back to it")),
+            row(
+                &local,
+                "Local",
+                here(),
+                (false, Some("Open")),
+                menu(Some(true), None, None)
+            ),
+            row(
+                &studio,
+                "Studio",
+                here(),
+                (true, Some("Back to it")),
+                menu(Some(false), Some(false), Some(OPEN_ANOTHER_FIRST))
+            ),
             row(
                 &newer,
                 "build box",
-                "Needs a newer SmithAgents",
-                false,
-                None
+                ("Needs a newer SmithAgents", None),
+                (false, None),
+                menu(None, Some(true), None)
             ),
         ]
     );
@@ -198,4 +225,48 @@ fn a_name_that_shows_as_nothing_shows_the_id() {
         {"id": STUDIO, "name": "\u{7}", "runtime": {"kind": "local"}},
     ]));
     assert_eq!(workspace_rows(&list, &studio)[1].name, STUDIO);
+}
+
+#[test]
+fn the_row_menu_follows_the_open_workspace_and_local() {
+    let list = list_of(json!([
+        {"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local"}},
+        {"id": NEWER, "name": "build box", "runtime": {"kind": "orbital"}},
+    ]));
+    let [local, studio, newer] = list.entries() else {
+        panic!("three entries: {:?}", list.entries());
+    };
+    let (local_id, studio_id) = (WorkspaceId::local(), id(STUDIO));
+    assert_eq!(row_menu(local, &studio_id), menu(Some(true), None, None));
+    assert_eq!(
+        row_menu(local, &local_id),
+        menu(Some(false), None, Some(OPEN_ANOTHER_FIRST))
+    );
+    assert_eq!(
+        row_menu(studio, &local_id),
+        menu(Some(true), Some(true), None)
+    );
+    assert_eq!(
+        row_menu(studio, &studio_id),
+        menu(Some(false), Some(false), Some(OPEN_ANOTHER_FIRST))
+    );
+    assert_eq!(row_menu(newer, &local_id), menu(None, Some(true), None));
+    assert_eq!(row_menu(newer, &studio_id), menu(None, Some(true), None));
+}
+
+#[test]
+fn the_remove_question_names_what_stays() {
+    assert_eq!(remove_title("Studio"), "Remove Studio from this app?");
+    assert_eq!(
+        remove_local_text(Path::new("/path/to/folder")),
+        "Its folder, /path/to/folder, stays on disk with its intents and chats."
+    );
+    assert_eq!(NEWER_REMOVE_TEXT, "Nothing on disk is deleted.");
+    assert_eq!(edit_title("Studio"), "Edit Studio");
+    assert_eq!(
+        (EDIT_LABEL, REMOVE_LABEL, OPEN_ANOTHER_FIRST),
+        ("Edit…", "Remove…", "Open another Workspace first.")
+    );
+    assert_eq!((SAVE_LABEL, REMOVE_BUTTON), ("Save", "Remove"));
 }

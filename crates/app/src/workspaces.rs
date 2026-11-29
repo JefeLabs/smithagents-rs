@@ -510,8 +510,9 @@ impl WorkspacesStore {
 
 /// Saves `list` through `store`, the store that loaded it, as another
 /// Workspace opens; what the new shell says, if anything. `held` is the
-/// notice of a list that could not be read or set aside: such a list is
-/// never saved and the notice is said again. A save that fails says
+/// notice of a list the store refuses to save, one that could not be read
+/// or set aside or one another app process holds: such a list is never
+/// saved and the notice is said again. A save that fails says
 /// "Could not save the list of Workspaces: <error>".
 pub fn save_for_switch(
     store: &WorkspacesStore,
