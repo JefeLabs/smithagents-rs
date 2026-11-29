@@ -27,8 +27,9 @@
 //!   own bound on a resource's fields, plus `URL` and `Updated`; any others
 //!   are under "Other fields".
 //! - **"Other fields"** is the plugin's JSON written again, two spaces to a
-//!   level, at most [`MAX_OTHER_CHARS`] characters and then the same
-//!   `… (N more characters)` line, with a container nested [`MAX_OTHER_DEPTH`]
+//!   level, at most [`MAX_OTHER_CHARS`] characters and [`MAX_DETAIL_LINES`]
+//!   lines, whichever ends first, and then the same `… (N more characters)`
+//!   line, with a container nested [`MAX_OTHER_DEPTH`]
 //!   deep written as `{…}` or `[…]`. JSON's escaping leaves most hidden
 //!   characters as they are, so in a key or a string each hidden character,
 //!   and each white-space character other than a plain space, is written as
@@ -59,8 +60,9 @@ pub const MAX_DETAIL_FIELDS: usize = 64;
 /// together. The daemon holds a record's `fields` to 64 KiB of JSON, so the
 /// texts of a record it accepted are drawn whole.
 pub const MAX_DETAIL_TEXT_CHARS: usize = 65_536;
-/// The most lines of a record's texts a detail draws, all of them together:
-/// the pane lays out each line, and is not virtualized.
+/// The most lines of a record's texts a detail draws, all of them together,
+/// and the most of "Other fields": the pane lays out each line, and is not
+/// virtualized.
 pub const MAX_DETAIL_LINES: usize = 2_000;
 /// The most characters of "Other fields" drawn.
 pub const MAX_OTHER_CHARS: usize = 65_536;
@@ -385,20 +387,28 @@ fn pretty(value: &Value) -> String {
     json.finish()
 }
 
-/// Writes JSON as the detail draws it: two spaces to a level, the first
-/// [`MAX_OTHER_CHARS`] characters kept and the rest counted.
+/// Writes JSON as the detail draws it: two spaces to a level, kept up to
+/// [`MAX_OTHER_CHARS`] characters or [`MAX_DETAIL_LINES`] lines, whichever
+/// ends first, and the rest counted.
 #[derive(Default)]
 struct Json {
     out: String,
     kept: usize,
+    /// The line breaks in `out`.
+    breaks: usize,
     left: usize,
 }
 
 impl Json {
     fn push(&mut self, c: char) {
-        if self.kept < MAX_OTHER_CHARS {
+        // Once one character is not kept, none after it is.
+        let fits = self.left == 0
+            && self.kept < MAX_OTHER_CHARS
+            && (c != '\n' || self.breaks + 1 < MAX_DETAIL_LINES);
+        if fits {
             self.out.push(c);
             self.kept += 1;
+            self.breaks += usize::from(c == '\n');
         } else {
             self.left += 1;
         }

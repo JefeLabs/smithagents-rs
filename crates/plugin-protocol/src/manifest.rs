@@ -676,7 +676,7 @@ pub enum ManifestError {
     UnknownCommand { key: String, command: String },
     /// Names the field only (with keys already checked): the refused text is
     /// file text.
-    #[error("{field} must be 1 to {max} characters with no control characters")]
+    #[error("{field} must be 1 to {max} characters with no hidden characters")]
     BadText { field: String, max: usize },
     #[error("resource {resource:?}: field key {field:?}: use a lower-case letter, then up to 63 lower-case letters, digits or '_'")]
     BadFieldKey { resource: String, field: String },
@@ -846,7 +846,7 @@ impl ManifestError {
                 "a secret names a command the plugin does not declare"
             }
             ManifestError::BadText { .. } => {
-                "a name, label, value or help text is empty, too long or holds control characters"
+                "a name, label, value or help text is empty, too long or holds hidden characters"
             }
             ManifestError::BadFieldKey { .. } => "a field key is not valid",
             ManifestError::ReservedFieldKey { .. } => {
@@ -907,7 +907,7 @@ impl ManifestError {
             }
             ManifestError::BadFilter { .. } => "a view's preset filter is not valid",
             ManifestError::BadFilterText { .. } => {
-                "a view's preset filter holds blank text or control characters"
+                "a view's preset filter holds blank text or hidden characters"
             }
             ManifestError::FilterTooLong { .. } => {
                 "a view's preset filter is longer than 4096 bytes as compact JSON"

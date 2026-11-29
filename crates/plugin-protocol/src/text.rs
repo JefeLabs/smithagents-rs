@@ -54,14 +54,22 @@ pub fn hidden(c: char) -> bool {
 /// What a cut [`line`] ends with.
 pub const ELLIPSIS: char = '…';
 
+/// The most characters of a text `line` reads, whatever they are.
+pub const MAX_READ_CHARS: usize = 65_536;
+
 /// `text` as one line: each [`hidden`] character a space, each run of white
 /// space one space, trimmed, and cut to `max` characters, the last of them
 /// [`ELLIPSIS`] when cut.
 ///
 /// It reads no further into `text` than the first character it does not
-/// keep, so a long text costs what is kept of it, not its length. (A run of
-/// white space is read to its end: only what follows it says whether the
-/// line goes on.)
+/// keep, so a long text costs what is kept of it, not its length, and never
+/// more than [`MAX_READ_CHARS`] characters, whatever they are. A run of
+/// white space or hidden characters, which only what follows it could end,
+/// is read up to that bound: a text that goes on past it is cut there as at
+/// `max`, what was kept and then [`ELLIPSIS`], so one whose first
+/// [`MAX_READ_CHARS`] characters show nothing reads as `…`. As at `max`, it
+/// reads the one character after them that says the text goes on, so a
+/// text of exactly [`MAX_READ_CHARS`] characters is not cut.
 pub fn line(text: &str, max: usize) -> String {
     line_of(text.chars(), max)
 }
@@ -74,19 +82,17 @@ fn line_of(chars: impl Iterator<Item = char>, max: usize) -> String {
     // A run of white space lies between the last kept character and the
     // next one; it is dropped at the start and at the end.
     let mut space = false;
-    for c in chars {
+    for (read, c) in chars.enumerate() {
+        if read == MAX_READ_CHARS {
+            // The text goes on past what is read of it.
+            return cut(out, kept, max);
+        }
         if hidden(c) || c.is_whitespace() {
             space = kept > 0;
             continue;
         }
         if kept + usize::from(space) + 1 > max {
-            // The line is longer than `max`: keep `max - 1` and the ellipsis.
-            if kept == max && max > 0 {
-                out.pop();
-            }
-            out.truncate(out.trim_end().len());
-            out.push(ELLIPSIS);
-            return out;
+            return cut(out, kept, max);
         }
         if space {
             out.push(' ');
@@ -96,6 +102,17 @@ fn line_of(chars: impl Iterator<Item = char>, max: usize) -> String {
         out.push(c);
         kept += 1;
     }
+    out
+}
+
+/// `out`, which holds `kept` characters of a line longer than `max`, cut:
+/// at most `max - 1` of them, any trailing space dropped, and the ellipsis.
+fn cut(mut out: String, kept: usize, max: usize) -> String {
+    if kept == max && max > 0 {
+        out.pop();
+    }
+    out.truncate(out.trim_end().len());
+    out.push(ELLIPSIS);
     out
 }
 
@@ -194,5 +211,30 @@ mod tests {
         assert_eq!(shown.chars().count(), 4096);
         assert!(shown.ends_with(ELLIPSIS));
         assert_eq!(read, 4097);
+    }
+
+    #[test]
+    fn a_megabyte_of_spaces_or_zero_width_characters_is_not_read_to_its_end() {
+        for filler in [" ", "\u{200b}"] {
+            let text = filler.repeat(1 << 20);
+            let mut read = 0usize;
+            let shown = line_of(text.chars().inspect(|_| read += 1), 128);
+            assert_eq!(shown, "…", "{filler:?}");
+            assert_eq!(read, MAX_READ_CHARS + 1, "{filler:?}");
+        }
+        // What was kept, then the ellipsis.
+        let text = format!("x{}", " ".repeat(1 << 20));
+        let mut read = 0usize;
+        assert_eq!(line_of(text.chars().inspect(|_| read += 1), 128), "x…");
+        assert_eq!(read, MAX_READ_CHARS + 1);
+        // At `max` as well, the ellipsis takes the last place.
+        let text = format!("abcd{}", " ".repeat(1 << 20));
+        assert_eq!(line(&text, 4), "abc…");
+        // Exactly MAX_READ_CHARS characters: not cut.
+        assert_eq!(line(&" ".repeat(MAX_READ_CHARS), 128), "");
+        let whole = "x".repeat(MAX_READ_CHARS);
+        assert_eq!(line(&whole, MAX_READ_CHARS), whole);
+        let text = format!("{}y", " ".repeat(MAX_READ_CHARS - 1));
+        assert_eq!(line(&text, 128), "y");
     }
 }

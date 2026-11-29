@@ -693,8 +693,8 @@ its plugin is turned off. A record's texts are drawn whole up to 65,536
 characters and 2,000 lines together (a record the daemon accepts has at
 most 64 KiB of `fields`), its title up to 512 and its first 64 fields; past
 a bound, a text ends with `… (<n> more characters)`. `Other fields` is
-drawn up to 65,536 characters and 16 levels deep, a container deeper still
-as `{…}` or `[…]`.
+drawn up to 65,536 characters or 2,000 lines, whichever ends first, and 16
+levels deep, a container deeper still as `{…}` or `[…]`.
 
 **What opens.** A table's cells open nothing. In the detail, the record's
 `url` and a `link` field's value are links only when they are an absolute
@@ -708,10 +708,13 @@ in the system's browser. Anything else is drawn as text and opens nothing.
 chip, a filter's text and a title are drawn on one line, with each
 [hidden character](#the-manifest) made a space and each run of white space
 one space, so none can reorder or hide the app's own words around it or make
-one label look like another, and cut with an ellipsis at their bounds. A
-text in the detail keeps its line breaks and its spaces, and each other
-hidden character is made a space; in `Other fields` each hidden character,
-and each white-space character but a plain space, is written as `\uXXXX`.
+one label look like another, and cut with an ellipsis at their bounds.
+Nothing of such a text past its first 65,536 characters is read: a longer
+one is cut there, so one whose first 65,536 characters show nothing reads
+as `…`. A text in the detail keeps its line breaks and its spaces, and each
+other hidden character is made a space; in `Other fields` each hidden
+character, and each white-space character but a plain space, is written as
+`\uXXXX`.
 
 **A plugin that is not ready.** Its tools stay on the rail, marked, and a
 tool's pane says, above the table, which still lists the records stored

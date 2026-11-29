@@ -574,6 +574,43 @@ fn the_editor_starts_with_a_presets_text_cleaned(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn reopening_a_text_filter_and_pressing_enter_changes_nothing(cx: &mut TestAppContext) {
+    // The editor opens on a cleaned copy, "a b", which is another condition.
+    let preset = json!({"author": {"contains": "a  b"}});
+    let (opened, _view) = open_tool(
+        cx,
+        github_with_preset(preset.clone()),
+        "github:issues",
+        vec![],
+    );
+    let (window, tools) = (opened.window, &opened.tools);
+    let sent = tools.items_params().len();
+    click(cx, window, filter_chip_id("author"));
+    assert_eq!(value_of(cx, window, FILTER_INPUT_ID), "a b");
+    press(cx, window, "enter");
+    assert_eq!(tools.items_params().len(), sent, "no read");
+    assert_eq!(last_items(tools).filter, Some(preset.clone()));
+    assert!(!drawn(cx, window, FILTER_EDITOR_ID), "the line closes");
+
+    // Apply, the same.
+    click(cx, window, filter_chip_id("author"));
+    click(cx, window, FILTER_APPLY_ID);
+    assert_eq!(tools.items_params().len(), sent, "no read");
+    assert!(!drawn(cx, window, FILTER_EDITOR_ID));
+
+    // A text that is changed (typed at the start, where the input opens) is
+    // applied as typed.
+    click(cx, window, filter_chip_id("author"));
+    type_text(cx, window, "c ");
+    press(cx, window, "enter");
+    assert_eq!(tools.items_params().len(), sent + 1);
+    assert_eq!(
+        last_items(tools).filter,
+        Some(json!({"author": {"contains": "c a b"}}))
+    );
+}
+
+#[gpui_kit::test]
 fn a_filter_change_starts_at_the_first_row_with_nothing_selected(cx: &mut TestAppContext) {
     // Hold 200 rows, and look at row 150, selected.
     let (opened, view) = open_tool(cx, github_status(), "github:issues", issues(0, 200));

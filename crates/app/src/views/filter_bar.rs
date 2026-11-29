@@ -136,6 +136,9 @@ struct Editing {
     first: Entity<InputState>,
     /// The most bound, for a range.
     second: Option<Entity<InputState>>,
+    /// The texts it opened with, when it opened on the condition in effect:
+    /// a cleaned copy of it, which can read as another condition.
+    opened: Option<(String, String)>,
     _inputs: Vec<Subscription>,
 }
 
@@ -147,6 +150,17 @@ impl Editing {
             Some(second) => typed_range(&first, &second.read(cx).value()),
             None => typed_contains(&first),
         }
+    }
+
+    /// Whether it opened on the condition in effect and its inputs still
+    /// hold the texts it opened with.
+    fn unchanged(&self, cx: &App) -> bool {
+        let text = |input: &Entity<InputState>| input.read(cx).value().to_string();
+        let now = (
+            text(&self.first),
+            self.second.as_ref().map(text).unwrap_or_default(),
+        );
+        self.opened.as_ref() == Some(&now)
     }
 }
 
@@ -549,17 +563,19 @@ impl FilterBar {
             self.close_editor(window, cx);
             return;
         }
-        let (first_text, second_text) = match self.condition(key, cx) {
-            // A preset's text is the plugin's: cleaned as its chip shows it.
+        let opened = match self.condition(key, cx) {
+            // The text in effect may be a preset's, which is the plugin's:
+            // any is cleaned as its chip shows it.
             Some(Condition::Contains(text)) if editor == Editor::Contains => {
-                (shown_text(&text, MAX_CONTAINS_CHARS), String::new())
+                Some((shown_text(&text, MAX_CONTAINS_CHARS), String::new()))
             }
             Some(Condition::Range { min, max }) if editor == Editor::Range => {
                 let bound = |n: Option<f64>| n.map(|n| n.to_string()).unwrap_or_default();
-                (bound(min), bound(max))
+                Some((bound(min), bound(max)))
             }
-            _ => (String::new(), String::new()),
+            _ => None,
         };
+        let (first_text, second_text) = opened.clone().unwrap_or_default();
         let input = |placeholder: &'static str,
                      text: String,
                      window: &mut Window,
@@ -597,6 +613,7 @@ impl FilterBar {
             editor,
             first,
             second,
+            opened,
             _inputs: inputs,
         });
         cx.notify();
@@ -614,11 +631,19 @@ impl FilterBar {
     }
 
     /// `Apply` or Enter: what was typed, once it is read; else nothing
-    /// changes and the line says why.
+    /// changes and the line says why. Unchanged since it opened on the
+    /// condition in effect, it changes nothing and closes.
     fn apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editing) = &self.editing else {
             return;
         };
+        if editing.unchanged(cx) {
+            // Its text is a cleaned copy of the condition in effect, which
+            // can read as another (a run of spaces as one): that one stays.
+            self.refused = None;
+            self.close_editor(window, cx);
+            return;
+        }
         let Typed::Ready(condition) = editing.typed(cx) else {
             cx.notify();
             return;
