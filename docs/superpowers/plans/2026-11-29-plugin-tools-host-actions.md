@@ -52,7 +52,7 @@ Not in this plan: "Open agent" and "Open intent" on a linked record, and links f
 
 **Texts a person reads** (the design names the actions; the labels are this plan's)
 - Buttons, in this order, in a row under the fields and `Other fields`: `Create an intent from this`, `Start an agent from this branch`. Opening the record's address is the `URL` link the detail already draws: there is no button for it.
-- A failed create: a notification `Could not create the intent` with `intent_error_text` of the error, or `Could not create the agent` with `command_error_text`, each through `shown_text(.., MAX_SHOWN_MESSAGE_CHARS)` (a daemon's message can quote a record's id or branch); a command that is not answered in the shell's command timeout says `The daemon did not answer` (`view_models::DAEMON_SILENT_TEXT`).
+- A failed create: a notification `Could not create the intent` with `intent_error_text` of the error, or `Could not create the agent` with `command_error_text`, each through `shown_text(.., MAX_SHOWN_MESSAGE_CHARS)`, bounded as a message is (a daemon's message can quote a record's id or branch; `command_error_text` and `view_models.rs` are unchanged); a command that is not answered in the shell's command timeout says `The daemon did not answer` (`view_models::DAEMON_SILENT_TEXT`).
 - An agent created: the status `Agent <name> created`, as "New agent" says it (`views/agents/new_agent.rs:116`).
 - The daemon's refusals (code, status, message):
 
@@ -74,7 +74,7 @@ Not in this plan: "Open agent" and "Open intent" on a linked record, and links f
   https://github.com/octo-org/widgets/issues/1
   ```
 
-- The Sort menu (Task 7): the button `Sort`, whose tooltip and accessible name are `Sort: <label>, descending` or `Sort: <label>, ascending`, then ` (the view's sort)` while the table lists in the view's own sort; one entry per sortable column, its label, the one the table sorts by now with `, descending` or `, ascending` after it and checked. `<label>` is a column's label as `table_vm::columns` reads it (cleaned, at most 128 characters).
+- The Sort menu (Task 7): the button `Sort`, whose tooltip and accessible name are `Sort: <label>, descending` or `Sort: <label>, ascending`, then ` (the view's own sort)` while the table lists in the view's own sort. Its entries: for each sortable column `<label>, descending` and `<label>, ascending`, then `The view's own sort (<label>, descending)` (or `ascending`); exactly one is checked, the current one. `<label>` is a column's label as `table_vm::columns` reads it (cleaned, at most 128 characters); descending and ascending are the guide's words for the two ways.
 
 ## Review Focus
 
@@ -83,7 +83,7 @@ Not in this plan: "Open agent" and "Open intent" on a linked record, and links f
 3. **A remote of any spelling.** `git@host:owner/name.git`, `ssh://user@host:22/…`, `https://user:token@host/…`, upper case, a trailing slash or `.git` all name the same repository as the record's id, and a password in a remote never reaches an answer or a log (Task 3, `a_remote_names_its_repository_the_way_records_do`).
 4. **A branch that is not here.** A record whose repository is not a source repository of this Workspace, or whose branch is not local, offers no agent, and the daemon fetches nothing and refuses a start from it (Task 5, `an_agent_starts_on_a_new_branch_cut_from_a_local_one`; Task 6, `a_branch_record_offers_an_agent_only_where_the_branch_is_local`).
 5. **A stranger's ticket.** The seed is cut to its limit on a character boundary, the record's text is read by the daemon from what the plugin stored, and the intent goes through polish and the user's review: nothing starts an agent (Task 3, `a_long_ticket_is_cut_on_a_character_boundary`).
-6. **Sorting and rows by the keyboard.** A Sort menu choice and a header click are one path (the same read, the same headers after), the disclosures still expand on a click and keep their names, and no key reads the daemon unless it expands a row (Task 7).
+6. **Sorting and rows by the keyboard.** A Sort menu choice and a header click end in one path (`sort_to`: the same read, the same headers after), exactly one entry is checked, Right and Left move as in a tree and a collapse never leaves a selected child behind, the disclosures still expand on a click and keep their names, and no key reads the daemon unless it expands a row (Task 7).
 
 ## Decisions made while planning
 
@@ -98,7 +98,9 @@ Not in this plan: "Open agent" and "Open intent" on a linked record, and links f
 
 ---
 
-### Task 1: Open a record's address — done by the first plan
+### Task 1: The first plan's leftovers (opening a record's address is built: `open_link` in `views/record_pane.rs`)
+
+This task was "Open a record's address". That is built, so its slot holds what the first plan's last review left for this plan's first task.
 
 **Built.** All this task was to do is built by the first plan's Task 8 and its fix wave, under a stricter rule than this task planned (Decision 6):
 - The record's `url`, and a `link` field's value, is a link in the detail (`record_link_id("url")`), opened by a click, Enter or Space through `detail_vm::detail_link`, `table_vm::cell_link`, `table_vm::web_address` and the one opener `open_link` (`views/record_pane.rs:74-77`).
@@ -107,25 +109,46 @@ Not in this plan: "Open agent" and "Open intent" on a linked record, and links f
 
 Not built, and not to be built: `OPEN_IN_BROWSER_LABEL`, `HostAction::OpenUrl`, `opens_in_browser` (a second rule, the looser `body_link_opens`) and a button that opens the address (a second way). `record_actions_vm.rs` with `HostAction`, `host_actions` and `host_action_id`, and the actions row `RECORD_ACTIONS_ID`, are made by Task 4, the first task that offers an action.
 
-**What remains: the first plan's last Minors.** `[planner's call]` The first plan's ledger records the Minors of its fix wave's re-review (`task-wave-rereview-1.md`, "New Breakage in the Fix Diff") "for the second plan's first task". They are this task now, one small step each, in one commit. One is left as it is: plugin names are not unique, so a plugin that takes another's name still gets the name `<label> (<other plugin>)` for its tools; that is the ruled form.
+**What remains: the first plan's last Minors.** The first plan's ledger records the Minors of its fix wave's re-review (`task-wave-rereview-1.md`, "New Breakage in the Fix Diff") "for the second plan's first task", and the coordinator ruled them into this task, with one more (Step 2). Each step has its own test; the task is ONE commit. One Minor is left as it is: plugin names are not unique, so a plugin that takes another's name still gets the name `<label> (<other plugin>)` for its tools; that is the ruled form.
 
 **Files:**
-- Modify: `crates/app/tests/tool_icons.rs` (`PLAN_FILES`; a test of the catalog), `crates/server/src/plugins/manager/status.rs` (a doc comment), `crates/plugin-host/src/services.rs` (`log_text`), `crates/plugin-protocol/src/manifest.rs` (three refusals), `crates/server/tests/plugin_discovery.rs` (one expected sentence), `crates/app/src/views/filter_bar.rs` (reopening a text filter), `crates/app/src/detail_vm.rs` (`Other fields`' lines), `docs/plugins.md` (the icon sentence, `Other fields`' bound)
-- Test: `crates/app/tests/tool_icons.rs`, `crates/plugin-host/src/services.rs` (unit tests), `crates/app/tests/filter_bar.rs`, `crates/app/tests/detail_vm.rs`
+- Modify: `crates/plugin-protocol/src/text.rs` (`line` reads a bounded part of its input), `crates/server/src/plugins/manager/status.rs` (`clean_message`'s doc), `crates/app/tests/tool_icons.rs` (`PLAN_FILES`; a test of the catalog), `crates/plugin-host/src/services.rs` (`log_text`), `crates/plugin-protocol/src/manifest.rs` (three refusals), `crates/server/tests/plugin_discovery.rs` (one expected sentence), `crates/app/src/views/filter_bar.rs` (reopening a text filter), `crates/app/src/detail_vm.rs` (`Other fields`' lines), `docs/plugins.md` (the cleaning sentence, `Other fields`' bound, the icon sentence)
+- Test: `crates/plugin-protocol/src/text.rs` (unit tests), `crates/app/tests/tool_icons.rs`, `crates/plugin-protocol/tests/manifest.rs`, `crates/plugin-host/src/services.rs` (unit tests), `crates/app/tests/filter_bar.rs`, `crates/app/tests/detail_vm.rs`
 
 **Interfaces:**
 - Consumes: `smithagents_plugin_protocol::text::{hidden, line}` (the plugin host depends on that crate already); `smithagents_app::assets::AppAssets` (`list`, `load`); `smithagents_core::icon::check_svg`; `detail_vm::{MAX_DETAIL_LINES, MAX_OTHER_CHARS, more_text}`.
-- Produces: no new name.
+- Produces:
+  ```rust
+  // smithagents_plugin_protocol::text (re-exported as smithagents_core::text)
+  /// The most characters of a text `line` reads, whatever they are.
+  pub const MAX_READ_CHARS: usize = 65_536;
+  ```
 
-- [ ] **Step 1: The scan covers every file of the first plan that draws plugin data.** `PLAN_FILES` (`tool_icons.rs:213`) gains `views/rail.rs` and `shell.rs` (neither holds a scanned name today, so neither is edited), and its doc says "the files this plan added or changed". The test is the scan itself.
-- [ ] **Step 2: Two sentences that became false.** `clean_message`'s doc (`status.rs:24`) says "Reads no further than it keeps", which is false for a long run of white space or hidden characters, which `text::line` reads to its end (`text.rs:62-64` says so): it says what `line`'s doc says. The manifest's refusals (`manifest.rs:679`, `:849`, `:910`) say "control characters", false since a zero-width character is refused too: each says "hidden characters" (`…with no hidden characters`, `…or holds hidden characters`, `…holds blank text or hidden characters`), and `plugin_discovery.rs:571` follows.
-- [ ] **Step 3: The plugin host's log escaper takes the one rule.** `log_text` (`services.rs:277`) escapes `c` when `hidden(c)` (which holds for every control character), in the form it has (`escape_default`); `is_separator_or_bidi` goes. Its test `log_text_escapes_controls_and_bidi_marks` gains a zero-width space, U+061C and a tag character, each escaped; its last case changes, since U+2065 is hidden now:
+- [ ] **Step 1: The scan covers every file of the first plan that draws plugin data.** `PLAN_FILES` (`tool_icons.rs:213`) gains `views/rail.rs` and `shell.rs` (neither holds a scanned name today, so neither is edited), and its doc says "the files this plan added or changed". Its own test: `what_plugins_supply_opens_one_link_and_draws_no_image` also asserts that `PLAN_FILES` holds `views/rail.rs` and `shell.rs`, so dropping one fails it.
+- [ ] **Step 2: `line` reads at most `MAX_READ_CHARS` characters of its input, whatever they are.** Today a long run of hidden characters or white space is read to its end (`text.rs:57-64` says so), since only what follows it says whether the line goes on. Past `MAX_READ_CHARS` the text is cut with `…` as at `max`: what was kept, its trailing space dropped, then `…`. Like the bound at `max`, it reads the one character after them that says the text goes on, so a text of exactly `MAX_READ_CHARS` characters is not cut. A text longer than that whose first 65,536 characters hold nothing visible reads as `…`, not as nothing. `line`'s doc says so, and `clean_message`'s doc (`status.rs:20-24`, "Reads no further than it keeps", false today for such a run) becomes true: it reads no further than it keeps, and never more than `MAX_READ_CHARS`. `clean_text`'s one caller (`feedback/issue.rs:313`) reads at most 2,000 characters, so it is not cut. The guide's sentence on cleaning (`docs/plugins.md:707-711`) says that nothing of a text past its first 65,536 characters is read. Its own test, in `text.rs`'s tests, beside `a_long_text_is_not_read_past_its_bound` and counting reads as that one does:
+
+  ```rust
+  #[test]
+  fn a_megabyte_of_spaces_or_zero_width_characters_is_not_read_to_its_end() {
+      for filler in [" ", "\u{200b}"] {
+          let text = filler.repeat(1 << 20);
+          let mut read = 0usize;
+          let shown = line_of(text.chars().inspect(|_| read += 1), 128);
+          assert_eq!(shown, "…", "{filler:?}");
+          assert_eq!(read, MAX_READ_CHARS + 1, "{filler:?}");
+      }
+      // "x" then a megabyte of spaces: "x…"; exactly MAX_READ_CHARS characters: not cut
+  }
+  ```
+
+- [ ] **Step 3: The manifest's refusals say what they refuse.** `manifest.rs:679`, `:849` and `:910` say "control characters", false since a zero-width character is refused too: each says "hidden characters" (`…with no hidden characters`, `…or holds hidden characters`, `…holds blank text or hidden characters`), and the sentence `plugin_discovery.rs:571` expects follows. Its own test, in `crates/plugin-protocol/tests/manifest.rs`: a tool label holding U+200B is refused, and the error's text says "hidden characters".
+- [ ] **Step 4: The plugin host's log escaper takes the one rule.** `log_text` (`services.rs:277`) escapes `c` when `hidden(c)` (which holds for every control character), in the form it has (`escape_default`); `is_separator_or_bidi` goes. Its test `log_text_escapes_controls_and_bidi_marks` gains a zero-width space, U+061C and a tag character, each escaped; its last case changes, since U+2065 is hidden now:
 
   ```rust
   assert_eq!(log_text("é \u{2065}", 100), "é \\u{2065}");
   ```
 
-- [ ] **Step 4: Reopening a text filter changes nothing by itself.** The editor opens on a cleaned copy of the condition in effect (`filter_bar.rs:552-555`, whose comment says "a preset's" but means any), so Enter on it unchanged turns a run of spaces into one and reads the table again. Enter or `Apply` on an editor whose text is still the text it opened with changes nothing and reads nothing. Test in `crates/app/tests/filter_bar.rs`:
+- [ ] **Step 5: Reopening a text filter changes nothing by itself.** The editor opens on a cleaned copy of the condition in effect (`filter_bar.rs:552-555`, whose comment says "a preset's" but means any), so Enter on it unchanged turns a run of spaces into one and reads the table again. Enter or `Apply` on an editor whose text is still the text it opened with changes nothing and reads nothing. Test in `crates/app/tests/filter_bar.rs`:
 
   ```rust
   #[gpui_kit::test]
@@ -136,8 +159,8 @@ Not built, and not to be built: `OPEN_IN_BROWSER_LABEL`, `HostAction::OpenUrl`, 
   }
   ```
 
-- [ ] **Step 5: `Other fields` is bounded in lines too.** Its JSON is cut at `MAX_OTHER_CHARS` characters but not in lines, and one array element per line lays out tens of thousands of lines in a pane that is not virtualized. It also stops at `MAX_DETAIL_LINES` lines, whichever comes first, and the `… (N more characters)` line counts what is not written, as today. Test in `crates/app/tests/detail_vm.rs`: an undeclared array of 10,000 numbers gives at most `MAX_DETAIL_LINES` lines and then that line. The guide's sentence on `Other fields` (`docs/plugins.md:695-697`) gives the bound.
-- [ ] **Step 6: A test holds the guide's icon sentence** (`docs/plugins.md:569-574`), which rests on a run nobody committed:
+- [ ] **Step 6: `Other fields` is bounded in lines too.** Its JSON is cut at `MAX_OTHER_CHARS` characters but not in lines, and one array element per line lays out tens of thousands of lines in a pane that is not virtualized. It also stops at `MAX_DETAIL_LINES` lines, whichever comes first, and the `… (N more characters)` line counts what is not written, as today. Test in `crates/app/tests/detail_vm.rs`: an undeclared array of 10,000 numbers gives at most `MAX_DETAIL_LINES` lines and then that line. The guide's sentence on `Other fields` (`docs/plugins.md:695-697`) gives the bound.
+- [ ] **Step 7: A test holds the guide's icon sentence** (`docs/plugins.md:569-574`), which rests on a run nobody committed:
 
   ```rust
   // crates/app/tests/tool_icons.rs
@@ -150,8 +173,8 @@ Not built, and not to be built: `OPEN_IN_BROWSER_LABEL`, `HostAction::OpenUrl`, 
   ```
 
   If the five are not those names, the test says which are, and the guide's sentence follows the test.
-- [ ] **Step 7: Run the full check.** Expected: clean.
-- [ ] **Step 8: Commit** — `fix: what the first plan's last review left for this plan`, the body naming the six steps.
+- [ ] **Step 8: Run the full check.** Expected: clean.
+- [ ] **Step 9: Commit** — `fix: what the first plan's last review left for this plan`, ONE commit, the body naming the seven steps.
 
 ---
 
@@ -628,29 +651,39 @@ The first plan's whole-branch review (finding 6) found that sorting a table need
 It touches the first plan's files only: `crates/app/src/views/filter_bar.rs`, `crates/app/src/views/tool_table.rs`, `crates/app/src/views/tool_view.rs` and the table's view model `crates/app/src/table_vm.rs` (the filter bar's own `filters_vm.rs` is not changed), with their tests and the guide.
 
 **Files:**
-- Modify: `crates/app/src/table_vm.rs` (the Sort menu's entries and name, the header's cycle), `crates/app/src/views/filter_bar.rs` (the `Sort` button and its menu at the end of the bar; the bar is drawn when a column is sortable), `crates/app/src/views/tool_table.rs` (one sort path for a header click and the menu; the disclosures leave the tab order; expanding and collapsing a drawn row), `crates/app/src/views/tool_view.rs` (Right and Left on the table), `docs/plugins.md` (the sentence on sorting)
+- Modify: `crates/app/src/table_vm.rs` (the Sort menu's entries and the button's name), `crates/app/src/views/filter_bar.rs` (the `Sort` button and its menu at the end of the bar; the bar is drawn when a column is sortable), `crates/app/src/views/tool_table.rs` (one sort path for a header click and the menu; the disclosures leave the tab order; Right and Left on a drawn row; a selected child row whose parent collapses), `crates/app/src/views/tool_view.rs` (the keys on the table), `docs/plugins.md` (the sentence on sorting)
 - Test: `crates/app/tests/table_vm.rs`, `crates/app/tests/filter_bar.rs`, `crates/app/tests/tool_table.rs`
 
 **Interfaces:**
-- Consumes: `table_vm::{columns, ColumnVm, TableModel::{query, expanded, toggle}}`; `ToolTable`'s `perform_sort` (`tool_table.rs:834`, the delegate's method a header click ends in), `refresh_columns` (`:787`, which reads every column's sort from `column()` again, keeping widths) and `toggle` (`:431`, the disclosure's); the kit's `TableState::selected_row`; `gpui_kit::base::actions::{SelectNextColumn, SelectPrevColumn}`, which the kit's table binds to `right` and `left` in its `DataTable` key context, and which do nothing while column selection is off; the kit's `Button::tab_stop`; the filter menus' `dropdown_menu` and `entry_item` (`filter_bar.rs:672`).
+- Consumes: `table_vm::{columns, ColumnVm, RowRef, TableModel::{query, expanded, toggle, sort_by, reset_sort}}`; `ToolTable`'s `perform_sort` (`tool_table.rs:834-855`, where a header click ends: the kit's own `TableState::perform_sort`, private, steps its record of each column's sort and calls it), `refresh_columns` (`:787`, which reads every column's sort from `column()` again, keeping widths), `toggle` (`:431`, the disclosure's), `changed_model` and `follow_rows` (`:442`, `:762`, where the table puts its selection back after its rows change, marking that as its own with `following`); the kit's `TableState::{selected_row, set_selected_row, scroll_to_row}` (`set_selected_row` emits `TableEvent::SelectRow`, which the tool view turns into the shell's selected record); `gpui_kit::base::actions::{SelectNextColumn, SelectPrevColumn}`, which the kit's table binds to `right` and `left` in its `DataTable` key context, and which do nothing while column selection is off; the kit's `Button::tab_stop`; the filter menus' `dropdown_menu`, `entry_item` and their bounds (`filter_bar.rs:672-731`: `scrollable`, `MENU_WIDTH`, one line per entry, cut).
 - Produces:
   ```rust
   // smithagents_app::table_vm
   pub const SORT_LABEL: &str = "Sort";
-  /// One entry of the Sort menu: a sortable column of the view, by its index in `columns`.
+  /// The most sortable columns the Sort menu lists: a view has at most 16 columns
+  /// (`plugin-protocol/src/views.rs:18`), and the app does not count on it.
+  pub const MAX_SORT_COLUMNS: usize = 16;
+  /// What a Sort menu entry, or a click on a header, sets.
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  pub enum SortChoice {
+      /// By the sortable column at `col` of the view's columns; `dir` is "desc" or "asc".
+      Column { col: usize, dir: &'static str },
+      /// The view's own sort.
+      ViewSort,
+  }
   #[derive(Debug, Clone, PartialEq, Eq)]
-  pub struct SortEntryVm { pub col: usize, pub text: String, pub checked: bool }
-  /// One entry per sortable column, in the view's order: its label; the column `sort` sorts by
-  /// adds ", descending" or ", ascending" and is checked. A sort by a key that is no column of
-  /// the view (the repositories view's own `updated_at`) checks none.
-  pub fn sort_entries(columns: &[ColumnVm], sort: &SortInfo) -> Vec<SortEntryVm>;
-  /// The Sort button's tooltip and accessible name: "Sort: <label>, descending" (or "ascending"),
-  /// then " (the view's sort)" while `sort` is `view_sort`; <label> is the key's label as
-  /// `columns` reads it.
+  pub struct SortEntryVm { pub choice: SortChoice, pub text: String, pub checked: bool }
+  /// For each sortable column of `columns`, in the view's order (the first MAX_SORT_COLUMNS),
+  /// "<label>, descending" then "<label>, ascending"; then "The view's own sort (<label>,
+  /// descending)" (or "ascending"), the view's sort said as `sort_name` says one. Exactly one is
+  /// checked, the current one: the last while `sort` is `view_sort`, else the first that is
+  /// `sort`. No sortable column: no entry at all.
+  pub fn sort_entries(columns: &[ColumnVm], sort: &SortInfo, view_sort: &SortInfo,
+                      fields: &[FieldInfo]) -> Vec<SortEntryVm>;
+  /// The Sort button's tooltip and accessible name: "Sort: <label>, descending" (or
+  /// "ascending"), then " (the view's own sort)" while `sort` is `view_sort`; <label> is the
+  /// key's label as `columns` reads it.
   pub fn sort_name(sort: &SortInfo, view_sort: &SortInfo, fields: &[FieldInfo]) -> String;
-  /// What a click on `key`'s header asks next, the kit's cycle: "desc" for a column the table
-  /// does not sort by, "asc" after "desc", None (the view's own sort) after "asc".
-  pub fn next_sort(key: &str, sort: &SortInfo) -> Option<&'static str>;
 
   // smithagents_app::views::filter_bar
   /// Not `filter-…`, which names a chip.
@@ -659,67 +692,87 @@ It touches the first plan's files only: `crates/app/src/views/filter_bar.rs`, `c
   pub fn sort_item_id(ix: usize) -> ElementId;   // ("filters-sort-item", ix)
 
   // smithagents_app::views::tool_table
+  /// What Right or Left on the selected row does.
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  pub(crate) enum KeyMove {
+      Nothing,
+      /// The row expanded or collapsed; the selection stays.
+      Toggled,
+      /// The selection moves to this drawn row.
+      Select(usize),
+  }
   impl ToolTable {
       pub(crate) fn columns(&self) -> &[ColumnVm];
       /// The sort the table lists in now.
       pub(crate) fn query_sort(&self) -> &SortInfo;
-      /// The Sort menu's choice of column `col`: what a click on its header does, the sort of
-      /// `next_sort`, through `perform_sort`, then `refresh_columns`, since only the kit's own
-      /// header click updates the kit's record of each column's sort.
-      pub(crate) fn sort_column(&mut self, col: usize, window: &mut Window, cx: &mut Context<TableState<Self>>);
-      /// Right on drawn row `row`: expands it, through `toggle`, when it is a record row of a
-      /// view with children and is not expanded; true when it did.
-      pub(crate) fn expand_row(&mut self, row: usize, cx: &mut Context<TableState<Self>>) -> bool;
-      /// Left on drawn row `row`: collapses it, through `toggle`, when it is an expanded record
-      /// row; true when it did.
-      pub(crate) fn collapse_row(&mut self, row: usize, cx: &mut Context<TableState<Self>>) -> bool;
+      /// Sets `choice`: what `perform_sort` does today (`sort_by` or `reset_sort`, the read
+      /// from the first page), then `refresh_columns`, since only the kit's own header click
+      /// updates the kit's record of each column's sort. `perform_sort` maps the kit's
+      /// `ColumnSort` to a `SortChoice` and calls this; so does the Sort menu.
+      pub(crate) fn sort_to(&mut self, choice: SortChoice, window: &mut Window,
+                            cx: &mut Context<TableState<Self>>);
+      /// Right on drawn row `row` (the tree's Right).
+      pub(crate) fn right(&mut self, row: usize, cx: &mut Context<TableState<Self>>) -> KeyMove;
+      /// Left on drawn row `row` (the tree's Left).
+      pub(crate) fn left(&mut self, row: usize, cx: &mut Context<TableState<Self>>) -> KeyMove;
   }
   ```
-- **The button.** `Sort` sits at the end of the filter bar's line, after the chips and `Reset filters` (`filter_bar.rs:950-960`), `flex_none`, so the bar stays one line. It is drawn while `sort_entries` gives an entry, and the bar is drawn when there is a chip, `Reset filters` or that button (today it draws nothing without the first two, `filter_bar.rs:884`). It opens its menu as a chip of values does (`dropdown_menu`), so it is used from the keyboard as the filter menus are: Enter or Space opens it, the arrows move, Enter chooses, Escape closes it and changes nothing, and the focus comes back to the button. Choosing an entry calls `sort_column` for its column; the table starts over from its first page, as after a header click. Its texts are under Global Constraints.
-- **The row keys.** The frame around the table (`TOOL_TABLE_ID`, `tool_view.rs:383`) takes `SelectNextColumn` (Right) and `SelectPrevColumn` (Left) before the kit's table does (a capture listener, since the kit's own listener is on the table inside the frame), and hands the kit's selected row to `expand_row` or `collapse_row`. Neither key moves or changes the selection, so the detail stays.
-  - Right on a collapsed record row of a view with `children` expands it. Right on a row with no children to show (a record row of a view without `children`, a child row, a children note, or a record row already expanded, whose children or `None.` are drawn) does nothing and reads nothing.
-  - Left on an expanded record row collapses it; anywhere else it does nothing. `[planner's call]` On a child row Left does not move the selection to its parent, as a tree's Left would: Up does that here, and the brief asks only that Left collapse.
-  - The 20-row limit holds as it is: Right expands through the disclosure's own `toggle`, so expanding a 21st row collapses the one expanded longest ago (`MAX_EXPANDED`), and the selection stays on its record (`the_twenty_first_expansion_collapsing_a_row_above_the_selection_keeps_it`).
+- **The button.** `Sort` sits at the end of the filter bar's line, after the chips and `Reset filters` (`filter_bar.rs:950-960`), `flex_none`, so the bar stays one line. It is drawn while `sort_entries` gives an entry: a view with no sortable column has no `Sort` button, and its bar is as today. The bar is drawn when there is a chip, `Reset filters` or that button (today it draws nothing without the first two, `filter_bar.rs:884`). It opens its menu as a chip of values does (`dropdown_menu`), so it is used from the keyboard as the filter menus are: Enter or Space opens it, the arrows move, Enter chooses, Escape closes it and changes nothing, and the focus comes back to the button. The menu is bounded as the filter menus are: it scrolls, it is at most `MENU_WIDTH` wide, each entry is one line cut with an ellipsis, a label is at most 128 characters (`columns`' rule), and it holds at most `2 × MAX_SORT_COLUMNS + 1` entries. Choosing an entry sets that sort at once through `sort_to`, the path a header click ends in; there is no stepping through a cycle (the kit's menu closes after each choice). The table starts over from its first page, as after a header click. Its texts are under Global Constraints.
+- **The row keys** follow a tree. The frame around the table (`TOOL_TABLE_ID`, `tool_view.rs:383`) takes `SelectNextColumn` (Right) and `SelectPrevColumn` (Left) before the kit's table does (a capture listener, since the kit's own listener is on the table inside the frame), hands the kit's selected row to `right` or `left`, and carries out a `KeyMove::Select(row)` with `set_selected_row` and `scroll_to_row`, as the person's own selection (not marked `following`), so the detail shows that row's record, as after Down. With no row selected, the keys do nothing. On the selected row:
+  - Right on a collapsed record row of a view with `children` expands it (`Toggled`; the selection stays). Right on an expanded record row moves the selection to its first child row (`Select`); when what is drawn under it is a children note (`Loading…`, `None.`, a failure), it does nothing. Right on a row without children (a record row of a view without `children`, a child row, a children note) does nothing.
+  - Left on an expanded record row collapses it (`Toggled`). Left on a child row or a children note moves the selection to its parent's row (`Select`). Left on a collapsed record row, which is a top-level row, does nothing.
+  - Up and Down are unchanged. Nothing a key does reads the daemon but an expansion, which reads as a disclosure's click does.
+  - The 20-row limit holds as it is: Right expands through the disclosure's own `toggle`, so expanding a 21st row collapses the one expanded longest ago (`MAX_EXPANDED`), and a selection on another record row stays on its record (`the_twenty_first_expansion_collapsing_a_row_above_the_selection_keeps_it`).
+  - When a collapse removes the selected child row (or children note) — the 20-row limit collapsing the row expanded longest ago, or a click on that parent's disclosure — the selection moves to that parent's row, as the person's own selection, so the detail shows the parent. Today it is cleared (`follow_rows`, `tool_table.rs:782`). A child row a refresh no longer lists, under a parent still expanded, is cleared as today.
 - **The disclosures leave the tab order** (`Button::tab_stop(false)`), and keep their click (which still does not select the row), their `Expand <title>` and `Collapse <title>` names and `aria_expanded`. The table is then one tab stop: the kit's table holds one focus handle, and its header's sort icons have none.
-- **The guide** (`docs/plugins.md:647-649`): the sentence "In this version sorting needs the pointer, and each visible row's disclosure is a tab stop of its own." becomes what is then true: the `Sort` menu at the end of the filter bar does what a header click does, one entry per sortable column, the one sorted by now checked and with its way, its button's name saying the sort; the table is one tab stop, and on its selected row Right expands a row with children and Left collapses it.
+- **The guide** (`docs/plugins.md:647-649`): the sentence "In this version sorting needs the pointer, and each visible row's disclosure is a tab stop of its own." becomes what is then true: the `Sort` menu at the end of the filter bar sets a sort at once, two entries per sortable column (descending, ascending) and one for the view's own sort, the current one checked, its button's name saying the sort; the table is one tab stop; on its selected row Right expands a row with children and then moves into its first child, Left collapses a row and moves from a child to its parent, as in a tree; and a collapse that removes the selected child moves the selection to its parent.
 
 - [ ] **Step 1: Write the failing tests**
 
   ```rust
   // crates/app/tests/table_vm.rs
   #[test]
-  fn the_sort_menu_lists_the_sortable_columns_and_marks_the_sort() {
-      // the issues view's columns: entries for title, comments and updated_at (cols 1, 5, 6)
+  fn the_sort_menu_lists_each_way_of_each_sortable_column_and_the_views_own() {
+      // the issues view's columns: title, comments and updated_at are sortable (cols 1, 5, 6)
       let view_sort = SortInfo { by: "updated_at".into(), dir: "desc".into() };
-      let texts = |sort: &SortInfo| sort_entries(&cols, sort).into_iter()
-          .map(|e| (e.col, e.text, e.checked)).collect::<Vec<_>>();
-      assert_eq!(texts(&view_sort), [(1, "Title".into(), false), (5, "Comments".into(), false),
-                                     (6, "Updated, descending".into(), true)]);
+      let entries = |sort: &SortInfo| sort_entries(&cols, sort, &view_sort, &fields).into_iter()
+          .map(|e| (e.choice, e.text, e.checked)).collect::<Vec<_>>();
+      use SortChoice::{Column, ViewSort};
+      assert_eq!(entries(&view_sort), [
+          (Column { col: 1, dir: "desc" }, "Title, descending".into(), false),
+          (Column { col: 1, dir: "asc" }, "Title, ascending".into(), false),
+          (Column { col: 5, dir: "desc" }, "Comments, descending".into(), false),
+          (Column { col: 5, dir: "asc" }, "Comments, ascending".into(), false),
+          (Column { col: 6, dir: "desc" }, "Updated, descending".into(), false),
+          (Column { col: 6, dir: "asc" }, "Updated, ascending".into(), false),
+          (ViewSort, "The view's own sort (Updated, descending)".into(), true),
+      ]);
       let by_comments = SortInfo { by: "comments".into(), dir: "asc".into() };
-      assert_eq!(texts(&by_comments)[1], (5, "Comments, ascending".into(), true));
-      assert_eq!(sort_name(&view_sort, &view_sort, &fields), "Sort: Updated, descending (the view's sort)");
+      let checked: Vec<_> = entries(&by_comments).into_iter().filter(|e| e.2).map(|e| e.0).collect();
+      assert_eq!(checked, [Column { col: 5, dir: "asc" }], "exactly one, the current one");
+      assert_eq!(sort_name(&view_sort, &view_sort, &fields), "Sort: Updated, descending (the view's own sort)");
       assert_eq!(sort_name(&by_comments, &view_sort, &fields), "Sort: Comments, ascending");
-      // the kit's cycle
-      assert_eq!(next_sort("comments", &view_sort), Some("desc"));
-      assert_eq!(next_sort("updated_at", &view_sort), Some("asc"));
-      assert_eq!(next_sort("comments", &by_comments), None);
-      // a sortable field whose label is 300 characters with a zero-width space in it: its entry
-      // and the name hold it cut to 128 characters, the space plain (columns' own rule)
+      // no sortable column: no entry at all; twenty sortable columns: the first 16, twice
+      // each, then the view's own (33 entries)
+      // a sortable field whose label is 300 characters with a zero-width space in it: its
+      // entries and the name hold it cut to 128 characters, the space plain (columns' own rule)
   }
 
   // crates/app/tests/filter_bar.rs
   #[gpui_kit::test]
-  fn the_sort_menu_sorts_from_the_keyboard_as_a_header_click_does(cx: &mut TestAppContext) {
+  fn the_sort_menu_sets_a_sort_from_the_keyboard_through_the_headers_path(cx: &mut TestAppContext) {
       // github:issues, its first page answered; by the keyboard alone:
       // Tab reaches SORT_BUTTON_ID after the chips; its name is
-      // "Sort: Updated, descending (the view's sort)"
-      // Enter opens the menu: "Title", "Comments", "Updated, descending" (checked)
-      // Down, Down, Enter: the daemon is asked for the first page sorted by "comments:desc";
-      assert_eq!(last_items(tools), PluginItemsParams { sort: Some("comments:desc".into()),
+      // "Sort: Updated, descending (the view's own sort)"
+      // Enter opens the menu: the seven entries above, the last checked
+      // Down four times (to "Comments, ascending"), Enter: the daemon is asked for the first
+      // page sorted that way, at once
+      assert_eq!(last_items(tools), PluginItemsParams { sort: Some("comments:asc".into()),
                                                         ..first_page(Some(json!({"status": ["open"]}))) });
-      // the menu is closed, the focus is on Sort, its name "Sort: Comments, descending"
-      // a click on the Comments header ("icon-sort", 5) now asks "comments:asc": the kit's
-      // headers took the menu's sort
+      // the menu is closed, the focus is on Sort, its name "Sort: Comments, ascending"
+      // a click on the Comments header ("icon-sort", 5) now asks the view's own sort, as after
+      // a header click to ascending: the kit's headers took the menu's sort
+      // the menu again, its last entry: the view's own sort's first page, "(the view's own sort)"
       // Space, then Escape: the menu closes and nothing more is asked
   }
 
@@ -727,19 +780,31 @@ It touches the first plan's files only: `crates/app/src/views/filter_bar.rs`, `c
   fn a_view_without_filters_draws_only_its_sort(cx: &mut TestAppContext) {
       // replaces a_view_without_filters_draws_no_bar: github:repos with no filters draws the
       // bar with SORT_BUTTON_ID alone (Title and Stars are sortable), no RESET_FILTERS_ID;
-      // with no sortable column either, no FILTER_BAR_ID
+      // with no sortable column either, no SORT_BUTTON_ID and no FILTER_BAR_ID
   }
 
   // crates/app/tests/tool_table.rs
   #[gpui_kit::test]
-  fn the_selected_row_expands_on_right_and_collapses_on_left(cx: &mut TestAppContext) {
+  fn right_and_left_move_through_the_rows_as_in_a_tree(cx: &mut TestAppContext) {
       // replaces a_rows_disclosure_works_from_the_keyboard (a disclosure is no tab stop now):
       // github:repos with alpha and beta; Tab to the table, Down selects alpha
       // Right: alpha's branches are asked (parent "github.com/octo/alpha"), disclosure_id(0) is
-      // expanded and named "Collapse octo/alpha", the selection is still alpha; Right again asks nothing
-      // Left: collapsed, nothing asked; Left again: nothing
+      // expanded and named "Collapse octo/alpha", the selection is still alpha
+      // Right before they are answered (a "Loading…" note under it): nothing
+      // answered main and feat/x; Right: the selection is main, the shell's selected record is
+      // main (resource "branch"); Right on main: nothing
+      // Left on main: the selection is alpha, the detail shows alpha; Left: collapsed, nothing
+      // asked; Left again (a collapsed top-level row): nothing
       // github:issues (no children): Right and Left ask nothing and change nothing
       // a click on disclosure_id(1) still expands beta, and does not select it
+  }
+
+  #[gpui_kit::test]
+  fn a_collapse_that_removes_the_selected_child_selects_its_parent(cx: &mut TestAppContext) {
+      // github:repos with 21 repositories; repo00 expanded and its branch main answered, main
+      // selected (a click on its cell); twenty more expanded by their disclosures: the 21st
+      // collapses repo00, and the selection is repo00's row, the shell's selected record repo00
+      // again with main selected: a click on repo00's disclosure collapses it, and repo00 is selected
   }
 
   #[gpui_kit::test]
@@ -749,13 +814,13 @@ It touches the first plan's files only: `crates/app/src/views/filter_bar.rs`, `c
   }
   ```
 
-  `clicking_a_sortable_header_sorts_in_the_daemon`, `a_repositorys_row_expands_to_its_branches`, `the_twenty_first_expansion_collapses_the_oldest_in_the_view`, `chips_menus_and_the_editor_line_work_from_the_keyboard` and `thirty_offered_filters_take_one_line_that_scrolls_in_the_smallest_bottom_pane` keep passing unchanged.
+  `clicking_a_sortable_header_sorts_in_the_daemon`, `a_repositorys_row_expands_to_its_branches`, `the_twenty_first_expansion_collapses_the_oldest_in_the_view`, `the_twenty_first_expansion_collapsing_a_row_above_the_selection_keeps_it`, `chips_menus_and_the_editor_line_work_from_the_keyboard` and `thirty_offered_filters_take_one_line_that_scrolls_in_the_smallest_bottom_pane` keep passing unchanged.
 
-- [ ] **Step 2: Run them and see them fail** — `cargo test -p smithagents-app --test table_vm sort_menu 2>&1 | tail -20`. Expected: unresolved imports `sort_entries`, `sort_name`, `next_sort`.
+- [ ] **Step 2: Run them and see them fail** — `cargo test -p smithagents-app --test table_vm sort_menu 2>&1 | tail -20`. Expected: unresolved imports `sort_entries`, `sort_name`, `SortChoice`.
 
-- [ ] **Step 3: The view model, the one sort path, the button and its menu** as under Interfaces. `perform_sort` stays the delegate's own and the menu reaches it through `sort_column`; no second way to change the sort is written.
+- [ ] **Step 3: The view model, the one sort path, the button and its menu** as under Interfaces. A header click and the menu both reach `sort_to`; no second way to change the sort is written.
 
-- [ ] **Step 4: The row keys, the disclosures out of the tab order, and the guide's sentence** as under Interfaces.
+- [ ] **Step 4: The row keys, a selected child whose parent collapses, the disclosures out of the tab order, and the guide's sentence** as under Interfaces.
 
 - [ ] **Step 5: Run the full check.** Expected: clean.
 
