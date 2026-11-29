@@ -1,6 +1,7 @@
 //! Harness that drives the `claude` CLI as a child process.
 
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -21,7 +22,7 @@ use super::structured::parse_cli_result;
 use super::{
     Harness, HarnessError, HarnessEvent, StructuredRequest, StructuredResult, TurnRequest,
 };
-use crate::child_env::{set_agent_env, GroupKiller};
+use crate::child_env::{set_agent_env_from, GroupKiller};
 use crate::secrets::AgentEnv;
 
 const STDERR_MAX_LINES: usize = 20;
@@ -176,10 +177,22 @@ impl ClaudeCodeHarness {
     /// claude with `args` in `cwd`, its stdio piped, killed when dropped,
     /// leading a process group of its own (so it can be stopped together
     /// with what it started, see [`GroupKiller`]), and given the agent's
-    /// environment `env` under Claude Code's sign-in rule (see
-    /// [`set_agent_env`]): no plugin secret, and only the sign-in `env`
-    /// assigns when it assigns one.
+    /// environment `env` under Claude Code's sign-in rule: no plugin secret,
+    /// and only the sign-in `env` assigns when it assigns one. The daemon's
+    /// environment is read once, here (see [`Self::command_from`]).
     fn command(&self, args: Vec<String>, cwd: &Path, env: &AgentEnv) -> Command {
+        self.command_from(args, cwd, env, std::env::vars_os())
+    }
+
+    /// [`Self::command`] from `snapshot`, the daemon's environment as read
+    /// by the caller (see [`set_agent_env_from`]).
+    fn command_from(
+        &self,
+        args: Vec<String>,
+        cwd: &Path,
+        env: &AgentEnv,
+        snapshot: impl IntoIterator<Item = (OsString, OsString)>,
+    ) -> Command {
         let mut cmd = Command::new(&self.bin);
         cmd.args(args)
             .current_dir(cwd)
@@ -188,7 +201,7 @@ impl ClaudeCodeHarness {
             .stderr(Stdio::piped())
             .process_group(0)
             .kill_on_drop(true);
-        set_agent_env(&mut cmd, env, &CLAUDE_CODE_SIGN_IN);
+        set_agent_env_from(&mut cmd, snapshot, env, &CLAUDE_CODE_SIGN_IN);
         cmd
     }
 
@@ -470,10 +483,10 @@ mod tests {
 
         use smithagents_plugin_host::Secret;
 
-        // What the builder drops (plugin secrets, an inherited sign-in) is
-        // proved in `child_env`'s tests with injected snapshots: no test
-        // changes its own process's environment. Only the name this test
-        // chose is looked at.
+        // The real path, through `std::env::vars_os()`. It changes nothing
+        // and looks only at the names it chose: `PATH`, which cargo runs
+        // every test with, and its own. What the builder drops is proved
+        // below with a snapshot of the test's own.
         let harness = ClaudeCodeHarness {
             bin: PathBuf::from("claude"),
         };
@@ -485,7 +498,12 @@ mod tests {
         let cmd = harness.command(vec!["-p".into()], Path::new("."), &given);
         let envs: std::collections::HashMap<_, _> = cmd.as_std().get_envs().collect();
         let val = |name: &str| envs.get(OsStr::new(name)).copied();
-        // Cleared, then built: nothing is removed by name.
+        // Cleared, then built: an inherited variable is one of the
+        // command's own entries, and nothing is removed by name.
+        assert!(
+            envs.contains_key(OsStr::new("PATH")),
+            "the daemon's PATH is not among the command's own variables"
+        );
         assert!(
             envs.values().all(Option::is_some),
             "nothing is removed by name"
@@ -496,5 +514,46 @@ mod tests {
         );
         // A value goes into the environment only, never onto the command line.
         assert!(cmd.as_std().get_args().all(|arg| arg != "given-5ecret"));
+    }
+
+    #[test]
+    fn claude_is_given_claude_code_s_sign_in_rule() {
+        use std::collections::HashMap;
+        use std::ffi::{OsStr, OsString};
+
+        use smithagents_plugin_host::Secret;
+
+        // A daemon's environment of the test's own (every value made up):
+        // the process's environment is neither read nor changed. A turn and
+        // a structured run build their commands alike, through `command`.
+        let daemon: Vec<(OsString, OsString)> = [
+            ("PATH", "/usr/bin"),
+            ("ANTHROPIC_API_KEY", "api-5ecret"),
+            ("CLAUDE_CODE_USE_BEDROCK", "1"),
+            ("ANTHROPIC_BASE_URL", "https://gateway.invalid"),
+            ("SMITHAGENTS_SECRET_X__TOKEN", "plugin-5ecret"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        .collect();
+        let harness = ClaudeCodeHarness {
+            bin: PathBuf::from("claude"),
+        };
+        let given = AgentEnv::new(vec![(
+            "CLAUDE_CODE_OAUTH_TOKEN".into(),
+            Secret::new("assigned-5ecret"),
+        )]);
+        let cmd = harness.command_from(vec!["-p".into()], Path::new("."), &given, daemon);
+        let envs: HashMap<&OsStr, Option<&OsStr>> = cmd.as_std().get_envs().collect();
+        // The assigned token, and none of the daemon's sign-in or plugin
+        // secret.
+        let want: HashMap<&OsStr, Option<&OsStr>> = [
+            ("PATH", "/usr/bin"),
+            ("CLAUDE_CODE_OAUTH_TOKEN", "assigned-5ecret"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (OsStr::new(k), Some(OsStr::new(v))))
+        .collect();
+        assert_eq!(envs, want);
     }
 }

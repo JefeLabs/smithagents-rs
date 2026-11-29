@@ -26,7 +26,10 @@
 #                            run); `structured` holds the path of a JSON file that
 #                            replaces FAKE_CLAUDE_STRUCTURED_FILE
 #   FAKE_CLAUDE_ENV_NAMES_FILE  overwritten each run with the NAMES of this process's
-#                            environment, sorted, one per line: never a value
+#                            environment, sorted, one per line: never a value. They are
+#                            what /bin/sh hands to awk: the shell adds some of its own
+#                            (PWD, SHLVL, _) and may leave out a name that is not a
+#                            shell identifier
 #   FAKE_CLAUDE_ENV_VALUES   names separated by spaces, for FAKE_CLAUDE_ENV_VALUES_FILE
 #   FAKE_CLAUDE_ENV_VALUES_FILE  overwritten each run with `NAME=value`, one per line, for
 #                            each of FAKE_CLAUDE_ENV_VALUES that is set, and nothing else

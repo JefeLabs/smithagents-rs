@@ -84,19 +84,40 @@ pub(crate) fn agent_process_env(
 
 /// Gives `cmd` an agent's environment: `env_clear`, then
 /// [`agent_process_env`]`(std::env::vars_os(), given, rule)`, one `env` per
-/// variable. Nothing reaches the process that is not in that result: not a
-/// variable the daemon sets after the snapshot, not one set on `cmd` before.
+/// variable (see [`set_agent_env_from`]).
 ///
 /// For any process of an agent program, a turn or not: the caller passes
 /// that program's rule. Never put `cmd` in a log line or a message: its
 /// `Debug` shows the values.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "for the processes of an agent program that are not a turn, which a later part \
+                  adds; a harness builds with `set_agent_env_from`, so a test can hand it a snapshot"
+    )
+)]
 pub(crate) fn set_agent_env<'c>(
     cmd: &'c mut Command,
     given: &AgentEnv,
     rule: &SignInRule,
 ) -> &'c mut Command {
+    set_agent_env_from(cmd, std::env::vars_os(), given, rule)
+}
+
+/// [`set_agent_env`] from `snapshot`, the daemon's environment as the
+/// caller read it (once): `env_clear`, then [`agent_process_env`], one `env`
+/// per variable. Nothing reaches the process that is not in that result: not
+/// a variable the daemon sets after the snapshot, not one set on `cmd`
+/// before.
+pub(crate) fn set_agent_env_from<'c>(
+    cmd: &'c mut Command,
+    snapshot: impl IntoIterator<Item = (OsString, OsString)>,
+    given: &AgentEnv,
+    rule: &SignInRule,
+) -> &'c mut Command {
     cmd.env_clear();
-    for (name, value) in agent_process_env(std::env::vars_os(), given, rule) {
+    for (name, value) in agent_process_env(snapshot, given, rule) {
         cmd.env(name, value);
     }
     cmd
@@ -501,35 +522,69 @@ mod tests {
         assert_eq!(env.get(OsStr::new("ANTHROPIC_PROFILE")), None);
     }
 
+    /// What `cmd` is spawned with beyond clearing: each name and its value,
+    /// `None` for a removal.
+    fn explicit(cmd: &Command) -> HashMap<&OsStr, Option<&OsStr>> {
+        cmd.as_std().get_envs().collect()
+    }
+
     #[test]
     fn the_command_is_given_exactly_what_is_built() {
-        // The snapshot is the test process's own environment, which no
-        // test changes (`set_var` races with the other tests): what is
-        // dropped from it is proved above, with injected snapshots. Here
-        // only names this test chose are looked at, and nothing is printed.
+        // A snapshot of the test's own: the process's environment is
+        // neither read nor changed here.
+        let daemon = snapshot(&[
+            ("PATH", "/usr/bin"),
+            ("SMITHAGENTS_HOME", "/path/to/sa"),
+            ("SMITHAGENTS_SECRET_X__TOKEN", "plugin-5ecret"),
+            ("ANTHROPIC_API_KEY", "api-5ecret"),
+            ("A1_CHILD_ENV_ORDINARY", "ordinary"),
+        ]);
         let mut cmd = Command::new("true");
         cmd.env("A1_CHILD_ENV_SET_BEFORE", "dropped")
             .env("SMITHAGENTS_SECRET_A1_CHILD_ENV__TOKEN", "plugin-5ecret");
+        set_agent_env_from(
+            &mut cmd,
+            daemon,
+            &given(&[("CLAUDE_CODE_OAUTH_TOKEN", "assigned-5ecret")]),
+            &CLAUDE_CODE_SIGN_IN,
+        );
+        // Exactly this, each with its value: no plugin secret, none of the
+        // rule's variables but the one given, and nothing set before (the
+        // environment is cleared, not edited by name).
+        let want: HashMap<&OsStr, Option<&OsStr>> = [
+            ("PATH", "/usr/bin"),
+            ("SMITHAGENTS_HOME", "/path/to/sa"),
+            ("A1_CHILD_ENV_ORDINARY", "ordinary"),
+            ("CLAUDE_CODE_OAUTH_TOKEN", "assigned-5ecret"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (OsStr::new(k), Some(OsStr::new(v))))
+        .collect();
+        assert_eq!(explicit(&cmd), want);
+    }
+
+    #[test]
+    fn set_agent_env_starts_from_the_daemon_s_environment() {
+        // The one test that goes through `std::env::vars_os()`. It changes
+        // nothing and looks only at the names it chose: `PATH`, which cargo
+        // runs every test with, and its own.
+        let mut cmd = Command::new("true");
+        cmd.env("A1_CHILD_ENV_SET_BEFORE", "dropped");
         set_agent_env(
             &mut cmd,
             &given(&[("A1_CHILD_ENV_GIVEN", "given-5ecret")]),
             &CLAUDE_CODE_SIGN_IN,
         );
-        let envs: HashMap<_, _> = cmd.as_std().get_envs().collect();
-        let val = |k: &str| envs.get(OsStr::new(k)).copied();
-        assert_eq!(
-            val("A1_CHILD_ENV_GIVEN"),
-            Some(Some(OsStr::new("given-5ecret")))
-        );
-        // Inherited from the daemon: the process's own PATH, if it has one.
-        assert_eq!(
+        let envs = explicit(&cmd);
+        assert!(
             envs.contains_key(OsStr::new("PATH")),
-            std::env::var_os("PATH").is_some()
+            "the daemon's PATH is not inherited"
         );
-        // Cleared, not removed by name: what was set on the command before
-        // is not in it at all.
-        assert_eq!(val("A1_CHILD_ENV_SET_BEFORE"), None);
-        assert_eq!(val("SMITHAGENTS_SECRET_A1_CHILD_ENV__TOKEN"), None);
+        assert_eq!(
+            envs.get(OsStr::new("A1_CHILD_ENV_GIVEN")),
+            Some(&Some(OsStr::new("given-5ecret")))
+        );
+        assert!(!envs.contains_key(OsStr::new("A1_CHILD_ENV_SET_BEFORE")));
         assert!(
             envs.values().all(Option::is_some),
             "nothing is removed by name"

@@ -883,6 +883,9 @@ fn assert_given_and_no_plugin_secret(names: &Path, values: &Path, wrapper_own: &
             "{name} is not in the agent's environment"
         );
     }
+    // A second line of defence, against a plugin secret the developer's own
+    // environment holds; the first is the builder's tests (`child_env`'s and
+    // the harness's), which hand it a snapshot holding one.
     assert!(
         !names
             .iter()
