@@ -19,6 +19,19 @@ Codex sign-in. An assigned sign-in belongs to a (daemon, program) pair, never
 to an agent or a container. Two accounts of the same program mean two
 daemons, so two runtimes.
 
+**Where that rule holds, program by program.** For Claude Code and Codex it
+holds wherever a daemon runs: each daemon gives its agents a sign-in folder
+of its own (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`), so two Workspaces on one
+computer and one OS user keep two accounts apart. **For agy it holds on one
+computer and one OS user only with a Gemini API key per daemon.** agy keeps
+its login in the operating system's keyring, one per OS user, shared by every
+daemon of that user and by Antigravity's own app and editor extensions, and
+documents no way to move it. Two Workspaces of one user that both use agy's
+stored login use one Google account; to give each its own, give each its own
+`GEMINI_API_KEY`, or run it as another OS user, on another machine or in a
+container. The app says so on agy's row (the sentence is under "agy's
+sign-in and the owner's rule").
+
 ## What was read, and when
 
 On 2026-11-29, reading only; no prompt, `exec`, `--print`, `acp`, `login`,
@@ -84,6 +97,9 @@ says what happens instead.
   sign-in variables of one program never reach another program's agents.
 - A program that is not installed, too old, or signed out is said in a
   sentence, before anything is kept or made.
+- A program that keeps refusing (a usage limit, a refused sign-in, runs that
+  fail before they begin) holds its own agents and queued intents on this
+  daemon, for a time that grows, and never the other programs'.
 - Tests never run a real program; each program has a stand-in that prints
   what the real one printed once.
 
@@ -177,6 +193,11 @@ environment (see "The agent's environment per program").
 | **Extra folders** (nothing in SmithAgents uses them today) | `--add-dir` | `--add-dir` | `--add-dir` |
 | **MCP servers and per-run settings** | turns: the user's and the repository's servers load, as today; polish: `--strict-mcp-config` loads none | turns: `~/.gemini/config/mcp_config.json` and the folder's `.agents/mcp_config.json` load; polish: `mcp(*)` denied | turns: `config.toml`'s servers load; a repository's own only for a project the owner trusted; polish: `--ignore-user-config` loads none |
 | **A refused sign-in in its output** | A2's readings: an `assistant` `error` of `authentication_failed`, `account_on_hold`, `oauth_org_not_allowed`; `api_error_status` 401; `apiKeySource` | `status: "ERROR"` with `error` containing `authentication required` (documented for a run with no cached credentials) | text of `turn.failed` / `error` [unconfirmed shape] |
+| **A usage limit in its output** | a `rate_limit_event` with `status: "rejected"` | [unconfirmed]: what an exhausted quota prints | [unconfirmed]: exec's lines for a usage limit (the app server calls it `usageLimitExceeded`) |
+
+Where a program cannot say that it refused or that a limit is reached, the
+program hold counts its runs that fail before they begin ("When a program
+keeps refusing", below).
 
 Notes on the table:
 
@@ -545,6 +566,42 @@ pass 1's own schema). agy and Claude Code take the schema inline.
   D-Bus for its login [documented]; a daemon started over SSH has none. The
   API key way works there; the guide says so.
 
+### agy's sign-in and the owner's rule
+
+The owner's rule (one sign-in of each program per daemon) holds for agy on one
+computer and one OS user only with a Gemini API key per daemon (top of this
+document). agy's stored login is one per OS user, shared by every daemon of
+that user and by Antigravity's app and editor extensions.
+
+**What the app can know.** Whether this Workspace's agy uses its stored login
+or an API key: it uses the stored login unless `[agent_env]` names
+`GEMINI_API_KEY` (the secrets overview lists the names; A2's agy row says
+which). Where the Workspace runs: this computer, or another machine and the
+OS user it signs in as over SSH. How many other Workspaces the app knows on
+that same computer (its list of Workspaces).
+
+**What it cannot know.** Whether another Workspace uses agy at all, or with
+its stored login: another Workspace's `[agent_env]` is read only by its own
+daemon, which may not be running, and the app never reads a `secrets.toml`.
+Which Google account the stored login is: agy has no status command and
+prints no account in its output. Whether Antigravity's own app is signed in
+with it.
+
+So the app does not wait for "two Workspaces both use it" (it cannot see
+that); it says what is shared whenever this Workspace's agy uses the stored
+login. On agy's row (A2's Sign-ins popover and Settings, and agy's block in
+Agent defaults), under its state:
+
+| Where | Sentence |
+| --- | --- |
+| this computer, other Workspaces known on it | `Uses the Google sign-in stored for your user on this computer, the same as every Workspace of yours here that uses agy without an API key, and Antigravity's own app. To give this Workspace a sign-in of its own, give it a Gemini API key (GEMINI_API_KEY in Secrets).` |
+| this computer, no other Workspace known on it | `Uses the Google sign-in stored for your user on this computer, shared with Antigravity's own app and any Workspace you add here later. To give this Workspace a sign-in of its own, give it a Gemini API key (GEMINI_API_KEY in Secrets).` |
+| another machine | `Uses the Google sign-in stored for dev on build.example, the same as every Workspace that runs agy there as dev without an API key. To give this Workspace a sign-in of its own, give it a Gemini API key (GEMINI_API_KEY in Secrets).` (`dev` and `build.example` from the SSH destination; without a user in it: `for the user it signs in as on build.example`) |
+| an API key is named | nothing |
+
+The guide (`docs/agent-programs.md`) says the same, and why the app cannot
+tell which account it is.
+
 ### The agent's environment per program
 
 The agent's environment plan's rule, made per program. For an agent of
@@ -606,7 +663,8 @@ turn is given are masked in what it prints.
   and holds the queued intents that would start under that program (the
   intent's `program`, else the Workspace's default); the others start.
   Only Claude Code reports windows today, so for agy and Codex "the plan's
-  limit is reached" holds nothing: their windows are "not known".
+  limit is reached" holds nothing: their windows are "not known". What keeps
+  their queue from burning through intents is the program hold, below.
 - **The status bar's sentence** shows a `plan` hold while an intent of its
   program is queued.
 - **Usage rows record their program** (`run_usage.program`), so a later view
@@ -619,6 +677,111 @@ turn is given are masked in what it prints.
             "resets_at": "2026-11-28T17:40:00Z", "until": "2026-11-28T17:40:00Z"}]}
 ```
 
+### When a program keeps refusing: the program hold
+
+Without it, a queue of Codex or agy intents starts one after another into a
+usage limit or a refused sign-in, each making an agent, a worktree and a
+branch that fails at once: neither program reports a plan window, and C1's
+plan hold is off unless the owner turns it on. The program hold is always on
+[my call]: it is not a limit the owner sets but a program that is refusing.
+
+**Not the limits' `Hold`, and why.** The limits' holds (`crates/server/src/limits/`)
+fit in shape (a reason, an `until`, a "Waiting:" line, the runtime's warning
+mark) but not in three rules that are built: with every limit off the limits
+code is not consulted at all (decision 21), and this must work with every
+limit off; a limits hold holds queued intents only and "agents you start
+yourself never wait", and this must hold messages to the program's agents
+too; and the limits are what the owner sets, this is never set. So it lives
+with the program status (`crate::programs`, E1's own), beside `missing` and
+`too_old`, and borrows from the limits: C1's rule for believing a reset time
+(`believed_reset`: after the reading, at most `PLAN_RESET_MAX` after it), C1's
+time texts, the "Waiting:" line on a queued intent, the idle monitor's count
+of intents that wait for a time, and the runtime's info popover (decision 60)
+with its warning mark.
+
+**What counts.** A run of program P (a turn of any of P's agents, or a polish
+pass under P) that ends failed (an error result, a reported failure, or a
+non-zero exit), read as one of:
+
+| Reading | Claude Code | agy | Codex | Holds after |
+| --- | --- | --- | --- | --- |
+| `limit` | a `rate_limit_event` with `status: "rejected"` during the run | [unconfirmed]: no run can make an exhausted quota cheaply; until one is seen, none | [unconfirmed]: until a recording shows exec's usage-limit line, none | one run |
+| `refused` | A2's readings: an `assistant` `error` of `authentication_failed`, `account_on_hold` or `oauth_org_not_allowed`; `api_error_status` 401 | `status: "ERROR"` with `error` containing `authentication required` | [unconfirmed]: real run C5 | one run |
+| cannot tell (`failing`) | a failed run with neither reading that printed no assistant text and used no tool: it never began its work | the same | the same | two runs in a row |
+
+Not counted, and the count is left as it is: a run the daemon stopped, a
+polish pass that timed out, a folder that is gone (`MissingCwd`), a program
+that could not be started (that is `missing`). A run of P that completes, or
+that printed assistant text or used a tool before it failed (the agent's own
+work went wrong, so P itself answered), sets P's count back to 0. "In a row"
+is per program per daemon, across all of P's agents and polish passes. Until
+a recording shows a program's `limit` or `refused` line, its refusals land in
+"cannot tell", so its hold comes after two runs, not one.
+
+**What is held**, on this daemon and for P only. Queued intents that would
+start under P (the intent's `program`, else the Workspace's default) stay
+Queued: the queue does not try them, so they get no start error and nothing is
+made. Send on a Complete intent of P queues it. A message or chat to an agent
+of P is refused before it is kept (409 `program_held`). A polish pass under P
+does not start (`polish pass N could not start: <sentence>`). New agent with P
+is allowed (it sends nothing). A turn already running is never stopped. The
+other programs' agents and intents go on.
+
+**For how long.**
+
+| Reason | The hold ends |
+| --- | --- |
+| `limit`, with a reset time believed (Claude Code's reading) | at that time |
+| `limit` with none; `failing` | after the back-off: 15 minutes the first time, twice the last each time a probe fails again, at most 4 hours |
+| `refused` | when a person clears it (Try again), or when a check a person asks for in A2's Sign-ins finds P signed in (Claude Code and Codex have a check; agy has none, so only Try again) |
+
+When a timed hold ends, P is **probing**: the queue starts at most one intent
+of P until that run ends, and messages are let through. The probe's run
+decides: it completes, or fails after it printed text or used a tool: the hold
+is gone and the back-off starts again at 15 minutes; it fails with a reading,
+or fails before it began (one such run is enough while probing): P is held
+again with the next back-off. A person's message during probing is a probe
+too.
+
+**How a person clears it.** **Try again**, on P's block in Settings, Agent
+defaults, and on P's line in the runtime's info: `POST /v1/programs/{program}/try-again`
+ends the hold at once and P is probing. For `refused`, sign P in first (A2's
+Sign-ins says how, once it is built; until then the guide does).
+
+**What is kept.** The hold survives a restart: a row per held program in
+`program_holds` (below), with its reason, when it began, its `until`, its
+back-off and whether it is probing. The count of "cannot tell" runs is in
+memory; a restart starts it at 0. A daemon whose queued intents wait only for
+a timed hold does not exit as idle (they count with the limits' waiting
+intents); one held `refused` may exit, and holds again when it starts.
+
+**With C1's plan hold** (Claude Code only, when "The plan's limit is reached"
+is On): both may hold Claude Code. C1's holds from a reading before anything
+fails; this one after a run failed. Both end at the same believed reset time.
+
+**With A2.** A2's hold of the agents' sign-in becomes this hold, one per
+program: A2 adds its reasons (`account_on_hold` and `organization` from a
+turn; `signed_out` and `other_sign_in` from a check; `gone`) and its lifting
+rules, and sets and lifts the row here; its sentences are A2's. Try again
+lifts a hold that came from a turn, never `signed_out`, `other_sign_in` or
+`gone`, which only a check or a changed assignment lifts (so Try again can
+never run a turn under another sign-in than the assigned one). One hold per
+program, one way to refuse.
+
+On the wire, each program's status gains `hold`:
+
+```json
+{"program": "codex", "name": "Codex", "command": "codex", "state": "ready",
+ "path": "/path/to/codex", "version": "0.151.0", "minimum": "0.151.0", "message": null,
+ "checked_at": "2026-11-29T10:00:00Z",
+ "hold": {"reason": "failing", "since": "2026-11-29T14:10:00Z",
+          "until": "2026-11-29T14:25:00Z", "probing": false}}
+```
+
+`hold` is `null` when P is not held; `reason` is `limit`, `refused` or
+`failing` (A2 adds its own); `until` is `null` for a hold a person must
+clear; `probing` is true from `until` on, until the probe's run ends.
+
 ### Routes, events and errors
 
 All behind the daemon's token; errors `{"error", "message"}`; no refusal
@@ -628,10 +791,12 @@ repeats what the client sent.
 | --- | --- | --- |
 | `GET /v1/programs` | | 200, the three programs' status; runs nothing |
 | `POST /v1/programs/check` | `{}` | 200, the status after checking all three (at most 5 s each, at once) |
+| `POST /v1/programs/{program}/try-again` | `{}` | 200, the status: the program's hold ended and it is probing; the same answer when it was not held; 400 `unknown_program` |
 | `POST /v1/agents` | `{"repo_id": "…", "program": "codex"}` (`program` optional: the Workspace's default) | as today; 409 `program_unavailable` |
 | `PUT /v1/intents/{id}/program` | `{"program": "codex"}` or `{"program": null}` | 200, the intent; 409 `invalid_state` once it is Sent or Resolved |
 | `GET`, `PUT /v1/agent-defaults` | the record above | as today; 400 `invalid_model` |
-| `POST /v1/agents/{id}/messages`, `.../chat`, `POST /v1/intents/{id}/send` | as today | also 409 `program_unavailable` |
+| `POST /v1/agents/{id}/messages`, `.../chat` | as today | also 409 `program_unavailable`, 409 `program_held` |
+| `POST /v1/intents/{id}/send` | as today | also 409 `program_unavailable`; a held program queues the intent (200, Queued) |
 
 ```json
 {"programs": [
@@ -648,12 +813,15 @@ repeats what the client sent.
 ```
 
 `path` is on the daemon's machine and is shown to the owner; it is never
-logged. Event: `{"type": "programs_updated", "data": {}}`, when any state,
-version or path changes; it also wakes the scheduler.
+logged. Each entry also has `hold` (see the program hold). Event:
+`{"type": "programs_updated", "data": {}}`, when any state, version, path or
+hold changes, including a hold's `until` passing (the daemon keeps one timer
+for the earliest); it also wakes the scheduler.
 
 | Status | Code | Message |
 | --- | --- | --- |
 | 409 | `program_unavailable` | the program's sentence (below) |
+| 409 | `program_held` | the hold's sentence (below) |
 | 400 | `unknown_program` | `The program is claude_code, agy or codex.` |
 | 400 | `invalid_model` | `A model is 1 to 100 letters, digits and . _ : / @ [ ] -, and does not start with -.` |
 
@@ -668,10 +836,15 @@ second plan merged first and took it; then `0009`), `NNNN_agent_programs.sql`:
 - `run_usage` gains `program TEXT NOT NULL DEFAULT 'claude_code'`.
 - `plan_windows` is rebuilt with `program TEXT NOT NULL` and the primary key
   `(program, window)`; its rows move with `program = 'claude_code'`.
+- A new table `program_holds`: `program TEXT PRIMARY KEY NOT NULL`, `reason
+  TEXT NOT NULL`, `since TEXT NOT NULL`, `until TEXT` (null: a person clears
+  it), `backoff_mins INTEGER NOT NULL`, `probing INTEGER NOT NULL DEFAULT 0`,
+  `under TEXT` (A2's digest of the assignment a sign-in hold was set under;
+  null for E1's own reasons). No row: not held.
 - The agent defaults' new members live in the `settings` row as JSON; a row
   without them reads as Claude Code with every model and effort the
   program's own.
-- Program status is in memory only.
+- Program status is in memory only, but for its hold.
 
 ### The app
 
@@ -687,7 +860,9 @@ second plan merged first and took it; then `0009`), `NNNN_agent_programs.sql`:
   - `Model`, a text field, placeholder `The program's default`;
   - `Effort`, a menu: `The program's default`, `Low`, `Medium`, `High`,
     `Extra high`, `Max`;
-  - for agy only, under its status: the FAQ sentence above.
+  - for agy only, under its status: the FAQ sentence above, and the shared
+    sign-in sentence of "agy's sign-in and the owner's rule" when it applies;
+  - while the program is held: its hold line (below) and **Try again**.
   - At the group's foot: **Check again** (`POST /v1/programs/check`); while
     it runs, `Checking…`.
 
@@ -725,13 +900,30 @@ when it is not the default. A Sent intent's card shows its agent's.
 **The Limits section's Now block** names the program before each window:
 `Claude Code, 5-hour window: 82% used, resets at 12:40 PM, read 12m ago`.
 
+**A held program.** Times are C1's time texts (a time on another day reads
+with its date).
+
+| Where | `limit`, reset time believed | `limit` without one | `refused` | `failing` | probing |
+| --- | --- | --- | --- | --- | --- |
+| a queued intent of that program | `Waiting: Claude Code's usage limit is reached. It resets at 12:40 PM.` | `Waiting: Codex's usage limit is reached. Codex is tried again at 2:40 PM.` | `Waiting: agy refused its sign-in. Sign it in again, then press Try again.` | `Waiting: Codex's last two runs failed before they began. Codex is tried again at 2:40 PM.` | `Waiting: Codex is being tried again with one intent first.` |
+| the runtime's info (each held program, one line, with **Try again**; the runtime's line keeps the warning mark) and agy's, Codex's or Claude Code's block in Agent defaults | `Claude Code is held: its usage limit is reached, until it resets at 12:40 PM.` | `Codex is held: its usage limit is reached, until 2:40 PM.` | `agy is held: it refused its sign-in.` | `Codex is held: its last two runs failed before they began, until 2:40 PM.` | `Codex is being tried again with one intent.` |
+| wherever "Queue held:" shows (C1's status bar; the runtime's line after decision 59) | `Queue held: Claude Code's usage limit is reached until 12:40 PM` | `Queue held: Codex's usage limit is reached until 2:40 PM` | `Queue held: agy refused its sign-in` | `Queue held: Codex's runs fail before they begin` | nothing |
+
+"Queue held:" shows a program hold only while an intent of that program is
+queued, before any limits hold, as C1's rule for its own holds. An agent's
+row of a held program keeps its state's mark and gains the warning tone; its
+tooltip ends with the runtime's-info line. A message to it is refused with the
+daemon's sentence in the chat's notice.
+
 **What a person reads**:
 
 - A program missing or too old: the menus above; a message to its agent is
   refused with the daemon's sentence in the chat's notice; a queued intent
   reads `The agent could not start: <sentence>`.
-- A program signed out or refused: A2's sentences, made per program (see the
-  changes A2 needs).
+- A program signed out or refused: the program hold's texts above; with A2,
+  A2's sentences, made per program (A2's design says them).
+- A program at its usage limit, or whose runs keep failing before they
+  begin: the program hold's texts above.
 - A program that refuses a turn: the chat shows `Agent process failed:` and
   the program's own message, as today.
 
@@ -750,10 +942,15 @@ when it is not the default. A Sent intent's card shows its agent's.
 | a polish pass failed in it | `polish pass N failed in PROGRAM; retry` |
 | agy's run ended interrupted | `the turn was interrupted` |
 | a Codex answer that is not JSON | `PROGRAM's answer was not the JSON that was asked for` (log and `InvalidOutput`) |
+| held, `limit` | `PROGRAM's usage limit is reached, so its agents wait. Settings, Agent defaults, says when PROGRAM is tried again, and has Try again.` |
+| held, `refused` | `PROGRAM refused its sign-in, so its agents wait. Sign it in again where this Workspace runs, then press Try again in Settings, Agent defaults.` |
+| held, `failing` | `PROGRAM's last two runs failed before they began, so its agents wait. Settings, Agent defaults, says when PROGRAM is tried again, and has Try again.` |
 
 The two polish sentences replace today's "the claude CLI" ones. The
-not-usable sentences follow `could not start the agent: ` and `polish pass N
-could not start: ` unchanged.
+not-usable and held sentences follow `polish pass N could not start: ` as they
+are. The daemon's sentences hold no time: the app shows times from `until`.
+The hold's beginning is logged at `warn` with the program and the reason, its
+end at `info`; nothing a program printed is logged.
 
 ## How it is tested
 
@@ -806,6 +1003,20 @@ No real `claude`, `agy` or `codex`; no network beyond loopback.
 - **Limits**: a migrated database's plan readings are Claude Code's; a
   `rejected` Claude Code reading holds a queued Claude Code intent and not a
   Codex one; budgets add up all three programs.
+- **The program hold** (a paused clock; fixtures made from the recordings,
+  and A2's hand-made `claude_stream_auth_failed.jsonl`): five queued Codex
+  intents, a queue limit of one, every limit off: two runs that fail before
+  they begin hold Codex, the other three stay Queued with no start error and
+  nothing made, a queued Claude Code intent starts meanwhile, a message to a
+  Codex agent is 409 `program_held` and is not kept; after 15 minutes one
+  intent starts (probing), fails the same way, and Codex is held for 30; after
+  a completed probe the back-off is 15 again; a run that printed text and
+  then failed holds nothing and sets the count to 0; a run that timed out or
+  lost its folder is not counted; one `refused` reading holds at once and
+  only Try again (or A2's check) ends it; a `rejected` Claude Code reading in
+  a failed run holds until its believed reset time; the hold and its
+  back-off come back after a restart of a real daemon; the daemon does not
+  exit as idle while an intent waits for a timed hold.
 - **The app**: headless GPUI tests and view models for every text above; the
   web page's header.
 
@@ -862,9 +1073,12 @@ names, `status` and error texts that hold none of the above.
 - **The daemon's flags**: `--claude-bin` stays; `--agy-bin` and `--codex-bin`
   are new, with defaults, so a start script that passes none is unchanged.
 - **Plugin contract**: unchanged (1).
-- **Error codes**: new `program_unavailable`, `unknown_program`,
-  `invalid_model`; `invalid_state` reused with its meaning. Look again after
-  the rebase.
+- **Error codes**: new `program_unavailable`, `program_held`,
+  `unknown_program`, `invalid_model`; `invalid_state` reused with its
+  meaning. Look again after the rebase.
+- **The hold at the upgrade**: no program is held; a hold begins only from a
+  run after it. Every limit off still consults nothing of the limits
+  (decision 21): the program hold is the program status's, not a limit.
 - **The guides**: `docs/limits.md` (per-program plan windows; the other two
   programs report none), a new `docs/agent-programs.md` (choosing a program,
   each program's command lines, sign-ins, the agy FAQ sentence, versions,
@@ -879,7 +1093,9 @@ Four, in this order, one implementer in the worktree at a time:
    migration; the shared runner out of `claude.rs`; `Programs`; the
    per-program sign-in rules in `child_env`; the program status (discovery,
    version, states, route, event, the refusals and the start errors); the
-   polish passes under the default program, their sentences and the prompt's
+   program hold (its readings for Claude Code, the "cannot tell" count, the
+   back-off, probing, Try again, `program_holds`); the polish passes under
+   the default program, their sentences and the prompt's
    opening; model and effort through to Claude Code; the per-program plan
    readings and hold; `PROTOCOL`; the client's calls; the guides' first
    part. Claude Code alone is behind it; agy and Codex are `unsupported`.
@@ -888,7 +1104,8 @@ Four, in this order, one implementer in the worktree at a time:
 3. **agy**: the same, from A1 to A7.
 4. **The app**: Agent defaults' rows, New agent's menu, rows, tooltips, the
    chat page's header, the intent editor's menu, the Now block, the status
-   lines and Check again; the remote check's three keys (after B1's plans
+   lines and Check again, the hold's lines and Try again, agy's shared
+   sign-in sentence; the remote check's three keys (after B1's plans
    2 and 3 merge).
 
 Plans 2 and 3 wait for their recordings; whichever arrives first goes first.
@@ -901,93 +1118,27 @@ builder of an agent's process: see its changes below. A2's plans are written
 after plan 1 here, against `AgentProgram`. B1's check script gains its keys
 in plan 4, after B1 merges.
 
-## Changes the two other documents need (for the coordinator)
+## Changes the two other documents need
 
 ### The agent's environment plan (`docs/superpowers/plans/2026-11-29-the-agents-environment.md`)
 
-What it must not hard-code, at no cost to it now: the sign-in list inside the
-builder, and "the agent CLI" as if there were one.
+Given to its builder as a change set of exact texts, kept with the roadmap
+files (`e1-patch-agents-environment-plan.md`). In short: the 19 become Claude
+Code's rule as data (`SignInRule`, `CLAUDE_CODE_SIGN_IN`), `assigns_sign_in`,
+`agent_process_env` and `set_agent_env` take the rule, the Claude Code
+harness passes it, and "the agent CLI" becomes "Claude Code" where the plan
+means it. Nothing the plan proves changes; E1's plan 1 adds the other two
+rules and the rule that another program's sign-in variable never reaches an
+agent.
 
-- **Global Constraints, "What an agent's process is given":** step (1) reads
-  "without any of the sign-in variables of the agent's program when
-  `[agent_env]` assigns that program a sign-in"; step (3) stays "nothing",
-  with "E1 adds `AGY_CLI_DISABLE_AUTO_UPDATE=true` for agy" noted.
-- **Global Constraints, "The sign-in variables":** the 19 are Claude Code's:
-  one constant `CLAUDE_CODE_SIGN_IN: SignInRule { variables: [the 19],
-  folder: Some("CLAUDE_CONFIG_DIR") }` in place of `SIGN_IN_VARIABLES`; its
-  doc says E1 adds agy's and Codex's beside it. (`SignInRule` takes a
-  program; until E1 plan 1 adds `AgentProgram`, the plan defines the struct
-  without the `program` member and E1 adds it.)
-- **Task 1, Interfaces and tests:** `assigns_sign_in(rule: &SignInRule, name:
-  &str)`; the test asserts the Claude Code rule as written today.
-- **Task 4, Interfaces:** `agent_process_env(snapshot, given, rule)` and
-  `set_agent_env(cmd, given, rule)` take the rule; `ClaudeCodeHarness::command`
-  passes `&CLAUDE_CODE_SIGN_IN`. Both stay in `child_env.rs`, callable by any
-  harness.
-- **Decision 1:** "the agent CLI ranks…" becomes "Claude Code ranks…"; the
-  rule is said for "the agent's program".
-- **Task 8, the guides:** the sign-in rule's paragraph says the 19 are Claude
-  Code's, and that each program has its own list (E1).
-- **Review Focus 1 and Task 8's test** are unchanged (they prove Claude
-  Code's case); E1's plan 1 adds "another program's variable never reaches
-  an agent".
+### The sign-in design (`docs/superpowers/specs/2026-11-29-sign-in-service-design.md` on `feat/sign-in-service`)
 
-### The sign-in design (`.worktrees/sign-in-service/docs/superpowers/specs/2026-11-29-sign-in-service-design.md`)
-
-- **Intent, Goals:** "its agents (Claude Code, under some subscription)"
-  becomes "its agents' programs (Claude Code, agy, Codex), one sign-in of
-  each per daemon [owner]".
-- **What the agent CLI's documentation says:** becomes one subsection per
-  program; agy's and Codex's facts are this design's "Sign-in per program"
-  table, with its [unconfirmed] marks.
-- **Words, What a sign-in is:** the one `agents` row becomes one row per
-  program in use: id `agents:<program>` (`agents:claude_code`,
-  `agents:agy`, `agents:codex`), kind `agents`, a `program` member, `name`
-  the program's name. A program is in use when it is the Workspace's default
-  or an open agent or an unresolved intent uses it. Rows in program order,
-  then providers, then plugins.
-- **On the wire:** the example's agents row gains `"program"`; `sign_in.run`
-  and `sign_out.run` per program; `{"how": "token", "variable": …}` names the
-  program's credential (`CLAUDE_CODE_OAUTH_TOKEN`, `CODEX_API_KEY`,
-  `GEMINI_API_KEY`).
-- **The assignment:** per program. `own_folder`: Claude Code's
-  `<home>/claude-config/` (`CLAUDE_CONFIG_DIR`); Codex's `<home>/codex-home/`
-  (`CODEX_HOME`, with `-c cli_auth_credentials_store="file"` on every run and
-  in the shown login command); agy has none (the choice is not offered).
-  `secrets`: the program's own list. `sign_in_assigned_in_file` names the
-  program's variable. The agy FAQ sentence on agy's row and in its Assign form.
-- **Several subscriptions, step by step:** per program; agy's login is one
-  per OS user, so two Workspaces on one computer share it unless each uses an
-  API key.
-- **Checks:** per program: `claude auth status --json`; `codex login status`
-  (exit status only: 0 `signed_in`, any other `signed_out`; output unread);
-  agy: none, its row `unknown` with `agy has no command that checks its
-  sign-in without a turn; its turns say when it is not signed in.` (until
-  real run A5 settles `agy -p /usage`). The expected-method table is Claude
-  Code's only.
-- **The hold:** per program: `agent_env(program)` answers that program's
-  hold; Claude Code's agents keep working while Codex's are held. The
-  readings per program: Claude Code's three; agy's `result` `ERROR` with
-  `authentication required` (`signed_out`); Codex's after real run C5 (until
-  then `nothing`). The hold's sentences name the program.
-- **Signing out:** the daemon runs `claude auth logout` or `codex logout`
-  (with `CODEX_HOME`) for an own folder; agy's is shown: `run agy, then type
-  /logout`.
-- **Routes:** `POST /v1/sign-ins/check` takes `{"id": "agents:codex"}`; `PUT
-  /v1/sign-ins/agents/{program}`; `POST
-  /v1/sign-ins/agents/{program}/sign-out`.
-- **What is stored:** `sign_ins.agents` becomes a map by program, the hold
-  per program; the record's `version` 2 reads a version 1 record as Claude
-  Code's.
-- **The app:** a popover row per program; the Assign form's caption `Assign a
-  PROGRAM sign-in`; every "Claude Code" in its texts becomes the program's
-  name; the status bar's held sentences name the program.
-- **Every sentence the daemon writes:** "Claude Code" becomes `PROGRAM`.
-- **How it is tested:** `fake-codex`'s `login status` and `logout` branches;
-  `fake-agy` has none.
-- **Suggested split into plans; What this part needs:** A2's plans follow
-  E1's plan 1 and use `AgentProgram`, `sign_in_rule(program)`,
-  `TurnRequest.program` and the per-program `set_agent_env`.
+Edited in place for three programs (its own commit there): one
+`agents:<program>` row per program in use; own folders for Claude Code and
+Codex, none for agy; each program's token variable; a check per program; its
+hold made the program hold above, with A2's reasons added; its routes, stored
+record, texts, sentences and stand-ins per program; every fact that waits for
+a real run marked [unconfirmed].
 
 ## Risks
 
@@ -1005,9 +1156,11 @@ builder, and "the agent CLI" as if there were one.
   and needs a new recording.
 - **Codex's usage may be a running total** on a resumed thread (C2 settles
   it; the design says what plan 2 does then).
-- **No plan windows for agy or Codex**: a queue of their intents can start
-  one after another into a usage limit, each failing. A2's hold covers
-  sign-ins only.
+- **No plan windows for agy or Codex**: the program hold stops their queue
+  after the first refused run or the second that fails before it begins, but
+  with no queue limit every intent queued at that moment may already have
+  started together, and each probe spends one intent. Until a recording shows
+  their limit and refusal lines, both programs need two runs, not one.
 - **agy's append rides in the first message** and may be summarised away by
   a compaction inside agy.
 - **Unattended in three ways**: each program's flag bypasses everything; each
@@ -1068,4 +1221,18 @@ builder, and "the agent CLI" as if there were one.
     none of them.
 16. The names: `claude_code`, `agy`, `codex`; "Claude Code", "agy", "Codex";
     `/v1/programs`, `programs_updated`, `program_unavailable`,
-    `unknown_program`, `invalid_model`, `<home>/codex-home`.
+    `program_held`, `unknown_program`, `invalid_model`, `program_holds`,
+    `<home>/codex-home`.
+17. **The program hold**, always on (not a limit): one refusal or limit
+    reading holds; two runs in a row that fail before they begin hold;
+    a run that printed text or used a tool is P's own work and resets the
+    count. It holds starts, messages and polish passes of that program on
+    this daemon only; Send queues; a running turn is never stopped.
+18. The hold's time: a believed reset time, else 15 minutes doubling to 4
+    hours; then one probe; `refused` only by a person (Try again, or A2's
+    check); it survives a restart; the count does not.
+19. The program hold lives with the program status, not the limits' `Hold`
+    (which is not consulted with every limit off and never holds messages);
+    A2's sign-in hold becomes it, with A2's reasons.
+20. agy's shared sign-in is said whenever this Workspace's agy uses its
+    stored login, since the app cannot see whether another Workspace does.
