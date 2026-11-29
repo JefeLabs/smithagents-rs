@@ -11,7 +11,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use common::ui::{
-    agent, open_shell, open_shell_options, painted_at, theme_state, token_background,
+    agent, allow_link_threads, open_shell, open_shell_options, painted_at, theme_state,
+    token_background,
 };
 use gpui_kit::base::Root;
 use gpui_kit::component::dock::{
@@ -788,6 +789,7 @@ fn a_compact_left_pane_and_a_wide_right_dock_keep_the_center_wide_enough(cx: &mu
 
 #[gpui_kit::test]
 fn the_link_error_is_polled_only_while_disconnected(cx: &mut TestAppContext) {
+    allow_link_threads(cx);
     let home = tempfile::tempdir().unwrap();
     let missing = home.path().join("bin").join("smithagentsd");
     let mut link = LinkConfig::new(

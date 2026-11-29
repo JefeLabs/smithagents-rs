@@ -23,7 +23,7 @@ use std::time::Duration;
 use chrono::{DateTime, FixedOffset, Utc};
 use gpui_kit::{App, Context, EventEmitter, Pixels, Task, WeakEntity};
 use raw_window_handle::HasWindowHandle;
-use smithagents_center_host::{validated_origin, CenterTabHost, PixelRect};
+use smithagents_center_host::{validated_origin, CenterTabHost, PixelRect, TabId};
 use smithagents_core::daemon::DaemonToken;
 use smithagents_core::ids::{AgentId, IntentId, RepoId};
 use smithagents_theme::native::NativeTheme;
@@ -309,6 +309,12 @@ impl ShellState {
     /// The daemon link, when the shell runs one.
     pub fn link(&self) -> Option<&DaemonLink> {
         self.link.as_ref()
+    }
+
+    /// The id this shell gave `agent`'s tab, while it is open. Each shell
+    /// numbers its own tabs; the engine's id for the tab may differ.
+    pub fn tab_id(&self, agent: AgentId) -> Option<TabId> {
+        self.tabs.tab_id(agent)
     }
 
     /// Where agent commands go: the injected commands if any, else the link;

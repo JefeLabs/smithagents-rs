@@ -410,6 +410,27 @@ impl WorkspacesStore {
     }
 }
 
+/// Saves `list` through `store`, the store that loaded it, as another
+/// Workspace opens; what the new shell says, if anything. `held` is the
+/// notice of a list that could not be read or set aside: such a list is
+/// never saved and the notice is said again. A save that fails says
+/// "Could not save the list of Workspaces: <error>".
+pub fn save_for_switch(
+    store: &WorkspacesStore,
+    list: &WorkspaceList,
+    held: Option<&str>,
+) -> Option<String> {
+    if let Some(notice) = held {
+        return Some(notice.to_owned());
+    }
+    let e = store.save(list).err()?;
+    tracing::warn!(
+        "cannot save the list of Workspaces to {}: {e}",
+        store.path().display()
+    );
+    Some(format!("Could not save the list of Workspaces: {e}"))
+}
+
 /// Whether two names are one file: the same device and inode.
 fn same_file(a: &Path, b: &Path) -> io::Result<bool> {
     let (a, b) = (fs::symlink_metadata(a)?, fs::symlink_metadata(b)?);

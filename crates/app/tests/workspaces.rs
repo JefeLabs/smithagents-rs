@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 use smithagents_app::workspaces::{
-    workspace_folder, Entry, Workspace, WorkspaceId, WorkspaceList, WorkspacesStore,
-    LIST_SET_ASIDE_TEXT, SET_ASIDE_FILE, WORKSPACES_FILE,
+    save_for_switch, workspace_folder, Entry, LoadedList, Workspace, WorkspaceId, WorkspaceList,
+    WorkspacesStore, LIST_SET_ASIDE_TEXT, SET_ASIDE_FILE, WORKSPACES_FILE,
 };
 use smithagents_app::{shell_options, AppConfig};
 
@@ -498,4 +498,57 @@ fn the_log_names_an_unreadable_entry_by_its_place_and_id_only() {
         assert!(!log.contains("dev@build.example"), "{log}");
         assert!(!log.contains("build box"), "{log}");
     }
+}
+
+#[test]
+fn a_held_list_is_not_saved_for_a_switch_and_its_notice_is_said() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    fs::write(home.join(WORKSPACES_FILE), "{not json").unwrap();
+    // A folder at the set-aside name: the file cannot be set aside.
+    fs::create_dir(home.join(SET_ASIDE_FILE)).unwrap();
+    let mut store = WorkspacesStore::new(home);
+    let LoadedList { mut list, notice } = store.load();
+    let notice = notice.expect("a notice");
+    assert!(store.is_held());
+    // A list with one more entry, opened last.
+    let studio = list.add_local("Studio".to_owned());
+    list.set_last_opened(&studio);
+
+    assert_eq!(
+        save_for_switch(&store, &list, Some(&notice)),
+        Some(notice.clone())
+    );
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), b"{not json");
+}
+
+#[test]
+fn a_switch_saves_the_list_or_says_why_it_could_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    write_file(
+        home,
+        &json!({"version": 1, "workspaces": [
+            {"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+            {"id": A, "name": "Studio", "runtime": {"kind": "local"}}]}),
+    );
+    let mut store = WorkspacesStore::new(home);
+    let mut list = store.load().list;
+    let studio = WorkspaceId::parse(A).unwrap();
+    list.set_last_opened(&studio);
+
+    assert_eq!(save_for_switch(&store, &list, None), None);
+    assert_eq!(read_json(&home.join(WORKSPACES_FILE))["last_opened"], A);
+
+    // The file becomes a folder holding a file: no save can replace it.
+    let file = home.join(WORKSPACES_FILE);
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    fs::write(file.join("kept"), "").unwrap();
+    let said = save_for_switch(&store, &list, None).expect("a failure is said");
+    assert!(
+        said.starts_with("Could not save the list of Workspaces: "),
+        "{said}"
+    );
+    assert!(file.join("kept").is_file());
 }

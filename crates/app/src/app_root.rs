@@ -33,7 +33,8 @@ use crate::shell::{Shell, ShellOptions, TabHostFactory};
 use crate::tabs::PlaceholderHost;
 use crate::view_models::StatusMessage;
 use crate::workspaces::{
-    workspace_folder, LoadedList, Workspace, WorkspaceId, WorkspaceList, WorkspacesStore,
+    save_for_switch, workspace_folder, LoadedList, Workspace, WorkspaceId, WorkspaceList,
+    WorkspacesStore,
 };
 
 /// Builds the options of the shell for the Workspace whose folder on this
@@ -159,10 +160,11 @@ impl AppRoot {
     /// which the connection coming up does not clear.
     ///
     /// The old shell's shutdown saves its layout, so the new shell reads it,
-    /// closes its tabs on the engine and stops its daemon link, waiting for
-    /// the link's thread, which ends at its next await: what the switch
-    /// waits on is local files and, at most, a daemon being spawned, never
-    /// the network. Nothing keeps the old shell alive once it is replaced.
+    /// takes its pictures out of the window's atlas, closes its tabs on the
+    /// engine and stops its daemon link, waiting for the link's thread,
+    /// which ends at its next await: what the switch waits on is local
+    /// files and, at most, a daemon being spawned, never the network.
+    /// Nothing keeps the old shell alive once it is replaced.
     pub fn open_workspace(
         &mut self,
         id: &WorkspaceId,
@@ -179,18 +181,10 @@ impl AppRoot {
         }
         tracing::info!(workspace = %id, "opening the Workspace");
         self.list.set_last_opened(id);
-        let status = match &self.held_notice {
-            Some(notice) => Some(notice.clone()),
-            None => self.store.save(&self.list).err().map(|e| {
-                tracing::warn!(
-                    "cannot save the list of Workspaces to {}: {e}",
-                    self.store.path().display()
-                );
-                format!("Could not save the list of Workspaces: {e}")
-            }),
-        };
+        let status = save_for_switch(&self.store, &self.list, self.held_notice.as_deref());
 
-        self.shell.update(cx, |shell, cx| shell.shut_down(cx));
+        self.shell
+            .update(cx, |shell, cx| shell.shut_down(Some(window), cx));
         // Replacing the shell drops the root's handle, the only one: the old
         // shell is released when this update ends.
         self.shell = build_shell(
@@ -211,7 +205,7 @@ impl AppRoot {
     /// Shuts the shell down (its tabs close on the engine), then the engine;
     /// each happens once, whichever of quit and close comes first.
     fn shut_down(&mut self, cx: &mut App) {
-        self.shell.update(cx, |shell, cx| shell.shut_down(cx));
+        self.shell.update(cx, |shell, cx| shell.shut_down(None, cx));
         self.engine.shutdown();
     }
 }

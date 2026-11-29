@@ -12,6 +12,7 @@ use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -19,10 +20,12 @@ use common::feedback::{act, capture_now, FeedbackSetup};
 use common::feedback_submit::{outcome_with_issue, targets, FakeFeedback};
 use common::intents::{model_with, FakeIntents};
 use common::root::{engine_on, offline_shells, open_root, recording_engine, NoWindowHost};
-use common::ui::{agent, open_shell_options, FakeAppearance};
+use common::ui::{agent, allow_link_threads, open_shell_options, FakeAppearance};
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{px, size, App, AppContext as _, ElementId, Entity, TestAppContext, WindowHandle};
+use gpui_kit::{
+    px, size, App, AppContext as _, ElementId, Entity, RenderImage, TestAppContext, WindowHandle,
+};
 use serde_json::{json, Value};
 use smithagents_app::app_root::{AppRoot, AppRootOptions, ShellFactory};
 use smithagents_app::app_state::AppStateStore;
@@ -50,6 +53,8 @@ use smithagents_theme::tokens::Appearance;
 
 /// Studio's id in the lists the tests write.
 const STUDIO: &str = "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11";
+/// The id of an entry of a kind this version does not know.
+const NEWER: &str = "3b2f1a9e-5c4d-4e6f-8a7b-9c0d1e2f3a4b";
 
 fn studio() -> WorkspaceId {
     WorkspaceId::parse(STUDIO).unwrap()
@@ -143,14 +148,6 @@ fn open(cx: &mut TestAppContext, home: &Path, agents: Vec<Agent>) -> Opened {
     Opened { window, root, host }
 }
 
-/// For a test whose shells have links: a link's thread hands its first
-/// failure to the shell's task from outside the test's scheduler, at a time
-/// of its own, which GPUI would otherwise report as a test that is not
-/// deterministic.
-fn allow_link_threads(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
-}
-
 /// Shells as the app builds them ([`shell_options`]) with a daemon that does
 /// not exist: each link fails to start it on its own thread, then waits an
 /// hour before it tries again.
@@ -185,6 +182,11 @@ struct TwoOpened {
 
 fn open_two(cx: &mut TestAppContext, home: &Path) -> TwoOpened {
     write_list(home, Value::Null);
+    open_listed(cx, home)
+}
+
+/// [`open_two`] on the list already in `home`.
+fn open_listed(cx: &mut TestAppContext, home: &Path) -> TwoOpened {
     let (mercury, venus) = (agent("Mercury"), agent("Venus"));
     let local = home.to_owned();
     let (in_local, in_studio) = (mercury.clone(), venus.clone());
@@ -409,11 +411,13 @@ fn shutting_a_shell_down_stops_its_link_and_does_it_once(cx: &mut TestAppContext
         },
         (1200., 800.),
     );
+    // No `allow_link_threads`: nothing runs the scheduler while the link's
+    // thread lives, so the thread wakes no task of the shell's.
     let state = shell.read_with(cx, |shell, _| shell.state().clone());
     assert!(state.read_with(cx, |state, _| state.link().is_some()));
 
-    shell.update(cx, |shell, cx| shell.shut_down(cx));
-    shell.update(cx, |shell, cx| shell.shut_down(cx));
+    shell.update(cx, |shell, cx| shell.shut_down(None, cx));
+    shell.update(cx, |shell, cx| shell.shut_down(None, cx));
 
     assert!(state.read_with(cx, |state, _| state.link().is_none()));
     assert_eq!(
@@ -603,6 +607,11 @@ fn switching_closes_the_first_workspaces_tabs_and_never_reuses_an_id(cx: &mut Te
     state.update(cx, |state, cx| {
         state.dispatch(Action::OpenTab(venus.id), cx)
     });
+    // The new shell numbers its tabs from 1 again, as the old one did.
+    assert_eq!(
+        state.read_with(cx, |state, _| state.tab_id(venus.id)),
+        Some(TabId(1))
+    );
 
     let after_attach = || {
         let calls = host.borrow().calls().to_vec();
@@ -623,8 +632,8 @@ fn switching_closes_the_first_workspaces_tabs_and_never_reuses_an_id(cx: &mut Te
 
     drop((state, root));
     cx.quit();
-    // Venus's tab is the new shell's first, as Mercury's was the old one's:
-    // it closes as the engine's tab 2, and tab 1 hears nothing more.
+    // Venus's tab, the new shell's tab 1, closes as the engine's tab 2:
+    // the old page, the engine's tab 1, hears nothing more.
     assert_eq!(after_attach()[5..], ["close 2", "shutdown"]);
     assert_eq!(shutdowns(&host), 1);
     assert_eq!(host.borrow().calls().last(), Some(&HostCall::Shutdown));
@@ -657,7 +666,14 @@ fn switching_drops_the_first_shell_and_stops_its_link(cx: &mut TestAppContext) {
         std::thread::sleep(Duration::from_millis(20));
     }
 
+    let started = Instant::now();
     open_workspace(cx, window, &root, &studio());
+    // Generous: it tells local work from a wait for the hour-long backoff.
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "the switch took {:?}",
+        started.elapsed()
+    );
 
     assert!(
         first.upgrade().is_none(),
@@ -739,18 +755,18 @@ fn click(cx: &mut TestAppContext, window: WindowHandle<Root>, id: impl Into<Elem
     frame(cx, window);
 }
 
-#[gpui_kit::test]
-fn a_feedback_upload_cut_off_by_a_switch_leaves_its_draft(cx: &mut TestAppContext) {
-    let setup = Rc::new(FeedbackSetup::new());
-    let home = setup.home.path().to_owned();
-    write_list(&home, Value::Null);
-    let alpha = git_repo("/work/alpha");
-    // Every shell sends its feedback to one fake, which answers a submit
-    // only when the test does.
-    let fake = Rc::new(FakeFeedback::default());
-    let (mut offline, _) = offline_shells(&home, |_| vec![]);
-    let (repo, commands, feedback_setup) = (alpha.clone(), fake.clone(), setup.clone());
-    let shells: ShellFactory = Box::new(move |folder: &Path| {
+/// Offline shells whose feedback draft is in their own folder, with
+/// `setup`'s capturer, picker and frame hops, and its commands sent to
+/// `fake`; `repo` is their one repository, the meta repository.
+fn feedback_shells(
+    home: &Path,
+    setup: &Rc<FeedbackSetup>,
+    fake: &Rc<FakeFeedback>,
+    repo: &Repo,
+) -> ShellFactory {
+    let (mut offline, _) = offline_shells(home, |_| vec![]);
+    let (repo, commands, feedback_setup) = (repo.clone(), fake.clone(), setup.clone());
+    Box::new(move |folder: &Path| {
         let mut model = model_with(vec![], vec![], vec![repo.clone()]);
         model.apply(Action::FeedbackSettingsLoaded(FeedbackSettings {
             meta_repo_id: Some(repo.id),
@@ -764,7 +780,88 @@ fn a_feedback_upload_cut_off_by_a_switch_leaves_its_draft(cx: &mut TestAppContex
             intent_commands: Some(Rc::new(FakeIntents::default())),
             ..offline(folder)
         }
+    })
+}
+
+/// Whether `image` is in the window's atlas.
+fn in_atlas(cx: &mut TestAppContext, window: WindowHandle<Root>, image: &Arc<RenderImage>) -> bool {
+    cx.update_window(window.into(), |_, window, _| {
+        window.has_image_atlas_entry(image)
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+fn a_switch_takes_the_old_shells_pictures_out_of_the_atlas(cx: &mut TestAppContext) {
+    let setup = Rc::new(FeedbackSetup::new());
+    let home = setup.home.path().to_owned();
+    write_list(&home, Value::Null);
+    let shells = feedback_shells(
+        &home,
+        &setup,
+        &Rc::new(FakeFeedback::default()),
+        &git_repo("/work/alpha"),
+    );
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+        },
+    );
+    frame(cx, window);
+
+    // In local: a screenshot, its card's thumbnail drawn.
+    click(cx, window, RailEntry::Feedback.element_id());
+    let feedback = root.read_with(cx, |root, cx| root.shell().read(cx).feedback().clone());
+    capture_now(cx, window, &feedback, &setup);
+    act(cx, window, &feedback, |feedback, _, cx| {
+        feedback.finish_annotating(cx)
     });
+    frame(cx, window);
+    let shot = feedback.read_with(cx, |feedback, _| feedback.draft().attachments[0].id.clone());
+    let thumbnail = feedback
+        .read_with(cx, |feedback, _| feedback.thumbnail(&shot))
+        .expect("a thumbnail");
+    assert!(in_atlas(cx, window, &thumbnail), "the card drew it");
+    // Then the annotator open on it again, its picture drawn.
+    act(cx, window, &feedback, |feedback, _, cx| {
+        feedback.open_annotator(&shot, cx)
+    });
+    frame(cx, window);
+    let annotator = root
+        .read_with(cx, |root, cx| root.shell().read(cx).annotator().cloned())
+        .expect("the annotator is open");
+    let picture = annotator
+        .read_with(cx, |annotator, _| annotator.image())
+        .expect("the picture is decoded");
+    assert!(in_atlas(cx, window, &picture));
+    drop((feedback, annotator));
+
+    open_workspace(cx, window, &root, &studio());
+
+    assert!(
+        !in_atlas(cx, window, &picture),
+        "the annotator's picture left the atlas"
+    );
+    assert!(
+        !in_atlas(cx, window, &thumbnail),
+        "the thumbnail left the atlas"
+    );
+}
+
+#[gpui_kit::test]
+fn a_feedback_upload_cut_off_by_a_switch_leaves_its_draft(cx: &mut TestAppContext) {
+    let setup = Rc::new(FeedbackSetup::new());
+    let home = setup.home.path().to_owned();
+    write_list(&home, Value::Null);
+    let alpha = git_repo("/work/alpha");
+    // Every shell sends its feedback to one fake, which answers a submit
+    // only when the test does.
+    let fake = Rc::new(FakeFeedback::default());
+    let shells = feedback_shells(&home, &setup, &fake, &alpha);
     let (tab_host, _, _) = recording_engine();
     let (window, root) = open_root(
         cx,
@@ -831,12 +928,21 @@ fn a_feedback_upload_cut_off_by_a_switch_leaves_its_draft(cx: &mut TestAppContex
 fn opening_records_last_opened_and_the_open_one_rebuilds_nothing(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_owned();
+    write_list(&home, Value::Null);
+    // An entry of a kind this version does not know, listed after them.
+    let mut list = read_json(&home.join(WORKSPACES_FILE));
+    list["workspaces"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": NEWER, "name": "Far away", "runtime": {"kind": "ssh"}}));
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
     let TwoOpened {
         window,
         root,
         folders,
         ..
-    } = open_two(cx, &home);
+    } = open_listed(cx, &home);
+    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 3);
     let written = fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap();
     let shell = root.read_with(cx, |root, _| root.shell().clone());
 
@@ -844,16 +950,18 @@ fn opening_records_last_opened_and_the_open_one_rebuilds_nothing(cx: &mut TestAp
     assert_eq!(root.read_with(cx, |root, _| root.shell().clone()), shell);
     assert_eq!(folders.borrow().len(), 1);
 
-    // An id the list does not hold.
-    open_workspace(cx, window, &root, &WorkspaceId::random());
-    assert_eq!(root.read_with(cx, |root, _| root.shell().clone()), shell);
-    assert_eq!(open_id(cx, &root), WorkspaceId::local());
-    assert_eq!(folders.borrow().len(), 1);
-    assert_eq!(
-        fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap(),
-        written,
-        "nothing is written"
-    );
+    // An id the list does not hold, and a listed one of a newer kind.
+    for id in [WorkspaceId::random(), WorkspaceId::parse(NEWER).unwrap()] {
+        open_workspace(cx, window, &root, &id);
+        assert_eq!(root.read_with(cx, |root, _| root.shell().clone()), shell);
+        assert_eq!(open_id(cx, &root), WorkspaceId::local());
+        assert_eq!(folders.borrow().len(), 1);
+        assert_eq!(
+            fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap(),
+            written,
+            "nothing is written"
+        );
+    }
 
     open_workspace(cx, window, &root, &studio());
     assert_eq!(
@@ -862,7 +970,11 @@ fn opening_records_last_opened_and_the_open_one_rebuilds_nothing(cx: &mut TestAp
     );
     let json = read_json(&home.join(WORKSPACES_FILE));
     assert_eq!(json["last_opened"], STUDIO);
-    assert_eq!(json["workspaces"].as_array().map(Vec::len), Some(2));
+    assert_eq!(
+        json["workspaces"][2],
+        json!({"id": NEWER, "name": "Far away", "runtime": {"kind": "ssh"}}),
+        "the newer kind is kept as read"
+    );
 }
 
 #[gpui_kit::test]

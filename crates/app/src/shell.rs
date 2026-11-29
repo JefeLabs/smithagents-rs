@@ -620,12 +620,12 @@ impl Shell {
             // The app quits (a signal, or the system's own Quit) with the
             // window still open.
             cx.on_app_quit(|this, cx| {
-                this.shut_down(cx);
+                this.shut_down(None, cx);
                 async {}
             }),
             // Closing the window (and Quit, which closes it first) releases
             // the shell before the app quits.
-            cx.on_release(|this, cx| this.shut_down(cx)),
+            cx.on_release(|this, cx| this.shut_down(None, cx)),
         ];
 
         let focus = cx.focus_handle();
@@ -702,9 +702,26 @@ impl Shell {
     /// (a debounced save is dropped), shuts its tabs down (on
     /// [`ShellTabs`](crate::engine::ShellTabs): closes them on the engine)
     /// and stops its daemon link (the daemon keeps running).
-    pub fn shut_down(&mut self, cx: &mut App) {
+    ///
+    /// `window` is the window the shell leaves while it stays open (a switch
+    /// of Workspaces): this shell's pictures leave its atlas, the annotator's
+    /// and the feedback draft's thumbnails. A window that closes takes them
+    /// with it, so quitting and closing pass `None`.
+    pub fn shut_down(&mut self, window: Option<&mut Window>, cx: &mut App) {
         self.pending_save = None;
         self.save_layout(cx);
+        if let Some(window) = window {
+            if let Some(annotator) = self.annotator.take() {
+                annotator.update(cx, |annotator, cx| annotator.release(window, cx));
+            }
+            let images = self
+                .feedback
+                .update(cx, |feedback, _| feedback.take_images());
+            for image in images {
+                // `Some(window)`: the window being updated is skipped otherwise.
+                cx.drop_image(image, Some(window));
+            }
+        }
         self.shut_down_tabs(cx);
         self.state.update(cx, |state, _| state.stop_link());
     }

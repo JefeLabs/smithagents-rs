@@ -10,7 +10,7 @@ mod common;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use common::ui::{agent, fake_connection, open_shell_options};
+use common::ui::{agent, allow_link_threads, fake_connection, open_shell_options};
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
@@ -284,6 +284,7 @@ fn quit_leaves_the_daemon_running(cx: &mut TestAppContext) {
     use smithagents_core::daemon::read_lockfile;
     use std::time::{Duration, Instant};
 
+    allow_link_threads(cx);
     let home = common::TestHome::new();
     let mut link = LinkConfig::new(
         home.path().to_owned(),
