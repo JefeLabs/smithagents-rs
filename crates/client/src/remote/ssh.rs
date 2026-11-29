@@ -262,7 +262,9 @@ impl Ssh {
     /// arguments of [`Ssh::args`] (the owner's forwardings cleared), giving
     /// up after `limit` (the call's process group is killed): SshTimedOut.
     /// Exit 255 or an end by a signal: SshFailed with stderr's last line; a
-    /// program that cannot be started: SshMissing; more than 1 MiB of
+    /// program that is not there: SshMissing; one that is there and cannot
+    /// be started (not executable, no descriptor or process left):
+    /// SshFailed with the system's reason, retried; more than 1 MiB of
     /// output: BadAnswer. Any other exit is the command's, in the output.
     /// Standard output is never logged.
     pub async fn run(
@@ -951,12 +953,18 @@ mod socket {
             && (mode & 0o022 == 0 || mode & 0o1000 != 0)
     }
 
+    /// It removes what the forward made, and nothing else: the socket, then
+    /// the folder (which `remove_dir` leaves when anything else is in it).
     impl Drop for SocketDir {
         fn drop(&mut self) {
             // An ssh killed a moment ago may still finish a bind in it: the
             // removal is tried again.
             for _ in 0..3 {
-                match std::fs::remove_dir_all(&self.dir) {
+                match std::fs::remove_file(&self.socket) {
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => continue,
+                    _ => {}
+                }
+                match std::fs::remove_dir(&self.dir) {
                     Ok(()) => return,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => return,
                     Err(_) => {}
@@ -1209,11 +1217,20 @@ mod tests {
             .mode();
         assert_eq!(mode & 0o777, 0o700);
         assert!(!long.exists() && !colon.exists());
-        // Dropped, it goes with what is in it.
-        std::fs::write(folder.dir.join("left"), "x").unwrap();
+        // Dropped, it goes with its socket: the socket first, then the
+        // folder.
+        let bound = std::os::unix::net::UnixListener::bind(&folder.socket).unwrap();
         let dir = folder.dir.clone();
         drop(folder);
         assert!(!dir.exists());
+        drop(bound);
+        // Only what the forward made: a folder that holds anything else is
+        // left as it is.
+        let folder = SocketDir::new_in(&[scratch.path().to_owned()]).unwrap();
+        std::fs::write(folder.dir.join("left"), "x").unwrap();
+        let dir = folder.dir.clone();
+        drop(folder);
+        assert!(dir.join("left").exists());
 
         // Nowhere to make one: a sentence that names no path.
         let Err(nowhere) = SocketDir::new_in(&[scratch.path().join("missing")]) else {

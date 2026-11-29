@@ -2334,12 +2334,13 @@ mod tests {
 
         use super::super::*;
 
-        /// Pings every 250 ms; a socket silent for 1 s is closed. The limit
-        /// leaves room for a stall of half a second on the one test thread
-        /// that runs both the server and the client.
+        /// Pings every 500 ms; a socket silent for 2 s is closed. The limit
+        /// leaves room for a stall of about a second and a half on the one
+        /// test thread that runs both the server and the client: a test
+        /// that fails under load costs more than these seconds.
         const QUICK: Liveness = Liveness {
-            ping_every: Duration::from_millis(250),
-            silence_limit: Duration::from_secs(1),
+            ping_every: Duration::from_millis(500),
+            silence_limit: Duration::from_secs(2),
         };
         /// Far longer than anything here should take; only guards against a hang.
         const PATIENCE: Duration = Duration::from_secs(15);

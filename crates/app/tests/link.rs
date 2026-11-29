@@ -26,7 +26,9 @@ use smithagents_client::remote::{
 };
 use smithagents_client::{Client, ClientError, SpawnOptions};
 use smithagents_core::agent::{AddSourceControl, AgentState, Repo};
-use smithagents_core::daemon::{lockfile_path, read_lockfile, DaemonInfo, DaemonVersion, HostInfo};
+use smithagents_core::daemon::{
+    lockfile_path, read_lockfile, DaemonInfo, DaemonVersion, HostInfo, TlsEndpoint,
+};
 use smithagents_core::event::EventKind;
 use smithagents_core::feedback::FeedbackSettings;
 use smithagents_core::ids::IntentId;
@@ -1574,15 +1576,50 @@ async fn a_stopped_link_keeps_its_relay_port_and_holds_nothing_else() {
     // nothing, until the link is dropped.
     for https in [https_on(0), None] {
         let fake = FakeRemote::new();
-        let cfg = remote_config(Arc::new(SshRemote::new(fake.config(https))));
+        let config = fake.config(https);
+        // The daemon is started there first, and its port (HTTPS, or the
+        // loopback one the forward reaches) is put behind a Switch, which
+        // counts every connection that comes to it.
+        let started = start_patiently(&SshRemote::new(config.clone())).await;
+        let (switch, through) = match &started.tls {
+            Some(tls) => {
+                let switch = Switch::start(tls.port).await;
+                let tls = TlsEndpoint {
+                    port: switch.port,
+                    ..tls.clone()
+                };
+                let through = DaemonInfo {
+                    tls: Some(tls),
+                    ..started.clone()
+                };
+                (switch, through)
+            }
+            None => {
+                let switch = Switch::start(started.port).await;
+                let through = DaemonInfo {
+                    port: switch.port,
+                    ..started.clone()
+                };
+                (switch, through)
+            }
+        };
+        std::fs::write(
+            lockfile_path(&fake.daemon_home()),
+            serde_json::to_string(&through).unwrap(),
+        )
+        .unwrap();
+        let cfg = remote_config(Arc::new(SshRemote::new(config)));
         let (link, mut rx) = DaemonLink::start(cfg);
         within_patience(
             "connected",
             until_on(&mut rx, Action::ConnectionChanged(Connection::Connected)),
         )
         .await;
+        assert!(
+            switch.accepted() > 0,
+            "the link did not go through the Switch"
+        );
         let (relay, _) = link.connection_info().unwrap();
-        let info = read_lockfile(&fake.daemon_home()).unwrap().unwrap();
         fake.remove_daemon();
         let home = fake.daemon_home();
         tokio::task::spawn_blocking(move || common::stop_daemon(&home))
@@ -1605,21 +1642,18 @@ async fn a_stopped_link_keeps_its_relay_port_and_holds_nothing_else() {
             std::net::TcpListener::bind(("127.0.0.1", relay)).is_err(),
             "the relay's port was let go of"
         );
-        // Whatever takes the daemon's old port is sent nothing through it.
-        let old = match https {
-            Some(_) => info.tls.as_ref().unwrap().port,
-            None => info.port,
-        };
-        let stand_in = bind_when_free(old).await;
+        // A page's request through it reaches nothing that stood for the
+        // daemon's port.
+        let before = switch.accepted();
         let page = Client::new(&DaemonInfo {
             port: relay,
-            ..info.clone()
+            ..through.clone()
         });
         let answer = tokio::time::timeout(WAIT, page.health()).await;
         assert!(matches!(answer, Ok(Err(_))), "{answer:?}");
-        stand_in.set_nonblocking(true).unwrap();
-        assert!(
-            matches!(stand_in.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        assert_eq!(
+            switch.accepted(),
+            before,
             "the daemon's old port was reached"
         );
 
@@ -1652,18 +1686,15 @@ async fn a_stopped_link_keeps_its_relay_port_and_holds_nothing_else() {
     }
 }
 
-/// A listener on `127.0.0.1:port`, bound as soon as the port is free (a
-/// daemon that was stopped may hold it for a moment), a minute at most.
-async fn bind_when_free(port: u16) -> std::net::TcpListener {
+/// The lockfile of the daemon `remote` starts, asked again while it is
+/// still starting, a minute at most.
+async fn start_patiently(remote: &SshRemote) -> DaemonInfo {
     let deadline = Instant::now() + READY_PATIENCE;
     loop {
-        match std::net::TcpListener::bind(("127.0.0.1", port)) {
-            Ok(listener) => return listener,
-            Err(e) if Instant::now() < deadline => {
-                let _ = e;
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            Err(e) => panic!("port {port} stayed taken: {e}"),
+        match within_patience("the start", remote.start()).await {
+            Ok(info) => return info,
+            Err(RemoteError::DidNotStart { exit: None, .. }) if Instant::now() < deadline => {}
+            Err(e) => panic!("the daemon did not start: {e:?}"),
         }
     }
 }

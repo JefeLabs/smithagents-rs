@@ -1214,6 +1214,97 @@ async fn a_health_version_that_is_not_a_version_reaches_no_error() {
     }
 }
 
+/// A remote whose checks wait at a gate: each is let through by one
+/// permit the test adds; the others are a scripted remote's.
+struct GatedChecks {
+    inner: Arc<ScriptedRemote>,
+    gate: tokio::sync::Semaphore,
+    waiting: AtomicUsize,
+}
+
+impl Remote for GatedChecks {
+    fn config(&self) -> &RemoteConfig {
+        self.inner.config()
+    }
+
+    fn check(&self) -> futures::future::BoxFuture<'_, Result<CheckReport, RemoteError>> {
+        Box::pin(async move {
+            self.waiting.fetch_add(1, Ordering::SeqCst);
+            self.gate.acquire().await.unwrap().forget();
+            self.inner.check().await
+        })
+    }
+
+    fn start(&self) -> futures::future::BoxFuture<'_, Result<DaemonInfo, RemoteError>> {
+        self.inner.start()
+    }
+
+    fn route(&self) -> futures::future::BoxFuture<'_, Result<Route, RemoteError>> {
+        self.inner.route()
+    }
+
+    fn forward(
+        &self,
+        remote_port: u16,
+    ) -> futures::future::BoxFuture<'_, Result<smithagents_client::remote::Forward, RemoteError>>
+    {
+        self.inner.forward(remote_port)
+    }
+}
+
+/// After a connect over the forward, the next one checks first: nothing
+/// proves who answers the remote's port by then. While that check runs, a
+/// connection to the relay (a chat page's, with the token) is closed at
+/// once, and nothing reaches the forward.
+#[tokio::test]
+async fn the_relay_carries_nothing_while_the_check_runs() {
+    let server = HealthServer::start().await;
+    server.healthy(4242, &DaemonVersion::this_build());
+    let remote = Arc::new(GatedChecks {
+        inner: forward_remote(&server.lockfile(4242)),
+        gate: tokio::sync::Semaphore::new(0),
+        waiting: AtomicUsize::new(0),
+    });
+    let mut c = Connector::start(
+        Arc::clone(&remote) as Arc<dyn Remote>,
+        DaemonVersion::this_build(),
+    )
+    .await
+    .unwrap();
+    let port = c.relay_port();
+    remote.gate.add_permits(1);
+    connect(&mut c).await.unwrap();
+    let before = server.requests();
+
+    let held = async {
+        within("the second check", async {
+            while remote.waiting.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        let mut page = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        page.write_all(
+            b"GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer x\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut back = Vec::new();
+        within("the relay to close it", page.read_to_end(&mut back))
+            .await
+            .ok();
+        assert!(back.is_empty(), "answered while the check ran");
+        assert_eq!(server.requests(), before, "carried while the check ran");
+        remote.gate.add_permits(1);
+    };
+    let (connected, ()) = tokio::join!(connect(&mut c), held);
+    // The check found the same daemon: the forward is kept, and carries.
+    connected.unwrap();
+    assert!(server.requests() > before);
+}
+
 /// The daemon restarted after the check: its token is not the one read.
 /// The connect reads the lockfile again and reaches the new one.
 #[tokio::test]

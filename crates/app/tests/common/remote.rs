@@ -633,13 +633,14 @@ const EVENTS_REQUEST: &[u8] = b"GET /v1/events";
 ///   which goes on.
 /// - [`Switch::carry`]: carried again.
 ///
-/// It counts the connections it was given while not carrying. It serves
-/// until its test's runtime ends.
+/// It counts the connections it was given while not carrying, and all it
+/// was given. It serves until its test's runtime ends.
 pub struct Switch {
     pub port: u16,
     mode: Arc<Mutex<Mode>>,
     ends: Arc<watch::Sender<Ends>>,
     refused: Arc<AtomicUsize>,
+    accepted: Arc<AtomicUsize>,
 }
 
 impl Switch {
@@ -650,9 +651,12 @@ impl Switch {
         let mode = Arc::new(Mutex::new(Mode::Carry));
         let ends = Arc::new(watch::channel(Ends::default()).0);
         let refused = Arc::new(AtomicUsize::new(0));
+        let accepted = Arc::new(AtomicUsize::new(0));
         let (now, ending, count) = (Arc::clone(&mode), Arc::clone(&ends), Arc::clone(&refused));
+        let all = Arc::clone(&accepted);
         tokio::spawn(async move {
             while let Ok((local, _)) = listener.accept().await {
+                all.fetch_add(1, Ordering::SeqCst);
                 let mode = *now.lock().unwrap();
                 match mode {
                     Mode::Carry => {
@@ -674,6 +678,7 @@ impl Switch {
             mode,
             ends,
             refused,
+            accepted,
         }
     }
 
@@ -701,6 +706,11 @@ impl Switch {
     /// The connections it was given while not carrying.
     pub fn refused(&self) -> usize {
         self.refused.load(Ordering::SeqCst)
+    }
+
+    /// Every connection it was given.
+    pub fn accepted(&self) -> usize {
+        self.accepted.load(Ordering::SeqCst)
     }
 }
 

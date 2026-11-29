@@ -527,6 +527,9 @@ async fn only_a_missing_ssh_stops_the_link() {
     // The system's reason names no path.
     assert!(!last_line.contains("not-a-program"), "{last_line}");
     assert!(err.retried());
+    // Its "Permission denied (os error 13)" is not a key the remote refused:
+    // retried at the usual pace, without the hint about keys.
+    assert!(!err.permission_failure() && !err.host_key_failure());
 }
 
 /// Waits until `pid` is gone. At the deadline it is still the process this
