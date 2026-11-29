@@ -35,6 +35,7 @@ use crate::git::{self, GitError};
 use crate::harness::{Harness, HarnessEvent, TurnRequest};
 use crate::limits::LimitsMonitor;
 use crate::paths::Paths;
+use crate::secrets::AgentEnv;
 use crate::store::{Store, StoreError};
 
 /// Prefix of the assistant message recorded when a turn fails.
@@ -785,6 +786,8 @@ impl AgentService {
             resume_session_id: agent.harness_session_id,
             model: None,
             system_prompt_append: self.inner.store.agent_system_prompt_append(id).await?,
+            // Until the agent's environment is resolved for each message.
+            env: AgentEnv::default(),
         };
         let mut stream = match self.inner.harness.run_turn(request).await {
             Ok(stream) => stream,

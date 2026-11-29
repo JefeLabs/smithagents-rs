@@ -14,6 +14,7 @@ use smithagents_core::intent::{
 };
 
 use crate::harness::StructuredRequest;
+use crate::secrets::AgentEnv;
 
 /// Default cap for a transcript-derived seed.
 pub const MAX_SEED_BYTES: usize = 200 * 1024;
@@ -182,6 +183,8 @@ fn request(
         system_prompt_append: None,
         allowed_tools: ["Read", "Grep", "Glob"].map(String::from).to_vec(),
         timeout: Duration::from_secs(300),
+        // Until the agent's environment is resolved for each pass.
+        env: AgentEnv::default(),
     }
 }
 

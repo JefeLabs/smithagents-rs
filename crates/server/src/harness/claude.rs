@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::stream::{BoxStream, StreamExt};
+use smithagents_core::secrets::CLAUDE_CODE_SIGN_IN;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
@@ -20,7 +21,8 @@ use super::structured::parse_cli_result;
 use super::{
     Harness, HarnessError, HarnessEvent, StructuredRequest, StructuredResult, TurnRequest,
 };
-use crate::child_env::{remove_plugin_secrets, GroupKiller};
+use crate::child_env::{set_agent_env, GroupKiller};
+use crate::secrets::AgentEnv;
 
 const STDERR_MAX_LINES: usize = 20;
 const STDERR_MAX_BYTES: usize = 4096;
@@ -173,9 +175,11 @@ async fn give_up(group: &GroupKiller) {
 impl ClaudeCodeHarness {
     /// claude with `args` in `cwd`, its stdio piped, killed when dropped,
     /// leading a process group of its own (so it can be stopped together
-    /// with what it started, see [`GroupKiller`]), and without any plugin
-    /// secret in its environment.
-    fn command(&self, args: Vec<String>, cwd: &Path) -> Command {
+    /// with what it started, see [`GroupKiller`]), and given the agent's
+    /// environment `env` under Claude Code's sign-in rule (see
+    /// [`set_agent_env`]): no plugin secret, and only the sign-in `env`
+    /// assigns when it assigns one.
+    fn command(&self, args: Vec<String>, cwd: &Path, env: &AgentEnv) -> Command {
         let mut cmd = Command::new(&self.bin);
         cmd.args(args)
             .current_dir(cwd)
@@ -184,15 +188,21 @@ impl ClaudeCodeHarness {
             .stderr(Stdio::piped())
             .process_group(0)
             .kill_on_drop(true);
-        remove_plugin_secrets(&mut cmd);
+        set_agent_env(&mut cmd, env, &CLAUDE_CODE_SIGN_IN);
         cmd
     }
 
     /// Starts [`Self::command`]. A spawn fails with the same "not found"
     /// whether claude is missing or the folder to run it in is, so a failed
-    /// one is told apart by looking at the folder.
-    async fn spawn(&self, args: Vec<String>, cwd: &Path) -> Result<Child, HarnessError> {
-        match self.command(args, cwd).spawn() {
+    /// one is told apart by looking at the folder. The command, which holds
+    /// the values of `env`, is dropped before this returns.
+    async fn spawn(
+        &self,
+        args: Vec<String>,
+        cwd: &Path,
+        env: &AgentEnv,
+    ) -> Result<Child, HarnessError> {
+        match self.command(args, cwd, env).spawn() {
             Ok(child) => Ok(child),
             Err(e) if folder_is_missing(&tokio::fs::metadata(cwd).await) => {
                 tracing::debug!("claude was not started, its working folder being gone: {e}");
@@ -222,7 +232,7 @@ impl Harness for ClaudeCodeHarness {
         &self,
         req: TurnRequest,
     ) -> Result<BoxStream<'static, HarnessEvent>, HarnessError> {
-        let mut child = self.spawn(build_args(&req), &req.cwd).await?;
+        let mut child = self.spawn(build_args(&req), &req.cwd, &req.env).await?;
         let stdin = child.stdin.take().expect("stdin piped");
         let stdout = child.stdout.take().expect("stdout piped");
         let stderr = child.stderr.take().expect("stderr piped");
@@ -356,7 +366,9 @@ impl Harness for ClaudeCodeHarness {
         &self,
         req: StructuredRequest,
     ) -> Result<StructuredResult, HarnessError> {
-        let mut child = self.spawn(build_structured_args(&req), &req.cwd).await?;
+        let mut child = self
+            .spawn(build_structured_args(&req), &req.cwd, &req.env)
+            .await?;
         // A timeout, or dropping this call, takes down whatever claude started.
         let mut group = GroupKiller::of(child.id());
         let stdin = child.stdin.take().expect("stdin piped");
@@ -454,14 +466,31 @@ mod tests {
 
     #[test]
     fn claude_does_not_inherit_plugin_secrets() {
-        // Set once and never removed: a name no other test uses.
+        use std::ffi::OsStr;
+
+        use smithagents_plugin_host::Secret;
+
+        // Set once and never removed: a name no other test uses. Only the
+        // names this test chose are looked at.
         std::env::set_var("SMITHAGENTS_SECRET_HARNESS_TEST__TOKEN", "not-for-agents");
         let harness = ClaudeCodeHarness {
             bin: PathBuf::from("claude"),
         };
-        let cmd = harness.command(vec!["-p".into()], Path::new("."));
+        // Made up.
+        let given = AgentEnv::new(vec![(
+            "A1_CLAUDE_COMMAND_VAR".into(),
+            Secret::new("given-5ecret"),
+        )]);
+        let cmd = harness.command(vec!["-p".into()], Path::new("."), &given);
         let envs: std::collections::HashMap<_, _> = cmd.as_std().get_envs().collect();
-        let name = std::ffi::OsStr::new("SMITHAGENTS_SECRET_HARNESS_TEST__TOKEN");
-        assert_eq!(envs.get(name).copied(), Some(None));
+        let val = |name: &str| envs.get(OsStr::new(name)).copied();
+        // The environment is cleared, then built: the secret is not in it.
+        assert_eq!(val("SMITHAGENTS_SECRET_HARNESS_TEST__TOKEN"), None);
+        assert_eq!(
+            val("A1_CLAUDE_COMMAND_VAR"),
+            Some(Some(OsStr::new("given-5ecret")))
+        );
+        // A value goes into the environment only, never onto the command line.
+        assert!(cmd.as_std().get_args().all(|arg| arg != "given-5ecret"));
     }
 }
