@@ -433,6 +433,8 @@ pub struct TlsServer {
     /// The connections it is done with: the handler returned, or the
     /// handshake failed and the peer then closed.
     pub ended: Arc<AtomicUsize>,
+    /// The TCP connections it accepted.
+    pub accepted: Arc<AtomicUsize>,
 }
 
 impl TlsServer {
@@ -443,16 +445,41 @@ impl TlsServer {
         F: Fn(ServerStream) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
+        Self::serve(answers, 0, handler).await
+    }
+
+    /// A server like a daemon's that closes its first `n` connections as
+    /// soon as it accepts them, as a full HTTPS listener does, and answers
+    /// the later ones.
+    pub async fn closing_first<F, Fut>(n: usize, handler: F) -> Self
+    where
+        F: Fn(ServerStream) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        Self::serve(Answers::LikeADaemon, n, handler).await
+    }
+
+    async fn serve<F, Fut>(answers: Answers, close_first: usize, handler: F) -> Self
+    where
+        F: Fn(ServerStream) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
         let (config, fingerprint) = server_config(answers);
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let received = Arc::new(AtomicUsize::new(0));
         let ended = Arc::new(AtomicUsize::new(0));
+        let accepted = Arc::new(AtomicUsize::new(0));
         let acceptor = TlsAcceptor::from(config);
         let handler = Arc::new(handler);
         let (counter, done) = (Arc::clone(&received), Arc::clone(&ended));
+        let count = Arc::clone(&accepted);
         tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
+                if count.fetch_add(1, Ordering::SeqCst) < close_first {
+                    drop(tcp);
+                    continue;
+                }
                 let (acceptor, handler) = (acceptor.clone(), Arc::clone(&handler));
                 let (counter, done) = (Arc::clone(&counter), Arc::clone(&done));
                 tokio::spawn(async move {
@@ -469,6 +496,17 @@ impl TlsServer {
             fingerprint,
             received,
             ended,
+            accepted,
+        }
+    }
+
+    /// The upstream a relay reaches this server by, pinned to its
+    /// certificate.
+    pub fn upstream(&self) -> smithagents_client::remote::Upstream {
+        smithagents_client::remote::Upstream::Tls {
+            host: "127.0.0.1".into(),
+            port: self.port,
+            fingerprint: self.fingerprint.clone(),
         }
     }
 

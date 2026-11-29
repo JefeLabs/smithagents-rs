@@ -836,7 +836,6 @@ async fn over_https_a_request_without_the_token_ends_its_connection() {
 
     let wrong = "0".repeat(64);
     for (what, head) in [
-        ("a CORS preflight", PREFLIGHT.to_owned()),
         ("an unknown path", get_head("/v1/no-such-path", None)),
         ("a method the route does not take", {
             "DELETE /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".to_owned()
@@ -862,10 +861,6 @@ async fn over_https_a_request_without_the_token_ends_its_connection() {
             headers.iter().any(|h| h == "connection: close"),
             "{what}: {headers:?}"
         );
-        assert!(
-            !headers.iter().any(|h| h.starts_with("access-control-")),
-            "{what}: CORS on the HTTPS port: {headers:?}"
-        );
         // Well before the daemon's 10 s head limit could close it.
         let rest = until_closed(&mut stream, Duration::from_secs(5)).await;
         assert!(rest.is_empty(), "{what}: more after the answer");
@@ -885,6 +880,58 @@ async fn over_https_a_request_without_the_token_ends_its_connection() {
             "{headers:?}"
         );
     }
+    assert!(daemon.exited().is_none(), "log:\n{}", daemon.log_text());
+}
+
+/// The app's pages are browsers behind the relay, and a browser's preflight
+/// carries no token: over HTTPS it gets the very CORS answer the loopback
+/// port gives, and then its connection ends, as every connection whose
+/// request has no token does.
+#[tokio::test]
+async fn over_https_a_preflight_is_answered_as_on_loopback_and_then_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let mut daemon = Daemon::spawn(
+        tmp.path(),
+        "daemon",
+        &home,
+        &["--listen", "127.0.0.1:0"],
+        None,
+    );
+    let info = daemon.wait_for_lockfile(&home).await;
+    let tls = tls_of(&info);
+    // The CORS part of an answer, in a fixed order.
+    let cors = |headers: &[String]| {
+        let mut cors: Vec<String> = headers
+            .iter()
+            .filter(|h| h.starts_with("access-control-") || h.starts_with("vary: "))
+            .cloned()
+            .collect();
+        cors.sort();
+        cors
+    };
+
+    let mut plain = TcpStream::connect(("127.0.0.1", info.port)).await.unwrap();
+    send_head(&mut plain, PREFLIGHT).await;
+    let (status, headers, _) = read_response(&mut plain).await;
+    assert_eq!(status, 200, "{headers:?}");
+    let on_loopback = cors(&headers);
+    assert!(
+        on_loopback.contains(&"access-control-allow-origin: *".to_owned()),
+        "{headers:?}"
+    );
+
+    let (mut stream, _) = connect_pinned(tls.port, &tls.fingerprint).await;
+    send_head(&mut stream, PREFLIGHT).await;
+    let (status, headers, _) = read_response(&mut stream).await;
+    assert_eq!(status, 200, "{headers:?}");
+    assert_eq!(cors(&headers), on_loopback);
+    assert!(
+        headers.iter().any(|h| h == "connection: close"),
+        "{headers:?}"
+    );
+    let rest = until_closed(&mut stream, PATIENCE).await;
+    assert!(rest.is_empty(), "more after the answer");
     assert!(daemon.exited().is_none(), "log:\n{}", daemon.log_text());
 }
 

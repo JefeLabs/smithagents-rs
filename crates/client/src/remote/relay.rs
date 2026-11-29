@@ -4,25 +4,33 @@
 //! It copies bytes and nothing else: it reads no request, logs no byte it
 //! copies, and passes an events socket's frames (the daemon's pings and the
 //! client's answers among them) both ways as they come.
+//!
+//! Every connection it carries ends when either side ends, so what it holds
+//! always comes back: when the upstream ends (the daemon answered and
+//! closed, or the connection failed), what it sent is passed on and the
+//! local side is closed, whatever the local peer does; when the local side
+//! ends, the upstream is closed. A remote that vanished is noticed by the
+//! pinned connection's TCP keepalive (see [`connect_pinned`]); over a
+//! port-forward, by `ssh`'s own keepalive, which ends the forward.
 
+use std::fmt;
 use std::io;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use smithagents_core::daemon::Fingerprint;
-use tokio::io::copy_bidirectional;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 
 use super::pin::{connect_pinned, CONNECT_LIMIT};
 
-/// Upstream connections open at once; further ones wait their turn. Each
-/// counts against this computer's address at the daemon's HTTPS listener,
-/// which lets one address hold 32: this leaves the other half to whatever
-/// else on this computer reaches that daemon.
-const MAX_UPSTREAM: usize = 16;
+/// How long closing the upstream after the local side ended may take: a
+/// TLS close is one small record, and a peer that cannot take it in this
+/// time is not waited for.
+const CLOSE_LIMIT: Duration = Duration::from_secs(1);
 
 /// Where the relay carries a connection.
 #[derive(Clone, PartialEq, Eq)]
@@ -37,8 +45,67 @@ pub enum Upstream {
     Plain { port: u16 },
 }
 
-/// The upstream the next accepted connection is carried to.
-type Current = Arc<Mutex<Option<Upstream>>>;
+/// The limits a [`Relay`] keeps. [`Relay::start`] uses the default: 16
+/// connections carried to an HTTPS upstream, 64 waiting, a turn within
+/// 10 s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelayLimits {
+    /// Connections carried at once to one [`Upstream::Tls`], its handshake
+    /// included; one more waits its turn. Each counts against this
+    /// computer's address at the daemon's HTTPS listener, which lets one
+    /// address hold 32, so the default leaves the other half to whatever
+    /// else on this computer reaches that daemon. A port-forward has no
+    /// such count (see [`Relay`]).
+    pub tls_carried: usize,
+    /// Connections waiting for a turn at once; one more is closed as soon as
+    /// it is accepted.
+    pub waiting: usize,
+    /// How long a connection waits for its turn; then it is closed.
+    pub turn: Duration,
+}
+
+impl Default for RelayLimits {
+    fn default() -> Self {
+        Self {
+            tls_carried: 16,
+            waiting: 64,
+            turn: Duration::from_secs(10),
+        }
+    }
+}
+
+/// An upstream as it was set, with the turns of its own connections: a
+/// [`Upstream::Tls`] has [`RelayLimits::tls_carried`] of them, a
+/// [`Upstream::Plain`] none (it is not counted).
+#[derive(Clone)]
+struct Route {
+    upstream: Upstream,
+    turns: Option<Arc<Semaphore>>,
+}
+
+impl Route {
+    fn new(upstream: Upstream, limits: &RelayLimits) -> Self {
+        let turns = match upstream {
+            Upstream::Tls { .. } => Some(Arc::new(Semaphore::new(limits.tls_carried))),
+            Upstream::Plain { .. } => None,
+        };
+        Self { upstream, turns }
+    }
+}
+
+/// What the relay and its accept loop share.
+struct Shared {
+    limits: RelayLimits,
+    /// Where the next accepted connection is carried.
+    route: Mutex<Option<Route>>,
+}
+
+impl Shared {
+    /// Nothing panics while holding the route but a clone or an assignment.
+    fn route(&self) -> MutexGuard<'_, Option<Route>> {
+        self.route.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
 
 /// A listener on 127.0.0.1 (a port the system picks) that carries each
 /// connection it accepts to the upstream set when it was accepted; with
@@ -46,27 +113,51 @@ type Current = Arc<Mutex<Option<Upstream>>>;
 /// (and, for TLS, the pinned handshake) is up. Dropping it closes the
 /// listener and every connection it carries.
 ///
-/// At most 16 upstream connections are open at once; a connection accepted
-/// beyond that waits, unread, until one of them ends.
+/// An HTTPS upstream carries at most [`RelayLimits::tls_carried`]
+/// connections at once; one beyond waits, unread, for its turn, at most
+/// [`RelayLimits::turn`], and at most [`RelayLimits::waiting`] connections
+/// wait (one more is closed at accept). Each [`Relay::set_upstream`] starts
+/// a count of its own: connections still carried to the upstream before do
+/// not count against the new one. A port-forward's connections are carried
+/// at once and not counted: what bounds them is this process's file
+/// descriptors and the forward's `ssh`, as a local daemon's connections are
+/// bounded by that daemon's.
 pub struct Relay {
     port: u16,
-    upstream: Current,
+    shared: Arc<Shared>,
     /// The accept loop. It owns the listener and the set of the connections'
     /// tasks, so dropping this set ends all of them.
     _tasks: JoinSet<()>,
 }
 
+impl fmt::Debug for Relay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Its upstream holds a fingerprint: only the port is shown.
+        f.debug_struct("Relay")
+            .field("port", &self.port)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Relay {
-    /// Opens the listener, with no upstream yet.
+    /// Opens the listener, with no upstream yet and the default limits.
     pub async fn start() -> io::Result<Relay> {
+        Self::start_with(RelayLimits::default()).await
+    }
+
+    /// [`Relay::start`] with these limits.
+    pub async fn start_with(limits: RelayLimits) -> io::Result<Relay> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let port = listener.local_addr()?.port();
-        let upstream = Current::default();
+        let shared = Arc::new(Shared {
+            limits,
+            route: Mutex::new(None),
+        });
         let mut tasks = JoinSet::new();
-        tasks.spawn(accept(listener, Arc::clone(&upstream)));
+        tasks.spawn(accept(listener, Arc::clone(&shared)));
         Ok(Relay {
             port,
-            upstream,
+            shared,
             _tasks: tasks,
         })
     }
@@ -75,21 +166,19 @@ impl Relay {
         self.port
     }
 
-    /// Where connections accepted from now on are carried; `None` closes
-    /// them. Connections already accepted keep theirs.
+    /// Where connections accepted from now on are carried, with a count of
+    /// turns of its own; `None` closes them. Connections already accepted
+    /// keep theirs.
     pub fn set_upstream(&self, upstream: Option<Upstream>) {
-        *lock(&self.upstream) = upstream;
+        let route = upstream.map(|upstream| Route::new(upstream, &self.shared.limits));
+        *self.shared.route() = route;
     }
 }
 
-/// Nothing panics while holding the upstream but a clone or an assignment.
-fn lock(upstream: &Mutex<Option<Upstream>>) -> MutexGuard<'_, Option<Upstream>> {
-    upstream.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 /// Accepts connections until dropped, each carried in a task of its own.
-async fn accept(listener: TcpListener, upstream: Current) {
-    let turns = Arc::new(Semaphore::new(MAX_UPSTREAM));
+async fn accept(listener: TcpListener, shared: Arc<Shared>) {
+    let limits = shared.limits;
+    let waiting = Arc::new(Semaphore::new(limits.waiting));
     let mut connections = JoinSet::new();
     loop {
         tokio::select! {
@@ -97,15 +186,43 @@ async fn accept(listener: TcpListener, upstream: Current) {
             Some(_) = connections.join_next() => {}
             accepted = listener.accept() => match accepted {
                 Ok((local, _)) => {
-                    let to = lock(&upstream).clone();
-                    if let Some(to) = to {
-                        connections.spawn(carry(local, to, Arc::clone(&turns)));
+                    let route = shared.route().clone();
+                    // With no upstream, or no turn and no place to wait for
+                    // one, `local` is dropped: closed.
+                    if let Some(route) = route {
+                        admit(&mut connections, local, route, &waiting, limits.turn);
                     }
-                    // With no upstream, `local` is dropped: closed.
                 }
                 Err(e) => accept_failed(e).await,
             },
         }
+    }
+}
+
+/// Carries `local` at once when its route has a turn free or counts none;
+/// else lets it wait for one when there is a place to wait; else drops it.
+fn admit(
+    connections: &mut JoinSet<()>,
+    local: TcpStream,
+    Route { upstream, turns }: Route,
+    waiting: &Arc<Semaphore>,
+    turn_limit: Duration,
+) {
+    let Some(turns) = turns else {
+        connections.spawn(carry(local, upstream, None));
+        return;
+    };
+    if let Ok(turn) = Arc::clone(&turns).try_acquire_owned() {
+        connections.spawn(carry(local, upstream, Some(turn)));
+    } else if let Ok(place) = Arc::clone(waiting).try_acquire_owned() {
+        connections.spawn(async move {
+            let turn = tokio::time::timeout(turn_limit, turns.acquire_owned()).await;
+            drop(place);
+            // No turn in time: `local` is dropped, closed.
+            if let Ok(Ok(turn)) = turn {
+                carry(local, upstream, Some(turn)).await;
+            }
+        });
     }
 }
 
@@ -125,14 +242,11 @@ async fn accept_failed(e: io::Error) {
     tokio::time::sleep(Duration::from_secs(1)).await;
 }
 
-/// Waits for a turn, opens the upstream connection, then copies both ways
-/// until both ends are done. When the upstream cannot be reached `local`
-/// is closed with nothing read from it.
-async fn carry(mut local: TcpStream, to: Upstream, turns: Arc<Semaphore>) {
-    // The semaphore is never closed.
-    let Ok(_turn) = turns.acquire_owned().await else {
-        return;
-    };
+/// Opens the upstream connection, then copies both ways until either side
+/// ends. When the upstream cannot be reached `local` is closed with nothing
+/// read from it. The turn, if any, is held until then and given back
+/// whatever happened.
+async fn carry(local: TcpStream, to: Upstream, _turn: Option<OwnedSemaphorePermit>) {
     let _ = local.set_nodelay(true);
     match to {
         Upstream::Tls {
@@ -140,17 +254,35 @@ async fn carry(mut local: TcpStream, to: Upstream, turns: Arc<Semaphore>) {
             port,
             fingerprint,
         } => match connect_pinned(&host, port, &fingerprint).await {
-            Ok(mut tls) => {
-                let _ = copy_bidirectional(&mut local, &mut tls).await;
-            }
+            Ok(tls) => pipe(local, tls).await,
             Err(e) => tracing::debug!("the relay could not reach the daemon over HTTPS: {e}"),
         },
         Upstream::Plain { port } => match connect_plain(port).await {
-            Ok(mut plain) => {
-                let _ = copy_bidirectional(&mut local, &mut plain).await;
-            }
+            Ok(plain) => pipe(local, plain).await,
             Err(e) => tracing::debug!("the relay could not reach the port-forward: {e}"),
         },
+    }
+}
+
+/// Copies both ways until either side ends, then closes both. When the
+/// upstream ends (end of file or a failure), what it sent is flushed and
+/// the local side shut down, without waiting for the local peer; when the
+/// local side ends, the upstream is shut down (within [`CLOSE_LIMIT`]).
+async fn pipe(local: TcpStream, upstream: impl AsyncRead + AsyncWrite + Unpin) {
+    let (mut from_local, mut to_local) = local.into_split();
+    let (mut from_upstream, mut to_upstream) = tokio::io::split(upstream);
+    let down = async {
+        // `copy` flushes what it wrote when its reader ends.
+        let _ = tokio::io::copy(&mut from_upstream, &mut to_local).await;
+        let _ = to_local.shutdown().await;
+    };
+    let up = async {
+        let _ = tokio::io::copy(&mut from_local, &mut to_upstream).await;
+        let _ = tokio::time::timeout(CLOSE_LIMIT, to_upstream.shutdown()).await;
+    };
+    tokio::select! {
+        () = down => {}
+        () = up => {}
     }
 }
 

@@ -342,9 +342,12 @@ and "Cancel"; Cancel is the default.
     `Connection: close`, whatever the answer, and its connection is closed:
     it is decided from the request, by the same check the routes use. A
     request with the token keeps its connection;
-  - no CORS on that port: its clients pin a certificate and are not
-    browsers, so a preflight is refused as any request without the token
-    is. The loopback port keeps its CORS and its answers exactly;
+  - the same CORS as the loopback port [ruled at Task 3's review,
+    reversing Task 2's]: the app's pages are browsers behind the relay, and
+    a browser's preflight carries no token, so it is answered as on
+    loopback and then its connection is closed, as every request without
+    the token is; the page's real request comes on a new connection. The
+    loopback port keeps its CORS and its answers exactly;
   - one peer holds at most 32 of the 128 connections, counted by its IPv4
     address or by its IPv6 /64 (an IPv4 address written as IPv6 counts as
     the IPv4 address), so it takes four of them to fill the listener; when

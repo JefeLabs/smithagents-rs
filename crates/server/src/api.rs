@@ -91,11 +91,13 @@ pub fn router(state: AppState) -> Router {
     routes(&state).layer(cors_layer()).with_state(state)
 }
 
-/// The API as the HTTPS listener serves it: [`router`] without CORS. Its
-/// clients pin the daemon's certificate and are not browsers, so a
-/// preflight there is a request without the token like any other.
+/// The API as the HTTPS listener serves it: [`router`] itself, the same
+/// routes, token check and CORS. The app's pages are browsers behind the
+/// relay, and a browser's preflight carries no token, so it is answered
+/// here as on the loopback port; the listener then ends its connection, as
+/// it ends every connection whose request had no token (see `tls::serve`).
 pub fn https_router(state: AppState) -> Router {
-    routes(&state).with_state(state)
+    router(state)
 }
 
 /// Every route, behind the token check (an unknown path and a method a

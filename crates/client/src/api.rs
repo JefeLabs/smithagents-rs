@@ -153,11 +153,17 @@ impl fmt::Debug for Client {
 
 impl Client {
     pub fn new(info: &DaemonInfo) -> Client {
+        Self::with_pool_idle(info, POOL_IDLE)
+    }
+
+    /// [`Client::new`] with another idle time for its kept-alive connections
+    /// than its 5 s (a test passes a short one).
+    pub fn with_pool_idle(info: &DaemonInfo, idle: Duration) -> Client {
         let http = reqwest::Client::builder()
             // Loopback only: an HTTP(S)_PROXY from the environment must not apply.
             .no_proxy()
             .connect_timeout(CONNECT_TIMEOUT)
-            .pool_idle_timeout(POOL_IDLE)
+            .pool_idle_timeout(idle)
             .build()
             // Without TLS backends or a custom resolver there is nothing to fail.
             .expect("plain HTTP client builds");

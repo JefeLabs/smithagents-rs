@@ -37,14 +37,14 @@
 ### Names, values and texts from the design
 
 - Daemon flags: `--version` prints `smithagentsd <version> protocol <n>` and exits 0; `--no-idle-exit`; `--listen <ip>:<port>`. When the address cannot be bound: exit code 4 and `smithagentsd: could not listen on <ip>:<port>: <reason>`. Exit 3 (another daemon for the home) is unchanged.
-- TLS: TLS 1.3 only, ALPN `http/1.1` and HTTP/1.1 only (no HTTP/2), no session tickets and no session resumption, the same router and token check; a handshake gets 10 s, and each request head 10 s (the first after the handshake and each later one on a kept-alive connection; a connection upgraded to the events WebSocket is not cut by it); every request without the valid token (decided from the request, by the routes' own check) is answered with `Connection: close` and its connection closed, whatever the answer; no CORS on the HTTPS port (the loopback port keeps it); at most 128 TLS connections open at once and at most 32 from one peer, counted by its IPv4 address or its IPv6 /64 (an IPv4 address written as IPv6 counts as the IPv4 address), further ones closed, with one warning that names no peer at most once a minute; a read buffer of at most 64 KiB per HTTPS connection (a longer head is refused with hyper's 431, a body streams through). On both listeners each events socket is pinged every 20 s (`WS_PING_EVERY`) and closed after 45 s without any frame from its client (`WS_SILENCE_LIMIT`). Certificate: ECDSA P-256, self-signed, made at each start, kept in memory only. Fingerprint: `sha256:` and 64 lowercase hex digits of the SHA-256 of the certificate's DER.
+- TLS: TLS 1.3 only, ALPN `http/1.1` and HTTP/1.1 only (no HTTP/2), no session tickets and no session resumption, the same router and token check; a handshake gets 10 s, and each request head 10 s (the first after the handshake and each later one on a kept-alive connection; a connection upgraded to the events WebSocket is not cut by it); every request without the valid token (decided from the request, by the routes' own check) is answered with `Connection: close` and its connection closed, whatever the answer; the same CORS layer on both listeners, so a preflight over HTTPS (it carries no token) is answered as on loopback and then its connection closed; at most 128 TLS connections open at once and at most 32 from one peer, counted by its IPv4 address or its IPv6 /64 (an IPv4 address written as IPv6 counts as the IPv4 address), further ones closed, with one warning that names no peer at most once a minute; a read buffer of at most 64 KiB per HTTPS connection (a longer head is refused with hyper's 431, a body streams through). On both listeners each events socket is pinged every 20 s (`WS_PING_EVERY`) and closed after 45 s without any frame from its client (`WS_SILENCE_LIMIT`). Certificate: ECDSA P-256, self-signed, made at each start, kept in memory only. Fingerprint: `sha256:` and 64 lowercase hex digits of the SHA-256 of the certificate's DER.
 - What the HTTPS listener's limits ask of the link (Tasks 3, 6 and 7): a TLS connection closed at accept, or whose handshake is closed, counts as "HTTPS cannot be reached" when the path is chosen at connect, so the link takes the SSH port-forward.
 - A link already on HTTPS whose new connections are refused (the listener full) falls back to the SSH port-forward at its next reconnect.
 - Lockfile with `--listen`: `{"pid":..,"port":..,"token":"..","version":"..","tls":{"port":7443,"fingerprint":"sha256:<64 hex>"}}`; without it, no `tls` key.
 - `GET /v1/health` gains `"host": {"os": .., "arch": .., "user_home": ..}`: Rust's `std::env::consts::OS` and `ARCH`, `user_home` `null` when unknown. No new route, no new error code.
 - Every SSH call: `ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 [-p <port>] -- <destination> <command>`. A remote command is `sh -c '<script>' smithagents <quoted arguments>`. Limits: check 20 s, start 20 s, `ssh -G` 10 s.
 - Destination: 1 to 255 characters of `A-Z a-z 0-9 . _ @ : % [ ] -`, not starting with `-`. Remote home: absolute or starting with `~/`, at most 1024 characters, no single quote, no line break. Ports 1 to 65535 in the Workspace file and the form.
-- Relay: `127.0.0.1`, a port the system picks, kept for as long as the Workspace is open. HTTPS upstream: TCP connect 5 s, handshake 10 s; health through the relay 5 s.
+- Relay: `127.0.0.1`, a port the system picks, kept for as long as the Workspace is open. HTTPS upstream: TCP connect 5 s, handshake 10 s, TCP keepalive (idle 30 s, a probe every 10 s, three probes); health through the relay 5 s. At most 16 connections carried at once to an HTTPS upstream (each `set_upstream` with a count of its own), at most 64 waiting for a turn (one more closed at accept), a turn within 10 s or closed; a port-forward is not counted. A carried connection ends when either side ends.
 - Backoff of an SSH runtime's link: 0.5 s doubling to 30 s. A local link keeps 0.5 s to 10 s.
 - `PROTOCOL` stays 4, `main`'s (health's `host` and the lockfile's `tls` are fields an older peer ignores). No database migration.
 
@@ -108,7 +108,7 @@
 9. **`https_port` 0 is allowed in the client crate** (the system picks the port, for tests); the Workspace file and the form keep 1 to 65535.
 10. **A forward's local port** is found by binding `127.0.0.1:0` and closing it before `ssh` takes it; `ExitOnForwardFailure` turns the rare race into a retried "port-forward failed".
 11. **Edit cannot move a Workspace between runtimes** (a non-goal of the design): in the edit form "Where it runs" is a line, not a choice.
-12. **A connection without the token is kept short** (ruled at Task 2's review and its second round): each request head gets 10 s; every request without the valid token closes its connection after its answer, decided from the request by the routes' own check, so no answer (a CORS preflight, a 404) keeps a stranger's connection; the HTTPS port has no CORS (`api::https_router`); one peer holds at most 32 of the 128 slots, counted by its IPv4 address or its IPv6 /64; and the HTTPS listener is served by hyper's HTTP/1 builder (not `axum::serve`, which sets no timer) with no session tickets. Why: the handshake limit and the cap alone covered only the time before the handshake, so a peer without the token could finish 128 handshakes and then hold every slot for as long as it liked, closing the HTTPS port to everyone else; a request answered without the token, or one IPv6 network with its 2^64 addresses, would have done the same. Not done: setting slots aside for connections that have shown the token. Cost if wrong: an honest but very slow client is cut when a request head takes more than 10 s, and must reconnect; a peer spread over many networks can still fill the slots by reconnecting, and a link then uses the SSH port-forward.
+12. **A connection without the token is kept short** (ruled at Task 2's review and its second round): each request head gets 10 s; every request without the valid token closes its connection after its answer, decided from the request by the routes' own check, so no answer (a CORS preflight, a 404) keeps a stranger's connection; the HTTPS port has the loopback port's CORS (`api::https_router` is `api::router`), so a page's preflight is answered and then its connection closed (reversed at Task 3's review: Task 2's second round had taken CORS off the HTTPS port, but the app's pages are browsers behind the relay and their preflights carry no token); one peer holds at most 32 of the 128 slots, counted by its IPv4 address or its IPv6 /64; and the HTTPS listener is served by hyper's HTTP/1 builder (not `axum::serve`, which sets no timer) with no session tickets. Why: the handshake limit and the cap alone covered only the time before the handshake, so a peer without the token could finish 128 handshakes and then hold every slot for as long as it liked, closing the HTTPS port to everyone else; a request answered without the token, or one IPv6 network with its 2^64 addresses, would have done the same. Not done: setting slots aside for connections that have shown the token. Cost if wrong: an honest but very slow client is cut when a request head takes more than 10 s, and must reconnect; a peer spread over many networks can still fill the slots by reconnecting, and a link then uses the SSH port-forward.
 
 ---
 
@@ -258,7 +258,7 @@ Tests: unit tests in `crates/server/src/tls.rs` (in-process, loopback), process 
   impl TlsListener {
       pub fn new(listener: tokio::net::TcpListener, config: Arc<rustls::ServerConfig>, limits: TlsLimits) -> Self;
   }
-  /// Serves the router (`api::https_router`: no CORS) over HTTP/1.1 with hyper's builder
+  /// Serves the router (`api::https_router`: the loopback router, CORS included) over HTTP/1.1 with hyper's builder
   /// (a timer, `header_read_timeout` = `limits.head`, upgrades) until `stop`, then shuts each
   /// connection down gracefully; every answer to a request without `token`
   /// (`api::carries_token`) gets `Connection: close`.
@@ -379,8 +379,9 @@ Tests: tokio tests in `crates/client/tests/relay.rs` (loopback only; test certif
   #[derive(Debug, thiserror::Error)]
   pub enum PinError {
       #[error("could not connect: {0}")] Unreachable(io::Error),   // TCP refused, unreachable, or 5 s
-      #[error("the certificate does not match")] Mismatch,
-      #[error("the TLS handshake failed: {0}")] Handshake(io::Error),
+      #[error("the certificate does not match")] Mismatch,   // or the pinned one from a peer that cannot sign for it
+      #[error("the connection was closed")] Closed,         // ended or reset before the handshake finished (a full listener)
+      #[error("the TLS handshake failed: {0}")] Handshake(io::Error),   // something that is not this TLS 1.3 server, or 10 s
   }
   /// TCP to host:port (5 s), then a TLS 1.3 handshake (10 s, ALPN http/1.1) accepted only
   /// when the certificate's SHA-256 is `fingerprint` and the handshake's signature verifies
@@ -399,14 +400,19 @@ Tests: tokio tests in `crates/client/tests/relay.rs` (loopback only; test certif
   /// accepts to the upstream set when it was accepted; with none, it is closed. Bytes are
   /// copied only after the upstream connection (and, for TLS, the pinned handshake) is up.
   /// Dropping it closes the listener and every connection it carries.
-  pub struct Relay { /* .. */ }
+  pub struct Relay { /* .. */ }   // Debug: its port only
+  /// Default: 16 carried to one `Upstream::Tls`, 64 waiting, a turn within 10 s.
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  pub struct RelayLimits { pub tls_carried: usize, pub waiting: usize, pub turn: Duration }
   impl Relay {
-      pub async fn start() -> io::Result<Relay>;
+      pub async fn start() -> io::Result<Relay>;   // start_with(RelayLimits::default())
+      pub async fn start_with(limits: RelayLimits) -> io::Result<Relay>;
       pub fn port(&self) -> u16;
       pub fn set_upstream(&self, upstream: Option<Upstream>);
   }
   ```
-- `remote/mod.rs` re-exports `connect_pinned`, `PinError`, `Relay`, `Upstream`. The verifier is a `rustls::client::danger::ServerCertVerifier` built on `rustls::crypto::aws_lc_rs::default_provider()`: `verify_server_cert` compares `Fingerprint::of_der(end_entity)`; `verify_tls13_signature` uses `rustls::crypto::verify_tls13_signature` with the provider's algorithms; `verify_tls12_signature` refuses. Nothing here logs a byte it copies.
+- The relay's turns (ruled at Task 3's review): a connection carried to an `Upstream::Tls` takes one of `tls_carried` turns, its handshake included; each `set_upstream` starts a count of its own, so connections still carried to the old upstream do not count against the new one; a port-forward is not counted (what bounds it is the app's file descriptors and the forward's `ssh`, as with a local daemon). Without a free turn a connection waits, unread, at most `turn`, and at most `waiting` connections wait (one more is closed at accept). A carried connection ends when either side ends: when the upstream ends or fails, what it sent is flushed and the local side shut down without waiting for the local peer; when the local side ends, the upstream is shut down. `connect_pinned` sets TCP keepalive (idle 30 s, a probe every 10 s, three probes; `socket2`). `Client::with_pool_idle` passes another pool idle time than 5 s (for a test).
+- `remote/mod.rs` re-exports `connect_pinned`, `PinError`, `Relay`, `RelayLimits`, `Upstream`. The verifier is a `rustls::client::danger::ServerCertVerifier` built on `rustls::crypto::aws_lc_rs::default_provider()`: `verify_server_cert` compares `Fingerprint::of_der(end_entity)`; `verify_tls13_signature` uses `rustls::crypto::verify_tls13_signature` with the provider's algorithms; `verify_tls12_signature` refuses. Nothing here logs a byte it copies.
 - Test helper in `tests/common/mod.rs`: `tls_server(handler) -> (port, Fingerprint, Arc<AtomicUsize> /* application bytes received */)`, a server on `127.0.0.1:0` with an `rcgen` certificate made in memory.
 
 - [ ] **Step 1: Write the failing tests**

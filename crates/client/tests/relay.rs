@@ -2,6 +2,7 @@
 //! with certificates made in memory, plain TCP servers, and one real daemon
 //! started with `--listen 127.0.0.1:0` in a scratch home.
 //!
+//! The relay's limits are passed in small where a test needs to reach them.
 //! No failure message here prints a token or a fingerprint.
 
 mod common;
@@ -10,20 +11,23 @@ use std::future::Future;
 use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::{Stream, StreamExt};
-use smithagents_client::remote::{connect_pinned, PinError, Relay, Upstream};
+use smithagents_client::remote::{connect_pinned, PinError, Relay, RelayLimits, Upstream};
 use smithagents_client::{ensure_daemon_with, Client, SpawnOptions};
 use smithagents_core::agent::{AddSourceControl, Agent};
 use smithagents_core::daemon::{read_lockfile, DaemonInfo, Fingerprint};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::AgentId;
 use smithagents_core::VERSION;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use common::{daemon_bin, echo, fake_claude, free_port, tls_server, Answers, TestHome, TlsServer};
+use common::{
+    daemon_bin, echo, fake_claude, free_port, tls_server, Answers, ServerStream, TestHome,
+    TlsServer,
+};
 
 /// Bounds each wait: a hang is a failure, not a stuck run.
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -63,17 +67,53 @@ async fn assert_closed(stream: &mut TcpStream) {
     }
 }
 
-/// A connection to the relay that has sent the request of a relay client.
-async fn relay_client_sends_its_token(relay: &Relay) -> TcpStream {
+/// Everything that comes on `stream` until the other end closes it.
+async fn until_closed(stream: &mut (impl AsyncRead + Unpin)) -> Vec<u8> {
+    within("the connection to close", async {
+        let mut got = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => return got,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+            }
+        }
+    })
+    .await
+}
+
+/// A connection to the relay that has sent `request`.
+async fn sends(relay: &Relay, request: &[u8]) -> TcpStream {
     let mut local = TcpStream::connect(("127.0.0.1", relay.port()))
         .await
         .unwrap();
-    let token = "5e".repeat(32);
+    local.write_all(request).await.unwrap();
     local
-        .write_all(request_with_token(&token).as_bytes())
+}
+
+/// A connection to the relay that has sent the request of a relay client.
+async fn relay_client_sends_its_token(relay: &Relay) -> TcpStream {
+    let token = "5e".repeat(32);
+    sends(relay, request_with_token(&token).as_bytes()).await
+}
+
+/// A connection to the relay whose first byte has come back from an echoing
+/// upstream: it is carried.
+async fn carried(relay: &Relay, byte: u8) -> TcpStream {
+    let mut local = sends(relay, &[byte]).await;
+    let mut back = [0u8; 1];
+    within("the echo", local.read_exact(&mut back))
         .await
         .unwrap();
+    assert_eq!(back, [byte]);
     local
+}
+
+/// A relay with these limits, carrying to `upstream`.
+async fn relay_to(upstream: Upstream, limits: RelayLimits) -> Relay {
+    let relay = Relay::start_with(limits).await.unwrap();
+    relay.set_upstream(Some(upstream));
+    relay
 }
 
 #[tokio::test]
@@ -97,6 +137,30 @@ async fn a_matching_certificate_connects() {
     within("the echo", tls.read_exact(&mut back)).await.unwrap();
     assert_eq!(&back, b"ping");
     assert_eq!(received.load(Ordering::SeqCst), 4);
+}
+
+/// A remote that vanished (asleep, a changed network) is noticed by the
+/// system: an idle connection is probed after 30 s, every 10 s, three times.
+#[tokio::test]
+async fn a_pinned_connection_probes_a_silent_peer() {
+    let (port, fingerprint, _) = tls_server(echo).await;
+    let tls = within(
+        "the pinned connection",
+        connect_pinned("127.0.0.1", port, &fingerprint),
+    )
+    .await
+    .unwrap();
+    let socket = socket2::SockRef::from(tls.get_ref().0);
+    assert!(socket.keepalive().unwrap());
+    assert_eq!(
+        socket.tcp_keepalive_time().unwrap(),
+        Duration::from_secs(30)
+    );
+    assert_eq!(
+        socket.tcp_keepalive_interval().unwrap(),
+        Duration::from_secs(10)
+    );
+    assert_eq!(socket.tcp_keepalive_retries().unwrap(), 3);
 }
 
 #[tokio::test]
@@ -134,11 +198,7 @@ async fn a_peer_without_the_certificates_key_gets_no_byte() {
     ));
 
     let relay = Relay::start().await.unwrap();
-    relay.set_upstream(Some(Upstream::Tls {
-        host: "127.0.0.1".into(),
-        port: server.port,
-        fingerprint: server.fingerprint.clone(),
-    }));
+    relay.set_upstream(Some(server.upstream()));
     let mut local = relay_client_sends_its_token(&relay).await;
     assert_closed(&mut local).await;
 
@@ -146,6 +206,7 @@ async fn a_peer_without_the_certificates_key_gets_no_byte() {
     assert_eq!(server.received.load(Ordering::SeqCst), 0);
 }
 
+/// Something that is not this TLS 1.3 server answers on the port.
 #[tokio::test]
 async fn a_server_that_speaks_only_tls12_is_refused() {
     let server = TlsServer::start(Answers::Tls12Only, echo).await;
@@ -155,10 +216,34 @@ async fn a_server_that_speaks_only_tls12_is_refused() {
     assert_eq!(server.received.load(Ordering::SeqCst), 0);
 }
 
+/// Another service on the port: it answers in plain HTTP.
+#[tokio::test]
+async fn another_service_on_the_port_fails_the_handshake() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut tcp, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                // The client's hello, then an answer it cannot read as TLS;
+                // the connection stays open until the client closes it.
+                let mut buf = [0u8; 4096];
+                let _ = tcp.read(&mut buf).await;
+                let _ = tcp
+                    .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+                while let Ok(1..) = tcp.read(&mut buf).await {}
+            });
+        }
+    });
+    let any = Fingerprint::of_der(b"any certificate");
+    let error = refused(port, &any).await;
+    assert!(matches!(error, PinError::Handshake(_)), "{error:?}");
+}
+
 /// As a full HTTPS listener of a daemon does: the connection is accepted
 /// and closed at once.
 #[tokio::test]
-async fn a_port_that_closes_at_accept_fails_the_handshake() {
+async fn a_port_that_closes_at_accept_is_closed() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
@@ -168,7 +253,8 @@ async fn a_port_that_closes_at_accept_fails_the_handshake() {
     });
     let any = Fingerprint::of_der(b"any certificate");
     let error = refused(port, &any).await;
-    assert!(matches!(error, PinError::Handshake(_)), "{error:?}");
+    assert!(matches!(error, PinError::Closed), "{error:?}");
+    assert_eq!(error.to_string(), "the connection was closed");
 }
 
 #[tokio::test]
@@ -269,11 +355,90 @@ async fn the_relay_carries_the_daemons_api_over_pinned_tls() {
     created(&mut events, agent.id).await;
 }
 
+/// One response read off a connection: its status, its header lines in
+/// lowercase, and its body (by its `Content-Length`).
+async fn read_response(stream: &mut (impl AsyncRead + Unpin)) -> (u16, Vec<String>, String) {
+    within("the answer", async {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(stream.read_u8().await.unwrap());
+        }
+        let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+        let mut lines = head.split("\r\n").filter(|line| !line.is_empty());
+        let status = lines.next().unwrap().split(' ').nth(1).unwrap();
+        let headers: Vec<String> = lines.map(str::to_owned).collect();
+        let length = headers
+            .iter()
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .map_or(0, |n| n.parse().unwrap());
+        let mut body = vec![0u8; length];
+        stream.read_exact(&mut body).await.unwrap();
+        (
+            status.parse().unwrap(),
+            headers,
+            String::from_utf8(body).unwrap(),
+        )
+    })
+    .await
+}
+
+/// The app's pages are a browser behind the relay: before a request with
+/// the token, the web view sends a CORS preflight without it, on a
+/// connection of its own. Over HTTPS the preflight is answered and its
+/// connection then closed, and the request comes on a new one.
+#[tokio::test]
+async fn a_web_views_preflight_and_request_pass_through_the_relay_over_https() {
+    let (_home, info) = daemon_with_https().await;
+    let relay = Relay::start().await.unwrap();
+    relay.set_upstream(Some(https_of(&info)));
+    let origin = "Origin: smithagents://app\r\n";
+
+    let preflight = format!(
+        "OPTIONS /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\n{origin}\
+         Access-Control-Request-Method: GET\r\n\
+         Access-Control-Request-Headers: authorization\r\n\r\n"
+    );
+    let mut first = sends(&relay, preflight.as_bytes()).await;
+    let (status, headers, _) = read_response(&mut first).await;
+    assert_eq!(status, 200, "{headers:?}");
+    for wanted in ["access-control-allow-origin: *", "connection: close"] {
+        assert!(headers.iter().any(|h| h == wanted), "{wanted}: {headers:?}");
+    }
+    assert!(
+        headers.iter().any(|h| h
+            .strip_prefix("access-control-allow-headers: ")
+            .is_some_and(|allowed| allowed.contains("authorization"))),
+        "{headers:?}"
+    );
+    assert!(until_closed(&mut first).await.is_empty());
+
+    let request = format!(
+        "GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\n{origin}\
+         Authorization: Bearer {}\r\n\r\n",
+        info.token.expose()
+    );
+    let mut second = sends(&relay, request.as_bytes()).await;
+    let (status, headers, body) = read_response(&mut second).await;
+    assert_eq!(status, 200);
+    assert!(
+        headers
+            .iter()
+            .any(|h| h == "access-control-allow-origin: *"),
+        "{headers:?}"
+    );
+    let health: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(health["pid"], info.pid);
+}
+
 #[tokio::test]
 async fn the_relay_keeps_its_port_and_follows_its_upstream() {
     let (home, info) = daemon_with_https().await;
     let relay = Relay::start().await.unwrap();
     let port = relay.port();
+    assert_eq!(
+        format!("{relay:?}"),
+        format!("Relay {{ port: {port}, .. }}")
+    );
 
     relay.set_upstream(Some(Upstream::Plain { port: info.port }));
     let plain = through(&relay, &info);
@@ -301,11 +466,181 @@ async fn the_relay_keeps_its_port_and_follows_its_upstream() {
     assert_eq!(relay.port(), port);
 }
 
+#[test]
+fn the_relays_limits_are_the_designs() {
+    assert_eq!(
+        RelayLimits::default(),
+        RelayLimits {
+            tls_carried: 16,
+            waiting: 64,
+            turn: Duration::from_secs(10),
+        }
+    );
+}
+
+/// What a daemon answers a request without the token: one answer, then it
+/// closes the connection.
+const UNAUTHORIZED: &[u8] =
+    b"HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+
+/// A handler that answers the first request head as a daemon answers one
+/// without the token, and then closes.
+async fn answer_and_close(mut stream: ServerStream) {
+    let mut head = Vec::new();
+    let mut buf = [0u8; 1024];
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        match stream.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => head.extend_from_slice(&buf[..n]),
+        }
+    }
+    let _ = stream.write_all(UNAUTHORIZED).await;
+    let _ = stream.shutdown().await;
+}
+
+/// A turn is waited for as long as every wait of these tests, so a test
+/// that needs a turn back does not depend on how fast it comes.
+fn patient(limits: RelayLimits) -> RelayLimits {
+    RelayLimits {
+        turn: PATIENCE,
+        ..limits
+    }
+}
+
+/// The upstream answered and closed: the relay closes the local side and
+/// frees the turn, though the local peer never reads or closes.
+#[tokio::test]
+async fn a_turn_comes_back_when_the_upstream_closes_though_the_local_peer_never_reads() {
+    let server = TlsServer::start(Answers::LikeADaemon, answer_and_close).await;
+    let one = patient(RelayLimits {
+        tls_carried: 1,
+        ..RelayLimits::default()
+    });
+    let relay = relay_to(server.upstream(), one).await;
+    let request = b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+
+    let mut silent = sends(&relay, request).await;
+    let mut next = sends(&relay, request).await;
+    assert_eq!(until_closed(&mut next).await, UNAUTHORIZED);
+    // The first got its answer and was closed while it read nothing.
+    assert_eq!(until_closed(&mut silent).await, UNAUTHORIZED);
+    assert_eq!(server.accepted.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn sixteen_peers_that_never_read_or_close_do_not_stop_a_seventeenth() {
+    let server = TlsServer::start(Answers::LikeADaemon, answer_and_close).await;
+    let relay = relay_to(server.upstream(), patient(RelayLimits::default())).await;
+    let request = b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    let mut silent = Vec::new();
+    for _ in 0..16 {
+        silent.push(sends(&relay, request).await);
+    }
+    let mut seventeenth = sends(&relay, request).await;
+    assert_eq!(until_closed(&mut seventeenth).await, UNAUTHORIZED);
+    drop(silent);
+}
+
+#[tokio::test]
+async fn a_connection_beyond_the_waiting_ones_is_closed_at_accept() {
+    let server = TlsServer::start(Answers::LikeADaemon, echo).await;
+    let limits = patient(RelayLimits {
+        tls_carried: 2,
+        waiting: 3,
+        ..RelayLimits::default()
+    });
+    let relay = relay_to(server.upstream(), limits).await;
+    let mut open = vec![carried(&relay, b'x').await, carried(&relay, b'y').await];
+    let mut waiting = Vec::new();
+    for byte in *b"abc" {
+        waiting.push(sends(&relay, &[byte]).await);
+    }
+
+    let mut one_too_many = sends(&relay, b"z").await;
+    assert_closed(&mut one_too_many).await;
+    // Accepted in order: the three were waiting when it was turned away.
+    assert_eq!(server.accepted.load(Ordering::SeqCst), 2);
+
+    // A carried one ends, and the first to wait is carried, its byte with it.
+    drop(open.remove(0));
+    let mut back = [0u8; 1];
+    within("the first waiting one", waiting[0].read_exact(&mut back))
+        .await
+        .unwrap();
+    assert_eq!(&back, b"a");
+    assert_eq!(server.accepted.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn a_connection_that_gets_no_turn_in_time_is_closed() {
+    let server = TlsServer::start(Answers::LikeADaemon, echo).await;
+    let turn = Duration::from_millis(200);
+    let limits = RelayLimits {
+        tls_carried: 1,
+        waiting: 4,
+        turn,
+    };
+    let relay = relay_to(server.upstream(), limits).await;
+    let _open = carried(&relay, b'x').await;
+
+    let asked = Instant::now();
+    let mut late = sends(&relay, b"y").await;
+    assert_closed(&mut late).await;
+    assert!(asked.elapsed() >= turn, "closed before its wait was over");
+    assert_eq!(server.accepted.load(Ordering::SeqCst), 1);
+}
+
+/// Turns held on a dead HTTPS path do not block the path the relay is
+/// switched to: each upstream set has its own count, and a port-forward
+/// has none.
+#[tokio::test]
+async fn each_upstream_set_has_its_own_turns() {
+    let first = TlsServer::start(Answers::LikeADaemon, echo).await;
+    let two = patient(RelayLimits {
+        tls_carried: 2,
+        ..RelayLimits::default()
+    });
+    let relay = relay_to(first.upstream(), two).await;
+    let mut held = [carried(&relay, b'x').await, carried(&relay, b'y').await];
+
+    let second = TlsServer::start(Answers::LikeADaemon, echo).await;
+    relay.set_upstream(Some(second.upstream()));
+    let _on_second = carried(&relay, b'z').await;
+    assert_eq!(second.accepted.load(Ordering::SeqCst), 1);
+
+    let forward = PlainServer::start().await;
+    relay.set_upstream(Some(Upstream::Plain { port: forward.port }));
+    let mut forwarded = Vec::new();
+    for byte in *b"123" {
+        forwarded.push(carried(&relay, byte).await);
+    }
+    assert_eq!(forward.most_open.load(Ordering::SeqCst), 3);
+
+    // The ones carried before keep their upstream.
+    held[0].write_all(b"k").await.unwrap();
+    let mut back = [0u8; 1];
+    within("the old upstream's echo", held[0].read_exact(&mut back))
+        .await
+        .unwrap();
+    assert_eq!(&back, b"k");
+}
+
+#[tokio::test]
+async fn a_failed_upstream_gives_its_turn_back() {
+    let server = TlsServer::closing_first(16, echo).await;
+    let relay = relay_to(server.upstream(), RelayLimits::default()).await;
+    for _ in 0..16 {
+        let mut refused = sends(&relay, b"x").await;
+        assert_closed(&mut refused).await;
+    }
+    let _carried = carried(&relay, b'y').await;
+    assert_eq!(server.accepted.load(Ordering::SeqCst), 17);
+}
+
 /// A plain TCP server on loopback that writes back what it reads and counts
 /// its connections.
 struct PlainServer {
     port: u16,
-    accepted: Arc<AtomicUsize>,
     open: Arc<AtomicUsize>,
     most_open: Arc<AtomicUsize>,
 }
@@ -314,13 +649,11 @@ impl PlainServer {
     async fn start() -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let accepted = Arc::new(AtomicUsize::new(0));
         let open = Arc::new(AtomicUsize::new(0));
         let most_open = Arc::new(AtomicUsize::new(0));
-        let (a, o, m) = (accepted.clone(), open.clone(), most_open.clone());
+        let (o, m) = (open.clone(), most_open.clone());
         tokio::spawn(async move {
             while let Ok((mut tcp, _)) = listener.accept().await {
-                a.fetch_add(1, Ordering::SeqCst);
                 let now = o.fetch_add(1, Ordering::SeqCst) + 1;
                 m.fetch_max(now, Ordering::SeqCst);
                 let o = o.clone();
@@ -331,70 +664,16 @@ impl PlainServer {
                             break;
                         }
                     }
-                    // Counted out before it closes, so a connection the
-                    // relay opens after this one ended is never counted
-                    // with it.
                     o.fetch_sub(1, Ordering::SeqCst);
-                    drop(tcp);
                 });
             }
         });
         Self {
             port,
-            accepted,
             open,
             most_open,
         }
     }
-}
-
-/// A connection to the relay whose first byte has come back from upstream:
-/// it is carried.
-async fn carried(relay: &Relay, byte: u8) -> TcpStream {
-    let mut local = TcpStream::connect(("127.0.0.1", relay.port()))
-        .await
-        .unwrap();
-    local.write_all(&[byte]).await.unwrap();
-    let mut back = [0u8; 1];
-    within("the echo", local.read_exact(&mut back))
-        .await
-        .unwrap();
-    assert_eq!(back, [byte]);
-    local
-}
-
-#[tokio::test]
-async fn the_relay_opens_at_most_16_upstream_connections_and_queues_the_rest() {
-    let upstream = PlainServer::start().await;
-    let relay = Relay::start().await.unwrap();
-    relay.set_upstream(Some(Upstream::Plain {
-        port: upstream.port,
-    }));
-    let mut open = Vec::new();
-    for _ in 0..16 {
-        open.push(carried(&relay, b'x').await);
-    }
-
-    let mut queued = TcpStream::connect(("127.0.0.1", relay.port()))
-        .await
-        .unwrap();
-    queued.write_all(b"q").await.unwrap();
-    let mut back = [0u8; 1];
-    let early = tokio::time::timeout(Duration::from_millis(300), queued.read_exact(&mut back));
-    assert!(
-        early.await.is_err(),
-        "a 17th connection was carried at once"
-    );
-    assert_eq!(upstream.accepted.load(Ordering::SeqCst), 16);
-
-    // One ends, and the queued one is carried, its byte with it.
-    drop(open.remove(0));
-    within("the queued connection", queued.read_exact(&mut back))
-        .await
-        .unwrap();
-    assert_eq!(&back, b"q");
-    assert_eq!(upstream.accepted.load(Ordering::SeqCst), 17);
-    assert_eq!(upstream.most_open.load(Ordering::SeqCst), 16);
 }
 
 #[tokio::test]
@@ -457,23 +736,26 @@ async fn health_server() -> (u16, Arc<AtomicUsize>) {
 
 /// The daemon's HTTPS listener closes a connection whose next request head
 /// has not come within 10 s, also one kept alive between requests. The
-/// client keeps an idle connection for less than that, so one the relay
-/// carries is never cut by the daemon between two requests.
+/// client keeps an idle connection for less than that (5 s), so one the
+/// relay carries is never cut by the daemon between two requests. The idle
+/// time is passed in short here; the wait is longer than it, the only bound.
 #[tokio::test]
-async fn a_connection_left_idle_past_five_seconds_is_not_reused() {
+async fn a_connection_left_idle_past_the_pools_time_is_not_reused() {
     let (port, accepted) = health_server().await;
     let relay = Relay::start().await.unwrap();
     relay.set_upstream(Some(Upstream::Plain { port }));
-    let client = Client::new(&DaemonInfo {
+    let idle = Duration::from_millis(100);
+    let info = DaemonInfo {
         pid: 1,
         port: relay.port(),
         token: "t".into(),
         version: "0".into(),
         tls: None,
-    });
+    };
+    let client = Client::with_pool_idle(&info, idle);
 
     within("health", client.health()).await.unwrap();
-    tokio::time::sleep(Duration::from_secs(6)).await;
+    tokio::time::sleep(idle * 3).await;
     within("health", client.health()).await.unwrap();
     assert_eq!(accepted.load(Ordering::SeqCst), 2);
 }

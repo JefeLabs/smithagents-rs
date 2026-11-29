@@ -10,4 +10,4 @@ mod pin;
 mod relay;
 
 pub use pin::{connect_pinned, PinError};
-pub use relay::{Relay, Upstream};
+pub use relay::{Relay, RelayLimits, Upstream};

@@ -21,12 +21,13 @@ use std::time::Duration;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::Resumption;
-use rustls::crypto::{verify_tls13_signature, WebPkiSupportedAlgorithms};
+use rustls::crypto::{verify_tls13_signature, CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, Error, PeerIncompatible, SignatureScheme,
 };
 use smithagents_core::daemon::Fingerprint;
+use socket2::{SockRef, TcpKeepalive};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
@@ -49,12 +50,25 @@ pub enum PinError {
     /// key: it is not the daemon.
     #[error("the certificate does not match")]
     Mismatch,
-    /// The handshake failed otherwise, or did not end within 10 s: the
-    /// peer speaks no TLS 1.3, or closed the connection (a daemon's HTTPS
-    /// listener that is full closes one as soon as it accepts it).
+    /// The connection ended or was reset before the handshake finished: a
+    /// daemon's HTTPS listener that is full (or holds this address's share)
+    /// closes one as soon as it accepts it. HTTPS cannot be reached.
+    #[error("the connection was closed")]
+    Closed,
+    /// Something that is not this TLS 1.3 server answered (it speaks no TLS
+    /// 1.3, or no TLS at all), or the handshake did not end within 10 s.
     #[error("the TLS handshake failed: {0}")]
     Handshake(io::Error),
 }
+
+/// An idle connection is probed after this long without traffic, so a
+/// remote that vanished (asleep, a changed network) is noticed: the system
+/// then reports the connection dead, which ends whatever is carried on it.
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(30);
+/// Then a probe this often...
+const KEEPALIVE_EVERY: Duration = Duration::from_secs(10);
+/// ...and this many unanswered ones end the connection.
+const KEEPALIVE_PROBES: u32 = 3;
 
 /// TCP to host:port (5 s), then a TLS 1.3 handshake (10 s, ALPN http/1.1)
 /// accepted only when the certificate's SHA-256 is `fingerprint` and the
@@ -62,14 +76,20 @@ pub enum PinError {
 /// the system's roots play no part.
 ///
 /// No TLS session is resumed: every connection is a full handshake whose
-/// certificate is checked against the pin.
+/// certificate is checked against the pin. The connection is kept alive by
+/// TCP probes: idle 30 s, then one every 10 s, three unanswered end it.
 pub async fn connect_pinned(
     host: &str,
     port: u16,
     fingerprint: &Fingerprint,
 ) -> Result<TlsStream<TcpStream>, PinError> {
-    let verifier = Arc::new(PinnedCertificate::new(fingerprint.clone()));
-    let config = client_config(Arc::clone(&verifier))
+    // One provider for the configuration and the verifier's algorithms.
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let verifier = Arc::new(PinnedCertificate::new(
+        fingerprint.clone(),
+        provider.signature_verification_algorithms,
+    ));
+    let config = client_config(provider, Arc::clone(&verifier))
         .map_err(|e| PinError::Handshake(io::Error::other(e)))?;
     let tcp = match tokio::time::timeout(CONNECT_LIMIT, TcpStream::connect((host, port))).await {
         Ok(Ok(tcp)) => tcp,
@@ -82,10 +102,18 @@ pub async fn connect_pinned(
     // Requests and the events socket's frames are small: none waits for an
     // acknowledgement of the one before.
     let _ = tcp.set_nodelay(true);
+    let probes = TcpKeepalive::new()
+        .with_time(KEEPALIVE_IDLE)
+        .with_interval(KEEPALIVE_EVERY)
+        .with_retries(KEEPALIVE_PROBES);
+    if let Err(e) = SockRef::from(&tcp).set_tcp_keepalive(&probes) {
+        tracing::debug!("could not set TCP keepalive on a pinned connection: {e}");
+    }
     let handshake = TlsConnector::from(config).connect(unused_name(), tcp);
     match tokio::time::timeout(HANDSHAKE_LIMIT, handshake).await {
         Ok(Ok(tls)) => Ok(tls),
         Ok(Err(_)) if verifier.refused() => Err(PinError::Mismatch),
+        Ok(Err(e)) if ended(&e) => Err(PinError::Closed),
         Ok(Err(e)) => Err(PinError::Handshake(e)),
         Err(_) => {
             let late = io::Error::new(io::ErrorKind::TimedOut, "no handshake within 10 s");
@@ -94,11 +122,25 @@ pub async fn connect_pinned(
     }
 }
 
-/// TLS 1.3 only, ALPN `http/1.1`, the aws-lc-rs provider named here (never a
-/// process default), `verifier` as the only trust, no session resumed and
-/// no name sent.
-fn client_config(verifier: Arc<PinnedCertificate>) -> Result<Arc<ClientConfig>, Error> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+/// Whether a failed handshake's error says the connection ended or was
+/// reset (rather than that the peer said something that is not TLS 1.3).
+fn ended(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::BrokenPipe
+    )
+}
+
+/// TLS 1.3 only, ALPN `http/1.1`, `provider` (aws-lc-rs, named by the
+/// caller: never a process default), `verifier` as the only trust, no
+/// session resumed and no name sent.
+fn client_config(
+    provider: Arc<CryptoProvider>,
+    verifier: Arc<PinnedCertificate>,
+) -> Result<Arc<ClientConfig>, Error> {
     let mut config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
@@ -132,11 +174,11 @@ struct PinnedCertificate {
 }
 
 impl PinnedCertificate {
-    fn new(fingerprint: Fingerprint) -> Self {
+    /// `algorithms`: those of the provider the configuration is built with.
+    fn new(fingerprint: Fingerprint, algorithms: WebPkiSupportedAlgorithms) -> Self {
         Self {
             fingerprint,
-            algorithms: rustls::crypto::aws_lc_rs::default_provider()
-                .signature_verification_algorithms,
+            algorithms,
             refused: AtomicBool::new(false),
         }
     }
