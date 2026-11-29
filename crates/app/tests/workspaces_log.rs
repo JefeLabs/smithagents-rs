@@ -78,6 +78,15 @@ fn the_log_names_an_unreadable_entry_by_its_place_and_id_only() {
             file(json!([{"id": "local", "name": "build box", "runtime": ssh}])),
             "workspaces[0]",
         ),
+        // An entry of kind ssh whose destination could be read as an
+        // option of ssh: neither it nor the entry's other values are logged.
+        (
+            file(json!([local, {"id": A, "name": "build box", "runtime": {
+                "kind": "ssh", "destination": "-dev@build.example", "port": null,
+                "home": "~/.smithagents", "data_path": "auto", "https_port": 7443,
+                "https_listen": "0.0.0.0", "https_address": "dev.build.example"}}])),
+            "workspaces[1]",
+        ),
         (
             json!({"version": 1, "last_opened": {"name": "build box", "runtime": ssh},
                 "workspaces": [local]}),
@@ -103,6 +112,7 @@ fn the_log_names_an_unreadable_entry_by_its_place_and_id_only() {
         let log = captured.text();
         assert!(log.contains(place), "{place} in {log}");
         assert!(!log.contains("dev@build.example"), "{log}");
+        assert!(!log.contains("dev.build.example"), "{log}");
         assert!(!log.contains("build box"), "{log}");
     }
 }

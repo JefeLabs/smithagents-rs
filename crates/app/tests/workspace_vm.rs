@@ -14,18 +14,24 @@ use smithagents_app::link::{LinkErrorKind, LinkFailure};
 use smithagents_app::model::Connection;
 use smithagents_app::workspace_vm::{
     back_label, card_choices, card_dot, card_status, card_vm, edit_title, folder_failed_text,
-    remote_failure_text, remove_local_text, remove_title, row_menu, runtime_line, save_failed_text,
-    shown_name, shown_name_or_id, validate_name, workspace_rows, CardChoiceVm, CardStatus,
-    RowMenuVm, WorkspaceRowVm, BACK_TO_IT_LABEL, CANCEL_LABEL, CREATE_LABEL, EDIT_LABEL,
+    remote_failure_text, remove_local_text, remove_ssh_text, remove_title, row_menu, runtime_line,
+    save_failed_text, shown_name, shown_name_or_id, validate_address, validate_destination,
+    validate_listen, validate_name, validate_port, validate_remote_home, workspace_rows,
+    CardChoiceVm, CardStatus, RowMenuVm, WorkspaceRowVm, ADDRESS_INVALID, ADDRESS_LABEL,
+    ADDRESS_PLACEHOLDER, ADVANCED_LABEL, ANOTHER_MACHINE, BACK_TO_IT_LABEL, CANCEL_LABEL,
+    CONNECTION_LABEL, CREATE_LABEL, DESTINATION_HELP, DESTINATION_INVALID, DESTINATION_LABEL,
+    DESTINATION_PLACEHOLDER, DESTINATION_REQUIRED, DESTINATION_TOO_LONG, EDIT_LABEL,
+    FORWARD_CHOICE, FORWARD_HELP, HOME_CHARACTERS_INVALID, HOME_HELP, HOME_INVALID, HOME_LABEL,
+    HOME_TOO_LONG, HTTPS_CHOICE, HTTPS_HELP, HTTPS_PORT_LABEL, LISTEN_INVALID, LISTEN_LABEL,
     NAME_LABEL, NAME_REQUIRED, NAME_TOO_LONG, NEWER_KIND_TEXT, NEWER_REMOVE_TEXT,
     NEW_WORKSPACE_ITEM, NEW_WORKSPACE_LABEL, OPEN_ANOTHER_FIRST, OPEN_LABEL, PAGE_INTRO,
-    PAGE_TITLE, REMOVE_BUTTON, REMOVE_LABEL, SAVE_LABEL, THIS_COMPUTER, WHERE_LABEL,
-    WORKSPACES_ITEM,
+    PAGE_TITLE, PORT_INVALID, REMOVE_BUTTON, REMOVE_LABEL, SAVE_LABEL, SSH_PORT_LABEL,
+    THIS_COMPUTER, WHERE_LABEL, WORKSPACES_ITEM,
 };
 use smithagents_app::workspaces::{
-    Runtime, Workspace, WorkspaceId, WorkspaceList, WorkspacesStore, WORKSPACES_FILE,
+    Runtime, SshRuntime, Workspace, WorkspaceId, WorkspaceList, WorkspacesStore, WORKSPACES_FILE,
 };
-use smithagents_client::remote::RemoteError;
+use smithagents_client::remote::{Destination, RemoteError, RemoteHome};
 use smithagents_core::daemon::DaemonVersion;
 
 const STUDIO: &str = "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11";
@@ -577,4 +583,198 @@ fn every_remote_failure_has_its_sentence() {
         "dev@build.example answered, but SmithAgents could not read the answer: the start \
          printed no exit code or no log"
     );
+}
+
+// ---- A Workspace on another machine: the form and the page ---------------------
+
+fn build_example() -> SshRuntime {
+    SshRuntime::new(Destination::parse("dev@build.example").unwrap())
+}
+
+#[test]
+fn the_ssh_fields_refuse_with_the_designs_sentences() {
+    assert_eq!(validate_destination(" "), Err(DESTINATION_REQUIRED));
+    assert_eq!(validate_destination(""), Err(DESTINATION_REQUIRED));
+    assert_eq!(
+        validate_destination("-oProxyCommand=x"),
+        Err(DESTINATION_INVALID)
+    );
+    assert_eq!(
+        validate_destination("dev@build example"),
+        Err(DESTINATION_INVALID)
+    );
+    assert_eq!(validate_destination("dev@-x"), Err(DESTINATION_INVALID));
+    assert_eq!(validate_destination("dev@"), Err(DESTINATION_INVALID));
+    assert_eq!(
+        validate_destination(&"b".repeat(256)),
+        Err(DESTINATION_TOO_LONG)
+    );
+    assert_eq!(
+        validate_destination(" dev@build.example "),
+        Ok(Destination::parse("dev@build.example").unwrap()),
+        "trimmed"
+    );
+    assert_eq!(
+        validate_destination("build-box"),
+        Ok(Destination::parse("build-box").unwrap()),
+        "a Host of the SSH configuration"
+    );
+
+    assert_eq!(validate_port("", true), Ok(None));
+    assert_eq!(validate_port("  ", true), Ok(None));
+    for p in ["0", "65536", "x", "-1", "22.5"] {
+        assert_eq!(validate_port(p, true), Err(PORT_INVALID), "{p}");
+        assert_eq!(validate_port(p, false), Err(PORT_INVALID), "{p}");
+    }
+    assert_eq!(validate_port("", false), Err(PORT_INVALID));
+    assert_eq!(validate_port(" 2222 ", true), Ok(Some(2222)));
+    assert_eq!(validate_port("65535", false), Ok(Some(65535)));
+    assert_eq!(validate_port("1", false), Ok(Some(1)));
+
+    // RemoteHome's own refusals, each with its sentence.
+    for h in ["relative", "~user", "", "  ", ".smithagents"] {
+        assert_eq!(validate_remote_home(h), Err(HOME_INVALID), "{h:?}");
+    }
+    for h in ["~/it's", "~/wow!", "/path/to/a\\b", "~/two\nlines", "it's"] {
+        assert_eq!(
+            validate_remote_home(h),
+            Err(HOME_CHARACTERS_INVALID),
+            "{h:?}"
+        );
+    }
+    assert_eq!(
+        validate_remote_home(&format!("/{}", "d".repeat(1024))),
+        Err(HOME_TOO_LONG)
+    );
+    assert_eq!(
+        validate_remote_home(" ~/.smithagents "),
+        Ok(RemoteHome::parse("~/.smithagents").unwrap())
+    );
+    assert_eq!(
+        validate_remote_home("/path/to/a folder"),
+        Ok(RemoteHome::parse("/path/to/a folder").unwrap())
+    );
+
+    assert_eq!(validate_listen("0.0.0.0"), Ok("0.0.0.0".parse().unwrap()));
+    assert_eq!(validate_listen(" :: "), Ok("::".parse().unwrap()));
+    for l in ["", "nowhere", "0.0.0.0:7443", "256.0.0.1"] {
+        assert_eq!(validate_listen(l), Err(LISTEN_INVALID), "{l:?}");
+    }
+
+    assert_eq!(validate_address(" "), Ok(None));
+    assert_eq!(
+        validate_address(" build.example "),
+        Ok(Some("build.example".to_owned()))
+    );
+    assert_eq!(
+        validate_address("10.0.0.7"),
+        Ok(Some("10.0.0.7".to_owned()))
+    );
+    for a in ["-x", "dev@build.example", "build example"] {
+        assert_eq!(validate_address(a), Err(ADDRESS_INVALID), "{a:?}");
+    }
+
+    // The sentences, as the design and the plan word them.
+    assert_eq!(DESTINATION_REQUIRED, "Enter an SSH destination");
+    assert_eq!(
+        DESTINATION_INVALID,
+        "An SSH destination is user@host or a host name, without spaces."
+    );
+    assert_eq!(PORT_INVALID, "Enter a port from 1 to 65535");
+    assert_eq!(
+        HOME_INVALID,
+        "Enter an absolute path, or one that starts with ~/"
+    );
+    assert_eq!(
+        HOME_CHARACTERS_INVALID,
+        "Enter a path without a single quote, a backslash, an exclamation mark or a line break."
+    );
+    assert_eq!(LISTEN_INVALID, "Enter an IP address, such as 0.0.0.0.");
+    assert_eq!(ADDRESS_INVALID, "Enter a host name or an IP address.");
+
+    let ssh = build_example();
+    assert_eq!(
+        remove_ssh_text(&ssh),
+        "The daemon and everything in ~/.smithagents on dev@build.example stay as they are."
+    );
+}
+
+#[test]
+fn the_form_has_the_designs_labels_and_texts() {
+    assert_eq!(WHERE_LABEL, "Where it runs");
+    assert_eq!(
+        (THIS_COMPUTER, ANOTHER_MACHINE),
+        ("This computer", "Another machine, over SSH")
+    );
+    assert_eq!(
+        (DESTINATION_LABEL, DESTINATION_PLACEHOLDER),
+        ("SSH destination", "user@host")
+    );
+    assert_eq!(
+        DESTINATION_HELP,
+        "What you would type after \"ssh\": user@host, or a Host from your SSH config. \
+         SmithAgents uses your SSH keys and agent. It never asks for a password and stores none."
+    );
+    assert_eq!(SSH_PORT_LABEL, "SSH port");
+    assert_eq!(HOME_LABEL, "Folder on that machine");
+    assert_eq!(
+        HOME_HELP,
+        "SmithAgents keeps the daemon, its database and agent worktrees here."
+    );
+    assert_eq!(CONNECTION_LABEL, "Connection");
+    assert_eq!(
+        HTTPS_CHOICE,
+        "HTTPS, with an SSH port-forward when the port cannot be reached"
+    );
+    assert_eq!(
+        HTTPS_HELP,
+        "The daemon listens on this port of that machine. It answers nothing without this \
+         Workspace's token."
+    );
+    assert_eq!(HTTPS_PORT_LABEL, "HTTPS port");
+    assert_eq!(FORWARD_CHOICE, "Always an SSH port-forward");
+    assert_eq!(
+        FORWARD_HELP,
+        "The daemon opens no network port. It depends on the SSH connection staying up."
+    );
+    assert_eq!(ADVANCED_LABEL, "Advanced");
+    assert_eq!(LISTEN_LABEL, "Listen address");
+    assert_eq!(ADDRESS_LABEL, "Address this computer connects to");
+    assert_eq!(ADDRESS_PLACEHOLDER, "the SSH host");
+}
+
+#[test]
+fn an_ssh_workspace_is_listed_by_its_destination() {
+    let list = list_of(json!([
+        {"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "build box", "runtime": {"kind": "ssh",
+            "destination": "dev@build.example", "port": null, "home": "~/.smithagents",
+            "data_path": "auto", "https_port": 7443, "https_listen": "0.0.0.0",
+            "https_address": null}},
+    ]));
+    let ssh = build_example();
+    assert_eq!(
+        runtime_line(&Runtime::Ssh(ssh.clone())),
+        "dev@build.example"
+    );
+    assert_eq!(runtime_line(&Runtime::Local), "This computer");
+    let rows = workspace_rows(&list, &WorkspaceId::local());
+    assert_eq!(
+        rows[1],
+        row(
+            &id(STUDIO),
+            "build box",
+            ("dev@build.example", Some(Runtime::Ssh(ssh.clone()))),
+            (false, Some("Open")),
+            menu(Some(true), Some(true), None)
+        )
+    );
+    let workspace = Workspace {
+        id: id(STUDIO),
+        name: "build box".into(),
+        runtime: Runtime::Ssh(ssh),
+    };
+    let vm = card_vm(&workspace, &Connection::Connected, None);
+    assert_eq!(vm.line, "dev@build.example");
+    assert_eq!(vm.tooltip, "build box\ndev@build.example");
 }

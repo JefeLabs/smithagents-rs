@@ -1,14 +1,14 @@
 # Workspaces
 
-A **Workspace** is a set of repositories with their agents, queue and routines, and the daemon that does their work. Each Workspace has its own daemon with its own home: its own database, agents, intents, chats, repositories, installed plugins, secrets and limits. The app opens one Workspace at a time, in its one window, and switches between them without being restarted.
+A **Workspace** is a set of repositories with their agents, queue and routines, and the daemon that does their work. Each Workspace has its own daemon with its own home: its own database, agents, intents, chats, repositories, installed plugins, secrets and limits. The daemon runs on this computer, or on another machine the app reaches with `ssh` ([a Workspace on another machine](#a-workspace-on-another-machine)). The app opens one Workspace at a time, in its one window, and switches between them without being restarted.
 
 The first Workspace, **Local**, is the one the app had before there were several. Its daemon home is the app home, `~/.smithagents` (or `SMITHAGENTS_HOME` when set), and nothing of it moved: an existing home opens as Local, with everything where it was. Every other Workspace keeps its daemon home and its app files in a folder of its own, `~/.smithagents/app-workspaces/<id>/`. In the other guides, `<home>` is `~/.smithagents` for Local and that folder for any other Workspace.
 
-Contents: [the card and the start page](#the-card-and-the-start-page), [a new Workspace](#a-new-workspace), [what a new Workspace starts without](#what-a-new-workspace-starts-without), [limits](#limits), [switching and quitting](#switching-and-quitting), [removing a Workspace](#removing-a-workspace), [where the files are](#where-the-files-are), [when the list cannot be read](#when-the-list-cannot-be-read), [a second app process](#a-second-app-process), [another tool's files in the app home](#another-tools-files-in-the-app-home), [not built / known gaps](#not-built--known-gaps).
+Contents: [the card and the start page](#the-card-and-the-start-page), [a new Workspace](#a-new-workspace), [a Workspace on another machine](#a-workspace-on-another-machine), [what a new Workspace starts without](#what-a-new-workspace-starts-without), [limits](#limits), [switching and quitting](#switching-and-quitting), [removing a Workspace](#removing-a-workspace), [where the files are](#where-the-files-are), [when the list cannot be read](#when-the-list-cannot-be-read), [a second app process](#a-second-app-process), [another tool's files in the app home](#another-tools-files-in-the-app-home), [not built / known gaps](#not-built--known-gaps).
 
 ## The card and the start page
 
-**The card**, at the top of the left pane above Agents, is the open Workspace: its name, where it runs ("This computer") and a dot for its connection, in the theme's colour for connected, for connecting or reconnecting, and for failed. A local Workspace fails only when another version of the daemon runs for it, the one failure it does not get over by itself; anything else reads as connecting. In the compact pane the card is the name's initial with the dot, and its tooltip says the name and where it runs.
+**The card**, at the top of the left pane above Agents, is the open Workspace: its name, where it runs ("This computer", or the SSH destination of a Workspace on another machine, such as `dev@build.example`) and a dot for its connection, in the theme's colour for connected, for connecting or reconnecting, and for failed. A local Workspace fails only when another version of the daemon runs for it, the one failure it does not get over by itself; anything else reads as connecting. In the compact pane the card is the name's initial with the dot, and its tooltip says the name and where it runs.
 
 A click on the card opens its menu: every Workspace this version opens, by name, the open one checked, then **New Workspace…** and **Workspaces…**. Choosing a Workspace opens it; **New Workspace…** shows the start page with its New form; **Workspaces…** shows the start page. The menu lists the Workspaces as they are when it opens.
 
@@ -23,15 +23,46 @@ Under the heading "Workspaces" and the sentence "A Workspace groups repositories
 | The open Workspace | both disabled, under "Open another Workspace first." |
 | "Needs a newer SmithAgents" | **Remove…** only, and no **Open**: a newer SmithAgents wrote an entry of a kind this version does not know. It is kept in the list as it is, never opened and never edited. |
 
-**Edit…** opens a form with the Workspace's name; **Save** stores it, **Cancel** or Escape closes the form and keeps the old name. The open Workspace cannot be renamed, so Local can be renamed once there is another Workspace to open.
+**Edit…** opens a form with the Workspace's name, where it runs as a line (a Workspace never moves between this computer and another machine), and, for one on another machine, its SSH fields filled in ([below](#a-workspace-on-another-machine)); **Save** stores them, **Cancel** or Escape closes the form and keeps what was there. The open Workspace cannot be edited, so Local can be renamed once there is another Workspace to open.
 
 A name is 1 to 60 characters, stored without the spaces around it and on one line (its line breaks and tabs become spaces). Names need not be unique. What the form refuses: "Enter a name", "A name has at most 60 characters."
 
 ## A new Workspace
 
-**New Workspace** opens a form in the page: **Name**; **Where it runs**, "This computer", the only choice in this version; **Create Workspace** and **Cancel**. Enter in the name is **Create Workspace**. Escape closes the form, and the next Escape the page. Choosing the form that is already open keeps it and what you typed (**New Workspace…** in the card's menu while the New form is open, **Edit…** on the row being edited); choosing another one takes its place (**Edit…** on a row while the New form is open, **New Workspace…** in the card's menu while an Edit form is).
+**New Workspace** opens a form in the page: **Name**; **Where it runs**, "This computer" (chosen) or "Another machine, over SSH", which shows the SSH fields ([below](#a-workspace-on-another-machine)); **Create Workspace** and **Cancel**. Enter in any field is **Create Workspace**. Escape closes the form, and the next Escape the page. Choosing the form that is already open keeps it and what you typed (**New Workspace…** in the card's menu while the New form is open, **Edit…** on the row being edited); choosing another one takes its place (**Edit…** on a row while the New form is open, **New Workspace…** in the card's menu while an Edit form is).
 
-**Create Workspace** makes the Workspace's folder (`~/.smithagents/app-workspaces/<id>/`, readable by you alone), adds it to the list and opens it. Nothing is half made: if the folder cannot be made, or the list cannot be saved, the new Workspace is not added, a folder made for it is removed again while it is still empty, and the form says why ("Could not create the folder /path/to/folder: …", "Could not save the list of Workspaces: …").
+**Create Workspace** makes the Workspace's folder (`~/.smithagents/app-workspaces/<id>/`, readable by you alone), adds it to the list and opens it. A Workspace on another machine has that folder too, for its app files on this computer. Nothing is half made: if the folder cannot be made, or the list cannot be saved, the new Workspace is not added, a folder made for it is removed again while it is still empty, and the form says why ("Could not create the folder /path/to/folder: …", "Could not save the list of Workspaces: …").
+
+## A Workspace on another machine
+
+Its daemon runs on a machine you reach with `ssh`, with its home there. The app runs the system's `ssh` with your SSH keys and agent, and never asks for a password: `ssh <destination>` must work in a terminal without asking anything. Every call is `ssh -T -o BatchMode=yes …`, so a host key you have not accepted yet, or a key that needs a passphrase the agent does not hold, fails with a sentence that says so.
+
+**The SSH fields**, in this order:
+
+| Field | Default | Text under it |
+| --- | --- | --- |
+| **SSH destination** | empty, `user@host` in grey | What you would type after "ssh": user@host, or a Host from your SSH config. SmithAgents uses your SSH keys and agent. It never asks for a password and stores none. |
+| **SSH port** | blank: SSH decides (your SSH config, else 22) | |
+| **Folder on that machine** | `~/.smithagents` | SmithAgents keeps the daemon, its database and agent worktrees here. |
+| **Connection**: "HTTPS, with an SSH port-forward when the port cannot be reached" | chosen | The daemon listens on this port of that machine. It answers nothing without this Workspace's token. |
+| **HTTPS port**, with HTTPS only | 7443 | |
+| **Connection**: "Always an SSH port-forward" | | The daemon opens no network port. It depends on the SSH connection staying up. |
+| **Advanced: Listen address**, with HTTPS only | `0.0.0.0` | |
+| **Advanced: Address this computer connects to**, with HTTPS only | blank, "the SSH host" in grey: the host `ssh` reaches | |
+
+What a field refuses, under it; nothing is created or saved while one shows:
+
+- SSH destination: "Enter an SSH destination"; "An SSH destination is user@host or a host name, without spaces." (1 to 255 of the letters, digits and `. _ @ : % [ ] -`, not starting with `-`, with a user and a host around an `@`); "An SSH destination has at most 255 characters."
+- A port: "Enter a port from 1 to 65535".
+- The folder: "Enter an absolute path, or one that starts with ~/"; "Enter a path without a single quote, a backslash, an exclamation mark or a line break." (the folder travels to that machine's shell inside single quotes, which these would break for one shell or another); "Enter a path of at most 1024 characters."
+- The listen address: "Enter an IP address, such as 0.0.0.0."
+- The address this computer connects to: "Enter a host name or an IP address."
+
+With "Always an SSH port-forward" the HTTPS port and the Advanced fields are hidden and not checked; the list keeps the values they started with.
+
+**What is kept.** The list keeps the destination, the SSH port, the folder and the connection's choices: never a token, a certificate fingerprint, a password or a key. The daemon's token and its certificate's fingerprint are read over SSH each time the app connects. **Remove…** says "The daemon and everything in \<folder\> on \<destination\> stay as they are.": nothing on that machine is touched, and the Workspace's folder on this computer stays, as for any Workspace.
+
+**Opening it** checks that machine over SSH, starts its daemon there when none runs, and connects: over HTTPS to the daemon's own port, checking that its certificate is the one read over SSH, or through an SSH port-forward when that port cannot be reached or "Always an SSH port-forward" was chosen. The banner says "Connecting to \<name\>…" meanwhile. What fails is said in the banner: a failure that needs you (no `ssh` on this computer, no SmithAgents daemon on that machine, a daemon of another version, a port already in use) stops trying until you open the Workspace again; an SSH failure, a time-out or a daemon that does not answer is tried again, waiting longer each time, up to 30 seconds.
 
 ## What a new Workspace starts without
 
@@ -64,7 +95,7 @@ It then stops as it does when idle: it stops answering, lets a pass of the queue
 
 ## Removing a Workspace
 
-**Remove…** asks first: "Remove \<name\> from this app?", "Its folder, /path/to/folder, stays on disk with its intents and chats. Work it has queued keeps running until it is done." **Cancel** is the default; Enter and Escape cancel.
+**Remove…** asks first: "Remove \<name\> from this app?", "Its folder, /path/to/folder, stays on disk with its intents and chats. Work it has queued keeps running until it is done." (for a Workspace on another machine, "The daemon and everything in \<folder\> on \<destination\> stay as they are."). **Cancel** is the default; Enter and Escape cancel.
 
 **Removing deletes nothing.** It takes the Workspace out of the list only: its folder, its daemon home, database, worktrees and app files stay as they are. Its daemon, if it is running, is not stopped: it works through what it has queued, unseen, and stops once idle ([switching and quitting](#switching-and-quitting) says how to stop it sooner). The app has no way to add a folder back; you can, by hand.
 
@@ -89,9 +120,9 @@ The id is the folder's name exactly, in lower case with its hyphens; the name is
 
 | Path | What it is |
 | --- | --- |
-| `~/.smithagents/app-workspaces.json` | The list of Workspaces, the app's. Written whole and atomically, readable by you alone, when you open, create, rename or remove a Workspace. |
+| `~/.smithagents/app-workspaces.json` | The list of Workspaces, the app's. Written whole and atomically, readable by you alone, when you open, create, edit or remove a Workspace. |
 | `~/.smithagents/app.lock` | An empty file. The app process that holds its lock is the one that may change the list ([a second app process](#a-second-app-process)). |
-| `~/.smithagents/app-workspaces/<id>/` | The folder of a Workspace other than Local, readable by you alone: its daemon home and its app files. |
+| `~/.smithagents/app-workspaces/<id>/` | The folder of a Workspace other than Local, readable by you alone: its app files, and the daemon home of one on this computer (a Workspace on another machine has its daemon home there). |
 | `~/.smithagents/` | Local's daemon home and app files, and the app files every Workspace shares. |
 
 | App file | Kept |
@@ -111,10 +142,15 @@ A daemon home holds the daemon's database (`smithagents.db`), its agents' worktr
   "last_opened": "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11",
   "workspaces": [
     { "id": "local", "name": "Local", "runtime": { "kind": "local" } },
-    { "id": "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11", "name": "Studio", "runtime": { "kind": "local" } } ] }
+    { "id": "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11", "name": "Studio", "runtime": { "kind": "local" } },
+    { "id": "0d3f8a52-9a4e-4f1b-8c2d-5e6f7a8b9c0d", "name": "build box",
+      "runtime": { "kind": "ssh", "destination": "dev@build.example", "port": null,
+                   "home": "~/.smithagents", "data_path": "auto", "https_port": 7443,
+                   "https_listen": "0.0.0.0", "https_address": null } } ] }
 ```
 
 - `local` is always in the list, first when the file lacks it, named "Local".
+- A runtime is `local` or `ssh`. An `ssh` runtime has the form's fields: `destination`, `port` (`null`: SSH decides), `home` (the folder on that machine), `data_path` (`auto`: HTTPS, else the port-forward; `port_forward`: always the port-forward), `https_port`, `https_listen` and `https_address` (`null`: the host `ssh` reaches). `port` and `https_address` may be left out. An older SmithAgents, which knows only `local`, lists such an entry as "Needs a newer SmithAgents" and keeps it as it is.
 - Every other id is a UUID in lower case with hyphens; it is the name of the Workspace's folder.
 - `last_opened` is the Workspace opened at launch: when it names no Workspace this version opens, Local opens.
 - Nothing in the file is a secret: no token, fingerprint, password or key.
@@ -122,7 +158,7 @@ A daemon home holds the daemon's database (`smithagents.db`), its agents' worktr
 
 ## When the list cannot be read
 
-**A file the app reads and cannot understand is set aside.** That is a file that is not JSON or not an object; one whose `version` is not 1; one with no `workspaces` list; an entry with no id, or an id that is neither `local` nor a UUID in lower case, or the id of an earlier entry; an entry that is not an object; an entry with no `runtime.kind`; `local` of another kind; an entry without a name in text (one of a newer kind too), or an entry of kind `local` whose name is blank; or a `last_opened` that is neither an id nor `null`. The app renames the file to `app-workspaces.json.unreadable`, beside it, starts with Local alone, and says "The list of Workspaces could not be read. It was set aside as app-workspaces.json.unreadable." in the status bar and, for as long as it runs, on the start page. Nothing else is touched: every Workspace's folder, daemon and data is still there. At the next launch nothing more is said, since there is no unreadable file any more.
+**A file the app reads and cannot understand is set aside.** That is a file that is not JSON or not an object; one whose `version` is not 1; one with no `workspaces` list; an entry with no id, or an id that is neither `local` nor a UUID in lower case, or the id of an earlier entry; an entry that is not an object; an entry with no `runtime.kind`; `local` of another kind; an entry without a name in text (one of a newer kind too), or an entry of kind `local` or `ssh` whose name is blank; an `ssh` entry with a value the form would refuse, or without one of its other keys; or a `last_opened` that is neither an id nor `null`. The app renames the file to `app-workspaces.json.unreadable`, beside it, starts with Local alone, and says "The list of Workspaces could not be read. It was set aside as app-workspaces.json.unreadable." in the status bar and, for as long as it runs, on the start page. Nothing else is touched: every Workspace's folder, daemon and data is still there. At the next launch nothing more is said, since there is no unreadable file any more.
 
 To recover, quit SmithAgents and repair `app-workspaces.json.unreadable`: run from a terminal, the app's log says why it could not be read, naming the entry by its place in the list and its id. Then rename it back to `app-workspaces.json`, or, if the app has written a new list since (it does at the first switch or create), copy the entries you want into that one. A Workspace left out can be brought back as [above](#removing-a-workspace).
 
@@ -140,7 +176,8 @@ The app home may be shared with another tool that keeps a `workspaces.json` or a
 
 ## Not built / known gaps
 
-- **Only this computer.** A Workspace runs its daemon on this computer; a Workspace on another machine, over SSH, is planned.
+- **The daemon is put on another machine by hand.** The app checks that machine and starts the daemon there, but does not install it yet: put `smithagentsd`, built for that machine, at `<folder>/bin/smithagentsd` there. Until then opening the Workspace says "SmithAgents is not installed on \<name\>." The page has no "Restart daemon…", "Reinstall daemon…" or "Show daemon log" yet.
+- **Repositories of a Workspace on another machine.** A repository path is a path on that machine, but Settings does not know it yet: it still offers **Browse…** and reads `~` as this computer's home.
 - **No first repository in the New form.** Add repositories once the Workspace is open.
 - **Nothing is carried over** from one Workspace to another: no repositories, plugins or secrets.
 - **Remove does not stop the daemon**, and the app has no way to add a removed folder back or to delete a Workspace's data: both are by hand, as above.

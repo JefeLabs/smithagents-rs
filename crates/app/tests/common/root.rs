@@ -20,6 +20,7 @@ use smithagents_app::layout_store::LayoutStore;
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::shell::{ShellOptions, TabHostFactory};
 use smithagents_app::tabs::SharedHost;
+use smithagents_app::workspaces::Workspace;
 use smithagents_center_host::{
     CenterTabHost, ExternalUrl, HostError, PageBoot, PixelRect, RecordingHost, TabId, TabSpec,
 };
@@ -36,13 +37,22 @@ pub fn open_root(
     cx: &mut TestAppContext,
     options: AppRootOptions,
 ) -> (WindowHandle<Root>, Entity<AppRoot>) {
+    open_root_sized(cx, options, (1200., 800.))
+}
+
+/// [`open_root`] in a test window of `(width, height)`.
+pub fn open_root_sized(
+    cx: &mut TestAppContext,
+    options: AppRootOptions,
+    (width, height): (f32, f32),
+) -> (WindowHandle<Root>, Entity<AppRoot>) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         smithagents_app::shell::init(cx);
         smithagents_app::app_root::init(cx);
         let bounds = Bounds {
             origin: Point::default(),
-            size: size(px(1200.), px(800.)),
+            size: size(px(width), px(height)),
         };
         let window_options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -87,11 +97,25 @@ pub fn offline_shells(
     app_home: &Path,
     agents: impl Fn(&Path) -> Vec<Agent> + 'static,
 ) -> (ShellFactory, Rc<RefCell<Vec<PathBuf>>>) {
+    let (factory, folders, _) = offline_shells_asked(app_home, agents);
+    (factory, folders)
+}
+
+/// What a shell factory was asked for, in order.
+pub type Asked<T> = Rc<RefCell<Vec<T>>>;
+
+/// [`offline_shells`], and the Workspaces it was asked for, in order.
+pub fn offline_shells_asked(
+    app_home: &Path,
+    agents: impl Fn(&Path) -> Vec<Agent> + 'static,
+) -> (ShellFactory, Asked<PathBuf>, Asked<Workspace>) {
     let folders = Rc::new(RefCell::new(Vec::new()));
-    let asked = folders.clone();
+    let workspaces = Rc::new(RefCell::new(Vec::new()));
+    let (asked, asked_for) = (folders.clone(), workspaces.clone());
     let app_home = app_home.to_owned();
-    let factory: ShellFactory = Box::new(move |folder: &Path| {
+    let factory: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| {
         asked.borrow_mut().push(folder.to_owned());
+        asked_for.borrow_mut().push(workspace.clone());
         let mut model = ShellModel::new();
         model.apply(Action::Snapshot {
             agents: agents(folder),
@@ -112,7 +136,7 @@ pub fn offline_shells(
             ..Default::default()
         }
     });
-    (factory, folders)
+    (factory, folders, workspaces)
 }
 
 /// A web engine with no window to draw in: its `attach` fails with

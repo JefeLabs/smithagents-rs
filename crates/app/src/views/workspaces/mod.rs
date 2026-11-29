@@ -15,7 +15,8 @@
 //! runs, `Open` (`Back to it` on the open one, no button on an entry of a
 //! newer kind), and its menu ([`row_menu`](crate::workspace_vm::row_menu)):
 //! `Edit…`, which opens the Edit form, and `Remove…`, which asks first
-//! ([`remove`]).
+//! ([`remove`]): what stays of a Workspace on this computer is its folder,
+//! of one on another machine its daemon and its home there.
 //!
 //! Every shell has a Workspace card at the top of its left pane
 //! ([`WorkspaceCard`]), under the page while it shows; its menu opens a
@@ -30,8 +31,12 @@ pub use card::{
     WORKSPACES_ITEM_ID,
 };
 pub use form::{
-    CloseForm, CANCEL_FORM_ID, CREATE_ID, FORM_ERROR_ID, FORM_ID, FORM_KEY_CONTEXT, FORM_TITLE_ID,
-    NAME_ERROR_ID, NAME_INPUT_ID, SAVE_ID, WHERE_ID,
+    CloseForm, ADDRESS_ERROR_ID, ADDRESS_INPUT_ID, CANCEL_FORM_ID, CONNECTION_FORWARD_ID,
+    CONNECTION_HTTPS_ID, CONNECTION_ID, CREATE_ID, DESTINATION_ERROR_ID, DESTINATION_HELP_ID,
+    DESTINATION_INPUT_ID, FORM_ERROR_ID, FORM_ID, FORM_KEY_CONTEXT, FORM_TITLE_ID, FORWARD_HELP_ID,
+    HOME_ERROR_ID, HOME_HELP_ID, HOME_INPUT_ID, HTTPS_HELP_ID, HTTPS_PORT_ERROR_ID,
+    HTTPS_PORT_INPUT_ID, LISTEN_ERROR_ID, LISTEN_INPUT_ID, NAME_ERROR_ID, NAME_INPUT_ID, SAVE_ID,
+    SSH_PORT_ERROR_ID, SSH_PORT_INPUT_ID, WHERE_ID, WHERE_LOCAL_ID, WHERE_SSH_ID,
 };
 pub use remove::{REMOVE_CANCEL_ID, REMOVE_CONFIRM_ID, REMOVE_DESCRIPTION_ID, REMOVE_TITLE_ID};
 
@@ -51,7 +56,7 @@ use gpui_kit::{
 
 use crate::views::pane_heading;
 use crate::workspace_vm::{
-    back_label, remove_local_text, WorkspaceRowVm, EDIT_LABEL, NEWER_REMOVE_TEXT,
+    back_label, remove_local_text, remove_ssh_text, WorkspaceRowVm, EDIT_LABEL, NEWER_REMOVE_TEXT,
     NEW_WORKSPACE_LABEL, PAGE_INTRO, PAGE_TITLE, REMOVE_LABEL,
 };
 use crate::workspaces::{workspace_folder, Runtime, WorkspaceId};
@@ -108,10 +113,16 @@ pub enum PageEvent {
     /// `Back to <name>`.
     Back,
     /// The New form's `Create Workspace`, with a name already checked and
-    /// trimmed ([`crate::workspace_vm::validate_name`]).
-    Create { name: String },
-    /// The Edit form's `Save`, with a name checked and trimmed as Create's.
-    Rename { id: WorkspaceId, name: String },
+    /// trimmed ([`crate::workspace_vm::validate_name`]) and the runtime its
+    /// fields make, each checked.
+    Create { name: String, runtime: Runtime },
+    /// The Edit form's `Save`, with a name and a runtime checked as
+    /// Create's; the runtime is of the kind the Workspace has.
+    Edit {
+        id: WorkspaceId,
+        name: String,
+        runtime: Runtime,
+    },
     /// The question's `Remove`: Workspace `id` leaves the list.
     Remove(WorkspaceId),
 }
@@ -160,18 +171,20 @@ impl WorkspacesPage {
         self.show_form(form, window, cx);
     }
 
-    /// The Edit form of Workspace `id`: the title "Edit <title_name>", the
-    /// field filled in with `value` and focused, "Save" and "Cancel".
-    /// `title_name` is the Workspace's name as its row shows it (its id
-    /// when nothing of the name is left); `value` is the name as shown,
-    /// empty then. It takes the place of another form already open; the
-    /// Edit form of `id` already open stays, with what was typed in it, and
-    /// takes the focus.
+    /// The Edit form of Workspace `id`, which runs where `runtime` says: the
+    /// title "Edit <title_name>", the name field filled in with `value` and
+    /// focused, where it runs as a line, the SSH fields filled in for
+    /// another machine, "Save" and "Cancel". `title_name` is the
+    /// Workspace's name as its row shows it (its id when nothing of the
+    /// name is left); `value` is the name as shown, empty then. It takes the
+    /// place of another form already open; the Edit form of `id` already
+    /// open stays, with what was typed in it, and takes the focus.
     pub fn open_edit(
         &mut self,
         id: &WorkspaceId,
         title_name: &str,
         value: &str,
+        runtime: &Runtime,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -181,7 +194,7 @@ impl WorkspacesPage {
             return;
         }
         tracing::debug!(workspace = %id, "opening the Edit form");
-        let form = WorkspaceForm::edit(id.clone(), title_name, value, window, cx);
+        let form = WorkspaceForm::edit(id.clone(), title_name, value, runtime, window, cx);
         self.show_form(form, window, cx);
     }
 
@@ -325,6 +338,7 @@ impl WorkspacesPage {
         let row = row.clone();
         let remove_text = match &row.runtime {
             Some(Runtime::Local) => remove_local_text(&workspace_folder(&self.app_home, &row.id)),
+            Some(Runtime::Ssh(ssh)) => remove_ssh_text(ssh),
             None => NEWER_REMOVE_TEXT.to_owned(),
         };
         Button::new(workspace_menu_id(&row.id))
@@ -351,16 +365,17 @@ fn row_menu_items(
     if let Some(reason) = row.menu.reason {
         menu = menu.label(reason);
     }
-    if let Some(enabled) = row.menu.edit {
+    // Only an entry this version opens has a runtime, and an `Edit…`.
+    if let (Some(enabled), Some(runtime)) = (row.menu.edit, row.runtime.clone()) {
         let (page, id) = (page.clone(), row.id.clone());
         let (name, value) = (row.name.clone(), row.edit_name.clone());
         menu = menu.item(PopupMenuItem::new(EDIT_LABEL).disabled(!enabled).on_click(
             move |_, window, cx| {
-                let (page, id) = (page.clone(), id.clone());
+                let (page, id, runtime) = (page.clone(), id.clone(), runtime.clone());
                 let (name, value) = (name.clone(), value.clone());
                 window.defer(cx, move |window, cx| {
                     let _ = page.update(cx, |page, cx| {
-                        page.open_edit(&id, &name, &value, window, cx)
+                        page.open_edit(&id, &name, &value, &runtime, window, cx)
                     });
                 });
             },

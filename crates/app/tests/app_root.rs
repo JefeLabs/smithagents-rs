@@ -26,7 +26,11 @@ use chrono::{DateTime, Utc};
 use common::feedback::{act, capture_now, FeedbackSetup};
 use common::feedback_submit::{outcome_with_issue, targets, FakeFeedback};
 use common::intents::{intent, model_with, FakeIntents};
-use common::root::{engine_on, offline_shells, open_root, recording_engine, NoWindowHost};
+use common::remote::{FakeRemote, READY_PATIENCE};
+use common::root::{
+    engine_on, offline_shells, offline_shells_asked, open_root, open_root_sized, recording_engine,
+    Asked, NoWindowHost,
+};
 use common::ui::{
     agent, allow_link_threads, dark_native, open_shell_options, painted_at, theme_state,
     token_background, FakeAppearance,
@@ -43,7 +47,7 @@ use smithagents_app::app_root::{AppRoot, AppRootOptions, ShellFactory, ShowWorks
 use smithagents_app::app_state::AppStateStore;
 use smithagents_app::feedback::draft::DraftStore;
 use smithagents_app::layout_store::{saved_left_pane, LayoutStore};
-use smithagents_app::link::{LinkConfig, LinkFailure};
+use smithagents_app::link::{DaemonPlace, LinkConfig, LinkFailure};
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::shell::{Quit, Shell, ShellOptions, ToggleAgentsPane, LEFT_PANE_ID};
 use smithagents_app::shell_state::ShellState;
@@ -67,13 +71,25 @@ use smithagents_app::views::workspaces::{
     REMOVE_ERROR_ID, REMOVE_TITLE_ID, ROW_LINE_ID, ROW_NAME_ID, SAVE_ID, WHERE_ID,
     WORKSPACES_ITEM_ID,
 };
-use smithagents_app::workspace_vm::{EDIT_LABEL, OPEN_ANOTHER_FIRST, PAGE_INTRO, REMOVE_LABEL};
+use smithagents_app::views::workspaces::{
+    ADDRESS_ERROR_ID, ADDRESS_INPUT_ID, CONNECTION_FORWARD_ID, CONNECTION_HTTPS_ID, CONNECTION_ID,
+    DESTINATION_ERROR_ID, DESTINATION_HELP_ID, DESTINATION_INPUT_ID, FORWARD_HELP_ID,
+    HOME_ERROR_ID, HOME_HELP_ID, HOME_INPUT_ID, HTTPS_HELP_ID, HTTPS_PORT_ERROR_ID,
+    HTTPS_PORT_INPUT_ID, LISTEN_ERROR_ID, LISTEN_INPUT_ID, SSH_PORT_ERROR_ID, SSH_PORT_INPUT_ID,
+    WHERE_LOCAL_ID, WHERE_SSH_ID,
+};
+use smithagents_app::workspace_vm::{
+    ADDRESS_INVALID, DESTINATION_HELP, DESTINATION_INVALID, DESTINATION_REQUIRED, EDIT_LABEL,
+    FORWARD_CHOICE, FORWARD_HELP, HOME_CHARACTERS_INVALID, HOME_HELP, HOME_INVALID, HTTPS_CHOICE,
+    HTTPS_HELP, LISTEN_INVALID, OPEN_ANOTHER_FIRST, PAGE_INTRO, PORT_INVALID, REMOVE_LABEL,
+};
 use smithagents_app::workspaces::{
-    workspace_folder, WorkspaceId, LIST_READ_ONLY_TEXT, LIST_SET_ASIDE_TEXT, SET_ASIDE_FILE,
-    WORKSPACES_FILE,
+    workspace_folder, Runtime, SshRuntime, Workspace, WorkspaceId, LIST_READ_ONLY_TEXT,
+    LIST_SET_ASIDE_TEXT, SET_ASIDE_FILE, WORKSPACES_FILE,
 };
 use smithagents_app::{shell_options, AppConfig};
 use smithagents_center_host::{CenterTabHost, HostCall, PixelRect, RecordingHost, TabId};
+use smithagents_client::remote::{Destination, Remote};
 use smithagents_core::agent::{Agent, Repo, SourceControl};
 use smithagents_core::feedback::FeedbackSettings;
 use smithagents_core::ids::RepoId;
@@ -188,9 +204,10 @@ fn missing_daemon_shells(home: &Path) -> ShellFactory {
         app_home: home.to_owned(),
         daemon_bin: home.join("bin").join("smithagentsd"),
         version: smithagents_core::VERSION.to_owned(),
+        ssh_program: home.join("bin").join("no-ssh"),
     };
-    Box::new(move |folder: &Path| {
-        let mut options = shell_options(&app, folder);
+    Box::new(move |workspace: &Workspace, folder: &Path| {
+        let mut options = shell_options(&app, workspace, folder);
         let link = options.link.as_mut().expect("a Workspace has a link");
         // One failed start, then a long wait: the test never sees a retry.
         link.backoff_min = Duration::from_secs(3600);
@@ -597,9 +614,9 @@ fn a_list_that_cannot_be_set_aside_is_said_once_connected_and_kept(cx: &mut Test
     fs::create_dir(home.join(SET_ASIDE_FILE)).unwrap();
     // Shells that start out connecting, as the app's do.
     let (mut offline, _) = offline_shells(&home, |_| vec![]);
-    let shells: ShellFactory = Box::new(move |folder: &Path| ShellOptions {
+    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| ShellOptions {
         model: ShellModel::new(),
-        ..offline(folder)
+        ..offline(workspace, folder)
     });
     let (tab_host, _, _) = recording_engine();
     let (window, root) = open_root(
@@ -872,7 +889,7 @@ fn feedback_shells(
 ) -> ShellFactory {
     let (mut offline, _) = offline_shells(home, |_| vec![]);
     let (repo, commands, feedback_setup) = (repo.clone(), fake.clone(), setup.clone());
-    Box::new(move |folder: &Path| {
+    Box::new(move |workspace: &Workspace, folder: &Path| {
         let mut model = model_with(vec![], vec![], vec![repo.clone()]);
         model.apply(Action::FeedbackSettingsLoaded(FeedbackSettings {
             meta_repo_id: Some(repo.id),
@@ -884,7 +901,7 @@ fn feedback_shells(
             feedback: Some(feedback),
             feedback_commands: Some(commands.clone()),
             intent_commands: Some(Rc::new(FakeIntents::default())),
-            ..offline(folder)
+            ..offline(workspace, folder)
         }
     })
 }
@@ -1042,7 +1059,7 @@ fn opening_records_last_opened_and_the_open_one_rebuilds_nothing(cx: &mut TestAp
     list["workspaces"]
         .as_array_mut()
         .unwrap()
-        .push(json!({"id": NEWER, "name": "Far away", "runtime": {"kind": "ssh"}}));
+        .push(json!({"id": NEWER, "name": "Far away", "runtime": {"kind": "orbital"}}));
     fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
     let TwoOpened {
         window,
@@ -1080,7 +1097,7 @@ fn opening_records_last_opened_and_the_open_one_rebuilds_nothing(cx: &mut TestAp
     assert_eq!(json["last_opened"], STUDIO);
     assert_eq!(
         json["workspaces"][2],
-        json!({"id": NEWER, "name": "Far away", "runtime": {"kind": "ssh"}}),
+        json!({"id": NEWER, "name": "Far away", "runtime": {"kind": "orbital"}}),
         "the newer kind is kept as read"
     );
 }
@@ -1092,9 +1109,9 @@ fn a_list_that_cannot_be_saved_still_switches_and_says_so(cx: &mut TestAppContex
     write_list(&home, Value::Null);
     // Shells that start out connecting, as the app's do.
     let (mut offline, _) = offline_shells(&home, |_| vec![]);
-    let shells: ShellFactory = Box::new(move |folder: &Path| ShellOptions {
+    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| ShellOptions {
         model: ShellModel::new(),
-        ..offline(folder)
+        ..offline(workspace, folder)
     });
     let (tab_host, _, _) = recording_engine();
     let (window, root) = open_root(
@@ -1160,6 +1177,27 @@ fn label(cx: &mut TestAppContext, window: WindowHandle<Root>, id: impl Into<Elem
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
         text = reads(window.find(id));
+    })
+    .unwrap();
+    text
+}
+
+/// What the choice made in the radio group `id` reads, on a fresh frame:
+/// exactly one of its radios is checked.
+fn chosen(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) -> String {
+    let mut text = String::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find(id).role(), Some(Role::RadioGroup), "{id}");
+        let checked: Vec<String> = window
+            .within(id)
+            .find_all_by_role(Role::RadioButton)
+            .into_iter()
+            .filter(|radio| radio.checked() == Some(true))
+            .map(|radio| radio.label().unwrap_or_default().to_owned())
+            .collect();
+        assert_eq!(checked.len(), 1, "one choice in {id}: {checked:?}");
+        text = checked[0].clone();
     })
     .unwrap();
     text
@@ -1553,10 +1591,10 @@ fn open_on_an_intent_draft(
     let fake = Rc::new(FakeIntents::default());
     let (mut offline, _) = offline_shells(home, |_| vec![]);
     let (commands, repo) = (fake.clone(), git_repo("/work/alpha"));
-    let shells: ShellFactory = Box::new(move |folder: &Path| ShellOptions {
+    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| ShellOptions {
         model: model_with(vec![], vec![], vec![repo.clone()]),
         intent_commands: Some(commands.clone()),
-        ..offline(folder)
+        ..offline(workspace, folder)
     });
     let (tab_host, _, _) = recording_engine();
     let (window, root) = open_root(
@@ -1919,7 +1957,7 @@ fn creating_a_workspace_makes_its_folder_and_saves_it_then_opens_it(cx: &mut Tes
         ..
     } = open_form(cx, &home);
     assert_eq!(label(cx, window, FORM_TITLE_ID), "New Workspace");
-    assert_eq!(label(cx, window, WHERE_ID), "This computer");
+    assert_eq!(chosen(cx, window, WHERE_ID), "This computer");
     assert_eq!(label(cx, window, CREATE_ID), "Create Workspace");
     assert_eq!(label(cx, window, CANCEL_FORM_ID), "Cancel");
     assert!(
@@ -2276,9 +2314,9 @@ fn a_name_of_only_control_characters_shows_the_id_everywhere(cx: &mut TestAppCon
     fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
     // Shells that start out connecting, as the app's do.
     let (mut offline, _) = offline_shells(&home, |_| vec![]);
-    let shells: ShellFactory = Box::new(move |folder: &Path| ShellOptions {
+    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| ShellOptions {
         model: ShellModel::new(),
-        ..offline(folder)
+        ..offline(workspace, folder)
     });
     let (tab_host, _, _) = recording_engine();
     let (window, root) = open_root(
@@ -2709,9 +2747,10 @@ fn the_open_workspace_cannot_be_edited_or_removed_and_local_is_never_removed(
             .remove_workspace(&WorkspaceId::local(), cx))
         .is_err());
     assert!(root
-        .update(cx, |root, cx| root.rename_workspace(
+        .update(cx, |root, cx| root.edit_workspace(
             &studio(),
             "Lab".into(),
+            Runtime::Local,
             cx
         ))
         .is_err());
@@ -2735,7 +2774,12 @@ fn editing_renames_and_saves(cx: &mut TestAppContext) {
     assert_eq!(name_field(cx, window), ("Studio".to_owned(), true));
     assert_eq!(label(cx, window, SAVE_ID), "Save");
     assert_eq!(label(cx, window, CANCEL_FORM_ID), "Cancel");
-    assert!(!drawn(cx, window, WHERE_ID), "where it runs is not edited");
+    assert_eq!(
+        label(cx, window, WHERE_ID),
+        "This computer",
+        "where it runs is a line, not a choice"
+    );
+    assert!(!drawn(cx, window, WHERE_SSH_ID));
     assert!(
         !drawn(cx, window, NEW_WORKSPACE_ID),
         "the form takes its place"
@@ -2775,11 +2819,11 @@ fn editing_renames_and_saves(cx: &mut TestAppContext) {
 
     // The root checks the name again, with Create's check.
     let renamed = root.update(cx, |root, cx| {
-        root.rename_workspace(&studio(), " \n ".into(), cx)
+        root.edit_workspace(&studio(), " \n ".into(), Runtime::Local, cx)
     });
     assert_eq!(renamed, Err("Enter a name".to_owned()));
     let renamed = root.update(cx, |root, cx| {
-        root.rename_workspace(&studio(), " Annex\n wing ".into(), cx)
+        root.edit_workspace(&studio(), " Annex\n wing ".into(), Runtime::Local, cx)
     });
     assert_eq!(renamed, Ok(()));
     assert_eq!(
@@ -2872,7 +2916,7 @@ fn edit_over_the_new_form_takes_its_place(cx: &mut TestAppContext) {
 
     assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit Studio");
     assert_eq!(name_field(cx, window), ("Studio".to_owned(), true));
-    assert!(!drawn(cx, window, WHERE_ID), "not the New form");
+    assert!(!drawn(cx, window, WHERE_SSH_ID), "not the New form");
     assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 2);
     // What was typed in the New form is gone with it.
     click(cx, window, CANCEL_FORM_ID);
@@ -2900,7 +2944,7 @@ fn new_workspace_over_an_edit_form_takes_its_place(cx: &mut TestAppContext) {
     frame(cx, window);
 
     assert_eq!(label(cx, window, FORM_TITLE_ID), "New Workspace");
-    assert_eq!(label(cx, window, WHERE_ID), "This computer");
+    assert_eq!(chosen(cx, window, WHERE_ID), "This computer");
     assert_eq!(name_field(cx, window), (String::new(), true));
     assert_eq!(
         listed_names(cx, &root),
@@ -2991,9 +3035,10 @@ fn an_entry_of_a_newer_kind_can_only_be_removed(cx: &mut TestAppContext) {
     press(cx, window, "escape");
     assert!(!dialog_open(cx, window));
     assert!(root
-        .update(cx, |root, cx| root.rename_workspace(
+        .update(cx, |root, cx| root.edit_workspace(
             &blank,
             "Annex".into(),
+            Runtime::Local,
             cx
         ))
         .is_err());
@@ -3431,7 +3476,7 @@ fn the_dot_follows_the_connection(cx: &mut TestAppContext) {
     let mismatch = Rc::new(Cell::new(false));
     let (mut offline, _) = offline_shells(&home, |_| vec![]);
     let failing = mismatch.clone();
-    let shells: ShellFactory = Box::new(move |folder: &Path| {
+    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| {
         let failing = failing.clone();
         ShellOptions {
             link_failure: Some(Rc::new(move || {
@@ -3440,7 +3485,7 @@ fn the_dot_follows_the_connection(cx: &mut TestAppContext) {
                     expected: "0.1.0".into(),
                 })
             })),
-            ..offline(folder)
+            ..offline(workspace, folder)
         }
     });
     let (tab_host, _, _) = recording_engine();
@@ -3533,9 +3578,9 @@ fn a_switch_takes_the_old_shells_notifications_away(cx: &mut TestAppContext) {
         }
     });
     // No daemon to open a chat on.
-    let shells: ShellFactory = Box::new(move |folder: &Path| ShellOptions {
+    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| ShellOptions {
         connection_info: Some(Rc::new(|| None)),
-        ..offline(folder)
+        ..offline(workspace, folder)
     });
     let (tab_host, _, _) = recording_engine();
     let (window, root) = open_root(
@@ -3914,7 +3959,7 @@ fn another_tools_workspaces_file_and_folder_are_left_as_they_are(cx: &mut TestAp
     let created = cx
         .update_window(window.into(), |_, window, cx| {
             root.update(cx, |root, cx| {
-                root.create_workspace("Studio".into(), window, cx)
+                root.create_workspace("Studio".into(), Runtime::Local, window, cx)
             })
         })
         .unwrap()
@@ -3930,7 +3975,7 @@ fn another_tools_workspaces_file_and_folder_are_left_as_they_are(cx: &mut TestAp
 
     // A rename and a remove.
     root.update(cx, |root, cx| {
-        root.rename_workspace(&created, "Lab".into(), cx)
+        root.edit_workspace(&created, "Lab".into(), Runtime::Local, cx)
     })
     .unwrap();
     assert_eq!(listed_names(cx, &root), ["Local", "Lab"]);
@@ -3947,4 +3992,548 @@ fn another_tools_workspaces_file_and_folder_are_left_as_they_are(cx: &mut TestAp
     );
     assert!(home.join("app-workspaces").join(created.as_str()).is_dir());
     assert!(!home.join("workspaces.json.unreadable").exists());
+}
+
+// ---- A Workspace on another machine -------------------------------------------
+
+/// The id of an SSH Workspace in the lists these tests write.
+const FAR: &str = "5a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
+
+fn far() -> WorkspaceId {
+    WorkspaceId::parse(FAR).unwrap()
+}
+
+fn build_example() -> Destination {
+    Destination::parse("dev@build.example").unwrap()
+}
+
+/// The list local, Studio, then `build box` on another machine, with
+/// `runtime` as its runtime in the file; `last_opened` as given.
+fn write_list_with_far(home: &Path, runtime: Value, last_opened: Value) {
+    write_list(home, last_opened);
+    let mut list = read_json(&home.join(WORKSPACES_FILE));
+    list["workspaces"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": FAR, "name": "build box", "runtime": runtime}));
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+}
+
+/// The runtime `build box` has in the lists these tests write.
+fn far_runtime() -> Value {
+    json!({"kind": "ssh", "destination": "dev@build.example", "port": 2222,
+           "home": "~/.smithagents", "data_path": "auto", "https_port": 7443,
+           "https_listen": "0.0.0.0", "https_address": "build.example"})
+}
+
+/// The list already in `home` (local alone when there is none), local
+/// open, in a 1200x1600 test window: the New form with its SSH fields is
+/// taller than the page in an 800-high one, and a click needs its target
+/// drawn. Offline shells, which record the Workspaces they were asked for.
+/// The page is shown.
+fn open_tall(
+    cx: &mut TestAppContext,
+    home: &Path,
+) -> (WindowHandle<Root>, Entity<AppRoot>, Asked<Workspace>) {
+    let (shells, _, asked) = offline_shells_asked(home, |_| vec![]);
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root_sized(
+        cx,
+        AppRootOptions {
+            app_home: home.to_owned(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+        (1200., 1600.),
+    );
+    frame(cx, window);
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    (window, root, asked)
+}
+
+/// Clicks the field `id` and replaces what it holds with `text`.
+fn fill(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str, text: &str) {
+    click(cx, window, id);
+    press(cx, window, "cmd-a");
+    type_text(cx, window, text);
+}
+
+/// The field `id` on a fresh frame: its text, and its placeholder.
+fn field(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: &'static str,
+) -> (String, Option<String>) {
+    let mut field = (String::new(), None);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let input = window.find(id);
+        field = (
+            input.value().unwrap_or_default().to_owned(),
+            input.placeholder().map(str::to_owned),
+        );
+    })
+    .unwrap();
+    field
+}
+
+/// How far down the element `id` is drawn, on a fresh frame.
+fn top(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) -> Pixels {
+    let mut top = px(0.);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        top = window.find(id).bounds().origin.y;
+    })
+    .unwrap();
+    top
+}
+
+#[gpui_kit::test]
+fn a_new_ssh_workspace_is_saved_then_opened(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let (window, root, asked) = open_tall(cx, &home);
+    click(cx, window, NEW_WORKSPACE_ID);
+    assert_eq!(chosen(cx, window, WHERE_ID), "This computer");
+    assert!(
+        !drawn(cx, window, DESTINATION_INPUT_ID),
+        "SSH fields only for SSH"
+    );
+
+    click(cx, window, WHERE_SSH_ID);
+
+    // The SSH fields, with the design's defaults, placeholders and texts.
+    assert_eq!(chosen(cx, window, WHERE_ID), "Another machine, over SSH");
+    assert_eq!(
+        field(cx, window, DESTINATION_INPUT_ID),
+        (String::new(), Some("user@host".to_owned()))
+    );
+    assert_eq!(label(cx, window, DESTINATION_HELP_ID), DESTINATION_HELP);
+    assert_eq!(field(cx, window, SSH_PORT_INPUT_ID).0, "");
+    assert_eq!(field(cx, window, HOME_INPUT_ID).0, "~/.smithagents");
+    assert_eq!(label(cx, window, HOME_HELP_ID), HOME_HELP);
+    assert_eq!(chosen(cx, window, CONNECTION_ID), HTTPS_CHOICE);
+    assert_eq!(label(cx, window, HTTPS_HELP_ID), HTTPS_HELP);
+    assert_eq!(field(cx, window, HTTPS_PORT_INPUT_ID).0, "7443");
+    assert_eq!(label(cx, window, FORWARD_HELP_ID), FORWARD_HELP);
+    assert_eq!(field(cx, window, LISTEN_INPUT_ID).0, "0.0.0.0");
+    assert_eq!(
+        field(cx, window, ADDRESS_INPUT_ID),
+        (String::new(), Some("the SSH host".to_owned()))
+    );
+    // In the design's order, top to bottom.
+    let order = [
+        NAME_INPUT_ID,
+        WHERE_ID,
+        DESTINATION_INPUT_ID,
+        SSH_PORT_INPUT_ID,
+        HOME_INPUT_ID,
+        CONNECTION_HTTPS_ID,
+        HTTPS_PORT_INPUT_ID,
+        CONNECTION_FORWARD_ID,
+        LISTEN_INPUT_ID,
+        ADDRESS_INPUT_ID,
+        CREATE_ID,
+    ];
+    let tops: Vec<Pixels> = order.iter().map(|id| top(cx, window, id)).collect();
+    assert!(
+        tops.windows(2).all(|pair| pair[0] < pair[1]),
+        "{order:?} at {tops:?}"
+    );
+
+    fill(cx, window, NAME_INPUT_ID, "build box");
+    fill(cx, window, DESTINATION_INPUT_ID, "dev@build.example");
+    click(cx, window, CREATE_ID);
+
+    let id = open_id(cx, &root);
+    assert!(!id.is_local());
+    let json = read_json(&home.join(WORKSPACES_FILE));
+    assert_eq!(
+        json["workspaces"][1],
+        json!({"id": id.as_str(), "name": "build box",
+            "runtime": {"kind": "ssh", "destination": "dev@build.example", "port": null,
+                        "home": "~/.smithagents", "data_path": "auto", "https_port": 7443,
+                        "https_listen": "0.0.0.0", "https_address": null}})
+    );
+    assert_eq!(json["last_opened"], id.as_str());
+    // Its folder on this computer holds its app files.
+    assert_eq!(mode(&home.join("app-workspaces").join(id.as_str())), 0o700);
+    let opened = asked.borrow().last().cloned().expect("a shell was built");
+    assert_eq!(opened.id, id);
+    assert_eq!(
+        opened.runtime,
+        Runtime::Ssh(SshRuntime::new(build_example()))
+    );
+    assert_eq!(workspace_name(cx, &root), "build box");
+    assert!(!page_shown(cx, &root));
+
+    press(cx, window, "cmd-shift-o");
+    assert_eq!(
+        row_texts(cx, window, &id),
+        ["build box", "dev@build.example", "Back to it"]
+    );
+}
+
+#[gpui_kit::test]
+fn the_form_refuses_under_each_field_and_sends_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list(&home, Value::Null);
+    let written = fs::read(home.join(WORKSPACES_FILE)).unwrap();
+    let (window, root, asked) = open_tall(cx, &home);
+    click(cx, window, NEW_WORKSPACE_ID);
+    click(cx, window, WHERE_SSH_ID);
+    fill(cx, window, NAME_INPUT_ID, "build box");
+    fill(cx, window, DESTINATION_INPUT_ID, "-x");
+    fill(cx, window, SSH_PORT_INPUT_ID, "0");
+    fill(cx, window, HOME_INPUT_ID, "src");
+    fill(cx, window, HTTPS_PORT_INPUT_ID, "70000");
+    fill(cx, window, LISTEN_INPUT_ID, "nowhere");
+    fill(cx, window, ADDRESS_INPUT_ID, "-x");
+
+    click(cx, window, CREATE_ID);
+
+    let refusals = [
+        (DESTINATION_ERROR_ID, DESTINATION_INVALID),
+        (SSH_PORT_ERROR_ID, PORT_INVALID),
+        (HOME_ERROR_ID, HOME_INVALID),
+        (HTTPS_PORT_ERROR_ID, PORT_INVALID),
+        (LISTEN_ERROR_ID, LISTEN_INVALID),
+        (ADDRESS_ERROR_ID, ADDRESS_INVALID),
+    ];
+    for (id, text) in refusals {
+        assert_eq!(label(cx, window, id), text, "{id}");
+    }
+    assert_eq!(
+        label(cx, window, DESTINATION_ERROR_ID),
+        "An SSH destination is user@host or a host name, without spaces."
+    );
+    assert_eq!(
+        label(cx, window, HTTPS_PORT_ERROR_ID),
+        "Enter a port from 1 to 65535"
+    );
+    assert_eq!(
+        label(cx, window, HOME_ERROR_ID),
+        "Enter an absolute path, or one that starts with ~/"
+    );
+    // Each refusal sits under its own field.
+    for (error, input) in [
+        (DESTINATION_ERROR_ID, DESTINATION_INPUT_ID),
+        (HOME_ERROR_ID, HOME_INPUT_ID),
+        (HTTPS_PORT_ERROR_ID, HTTPS_PORT_INPUT_ID),
+    ] {
+        assert!(top(cx, window, input) < top(cx, window, error), "{error}");
+    }
+    let nothing_sent = |cx: &mut TestAppContext| {
+        assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+        assert!(!home.join("app-workspaces").exists());
+        assert!(page_shown(cx, &root));
+        assert_eq!(asked.borrow().len(), 1, "nothing opened");
+    };
+    nothing_sent(cx);
+
+    // A refusal goes once its field changes; the others stay.
+    fill(cx, window, DESTINATION_INPUT_ID, " ");
+    assert!(!drawn(cx, window, DESTINATION_ERROR_ID));
+    assert!(drawn(cx, window, HOME_ERROR_ID));
+    fill(cx, window, HOME_INPUT_ID, "~/it's");
+    press(cx, window, "enter");
+    assert_eq!(
+        label(cx, window, DESTINATION_ERROR_ID),
+        DESTINATION_REQUIRED
+    );
+    assert_eq!(label(cx, window, HOME_ERROR_ID), HOME_CHARACTERS_INVALID);
+    nothing_sent(cx);
+
+    // Always an SSH port-forward: no HTTPS port and no Advanced fields, and
+    // what they hold is not refused.
+    click(cx, window, CONNECTION_FORWARD_ID);
+    assert_eq!(chosen(cx, window, CONNECTION_ID), FORWARD_CHOICE);
+    for id in [
+        HTTPS_PORT_INPUT_ID,
+        HTTPS_PORT_ERROR_ID,
+        LISTEN_INPUT_ID,
+        LISTEN_ERROR_ID,
+        ADDRESS_INPUT_ID,
+        ADDRESS_ERROR_ID,
+    ] {
+        assert!(!drawn(cx, window, id), "{id} is drawn");
+    }
+    fill(cx, window, DESTINATION_INPUT_ID, "dev@build.example");
+    fill(cx, window, SSH_PORT_INPUT_ID, "2222");
+    fill(cx, window, HOME_INPUT_ID, "/path/to/smithagents");
+    click(cx, window, CREATE_ID);
+
+    let id = open_id(cx, &root);
+    assert!(!id.is_local(), "created");
+    assert_eq!(
+        read_json(&home.join(WORKSPACES_FILE))["workspaces"][2]["runtime"],
+        json!({"kind": "ssh", "destination": "dev@build.example", "port": 2222,
+               "home": "/path/to/smithagents", "data_path": "port_forward",
+               "https_port": 7443, "https_listen": "0.0.0.0", "https_address": null}),
+        "the hidden fields keep what the form started with"
+    );
+}
+
+#[gpui_kit::test]
+fn this_computer_hides_the_ssh_fields_and_their_refusals(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let (window, root, _) = open_tall(cx, &home);
+    click(cx, window, NEW_WORKSPACE_ID);
+    click(cx, window, WHERE_SSH_ID);
+    fill(cx, window, NAME_INPUT_ID, "Studio");
+    click(cx, window, CREATE_ID);
+    assert_eq!(
+        label(cx, window, DESTINATION_ERROR_ID),
+        DESTINATION_REQUIRED
+    );
+
+    click(cx, window, WHERE_LOCAL_ID);
+    assert_eq!(chosen(cx, window, WHERE_ID), "This computer");
+    for id in [DESTINATION_INPUT_ID, DESTINATION_ERROR_ID, CONNECTION_ID] {
+        assert!(!drawn(cx, window, id), "{id} is drawn");
+    }
+    click(cx, window, CREATE_ID);
+    let id = open_id(cx, &root);
+    assert!(!id.is_local());
+    assert_eq!(
+        read_json(&home.join(WORKSPACES_FILE))["workspaces"][1]["runtime"],
+        json!({"kind": "local"})
+    );
+}
+
+#[gpui_kit::test]
+fn editing_an_ssh_workspace_keeps_its_runtime(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list_with_far(&home, far_runtime(), Value::Null);
+    let (window, root, _) = open_tall(cx, &home);
+    assert_eq!(
+        row_texts(cx, window, &far()),
+        ["build box", "dev@build.example", "Open"]
+    );
+
+    edit(cx, window, &far());
+
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit build box");
+    assert_eq!(label(cx, window, WHERE_ID), "Another machine, over SSH");
+    assert_ne!(
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.find(WHERE_ID).role()
+        })
+        .unwrap(),
+        Some(Role::RadioGroup),
+        "not a choice"
+    );
+    assert!(!drawn(cx, window, WHERE_LOCAL_ID) && !drawn(cx, window, WHERE_SSH_ID));
+    assert_eq!(
+        field(cx, window, DESTINATION_INPUT_ID).0,
+        "dev@build.example"
+    );
+    assert_eq!(field(cx, window, SSH_PORT_INPUT_ID).0, "2222");
+    assert_eq!(field(cx, window, HOME_INPUT_ID).0, "~/.smithagents");
+    assert_eq!(chosen(cx, window, CONNECTION_ID), HTTPS_CHOICE);
+    assert_eq!(field(cx, window, HTTPS_PORT_INPUT_ID).0, "7443");
+    assert_eq!(field(cx, window, LISTEN_INPUT_ID).0, "0.0.0.0");
+    assert_eq!(field(cx, window, ADDRESS_INPUT_ID).0, "build.example");
+
+    fill(cx, window, HTTPS_PORT_INPUT_ID, "8443");
+    click(cx, window, SAVE_ID);
+
+    let mut expected = far_runtime();
+    expected["https_port"] = json!(8443);
+    let json = read_json(&home.join(WORKSPACES_FILE));
+    assert_eq!(
+        json["workspaces"][2],
+        json!({"id": FAR, "name": "build box", "runtime": expected})
+    );
+    assert!(!drawn(cx, window, FORM_ID));
+    assert_eq!(open_id(cx, &root), WorkspaceId::local(), "nothing opened");
+
+    // The root takes no other kind of runtime for it, and checks the ports
+    // again.
+    let moved = root.update(cx, |root, cx| {
+        root.edit_workspace(&far(), "build box".into(), Runtime::Local, cx)
+    });
+    assert!(moved.is_err(), "{moved:?}");
+    let port_zero = Runtime::Ssh(SshRuntime {
+        https_port: 0,
+        ..SshRuntime::new(build_example())
+    });
+    let refused = root.update(cx, |root, cx| {
+        root.edit_workspace(&far(), "build box".into(), port_zero.clone(), cx)
+    });
+    assert_eq!(refused, Err(PORT_INVALID.to_owned()));
+    let created = cx
+        .update_window(window.into(), |_, window, cx| {
+            root.update(cx, |root, cx| {
+                root.create_workspace("again".into(), port_zero, window, cx)
+            })
+        })
+        .unwrap();
+    assert_eq!(created, Err(PORT_INVALID.to_owned()));
+    assert_eq!(read_json(&home.join(WORKSPACES_FILE)), json, "unchanged");
+
+    // Its Remove question says what stays on that machine.
+    ask_to_remove(cx, window, &far());
+    assert_eq!(
+        label(cx, window, REMOVE_DESCRIPTION_ID),
+        "The daemon and everything in ~/.smithagents on dev@build.example stay as they are."
+    );
+}
+
+/// A second Workspace on the same machine as `build box`, for the reopen
+/// test: a switch from one SSH Workspace to another.
+const NEAR: &str = "6b2c3d4e-5f60-4b7c-9d8e-0f1a2b3c4d5e";
+
+#[gpui_kit::test]
+fn reopening_a_stopped_workspace_drops_its_old_link_first(cx: &mut TestAppContext) {
+    // Two Workspaces on the fake remote, over fake-ssh and the SSH
+    // port-forward (the daemon opens no network port), with the links the
+    // app builds for them; `build box` is opened at launch.
+    allow_link_threads(cx);
+    let fake = FakeRemote::new();
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let mut runtime = far_runtime();
+    runtime["port"] = Value::Null;
+    runtime["data_path"] = json!("port_forward");
+    runtime["https_address"] = Value::Null;
+    write_list_with_far(&home, runtime.clone(), json!(FAR));
+    let mut list = read_json(&home.join(WORKSPACES_FILE));
+    list["workspaces"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": NEAR, "name": "near box", "runtime": runtime}));
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+    let near = WorkspaceId::parse(NEAR).unwrap();
+    let app = AppConfig {
+        app_home: home.clone(),
+        daemon_bin: home.join("bin").join("smithagentsd"),
+        version: smithagents_core::VERSION.to_owned(),
+        ssh_program: fake.ssh().program().to_owned(),
+    };
+    type Remotes = Asked<std::sync::Weak<dyn Remote>>;
+    fn alive(remotes: &Remotes) -> usize {
+        remotes
+            .borrow()
+            .iter()
+            .filter(|remote| remote.upgrade().is_some())
+            .count()
+    }
+    // Every remote a link was built with: one alive is one link. As each
+    // SSH shell is asked for: how many links were still alive, and whether
+    // the first link's relay port (once known) was free.
+    let remotes: Remotes = Rc::default();
+    let at_each_build: Asked<(usize, Option<bool>)> = Rc::default();
+    let first_relay: Rc<Cell<Option<u16>>> = Rc::default();
+    let (built, seen, relay_port) = (remotes.clone(), at_each_build.clone(), first_relay.clone());
+    let (mut offline, _) = offline_shells(&home, |_| vec![]);
+    let shells: ShellFactory = Box::new(
+        move |workspace: &Workspace, folder: &Path| match &workspace.runtime {
+            Runtime::Local => offline(workspace, folder),
+            Runtime::Ssh(_) => {
+                let free = relay_port
+                    .get()
+                    .map(|port| std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
+                seen.borrow_mut().push((alive(&built), free));
+                let mut options = shell_options(&app, workspace, folder);
+                let link = options.link.as_ref().expect("a link");
+                let DaemonPlace::Remote { remote, .. } = &link.daemon else {
+                    panic!("not a remote link: {:?}", link.daemon);
+                };
+                built.borrow_mut().push(Arc::downgrade(remote));
+                options.system_appearance = Some(FakeAppearance::new(Appearance::Dark));
+                options
+            }
+        },
+    );
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+    );
+    frame(cx, window);
+    assert_eq!(open_id(cx, &root), far());
+    let until =
+        |cx: &mut TestAppContext, what: &str, done: &dyn Fn(&mut TestAppContext) -> bool| {
+            let deadline = Instant::now() + READY_PATIENCE;
+            while !done(cx) {
+                assert!(Instant::now() < deadline, "timed out waiting for {what}");
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+    // Connected through the relay, then the daemon and its program go: the
+    // link stops, and its relay keeps its port while the Workspace is open.
+    let first = shell_state(cx, &root);
+    until(cx, "connected", &|cx| {
+        first.read_with(cx, |state, _| {
+            state.link().expect("a link").connection_info().is_some()
+        })
+    });
+    let (relay, token) = first.read_with(cx, |state, _| {
+        state.link().unwrap().connection_info().unwrap()
+    });
+    first_relay.set(Some(relay));
+    fake.remove_daemon();
+    common::stop_daemon(&fake.daemon_home());
+    until(cx, "the link to stop", &|cx| {
+        first.read_with(cx, |state, _| {
+            matches!(
+                state.link().unwrap().last_failure(),
+                Some(LinkFailure::Stopped { .. })
+            )
+        })
+    });
+    assert!(
+        std::net::TcpListener::bind(("127.0.0.1", relay)).is_err(),
+        "the relay keeps its port while the Workspace is open"
+    );
+    assert_eq!(alive(&remotes), 1);
+
+    // Away to the other Workspace on that machine: the old shell's link, its
+    // relay and its thread went before the next shell was asked for.
+    open_workspace(cx, window, &root, &near);
+    assert_eq!(open_id(cx, &root), near);
+    assert_eq!(
+        at_each_build.borrow()[1],
+        (0, Some(true)),
+        "the first link and its relay's port were gone before the next shell"
+    );
+    assert_eq!(alive(&remotes), 1, "one link exists");
+
+    // Opened again: the same, and only its new link is alive.
+    open_workspace(cx, window, &root, &far());
+    assert_eq!(
+        *at_each_build.borrow(),
+        [(0, None), (0, Some(true)), (0, Some(true))]
+    );
+    assert_eq!(remotes.borrow().len(), 3, "a new link was built");
+    assert_eq!(alive(&remotes), 1, "one link exists");
+    assert!(remotes.borrow()[2].upgrade().is_some(), "it is the new one");
+    assert!(!shell_state(cx, &root).read_with(cx, |state, _| state.link().unwrap().is_finished()));
+
+    // Nothing the app wrote holds the daemon's token.
+    for (path, bytes) in every_file_with_its_bytes(&home) {
+        if let Some(bytes) = bytes {
+            assert!(
+                !String::from_utf8_lossy(&bytes).contains(token.expose()),
+                "the token in {}",
+                path.display()
+            );
+        }
+    }
+    let list = fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap();
+    assert!(!list.contains(token.expose()));
 }

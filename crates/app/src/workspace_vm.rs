@@ -1,22 +1,28 @@
 //! What the start page shows for the list of Workspaces
 //! ([`crate::views::workspaces`]): its rows and each row's menu
 //! ([`row_menu`]), the texts of its New and Edit forms and of the question
-//! before a remove, and how a name is checked ([`validate_name`]) and shown
-//! ([`shown_name`]). Also the Workspace card at the top of the left pane
+//! before a remove, how a name is checked ([`validate_name`]) and shown
+//! ([`shown_name`]), and how the fields of a Workspace on another machine
+//! are checked ([`validate_destination`], [`validate_port`],
+//! [`validate_remote_home`], [`validate_listen`], [`validate_address`]). Also the Workspace card at the top of the left pane
 //! ([`card_vm`]) and its menu ([`card_choices`]), and the sentence of each
 //! failure on the way to a daemon on another machine
 //! ([`remote_failure_text`]). Pure: no GPUI.
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
-use smithagents_client::remote::RemoteError;
+use smithagents_client::remote::{
+    parse_address, Destination, InvalidRemote, RemoteError, RemoteHome,
+};
 
 use crate::link::LinkFailure;
 use crate::model::Connection;
 use crate::view_models::{agent_initial, connection_banner, BannerSeverity, BannerVm, DotStyle};
-use crate::workspaces::{Entry, Runtime, Workspace, WorkspaceId, WorkspaceList, MAX_NAME_CHARS};
+use crate::workspaces::{
+    Entry, Runtime, SshRuntime, Workspace, WorkspaceId, WorkspaceList, MAX_NAME_CHARS,
+};
 
 /// The page's heading.
 pub const PAGE_TITLE: &str = "Workspaces";
@@ -36,8 +42,42 @@ pub const NEWER_KIND_TEXT: &str = "Needs a newer SmithAgents";
 pub const NEW_WORKSPACE_LABEL: &str = "New Workspace";
 /// The form's name field.
 pub const NAME_LABEL: &str = "Name";
-/// The form's line that says where the Workspace runs ([`THIS_COMPUTER`]).
+/// The New form's choice of where the Workspace runs ([`THIS_COMPUTER`] or
+/// [`ANOTHER_MACHINE`]); the Edit form's line that says it.
 pub const WHERE_LABEL: &str = "Where it runs";
+/// Where it runs: on another machine, reached with `ssh`.
+pub const ANOTHER_MACHINE: &str = "Another machine, over SSH";
+/// The SSH destination field, its placeholder and the text under it.
+pub const DESTINATION_LABEL: &str = "SSH destination";
+pub const DESTINATION_PLACEHOLDER: &str = "user@host";
+pub const DESTINATION_HELP: &str = "What you would type after \"ssh\": user@host, or a Host from \
+     your SSH config. SmithAgents uses your SSH keys and agent. It never asks for a password and \
+     stores none.";
+/// The SSH port field; blank: SSH decides.
+pub const SSH_PORT_LABEL: &str = "SSH port";
+/// The field of the daemon's home on that machine, and the text under it.
+pub const HOME_LABEL: &str = "Folder on that machine";
+pub const HOME_HELP: &str = "SmithAgents keeps the daemon, its database and agent worktrees here.";
+/// The choice of how the app reaches the daemon, its two choices and the
+/// text under each.
+pub const CONNECTION_LABEL: &str = "Connection";
+pub const HTTPS_CHOICE: &str = "HTTPS, with an SSH port-forward when the port cannot be reached";
+pub const HTTPS_HELP: &str =
+    "The daemon listens on this port of that machine. It answers nothing without this \
+     Workspace's token.";
+pub const FORWARD_CHOICE: &str = "Always an SSH port-forward";
+pub const FORWARD_HELP: &str =
+    "The daemon opens no network port. It depends on the SSH connection staying up.";
+/// The HTTPS port field, with the HTTPS choice.
+pub const HTTPS_PORT_LABEL: &str = "HTTPS port";
+/// Over the two fields that only the HTTPS choice has after the port.
+pub const ADVANCED_LABEL: &str = "Advanced";
+/// The address the daemon's HTTPS listener binds there.
+pub const LISTEN_LABEL: &str = "Listen address";
+/// Where this computer connects for HTTPS, and its placeholder (blank: the
+/// host `ssh` reaches).
+pub const ADDRESS_LABEL: &str = "Address this computer connects to";
+pub const ADDRESS_PLACEHOLDER: &str = "the SSH host";
 /// The form's primary button.
 pub const CREATE_LABEL: &str = "Create Workspace";
 /// The form's button that closes it.
@@ -46,6 +86,28 @@ pub const CANCEL_LABEL: &str = "Cancel";
 pub const NAME_REQUIRED: &str = "Enter a name";
 /// Under the name field: the name is longer than [`MAX_NAME_CHARS`].
 pub const NAME_TOO_LONG: &str = "A name has at most 60 characters.";
+/// Under the SSH destination field: it is blank.
+pub const DESTINATION_REQUIRED: &str = "Enter an SSH destination";
+/// Under the SSH destination field: a character it may not have (a space,
+/// a leading `-`), or an empty user or host around its `@`.
+pub const DESTINATION_INVALID: &str =
+    "An SSH destination is user@host or a host name, without spaces.";
+/// Under the SSH destination field: more than 255 characters.
+pub const DESTINATION_TOO_LONG: &str = "An SSH destination has at most 255 characters.";
+/// Under a port field.
+pub const PORT_INVALID: &str = "Enter a port from 1 to 65535";
+/// Under the folder field: neither absolute nor under `~/`.
+pub const HOME_INVALID: &str = "Enter an absolute path, or one that starts with ~/";
+/// Under the folder field: a character that cannot reach that machine's
+/// shell as itself.
+pub const HOME_CHARACTERS_INVALID: &str =
+    "Enter a path without a single quote, a backslash, an exclamation mark or a line break.";
+/// Under the folder field: more than 1024 characters.
+pub const HOME_TOO_LONG: &str = "Enter a path of at most 1024 characters.";
+/// Under the listen address field.
+pub const LISTEN_INVALID: &str = "Enter an IP address, such as 0.0.0.0.";
+/// Under the field of the address this computer connects to.
+pub const ADDRESS_INVALID: &str = "Enter a host name or an IP address.";
 
 /// A row menu's item that opens the Edit form.
 pub const EDIT_LABEL: &str = "Edit…";
@@ -68,6 +130,16 @@ pub fn edit_title(name: &str) -> String {
 /// The question before a remove, `name` being the Workspace's as shown.
 pub fn remove_title(name: &str) -> String {
     format!("Remove {name} from this app?")
+}
+
+/// The question's text for a Workspace on another machine: nothing there is
+/// touched. One function, so a later part can add its sentence after it.
+pub fn remove_ssh_text(ssh: &SshRuntime) -> String {
+    format!(
+        "The daemon and everything in {} on {} stay as they are.",
+        ssh.home.as_str(),
+        ssh.destination.as_str()
+    )
 }
 
 /// The question's text for a Workspace on this computer: its folder stays,
@@ -126,6 +198,54 @@ fn one_line(text: &str) -> String {
         .join(" ")
 }
 
+/// The SSH destination, trimmed, or the sentence under its field:
+/// [`Destination::parse`] is the one rule.
+pub fn validate_destination(input: &str) -> Result<Destination, &'static str> {
+    Destination::parse(input.trim()).map_err(|refusal| match refusal {
+        InvalidRemote::Empty => DESTINATION_REQUIRED,
+        InvalidRemote::TooLong => DESTINATION_TOO_LONG,
+        InvalidRemote::Characters | InvalidRemote::NotAbsolute => DESTINATION_INVALID,
+    })
+}
+
+/// A port from 1 to 65535, trimmed. Blank is None when `optional`, else PORT_INVALID.
+pub fn validate_port(input: &str, optional: bool) -> Result<Option<u16>, &'static str> {
+    let input = input.trim();
+    if input.is_empty() && optional {
+        return Ok(None);
+    }
+    match input.parse::<u16>() {
+        Ok(port) if port != 0 => Ok(Some(port)),
+        _ => Err(PORT_INVALID),
+    }
+}
+
+/// The daemon's home on that machine, trimmed, or the sentence under its
+/// field: [`RemoteHome::parse`] is the one rule, and each of its refusals
+/// has its sentence.
+pub fn validate_remote_home(input: &str) -> Result<RemoteHome, &'static str> {
+    RemoteHome::parse(input.trim()).map_err(|refusal| match refusal {
+        InvalidRemote::Empty | InvalidRemote::NotAbsolute => HOME_INVALID,
+        InvalidRemote::Characters => HOME_CHARACTERS_INVALID,
+        InvalidRemote::TooLong => HOME_TOO_LONG,
+    })
+}
+
+/// The address the HTTPS listener binds there, trimmed: an IP address.
+pub fn validate_listen(input: &str) -> Result<IpAddr, &'static str> {
+    input.trim().parse().map_err(|_| LISTEN_INVALID)
+}
+
+/// Where this computer connects for HTTPS, trimmed: blank is None (the host
+/// `ssh` reaches); else [`parse_address`] is the one rule.
+pub fn validate_address(input: &str) -> Result<Option<String>, &'static str> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Ok(None);
+    }
+    parse_address(input).map(Some).map_err(|_| ADDRESS_INVALID)
+}
+
 /// Under the form's buttons: the list, with the new Workspace in it, could
 /// not be saved, so nothing was created.
 pub fn save_failed_text(error: &io::Error) -> String {
@@ -142,10 +262,12 @@ pub fn back_label(name: &str) -> String {
     format!("Back to {name}")
 }
 
-/// The line under a Workspace's name that says where it runs.
-pub fn runtime_line(runtime: &Runtime) -> &'static str {
+/// The line under a Workspace's name that says where it runs: "This
+/// computer", or the destination.
+pub fn runtime_line(runtime: &Runtime) -> String {
     match runtime {
-        Runtime::Local => THIS_COMPUTER,
+        Runtime::Local => THIS_COMPUTER.to_owned(),
+        Runtime::Ssh(ssh) => ssh.destination.as_str().to_owned(),
     }
 }
 
@@ -220,7 +342,7 @@ pub fn workspace_rows(list: &WorkspaceList, open: &WorkspaceId) -> Vec<Workspace
                         id,
                         name,
                         edit_name,
-                        line: runtime_line(&workspace.runtime).to_owned(),
+                        line: runtime_line(&workspace.runtime),
                         runtime: Some(workspace.runtime.clone()),
                         is_open,
                         open_label: Some(if is_open {
@@ -322,7 +444,7 @@ pub fn card_vm(
 /// [`card_vm`] for a status already known ([`card_status_of`]).
 pub fn card_vm_with(workspace: &Workspace, status: CardStatus) -> CardVm {
     let name = shown_name_or_id(&workspace.name, &workspace.id);
-    let line = runtime_line(&workspace.runtime).to_owned();
+    let line = runtime_line(&workspace.runtime);
     let state = match status {
         CardStatus::Connected => "connected",
         CardStatus::Connecting => "connecting",
