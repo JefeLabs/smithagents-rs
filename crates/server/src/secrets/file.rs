@@ -17,7 +17,7 @@ use std::time::SystemTime;
 
 use smithagents_core::secrets::{FileState, FileStatus};
 use smithagents_plugin_protocol::PluginId;
-use toml_edit::{DocumentMut, InlineTable, Item, RawString, Table, Value};
+use toml_edit::{DocumentMut, InlineTable, Item, Key, KeyMut, RawString, Table, TableLike, Value};
 
 use super::pointer::{is_reference, is_variable_name, Pointer};
 use crate::paths::write_private_file;
@@ -31,6 +31,13 @@ const CANNOT_BE_READ: &str = "it cannot be read";
 
 /// The most links a write follows to the file it replaces.
 const MAX_LINKS: usize = 40;
+
+/// The largest file read: a link to something large is not read whole.
+const MAX_BYTES: u64 = 1024 * 1024;
+
+/// A table's or a key's name is shown in a sentence up to this many
+/// characters.
+const MAX_SHOWN: usize = 64;
 
 /// The file's pointers by `(table, key)`.
 pub(crate) type Entries = BTreeMap<(String, String), Pointer>;
@@ -134,7 +141,16 @@ enum Opened {
 
 impl Opened {
     fn open(path: &Path) -> Opened {
-        match File::open(path) {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        // Opening a FIFO waits for a writer; without waiting it opens, and is
+        // then refused as no file. On a file the flag does nothing.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(
+            &mut options,
+            rustix::fs::OFlags::NONBLOCK.bits().cast_signed(),
+        );
+        match options.open(path) {
             Ok(file) => match file.metadata() {
                 Ok(meta) => Opened::File(file, meta),
                 Err(_) => Opened::Unopened,
@@ -165,9 +181,11 @@ impl Opened {
         }
     }
 
-    /// The text, `None` when there is no file, or the REASON it cannot be used.
+    /// The text, `None` when there is no file, or the REASON it cannot be used:
+    /// not a file (a directory, a FIFO), writable by group or others, larger
+    /// than 1 MiB, or not UTF-8.
     fn text(self) -> Result<Option<String>, String> {
-        let (mut file, meta) = match self {
+        let (file, meta) = match self {
             Opened::Missing => return Ok(None),
             Opened::Unopened => return Err(CANNOT_BE_READ.into()),
             Opened::File(file, meta) => (file, meta),
@@ -182,9 +200,18 @@ impl Opened {
                 return Err(OTHERS_CAN_WRITE.into());
             }
         }
+        // The length on the handle is checked, and the read bounded too, in
+        // case the length was not the whole story.
+        if meta.len() > MAX_BYTES {
+            return Err(CANNOT_BE_READ.into());
+        }
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)
+        file.take(MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
             .map_err(|_| CANNOT_BE_READ.to_string())?;
+        if bytes.len() as u64 > MAX_BYTES {
+            return Err(CANNOT_BE_READ.into());
+        }
         String::from_utf8(bytes)
             .map(Some)
             .map_err(|e| not_toml(e.as_bytes(), Some(e.utf8_error().valid_up_to())))
@@ -313,18 +340,53 @@ fn not_toml(text: &[u8], at: Option<usize>) -> String {
     }
 }
 
-/// A table's or a key's name as a sentence shows it: control characters
-/// escaped, so a name cannot break a line of the log.
+/// A table's or a key's name as a sentence shows it: its first 64
+/// characters (then `…` when it is longer), and every control or format
+/// character and line or paragraph separator escaped (`\u{202e}`), so a
+/// sentence stays one short line.
 fn shown(name: &str) -> String {
-    let mut shown = String::with_capacity(name.len());
-    for c in name.chars() {
-        if c.is_control() {
-            shown.extend(c.escape_default());
+    let mut shown = String::new();
+    for (count, c) in name.chars().enumerate() {
+        if count == MAX_SHOWN {
+            shown.push('…');
+            break;
+        }
+        if c.is_control() || is_format(c) || matches!(c, '\u{2028}' | '\u{2029}') {
+            shown.extend(c.escape_unicode());
         } else {
             shown.push(c);
         }
     }
     shown
+}
+
+/// Unicode's format characters (category Cf): bidi controls, zero-width
+/// characters and the like, which change how the text around them shows.
+fn is_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{600}'..='\u{605}'
+            | '\u{61c}'
+            | '\u{6dd}'
+            | '\u{70f}'
+            | '\u{890}'..='\u{891}'
+            | '\u{8e2}'
+            | '\u{180e}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{110bd}'
+            | '\u{110cd}'
+            | '\u{13430}'..='\u{1343f}'
+            | '\u{1bca0}'..='\u{1bca3}'
+            | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0001}'
+            | '\u{e0020}'..='\u{e007f}'
+    )
 }
 
 /// One change to the file.
@@ -353,19 +415,31 @@ pub(crate) enum WriteError {
 /// link. False when there was nothing to change (removing what is not there).
 ///
 /// Everything outside the edited entry is kept as it was written: comments,
-/// blank lines, the order of keys and every other entry. A changed entry
-/// keeps its place and its comments; a new table goes at the end, after the
-/// comments that end the file; the comments above a removed table stay. A
-/// file that did not exist starts with [`HEADER`] and a blank line.
+/// blank lines, the order of keys, every other entry, and CRLF line ends
+/// when the file uses them throughout.
+/// - A changed entry keeps its place, the comment lines above it and the
+///   comment after it.
+/// - A removed entry takes its lines and the comment lines directly above it
+///   (no blank line between); everything above its last blank line stays,
+///   before what now follows. A table removed with its last entry leaves all
+///   the text above its header.
+/// - A new entry goes after the last one of its table; a new table goes at
+///   the end, after the comments that end the file.
+/// - A file without a final newline gains one when its last line is an entry.
+/// - A file that did not exist starts with [`HEADER`] and a blank line.
+///
+/// Callers serialize writes: the temporary file beside the target has a
+/// fixed name, so two writes at once could lose an edit or show a partial
+/// file. The service holds one lock around every write.
 pub(crate) fn write_entry(path: &Path, edit: Edit<'_>) -> Result<bool, WriteError> {
     let refused = |reason: String| WriteError::Unusable(unusable(&reason));
-    let mut doc = match Opened::open(path).text().map_err(refused)? {
-        Some(text) => document(&text).map_err(refused)?.0,
+    let (mut doc, crlf) = match Opened::open(path).text().map_err(refused)? {
+        Some(text) => (document(&text).map_err(refused)?.0, uses_crlf(&text)),
         None if matches!(edit, Edit::Remove { .. }) => return Ok(false),
         None => {
             let mut doc = DocumentMut::new();
             doc.set_trailing(format!("{HEADER}\n\n"));
-            doc
+            (doc, false)
         }
     };
     match edit {
@@ -380,7 +454,10 @@ pub(crate) fn write_entry(path: &Path, edit: Edit<'_>) -> Result<bool, WriteErro
             }
         }
     }
-    let text = doc.to_string();
+    let mut text = doc.to_string();
+    if crlf {
+        text = with_crlf(&text);
+    }
     // The daemon never writes a file it could not use (a table that is no
     // plugin id, a pointer against the rules): its callers check first.
     if parse(&text).is_err() {
@@ -394,41 +471,189 @@ pub(crate) fn write_entry(path: &Path, edit: Edit<'_>) -> Result<bool, WriteErro
     Ok(true)
 }
 
+/// Whether every line of `text` ends with CRLF.
+fn uses_crlf(text: &str) -> bool {
+    let ends = text.matches('\n').count();
+    ends > 0 && ends == text.matches("\r\n").count()
+}
+
+/// `text` with every line end CRLF: the document writes `\n` after each
+/// header and entry it writes.
+fn with_crlf(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + text.len() / 16);
+    let mut previous = None;
+    for c in text.chars() {
+        if c == '\n' && previous != Some('\r') {
+            out.push('\r');
+        }
+        out.push(c);
+        previous = Some(c);
+    }
+    out
+}
+
 /// Points `table.key` at `pointer`.
 fn set(doc: &mut DocumentMut, table: &str, key: &str, pointer: &Pointer) {
     let mut value = inline(pointer);
-    if let Some(keys) = doc.get_mut(table).and_then(Item::as_table_like_mut) {
-        match keys.get_mut(key) {
-            Some(old) => {
-                // In place: the key keeps its place and the comment above
-                // it, the value the comment after it.
-                if let Some(decor) = old.as_value().map(|old| old.decor().clone()) {
-                    *value.decor_mut() = decor;
-                }
-                *old = Item::Value(value);
-            }
-            None => {
-                keys.insert(key, Item::Value(value));
-            }
-        }
-        return;
+    let Some(item) = doc.get_mut(table) else {
+        return add_table(doc, table, key, value);
+    };
+    if let Item::Value(Value::InlineTable(fields)) = item {
+        return set_inline(fields, key, value);
     }
+    let Some(keys) = item.as_table_like_mut() else {
+        return;
+    };
+    match keys.get_mut(key) {
+        Some(Item::Value(old)) => {
+            // In place: the key keeps its place and the comment lines above
+            // it, the value the comment after it.
+            *value.decor_mut() = old.decor().clone();
+            *old = value;
+        }
+        Some(_) => replace_lines(doc, table, key, value),
+        None => {
+            keys.insert(key, Item::Value(value));
+            give_header(doc, table);
+        }
+    }
+}
+
+/// Adds `[table]` with `key` at the end of the file, after the comments that
+/// end it.
+fn add_table(doc: &mut DocumentMut, table: &str, key: &str, value: Value) {
     let mut keys = Table::new();
     keys.insert(key, Item::Value(value));
-    // The comments that end the file stay above the new table.
     let trailing = doc.trailing().as_str().unwrap_or_default();
     if !trailing.trim().is_empty() {
         let mut prefix = trailing.to_string();
         if !prefix.ends_with('\n') {
             prefix.push('\n');
         }
-        if !prefix.ends_with("\n\n") {
+        if !ends_with_blank_line(&prefix) {
             prefix.push('\n');
         }
         keys.decor_mut().set_prefix(prefix);
         doc.set_trailing("");
     }
     doc.insert(table, Item::Table(keys));
+}
+
+/// Whether `text`, which ends with a newline, ends with a blank line.
+fn ends_with_blank_line(text: &str) -> bool {
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    let body = body.strip_suffix('\r').unwrap_or(body);
+    body.is_empty() || body.ends_with('\n')
+}
+
+/// Sets `key` in a plugin's table written inline (`github = { ... }`); the
+/// space before its `}` stays before it.
+fn set_inline(fields: &mut InlineTable, key: &str, mut value: Value) {
+    if let Some(old) = fields.get_mut(key) {
+        *value.decor_mut() = old.decor().clone();
+        *old = value;
+        return;
+    }
+    if let Some((_, last)) = fields.iter_mut().last() {
+        if let Some(closing) = last.decor().suffix().cloned() {
+            last.decor_mut().set_suffix("");
+            value.decor_mut().set_suffix(closing);
+        }
+    }
+    fields.insert(key, value);
+}
+
+/// Replaces an entry written over several lines (dotted keys, or a sub-table
+/// `[table.key]`) with one line, keeping the text around it.
+fn replace_lines(doc: &mut DocumentMut, table: &str, key: &str, value: Value) {
+    let before = doc.clone();
+    let Some(keys) = doc.get_mut(table).and_then(Item::as_table_like_mut) else {
+        return;
+    };
+    let old_lines = keys
+        .get(key)
+        .and_then(Item::as_table_like)
+        .map_or(0, |old| old.get_values().len());
+    keys.insert(key, Item::Value(value));
+    let was = places(&before);
+    let now = places(doc);
+    // The old entry's first line, which held the text above it.
+    let Some(at) = was.iter().position(|place| !now.contains(place)) else {
+        return;
+    };
+    let text = prefix(&before, &was[at]);
+    let (above, own, old_value) = match &was[at] {
+        // Dotted keys: the entry stays where it was, and so does all of
+        // the text above it; one line keeps the comment after it too.
+        Place::Line(body, path) => {
+            let old = line_value(&before, *body, path).filter(|_| old_lines == 1);
+            ("", text.as_str(), old)
+        }
+        // A sub-table: its own comment lines go with it.
+        _ => {
+            let (above, own) = split_attached(&text);
+            (above, own, None)
+        }
+    };
+    let Some(keys) = doc.get_mut(table).and_then(Item::as_table_like_mut) else {
+        return;
+    };
+    if let (Some(old), Some(new)) = (old_value, keys.get_mut(key).and_then(Item::as_value_mut)) {
+        *new.decor_mut() = old.decor().clone();
+    }
+    if let Some(mut line) = keys.key_mut(key) {
+        line.fmt();
+        line.leaf_decor_mut().set_prefix(own);
+    }
+    match (&was[at], doc.get_mut(table).and_then(Item::as_table_mut)) {
+        // A table written only through its sub-tables gets a header where
+        // this one's was, below the text that is not the entry's.
+        (Place::Header(position), Some(parent)) if parent.is_implicit() => {
+            parent.set_implicit(false);
+            parent.set_position(Some(*position));
+            parent.decor_mut().set_prefix(above);
+        }
+        _ => {
+            let next = following(&was, &now, at);
+            put_before(doc, &next, above);
+        }
+    }
+}
+
+/// A table written only through its sub-tables (`[github.token]`) that now
+/// has an entry of its own gets a header where its first sub-table's was,
+/// below the text that is not that sub-table's own.
+fn give_header(doc: &mut DocumentMut, table: &str) {
+    let Some(parent) = doc
+        .get_mut(table)
+        .and_then(Item::as_table_mut)
+        .filter(|parent| parent.is_implicit())
+    else {
+        return;
+    };
+    let mut subs = Vec::new();
+    headers(parent, &mut subs);
+    let Some(first) = subs.iter().map(|(position, _)| *position).min() else {
+        parent.set_implicit(false);
+        return;
+    };
+    let above = match table_at(parent, first) {
+        Some(sub) => {
+            let text = sub
+                .decor()
+                .prefix()
+                .and_then(RawString::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let (above, own) = split_attached(&text);
+            sub.decor_mut().set_prefix(own);
+            above.to_owned()
+        }
+        None => String::new(),
+    };
+    parent.set_implicit(false);
+    parent.set_position(Some(first));
+    parent.decor_mut().set_prefix(above);
 }
 
 /// A pointer as an inline table: `{ env = "NAME" }`, `{ command = [...] }` or
@@ -458,78 +683,262 @@ fn inline(pointer: &Pointer) -> Value {
 /// Removes `table.key`, and the table when it was its last key. False when
 /// there was no such entry.
 fn remove(doc: &mut DocumentMut, table: &str, key: &str) -> bool {
-    let Some(keys) = doc.get_mut(table).and_then(Item::as_table_like_mut) else {
+    let Some(keys) = doc.get(table).and_then(Item::as_table_like) else {
         return false;
     };
-    let Some(removed) = keys.remove(key) else {
+    if keys.get(key).is_none() {
         return false;
-    };
-    let emptied = keys.is_empty();
-    keep_comments(doc, &removed);
-    if emptied {
-        if let Some(removed) = doc.remove(table) {
-            keep_comments(doc, &removed);
-        }
     }
+    let emptied = keys.len() == 1;
+    let header = doc
+        .get(table)
+        .and_then(Item::as_table)
+        .filter(|table| !table.is_dotted() && !table.is_implicit())
+        .and_then(Table::position)
+        .filter(|_| emptied);
+    let before = doc.clone();
+    match doc.get_mut(table) {
+        Some(Item::Value(Value::InlineTable(fields))) if !emptied => remove_inline(fields, key),
+        Some(item) => {
+            if let Some(keys) = item.as_table_like_mut() {
+                keys.remove(key);
+            }
+        }
+        None => {}
+    }
+    if emptied {
+        doc.remove(table);
+    }
+    keep_text_around(&before, doc, header);
     true
 }
 
-/// Keeps the comments above a removed table's header: they go above the
-/// header that now follows, or to the end of the file.
-fn keep_comments(doc: &mut DocumentMut, removed: &Item) {
-    let Some(table) = removed
-        .as_table()
-        .filter(|table| !table.is_dotted() && !table.is_implicit())
-    else {
+/// Removes `key` from a plugin's table written inline; the space before its
+/// `}` stays before it.
+fn remove_inline(fields: &mut InlineTable, key: &str) {
+    let last = fields.iter().last().is_some_and(|(name, _)| name == key);
+    let Some(removed) = fields.remove(key) else {
         return;
     };
-    let (Some(position), Some(prefix)) = (
-        table.position(),
-        table.decor().prefix().and_then(RawString::as_str),
-    ) else {
-        return;
-    };
-    if !prefix.contains('#') {
-        return;
+    if let (true, Some(closing), Some((_, new_last))) =
+        (last, removed.decor().suffix(), fields.iter_mut().last())
+    {
+        new_last.decor_mut().set_suffix(closing.clone());
     }
-    let next =
-        next_position(doc.as_table(), position).and_then(|next| table_at(doc.as_table_mut(), next));
-    match next {
-        Some(next) => {
-            let own = next
-                .decor()
-                .prefix()
-                .and_then(RawString::as_str)
-                .unwrap_or_default();
-            // Its blank lines give way; its own comments stay, below.
-            let merged = if own.contains('#') {
-                format!("{prefix}{own}")
-            } else {
-                prefix.to_string()
-            };
-            next.decor_mut().set_prefix(merged);
+}
+
+/// After a removal, the text above each line that went and is not the
+/// line's own goes before the line that now follows it: all of it above a
+/// removed table's header (at `header`), what is above the last blank line
+/// above the removed entry's first line, nothing above the entry's other
+/// lines.
+fn keep_text_around(before: &DocumentMut, doc: &mut DocumentMut, header: Option<isize>) {
+    let was = places(before);
+    let now = places(doc);
+    let mut kept = Vec::new();
+    let mut entry_seen = false;
+    for (at, place) in was.iter().enumerate() {
+        if now.contains(place) {
+            continue;
         }
-        None => {
-            let trailing = doc.trailing().as_str().unwrap_or_default();
-            let trailing = format!("{prefix}{trailing}");
-            doc.set_trailing(trailing);
+        let text = prefix(before, place);
+        let text = match place {
+            Place::Header(position) if Some(*position) == header => text,
+            _ if entry_seen => continue,
+            _ => {
+                entry_seen = true;
+                split_attached(&text).0.to_owned()
+            }
+        };
+        kept.push((following(&was, &now, at), text));
+    }
+    // Last first: text that comes earlier in the file ends up first.
+    for (next, text) in kept.into_iter().rev() {
+        put_before(doc, &next, &text);
+    }
+}
+
+/// Splits the text above a line where its last blank line ends: before is
+/// what stays where it was written, after is the comment lines directly
+/// above the line, its own.
+fn split_attached(text: &str) -> (&str, &str) {
+    let mut end = 0;
+    let mut start = 0;
+    for (at, _) in text.match_indices('\n') {
+        if text[start..at].trim().is_empty() {
+            end = at + 1;
+        }
+        start = at + 1;
+    }
+    text.split_at(end)
+}
+
+/// Where a line of the file starts; the text above it (comments and blank
+/// lines since the line before) belongs to it in the document.
+#[derive(Debug, Clone, PartialEq)]
+enum Place {
+    /// An entry's line in a body: the root's (`None`) or that of the header
+    /// at a position, by its key path from there.
+    Line(Option<isize>, Vec<String>),
+    /// A table's header, by its position.
+    Header(isize),
+    /// The end of the file: the text after the last line.
+    End,
+}
+
+/// Every place a line starts, in the order the file is written, then the end.
+fn places(doc: &DocumentMut) -> Vec<Place> {
+    let mut found = Vec::new();
+    headers(doc.as_table(), &mut found);
+    found.sort_by_key(|(position, _)| *position);
+    let mut places: Vec<Place> = lines(doc.as_table())
+        .into_iter()
+        .map(|path| Place::Line(None, path))
+        .collect();
+    for (position, table) in found {
+        places.push(Place::Header(position));
+        places.extend(
+            lines(table)
+                .into_iter()
+                .map(|path| Place::Line(Some(position), path)),
+        );
+    }
+    places.push(Place::End);
+    places
+}
+
+/// The tables written with a header under `table`, at any depth, with their
+/// positions.
+fn headers<'a>(table: &'a Table, found: &mut Vec<(isize, &'a Table)>) {
+    for (_, item) in table.iter() {
+        if let Some(sub) = item.as_table() {
+            if let Some(position) = sub
+                .position()
+                .filter(|_| !sub.is_dotted() && !sub.is_implicit())
+            {
+                found.push((position, sub));
+            }
+            headers(sub, found);
         }
     }
 }
 
-/// The position of the first header after `after` among `table`'s tables, at
-/// any depth.
-fn next_position(table: &Table, after: isize) -> Option<isize> {
+/// The key paths of the entries' lines in a body, in the order they are
+/// written (dotted keys included, sub-tables not).
+fn lines(body: &Table) -> Vec<Vec<String>> {
+    body.get_values()
+        .into_iter()
+        .map(|(path, _)| path.into_iter().map(|key| key.get().to_owned()).collect())
+        .collect()
+}
+
+/// The first place after `was[at]` that is still there.
+fn following(was: &[Place], now: &[Place], at: usize) -> Place {
+    was[at + 1..]
+        .iter()
+        .find(|place| now.contains(place))
+        .cloned()
+        .unwrap_or(Place::End)
+}
+
+/// The text above `place`.
+fn prefix(doc: &DocumentMut, place: &Place) -> String {
+    let raw = match place {
+        Place::Line(body, path) => {
+            line_key(doc, *body, path).and_then(|key| key.leaf_decor().prefix())
+        }
+        Place::Header(position) => {
+            find_table(doc.as_table(), *position).and_then(|table| table.decor().prefix())
+        }
+        Place::End => Some(doc.trailing()),
+    };
+    raw.and_then(RawString::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Puts `text` above `place`, before the text already there.
+fn put_before(doc: &mut DocumentMut, place: &Place, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let merged = format!("{text}{}", prefix(doc, place));
+    match place {
+        Place::Line(body, path) => {
+            if let Some(mut key) = line_key_mut(doc, *body, path) {
+                key.leaf_decor_mut().set_prefix(merged);
+            }
+        }
+        Place::Header(position) => {
+            if let Some(table) = table_at(doc.as_table_mut(), *position) {
+                table.decor_mut().set_prefix(merged);
+            }
+        }
+        Place::End => doc.set_trailing(merged),
+    }
+}
+
+/// The table-like that holds a line's last key.
+fn line_parent<'a>(
+    doc: &'a DocumentMut,
+    body: Option<isize>,
+    path: &[String],
+) -> Option<&'a dyn TableLike> {
+    let body = match body {
+        None => Some(doc.as_table()),
+        Some(position) => find_table(doc.as_table(), position),
+    };
+    let mut keys: Option<&dyn TableLike> = body.map(|body| body as &dyn TableLike);
+    for name in &path[..path.len().saturating_sub(1)] {
+        keys = keys
+            .and_then(|keys| keys.get(name))
+            .and_then(Item::as_table_like);
+    }
+    keys
+}
+
+/// A line's last key, which holds the text above the line.
+fn line_key<'a>(doc: &'a DocumentMut, body: Option<isize>, path: &[String]) -> Option<&'a Key> {
+    line_parent(doc, body, path)?.key(path.last()?)
+}
+
+/// A line's last key, to change the text above the line.
+fn line_key_mut<'a>(
+    doc: &'a mut DocumentMut,
+    body: Option<isize>,
+    path: &[String],
+) -> Option<KeyMut<'a>> {
+    let (leaf, parents) = path.split_last()?;
+    let body = match body {
+        None => Some(doc.as_table_mut()),
+        Some(position) => table_at(doc.as_table_mut(), position),
+    };
+    let mut keys: Option<&mut dyn TableLike> = body.map(|body| body as &mut dyn TableLike);
+    for name in parents {
+        keys = keys
+            .and_then(|keys| keys.get_mut(name))
+            .and_then(Item::as_table_like_mut);
+    }
+    keys?.key_mut(leaf)
+}
+
+/// A line's value.
+fn line_value<'a>(doc: &'a DocumentMut, body: Option<isize>, path: &[String]) -> Option<&'a Value> {
+    line_parent(doc, body, path)?.get(path.last()?)?.as_value()
+}
+
+/// The table whose header is at `position`, at any depth.
+fn find_table(table: &Table, position: isize) -> Option<&Table> {
     table
         .iter()
         .filter_map(|(_, item)| item.as_table())
-        .flat_map(|sub| {
-            let own = sub
-                .position()
-                .filter(|&at| at > after && !sub.is_dotted() && !sub.is_implicit());
-            own.into_iter().chain(next_position(sub, after))
+        .find_map(|sub| {
+            if sub.position() == Some(position) && !sub.is_dotted() {
+                Some(sub)
+            } else {
+                find_table(sub, position)
+            }
         })
-        .min()
 }
 
 /// The table whose header is at `position`, at any depth.
@@ -690,7 +1099,7 @@ mod tests {
             ),
             (
                 "[\"a\\nb\"]\ntoken = { env = \"X\" }\n",
-                "[a\\nb] is not a plugin id",
+                "[a\\u{a}b] is not a plugin id",
             ),
             (
                 "lit-plug = \"literal-5ecret\"\n",
@@ -962,7 +1371,7 @@ mod tests {
         let after = fs::read_to_string(&path).unwrap();
         assert_eq!(
             after,
-            "# mine\n[github]   # the CLI\ntoken = { command = [\"gh\", \"auth\", \"token\"] }\n"
+            "# mine\n[github]   # the CLI\ntoken = { command = [\"gh\", \"auth\", \"token\"] }\n\n"
         );
 
         // Removing what is not there writes nothing.
@@ -976,26 +1385,30 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_removed_table_leaves_the_comments_above_it() {
+    fn a_removed_table_leaves_the_text_above_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("secrets.toml");
         write_private(
             &path,
             "# first\n[a-plug]\nkey = { env = \"A\" }\n\n# about b\n[b-plug]\nkey = { env = \"B\" }\n\n[c-plug]\nkey = { env = \"C\" }\n",
         );
+        // Only the header's line and the entry's go, as if deleted by hand.
         let remove = |table| Edit::Remove { table, key: "key" };
         assert!(write_entry(&path, remove("b-plug")).unwrap());
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
-            "# first\n[a-plug]\nkey = { env = \"A\" }\n\n# about b\n[c-plug]\nkey = { env = \"C\" }\n"
+            "# first\n[a-plug]\nkey = { env = \"A\" }\n\n# about b\n\n[c-plug]\nkey = { env = \"C\" }\n"
         );
         assert!(write_entry(&path, remove("c-plug")).unwrap());
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
-            "# first\n[a-plug]\nkey = { env = \"A\" }\n\n# about b\n"
+            "# first\n[a-plug]\nkey = { env = \"A\" }\n\n# about b\n\n"
         );
         assert!(write_entry(&path, remove("a-plug")).unwrap());
-        assert_eq!(fs::read_to_string(&path).unwrap(), "# first\n\n# about b\n");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "# first\n\n# about b\n\n"
+        );
 
         // A new table goes after the comments that end the file.
         let set = Edit::Set {
@@ -1217,5 +1630,368 @@ mod tests {
         assert!(printed.contains("gh.token must be"), "{printed}");
 
         assert_eq!(log.lines("5ecret"), Vec::<String>::new());
+    }
+
+    /// Writes `before`, applies `edit`, and checks every byte written.
+    #[cfg(unix)]
+    fn edits_to(before: &str, edit: Edit<'_>, after: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets.toml");
+        write_private(&path, before);
+        assert!(write_entry(&path, edit).unwrap(), "{before:?} {edit:?}");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            after,
+            "{before:?} {edit:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_is_refused_without_waiting_for_a_writer() {
+        use std::os::unix::fs::{symlink, FileTypeExt, OpenOptionsExt};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("secrets.toml");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let link = dir.path().join("linked.toml");
+        symlink(&fifo, &link).unwrap();
+
+        for path in [fifo.clone(), link] {
+            let (sent, answer) = std::sync::mpsc::channel();
+            let asked = path.clone();
+            std::thread::spawn(move || {
+                let mut file = SecretsFile::new(asked.clone());
+                file.refresh();
+                let gh = Pointer::Env("GH".into());
+                let set = Edit::Set {
+                    table: "gh",
+                    key: "token",
+                    pointer: &gh,
+                };
+                let written = format!("{:?}", write_entry(&asked, set));
+                let _ = sent.send((file.current().clone(), written));
+            });
+            let answer = answer.recv_timeout(Duration::from_secs(10));
+            if answer.is_err() {
+                // Let a blocked open go, so nothing is left waiting.
+                let _ = fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed())
+                    .open(&fifo);
+            }
+            let (read, written) = answer.expect("opening a FIFO waited for a writer");
+            assert_eq!(
+                read,
+                FileRead::Unusable("secrets.toml cannot be used: it cannot be read".into()),
+                "{path:?}"
+            );
+            assert_eq!(
+                written,
+                "Err(Unusable(\"secrets.toml cannot be used: it cannot be read\"))"
+            );
+        }
+        assert!(
+            fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo(),
+            "not written over"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_larger_than_1_mib_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets.toml");
+        let entry = "[gh]\ntoken = { env = \"A\" }\n";
+        // Exactly 1 MiB, a comment making up the size.
+        let text = format!("{entry}#{}\n", " ".repeat(1024 * 1024 - entry.len() - 2));
+        assert_eq!(text.len(), 1024 * 1024);
+        write_private(&path, &text);
+        let mut file = SecretsFile::new(path.clone());
+        file.refresh();
+        assert_eq!(entries(&file)[&k("gh", "token")], Pointer::Env("A".into()));
+
+        // One byte more, and a sparse file of 16 MiB.
+        for len in [1024 * 1024 + 1, 16 * 1024 * 1024] {
+            write_private(&path, entry);
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_len(len)
+                .unwrap();
+            assert!(file.refresh());
+            let sentence = "secrets.toml cannot be used: it cannot be read";
+            assert_eq!(
+                file.current(),
+                &FileRead::Unusable(sentence.into()),
+                "{len}"
+            );
+            let set = Edit::Set {
+                table: "gh",
+                key: "other",
+                pointer: &Pointer::Env("B".into()),
+            };
+            match write_entry(&path, set) {
+                Err(WriteError::Unusable(message)) => assert_eq!(message, sentence),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(fs::metadata(&path).unwrap().len(), len, "not written over");
+        }
+    }
+
+    #[test]
+    fn a_name_in_a_sentence_is_short_and_escaped() {
+        let long = "k".repeat(5000);
+        let err = parse(&format!("[lit-plug]\n\"{long}\" = \"literal-5ecret\"\n")).unwrap_err();
+        assert_eq!(
+            err,
+            format!(
+                "lit-plug.{}… must be {{ env = ... }}, {{ command = [...] }} or {{ provider = ..., reference = ... }}",
+                "k".repeat(64)
+            )
+        );
+        assert!(err.chars().count() < 200, "{}", err.len());
+        let exactly = "k".repeat(64);
+        let err = parse(&format!("[lit-plug]\n{exactly} = 1\n")).unwrap_err();
+        assert!(
+            err.starts_with(&format!("lit-plug.{exactly} must be")),
+            "{err}"
+        );
+
+        // Controls, format characters (a bidi override) and separators.
+        let err =
+            parse("[\"a\\u202Eb\\u2028c\\u2029d\\u0007é\"]\nt = { env = \"X\" }\n").unwrap_err();
+        assert_eq!(
+            err,
+            "[a\\u{202e}b\\u{2028}c\\u{2029}d\\u{7}é] is not a plugin id"
+        );
+        let err = parse("[lit-plug]\n\"zero\\u200Bwidth\\uFEFF\" = 1\n").unwrap_err();
+        assert!(
+            err.starts_with("lit-plug.zero\\u{200b}width\\u{feff} must be"),
+            "{err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removing_an_entry_keeps_the_text_that_is_not_its_own() {
+        for (before, table, key, after) in [
+            // The file's first line and a blank line, then a root entry
+            // with dotted keys.
+            (
+                format!("{HEADER}\n\nfake-vault.config = {{ env = \"FV\" }}\n\n[github]\ntoken = {{ env = \"GH\" }}\n"),
+                "fake-vault",
+                "config",
+                format!("{HEADER}\n\n\n[github]\ntoken = {{ env = \"GH\" }}\n"),
+            ),
+            // The same written inline.
+            (
+                format!("{HEADER}\n\nfake-vault = {{ config = {{ env = \"FV\" }} }}\n\n[github]\ntoken = {{ env = \"GH\" }}\n"),
+                "fake-vault",
+                "config",
+                format!("{HEADER}\n\n\n[github]\ntoken = {{ env = \"GH\" }}\n"),
+            ),
+            // A root entry, the file's only one.
+            (
+                format!("{HEADER}\n\nfake-vault.config = {{ env = \"FV\" }}\n"),
+                "fake-vault",
+                "config",
+                format!("{HEADER}\n\n"),
+            ),
+            // A paragraph, a blank line, the entry's own comment, then the
+            // first key of a table: only the entry's own comment goes.
+            (
+                "[github]\n# about these\n# secrets\n\n# the token's own\ntoken = { env = \"A\" }\nother = { env = \"B\" }\n".into(),
+                "github",
+                "token",
+                "[github]\n# about these\n# secrets\n\nother = { env = \"B\" }\n".into(),
+            ),
+            // The last key of a table, before another table.
+            (
+                "[github]\na = { env = \"A\" }\n# about b\n\nb = { env = \"B\" }\n[next]\nk = { env = \"K\" }\n".into(),
+                "github",
+                "b",
+                "[github]\na = { env = \"A\" }\n# about b\n\n[next]\nk = { env = \"K\" }\n".into(),
+            ),
+            // A table removed with its last entry: the text above its header
+            // and above the entry stay, in their order.
+            (
+                "# top\n\n[github]\n# para\n\n# own\ntoken = { env = \"A\" }\n\n[next]\nk = { env = \"K\" }\n".into(),
+                "github",
+                "token",
+                "# top\n\n# para\n\n\n[next]\nk = { env = \"K\" }\n".into(),
+            ),
+        ] {
+            edits_to(&before, Edit::Remove { table, key }, &after);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn every_layout_keeps_every_byte_outside_the_edited_entry() {
+        let x = Pointer::Env("X".into());
+        let set = |table, key| Edit::Set {
+            table,
+            key,
+            pointer: &x,
+        };
+        let remove = |table, key| Edit::Remove { table, key };
+
+        // Dotted keys in a table.
+        let dotted = "# head\n\n[gh]\n# t\ntoken.env = \"A\"  # a\nother.env = \"B\"\n\n[next]\nk = { env = \"K\" }\n";
+        edits_to(
+            dotted,
+            set("gh", "token"),
+            "# head\n\n[gh]\n# t\ntoken = { env = \"X\" }  # a\nother.env = \"B\"\n\n[next]\nk = { env = \"K\" }\n",
+        );
+        edits_to(
+            dotted,
+            remove("gh", "token"),
+            "# head\n\n[gh]\nother.env = \"B\"\n\n[next]\nk = { env = \"K\" }\n",
+        );
+        edits_to(
+            dotted,
+            set("gh", "new"),
+            "# head\n\n[gh]\n# t\ntoken.env = \"A\"  # a\nother.env = \"B\"\nnew = { env = \"X\" }\n\n[next]\nk = { env = \"K\" }\n",
+        );
+
+        // A plugin's table with dotted keys at the root.
+        let root_dotted = "# head\n\nfake-vault.config = { env = \"FV\" }\nfake-vault.other = { env = \"O\" }\n\n[gh]\nt = { env = \"A\" }\n";
+        edits_to(
+            root_dotted,
+            set("fake-vault", "new"),
+            "# head\n\nfake-vault.config = { env = \"FV\" }\nfake-vault.other = { env = \"O\" }\nfake-vault.new = { env = \"X\" }\n\n[gh]\nt = { env = \"A\" }\n",
+        );
+        edits_to(
+            root_dotted,
+            remove("fake-vault", "config"),
+            "# head\n\nfake-vault.other = { env = \"O\" }\n\n[gh]\nt = { env = \"A\" }\n",
+        );
+
+        // A plugin's table written inline at the root.
+        let inline = "# head\n\nfake-vault = { config = { env = \"FV\" }, other = { env = \"O\" } }  # both\n\n[gh]\nt = { env = \"A\" }\n";
+        edits_to(
+            inline,
+            set("fake-vault", "new"),
+            "# head\n\nfake-vault = { config = { env = \"FV\" }, other = { env = \"O\" }, new = { env = \"X\" } }  # both\n\n[gh]\nt = { env = \"A\" }\n",
+        );
+        edits_to(
+            inline,
+            set("fake-vault", "other"),
+            "# head\n\nfake-vault = { config = { env = \"FV\" }, other = { env = \"X\" } }  # both\n\n[gh]\nt = { env = \"A\" }\n",
+        );
+        edits_to(
+            inline,
+            remove("fake-vault", "other"),
+            "# head\n\nfake-vault = { config = { env = \"FV\" } }  # both\n\n[gh]\nt = { env = \"A\" }\n",
+        );
+        edits_to(
+            inline,
+            remove("fake-vault", "config"),
+            "# head\n\nfake-vault = { other = { env = \"O\" } }  # both\n\n[gh]\nt = { env = \"A\" }\n",
+        );
+
+        // Quoted keys and a quoted table name.
+        let quoted = "[\"gh\"]\n\"a b\" = { env = \"A\" }\n'lit' = { env = \"B\" }  # lit\n";
+        edits_to(
+            quoted,
+            set("gh", "lit"),
+            "[\"gh\"]\n\"a b\" = { env = \"A\" }\n'lit' = { env = \"X\" }  # lit\n",
+        );
+        edits_to(
+            quoted,
+            remove("gh", "a b"),
+            "[\"gh\"]\n'lit' = { env = \"B\" }  # lit\n",
+        );
+        edits_to(
+            quoted,
+            set("gh", "c d"),
+            "[\"gh\"]\n\"a b\" = { env = \"A\" }\n'lit' = { env = \"B\" }  # lit\n\"c d\" = { env = \"X\" }\n",
+        );
+
+        // CRLF throughout stays CRLF throughout.
+        let crlf = "# head\r\n\r\n[gh]\r\na = { env = \"A\" }  # c\r\nb = { env = \"B\" }\r\n\r\n[other]\r\nk = { env = \"K\" }\r\n";
+        edits_to(
+            crlf,
+            set("gh", "c"),
+            "# head\r\n\r\n[gh]\r\na = { env = \"A\" }  # c\r\nb = { env = \"B\" }\r\nc = { env = \"X\" }\r\n\r\n[other]\r\nk = { env = \"K\" }\r\n",
+        );
+        edits_to(
+            crlf,
+            remove("gh", "a"),
+            "# head\r\n\r\n[gh]\r\nb = { env = \"B\" }\r\n\r\n[other]\r\nk = { env = \"K\" }\r\n",
+        );
+        edits_to(
+            crlf,
+            set("new-plug", "k"),
+            "# head\r\n\r\n[gh]\r\na = { env = \"A\" }  # c\r\nb = { env = \"B\" }\r\n\r\n[other]\r\nk = { env = \"K\" }\r\n\r\n[new-plug]\r\nk = { env = \"X\" }\r\n",
+        );
+
+        // A file without a final newline gains one after its last entry;
+        // a comment that ends it is left as it is.
+        let unended = "[gh]\na = { env = \"A\" }\nb = { env = \"B\" }";
+        edits_to(
+            unended,
+            set("gh", "c"),
+            "[gh]\na = { env = \"A\" }\nb = { env = \"B\" }\nc = { env = \"X\" }\n",
+        );
+        edits_to(unended, remove("gh", "a"), "[gh]\nb = { env = \"B\" }\n");
+        edits_to(
+            "[gh]\na = { env = \"A\" }\n# end",
+            set("gh", "c"),
+            "[gh]\na = { env = \"A\" }\nc = { env = \"X\" }\n# end",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pointer_written_as_a_sub_table_keeps_its_comments_when_set() {
+        let y = Pointer::Env("Y".into());
+        // Under a table of its own: the entry's own comment goes with it;
+        // the blank line above it stays where it was written.
+        edits_to(
+            "[github]\nx = { env = \"X\" }\n\n# about token\n[github.token]\nenv = \"GH\"\n\n[other]\nk = { env = \"K\" }\n",
+            Edit::Set {
+                table: "github",
+                key: "token",
+                pointer: &y,
+            },
+            "[github]\nx = { env = \"X\" }\n# about token\ntoken = { env = \"Y\" }\n\n\n[other]\nk = { env = \"K\" }\n",
+        );
+        // A table written only through its sub-table gets a header where
+        // the sub-table's was, below the text that is not the entry's.
+        let only_sub = "# head\n\n# about token\n[github.token]\nenv = \"GH\"\n\n[other]\nk = { env = \"K\" }\n";
+        edits_to(
+            only_sub,
+            Edit::Set {
+                table: "github",
+                key: "token",
+                pointer: &y,
+            },
+            "# head\n\n[github]\n# about token\ntoken = { env = \"Y\" }\n\n[other]\nk = { env = \"K\" }\n",
+        );
+        edits_to(
+            only_sub,
+            Edit::Set {
+                table: "github",
+                key: "other",
+                pointer: &y,
+            },
+            "# head\n\n[github]\nother = { env = \"Y\" }\n# about token\n[github.token]\nenv = \"GH\"\n\n[other]\nk = { env = \"K\" }\n",
+        );
+        edits_to(
+            only_sub,
+            Edit::Remove {
+                table: "github",
+                key: "token",
+            },
+            "# head\n\n\n[other]\nk = { env = \"K\" }\n",
+        );
     }
 }

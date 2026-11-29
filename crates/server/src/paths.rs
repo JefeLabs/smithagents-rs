@@ -124,6 +124,12 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> io::Result<()> {
 /// over `path`, so a reader sees the old file or the new one, never a partial
 /// write. A write that fails leaves `path` as it was and removes the
 /// temporary file. `path` itself is replaced: a link there is not followed.
+///
+/// Callers serialize their writes to one `path`: the temporary file's name is
+/// fixed, so a second writer would remove the first one's temporary file,
+/// and an edit could be lost or a partial file shown. The lockfile has one
+/// writer, the daemon holding the instance lock; the secrets service holds
+/// one lock around every write of `secrets.toml`.
 pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut name = path
         .file_name()
