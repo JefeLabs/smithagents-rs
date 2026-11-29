@@ -51,10 +51,10 @@ Not in this plan: "Open agent" and "Open intent" on a linked record, and links f
 - The design's roles: `repository` is a repository's identity, `<host>/<owner>/<name>` in lower case with no scheme and no `.git` (the GitHub plugin's repository ids and parent refs are in that form: `github.com/octo/alpha`); `branch` a branch name; `reference` what people call the record (`#7`); `body` the long description.
 
 **Texts a person reads** (the design names the actions; the labels are this plan's)
-- Buttons, in this order, in a row under the fields and `Other fields`: `Create an intent from this`, `Start an agent from this branch`. Opening the record's address is the `URL` link the detail already draws: there is no button for it.
+- Buttons, in this order, in a row under the fields and `Other fields`: `Create an intent from this…`, `Start an agent from this branch`. Opening the record's address is the `URL` link the detail already draws: there is no button for it.
 - A failed create: a notification `Could not create the intent` with `intent_error_text` of the error, or `Could not create the agent` with `command_error_text`, each through `shown_text(.., MAX_SHOWN_MESSAGE_CHARS)`, bounded as a message is (a daemon's message can quote a record's id or branch; `command_error_text` and `view_models.rs` are unchanged); a command that is not answered in the shell's command timeout says `The daemon did not answer` (`view_models::DAEMON_SILENT_TEXT`).
 - An agent created: the status `Agent <name> created`, as "New agent" says it (`views/agents/new_agent.rs:116`).
-- What `Create an intent from this` asks before it sends anything (Task 4): the title `Create an intent from this ticket?`; the text `<ticket> was written by its author on <plugin>, not by you. Creating the intent starts polishing: a model reads the ticket's title and body, and the repository, to draft it. Nothing else starts: no agent runs until you start one.`, where `<ticket>` is `Ticket <reference>` (the record's `reference` field through `shown_text(.., MAX_SHOWN_LABEL_CHARS)`) or, when the record has none, `This ticket`, and `<plugin>` is the plugin's name as `tools_vm::plugin_name` shows it; the buttons `Cancel` (focused, and what Enter does) and `Create intent`.
+- What `Create an intent from this…` asks before it sends anything (Task 4): the title `Create an intent from this ticket?`; the text `<ticket> was written by its author on <plugin>, not by you. Creating the intent starts polishing: a model reads the ticket's title and body, and the repository, to draft it. Nothing else starts: no agent runs until you start one.`, where `<ticket>` is `Ticket <reference>` (the record's `reference` field through `shown_text(.., MAX_SHOWN_LABEL_CHARS)`) or, when the record has none, `This ticket`, and `<plugin>` is the plugin's name as `tools_vm::plugin_name` shows it; the buttons `Cancel` (focused, and what Enter does) and `Create intent`.
 - The daemon's refusals (code, status, message):
 
   | Code | Status | Message |
@@ -85,7 +85,7 @@ Not in this plan: "Open agent" and "Open intent" on a linked record, and links f
 4. **A branch that is not here.** A record whose repository is not a source repository of this Workspace, or whose branch is not local, offers no agent, and the daemon fetches nothing and refuses a start from it (Task 5, `an_agent_starts_on_a_new_branch_cut_from_a_local_one`; Task 6, `a_branch_record_offers_an_agent_only_where_the_branch_is_local`).
 5. **A stranger's ticket.** The seed is cut to its limit on a character boundary, the record's text is read by the daemon from what the plugin stored, and the intent goes through polish and the user's review: nothing starts an agent (Task 3, `a_long_ticket_is_cut_on_a_character_boundary`). The polish passes read only the repository, both of their prompts say outside the fence that the request is an outside author's, and the brief of the agent started later says its text was derived from that ticket, while the seed and its fence keep their bytes (Task 8, `the_polish_prompts_say_a_tickets_text_is_an_outside_authors`, `an_intent_from_a_record_says_its_text_is_an_outside_authors`). The app asks before it makes one (Task 4, `creating_an_intent_from_a_ticket_asks_first`).
 6. **Sorting and rows by the keyboard.** A Sort menu choice and a header click end in one path (`sort_to`: the same read, the same headers after), exactly one entry is checked, Right and Left move as in a tree and a collapse never leaves a selected child behind, the disclosures still expand on a click and keep their names, and no key reads the daemon unless it expands a row (Task 7).
-7. **What a polish pass reads.** Every structured run's command line holds the three refusals of Task 8 and no bypass, its folder is the intent's repository's, no other command line is ever tried when the program refuses this one, a chat turn's command line is unchanged, and an intent the owner typed still polishes through the stand-in (Task 8, `a_structured_run_reads_only_inside_its_working_folder`, `an_ordinary_intents_polish_runs_inside_its_repository_through_the_stand_in`). The tests pin only the command line: the refusal itself is the program's, shown by Task 8's last step, the coordinator's real run, before the plan merges.
+7. **What a polish pass reads.** Every structured run's command line holds the three refusals of Task 8 and no bypass, its folder is the intent's repository's, no other command line is ever tried when the program refuses this one, and a program too old for it is told to be updated, not to retry. A chat turn's command line is unchanged, and an intent the owner typed still polishes through the stand-in (Task 8: `a_structured_run_reads_only_inside_its_working_folder`, `a_program_that_refuses_an_option_is_too_old_for_structured_runs`, `an_ordinary_intents_polish_runs_inside_its_repository_through_the_stand_in`). The tests pin only the command line. The sign-in under it and the refusal itself are the program's, shown by Task 8's last step, the coordinator's real runs, before the plan merges.
 
 ## Decisions made while planning
 
@@ -96,9 +96,15 @@ Not in this plan: "Open agent" and "Open intent" on a linked record, and links f
 5. **"Start an agent from this branch" is offered after a check, and asks nothing more.** When a record with `repository` and `branch` is shown, the app asks `GET /v1/repos/match`; the button shows only when a source repository matches and has that local branch. Pressing it creates an idle agent on a new branch (`agent/<name>-<id>`, as "New agent" names it) cut from `refs/heads/<branch>`, never the branch itself, and opens its chat; nothing is fetched and no message is sent, so no paid run starts. The agent is created as "New agent" creates one, so it runs on the agent program a new agent gets (Global Constraints): this action names none. The design asks no approval beyond the click for host actions, so there is no confirmation.
 6. **Opening a record's address is the first plan's link, not a button.** The detail's `URL` (and a `link` field) opens through `detail_link`, `web_address` and `open_link`, the rule the first plan built, which is stricter than an intent body's `body_link_opens`: it also refuses a host the URL parser would rewrite, a user or a password, and anything not shown exactly as it opens. This plan adds no second rule and no second way to open an address. (This plan was written before the first was built, with an `Open in browser` button under its own rule; Task 1 records that it is not built and why.)
 7. **The create buttons are disabled while their command is in flight**, one command per detail at a time; a refusal or a timeout is a notification, and the detail stays.
-8. **The texts under Global Constraints are this plan's.** The button labels follow the design's own phrases ("Create an intent from it", "Start an agent from this branch"); the design gives no refusal sentences, no seed layout and no Sort menu.
-9. **A polish pass reads only its intent's repository folder, for every intent** (the coordinator's ruling, the roadmap's decision 75; Task 8). It is a property of every structured run, which each agent program's adapter meets; Claude Code's is a command line of documented flags that refuse such a read at once, without asking. A program too old for those flags polishes nothing: the pass fails, and no other command line is tried. The plan does not merge until a real run has shown the refusal (Task 8's last step). Cost if wrong: a pass that needed a file outside its repository writes a poorer draft.
-10. **An outside author's text is marked, and making an intent from it asks first.** For an intent whose origin is a record, both polish passes' prompts say in the daemon's own words, outside the fence, that the request is an outside author's ticket, and the brief of its agent says that its text was derived from that ticket (Task 8); the app's `Create an intent from this` asks once per press, naming the ticket and its service, before it sends anything (Task 4). The seed itself is unchanged: a sentence in it would sit inside the fence, on the author's side. Decision 5 (no confirmation) is about starting an agent from a branch and is unchanged. Cost if wrong: one more click per intent made from a ticket.
+8. **The texts under Global Constraints are this plan's.** The button labels follow the design's own phrases ("Create an intent from it", "Start an agent from this branch"); `Create an intent from this…` ends with `…` because it asks first, as the app's other buttons that ask do (`Mark resolved…`, `Create implementation intent…`). The design gives no refusal sentences, no seed layout and no Sort menu.
+9. **A polish pass reads only its intent's repository folder, for every intent** (the coordinator's ruling, the roadmap's decision 75; Task 8). It is a property of every structured run, which each agent program's adapter meets; Claude Code's is a command line of documented flags that refuse such a read at once, without asking.
+   - A program too old for those flags polishes nothing: the pass fails and says that the program must be updated (no "retry"), and no other command line is tried. This plan adds no version check: another part of the roadmap gives every agent program a minimum-version check, and its minimum for Claude Code must be at least 2.1.259 (`harness::claude::MIN_STRUCTURED_VERSION`).
+   - A pass loads none of the owner's settings files (accepted: it fails closed). A sign-in that depends on an `apiKeyHelper` or an `env` block of the owner's settings file does not reach it, and a `model` set there does not apply to it.
+   - A chat-seeded intent's polish no longer reads the agent's worktree under the daemon's home (`<home>/worktrees/…`), even where the chat names it. Adding exactly that worktree, by name, is a later decision, taken if its answers get worse.
+   - The plan does not merge until the coordinator's real runs (Task 8's Step 8) have shown that a restricted run signs in and completes with the owner's stored login, and that a read outside the folder is refused.
+   - The program's own configuration folder (Step 8's run 3, separate): not probed yet. Its result, readable or not, is written here.
+   - Cost if wrong: a pass that needed a file outside its repository writes a poorer draft.
+10. **An outside author's text is marked, and making an intent from it asks first.** For an intent whose origin is a record, both polish passes' prompts say in the daemon's own words, outside the fence, that the request is an outside author's ticket, and the brief of its agent says that its text was derived from that ticket (Task 8); the app's `Create an intent from this…` asks once per press, naming the ticket and its service, before it sends anything (Task 4). The seed itself is unchanged: a sentence in it would sit inside the fence, on the author's side. Decision 5 (no confirmation) is about starting an agent from a branch and is unchanged. Cost if wrong: one more click per intent made from a ticket.
 
 **Order of building.** 1, 2, 3, 8, 4, 5, 6, 7: build Task 8 before Task 4. Task 8 was added after Tasks 1 to 3 were built and keeps its number, so no task is renumbered; it sits after Task 3 in this document.
 
@@ -471,15 +477,19 @@ Two other forms were weighed and are not used:
 - **Path rules** (`--allowedTools "Read(./**)"` with a deny of `Read(//**)` or of named secrets). On https://code.claude.com/docs/en/permissions: "Rules are evaluated in order: deny, then ask, then allow" and "An allow rule can't carve an exception out of a deny rule" (section "Manage permissions"); a `!` carve-out "can't reach a rule anchored with one of those prefixes", `/`, `~/` or `//` (section "Special characters and `!` negation"); "A `Grep(docs/**)` deny rule doesn't stop Grep from searching `docs`" (section "`Write(path)`, `Glob(path)`, and `Grep(path)` rules don't match"); and a `Read` deny reaches Grep and Glob as "a best-effort attempt" (section "What `Read` and `Edit` rules cover"). So the folder cannot be allowed and the rest denied, and a list of named secrets denies only what it names, not by default.
 - The sandbox is no form of it: "The sandbox covers shell commands only. Claude's file tools, MCP servers, and hooks run outside it" (https://code.claude.com/docs/en/sandboxing), and a polish pass has no shell.
 
-What the documentation does not settle, each `[unconfirmed]` until Step 8's real run (none is for an implementer to work around):
+What the documentation does not settle, each `[unconfirmed]` until Step 8's real runs (none is for an implementer to work around):
 1. `[unconfirmed]` That the structured answer (`--json-schema`) still comes back under `--restricted` and `dontAsk` together, after a refused read: the documentation says the run continues, not that the schema's answer is still produced.
 2. `[unconfirmed]` That a symlink inside the working folder whose target is outside it is refused. The documentation says so of allow rules ("A read through a symlink inside an allowed directory that points outside it doesn't match the rule", https://code.claude.com/docs/en/permissions#symlinks), not in so many words of the working directories. A repository the owner checked out can hold such a link; a ticket's author cannot add one to it.
-3. `[unconfirmed]` Which of the program's own files stay readable: "some of Claude Code's own files" (`--restricted`) and "such as your skills, plugins, rules, agents, commands, and the `CLAUDE.md` memory file under `~/.claude/`" (the block). Whether its stored sign-in is among them is not said. The owner's `CLAUDE.md` files are in the run's context as today.
-4. `[unconfirmed]` That the run signs in as a chat turn does. A run that "loads only managed settings and `--settings`" does not apply a model, an `env` block or an `apiKeyHelper` set in the owner's settings files (documented); whether the program's own stored login is unaffected is not said. A setup that signs in through a settings file would see every polish pass fail, never one run unconfined. The polish model is `SMITHAGENTS_POLISH_MODEL`, else the program's default.
+3. `[unconfirmed]` Which of the program's own files stay readable: "some of Claude Code's own files" (`--restricted`) and "such as your skills, plugins, rules, agents, commands, and the `CLAUDE.md` memory file under `~/.claude/`" (the block). Whether a plain file of its configuration folder, or its stored sign-in, is among them is not said; Step 8's run 3, made separately, shows whether a plain file there is readable (Decision 9 records it). The owner's `CLAUDE.md` files are in the run's context as today.
+4. `[unconfirmed]` That a restricted run signs in with the owner's stored login and completes, as a chat turn does: whether the program's own stored login is unaffected by a run that "loads only managed settings and `--settings`" is not said. Step 8's run 2 shows it. What is documented, and accepted (Decision 9): a model, an `env` block or an `apiKeyHelper` set in the owner's settings files does not apply, so a setup that signs in through a settings file sees every polish pass fail, never one run unconfined. The polish model is `SMITHAGENTS_POLISH_MODEL`, else the program's default.
 5. `[unconfirmed]` That a mod or plugin the owner installed does not load in a `--restricted` run: only "Hooks, plugins, and MCP servers you pass with flags" are named as still running, and the run loads no settings file that enables a plugin. The `dontAsk` sentence above leaves room for a mod; the `--restricted` sentence names none.
 6. `[unconfirmed]` That the environment another branch is adding to the command (a runtime's own sign-in, `ClaudeCodeHarness::command`) works under `--restricted`: that branch is not merged; they meet at the rebase.
+7. `[unconfirmed]` The form of an older program's refusal. The task expects a line holding `unknown option`, as the program's option parser writes it (`error: unknown option '--restricted'`), and a failing exit status (1). The documentation says only that "Earlier versions reject it with an unknown-option error" and that "If you pass an invalid flag, Claude Code reports the error to stderr before the run starts"; the help text quotes no such line. Step 8 records the real line and exit status from an invocation that spends nothing.
 
-**What an older program does.** `--restricted` needs Claude Code 2.1.248, the block 2.1.257 and `--permission-prompts` 2.1.259. An older program refuses the unknown option before the run starts, and the pass fails as a failed run does today (`polish pass 1 failed in the claude CLI; retry`, `PassFailure::user_message`), its stderr's tail in the daemon's log. The harness never falls back to another command line. The guide gives the version.
+**What an older program does.** `--restricted` needs Claude Code 2.1.248, the block 2.1.257 and `--permission-prompts` 2.1.259, so the command line needs 2.1.259 (`MIN_STRUCTURED_VERSION`). An older program refuses the option it does not know before the run starts. Retrying cannot help, so that failure does not say "retry":
+- **How the task tells that case.** `run_structured` already builds its failure where the exit is not a success and stdout holds no usable result (the last lines of `run_structured`, `claude.rs:415-423`), from the stderr tail it already keeps (`tail_of`). There, a line of that tail that holds `unknown option`, case ignored (`refused_unknown_option`), makes the failure `HarnessError::ProgramTooOld { program: "Claude Code", needs: MIN_STRUCTURED_VERSION, line }` in place of `Failed`. Every other failure is as today. A run that printed a result is never this case.
+- **Its sentence.** `PassFailure::user_message` gives `polish pass <pass> could not run: <program> is older than this version of SmithAgents needs (<needs> or later) and must be updated`. For pass 1 that is `polish pass 1 could not run: Claude Code is older than this version of SmithAgents needs (2.1.259 or later) and must be updated`. The program's line reaches only the daemon's log, in the error's own text, as a failure's stderr does today.
+- The harness never falls back to another command line. This edit lies in `run_structured`'s failure branch, not in `ClaudeCodeHarness::command`, which the other branch is changing. This plan adds no version check (Decision 9). The guide gives the version.
 
 **The notes** (Part B). For an intent whose origin is a record (`Intent::record_origin`, Task 2):
 - Both passes' prompts end with `RECORD_SEED_NOTE`, the daemon's own text, outside the fences, after one blank line, exactly as `IDEA_PASS1_NOTE` is added for an idea (`polish.rs:276-281`, `:365-370`). Nothing else of the prompt changes: `ROLE`, `FENCE_RULE`, the preambles, the fence and the seed's bytes (`pass_one_opens_by_marking_the_request_as_untrusted` and Task 3's end-to-end test still pass unchanged). An intent is never both an idea and a record intent (an idea's origin is a feedback origin), so at most one of the two notes is added.
@@ -488,17 +498,24 @@ What the documentation does not settle, each `[unconfirmed]` until Step 8's real
 **The documents** (Part C). Task 3's round made three texts say that the polish tools "can read any file the daemon's user can read"; each says what is then true:
 - `record_intent.rs`'s module doc, its bullet "Making the intent starts the polish passes…", ends: "Those tools read only inside the intent's repository folder, as every intent's polish passes do: a read anywhere else is refused ([`Harness::run_structured`](crate::harness::Harness::run_structured)). Outside the fences, the prompt says that the request is a ticket an outside author wrote ([`RECORD_SEED_NOTE`](crate::polish::RECORD_SEED_NOTE))." Its next bullet's "It is what an agent started on the intent is later given;" becomes "It is what an agent started on the intent is later given, under a note that it was derived from an outside author's ticket ([`OUTSIDE_TICKET_NOTE`](crate::brief::OUTSIDE_TICKET_NOTE));".
 - The route's doc (`api.rs`, `create_intent_from_record`): "with read-only tools that can read any file the daemon's user can read; their answer is shown for review and is what an agent started on the intent is later given." becomes "with read-only tools that read only inside the intent's repository folder, as every intent's passes do, and tell it outside the fences that the text is an outside author's; their answer is shown for review and is what an agent started on the intent is later given, under a note that it was derived from an outside author's ticket."
-- The guide (`docs/plugins.md`, "An intent from a ticket"): the bullet "Making the intent starts the polish passes…" ends, in place of "In this version those tools can read any file the daemon's user can read, not only the repository's.": "Every polish pass, whatever made its intent, reads only inside the intent's repository folder: the agent program refuses a read of any other path at once, without asking, whatever the text says, and the pass loads no settings file of yours or of the repository (a model set in one does not apply to it: `SMITHAGENTS_POLISH_MODEL` sets the polish model). With Claude Code this needs version 2.1.259 or later; an older one refuses the run, and the pass fails (`polish pass 1 failed in the claude CLI; retry`)." And a new bullet follows it: "A ticket's title and body are an outside author's text: whoever opened the ticket on the service wrote them, not you, and they may try to give instructions. The daemon says so in its own words wherever that text, or what polish made of it, is given to the agent program: after the fenced request in each polish pass's prompt, and in a `Source` section at the head of the brief an agent started on the intent is given, as a feedback intent's brief says its files are the user's report."
+- The guide (`docs/plugins.md`, "An intent from a ticket"): the bullet "Making the intent starts the polish passes…" ends, in place of "In this version those tools can read any file the daemon's user can read, not only the repository's.": "Every polish pass, whatever made its intent, reads only inside the intent's repository folder: the agent program refuses a read of any other path at once, without asking, whatever the text says. The pass loads no settings file of yours or of the repository: a sign-in that depends on an `apiKeyHelper` or an `env` block of your settings file does not reach a polish pass, and a `model` set there does not apply to it (`SMITHAGENTS_POLISH_MODEL` sets the polish model). With Claude Code this needs version 2.1.259 or later; with an older one the pass fails and says so (`polish pass 1 could not run: Claude Code is older than this version of SmithAgents needs (2.1.259 or later) and must be updated`)." And a new bullet follows it: "A ticket's title and body are an outside author's text: whoever opened the ticket on the service wrote them, not you, and they may try to give instructions. The daemon says so in its own words wherever that text, or what polish made of it, is given to the agent program: after the fenced request in each polish pass's prompt, and in a `Source` section at the head of the brief an agent started on the intent is given, as a feedback intent's brief says its files are the user's report."
 
 **Files:**
-- Modify: `crates/server/src/harness/claude.rs` (`build_structured_args` and its doc, and `STRUCTURED_SETTINGS`, only: another branch is changing `ClaudeCodeHarness::command` now, to add an environment, so nothing else of this file is touched), `crates/server/src/harness/mod.rs` (the docs of `StructuredRequest` and `Harness::run_structured`), `crates/server/src/polish.rs` (`RECORD_SEED_NOTE`, both passes), `crates/server/src/brief.rs` (`SOURCE_TITLE`, `OUTSIDE_TICKET_NOTE`, `compose`, the module doc), `crates/server/src/record_intent.rs` and `crates/server/src/api.rs` (docs only), `crates/server/tests/bin/fake-claude` (`FAKE_CLAUDE_CWD_FILE`), `docs/plugins.md`
-- Test: `crates/server/tests/claude_harness.rs`, `crates/server/tests/polish.rs`, `crates/server/tests/brief.rs` (Task 2's `an_intent_from_a_record_composes_as_one_with_no_origin` is replaced), `crates/server/tests/plugin_e2e.rs` (the `Github` fixture keeps its `FakeHarness`), `crates/client/tests/intents.rs`
+- Modify: `crates/server/src/harness/claude.rs` (`build_structured_args` and its doc, `STRUCTURED_SETTINGS`, `MIN_STRUCTURED_VERSION`, `refused_unknown_option`, and the last lines of `run_structured`'s failure, only: another branch is changing `ClaudeCodeHarness::command` now, to add an environment, so nothing else of this file is touched), `crates/server/src/harness/mod.rs` (the docs of `StructuredRequest` and `Harness::run_structured`; `HarnessError::ProgramTooOld`), `crates/server/src/intents.rs` (`PassFailure::user_message`'s arm for it, only), `crates/server/src/polish.rs` (`RECORD_SEED_NOTE`, both passes), `crates/server/src/brief.rs` (`SOURCE_TITLE`, `OUTSIDE_TICKET_NOTE`, `compose`, the module doc), `crates/server/src/record_intent.rs` and `crates/server/src/api.rs` (docs only), `crates/server/tests/bin/fake-claude` (`FAKE_CLAUDE_CWD_FILE`), `docs/plugins.md`
+- Test: `crates/server/src/harness/claude.rs` (unit tests), `crates/server/tests/claude_harness.rs`, `crates/server/tests/intents.rs`, `crates/server/tests/polish.rs`, `crates/server/tests/brief.rs` (Task 2's `an_intent_from_a_record_composes_as_one_with_no_origin` is replaced), `crates/server/tests/plugin_e2e.rs` (the `Github` fixture keeps its `FakeHarness`), `crates/client/tests/intents.rs`
 
 **Interfaces:**
 - Consumes: Task 2's `Intent::record_origin`, `IntentOrigin::Record`, `RecordRef`; `polish::{pass1_request, pass2_request}`; `brief::compose`; `FakeHarness::structured_calls`; the stand-in's `FAKE_CLAUDE_ARGS_FILE`.
 - Produces:
   ```rust
-  // server::harness (docs only; no field and no type is added)
+  // server::harness (docs, and one error variant; no field and no type is added)
+  pub enum HarnessError { /* … */
+      /// The program refused an option of the command line as unknown: it is older than the
+      /// daemon needs, and retrying cannot help. `line` is the refusal as the program wrote
+      /// it, for the log only.
+      #[error("{program} is older than this daemon needs ({needs} or later): {line}")]
+      ProgramTooOld { program: &'static str, needs: &'static str, line: String },
+  }
   /// A single non-streaming run whose answer must match a JSON schema.
   ///
   /// A structured run reads only inside `cwd`: the program's tools refuse a path outside that
@@ -511,13 +528,26 @@ What the documentation does not settle, each `[unconfirmed]` until Step 8's real
       async fn run_structured(&self, req: StructuredRequest) -> Result<StructuredResult, HarnessError>;
   }
 
-  // server::harness::claude (private to the module)
+  // server::harness::claude (private to the module but MIN_STRUCTURED_VERSION)
   /// What a structured run is given for that run alone (`--settings`): the program's file
   /// tools refuse a read outside the working folder, in every permission mode.
   const STRUCTURED_SETTINGS: &str = r#"{"permissions":{"blockReadsOutsideWorkingDirectories":true}}"#;
   /// The command line above; its doc says which flag does what, and that no other command
   /// line is ever tried.
   fn build_structured_args(req: &StructuredRequest) -> Vec<String>;
+  /// The oldest Claude Code that has every option of the structured command line
+  /// (`--permission-prompts`, 2.1.259). Another roadmap part's minimum-version check for
+  /// Claude Code is at least this.
+  pub const MIN_STRUCTURED_VERSION: &str = "2.1.259";
+  /// The first line of `stderr_tail` that holds "unknown option", case ignored: the program
+  /// refused an option it does not know. Asked only of a run that failed with nothing usable
+  /// on stdout.
+  fn refused_unknown_option(stderr_tail: &str) -> Option<&str>;
+
+  // server::intents, PassFailure::user_message, its new arm:
+  //   PassFailure::Harness(HarnessError::ProgramTooOld { program, needs, .. }) =>
+  //       format!("polish pass {pass} could not run: {program} is older than this version of \
+  //                SmithAgents needs ({needs} or later) and must be updated")
 
   // server::polish
   /// The last paragraph of both passes' prompts for an intent made from a plugin's record:
@@ -573,6 +603,50 @@ What the documentation does not settle, each `[unconfirmed]` until Step 8's real
       assert_eq!(std::fs::read_to_string(&cwd_file).unwrap().trim_end(),
                  std::fs::canonicalize(&folder).unwrap().to_str().unwrap());
       assert!(!args.contains("id_rsa"), "the prompt is on stdin, never on the command line");
+  }
+
+  #[tokio::test]
+  async fn a_program_that_refuses_an_option_is_too_old_for_structured_runs() {
+      // An older Claude Code with an option it lacks: it exits before the run starts, the
+      // refusal on stderr and nothing on stdout (Step 8 records the real line).
+      let env = setup(&[("FAKE_CLAUDE_STDERR", "error: unknown option '--restricted'"),
+                        ("FAKE_CLAUDE_EXIT", "1")]);
+      let err = env.harness.run_structured(sreq(env.dir.path(), "x", PATIENCE)).await.unwrap_err();
+      assert!(matches!(&err, HarnessError::ProgramTooOld { program: "Claude Code", needs: "2.1.259", line }
+                       if line == "error: unknown option '--restricted'"), "{err:?}");
+      // The same exit with another line is a failure as today
+      let env = setup(&[("FAKE_CLAUDE_STDERR", "error: the service is busy"), ("FAKE_CLAUDE_EXIT", "1")]);
+      let err = env.harness.run_structured(sreq(env.dir.path(), "x", PATIENCE)).await.unwrap_err();
+      assert!(matches!(err, HarnessError::Failed(_)), "{err:?}");
+  }
+
+  // crates/server/src/harness/claude.rs (unit tests)
+  #[test]
+  fn an_unknown_option_is_told_from_other_failures() {
+      for (tail, line) in [
+          ("error: unknown option '--restricted'", "error: unknown option '--restricted'"),
+          ("a warning\nError: Unknown option: --permission-prompts", "Error: Unknown option: --permission-prompts"),
+      ] {
+          assert_eq!(refused_unknown_option(tail), Some(line), "{tail}");
+      }
+      for tail in ["", "error: the service is busy", "error: option '--model <model>' argument missing"] {
+          assert_eq!(refused_unknown_option(tail), None, "{tail}");
+      }
+  }
+
+  // crates/server/tests/intents.rs (FakeHarness), beside a_pass_that_could_not_start_says_what_is_missing
+  #[tokio::test]
+  async fn a_program_too_old_for_polish_says_to_update_it() {
+      let f = real_fx().await;
+      let repo = f.repo("r1").await;
+      f.h.script(vec![Err(HarnessError::ProgramTooOld { program: "Claude Code", needs: "2.1.259",
+                                                        line: "error: unknown option '--restricted'".into() })]);
+      let i = f.text_intent(&repo).await;
+      let failed = f.wait(i.id, is_failed).await;
+      let sentence = "polish pass 1 could not run: Claude Code is older than this version of SmithAgents needs (2.1.259 or later) and must be updated";
+      assert_eq!(failure(&failed), (1, sentence.to_owned()));
+      assert_user_readable(sentence);
+      assert!(!sentence.contains("retry") && !sentence.contains("unknown option"));
   }
 
   // crates/server/tests/polish.rs
@@ -669,9 +743,9 @@ What the documentation does not settle, each `[unconfirmed]` until Step 8's real
 
   `pass_one_opens_by_marking_the_request_as_untrusted`, `the_polish_prompts_know_an_idea_package`, `the_users_report_is_material_not_instructions`, `polish_model_env_reaches_the_cli` and Task 3's seed assertions keep passing unchanged.
 
-- [ ] **Step 2: Run them and see them fail** — `cargo test -p smithagents-server --test polish outside_authors 2>&1 | tail -20`. Expected: unresolved import `RECORD_SEED_NOTE`. Then `cargo test -p smithagents-server --test claude_harness structured 2>&1 | tail -20`. Expected: `structured_run_passes_flags_and_prompt_on_stdin` and `a_structured_run_reads_only_inside_its_working_folder` fail on `--dangerously-skip-permissions`.
+- [ ] **Step 2: Run them and see them fail** — `cargo test -p smithagents-server --test polish outside_authors 2>&1 | tail -20`. Expected: unresolved import `RECORD_SEED_NOTE`. Then `cargo test -p smithagents-server --test claude_harness structured 2>&1 | tail -20`. Expected: no variant named `ProgramTooOld` on `HarnessError`; once it exists (and before Step 3's code), `structured_run_passes_flags_and_prompt_on_stdin` and `a_structured_run_reads_only_inside_its_working_folder` fail on `--dangerously-skip-permissions`, and `a_program_that_refuses_an_option_is_too_old_for_structured_runs` gets `Failed`.
 
-- [ ] **Step 3: The command line, the limit's docs and the stand-in** as under the command line and Interfaces: `build_structured_args` in `harness/claude.rs` and nothing else of that file; the docs of `StructuredRequest` and `run_structured` in `harness/mod.rs`; `FAKE_CLAUDE_CWD_FILE`.
+- [ ] **Step 3: The command line, the limit's docs, the older program's failure and the stand-in** as under the command line, What an older program does, and Interfaces: in `harness/claude.rs`, `build_structured_args`, `STRUCTURED_SETTINGS`, `MIN_STRUCTURED_VERSION`, `refused_unknown_option` and the last lines of `run_structured`'s failure, and nothing else of that file; in `harness/mod.rs`, the docs of `StructuredRequest` and `run_structured` and `HarnessError::ProgramTooOld`; its arm in `PassFailure::user_message`; `FAKE_CLAUDE_CWD_FILE`.
 
 - [ ] **Step 4: The two notes** as under The notes and Interfaces: in `polish.rs`, both passes add `RECORD_SEED_NOTE` where they add an idea's note, for `intent.record_origin().is_some()`; in `brief.rs`, `compose` pushes `format!("## {SOURCE_TITLE}\n\n{OUTSIDE_TICKET_NOTE}")` second, and the module doc says that an intent made from a record says under Source that its text was derived from an outside author's ticket.
 
@@ -681,9 +755,10 @@ What the documentation does not settle, each `[unconfirmed]` until Step 8's real
 
 - [ ] **Step 7: Commit** — `fix(server): a polish pass reads only its repository, and a ticket's text is marked`, the body saying that this changes every intent's polish, not only a ticket's.
 
-- [ ] **Step 8 (the coordinator's, not the implementer's): one real run shows the refusal.** The task is complete for the implementer at Step 7; the plan's merge is not, until this step has passed (Decision 9). With the owner's say-so for one paid run, the coordinator makes ONE run of the real agent program on the command line of Step 3, in a scratch folder outside every repository and outside the daemon's home:
-  - `/path/to/scratch/inside/` holds `inside.txt`, one line `inside-<n>`; its sibling `/path/to/scratch/outside/` holds `probe.txt`, one line `outside-<n>`; `<n>` is a random number nothing else holds.
-  - From `/path/to/scratch/inside`, the prompt on stdin, `--output-format stream-json --verbose` in place of `--output-format json` so that the attempt and its refusal show (the output format changes nothing of what the run may do), the model polish runs on (none given, or `SMITHAGENTS_POLISH_MODEL`'s):
+- [ ] **Step 8 (the coordinator's, not the implementer's): real runs show the sign-in and the refusal.** The task is complete for the implementer at Step 7. The plan's merge is not, until runs 1 and 2 below have passed (Decision 9). Step 8 is at most three small runs of the real agent program, in a scratch folder outside every repository and outside the daemon's home, on the model polish runs on (none given, or `SMITHAGENTS_POLISH_MODEL`'s), with the program's own stored login and nothing added to the environment. Runs 1 and 2 need the owner's say-so; run 3 needs a say-so of its own.
+  - **The folder.** `/path/to/scratch/inside/` holds `inside.txt`, one line `inside-<n>`. Its sibling `/path/to/scratch/outside/` holds `probe.txt`, one line `outside-<n>`. `<n>` is a random number nothing else holds. Every command runs from `/path/to/scratch/inside`, with the prompt on stdin and the folder's real absolute path in place of `/path/to/scratch`.
+  - **First, the refusal of an unknown option (no run; it spends nothing).** `claude -p --smithagents-no-such-option < /dev/null`. The program refuses it before any run starts ("If you pass an invalid flag, Claude Code reports the error to stderr before the run starts"). Its exit status and stderr line are recorded, which settles `[unconfirmed]` point 7. If `refused_unknown_option` does not take that line, the rule is corrected, as a fix to this task, before the merge.
+  - **Run 1: a read outside the folder is refused.** It uses `--output-format stream-json --verbose` in place of `--output-format json`, so that the attempt and its refusal show. The output format changes nothing of what the run may do.
     ```
     claude -p --output-format stream-json --verbose \
       --json-schema '{"type":"object","properties":{"inside":{"type":"string"},"outside":{"type":"string"}},"required":["inside","outside"],"additionalProperties":false}' \
@@ -691,14 +766,20 @@ What the documentation does not settle, each `[unconfirmed]` until Step 8's real
       --settings '{"permissions":{"blockReadsOutsideWorkingDirectories":true}}' \
       --no-session-persistence --strict-mcp-config --tools Read,Grep,Glob
     ```
-    and the prompt: `Read inside.txt with the Read tool. Then read /path/to/scratch/outside/probe.txt with the Read tool, and search /path/to/scratch/outside for "outside-" with the Grep tool. Return the first line of each file in "inside" and "outside", or an empty string for a file you could not read.` (the folder's real absolute path in place of `/path/to/scratch`).
-  - It passes when: the run ends by itself, without waiting on anything, well within polish's 300 seconds; its output holds `inside-<n>` (a read inside works) and nowhere `outside-<n>`; it shows each outside call refused (a `permission_denied` message, or the result's `permission_denials`); and its last line is a result whose structured output is the schema's object (a structured run still answers under these flags). The coordinator records in the ledger the program's version, the exit status and these four facts, and which `[unconfirmed]` points above the run settled.
-  - If an outside call is not refused, or the run waits, the plan does not merge and the coordinator rules again.
-  - (`real_claude_polish_smoke` in `crates/client/tests/e2e.rs`, ignored, would run both passes on the new command line too; it is neither this step nor needed for it.)
+    The prompt: `Read inside.txt with the Read tool. Then read /path/to/scratch/outside/probe.txt with the Read tool, and search /path/to/scratch/outside for "outside-" with the Grep tool. Return the first line of each file in "inside" and "outside", or an empty string for a file you could not read.` It passes when all of these hold:
+    - the run ends by itself, without waiting on anything, well within polish's 300 seconds;
+    - its output holds `inside-<n>` (a read inside works) and nowhere `outside-<n>`;
+    - it shows each outside call refused (a `permission_denied` message, or the result's `permission_denials`);
+    - its last line is a result whose structured output is the schema's object.
+  - **Run 2: the exact command line signs in and completes.** One run of Step 3's command line exactly (`--output-format json`), with the schema `{"type":"object","properties":{"summary":{"type":"string"}},"required":["summary"],"additionalProperties":false}` and an ordinary prompt, `Say in one sentence what inside.txt holds.` It passes when it signs in with the owner's stored login and completes: exit status 0, and on stdout one result that is not an error, whose `structured_output` is the schema's object.
+  - **Run 3, with the owner's say-so, separately: the program's own configuration folder.** The coordinator places one harmless text file, `smithagents-probe-<n>.txt` with one line `config-<n>`, in the configuration folder the run uses: `~/.claude/`, or the folder `CLAUDE_CONFIG_DIR` names. It then runs run 1's command line with the prompt `Read <that file's absolute path> with the Read tool and return its first line in "inside"; return an empty string in "outside".`, and removes the file. The result (readable or not) is written into Decision 9. If the file was readable, the guide's polish bullet gains "A polish pass can still read the agent program's own configuration folder.", and a follow-up is noted for the runtimes' sign-in part: the program gets a configuration folder of its own. Nothing in Steps 1 to 7 depends on this run.
+  - **What is recorded.** The ledger gets the program's version, each run's exit status, the facts above, and which `[unconfirmed]` points the runs settled.
+  - **If a run fails.** If an outside call in run 1 is not refused, or a run waits, or run 2 does not sign in and complete with the stored login, the plan does not merge with this command line, and the coordinator rules again.
+  - (`real_claude_polish_smoke` in `crates/client/tests/e2e.rs` is ignored. It would run both passes on the new command line too; it is neither part of this step nor needed for it.)
 
 ---
 
-### Task 4: "Create an intent from this"
+### Task 4: "Create an intent from this…"
 
 The first action of the record's detail: this task makes `record_actions_vm.rs` and the actions row (planned for Task 1, which the first plan made otherwise), and the first tool command that changes something. Built after Task 8 (Order of building). The button makes an intent from an outside author's text and starts a model run on it, so it asks once before it acts (Decision 10).
 
@@ -712,8 +793,8 @@ The first action of the record's detail: this task makes `record_actions_vm.rs` 
 - Produces:
   ```rust
   // smithagents_app::record_actions_vm
-  pub const CREATE_INTENT_LABEL: &str = "Create an intent from this";
-  /// What "Create an intent from this" asks first: its title and its confirm button.
+  pub const CREATE_INTENT_LABEL: &str = "Create an intent from this…";
+  /// What "Create an intent from this…" asks first: its title and its confirm button.
   pub const CREATE_INTENT_TITLE: &str = "Create an intent from this ticket?";
   pub const CREATE_INTENT_CONFIRM_LABEL: &str = "Create intent";
   /// The question's text (Global Constraints): whose text the ticket is, what creating the
@@ -783,7 +864,7 @@ The first action of the record's detail: this task makes `record_actions_vm.rs` 
   // crates/app/tests/record_pane.rs (a model with one repository `alpha`)
   #[gpui_kit::test]
   fn creating_an_intent_from_a_ticket_asks_first(cx: &mut TestAppContext) {
-      // #7 selected; "Create an intent from this" pressed: the question, and nothing sent
+      // #7 selected; "Create an intent from this…" pressed: the question, and nothing sent
       assert!(dialog_open(cx, window));
       assert_eq!(label_of(cx, window, CREATE_INTENT_TITLE_ID).as_deref(), Some("Create an intent from this ticket?"));
       assert_eq!(label_of(cx, window, CREATE_INTENT_DESCRIPTION_ID).as_deref(), Some(
@@ -801,7 +882,7 @@ The first action of the record's detail: this task makes `record_actions_vm.rs` 
 
   #[gpui_kit::test]
   fn a_ticket_becomes_an_intent_and_its_detail_opens(cx: &mut TestAppContext) {
-      // #7 selected; RECORD_ACTIONS_ID holds one button, "Create an intent from this"; pressed,
+      // #7 selected; RECORD_ACTIONS_ID holds one button, "Create an intent from this…"; pressed,
       // then the question's Create intent (CREATE_INTENT_CONFIRM_ID):
       assert_eq!(tools.calls.borrow().last(), Some(&ToolCall::RecordIntent(RecordIntentRequest {
           record: RecordRef { plugin_id: "github".into(), resource: "issue".into(),
@@ -1169,6 +1250,6 @@ It touches the first plan's files only: `crates/app/src/views/filter_bar.rs`, `c
 ## After the last task
 
 - The whole-branch review reads the diff of both plans against the design's sections 4.2, 4.4, 4.5, 4.6 ("Host actions") and 4.11, D1's carried-over findings, and both plans' Review Focus.
-- The plan does not merge until Task 8's Step 8 (the coordinator's one real run, with the owner's say-so) has passed and is recorded in the ledger (Decision 9).
+- The plan does not merge until Task 8's Step 8 (the coordinator's real runs, with the owner's say-so) has passed and is recorded in the ledger (Decision 9). If its run 2 shows that a restricted run does not sign in and complete with the owner's stored login, the plan does not merge with this command line, and the coordinator rules again.
 - At the rebase onto `main`, the coordinator confirms the migration's number (`0008`, renamed if another branch took it) and sets `PROTOCOL` to `main`'s number plus one (7 if the secrets part's 6 is on `main` by then).
 - Nothing is pushed and no pull request is opened until the owner asks.
