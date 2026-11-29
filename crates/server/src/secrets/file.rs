@@ -9,7 +9,7 @@
 //! a pointer belongs), so a sentence about it names a table, a key or a line
 //! and never quotes its text.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{File, Metadata};
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
@@ -426,16 +426,19 @@ pub(crate) enum WriteError {
 /// - A new entry goes after the last one of its table; a new table goes at
 ///   the end, after the comments that end the file.
 /// - A file without a final newline gains one when its last line is an entry.
-/// - A file that did not exist starts with [`HEADER`] and a blank line.
+/// - A file that did not exist, or was empty, starts with [`HEADER`] and a
+///   blank line.
 ///
 /// Callers serialize writes: the temporary file beside the target has a
 /// fixed name, so two writes at once could lose an edit or show a partial
 /// file. The service holds one lock around every write.
 pub(crate) fn write_entry(path: &Path, edit: Edit<'_>) -> Result<bool, WriteError> {
     let refused = |reason: String| WriteError::Unusable(unusable(&reason));
-    let (mut doc, crlf) = match Opened::open(path).text().map_err(refused)? {
+    let text = Opened::open(path).text().map_err(refused)?;
+    let (mut doc, crlf) = match text.filter(|text| !text.is_empty()) {
         Some(text) => (document(&text).map_err(refused)?.0, uses_crlf(&text)),
         None if matches!(edit, Edit::Remove { .. }) => return Ok(false),
+        // A missing or empty file starts with the comment line.
         None => {
             let mut doc = DocumentMut::new();
             doc.set_trailing(format!("{HEADER}\n\n"));
@@ -458,8 +461,15 @@ pub(crate) fn write_entry(path: &Path, edit: Edit<'_>) -> Result<bool, WriteErro
     if crlf {
         text = with_crlf(&text);
     }
-    // The daemon never writes a file it could not use (a table that is no
-    // plugin id, a pointer against the rules): its callers check first.
+    // The daemon never writes a file it could not use: one larger than it
+    // reads, or one with a mistake (a table that is no plugin id, a pointer
+    // against the rules), which its callers check for first.
+    if text.len() as u64 > MAX_BYTES {
+        return Err(WriteError::Io(io::Error::new(
+            io::ErrorKind::FileTooLarge,
+            "the edit would make secrets.toml larger than 1 MiB",
+        )));
+    }
     if parse(&text).is_err() {
         return Err(WriteError::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -576,7 +586,7 @@ fn replace_lines(doc: &mut DocumentMut, table: &str, key: &str, value: Value) {
         .map_or(0, |old| old.get_values().len());
     keys.insert(key, Item::Value(value));
     let was = places(&before);
-    let now = places(doc);
+    let now: HashSet<Place> = places(doc).into_iter().collect();
     // The old entry's first line, which held the text above it.
     let Some(at) = was.iter().position(|place| !now.contains(place)) else {
         return;
@@ -607,8 +617,9 @@ fn replace_lines(doc: &mut DocumentMut, table: &str, key: &str, value: Value) {
     }
     match (&was[at], doc.get_mut(table).and_then(Item::as_table_mut)) {
         // A table written only through its sub-tables gets a header where
-        // this one's was, below the text that is not the entry's.
-        (Place::Header(position), Some(parent)) if parent.is_implicit() => {
+        // this one's was, below the text that is not the entry's. A table of
+        // dotted keys is implicit too, and has no header to give.
+        (Place::Header(position), Some(parent)) if parent.is_implicit() && !parent.is_dotted() => {
             parent.set_implicit(false);
             parent.set_position(Some(*position));
             parent.decor_mut().set_prefix(above);
@@ -622,12 +633,14 @@ fn replace_lines(doc: &mut DocumentMut, table: &str, key: &str, value: Value) {
 
 /// A table written only through its sub-tables (`[github.token]`) that now
 /// has an entry of its own gets a header where its first sub-table's was,
-/// below the text that is not that sub-table's own.
+/// below the text that is not that sub-table's own. A table of dotted keys
+/// (`fake-vault.config = ...`) is left as it is: its entries are lines of the
+/// root, and the encoder writes no text above it.
 fn give_header(doc: &mut DocumentMut, table: &str) {
     let Some(parent) = doc
         .get_mut(table)
         .and_then(Item::as_table_mut)
-        .filter(|parent| parent.is_implicit())
+        .filter(|parent| parent.is_implicit() && !parent.is_dotted())
     else {
         return;
     };
@@ -734,7 +747,7 @@ fn remove_inline(fields: &mut InlineTable, key: &str) {
 /// lines.
 fn keep_text_around(before: &DocumentMut, doc: &mut DocumentMut, header: Option<isize>) {
     let was = places(before);
-    let now = places(doc);
+    let now: HashSet<Place> = places(doc).into_iter().collect();
     let mut kept = Vec::new();
     let mut entry_seen = false;
     for (at, place) in was.iter().enumerate() {
@@ -775,7 +788,7 @@ fn split_attached(text: &str) -> (&str, &str) {
 
 /// Where a line of the file starts; the text above it (comments and blank
 /// lines since the line before) belongs to it in the document.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Place {
     /// An entry's line in a body: the root's (`None`) or that of the header
     /// at a position, by its key path from there.
@@ -833,7 +846,7 @@ fn lines(body: &Table) -> Vec<Vec<String>> {
 }
 
 /// The first place after `was[at]` that is still there.
-fn following(was: &[Place], now: &[Place], at: usize) -> Place {
+fn following(was: &[Place], now: &HashSet<Place>, at: usize) -> Place {
     was[at + 1..]
         .iter()
         .find(|place| now.contains(place))
@@ -1679,7 +1692,10 @@ mod tests {
             });
             let answer = answer.recv_timeout(Duration::from_secs(10));
             if answer.is_err() {
-                // Let a blocked open go, so nothing is left waiting.
+                // Let a blocked `refresh` go, so the test fails instead of
+                // waiting. If the bug came back, `write_entry`'s own open
+                // would then block that thread until the test binary exits
+                // (it does not keep the binary running).
                 let _ = fs::OpenOptions::new()
                     .write(true)
                     .custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed())
@@ -1993,5 +2009,135 @@ mod tests {
             },
             "# head\n\n\n[other]\nk = { env = \"K\" }\n",
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_sub_table_under_a_dotted_table_keeps_the_text_above_its_header() {
+        // A plugin's table written with dotted keys at the root, and one of
+        // its entries as a sub-table with a header.
+        let layout = "fake-vault.config = { env = \"FV\" }\n\n# a paragraph\n\n# about other\n[fake-vault.other]\nenv = \"O\"\n\n[gh]\nt = { env = \"A\" }\n";
+        let x = Pointer::Env("X".into());
+        edits_to(
+            layout,
+            Edit::Set {
+                table: "fake-vault",
+                key: "new",
+                pointer: &x,
+            },
+            "fake-vault.config = { env = \"FV\" }\nfake-vault.new = { env = \"X\" }\n\n# a paragraph\n\n# about other\n[fake-vault.other]\nenv = \"O\"\n\n[gh]\nt = { env = \"A\" }\n",
+        );
+        edits_to(
+            layout,
+            Edit::Set {
+                table: "fake-vault",
+                key: "other",
+                pointer: &x,
+            },
+            "fake-vault.config = { env = \"FV\" }\n# about other\nfake-vault.other = { env = \"X\" }\n\n# a paragraph\n\n\n[gh]\nt = { env = \"A\" }\n",
+        );
+        edits_to(
+            layout,
+            Edit::Remove {
+                table: "fake-vault",
+                key: "config",
+            },
+            "\n# a paragraph\n\n# about other\n[fake-vault.other]\nenv = \"O\"\n\n[gh]\nt = { env = \"A\" }\n",
+        );
+        edits_to(
+            layout,
+            Edit::Remove {
+                table: "fake-vault",
+                key: "other",
+            },
+            "fake-vault.config = { env = \"FV\" }\n\n# a paragraph\n\n\n[gh]\nt = { env = \"A\" }\n",
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_write_larger_than_1_mib_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets.toml");
+        let entry = "[gh]\ntoken = { env = \"A\" }\n";
+        let added = "other = { env = \"B\" }\n";
+        let set = Edit::Set {
+            table: "gh",
+            key: "other",
+            pointer: &Pointer::Env("B".into()),
+        };
+        // A comment at the end makes up the size: the new line goes above it.
+        let padded = |len: usize| format!("{entry}#{}\n", " ".repeat(len - entry.len() - 2));
+        let max = 1024 * 1024;
+
+        // The edit makes exactly 1 MiB: written, and read back.
+        let before = padded(max - added.len());
+        write_private(&path, &before);
+        assert!(write_entry(&path, set).unwrap());
+        let written = fs::read_to_string(&path).unwrap();
+        assert_eq!(written.len(), max);
+        assert_eq!(written, format!("{entry}{added}{}", &before[entry.len()..]));
+        let mut file = SecretsFile::new(path.clone());
+        file.refresh();
+        assert_eq!(entries(&file)[&k("gh", "other")], Pointer::Env("B".into()));
+
+        // One byte more: refused, and the file is as it was.
+        let before = padded(max - added.len() + 1);
+        write_private(&path, &before);
+        match write_entry(&path, set) {
+            Err(WriteError::Io(e)) => {
+                assert_eq!(e.kind(), io::ErrorKind::FileTooLarge);
+                assert_eq!(
+                    e.to_string(),
+                    "the edit would make secrets.toml larger than 1 MiB"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        assert_eq!(names(dir.path()), ["secrets.toml"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn more_layouts_keep_every_byte_outside_the_edited_entry() {
+        // A middle key of a table, with a paragraph and its own comment above.
+        edits_to(
+            "[gh]\na = { env = \"A\" }\n\n# a paragraph\n\n# about b\nb = { env = \"B\" }  # b's\nc = { env = \"C\" }\n",
+            Edit::Remove {
+                table: "gh",
+                key: "b",
+            },
+            "[gh]\na = { env = \"A\" }\n\n# a paragraph\n\nc = { env = \"C\" }\n",
+        );
+        // A sub-table under a table with its own header.
+        edits_to(
+            "[github]\nx = { env = \"X\" }\n\n# a paragraph\n\n# about token\n[github.token]\nenv = \"GH\"\n\n[other]\nk = { env = \"K\" }\n",
+            Edit::Remove {
+                table: "github",
+                key: "token",
+            },
+            "[github]\nx = { env = \"X\" }\n\n# a paragraph\n\n\n[other]\nk = { env = \"K\" }\n",
+        );
+        // An existing empty file starts as a new file does: its first line
+        // is the comment, then a blank line.
+        edits_to(
+            "",
+            Edit::Set {
+                table: "github",
+                key: "token",
+                pointer: &Pointer::Env("GH".into()),
+            },
+            &format!("{HEADER}\n\n[github]\ntoken = {{ env = \"GH\" }}\n"),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets.toml");
+        write_private(&path, "");
+        let remove = Edit::Remove {
+            table: "github",
+            key: "token",
+        };
+        assert!(!write_entry(&path, remove).unwrap(), "nothing to remove");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "");
     }
 }
