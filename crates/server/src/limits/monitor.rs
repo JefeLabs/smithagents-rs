@@ -89,6 +89,9 @@ struct Inner {
     /// Whether the status could not be built at its last try, so a run of
     /// failures is logged once.
     unbuilt: AtomicBool,
+    /// Whether the repositories could not be listed at the last reading of
+    /// the disks, so a run of failures is logged once.
+    unlisted: AtomicBool,
     /// The kinds of the holds last logged.
     held_by: Mutex<Vec<&'static str>>,
     /// The disks (`None`: the home's) whose last read has not ended, given
@@ -159,6 +162,7 @@ impl LimitsMonitor {
                 }),
                 last: Mutex::default(),
                 unbuilt: AtomicBool::new(false),
+                unlisted: AtomicBool::new(false),
                 held_by: Mutex::default(),
                 reading: Arc::default(),
                 kicker: Mutex::default(),
@@ -459,12 +463,28 @@ impl LimitsMonitor {
 
     /// The home's disk and every repository's, read at once. When the
     /// repositories cannot be listed only the home is read, and theirs keep
-    /// their last readings.
+    /// their last readings; a run of such failures is logged once, and once
+    /// when they can be listed again.
     async fn read_disks(&self) -> Vec<(Option<RepoId>, Option<DiskReading>)> {
         let mut folders = vec![(None, self.inner.home.clone())];
+        let unlisted = &self.inner.unlisted;
         match self.inner.store.list_repos().await {
-            Ok(repos) => folders.extend(repos.into_iter().map(|r| (Some(r.id), r.path))),
-            Err(e) => warn!("the repositories' disks are not read: {e}"),
+            Ok(repos) => {
+                if unlisted.swap(false, Ordering::SeqCst) {
+                    info!("the repositories' disks are read again");
+                }
+                folders.extend(repos.into_iter().map(|r| (Some(r.id), r.path)));
+            }
+            Err(e) => {
+                if unlisted.swap(true, Ordering::SeqCst) {
+                    debug!("the repositories' disks are not read: {e}");
+                } else {
+                    warn!(
+                        "the repositories' disks are not read: {e}; until they are, \
+                         this is logged at debug"
+                    );
+                }
+            }
         }
         let reads = folders
             .into_iter()

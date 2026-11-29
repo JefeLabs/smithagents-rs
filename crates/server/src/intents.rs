@@ -1004,7 +1004,10 @@ impl IntentService {
         queued.push(candidate);
         let resolved = queue::resolved_ids(store).await?;
         if self.startable(&queued, &resolved).await?.now.contains(&id) {
-            return self.start_reserved(intent).await;
+            return self
+                .start_reserved(intent)
+                .await
+                .map_err(|failure| failure.error);
         }
         self.save_queued(&mut intent, now).await?;
         drop(reservation);
@@ -1131,6 +1134,13 @@ impl IntentService {
     /// agent's first message is returned `Queued` (a `Complete` one queued
     /// as `send` queues it), with no start error.
     pub async fn start(&self, id: IntentId) -> Result<Intent, IntentError> {
+        self.try_start(id).await.map_err(|failure| failure.error)
+    }
+
+    /// [`Self::start`], saying of a failure whether the start recorded it
+    /// as the intent's `last_start_error`, which it then logged itself: the
+    /// queue's scheduler logs the others.
+    pub(crate) async fn try_start(&self, id: IntentId) -> Result<Intent, StartFailure> {
         let svc = self.clone();
         detached(async move {
             let _reservation = svc.reserve(id).await;
@@ -1138,7 +1148,7 @@ impl IntentService {
             match intent.state {
                 IntentState::Sent => Ok(intent),
                 IntentState::Complete | IntentState::Queued => svc.start_reserved(intent).await,
-                _ => Err(wrong_state_or_phase(&intent, "complete or queued")),
+                _ => Err(wrong_state_or_phase(&intent, "complete or queued").into()),
             }
         })
         .await
@@ -1149,7 +1159,11 @@ impl IntentService {
     /// branch and worktree), its first message (the brief), the limits
     /// monitor told of the start (spacing counts from it), then the intent
     /// saved as `Sent`. On a failure the intent keeps its state, with the
-    /// error in `last_start_error`; an agent already made is closed.
+    /// error in `last_start_error`; an agent already made is closed. A
+    /// failure recorded so is logged here, at warn, or at debug when it is
+    /// the error the intent has recorded already: a queued start that fails
+    /// is tried again at every pass, and while another intent waits for a
+    /// limit that is every sample.
     ///
     /// A first message refused with `FolderBusy` is no failed start: another
     /// agent's turn took the plain folder after the decision to start, so the
@@ -1160,7 +1174,7 @@ impl IntentService {
     /// stopped between creating it and saving `Sent`, or by a failed start
     /// whose agent could not be closed) blocks the start until it is closed,
     /// so an intent never has two agents. Closing it wakes the scheduler.
-    async fn start_reserved(&self, mut intent: Intent) -> Result<Intent, IntentError> {
+    async fn start_reserved(&self, mut intent: Intent) -> Result<Intent, StartFailure> {
         #[cfg(feature = "test-util")]
         self.run_start_hook(intent.id);
         let open = self.inner.store.list_agents(false).await?;
@@ -1169,9 +1183,13 @@ impl IntentService {
                 "agent {} is already attached to this intent; close it to start again",
                 attached.name
             );
-            tracing::warn!(intent_id = %intent.id, agent_id = %attached.id, "not starting the intent: {message}");
+            if repeats_start_error(&intent, &message) {
+                tracing::debug!(intent_id = %intent.id, agent_id = %attached.id, "not starting the intent: {message}");
+            } else {
+                tracing::warn!(intent_id = %intent.id, agent_id = %attached.id, "not starting the intent: {message}");
+            }
             self.record_start_error(&mut intent, message.clone()).await;
-            return Err(IntentError::Invalid(message));
+            return Err(StartFailure::recorded(IntentError::Invalid(message)));
         }
         let agent_id = match self.launch_agent(&intent).await {
             Ok(id) => id,
@@ -1184,10 +1202,14 @@ impl IntentService {
                 return Ok(intent);
             }
             Err(e) => {
-                tracing::warn!(intent_id = %intent.id, "could not start the intent's agent: {e}");
-                self.record_start_error(&mut intent, format!("could not start the agent: {e}"))
-                    .await;
-                return Err(e);
+                let message = agent_start_error(&e);
+                if repeats_start_error(&intent, &message) {
+                    tracing::debug!(intent_id = %intent.id, "could not start the intent's agent: {e}");
+                } else {
+                    tracing::warn!(intent_id = %intent.id, "could not start the intent's agent: {e}");
+                }
+                self.record_start_error(&mut intent, message).await;
+                return Err(StartFailure::recorded(e));
             }
         };
         if let Some(limits) = self.inner.agents.limits() {
@@ -1217,7 +1239,7 @@ impl IntentService {
                 format!("could not save the intent after starting its agent: {e}"),
             )
             .await;
-            return Err(e.into());
+            return Err(StartFailure::recorded(e.into()));
         }
         self.publish_updated(&sent);
         Ok(sent)
@@ -1279,7 +1301,11 @@ impl IntentService {
             // kept: the start error is a fixed sentence, the log a code.
             Err(ServiceError::Git(_)) if base.is_some() => {
                 let e = IntentError::BaseBranchFailed;
-                tracing::warn!(intent_id = %intent.id, code = e.code(), "the agent's worktree could not be made");
+                if repeats_start_error(intent, &agent_start_error(&e)) {
+                    tracing::debug!(intent_id = %intent.id, code = e.code(), "the agent's worktree could not be made");
+                } else {
+                    tracing::warn!(intent_id = %intent.id, code = e.code(), "the agent's worktree could not be made");
+                }
                 return Err(e);
             }
             Err(e) => return Err(e.into()),
@@ -1370,7 +1396,7 @@ impl IntentService {
     /// The same error again (a queued start retried on every pass) is not
     /// written or published again.
     async fn record_start_error(&self, intent: &mut Intent, message: String) {
-        if intent.last_start_error.as_deref() == Some(message.as_str()) {
+        if repeats_start_error(intent, &message) {
             return;
         }
         intent.last_start_error = Some(message);
@@ -1859,10 +1885,11 @@ async fn close_after_turn(agents: AgentService, id: AgentId, mut live: broadcast
 /// store write of `Polishing{pass}` and the start of that pass, which would
 /// leave the intent polishing with no job until a restart, or between
 /// creating an agent and saving the intent that owns it.
-async fn detached<T, F>(op: F) -> Result<T, IntentError>
+async fn detached<T, E, F>(op: F) -> Result<T, E>
 where
     T: Send + 'static,
-    F: Future<Output = Result<T, IntentError>> + Send + 'static,
+    E: Send + 'static,
+    F: Future<Output = Result<T, E>> + Send + 'static,
 {
     match tokio::spawn(op).await {
         Ok(result) => result,
@@ -1874,6 +1901,48 @@ where
             Err(e) => panic!("intent operation cancelled: {e}"),
         },
     }
+}
+
+/// A start that failed, as [`IntentService::try_start`] answers it.
+pub(crate) struct StartFailure {
+    pub(crate) error: IntentError,
+    /// The start saved the error as the intent's `last_start_error` and
+    /// logged it itself.
+    pub(crate) recorded: bool,
+}
+
+impl StartFailure {
+    fn recorded(error: IntentError) -> Self {
+        StartFailure {
+            error,
+            recorded: true,
+        }
+    }
+}
+
+impl From<IntentError> for StartFailure {
+    fn from(error: IntentError) -> Self {
+        StartFailure {
+            error,
+            recorded: false,
+        }
+    }
+}
+
+impl From<StoreError> for StartFailure {
+    fn from(e: StoreError) -> Self {
+        IntentError::from(e).into()
+    }
+}
+
+/// The start error saved when an intent's agent could not be started.
+fn agent_start_error(e: &IntentError) -> String {
+    format!("could not start the agent: {e}")
+}
+
+/// Whether `message` is the start error `intent` has recorded already.
+fn repeats_start_error(intent: &Intent, message: &str) -> bool {
+    intent.last_start_error.as_deref() == Some(message)
 }
 
 /// `InvalidState` for an intent outside `expected_phase`: names the phase

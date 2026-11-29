@@ -1005,6 +1005,24 @@ async fn a_status_that_cannot_be_built_is_logged_once_and_published_when_it_can(
 }
 
 #[tokio::test]
+async fn repositories_that_cannot_be_listed_are_logged_once_and_once_when_they_can() {
+    let f = fx().await;
+    let (log, _logging) = Log::capture();
+    let not_read = || log.lines("the repositories' disks are not read").len();
+    let read_again = || log.lines("the repositories' disks are read again").len();
+    f.store.spoil_repos(true).await;
+    for _ in 0..3 {
+        f.m.sample_now().await;
+    }
+    assert_eq!((not_read(), read_again()), (1, 0), "logged once");
+
+    f.store.spoil_repos(false).await;
+    f.m.sample_now().await;
+    f.m.sample_now().await;
+    assert_eq!((not_read(), read_again()), (1, 1));
+}
+
+#[tokio::test]
 async fn a_reading_is_logged_once_when_it_goes_and_once_when_it_comes_back() {
     let f = fx().await;
     let (log, _logging) = Log::capture();

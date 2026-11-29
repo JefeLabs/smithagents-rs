@@ -2085,10 +2085,15 @@ impl Logged {
 
     /// The lines logged so far that contain `text`.
     fn lines(&self, text: &str) -> usize {
+        self.lines_with(&[text])
+    }
+
+    /// The lines logged so far that contain every one of `texts`.
+    fn lines_with(&self, texts: &[&str]) -> usize {
         String::from_utf8(self.0.lock().unwrap().clone())
             .unwrap()
             .lines()
-            .filter(|line| line.contains(text))
+            .filter(|line| texts.iter().all(|text| line.contains(text)))
             .count()
     }
 }
@@ -2130,6 +2135,40 @@ async fn passes_that_keep_failing_are_logged_once() {
     f.sched().run_pass().await;
     assert_eq!(log.lines("queue passes succeed again"), 1);
     assert_eq!(log.lines("queue pass failed"), 1);
+}
+
+#[tokio::test]
+async fn a_start_that_keeps_failing_the_same_way_is_logged_once() {
+    let f = fx().await;
+    let base = f.intent("base", &[]).await;
+    let q = f.intent("q", &[base.id]).await;
+    assert_eq!(f.svc.send(q.id).await.unwrap().state, IntentState::Queued);
+    // An open agent attached to q fails each of its starts the same way.
+    let stray = f.stray_agent(&q).await;
+    let log = Logged::capture();
+    let id = q.id.to_string();
+    let warnings = || log.lines_with(&["WARN", &id]);
+
+    f.mark_resolved(base.id).await;
+    for _ in 0..3 {
+        f.sched().run_pass().await;
+    }
+    let attached = Some(attached_message(&stray));
+    assert_eq!(f.get(q.id).await.last_start_error, attached);
+    assert_eq!(warnings(), 1, "the first failure, not the repeats");
+
+    // Another error is logged again: with the repository moved, closing the
+    // stray agent lets the starts fail on the worktree instead.
+    std::fs::rename(&f.repo_dir, f.tmp.path().join("moved")).unwrap();
+    f.agents.close_agent(stray.id).await.unwrap();
+    f.wait_intent(q.id, |i| {
+        i.last_start_error.is_some() && i.last_start_error != attached
+    })
+    .await;
+    f.sched().run_pass().await;
+    f.sched().run_pass().await;
+    assert_eq!(f.state(q.id).await, IntentState::Queued);
+    assert_eq!(warnings(), 2, "the new error once");
 }
 
 // ------------------------------------------------------------------ resolve

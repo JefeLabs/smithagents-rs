@@ -2211,6 +2211,19 @@ impl Store {
         };
         sqlx::query(sql).execute(&self.pool).await.unwrap();
     }
+
+    /// For a test of what a failed listing does: while `spoiled`, a
+    /// repository row that cannot be read is in the table, so listing the
+    /// repositories fails, as with a damaged database.
+    pub(crate) async fn spoil_repos(&self, spoiled: bool) {
+        let sql = if spoiled {
+            "INSERT INTO repos (id, path, created_at) \
+             VALUES ('not an id', '/spoiled', 'not a time')"
+        } else {
+            "DELETE FROM repos WHERE id = 'not an id'"
+        };
+        sqlx::query(sql).execute(&self.pool).await.unwrap();
+    }
 }
 
 #[cfg(test)]

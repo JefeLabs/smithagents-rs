@@ -330,10 +330,22 @@ impl Scheduler {
                 return Ok(());
             };
             queued.retain(|i| i.id != id);
-            if let Err(e) = self.intents.start(id).await {
-                // `start` kept it queued and recorded the error; the next
-                // candidate may still take the slot.
-                tracing::warn!(intent_id = %id, "could not start a queued intent: {e}");
+            // A failed start keeps the intent queued; the next candidate may
+            // still take the slot. A failure the start recorded as the
+            // intent's error it has logged itself: at warn, and at debug
+            // while the same error repeats.
+            match self.intents.try_start(id).await {
+                Ok(_) => {}
+                Err(failure) if failure.recorded => tracing::debug!(
+                    intent_id = %id,
+                    "could not start a queued intent: {}",
+                    failure.error
+                ),
+                Err(failure) => tracing::warn!(
+                    intent_id = %id,
+                    "could not start a queued intent: {}",
+                    failure.error
+                ),
             }
         }
     }
