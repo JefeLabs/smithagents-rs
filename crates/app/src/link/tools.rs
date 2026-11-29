@@ -1,6 +1,7 @@
-//! What the link reads of the daemon's plugins and their tools, and the
-//! commands a tool's view sends: a page of a resource's records, a field's
-//! values for a filter's menu, and a tool's icon file.
+//! What the link reads of the daemon's plugins and their tools (with the
+//! limits status, the other read at connect the connect does not need), and
+//! the commands a tool's view sends: a page of a resource's records, a
+//! field's values for a filter's menu, and a tool's icon file.
 
 use std::future::Future;
 use std::time::Duration;
@@ -8,18 +9,14 @@ use std::time::Duration;
 use futures::future::LocalBoxFuture;
 use futures::FutureExt as _;
 use smithagents_client::{Client, ClientError, PluginItemsParams};
+use smithagents_core::limits::LimitsStatus;
 use smithagents_core::plugin::{ItemsPage, PluginStatus, ToolInfo, ValuesPage};
 
-use super::{DaemonLink, LinkError, LIMITS_READ_TIMEOUT};
+use super::{DaemonLink, LinkError};
 use crate::model::Action;
 
-/// How long the read of the plugins, or of the tools, at connect may take
-/// before it counts as failed: the limit of the reads while connected. The
-/// daemon may check a plugin's commands to answer (`<command> --version`, up
-/// to 10 s), and the connect must not wait for that.
-const READ_TIMEOUT: Duration = LIMITS_READ_TIMEOUT;
-
-/// Why a read of the plugins or the tools at connect gave nothing.
+/// Why a read at connect gave nothing: the limits status, the plugins or
+/// the tools.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum ReadFailed {
     #[error(transparent)]
@@ -98,29 +95,36 @@ impl ToolCommands for DaemonLink {
     }
 }
 
-/// Reads the plugins with `plugins`, then the tools with `tools`, each
-/// within [`READ_TIMEOUT`], for the connect to send
-/// ([`plugins_at_connect`]). The tools are not asked for once the plugins
-/// did not come: the answer is `Action::PluginsUnknown` either way.
-pub(super) async fn read_at_connect(
+/// The reads at connect that the connect does not need, all at once, each
+/// given up on after `limit`: the limits status with `limits`, and the
+/// plugins and their tools with `plugins` and `tools` (as
+/// [`plugins_at_connect`] makes them one action). So together they add at
+/// most `limit` to the connect, and none of them can fail it: the daemon may
+/// check a plugin's commands to answer (`<command> --version`, up to 10 s),
+/// and the connect must not wait for that. The limits status's failure is
+/// the caller's to report.
+pub(super) async fn optional_reads_at_connect(
+    limit: Duration,
+    limits: impl Future<Output = Result<LimitsStatus, ClientError>>,
     plugins: impl Future<Output = Result<Vec<PluginStatus>, ClientError>>,
     tools: impl Future<Output = Result<Vec<ToolInfo>, ClientError>>,
-) -> Action {
-    let plugins = within_limit(plugins).await;
-    if plugins.is_err() {
-        return plugins_at_connect(plugins, Ok(Vec::new()));
-    }
-    plugins_at_connect(plugins, within_limit(tools).await)
+) -> (Result<LimitsStatus, ReadFailed>, Action) {
+    let (limits, plugins, tools) = tokio::join!(
+        within(limit, limits),
+        within(limit, plugins),
+        within(limit, tools)
+    );
+    (limits, plugins_at_connect(plugins, tools))
 }
 
-/// `read`'s answer, or [`ReadFailed::TimedOut`] once [`READ_TIMEOUT`] has
-/// passed.
-async fn within_limit<T>(
+/// `read`'s answer, or [`ReadFailed::TimedOut`] once `limit` has passed.
+async fn within<T>(
+    limit: Duration,
     read: impl Future<Output = Result<T, ClientError>>,
 ) -> Result<T, ReadFailed> {
-    match tokio::time::timeout(READ_TIMEOUT, read).await {
+    match tokio::time::timeout(limit, read).await {
         Ok(answer) => Ok(answer?),
-        Err(_) => Err(ReadFailed::TimedOut(READ_TIMEOUT)),
+        Err(_) => Err(ReadFailed::TimedOut(limit)),
     }
 }
 
@@ -170,8 +174,11 @@ pub(super) async fn reread(client: Client, known: bool) -> Option<Action> {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::rc::Rc;
     use std::sync::{Arc, Mutex};
     use std::time::Instant;
+
+    use tokio::sync::mpsc;
 
     use super::*;
 
@@ -240,7 +247,7 @@ mod tests {
             (Err(refused()), Ok(Vec::new()), "unknown"),
             (Ok(Vec::new()), Err(refused()), "unknown"),
             (
-                Err(ReadFailed::TimedOut(READ_TIMEOUT)),
+                Err(ReadFailed::TimedOut(Duration::from_secs(3))),
                 Err(refused()),
                 "unknown",
             ),
@@ -255,23 +262,104 @@ mod tests {
         }
     }
 
+    /// A read that never answers, and counts in `started` the reads begun
+    /// when the first of them is given up on (dropped), into `at_first_drop`.
+    struct Silent {
+        started: Rc<Cell<usize>>,
+        at_first_drop: Rc<Cell<Option<usize>>>,
+    }
+
+    impl Drop for Silent {
+        fn drop(&mut self) {
+            if self.at_first_drop.get().is_none() {
+                self.at_first_drop.set(Some(self.started.get()));
+            }
+        }
+    }
+
+    fn silent<T>(
+        started: &Rc<Cell<usize>>,
+        at_first_drop: &Rc<Cell<Option<usize>>>,
+    ) -> impl Future<Output = Result<T, ClientError>> {
+        let silent = Silent {
+            started: started.clone(),
+            at_first_drop: at_first_drop.clone(),
+        };
+        async move {
+            let read = silent;
+            read.started.set(read.started.get() + 1);
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn the_optional_reads_at_connect_run_at_once_and_none_fails_it() {
+        let (log, _guard) = capture();
+        let (started, at_first_drop) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(None)));
+        let limit = Duration::from_millis(20);
+        let reads = optional_reads_at_connect(
+            limit,
+            silent(&started, &at_first_drop),
+            silent(&started, &at_first_drop),
+            silent(&started, &at_first_drop),
+        );
+        let (limits, plugins) = tokio::time::timeout(Duration::from_secs(10), reads)
+            .await
+            .expect("each read is given up on after its limit");
+        // All three had begun when the first was given up on: together they
+        // add one limit to the connect, not three.
+        assert_eq!(at_first_drop.get(), Some(3), "the reads ran at once");
+        // Each is reported as a failure is today: the connect goes on
+        // without the status and without the plugins.
+        let (tx, mut rx) = mpsc::channel(4);
+        assert!(super::super::send_limits_at_connect(&tx, limits)
+            .await
+            .is_ok());
+        assert!(matches!(rx.try_recv(), Ok(Action::LimitsUnknown)));
+        assert_eq!(short(&plugins), "unknown");
+        let warnings = log.take_warnings();
+        assert_eq!(warnings.len(), 2, "one each: {warnings:?}");
+        for said in [
+            "cannot read the plugins or their tools at connect",
+            "cannot read the limits status at connect",
+        ] {
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.contains(said) && w.contains("no answer in 20ms")),
+                "{said}: {warnings:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_read_that_does_not_answer_at_connect_counts_as_failed() {
         let (log, _guard) = capture();
-        let polled = Cell::new(false);
-        let unread = async {
-            polled.set(true);
-            Ok(Vec::new())
+        let limit = Duration::from_millis(20);
+        let no_status = || async {
+            Err::<LimitsStatus, _>(ClientError::Api {
+                status: 500,
+                code: "internal".into(),
+                message: "the store failed".into(),
+            })
         };
         let plugins_hang = async {
             let start = Instant::now();
-            let action = read_at_connect(std::future::pending(), unread).await;
-            (action, start.elapsed())
+            let reads =
+                optional_reads_at_connect(limit, no_status(), std::future::pending(), async {
+                    Ok(Vec::new())
+                });
+            (reads.await.1, start.elapsed())
         };
         let tools_hang = async {
             let start = Instant::now();
-            let action = read_at_connect(async { Ok(Vec::new()) }, std::future::pending()).await;
-            (action, start.elapsed())
+            let reads = optional_reads_at_connect(
+                limit,
+                no_status(),
+                async { Ok(Vec::new()) },
+                std::future::pending(),
+            );
+            (reads.await.1, start.elapsed())
         };
         // Bounded: a read with no limit would wait for ever.
         let both = async { tokio::join!(plugins_hang, tools_hang) };
@@ -280,17 +368,13 @@ mod tests {
                 .await
                 .expect("each read is given up on after its limit");
         assert_eq!(short(&first), "unknown");
-        assert!(first_took >= READ_TIMEOUT, "{first_took:?}");
-        assert!(
-            !polled.get(),
-            "the tools are not read once the plugins did not come"
-        );
+        assert!(first_took >= limit, "{first_took:?}");
         assert_eq!(short(&second), "unknown");
-        assert!(second_took >= READ_TIMEOUT, "{second_took:?}");
+        assert!(second_took >= limit, "{second_took:?}");
         let warnings = log.take_warnings();
         assert_eq!(warnings.len(), 2, "one each: {warnings:?}");
         assert!(
-            warnings.iter().all(|w| w.contains("no answer in 3s")),
+            warnings.iter().all(|w| w.contains("no answer in 20ms")),
             "{warnings:?}"
         );
     }

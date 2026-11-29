@@ -44,7 +44,8 @@ const CHANNEL_CAPACITY: usize = 256;
 /// How long a read of the limits status while connected may take before it
 /// counts as failed. The events wait while it runs, and the daemon closes a
 /// subscriber that falls too far behind, so a read that hangs must not hold
-/// them long. The read at connect has the whole `snapshot_timeout`.
+/// them long. The reads at connect the connect does not need (the limits
+/// status, the plugins, the tools) run at once, each with this limit too.
 const LIMITS_READ_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// How long after a connect the limits status is first read again: a daemon
@@ -888,8 +889,8 @@ async fn connect_and_forward(
     // A 410 on subscribing (events too old, or a restarted daemon) is a
     // failure like any other: the next round takes a fresh snapshot. The
     // limits status, the plugins and the tools alone are kept as they came:
-    // the connect does not need them, and a read of the plugins or the tools
-    // that takes over 3 s counts as failed.
+    // the connect does not need them, so they are read at once, and each
+    // read counts as failed after 3 s.
     let fetch = async {
         let latest_seq = client.health().await?.latest_seq;
         let repos = client.list_repos().await?;
@@ -897,8 +898,13 @@ async fn connect_and_forward(
         let intents = client.list_intents(IntentFilter::default()).await?;
         let defaults = client.agent_defaults().await?;
         let feedback = client.feedback_settings().await?;
-        let limits = client.limits().await;
-        let plugins = tools::read_at_connect(client.plugins(), client.tools()).await;
+        let (limits, plugins) = tools::optional_reads_at_connect(
+            LIMITS_READ_TIMEOUT,
+            client.limits(),
+            client.plugins(),
+            client.tools(),
+        )
+        .await;
         let events = client.events(Some(latest_seq)).await?;
         Ok::<_, ClientError>((
             latest_seq, repos, agents, intents, defaults, feedback, limits, plugins, events,
@@ -962,7 +968,7 @@ async fn connect_and_forward(
 /// trying. Fails only when the UI is gone.
 async fn send_limits_at_connect(
     tx: &mpsc::Sender<Action>,
-    read: Result<LimitsStatus, ClientError>,
+    read: Result<LimitsStatus, tools::ReadFailed>,
 ) -> Result<(), Exit> {
     match read {
         Ok(status) => send(tx, Action::LimitsLoaded(status)).await,
@@ -989,9 +995,12 @@ async fn send_limits_at_connect(
 /// After each `plugin_updated` event it sends, it calls `reread` with
 /// whether the plugins are known (`plugins_known` until a reread answers
 /// `Action::PluginsLoaded`) and sends its answer, if any: an event leaves out
-/// a plugin's tools, which the daemon's other routes give. The events wait
-/// for it too, so one reread runs at a time, and one that takes longer than
-/// [`LIMITS_READ_TIMEOUT`] sends nothing.
+/// a plugin's tools, which the daemon's other routes give. While the plugins
+/// are not known, each read of the status is followed by `reread(false)`
+/// too: a plugin that never runs (one without its settings, or held) sends
+/// no event, and the tools would otherwise wait for one until a reconnect.
+/// The events wait for a reread too, so one runs at a time, and one that
+/// takes longer than [`LIMITS_READ_TIMEOUT`] sends nothing.
 async fn forward<R, Fut, P, PFut>(
     mut events: impl Stream<Item = Event> + Unpin,
     first: Duration,
@@ -1018,28 +1027,43 @@ where
                     let plugin = matches!(event.kind, EventKind::PluginUpdated(_));
                     send(tx, Action::Event(event)).await?;
                     if plugin {
-                        let read = tokio::time::timeout(LIMITS_READ_TIMEOUT, reread(plugins_known));
-                        match read.await {
-                            Ok(Some(action)) => {
-                                plugins_known |= matches!(action, Action::PluginsLoaded { .. });
-                                send(tx, action).await?;
-                            }
-                            Ok(None) => {}
-                            Err(_) => tracing::debug!(
-                                "the tools did not come in {LIMITS_READ_TIMEOUT:?}"
-                            ),
-                        }
+                        plugins_known |= send_reread(reread(plugins_known), tx).await?;
                     }
                 }
                 None => return Ok(()),
             },
-            _ = ticks.tick() => match tokio::time::timeout(LIMITS_READ_TIMEOUT, read()).await {
-                Ok(Ok(status)) => send(tx, Action::LimitsLoaded(status)).await?,
-                Ok(Err(e)) => tracing::debug!("cannot read the limits status: {e}"),
-                Err(_) => tracing::debug!(
-                    "the limits status did not come in {LIMITS_READ_TIMEOUT:?}"
-                ),
-            },
+            _ = ticks.tick() => {
+                match tokio::time::timeout(LIMITS_READ_TIMEOUT, read()).await {
+                    Ok(Ok(status)) => send(tx, Action::LimitsLoaded(status)).await?,
+                    Ok(Err(e)) => tracing::debug!("cannot read the limits status: {e}"),
+                    Err(_) => tracing::debug!(
+                        "the limits status did not come in {LIMITS_READ_TIMEOUT:?}"
+                    ),
+                }
+                if !plugins_known {
+                    plugins_known = send_reread(reread(false), tx).await?;
+                }
+            }
+        }
+    }
+}
+
+/// Sends what the reread `read` answers within [`LIMITS_READ_TIMEOUT`], if
+/// anything; whether that was `Action::PluginsLoaded`.
+async fn send_reread(
+    read: impl Future<Output = Option<Action>>,
+    tx: &mpsc::Sender<Action>,
+) -> Result<bool, Exit> {
+    match tokio::time::timeout(LIMITS_READ_TIMEOUT, read).await {
+        Ok(Some(action)) => {
+            let loaded = matches!(action, Action::PluginsLoaded { .. });
+            send(tx, action).await?;
+            Ok(loaded)
+        }
+        Ok(None) => Ok(false),
+        Err(_) => {
+            tracing::debug!("the tools did not come in {LIMITS_READ_TIMEOUT:?}");
+            Ok(false)
         }
     }
 }
@@ -1248,7 +1272,7 @@ mod tests {
             code: "store_error".into(),
             message: "the store failed".into(),
         });
-        let connect = send_limits_at_connect(&tx, refused).await;
+        let connect = send_limits_at_connect(&tx, refused.map_err(tools::ReadFailed::from)).await;
         if let Err(Exit::Failed(failure)) = &connect {
             panic!("the connect failed: {}", failure.message());
         }
@@ -1424,6 +1448,40 @@ mod tests {
         let seen = forwarded(vec![plugin_event(1), plugin_event(2)], false, reread).await;
         assert_eq!(seen, ["event 1", "event 2"]);
         assert_eq!(*calls.borrow(), [false, false]);
+    }
+
+    #[tokio::test]
+    async fn plugins_left_unknown_at_connect_are_read_again_with_the_status() {
+        // No event comes: a plugin that never runs sends none.
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let reread = recording_reread(&calls, |_| {
+            Some(Action::PluginsLoaded {
+                plugins: Vec::new(),
+                tools: vec![issues_tool()],
+            })
+        });
+        let (tx, mut rx) = mpsc::channel(16);
+        let (events_tx, events) = futures::channel::mpsc::unbounded::<Event>();
+        let read = || async { Ok(status(1.0)) };
+        let ui = async {
+            // The first tick's status and plugins, then the second tick's
+            // status alone: the plugins are known from the first on.
+            let mut seen = Vec::new();
+            while seen.len() < 3 {
+                seen.push(short(&rx.recv().await.expect("the link goes on")));
+            }
+            drop(events_tx);
+            seen
+        };
+        let every = Duration::from_millis(10);
+        let both =
+            async { tokio::join!(forward(events, every, every, read, false, reread, &tx), ui) };
+        let (forwarded, seen) = tokio::time::timeout(Duration::from_secs(10), both)
+            .await
+            .expect("the ticks sent the status and the plugins");
+        assert_eq!(seen, ["status 1", "plugins 0, tools 1", "status 1"]);
+        assert_eq!(*calls.borrow(), [false], "one read, while unknown");
+        assert!(matches!(forwarded, Ok(())));
     }
 
     #[tokio::test]
