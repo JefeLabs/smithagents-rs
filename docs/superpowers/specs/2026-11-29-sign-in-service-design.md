@@ -684,9 +684,11 @@ Per program (each program's sign-in variables reach only its own agents, E1):
   - *A copy of the home* (a backup) copies the stored login with it on
     Linux and Windows (`.credentials.json`); on macOS the login is in the
     Keychain and is not in the copy. Codex's `codex-home/auth.json` is in the
-    copy on every system. The guide says so, and that `claude-config/` and
-    `codex-home/` are the two things in a daemon home to leave out of a copy
-    that leaves the machine.
+    copy on every system. The guide says so, and that `claude-config/`,
+    `codex-home/`, `agy-home/` (it holds the agents' agy conversations, E1)
+    and `logs/agy/` (agy's logs, whose lines hold the agy account, E1) are
+    the things in a daemon home to leave out of a copy that leaves the
+    machine.
   - *Removing a Workspace* in the app deletes nothing (`docs/workspaces.md`,
     "Removing a Workspace"): its folder stays, `claude-config/` and the
     login in it stay signed in, and its daemon works through what it has
@@ -1464,10 +1466,14 @@ the app has no overview of it:
   login is kept in the Keychain.` And one whose folder holds `codex-home/`:
   `Its agents' own Codex sign-in, in codex-home in that folder, stays signed
   in. To end it, open the Workspace and sign its Codex agents out in
-  Sign-ins first, or delete that folder.`
+  Sign-ins first, or delete that folder.` And one whose folder holds
+  `agy-home/` or `logs/agy/`: `Its agents' agy conversations, in agy-home,
+  and agy's logs, in logs/agy, which name the Google account, stay in that
+  folder until you delete them.`
 - A Workspace on another machine (the app cannot look there): `If its
   agents have a sign-in folder of their own on <destination>, it stays
-  signed in there.`
+  signed in there. Its agy-home and logs/agy folders, if it has them, stay
+  there too.`
 
 ### Every sentence the daemon writes
 
@@ -1706,8 +1712,9 @@ Worth a test, because the design implies it and it is easy to miss:
   environment A1 plan 3 gives them, and removing the variable gives them
   the machine's sign-in as before; after **Keep it**, removing it is `gone`.
 - The Remove question has its sentence when `claude-config/` is in the
-  Workspace's folder and not when it is absent; the app never opens
-  anything inside it.
+  Workspace's folder and not when it is absent, and likewise its agy
+  sentence for `agy-home/` or `logs/agy/`; the app never opens anything
+  inside them.
 - A label of 61 characters, with a line break, or holding `sk-ant-`,
   `sk-proj-` or a word starting `AIza` is refused, and the refusal does not
   repeat it.
@@ -1940,7 +1947,8 @@ not repeated. The hold's record is E1's `program_holds`, with A2's reasons and
 18. The Remove question says that a Workspace's own sign-in folder stays
     signed in, and on macOS that deleting the folder does not end it; the
     guide says to leave `claude-config/` out of a copy of a home that
-    leaves the machine.
+    leaves the machine (and, decided on 2026-11-29, `codex-home/`,
+    `agy-home/` and `logs/agy/`, which the Remove question names too).
 19. The sign-in routes other than `GET` answer without a body, so the
     account fields travel in one answer only.
 20. A change of assignment goes through a held state (the token flow
