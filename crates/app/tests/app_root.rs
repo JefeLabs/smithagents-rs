@@ -10,7 +10,7 @@
 
 mod common;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -24,6 +24,7 @@ use common::intents::{intent, model_with, FakeIntents};
 use common::root::{engine_on, offline_shells, open_root, recording_engine, NoWindowHost};
 use common::ui::{agent, allow_link_threads, open_shell_options, theme_state, FakeAppearance};
 use gpui_kit::base::Root;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     px, size, App, AppContext as _, ElementId, Entity, RenderImage, TestAppContext, WindowHandle,
@@ -41,7 +42,7 @@ use smithagents_app::tabs::SharedHost;
 use smithagents_app::view_models::LeftPaneMode;
 use smithagents_app::views::banner::BANNER_ID;
 use smithagents_app::views::feedback::{FEEDBACK_SUBMIT_ID, SUBMIT_CONFIRM_ID, SUBMIT_IDEA_ID};
-use smithagents_app::views::intents::INTENTS_NEW_ID;
+use smithagents_app::views::intents::{CREATE_INPUT_ID, INTENTS_NEW_ID};
 use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::status_bar::{STATUS_BAR_ID, STATUS_MESSAGE_ID};
 use smithagents_app::views::title_bar::{TITLE_BAR_ID, TITLE_TEXT_ID};
@@ -1240,6 +1241,77 @@ fn a_click_on_the_title_bar_leaves_the_keys_with_the_page(cx: &mut TestAppContex
     assert!(shell_has_focus(cx, window));
 }
 
+fn dialog_open(cx: &mut TestAppContext, window: WindowHandle<Root>) -> bool {
+    let mut open = false;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        open = window.has_active_dialog(cx);
+    })
+    .unwrap();
+    open
+}
+
+#[gpui_kit::test]
+fn a_dialog_over_the_page_keeps_the_focus_and_its_keys(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let Opened { window, root, .. } = open_with_a_chat(cx, home.path());
+    press(cx, window, "cmd-shift-o");
+
+    // A confirmation drawn by the Kit's dialog layer, beside the root's view,
+    // as the page's own Remove… will be.
+    let confirmed = Rc::new(Cell::new(0));
+    for key in ["enter", "escape"] {
+        let ok = confirmed.clone();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.open_alert_dialog(cx, move |alert, _, _| {
+                let ok = ok.clone();
+                alert
+                    .title("Remove Studio from this app?")
+                    .on_ok(move |_, _, _| {
+                        ok.set(ok.get() + 1);
+                        true
+                    })
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        frame(cx, window);
+        assert!(dialog_open(cx, window), "{key}");
+
+        press(cx, window, key);
+        assert!(!dialog_open(cx, window), "{key} closed the dialog");
+        assert!(page_shown(cx, &root), "{key} left the page shown");
+        assert!(!shell_has_focus(cx, window), "{key}");
+    }
+    assert_eq!(confirmed.get(), 1, "Enter confirmed in the dialog");
+
+    // The dialog gave the focus back to the page: Escape closes it now.
+    press(cx, window, "escape");
+    assert!(!page_shown(cx, &root));
+}
+
+#[gpui_kit::test]
+fn a_chat_opened_under_the_page_has_no_size_until_it_closes(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let mercury = agent("Mercury");
+    let Opened { window, root, host } = open(cx, home.path(), vec![mercury.clone()]);
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::OpenTab(mercury.id), cx)
+    });
+    cx.run_until_parked();
+    frame(cx, window);
+
+    assert!(page_shown(cx, &root));
+    assert_eq!(host.borrow().opened_ids(), [TabId(1)]);
+    let hidden = last_bounds(&host);
+    assert_eq!((hidden.w, hidden.h), (0.0, 0.0), "{hidden:?}");
+    press(cx, window, "escape");
+    assert_eq!(last_bounds(&host), center_rect(cx, &root));
+}
+
 #[gpui_kit::test]
 fn back_and_back_to_it_return_to_the_open_workspace(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -1312,17 +1384,17 @@ fn open_on_another_row_opens_that_workspace(cx: &mut TestAppContext) {
     );
 }
 
-#[gpui_kit::test]
-fn open_on_the_page_switches_while_a_command_is_in_flight(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let home = dir.path().to_owned();
-    write_list(&home, Value::Null);
-    // Every shell sends its intent commands to one fake, which answers only
-    // when the test does.
+/// The root on the list in `home`, in the active window, with offline shells
+/// that have one repository and send their intent commands to the returned
+/// fake (which answers only when the test does); local's Intents pane is on
+/// its create screen, the focus in its text box.
+fn open_on_an_intent_draft(
+    cx: &mut TestAppContext,
+    home: &Path,
+) -> (WindowHandle<Root>, Entity<AppRoot>, Rc<FakeIntents>) {
     let fake = Rc::new(FakeIntents::default());
-    let alpha = git_repo("/work/alpha");
-    let (mut offline, _) = offline_shells(&home, |_| vec![]);
-    let (commands, repo) = (fake.clone(), alpha.clone());
+    let (mut offline, _) = offline_shells(home, |_| vec![]);
+    let (commands, repo) = (fake.clone(), git_repo("/work/alpha"));
     let shells: ShellFactory = Box::new(move |folder: &Path| ShellOptions {
         model: model_with(vec![], vec![], vec![repo.clone()]),
         intent_commands: Some(commands.clone()),
@@ -1332,21 +1404,75 @@ fn open_on_the_page_switches_while_a_command_is_in_flight(cx: &mut TestAppContex
     let (window, root) = open_root(
         cx,
         AppRootOptions {
-            app_home: home.clone(),
+            app_home: home.to_owned(),
             tab_host: Some(tab_host),
             shells,
         },
     );
     activate(cx, window);
-    // In local: a new intent, sent and not answered yet.
     click(cx, window, RailEntry::Intents.element_id());
     click(cx, window, INTENTS_NEW_ID);
+    (window, root, fake)
+}
+
+/// Types `text` into what has the focus, then draws a frame.
+fn type_text(cx: &mut TestAppContext, window: WindowHandle<Root>, text: &str) {
+    cx.update_window(window.into(), |_, window, cx| window.input(text, cx))
+        .unwrap();
+    frame(cx, window);
+}
+
+/// The intent draft's text box: its text, and whether it has the focus.
+fn draft(cx: &mut TestAppContext, window: WindowHandle<Root>) -> (String, bool) {
+    let mut draft = (String::new(), false);
     cx.update_window(window.into(), |_, window, cx| {
-        window.input("Fix the zoom", cx)
+        window.render_frame(cx);
+        let field = window
+            .within(CREATE_INPUT_ID)
+            .find_by_label("Describe what you want");
+        draft = (
+            field.value().unwrap_or_default().to_owned(),
+            field.focused() == Some(true),
+        );
     })
     .unwrap();
+    draft
+}
+
+#[gpui_kit::test]
+fn the_way_back_gives_the_focus_back_to_where_it_was(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (window, root, _) = open_on_an_intent_draft(cx, dir.path());
+    type_text(cx, window, "Fix the");
+    assert_eq!(draft(cx, window), ("Fix the".to_owned(), true));
+
+    for way_back in ["escape", "back"] {
+        press(cx, window, "cmd-shift-o");
+        assert!(!draft(cx, window).1, "{way_back}: the page has the focus");
+        if way_back == "escape" {
+            press(cx, window, "escape");
+        } else {
+            click(cx, window, BACK_ID);
+        }
+        assert!(!page_shown(cx, &root), "{way_back}");
+        assert!(draft(cx, window).1, "{way_back}: the caret is back");
+    }
+    type_text(cx, window, " zoom");
+    assert_eq!(draft(cx, window), ("Fix the zoom".to_owned(), true));
+}
+
+#[gpui_kit::test]
+fn open_on_the_page_switches_while_a_command_is_in_flight(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list(&home, Value::Null);
+    let (window, root, fake) = open_on_an_intent_draft(cx, &home);
+    // In local: a new intent, sent and not answered yet, the focus in its
+    // draft's text box.
+    type_text(cx, window, "Fix the zoom");
     press(cx, window, "alt-b");
     assert_eq!(fake.calls.borrow().len(), 1, "the create was sent");
+    assert!(draft(cx, window).1);
     let first = shell_state(cx, &root).downgrade();
 
     press(cx, window, "cmd-shift-o");
@@ -1354,6 +1480,10 @@ fn open_on_the_page_switches_while_a_command_is_in_flight(cx: &mut TestAppContex
 
     assert_eq!(open_id(cx, &root), studio());
     assert!(!page_shown(cx, &root));
+    assert!(
+        shell_has_focus(cx, window),
+        "the new shell has the focus, not local's text box"
+    );
     assert!(first.upgrade().is_none(), "local's shell is gone");
     // The answer comes after the switch: it reaches no shell.
     fake.answer(Ok(intent(

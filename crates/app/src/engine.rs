@@ -28,6 +28,16 @@ use smithagents_theme::state::ThemeState;
 /// What a tab opened after the engine shut down is told.
 const SHUT_DOWN: &str = "the web engine has shut down";
 
+/// Where a hidden page is put before any rectangle is known: no size, at
+/// the window's corner.
+const NOWHERE: PixelRect = PixelRect {
+    x: 0.0,
+    y: 0.0,
+    w: 0.0,
+    h: 0.0,
+    scale: 1.0,
+};
+
 /// The window's one web engine, shared by the shells built on it.
 ///
 /// Clones share the engine. Invariants: the host is attached at most once
@@ -55,18 +65,18 @@ struct EngineState {
 }
 
 impl EngineState {
-    /// The last rectangle a shell gave, with no size while hidden.
+    /// What the pages are told: while hidden, always a rectangle of no size
+    /// (at the last rectangle's x, y and scale, else [`NOWHERE`]); while
+    /// shown, the last rectangle a shell gave, if any.
     fn placed(&self) -> Option<PixelRect> {
-        let rect = self.bounds?;
-        Some(if self.hidden {
-            PixelRect {
-                w: 0.0,
-                h: 0.0,
-                ..rect
-            }
-        } else {
-            rect
-        })
+        if !self.hidden {
+            return self.bounds;
+        }
+        Some(self.bounds.map_or(NOWHERE, |rect| PixelRect {
+            w: 0.0,
+            h: 0.0,
+            ..rect
+        }))
     }
 }
 
@@ -127,10 +137,13 @@ impl Engine {
 
     /// Hidden: every chat page gets bounds of size zero (the last rectangle's x, y and scale)
     /// and a shell's `set_bounds` is only remembered. Shown again: the last rectangle a shell
-    /// gave. Bounds reach the host only while a tab is open on it and a rectangle is known.
+    /// gave. Bounds reach the host only while a tab is open on it, and, to show the pages,
+    /// a rectangle is known.
     ///
-    /// A page opened while hidden gets bounds of size zero too. The theme
-    /// reaches the pages either way.
+    /// Hiding needs no rectangle: before one is known the pages get
+    /// bounds of size zero at the window's corner. A page opened while
+    /// hidden gets bounds of size zero too. The theme reaches the pages
+    /// either way.
     pub fn set_hidden(&self, hidden: bool) {
         let mut engine = self.inner.borrow_mut();
         if std::mem::replace(&mut engine.hidden, hidden) == hidden {

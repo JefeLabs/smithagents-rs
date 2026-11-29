@@ -24,17 +24,19 @@
 //! ([`ShowWorkspaces`], the app menu's "Workspaces…") draws it over the
 //! shell, from the title bar's bottom to the window's: the open Workspace
 //! stays connected underneath and its chat pages are hidden on the engine
-//! ([`Engine::set_hidden`]). Escape ([`CloseWorkspaces`]) or the page's way
-//! back closes it. What the page chooses reaches the root as a
-//! [`PageEvent`], after the page's own update and outside any update of the
-//! shell, so a switch from it can drop the shell.
+//! ([`Engine::set_hidden`]). While it is shown the focus never rests in the
+//! shell. Escape ([`CloseWorkspaces`]) or the page's way back closes it and
+//! gives the focus back to where it was. What the page chooses reaches the
+//! root as a [`PageEvent`], after the page's own update and outside any
+//! update of the shell, so a switch from it can drop the shell.
 
 use std::path::{Path, PathBuf};
 
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, rems, App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
-    IntoElement, KeyBinding, ParentElement as _, Render, Styled as _, Subscription, Window,
+    div, rems, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _,
+    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, Styled as _,
+    Subscription, WeakFocusHandle, Window,
 };
 use smithagents_center_host::CenterTabHost;
 
@@ -107,6 +109,11 @@ pub struct AppRoot {
     /// The start page, drawn over the shell while `page_shown`.
     page: Entity<WorkspacesPage>,
     page_shown: bool,
+    /// Tracked on the element that holds the shell: the focus entering it
+    /// while the page is shown goes to the page.
+    shell_area: FocusHandle,
+    /// What had the focus when the page was shown, for the way back.
+    focus_before_page: Option<WeakFocusHandle>,
     /// The one writer of the list's file: only the store that loaded the
     /// list may save it.
     store: WorkspacesStore,
@@ -151,18 +158,22 @@ impl AppRoot {
             say_lasting(&shell, notice, cx);
         }
         let page = cx.new(|cx| WorkspacesPage::new(window, cx));
-        let page_focus = page.focus_handle(cx);
+        let shell_area = cx.focus_handle();
 
         let subscriptions = vec![
             cx.subscribe_in(&page, window, |this, _, event: &PageEvent, window, cx| {
                 this.on_page_event(event, window, cx)
             }),
-            // The title bar is the shell's: a click there gives the shell
-            // under the page the focus, and its keys would act on what is
-            // hidden. The page keeps it while it is shown.
-            cx.on_focus_out(&page_focus, window, |this, _, window, cx| {
+            // The focus never rests in the shell while the page is shown:
+            // the title bar is the shell's, and a click there would give the
+            // shell under the page the focus, so its keys would act on what
+            // is hidden. Only the shell is guarded: what the Kit draws beside
+            // the root (a dialog over the page) keeps the focus it takes.
+            cx.on_focus_in(&shell_area, window, |this, window, cx| {
                 if this.page_shown {
-                    tracing::debug!("the focus left the start page; taking it back");
+                    tracing::debug!(
+                        "the shell took the focus under the start page; giving it to the page"
+                    );
                     this.page.focus_handle(cx).focus(window, cx);
                 }
             }),
@@ -183,6 +194,8 @@ impl AppRoot {
             shell,
             page,
             page_shown: false,
+            shell_area,
+            focus_before_page: None,
             store,
             list,
             held_notice,
@@ -220,6 +233,7 @@ impl AppRoot {
     }
 
     /// Hides the chat pages, lists the Workspaces on the page and focuses it.
+    /// What had the focus is remembered, for the way back.
     ///
     /// The page says once, above the rows, that the list's changes are not
     /// saved when the list could not be read or set aside: the status bar
@@ -234,27 +248,45 @@ impl AppRoot {
             page.set_notice(notice, cx);
         });
         self.engine.set_hidden(true);
+        if !self.page_shown {
+            self.focus_before_page = window.focused(cx).map(|focus| focus.downgrade());
+        }
         self.page_shown = true;
         self.page.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
 
-    /// Shows the chat pages again and focuses the shell.
+    /// Shows the chat pages again and gives the focus back to what had it
+    /// when the page was shown, when that is still drawn; else to the
+    /// shell.
     pub fn hide_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         tracing::debug!(workspace = %self.open_id, "closing the start page");
         self.page_shown = false;
         self.engine.set_hidden(false);
-        self.shell.update(cx, |shell, cx| shell.focus(window, cx));
+        let before = self
+            .focus_before_page
+            .take()
+            .and_then(|weak| weak.upgrade())
+            .filter(|focus| focus.is_rendered(window));
+        match before {
+            Some(focus) => focus.focus(window, cx),
+            None => self.shell.update(cx, |shell, cx| shell.focus(window, cx)),
+        }
         cx.notify();
     }
 
     /// `Open` (or `Back to it`, which opens nothing) then closes the page;
     /// `Back` closes it. This runs after the page's update, never inside the
-    /// shell's, so the switch may drop the shell.
+    /// shell's, so the switch may drop the shell. After a switch the new
+    /// shell has the focus: what had it before was the old shell's.
     fn on_page_event(&mut self, event: &PageEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             PageEvent::Open(id) => {
+                let before = self.open_id.clone();
                 self.open_workspace(id, window, cx);
+                if self.open_id != before {
+                    self.focus_before_page = None;
+                }
                 self.hide_page(window, cx);
             }
             PageEvent::Back => self.hide_page(window, cx),
@@ -391,7 +423,12 @@ impl Render for AppRoot {
             })
             .relative()
             .size_full()
-            .child(self.shell.clone())
+            .child(
+                div()
+                    .size_full()
+                    .track_focus(&self.shell_area)
+                    .child(self.shell.clone()),
+            )
             // Below the title bar, which stays the shell's; the page takes
             // every click over the shell.
             .when(self.page_shown, |this| {

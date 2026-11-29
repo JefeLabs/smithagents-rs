@@ -324,6 +324,45 @@ fn hidden_pages_still_hear_the_theme_and_a_page_opened_under_them_has_no_size() 
     );
 }
 
+#[test]
+fn a_page_is_hidden_even_before_a_rectangle_is_known() {
+    // No rectangle yet: the hidden page has no size, at the window's corner.
+    let nowhere = PixelRect {
+        x: 0.0,
+        y: 0.0,
+        w: 0.0,
+        h: 0.0,
+        scale: 1.0,
+    };
+    let (mercury, venus) = (agent("Mercury"), agent("Venus"));
+
+    // Opened while hidden.
+    let (first, host) = engine();
+    first.set_hidden(true);
+    let mut a = manager(first.shell_host());
+    open(&mut a, &mercury);
+    let calls = host.borrow().calls().to_vec();
+    assert_eq!(kinds(calls.clone()), ["open 1 Mercury", "bounds", "show 1"]);
+    assert_eq!(calls[1], HostCall::SetBounds(nowhere));
+    a.on_bounds(rect(500.0));
+    assert_eq!(host.borrow().calls().len(), calls.len(), "only remembered");
+    first.set_hidden(false);
+    assert_eq!(
+        host.borrow().calls().last(),
+        Some(&HostCall::SetBounds(rect(500.0)))
+    );
+
+    // Opened, then hidden.
+    let (other, other_host) = engine();
+    let mut b = manager(other.shell_host());
+    open(&mut b, &venus);
+    other.set_hidden(true);
+    assert_eq!(
+        other_host.borrow().calls().last(),
+        Some(&HostCall::SetBounds(nowhere))
+    );
+}
+
 /// Records every call; refuses the page of an agent named Mercury.
 #[derive(Default)]
 struct PickyHost(RecordingHost);
