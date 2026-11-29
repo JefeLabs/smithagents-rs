@@ -33,7 +33,7 @@ The two help lines under the controls:
 
 ## With several Workspaces
 
-Each Workspace is its own daemon ([Workspaces](workspaces.md)), with its own limits. A new Workspace has every limit off, its own token count, its own readings of the plan and its own **Agents working at once**: setting a limit in one Workspace sets nothing in another. Two Workspaces can work at once, each within its own limits: a daily budget of 5M tokens in one does not count what the other's agents use, and the machine limits of each read the same machine.
+Each Workspace has its own daemon ([Workspaces](workspaces.md)), and the limits are that daemon's: it keeps them, its token counts, the plan's readings and **Agents working at once**. A new Workspace starts with every limit off. A Workspace that runs on a machine or container of its own therefore has limits of its own. Several Workspaces on this computer share one machine and each keeps its own limits and counts: the CPU, memory and disk readings are the same machine's in each, but a limit set in one Workspace is not applied by another, and nothing is added up across them. To hold the whole computer to one set of limits, set the same limits in each Workspace.
 
 ## What holds and what never waits
 

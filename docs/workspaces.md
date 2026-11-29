@@ -1,6 +1,6 @@
 # Workspaces
 
-A **Workspace** is one runtime with its repositories, agents, queue and routines. On this computer each Workspace is its own daemon with its own home: its own database, agents, intents, chats, repositories, installed plugins, secrets and limits. The app opens one Workspace at a time, in its one window, and switches between them without being restarted.
+A **Workspace** is a set of repositories with their agents, queue and routines, and the daemon that does their work. Each Workspace has its own daemon with its own home: its own database, agents, intents, chats, repositories, installed plugins, secrets and limits. The app opens one Workspace at a time, in its one window, and switches between them without being restarted.
 
 The first Workspace, **Local**, is the one the app had before there were several. Its daemon home is the app home, `~/.smithagents` (or `SMITHAGENTS_HOME` when set), and nothing of it moved: an existing home opens as Local, with everything where it was. Every other Workspace keeps its daemon home and its app files in a folder of its own, `~/.smithagents/app-workspaces/<id>/`. In the other guides, `<home>` is `~/.smithagents` for Local and that folder for any other Workspace.
 
@@ -45,7 +45,7 @@ A new Workspace's daemon starts on an empty home. Nothing is copied from another
 
 ## Limits
 
-Each Workspace is its own daemon, with its own limits ([Limits](limits.md)). A new Workspace has every limit off, its own token count, its own readings of the plan and its own **Agents working at once**: setting a limit in one Workspace sets nothing in another. Two Workspaces can work at once, each within its own limits: a daily budget of 5M tokens in one does not count what the other's agents use, and the machine limits of each read the same machine.
+Each Workspace has its own daemon, and the limits are that daemon's ([Limits](limits.md)): it keeps them, its token counts, the plan's readings and **Agents working at once**. A new Workspace starts with every limit off. A Workspace that runs on a machine or container of its own therefore has limits of its own. Several Workspaces on this computer share one machine and each keeps its own limits and counts: the CPU, memory and disk readings are the same machine's in each, but a limit set in one Workspace is not applied by another, and nothing is added up across them. To hold the whole computer to one set of limits, set the same limits in each Workspace.
 
 ## Switching and quitting
 
@@ -142,7 +142,6 @@ The app home may be shared with another tool that keeps a `workspaces.json` or a
 
 - **Only this computer.** A Workspace runs its daemon on this computer; a Workspace on another machine, over SSH, is planned.
 - **No first repository in the New form.** Add repositories once the Workspace is open.
-- **Nothing is carried over** from one Workspace to another: no repositories, plugins, secrets or limits.
+- **Nothing is carried over** from one Workspace to another: no repositories, plugins or secrets.
 - **Remove does not stop the daemon**, and the app has no way to add a removed folder back or to delete a Workspace's data: both are by hand, as above.
-- **No limit across Workspaces.** Each daemon keeps its own budgets and measures the same machine.
 - **A second app process stays read-only** after the first quits.
