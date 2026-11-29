@@ -764,8 +764,15 @@ From a design conversation about using SmithAgents without git. Each line is
     port as a remote machine is (roadmap part B2). "This computer" means the
     daemon the app starts natively, not the hardware **[my call]**. (2) A
     daemon that runs each agent in a container of its own is still ONE
-    runtime: the containers are how it isolates agents (roadmap part B4;
-    a worktree is the default).
+    runtime: an agent in a container is an isolation pattern for the
+    agent's execution, not a runtime.
+  - **Agent isolation** has three strategies [owner, 2026-11-29]: **folder**
+    (the agent works in the repository's folder itself, as a repository
+    without source control does today), **worktree** (a git worktree of its
+    own, as a repository with source control does today) and **container**
+    (a container of its own, started by the runtime's daemon, which stays
+    outside it). Roadmap part B4 makes the strategy a choice and builds the
+    third.
   - The grouping itself is never called a "Space": that use in earlier
     revisions came from Coder, where a machine is a "Coder space".
   - **Where each lives** [owner, 2026-11-29]: a Workspace's definition (its
@@ -839,8 +846,9 @@ Chain B  where a Workspace runs
                                                    needs B1 and A2
   B3 one Workspace across several runtimes (open question below)
                                                    needs B1
-  B4 agent isolation: a runtime's daemon runs each agent in a worktree
-     (the default) or in a container of its own (the daemon stays outside)
+  B4 agent isolation: the strategy a runtime's daemon runs an agent with,
+     one of three: folder, worktree or container (the daemon stays outside
+     the container)
                                                    needs B1
 
 Chain C  resource and usage limits (stands alone)
