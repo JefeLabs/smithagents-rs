@@ -153,6 +153,8 @@ struct Setup {
     system: Rc<FakeAppearance>,
     commands: Rc<FakeRepos>,
     command_timeout: Option<Duration>,
+    /// The window's size; by default tall enough for every section, the
+    /// limits of Agent defaults and Source repositories below them included.
     size: (f32, f32),
 }
 
@@ -164,7 +166,7 @@ impl Setup {
             system: FakeAppearance::new(Appearance::Dark),
             commands: Rc::new(FakeRepos::default()),
             command_timeout: None,
-            size: (1200., 800.),
+            size: (1200., 1600.),
         }
     }
 
@@ -894,7 +896,7 @@ fn an_offline_shell_says_it_is_not_connected(cx: &mut TestAppContext) {
             system_appearance: Some(FakeAppearance::new(Appearance::Dark)),
             ..Default::default()
         },
-        (1200., 800.),
+        Setup::new().size,
     );
     frame(cx, window);
     type_path(cx, window, "/src/app");
@@ -1317,9 +1319,12 @@ fn new_agent_without_a_repository_opens_settings_on_the_path_field(cx: &mut Test
     let open = |cx: &mut TestAppContext| {
         dock.read_with(cx, |dock, _| dock.is_dock_open(DockPlacement::Right))
     };
-    // Collapse Source repositories, then hide the dock.
+    // Collapse Source repositories (its header is below the fold), then hide
+    // the dock.
     let header = section_header_id(SettingsSection::Repositories);
-    with_window(cx, window, |window, cx| window.click(header.clone(), cx));
+    state.update(cx, |state, cx| {
+        state.set_settings_section_expanded(SettingsSection::Repositories, false, cx)
+    });
     frame(cx, window);
     with_window(cx, window, |window, cx| {
         assert_eq!(window.find(header.clone()).expanded(), Some(false));

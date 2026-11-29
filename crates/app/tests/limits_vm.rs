@@ -239,7 +239,39 @@ fn readings_beside_a_limit_round_toward_the_side_they_are_on() {
         (950, "950"),
         (0, "0"),
     ] {
-        assert_eq!(used_tokens_text(n), text, "{n}");
+        assert_eq!(used_tokens_text(n, None), text, "{n}");
+    }
+    // Beside a budget, tokens used read on the side of its text they are
+    // on: once the budget is reached at least the budget's own text, and
+    // below it while it is not. A budget Settings offers is a whole tenth
+    // of its unit, where rounding down is enough.
+    for (n, budget, text, budget_text) in [
+        (3_200_000, 5_000_000, "3.2M", "5M"),
+        (4_960_000, 5_000_000, "4.9M", "5M"),
+        (5_000_000, 5_000_000, "5M", "5M"),
+        (5_160_000, 5_000_000, "5.1M", "5M"),
+        // A budget set through the API, read to the nearest tenth.
+        (7_560_000, 7_560_000, "7.6M", "7.6M"),
+        (7_570_000, 7_560_000, "7.6M", "7.6M"),
+        (7_559_999, 7_560_000, "7.5M", "7.6M"),
+        (7_540_000, 7_540_000, "7.5M", "7.5M"),
+        (7_530_000, 7_540_000, "7.4M", "7.5M"),
+        (7_539_999, 7_540_000, "7.4M", "7.5M"),
+        (7_490_000, 7_540_000, "7.4M", "7.5M"),
+        // Across a unit.
+        (999_970, 999_960, "1M", "1M"),
+        (999_950, 999_960, "999.9K", "1M"),
+        (1_020_000, 1_040_000, "999.9K", "1M"),
+        (1_040_000, 1_040_000, "1M", "1M"),
+    ] {
+        assert_eq!(
+            (
+                used_tokens_text(n, Some(budget)).as_str(),
+                tokens_text(budget).as_str()
+            ),
+            (text, budget_text),
+            "{n} of {budget}"
+        );
     }
     // CPU use reads on the side of its limit it is on.
     for (percent, max, text) in [
@@ -1079,5 +1111,20 @@ fn a_crossed_limit_never_reads_as_met() {
     assert_eq!(
         block(&reading(86.4, GIB, GIB, 0), &limit_86)[0],
         "CPU 87% over the last minute"
+    );
+    // A budget set through the API that is no whole tenth of its unit: a
+    // count that has reached it never reads under it, nor one under it as
+    // reaching it.
+    let budget = |tokens| Limits {
+        tokens_per_day: Some(tokens),
+        ..Default::default()
+    };
+    assert_eq!(
+        block(&reading(42.0, GIB, GIB, 7_570_000), &budget(7_560_000))[3],
+        "Today: 7.6M of 7.6M tokens, est. $41.20, 57 runs"
+    );
+    assert_eq!(
+        block(&reading(42.0, GIB, GIB, 7_530_000), &budget(7_540_000))[3],
+        "Today: 7.4M of 7.5M tokens, est. $41.20, 57 runs"
     );
 }

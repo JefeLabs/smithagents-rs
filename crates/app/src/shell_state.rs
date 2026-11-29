@@ -34,6 +34,7 @@ use tokio::sync::mpsc;
 use crate::app_state::{AppState, AppStateStore};
 use crate::appearance::AppearanceRuntime;
 use crate::layout_store::{LeftPaneLayout, MAX_LEFT_PANE_WIDTH, MIN_LEFT_PANE_WIDTH};
+use crate::limits_vm::LocalZone;
 use crate::link::{AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkFailure};
 use crate::model::{Action, Connection, Effect, ShellModel};
 use crate::tabs::{PlaceholderHost, TabError, TabManager, DEFAULT_PAGE_ORIGIN};
@@ -339,6 +340,16 @@ impl ShellState {
         match &self.clock {
             Some(clock) => clock(),
             None => chrono::Local::now().fixed_offset(),
+        }
+    }
+
+    /// The zone the views show times in: the machine's, with its clock
+    /// changes, or, with an injected clock, that clock's offset all year, so
+    /// a headless test never reads the machine's zone.
+    pub fn zone(&self) -> Box<dyn LocalZone> {
+        match &self.clock {
+            Some(clock) => Box::new(*clock().offset()),
+            None => Box::new(chrono::Local),
         }
     }
 

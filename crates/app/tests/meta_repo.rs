@@ -12,7 +12,7 @@ use std::rc::Rc;
 use chrono::{DateTime, Utc};
 use common::feedback_submit::{FakeFeedback, FeedbackCall};
 use common::intents::{model_with, FakeIntents};
-use common::ui::open_shell_options;
+use common::ui::{open_shell_options, scroll_settings_to_end};
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, ElementId, Entity, TestAppContext, WindowHandle};
@@ -78,6 +78,12 @@ fn open_with(cx: &mut TestAppContext, repos: Vec<Repo>, stored: Option<Option<us
         (1200., 1000.),
     );
     let state = shell.read_with(cx, |shell, _| shell.state().clone());
+    frame(cx, window);
+    // The repositories are in the last section of the pane.
+    cx.update_window(window.into(), |_, window, cx| {
+        scroll_settings_to_end(window, cx)
+    })
+    .unwrap();
     frame(cx, window);
     Opened {
         window,

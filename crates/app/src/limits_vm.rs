@@ -208,33 +208,64 @@ pub fn free_gb_text(bytes: u64) -> String {
 /// trailing ".0" dropped ("22.7K", "3.2M", "5B"); one that rounds to 1000 of
 /// a unit takes the next ("1M", not "1000K"). Below 1000 as it is.
 pub fn tokens_text(tokens: u64) -> String {
-    tokens_in(tokens, |n, unit| (n + unit / 2) / unit)
+    shown_tokens(u128::from(tokens), nearest).1
 }
 
-/// Tokens used, as [`tokens_text`] reads them but rounded down. The queue
-/// holds once the count reaches its budget, so a count under the budget
-/// never reads as it ("4.9M of 5M", not "5M of 5M", for 4,960,000). That
-/// holds for every budget Settings offers, each a whole tenth of its unit. A
-/// budget set otherwise through the API is read to the nearest by
-/// [`tokens_text`], and a count that has reached it can then read under it
-/// ("7.5M of 7.6M" for 7,560,000 of 7,560,000).
-pub fn used_tokens_text(tokens: u64) -> String {
-    tokens_in(tokens, |n, unit| n / unit)
+/// Tokens used, as [`tokens_text`] reads them but rounded down, and never on
+/// the other side of `budget`'s own text. The queue holds once the count
+/// reaches its budget, so a count that has reached it reads at least the
+/// budget's text, and one under it reads below that text ("4.9M of 5M", not
+/// "5M of 5M", for 4,960,000).
+///
+/// Rounding down alone does that for every budget Settings offers, each a
+/// whole tenth of its unit. A budget set otherwise through the API reads to
+/// the nearest tenth, so a count beside it is moved to its side: "7.6M of
+/// 7.6M" for 7,570,000 of 7,560,000, and "7.4M of 7.5M" for 7,530,000 of
+/// 7,540,000. With no budget, rounded down.
+pub fn used_tokens_text(tokens: u64, budget: Option<u64>) -> String {
+    let (shown, text) = shown_tokens(u128::from(tokens), round_down);
+    let Some(budget) = budget else {
+        return text;
+    };
+    let (limit, limit_text) = shown_tokens(u128::from(budget), nearest);
+    if tokens >= budget && shown < limit {
+        limit_text
+    } else if tokens < budget && shown >= limit {
+        // The largest count a text shows below the budget's.
+        shown_tokens(limit.saturating_sub(1), round_down).1
+    } else {
+        text
+    }
 }
 
-/// `tokens` in the first of K, M and B in which `divide` gives fewer than
+/// `n` in units, to the nearest.
+fn nearest(n: u128, unit: u128) -> u128 {
+    (n + unit / 2) / unit
+}
+
+/// `n` in whole units, rounded down.
+fn round_down(n: u128, unit: u128) -> u128 {
+    n / unit
+}
+
+/// The text of `tokens`, with the count it stands for: below 1000 as they
+/// are, else in the first of K, M and B in which `divide` gives fewer than
 /// 10,000 tenths (B when none does), with one decimal.
-fn tokens_in(tokens: u64, divide: fn(u128, u128) -> u128) -> String {
+fn shown_tokens(tokens: u128, divide: fn(u128, u128) -> u128) -> (u128, String) {
     const UNITS: [(u128, &str); 3] = [(1_000, "K"), (1_000_000, "M"), (1_000_000_000, "B")];
     if tokens < 1_000 {
-        return tokens.to_string();
+        return (tokens, tokens.to_string());
     }
-    let tenths_of = |unit: u128| divide(u128::from(tokens) * 10, unit);
+    let tenths_of = |unit: u128| divide(tokens * 10, unit);
     let (unit, suffix) = UNITS
         .into_iter()
         .find(|&(unit, _)| tenths_of(unit) < 10_000)
         .unwrap_or(UNITS[UNITS.len() - 1]);
-    format!("{}{suffix}", one_decimal(tenths_of(unit)))
+    let tenths = tenths_of(unit);
+    (
+        tenths * unit / 10,
+        format!("{}{suffix}", one_decimal(tenths)),
+    )
 }
 
 /// A cost in dollars, with two decimals: "$41.20".
@@ -454,7 +485,7 @@ fn least_free_disk(machine: &MachineStatus) -> Option<u64> {
 /// "Today: 3.2M of 5M tokens, est. $41.20, 57 runs": the budget and the
 /// cost only when there is one.
 fn period_text(name: &str, period: &PeriodUsage, budget: Option<u64>) -> String {
-    let used = used_tokens_text(period.counted_tokens);
+    let used = used_tokens_text(period.counted_tokens, budget);
     let tokens = match budget {
         Some(budget) => format!("{name}: {used} of {} tokens", tokens_text(budget)),
         None => format!("{name}: {used} tokens"),

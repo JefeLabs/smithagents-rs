@@ -8,7 +8,7 @@
 
 mod common;
 
-use common::ui::{agent, open_shell, open_shell_options};
+use common::ui::{agent, open_shell, open_shell_options, scroll_settings_to_end};
 use gpui_kit::base::Root;
 use gpui_kit::component::dock::DockPlacement;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
@@ -271,6 +271,7 @@ fn cmd_alt_i_shows_intents_while_an_agent_row_has_the_focus(cx: &mut TestAppCont
 #[gpui_kit::test]
 fn cmd_alt_i_shows_intents_while_a_text_field_has_the_focus(cx: &mut TestAppContext) {
     let (window, shell) = open(cx);
+    with_window(cx, window, scroll_settings_to_end);
     focus(cx, window, REPO_PATH_INPUT_ID.into());
 
     press(cx, window, "cmd-alt-i");
@@ -283,6 +284,7 @@ fn cmd_alt_b_toggles_settings_while_a_text_field_or_an_agent_row_has_the_focus(
     cx: &mut TestAppContext,
 ) {
     let (window, shell, agent) = open_with_an_agent(cx);
+    with_window(cx, window, scroll_settings_to_end);
     focus(cx, window, REPO_PATH_INPUT_ID.into());
     press(cx, window, "cmd-alt-b");
     assert_eq!(rail_active(cx, &shell), None, "Settings was on screen");

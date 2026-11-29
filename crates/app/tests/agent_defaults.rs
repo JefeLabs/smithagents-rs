@@ -1,5 +1,7 @@
 //! Headless checks of Settings -> Agent defaults: the limit on agents working
-//! at once. Commands go to `FakeIntents`, so no daemon runs.
+//! at once, the limits that hold the queue, and the `Now` block of what the
+//! daemon measures. Commands go to `FakeIntents`, so no daemon runs, and the
+//! shell's clock is fixed.
 //!
 //! Kit names are imported one by one: with `test-support` on, a glob import
 //! would bring in GPUI's `test` attribute and shadow the built-in `#[test]`.
@@ -7,22 +9,65 @@
 mod common;
 
 use std::rc::Rc;
+use std::time::Duration;
 
-use common::intents::{model_with, FakeIntents, IntentCall};
+use common::intents::{fixed_clock, model_with, FakeIntents, IntentCall};
 use common::ui::open_shell_options;
 use gpui_kit::base::Root;
-use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, ElementId, Entity, Role, TestAppContext, WindowHandle};
-use smithagents_app::model::Action;
+use smithagents_app::limits_vm::{LimitField, BUDGETS_HELP, LIMITS_HELP};
+use smithagents_app::model::{Action, Connection};
 use smithagents_app::shell::ShellOptions;
 use smithagents_app::shell_state::ShellState;
-use smithagents_app::view_models::{SettingsSection, NOT_CONNECTED_TEXT};
+use smithagents_app::view_models::{SettingsSection, DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT};
 use smithagents_app::views::settings::{
-    queue_limit_item_id, section_header_id, QUEUE_LIMIT_ERROR_ID, QUEUE_LIMIT_HELP,
+    limit_error_id, limit_item_id, queue_limit_item_id, section_header_id, BUDGETS_HELP_ID,
+    LIMITS_CAPTION_ID, LIMITS_HELP_ID, LIMITS_NOW_ID, QUEUE_LIMIT_ERROR_ID, QUEUE_LIMIT_HELP,
     QUEUE_LIMIT_HELP_ID, QUEUE_LIMIT_ID, QUEUE_LIMIT_LABEL, QUEUE_LIMIT_LABEL_ID,
 };
-use smithagents_core::intent::AgentDefaults;
-use smithagents_core::limits::Limits;
+use smithagents_core::intent::{AgentDefaults, IntentState, Phase};
+use smithagents_core::limits::{Limits, LimitsStatus};
+
+/// The design's moment: Saturday 2026-11-28, on a machine five hours behind
+/// UTC.
+const NOW: &str = "2026-11-28T10:04:05-05:00";
+
+/// The design's `GET /v1/limits` example.
+const EXAMPLE: &str = r#"{
+  "at": "2026-11-28T15:04:05Z",
+  "machine": {
+    "cpu_percent": 91.3,
+    "memory": {"available_bytes": 6549825126, "total_bytes": 17179869184},
+    "disks": [
+      {"repo_id": null, "available_bytes": 128849018880,
+       "total_bytes": 494384795648},
+      {"repo_id": "2b7e9c41-5d3a-4f68-8a1c-7e4b0d9f2c35",
+       "available_bytes": 85899345920, "total_bytes": 1000204886016}
+    ]
+  },
+  "usage": {
+    "day": {"from": "2026-11-28T05:00:00Z", "to": "2026-11-29T05:00:00Z",
+            "counted_tokens": 3200000, "input_tokens": 41000,
+            "output_tokens": 310000, "cache_creation_tokens": 2849000,
+            "cache_read_tokens": 61200000, "cost_usd": 41.2, "runs": 57},
+    "week": {"from": "2026-11-23T05:00:00Z", "to": "2026-11-30T05:00:00Z",
+             "counted_tokens": 18900000, "input_tokens": 230000,
+             "output_tokens": 1870000, "cache_creation_tokens": 16800000,
+             "cache_read_tokens": 402000000, "cost_usd": 212.0, "runs": 301}
+  },
+  "plan": [
+    {"window": "five_hour", "status": "allowed_warning", "utilization": 0.82,
+     "resets_at": "2026-11-28T17:40:00Z", "seen_at": "2026-11-28T14:52:00Z"}
+  ],
+  "holds": [
+    {"kind": "cpu", "percent": 91.3, "max_percent": 85}
+  ]
+}"#;
+
+fn example() -> LimitsStatus {
+    serde_json::from_str(EXAMPLE).unwrap()
+}
 
 struct Opened {
     window: WindowHandle<Root>,
@@ -31,26 +76,41 @@ struct Opened {
     home: tempfile::TempDir,
 }
 
-/// Opens the shell, connected, with the defaults loaded as `limit` (or not
-/// loaded at all for `None`), and the Settings pane on screen.
-fn open(cx: &mut TestAppContext, defaults: Option<Option<u32>>) -> Opened {
-    open_with(
-        cx,
-        defaults.map(|queue_limit| AgentDefaults {
-            queue_limit,
-            ..AgentDefaults::default()
-        }),
-    )
+/// The defaults with this queue limit and every limit off.
+fn queue_limit(limit: Option<u32>) -> AgentDefaults {
+    AgentDefaults {
+        queue_limit: limit,
+        ..AgentDefaults::default()
+    }
 }
 
-/// Opens the shell, connected, with `defaults` loaded (or none at all), and
-/// the Settings pane on screen.
-fn open_with(cx: &mut TestAppContext, defaults: Option<AgentDefaults>) -> Opened {
+/// Opens the shell, connected, its clock at [`NOW`], with `defaults` loaded
+/// (or none at all) and `status` loaded (or none), and the Settings pane on
+/// screen.
+fn open(
+    cx: &mut TestAppContext,
+    defaults: Option<AgentDefaults>,
+    status: Option<LimitsStatus>,
+) -> Opened {
+    open_at(cx, defaults, status, NOW)
+}
+
+/// [`open`], with the shell's clock at `now` (RFC 3339, in the offset the
+/// app shows times in).
+fn open_at(
+    cx: &mut TestAppContext,
+    defaults: Option<AgentDefaults>,
+    status: Option<LimitsStatus>,
+    now: &str,
+) -> Opened {
     let fake = Rc::new(FakeIntents::default());
     let home = tempfile::tempdir().unwrap();
     let mut model = model_with(vec![], vec![], vec![]);
     if let Some(defaults) = defaults {
         model.apply(Action::AgentDefaultsLoaded(defaults));
+    }
+    if let Some(status) = status {
+        model.apply(Action::LimitsLoaded(status));
     }
     let (window, shell) = open_shell_options(
         cx,
@@ -58,6 +118,7 @@ fn open_with(cx: &mut TestAppContext, defaults: Option<AgentDefaults>) -> Opened
             model,
             intent_commands: Some(fake.clone()),
             app_state: Some(smithagents_app::app_state::AppStateStore::new(home.path())),
+            clock: Some(fixed_clock(now)),
             ..Default::default()
         },
         (1200., 1000.),
@@ -101,8 +162,9 @@ fn click(cx: &mut TestAppContext, window: WindowHandle<Root>, id: impl Into<Elem
 fn label_of(
     cx: &mut TestAppContext,
     window: WindowHandle<Root>,
-    id: &'static str,
+    id: impl Into<ElementId>,
 ) -> Option<String> {
+    let id = id.into();
     with_window(cx, window, |window, _| {
         window
             .try_find(id)
@@ -110,30 +172,87 @@ fn label_of(
     })
 }
 
-fn disabled(cx: &mut TestAppContext, window: WindowHandle<Root>) -> bool {
+fn is_shown(cx: &mut TestAppContext, window: WindowHandle<Root>, id: impl Into<ElementId>) -> bool {
+    let id = id.into();
+    with_window(cx, window, |window, _| window.try_find(id).is_some())
+}
+
+fn disabled(cx: &mut TestAppContext, window: WindowHandle<Root>, id: impl Into<ElementId>) -> bool {
+    let id = id.into();
     with_window(cx, window, |window, _| {
-        window.find(QUEUE_LIMIT_ID).disabled() == Some(true)
+        window.find(id).disabled() == Some(true)
     })
 }
 
-/// The choice entries, in the menu's order, by element id, with whether
-/// each is checked.
-fn menu_entries(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Vec<(String, bool)> {
+/// Every control of the section: the queue limit and the six limits.
+fn controls() -> Vec<ElementId> {
+    std::iter::once(QUEUE_LIMIT_ID.into())
+        .chain(LimitField::ALL.map(|field| field.id().into()))
+        .collect()
+}
+
+/// Whether every control of the section is disabled (`true`) or enabled
+/// (`false`); panics on a mix.
+fn all_disabled(cx: &mut TestAppContext, window: WindowHandle<Root>) -> bool {
+    let states: Vec<(ElementId, bool)> = controls()
+        .into_iter()
+        .map(|id| (id.clone(), disabled(cx, window, id)))
+        .collect();
+    let first = states[0].1;
+    assert!(
+        states.iter().all(|(_, state)| *state == first),
+        "some controls disabled, some not: {states:?}"
+    );
+    first
+}
+
+/// The open menu's entries with these ids, in this order, with each one's
+/// text and whether it is checked; an id the menu lacks is left out.
+fn entries(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    ids: Vec<ElementId>,
+) -> Vec<(String, String, bool)> {
     with_window(cx, window, |window, _| {
         let menu = window.within("popup-menu");
         let items = menu.find_all_by_role(Role::MenuItem);
-        std::iter::once(None)
-            .chain((1..=16).map(Some))
-            .filter_map(|limit| {
-                let id = queue_limit_item_id(limit);
+        ids.into_iter()
+            .filter_map(|id| {
                 let entry = menu.try_find(id.clone())?;
                 let item = items
                     .iter()
                     .find(|item| entry.path().starts_with(item.path()))?;
-                Some((id.to_string(), item.checked() == Some(true)))
+                Some((
+                    id.to_string(),
+                    entry.label().unwrap_or_default().to_owned(),
+                    item.checked() == Some(true),
+                ))
             })
             .collect()
     })
+}
+
+/// How many entries the open menu has.
+fn menu_len(cx: &mut TestAppContext, window: WindowHandle<Root>) -> usize {
+    with_window(cx, window, |window, _| {
+        window
+            .within("popup-menu")
+            .find_all_by_role(Role::MenuItem)
+            .len()
+    })
+}
+
+/// The queue limit's entries, in the menu's order, by element id, with
+/// whether each is checked.
+fn menu_entries(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Vec<(String, bool)> {
+    let ids = std::iter::once(None)
+        .chain((1..=16).map(Some))
+        .map(queue_limit_item_id)
+        .collect();
+    entries(cx, window, ids)
+        .into_iter()
+        .map(|(id, _, checked)| (id, checked))
+        .collect()
 }
 
 fn calls(opened: &Opened) -> Vec<IntentCall> {
@@ -150,6 +269,38 @@ fn choose(cx: &mut TestAppContext, opened: &Opened, limit: Option<u32>) {
     frame(cx, opened.window);
 }
 
+/// Opens `field`'s menu and picks `value`.
+fn choose_limit(cx: &mut TestAppContext, opened: &Opened, field: LimitField, value: Option<u64>) {
+    click(cx, opened.window, field.id());
+    with_window(cx, opened.window, |window, cx| {
+        window
+            .within("popup-menu")
+            .click(limit_item_id(field, value), cx)
+    });
+    frame(cx, opened.window);
+}
+
+/// The daemon stores `defaults`: the change in flight is answered, and the
+/// stored record reaches the model through the link.
+fn store(cx: &mut TestAppContext, opened: &Opened, defaults: AgentDefaults) {
+    opened.fake.answer(Ok(common::intents::intent(
+        "x",
+        IntentState::Draft,
+        Phase::Review,
+    )));
+    opened.state.update(cx, |state, cx| {
+        state.dispatch(Action::AgentDefaultsLoaded(defaults), cx)
+    });
+    frame(cx, opened.window);
+}
+
+fn set_connection(cx: &mut TestAppContext, opened: &Opened, connection: Connection) {
+    opened.state.update(cx, |state, cx| {
+        state.dispatch(Action::ConnectionChanged(connection), cx)
+    });
+    frame(cx, opened.window);
+}
+
 fn open_pane(cx: &mut TestAppContext, opened: &Opened) {
     let _ = &opened.state;
     let _ = &opened.home;
@@ -159,7 +310,7 @@ fn open_pane(cx: &mut TestAppContext, opened: &Opened) {
 #[gpui_kit::test]
 fn the_section_shows_the_current_limit(cx: &mut TestAppContext) {
     for (limit, shown) in [(None, "No limit"), (Some(3), "3")] {
-        let opened = open(cx, Some(limit));
+        let opened = open(cx, Some(queue_limit(limit)), None);
         open_pane(cx, &opened);
         let window = opened.window;
         assert_eq!(label_of(cx, window, QUEUE_LIMIT_ID).as_deref(), Some(shown));
@@ -171,13 +322,13 @@ fn the_section_shows_the_current_limit(cx: &mut TestAppContext) {
             label_of(cx, window, QUEUE_LIMIT_HELP_ID).as_deref(),
             Some(QUEUE_LIMIT_HELP)
         );
-        assert!(!disabled(cx, window));
+        assert!(!disabled(cx, window, QUEUE_LIMIT_ID));
     }
 }
 
 #[gpui_kit::test]
 fn the_menu_offers_no_limit_and_one_to_sixteen(cx: &mut TestAppContext) {
-    let opened = open(cx, Some(Some(3)));
+    let opened = open(cx, Some(queue_limit(Some(3))), None);
     click(cx, opened.window, QUEUE_LIMIT_ID);
     let entries = menu_entries(cx, opened.window);
     assert_eq!(entries.len(), 17);
@@ -189,54 +340,34 @@ fn the_menu_offers_no_limit_and_one_to_sixteen(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn choosing_a_number_puts_it(cx: &mut TestAppContext) {
-    let opened = open(cx, Some(None));
+    let opened = open(cx, Some(queue_limit(None)), None);
     let window = opened.window;
     choose(cx, &opened, Some(4));
     assert_eq!(
         calls(&opened),
-        [IntentCall::SetDefaults(AgentDefaults {
-            queue_limit: Some(4),
-            ..AgentDefaults::default()
-        })]
+        [IntentCall::SetDefaults(queue_limit(Some(4)))]
     );
     assert_eq!(
         label_of(cx, window, QUEUE_LIMIT_ID).as_deref(),
         Some("No limit")
     );
-    assert!(disabled(cx, window), "disabled until the answer");
+    assert!(
+        disabled(cx, window, QUEUE_LIMIT_ID),
+        "disabled until the answer"
+    );
 
     // The daemon's answer reaches the model through the link.
-    opened.fake.answer(Ok(common::intents::intent(
-        "x",
-        smithagents_core::intent::IntentState::Draft,
-        smithagents_core::intent::Phase::Review,
-    )));
-    opened.state.update(cx, |state, cx| {
-        state.dispatch(
-            Action::AgentDefaultsLoaded(AgentDefaults {
-                queue_limit: Some(4),
-                ..AgentDefaults::default()
-            }),
-            cx,
-        )
-    });
-    frame(cx, window);
+    store(cx, &opened, queue_limit(Some(4)));
     assert_eq!(label_of(cx, window, QUEUE_LIMIT_ID).as_deref(), Some("4"));
-    assert!(!disabled(cx, window));
+    assert!(!disabled(cx, window, QUEUE_LIMIT_ID));
     assert_eq!(calls(&opened).len(), 1, "one request per press");
 }
 
 #[gpui_kit::test]
 fn choosing_no_limit_puts_null(cx: &mut TestAppContext) {
-    let opened = open(cx, Some(Some(5)));
+    let opened = open(cx, Some(queue_limit(Some(5))), None);
     choose(cx, &opened, None);
-    assert_eq!(
-        calls(&opened),
-        [IntentCall::SetDefaults(AgentDefaults {
-            queue_limit: None,
-            ..AgentDefaults::default()
-        })]
-    );
+    assert_eq!(calls(&opened), [IntentCall::SetDefaults(queue_limit(None))]);
 }
 
 #[gpui_kit::test]
@@ -249,12 +380,13 @@ fn choosing_a_queue_limit_keeps_the_limits(cx: &mut TestAppContext) {
         hold_on_plan_limit: true,
         ..Limits::default()
     };
-    let opened = open_with(
+    let opened = open(
         cx,
         Some(AgentDefaults {
             queue_limit: None,
             limits: limits.clone(),
         }),
+        None,
     );
     choose(cx, &opened, Some(4));
     assert_eq!(
@@ -268,7 +400,7 @@ fn choosing_a_queue_limit_keeps_the_limits(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn a_failure_is_shown_under_the_control(cx: &mut TestAppContext) {
-    let opened = open(cx, Some(None));
+    let opened = open(cx, Some(queue_limit(None)), None);
     let window = opened.window;
     opened.fake.queue(Err(FakeIntents::api_error(
         400,
@@ -283,7 +415,7 @@ fn a_failure_is_shown_under_the_control(cx: &mut TestAppContext) {
     with_window(cx, window, |window, _| {
         assert_eq!(window.find(QUEUE_LIMIT_ERROR_ID).role(), Some(Role::Status));
     });
-    assert!(!disabled(cx, window));
+    assert!(!disabled(cx, window, QUEUE_LIMIT_ID));
     assert_eq!(
         label_of(cx, window, QUEUE_LIMIT_ID).as_deref(),
         Some("No limit")
@@ -292,23 +424,33 @@ fn a_failure_is_shown_under_the_control(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn nothing_can_be_chosen_before_the_defaults_load(cx: &mut TestAppContext) {
-    let opened = open(cx, None);
+    let opened = open(cx, None, None);
     let window = opened.window;
-    assert!(disabled(cx, window));
+    assert!(all_disabled(cx, window));
     assert_eq!(
         label_of(cx, window, QUEUE_LIMIT_HELP_ID).as_deref(),
         Some(NOT_CONNECTED_TEXT)
     );
-    click(cx, window, QUEUE_LIMIT_ID);
-    with_window(cx, window, |window, _| {
-        assert!(window.try_find("popup-menu").is_none());
-    });
+    // A limit that is not known yet never reads as off.
+    for field in LimitField::ALL {
+        assert_eq!(
+            label_of(cx, window, field.id()).as_deref(),
+            Some("Unavailable"),
+            "{field:?}"
+        );
+    }
+    for id in controls() {
+        click(cx, window, id);
+        with_window(cx, window, |window, _| {
+            assert!(window.try_find("popup-menu").is_none());
+        });
+    }
     assert!(calls(&opened).is_empty());
 }
 
 #[gpui_kit::test]
 fn a_larger_stored_limit_is_shown_as_is(cx: &mut TestAppContext) {
-    let opened = open(cx, Some(Some(40)));
+    let opened = open(cx, Some(queue_limit(Some(40))), None);
     let window = opened.window;
     assert_eq!(label_of(cx, window, QUEUE_LIMIT_ID).as_deref(), Some("40"));
     click(cx, window, QUEUE_LIMIT_ID);
@@ -319,7 +461,7 @@ fn a_larger_stored_limit_is_shown_as_is(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn the_section_collapses_and_is_remembered(cx: &mut TestAppContext) {
-    let opened = open(cx, Some(Some(2)));
+    let opened = open(cx, Some(queue_limit(Some(2))), None);
     let window = opened.window;
     click(
         cx,
@@ -342,5 +484,407 @@ fn the_section_collapses_and_is_remembered(cx: &mut TestAppContext) {
     assert_eq!(
         json["collapsed_settings_sections"],
         serde_json::json!(["agent_defaults"])
+    );
+}
+
+#[gpui_kit::test]
+fn the_limits_are_off_with_the_designs_captions_and_help(cx: &mut TestAppContext) {
+    let opened = open(cx, Some(queue_limit(None)), None);
+    let window = opened.window;
+    assert_eq!(
+        label_of(cx, window, LIMITS_CAPTION_ID).as_deref(),
+        Some("Hold the queue while")
+    );
+    for field in LimitField::ALL {
+        assert_eq!(
+            label_of(cx, window, field.id()).as_deref(),
+            Some("Off"),
+            "{field:?}"
+        );
+        // The control is in a group its caption names.
+        with_window(cx, window, |window, _| {
+            let group = window.find_by_label(field.label());
+            assert_eq!(group.role(), Some(Role::Group), "{field:?}");
+            assert!(window.find(field.id()).path().starts_with(group.path()));
+        });
+        assert!(!is_shown(cx, window, limit_error_id(field)));
+    }
+    assert!(!all_disabled(cx, window));
+    assert_eq!(
+        label_of(cx, window, LIMITS_HELP_ID).as_deref(),
+        Some(LIMITS_HELP)
+    );
+    assert_eq!(
+        label_of(cx, window, BUDGETS_HELP_ID).as_deref(),
+        Some(BUDGETS_HELP)
+    );
+    // No status yet: no `Now` block.
+    assert!(!is_shown(cx, window, LIMITS_NOW_ID));
+
+    click(cx, window, LimitField::Cpu.id());
+    let ids = [
+        "limit-cpu-off",
+        "limit-cpu-50",
+        "limit-cpu-60",
+        "limit-cpu-70",
+        "limit-cpu-80",
+        "limit-cpu-90",
+        "limit-cpu-95",
+    ];
+    assert_eq!(menu_len(cx, window), ids.len());
+    assert_eq!(
+        entries(cx, window, ids.map(ElementId::from).to_vec()),
+        [
+            ("limit-cpu-off", "Off", true),
+            ("limit-cpu-50", "50%", false),
+            ("limit-cpu-60", "60%", false),
+            ("limit-cpu-70", "70%", false),
+            ("limit-cpu-80", "80%", false),
+            ("limit-cpu-90", "90%", false),
+            ("limit-cpu-95", "95%", false),
+        ]
+        .map(|(id, text, checked)| (id.to_owned(), text.to_owned(), checked))
+    );
+    with_window(cx, window, |window, cx| window.press("escape", cx));
+    frame(cx, window);
+
+    click(cx, window, LimitField::Plan.id());
+    assert_eq!(menu_len(cx, window), 2);
+    assert_eq!(
+        entries(
+            cx,
+            window,
+            vec!["limit-plan-off".into(), "limit-plan-on".into()]
+        ),
+        [
+            ("limit-plan-off".to_owned(), "Off".to_owned(), true),
+            ("limit-plan-on".to_owned(), "On".to_owned(), false),
+        ]
+    );
+}
+
+#[gpui_kit::test]
+fn a_stored_value_not_offered_shows_as_it_is(cx: &mut TestAppContext) {
+    let defaults = AgentDefaults {
+        queue_limit: None,
+        limits: Limits {
+            cpu_max_percent: Some(85),
+            tokens_per_week: Some(50_000_000),
+            ..Limits::default()
+        },
+    };
+    let opened = open(cx, Some(defaults), None);
+    let window = opened.window;
+    assert_eq!(
+        label_of(cx, window, LimitField::Cpu.id()).as_deref(),
+        Some("85%")
+    );
+    click(cx, window, LimitField::Cpu.id());
+    let ids: Vec<ElementId> = std::iter::once(None)
+        .chain([50, 60, 70, 80, 90, 95].map(Some))
+        .map(|value| limit_item_id(LimitField::Cpu, value))
+        .collect();
+    let shown = entries(cx, window, ids);
+    assert_eq!(shown.len(), 7);
+    assert!(shown.iter().all(|(_, _, checked)| !checked), "{shown:?}");
+    with_window(cx, window, |window, cx| window.press("escape", cx));
+    frame(cx, window);
+
+    // An offered value is checked in its menu.
+    assert_eq!(
+        label_of(cx, window, LimitField::TokensWeek.id()).as_deref(),
+        Some("50M")
+    );
+    click(cx, window, LimitField::TokensWeek.id());
+    let checked: Vec<String> = entries(
+        cx,
+        window,
+        [None, Some(5_000_000), Some(50_000_000)]
+            .map(|value| limit_item_id(LimitField::TokensWeek, value))
+            .to_vec(),
+    )
+    .into_iter()
+    .filter(|(_, _, checked)| *checked)
+    .map(|(id, _, _)| id)
+    .collect();
+    assert_eq!(checked, ["limit-tokens-week-50000000"]);
+}
+
+#[gpui_kit::test]
+fn choosing_a_limit_sends_the_whole_record_with_one_value_changed(cx: &mut TestAppContext) {
+    let stored = AgentDefaults {
+        queue_limit: Some(3),
+        limits: Limits {
+            memory_min_free_gb: Some(8),
+            tokens_per_week: Some(50_000_000),
+            ..Limits::default()
+        },
+    };
+    let opened = open(cx, Some(stored.clone()), None);
+    let window = opened.window;
+
+    choose_limit(cx, &opened, LimitField::Cpu, Some(80));
+    let sent = AgentDefaults {
+        queue_limit: Some(3),
+        limits: Limits {
+            cpu_max_percent: Some(80),
+            memory_min_free_gb: Some(8),
+            tokens_per_week: Some(50_000_000),
+            ..Limits::default()
+        },
+    };
+    assert_eq!(calls(&opened), [IntentCall::SetDefaults(sent.clone())]);
+    // Nothing changes until the daemon answers, and nothing else can be
+    // chosen meanwhile.
+    assert_eq!(
+        label_of(cx, window, LimitField::Cpu.id()).as_deref(),
+        Some("Off")
+    );
+    assert!(
+        all_disabled(cx, window),
+        "every control waits for the answer"
+    );
+    click(cx, window, LimitField::Disk.id());
+    with_window(cx, window, |window, _| {
+        assert!(window.try_find("popup-menu").is_none());
+    });
+    assert_eq!(
+        calls(&opened).len(),
+        1,
+        "a choice in flight sends nothing more"
+    );
+
+    store(cx, &opened, sent.clone());
+    assert_eq!(
+        label_of(cx, window, LimitField::Cpu.id()).as_deref(),
+        Some("80%")
+    );
+    assert!(!all_disabled(cx, window));
+
+    // The plan's switch, then a limit turned off: each time the record the
+    // model has, with the one value changed.
+    choose_limit(cx, &opened, LimitField::Plan, Some(1));
+    let plan_on = AgentDefaults {
+        limits: Limits {
+            hold_on_plan_limit: true,
+            ..sent.limits.clone()
+        },
+        ..sent.clone()
+    };
+    assert_eq!(calls(&opened)[1], IntentCall::SetDefaults(plan_on.clone()));
+    store(cx, &opened, plan_on.clone());
+    assert_eq!(
+        label_of(cx, window, LimitField::Plan.id()).as_deref(),
+        Some("On")
+    );
+
+    choose_limit(cx, &opened, LimitField::Memory, None);
+    let memory_off = AgentDefaults {
+        limits: Limits {
+            memory_min_free_gb: None,
+            ..plan_on.limits.clone()
+        },
+        ..plan_on.clone()
+    };
+    assert_eq!(
+        calls(&opened)[2],
+        IntentCall::SetDefaults(memory_off.clone())
+    );
+    store(cx, &opened, memory_off);
+    assert_eq!(
+        label_of(cx, window, LimitField::Memory.id()).as_deref(),
+        Some("Off")
+    );
+    assert_eq!(calls(&opened).len(), 3);
+    assert_eq!(
+        label_of(cx, window, QUEUE_LIMIT_ID).as_deref(),
+        Some("3"),
+        "the queue limit is kept"
+    );
+}
+
+#[gpui_kit::test]
+fn a_refused_limit_says_why_under_its_own_control(cx: &mut TestAppContext) {
+    let opened = open(cx, Some(queue_limit(None)), None);
+    let window = opened.window;
+    opened.fake.queue(Err(FakeIntents::api_error(
+        400,
+        "invalid",
+        "cpu_max_percent must be 10 to 99 (0 or null turns it off)",
+    )));
+    choose_limit(cx, &opened, LimitField::Cpu, Some(50));
+    assert_eq!(
+        label_of(cx, window, limit_error_id(LimitField::Cpu)).as_deref(),
+        Some("Cpu_max_percent must be 10 to 99 (0 or null turns it off)")
+    );
+    with_window(cx, window, |window, _| {
+        assert_eq!(
+            window.find(limit_error_id(LimitField::Cpu)).role(),
+            Some(Role::Status)
+        );
+    });
+    assert!(!is_shown(cx, window, QUEUE_LIMIT_ERROR_ID));
+    for field in LimitField::ALL.into_iter().skip(1) {
+        assert!(!is_shown(cx, window, limit_error_id(field)), "{field:?}");
+    }
+    assert_eq!(
+        label_of(cx, window, LimitField::Cpu.id()).as_deref(),
+        Some("Off")
+    );
+    assert!(!all_disabled(cx, window));
+
+    // The next refusal shows under its own control, and the last one goes.
+    opened.fake.queue(Err(FakeIntents::api_error(
+        400,
+        "invalid",
+        "queue limit must be at most 64",
+    )));
+    choose(cx, &opened, Some(16));
+    assert_eq!(
+        label_of(cx, window, QUEUE_LIMIT_ERROR_ID).as_deref(),
+        Some("Queue limit must be at most 64")
+    );
+    assert!(!is_shown(cx, window, limit_error_id(LimitField::Cpu)));
+}
+
+#[gpui_kit::test]
+fn a_limit_change_given_up_says_so_under_its_own_control(cx: &mut TestAppContext) {
+    let opened = open(cx, Some(queue_limit(None)), None);
+    let window = opened.window;
+    opened.state.update(cx, |state, _| {
+        state.set_command_timeout(Duration::from_secs(5))
+    });
+
+    // No answer within the command timeout.
+    choose_limit(cx, &opened, LimitField::Disk, Some(10));
+    cx.executor().advance_clock(Duration::from_secs(6));
+    frame(cx, window);
+    assert_eq!(
+        label_of(cx, window, limit_error_id(LimitField::Disk)).as_deref(),
+        Some(DAEMON_SILENT_TEXT)
+    );
+    assert!(!all_disabled(cx, window));
+
+    // The connection drops while a change waits.
+    choose_limit(cx, &opened, LimitField::TokensDay, Some(5_000_000));
+    assert!(!is_shown(cx, window, limit_error_id(LimitField::Disk)));
+    set_connection(cx, &opened, Connection::Reconnecting);
+    assert_eq!(
+        label_of(cx, window, limit_error_id(LimitField::TokensDay)).as_deref(),
+        Some(DAEMON_SILENT_TEXT)
+    );
+    assert!(!all_disabled(cx, window));
+    assert_eq!(calls(&opened).len(), 2);
+}
+
+/// The `Now` block's lines, by element id, as drawn.
+fn now_block(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Vec<(String, String)> {
+    let ids = [
+        "limits-now-cpu",
+        "limits-now-memory",
+        "limits-now-disk",
+        "limits-now-day",
+        "limits-now-week",
+        "limits-now-plan",
+        "limits-now-plan-five_hour",
+    ];
+    ids.into_iter()
+        .filter_map(|id| Some((id.to_owned(), label_of(cx, window, id)?)))
+        .collect()
+}
+
+fn lines(lines: &[(&str, &str)]) -> Vec<(String, String)> {
+    lines
+        .iter()
+        .map(|(id, text)| ((*id).to_owned(), (*text).to_owned()))
+        .collect()
+}
+
+#[gpui_kit::test]
+fn the_now_block_draws_the_status_while_connected(cx: &mut TestAppContext) {
+    let defaults = AgentDefaults {
+        queue_limit: None,
+        limits: Limits {
+            tokens_per_day: Some(5_000_000),
+            ..Limits::default()
+        },
+    };
+    let opened = open(cx, Some(defaults.clone()), Some(example()));
+    let window = opened.window;
+    with_window(cx, window, |window, _| {
+        let block = window.find(LIMITS_NOW_ID);
+        assert_eq!(block.role(), Some(Role::Group));
+        assert_eq!(block.label(), Some("Now"));
+    });
+    let expected = lines(&[
+        ("limits-now-cpu", "CPU 91% over the last minute"),
+        ("limits-now-memory", "Memory 6.1 GB free of 16 GB"),
+        ("limits-now-disk", "Disk 80 GB free"),
+        (
+            "limits-now-day",
+            "Today: 3.2M of 5M tokens, est. $41.20, 57 runs",
+        ),
+        (
+            "limits-now-week",
+            "This week: 18.9M tokens, est. $212.00, 301 runs",
+        ),
+        (
+            "limits-now-plan-five_hour",
+            "5-hour window: 82% used, resets at 12:40 PM, read 12m ago",
+        ),
+    ]);
+    assert_eq!(now_block(cx, window), expected);
+    // Each line is a label in the block.
+    with_window(cx, window, |window, _| {
+        let block = window.find(LIMITS_NOW_ID);
+        for (id, _) in &expected {
+            let line = window.find(ElementId::Name(id.clone().into()));
+            assert_eq!(line.role(), Some(Role::Label), "{id}");
+            assert!(line.path().starts_with(block.path()), "{id}");
+        }
+    });
+
+    // Not connected: the block goes, the controls stay.
+    set_connection(cx, &opened, Connection::Reconnecting);
+    assert!(!is_shown(cx, window, LIMITS_NOW_ID));
+    assert!(now_block(cx, window).is_empty());
+    assert_eq!(
+        label_of(cx, window, LimitField::TokensDay.id()).as_deref(),
+        Some("5M")
+    );
+    // Connected again, the status the model kept is drawn.
+    set_connection(cx, &opened, Connection::Connected);
+    assert_eq!(now_block(cx, window), expected);
+
+    // A plan with no reading yet says so.
+    let mut unread = example();
+    unread.plan.clear();
+    opened.state.update(cx, |state, cx| {
+        state.dispatch(Action::LimitsLoaded(unread), cx)
+    });
+    frame(cx, window);
+    assert_eq!(
+        now_block(cx, window).last(),
+        Some(&(
+            "limits-now-plan".to_owned(),
+            "Plan usage: not known yet. The agent reports it with each turn.".to_owned()
+        ))
+    );
+}
+
+#[gpui_kit::test]
+fn the_now_block_reads_times_in_the_apps_zone(cx: &mut TestAppContext) {
+    // The design's instant on a clock five hours and 45 minutes ahead of
+    // UTC: the plan's reset at 17:40 UTC is 11:25 PM there, whatever zone
+    // the machine running the test is in.
+    let opened = open_at(
+        cx,
+        Some(queue_limit(None)),
+        Some(example()),
+        "2026-11-28T20:49:05+05:45",
+    );
+    assert_eq!(
+        label_of(cx, opened.window, "limits-now-plan-five_hour").as_deref(),
+        Some("5-hour window: 82% used, resets at 11:25 PM, read 12m ago")
     );
 }

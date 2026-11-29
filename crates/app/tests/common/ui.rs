@@ -1,21 +1,23 @@
 //! Helpers shared by the headless shell tests (`shell_ui`, `agents_pane`,
 //! `status_bar`, `settings_pane`): opening the shell in a test window, test
-//! agents, a fake OS appearance, and reading the colors the last frame
-//! painted.
+//! agents, a fake OS appearance, reading the colors the last frame painted,
+//! and scrolling the Settings pane to its last section.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use chrono::{DateTime, Utc};
 use gpui_kit::base::Root;
+use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    px, size, App, AppContext as _, Background, Bounds, Entity, Pixels, Point, Quad, Subscription,
-    TestAppContext, Window, WindowBounds, WindowHandle, WindowOptions,
+    point, px, size, App, AppContext as _, Background, Bounds, Entity, Pixels, Point, Quad,
+    ScrollDelta, Subscription, TestAppContext, Window, WindowBounds, WindowHandle, WindowOptions,
 };
 use smithagents_app::model::ShellModel;
 use smithagents_app::shell::{Shell, ShellOptions};
 use smithagents_app::shell_state::ConnectionInfoSource;
 use smithagents_app::theme_adapter::{srgb_to_hsla, AppearanceListener, SystemAppearanceSource};
+use smithagents_app::views::settings::SETTINGS_SCROLL_ID;
 use smithagents_core::agent::{Agent, AgentState};
 use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_core::palette::AgentColor;
@@ -195,6 +197,17 @@ pub fn painted_at(window: &gpui_kit::Window, at: Point<Pixels>) -> Background {
 
 pub fn token_background(native: &NativeTheme, token: &str) -> Background {
     srgb_to_hsla(native.colors[token]).into()
+}
+
+/// Scrolls the Settings pane to its end, as a person would to reach Source
+/// repositories, its last section: below Agent defaults and its limits, it
+/// starts out of view in a test window.
+pub fn scroll_settings_to_end(window: &mut Window, cx: &mut App) {
+    window.scroll(
+        SETTINGS_SCROLL_ID,
+        ScrollDelta::Pixels(point(px(0.), px(-5000.))),
+        cx,
+    );
 }
 
 /// The dark Smith theme the tests open the shell in.

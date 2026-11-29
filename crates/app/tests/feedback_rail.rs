@@ -11,7 +11,7 @@ mod common;
 use std::time::Duration;
 
 use common::feedback::{run_hop, FeedbackSetup};
-use common::ui::{agent, open_shell_options, painted_at};
+use common::ui::{agent, open_shell_options, painted_at, scroll_settings_to_end};
 use gpui_kit::base::Root;
 use gpui_kit::component::dock::DockPlacement;
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
@@ -425,6 +425,7 @@ fn the_shortcut_works_while_an_agent_row_has_the_focus(cx: &mut TestAppContext) 
 fn the_shortcut_works_while_a_text_field_has_the_focus(cx: &mut TestAppContext) {
     let setup = FeedbackSetup::new();
     let (window, shell) = open(cx, setup.options());
+    with_window(cx, window, scroll_settings_to_end);
     focus(cx, window, REPO_PATH_INPUT_ID.into());
 
     press_key(cx, window, "cmd-alt-f");

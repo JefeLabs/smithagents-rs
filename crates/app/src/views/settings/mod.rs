@@ -9,8 +9,13 @@
 //!   over the token set's scale. A change applies live and is saved to
 //!   `app-settings.json`.
 //! - **Agent defaults** (Workspace scope, [`agent_defaults`]): "Agents
-//!   working at once", a menu of "No limit" and 1 to 16. The daemon's
-//!   answer, not the press, changes the value shown.
+//!   working at once", a menu of "No limit" and 1 to 16; then the limits
+//!   that hold the queue ("Hold the queue while"): CPU use, free memory,
+//!   free disk space, the tokens of today and of this week, each a menu of
+//!   "Off" and the values offered, and the plan's limit, "Off" or "On"; their
+//!   two help lines; and, while connected, the `Now` block of what the
+//!   daemon measures. The daemon's answer, not the press, changes the value
+//!   shown, and one change is in flight at a time for the whole section.
 //! - **Source repositories** (Workspace scope, [`repositories`]): the
 //!   daemon's repositories, each with its source control and the button that
 //!   turns it on or off, and an "Add repository" form: which of the three a
@@ -57,8 +62,10 @@ use crate::view_models::{SettingsSection, ADD_CHOICES};
 use crate::views::pane_heading;
 use crate::views::rail::RailEntry;
 
+use agent_defaults::DefaultsControl;
 pub use agent_defaults::{
-    queue_limit_item_id, QUEUE_LIMIT_ERROR_ID, QUEUE_LIMIT_HELP, QUEUE_LIMIT_HELP_ID,
+    limit_error_id, limit_item_id, queue_limit_item_id, BUDGETS_HELP_ID, LIMITS_CAPTION_ID,
+    LIMITS_HELP_ID, LIMITS_NOW_ID, QUEUE_LIMIT_ERROR_ID, QUEUE_LIMIT_HELP, QUEUE_LIMIT_HELP_ID,
     QUEUE_LIMIT_ID, QUEUE_LIMIT_LABEL, QUEUE_LIMIT_LABEL_ID,
 };
 pub use appearance::{
@@ -113,10 +120,13 @@ pub struct SettingsPane {
     given_up: Option<SentAdd>,
     /// The folder picker, while it is open.
     browsing: Option<Task<()>>,
-    /// The queue limit change in flight, if any. Dropping it gives it up.
-    defaults_command: Option<Task<()>>,
-    /// The line under the queue limit: why the last change failed.
-    defaults_error: Option<String>,
+    /// The change of the agent defaults in flight, if any (one for the
+    /// whole section), and the control it was sent from. Dropping it gives
+    /// it up.
+    defaults_command: Option<(DefaultsControl, Task<()>)>,
+    /// Why the last change of the agent defaults failed, and the control it
+    /// was sent from, under which the line shows.
+    defaults_error: Option<(DefaultsControl, String)>,
     /// The meta repository choice in flight, if any, and the repository it
     /// was sent for. Dropping it gives it up.
     meta_command: Option<(RepoId, Task<()>)>,
