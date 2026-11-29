@@ -4,7 +4,8 @@
 //! opens in the right dock in place of the built-in pane; a tool's pane says
 //! its plugin's state and its last failed sync; the bottom pane's height,
 //! whether it is open and its tool are remembered; a tool that went away
-//! opens nothing.
+//! opens nothing. The table in a tool's pane has its own tests
+//! (`tool_table`).
 //!
 //! Kit names are imported one by one: with `test-support` on, a glob import
 //! would bring in GPUI's `test` attribute and shadow the built-in `#[test]`.
@@ -720,9 +721,10 @@ fn the_rails_tools_scroll_when_they_do_not_fit(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn opening_a_tool_reads_nothing_from_the_daemon(cx: &mut TestAppContext) {
-    // The pane reads the model only (its table is a later task's): no
-    // command is sent for a click.
+fn opening_a_tool_reads_its_first_page_and_nothing_else(cx: &mut TestAppContext) {
+    // The pane reads its tool from the model; its table reads one page of
+    // records (the table's own tests say the rest). Closing and opening
+    // the pane again keeps the view, and reads nothing more.
     let fake = Rc::new(FakeTools::default());
     let (window, shell) = open_shell_options(
         cx,
@@ -745,6 +747,21 @@ fn opening_a_tool_reads_nothing_from_the_daemon(cx: &mut TestAppContext) {
     frame(cx, window);
     click(cx, window, tool_button_id("github:issues"));
     assert!(bottom_shown(cx, &shell));
-    let calls: Vec<ToolCall> = fake.calls.borrow().clone();
-    assert!(calls.is_empty(), "{calls:?}");
+    let read = |fake: &FakeTools| -> Vec<String> {
+        fake.calls
+            .borrow()
+            .iter()
+            .map(|call| match call {
+                ToolCall::Items {
+                    plugin, resource, ..
+                } => format!("items {plugin} {resource}"),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    };
+    assert_eq!(read(&fake), ["items github issue"]);
+    click(cx, window, TOOL_CLOSE_ID);
+    click(cx, window, tool_button_id("github:issues"));
+    assert!(bottom_shown(cx, &shell));
+    assert_eq!(read(&fake), ["items github issue"]);
 }

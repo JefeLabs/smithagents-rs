@@ -7,7 +7,8 @@
 //! ([`bottom_pane_extent`](crate::layout_store::bottom_pane_extent)).
 //!
 //! [`BottomPane`] keeps one [`ToolView`] per tool id the pane has shown
-//! while the shell lives, and passes on their Close.
+//! while the daemon lists that tool in the bottom pane, as its view was
+//! built, and passes on their Close.
 
 use std::collections::HashMap;
 
@@ -21,7 +22,7 @@ use gpui_kit::{
 
 use crate::shell_state::ShellState;
 use crate::tools_vm::Placement;
-use crate::views::tool_view::{ToolView, ToolViewEvent};
+use crate::views::tool_view::{prune_views, ToolView, ToolViewEvent};
 
 /// Element id of the bottom pane's frame.
 pub const BOTTOM_PANE_ID: &str = "bottom-pane";
@@ -43,6 +44,9 @@ impl Render for BottomPaneResize {
 pub(crate) struct BottomPane {
     state: Entity<ShellState>,
     views: HashMap<String, (Entity<ToolView>, Subscription)>,
+    /// Drops the views of the tools no longer listed here; made with the
+    /// first view.
+    prune: Option<Subscription>,
 }
 
 impl BottomPane {
@@ -50,10 +54,12 @@ impl BottomPane {
         Self {
             state,
             views: HashMap::new(),
+            prune: None,
         }
     }
 
-    /// The view of the tool `id`, made the first time it is shown.
+    /// The view of the tool `id`, made the first time it is shown (and
+    /// again after it was dropped).
     pub(crate) fn view(
         &mut self,
         id: &str,
@@ -63,11 +69,27 @@ impl BottomPane {
         if let Some((view, _)) = self.views.get(id) {
             return view.clone();
         }
+        if self.prune.is_none() {
+            self.prune = Some(cx.observe(&self.state, |pane, state, cx| {
+                prune_views(
+                    &mut pane.views,
+                    |(view, _)| view,
+                    Placement::Bottom,
+                    &state,
+                    cx,
+                );
+            }));
+        }
         let state = self.state.clone();
         let view = cx.new(|cx| ToolView::new(state, id.to_owned(), Placement::Bottom, window, cx));
         let close = cx.subscribe(&view, |_, _, event: &ToolViewEvent, cx| cx.emit(*event));
         self.views.insert(id.to_owned(), (view.clone(), close));
         view
+    }
+
+    /// The view of the tool `id`, if the pane keeps one.
+    pub(crate) fn existing(&self, id: &str) -> Option<Entity<ToolView>> {
+        self.views.get(id).map(|(view, _)| view.clone())
     }
 
     /// Whether the focus is inside one of its views.

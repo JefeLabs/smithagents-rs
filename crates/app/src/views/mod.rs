@@ -14,6 +14,7 @@ pub mod settings;
 pub mod status_bar;
 pub mod tabs;
 pub mod title_bar;
+pub mod tool_table;
 pub mod tool_view;
 pub mod workspaces;
 

@@ -101,7 +101,7 @@ use crate::views::rail::{rail, RailEntry, RAIL_WIDTH};
 use crate::views::settings::SettingsPane;
 use crate::views::status_bar::status_bar;
 use crate::views::title_bar::title_bar;
-use crate::views::tool_view::{ToolPanel, ToolViewEvent};
+use crate::views::tool_view::{ToolPanel, ToolView, ToolViewEvent};
 
 gpui_kit::actions!(
     smithagents_shell,
@@ -988,6 +988,15 @@ impl Shell {
             }
         }
         shown
+    }
+
+    /// The view the bottom pane or the right dock keeps for the tool `id`
+    /// (its full id), while one is alive.
+    pub fn tool_view(&self, id: &str, cx: &App) -> Option<Entity<ToolView>> {
+        self.bottom_pane
+            .read(cx)
+            .existing(id)
+            .or_else(|| self.tool_panel.read(cx).existing(id))
     }
 
     /// Opens the bottom pane on tool `id` and focuses its view, remembering
