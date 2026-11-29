@@ -11,12 +11,13 @@ collected at the end for the owner to verify. **[unconfirmed]** = read from a
 program's documentation or `--help` but not seen in a real run; each is settled
 by one of the real runs listed under "Real runs needed".
 
-**The reading this design takes as given, for the owner to correct.** "deamon
-is limited to one per type of each" [owner] means: one daemon has at most one
-sign-in of each agent program, one Claude Code sign-in, one agy sign-in, one
-Codex sign-in. The unit of an assigned sign-in is (daemon, program): never two
-accounts of one program in one daemon, never one per agent or per container.
-Two accounts of the same program mean two daemons, so two runtimes.
+**One sign-in of each program per daemon** [owner, confirmed 2026-11-29]:
+"each deamon can have one sign-in of claude, agy and codex" (first said as
+"deamon is limited to one per type of each"). One daemon has at most one
+sign-in of each agent program: one Claude Code sign-in, one agy sign-in, one
+Codex sign-in. An assigned sign-in belongs to a (daemon, program) pair, never
+to an agent or a container. Two accounts of the same program mean two
+daemons, so two runtimes.
 
 ## What was read, and when
 
@@ -1031,7 +1032,8 @@ builder, and "the agent CLI" as if there were one.
 
 ## Calls made for the owner (to verify)
 
-1. "One per type of each" read as one sign-in of each program per daemon.
+1. (Confirmed by the owner on 2026-11-29, no longer a call: one sign-in of
+   each program per daemon, belonging to the (daemon, program) pair.)
 2. One adapter per program's own non-interactive mode, over one shared
    process runner; not ACP, not Codex's app server.
 3. An agent keeps its program; existing agents become Claude Code agents; the
