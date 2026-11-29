@@ -8,13 +8,107 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 /// What the lockfile says of the running daemon. Its `Debug` prints
-/// `token: "<redacted>"` (see [`DaemonToken`]).
+/// `token: "<redacted>"` (see [`DaemonToken`]) and hides the fingerprint
+/// (see [`Fingerprint`]).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DaemonInfo {
     pub pid: u32,
     pub port: u16,
     pub token: DaemonToken,
     pub version: String,
+    /// The HTTPS listener of a daemon started with `--listen`; absent
+    /// otherwise. A client from before it ignores the key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<TlsEndpoint>,
+}
+
+/// Where a daemon started with `--listen` serves HTTPS: the port it really
+/// bound and the fingerprint of the certificate it made at its start.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TlsEndpoint {
+    pub port: u16,
+    pub fingerprint: Fingerprint,
+}
+
+/// The SHA-256 of a certificate's DER bytes: `sha256:` and 64 lowercase hex
+/// digits. A client that read it over SSH, with the token, trusts the
+/// certificate whose fingerprint it is and no other.
+///
+/// It is kept as close as the token: its `Debug` prints
+/// `Fingerprint(<redacted>)` and it has no `Display`, so a log line, an
+/// error or a panic message cannot carry it by accident. The only way to its
+/// text is [`Fingerprint::as_str`]. In the lockfile it is the plain string.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct Fingerprint(String);
+
+const FINGERPRINT_PREFIX: &str = "sha256:";
+const FINGERPRINT_DIGITS: usize = 64;
+
+impl Fingerprint {
+    /// The fingerprint of the certificate whose DER bytes are `der`.
+    pub fn of_der(der: &[u8]) -> Self {
+        use fmt::Write as _;
+        use sha2::Digest as _;
+
+        let digest = sha2::Sha256::digest(der);
+        let mut text = String::with_capacity(FINGERPRINT_PREFIX.len() + FINGERPRINT_DIGITS);
+        text.push_str(FINGERPRINT_PREFIX);
+        for byte in digest {
+            let _ = write!(text, "{byte:02x}");
+        }
+        Self(text)
+    }
+
+    /// `text` when it is `sha256:` and exactly 64 lowercase hex digits,
+    /// else `None`.
+    pub fn parse(text: &str) -> Option<Self> {
+        let digits = text.strip_prefix(FINGERPRINT_PREFIX)?;
+        let valid = digits.len() == FINGERPRINT_DIGITS
+            && digits
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        valid.then(|| Self(text.to_owned()))
+    }
+
+    /// The text itself: for comparing and for the lockfile. Never for a log
+    /// or a message.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Fingerprint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Fingerprint(<redacted>)")
+    }
+}
+
+/// A string that is not a fingerprint. Its message does not repeat the
+/// string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotAFingerprint;
+
+impl fmt::Display for NotAFingerprint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("not a fingerprint (sha256: and 64 lowercase hex digits)")
+    }
+}
+
+impl std::error::Error for NotAFingerprint {}
+
+impl TryFrom<String> for Fingerprint {
+    type Error = NotAFingerprint;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        Self::parse(&text).ok_or(NotAFingerprint)
+    }
+}
+
+impl From<Fingerprint> for String {
+    fn from(fingerprint: Fingerprint) -> Self {
+        fingerprint.0
+    }
 }
 
 /// The secret a client proves itself to the daemon with.
@@ -246,12 +340,107 @@ mod tests {
     }
 
     #[test]
+    fn a_fingerprint_is_the_sha256_of_the_der_and_never_printed() {
+        let f = Fingerprint::of_der(b"abc");
+        assert_eq!(
+            f.as_str(),
+            "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(Fingerprint::parse(f.as_str()), Some(f.clone()));
+        let digits = &f.as_str()["sha256:".len()..];
+        let upper = format!("sha256:{}", digits.to_ascii_uppercase());
+        let short = format!("sha256:{}", &digits[1..]);
+        let long = format!("sha256:{digits}0");
+        let other_hash = format!("sha1:{digits}");
+        let not_hex = format!("sha256:{}g", &digits[1..]);
+        let spaced = format!(" {}", f.as_str());
+        for bad in [
+            "",
+            "sha256:",
+            &upper,
+            &short,
+            &long,
+            &other_hash,
+            &not_hex,
+            &spaced,
+            digits,
+        ] {
+            assert_eq!(Fingerprint::parse(bad), None, "{bad:?}");
+        }
+        assert_eq!(format!("{f:?}"), "Fingerprint(<redacted>)");
+        assert!(!format!("{f:#?}").contains("ba7816bf"));
+        let endpoint = TlsEndpoint {
+            port: 7443,
+            fingerprint: f.clone(),
+        };
+        for shown in [format!("{endpoint:?}"), format!("{endpoint:#?}")] {
+            assert!(!shown.contains("ba7816bf"), "{shown}");
+            assert!(shown.contains("7443"), "{shown}");
+        }
+
+        // On the wire it is the plain string, and a string that is not one
+        // is refused without being repeated.
+        let json = serde_json::to_value(&endpoint).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"port": 7443, "fingerprint": f.as_str()})
+        );
+        assert_eq!(
+            serde_json::from_value::<TlsEndpoint>(json).unwrap(),
+            endpoint
+        );
+        let err = serde_json::from_value::<Fingerprint>(serde_json::json!(upper)).unwrap_err();
+        assert!(!err.to_string().contains("BA7816BF"), "{err}");
+    }
+
+    #[test]
+    fn a_lockfile_without_tls_reads_and_one_with_tls_reads_in_an_older_shape() {
+        let without = serde_json::json!({"pid": 1, "port": 2, "token": "t", "version": "v"});
+        let info: DaemonInfo = serde_json::from_value(without.clone()).unwrap();
+        assert_eq!(info.tls, None);
+        assert_eq!(
+            serde_json::to_value(&info).unwrap(),
+            without,
+            "no \"tls\" key"
+        );
+
+        let with = DaemonInfo {
+            tls: Some(TlsEndpoint {
+                port: 7443,
+                fingerprint: Fingerprint::of_der(b"abc"),
+            }),
+            ..info
+        };
+        let text = serde_json::to_string(&with).unwrap();
+        assert_eq!(serde_json::from_str::<DaemonInfo>(&text).unwrap(), with);
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["tls"]["port"], 7443);
+        assert_eq!(
+            json["tls"]["fingerprint"],
+            with.tls.unwrap().fingerprint.as_str()
+        );
+
+        // A client from before `tls` reads the new lockfile.
+        #[derive(Deserialize)]
+        #[allow(dead_code)]
+        struct Older {
+            pid: u32,
+            port: u16,
+            token: String,
+            version: String,
+        }
+        let older: Older = serde_json::from_str(&text).unwrap();
+        assert_eq!((older.pid, older.port), (1, 2));
+    }
+
+    #[test]
     fn a_token_is_a_plain_string_in_the_lockfile() {
         let info = DaemonInfo {
             pid: 1,
             port: 2,
             token: "tok".into(),
             version: "v".into(),
+            tls: None,
         };
         let json = serde_json::to_value(&info).unwrap();
         assert_eq!(json["token"], "tok");
@@ -265,6 +454,7 @@ mod tests {
             port: 7777,
             token: "s3cr3t-t0ken-value".into(),
             version: "0.1.0".into(),
+            tls: None,
         };
         let shown = format!("{info:?}");
         assert!(!shown.contains("s3cr3t-t0ken-value"), "{shown}");
@@ -311,6 +501,7 @@ mod tests {
             port: 7777,
             token: "tok".into(),
             version: "0.1.0".into(),
+            tls: None,
         };
         let path = lockfile_path(dir.path());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

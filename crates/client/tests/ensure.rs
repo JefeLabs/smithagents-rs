@@ -145,6 +145,7 @@ async fn ensure_replaces_stale_lockfile() {
             port: closed_port(),
             token: "stale".into(),
             version: VERSION.into(),
+            tls: None,
         };
         write_lockfile(&home, &stale);
 
@@ -168,6 +169,7 @@ async fn ensure_starts_over_unreachable_lockfile_whose_pid_is_alive() {
             port: closed_port(),
             token: "unreachable".into(),
             version: VERSION.into(),
+            tls: None,
         };
         write_lockfile(&home, &unreachable);
 
@@ -250,6 +252,7 @@ async fn ensure_does_not_hang_on_an_unresponsive_port() {
                 port: hung.local_addr().unwrap().port(),
                 token: "hung".into(),
                 version: VERSION.into(),
+                tls: None,
             },
         );
 
@@ -283,6 +286,7 @@ async fn ensure_deletes_only_a_stale_lockfile() {
             port: closed_port(),
             token: "stale".into(),
             version: VERSION.into(),
+            tls: None,
         };
         write_lockfile(&home, &stale);
 
@@ -583,6 +587,7 @@ async fn ensure_keeps_waiting_while_the_lock_holder_has_a_lockfile() {
                 port: closed_port(),
                 token: "silent".into(),
                 version: VERSION.into(),
+                tls: None,
             },
         );
         let started = home.scratch().join("starts");
@@ -648,6 +653,7 @@ async fn ensure_never_sends_the_token_to_a_dead_daemons_port() {
                 port,
                 token: token.into(),
                 version: VERSION.into(),
+                tls: None,
             },
         );
 
@@ -682,6 +688,7 @@ async fn ensure_rejects_a_daemon_reporting_another_pid() {
                 port,
                 token: "token".into(),
                 version: VERSION.into(),
+                tls: None,
             },
         );
 
@@ -717,6 +724,7 @@ async fn a_daemon_of_the_same_version_speaking_another_protocol_is_a_mismatch() 
                     port,
                     token: "token".into(),
                     version: VERSION.into(),
+                    tls: None,
                 },
             );
 
@@ -770,6 +778,7 @@ async fn version_mismatch_is_reported_for_a_health_answer_without_newer_fields()
                 port,
                 token: "token".into(),
                 version: "0.0.1-old".into(),
+                tls: None,
             },
         );
         let err = within(
@@ -975,6 +984,7 @@ fn stub_info(port: u16) -> DaemonInfo {
         port,
         token: "stub-token".into(),
         version: VERSION.into(),
+        tls: None,
     }
 }
 

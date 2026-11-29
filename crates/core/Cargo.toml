@@ -13,6 +13,8 @@ serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 chrono.workspace = true
+# The fingerprint of the daemon's HTTPS certificate.
+sha2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
