@@ -503,13 +503,13 @@ mod tests {
 
     #[test]
     fn the_command_is_given_exactly_what_is_built() {
-        // Set once and never removed: names no other test uses. Only the
-        // names this test set are looked at, never the rest of the
-        // process's environment.
-        std::env::set_var("A1_CHILD_ENV_INHERITED", "from-the-daemon");
-        std::env::set_var("SMITHAGENTS_SECRET_A1_CHILD_ENV__TOKEN", "plugin-5ecret");
+        // The snapshot is the test process's own environment, which no
+        // test changes (`set_var` races with the other tests): what is
+        // dropped from it is proved above, with injected snapshots. Here
+        // only names this test chose are looked at, and nothing is printed.
         let mut cmd = Command::new("true");
-        cmd.env("A1_CHILD_ENV_SET_BEFORE", "dropped");
+        cmd.env("A1_CHILD_ENV_SET_BEFORE", "dropped")
+            .env("SMITHAGENTS_SECRET_A1_CHILD_ENV__TOKEN", "plugin-5ecret");
         set_agent_env(
             &mut cmd,
             &given(&[("A1_CHILD_ENV_GIVEN", "given-5ecret")]),
@@ -521,13 +521,15 @@ mod tests {
             val("A1_CHILD_ENV_GIVEN"),
             Some(Some(OsStr::new("given-5ecret")))
         );
+        // Inherited from the daemon: the process's own PATH, if it has one.
         assert_eq!(
-            val("A1_CHILD_ENV_INHERITED"),
-            Some(Some(OsStr::new("from-the-daemon")))
+            envs.contains_key(OsStr::new("PATH")),
+            std::env::var_os("PATH").is_some()
         );
-        // Cleared, not removed by name: neither is in the command at all.
-        assert_eq!(val("SMITHAGENTS_SECRET_A1_CHILD_ENV__TOKEN"), None);
+        // Cleared, not removed by name: what was set on the command before
+        // is not in it at all.
         assert_eq!(val("A1_CHILD_ENV_SET_BEFORE"), None);
+        assert_eq!(val("SMITHAGENTS_SECRET_A1_CHILD_ENV__TOKEN"), None);
         assert!(
             envs.values().all(Option::is_some),
             "nothing is removed by name"

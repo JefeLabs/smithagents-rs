@@ -872,12 +872,12 @@ const GIVEN: &str = "given-5ecret";
 /// What fake-claude wrote of its environment into the test's own folder:
 /// the names it found, and the value of the one variable it was asked for.
 /// The daemon here is the test process, so the names are of a developer's
-/// environment: only the names the test set are looked at, and none is
+/// environment: only names the test chose are looked at, and none is
 /// printed.
 fn assert_given_and_no_plugin_secret(names: &Path, values: &Path, wrapper_own: &str) {
     let text = std::fs::read_to_string(names).unwrap();
     let names: Vec<&str> = text.lines().collect();
-    for name in ["A1_GIVEN_VAR", "A1_HARNESS_INHERITED", "PATH", wrapper_own] {
+    for name in ["A1_GIVEN_VAR", "PATH", wrapper_own] {
         assert!(
             names.contains(&name),
             "{name} is not in the agent's environment"
@@ -889,10 +889,7 @@ fn assert_given_and_no_plugin_secret(names: &Path, values: &Path, wrapper_own: &
             .any(|name| name.starts_with("SMITHAGENTS_SECRET_")),
         "a plugin secret reached the agent"
     );
-    assert!(
-        !text.contains("5ecret") && !text.contains("from-the-daemon"),
-        "the names file holds a value"
-    );
+    assert!(!text.contains("5ecret"), "the names file holds a value");
     assert_eq!(
         std::fs::read_to_string(values).unwrap(),
         format!("A1_GIVEN_VAR={GIVEN}\n")
@@ -909,10 +906,10 @@ fn assert_names_only(shown: [String; 2]) {
 
 #[tokio::test]
 async fn a_turn_and_a_structured_run_get_the_named_variables_and_no_plugin_secret() {
-    // Set once and never removed: names no other test uses. Neither is a
-    // sign-in variable, which a test never sets in its own process.
-    std::env::set_var("SMITHAGENTS_SECRET_A1_HARNESS__TOKEN", "plugin-5ecret");
-    std::env::set_var("A1_HARNESS_INHERITED", "from-the-daemon");
+    // The daemon's environment is the test process's own here, and no test
+    // changes it (`set_var` races with the other tests): what the builder
+    // drops from it is proved in `child_env`'s tests, with injected
+    // snapshots; here, what `given` adds.
     let given = AgentEnv::new(vec![("A1_GIVEN_VAR".into(), Secret::new(GIVEN))]);
     let files = tempfile::tempdir().unwrap();
     let names = files.path().join("names");

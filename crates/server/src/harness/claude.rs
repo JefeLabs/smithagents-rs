@@ -465,14 +465,15 @@ mod tests {
     }
 
     #[test]
-    fn claude_does_not_inherit_plugin_secrets() {
+    fn claude_is_given_the_agent_s_environment() {
         use std::ffi::OsStr;
 
         use smithagents_plugin_host::Secret;
 
-        // Set once and never removed: a name no other test uses. Only the
-        // names this test chose are looked at.
-        std::env::set_var("SMITHAGENTS_SECRET_HARNESS_TEST__TOKEN", "not-for-agents");
+        // What the builder drops (plugin secrets, an inherited sign-in) is
+        // proved in `child_env`'s tests with injected snapshots: no test
+        // changes its own process's environment. Only the name this test
+        // chose is looked at.
         let harness = ClaudeCodeHarness {
             bin: PathBuf::from("claude"),
         };
@@ -484,8 +485,11 @@ mod tests {
         let cmd = harness.command(vec!["-p".into()], Path::new("."), &given);
         let envs: std::collections::HashMap<_, _> = cmd.as_std().get_envs().collect();
         let val = |name: &str| envs.get(OsStr::new(name)).copied();
-        // The environment is cleared, then built: the secret is not in it.
-        assert_eq!(val("SMITHAGENTS_SECRET_HARNESS_TEST__TOKEN"), None);
+        // Cleared, then built: nothing is removed by name.
+        assert!(
+            envs.values().all(Option::is_some),
+            "nothing is removed by name"
+        );
         assert_eq!(
             val("A1_CLAUDE_COMMAND_VAR"),
             Some(Some(OsStr::new("given-5ecret")))
