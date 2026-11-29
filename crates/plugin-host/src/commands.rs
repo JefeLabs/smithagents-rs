@@ -342,8 +342,13 @@ impl CommandFinder {
 
     /// A secrets provider's command: as [`Self::run_with_secrets`], but its
     /// answer is read whole (at most 64 KiB) and judged by lines (see
-    /// [`ProviderAnswer`]). It has no standard input to prompt on, and what
-    /// it prints on its standard error is never read. The error says only
+    /// [`ProviderAnswer`]). Reading waits for the END of its standard
+    /// output, not for the command's exit: a background process it leaves
+    /// holding the pipe keeps the answer waiting, so an exit 0 becomes
+    /// `Timeout` at `run.timeout`, and the command's process group is then
+    /// killed (that process with it only if it stayed in the group). It has
+    /// no standard input to prompt on, and what it prints on its standard
+    /// error is never read. The error says only
     /// which way it failed: `NotFound`, `NotStarted` (also a relative
     /// `run.cwd`), `OutputLost`, `Timeout`, `TooMuchOutput` (more than
     /// 64 KiB, of which nothing is kept), or `Failed` with its exit code

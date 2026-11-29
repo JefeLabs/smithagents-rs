@@ -312,13 +312,17 @@ pub(crate) async fn run_command<S: Stdout>(
 /// 1. every variable of one snapshot of the daemon's environment
 ///    (`std::env::vars_os()`, read once);
 /// 2. `declared`, the variables a manifest's `env` names, set to their
-///    secrets' values: one of the same name as the daemon's replaces it;
+///    secrets' values: one of the same name as the daemon's replaces it. A
+///    name that is reserved ([`CommandDecl::is_reserved_env_name`]: the
+///    daemon's own, the loaders', `PATH`, `HOME`) or that breaks the rule
+///    ([`CommandDecl::is_valid_env_name`]) is left out: the manifest refuses
+///    one in `env`, but the layer is built the same whatever its caller;
 /// 3. `own`, what the daemon's code sets for this run, which wins over both:
-///    a manifest cannot override a variable the daemon fixes.
+///    a manifest cannot override a variable the daemon fixes. It may set a
+///    reserved name (`HOME`, say), which only the daemon's code chooses.
 ///
 /// Last, every name that starts with `SMITHAGENTS_` is left out, whichever
-/// layer set it: the manifest refuses one in `env`, but the environment is
-/// built the same whatever its caller.
+/// layer set it.
 ///
 /// The child is spawned with exactly that: nothing it would otherwise
 /// inherit, so a variable the daemon sets after the snapshot, a plugin secret
@@ -333,6 +337,9 @@ pub(crate) fn set_command_env(
     env.extend(
         declared
             .iter()
+            .filter(|(name, _)| {
+                CommandDecl::is_valid_env_name(name) && !CommandDecl::is_reserved_env_name(name)
+            })
             .map(|(name, secret)| (OsString::from(name), OsString::from(secret.expose()))),
     );
     env.extend(
@@ -416,5 +423,67 @@ mod tests {
         // What `own` gives wins over the snapshot.
         let homes: Vec<&str> = text.lines().filter(|l| l.starts_with("HOME=")).collect();
         assert_eq!(homes, ["HOME=/k5-given-home"]);
+    }
+
+    // The manifest refuses a reserved name or one that is no variable's name
+    // in a command's `env`; the declared layer drops one too, whoever built
+    // it. `own`, the daemon's own code, still sets what it needs (HOME).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_declared_layer_sets_no_reserved_name_and_no_name_that_breaks_the_rule() {
+        let declared: Vec<(String, Secret)> = [
+            ("K6_DECLARED_OK", "kept"),
+            ("PATH", "/k6-declared-path"),
+            ("HOME", "/k6-declared-home"),
+            ("LD_K6_DECLARED", "dropped"),
+            ("DYLD_K6_DECLARED", "dropped"),
+            ("SMITHAGENTS_K6_DECLARED", "dropped"),
+            ("1K6_DECLARED", "dropped"),
+            ("K6-DECLARED", "dropped"),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), Secret::new(value)))
+        .collect();
+        let mut cmd = tokio::process::Command::new("/usr/bin/env");
+        set_command_env(&mut cmd, &declared, &[("HOME", "/k6-own-home")]);
+        let out = cmd.output().await.unwrap();
+        // The status and names only: the output is the test process's
+        // environment, values included.
+        assert!(out.status.success(), "{:?}", out.status);
+        let text = String::from_utf8(out.stdout).unwrap();
+        let names: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+            .collect();
+        assert!(
+            text.lines().any(|l| l == "K6_DECLARED_OK=kept"),
+            "{names:?}"
+        );
+        for dropped in [
+            "LD_K6_DECLARED",
+            "DYLD_K6_DECLARED",
+            "SMITHAGENTS_K6_DECLARED",
+            "1K6_DECLARED",
+            "K6-DECLARED",
+        ] {
+            assert!(!names.contains(&dropped), "{dropped} reached the command");
+        }
+        assert!(
+            !text.lines().any(|l| l == "PATH=/k6-declared-path"),
+            "a declared PATH reached the command"
+        );
+        let homes: Vec<&str> = text.lines().filter(|l| l.starts_with("HOME=")).collect();
+        assert_eq!(homes, ["HOME=/k6-own-home"]);
+
+        // Without `own`'s, the daemon's HOME is kept, not the declared one.
+        let mut cmd = tokio::process::Command::new("/usr/bin/env");
+        set_command_env(&mut cmd, &declared, &[]);
+        let out = cmd.output().await.unwrap();
+        assert!(out.status.success(), "{:?}", out.status);
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            !text.lines().any(|l| l == "HOME=/k6-declared-home"),
+            "a declared HOME reached the command"
+        );
     }
 }
