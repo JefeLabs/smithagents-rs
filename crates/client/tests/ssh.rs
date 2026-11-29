@@ -256,6 +256,8 @@ fn every_call_has_the_same_options_and_the_destination_after_two_dashes() {
             "ServerAliveInterval=15",
             "-o",
             "ServerAliveCountMax=3",
+            "-o",
+            "ClearAllForwardings=yes",
             "-p",
             "2222",
             "--",
@@ -275,6 +277,8 @@ fn every_call_has_the_same_options_and_the_destination_after_two_dashes() {
             "ServerAliveInterval=15",
             "-o",
             "ServerAliveCountMax=3",
+            "-o",
+            "ClearAllForwardings=yes",
             "--",
             "dev@build.example",
             "true"
@@ -311,6 +315,14 @@ async fn a_script_runs_on_the_fake_remote_with_its_arguments_as_given() {
         .map(|a| a.into_string().unwrap())
         .collect();
     assert_eq!(s.fake.calls(), [expected]);
+    // The owner's LocalForward, RemoteForward and DynamicForward are not
+    // set up for a command (the check, the start).
+    let call = &s.fake.calls()[0];
+    let at = call
+        .iter()
+        .position(|a| a == "ClearAllForwardings=yes")
+        .expect("a command clears the owner's forwardings");
+    assert_eq!(call[at - 1], "-o");
 }
 
 #[tokio::test]
@@ -810,6 +822,13 @@ async fn a_forward_carries_a_private_socket_to_a_loopback_port_and_ends_with_its
         "dev@build.example".to_owned(),
     ]);
     assert_eq!(s.fake.calls(), [expected]);
+    // It would clear the forward's own -L too.
+    assert!(
+        !s.fake.calls()[0]
+            .iter()
+            .any(|a| a.starts_with("ClearAllForwardings")),
+        "a forward clears its forwardings"
+    );
 
     let pid = s.fake.pid(0).expect("fake-ssh wrote its pid");
     drop(forward);

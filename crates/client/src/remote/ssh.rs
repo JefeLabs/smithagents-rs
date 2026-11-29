@@ -3,8 +3,11 @@
 //!
 //! Every call is `ssh -T -o BatchMode=yes -o ConnectTimeout=10
 //! -o ServerAliveInterval=15 -o ServerAliveCountMax=3 [-p <port>] --
-//! <destination> <command>` (a forward adds its own options before `--`;
-//! `ssh -G` has `-p` alone). The destination is a checked [`Destination`],
+//! <destination> <command>`: a command (the check, the start) adds
+//! `-o ClearAllForwardings=yes` before `-p`, so the owner's `LocalForward`,
+//! `RemoteForward` and `DynamicForward` are not set up for it; a forward
+//! adds its own options before `--` (and not that one, which would clear
+//! its own `-L`); `ssh -G` has `-p` alone. The destination is a checked [`Destination`],
 //! which never starts with `-`, and is one argument after `--`. A remote
 //! command is `sh -c '<script>' smithagents <arguments>`: the script is a
 //! fixed text of this crate checked once ([`Script`]) and each argument one
@@ -54,6 +57,11 @@ const OPTIONS: [&str; 9] = [
     "-o",
     "ServerAliveCountMax=3",
 ];
+/// What a command adds to [`OPTIONS`]: none of the forwardings the owner's
+/// configuration names for that host is set up (each call would bind the
+/// owner's `LocalForward` ports for a moment, and fail while the owner's own
+/// session holds one).
+const RUN_OPTIONS: [&str; 2] = ["-o", "ClearAllForwardings=yes"];
 /// `ssh -G` makes no connection.
 const ROUTE_LIMIT: Duration = Duration::from_secs(10);
 /// The most of a call's standard output that is read.
@@ -238,17 +246,21 @@ impl Ssh {
         }
     }
 
-    /// The arguments of one call, for `command` (already quoted): the
-    /// options of every call, then `--`, the destination and `command`.
+    /// The arguments of one command, `command` already quoted: the options
+    /// of every call and `-o ClearAllForwardings=yes`, then `-p` when the
+    /// configuration has a port, `--`, the destination and `command`.
     pub fn args(&self, command: &str) -> Vec<OsString> {
-        let mut args = self.options();
+        let mut args: Vec<OsString> = OPTIONS.map(OsString::from).into();
+        args.extend(RUN_OPTIONS.map(OsString::from));
+        self.push_port(&mut args);
         self.push_destination(&mut args);
         args.push(command.into());
         args
     }
 
-    /// Runs `sh -c '<script>' smithagents <args quoted>` there, giving up
-    /// after `limit` (the call's process group is killed): SshTimedOut.
+    /// Runs `sh -c '<script>' smithagents <args quoted>` there, with the
+    /// arguments of [`Ssh::args`] (the owner's forwardings cleared), giving
+    /// up after `limit` (the call's process group is killed): SshTimedOut.
     /// Exit 255 or an end by a signal: SshFailed with stderr's last line; a
     /// program that cannot be started: SshMissing; more than 1 MiB of
     /// output: BadAnswer. Any other exit is the command's, in the output.

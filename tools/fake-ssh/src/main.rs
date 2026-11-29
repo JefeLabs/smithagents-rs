@@ -40,6 +40,7 @@
 //! - every call but `-G` has `-o BatchMode=yes`;
 //! - an `-o` is one of [`KNOWN_OPTIONS`], exactly;
 //! - a forward has each of [`FORWARD_ONLY`], and no other call has one;
+//! - a command has each of [`COMMAND_ONLY`], and no other call has one;
 //! - any other option is refused.
 //!
 //! A hanging call and a forward also end by themselves once the process that
@@ -121,7 +122,7 @@ fn fake_ssh() -> Result<ExitCode, String> {
 }
 
 /// The `-o` options a call may have, each exactly as the runner passes it.
-const KNOWN_OPTIONS: [&str; 8] = [
+const KNOWN_OPTIONS: [&str; 9] = [
     "BatchMode=yes",
     "ConnectTimeout=10",
     "ServerAliveInterval=15",
@@ -130,7 +131,13 @@ const KNOWN_OPTIONS: [&str; 8] = [
     "StreamLocalBindMask=0177",
     "ControlMaster=no",
     "ControlPath=none",
+    "ClearAllForwardings=yes",
 ];
+
+/// Of [`KNOWN_OPTIONS`], those a command must have and no other call has:
+/// a command sets up none of the owner's forwardings, and a forward must
+/// not clear its own `-L`.
+const COMMAND_ONLY: [&str; 1] = ["ClearAllForwardings=yes"];
 
 /// Of [`KNOWN_OPTIONS`], those a forward must have and no other call has: a
 /// forward never rides the owner's shared connection, and a command keeps
@@ -201,6 +208,13 @@ fn read_call(args: &[String]) -> Result<Call, String> {
         }
     } else if let Some(extra) = options.iter().find(|o| FORWARD_ONLY.contains(o)) {
         return Err(format!("-o {extra} on a call that is not a forward"));
+    }
+    if matches!(ask, Ask::Run(_)) {
+        if let Some(missing) = COMMAND_ONLY.iter().find(|o| !options.contains(o)) {
+            return Err(format!("a command without -o {missing}"));
+        }
+    } else if let Some(extra) = options.iter().find(|o| COMMAND_ONLY.contains(o)) {
+        return Err(format!("-o {extra} on a call that is not a command"));
     }
     Ok(Call {
         destination: destination.to_owned(),
@@ -504,6 +518,13 @@ mod tests {
         words
     }
 
+    /// [`CALL`] with a command's own option, then `rest`.
+    fn command_call(rest: &[&'static str]) -> Vec<&'static str> {
+        let mut words = call(&["-o", "ClearAllForwardings=yes"]);
+        words.extend(rest);
+        words
+    }
+
     /// What a forward adds to [`CALL`] before its `-L`.
     const FORWARD: [&str; 9] = [
         "-N",
@@ -538,7 +559,7 @@ mod tests {
 
     #[test]
     fn the_destination_comes_after_the_options() {
-        let words = call(&[
+        let words = command_call(&[
             "--",
             "dev@build.example",
             "sh",
@@ -553,7 +574,7 @@ mod tests {
         // A destination after "--" that looks like an option is still the
         // destination.
         assert_eq!(
-            read(&call(&["--", "-p", "true"])).unwrap(),
+            read(&command_call(&["--", "-p", "true"])).unwrap(),
             run_on("-p", "true")
         );
     }
@@ -561,7 +582,14 @@ mod tests {
     #[test]
     fn a_port_is_skipped_with_its_value() {
         assert_eq!(
-            read(&call(&["-p", "22", "--", "dev@build.example", "true"])).unwrap(),
+            read(&command_call(&[
+                "-p",
+                "22",
+                "--",
+                "dev@build.example",
+                "true"
+            ]))
+            .unwrap(),
             run_on("dev@build.example", "true")
         );
         assert_eq!(
@@ -706,6 +734,33 @@ mod tests {
         ]);
         let err = read(&command).unwrap_err();
         assert!(err.contains("ExitOnForwardFailure=yes"), "{err}");
+    }
+
+    /// A command sets up none of the owner's forwardings; a forward keeps
+    /// its own `-L`, which the option would clear.
+    #[test]
+    fn a_command_clears_the_owner_s_forwardings_and_a_forward_does_not() {
+        let err = read(&call(&["--", "dev@build.example", "true"])).unwrap_err();
+        assert!(err.contains("ClearAllForwardings=yes"), "{err}");
+        let mut forward = call(&["-o", "ClearAllForwardings=yes"]);
+        forward.extend(FORWARD);
+        forward.extend([
+            "-L",
+            "/tmp/s/forward:127.0.0.1:80",
+            "--",
+            "dev@build.example",
+        ]);
+        let err = read(&forward).unwrap_err();
+        assert!(err.contains("ClearAllForwardings=yes"), "{err}");
+        let err = read(&[
+            "-G",
+            "-o",
+            "ClearAllForwardings=yes",
+            "--",
+            "dev@build.example",
+        ])
+        .unwrap_err();
+        assert!(err.contains("ClearAllForwardings=yes"), "{err}");
     }
 
     #[test]

@@ -464,7 +464,11 @@ default), with the owner's own configuration, keys, agent and known hosts.
   -o ServerAliveInterval=15 -o ServerAliveCountMax=3 [-p <port>] --
   <destination> <command>`. `BatchMode` means `ssh` never asks anything: a
   key that needs a passphrase must be in the agent. Host-key checking is
-  left as the owner configured it; the app never weakens it.
+  left as the owner configured it; the app never weakens it. A command (the
+  check, the start) adds `-o ClearAllForwardings=yes`, so the owner's
+  `LocalForward`, `RemoteForward` and `DynamicForward` are not set up for
+  it; the port-forward does not (it would clear its own `-L`), so those
+  apply to its connection. [as built, B1 plan 2's wave]
 - A remote command is `sh -c '<script>' <arguments>`. The scripts are
   constants in the client crate, written for POSIX `sh`, one line each. One
   function quotes every argument and refuses a value with a single quote, a
