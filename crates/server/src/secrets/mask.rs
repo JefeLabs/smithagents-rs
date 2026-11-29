@@ -69,6 +69,11 @@
 //!   beside it would make up together is not masked.
 //! - In an answer, a number, a boolean and null are not text and are left
 //!   (the polish pass's schemas ask for strings only).
+//! - In the log, a variable's mark is found as `[NAME]` and as the name
+//!   masked for the log (`[TOKEN_[secret]]` for a name that holds another
+//!   variable's value); a value that overlaps a mark's bracket without
+//!   holding the whole mark breaks both forms, and what is left of the mark,
+//!   a part of the name, shows beside the value's `[secret]`.
 //!
 //! A value's bytes are read through one function, `matched`, the only call
 //! of `Secret::expose` here: [`Masker::new`] takes each value's length and
@@ -77,7 +82,6 @@
 //! lines and ends with the tail. Nothing here logs, and no error carries
 //! text.
 
-use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
@@ -116,6 +120,11 @@ pub(crate) struct Masker {
     /// Whether a value begins with this byte. Where the text's byte begins
     /// none, no value starts.
     starts: [bool; 256],
+    /// For each of `values`, in its order, its variable's mark as the log
+    /// masks it: `[` and the name masked for the log, then `]`. It holds no
+    /// value's text: for a name that holds another variable's value it is the
+    /// broken form (`[TOKEN_[secret]]`); for any other name it is `[NAME]`.
+    logged_marks: Vec<String>,
 }
 
 impl Masker {
@@ -137,7 +146,21 @@ impl Masker {
                 starts[usize::from(first)] = true;
             }
         }
-        Masker { values, starts }
+        let mut masker = Masker {
+            values,
+            starts,
+            logged_marks: Vec::new(),
+        };
+        masker.logged_marks = masker
+            .values
+            .iter()
+            .map(|(name, _)| {
+                let mut mark = String::new();
+                Mask::Name.put(&mut mark, &masker.masked(name, false, Mask::Log));
+                mark
+            })
+            .collect();
+        masker
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -155,19 +178,21 @@ impl Masker {
     /// A mark `[NAME]` that [`Masker::mask`] puts in for one of these values
     /// becomes `[secret]` too, so a text made from one masked already (an
     /// error that quotes a polish pass's masked answer) names none either.
-    /// The marks go first: a name can hold another variable's value, which
-    /// masked first would leave the rest of the name unmatched. A text with
-    /// no mark is logged as the values alone mask it.
+    /// The values go first, so a value is masked whole whatever it holds;
+    /// then each mark is found in two forms, `[NAME]` and the name as the
+    /// values' masking leaves it (a name can hold another variable's value).
     pub(crate) fn mask_for_log(&self, text: &str) -> String {
-        let mut unmarked = Cow::Borrowed(text);
-        for (name, _) in &self.values {
+        let mut logged = self.masked(text, false, Mask::Log);
+        for ((name, _), logged_mark) in self.values.iter().zip(&self.logged_marks) {
             let mut mark = String::new();
             Mask::Name.put(&mut mark, name);
-            if unmarked.contains(&mark) {
-                unmarked = Cow::Owned(unmarked.replace(&mark, LOGGED_MASK));
+            for form in [logged_mark, &mark] {
+                if logged.contains(form.as_str()) {
+                    logged = logged.replace(form.as_str(), LOGGED_MASK);
+                }
             }
         }
-        self.masked(&unmarked, false, Mask::Log)
+        logged
     }
 
     /// `text` masked as `mask` says. A tool's summary (`summary`) that ends
@@ -1735,6 +1760,83 @@ mod tests {
         // Masked already or not, nothing of the name is left.
         assert_eq!(m.mask_for_log(&masked), "printed [secret] and [secret]");
         assert_eq!(m.mask_for_log(printed), "printed [secret] and [secret]");
+    }
+
+    #[test]
+    fn a_value_that_holds_another_variables_mark_is_logged_whole_as_a_secret() {
+        let m = Masker::new(&env_of(&[
+            ("GH_TOKEN", "ghx-12345-5ecret"),
+            ("WRAPPED", "abc[GH_TOKEN]def"),
+        ]));
+        assert_eq!(m.mask("printed abc[GH_TOKEN]def"), "printed [WRAPPED]");
+        assert_eq!(
+            m.mask_for_log("printed abc[GH_TOKEN]def"),
+            "printed [secret]"
+        );
+        assert_eq!(
+            m.mask_for_log(&m.mask("printed abc[GH_TOKEN]def")),
+            "printed [secret]"
+        );
+        assert_eq!(
+            m.mask_for_log(&format!(
+                "claude exited with exit status: 1{STDERR_TAIL}abc[GH_TOKEN]def\nnext"
+            )),
+            format!("claude exited with exit status: 1{STDERR_TAIL}[secret]\nnext")
+        );
+    }
+
+    #[test]
+    fn both_pairs_in_one_masker_and_one_text_are_logged_as_secrets() {
+        let m = Masker::new(&env_of(&[
+            ("TOKEN_ab12cd34ef", "zz-5ecret-token"),
+            ("OTHER", "ab12cd34ef"),
+            ("GH_TOKEN", "ghx-12345-5ecret"),
+            ("WRAPPED", "abc[GH_TOKEN]def"),
+        ]));
+        let printed = "a zz-5ecret-token b abc[GH_TOKEN]def c ghx-12345-5ecret d ab12cd34ef";
+        let masked = m.mask(printed);
+        assert_eq!(
+            masked,
+            "a [TOKEN_ab12cd34ef] b [WRAPPED] c [GH_TOKEN] d [OTHER]"
+        );
+        let logged = "a [secret] b [secret] c [secret] d [secret]";
+        assert_eq!(m.mask_for_log(printed), logged);
+        assert_eq!(m.mask_for_log(&masked), logged);
+        assert_eq!(
+            m.mask_for_log("x [TOKEN_ab12cd34ef] y abc[GH_TOKEN]def"),
+            "x [secret] y [secret]"
+        );
+    }
+
+    #[test]
+    fn an_ordinary_text_is_logged_as_before_with_its_marks_as_secrets() {
+        let m = masker();
+        assert_eq!(
+            m.mask_for_log("a ghx-12345-5ecret b [GH_TOKEN] c [NPM_TOKEN] 7-bytes [SHORT] [OTHER]"),
+            "a [secret] b [secret] c [secret] 7-bytes [SHORT] [OTHER]"
+        );
+        assert_eq!(
+            m.mask_for_log(&format!(
+                "x [GH_TOKEN]{STDERR_TAIL}…5ecret [NPM_TOKEN] npm-5ecret-longer"
+            )),
+            format!("x [secret]{STDERR_TAIL}…[secret] [secret] [secret]")
+        );
+    }
+
+    #[test]
+    fn a_name_that_is_another_variables_value_is_logged_as_one_secret() {
+        let m = Masker::new(&env_of(&[
+            ("OTHER", "AB12CD34EF"),
+            ("AB12CD34EF", "zz-5ecret-other"),
+        ]));
+        let masked = m.mask("x zz-5ecret-other y");
+        assert_eq!(masked, "x [AB12CD34EF] y");
+        assert_eq!(m.mask_for_log(&masked), "x [secret] y");
+        // The name's form in the log is `[[secret]]`; a lone `[secret]` is left.
+        assert_eq!(
+            m.mask_for_log("a [secret] b [[secret]] c"),
+            "a [secret] b [secret] c"
+        );
     }
 
     #[test]

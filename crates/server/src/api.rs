@@ -238,7 +238,7 @@ impl From<ServiceError> for ApiError {
     fn from(e: ServiceError) -> Self {
         let (status, code) = e.status_and_code();
         if status.is_server_error() {
-            tracing::error!("request failed: {e}");
+            tracing::error!("request failed: {}", e.logged());
         }
         Self::new(status, code, e.to_string())
     }

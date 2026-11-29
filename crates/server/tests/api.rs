@@ -989,6 +989,65 @@ async fn a_service_task_that_panics_is_logged_without_its_message() {
     }
 }
 
+// A git failure answered as a 500 on an agent's route: git's words name the
+// branch it was making and the worktree folder, which the answer gives (it
+// is for the holder of the token), and the log gives by its code only. The
+// log searched is the whole log.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_git_failure_answered_500_is_logged_by_its_code() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let logs = logs();
+    let fx = default_fx().await;
+    let dir = fx.tmp.path().join("a1-api-git-folder");
+    common::init_repo(&dir);
+    let (status, body) = fx
+        .call(
+            Method::POST,
+            "/v1/repos",
+            Some(json!({ "path": dir, "source_control": "git" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let repo: Repo = serde_json::from_value(body).unwrap();
+    // git cannot make the agent's worktree: its folder cannot be written to.
+    let worktrees = Paths {
+        home: fx.tmp.path().join("home"),
+    }
+    .repo_worktrees_dir(&repo);
+    std::fs::create_dir_all(&worktrees).unwrap();
+    std::fs::set_permissions(&worktrees, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    let (status, body) = fx
+        .call(
+            Method::POST,
+            "/v1/agents",
+            Some(json!({ "repo_id": repo.id })),
+        )
+        .await;
+
+    std::fs::set_permissions(&worktrees, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_error(&body, "git_error");
+    let message = body["message"].as_str().unwrap();
+    let branch = message
+        .split('\'')
+        .find(|part| part.starts_with("agent/"))
+        .unwrap_or_else(|| panic!("git names the branch: {message}"))
+        .to_owned();
+    assert!(message.contains("a1-api-git-folder"), "{message}");
+    let text = logs.text();
+    assert!(
+        text.lines()
+            .any(|line| line.contains("request failed: git failed: git_error")),
+        "the failure is logged"
+    );
+    for held in ["a1-api-git-folder", branch.as_str()] {
+        assert!(!text.contains(held), "{held:?} is in the log");
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn an_event_that_cannot_be_written_as_json_is_left_out() {
