@@ -3,14 +3,679 @@
 //!
 //! The file holds pointers, never values: a variable's name, a command, or a
 //! reference a provider plugin resolves. A value exists only as a
-//! [`Secret`](smithagents_plugin_host::Secret), and nothing here logs, prints
-//! or quotes the file's text, a command's arguments or a value.
+//! [`Secret`], and nothing here logs, prints or quotes the file's text, a
+//! command's arguments or a value.
+//!
+//! [`SecretsService`] resolves a plugin's declared secret in one order: its
+//! entry in the file, which decides alone; else the daemon's variable
+//! `SMITHAGENTS_SECRET_<PLUGIN>__<KEY>` when it is set and not empty; else,
+//! for a built-in plugin, the command its manifest names (`from_command`).
+//! While the file cannot be used, every resolution fails with the file's
+//! sentence and nothing else is tried. Each resolution reads the file again
+//! when it changed, which drops every memory of what commands answered.
+//!
+//! What the last resolution of each secret found (its origin, state and
+//! sentence) is kept in memory for the overview, and a change of it is
+//! published as `secrets_updated`, which carries nothing.
 
-// Task 5's service is the first caller of the pointer, the file and the
-// resolution.
-#[allow(dead_code)]
 mod file;
-#[allow(dead_code)]
 mod pointer;
-#[allow(dead_code)]
 mod resolve;
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use futures::stream::{self, StreamExt};
+use smithagents_core::event::EventKind;
+use smithagents_core::secrets::{
+    PluginSecrets, PointerInput, SecretOrigin, SecretState, SecretStatus, SecretsOverview,
+    UnusedEntry,
+};
+use smithagents_plugin_host::{
+    CommandFinder, Secret, SecretError, SecretSource, Unresolved, NOTHING_CONFIGURED,
+};
+use smithagents_plugin_protocol::{Manifest, PluginId, SecretDecl};
+
+use self::file::{shown, write_entry, Edit, Entries, FileRead, SecretsFile, WriteError};
+use self::pointer::Pointer;
+use self::resolve::{Memory, Outcome, Source};
+use crate::events::EventBus;
+use crate::paths::Paths;
+use crate::plugins::{LoadedPlugin, Origin};
+
+/// How many of a check's secrets are resolved at once.
+const CHECKED_AT_ONCE: usize = 4;
+
+/// What a check resolves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckScope {
+    /// Every secret every loaded plugin declares.
+    All,
+    /// The secrets the plugin with this id declares.
+    Plugin(String),
+}
+
+/// Why the service did not do what it was asked. Each message is a fixed
+/// sentence, a provider's plugin id, or the file's own sentence (which names
+/// a table, a key or a line, never what a line holds).
+#[derive(Debug, thiserror::Error)]
+pub enum SecretsError {
+    #[error("no such plugin")]
+    UnknownPlugin,
+    #[error("the plugin declares no secret with that key")]
+    NotDeclared,
+    /// The pointer breaks a rule: the route's sentence for it.
+    #[error("{0}")]
+    InvalidPointer(&'static str),
+    #[error("no plugin named {0} provides secrets")]
+    UnknownProvider(String),
+    /// The file cannot be used, and is not written over: its sentence.
+    #[error("{0}")]
+    FileUnusable(String),
+    /// The file system refused the write, or the edit would have made a file
+    /// the daemon cannot read. The error's kind was logged.
+    #[error("secrets.toml could not be written.")]
+    Io,
+}
+
+/// The daemon's secrets: what each plugin declares, where each points, its
+/// last state, and the edits the app asks for. Cheap to clone; every clone
+/// is the same service.
+#[derive(Clone)]
+pub struct SecretsService {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    path: PathBuf,
+    /// The loaded plugins by id, the first of each id.
+    plugins: BTreeMap<String, Plugin>,
+    /// The file as it was last read. Its lock is held only to read the file
+    /// again (which never blocks: see [`SecretsFile::refresh`]) and to look
+    /// at what was read, never across an `.await`.
+    file: Mutex<SecretsFile>,
+    /// What commands answered, per source.
+    memory: Memory,
+    /// What the last resolution of each `(plugin, key)` found. Never held
+    /// across an `.await`.
+    found: Mutex<HashMap<(String, String), Found>>,
+    bus: EventBus,
+    /// Taken for a whole check: one check at a time.
+    checking: tokio::sync::Mutex<()>,
+    /// Taken for every write of the file: the file module's temporary file
+    /// has one name, so two writes at once could lose an edit. Held by the
+    /// write itself, on its blocking thread, until it ends.
+    writing: Arc<tokio::sync::Mutex<()>>,
+}
+
+/// A loaded plugin, as far as its secrets go.
+struct Plugin {
+    id: PluginId,
+    name: String,
+    /// In the manifest's order.
+    secrets: Vec<Declared>,
+}
+
+/// One secret a plugin declares.
+struct Declared {
+    key: String,
+    label: String,
+    help: Option<String>,
+    /// A built-in plugin's `from_command`, as the source it is followed by;
+    /// an installed plugin's is never run.
+    command: Option<Source>,
+}
+
+/// What the last resolution of a plugin's secret found, and when.
+struct Found {
+    origin: SecretOrigin,
+    state: SecretState,
+    /// Why there is no value; `None` when there is one.
+    sentence: Option<String>,
+    at: DateTime<Utc>,
+}
+
+/// How a plugin's secret is resolved under the file as it was read.
+enum Plan {
+    /// The file cannot be used: its sentence, and the origin shown as if the
+    /// file had no entries.
+    Unusable {
+        origin: SecretOrigin,
+        sentence: String,
+    },
+    Follow(Source),
+    /// Nothing points anywhere.
+    Nothing,
+}
+
+/// One entry's edit, owned so that a blocking thread can write it.
+enum Change {
+    Set(Pointer),
+    Remove,
+}
+
+impl SecretsService {
+    /// Reads nothing and resolves nothing. Keeps, of each plugin id, the first.
+    pub fn new(
+        paths: &Paths,
+        plugins: &[LoadedPlugin],
+        finder: CommandFinder,
+        bus: EventBus,
+    ) -> SecretsService {
+        let mut kept = BTreeMap::new();
+        for loaded in plugins {
+            kept.entry(loaded.manifest.id.to_string())
+                .or_insert_with(|| Plugin::new(loaded));
+        }
+        SecretsService {
+            inner: Arc::new(Inner {
+                path: paths.secrets_path(),
+                plugins: kept,
+                file: Mutex::new(SecretsFile::new(paths.secrets_path())),
+                memory: Memory::new(finder),
+                found: Mutex::default(),
+                bus,
+                checking: tokio::sync::Mutex::new(()),
+                writing: Arc::new(tokio::sync::Mutex::new(())),
+            }),
+        }
+    }
+
+    /// Runs nothing (it reads the file when it has changed).
+    pub async fn overview(&self) -> SecretsOverview {
+        self.inner.overview()
+    }
+
+    /// Drops what is remembered for the scope, resolves it now, four at a time,
+    /// and answers the overview. One check at a time; a second waits.
+    pub async fn check(&self, scope: CheckScope) -> Result<SecretsOverview, SecretsError> {
+        let inner = &*self.inner;
+        let plugins: Vec<&Plugin> = match &scope {
+            CheckScope::All => inner.plugins.values().collect(),
+            CheckScope::Plugin(id) => {
+                vec![inner.plugins.get(id).ok_or(SecretsError::UnknownPlugin)?]
+            }
+        };
+        let _turn = inner.checking.lock().await;
+        match scope {
+            CheckScope::All => inner.memory.drop_all(),
+            CheckScope::Plugin(_) => plugins.iter().for_each(|plugin| inner.forget(&plugin.id)),
+        }
+        // Made here, run below: a future does nothing until it is polled.
+        let resolutions: Vec<_> = plugins
+            .iter()
+            .flat_map(|plugin| {
+                plugin
+                    .secrets
+                    .iter()
+                    .map(|decl| inner.resolve(plugin, decl))
+            })
+            .collect();
+        stream::iter(resolutions)
+            .buffer_unordered(CHECKED_AT_ONCE)
+            .for_each(|_| std::future::ready(()))
+            .await;
+        Ok(inner.overview())
+    }
+
+    /// Writes the entry, resolves it once, answers its status.
+    pub async fn set_pointer(
+        &self,
+        plugin: &str,
+        key: &str,
+        input: &PointerInput,
+    ) -> Result<SecretStatus, SecretsError> {
+        let (known, decl) = self.inner.declared(plugin, key)?;
+        let pointer = Pointer::from_input(input).map_err(SecretsError::InvalidPointer)?;
+        if let Pointer::Provider { provider, .. } = &pointer {
+            // No plugin provides secrets yet: every provider is unknown.
+            return Err(SecretsError::UnknownProvider(provider.to_string()));
+        }
+        self.inner.write(plugin, key, Change::Set(pointer)).await?;
+        Ok(self.inner.resolve(known, decl).await.0)
+    }
+
+    /// Removes the entry (nothing is written when there is none), resolves the
+    /// secret once, answers its status.
+    pub async fn remove_pointer(
+        &self,
+        plugin: &str,
+        key: &str,
+    ) -> Result<SecretStatus, SecretsError> {
+        let (known, decl) = self.inner.declared(plugin, key)?;
+        self.inner.write(plugin, key, Change::Remove).await?;
+        Ok(self.inner.resolve(known, decl).await.0)
+    }
+}
+
+#[async_trait]
+impl SecretSource for SecretsService {
+    /// The value, or none; never an error, so the plugin host's default
+    /// `resolve`, which logs an error's text, is never reached with one.
+    async fn get(&self, plugin: &PluginId, key: &str) -> Result<Option<Secret>, SecretError> {
+        Ok(self.resolve(plugin, key).await.ok())
+    }
+
+    /// The value of a secret the plugin declares, or the sentence that says
+    /// why there is none. A plugin or a key the service does not know follows
+    /// nothing: a plugin only ever reaches the secrets it declares.
+    async fn resolve(&self, plugin: &PluginId, key: &str) -> Result<Secret, Unresolved> {
+        match self.inner.declared(plugin.as_ref(), key) {
+            Ok((plugin, decl)) => self.inner.resolve(plugin, decl).await.1,
+            Err(_) => Err(Unresolved(NOTHING_CONFIGURED.to_string())),
+        }
+    }
+
+    /// Drops what the plugin's sources answered: its own commands and its
+    /// entries in the file as last read (a source another plugin shares is
+    /// dropped for both). A forget does not read the file: a change not yet
+    /// read drops everything when it is.
+    fn forget(&self, plugin: &PluginId) {
+        self.inner.forget(plugin);
+    }
+}
+
+impl Plugin {
+    fn new(loaded: &LoadedPlugin) -> Plugin {
+        let manifest = &loaded.manifest;
+        let built_in = match loaded.origin {
+            Origin::Builtin => true,
+            Origin::Installed => false,
+        };
+        Plugin {
+            id: manifest.id.clone(),
+            name: manifest.name.clone(),
+            secrets: manifest
+                .secrets
+                .iter()
+                .map(|decl| Declared {
+                    key: decl.key.clone(),
+                    label: decl.label.clone(),
+                    help: decl.help.clone(),
+                    command: built_in.then(|| own_command(manifest, decl)).flatten(),
+                })
+                .collect(),
+        }
+    }
+
+    fn declares(&self, key: &str) -> bool {
+        self.secrets.iter().any(|decl| decl.key == key)
+    }
+}
+
+/// A built-in plugin's `from_command`: the command it names, labelled as the
+/// manifest's `[[commands]]` entry of that name (which the manifest's checks
+/// say is there), with the secret's help.
+fn own_command(manifest: &Manifest, decl: &SecretDecl) -> Option<Source> {
+    let source = decl.from_command.as_ref()?;
+    let command = manifest
+        .commands
+        .iter()
+        .find(|c| c.name == source.command)?;
+    Some(Source::PluginCommand {
+        command: command.name.clone(),
+        args: source.args.clone(),
+        label: command.label.clone(),
+        help: decl.help.clone(),
+    })
+}
+
+impl Declared {
+    /// The secret's status under `origin`: what `found` says when it was
+    /// found under that origin, else `unchecked`.
+    fn status(&self, origin: SecretOrigin, found: Option<&Found>) -> SecretStatus {
+        let found = found.filter(|found| found.origin == origin);
+        SecretStatus {
+            key: self.key.clone(),
+            label: self.label.clone(),
+            help: self.help.clone(),
+            origin,
+            state: found.map_or(SecretState::Unchecked, |found| found.state),
+            message: found.and_then(|found| found.sentence.clone()),
+            checked_at: found.map(|found| found.at),
+        }
+    }
+}
+
+impl Inner {
+    /// The plugin and its declaration of `key`.
+    fn declared(&self, plugin: &str, key: &str) -> Result<(&Plugin, &Declared), SecretsError> {
+        let plugin = self
+            .plugins
+            .get(plugin)
+            .ok_or(SecretsError::UnknownPlugin)?;
+        let decl = plugin
+            .secrets
+            .iter()
+            .find(|decl| decl.key == key)
+            .ok_or(SecretsError::NotDeclared)?;
+        Ok((plugin, decl))
+    }
+
+    /// `f` of the file as it is now. A file that changed since the last read
+    /// is read again, and every memory dropped before the lock is let go, so
+    /// no entry of the new file is followed to an answer remembered under
+    /// the old one; the change is then published.
+    fn with_file<T>(&self, f: impl FnOnce(&SecretsFile) -> T) -> T {
+        let (changed, out) = {
+            let mut file = lock(&self.file);
+            let changed = file.refresh();
+            if changed {
+                self.memory.drop_all();
+            }
+            (changed, f(&file))
+        };
+        if changed {
+            self.publish();
+        }
+        out
+    }
+
+    /// After the service wrote the file: it is read again, every memory is
+    /// dropped and the write is published, also when the write was the
+    /// first sight of the file.
+    fn written(&self) {
+        {
+            let mut file = lock(&self.file);
+            file.refresh();
+            self.memory.drop_all();
+        }
+        self.publish();
+    }
+
+    fn publish(&self) {
+        self.bus.publish(EventKind::SecretsUpdated {});
+    }
+
+    /// Resolves a declared secret by the order, records what it found, and
+    /// answers its status and its value or sentence. A failure is logged by
+    /// plugin, key, state and sentence.
+    async fn resolve(
+        &self,
+        plugin: &Plugin,
+        decl: &Declared,
+    ) -> (SecretStatus, Result<Secret, Unresolved>) {
+        let plan = self.with_file(|file| plan(file.current(), plugin, decl));
+        let (origin, outcome) = match plan {
+            Plan::Unusable { origin, sentence } => (
+                origin,
+                Outcome::Missing {
+                    state: SecretState::Failed,
+                    sentence,
+                },
+            ),
+            Plan::Nothing => (
+                SecretOrigin::None,
+                Outcome::Missing {
+                    state: SecretState::NotSet,
+                    sentence: NOTHING_CONFIGURED.to_string(),
+                },
+            ),
+            Plan::Follow(source) => (source.origin(), self.memory.follow(&source).await),
+        };
+        let (state, answer) = match outcome {
+            Outcome::Value(secret) => (SecretState::Ok, Ok(secret)),
+            Outcome::Missing { state, sentence } => {
+                tracing::warn!(
+                    plugin = %plugin.id,
+                    key = %decl.key,
+                    state = %state.name(),
+                    "a secret did not resolve: {sentence}"
+                );
+                (state, Err(Unresolved(sentence)))
+            }
+        };
+        let found = Found {
+            origin,
+            state,
+            sentence: answer
+                .as_ref()
+                .err()
+                .map(|Unresolved(sentence)| sentence.clone()),
+            at: Utc::now(),
+        };
+        let status = decl.status(found.origin.clone(), Some(&found));
+        self.record(plugin, decl, found);
+        (status, answer)
+    }
+
+    /// Keeps `found` as the secret's last state, and publishes when the state
+    /// or the sentence the overview showed for its origin changed: what was
+    /// found under another origin showed as `unchecked`, which no resolution
+    /// finds.
+    fn record(&self, plugin: &Plugin, decl: &Declared, found: Found) {
+        let changed = {
+            let mut all = lock(&self.found);
+            let key = (plugin.id.to_string(), decl.key.clone());
+            let same = all.get(&key).is_some_and(|was| {
+                was.origin == found.origin
+                    && was.state == found.state
+                    && was.sentence == found.sentence
+            });
+            all.insert(key, found);
+            !same
+        };
+        if changed {
+            self.publish();
+        }
+    }
+
+    fn forget(&self, plugin: &PluginId) {
+        let mut sources: Vec<Source> = self
+            .plugins
+            .get(plugin.as_ref())
+            .into_iter()
+            .flat_map(|known| known.secrets.iter().filter_map(|decl| decl.command.clone()))
+            .collect();
+        if let FileRead::Read(entries) = lock(&self.file).current() {
+            sources.extend(
+                entries
+                    .iter()
+                    .filter(|((table, _), _)| table == plugin.as_ref())
+                    .map(|(_, pointer)| Source::File(pointer.clone())),
+            );
+        }
+        for source in &sources {
+            self.memory.drop_source(source);
+        }
+    }
+
+    fn overview(&self) -> SecretsOverview {
+        let (file, origins, unused) = self.with_file(|file| {
+            let read = file.current();
+            let origins: Vec<Vec<SecretOrigin>> = self
+                .plugins
+                .values()
+                .map(|plugin| {
+                    plugin
+                        .secrets
+                        .iter()
+                        .map(|decl| origin_now(read, plugin, decl))
+                        .collect()
+                })
+                .collect();
+            (file.status(), origins, self.unused(read))
+        });
+        let found = lock(&self.found);
+        let plugins = self
+            .plugins
+            .values()
+            .zip(origins)
+            .filter(|(plugin, _)| !plugin.secrets.is_empty())
+            .map(|(plugin, origins)| PluginSecrets {
+                plugin_id: plugin.id.to_string(),
+                name: plugin.name.clone(),
+                secrets: plugin
+                    .secrets
+                    .iter()
+                    .zip(origins)
+                    .map(|(decl, origin)| {
+                        let key = (plugin.id.to_string(), decl.key.clone());
+                        decl.status(origin, found.get(&key))
+                    })
+                    .collect(),
+            })
+            .collect();
+        SecretsOverview {
+            file,
+            providers: Vec::new(),
+            plugins,
+            unused,
+        }
+    }
+
+    /// The file's entries whose table is no loaded plugin or whose key that
+    /// plugin does not declare, by name as a sentence shows it. None while
+    /// the file cannot be used.
+    fn unused(&self, read: &FileRead) -> Vec<UnusedEntry> {
+        let FileRead::Read(entries) = read else {
+            return Vec::new();
+        };
+        let mut unused: Vec<UnusedEntry> = entries
+            .keys()
+            .filter(|(table, key)| {
+                !self
+                    .plugins
+                    .get(table)
+                    .is_some_and(|plugin| plugin.declares(key))
+            })
+            .map(|(table, key)| UnusedEntry {
+                table: shown(table),
+                key: shown(key),
+            })
+            .collect();
+        unused.sort_by(|a, b| (&a.table, &a.key).cmp(&(&b.table, &b.key)));
+        unused
+    }
+
+    /// Applies `change` to `table.key` under the one write lock, on a
+    /// blocking thread, then reads the file again. A refusal names the file's
+    /// sentence, or logs the error's kind only.
+    async fn write(&self, table: &str, key: &str, change: Change) -> Result<(), SecretsError> {
+        let turn = self.writing.clone().lock_owned().await;
+        let (path, table, key) = (self.path.clone(), table.to_owned(), key.to_owned());
+        let written = tokio::task::spawn_blocking(move || {
+            // Held until the write ends, also when its caller stops waiting.
+            let _turn = turn;
+            let edit = match &change {
+                Change::Set(pointer) => Edit::Set {
+                    table: &table,
+                    key: &key,
+                    pointer,
+                },
+                Change::Remove => Edit::Remove {
+                    table: &table,
+                    key: &key,
+                },
+            };
+            write_entry(&path, edit)
+        })
+        .await;
+        match written {
+            Ok(Ok(true)) => {
+                self.written();
+                Ok(())
+            }
+            Ok(Ok(false)) => Ok(()),
+            Ok(Err(WriteError::Unusable(sentence))) => Err(SecretsError::FileUnusable(sentence)),
+            Ok(Err(WriteError::Io(e))) => {
+                tracing::warn!(kind = ?e.kind(), "secrets.toml could not be written");
+                Err(SecretsError::Io)
+            }
+            Err(_) => {
+                tracing::warn!("secrets.toml could not be written: the write did not finish");
+                Err(SecretsError::Io)
+            }
+        }
+    }
+}
+
+/// How `decl` is resolved under the file as `read`.
+fn plan(read: &FileRead, plugin: &Plugin, decl: &Declared) -> Plan {
+    let chosen = match read {
+        FileRead::Unusable(sentence) => {
+            return Plan::Unusable {
+                origin: origin_of(choose(None, plugin, decl)),
+                sentence: sentence.clone(),
+            }
+        }
+        FileRead::Missing => choose(None, plugin, decl),
+        FileRead::Read(entries) => choose(Some(entries), plugin, decl),
+    };
+    chosen.map_or(Plan::Nothing, Plan::Follow)
+}
+
+/// Where `decl` is taken from now, as the overview shows it: while the file
+/// cannot be used, as if it had no entries.
+fn origin_now(read: &FileRead, plugin: &Plugin, decl: &Declared) -> SecretOrigin {
+    let entries = match read {
+        FileRead::Read(entries) => Some(entries),
+        FileRead::Missing | FileRead::Unusable(_) => None,
+    };
+    origin_of(choose(entries, plugin, decl))
+}
+
+fn origin_of(source: Option<Source>) -> SecretOrigin {
+    source.map_or(SecretOrigin::None, |source| source.origin())
+}
+
+/// The source of a plugin's secret, by the order: its entry in `entries`,
+/// which decides alone; else the daemon's variable when it is set and not
+/// empty (a value that is not UTF-8 is set, and fails with its sentence);
+/// else a built-in plugin's own command. `None`: nothing points anywhere.
+fn choose(entries: Option<&Entries>, plugin: &Plugin, decl: &Declared) -> Option<Source> {
+    let entry = entries.and_then(|entries| entries.get(&(plugin.id.to_string(), decl.key.clone())));
+    if let Some(pointer) = entry {
+        return Some(Source::File(pointer.clone()));
+    }
+    if let Some(name) = daemon_variable(&plugin.id, &decl.key) {
+        if std::env::var_os(&name).is_some_and(|value| !value.is_empty()) {
+            return Some(Source::DaemonVariable(name));
+        }
+    }
+    decl.command.clone()
+}
+
+/// `SMITHAGENTS_SECRET_<PLUGIN>__<KEY>`, upper case with `-` as `_`. Neither
+/// a plugin id nor a valid secret key can contain `--` or end in `-`, so the
+/// double underscore separates them unambiguously: no two (plugin, key) pairs
+/// share a name. A key outside the manifest's rule has no variable.
+pub(crate) fn daemon_variable(plugin: &PluginId, key: &str) -> Option<String> {
+    if !SecretDecl::is_valid_key(key) {
+        return None;
+    }
+    let upper = |s: &str| s.to_ascii_uppercase().replace('-', "_");
+    Some(format!(
+        "SMITHAGENTS_SECRET_{}__{}",
+        upper(plugin.as_ref()),
+        upper(key)
+    ))
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_daemon_variable_separates_plugin_and_key_with_a_double_underscore() {
+        let id = |s: &str| -> PluginId { s.parse().unwrap() };
+        assert_eq!(
+            daemon_variable(&id("my-plug"), "api-key").as_deref(),
+            Some("SMITHAGENTS_SECRET_MY_PLUG__API_KEY")
+        );
+        assert_ne!(
+            daemon_variable(&id("github"), "api-token"),
+            daemon_variable(&id("github-api"), "token")
+        );
+        for bad in ["a.b", "a b", "API", "a--b", "a-", "", "a_b"] {
+            assert_eq!(daemon_variable(&id("my-plug"), bad), None, "{bad:?}");
+        }
+    }
+}

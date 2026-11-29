@@ -343,8 +343,9 @@ fn not_toml(text: &[u8], at: Option<usize>) -> String {
 /// A table's or a key's name as a sentence shows it: its first 64
 /// characters (then `…` when it is longer), and every control or format
 /// character and line or paragraph separator escaped (`\u{202e}`), so a
-/// sentence stays one short line.
-fn shown(name: &str) -> String {
+/// sentence stays one short line. The overview's unused entries are named so
+/// too.
+pub(super) fn shown(name: &str) -> String {
     let mut shown = String::new();
     for (count, c) in name.chars().enumerate() {
         if count == MAX_SHOWN {
