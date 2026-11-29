@@ -8050,6 +8050,8 @@ dependencies = [
  "fs2",
  "futures",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "log",
  "rand 0.10.4",
  "rcgen",

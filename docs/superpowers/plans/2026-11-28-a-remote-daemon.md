@@ -37,7 +37,7 @@
 ### Names, values and texts from the design
 
 - Daemon flags: `--version` prints `smithagentsd <version> protocol <n>` and exits 0; `--no-idle-exit`; `--listen <ip>:<port>`. When the address cannot be bound: exit code 4 and `smithagentsd: could not listen on <ip>:<port>: <reason>`. Exit 3 (another daemon for the home) is unchanged.
-- TLS: TLS 1.3 only, ALPN `http/1.1`, the same router and token check; a handshake gets 10 s; at most 128 TLS connections open at once, further ones closed. Certificate: ECDSA P-256, self-signed, made at each start, kept in memory only. Fingerprint: `sha256:` and 64 lowercase hex digits of the SHA-256 of the certificate's DER.
+- TLS: TLS 1.3 only, ALPN `http/1.1` and HTTP/1.1 only (no HTTP/2), no session tickets and no session resumption, the same router and token check; a handshake gets 10 s, and each request head 10 s (the first after the handshake and each later one on a kept-alive connection; a connection upgraded to the events WebSocket is not cut by it); a request refused for lack of the token is answered with `Connection: close` and its connection closed (on the HTTPS port only); at most 128 TLS connections open at once and at most 64 from one peer address (an IPv4 address written as IPv6 counts as itself), further ones closed, with one warning that names no peer at most once a minute. Certificate: ECDSA P-256, self-signed, made at each start, kept in memory only. Fingerprint: `sha256:` and 64 lowercase hex digits of the SHA-256 of the certificate's DER.
 - Lockfile with `--listen`: `{"pid":..,"port":..,"token":"..","version":"..","tls":{"port":7443,"fingerprint":"sha256:<64 hex>"}}`; without it, no `tls` key.
 - `GET /v1/health` gains `"host": {"os": .., "arch": .., "user_home": ..}`: Rust's `std::env::consts::OS` and `ARCH`, `user_home` `null` when unknown. No new route, no new error code.
 - Every SSH call: `ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 [-p <port>] -- <destination> <command>`. A remote command is `sh -c '<script>' smithagents <quoted arguments>`. Limits: check 20 s, start 20 s, `ssh -G` 10 s.
@@ -106,6 +106,7 @@
 9. **`https_port` 0 is allowed in the client crate** (the system picks the port, for tests); the Workspace file and the form keep 1 to 65535.
 10. **A forward's local port** is found by binding `127.0.0.1:0` and closing it before `ssh` takes it; `ExitOnForwardFailure` turns the rare race into a retried "port-forward failed".
 11. **Edit cannot move a Workspace between runtimes** (a non-goal of the design): in the edit form "Where it runs" is a line, not a choice.
+12. **A connection without the token is kept short** (ruled at Task 2's review): each request head gets 10 s, a request refused for lack of the token closes its connection, one peer address holds at most 64 of the 128 slots, and the HTTPS listener is served by hyper's HTTP/1 builder (not `axum::serve`, which sets no timer) with no session tickets. Why: the handshake limit and the cap alone covered only the time before the handshake, so a peer without the token could finish 128 handshakes and then hold every slot for as long as it liked, closing the HTTPS port to everyone else. Cost if wrong: an honest but very slow client is cut when a request head takes more than 10 s, and must reconnect.
 
 ---
 
@@ -239,19 +240,26 @@ Tests: unit tests in `crates/server/src/tls.rs` (in-process, loopback), process 
 
   // server::tls
   pub const HANDSHAKE_LIMIT: Duration = Duration::from_secs(10);
+  pub const HEAD_LIMIT: Duration = Duration::from_secs(10);       // decision 12
   pub const MAX_TLS_CONNECTIONS: usize = 128;
-  pub struct TlsLimits { pub handshake: Duration, pub max_open: usize }
+  pub const MAX_PER_ADDRESS: usize = MAX_TLS_CONNECTIONS / 2;      // decision 12
+  pub struct TlsLimits { pub handshake: Duration, pub head: Duration, pub max_open: usize, pub max_per_address: usize }
   /// A new ECDSA P-256 key and self-signed certificate, in memory only: the server
-  /// configuration (TLS 1.3 only, ALPN http/1.1, the aws-lc-rs provider) and the fingerprint.
+  /// configuration (TLS 1.3 only, ALPN http/1.1, the aws-lc-rs provider, no session
+  /// tickets or resumption) and the fingerprint.
   pub fn make_server_config() -> Result<(Arc<rustls::ServerConfig>, Fingerprint), TlsError>;
-  /// An `axum::serve::Listener` over `listener`: handshakes run in their own tasks under
-  /// `limits.handshake`; a connection beyond `limits.max_open` open ones is closed at once;
-  /// a connection's slot is freed when it closes.
+  /// Hands out connections whose handshake is done: handshakes run in their own tasks under
+  /// `limits.handshake`; a connection beyond `limits.max_open` open ones, or beyond
+  /// `limits.max_per_address` from its address, is closed at once; a connection's slot is
+  /// freed when it closes. (Decision 12: not an `axum::serve::Listener` any more.)
   pub struct TlsListener { /* .. */ }
   impl TlsListener {
       pub fn new(listener: tokio::net::TcpListener, config: Arc<rustls::ServerConfig>, limits: TlsLimits) -> Self;
   }
-  impl axum::serve::Listener for TlsListener { type Io = TlsConnection; type Addr = SocketAddr; /* .. */ }
+  /// Serves the router over HTTP/1.1 with hyper's builder (a timer, `header_read_timeout`
+  /// = `limits.head`, upgrades) until `stop`, then shuts each connection down gracefully;
+  /// a 401 gets `Connection: close`.
+  pub async fn serve(listener: TlsListener, app: Router, stop: impl Future<Output = ()> + Send + 'static);
   #[derive(Debug, thiserror::Error)] pub enum TlsError { /* rcgen and rustls failures */ }
   ```
 - `smithagentsd`: `Options` gains `listen: Option<SocketAddr>` (`--listen <ip>:<port>`, a usage error when it does not parse). `main` binds it with `std::net::TcpListener` right after the instance lock; on failure it prints `smithagentsd: could not listen on <ip>:<port>: <reason>` to stderr and exits 4. `run` makes the certificate, serves the router on both listeners with one stop (signal or idle) for both, and writes `tls: Some(TlsEndpoint { port: <bound port>, fingerprint })` in the lockfile. The log line at start names the HTTPS port, never the fingerprint.

@@ -296,6 +296,26 @@ async fn connect_pinned(
     (stream, shown)
 }
 
+/// The events WebSocket over pinned HTTPS, the token in its header (never
+/// in the URL).
+async fn events_over_https(
+    tls: &TlsEndpoint,
+    token: &str,
+) -> tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>> {
+    let (stream, _) = connect_pinned(tls.port, &tls.fingerprint).await;
+    let mut request = format!("ws://127.0.0.1:{}/v1/events", tls.port)
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    let (ws, _) = tokio::time::timeout(PATIENCE, tokio_tungstenite::client_async(request, stream))
+        .await
+        .expect("the WebSocket did not open")
+        .unwrap();
+    ws
+}
+
 /// The `tls` of a daemon started with `--listen`; never prints it.
 fn tls_of(info: &DaemonInfo) -> TlsEndpoint {
     info.tls.clone().expect("tls in the lockfile")
@@ -704,19 +724,11 @@ async fn listen_serves_the_same_api_over_https_behind_the_token() {
         "the certificate shown is not the lockfile's"
     );
     assert_eq!(stream.get_ref().1.alpn_protocol(), Some(&b"http/1.1"[..]));
+    drop(stream);
 
-    // The same router: the events WebSocket opens over HTTPS, the token in
-    // its header, and counts as a client.
-    let mut request = format!("ws://127.0.0.1:{}/v1/events", tls.port)
-        .into_client_request()
-        .unwrap();
-    request
-        .headers_mut()
-        .insert("authorization", format!("Bearer {token}").parse().unwrap());
-    let (ws, _) = tokio::time::timeout(PATIENCE, tokio_tungstenite::client_async(request, stream))
-        .await
-        .expect("the WebSocket did not open")
-        .unwrap();
+    // The same router: the events WebSocket opens over HTTPS and counts as
+    // a client.
+    let ws = events_over_https(&tls, token).await;
     let (_, body) = https_get(tls.port, &tls.fingerprint, "/v1/health", Some(token)).await;
     let health: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(health["ws_clients"], 1);
@@ -840,6 +852,9 @@ async fn the_token_and_the_fingerprint_are_not_in_the_daemons_log() {
 
 /// SIGTERM, and the idle exit, end the HTTPS listener with the loopback
 /// one: connections open on it, handshaken or not, do not hold the daemon.
+///
+/// The events WebSocket, opened first, keeps the daemon up while the test
+/// opens the other connections; the idle clock starts when it closes.
 #[tokio::test]
 async fn sigterm_and_the_idle_exit_stop_both_listeners() {
     for (name, extra) in [
@@ -857,8 +872,10 @@ async fn sigterm_and_the_idle_exit_stop_both_listeners() {
         let mut daemon = Daemon::spawn(tmp.path(), name, &home, extra, None);
         let info = daemon.wait_for_lockfile(&home).await;
         let tls = tls_of(&info);
+        let events = events_over_https(&tls, info.token.expose()).await;
         let (mut handshaken, _) = connect_pinned(tls.port, &tls.fingerprint).await;
         let mut silent = TcpStream::connect(("127.0.0.1", tls.port)).await.unwrap();
+        drop(events);
         if name == "sigterm" {
             terminate(&daemon);
         }

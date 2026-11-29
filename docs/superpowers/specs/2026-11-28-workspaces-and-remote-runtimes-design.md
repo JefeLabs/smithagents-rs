@@ -332,6 +332,27 @@ and "Cancel"; Cancel is the default.
   TLS connections are open at once and further ones are closed. When the
   address cannot be bound the daemon exits with the new code 4 and
   `smithagentsd: could not listen on <ip>:<port>: <reason>`.
+- Anyone who can reach that port can open a connection, so one without the
+  token is kept short [ruled at Task 2's review]:
+  - each request head (its request line and headers) must arrive within
+    10 seconds: the first after the handshake, and each later one on a
+    connection kept alive. The events WebSocket, once open, is not cut by
+    it;
+  - a request refused for lack of the token is answered with
+    `Connection: close`, and its connection is closed (the loopback port's
+    answers do not change);
+  - one peer address holds at most 64 of the 128 connections (an IPv4
+    address written as IPv6 counts as itself); when either limit refuses a
+    connection the daemon logs one warning, naming no peer, at most once a
+    minute;
+  - HTTP/1.1 only: no HTTP/2 is spoken on that port;
+  - no session tickets and no resumption: every connection is a full
+    handshake, so a client checks the certificate's fingerprint each time,
+    and no stranger's session is kept.
+  Without these a peer without the token could finish 128 handshakes and
+  then hold every connection for as long as it liked. The cost: an honest
+  but very slow client is cut when a request head takes more than
+  10 seconds.
 - **The certificate** is made at every start and kept in memory only: an
   ECDSA P-256 key and a self-signed certificate. Nothing is written to disk,
   so "the daemon persists no credential" holds without an exception. Its

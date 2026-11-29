@@ -38,6 +38,8 @@ sysinfo = { version = "0.31.4", default-features = false, features = ["system"] 
 rustls.workspace = true
 tokio-rustls.workspace = true
 rcgen.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 
 [features]
 test-util = []

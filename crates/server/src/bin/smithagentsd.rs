@@ -43,7 +43,8 @@ use smithagents_server::secrets::SecretsService;
 use smithagents_server::service::AgentService;
 use smithagents_server::store::Store;
 use smithagents_server::tls::{
-    make_server_config, TlsLimits, TlsListener, HANDSHAKE_LIMIT, MAX_TLS_CONNECTIONS,
+    self, make_server_config, TlsLimits, TlsListener, HANDSHAKE_LIMIT, HEAD_LIMIT, MAX_PER_ADDRESS,
+    MAX_TLS_CONNECTIONS,
 };
 use tokio::net::TcpListener;
 
@@ -272,7 +273,9 @@ async fn run(
             let (config, fingerprint) = make_server_config()?;
             let limits = TlsLimits {
                 handshake: HANDSHAKE_LIMIT,
+                head: HEAD_LIMIT,
                 max_open: MAX_TLS_CONNECTIONS,
+                max_per_address: MAX_PER_ADDRESS,
             };
             let endpoint = TlsEndpoint {
                 port: address.port(),
@@ -491,9 +494,9 @@ fn start_wasm_engine(paths: &Paths) -> Option<Arc<WasmEngine>> {
     }
 }
 
-/// Serves `app` on `listener` and, with `--listen`, on `https`, until
-/// `stop` resolves; then lets open requests on both finish for at most
-/// [`SHUTDOWN_GRACE`].
+/// Serves `app` on `listener` and, with `--listen`, on `https` (with its
+/// own limits, see [`tls::serve`]), until `stop` resolves; then lets open
+/// requests on both finish for at most [`SHUTDOWN_GRACE`].
 async fn serve(
     listener: TcpListener,
     https: Option<TlsListener>,
@@ -509,17 +512,10 @@ async fn serve(
     let plain = axum::serve(listener, app.clone())
         .with_graceful_shutdown(stopped(stopping_rx.clone()))
         .into_future();
-    let https = https.map(|listener| {
-        axum::serve(listener, app)
-            .with_graceful_shutdown(stopped(stopping_rx))
-            .into_future()
-    });
+    let https = https.map(|listener| tls::serve(listener, app, stopped(stopping_rx)));
     let served = async move {
         match https {
-            Some(https) => {
-                let (plain, https) = tokio::join!(plain, https);
-                plain.and(https)
-            }
+            Some(https) => tokio::join!(plain, https).0,
             None => plain.await,
         }
     };
