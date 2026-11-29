@@ -342,6 +342,15 @@ pub fn with_state(mut status: PluginStatus, state: PluginState) -> PluginStatus 
     status
 }
 
+/// What the daemon says of the GitHub plugin when the GitHub CLI is not
+/// signed in.
+pub fn needs_auth() -> PluginState {
+    PluginState::NeedsAuth {
+        missing: Vec::new(),
+        message: "GitHub CLI is not signed in. Run: gh auth login".into(),
+    }
+}
+
 /// A plugin `notes` named `Notes`, ready, with no icon: one resource `note`
 /// (no field but its title) and one tool `notes:recent`, `Recent notes`, in
 /// the right pane, on the resource's default view (as the daemon makes it:

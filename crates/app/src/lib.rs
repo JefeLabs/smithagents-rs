@@ -28,6 +28,7 @@ pub mod shell_state;
 pub mod tabs;
 pub mod theme_adapter;
 pub mod tool_icons;
+pub mod tools_vm;
 pub mod update;
 pub mod view_models;
 pub mod views;

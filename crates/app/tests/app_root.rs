@@ -49,17 +49,20 @@ use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::shell::{Quit, Shell, ShellOptions, ToggleAgentsPane, LEFT_PANE_ID};
 use smithagents_app::shell_state::ShellState;
 use smithagents_app::tabs::SharedHost;
+use smithagents_app::tools_vm::tool_button_id;
 use smithagents_app::view_models::LeftPaneMode;
 use smithagents_app::views::agents::{
     EXPANDED_TITLE_ID, NEW_AGENT_ID, NOTICE_ID as AGENTS_NOTICE_ID,
 };
 use smithagents_app::views::banner::BANNER_ID;
+use smithagents_app::views::bottom_pane::BOTTOM_PANE_ID;
 use smithagents_app::views::center::CHAT_NOTICE_ID;
 use smithagents_app::views::feedback::{FEEDBACK_SUBMIT_ID, SUBMIT_CONFIRM_ID, SUBMIT_IDEA_ID};
 use smithagents_app::views::intents::{CREATE_INPUT_ID, INTENTS_NEW_ID};
 use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::status_bar::{STATUS_BAR_ID, STATUS_LIMITS_ID, STATUS_MESSAGE_ID};
 use smithagents_app::views::title_bar::{TITLE_BAR_ID, TITLE_TEXT_ID};
+use smithagents_app::views::tool_view::TOOL_TITLE_ID;
 use smithagents_app::views::workspaces::{
     workspace_choice_id, workspace_menu_id, workspace_open_id, workspace_row_id, BACK_ID,
     CANCEL_FORM_ID, CARD_DOT_ID, CARD_ID, CREATE_ID, FORM_ERROR_ID, FORM_ID, FORM_TITLE_ID,
@@ -865,6 +868,72 @@ fn a_switch_drops_the_plugins_of_the_workspace_it_leaves(cx: &mut TestAppContext
         assert!(plugins.tools().is_empty());
         assert!(plugins.plugin("github").is_none());
     });
+}
+
+#[gpui_kit::test]
+fn a_switch_drops_the_tools_and_the_bottom_pane_of_the_workspace_it_leaves(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let TwoOpened { window, root, .. } = open_two(cx, &home);
+    // Local's daemon has listed its GitHub plugin; Issues is open below.
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(
+            Action::PluginsLoaded {
+                plugins: vec![github_status()],
+                tools: github_tools(),
+            },
+            cx,
+        )
+    });
+    frame(cx, window);
+    click(cx, window, tool_button_id("github:issues"));
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(BOTTOM_PANE_ID).is_some(),
+            "local shows Issues"
+        );
+        assert_eq!(window.find(TOOL_TITLE_ID).label(), Some("Issues"));
+    })
+    .unwrap();
+    let left_shell = current_shell(cx, &root).downgrade();
+    let left_state = shell_state(cx, &root).downgrade();
+
+    open_workspace(cx, window, &root, &studio());
+
+    assert_eq!(open_id(cx, &root), studio());
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(tool_button_id("github:issues")).is_none());
+        assert!(window.try_find(BOTTOM_PANE_ID).is_none());
+        assert!(window.try_find(TOOL_TITLE_ID).is_none());
+    })
+    .unwrap();
+    let studio_state = shell_state(cx, &root);
+    assert_eq!(
+        studio_state.read_with(cx, |state, _| state.bottom_tool().map(str::to_owned)),
+        None
+    );
+    // The pane's open state and height are the app's, kept in the app
+    // home's layout as the right dock's width is: Studio has them, but no
+    // tool of its own to show, so it draws no pane.
+    let studio_shell = current_shell(cx, &root);
+    assert!(studio_shell.read_with(cx, |shell, _| shell.bottom_layout().open));
+    assert!(!studio_shell.read_with(cx, |shell, cx| shell.bottom_pane_shown(cx)));
+    assert!(
+        left_shell.upgrade().is_none() && left_state.upgrade().is_none(),
+        "local's shell, its state and the tool views holding it are gone"
+    );
+    // Nothing of local's tools is written into Studio's files.
+    let studio_folder = workspace_folder(&home, &studio());
+    assert_eq!(AppStateStore::new(&studio_folder).load().bottom_tool, None);
+    assert_eq!(
+        AppStateStore::new(&home).load().bottom_tool.as_deref(),
+        Some("github:issues"),
+        "local keeps its own"
+    );
 }
 
 /// A repository with git at `path`.

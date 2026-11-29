@@ -42,6 +42,7 @@ use crate::model::{Action, Connection, Effect, ShellModel};
 use crate::tabs::{PlaceholderHost, TabError, TabManager, DEFAULT_PAGE_ORIGIN};
 use crate::theme_adapter::apply_framework_theme;
 use crate::tool_icons::IconCache;
+use crate::tools_vm::{placement, Placement};
 use crate::update::{NoUpdater, UpdateState, Updater};
 use crate::view_models::{
     connection_banner, repository_added_text, status_to_show, tab_error_text, BannerVm,
@@ -101,6 +102,14 @@ struct PendingOpen {
     selected: Option<AgentId>,
 }
 
+/// What the right dock shows: one of the rail's built-in entries, or a
+/// plugin's tool placed on the right, by its full id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RightView {
+    Entry(RailEntry),
+    Tool(String),
+}
+
 /// What `ShellState` tells the shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShellEvent {
@@ -154,6 +163,9 @@ pub struct ShellState {
     tool_commands: Option<Rc<dyn ToolCommands>>,
     /// What this Workspace's tools draw (see [`IconCache`]).
     tool_icons: IconCache,
+    /// The right-placed tool the right dock shows in place of its entry,
+    /// since one was shown; never saved.
+    right_tool: Option<String>,
     /// Replaces the local clock (headless tests).
     clock: Option<Clock>,
     command_timeout: Duration,
@@ -233,6 +245,7 @@ impl ShellState {
             feedback_commands: None,
             tool_commands: None,
             tool_icons: IconCache::default(),
+            right_tool: None,
             clock: None,
             command_timeout: DEFAULT_COMMAND_TIMEOUT,
             app_state_store,
@@ -499,6 +512,64 @@ impl ShellState {
         }
         tracing::debug!(?entry, "right pane");
         self.app_state.right_pane = Some(entry);
+        self.save_app_state();
+        cx.notify();
+    }
+
+    /// What the right dock shows (while it is open): `Entry(right_entry())`
+    /// unless a right tool was shown since, and that tool is listed as one
+    /// still. A tool the daemon no longer lists gives the dock back to its
+    /// entry, so it never shows an empty pane.
+    pub fn right_view(&self) -> RightView {
+        match &self.right_tool {
+            Some(id)
+                if self
+                    .model
+                    .plugins()
+                    .tool(id)
+                    .is_some_and(|tool| placement(tool) == Placement::Right) =>
+            {
+                RightView::Tool(id.clone())
+            }
+            _ => RightView::Entry(self.right_entry()),
+        }
+    }
+
+    /// Makes `view` the right dock's view. An Entry is saved as
+    /// [`ShellState::set_right_entry`] saves it; a Tool is not saved. Only
+    /// the shell calls this, as it switches the dock.
+    pub fn set_right_view(&mut self, view: RightView, cx: &mut Context<Self>) {
+        match view {
+            RightView::Entry(entry) => {
+                if self.right_tool.take().is_some() {
+                    cx.notify();
+                }
+                self.set_right_entry(entry, cx);
+            }
+            RightView::Tool(id) => {
+                if self.right_tool.as_deref() != Some(id.as_str()) {
+                    tracing::debug!(tool = %id, "right pane");
+                    self.right_tool = Some(id);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    /// The tool the bottom pane shows (while it is open and the tool is
+    /// listed), by its full id; remembered in `app-state.json`.
+    pub fn bottom_tool(&self) -> Option<&str> {
+        self.app_state.bottom_tool.as_deref()
+    }
+
+    /// Makes `id` the bottom pane's tool. Saved in app-state.json (a failed
+    /// write is logged; it still holds this run).
+    pub fn set_bottom_tool(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.app_state.bottom_tool.as_deref() == Some(id.as_str()) {
+            return;
+        }
+        tracing::debug!(tool = %id, "bottom pane");
+        self.app_state.bottom_tool = Some(id);
         self.save_app_state();
         cx.notify();
     }

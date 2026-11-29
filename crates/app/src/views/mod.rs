@@ -5,6 +5,7 @@
 
 pub mod agents;
 pub mod banner;
+pub mod bottom_pane;
 pub mod center;
 pub mod feedback;
 pub mod intents;
@@ -13,6 +14,7 @@ pub mod settings;
 pub mod status_bar;
 pub mod tabs;
 pub mod title_bar;
+pub mod tool_view;
 pub mod workspaces;
 
 use futures::future::{select, Either, LocalBoxFuture};

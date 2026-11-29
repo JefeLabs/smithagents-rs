@@ -81,7 +81,7 @@ use crate::intent_vm::{
 use crate::link::{IntentAnswer, IntentCommands, LinkError};
 use crate::model::Connection;
 use crate::shell::INTENTS_PANEL;
-use crate::shell_state::ShellState;
+use crate::shell_state::{RightView, ShellState};
 use crate::theme_adapter::{
     agent_accent, region_paint, srgb_to_hsla, token_color, token_paint, Region,
 };
@@ -558,7 +558,7 @@ impl BasePanel for IntentsPane {
     /// Drawn only while the rail has Intents selected, so the dock's group
     /// has one visible panel and draws no tab bar.
     fn visible(&self, cx: &App) -> bool {
-        self.state.read(cx).right_entry() == RailEntry::Intents
+        self.state.read(cx).right_view() == RightView::Entry(RailEntry::Intents)
     }
 
     /// The dock is locked to the shell's layout; its panels never close.

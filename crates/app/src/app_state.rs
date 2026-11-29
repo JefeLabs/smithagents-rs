@@ -1,7 +1,7 @@
 //! What the app remembers between runs that is not a setting:
 //! `<home>/app-state.json`, for example
 //! `{ "last_repo_id": "<uuid>", "collapsed_settings_sections": ["appearance"],
-//! "right_pane": "intents" }`.
+//! "right_pane": "intents", "bottom_tool": "github:issues" }`.
 //!
 //! It is kept apart from `app-settings.json`, whose shape belongs to the theme
 //! crate's `AppearanceSettings`.
@@ -37,6 +37,10 @@ pub struct AppState {
     /// Settings). Spelled as [`RailEntry::as_str`].
     #[serde(serialize_with = "rail_entry_name")]
     pub right_pane: Option<RailEntry>,
+    /// The tool the bottom pane showed last, by its full id
+    /// (`<plugin>:<tool>`): a tool of this Workspace's daemon. It is kept
+    /// while the daemon does not list it, and shown again once it does.
+    pub bottom_tool: Option<String>,
 }
 
 fn section_names<S: Serializer>(sections: &[SettingsSection], s: S) -> Result<S::Ok, S::Error> {
@@ -48,6 +52,23 @@ fn rail_entry_name<S: Serializer>(entry: &Option<RailEntry>, s: S) -> Result<S::
         Some(entry) => s.serialize_some(entry.as_str()),
         None => s.serialize_none(),
     }
+}
+
+/// Whether `text` has the form of a tool's full id, `<plugin>:<tool>`: two
+/// parts of 1 to 64 lower-case letters, digits and `-`, each starting with a
+/// letter, as the daemon makes plugin and tool ids. Only such a text is read
+/// back as the bottom pane's tool.
+fn is_full_tool_id(text: &str) -> bool {
+    let part = |part: &str| {
+        let bytes = part.as_bytes();
+        bytes.len() <= 64
+            && bytes.first().is_some_and(u8::is_ascii_lowercase)
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+    };
+    text.split_once(':')
+        .is_some_and(|(plugin, tool)| part(plugin) && part(tool))
 }
 
 /// Loads and saves [`AppState`] under a home directory.
@@ -134,10 +155,21 @@ impl AppStateStore {
                 }
                 entry
             });
+        let bottom_tool = value
+            .get("bottom_tool")
+            .filter(|id| !id.is_null())
+            .and_then(|id| match id.as_str() {
+                Some(text) if is_full_tool_id(text) => Some(text.to_owned()),
+                _ => {
+                    tracing::debug!("ignoring bottom_tool {id} in {}", path.display());
+                    None
+                }
+            });
         AppState {
             last_repo_id,
             collapsed_sections,
             right_pane,
+            bottom_tool,
         }
     }
 
