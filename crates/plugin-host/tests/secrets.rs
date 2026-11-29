@@ -1,16 +1,17 @@
-//! Secret sources: a secret's `Debug` output, fixed secrets, and the default
-//! `resolve`. Where the daemon's secrets come from (`secrets.toml`, the
-//! daemon's variables, a plugin's own command) is the server's secrets
-//! service, tested there.
+//! Secret sources: a secret's `Debug` output, fixed secrets, the default
+//! `resolve` and the default `command_env`. Where the daemon's secrets come
+//! from (`secrets.toml`, the daemon's variables, a plugin's own command) is
+//! the server's secrets service, tested there.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use async_trait::async_trait;
 use smithagents_plugin_host::{
     Secret, SecretError, SecretSource, StaticSecrets, Unresolved, NOTHING_CONFIGURED, NOT_RESOLVED,
 };
-use smithagents_plugin_protocol::PluginId;
+use smithagents_plugin_protocol::{CommandDecl, PluginId};
 
 fn id(s: &str) -> PluginId {
     s.parse().unwrap()
@@ -132,4 +133,101 @@ async fn a_source_s_resolve_says_why_there_is_no_value() {
             && l.contains("environment variable SOMETHING is not valid UTF-8")),
         "{text}"
     );
+}
+
+/// A command as a manifest declares it, with `env`. `CommandDecl` can gain
+/// fields, so it is read here, as a manifest is.
+fn command_with_env(env: serde_json::Value) -> CommandDecl {
+    serde_json::from_value(serde_json::json!({
+        "name": "acme-cli",
+        "label": "Acme CLI",
+        "env": env,
+    }))
+    .unwrap()
+}
+
+/// `env-plug`'s secrets, by key.
+fn env_plug(secrets: &[(&str, &str)]) -> StaticSecrets {
+    StaticSecrets(
+        secrets
+            .iter()
+            .map(|(key, value)| (("env-plug".to_string(), key.to_string()), value.to_string()))
+            .collect(),
+    )
+}
+
+/// Counts the secrets it is asked for.
+struct Counting {
+    inner: StaticSecrets,
+    gets: AtomicUsize,
+}
+
+#[async_trait]
+impl SecretSource for Counting {
+    async fn get(&self, plugin: &PluginId, key: &str) -> Result<Option<Secret>, SecretError> {
+        self.gets.fetch_add(1, Ordering::Relaxed);
+        self.inner.get(plugin, key).await
+    }
+}
+
+#[tokio::test]
+async fn command_env_names_the_first_secret_that_does_not_resolve() {
+    let plugin = id("env-plug");
+    let decl = command_with_env(serde_json::json!({ "A_VAR": "one", "B_VAR": "two" }));
+    assert_eq!(
+        env_plug(&[("one", "one-5ecret")])
+            .command_env(&plugin, &decl)
+            .await
+            .unwrap_err(),
+        Unresolved("two: nothing is configured for it".into())
+    );
+    let vars = env_plug(&[("one", "one-5ecret"), ("two", "two-5ecret")])
+        .command_env(&plugin, &decl)
+        .await
+        .unwrap();
+    let shown: Vec<(&str, &str)> = vars
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.expose()))
+        .collect();
+    assert_eq!(shown, [("A_VAR", "one-5ecret"), ("B_VAR", "two-5ecret")]);
+    assert!(!format!("{vars:?}").contains("5ecret"), "{vars:?}");
+
+    // The first by the variables' order, which is the map's, and nothing is
+    // asked for after it: a provider behind a later one is not run.
+    let decl = command_with_env(serde_json::json!({ "Z_VAR": "one", "A_VAR": "two" }));
+    let counting = Counting {
+        inner: env_plug(&[]),
+        gets: AtomicUsize::new(0),
+    };
+    assert_eq!(
+        counting.command_env(&plugin, &decl).await.unwrap_err(),
+        Unresolved(format!("two: {NOTHING_CONFIGURED}"))
+    );
+    assert_eq!(counting.gets.load(Ordering::Relaxed), 1);
+    // A source whose `get` fails: the key and the sentence, none of the error.
+    assert_eq!(
+        Broken.command_env(&plugin, &decl).await.unwrap_err(),
+        Unresolved(format!("two: {NOT_RESOLVED}"))
+    );
+    // Two variables may name one secret: each is given it.
+    let decl = command_with_env(serde_json::json!({ "A_VAR": "one", "B_VAR": "one" }));
+    let vars = env_plug(&[("one", "one-5ecret")])
+        .command_env(&plugin, &decl)
+        .await
+        .unwrap();
+    let names: Vec<&str> = vars.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["A_VAR", "B_VAR"]);
+
+    // A command without `env` asks for nothing.
+    let counting = Counting {
+        inner: env_plug(&[("one", "one-5ecret")]),
+        gets: AtomicUsize::new(0),
+    };
+    let none = command_with_env(serde_json::json!({}));
+    assert!(counting
+        .command_env(&plugin, &none)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(counting.gets.load(Ordering::Relaxed), 0);
 }

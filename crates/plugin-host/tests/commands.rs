@@ -1,9 +1,11 @@
 //! Command-line programs: finding them on an injected search path, checking
-//! their version, installing them through a fake `mise`, and using one as a
-//! secret source. Every executable here is a shell script the test writes
-//! into a temporary directory; nothing installed on the machine is found or
-//! run. Each test that sets an environment variable uses a name no other test
-//! reads or writes.
+//! their version, installing them through a fake `mise`, using one as a
+//! secret source, running one with its secrets, and a secrets provider's
+//! answer. Every executable here is a shell script the test writes into a
+//! temporary directory; nothing installed on the machine is found or run
+//! (beyond `sh`, `env`, `head`, `tr`, `sleep` and `yes`, which the scripts
+//! call). Each test that sets an environment variable uses a name no other
+//! test reads or writes.
 #![cfg(unix)]
 
 use std::collections::HashMap;
@@ -16,9 +18,9 @@ use std::time::Duration;
 
 use smithagents_plugin_host::{
     secret_from_argv, CommandFinder, CommandRun, CommandRunError, CommandState, InstallError,
-    MissingReason, Secret, MISE_INSTALL_URL,
+    MissingReason, ProviderAnswer, Secret, SecretSource, StaticSecrets, MISE_INSTALL_URL,
 };
-use smithagents_plugin_protocol::CommandDecl;
+use smithagents_plugin_protocol::{CommandDecl, PluginId};
 use tempfile::TempDir;
 
 fn set_mode(path: &Path, mode: u32) {
@@ -841,26 +843,30 @@ fn assert_clean(path: &Path, round: usize, given: bool) {
     );
 }
 
-/// A thread that sets and removes two `SMITHAGENTS_*` variables until it is
-/// dropped: then it is stopped and joined, also when an assertion fails
-/// first, so it never spins on the environment's lock for the rest of the
-/// test binary. Each pass removes both before it looks at `stop`.
+/// A thread that sets the two `SMITHAGENTS_*` variables `names` (names of one
+/// test only) to `race-5ecret` and removes them, until it is dropped: then it
+/// is stopped and joined, also when an assertion fails first, so it never
+/// spins on the environment's lock for the rest of the test binary. Each pass
+/// removes both before it looks at `stop`.
 struct Setter {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Setter {
-    fn start() -> Setter {
+    fn start(names: [&'static str; 2]) -> Setter {
+        assert!(names.iter().all(|n| n.starts_with("SMITHAGENTS_")));
         let stop = Arc::new(AtomicBool::new(false));
         let thread = std::thread::spawn({
             let stop = Arc::clone(&stop);
             move || {
                 while !stop.load(Ordering::Relaxed) {
-                    std::env::set_var("SMITHAGENTS_SECRET_RACE_A1__TOKEN", "race-5ecret");
-                    std::env::set_var("SMITHAGENTS_TEST_RACE_A1", "race-5ecret");
-                    std::env::remove_var("SMITHAGENTS_SECRET_RACE_A1__TOKEN");
-                    std::env::remove_var("SMITHAGENTS_TEST_RACE_A1");
+                    for name in names {
+                        std::env::set_var(name, "race-5ecret");
+                    }
+                    for name in names {
+                        std::env::remove_var(name);
+                    }
                 }
             }
         });
@@ -883,7 +889,10 @@ impl Drop for Setter {
 // Review Focus 2; the design's "while another thread sets one".
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_command_never_sees_a_smithagents_variable_while_another_thread_sets_one() {
-    let setter = Setter::start();
+    let setter = Setter::start([
+        "SMITHAGENTS_SECRET_RACE_A1__TOKEN",
+        "SMITHAGENTS_TEST_RACE_A1",
+    ]);
     let (commands, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let dump = work.path().join("env.txt");
     script(
@@ -1012,4 +1021,501 @@ async fn a_secret_command_gives_its_first_line_and_errors_carry_no_output() {
     );
     let secret = finder(&dir).secret("gh", &[]).await.unwrap().unwrap();
     assert_eq!(format!("{secret:?}"), "Secret(..)");
+}
+
+// ---------------------------------------------------------------- a command's secrets
+
+/// Removes `path` when it is there, so a check reads only what the next step
+/// wrote.
+fn fresh(path: &Path) {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => panic!("{e}"),
+        _ => {}
+    }
+}
+
+/// The lines of an `env` dump that set `name`.
+fn lines_of(dump: &str, name: &str) -> Vec<String> {
+    let prefix = format!("{name}=");
+    dump.lines()
+        .filter(|l| l.starts_with(&prefix))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// What an `env` dump at `path`, written in `round` by a command given the
+/// declared layer, must hold: `PATH` and `HOME`; no `SMITHAGENTS_*` name and
+/// no value of one (`sneaky-5ecret`, `race-5ecret`); and `FAKE_VAULT_CONFIG`
+/// once, set to `config`. A message shows names, or the one variable the test
+/// gave: the dump is the test process's environment, values included.
+fn assert_given(path: &Path, round: usize, config: &str) {
+    let text = fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let names: Vec<&str> = text
+        .lines()
+        .filter_map(|l| l.split_once('=').map(|(k, _)| k))
+        .collect();
+    assert!(
+        names.contains(&"PATH") && names.contains(&"HOME"),
+        "round {round}: {names:?}"
+    );
+    let leaked: Vec<_> = names
+        .iter()
+        .filter(|n| n.starts_with("SMITHAGENTS_"))
+        .collect();
+    assert!(leaked.is_empty(), "round {round}: {leaked:?}");
+    for value in ["sneaky-5ecret", "race-5ecret"] {
+        assert!(
+            !text.contains(value),
+            "round {round}: {value} reached the command"
+        );
+    }
+    assert_eq!(
+        lines_of(&text, "FAKE_VAULT_CONFIG"),
+        [format!("FAKE_VAULT_CONFIG={config}")],
+        "round {round}"
+    );
+}
+
+// Review Focus 2; the design's "while another thread sets one", for a command
+// given secrets and for a provider's command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_given_secrets_sees_them_and_never_a_smithagents_variable() {
+    let setter = Setter::start([
+        "SMITHAGENTS_SECRET_RACE_B2__TOKEN",
+        "SMITHAGENTS_TEST_RACE_B2",
+    ]);
+    let (commands, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let (dump, args) = (work.path().join("env.txt"), work.path().join("args.txt"));
+    script(
+        commands.path(),
+        "dump",
+        &format!("env > '{}'; echo dumped", dump.display()),
+    );
+    script(
+        commands.path(),
+        "dump-one",
+        &format!(
+            "printf '%s\\n' \"$@\" > '{}'; env > '{}'; echo dumped",
+            args.display(),
+            dump.display()
+        ),
+    );
+    // `SMITHAGENTS_SNEAKY` is a name the manifest refuses, given on purpose:
+    // the environment is built the same whatever its caller.
+    let declared = vec![
+        ("FAKE_VAULT_CONFIG".to_string(), Secret::new("cfg-5ecret")),
+        (
+            "SMITHAGENTS_SNEAKY".to_string(),
+            Secret::new("sneaky-5ecret"),
+        ),
+    ];
+    let own = [("FAKE_VAULT_CONFIG", "own-wins")];
+    let reference = ["get".to_string(), "team/x".to_string()];
+    let f = finder(&commands);
+    for round in 0..30 {
+        fresh(&dump);
+        assert_eq!(
+            f.run_with_secrets("dump", run_in(&[], work.path(), &[]), &declared)
+                .await,
+            Ok(Some("dumped".to_string())),
+            "round {round}"
+        );
+        assert_given(&dump, round, "cfg-5ecret");
+        fresh(&dump);
+        assert_eq!(
+            f.run_with_secrets("dump", run_in(&[], work.path(), &own), &declared)
+                .await,
+            Ok(Some("dumped".to_string())),
+            "round {round}"
+        );
+        assert_given(&dump, round, "own-wins");
+        fresh(&dump);
+        fresh(&args);
+        let answer = f
+            .run_provider("dump-one", run_in(&reference, work.path(), &[]), &declared)
+            .await;
+        assert!(
+            matches!(&answer, Ok(ProviderAnswer::Value(v)) if v.expose() == "dumped"),
+            "round {round}: {answer:?}"
+        );
+        assert_given(&dump, round, "cfg-5ecret");
+        // Its arguments are the run's and nothing else: the value is never
+        // one of them.
+        assert_eq!(
+            fs::read_to_string(&args).unwrap(),
+            "get\nteam/x\n",
+            "round {round}"
+        );
+    }
+    drop(setter);
+}
+
+// A declared variable replaces the daemon's of the same name (the plugin's
+// secret, not the daemon's variable), and what the run itself sets wins over
+// both: a manifest cannot override one of the feedback plugin's fixed
+// variables (`GH_FORCE_TTY`, set to empty there).
+#[tokio::test]
+async fn a_declared_variable_replaces_the_daemon_s_and_the_run_s_own_wins() {
+    let _daemon = EnvVar::set("A2_DECLARED_OVER_DAEMON_D4", "daemon-value");
+    let (commands, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let dump = work.path().join("env.txt");
+    script(
+        commands.path(),
+        "dump",
+        &format!("env > '{}'; echo dumped", dump.display()),
+    );
+    let declared = vec![
+        (
+            "A2_DECLARED_OVER_DAEMON_D4".to_string(),
+            Secret::new("declared-5ecret"),
+        ),
+        ("GH_FORCE_TTY".to_string(), Secret::new("tty-5ecret")),
+    ];
+    let own = [("GH_FORCE_TTY", "")];
+    let layered = || {
+        let text = fs::read_to_string(&dump).unwrap();
+        assert_eq!(
+            lines_of(&text, "A2_DECLARED_OVER_DAEMON_D4"),
+            ["A2_DECLARED_OVER_DAEMON_D4=declared-5ecret"]
+        );
+        assert_eq!(lines_of(&text, "GH_FORCE_TTY"), ["GH_FORCE_TTY="]);
+        assert!(
+            !text.contains("tty-5ecret"),
+            "the declared GH_FORCE_TTY won"
+        );
+    };
+    let f = finder(&commands);
+
+    assert_eq!(
+        f.run_with_secrets("dump", run_in(&[], work.path(), &own), &declared)
+            .await,
+        Ok(Some("dumped".to_string()))
+    );
+    layered();
+    // A provider's command is given its environment the same way.
+    fresh(&dump);
+    let answer = f
+        .run_provider("dump", run_in(&[], work.path(), &own), &declared)
+        .await;
+    assert!(
+        matches!(&answer, Ok(ProviderAnswer::Value(_))),
+        "{answer:?}"
+    );
+    layered();
+    // Without a declared layer the daemon's own variable is inherited.
+    fresh(&dump);
+    f.run("dump", run_in(&[], work.path(), &[])).await.unwrap();
+    let text = fs::read_to_string(&dump).unwrap();
+    assert_eq!(
+        lines_of(&text, "A2_DECLARED_OVER_DAEMON_D4"),
+        ["A2_DECLARED_OVER_DAEMON_D4=daemon-value"]
+    );
+}
+
+// The design: a command is given its variables "except to read its version
+// or to install it".
+#[tokio::test]
+async fn a_version_check_and_an_install_run_without_the_command_s_secrets() {
+    let dir = TempDir::new().unwrap();
+    let d = dir.path().display();
+    script(
+        dir.path(),
+        "acme-cli",
+        &format!(
+            "case \"$1\" in\n\
+             --version) env > '{d}/version.env'; echo acme-cli 1.2.0 ;;\n\
+             *) env > '{d}/run.env'; echo ran ;;\n\
+             esac"
+        ),
+    );
+    fake_mise(dir.path(), &format!("env > '{d}/mise.env'"));
+    let decl: CommandDecl = serde_json::from_value(serde_json::json!({
+        "name": "acme-cli",
+        "label": "Acme CLI",
+        "min_version": "1.0.0",
+        "install": { "mise": "acme-cli" },
+        "env": { "ACME_CONFIG_C3": "config" },
+    }))
+    .unwrap();
+    let source = StaticSecrets(HashMap::from([(
+        ("acme-plug".to_string(), "config".to_string()),
+        "acme-5ecret".to_string(),
+    )]));
+    let plugin: PluginId = "acme-plug".parse().unwrap();
+    let secrets = source.command_env(&plugin, &decl).await.unwrap();
+    let f = finder(&dir);
+    let dumped = |file: &str| fs::read_to_string(dir.path().join(file)).unwrap();
+    let without = |file: &str| {
+        let text = dumped(file);
+        assert_eq!(
+            lines_of(&text, "ACME_CONFIG_C3"),
+            Vec::<String>::new(),
+            "{file}"
+        );
+        assert!(!text.contains("acme-5ecret"), "{file}");
+    };
+
+    assert!(matches!(
+        f.check(&decl).await,
+        CommandState::Ready {
+            version: Some(_),
+            ..
+        }
+    ));
+    without("version.env");
+    fresh(&dir.path().join("version.env"));
+    // An install runs mise, then checks the command again.
+    assert!(matches!(
+        f.install(&decl).await,
+        Ok(CommandState::Ready { .. })
+    ));
+    without("mise.env");
+    without("version.env");
+    // Any other run of the command is given them.
+    assert_eq!(
+        f.run_with_secrets("acme-cli", run_in(&[], dir.path(), &[]), &secrets)
+            .await,
+        Ok(Some("ran".to_string()))
+    );
+    assert_eq!(
+        lines_of(&dumped("run.env"), "ACME_CONFIG_C3"),
+        ["ACME_CONFIG_C3=acme-5ecret"]
+    );
+}
+
+// ---------------------------------------------------------------- a provider's answer
+
+/// A provider's answer as text: `Value(<the value>)`, another answer's name,
+/// or `Err(<the error>)`.
+fn shown(answer: Result<ProviderAnswer, CommandRunError>) -> String {
+    match answer {
+        Ok(ProviderAnswer::Value(value)) => format!("Value({})", value.expose()),
+        Ok(other) => format!("{other:?}"),
+        Err(e) => format!("Err({e:?})"),
+    }
+}
+
+/// `name get team/x` run as a provider's command in `cwd`, with a time limit
+/// of 60 s (no case here is meant to reach it), shown.
+async fn provider(f: &CommandFinder, name: &str, cwd: &Path) -> String {
+    let reference = ["get".to_string(), "team/x".to_string()];
+    let run = CommandRun {
+        timeout: Duration::from_secs(60),
+        ..run_in(&reference, cwd, &[])
+    };
+    shown(f.run_provider(name, run, &[]).await)
+}
+
+// Decision 5: the output is split into lines at each `\n`, each line is
+// trimmed of ASCII white space, and empty lines are ignored; exactly one line
+// is the value. What is not UTF-8 or holds a NUL is no value.
+#[tokio::test]
+async fn a_provider_s_answer_is_one_line_or_why_not() {
+    let (commands, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let f = finder(&commands);
+    let x = |n: usize| "x".repeat(n);
+    let cases: Vec<(&str, String)> = vec![
+        // The brief's.
+        ("printf 'vault-5ecret\\n'", "Value(vault-5ecret)".into()),
+        (
+            "printf '\\n  vault-5ecret  \\n\\n'",
+            "Value(vault-5ecret)".into(),
+        ),
+        ("exit 0", "Nothing".into()),
+        ("printf 'a\\nb\\n'", "MoreThanOneLine".into()),
+        // However the one line ends.
+        ("printf 'vault-5ecret'", "Value(vault-5ecret)".into()),
+        ("printf 'vault-5ecret\\r\\n'", "Value(vault-5ecret)".into()),
+        // A line that is empty, or white space only, is no line: first,
+        // second or alone.
+        (
+            "printf '\\n\\nvault-5ecret\\n'",
+            "Value(vault-5ecret)".into(),
+        ),
+        ("printf 'vault-5ecret\\n\\n'", "Value(vault-5ecret)".into()),
+        (
+            "printf 'vault-5ecret\\n \\t \\r\\n'",
+            "Value(vault-5ecret)".into(),
+        ),
+        ("printf '   \\n'", "Nothing".into()),
+        ("printf '\\n\\r\\n\\t\\n'", "Nothing".into()),
+        ("printf ' a \\n b \\n'", "MoreThanOneLine".into()),
+        // Inside the line nothing changes, and only ASCII white space is
+        // trimmed: a no-break space (C2 A0) is kept.
+        (
+            "printf 'va ult\\t5ecret \\n'",
+            "Value(va ult\t5ecret)".into(),
+        ),
+        ("printf 'a\\rb\\n'", "Value(a\rb)".into()),
+        (
+            "printf '\\302\\240vault-5ecret\\n'",
+            "Value(\u{a0}vault-5ecret)".into(),
+        ),
+        // Not text: no value can be made of it as it is.
+        ("printf 'vault-\\377-5ecret\\n'", "NotText".into()),
+        ("printf 'vault-\\000-5ecret\\n'", "NotText".into()),
+        ("printf 'a\\n\\377\\n'", "NotText".into()),
+        // At most 64 KiB is read: one line of 65 535 bytes and its line
+        // break is a value, one byte more is too much.
+        (
+            "head -c 65535 /dev/zero | tr '\\0' x; echo",
+            format!("Value({})", x(65_535)),
+        ),
+        (
+            "head -c 65536 /dev/zero | tr '\\0' x; echo",
+            "Err(TooMuchOutput)".into(),
+        ),
+        (
+            "head -c 70000 /dev/zero | tr '\\0' x",
+            "Err(TooMuchOutput)".into(),
+        ),
+        // A failure is its exit status, and nothing it printed.
+        (
+            "echo out-5ecret; echo err-5ecret >&2; exit 4",
+            "Err(Failed { status: Some(4) })".into(),
+        ),
+        ("kill -9 $$", "Err(Failed { status: None })".into()),
+    ];
+    for (n, (body, want)) in cases.iter().enumerate() {
+        let name = format!("vault-{n}");
+        script(commands.path(), &name, body);
+        let got = provider(&f, &name, work.path()).await;
+        assert!(
+            got == *want,
+            "{body}: {}",
+            got.chars().take(80).collect::<String>()
+        );
+    }
+    let failed = CommandRunError::Failed { status: Some(4) };
+    assert_eq!(failed.to_string(), "the command failed (exit status 4)");
+    assert_eq!(provider(&f, "absent", work.path()).await, "Err(NotFound)");
+
+    // `Debug` shows no value.
+    let value = ProviderAnswer::Value(Secret::new("v-5ecret"));
+    assert_eq!(format!("{value:?}"), "Value(Secret(..))");
+    assert!(!format!("{value:#?}").contains("5ecret"));
+}
+
+/// On a failure of the test, kills what is left of the process group led by
+/// the first of `pids` (a run's command leads a group of its own), so a
+/// failed assertion leaves nothing running. The group is signalled only while
+/// one of `pids`, processes this test's scripts started, is alive.
+struct StopOnFailure(Vec<String>);
+
+impl Drop for StopOnFailure {
+    fn drop(&mut self) {
+        if !std::thread::panicking() || !self.0.iter().any(|pid| alive(pid)) {
+            return;
+        }
+        let leader = self.0[0].trim().parse().ok();
+        if let Some(leader) = leader.and_then(rustix::process::Pid::from_raw) {
+            let _ = rustix::process::kill_process_group(leader, rustix::process::Signal::KILL);
+        }
+    }
+}
+
+/// Waits, for at most 10 s on the real clock, until none of `pids` is alive.
+fn until_gone(pids: &[String]) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while pids.iter().any(|pid| alive(pid)) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "left running: {pids:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Waits on a blocking thread (so a paused clock stays still) until each of
+/// `paths` holds a whole line, a pid and its line break; answers the pids.
+async fn pids_in(paths: Vec<PathBuf>) -> Vec<String> {
+    tokio::task::spawn_blocking(move || {
+        for _ in 0..2000 {
+            let lines: Vec<String> = paths
+                .iter()
+                .filter_map(|p| fs::read_to_string(p).ok())
+                .filter(|text| text.ends_with('\n'))
+                .map(|text| text.trim().to_owned())
+                .collect();
+            if lines.len() == paths.len() {
+                return lines;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("gave up waiting for the pids");
+    })
+    .await
+    .unwrap()
+}
+
+// The bound holds while reading: a command that prints without end is stopped
+// at 64 KiB and one byte, long before its time limit, and killed with its
+// group.
+#[tokio::test]
+async fn a_provider_s_command_that_prints_without_end_is_stopped_at_64_kib() {
+    let (commands, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let pid = work.path().join("vault.pid");
+    script(
+        commands.path(),
+        "vault",
+        &format!("echo $$ > '{}'; exec yes vault-5ecret", pid.display()),
+    );
+    let answer = provider(&finder(&commands), "vault", work.path()).await;
+    let pids = vec![fs::read_to_string(&pid).unwrap().trim().to_owned()];
+    let _stop = StopOnFailure(pids.clone());
+    assert_eq!(answer, "Err(TooMuchOutput)");
+    until_gone(&pids);
+}
+
+// Review Focus 3: past its time limit, the provider's command and all it
+// started are killed. The paused clock moves the second only once the test
+// has seen both processes run: the test waits for none of it.
+#[tokio::test(start_paused = true)]
+async fn a_provider_s_command_past_its_time_limit_is_stopped_with_its_group() {
+    let (commands, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let (me, child) = (work.path().join("vault.pid"), work.path().join("child.pid"));
+    script(
+        commands.path(),
+        "vault",
+        &format!(
+            "echo $$ > '{}'\nsleep 600 &\necho $! > '{}'\nwait",
+            me.display(),
+            child.display()
+        ),
+    );
+    let answer = {
+        let (f, work) = (finder(&commands), work.path().to_path_buf());
+        tokio::spawn(async move {
+            let run = CommandRun {
+                args: &[],
+                cwd: &work,
+                env: &[],
+                timeout: Duration::from_secs(1),
+            };
+            f.run_provider("vault", run, &[]).await
+        })
+    };
+    let pids = pids_in(vec![me, child]).await;
+    let _stop = StopOnFailure(pids.clone());
+    assert!(pids.iter().all(|pid| alive(pid)), "{pids:?}");
+
+    assert_eq!(shown(answer.await.unwrap()), "Err(Timeout)");
+    until_gone(&pids);
+}
+
+// A provider's command gets no standard input, so one that would read a
+// password from it finds its end at once and fails, and does not wait for its
+// time limit.
+#[tokio::test]
+async fn a_provider_s_command_has_no_input_to_wait_on() {
+    let (commands, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    script(
+        commands.path(),
+        "vault",
+        "if [ -t 0 ]; then exit 7; fi\nif read -r line; then exit 8; fi\nexit 9",
+    );
+    assert_eq!(
+        provider(&finder(&commands), "vault", work.path()).await,
+        "Err(Failed { status: Some(9) })"
+    );
 }
