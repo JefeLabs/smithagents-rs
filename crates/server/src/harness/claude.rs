@@ -27,6 +27,9 @@ use crate::secrets::AgentEnv;
 
 const STDERR_MAX_LINES: usize = 20;
 const STDERR_MAX_BYTES: usize = 4096;
+/// What a failure's message puts before the tail of claude's stderr; the
+/// masker looks for it with the mark of a cut after it ([`tail_of`]).
+pub(crate) const STDERR_TAIL: &str = "; stderr: ";
 /// How long to keep waiting for more output once claude has exited. A process
 /// claude started may keep stdout or stderr open long after, so their end is
 /// not waited for. Output already in the pipe is still read after this.
@@ -68,8 +71,10 @@ fn build_args(req: &TurnRequest) -> Vec<String> {
     args
 }
 
-/// Keep only the tail of stderr (last lines, bounded in bytes).
-fn tail_of(lines: &VecDeque<String>) -> String {
+/// Keep only the tail of stderr (last lines, bounded in bytes). Where
+/// anything before it was dropped, it begins with `…`, the mark of a cut (a
+/// tool's summary ends with one), so a value cut there is masked too.
+pub(crate) fn tail_of(lines: &VecDeque<String>) -> String {
     let joined = lines.iter().cloned().collect::<Vec<_>>().join("\n");
     if joined.len() <= STDERR_MAX_BYTES {
         return joined;
@@ -78,7 +83,20 @@ fn tail_of(lines: &VecDeque<String>) -> String {
     while !joined.is_char_boundary(start) {
         start += 1;
     }
-    joined[start..].to_owned()
+    format!("…{}", &joined[start..])
+}
+
+/// Keeps `line` as the newest of the last [`STDERR_MAX_LINES`] lines. Once
+/// one is dropped, the oldest kept begins with `…`.
+pub(crate) fn keep_line(tail: &mut VecDeque<String>, line: String) {
+    let full = tail.len() == STDERR_MAX_LINES;
+    if full {
+        tail.pop_front();
+    }
+    tail.push_back(line);
+    if let Some(oldest) = tail.front_mut().filter(|_| full) {
+        oldest.insert(0, '…');
+    }
 }
 
 /// A task that is aborted when this handle is dropped, so no exit path of the
@@ -122,11 +140,7 @@ fn spawn_stderr_tail(mut stderr: tokio::process::ChildStderr) -> (AbortOnDrop<()
         async move {
             let mut lines = BufReader::new(&mut stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                let mut tail = lock_tail(&tail);
-                if tail.len() == STDERR_MAX_LINES {
-                    tail.pop_front();
-                }
-                tail.push_back(line);
+                keep_line(&mut lock_tail(&tail), line);
             }
             // Ensure the pipe is fully drained even after a read error.
             let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
@@ -367,7 +381,7 @@ impl Harness for ClaudeCodeHarness {
             drop(stderr_task);
             let tail = tail_of(&lock_tail(&tail));
             if !tail.is_empty() {
-                message.push_str(&format!("; stderr: {tail}"));
+                message.push_str(&format!("{STDERR_TAIL}{tail}"));
             }
             let _ = tx.send(HarnessEvent::Failed { message }).await;
         });
@@ -443,7 +457,7 @@ impl Harness for ClaudeCodeHarness {
         let mut message = format!("claude exited with {status}");
         let tail = tail_of(&lock_tail(&tail));
         if !tail.is_empty() {
-            message.push_str(&format!("; stderr: {tail}"));
+            message.push_str(&format!("{STDERR_TAIL}{tail}"));
         }
         Err(HarnessError::Failed(message))
     }
@@ -555,5 +569,41 @@ mod tests {
         .map(|(k, v)| (OsStr::new(k), Some(OsStr::new(v))))
         .collect();
         assert_eq!(envs, want);
+    }
+
+    #[test]
+    fn the_tail_of_stderr_begins_with_a_mark_only_where_it_was_cut() {
+        let mut lines = VecDeque::new();
+        for n in 1..=STDERR_MAX_LINES {
+            keep_line(&mut lines, format!("line {n}"));
+        }
+        // Nothing dropped: no mark.
+        assert!(tail_of(&lines).starts_with("line 1\nline 2\n"));
+        // A line dropped: the oldest kept begins with the mark.
+        keep_line(&mut lines, "line 21".into());
+        keep_line(&mut lines, "line 22".into());
+        assert_eq!(lines.len(), STDERR_MAX_LINES);
+        assert!(
+            tail_of(&lines).starts_with("…line 3\nline 4\n"),
+            "{}",
+            tail_of(&lines)
+        );
+        assert!(tail_of(&lines).ends_with("\nline 22"));
+        // Bytes dropped: the mark, then the last bytes, on a character
+        // boundary.
+        let long = VecDeque::from([format!(
+            "{}{}",
+            "é".repeat(10),
+            "x".repeat(STDERR_MAX_BYTES)
+        )]);
+        assert_eq!(tail_of(&long), format!("…{}", "x".repeat(STDERR_MAX_BYTES)));
+        // One byte too many cuts inside the first `é`: the cut moves past it.
+        let inside = VecDeque::from([format!("{}x", "é".repeat(STDERR_MAX_BYTES / 2))]);
+        assert_eq!(
+            tail_of(&inside),
+            format!("…{}x", "é".repeat(STDERR_MAX_BYTES / 2 - 1))
+        );
+        let exact = VecDeque::from(["x".repeat(STDERR_MAX_BYTES)]);
+        assert_eq!(tail_of(&exact), "x".repeat(STDERR_MAX_BYTES));
     }
 }

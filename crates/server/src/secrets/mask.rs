@@ -18,25 +18,41 @@
 //! is held is always shorter than the longest value and ordinary text is
 //! never held.
 //!
+//! Where the harness cut a text before it came here, the part of a value on
+//! the kept side of the cut is masked too, when it is
+//! [`MIN_CUT_FRAGMENT_BYTES`] or more. The mark of a cut is `…`, in two
+//! places only: at the end of a tool's summary (its input's first 80
+//! characters), where a proper start of a value just before the mark is
+//! masked; and after the harness's words `; stderr: ` in a failure, where the
+//! tail of the program's error output begins once its start was dropped, and
+//! a proper end of a value just after the mark is masked. Where several
+//! values fit, the longest fragment is masked, with the longer value's name
+//! of two alike. A `…` anywhere else is no cut.
+//!
 //! What masking cannot do:
 //! - Only an exact occurrence of a value is recognised. A value an agent
 //!   prints transformed (in base64, reversed, one character per line, split
 //!   by a tool across two tool lines, or split by a tool line between two
 //!   pieces of text) is not.
 //! - A value shorter than [`MIN_MASKED_BYTES`] is not masked at all.
+//! - At a cut, up to 3 bytes of a value can show: a fragment shorter than
+//!   [`MIN_CUT_FRAGMENT_BYTES`] is left, so that ordinary text that happens
+//!   to end in the first letters of a value is not turned into a mask.
 //! - The mask `[NAME]` tells a reader which variable was printed.
 //! - Where two values overlap in a text (the end of one is the start of the
 //!   other), the one that starts first is masked whole and what is left of
-//!   the other is left.
+//!   the other is left: `aaa-5ecret-zzz-5ecret-aaa`, with the values
+//!   `aaa-5ecret-zzz` and `zzz-5ecret-aaa`, shows the second one's last 11
+//!   bytes.
 //! - The `[NAME]` put in is not read again: a value that a mask and the text
 //!   beside it would make up together is not masked.
 //! - In an answer, a number, a boolean and null are not text and are left
 //!   (the polish pass's schemas ask for strings only).
 //!
-//! A value's bytes are read here in two places only: [`Masker::new`] takes
-//! each value's length and first byte, and `Masker::next` compares a value
-//! with the text. Nothing here logs, no error carries text, and `Masker`'s
-//! `Debug` prints the names only.
+//! A value's bytes are read here in three places only: [`Masker::new`] takes
+//! each value's length and first byte, `Masker::next` compares a value with
+//! the text, and `Masker::end_of_value_at_start` compares a value's ends with
+//! the start of a cut text. Nothing here logs, and no error carries text.
 
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
@@ -46,14 +62,28 @@ use serde_json::{Map, Value};
 use smithagents_plugin_host::Secret;
 
 use super::AgentEnv;
+use crate::harness::claude::STDERR_TAIL;
 use crate::harness::HarnessEvent;
 
 /// The shortest value masked, in bytes: a shorter one is too likely to be
 /// ordinary text.
 pub(crate) const MIN_MASKED_BYTES: usize = 8;
+// An empty value would match everywhere without moving the reading on.
+const _: () = assert!(MIN_MASKED_BYTES > 0);
+/// The shortest part of a value masked where a text was cut, in bytes.
+pub(crate) const MIN_CUT_FRAGMENT_BYTES: usize = 4;
+/// The mark of a cut: the harness ends a tool's summary with it, and begins
+/// a failure's stderr tail with it, where it cut the text.
+const CUT: char = '…';
+/// What a value is replaced by in a text for the log.
+const LOGGED_MASK: &str = "[secret]";
 
 /// The values given to one turn or pass, as `Secret`s, longest first. `Debug`
 /// names only.
+///
+/// That `Debug` (the plan's) prints variables' names, which are keys of
+/// `secrets.toml`: it is never logged. A text that is logged goes through
+/// [`Masker::mask_for_log`], whose mask names nothing.
 pub(crate) struct Masker {
     /// Each value of [`MIN_MASKED_BYTES`] or more with its variable's name:
     /// longest first, then by name.
@@ -88,28 +118,116 @@ impl Masker {
         self.values.is_empty()
     }
 
-    /// Every exact occurrence of a value replaced by `[NAME]`.
+    /// Every exact occurrence of a value replaced by `[NAME]`; and where a
+    /// failure's stderr tail was cut at its start, a proper end of a value
+    /// just after the mark too.
     pub(crate) fn mask(&self, text: &str) -> String {
+        self.masked(text, false, Mask::Name)
+    }
+
+    /// As [`Masker::mask`], but each value, and each part of one at a cut,
+    /// becomes `[secret]`: for a text that is logged, which never names a
+    /// variable.
+    pub(crate) fn mask_for_log(&self, text: &str) -> String {
+        self.masked(text, false, Mask::Log)
+    }
+
+    /// `text` masked as `mask` says. Where a stderr tail was cut at its
+    /// start (the harness's [`STDERR_TAIL`], then the mark), a proper end of
+    /// a value just after the mark is masked; when `cut_at_end` (a tool's
+    /// summary) and the text ends with the mark, a proper start of a value
+    /// just before it.
+    fn masked(&self, text: &str, cut_at_end: bool, mask: Mask) -> String {
         if self.is_empty() {
             return text.to_owned();
         }
         let mut masked = String::with_capacity(text.len());
         let mut rest = text;
-        // The text ends here, so every place is decided: nothing waits.
-        while let Some(next) = self.next(rest, false) {
+        if let Some((before, tail)) = cut_stderr_tail(text) {
+            self.read(before, false, mask, &mut masked);
+            masked.push_str(STDERR_TAIL);
+            masked.push(CUT);
+            rest = match self.end_of_value_at_start(tail) {
+                Some((name, after)) => {
+                    mask.put(&mut masked, name);
+                    after
+                }
+                None => tail,
+            };
+        }
+        match rest.strip_suffix(CUT).filter(|_| cut_at_end) {
+            Some(kept) => {
+                // What still waits at the end is a proper start of a value:
+                // masked from MIN_CUT_FRAGMENT_BYTES on, else left (too short
+                // to hold a whole value).
+                match self.read(kept, true, mask, &mut masked) {
+                    (start, Some(name)) if start.len() >= MIN_CUT_FRAGMENT_BYTES => {
+                        mask.put(&mut masked, name);
+                    }
+                    (start, _) => masked.push_str(start),
+                }
+                masked.push(CUT);
+            }
+            None => {
+                self.read(rest, false, mask, &mut masked);
+            }
+        }
+        masked
+    }
+
+    /// Reads `text` from its start into `masked`, each value replaced as
+    /// `mask` says: to its end, or with `more` to the first place where a
+    /// value may start once more text comes. Returns the text from that
+    /// place, a proper start of the value named with it (the longest such),
+    /// or "" with no name.
+    fn read<'t>(
+        &self,
+        text: &'t str,
+        more: bool,
+        mask: Mask,
+        masked: &mut String,
+    ) -> (&'t str, Option<&str>) {
+        let mut rest = text;
+        while let Some(next) = self.next(rest, more) {
             rest = match next {
                 Next::Value(name, after) => {
-                    put_mask(&mut masked, name);
+                    mask.put(masked, name);
                     after
                 }
                 Next::Kept(c, after) => {
                     masked.push(c);
                     after
                 }
-                Next::Wait => break,
+                Next::Wait(name) => return (rest, Some(name)),
             };
         }
-        masked
+        (rest, None)
+    }
+
+    /// The longest start of `text`, of [`MIN_CUT_FRAGMENT_BYTES`] or more,
+    /// that is a proper end of a value: that value's name (of two alike, the
+    /// longer value's), and the text after it.
+    fn end_of_value_at_start<'t>(&self, text: &'t str) -> Option<(&str, &'t str)> {
+        // The fragment's length, its value's name and the text after it.
+        let mut found: Option<(usize, &str, &'t str)> = None;
+        for (name, value) in &self.values {
+            let value = value.expose();
+            // The value's proper ends, longest first, down to the shortest
+            // masked and while longer than one found already.
+            for (at, _) in value.char_indices().skip(1) {
+                let Some(end) = value.get(at..) else { continue };
+                if end.len() < MIN_CUT_FRAGMENT_BYTES
+                    || found.is_some_and(|(len, _, _)| end.len() <= len)
+                {
+                    break;
+                }
+                if let Some(after) = text.strip_prefix(end) {
+                    found = Some((end.len(), name, after));
+                    break;
+                }
+            }
+        }
+        found.map(|(_, name, after)| (name, after))
     }
 
     /// Every string of `value`, object keys included.
@@ -177,7 +295,8 @@ impl Masker {
     /// one that is whole); else its first character, kept. `None` once
     /// `rest` is empty.
     ///
-    /// The one place a value's text is compared with the text.
+    /// The one place a value's text is compared with the text, beside
+    /// [`Masker::end_of_value_at_start`] at a cut.
     fn next<'t>(&self, rest: &'t str, more: bool) -> Option<Next<'_, 't>> {
         let first = *rest.as_bytes().first()?;
         if self.starts[usize::from(first)] {
@@ -187,13 +306,21 @@ impl Masker {
                     return Some(Next::Value(name, after));
                 }
                 if more && value.starts_with(rest) {
-                    return Some(Next::Wait);
+                    return Some(Next::Wait(name));
                 }
             }
         }
         let mut chars = rest.chars();
         chars.next().map(|c| Next::Kept(c, chars.as_str()))
     }
+}
+
+/// Where `text` holds a stderr tail cut at its start: the text before the
+/// harness's [`STDERR_TAIL`], and the tail after the mark. Only the first
+/// `STDERR_TAIL` is the harness's: what comes before it is its own sentence.
+fn cut_stderr_tail(text: &str) -> Option<(&str, &str)> {
+    let (before, after) = text.split_once(STDERR_TAIL)?;
+    Some((before, after.strip_prefix(CUT)?))
 }
 
 impl fmt::Debug for Masker {
@@ -210,15 +337,32 @@ enum Next<'m, 't> {
     /// No value starts here: the first character, kept, and the text after
     /// it.
     Kept(char, &'t str),
-    /// A value may start here once more text comes. Never when no more can.
-    Wait,
+    /// A value may start here once more text comes: the longest such
+    /// value's name. Never when no more can.
+    Wait(&'m str),
 }
 
-/// Puts the mask of the variable `name` in `text`: `[NAME]`.
-fn put_mask(text: &mut String, name: &str) {
-    text.push('[');
-    text.push_str(name);
-    text.push(']');
+/// What a value is replaced by.
+#[derive(Clone, Copy)]
+enum Mask {
+    /// `[NAME]`, its variable's name.
+    Name,
+    /// `[secret]`, for the log, which never names a variable.
+    Log,
+}
+
+impl Mask {
+    /// Puts the mask of the variable `name` in `text`.
+    fn put(self, text: &mut String, name: &str) {
+        match self {
+            Mask::Name => {
+                text.push('[');
+                text.push_str(name);
+                text.push(']');
+            }
+            Mask::Log => text.push_str(LOGGED_MASK),
+        }
+    }
 }
 
 /// The turn's events with every value masked: assistant text is held back only
@@ -237,6 +381,10 @@ fn put_mask(text: &mut String, name: &str) {
 /// that came before it; one that came while text was held waits for that
 /// text, and one that came inside a value goes out right after the value's
 /// mask.
+///
+/// A tool's summary that ends with the mark of a cut, and a failure whose
+/// stderr tail begins with it, have the part of a value at the cut masked
+/// too (the module's doc says how).
 ///
 /// With an empty `masker`, `events` is given back as it is. The stream is
 /// fused: after its end it answers its end again.
@@ -299,11 +447,13 @@ impl TurnMasking {
                 self.held.push_str(&text);
                 self.give_out(true);
             }
-            // What an agent wrote, masked whole; the text before it ends.
+            // What an agent wrote, masked whole; the text before it ends. The
+            // summary may end with the mark of a cut; a failure's stderr tail
+            // may begin with one (`mask` finds it).
             HarnessEvent::ToolUse { name, summary } => {
                 let event = HarnessEvent::ToolUse {
                     name: self.masker.mask(&name),
-                    summary: self.masker.mask(&summary),
+                    summary: self.masker.masked(&summary, true, Mask::Name),
                 };
                 self.ends_text(event);
             }
@@ -353,7 +503,8 @@ impl TurnMasking {
     }
 
     /// An event beside the text goes out after the text that came before
-    /// it: now, or behind what is held.
+    /// it: now, or behind what is held. It waits only while text is held:
+    /// until the next text, tool line or end.
     fn beside(&mut self, event: HarnessEvent) {
         if self.held.is_empty() {
             self.ready.push_back(event);
@@ -384,14 +535,14 @@ impl TurnMasking {
             }
             rest = match self.masker.next(rest, more) {
                 Some(Next::Value(name, after)) => {
-                    put_mask(&mut text, name);
+                    Mask::Name.put(&mut text, name);
                     after
                 }
                 Some(Next::Kept(c, after)) => {
                     text.push(c);
                     after
                 }
-                Some(Next::Wait) | None => break,
+                Some(Next::Wait(_)) | None => break,
             };
         }
         put_text(&mut self.ready, &mut text);
@@ -414,6 +565,8 @@ fn put_text(ready: &mut VecDeque<HarnessEvent>, text: &mut String) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+
     use futures::channel::mpsc;
     use futures::executor::block_on;
     use futures::stream::{self, BoxStream, StreamExt};
@@ -423,6 +576,8 @@ mod tests {
     use smithagents_plugin_host::Secret;
 
     use super::*;
+    use crate::harness::claude::{keep_line, tail_of, STDERR_TAIL};
+    use crate::harness::claude_parser::parse_events;
     use crate::harness::HarnessEvent;
     use crate::secrets::AgentEnv;
 
@@ -639,7 +794,11 @@ mod tests {
             text("my token is ghx-12345"),
             // Inside a value: out right after the value's mask.
             reading(),
-            text("-5ecret. npm-"),
+            text("-5ec"),
+            // A block's start inside a value: after the mask too, so the mask
+            // ends the first block.
+            HarnessEvent::TextBlockStarted,
+            text("ret. npm-"),
             // After held text that is no value: out after that text.
             usage(),
             HarnessEvent::TextBlockStarted,
@@ -669,6 +828,7 @@ mod tests {
                 text("my token is "),
                 text("[GH_TOKEN]"),
                 reading(),
+                HarnessEvent::TextBlockStarted,
                 text(". "),
                 text("npm-"),
                 usage(),
@@ -1009,6 +1169,182 @@ mod tests {
         drop_flat(v);
         assert!(masked, "level {levels} is not masked as it should be");
         assert_eq!(levels, DEPTH);
+    }
+
+    /// `events` through a masked stream, read to its end.
+    fn masked(m: Masker, events: Vec<HarnessEvent>) -> Vec<HarnessEvent> {
+        block_on(masked_events(stream::iter(events).boxed(), m).collect())
+    }
+
+    /// The event the parser makes of a `Bash` call of `command`: its summary
+    /// is the parser's own, cut after 80 characters with `…`.
+    fn bash(command: &str) -> HarnessEvent {
+        let line = json!({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "Bash", "input": {"command": command}},
+        ]}});
+        let mut events = parse_events(&line.to_string()).unwrap_or_default();
+        assert_eq!(events.len(), 1, "one tool call");
+        events.remove(0)
+    }
+
+    /// A failure's message as the harness makes it, with the tail of `lines`.
+    fn failure_with(lines: &VecDeque<String>) -> HarnessEvent {
+        failed(&format!(
+            "claude exited with exit status: 1{STDERR_TAIL}{}",
+            tail_of(lines)
+        ))
+    }
+
+    #[test]
+    fn a_tool_summary_cut_through_a_long_value_shows_nothing_of_it() {
+        // 93 bytes from character 20 of the command: the parser keeps 80
+        // characters, so the summary holds the value's first 60 bytes only.
+        let long = format!("ghx-long-{}", "5ecret-".repeat(12));
+        assert_eq!(long.len(), 93);
+        let event = bash(&format!("echo a-token-is-at: {long} --and-more"));
+        let HarnessEvent::ToolUse { summary, .. } = &event else {
+            panic!("not a tool line")
+        };
+        assert_eq!(summary.chars().count(), 81, "80 characters and the cut");
+        let env = env_of(&[("LONG_TOKEN", long.as_str())]);
+        assert_eq!(
+            masked(Masker::new(&env), vec![event]),
+            [tool("Bash", "echo a-token-is-at: [LONG_TOKEN]…")]
+        );
+    }
+
+    #[test]
+    fn at_the_end_of_a_cut_summary_a_values_start_of_four_bytes_or_more_is_masked() {
+        assert_eq!(MIN_CUT_FRAGMENT_BYTES, 4);
+        let x = |n: usize| "x".repeat(n);
+        let value = "ghx-12345-5ecret";
+        // The summary keeps 1, 2 or 3 bytes of the value before the cut: left.
+        for kept in 1..MIN_CUT_FRAGMENT_BYTES {
+            let event = bash(&format!("{}{value}", x(80 - kept)));
+            let want = format!("{}{}…", x(80 - kept), &value[..kept]);
+            assert_eq!(masked(masker(), vec![event]), [tool("Bash", &want)]);
+        }
+        // Four bytes or more: masked.
+        for kept in [MIN_CUT_FRAGMENT_BYTES, 10, value.len() - 1] {
+            let event = bash(&format!("{}{value}", x(80 - kept)));
+            let want = format!("{}[GH_TOKEN]…", x(80 - kept));
+            assert_eq!(masked(masker(), vec![event]), [tool("Bash", &want)]);
+        }
+        // The whole value, then the cut.
+        let event = bash(&format!("{}{value} and more", x(64)));
+        let want = format!("{}[GH_TOKEN]…", x(64));
+        assert_eq!(masked(masker(), vec![event]), [tool("Bash", &want)]);
+        // The start of two values gets the longer one's name, even where the
+        // shorter one is whole.
+        let env = env_of(&[("PRE", "pre-5ecret"), ("PRE_LONG", "pre-5ecret-and-more")]);
+        for kept in [7, 10] {
+            let event = bash(&format!("{}pre-5ecret-and-more", x(80 - kept)));
+            let want = format!("{}[PRE_LONG]…", x(80 - kept));
+            assert_eq!(
+                masked(Masker::new(&env), vec![event]),
+                [tool("Bash", &want)]
+            );
+        }
+        // A `…` anywhere but at the end is no cut, and a summary not cut is
+        // masked as before.
+        let uncut = tool("Bash", "echo ghx-… and ghx-");
+        assert_eq!(masked(masker(), vec![uncut.clone()]), [uncut]);
+    }
+
+    #[test]
+    fn a_stderr_tail_cut_through_a_value_shows_nothing_of_it() {
+        // The last 4,096 bytes begin inside the value: its last 6, `5ecret`.
+        let line = format!(
+            "{}ghx-12345-5ecret{}",
+            "x".repeat(200),
+            "z".repeat(4096 - 6)
+        );
+        let out = masked(masker(), vec![failure_with(&VecDeque::from([line]))]);
+        let want = format!(
+            "claude exited with exit status: 1; stderr: …[GH_TOKEN]{}",
+            "z".repeat(4096 - 6)
+        );
+        assert_eq!(out, [failed(&want)]);
+        // A key of three lines, whose first the line limit dropped.
+        let key = "fake-key-line-1\nfake-key-line-2\nfake-key-line-3";
+        let noise: Vec<String> = (1..=18).map(|n| format!("noise {n}")).collect();
+        let mut lines = VecDeque::new();
+        for line in key.lines().map(str::to_owned).chain(noise.iter().cloned()) {
+            keep_line(&mut lines, line);
+        }
+        let env = env_of(&[("KEY_FILE", key)]);
+        let out = masked(Masker::new(&env), vec![failure_with(&lines)]);
+        let want = format!(
+            "claude exited with exit status: 1; stderr: …[KEY_FILE]\n{}",
+            noise.join("\n")
+        );
+        assert_eq!(out, [failed(&want)]);
+        // A tail not cut is masked as before.
+        let lines = VecDeque::from(["5ecret and ghx-12345-5ecret".to_owned()]);
+        let out = masked(masker(), vec![failure_with(&lines)]);
+        let want = "claude exited with exit status: 1; stderr: 5ecret and [GH_TOKEN]";
+        assert_eq!(out, [failed(want)]);
+    }
+
+    #[test]
+    fn at_the_start_of_a_cut_stderr_tail_the_longest_end_of_a_value_is_masked() {
+        let env = env_of(&[
+            ("A_TOKEN", "aaaa-5ecret"),
+            ("B_TOKEN", "bbbbbbbbbbbb-5ecret"),
+        ]);
+        let m = Masker::new(&env);
+        let cut = |tail: &str| m.mask(&format!("failed{STDERR_TAIL}…{tail}"));
+        // `a-5ecret` ends A_TOKEN only: its 8 bytes beat B_TOKEN's 7.
+        assert_eq!(cut("a-5ecret ok"), "failed; stderr: …[A_TOKEN] ok");
+        // `-5ecret` ends both: the longer value's name.
+        assert_eq!(cut("-5ecret ok"), "failed; stderr: …[B_TOKEN] ok");
+        // Four bytes are masked; three are left.
+        assert_eq!(cut("cret ok"), "failed; stderr: …[B_TOKEN] ok");
+        assert_eq!(cut("ret ok"), "failed; stderr: …ret ok");
+        // The rest of the tail is masked as any text.
+        assert_eq!(
+            cut("5ecret, then aaaa-5ecret"),
+            "failed; stderr: …[B_TOKEN], then [A_TOKEN]"
+        );
+        // The longest fragment wins even when it ends the shorter value:
+        // `-5ecret-x` (9 bytes, C_TOKEN) over `-5ecret` (7, D_TOKEN).
+        let env = env_of(&[
+            ("C_TOKEN", "cccc-5ecret-x"),
+            ("D_TOKEN", "dddddddddddddddd-5ecret"),
+        ]);
+        let other = Masker::new(&env);
+        assert_eq!(
+            other.mask(&format!("failed{STDERR_TAIL}…-5ecret-x ok")),
+            "failed; stderr: …[C_TOKEN] ok"
+        );
+        // No mark after the harness's words, or a mark anywhere else: no cut.
+        assert_eq!(
+            m.mask(&format!("failed{STDERR_TAIL}-5ecret ok")),
+            "failed; stderr: -5ecret ok"
+        );
+        assert_eq!(m.mask("…-5ecret ok"), "…-5ecret ok");
+        assert_eq!(m.mask("aaaa-5ecr…"), "aaaa-5ecr…");
+    }
+
+    #[test]
+    fn what_is_logged_holds_no_value_and_no_variables_name() {
+        let m = masker();
+        let text =
+            format!("a ghx-12345-5ecret b npm-5ecret-longer 7-bytes{STDERR_TAIL}…5ecret tail");
+        assert_eq!(
+            m.mask(&text),
+            "a [GH_TOKEN] b [NPM_TOKEN] 7-bytes; stderr: …[GH_TOKEN] tail"
+        );
+        let logged = m.mask_for_log(&text);
+        assert_eq!(
+            logged,
+            "a [secret] b [secret] 7-bytes; stderr: …[secret] tail"
+        );
+        for name in ["GH_TOKEN", "NPM_TOKEN", "5ecret"] {
+            assert!(!logged.contains(name), "{logged}");
+        }
+        let none = Masker::new(&AgentEnv::default());
+        assert_eq!(none.mask_for_log("ghx-12345-5ecret"), "ghx-12345-5ecret");
     }
 
     /// Drops `value` one level at a time.
