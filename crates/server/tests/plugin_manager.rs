@@ -2878,6 +2878,130 @@ async fn a_cascade_restarts_the_childrens_listing_in_the_manager_too() {
     assert_eq!(issue_ids(&m, sorted("title")).await, ["a", "b", "c", "d"]);
 }
 
+/// Resolves every secret while `on` is set, and none otherwise; counts how
+/// often it is asked (each run that gets past its commands asks).
+struct Switched {
+    on: Arc<AtomicBool>,
+    asked: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl SecretSource for Switched {
+    async fn get(&self, _: &PluginId, _: &str) -> Result<Option<Secret>, SecretError> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        Ok(self
+            .on
+            .load(Ordering::SeqCst)
+            .then(|| Secret::new("some-value")))
+    }
+}
+
+#[tokio::test]
+async fn a_plugin_held_for_a_secret_does_not_run_a_restarted_listing_until_it_resolves() {
+    let mut env = env().await;
+    // The typed fixture with one secret, which needs the one host.
+    let typed = Manifest::parse(&format!(
+        "hosts = [\"api.example.com\"]\n{}\n[[secrets]]\nkey = \"token\"\nlabel = \"Token\"\n",
+        include_str!("../../plugin-protocol/tests/fixtures/typed.toml")
+    ))
+    .unwrap();
+    let signed_in = Arc::new(AtomicBool::new(true));
+    let asked = Arc::new(AtomicUsize::new(0));
+    // As in the cascade test above, and the secret stops resolving while the
+    // second listing of `repository` (the one without r1) runs.
+    let (listings, revoke) = (AtomicUsize::new(0), signed_in.clone());
+    let rt = Scripted::new(move |req| {
+        ok(match req.resource.as_str() {
+            "repository" => {
+                let ids: &[&str] = match listings.fetch_add(1, Ordering::SeqCst) {
+                    0 => &["r1", "r2"],
+                    1 => {
+                        revoke.store(false, Ordering::SeqCst);
+                        &["r2"]
+                    }
+                    _ => &["r2"],
+                };
+                page(repositories(ids), None, true)
+            }
+            _ => typed_pages(&req),
+        })
+    });
+    let repository_calls = |rt: &Scripted| {
+        rt.requests()
+            .iter()
+            .filter(|r| r.resource == "repository")
+            .count()
+    };
+    let m = env
+        .start_cfg(
+            vec![builtin(typed, rt.runtime())],
+            Arc::new(Switched {
+                on: signed_in.clone(),
+                asked: asked.clone(),
+            }),
+            two_pages_a_run(),
+        )
+        .await;
+    m.run_due().await;
+    assert_eq!(issue_cursors(&rt), [None, Some("1".into())]);
+    env.drain();
+
+    // The cascade restarts `issue`, due at once; its run finds no secret and
+    // holds the plugin without calling it.
+    m.sync_now("typed", "repository").await.unwrap();
+    m.run_due().await;
+    assert_eq!(synced(&env.drain()), [ev("typed", "repository", 0, 1)]);
+    assert_eq!(issue_cursors(&rt), [None, Some("1".into())]);
+    assert_eq!(
+        status(&m, "typed").await.state,
+        PluginState::NeedsAuth {
+            missing: vec!["token".into()],
+            message: "token: nothing is configured for it".into()
+        }
+    );
+    assert_eq!(
+        env.store.sync_state("typed", "issue").await.unwrap().cursor,
+        None,
+        "the restart is stored"
+    );
+    // Held: the restarted listing stays due and no run starts, of it or of
+    // anything else, an hour later either (no run asks for the secret).
+    let asked_when_held = asked.load(Ordering::SeqCst);
+    env.advance(secs(3600)).await;
+    m.run_due().await;
+    assert_eq!(asked.load(Ordering::SeqCst), asked_when_held);
+    assert_eq!(issue_cursors(&rt), [None, Some("1".into())]);
+    assert_eq!(repository_calls(&rt), 2);
+    assert!(matches!(
+        status(&m, "typed").await.state,
+        PluginState::NeedsAuth { .. }
+    ));
+    assert!(synced(&env.drain()).is_empty());
+
+    // The secret resolves and the plugin is synced: the restarted listing
+    // runs once, from the beginning.
+    signed_in.store(true, Ordering::SeqCst);
+    m.sync_now("typed", "repository").await.unwrap();
+    m.run_due().await;
+    assert_eq!(status(&m, "typed").await.state, PluginState::Ready);
+    assert_eq!(repository_calls(&rt), 3);
+    assert_eq!(
+        issue_cursors(&rt),
+        [None, Some("1".into()), None, Some("1".into())]
+    );
+    assert_eq!(synced(&env.drain()), [ev("typed", "issue", 2, 0)]);
+    assert_eq!(
+        env.store
+            .sync_state("typed", "issue")
+            .await
+            .unwrap()
+            .cursor
+            .as_deref(),
+        Some("2")
+    );
+    assert_eq!(issue_ids(&m, sorted("title")).await, ["a", "b", "c", "d"]);
+}
+
 #[tokio::test]
 async fn items_sorts_filters_and_lists_children_as_declared() {
     let env = env().await;
