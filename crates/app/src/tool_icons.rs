@@ -3,14 +3,18 @@
 //! and the shell asks for once per tool and version ([`IconCache`]), or the
 //! generic one ([`GENERIC_TOOL_ICON`]).
 //!
-//! An icon file is data from outside. The daemon checked it (an SVG of a few
-//! elements, at most 32 KiB), and the app checks it again: it holds at most
-//! [`MAX_ICON_BYTES`] of one, never writes it anywhere and never logs it (the
+//! An icon file is data from outside. The daemon checked it as it loaded it,
+//! and the app checks the bytes it is served again with the daemon's own
+//! check ([`check_svg`]: plain shapes only, with no DTD and no reference
+//! outside the file, at most [`MAX_ICON_BYTES`]) before anything parses
+//! them as an SVG: GPUI's parser would follow an `<image href>` to any local
+//! file. The app never writes a file anywhere and never logs it (the
 //! `Debug` output here gives its length only), and draws it only as an
-//! image, a mask in one colour from GPUI's SVG renderer ([`icon_element`]).
-//! It is never parsed into the app's own elements. A file that renderer
-//! cannot read, an empty one or one over the limit draws the generic icon,
-//! and is not asked for again until the next `PluginsLoaded`
+//! image, a mask in one colour from GPUI's SVG renderer ([`icon_element`]),
+//! never parsed into the app's own elements. A file the check refuses, one
+//! that renderer cannot read, a failed fetch and one not answered within
+//! [`ICON_FETCH_TIMEOUT`] draw the generic icon, and are not asked for again
+//! until the next `PluginsLoaded` or `Connected`
 //! ([`IconCache::forget_failures`]).
 //!
 //! The cache lives in the shell's state, so it belongs to one Workspace and
@@ -20,16 +24,26 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::component::Icon;
 use gpui_kit::{Hsla, SharedString, Styled as _, SvgRenderer};
+use smithagents_core::icon::check_svg;
+pub use smithagents_core::icon::MAX_ICON_BYTES;
 use smithagents_core::plugin::{IconRef, ToolInfo};
 
 use crate::assets::{catalog_icon_path, GENERIC_TOOL_ICON};
 use crate::link::LinkError;
 
-/// The largest icon file the app holds: the daemon's own limit.
-pub const MAX_ICON_BYTES: usize = 32 * 1024;
+/// How long a fetch of an icon file may go unanswered before it counts as
+/// failed: the one limit the shell acts on. (The client gives the request
+/// itself the same 10 s, so one the shell gave up on does not go on reading
+/// on the link's runtime.)
+pub const ICON_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The most icon fetches one shell runs at once; the others wait, and each
+/// answer starts the next.
+pub const MAX_ICON_FETCHES: usize = 4;
 
 /// What a tool's button draws.
 #[derive(Clone, PartialEq)]
@@ -66,8 +80,8 @@ pub struct IconWant {
 
 /// The icon files of one shell's tools, by tool id: the version being asked
 /// for, and the last answer, at the version it was asked for (its bytes, or
-/// a failure). One fetch per tool is in flight at a time, so the number at
-/// once is at most the number of tools.
+/// a failure). One fetch per tool is in flight at a time, and the shell runs
+/// at most [`MAX_ICON_FETCHES`] at once.
 #[derive(Default)]
 pub struct IconCache {
     entries: HashMap<String, Entry>,
@@ -152,9 +166,10 @@ impl IconCache {
     }
 
     /// Takes in the answer to `want`, under its version, in place of what
-    /// the tool held. Empty bytes and bytes over [`MAX_ICON_BYTES`] count as
-    /// a failure. An answer to anything but the fetch in flight for the tool
-    /// is dropped.
+    /// the tool held. Bytes are held only when [`check_svg`] accepts them,
+    /// which refuses an empty file and one over [`MAX_ICON_BYTES`]; anything
+    /// else counts as a failure. An answer to anything but the fetch in
+    /// flight for the tool is dropped.
     pub fn answered(&mut self, want: &IconWant, bytes: Result<Vec<u8>, ()>) {
         let Some(entry) = self.entries.get_mut(&want.tool_id) else {
             return;
@@ -165,12 +180,13 @@ impl IconCache {
         entry.asking = None;
         let bytes = bytes
             .ok()
-            .filter(|bytes| !bytes.is_empty() && bytes.len() <= MAX_ICON_BYTES)
+            .filter(|bytes| check_svg(bytes).is_ok())
             .map(Arc::from);
         entry.answer = Some((want.version.clone(), bytes));
     }
 
-    /// At each `PluginsLoaded`: failed icons are asked for again.
+    /// At each `PluginsLoaded` and `Connected`: failed icons are asked for
+    /// again.
     pub fn forget_failures(&mut self) {
         for entry in self.entries.values_mut() {
             if matches!(entry.answer, Some((_, None))) {
@@ -183,15 +199,15 @@ impl IconCache {
 
     /// Keeps only what `tools` still name: an answer at a version its tool
     /// no longer names, or of a tool no longer listed, is dropped. A fetch
-    /// in flight is kept, so that it stays the only one for its tool.
+    /// in flight is kept, so that it stays the only one for its tool. A tool
+    /// listed twice names what it names first, as for [`Self::wanted`].
     pub(crate) fn retain_named(&mut self, tools: &[ToolInfo]) {
-        let named: HashMap<&str, &str> = tools
-            .iter()
-            .filter_map(|tool| match &tool.icon {
-                Some(IconRef::File { version }) => Some((tool.id.as_str(), version.as_str())),
-                _ => None,
-            })
-            .collect();
+        let mut named: HashMap<&str, &str> = HashMap::new();
+        for tool in tools {
+            if let Some(IconRef::File { version }) = &tool.icon {
+                named.entry(tool.id.as_str()).or_insert(version.as_str());
+            }
+        }
         for (tool, entry) in &mut self.entries {
             let still_named = entry
                 .answer
@@ -205,37 +221,42 @@ impl IconCache {
             .retain(|_, entry| entry.asking.is_some() || entry.answer.is_some());
     }
 
+    /// The fetches in flight.
+    pub(crate) fn in_flight(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|entry| entry.asking.is_some())
+            .count()
+    }
+
     fn answer(&self, tool: &str) -> Option<&(String, Option<Arc<[u8]>>)> {
         self.entries.get(tool)?.answer.as_ref()
     }
 }
 
-/// The bytes of the daemon's `answer` to `want` when `renderer`, the one
-/// that draws them, can read them as an SVG: text of at most
-/// [`MAX_ICON_BYTES`], parsed and dropped. Anything else is `Err(())`,
-/// logged with the tool and why, never with the bytes. The version the
+/// The bytes of the daemon's `answer` to `want` (`None`: none came within
+/// [`ICON_FETCH_TIMEOUT`]) when the daemon's own [`check_svg`] accepts them,
+/// and then `renderer`, the one that draws them, can read them as an SVG:
+/// nothing parses them before the check has, and the renderer's tree is
+/// dropped. Anything else is `Err(())`, logged with the tool and why (a
+/// refusal by the check's own text), never with the bytes. The version the
 /// daemon tags the bytes with is not compared: they are held under the
 /// version the tool named when asked.
 pub(crate) fn drawable(
     want: &IconWant,
-    answer: Result<(Vec<u8>, String), LinkError>,
+    answer: Option<Result<(Vec<u8>, String), LinkError>>,
     renderer: &SvgRenderer,
 ) -> Result<Vec<u8>, ()> {
     let why = match answer {
-        Err(e) => format!("it could not be read ({e})"),
-        Ok((bytes, _)) if bytes.is_empty() => "it is empty".to_owned(),
-        Ok((bytes, _)) if bytes.len() > MAX_ICON_BYTES => {
-            format!(
-                "it is {} bytes, over the limit of {MAX_ICON_BYTES}",
-                bytes.len()
-            )
-        }
-        Ok((bytes, _))
-            if std::str::from_utf8(&bytes).is_err() || renderer.parse_svg(&bytes).is_err() =>
-        {
-            "it is not an SVG the app can draw".to_owned()
-        }
-        Ok((bytes, _)) => return Ok(bytes),
+        None => format!("it did not come within {ICON_FETCH_TIMEOUT:?}"),
+        Some(Err(e)) => format!("it could not be read ({e})"),
+        Some(Ok((bytes, _))) => match check_svg(&bytes) {
+            Err(refused) => format!("it is refused: {refused}"),
+            Ok(()) if renderer.parse_svg(&bytes).is_err() => {
+                "it is not an SVG the app can draw".to_owned()
+            }
+            Ok(()) => return Ok(bytes),
+        },
     };
     tracing::debug!(
         tool = %want.tool_id,

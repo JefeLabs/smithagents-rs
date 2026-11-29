@@ -1,7 +1,7 @@
 //! Icon files: plain shapes pass, and anything that could run, load or draw
 //! something else is refused.
 
-use smithagents_plugin_host::{check_svg, icon_version, IconError, MAX_ICON_BYTES};
+use smithagents_core::icon::{check_svg, icon_version, IconError, MAX_ICON_BYTES};
 
 const PLAIN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g><path d="M4 4h16v16H4z"/><circle cx="12" cy="12" r="3"/></g></svg>"#;
 

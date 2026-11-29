@@ -22,6 +22,7 @@ use smithagents_core::event::{Event, EventKind};
 use smithagents_core::feedback::{
     FeedbackOutcome, FeedbackRequest, FeedbackSettings, FeedbackTargets, SubmissionId,
 };
+use smithagents_core::icon::MAX_ICON_BYTES;
 use smithagents_core::ids::{AgentId, IntentId, ItemId, QuestionId, RepoId};
 use smithagents_core::intent::{
     AgentDefaults, AnswerInput, CreateIntentRequest, Intent, IntentFilter, IntentVersion, Patch,
@@ -40,6 +41,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Messages fetched per request: the daemon's maximum page size.
 const MESSAGE_PAGE: usize = 1000;
+/// Bounds an icon file's request, its body read.
+const ICON_TIMEOUT: Duration = Duration::from_secs(10);
+/// The code of the error an icon file over [`MAX_ICON_BYTES`] gives.
+const ICON_TOO_LARGE: &str = "icon_too_large";
 
 /// `GET /v1/health`.
 ///
@@ -667,15 +672,46 @@ impl Client {
 
     /// The bytes at `url` and the version its `ETag` names; an empty version
     /// if it names none.
+    ///
+    /// An icon file is at most [`MAX_ICON_BYTES`], and its request, the body
+    /// read, at most [`ICON_TIMEOUT`] (a timeout is `ClientError::Http`). An
+    /// answer whose length says more, or whose body (an error's too) grows
+    /// past the limit, is refused after reading no more than the limit and
+    /// one chunk, as `ClientError::Api` with the answer's status and the code
+    /// `icon_too_large`: it comes from the client, not from the daemon's body.
     async fn icon(&self, url: reqwest::Url) -> Result<(Vec<u8>, String), ClientError> {
-        let response = self.send(self.http.get(url)).await?;
+        let response = self
+            .http
+            .get(url)
+            .timeout(ICON_TIMEOUT)
+            .bearer_auth(self.token.expose())
+            .send()
+            .await?;
+        let status = response.status();
+        let too_large = || ClientError::Api {
+            status: status.as_u16(),
+            code: ICON_TOO_LARGE.to_owned(),
+            message: format!("the answer is larger than {} KiB", MAX_ICON_BYTES / 1024),
+        };
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_ICON_BYTES as u64)
+        {
+            return Err(too_large());
+        }
         let version = response
             .headers()
             .get(reqwest::header::ETAG)
             .and_then(|tag| tag.to_str().ok())
             .map(|tag| tag.trim_matches('"').to_owned())
             .unwrap_or_default();
-        Ok((response.bytes().await?.to_vec(), version))
+        let body = at_most(MAX_ICON_BYTES, response.bytes_stream())
+            .await?
+            .ok_or_else(too_large)?;
+        if !status.is_success() {
+            return Err(api_error(status.as_u16(), &String::from_utf8_lossy(&body)));
+        }
+        Ok((body, version))
     }
 
     // ------------------------------------------------------------ secrets
@@ -809,6 +845,27 @@ impl Client {
     }
 }
 
+/// The body `chunks` give, or `None` once they hold more than `limit`
+/// bytes: no more than `limit + 1` are kept, and no chunk is read after
+/// that.
+async fn at_most<C: AsRef<[u8]>, E>(
+    limit: usize,
+    chunks: impl Stream<Item = Result<C, E>>,
+) -> Result<Option<Vec<u8>>, E> {
+    let mut chunks = std::pin::pin!(chunks);
+    let mut body = Vec::new();
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk?;
+        let chunk = chunk.as_ref();
+        let room = limit + 1 - body.len();
+        body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        if body.len() > limit {
+            return Ok(None);
+        }
+    }
+    Ok(Some(body))
+}
+
 /// `ClientError::Api` from an error answer, falling back to `http_<status>`
 /// and the raw text when the body is not the daemon's JSON error.
 fn api_error(status: u16, body: &str) -> ClientError {
@@ -882,5 +939,28 @@ fn read_step(read: Result<Message, tungstenite::Error>) -> Step {
             tracing::warn!("event stream failed: {e}");
             Step::End
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn a_body_is_read_no_further_than_the_limit_and_one_chunk() {
+        let read = Cell::new(0);
+        let chunks = futures::stream::iter((0..1024).map(|_| Ok::<_, ()>(vec![b' '; 1024])))
+            .inspect(|_| read.set(read.get() + 1));
+        assert_eq!(at_most(32 * 1024, chunks).await, Ok(None));
+        assert_eq!(read.get(), 33, "32 KiB and one byte, in 1 KiB chunks");
+
+        let fits = futures::stream::iter([Ok::<_, ()>(b"ab".to_vec()), Ok(b"c".to_vec())]);
+        assert_eq!(at_most(3, fits).await, Ok(Some(b"abc".to_vec())));
+        let over = futures::stream::iter([Ok::<_, ()>(b"abcd".to_vec())]);
+        assert_eq!(at_most(3, over).await, Ok(None));
+        let broken = futures::stream::iter([Ok(b"a".to_vec()), Err("broken")]);
+        assert_eq!(at_most(3, broken).await, Err("broken"));
     }
 }

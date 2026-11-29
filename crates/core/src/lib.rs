@@ -17,6 +17,7 @@ pub mod agent;
 pub mod daemon;
 pub mod event;
 pub mod feedback;
+pub mod icon;
 pub mod ids;
 pub mod intent;
 pub mod limits;

@@ -41,12 +41,13 @@ use crate::link::{
 use crate::model::{Action, Connection, Effect, ShellModel};
 use crate::tabs::{PlaceholderHost, TabError, TabManager, DEFAULT_PAGE_ORIGIN};
 use crate::theme_adapter::apply_framework_theme;
-use crate::tool_icons::{self, IconCache};
+use crate::tool_icons::{self, IconCache, ICON_FETCH_TIMEOUT, MAX_ICON_FETCHES};
 use crate::update::{NoUpdater, UpdateState, Updater};
 use crate::view_models::{
     connection_banner, repository_added_text, status_to_show, tab_error_text, BannerVm,
     LeftPaneMode, SettingsSection, StatusKind, StatusMessage, OPEN_CHAT_FAILED,
 };
+use crate::views;
 use crate::views::rail::RailEntry;
 use crate::workspaces::LOCAL_NAME;
 
@@ -383,11 +384,12 @@ impl ShellState {
     }
 
     /// Asks for each icon file the tools name that is not held, in flight
-    /// or failed at its version, and takes each answer in under the version
-    /// its tool named when asked, then asks for what the tools name by then.
-    /// Nothing is asked offline, nor before `Connected`: the link sends the
-    /// plugins before its commands work. An answer that comes after the
-    /// state is gone goes nowhere; the link ends every fetch when it stops.
+    /// or failed at its version, at most [`MAX_ICON_FETCHES`] at once, and
+    /// takes each answer in under the version its tool named when asked (no
+    /// answer within [`ICON_FETCH_TIMEOUT`] is a failure), then asks for
+    /// what is still wanted. Nothing is asked offline, nor before
+    /// `Connected`: the link sends the plugins before its commands work. An
+    /// answer that comes after the state is gone goes nowhere.
     fn fetch_tool_icons(&mut self, cx: &mut Context<Self>) {
         self.tool_icons.retain_named(self.model.plugins().tools());
         if self.model.connection() != Connection::Connected {
@@ -396,10 +398,12 @@ impl ShellState {
         let Some(commands) = self.tool_commands() else {
             return;
         };
+        let room = MAX_ICON_FETCHES.saturating_sub(self.tool_icons.in_flight());
         let asks: Vec<_> = self
             .tool_icons
             .wanted(self.model.plugins().tools())
             .into_iter()
+            .take(room)
             .map(|want| {
                 let answer = commands.tool_icon(&want.plugin_id, &want.tool);
                 (want, answer)
@@ -407,8 +411,9 @@ impl ShellState {
             .collect();
         for (want, answer) in asks {
             self.tool_icons.started(&want);
+            let timer = cx.background_executor().timer(ICON_FETCH_TIMEOUT);
             cx.spawn(async move |state, cx| {
-                let answer = answer.await;
+                let answer = views::answered(answer, timer).await;
                 let _ = state.update(cx, |state, cx| {
                     let bytes = tool_icons::drawable(&want, answer, &cx.svg_renderer());
                     state.tool_icons.answered(&want, bytes);
@@ -624,7 +629,7 @@ impl ShellState {
         if connected {
             self.refresh_tab_connections(cx);
         }
-        if plugins_loaded {
+        if plugins_loaded || connected {
             self.tool_icons.forget_failures();
         }
         if tools_loaded || connected {

@@ -13,6 +13,10 @@ serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 chrono.workspace = true
+# The check of an icon file (`icon`): the daemon's as it loads one, the app's
+# before anything parses one.
+roxmltree.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

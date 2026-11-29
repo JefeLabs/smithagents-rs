@@ -48,18 +48,55 @@ impl AssetSource for AppAssets {
 /// empty or long name, upper case) is `None`, and the tool draws
 /// [`GENERIC_TOOL_ICON`].
 pub fn catalog_icon_path(name: &str) -> Option<SharedString> {
-    let mut chars = name.chars();
-    let well_formed = name.len() <= MAX_CATALOG_NAME
-        && chars.next().is_some_and(|c| c.is_ascii_lowercase())
-        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-    if !well_formed {
+    if !well_formed_name(name) {
         return None;
     }
     catalog().get(format!("icons/{name}.svg").as_str()).cloned()
+}
+
+/// Whether `name` matches `^[a-z][a-z0-9-]{0,63}$`.
+fn well_formed_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    name.len() <= MAX_CATALOG_NAME
+        && chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
 /// Every path the catalog serves, read once.
 fn catalog() -> &'static HashSet<SharedString> {
     static CATALOG: OnceLock<HashSet<SharedString>> = OnceLock::new();
     CATALOG.get_or_init(|| AllAssets::iter().map(SharedString::from).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The pattern on its own: every name the catalog lookup refuses also
+    /// misses the catalog, so only this shows the pattern holds.
+    #[test]
+    fn a_catalog_name_must_match_the_pattern() {
+        let longest = "a".repeat(MAX_CATALOG_NAME);
+        for name in ["a", "git-branch", "x1-2", "a-", longest.as_str()] {
+            assert!(well_formed_name(name), "{name:?}");
+        }
+        let long = "a".repeat(MAX_CATALOG_NAME + 1);
+        for name in [
+            "",
+            "A",
+            "Git-Branch",
+            "../settings",
+            "icons/x",
+            "git_branch",
+            "x.svg",
+            "1password",
+            "-x",
+            "a b",
+            "caf\u{e9}",
+            "x\0",
+            long.as_str(),
+        ] {
+            assert!(!well_formed_name(name), "{name:?}");
+        }
+    }
 }

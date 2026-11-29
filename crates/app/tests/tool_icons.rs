@@ -33,7 +33,9 @@ use smithagents_app::link::{LinkError, ToolCommands};
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::shell::{Shell, ShellOptions};
 use smithagents_app::shell_state::ShellState;
-use smithagents_app::tool_icons::{IconCache, ToolIcon, MAX_ICON_BYTES};
+use smithagents_app::tool_icons::{
+    IconCache, ToolIcon, ICON_FETCH_TIMEOUT, MAX_ICON_BYTES, MAX_ICON_FETCHES,
+};
 use smithagents_app::workspaces::{WorkspaceId, WORKSPACES_FILE};
 use smithagents_client::PluginItemsParams;
 use smithagents_core::plugin::{IconRef, ItemsPage, ToolInfo, ValuesPage};
@@ -47,6 +49,65 @@ const OTHER_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 
 
 /// Studio's id in the list of Workspaces the switch test writes.
 const STUDIO: &str = "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11";
+
+/// `<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><path
+/// d="M0 0h1"/></svg>` in base64, for an image inside an icon.
+const NESTED_SVG: &str = "PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxIiBoZWlnaHQ9IjEiPjxwYXRoIGQ9Ik0wIDBoMSIvPjwvc3ZnPg==";
+
+/// `inner` and a path, in an SVG root that declares the SVG and XLink
+/// namespaces.
+fn svg_with(inner: &str) -> Vec<u8> {
+    format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 24 24">{inner}<path d="M0 0h1"/></svg>"#
+    )
+    .into_bytes()
+}
+
+/// An icon of plain shapes, `len` bytes long (a comment pads it).
+fn padded(len: usize) -> Vec<u8> {
+    let head = r#"<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0h1"/><!--"#;
+    let tail = "--></svg>";
+    let mut text = head.to_owned();
+    text.push_str(&" ".repeat(len - head.len() - tail.len()));
+    text.push_str(tail);
+    assert_eq!(text.len(), len);
+    text.into_bytes()
+}
+
+/// Files the daemon's check refuses, by the tool that ships each: what
+/// GPUI's parser would follow outside the file (no path named exists), a
+/// DTD, a style sheet, a file one byte over the limit.
+fn refused_files() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        (
+            "typed:image",
+            svg_with(r#"<image href="/no/such/file.png" width="1" height="1"/>"#),
+        ),
+        (
+            "typed:xlink",
+            svg_with(r#"<image xlink:href="/no/such/file.png" width="1" height="1"/>"#),
+        ),
+        (
+            "typed:entity",
+            br#"<!DOCTYPE svg [<!ENTITY a "x">]><svg xmlns="http://www.w3.org/2000/svg"><title>&a;</title><path d="M0 0h1"/></svg>"#.to_vec(),
+        ),
+        (
+            "typed:feimage",
+            svg_with(
+                r##"<filter id="f"><feImage href="/no/such/file.png"/></filter><path filter="url(#f)" d="M0 0h1"/>"##,
+            ),
+        ),
+        ("typed:use", svg_with(r#"<use href="/no/such/other.svg#x"/>"#)),
+        (
+            "typed:data",
+            svg_with(&format!(
+                r#"<image href="data:image/svg+xml;base64,{NESTED_SVG}" width="1" height="1"/>"#
+            )),
+        ),
+        ("typed:style", svg_with("<style>path{fill:red}</style>")),
+        ("typed:oversized", padded(MAX_ICON_BYTES + 1)),
+    ]
+}
 
 fn name(name: &str) -> Option<IconRef> {
     Some(IconRef::Name { name: name.into() })
@@ -199,9 +260,33 @@ fn an_icon_of_exactly_the_limit_is_held() {
     let tool = file_tool("typed:issues", "v1");
     let want = cache.wanted(std::slice::from_ref(&tool)).remove(0);
     cache.started(&want);
-    let bytes = vec![b' '; MAX_ICON_BYTES];
+    let bytes = padded(MAX_ICON_BYTES);
     cache.answered(&want, Ok(bytes.clone()));
     assert_eq!(cache.icon(&tool), ToolIcon::File(Arc::from(bytes)));
+}
+
+#[test]
+fn only_a_file_the_daemons_check_accepts_is_held() {
+    let mut cache = IconCache::default();
+    let mut files = refused_files();
+    files.push(("typed:plain", SVG.to_vec()));
+    let tools: Vec<_> = files.iter().map(|(id, _)| file_tool(id, "v1")).collect();
+    for (want, (_, bytes)) in cache.wanted(&tools).into_iter().zip(files) {
+        cache.started(&want);
+        cache.answered(&want, Ok(bytes));
+    }
+    let (plain, refused) = tools.split_last().unwrap();
+    let held: Vec<_> = refused
+        .iter()
+        .filter(|tool| cache.icon(tool) != ToolIcon::Generic)
+        .map(|tool| tool.id.as_str())
+        .collect();
+    assert!(held.is_empty(), "held: {held:?}");
+    assert_eq!(cache.icon(plain), ToolIcon::File(Arc::from(SVG)));
+    assert!(
+        cache.wanted(&tools).is_empty(),
+        "a refusal is not asked again"
+    );
 }
 
 #[test]
@@ -274,7 +359,6 @@ fn capture() -> (Captured, tracing::subscriber::DefaultGuard) {
     (captured, tracing::subscriber::set_default(subscriber))
 }
 
-/// The shell, offline but for `tools`, and its state.
 /// The shell, connected, with `tools` for its tool commands, and its state.
 fn open_with(
     cx: &mut TestAppContext,
@@ -479,13 +563,27 @@ struct HeldIcons {
 }
 
 impl HeldIcons {
+    /// The oldest icon call still waiting; a call given up on waits no more.
+    fn oldest(&self) -> oneshot::Sender<IconReply> {
+        let mut pending = self.pending.borrow_mut();
+        loop {
+            let sender = pending
+                .pop_front()
+                .expect("an icon call waits for an answer");
+            if !sender.is_canceled() {
+                return sender;
+            }
+        }
+    }
+
     fn answer(&self, bytes: &[u8], version: &str) {
-        let sender = self
-            .pending
-            .borrow_mut()
-            .pop_front()
-            .expect("an icon call waits for an answer");
-        let _ = sender.send(Ok((bytes.to_vec(), version.to_owned())));
+        let _ = self.oldest().send(Ok((bytes.to_vec(), version.to_owned())));
+    }
+
+    /// Answers the oldest icon call still waiting with a failure, as the
+    /// link of a session that has ended does.
+    fn fail(&self) {
+        let _ = self.oldest().send(Err(LinkError::Stopped));
     }
 
     /// The icon calls whose futures are not dropped yet.
@@ -577,6 +675,147 @@ fn an_answer_after_the_shell_went_away_goes_nowhere(cx: &mut TestAppContext) {
     held.answer(SVG, "v1");
     cx.run_until_parked();
     assert_eq!(held.futures_alive(), 0, "the fetch ended with its answer");
+}
+
+#[gpui_kit::test]
+fn a_file_the_daemons_check_refuses_draws_the_generic_icon(cx: &mut TestAppContext) {
+    let (log, _guard) = capture();
+    let fake = Rc::new(FakeTools::default());
+    let mut tools = Vec::new();
+    for (id, bytes) in refused_files() {
+        fake.set_icon(id, Ok((bytes, "v1".into())));
+        tools.push(file_tool(id, "v1"));
+    }
+    fake.set_icon("typed:plain", Ok((SVG.to_vec(), "v1".into())));
+    let plain = file_tool("typed:plain", "v1");
+    tools.push(plain.clone());
+    let (_window, _shell, state) = open_with(cx, Some(fake.clone()));
+
+    dispatch(cx, &state, loaded(tools.clone()));
+    dispatch(cx, &state, Action::ToolsLoaded(tools.clone()));
+
+    assert_eq!(icon_calls(&fake).len(), tools.len(), "each asked once");
+    let held: Vec<_> = tools[..tools.len() - 1]
+        .iter()
+        .filter(|tool| icon_of(cx, &state, tool) != ToolIcon::Generic)
+        .map(|tool| tool.id.clone())
+        .collect();
+    assert!(held.is_empty(), "held: {held:?}");
+    assert_eq!(
+        icon_of(cx, &state, &plain),
+        ToolIcon::File(Arc::from(SVG)),
+        "plain shapes still draw"
+    );
+    let text = log.text();
+    assert!(!text.contains("/no/such"), "{text}");
+    assert!(!text.contains("base64"), "{text}");
+}
+
+#[gpui_kit::test]
+fn a_fetch_that_never_answers_fails_and_is_asked_again_at_the_next_load(cx: &mut TestAppContext) {
+    let (_log, _guard) = capture();
+    let held = Rc::new(HeldIcons::default());
+    let (_window, _shell, state) = open_with(cx, Some(held.clone()));
+    let tool = file_tool("typed:issues", "v1");
+    dispatch(cx, &state, loaded(vec![tool.clone()]));
+    assert_eq!(held.asked.borrow().len(), 1);
+
+    cx.executor().advance_clock(ICON_FETCH_TIMEOUT);
+    cx.run_until_parked();
+    assert_eq!(held.futures_alive(), 0, "the fetch is given up on");
+    assert_eq!(icon_of(cx, &state, &tool), ToolIcon::Generic);
+    assert_eq!(
+        wanted(cx, &state, &tool),
+        0,
+        "it failed: not in flight, not asked"
+    );
+    dispatch(cx, &state, Action::ToolsLoaded(vec![tool.clone()]));
+    assert_eq!(held.asked.borrow().len(), 1);
+
+    dispatch(cx, &state, loaded(vec![tool.clone()]));
+    assert_eq!(held.asked.borrow().len(), 2, "the next load asks again");
+    held.answer(SVG, "v1");
+    cx.run_until_parked();
+    assert_eq!(icon_of(cx, &state, &tool), ToolIcon::File(Arc::from(SVG)));
+}
+
+#[gpui_kit::test]
+fn at_most_four_icon_fetches_run_at_once(cx: &mut TestAppContext) {
+    let (_log, _guard) = capture();
+    let held = Rc::new(HeldIcons::default());
+    let (_window, _shell, state) = open_with(cx, Some(held.clone()));
+    let tools: Vec<_> = (0..10)
+        .map(|i| file_tool(&format!("typed:tool{i}"), "v1"))
+        .collect();
+    dispatch(cx, &state, loaded(tools.clone()));
+    assert_eq!(held.asked.borrow().len(), MAX_ICON_FETCHES);
+    assert_eq!(MAX_ICON_FETCHES, 4);
+
+    let mut answers = 0;
+    while answers < tools.len() {
+        held.answer(SVG, "v1");
+        answers += 1;
+        cx.run_until_parked();
+        let in_flight = held.asked.borrow().len() - answers;
+        assert!(in_flight <= MAX_ICON_FETCHES, "{in_flight} at once");
+        assert_eq!(in_flight, held.futures_alive());
+    }
+    assert_eq!(held.asked.borrow().len(), tools.len(), "each asked once");
+    for tool in &tools {
+        assert_eq!(
+            icon_of(cx, &state, tool),
+            ToolIcon::File(Arc::from(SVG)),
+            "{}",
+            tool.id
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn a_tool_listed_twice_is_asked_for_once(cx: &mut TestAppContext) {
+    let (_log, _guard) = capture();
+    let held = Rc::new(HeldIcons::default());
+    let (_window, _shell, state) = open_with(cx, Some(held.clone()));
+    // A daemon that breaks its own rule: one id at two versions.
+    let (first, second) = (
+        file_tool("typed:issues", "v1"),
+        file_tool("typed:issues", "v2"),
+    );
+    dispatch(cx, &state, loaded(vec![first.clone(), second]));
+    assert_eq!(*held.asked.borrow(), ["typed:issues"]);
+
+    held.answer(SVG, "v1");
+    cx.run_until_parked();
+    assert_eq!(held.asked.borrow().len(), 1, "not asked again");
+    assert_eq!(icon_of(cx, &state, &first), ToolIcon::File(Arc::from(SVG)));
+}
+
+#[gpui_kit::test]
+fn a_failure_from_before_a_reconnect_is_asked_again_at_connected(cx: &mut TestAppContext) {
+    let (_log, _guard) = capture();
+    let held = Rc::new(HeldIcons::default());
+    let (_window, _shell, state) = open_with(cx, Some(held.clone()));
+    let tool = file_tool("typed:issues", "v1");
+    dispatch(cx, &state, loaded(vec![tool.clone()]));
+    assert_eq!(held.asked.borrow().len(), 1);
+
+    // The link reconnects: the new session's plugins come, then the old
+    // session's fetch fails, then the new session is connected.
+    dispatch(
+        cx,
+        &state,
+        Action::ConnectionChanged(Connection::Reconnecting),
+    );
+    dispatch(cx, &state, loaded(vec![tool.clone()]));
+    held.fail();
+    cx.run_until_parked();
+    assert_eq!(held.asked.borrow().len(), 1, "not while reconnecting");
+    dispatch(cx, &state, Action::ConnectionChanged(Connection::Connected));
+
+    assert_eq!(held.asked.borrow().len(), 2, "asked again once connected");
+    held.answer(SVG, "v1");
+    cx.run_until_parked();
+    assert_eq!(icon_of(cx, &state, &tool), ToolIcon::File(Arc::from(SVG)));
 }
 
 /// Writes `<home>/app-workspaces.json`: local, then Studio.

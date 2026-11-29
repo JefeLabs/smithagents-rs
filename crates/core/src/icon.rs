@@ -1,6 +1,8 @@
 //! Icon files a plugin ships. The app draws them and the daemon serves their
 //! bytes, so a file is checked to hold plain shapes only: no script or event
 //! handler, no reference to anything outside the file, and no style sheet.
+//! The daemon checks a file as it loads it, and the app checks the bytes it
+//! is served again, before anything parses them as an SVG.
 
 use std::hash::{DefaultHasher, Hasher};
 
