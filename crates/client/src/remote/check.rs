@@ -312,6 +312,18 @@ mod tests {
         ] {
             assert_eq!(found(line), DaemonFound::Unusable, "{line}");
         }
+        // A version that is not 1 to 64 of 0-9 A-Z a-z . + -: no version,
+        // so nothing of it is shown or logged.
+        let mebibyte = "1".repeat(1024 * 1024);
+        for version in [
+            mebibyte.as_str(),
+            "0.1.0\u{1b}[31m",
+            "0.1.0\u{202E}",
+            &"9".repeat(65),
+        ] {
+            let line = format!("daemon=smithagentsd {version} protocol 2");
+            assert_eq!(found(&line), DaemonFound::Unusable, "{version:?}");
+        }
     }
 
     #[test]

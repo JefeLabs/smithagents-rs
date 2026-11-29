@@ -9,4 +9,4 @@ mod ensure;
 pub mod remote;
 
 pub use api::{Client, ClientError, FeedbackFile, Health, PluginItemsParams};
-pub use ensure::{ensure_daemon, ensure_daemon_with, EnsureError, SpawnOptions};
+pub use ensure::{ensure_daemon, ensure_daemon_with, EnsureError, SpawnOptions, UNKNOWN_VERSION};

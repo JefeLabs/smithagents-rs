@@ -795,6 +795,59 @@ async fn version_mismatch_is_reported_for_a_health_answer_without_newer_fields()
     .await;
 }
 
+/// A local daemon's version goes through the same rule as a remote one's
+/// (1 to 64 of `0-9 A-Z a-z . + -`): one that is not a version is a daemon
+/// of an unknown version. It is left alone as one of another version is,
+/// and nothing of its text is in the error.
+#[tokio::test]
+async fn a_version_that_is_not_one_is_an_unknown_version() {
+    let mebibyte = "1".repeat(1024 * 1024);
+    for version in [
+        mebibyte.as_str(),
+        "0.0.1\u{1b}[31m",
+        "0.0.1\u{202E}",
+        "0.0.1\nsmithagentsd 9.9.9 protocol 99",
+    ] {
+        let home = TestHome::new();
+        bounded(async {
+            let (port, heads) = impostor(json!({
+                "version": version, "pid": std::process::id(), "running_agents": 0,
+                "ws_clients": 0,
+            }))
+            .await;
+            write_lockfile(
+                &home,
+                &DaemonInfo {
+                    pid: std::process::id(),
+                    port,
+                    token: "token".into(),
+                    version: VERSION.into(),
+                    tls: None,
+                },
+            );
+            let err = within(
+                "ensure_daemon",
+                ensure_daemon(home.path(), daemon_bin(), VERSION),
+            )
+            .await
+            .expect_err("a version that is not one is not this app's");
+            assert!(
+                matches!(&err, EnsureError::VersionMismatch { running, expected }
+                    if running == "unknown version" && expected == VERSION),
+                "{:?}",
+                err.to_string().chars().take(200).collect::<String>()
+            );
+            let shown = format!("{err} {err:?}");
+            for part in version.split('\n') {
+                assert!(!shown.contains(part), "the version is in the error");
+            }
+            // Asked once: nothing was started in its place.
+            assert_eq!(heads.lock().unwrap().len(), 1);
+        })
+        .await;
+    }
+}
+
 #[test]
 fn a_health_answer_without_host_still_decodes() {
     // The answer of a daemon from before `host`.

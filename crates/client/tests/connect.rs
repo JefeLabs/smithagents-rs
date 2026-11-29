@@ -1160,6 +1160,45 @@ async fn health_needs_the_lockfiles_pid_with_this_apps_version_and_protocol() {
     assert_eq!(remote.asked()[before..], [Asked::Check]);
 }
 
+/// Health's version is text from the other machine, and is shown (the Older
+/// and Newer sentences) and logged: one that is not 1 to 64 of
+/// `0-9 A-Z a-z . + -` is an answer that is not this daemon's health, so
+/// nothing of it reaches the error.
+#[tokio::test]
+async fn a_health_version_that_is_not_a_version_reaches_no_error() {
+    let server = HealthServer::start().await;
+    let remote = forward_remote(&server.lockfile(4242));
+    let mut c = connector(&remote).await;
+    let mebibyte = "1".repeat(1024 * 1024);
+    let hostile = [
+        mebibyte.as_str(),
+        "0.0.1\u{1b}[31m",
+        "0.0.1\u{202E}",
+        "0.0.1\nsmithagentsd 9.9.9 protocol 99",
+    ];
+    for (n, version) in hostile.into_iter().enumerate() {
+        server.healthy(
+            4242,
+            &DaemonVersion {
+                version: version.to_owned(),
+                protocol: PROTOCOL,
+            },
+        );
+        let error = connect(&mut c).await.unwrap_err();
+        assert_eq!(
+            error,
+            RemoteError::NotAnswering {
+                in_a_row: n as u32 + 1
+            }
+        );
+        for shown in [format!("{error}"), format!("{error:?}")] {
+            for part in version.split('\n') {
+                assert!(!shown.contains(part), "the version is in {shown:?}");
+            }
+        }
+    }
+}
+
 /// The daemon restarted after the check: its token is not the one read.
 /// The connect reads the lockfile again and reaches the new one.
 #[tokio::test]

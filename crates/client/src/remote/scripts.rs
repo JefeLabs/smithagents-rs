@@ -668,6 +668,16 @@ mod tests {
                 // A file that prints a mebibyte: only a few KiB are read.
                 "head -c 1048576 /dev/zero | tr \"\\0\" x",
                 "head -c 1048576 /dev/zero | tr \"\\0\" x; exit 1",
+                // A version line whose version is a mebibyte, or holds an
+                // escape or a direction character, or is too long: a
+                // version is 1 to 64 of 0-9 A-Z a-z . + -, nothing else is
+                // shown or logged.
+                "printf \"smithagentsd \"; head -c 1048576 /dev/zero | tr \"\\0\" 1; \
+                 echo \" protocol 5\"",
+                "printf \"smithagentsd 0.1.0\\033[31m protocol 5\\n\"",
+                "printf \"smithagentsd 0.1.0\\342\\200\\256 protocol 5\\n\"",
+                "echo \"smithagentsd 0.1.0+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa \
+                 protocol 5\"",
             ] {
                 m.program(&home, body);
                 let (found, line) = daemon(&m);

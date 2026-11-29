@@ -180,6 +180,8 @@ impl DaemonVersion {
 
     /// The line `--version` prints, with or without its line break, else
     /// `None`: a daemon from before `--version` prints its usage instead.
+    /// A version that is not one ([`DaemonVersion::is_version`]) is `None`
+    /// too.
     pub fn parse_line(text: &str) -> Option<Self> {
         let line = text.trim_end_matches(['\n', '\r']);
         let mut words = line.split(' ');
@@ -192,7 +194,7 @@ impl DaemonVersion {
         ) else {
             return None;
         };
-        if version.is_empty() || !protocol.bytes().all(|b| b.is_ascii_digit()) {
+        if !Self::is_version(version) || !protocol.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
         Some(Self {
@@ -200,7 +202,23 @@ impl DaemonVersion {
             protocol: protocol.parse().ok()?,
         })
     }
+
+    /// Whether `text` can be a daemon's version: 1 to [`MAX_VERSION_CHARS`]
+    /// characters, each an ASCII letter or digit, `.`, `+` or `-`. A version
+    /// comes from the daemon (the check's line, health's answer), possibly
+    /// on another machine, and is shown and logged: anything else is no
+    /// version, so no control, direction or line-break character and no
+    /// long text reaches a sentence or a log line through it.
+    pub fn is_version(text: &str) -> bool {
+        (1..=MAX_VERSION_CHARS).contains(&text.len())
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'))
+    }
 }
+
+/// The most characters a daemon's version has ([`DaemonVersion::is_version`]).
+pub const MAX_VERSION_CHARS: usize = 64;
 
 /// What the daemon's line says, before the system's own reason, when its
 /// `--listen` address is already in use: `smithagentsd: could not listen on
@@ -296,6 +314,51 @@ mod tests {
             "usage: smithagentsd [--home <dir>]",
         ] {
             assert_eq!(DaemonVersion::parse_line(bad), None, "{bad:?}");
+        }
+    }
+
+    /// A version comes from another machine (the check's line, health's
+    /// answer) and is shown and logged: 1 to 64 of `0-9 A-Z a-z . + -`,
+    /// else no version.
+    #[test]
+    fn a_version_is_short_and_of_plain_characters() {
+        for good in [
+            "0.1.0",
+            "0.3.0-beta.1+build.5",
+            "v2",
+            "X",
+            &"9".repeat(MAX_VERSION_CHARS),
+        ] {
+            assert!(DaemonVersion::is_version(good), "{good:?}");
+            assert_eq!(
+                DaemonVersion::parse_line(&format!("smithagentsd {good} protocol 5")),
+                Some(DaemonVersion {
+                    version: good.to_owned(),
+                    protocol: 5
+                })
+            );
+        }
+        let mebibyte = "1".repeat(1024 * 1024);
+        for bad in [
+            "",
+            &"9".repeat(MAX_VERSION_CHARS + 1),
+            &mebibyte,
+            "0.1.0\u{1b}[31m",
+            "0.1.0\u{202E}",
+            "0.1.0\nmore",
+            "0.1.0\r",
+            "0.1.0\t",
+            "0.1_0",
+            "0.1.0/x",
+            "\u{e9}1.0",
+            "\u{ff10}.1.0",
+        ] {
+            assert!(!DaemonVersion::is_version(bad), "{bad:?}");
+            assert_eq!(
+                DaemonVersion::parse_line(&format!("smithagentsd {bad} protocol 5")),
+                None,
+                "{bad:?}"
+            );
         }
     }
 

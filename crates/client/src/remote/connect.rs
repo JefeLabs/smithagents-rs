@@ -40,7 +40,9 @@
 //!    failed: the pin is checked before any byte of a request.
 //! 6. **Health** through the relay (5 s): the pid must be the lockfile's,
 //!    and the version and protocol this app's (another one is Older or
-//!    Newer). On HTTPS, a failure tries the forward. When the forward fails
+//!    Newer; a version that is not one, [`DaemonVersion::is_version`], is
+//!    an answer that is not this daemon's health, and nothing of it is kept).
+//!    On HTTPS, a failure tries the forward. When the forward fails
 //!    too with an answer or a closed connection, the lockfile is read again
 //!    once, from step 2: the daemon may have restarted after the check (its
 //!    new token is not the one read, and its old ports are closed). A
@@ -534,6 +536,10 @@ impl Connector {
         match client.health_within(self.limits.health).await {
             Ok(health) if health.pid != pid => {
                 Err(Unhealthy::Failed("another process answered".to_owned()))
+            }
+            // Nothing of it is shown or logged: it is no version.
+            Ok(health) if !DaemonVersion::is_version(&health.version) => {
+                Err(Unhealthy::Failed("its version is not a version".to_owned()))
             }
             Ok(health) => {
                 let running = DaemonVersion {
