@@ -686,7 +686,23 @@ asked for through the routes below.
   A sentence names a table, a key or a line, never what a line holds, which
   may be a value pasted where a pointer belongs. A table's or a key's name is
   cut to its first 64 characters (then `…`), with control and format
-  characters escaped (`\u{202e}`).
+  characters escaped (`\u{202e}`). The sentence is for the overview and the
+  API's answers. The daemon's log gives the reason's class instead, never a
+  table or a key, since a token pasted as one would stay in the log after
+  the file is fixed. After
+  `a secret did not resolve: secrets.toml cannot be used:` it says:
+
+  | The reason | The log says |
+  | --- | --- |
+  | `it is writable by group or others` | the same |
+  | `it cannot be read` | the same |
+  | `it is not valid TOML (line N)`, `it is not valid TOML` | the same (a line number is all it holds of the file) |
+  | `[TABLE] is not a plugin id` | `a table is not a plugin id` |
+  | `TABLE must be a table of secrets` | `a table does not hold secrets` |
+  | `TABLE.KEY must be { env = ... }, ...` | `an entry has the wrong shape` |
+  | `TABLE.KEY: a variable's name is ...` | `an entry's variable name is not valid` |
+  | `TABLE.KEY: a reference is ...` | `an entry's reference is not valid` |
+  | `TABLE.KEY: a provider is named by its plugin id` | `an entry's provider is not a plugin id` |
 - **A command pointer is written by hand**, on the daemon's machine, so which
   programs the daemon runs is decided there. The routes, and so the app, set
   only a variable's name, `{ env = "NAME" }`, and a provider's reference,
@@ -1022,16 +1038,20 @@ is refused.
 
 No secret value appears in a log line, an error message, an event, an API
 response or a `Debug` output, and a plugin never receives one. The daemon's
-own API token is held to the same rule. Nor does the log name what an entry
-of `secrets.toml` holds, since a token pasted where a name belongs would stay
-in it after the file is fixed: where the overview says
-`the variable NAME is not set` (or `... is not valid UTF-8`) or
-`no plugin named ID provides secrets` for an entry, the log says
+own API token is held to the same rule. **The log never holds text from
+`secrets.toml`**, since a token pasted into it, where a name belongs or as a
+table or a key, would stay in the log after the file is fixed. The overview
+and the API's answers give the full sentence; the log gives its class. Where
+the overview says `the variable NAME is not set` (or
+`... is not valid UTF-8`) or `no plugin named ID provides secrets` for an
+entry, the log says
 `its entry's variable is not set` (`... is not valid UTF-8`) or
-`its entry's provider does not provide secrets`, and for each other sentence
-of a provider the fixed one of the table under **Providers**. The daemon's
-own variable is named. Nor does the log hold a reference, an entry's
-command's arguments, or anything a provider or an entry's command printed.
+`its entry's provider does not provide secrets`; for each other sentence of a
+provider, the fixed one of the table under **Providers**; and while the file
+cannot be used, its reason's class (the table under **The file is yours**).
+The daemon's own variable and a key the plugin declares are named. Nor does
+the log hold a reference, an entry's command's arguments, or anything a
+provider or an entry's command printed.
 
 **The routes** are the daemon's, behind its token, as every route of
 [the API](#the-api). A plugin id and a key are each one percent-encoded path

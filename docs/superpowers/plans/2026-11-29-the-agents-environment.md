@@ -18,7 +18,7 @@ Not in this plan: the app's Secrets section (plan 4, `2026-11-29-secrets-in-the-
 
 ## Global Constraints
 
-- **The anti-goal.** No value is written to disk, logged, put in an event, a route's answer, an error message, a `Debug` output, the database or an agent's transcript as the daemon stores it. A value exists only as a `Secret`; its text is taken (`Secret::expose`) only in `crates/plugin-host/src/services.rs`, in the plugin host's `set_command_env`, in this plan's `child_env::agent_process_env` and in this plan's masking module. Logs and messages name a variable, a state and a fixed sentence; never a value, a reference, a command's arguments or anything a command or an agent printed. A sign-in variable's value (a subscription token, an API key) is a credential like any other secret. As plan 1 does after its review: a log line may name the variable an `[agent_env]` entry SETS (its key), never the variable or provider the entry POINTS to (`env = "…"`, `provider = "…"`), since a token pasted there by mistake would otherwise be written to the log; such a failure is logged with a fixed sentence (`resolve::logged`).
+- **The anti-goal.** No value is written to disk, logged, put in an event, a route's answer, an error message, a `Debug` output, the database or an agent's transcript as the daemon stores it. A value exists only as a `Secret`; its text is taken (`Secret::expose`) only in `crates/plugin-host/src/services.rs`, in the plugin host's `set_command_env`, in this plan's `child_env::agent_process_env` and in this plan's masking module. Messages name a variable, a state and a fixed sentence; never a value, a reference, a command's arguments or anything a command or an agent printed. A sign-in variable's value (a subscription token, an API key) is a credential like any other secret. **The log never holds text from `secrets.toml`** (plans 1 and 2 after plan 2's whole-branch review; the coordinator's ruling of 2026-11-29): not the variable or provider an `[agent_env]` entry POINTS to (`env = "…"`, `provider = "…"`), and not the variable it SETS either, which is a key of the file and could be a pasted token. A log line names a plugin or "the agent's environment", a state and a fixed sentence or a reason's class (`resolve::logged`, and the file module's `Reason::class`); the overview and the API's answers say which variable.
 - **The daemon's token** is never logged and never put in a URL.
 - **Words.** SmithAgents; a Workspace, never a "Space"; an **agent runtime** is the machine or container where agents run, never a word for a daemon; a plugin's program is a **command**. The owner's own command-line tools are never named (`acme-cli`); the reference provider is the made-up `fake-vault`.
 - **Public repository.** No personal names, emails, tokens, home-directory paths or private repository names anywhere committed; docs use `/path/to/...`.
@@ -42,12 +42,12 @@ Not in this plan: the app's Secrets section (plan 4, `2026-11-29-secrets-in-the-
   | the file cannot be used | `the agent's environment could not be put together: secrets.toml cannot be used: REASON. See Settings, Secrets.` |
   | an intent's start | `last_start_error`: `could not start the agent: ` and the sentence above |
   | a polish pass | `polish pass N could not start: ` and the sentence above |
-  | the file, a name breaks the rule | REASON `agent_env.NAME: a variable's name is a letter or _, then up to 127 letters, digits or _` |
-  | the file, a reserved name | REASON `agent_env.NAME: the name is reserved (SMITHAGENTS_*, LD_*, DYLD_*, PATH and HOME)` |
-  | the file, a 65th variable | REASON `agent_env has more than 64 variables` |
+  | the file, a name breaks the rule | REASON `agent_env.NAME: a variable's name is a letter or _, then up to 127 letters, digits or _`; the log's class `an agent variable's name is not valid` |
+  | the file, a reserved name | REASON `agent_env.NAME: the name is reserved (SMITHAGENTS_*, LD_*, DYLD_*, PATH and HOME)`; the log's class `an agent variable's name is reserved` |
+  | the file, a 65th variable | REASON `agent_env has more than 64 variables`; the log's class the same (it names nothing the owner wrote) |
   | masking | `[NAME]` |
 
-  A name in a file's sentence is shown as plan 1's `shown` shows it (64 characters, then `…`; control and format characters escaped).
+  A name in a file's sentence is shown as plan 1's `shown` shows it (64 characters, then `…`; control and format characters escaped). Each of the three new reasons is a variant of the file module's `Reason`, with its class beside its sentence, so while the file cannot be used the log line says `secrets.toml cannot be used: CLASS`, never `NAME`. A variable's failure is logged as `a variable of the agent's environment did not resolve: ` followed by `resolve::logged`'s text (such as `its entry's variable is not set`), with no field that names the variable.
 - **Routes**, behind the token, errors `{"error", "message"}`:
 
   | Route | Answer |
@@ -246,7 +246,7 @@ Not in this plan: the app's Secrets section (plan 4, `2026-11-29-secrets-in-the-
       pub async fn remove_variable(&self, name: &str) -> Result<(), SecretsError>;
   }
   ```
-- States are kept per consumer, a plugin's secret or a variable; a variable's origin is its entry's. `set_variable` checks, in order: the name (`InvalidVariable` with the name sentence, then the reserved sentence), the pointer (`InvalidPointer`), a provider pointer names a provider (`UnknownProvider`), the count (a new name as the 65th: `InvalidVariable` with the count sentence); then writes under the service's one lock (`FileUnusable`, `Io`). A failure of a variable is logged with the fields `variable` and `state`.
+- States are kept per consumer, a plugin's secret or a variable; a variable's origin is its entry's. `set_variable` checks, in order: the name (`InvalidVariable` with the name sentence, then the reserved sentence), the pointer (`InvalidPointer`), a provider pointer names a provider (`UnknownProvider`), the count (a new name as the 65th: `InvalidVariable` with the count sentence); then writes under the service's one lock (`FileUnusable`, `Io`). A failure of a variable is logged with the field `state` and `resolve::logged`'s class, never with the variable's name (a key of the file): the overview names it.
 
 - [ ] **Step 1: Write the failing tests** (`crates/server/tests/secrets.rs`, its fixture)
 
@@ -297,8 +297,9 @@ Not in this plan: the app's Secrets section (plan 4, `2026-11-29-secrets-in-the-
   #[tokio::test]
   async fn a_repeated_failure_is_logged_at_warn_once() {
       // current-thread runtime; [agent_env] A_ONE = { env = "A1_AGENT_LOG_UNSET" }:
-      // agent_env() three times: test_log holds one warn line "a secret did not resolve" with
-      // variable=A_ONE state=empty, and the repeats at debug only; no "5ecret" anywhere in it
+      // agent_env() three times: test_log holds one warn line "a variable of the agent's environment
+      // did not resolve: its entry's variable is not set" with state=empty, and the repeats at debug
+      // only; neither A_ONE nor A1_AGENT_LOG_UNSET nor "5ecret" anywhere in it
   }
   ```
 
