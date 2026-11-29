@@ -1248,6 +1248,17 @@ async fn a_repository_removed_and_added_again_comes_back_with_its_issues_and_pul
     // pull-request cursors would still hold widgets' marks; restarted, they
     // do not.
     gh.set_repositories(&[GADGETS, REPO]).await;
+    // The window is real: while the reply is held, no issue or pull-request
+    // run has started since the cascade, not even for gadgets.
+    let gadgets_listings = [ISSUES, PULLS].map(|listing| listing.replace("widgets", "gadgets"));
+    let seen: Vec<String> = gh.fake.seen().into_iter().map(|s| s.target).collect();
+    assert!(
+        !seen
+            .iter()
+            .any(|t| gadgets_listings.iter().any(|l| t.starts_with(l.as_str()))),
+        "an issue or pull-request run started in the window: {seen:?}"
+    );
+    let asked_before = seen.len();
     gate.add_permits(1);
     gh.until("widgets is back whole", |p| {
         item_counts(p)
@@ -1264,6 +1275,19 @@ async fn a_repository_removed_and_added_again_comes_back_with_its_issues_and_pul
         [format!("{REPO_ID}#1"), format!("{REPO_ID}#3")]
     );
     assert_eq!(gh.item_ids("pull_request").await.len(), 3);
+    // Widgets' issues were listed again from the start: without the mark
+    // its first listing left.
+    let asked: Vec<String> = gh.fake.seen()[asked_before..]
+        .iter()
+        .map(|s| s.target.clone())
+        .collect();
+    assert!(asked.iter().any(|t| t == ISSUES), "{asked:?}");
+    assert!(
+        !asked
+            .iter()
+            .any(|t| t.starts_with(ISSUES) && t.contains("since=")),
+        "{asked:?}"
+    );
     gh.assert_token_nowhere();
 }
 

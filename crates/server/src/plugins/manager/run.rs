@@ -357,7 +357,10 @@ async fn sweep(
 /// Moves the in-memory state of each resource the store just restarted as
 /// the store moved its row, with the same `at`: its listing starts again
 /// from the beginning, and it is due at once. The caller holds the plugin's
-/// `sync_writes`, so no save of an older state comes between.
+/// `sync_writes`, so no save of an older state comes between. Nor can a page
+/// of an older listing come after: the store restarts only resources other
+/// than the one this run lists, and a plugin runs one resource at a time
+/// (`schedule::can_start`), so no run of a restarted resource is in flight.
 fn restart(inner: &Inner, live: &mut Live, restarted: &[String], at: DateTime<Utc>) {
     if restarted.is_empty() {
         return;

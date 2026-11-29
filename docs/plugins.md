@@ -383,10 +383,13 @@ following parents never leads back to where it started.
   resource's next complete listing.
 - When a cascade removes records of a resource, that resource's listing
   starts again from the beginning: its cursor and its listing are dropped in
-  the same transaction, and it is due at once. So a plugin that keeps a mark
-  in its cursor lists a returning parent's children in full. It lists every
-  parent's children again, not only that one's; a record it lists again
-  replaces the stored one, so nothing is doubled.
+  the same transaction, and it is due at once, for that one run even while
+  it waits out a failure's back-off or a rate limit. So a plugin that keeps a
+  mark in its cursor lists a returning parent's children in full. It lists
+  every parent's children again, not only that one's; a record it lists
+  again replaces the stored one, so nothing is doubled. A plugin whose
+  complete listing of the parents drops one at every run therefore lists all
+  their children again at every such run.
 - A view can show a record's children, and the items route lists them with
   `parent=<id>` (see [views and filters](#views-and-filters)).
 
@@ -1669,9 +1672,10 @@ Details that matter when something looks off:
   record is deleted, and with it, by the
   [parent rule](#typed-fields-roles-and-shapes), its branches, issues and
   pull requests. (Issues and pull requests are listed by update time, never
-  as a complete snapshot, so nothing else deletes them.) The issue,
-  pull-request and branch listings then start again from the beginning, so
-  a repository added back lists all its issues and pull requests.
+  as a complete snapshot, so nothing else deletes them.) Each of the issue,
+  pull-request and branch listings that lost a record with it then starts
+  again from the beginning, so a repository added back lists all its issues
+  and pull requests.
 - **Upgrading from a build before typed fields.** That build stored
   records under other ids (`octo/alpha`, `octo/alpha#7`). At the first start
   of the new build every resource's declaration has changed, so each is
