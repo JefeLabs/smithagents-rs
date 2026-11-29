@@ -728,11 +728,13 @@ which says what to run, on one line):
 | `load_failed` | `<name> did not load: <message>` |
 | `disabled` | `<name> is turned off.` |
 
-A fix takes effect when the daemon looks again: a sync by hand, enabling the
-plugin, a change of its settings or a restart of the daemon; the app has no
-control for it yet. A resource whose last sync failed adds `The last sync
-failed: <error>` only while the pane says none of these, so the failure
-that put a plugin in one of them is not said twice.
+For `needs_auth`, a fix takes effect when the daemon looks again: a check of
+the secrets when a secret was missing (`POST /v1/secrets/check`; see **A
+check renews** below), a sync by hand, enabling the plugin, a change of its
+settings or a restart of the daemon; the app has no control for it yet. The
+other states say in their own message what to do. A resource whose last sync
+failed adds `The last sync failed: <error>` only while the pane says none of
+these, so the failure that put a plugin in one of them is not said twice.
 
 **Icons.** The app carries the Lucide catalog that `gpui-kit-assets` 0.11
 bundles, so any name in it can be a tool's icon. A name is drawn when it
