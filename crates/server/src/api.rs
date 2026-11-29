@@ -409,16 +409,16 @@ fn install_error(e: InstallError) -> ApiError {
 }
 
 impl From<SecretsError> for ApiError {
-    /// Each message is a fixed sentence, a provider's plugin id or the file's
-    /// own sentence (a table, a key or a line, never what a line holds), so
-    /// it is answered as it is. The service logged an `Io`'s kind already.
+    /// Each message is a fixed sentence or the file's own sentence (a table,
+    /// a key or a line, never what a line holds), so it is answered as it
+    /// is. The service logged an `Io`'s kind already.
     fn from(e: SecretsError) -> Self {
         use StatusCode as S;
         let (status, code) = match &e {
             SecretsError::UnknownPlugin => (S::NOT_FOUND, "plugin_not_found"),
             SecretsError::NotDeclared => (S::NOT_FOUND, "secret_not_declared"),
             SecretsError::InvalidPointer(_) => (S::BAD_REQUEST, "invalid_pointer"),
-            SecretsError::UnknownProvider(_) => (S::BAD_REQUEST, "unknown_provider"),
+            SecretsError::UnknownProvider => (S::BAD_REQUEST, "unknown_provider"),
             SecretsError::FileUnusable(_) => (S::CONFLICT, "secrets_file_unusable"),
             SecretsError::Io => (S::INTERNAL_SERVER_ERROR, "io_error"),
         };
@@ -781,8 +781,17 @@ async fn check_secrets(
     State(s): State<AppState>,
     body: Bytes,
 ) -> Result<Json<SecretsOverview>, ApiError> {
-    let CheckRequest { plugin_id } =
-        json_object(&body).ok_or_else(|| ApiError::bad_request(CHECK_BODY))?;
+    let refused = || ApiError::bad_request(CHECK_BODY);
+    let value: serde_json::Value = json_object(&body).ok_or_else(refused)?;
+    // serde reads `null` as an absent `plugin_id`, a check of everything:
+    // neither of the two forms.
+    if value
+        .get("plugin_id")
+        .is_some_and(serde_json::Value::is_null)
+    {
+        return Err(refused());
+    }
+    let CheckRequest { plugin_id } = serde_json::from_value(value).map_err(|_| refused())?;
     let scope = plugin_id.map_or(CheckScope::All, CheckScope::Plugin);
     let secrets = s.secrets;
     detached(async move { secrets.check(scope).await })

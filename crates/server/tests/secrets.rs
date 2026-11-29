@@ -265,7 +265,7 @@ fn variant(err: &SecretsError) -> &'static str {
         SecretsError::UnknownPlugin => "UnknownPlugin",
         SecretsError::NotDeclared => "NotDeclared",
         SecretsError::InvalidPointer(_) => "InvalidPointer",
-        SecretsError::UnknownProvider(_) => "UnknownProvider",
+        SecretsError::UnknownProvider => "UnknownProvider",
         SecretsError::FileUnusable(_) => "FileUnusable",
         SecretsError::Io => "Io",
     }
@@ -1036,7 +1036,9 @@ async fn setting_a_pointer_writes_the_file_and_answers_its_state() {
             "token",
             provider_in("fake-vault", "team/x"),
             "UnknownProvider",
-            "no plugin named fake-vault provides secrets",
+            // Fixed: the id is the app's own text. A provider pointer in
+            // the file is `unavailable` with a sentence naming it.
+            "no plugin by that name provides secrets",
         ),
     ] {
         let err = fx

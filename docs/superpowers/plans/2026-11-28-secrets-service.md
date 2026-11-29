@@ -57,7 +57,7 @@ Not in this plan, and nothing here may close them off: `[provides.secrets]`, its
   | --- | --- | --- |
   | 400 | `bad_request` | PUT: `the body must be {"kind": "env", "name": ...} or {"kind": "provider", "provider": ..., "reference": ...}`; check: `the body must be {} or {"plugin_id": "<id>"}` (fixed: a parser's message can quote a value) |
   | 400 | `invalid_pointer` | `A command pointer is written in secrets.toml on the daemon's machine.` / `A variable's name is a letter or _, then up to 127 letters, digits or _.` / `A reference is 1 to 1024 characters, holds no control character and does not begin with -.` / `A provider is named by its plugin id.` |
-  | 400 | `unknown_provider` | `no plugin named ID provides secrets` |
+  | 400 | `unknown_provider` | `no plugin by that name provides secrets` (fixed: the id is the client's own text; a provider pointer in the file still resolves to `no plugin named ID provides secrets`, `unavailable`) |
   | 404 | `plugin_not_found` | `no such plugin` |
   | 404 | `secret_not_declared` | `the plugin declares no secret with that key` |
   | 409 | `secrets_file_unusable` | the file's sentence |
@@ -663,7 +663,7 @@ Not in this plan, and nothing here may close them off: `[provides.secrets]`, its
       #[error("no such plugin")] UnknownPlugin,
       #[error("the plugin declares no secret with that key")] NotDeclared,
       #[error("{0}")] InvalidPointer(&'static str),
-      #[error("no plugin named {0} provides secrets")] UnknownProvider(String),
+      #[error("no plugin by that name provides secrets")] UnknownProvider,
       #[error("{0}")] FileUnusable(String),
       #[error("secrets.toml could not be written.")] Io,
   }

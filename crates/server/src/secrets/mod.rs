@@ -63,8 +63,8 @@ pub enum CheckScope {
 }
 
 /// Why the service did not do what it was asked. Each message is a fixed
-/// sentence, a provider's plugin id, or the file's own sentence (which names
-/// a table, a key or a line, never what a line holds).
+/// sentence or the file's own sentence (which names a table, a key or a
+/// line, never what a line holds): never what the app sent.
 #[derive(Debug, thiserror::Error)]
 pub enum SecretsError {
     #[error("no such plugin")]
@@ -74,8 +74,11 @@ pub enum SecretsError {
     /// The pointer breaks a rule: the route's sentence for it.
     #[error("{0}")]
     InvalidPointer(&'static str),
-    #[error("no plugin named {0} provides secrets")]
-    UnknownProvider(String),
+    /// Fixed: the provider's id is the app's own text, which a refusal never
+    /// repeats. A provider pointer in the file resolves to a sentence that
+    /// names it, as the overview's origin does.
+    #[error("no plugin by that name provides secrets")]
+    UnknownProvider,
     /// The file cannot be used, and is not written over: its sentence.
     #[error("{0}")]
     FileUnusable(String),
@@ -253,9 +256,9 @@ impl SecretsService {
     ) -> Result<SecretStatus, SecretsError> {
         let (known, decl) = self.inner.declared(plugin, key)?;
         let pointer = Pointer::from_input(input).map_err(SecretsError::InvalidPointer)?;
-        if let Pointer::Provider { provider, .. } = &pointer {
+        if let Pointer::Provider { .. } = &pointer {
             // No plugin provides secrets yet: every provider is unknown.
-            return Err(SecretsError::UnknownProvider(provider.to_string()));
+            return Err(SecretsError::UnknownProvider);
         }
         self.inner.write(plugin, key, Change::Set(pointer)).await?;
         Ok(self.inner.resolve(known, decl).await.0)

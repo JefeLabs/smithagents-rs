@@ -58,6 +58,9 @@ const BAD_VARIABLE_NAME: &str =
 const BAD_REFERENCE: &str =
     "A reference is 1 to 1024 characters, holds no control character and does not begin with -.";
 const BAD_PROVIDER: &str = "A provider is named by its plugin id.";
+/// The route's refusal of a provider no plugin is: fixed, since the id is
+/// the client's own text.
+const UNKNOWN_PROVIDER: &str = "no plugin by that name provides secrets";
 const OTHERS_CAN_WRITE: &str = "secrets.toml cannot be used: it is writable by group or others";
 
 const GH_COMMAND: &str = "[[commands]]\nname = \"gh\"\nlabel = \"GitHub CLI\"\n";
@@ -99,8 +102,8 @@ fn loaded(manifest: Manifest, origin: Origin) -> LoadedPlugin {
 }
 
 /// `fixture-gh` (built in, its token from `gh auth token` when nothing else
-/// points anywhere), `plain-plug` (installed), `leak-plug` and `fail-plug`
-/// (installed), each declaring `token`.
+/// points anywhere), `plain-plug` and `fail-plug` (installed), each
+/// declaring `token`.
 fn plugins() -> Vec<LoadedPlugin> {
     vec![
         loaded(
@@ -108,9 +111,20 @@ fn plugins() -> Vec<LoadedPlugin> {
             Origin::Builtin,
         ),
         loaded(plain_manifest(), Origin::Installed),
-        loaded(manifest("leak-plug", TOKEN_SECRET), Origin::Installed),
         loaded(manifest("fail-plug", TOKEN_SECRET), Origin::Installed),
     ]
+}
+
+/// [`plugins`] and `leak-plug` (installed, declaring `token`), for the leak
+/// test alone: its daemon variable is set for the whole process while that
+/// test runs, so no other fixture has a plugin it names.
+fn plugins_with_leak_plug() -> Vec<LoadedPlugin> {
+    let mut plugins = plugins();
+    plugins.push(loaded(
+        manifest("leak-plug", TOKEN_SECRET),
+        Origin::Installed,
+    ));
+    plugins
 }
 
 /// Writes an executable shell script at `path`.
@@ -183,8 +197,8 @@ fn logs() -> &'static Logs {
 }
 
 /// A router over a scratch home, with the store in a file beside it, the
-/// four plugins given to the secrets service and to the manager, and a
-/// `bin` that only their `CommandFinder` searches.
+/// plugins given to the secrets service and to the manager, and a `bin`
+/// that only their `CommandFinder` searches.
 struct Fx {
     tmp: TempDir,
     home: PathBuf,
@@ -193,7 +207,13 @@ struct Fx {
     state: AppState,
 }
 
+/// [`fixture_with`] the three plugins of [`plugins`].
 async fn fixture() -> Fx {
+    fixture_with(plugins).await
+}
+
+/// A fixture whose service and manager each get the list `make` makes.
+async fn fixture_with(make: fn() -> Vec<LoadedPlugin>) -> Fx {
     let tmp = TempDir::new().unwrap();
     let store = Store::open(&tmp.path().join("smithagents.db"))
         .await
@@ -225,12 +245,12 @@ async fn fixture() -> Fx {
         paths.clone(),
     );
     let commands = CommandFinder::new(vec![bin.clone()]);
-    let secrets = SecretsService::new(&paths, &plugins(), commands.clone(), bus.clone());
+    let secrets = SecretsService::new(&paths, &make(), commands.clone(), bus.clone());
     let plugins = PluginManager::start(
         store.clone(),
         bus.clone(),
         Arc::new(secrets.clone()),
-        plugins(),
+        make(),
         ManagerConfig {
             commands,
             ..ManagerConfig::default()
@@ -460,6 +480,8 @@ async fn the_overview_and_a_check() {
     // sentence, never the parser's, which would quote what it met.
     for body in [
         json!({"plugin_id": 7}).to_string(),
+        // Neither form: `null` would read as absent, a check of everything.
+        json!({"plugin_id": null}).to_string(),
         json!({"plugin_id": "fixture-gh", "token": "check-5ecret"}).to_string(),
         json!({"agent_env": "check-5ecret"}).to_string(),
         json!({"plugin_id": ["check-5ecret"]}).to_string(),
@@ -565,7 +587,16 @@ async fn a_plugin_pointer_is_set_and_removed_and_each_refusal_has_its_code() {
                 .to_string(),
             400,
             "unknown_provider",
-            "no plugin named fake-vault provides secrets",
+            UNKNOWN_PROVIDER,
+        ),
+        // A provider's id is the client's text too: not repeated.
+        (
+            Method::PUT,
+            url,
+            json!({"kind": "provider", "provider": "fake-5ecret", "reference": "x"}).to_string(),
+            400,
+            "unknown_provider",
+            UNKNOWN_PROVIDER,
         ),
         (
             Method::PUT,
@@ -1000,11 +1031,7 @@ async fn the_client_s_calls_reach_each_route_and_keep_the_daemon_s_refusals() {
             .set_plugin_secret("plain-plug", "token", &provider)
             .await
             .map(drop)),
-        (
-            400,
-            "unknown_provider".into(),
-            "no plugin named fake-vault provides secrets".into()
-        )
+        (400, "unknown_provider".into(), UNKNOWN_PROVIDER.into())
     );
     assert_eq!(
         api(client.check_secrets(Some("no-such")).await.map(drop)),
@@ -1068,7 +1095,9 @@ async fn each_route_s_answer_has_its_pinned_json() {
         .iter()
         .map(|p| &p["plugin_id"])
         .collect();
-    assert_eq!(ids, ["fail-plug", "fixture-gh", "leak-plug", "plain-plug"]);
+    // `leak-plug` is the leak test's alone: the daemon variable it sets
+    // names no plugin of this fixture.
+    assert_eq!(ids, ["fail-plug", "fixture-gh", "plain-plug"]);
     let gh = body["plugins"]
         .as_array()
         .unwrap()
@@ -1126,7 +1155,7 @@ async fn each_route_s_answer_has_its_pinned_json() {
         (status, serde_json::from_str::<Value>(&body).unwrap()),
         (
             StatusCode::BAD_REQUEST,
-            json!({"error": "unknown_provider", "message": "no plugin named fake-vault provides secrets"})
+            json!({"error": "unknown_provider", "message": UNKNOWN_PROVIDER})
         )
     );
     let (status, body) = fx
@@ -1191,7 +1220,7 @@ async fn recording_server(seen: Arc<Mutex<Vec<String>>>) -> std::net::SocketAddr
 //                  arg-5ecret (a pasted token, in the file until the entry
 //                  is DELETEd)
 //   daemon-5ecret  in SMITHAGENTS_SECRET_LEAK_PLUG__TOKEN, leak-plug's only
-//                  source
+//                  source (leak-plug is in this test's fixture alone)
 //   gh-5ecret      printed by bin/gh for fixture-gh after its entry is
 //                  DELETEd
 //   fail-5ecret    printed on both streams by a command pointer of fail-plug
@@ -1201,7 +1230,7 @@ async fn recording_server(seen: Arc<Mutex<Vec<String>>>) -> std::net::SocketAddr
 #[tokio::test]
 async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_database() {
     let logs = logs();
-    let fx = fixture().await;
+    let fx = fixture_with(plugins_with_leak_plug).await;
     let _var = set_var("A1_API_LEAK_VAR", "var-5ecret");
     let _daemon = set_var("SMITHAGENTS_SECRET_LEAK_PLUG__TOKEN", "daemon-5ecret");
     fx.gh("echo gh-5ecret");
