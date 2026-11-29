@@ -330,6 +330,40 @@ fn times_read_in_the_apps_zone_today_or_on_another_day() {
 }
 
 #[test]
+fn a_moment_that_has_passed_reads_with_its_date() {
+    // A queued intent's reason reads the last status the app has, also
+    // while it is not connected, so a hold's time can have passed. Earlier
+    // today reads with its date, as an earlier day does.
+    assert_eq!(at("2026-11-28T14:00:00Z", NOW), "on Nov 28 at 9:00 AM");
+    assert_eq!(moment("2026-11-28T15:04:04Z", NOW), "Nov 28 at 10:04 AM");
+    assert_eq!(moment("2026-11-28T05:00:00Z", NOW), "Nov 28 at 12:00 AM");
+    // Now itself is not past.
+    assert_eq!(moment("2026-11-28T15:04:05Z", NOW), "10:04 AM");
+
+    // A day hold read on Sunday morning: its end is the midnight that began
+    // the day, never "at 12:00 AM", which reads as tonight's.
+    let (sunday, zone) = local("2026-11-29T08:00:00-05:00");
+    assert_eq!(
+        hold_reason(&day_hold(), sunday, &zone),
+        "Waiting: today's token budget (5M) is used. A new day starts on Nov 29 at 12:00 AM."
+    );
+    // The plan's reset and the time the queue tries again the same way.
+    let (later, zone) = local("2026-11-28T13:00:00-05:00");
+    assert_eq!(
+        hold_reason(
+            &plan_hold(Some("2026-11-28T17:40:00Z"), "2026-11-28T17:40:00Z"),
+            later,
+            &zone
+        ),
+        "Waiting: the plan's usage limit is reached. It resets on Nov 28 at 12:40 PM."
+    );
+    assert_eq!(
+        hold_reason(&plan_hold(None, "2026-11-28T17:40:00Z"), later, &zone),
+        "Waiting: the plan's usage limit is reached. The queue tries again on Nov 28 at 12:40 PM."
+    );
+}
+
+#[test]
 fn a_time_across_a_clock_change_reads_its_own_hour() {
     let week_until = |until: &str| Hold::TokensWeek {
         used: 50_200_000,

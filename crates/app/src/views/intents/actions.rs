@@ -5,7 +5,8 @@
 //! - Complete: "Send", which asks the daemon to queue the intent (it starts
 //!   an agent when a slot is free).
 //! - Queued: why it has not started yet ([`queued_reason`]: a dependency, an
-//!   intent or agent that holds its plain folder, or the slot limit).
+//!   intent or agent that holds its plain folder, a limit that holds it, or
+//!   the slot limit).
 //! - Sent: "Open chat", which selects the intent's agent and opens its tab
 //!   (disabled, with the tooltip "The agent was closed", once the model no
 //!   longer has the agent), and "Mark resolved…", which asks first (in the
@@ -43,6 +44,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use chrono::Utc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
@@ -249,15 +251,20 @@ impl IntentsPane {
                 .on_click(cx.listener(move |this, _, window, cx| this.send(id, window, cx)))
                 .into_any_element()],
             IntentState::Queued => {
-                vec![
-                    Label::new(queued_reason(self.state.read(cx).model(), intent))
-                        .id(QUEUED_REASON_ID)
-                        .w_full()
-                        .min_w_0()
-                        .text_sm()
-                        .text_color(paint.muted_foreground)
-                        .into_any_element(),
-                ]
+                let state = self.state.read(cx);
+                let reason = queued_reason(
+                    state.model(),
+                    intent,
+                    state.now().with_timezone(&Utc),
+                    &*state.zone(),
+                );
+                vec![Label::new(reason)
+                    .id(QUEUED_REASON_ID)
+                    .w_full()
+                    .min_w_0()
+                    .text_sm()
+                    .text_color(paint.muted_foreground)
+                    .into_any_element()]
             }
             IntentState::Sent => {
                 let agent = intent

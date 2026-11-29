@@ -13,6 +13,7 @@ use smithagents_app::view_models::{DotStyle, DAEMON_UNREACHABLE_TEXT, NOT_CONNEC
 use smithagents_core::agent::{AgentState, Repo, SourceControl};
 use smithagents_core::ids::{IntentId, RepoId};
 use smithagents_core::intent::{Answer, Intent, IntentKind, IntentState, Item, ItemStatus, Phase};
+use smithagents_core::limits::{Hold, LimitsStatus, MachineStatus, PeriodUsage, UsageStatus};
 
 fn utc(text: &str) -> DateTime<Utc> {
     text.parse().unwrap()
@@ -595,6 +596,22 @@ fn depends(on: &Intent) -> Item {
     it
 }
 
+/// The limits' moment: Saturday 2026-11-28, on a machine five hours behind
+/// UTC.
+const NOW: &str = "2026-11-28T10:04:05-05:00";
+
+/// The instant of an RFC 3339 time, and its offset as a zone of one offset.
+fn local(text: &str) -> (DateTime<Utc>, FixedOffset) {
+    let time = DateTime::parse_from_rfc3339(text).unwrap();
+    (time.with_timezone(&Utc), *time.offset())
+}
+
+/// `queued_reason` at [`NOW`], in its offset.
+fn reason_now(model: &ShellModel, intent: &Intent) -> String {
+    let (now, zone) = local(NOW);
+    queued_reason(model, intent, now, &zone)
+}
+
 #[test]
 fn queued_reasons() {
     let a = intent("a-one", IntentState::Queued, Phase::Review);
@@ -608,23 +625,23 @@ fn queued_reasons() {
         vec![],
     );
     assert_eq!(
-        queued_reason(&model, &me),
+        reason_now(&model, &me),
         "Waiting for a-one, b-two to be resolved."
     );
 
     me.content.depends_on = vec![depends(&done)];
-    assert_eq!(queued_reason(&model, &me), "Waiting for a free agent slot.");
+    assert_eq!(reason_now(&model, &me), "Waiting for a free agent slot.");
 
     let mut pending = depends(&a);
     pending.status = ItemStatus::Pending;
     me.content.depends_on = vec![pending];
-    assert_eq!(queued_reason(&model, &me), "Waiting for a free agent slot.");
+    assert_eq!(reason_now(&model, &me), "Waiting for a free agent slot.");
 
     let mut ghost = item("dep", ItemStatus::Accepted);
     ghost.intent_ref = Some(IntentId::new());
     me.content.depends_on = vec![ghost];
     assert_eq!(
-        queued_reason(&model, &me),
+        reason_now(&model, &me),
         "Waiting for another intent to be resolved."
     );
 }
@@ -685,7 +702,7 @@ fn a_queued_intent_on_a_plain_folder_says_what_holds_the_folder() {
     let later = sent_by("Later work", 5, &later_agent);
     let reason = |intents: Vec<Intent>, agents, plain| {
         let model = model_with(intents, agents, vec![repo_of(&me, plain)]);
-        queued_reason(&model, &me)
+        reason_now(&model, &me)
     };
 
     // A sent intent whose agent is open holds the folder; of two, the one
@@ -736,8 +753,140 @@ fn a_queued_intent_on_a_plain_folder_says_what_holds_the_folder() {
         vec![repo_of(&me, true)],
     );
     assert_eq!(
-        queued_reason(&model, &waits),
+        reason_now(&model, &waits),
         "Waiting for fix-the-zoom to be resolved."
+    );
+}
+
+/// A status of the limits that holds only `holds`, read at [`NOW`].
+fn holding(holds: Vec<Hold>) -> LimitsStatus {
+    let (at, _) = local(NOW);
+    let period = PeriodUsage {
+        from: at,
+        to: at,
+        counted_tokens: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_creation_tokens: 0,
+        cache_read_tokens: 0,
+        cost_usd: None,
+        runs: 0,
+    };
+    LimitsStatus {
+        at,
+        machine: MachineStatus {
+            cpu_percent: None,
+            memory: None,
+            disks: Vec::new(),
+        },
+        usage: UsageStatus {
+            day: period.clone(),
+            week: period,
+        },
+        plan: Vec::new(),
+        holds,
+    }
+}
+
+/// `model` with `holds` loaded as its limits status.
+fn held(mut model: ShellModel, holds: Vec<Hold>) -> ShellModel {
+    model.apply(Action::LimitsLoaded(holding(holds)));
+    model
+}
+
+#[test]
+fn a_queued_intent_names_the_first_hold_that_applies_to_it() {
+    const MEMORY_TEXT: &str = "Waiting: 3.1 GB of memory is free. The limit is 4 GB.";
+    const SPACING_TEXT: &str = "Waiting: measuring the machine before the next agent starts.";
+    let me = intent("me", IntentState::Queued, Phase::Review);
+    let disk_of = |repo_id| Hold::Disk {
+        repo_id: Some(repo_id),
+        available_bytes: 8_804_682_957,
+        min_free_gb: 10,
+    };
+    let elsewhere = disk_of(RepoId::new());
+    let memory = Hold::Memory {
+        available_bytes: 3_328_599_654,
+        min_free_gb: 4,
+    };
+    let spacing = Hold::Spacing {
+        until: utc("2026-11-28T15:05:00Z"),
+    };
+    let holds = vec![elsewhere.clone(), memory.clone(), spacing.clone()];
+    let reason = |holds: Vec<Hold>| {
+        reason_now(
+            &held(model_with(vec![me.clone()], vec![], vec![]), holds),
+            &me,
+        )
+    };
+
+    // A disk hold of another repository is never this intent's reason, and
+    // `spacing` comes after every other hold, wherever the status lists it.
+    assert_eq!(reason(holds.clone()), MEMORY_TEXT);
+    assert_eq!(reason(vec![spacing.clone(), memory.clone()]), MEMORY_TEXT);
+    assert_eq!(reason(vec![elsewhere.clone()]), SLOT_TEXT);
+    assert_eq!(
+        reason(vec![disk_of(me.repo_id)]),
+        "Waiting: 8.2 GB of disk space is free where this repository is. The limit is 10 GB."
+    );
+    assert_eq!(reason(vec![spacing.clone()]), SPACING_TEXT);
+    assert_eq!(reason(vec![]), SLOT_TEXT);
+
+    // Its dependencies come first, under the same holds.
+    let a = intent("a-one", IntentState::Queued, Phase::Review);
+    let mut waits = me.clone();
+    waits.content.depends_on = vec![depends(&a)];
+    let model = held(
+        model_with(vec![a.clone(), waits.clone()], vec![], vec![]),
+        holds.clone(),
+    );
+    assert_eq!(
+        reason_now(&model, &waits),
+        "Waiting for a-one to be resolved."
+    );
+
+    // Then its folder: on a plain folder another intent holds.
+    let holder_agent = agent_of(&me, "Mercury", AgentState::Done, true);
+    let holder = sent_by("Fix the zoom", 1, &holder_agent);
+    let model = held(
+        model_with(
+            vec![holder, me.clone()],
+            vec![holder_agent],
+            vec![repo_of(&me, true)],
+        ),
+        holds.clone(),
+    );
+    assert_eq!(reason_now(&model, &me), HOLDER_TEXT);
+
+    // No status loaded: the slot.
+    assert_eq!(
+        reason_now(&model_with(vec![me.clone()], vec![], vec![]), &me),
+        SLOT_TEXT
+    );
+}
+
+#[test]
+fn a_queued_intent_keeps_the_last_reason_known_while_not_connected() {
+    let me = intent("me", IntentState::Queued, Phase::Review);
+    let day = Hold::TokensDay {
+        used: 5_100_000,
+        budget: 5_000_000,
+        until: utc("2026-11-29T05:00:00Z"),
+    };
+    let mut model = held(model_with(vec![me.clone()], vec![], vec![]), vec![day]);
+    model.apply(Action::ConnectionChanged(Connection::Reconnecting));
+
+    // The last status the model has, with its hold.
+    assert_eq!(
+        reason_now(&model, &me),
+        "Waiting: today's token budget (5M) is used. A new day starts at 12:00 AM."
+    );
+    // Read on Sunday morning, that midnight has passed: it reads with its
+    // date, never as the midnight that began the day.
+    let (sunday, zone) = local("2026-11-29T08:00:00-05:00");
+    assert_eq!(
+        queued_reason(&model, &me, sunday, &zone),
+        "Waiting: today's token budget (5M) is used. A new day starts on Nov 29 at 12:00 AM."
     );
 }
 

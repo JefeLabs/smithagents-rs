@@ -35,6 +35,7 @@ use smithagents_app::views::rail::RailEntry;
 use smithagents_core::agent::{Agent, Repo, SourceControl};
 use smithagents_core::ids::IntentId;
 use smithagents_core::intent::{Intent, IntentState, Item, ItemStatus, Phase};
+use smithagents_core::limits::LimitsStatus;
 
 /// The shell with the Intents pane on screen.
 struct Opened {
@@ -491,6 +492,34 @@ fn a_queued_intent_says_what_it_waits_for(cx: &mut TestAppContext) {
     assert_eq!(
         label_of(cx, window, QUEUED_REASON_ID).as_deref(),
         Some("Waiting for a free agent slot.")
+    );
+
+    // A limit that holds the queue, its time read at the shell's clock in
+    // its zone: the day ends at the clock's midnight, 08:00 UTC.
+    let status: LimitsStatus = serde_json::from_str(
+        r#"{"at": "2026-11-26T18:15:00Z",
+            "machine": {"cpu_percent": null, "memory": null, "disks": []},
+            "usage": {
+              "day": {"from": "2026-11-26T08:00:00Z", "to": "2026-11-27T08:00:00Z",
+                      "counted_tokens": 5100000, "input_tokens": 0, "output_tokens": 0,
+                      "cache_creation_tokens": 5100000, "cache_read_tokens": 0,
+                      "cost_usd": null, "runs": 3},
+              "week": {"from": "2026-11-23T08:00:00Z", "to": "2026-11-30T08:00:00Z",
+                       "counted_tokens": 5100000, "input_tokens": 0, "output_tokens": 0,
+                       "cache_creation_tokens": 5100000, "cache_read_tokens": 0,
+                       "cost_usd": null, "runs": 3}},
+            "plan": [],
+            "holds": [{"kind": "tokens_day", "used": 5100000, "budget": 5000000,
+                       "until": "2026-11-27T08:00:00Z"}]}"#,
+    )
+    .unwrap();
+    opened.state.update(cx, |state, cx| {
+        state.dispatch(Action::LimitsLoaded(status), cx)
+    });
+    frame(cx, window);
+    assert_eq!(
+        label_of(cx, window, QUEUED_REASON_ID).as_deref(),
+        Some("Waiting: today's token budget (5M) is used. A new day starts at 12:00 AM.")
     );
 }
 

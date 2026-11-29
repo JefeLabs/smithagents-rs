@@ -339,13 +339,13 @@ impl LocalZone for FixedOffset {
     }
 }
 
-/// `at` in `zone`: "12:40 PM" on the day `now` is on there, or at the
-/// midnight that ends it; "Nov 30 at 12:00 AM" on any other day, before or
-/// after.
+/// `at` in `zone`: "12:40 PM" when it is still to come today
+/// ([`is_later_today`]); "Nov 30 at 12:00 AM" on any other day, and for a
+/// moment that has passed, also earlier today ("Nov 28 at 9:00 AM").
 pub fn moment_text(at: DateTime<Utc>, now: DateTime<Utc>, zone: &dyn LocalZone) -> String {
     let local = zone.local(at);
     let time = local.format("%-I:%M %p");
-    if is_today(at, now, zone) {
+    if is_later_today(at, now, zone) {
         time.to_string()
     } else {
         format!("{} at {time}", local.format("%b %-d"))
@@ -354,13 +354,26 @@ pub fn moment_text(at: DateTime<Utc>, now: DateTime<Utc>, zone: &dyn LocalZone) 
 
 /// "at 12:40 PM", or "on Nov 30 at 12:00 AM", as [`moment_text`] reads `at`.
 pub fn at_text(at: DateTime<Utc>, now: DateTime<Utc>, zone: &dyn LocalZone) -> String {
-    let preposition = if is_today(at, now, zone) { "at" } else { "on" };
+    let preposition = if is_later_today(at, now, zone) {
+        "at"
+    } else {
+        "on"
+    };
     format!("{preposition} {}", moment_text(at, now, zone))
 }
 
-/// Whether `at` is on the day `now` is on in `zone`, or is the midnight that
-/// ends it.
-fn is_today(at: DateTime<Utc>, now: DateTime<Utc>, zone: &dyn LocalZone) -> bool {
+/// Whether `at` is still to come today: not before `now`, and on the day
+/// `now` is on in `zone` or exactly the midnight that ends it.
+///
+/// A moment that has passed reads with its date. A queued intent's reason
+/// reads the last status the app has, also while it is not connected, so a
+/// hold's time can be past: a day budget read on Sunday morning that ended
+/// at the midnight that began Sunday must not read "at 12:00 AM", which says
+/// tonight.
+fn is_later_today(at: DateTime<Utc>, now: DateTime<Utc>, zone: &dyn LocalZone) -> bool {
+    if at < now {
+        return false;
+    }
     let at = zone.local(at).naive_local();
     let today = zone.local(now).date_naive();
     at.date() == today

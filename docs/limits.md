@@ -1,0 +1,258 @@
+# Limits
+
+**Limits** let the queue wait while the machine is busy, while your agents have used a token budget, or while the plan you use the agent CLI under refuses requests. A **limit** is a number you set; a **hold** is a limit that is crossed right now, so queued intents wait to start. Nothing that is already running is stopped.
+
+Every limit is off until you set it. With every limit off, starting an intent does not ask the limits anything, so nothing about limits can hold or fail a start, and the queue behaves as it did before there were limits. The daemon still measures the machine, records what every run used and keeps the plan's last readings, so the numbers can be shown before you set anything.
+
+Contents: [setting a limit](#setting-a-limit), [what holds and what never waits](#what-holds-and-what-never-waits), [measuring the machine](#measuring-the-machine), [token budgets](#token-budgets), [the plan's windows](#the-plans-windows), [spacing](#spacing), [what the app shows](#what-the-app-shows), [the API](#the-api), [not built / known gaps](#not-built--known-gaps).
+
+## Setting a limit
+
+The limits are set in **Settings → Limits**, the last section of Settings, below Source repositories. Under the caption "Hold the queue while", each limit is a menu: **Off** first, then the values offered, the current one checked.
+
+| Control | Values offered | Holds queued intents while |
+| --- | --- | --- |
+| **CPU use is above** | 50%, 60%, 70%, 80%, 90%, 95% | CPU use, averaged over the last minute, is above it |
+| **Free memory is below** | 1 GB, 2 GB, 4 GB, 8 GB, 16 GB, 32 GB | the free memory last measured is below it |
+| **Free disk space is below** | 1 GB, 2 GB, 5 GB, 10 GB, 20 GB, 50 GB, 100 GB | the free space last measured is below it: at the daemon's home for every intent, at a repository's folder for that repository's intents |
+| **Tokens used today reach** | 1M, 2M, 5M, 10M, 20M, 50M, 100M, 200M, 500M, 1B, 2B, 5B | today's counted tokens have reached it |
+| **Tokens used this week reach** | the same | this week's counted tokens have reached it |
+| **The plan's limit is reached** | On | the plan's newest reading refuses requests |
+
+A GB is 2^30 bytes, for memory and for disk. A value set through the API that the menu does not offer is shown as it is, with no entry checked, and stays until you pick another.
+
+- **A choice is the daemon's to take.** It sends the whole agent defaults record (the limits and **Agents working at once** of Agent defaults are one record) with that one value changed. Nothing changes on screen until the daemon answers. One change is in flight at a time across both sections: until the answer comes, every limit and **Agents working at once** are disabled, and the one sent shows that it is loading. A refusal, or no answer in time, shows under the control that sent it.
+- **Before the daemon's record is loaded**, every limit reads **Unavailable** and is disabled, and the help line says "Not connected to the daemon".
+- **A change takes effect at once.** The daemon works out the holds again and runs the queue, so a limit you turn off starts what it held without waiting for the next sample.
+- **A limit is not checked against the machine.** A memory floor above the machine's memory is accepted and holds the queue until you change it; the sentence on a queued intent shows both numbers.
+
+The two help lines under the controls:
+
+- "Limits hold queued intents only. A turn that is running is never stopped, and agents you start yourself never wait. CPU use is averaged over the last minute. With a machine limit or the plan limit on, queued intents start at least a minute apart."
+- "Counts input, output and cache-write tokens of every turn and polish run. Cache reads are not counted. A day starts at midnight and a week on Monday, by the clock of the machine the daemon runs on."
+
+## What holds and what never waits
+
+The daemon asks the limits in both places that decide a start: when the queue looks for an intent to start, and when you press **Send**. A Send while a limit holds queues the intent, as when every slot is taken; it is not an error.
+
+| Hold | On when | Holds | Ends |
+| --- | --- | --- | --- |
+| `plan` | **The plan's limit is reached** is On | every queued intent, while the newest reading is `rejected` | at its reset time, or with a newer reading that is not `rejected` ([the plan's windows](#the-plans-windows)) |
+| `tokens_week` | a weekly budget is set | every queued intent, while the week's counted tokens have reached it | when the week ends |
+| `tokens_day` | a daily budget is set | every queued intent, while the day's counted tokens have reached it | when the day ends |
+| `disk` (the home) | a disk floor is set | every queued intent, while the home's disk has less free space than the floor | when space is freed |
+| `memory` | a memory floor is set | every queued intent, while free memory is below it | when it is not |
+| `cpu` | a CPU limit is set | every queued intent, while the last minute's mean is above it | when it is not |
+| `spacing` | a CPU, memory or disk limit, or the plan's, is on | every queued intent, for a minute after an intent's agent starts ([spacing](#spacing)) | after 60 seconds |
+| `disk` (a repository) | a disk floor is set | that repository's queued intents, while its folder's disk has less free space than the floor | when space is freed |
+
+A repository held by its disk waits as a busy plain folder does: its intents take no slot, and another repository's intent can start.
+
+**Never held:** a turn that is running (it is never stopped, paused or slowed), a chat message, an agent you start yourself, and a polish pass. Only an intent's own start waits. Turns that are running finish, so a day or a week can end above its budget.
+
+**A hold ends by itself.** While a limit keeps intents waiting, the daemon runs the queue again after every sample of the machine, every 5 seconds, so an intent starts within about 5 seconds of its hold ending, whatever ended it (a new day, the plan's reset time, the machine calming down). This happens with the app closed too: a local daemon does not stop as idle while intents wait only for a limit, for as long as they wait.
+
+## Measuring the machine
+
+The daemon samples CPU use and free memory every 5 seconds, and the free space of its disks every 30 seconds, whether or not a limit is set.
+
+- **CPU use.** Each sample is the use of all cores together over the 5 seconds before it, from 0 to 100% (100% means every core is busy). The limit is judged on the mean of the samples of the last 60 seconds, and holds while that mean is above it. It is CPU use, not the system's load average.
+- **Free memory** is the memory that can be given to a new program now, without swapping: on macOS, free, inactive and purgeable memory less the compressed pages; on Linux, the kernel's `MemAvailable`. It is about what a free-memory tool reports, and lower than Activity Monitor's "Memory Pressure" suggests: macOS keeps memory in use for caches, so a healthy machine can show little free. Look at the figure in Settings before choosing a floor: one chosen without looking can hold the queue for good. The limit is judged on the latest sample.
+- **Free disk space** is what the file system says the daemon's user can still write, as `df` shows it. Finder shows more, because it counts space macOS could purge. Two kinds of folder are read: the daemon's home (`<home>` is `~/.smithagents`, or `SMITHAGENTS_HOME` when set), where the worktrees and the database are, and the folder of every repository of the Workspace (such as `/path/to/repo`). The limit is judged on the latest reading.
+
+**A reading that cannot be taken is not available, and its limit holds nothing.** That is: the system gives no figure, a repository's folder is gone, a disk does not answer within 2 seconds (it is not read again until that read ends), and every reading before the daemon's first sample. The Now block then says "CPU use cannot be read on this machine, so its limit is not applied." (and the same with "Memory", and with "Disk space" when no disk has a reading), and the status bar leaves the number out. The daemon logs once when a reading goes and once when it comes back. The other way, holding until a reading comes, would stop all queued work on a machine where it never comes.
+
+## Token budgets
+
+- **What counts.** Input, output and cache-write tokens. Cache reads are recorded, and the API shows them, but a budget does not count them: they are the same context read again at every step of a turn and would be most of the sum, so a budget that counted them would mostly count how many steps the agents took.
+- **Whose runs count.** Every run the daemon makes: every turn of every agent (an intent's agent, or one you chat with) and every polish pass. They spend the same tokens; only queued intents are held.
+- **When a run counts.** In the period in which it reported its usage, so a turn that runs across midnight counts wholly in the new day. A turn that ends in an error still counts the usage its result reports, since those tokens were spent. A turn that ends with no result (its process died) reports nothing and is not counted. A polish pass that fails, because the agent CLI reported an error or gave no answer the daemon could read, is not counted; one whose answer the daemon then refuses is.
+- **Days and weeks.** A day runs from midnight to midnight, and a week starts on Monday at midnight, by the clock and time zone of the machine the daemon runs on. Where a clock change leaves no midnight, the day starts at the first time that exists. Nothing is kept per period: the sums are taken from the stored runs at every check, so a change of the clock or the time zone needs no repair.
+- **The hold** lasts from the moment the period's counted tokens reach the budget until the period ends.
+
+The cost shown beside the tokens reads "est.": it is the agent CLI's own figure at list prices, which a subscription does not bill. It is left out when no run of the period reported one.
+
+## The plan's windows
+
+The agent CLI can write a line into a turn's output that names one of the plan's windows (five hours, seven days, and so on), the share of it that is used, when it resets, and whether requests are allowed (`allowed`, `allowed_warning`, `rejected`). The daemon keeps the newest reading of each window, in its database.
+
+- **Known only as of the last turn.** Nothing reads the plan without running a turn, so the reset time and the share used are what the last turn reported, each shown with when it was read. Before any turn has reported, the app says "Plan usage: not known yet. The agent reports it with each turn." A polish pass reports no window.
+- **The share used, not what is left.** The CLI gives a share of the window, not a number of tokens left.
+- **Old readings.** A reading is no longer shown once its reset time has passed, or 8 days after it was read when it has no reset time (or one that is not believed, below).
+
+**The plan hold**, with **The plan's limit is reached** On, follows the newest reading of all windows, since its status is the plan's answer to the latest request:
+
+- It holds while that reading is `rejected`, until its reset time. A reset time that is missing, not after the reading, or more than 8 days after it is not believed: the queue then tries again 30 minutes after the reading.
+- A newer reading that is not `rejected` ends it at once. `allowed_warning` holds nothing; it is shown.
+- The readings are in the database, so a restart of the daemon does not forget that the plan refuses requests.
+- When the hold ends at its reset time, the next intent starts. If the plan still refuses, that agent's first request fails, its reading is `rejected`, and the queue holds again: one start is the cost of finding out, since nothing else can ask.
+- **A wrong hold.** While the queue is held no intent starts, so a newer reading comes only from a turn that is already running or one you start: the way out of a hold you think is wrong is to message an agent, or to turn the setting off.
+
+## Spacing
+
+A start changes the machine after the decision that allowed it. So while a CPU, memory or disk limit, or the plan's limit, is on, the daemon starts at most one queued intent a minute: after it starts an intent's agent, the next waits 60 seconds ("Waiting: measuring the machine before the next agent starts."). That is one CPU minute, two readings of the disks, and time for the new agent's first request to bring back a reading of the plan. Each time, the oldest intent that is ready is the one that starts.
+
+- With a CPU limit on, nothing starts in the daemon's first 60 seconds either, until it has a minute of CPU samples.
+- A token budget alone spaces nothing: usage is known only when a turn ends, which no spacing waits for. With every limit off, nothing is spaced.
+- The daemon forgets when it last started an intent when it restarts.
+
+## What the app shows
+
+**The Now block**, at the end of Settings → Limits, while the app is connected and once the daemon's status is loaded:
+
+- `CPU 42% over the last minute`
+- `Memory 6.1 GB free of 16 GB`
+- `Disk 120 GB free`: the least free of the home and the repositories that have a reading
+- `Today: 3.2M tokens, est. $41.20, 57 runs`, with a budget `Today: 3.2M of 5M tokens, est. $41.20, 57 runs`; `This week: …` the same
+- One line per window: `5-hour window: 82% used, resets at 12:40 PM, read 12m ago`, or for a `rejected` one `5-hour window: limit reached, resets at 12:40 PM, read 12m ago` (a share or a reset time that is not known is left out; a reading less than a minute old says "read just now"). The windows are "5-hour window", "7-day window", "7-day Opus window", "7-day Sonnet window", "Extra usage", and "Plan" for one the daemon could not name; any other name as written, with spaces for `_`.
+
+**The status bar's left zone**, while connected: `CPU 42% · Memory 6.1 GB free · Disk 120 GB free`, a number that is not available left out. While an intent is Queued and a hold on every intent other than `spacing` exists, it shows the first such hold instead, in the warning colour: "Queue held: the plan's limit is reached until 12:40 PM", "Queue held: this week's token budget is used", "Queue held: today's token budget is used", "Queue held: 8.2 GB of disk space is free", "Queue held: 3.1 GB of memory is free", or "Queue held: CPU use is at 91%". `spacing` alone, or a repository's disk alone, never shows there. A long text is cut with an ellipsis and never moves the message in the middle of the bar.
+
+**A queued intent** says why it waits, on the first of these that applies: its dependencies ("Waiting for a-one to be resolved."); then, on a plain folder, what holds the folder; then the first hold that applies to it, any hold on every intent or a disk hold of its own repository, with `spacing` after every other; and with none of these, "Waiting for a free agent slot."
+
+| Hold | Sentence |
+| --- | --- |
+| `plan` | "Waiting: the plan's usage limit is reached. It resets at 12:40 PM." |
+| `plan`, no reset time believed | "Waiting: the plan's usage limit is reached. The queue tries again at 12:40 PM." |
+| `tokens_week` | "Waiting: this week's token budget (50M) is used. A new week starts on Nov 30 at 12:00 AM." |
+| `tokens_day` | "Waiting: today's token budget (5M) is used. A new day starts at 12:00 AM." |
+| `disk`, the home | "Waiting: 8.2 GB of disk space is free where SmithAgents keeps its data. The limit is 10 GB." |
+| `disk`, its repository | "Waiting: 8.2 GB of disk space is free where this repository is. The limit is 10 GB." |
+| `memory` | "Waiting: 3.1 GB of memory is free. The limit is 4 GB." |
+| `cpu` | "Waiting: CPU use is at 91%. The limit is 85%." |
+| `spacing` | "Waiting: measuring the machine before the next agent starts." |
+
+**Times** are in the app's own time zone, each with the offset the zone has at that moment, so a time after a clock change reads its own hour. A time still to come today reads "at 12:40 PM" (the midnight that ends today too: "at 12:00 AM"); one on another day, or one that has already passed, reads with its date: "on Nov 30 at 12:00 AM", "on Nov 28 at 9:00 AM".
+
+**Numbers.** Memory and disk are in GB of 2^30 bytes, with one decimal under 10 GB ("6.1 GB") and whole from 10 GB up ("120 GB"); tokens with one decimal of K, M or B ("3.2M", "5B"); CPU and the plan's share in whole percent; a cost with two decimals. Beside a limit, a reading is never shown on the other side of it, so a reading that holds never reads as its limit: free memory and disk space are rounded down ("3.9 GB", never "4 GB", under a 4 GB floor), tokens used are rounded down ("4.9M of 5M" while the budget is not reached), and CPU use is kept on its side of the limit ("86%" for 85.3% over an 85% limit; away from it, the nearest percent, "91%"). The Now block, the status bar and the sentences above all read the same way.
+
+**How fresh.** The app reads the daemon's status when it connects and then every 15 seconds, and follows the daemon's `limits_updated` events for everything else (the holds, the usage, the plan's readings). So the machine's numbers in the status bar and the Now block can be up to 15 seconds older than what the daemon last measured, while a hold that starts or ends reaches the app with its event.
+
+**While the app is not connected**, the Now block and the status bar's left zone are not drawn. A queued intent still says why it waits, from the last status the app has: the last reason known, which can be out of date. A hold may have ended since, and a time it names may have passed, which then reads with its date ("A new day starts on Nov 29 at 12:00 AM.").
+
+## The API
+
+All routes are on the daemon's loopback port, with the header `Authorization: Bearer <daemon token>`. Errors are JSON: `{"error": "<code>", "message": "<text>"}`.
+
+| Route | What it does |
+| --- | --- |
+| `GET /v1/settings/agent-defaults` | The agent defaults record, limits included. |
+| `PUT /v1/settings/agent-defaults` | Replaces the whole record; answers with what was stored. |
+| `GET /v1/limits` | What the daemon knows now: the machine, the usage, the plan's readings and the holds. |
+
+**The record.** The limits are the `limits` object of the agent defaults:
+
+```json
+{"queue_limit": 3,
+ "limits": {"cpu_max_percent": 85, "memory_min_free_gb": 4,
+            "disk_min_free_gb": 10, "tokens_per_day": 5000000,
+            "tokens_per_week": null, "hold_on_plan_limit": true}}
+```
+
+| Field | Accepted | Off |
+| --- | --- | --- |
+| `cpu_max_percent` | 10 to 99 | `null` or `0` |
+| `memory_min_free_gb` | 1 to 1024 | `null` or `0` |
+| `disk_min_free_gb` | 1 to 100000 | `null` or `0` |
+| `tokens_per_day`, `tokens_per_week` | 1000 to 1000000000000 | `null` or `0` |
+| `hold_on_plan_limit` | `true`, `false` | `false` |
+
+- `queue_limit` is **Agents working at once**: 1 to 64, or `null` or `0` for no limit.
+- A `0` is stored as `null`. A value outside its range answers 400 `invalid` and stores nothing, with a message that names the first such field and its range: "cpu_max_percent must be 10 to 99 (0 or null turns it off)".
+- The `PUT` replaces the whole record: a body without `limits` turns every limit off, and a field missing from `limits` is off. Send the record you read with the one value changed, as the app does. A record stored before there were limits reads as every limit off.
+
+**The status** of `GET /v1/limits`, here from a machine five hours behind UTC, on a Saturday:
+
+```json
+{
+  "at": "2026-11-28T15:04:05Z",
+  "machine": {
+    "cpu_percent": 91.3,
+    "memory": {"available_bytes": 6549825126, "total_bytes": 17179869184},
+    "disks": [
+      {"repo_id": null, "available_bytes": 128849018880,
+       "total_bytes": 494384795648},
+      {"repo_id": "2b7e9c41-5d3a-4f68-8a1c-7e4b0d9f2c35",
+       "available_bytes": 85899345920, "total_bytes": 1000204886016}
+    ]
+  },
+  "usage": {
+    "day": {"from": "2026-11-28T05:00:00Z", "to": "2026-11-29T05:00:00Z",
+            "counted_tokens": 3200000, "input_tokens": 41000,
+            "output_tokens": 310000, "cache_creation_tokens": 2849000,
+            "cache_read_tokens": 61200000, "cost_usd": 41.2, "runs": 57},
+    "week": {"from": "2026-11-23T05:00:00Z", "to": "2026-11-30T05:00:00Z",
+             "counted_tokens": 18900000, "input_tokens": 230000,
+             "output_tokens": 1870000, "cache_creation_tokens": 16800000,
+             "cache_read_tokens": 402000000, "cost_usd": 212.0, "runs": 301}
+  },
+  "plan": [
+    {"window": "five_hour", "status": "allowed_warning", "utilization": 0.82,
+     "resets_at": "2026-11-28T17:40:00Z", "seen_at": "2026-11-28T14:52:00Z"}
+  ],
+  "holds": [
+    {"kind": "cpu", "percent": 91.3, "max_percent": 85}
+  ]
+}
+```
+
+- `cpu_percent` is the mean of the last minute. It, `memory`, a disk's numbers, and a window's `utilization` and `resets_at` are `null` when not known, as is a period's `cost_usd` when no run reported one. `disks` lists the home first (`repo_id: null`), then every repository; a disk that cannot be read has `null` numbers. `plan` is empty until a turn has reported, and is sorted by window name.
+- `holds` lists what holds the queue now, in this order: `plan`, `tokens_week`, `tokens_day`, the home's `disk`, `memory`, `cpu`, `spacing`, then the repositories' `disk` holds. The other kinds:
+
+```json
+{"kind": "plan", "window": "five_hour", "resets_at": "2026-11-28T17:40:00Z",
+ "until": "2026-11-28T17:40:00Z"}
+{"kind": "tokens_week", "used": 50200000, "budget": 50000000,
+ "until": "2026-11-30T05:00:00Z"}
+{"kind": "tokens_day", "used": 5100000, "budget": 5000000,
+ "until": "2026-11-29T05:00:00Z"}
+{"kind": "disk", "repo_id": null, "available_bytes": 8804682957,
+ "min_free_gb": 10}
+{"kind": "memory", "available_bytes": 3328599654, "min_free_gb": 4}
+{"kind": "spacing", "until": "2026-11-28T15:05:00Z"}
+```
+
+  A `plan` hold whose reset time was not believed has `resets_at: null`, and `until` is when the queue tries again.
+- The route fails only as every route can: 401 `unauthorized` without the token, 500 `store_error`.
+
+**The event.** `limits_updated` on `/v1/events` carries the same object. The daemon publishes it when the holds change (which limits hold, whatever the numbers inside them), when the plan's readings shown or the usage change, and at once after a change of the limits or an intent's start. A status that differs only in the machine's numbers is not published, nor is the first one after the daemon starts: the numbers move at every sample. A client that shows them reads the route, as the app does every 15 seconds.
+
+With every limit off, nothing about limits can fail a start. With a limit on, each decision to start reads the usage and the plan's readings from the daemon's database; if that read fails, nothing starts: the queue's pass logs the failure and is run again after the next sample, and a Send answers 500 `store_error`.
+
+To look at it by hand (the daemon writes its port and token to `<home>/run/daemon.json`):
+
+```sh
+home=${SMITHAGENTS_HOME:-$HOME/.smithagents}
+port=$(jq -r .port "$home/run/daemon.json")
+token=$(jq -r .token "$home/run/daemon.json")
+
+curl -s -H "Authorization: Bearer $token" "http://127.0.0.1:$port/v1/limits" | jq .holds
+curl -s -H "Authorization: Bearer $token" "http://127.0.0.1:$port/v1/settings/agent-defaults" | jq .
+```
+
+Treat the token like a password: it grants full control of the local daemon.
+
+## Not built / known gaps
+
+- **No stopping a running turn.** A limit never stops, pauses or slows a turn; it only decides whether a queued intent starts.
+- **No promise that the machine never runs out.** A limit decides a start from what was measured before it; what the agent then uses is not predicted, and nothing is reserved per agent.
+- **No ceiling on the plan's windows** ("hold at 80% used") **and no budget in dollars.** The data for both is recorded.
+- **No history on screen**: no charts, no usage per agent or per intent, no export. The stored runs carry their agent and intent, for a later view. Old runs are never removed.
+- **No limits per repository, per provider or per model**, and no usage per model.
+- **No setting for the time zone or the first day of the week.** The periods follow the daemon machine's clock.
+- **No notification** when a hold starts or ends.
+- **No GPU, network, battery, swap or load average.**
+- **No container or Windows measurements.** The limits were built for a daemon on macOS. A daemon inside a Linux container reads what the system reports there, not the container's own memory and CPU limits, and Windows is not covered.
+- **A turn's usage is taken as its own.** Whether the agent CLI reports a resumed session's running total instead has not been checked against a real CLI.
+- **The plan's line is not documented.** The spelling of its keys is not documented, so the daemon reads both `rateLimitType` and `rate_limit_type`, `resetsAt` and `resets_at`. A line it cannot read is skipped; if no line ever reads, the app keeps saying the plan's usage is not known yet, and the plan hold holds nothing.
+- **A hold that never ends** (a full disk, a memory floor above the machine's memory) keeps a local daemon running for as long as intents wait for it, and every one of them says why. Change the limit to let them go.
+- **Several daemons on one machine** each measure the same machine, space their own starts and keep their own budget.
+
+## Manual check before release (for testers)
+
+No automated test reads the real machine to decide anything, or runs a real agent CLI: the tests use a scripted machine, a fixed clock and a fake CLI. After a build, with `SMITHAGENTS_HOME` set to a scratch directory (`/path/to/scratch`), check:
+
+1. The Now block's CPU, memory and disk figures are close to what Activity Monitor and `df -h` show for the home and a repository's folder.
+2. After one real turn, the plan's windows show, with a reset time and a share that match what the agent CLI reports; if none shows, record the turn's rate-limit line (without its content) so its spelling can be read.
+3. Two turns in one resumed session add up as two turns' usage, not as the session's running total.
+4. A memory floor just above the free figure holds a queued intent, the intent and the status bar say so, and it starts within seconds of the floor being turned off.
