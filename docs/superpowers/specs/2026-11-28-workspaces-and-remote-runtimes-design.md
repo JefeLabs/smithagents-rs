@@ -267,8 +267,8 @@ A page that covers the window below the title bar. While it is up, the open
 Workspace stays connected underneath and its chat pages are hidden. Escape,
 or "Back to build box", returns to it. [decided: a page in the main window]
 
-Heading "Workspaces", and under it: "A Workspace is one runtime with its
-repositories, agents, queue and routines."
+Heading "Workspaces", and under it: "A Workspace groups repositories,
+agents, a queue and routines with the runtime they run on."
 
 **The list.** One row per Workspace: the name, the runtime line of the card,
 and "Open" (the open one says "Back to it"). A row's menu has "Edit…" and

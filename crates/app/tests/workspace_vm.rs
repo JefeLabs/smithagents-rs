@@ -115,7 +115,7 @@ fn the_page_says_what_a_workspace_is() {
     assert_eq!(PAGE_TITLE, "Workspaces");
     assert_eq!(
         PAGE_INTRO,
-        "A Workspace is one runtime with its repositories, agents, queue and routines."
+        "A Workspace groups repositories, agents, a queue and routines with the runtime they run on."
     );
     assert_eq!(
         (OPEN_LABEL, BACK_TO_IT_LABEL, NEWER_KIND_TEXT),

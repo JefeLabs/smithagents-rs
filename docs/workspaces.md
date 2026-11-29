@@ -14,7 +14,7 @@ A click on the card opens its menu: every Workspace this version opens, by name,
 
 **The start page** shows with **Workspaces…** in the card's menu, **SmithAgents → Workspaces…** in the menu bar, or ⇧⌘O. It covers the window below the title bar. The open Workspace stays connected underneath, and its chat pages are hidden until the page closes. **Back to \<name\>**, at its top, or Escape returns to it.
 
-Under the heading "Workspaces" and the sentence "A Workspace is one runtime with its repositories, agents, queue and routines.", the page has **New Workspace** and one row per Workspace: its name, where it runs, **Open** (on the open Workspace, **Back to it**, which only closes the page) and a menu.
+Under the heading "Workspaces" and the sentence "A Workspace groups repositories, agents, a queue and routines with the runtime they run on.", the page has **New Workspace** and one row per Workspace: its name, where it runs, **Open** (on the open Workspace, **Back to it**, which only closes the page) and a menu.
 
 | Row | Its menu |
 | --- | --- |
@@ -45,7 +45,7 @@ A new Workspace's daemon starts on an empty home. Nothing is copied from another
 
 ## Limits
 
-Each Workspace has its own daemon, and the limits are that daemon's ([Limits](limits.md)): it keeps them, its token counts, the plan's readings and **Agents working at once**. A new Workspace starts with every limit off. A Workspace that runs on a machine or container of its own therefore has limits of its own. Several Workspaces on this computer share one machine and each keeps its own limits and counts: the CPU, memory and disk readings are the same machine's in each, but a limit set in one Workspace is not applied by another, and nothing is added up across them. To hold the whole computer to one set of limits, set the same limits in each Workspace.
+Each Workspace has its own daemon, and the limits are that daemon's ([Limits](limits.md)): it keeps them, its token counts, the plan's readings and **Agents working at once**. A new Workspace starts with every limit off. Two Workspaces can work at once, each within its own limits; nothing is shared or added up across them. Workspaces on this computer read the same machine, so the same CPU, memory or disk limit set in each holds each of their queues while the computer is busy. A token budget or **Agents working at once** counts one Workspace only: three Workspaces with a budget of 5M tokens a day can use 15M between them.
 
 ## Switching and quitting
 
@@ -122,7 +122,7 @@ A daemon home holds the daemon's database (`smithagents.db`), its agents' worktr
 
 ## When the list cannot be read
 
-**A file the app reads and cannot understand is set aside.** That is a file that is not JSON or not an object; one whose `version` is not 1; one with no `workspaces` list; an entry with no id, or an id that is neither `local` nor a UUID in lower case, or the id of an earlier entry; an entry with no `runtime.kind`; `local` of another kind; an entry of kind `local` without a name; or a `last_opened` that is neither an id nor `null`. The app renames the file to `app-workspaces.json.unreadable`, beside it, starts with Local alone, and says "The list of Workspaces could not be read. It was set aside as app-workspaces.json.unreadable." in the status bar and, for as long as it runs, on the start page. Nothing else is touched: every Workspace's folder, daemon and data is still there. At the next launch nothing more is said, since there is no unreadable file any more.
+**A file the app reads and cannot understand is set aside.** That is a file that is not JSON or not an object; one whose `version` is not 1; one with no `workspaces` list; an entry with no id, or an id that is neither `local` nor a UUID in lower case, or the id of an earlier entry; an entry that is not an object; an entry with no `runtime.kind`; `local` of another kind; an entry without a name in text (one of a newer kind too), or an entry of kind `local` whose name is blank; or a `last_opened` that is neither an id nor `null`. The app renames the file to `app-workspaces.json.unreadable`, beside it, starts with Local alone, and says "The list of Workspaces could not be read. It was set aside as app-workspaces.json.unreadable." in the status bar and, for as long as it runs, on the start page. Nothing else is touched: every Workspace's folder, daemon and data is still there. At the next launch nothing more is said, since there is no unreadable file any more.
 
 To recover, quit SmithAgents and repair `app-workspaces.json.unreadable`: run from a terminal, the app's log says why it could not be read, naming the entry by its place in the list and its id. Then rename it back to `app-workspaces.json`, or, if the app has written a new list since (it does at the first switch or create), copy the entries you want into that one. A Workspace left out can be brought back as [above](#removing-a-workspace).
 

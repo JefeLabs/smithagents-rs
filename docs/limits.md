@@ -33,7 +33,7 @@ The two help lines under the controls:
 
 ## With several Workspaces
 
-Each Workspace has its own daemon ([Workspaces](workspaces.md)), and the limits are that daemon's: it keeps them, its token counts, the plan's readings and **Agents working at once**. A new Workspace starts with every limit off. A Workspace that runs on a machine or container of its own therefore has limits of its own. Several Workspaces on this computer share one machine and each keeps its own limits and counts: the CPU, memory and disk readings are the same machine's in each, but a limit set in one Workspace is not applied by another, and nothing is added up across them. To hold the whole computer to one set of limits, set the same limits in each Workspace.
+Each Workspace has its own daemon ([Workspaces](workspaces.md)), and the limits are that daemon's: it keeps them, its token counts, the plan's readings and **Agents working at once**. A new Workspace starts with every limit off. Two Workspaces can work at once, each within its own limits; nothing is shared or added up across them. Workspaces on this computer read the same machine, so the same CPU, memory or disk limit set in each holds each of their queues while the computer is busy. A token budget or **Agents working at once** counts one Workspace only: three Workspaces with a budget of 5M tokens a day can use 15M between them.
 
 ## What holds and what never waits
 
@@ -251,7 +251,6 @@ Treat the token like a password: it grants full control of the local daemon.
 - **A turn's usage is taken as its own.** Whether the agent CLI reports a resumed session's running total instead has not been checked against a real CLI.
 - **The plan's line is not documented.** The spelling of its keys is not documented, so the daemon reads both `rateLimitType` and `rate_limit_type`, `resetsAt` and `resets_at`. A line it cannot read is skipped; if no line ever reads, the app keeps saying the plan's usage is not known yet, and the plan hold holds nothing.
 - **A hold that never ends** (a full disk, a memory floor above the machine's memory) keeps a local daemon running for as long as intents wait for it, and every one of them says why. Change the limit to let them go.
-- **Several daemons on one machine** each measure the same machine, space their own starts and keep their own budget.
 
 ## Manual check before release (for testers)
 

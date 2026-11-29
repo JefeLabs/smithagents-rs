@@ -54,7 +54,7 @@
 | Where | Text |
 |---|---|
 | Banner, connecting / reconnecting | `Connecting to <name>…`, `Reconnecting to <name>…` (the link's error on a second line, as today) |
-| Page heading and sentence | `Workspaces`; `A Workspace is one runtime with its repositories, agents, queue and routines.` |
+| Page heading and sentence | `Workspaces`; `A Workspace groups repositories, agents, a queue and routines with the runtime they run on.` |
 | Row | the name; `This computer`; `Open`, or `Back to it` on the open Workspace; `Needs a newer SmithAgents` |
 | Page's way back | `Back to <name>` (and Escape) |
 | Row menu | `Edit…`, `Remove…`; on the open Workspace both disabled under `Open another Workspace first.` |
@@ -777,7 +777,7 @@ Tests: pure (`tests/workspace_vm.rs`, `tests/engine.rs`) and headless (`tests/ap
   ```rust
   // workspace_vm.rs (pure)
   pub const PAGE_TITLE: &str = "Workspaces";
-  pub const PAGE_INTRO: &str = "A Workspace is one runtime with its repositories, agents, queue and routines.";
+  pub const PAGE_INTRO: &str = "A Workspace groups repositories, agents, a queue and routines with the runtime they run on.";
   pub const OPEN_LABEL: &str = "Open";
   pub const BACK_TO_IT_LABEL: &str = "Back to it";
   pub const THIS_COMPUTER: &str = "This computer";
@@ -1094,8 +1094,11 @@ Tests: pure (`tests/workspace_vm.rs`) and headless (`tests/app_root.rs`).
   impl WorkspacesPage {
       /// Now takes the app home, for the folder the confirmation names (AppRoot passes it).
       pub fn new(app_home: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self;
-      /// The edit form: title "Edit <name>", the name filled in, "Save" and "Cancel".
-      pub fn open_edit(&mut self, id: &WorkspaceId, name: &str, window: &mut Window, cx: &mut Context<Self>);
+      /// The edit form: title "Edit <title_name>" (the name as its row shows it), the field
+      /// filled in with `value` (the shown name, empty when only the id shows: Decision 17),
+      /// "Save" and "Cancel". The Edit form of `id` already open stays (Decision 16).
+      pub fn open_edit(&mut self, id: &WorkspaceId, title_name: &str, value: &str,
+                       window: &mut Window, cx: &mut Context<Self>);
   }
 
   // app_root.rs: both refuse the open Workspace; remove also refuses local. Neither touches

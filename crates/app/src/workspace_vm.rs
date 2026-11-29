@@ -17,7 +17,7 @@ use crate::workspaces::{Entry, Runtime, Workspace, WorkspaceId, WorkspaceList, M
 pub const PAGE_TITLE: &str = "Workspaces";
 /// The sentence under the heading.
 pub const PAGE_INTRO: &str =
-    "A Workspace is one runtime with its repositories, agents, queue and routines.";
+    "A Workspace groups repositories, agents, a queue and routines with the runtime they run on.";
 /// A row's button, on every Workspace this version opens but the open one.
 pub const OPEN_LABEL: &str = "Open";
 /// The open Workspace's button: it closes the page and changes nothing else.
