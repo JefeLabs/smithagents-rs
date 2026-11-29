@@ -12,10 +12,11 @@ use common::tools::github_status;
 use serde_json::{json, Map, Value};
 use smithagents_app::filters_vm::{
     chip_text, chips, condition_json, condition_of, differs_from_preset, editor_for, newer_text,
-    older_text, preset_of, typed_contains, typed_range, value_choices, with_condition, Condition,
-    Editor, Typed, BOUNDS_CROSSED_TEXT, BOUND_TOO_LONG_TEXT, COMMA_TEXT, CONTAINS_TOO_LONG_TEXT,
-    MAX_BOUND_CHARS, MAX_CHOSEN, MAX_CONTAINS_CHARS, MAX_MENU_VALUES, NOT_A_NUMBER_TEXT, SPANS,
-    UNREADABLE_TEXT,
+    older_text, preset_of, refused_change, typed_contains, typed_range, value_choices,
+    with_condition, Condition, Editor, Typed, BOUNDS_CROSSED_TEXT, BOUND_TOO_LONG_TEXT,
+    CHOSEN_FULL_TEXT, COMMA_TEXT, CONTAINS_TOO_LONG_TEXT, FILTER_TOO_LONG_TEXT, MAX_BOUND_CHARS,
+    MAX_CHOSEN, MAX_CONDITIONS, MAX_CONTAINS_CHARS, MAX_FILTER_BYTES, MAX_MENU_VALUES,
+    MAX_VALUE_CHARS, NOT_A_NUMBER_TEXT, SPANS, TOO_MANY_CONDITIONS_TEXT, UNREADABLE_TEXT,
 };
 use smithagents_core::plugin::{EnumValueInfo, FieldInfo, ViewInfo};
 
@@ -750,6 +751,10 @@ fn a_typed_bound_is_a_plain_decimal_number() {
         typed_range(&format!("{digits}9"), ""),
         Typed::Refused(BOUND_TOO_LONG_TEXT)
     );
+    assert_eq!(
+        BOUNDS_CROSSED_TEXT,
+        "The first number must not be more than the second."
+    );
     // Each sentence is a sentence.
     for why in [
         COMMA_TEXT,
@@ -757,10 +762,61 @@ fn a_typed_bound_is_a_plain_decimal_number() {
         BOUNDS_CROSSED_TEXT,
         BOUND_TOO_LONG_TEXT,
         CONTAINS_TOO_LONG_TEXT,
+        TOO_MANY_CONDITIONS_TEXT,
+        FILTER_TOO_LONG_TEXT,
+        CHOSEN_FULL_TEXT,
     ] {
         assert!(
             why.ends_with('.') && why.starts_with(char::is_uppercase),
             "{why}"
         );
     }
+}
+
+#[test]
+fn a_change_the_daemon_would_refuse_is_not_made() {
+    assert_eq!((MAX_CONDITIONS, MAX_FILTER_BYTES), (8, 4096));
+    assert_eq!(MAX_VALUE_CHARS, 128);
+    assert_eq!(
+        TOO_MANY_CONDITIONS_TEXT,
+        "A filter holds at most 8 conditions. Clear one to add another."
+    );
+    assert_eq!(
+        FILTER_TOO_LONG_TEXT,
+        "This filter is too long. Clear a condition to add another."
+    );
+    assert_eq!(
+        CHOSEN_FULL_TEXT,
+        "At most 50 values can be chosen. Clear one to choose another."
+    );
+    let eight: Map<String, Value> = (0..MAX_CONDITIONS)
+        .map(|n| (format!("f{n}"), json!(true)))
+        .collect();
+    // A ninth is refused; a change of one of the eight, or a clear, is not.
+    let ninth = with_condition(&eight, "f8", Some(Condition::Bool(true)));
+    assert_eq!(
+        refused_change(&eight, &ninth),
+        Some(TOO_MANY_CONDITIONS_TEXT)
+    );
+    let changed = with_condition(&eight, "f0", Some(Condition::Bool(false)));
+    assert_eq!(refused_change(&eight, &changed), None);
+    let cleared = with_condition(&eight, "f0", None);
+    assert_eq!(refused_change(&eight, &cleared), None);
+
+    // Past 4,096 bytes of compact JSON: refused when it grows, never when it
+    // shrinks.
+    let values = |n: usize| -> Vec<String> { (0..n).map(|i| format!("{i:0>80}")).collect() };
+    let under = with_condition(&Map::new(), "labels", Some(Condition::Values(values(49))));
+    let json = |filter: &Map<String, Value>| serde_json::to_string(filter).unwrap().len();
+    assert!(json(&under) <= MAX_FILTER_BYTES, "{}", json(&under));
+    let over = with_condition(&under, "labels", Some(Condition::Values(values(50))));
+    assert!(json(&over) > MAX_FILTER_BYTES, "{}", json(&over));
+    assert_eq!(refused_change(&under, &over), Some(FILTER_TOO_LONG_TEXT));
+    let smaller = with_condition(
+        &over,
+        "labels",
+        Some(Condition::Values(values(50)[1..].to_vec())),
+    );
+    assert_eq!(refused_change(&over, &smaller), None);
+    assert_eq!(refused_change(&under, &under), None);
 }

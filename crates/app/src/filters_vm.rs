@@ -50,6 +50,13 @@ pub const MAX_MENU_VALUES: usize = 200;
 /// The most of a view's offered filters that get a chip: the daemon's bound
 /// on a resource's fields.
 pub const MAX_OFFERED: usize = 64;
+/// The most characters of a value an enum or tags condition takes, as the
+/// grammar does: a menu of values leaves out the daemon's longer ones.
+pub const MAX_VALUE_CHARS: usize = 128;
+/// The most conditions a filter holds, as the grammar takes them.
+pub const MAX_CONDITIONS: usize = 8;
+/// The most bytes of a filter as compact JSON, as the items route takes it.
+pub const MAX_FILTER_BYTES: usize = 4096;
 
 /// What a chip says, after its label, of a condition this app cannot read.
 pub const UNREADABLE_TEXT: &str = "a condition this app cannot read";
@@ -60,7 +67,14 @@ pub const NOT_A_NUMBER_TEXT: &str = "Type a number, such as 5, -3 or 2.5.";
 pub const COMMA_TEXT: &str =
     "Write a number without commas, with a point for decimals, such as 2.5.";
 pub const BOUND_TOO_LONG_TEXT: &str = "A number here is at most 32 characters.";
-pub const BOUNDS_CROSSED_TEXT: &str = "At least must not be more than at most.";
+pub const BOUNDS_CROSSED_TEXT: &str = "The first number must not be more than the second.";
+/// Why a change of the filter is not made ([`refused_change`]).
+pub const TOO_MANY_CONDITIONS_TEXT: &str =
+    "A filter holds at most 8 conditions. Clear one to add another.";
+pub const FILTER_TOO_LONG_TEXT: &str = "This filter is too long. Clear a condition to add another.";
+/// What a menu of values says while as many values as a condition takes are
+/// chosen.
+pub const CHOSEN_FULL_TEXT: &str = "At most 50 values can be chosen. Clear one to choose another.";
 
 /// The values a chip names before it counts the others.
 const SHOWN_VALUES: usize = 3;
@@ -586,6 +600,24 @@ pub fn with_condition(
         }
     }
     out
+}
+
+/// Why the daemon would refuse `next`, the filter a change makes of
+/// `filter`: more than [`MAX_CONDITIONS`] conditions, or more than
+/// [`MAX_FILTER_BYTES`] as compact JSON. Only a change that adds to what is
+/// too many or too long is refused, so a condition can always be cleared.
+pub fn refused_change(
+    filter: &Map<String, Value>,
+    next: &Map<String, Value>,
+) -> Option<&'static str> {
+    if next.len() > MAX_CONDITIONS && next.len() > filter.len() {
+        return Some(TOO_MANY_CONDITIONS_TEXT);
+    }
+    let bytes = |filter: &Map<String, Value>| {
+        serde_json::to_string(filter).map_or(usize::MAX, |json| json.len())
+    };
+    let next_bytes = bytes(next);
+    (next_bytes > MAX_FILTER_BYTES && next_bytes > bytes(filter)).then_some(FILTER_TOO_LONG_TEXT)
 }
 
 fn holds_something(condition: &Condition) -> bool {

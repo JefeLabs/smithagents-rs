@@ -651,12 +651,19 @@ one line. Sorting and filtering are the daemon's:
   or cleared; `Reset filters` goes back to the preset. An `enum` or `tags`
   field takes a menu of values (an enum's declared labels, then the values
   the daemon lists for the field, at most 200: `More values are not
-  listed.`), of which at most 50 can be chosen; a `ref` field a menu of the
+  listed.`; a value over 128 characters, which a condition does not take,
+  is left out), of which at most 50 can be chosen (`At most 50 values can be
+  chosen. Clear one to choose another.`); a `ref` field a menu of the
   record ids the daemon lists, of which one; a `bool` takes `Yes`, `No` or
   `Any`; a `datetime` and `updated_at` a span (`Last hour` … `Over 30 days
   ago`, `Any time`); a `text` or `link` field a `contains` text of 1 to 256
-  characters; a `number` `At least` and `At most`. A condition this app
-  cannot read is a chip that says so, and is sent as it was.
+  characters; a `number` `At least` and `At most` (`The first number must
+  not be more than the second.`). A condition this app cannot read is a chip
+  that says so, and is sent as it was. A change that would make a filter
+  the items route refuses is not made, and the bar says why: a ninth
+  condition (`A filter holds at most 8 conditions. Clear one to add
+  another.`), or more than 4,096 bytes of compact JSON (`This filter is too
+  long. Clear a condition to add another.`).
 - The table reads pages of 100 records (`limit=100`) as its end comes into
   view, and holds at most 2,000: then it says `Showing the first 2,000
   records. Sort or filter to see the others.` It reads its rows again when

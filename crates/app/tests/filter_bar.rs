@@ -25,8 +25,8 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{point, px, AppContext as _, ElementId, Entity, Role, TestAppContext, WindowHandle};
 use serde_json::{json, Value};
 use smithagents_app::filters_vm::{
-    BOUNDS_CROSSED_TEXT, COMMA_TEXT, MAX_CHOSEN, MAX_MENU_VALUES, NOT_A_NUMBER_TEXT,
-    UNREADABLE_TEXT,
+    BOUNDS_CROSSED_TEXT, CHOSEN_FULL_TEXT, COMMA_TEXT, MAX_CHOSEN, MAX_MENU_VALUES,
+    NOT_A_NUMBER_TEXT, TOO_MANY_CONDITIONS_TEXT, UNREADABLE_TEXT,
 };
 use smithagents_app::layout_store::MIN_BOTTOM_PANE_HEIGHT;
 use smithagents_app::model::{Action, Connection};
@@ -37,7 +37,8 @@ use smithagents_app::views::bottom_pane::{BOTTOM_PANE_ID, BOTTOM_PANE_RESIZE_ID}
 use smithagents_app::views::filter_bar::{
     filter_chip_id, filter_item_id, FILTER_APPLY_ID, FILTER_BAR_ID, FILTER_CHIPS_ID,
     FILTER_EDITOR_CLEAR_ID, FILTER_EDITOR_ID, FILTER_EDITOR_NOTE_ID, FILTER_INPUT_ID,
-    FILTER_MAX_INPUT_ID, FILTER_MENU_CLEAR_ID, FILTER_MENU_NOTE_ID, RESET_FILTERS_ID,
+    FILTER_MAX_INPUT_ID, FILTER_MENU_CLEAR_ID, FILTER_MENU_FULL_ID, FILTER_MENU_NOTE_ID,
+    FILTER_REFUSED_ID, RESET_FILTERS_ID,
 };
 use smithagents_app::views::tool_table::TOOL_TABLE_ID;
 use smithagents_app::views::tool_view::ToolView;
@@ -511,6 +512,58 @@ fn a_contains_filter_is_typed_on_the_editor_line(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_ninth_condition_is_not_applied_and_the_bar_says_why(cx: &mut TestAppContext) {
+    // Eight conditions in effect, and a ninth offered.
+    let preset = json!({
+        "status": ["open"],
+        "author": {"contains": "octo"},
+        "labels": ["bug"],
+        "repository": "github.com/octo/alpha",
+        "comments": {"min": 1},
+        "created_at": {"newer_than": "30d"},
+        "updated_at": {"newer_than": "7d"},
+        "reference": {"contains": "#"},
+    });
+    let mut status = github_with_preset(preset.clone());
+    for view in [&mut status.views[0], &mut status.tools[1].view] {
+        view.filters.push("body".into());
+    }
+    let (opened, _view) = open_tool(cx, status, "github:issues", vec![]);
+    let (window, tools) = (opened.window, &opened.tools);
+    let asked = tools.items_params().len();
+    click(cx, window, filter_chip_id("body"));
+    type_text(cx, window, "crash");
+    click(cx, window, FILTER_APPLY_ID);
+    assert_eq!(tools.items_params().len(), asked, "nothing is read");
+    assert_eq!(
+        label_of(cx, window, FILTER_REFUSED_ID).as_deref(),
+        Some(TOO_MANY_CONDITIONS_TEXT)
+    );
+    assert_eq!(
+        with_window(cx, window, |window, _| window
+            .find(FILTER_REFUSED_ID)
+            .role()),
+        Some(Role::Status)
+    );
+    assert!(drawn(cx, window, FILTER_EDITOR_ID), "the line stays open");
+
+    // One cleared: the sentence goes, and the ninth, still on the open
+    // line, can be added.
+    click(cx, window, filter_chip_id("status"));
+    choose(cx, window, FILTER_MENU_CLEAR_ID);
+    assert!(!drawn(cx, window, FILTER_REFUSED_ID));
+    assert_eq!(value_of(cx, window, FILTER_INPUT_ID), "crash");
+    click(cx, window, FILTER_APPLY_ID);
+    assert_eq!(
+        last_items(tools).filter.unwrap()["body"],
+        json!({"contains": "crash"})
+    );
+    assert!(!drawn(cx, window, FILTER_REFUSED_ID));
+    // The editor line's id is not a chip's.
+    assert_ne!(ElementId::from(FILTER_EDITOR_ID), filter_chip_id("editor"));
+}
+
+#[gpui_kit::test]
 fn the_editor_starts_with_a_presets_text_cleaned(cx: &mut TestAppContext) {
     // The daemon refuses such a preset; the app does not count on it.
     let preset = json!({"author": {"contains": "oc\u{200b}to\u{202e}\nx"}});
@@ -910,22 +963,27 @@ fn a_menus_values_are_cleaned_bounded_and_at_most_fifty_are_chosen(cx: &mut Test
     }));
     frame(cx, window);
     let choices = menu_choices(cx, window);
-    assert_eq!(
-        choices.len(),
-        MAX_MENU_VALUES,
-        "the first 200 of the daemon's"
-    );
+    // The first 200 of the daemon's, but the one over 128 characters, which
+    // a condition does not take.
+    assert_eq!(choices.len(), MAX_MENU_VALUES - 1);
     assert_eq!(choices[0], ("bug fix".to_owned(), false));
-    assert_eq!(choices[1].0.chars().count(), 128);
-    assert!(choices[1].0.ends_with('…'));
-    // The fifty chosen are checked; with fifty, no other can be.
-    assert_eq!(choices[2], ("l000".to_owned(), true));
-    assert_eq!(choices[51], ("l049".to_owned(), true));
-    assert_eq!(choices[52], ("l050".to_owned(), false));
+    assert!(choices.iter().all(|(text, _)| !text.starts_with("xxx")));
+    // The fifty chosen are checked; with fifty, no other can be, and the menu
+    // says so.
+    assert_eq!(choices[1], ("l000".to_owned(), true));
+    assert_eq!(choices[50], ("l049".to_owned(), true));
+    assert_eq!(choices[51], ("l050".to_owned(), false));
     assert_eq!(
         menu_note(cx, window).as_deref(),
         Some("More values are not listed.")
     );
+    with_window(cx, window, |window, _| {
+        let menu = window.within("popup-menu");
+        let full = menu.find(FILTER_MENU_FULL_ID);
+        assert_eq!(full.label(), Some(CHOSEN_FULL_TEXT));
+        assert_eq!(full.role(), Some(Role::Status));
+        assert_eq!(menu.find(FILTER_MENU_NOTE_ID).role(), Some(Role::Status));
+    });
     let asked = tools.items_params().len();
     choose(cx, window, filter_item_id(0));
     assert!(
@@ -935,13 +993,20 @@ fn a_menus_values_are_cleaned_bounded_and_at_most_fifty_are_chosen(cx: &mut Test
     assert_eq!(tools.items_params().len(), asked);
     // One unchecked: another can be chosen, and is sent as the daemon
     // wrote it.
-    choose(cx, window, filter_item_id(2));
+    choose(cx, window, filter_item_id(1));
     let sent = last_items(tools).filter.unwrap();
     assert_eq!(sent["labels"].as_array().unwrap().len(), MAX_CHOSEN - 1);
     assert_eq!(sent["labels"][0], "l001");
     click(cx, window, filter_chip_id("labels"));
     tools.answer_values(Ok(listed(&["bug\n\u{202e}fix"], false)));
     frame(cx, window);
+    assert!(
+        with_window(cx, window, |window, _| window
+            .within("popup-menu")
+            .try_find(FILTER_MENU_FULL_ID))
+        .is_none(),
+        "forty-nine chosen: nothing to say"
+    );
     choose(cx, window, filter_item_id(0));
     let sent = last_items(tools).filter.unwrap();
     assert_eq!(sent["labels"].as_array().unwrap().len(), MAX_CHOSEN);

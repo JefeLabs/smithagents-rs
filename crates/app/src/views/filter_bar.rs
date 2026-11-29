@@ -4,7 +4,8 @@
 //! `muted-foreground`, and `Reset filters` while the filter is not the
 //! view's preset. A change says the whole new filter
 //! ([`FilterBarEvent::Changed`]); the tool's view hands it to its table,
-//! which reads its first page again under it.
+//! which reads its first page again under it. A change the daemon would
+//! refuse ([`refused_change`]) is not made, and the bar says why.
 //!
 //! A chip of values, of records, of `Yes`/`No` or of spans opens a menu, its
 //! `Clear` last; a values menu asks the daemon for the field's values each
@@ -21,9 +22,10 @@
 //! editor line while it is open, so it never pushes the table out of the
 //! bottom pane. A chip is at most [`CHIP_WIDTH`] wide, its text cut with an
 //! ellipsis (its name keeps the text, which [`crate::filters_vm`] bounds).
-//! A menu lists at most [`MAX_MENU_VALUES`] of the daemon's values and as
-//! many declared ones, plus the chosen ones it does not list, and scrolls;
-//! each item is one line, cut.
+//! A menu lists at most [`MAX_MENU_VALUES`] of the daemon's values (in a
+//! menu of values, none over [`MAX_VALUE_CHARS`] characters) and as many
+//! declared ones, plus the chosen ones it does not list, and scrolls; each
+//! item is one line, cut.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -45,9 +47,9 @@ use serde_json::{Map, Value};
 use smithagents_core::plugin::{FieldInfo, ValuesPage};
 
 use crate::filters_vm::{
-    chips, condition_of, differs_from_preset, newer_text, older_text, preset_of, typed_contains,
-    typed_range, value_choices, with_condition, ChipVm, Condition, Editor, Typed, MAX_CHOSEN,
-    MAX_CONTAINS_CHARS, MAX_MENU_VALUES, SPANS,
+    chips, condition_of, differs_from_preset, newer_text, older_text, preset_of, refused_change,
+    typed_contains, typed_range, value_choices, with_condition, ChipVm, Condition, Editor, Typed,
+    CHOSEN_FULL_TEXT, MAX_CHOSEN, MAX_CONTAINS_CHARS, MAX_MENU_VALUES, MAX_VALUE_CHARS, SPANS,
 };
 use crate::link::LinkError;
 use crate::model::Connection;
@@ -62,8 +64,9 @@ use crate::views::tool_table::ToolTable;
 /// Element id of `Reset filters`, drawn while the filter is not the view's
 /// preset.
 pub const RESET_FILTERS_ID: &str = "reset-filters";
-/// Element id of the editor line under the chips.
-pub const FILTER_EDITOR_ID: &str = "filter-editor";
+/// Element id of the editor line under the chips. Not `filter-…`, which
+/// names a chip ([`filter_chip_id`]).
+pub const FILTER_EDITOR_ID: &str = "filters-editor";
 /// Element id of the bar: the chips' line, and the editor line under it.
 pub const FILTER_BAR_ID: &str = "filters";
 /// Element id of the chips' line, which scrolls sideways.
@@ -74,6 +77,12 @@ pub const FILTER_MENU_CLEAR_ID: &str = "filters-menu-clear";
 /// load the values`, `More values are not listed.`, or that the app is not
 /// connected.
 pub const FILTER_MENU_NOTE_ID: &str = "filters-menu-note";
+/// Element id of what a menu of values says while as many values as a
+/// condition takes are chosen.
+pub const FILTER_MENU_FULL_ID: &str = "filters-menu-full";
+/// Element id of why the bar did not make a change (a status): a ninth
+/// condition, or a filter too long for the daemon.
+pub const FILTER_REFUSED_ID: &str = "filters-refused";
 /// Element id of the editor line's input: the text (`Contains…`) or the
 /// least bound (`At least`).
 pub const FILTER_INPUT_ID: &str = "filters-input";
@@ -173,8 +182,8 @@ enum Entry {
         enabled: bool,
         condition: Option<Condition>,
     },
-    /// What the menu says under its choices.
-    Note(String),
+    /// What the menu says under its choices, under its element id.
+    Note(&'static str, String),
 }
 
 /// The filter chips of one tool's view, above its table.
@@ -187,6 +196,8 @@ pub struct FilterBar {
     focused: Option<String>,
     scroll: ScrollHandle,
     editing: Option<Editing>,
+    /// Why the last change was not made, until one is.
+    refused: Option<&'static str>,
     menu: Option<OpenMenu>,
     /// The menu drawn now, as its builder made it, so an answer can fill it.
     popup: Rc<RefCell<Option<WeakEntity<PopupMenu>>>>,
@@ -214,6 +225,7 @@ impl FilterBar {
             focused: None,
             scroll: ScrollHandle::new(),
             editing: None,
+            refused: None,
             menu: None,
             popup: Rc::new(RefCell::new(None)),
             openings: 0,
@@ -246,17 +258,31 @@ impl FilterBar {
     }
 
     /// Sets `key`'s condition (None: clears it), when that changes the
-    /// filter.
-    fn set(&mut self, key: &str, condition: Option<Condition>, cx: &mut Context<Self>) {
+    /// filter and the daemon would take the new one ([`refused_change`]);
+    /// else the bar says why, and this is false.
+    fn set(&mut self, key: &str, condition: Option<Condition>, cx: &mut Context<Self>) -> bool {
         let filter = self.filter(cx);
         let next = with_condition(&filter, key, condition);
+        if let Some(why) = refused_change(&filter, &next) {
+            tracing::debug!("a filter change the daemon would refuse is not made");
+            self.refused = Some(why);
+            cx.notify();
+            return false;
+        }
+        if self.refused.take().is_some() {
+            cx.notify();
+        }
         if next != filter {
             cx.emit(FilterBarEvent::Changed(next));
         }
+        true
     }
 
     fn reset(&mut self, cx: &mut Context<Self>) {
         let preset = preset_of(self.table.read(cx).delegate().view());
+        if self.refused.take().is_some() {
+            cx.notify();
+        }
         if preset != self.filter(cx) {
             cx.emit(FilterBarEvent::Changed(preset));
         }
@@ -433,14 +459,22 @@ impl FilterBar {
             .as_ref()
             .filter(|menu| menu.key == key)
             .map_or(Values::Loading, |menu| menu.values.clone());
-        let daemon: &[String] = match &values {
-            Values::Listed { values, .. } => values,
-            _ => &[],
+        // A value longer than a condition takes is not offered: choosing it
+        // would make a filter the daemon refuses. A record id may be longer.
+        let daemon: Vec<String> = match &values {
+            Values::Listed { values, .. } => values
+                .iter()
+                .filter(|value| {
+                    editor != Editor::Values || value.chars().count() <= MAX_VALUE_CHARS
+                })
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
         };
         let mut listed = match self.field(key, cx) {
-            Some(field) if editor == Editor::Values => value_choices(&field, daemon),
+            Some(field) if editor == Editor::Values => value_choices(&field, &daemon),
             // A record's values have no labels.
-            _ => value_choices(&no_field(key), daemon),
+            _ => value_choices(&no_field(key), &daemon),
         };
         let chosen: Vec<String> = match current {
             Some(Condition::Values(values)) if editor == Editor::Values => values,
@@ -479,6 +513,12 @@ impl FilterBar {
                 }
             })
             .collect();
+        if full && editor == Editor::Values {
+            entries.push(Entry::Note(
+                FILTER_MENU_FULL_ID,
+                CHOSEN_FULL_TEXT.to_owned(),
+            ));
+        }
         let note = match values {
             Values::NotAsked => Some(NOT_CONNECTED_TEXT),
             Values::Loading => Some(LOADING_TEXT),
@@ -486,7 +526,7 @@ impl FilterBar {
             Values::Listed { more: true, .. } => Some(MORE_VALUES_TEXT),
             Values::Listed { more: false, .. } => None,
         };
-        entries.extend(note.map(|note| Entry::Note(note.to_owned())));
+        entries.extend(note.map(|note| Entry::Note(FILTER_MENU_NOTE_ID, note.to_owned())));
         entries
     }
 
@@ -585,16 +625,18 @@ impl FilterBar {
         };
         let key = editing.key.clone();
         tracing::debug!(editor = ?editing.editor, "a typed filter is applied");
-        self.set(&key, Some(condition), cx);
-        self.close_editor(window, cx);
+        if self.set(&key, Some(condition), cx) {
+            self.close_editor(window, cx);
+        }
     }
 
     fn clear_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(key) = self.editing.as_ref().map(|editing| editing.key.clone()) else {
             return;
         };
-        self.set(&key, None, cx);
-        self.close_editor(window, cx);
+        if self.set(&key, None, cx) {
+            self.close_editor(window, cx);
+        }
     }
 }
 
@@ -624,12 +666,14 @@ fn sentence_case(words: &str) -> String {
 }
 
 /// An entry that reads `text`, on one line, cut. An element item's menu
-/// item has no name of its own, so the entry carries a named node.
-fn entry_item(id: ElementId, text: String) -> PopupMenuItem {
+/// item has no name of its own, so the entry carries a named node in
+/// `role`: a choice is a group, a note a status (the arrow keys skip a
+/// note, a disabled item, so assistive technology is told it).
+fn entry_item(id: ElementId, text: String, role: Role) -> PopupMenuItem {
     PopupMenuItem::element(move |_, _| {
         div()
             .id(id.clone())
-            .role(Role::Group)
+            .role(role)
             .test_support()
             .aria_label(text.clone())
             .min_w_0()
@@ -659,7 +703,7 @@ fn fill_menu(
             } => {
                 let (bar, key) = (bar.clone(), key.to_owned());
                 menu = menu.item(
-                    entry_item(filter_item_id(choices), text)
+                    entry_item(filter_item_id(choices), text, Role::Group)
                         .checked(checked)
                         .disabled(!enabled)
                         .on_click(move |_, _, cx| {
@@ -668,18 +712,21 @@ fn fill_menu(
                 );
                 choices += 1;
             }
-            Entry::Note(text) => {
-                menu = menu.item(entry_item(FILTER_MENU_NOTE_ID.into(), text).disabled(true));
+            Entry::Note(id, text) => {
+                menu = menu.item(entry_item(id.into(), text, Role::Status).disabled(true));
             }
         }
     }
     let (bar, key) = (bar.clone(), key.to_owned());
     menu.separator().item(
-        entry_item(FILTER_MENU_CLEAR_ID.into(), CLEAR_LABEL.to_owned()).on_click(
-            move |_, _, cx| {
-                let _ = bar.update(cx, |bar, cx| bar.set(&key, None, cx));
-            },
-        ),
+        entry_item(
+            FILTER_MENU_CLEAR_ID.into(),
+            CLEAR_LABEL.to_owned(),
+            Role::Group,
+        )
+        .on_click(move |_, _, cx| {
+            let _ = bar.update(cx, |bar, cx| bar.set(&key, None, cx));
+        }),
     )
 }
 
@@ -864,6 +911,18 @@ impl Render for FilterBar {
             .map(|chip| self.chip(chip, &paint, cx))
             .collect();
         let editor_line = self.editor_line(&paint, cx);
+        let refused = self.refused.map(|why| {
+            div()
+                .id(FILTER_REFUSED_ID)
+                .role(Role::Status)
+                .test_support()
+                .aria_label(why)
+                .w_full()
+                .truncate()
+                .text_xs()
+                .text_color(paint.destructive)
+                .child(why)
+        });
         v_flex()
             .id(FILTER_BAR_ID)
             .test_support()
@@ -901,6 +960,7 @@ impl Render for FilterBar {
                     }),
             )
             .children(editor_line)
+            .children(refused)
             .into_any_element()
     }
 }
