@@ -328,6 +328,7 @@ signed_out_exit = [4]                      # optional
 | exits with any other code | `failed` | `Fake Vault failed (exit status 1)` |
 | runs past `timeout_secs` | `failed` | `Fake Vault did not answer within 10 s` |
 | prints a second line, or more than 64 KiB | `failed` | `Fake Vault printed more than one line` |
+| prints something that is not text (not UTF-8, or holding a NUL) | `failed` | `Fake Vault printed something that is not text` |
 | cannot be reached at all | `unavailable` | `Fake Vault is turned off`, `Fake Vault needs Fake Vault CLI (fake-vault): not installed`, `Fake Vault is not set up: the variable FAKE_VAULT_CONFIG is not set`, or `no plugin named fake-vault provides secrets` |
 
 - **A provider's own secrets cannot point at a provider.** Its first
@@ -465,9 +466,15 @@ or logged. The same is done to every string a polish pass returns.
 - **Never written, logged or sent.** A value exists only as a `Secret`.
   Its text is taken in three places: the request header
   (`services.rs`), the function that builds a child's environment, and
-  the masking above. Logs name a plugin, a key or a variable, a state and
-  one of the fixed sentences of this document; never a value, a reference
-  or anything a command printed.
+  the masking above. Logs name a plugin, a key the plugin declares, the
+  daemon's own variable, a state and one of the fixed sentences of this
+  document; never a value, a reference, anything a command printed, or
+  any text of `secrets.toml`: not an entry's variable or provider, nor a
+  table or a key, since a token pasted there would stay in the log after
+  the file is fixed. Where the overview and the API's answers name what
+  the owner wrote, the log gives the sentence's class (`its entry's
+  variable is not set`; while the file cannot be used, its reason's class,
+  such as `an entry has the wrong shape`).
 
 ### The state of a secret
 
@@ -793,9 +800,11 @@ Worth a test, because the design implies it and it is easy to miss:
   is refused by today's daemon, which then runs without it.
 - **A stricter start.** A daemon whose `secrets.toml` has a mistake runs
   on its fallbacks today. After this part nothing resolves until the file
-  is fixed; the overview's `file.message` (`GET /v1/secrets`) and the
-  daemon's log name the table, the key or the line, and the app shows it
-  once plan 4 gives it a Secrets section. A plugin already held in
+  is fixed; the overview's `file.message` (`GET /v1/secrets`) names the
+  table, the key or the line, and the app shows it once plan 4 gives it a
+  Secrets section. The daemon's log gives only the reason's class (`a
+  table is not a plugin id`, `an entry has the wrong shape`, or the TOML
+  reason with its line), never a table or a key. A plugin already held in
   `needs_auth` starts again only when it is synced by hand, enabled again,
   given settings, or at the daemon's next start; a check does not restart
   it until plan 2.

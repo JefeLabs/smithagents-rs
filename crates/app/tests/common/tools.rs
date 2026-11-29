@@ -1,0 +1,590 @@
+//! Helpers for the tests of the plugins' tools: the GitHub plugin's status as
+//! the daemon serves it, built by hand (the app does not parse manifests), a
+//! plugin with one right-placed tool, records and pages of them, and
+//! [`FakeTools`], which records each tool command and answers it when the
+//! test says so.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+
+use chrono::{DateTime, TimeDelta, Utc};
+use futures::channel::oneshot;
+use futures::future::LocalBoxFuture;
+use futures::FutureExt as _;
+use smithagents_app::link::{LinkError, ToolCommands};
+use smithagents_client::{ClientError, PluginItemsParams};
+use smithagents_core::plugin::{
+    ChildrenInfo, EnumValueInfo, FieldInfo, IconRef, ItemsPage, PluginState, PluginStatus,
+    ResourceItem, ResourceStatus, SettingField, SortInfo, ToolInfo, ValuesPage, ViewInfo,
+};
+
+/// When every record [`item`] builds was changed and stored, and when the
+/// GitHub plugin's resources last synced.
+pub const ITEM_TIME: &str = "2026-11-29T09:00:00Z";
+
+fn item_time() -> DateTime<Utc> {
+    ITEM_TIME.parse().unwrap()
+}
+
+/// A field of type `ty` with only its key and label: no role, neither
+/// sortable nor filterable, no values, no reference.
+fn field(key: &str, label: &str, ty: &str) -> FieldInfo {
+    FieldInfo {
+        key: key.into(),
+        label: label.into(),
+        ty: ty.into(),
+        role: None,
+        sortable: false,
+        filterable: false,
+        values: Vec::new(),
+        to: None,
+        parent: false,
+    }
+}
+
+fn role(mut field: FieldInfo, role: &str) -> FieldInfo {
+    field.role = Some(role.into());
+    field
+}
+
+fn sortable(mut field: FieldInfo) -> FieldInfo {
+    field.sortable = true;
+    field
+}
+
+fn filterable(mut field: FieldInfo) -> FieldInfo {
+    field.filterable = true;
+    field
+}
+
+/// The `repository` field of a record under a repository: a filterable
+/// reference to its parent.
+fn parent_repository() -> FieldInfo {
+    let mut field = filterable(role(field("repository", "Repository", "ref"), "repository"));
+    field.to = Some("repository".into());
+    field.parent = true;
+    field
+}
+
+/// An enum's known value: (value, label, tone, category).
+fn values(values: &[(&str, &str, &str, &str)]) -> Vec<EnumValueInfo> {
+    values
+        .iter()
+        .map(|(value, label, tone, category)| EnumValueInfo {
+            value: (*value).into(),
+            label: (*label).into(),
+            tone: Some((*tone).into()),
+            category: Some((*category).into()),
+        })
+        .collect()
+}
+
+fn status_field(known: &[(&str, &str, &str, &str)]) -> FieldInfo {
+    let mut field = filterable(role(field("status", "Status", "enum"), "status"));
+    field.values = values(known);
+    field
+}
+
+/// A resource whose last run, at [`ITEM_TIME`], succeeded: as the daemon
+/// says it after such a run, it is due again `interval_secs` later.
+fn resource(
+    kind: &str,
+    label: &str,
+    shape: Option<&str>,
+    interval_secs: i64,
+    item_count: u64,
+    fields: Vec<FieldInfo>,
+) -> ResourceStatus {
+    ResourceStatus {
+        kind: kind.into(),
+        label: label.into(),
+        item_count,
+        last_run_at: Some(item_time()),
+        last_ok_at: Some(item_time()),
+        next_due_at: Some(item_time() + TimeDelta::seconds(interval_secs)),
+        last_error: None,
+        syncing: false,
+        shape: shape.map(str::to_owned),
+        fields,
+    }
+}
+
+fn newest_first() -> SortInfo {
+    SortInfo {
+        by: "updated_at".into(),
+        dir: "desc".into(),
+    }
+}
+
+fn strings(words: &[&str]) -> Vec<String> {
+    words.iter().map(|w| (*w).to_owned()).collect()
+}
+
+fn view(
+    id: &str,
+    resource: &str,
+    columns: &[&str],
+    filters: &[&str],
+    filter: Option<serde_json::Value>,
+) -> ViewInfo {
+    ViewInfo {
+        id: id.into(),
+        resource: resource.into(),
+        columns: strings(columns),
+        sort: newest_first(),
+        filters: strings(filters),
+        filter,
+        children: None,
+    }
+}
+
+/// A tool of `plugin`, ready, as `GET /v1/tools` lists it.
+fn tool(
+    plugin: &str,
+    tool_id: &str,
+    label: &str,
+    icon: Option<&str>,
+    placement: &str,
+    view: ViewInfo,
+) -> ToolInfo {
+    ToolInfo {
+        id: format!("{plugin}:{tool_id}"),
+        plugin_id: plugin.into(),
+        tool_id: tool_id.into(),
+        label: label.into(),
+        icon: icon.map(|name| IconRef::Name { name: name.into() }),
+        placement: placement.into(),
+        view,
+        state: PluginState::Ready,
+    }
+}
+
+/// The GitHub plugin, ready, with its icon the catalog name `github`; its
+/// four resources `repository`, `branch`, `issue` and `pull_request` (each
+/// record but a repository under its repository), its three views and its
+/// three tools `github:pulls`, `github:issues` and `github:repos`, all in the
+/// bottom pane. Every resource last synced at [`ITEM_TIME`] and is due again
+/// after its interval in the plugin's manifest.
+pub fn github_status() -> PluginStatus {
+    let repository = resource(
+        "repository",
+        "Repositories",
+        Some("repository"),
+        3600,
+        2,
+        vec![
+            role(field("repository", "Repository", "text"), "repository"),
+            field("default_branch", "Default branch", "text"),
+            sortable(field("stars", "Stars", "number")),
+            filterable(field("private", "Private", "bool")),
+        ],
+    );
+    let branch = resource(
+        "branch",
+        "Branches",
+        Some("branch"),
+        600,
+        4,
+        vec![
+            parent_repository(),
+            role(field("branch", "Branch", "text"), "branch"),
+            filterable(field("protected", "Protected", "bool")),
+            field("commit", "Commit", "text"),
+        ],
+    );
+    let issue = resource(
+        "issue",
+        "Issues",
+        Some("ticket"),
+        300,
+        12,
+        vec![
+            parent_repository(),
+            role(field("reference", "Reference", "text"), "reference"),
+            status_field(&[
+                ("open", "Open", "ok", "todo"),
+                ("completed", "Completed", "neutral", "done"),
+                ("not_planned", "Not planned", "neutral", "dropped"),
+            ]),
+            filterable(field("author", "Author", "text")),
+            filterable(field("labels", "Labels", "tags")),
+            sortable(field("comments", "Comments", "number")),
+            role(field("body", "Body", "text"), "body"),
+            sortable(field("created_at", "Created", "datetime")),
+        ],
+    );
+    let pull_request = resource(
+        "pull_request",
+        "Pull requests",
+        Some("change"),
+        300,
+        3,
+        vec![
+            parent_repository(),
+            role(field("reference", "Reference", "text"), "reference"),
+            status_field(&[
+                ("draft", "Draft", "neutral", "doing"),
+                ("open", "Open", "ok", "doing"),
+                ("merged", "Merged", "info", "done"),
+                ("closed", "Closed", "neutral", "dropped"),
+            ]),
+            filterable(field("author", "Author", "text")),
+            role(field("branch", "Branch", "text"), "branch"),
+            role(field("base_branch", "Base branch", "text"), "base_branch"),
+        ],
+    );
+
+    let issues = view(
+        "issues",
+        "issue",
+        &[
+            "reference",
+            "title",
+            "status",
+            "author",
+            "labels",
+            "comments",
+            "updated_at",
+        ],
+        &["status", "author", "labels", "repository"],
+        Some(serde_json::json!({"status": ["open"]})),
+    );
+    let pulls = view(
+        "pulls",
+        "pull_request",
+        &[
+            "reference",
+            "title",
+            "status",
+            "author",
+            "branch",
+            "updated_at",
+        ],
+        &["status", "author"],
+        Some(serde_json::json!({"status": ["open", "draft"]})),
+    );
+    let mut repos = view(
+        "repos",
+        "repository",
+        &["title", "default_branch", "stars"],
+        &["private"],
+        None,
+    );
+    // The daemon fills in the children's sort when they declare none.
+    repos.children = Some(ChildrenInfo {
+        resource: "branch".into(),
+        columns: strings(&["title", "protected", "commit"]),
+        sort: Some(newest_first()),
+    });
+
+    PluginStatus {
+        id: "github".into(),
+        name: "GitHub".into(),
+        version: "0.1.0".into(),
+        host: "dylib".into(),
+        builtin: true,
+        enabled: true,
+        state: PluginState::Ready,
+        hosts: strings(&["api.github.com"]),
+        secrets: strings(&["token"]),
+        settings: vec![SettingField {
+            key: "repositories".into(),
+            label: "Repositories (owner/name)".into(),
+            kind: "list".into(),
+            required: true,
+        }],
+        resources: vec![repository, branch, issue, pull_request],
+        icon: Some(IconRef::Name {
+            name: "github".into(),
+        }),
+        tools: vec![
+            tool(
+                "github",
+                "pulls",
+                "Pull requests",
+                Some("git-pull-request"),
+                "bottom",
+                pulls.clone(),
+            ),
+            tool(
+                "github",
+                "issues",
+                "Issues",
+                Some("circle-dot"),
+                "bottom",
+                issues.clone(),
+            ),
+            tool(
+                "github",
+                "repos",
+                "Repositories",
+                Some("git-branch"),
+                "bottom",
+                repos.clone(),
+            ),
+        ],
+        views: vec![issues, pulls, repos],
+        not_honoured: Vec::new(),
+    }
+}
+
+/// The tools of [`github_status`], in the rail's order.
+pub fn github_tools() -> Vec<ToolInfo> {
+    github_status().tools
+}
+
+/// `status` in `state`, its tools too.
+pub fn with_state(mut status: PluginStatus, state: PluginState) -> PluginStatus {
+    for tool in &mut status.tools {
+        tool.state = state.clone();
+    }
+    status.state = state;
+    status
+}
+
+/// What the daemon says of the GitHub plugin when its secret `token` does
+/// not resolve because the GitHub CLI is not signed in: the secrets
+/// service's sentence after the key, as the daemon writes it.
+pub fn needs_auth() -> PluginState {
+    PluginState::NeedsAuth {
+        missing: vec!["token".into()],
+        message: "token: GitHub CLI is not signed in. Run: gh auth login".into(),
+    }
+}
+
+/// What the daemon says of the GitHub plugin when GitHub refused its token:
+/// the plugin's own call said so, and no secret is missing.
+pub fn auth_rejected() -> PluginState {
+    PluginState::NeedsAuth {
+        missing: Vec::new(),
+        message: "GitHub rejected the token".into(),
+    }
+}
+
+/// The resource's last error after the run [`auth_rejected`] describes, as
+/// the daemon writes the plugin's error.
+pub const AUTH_REJECTED_ERROR: &str = "auth: GitHub rejected the token";
+
+/// A plugin `notes` named `Notes`, ready, with no icon: one resource `note`
+/// (no field but its title) and one tool `notes:recent`, `Recent notes`, in
+/// the right pane, on the resource's default view (as the daemon makes it:
+/// `title`, the declared fields, then `updated_at`; every filterable field).
+pub fn right_tool_status() -> PluginStatus {
+    let note = resource("note", "Notes", None, 600, 1, Vec::new());
+    let recent = view("note", "note", &["title", "updated_at"], &[], None);
+    PluginStatus {
+        id: "notes".into(),
+        name: "Notes".into(),
+        version: "1.0.0".into(),
+        host: "wasm".into(),
+        builtin: false,
+        enabled: true,
+        state: PluginState::Ready,
+        hosts: Vec::new(),
+        secrets: Vec::new(),
+        settings: Vec::new(),
+        resources: vec![note],
+        icon: None,
+        tools: vec![tool(
+            "notes",
+            "recent",
+            "Recent notes",
+            None,
+            "right",
+            recent,
+        )],
+        views: Vec::new(),
+        not_honoured: Vec::new(),
+    }
+}
+
+/// A record with no url or version, changed and stored at [`ITEM_TIME`].
+pub fn item(id: &str, title: &str, fields: serde_json::Value) -> ResourceItem {
+    ResourceItem {
+        id: id.into(),
+        title: title.into(),
+        url: None,
+        updated_at: Some(item_time()),
+        version: None,
+        fields,
+        synced_at: item_time(),
+    }
+}
+
+pub fn page(items: Vec<ResourceItem>, next: Option<&str>) -> ItemsPage {
+    ItemsPage {
+        items,
+        next: next.map(str::to_owned),
+    }
+}
+
+/// One tool command, as a view sent it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ToolCall {
+    Items {
+        plugin: String,
+        resource: String,
+        params: PluginItemsParams,
+    },
+    Values {
+        plugin: String,
+        resource: String,
+        field: String,
+    },
+    Icon {
+        plugin: String,
+        tool: String,
+    },
+}
+
+type IconReply = Result<(Vec<u8>, String), LinkError>;
+
+/// Tool commands that record each call in `calls`. An items or a values
+/// call waits until the test answers it ([`FakeTools::answer_items`],
+/// [`FakeTools::answer_values`], the oldest call first), or forever; an icon
+/// call answers at once with what [`FakeTools::set_icon`] gave for its tool,
+/// every time, else the daemon's `icon_not_found`.
+#[derive(Default)]
+pub struct FakeTools {
+    pub calls: RefCell<Vec<ToolCall>>,
+    items: RefCell<VecDeque<oneshot::Sender<Result<ItemsPage, LinkError>>>>,
+    values: RefCell<VecDeque<oneshot::Sender<Result<ValuesPage, LinkError>>>>,
+    /// By the tool's full id (`github:issues`).
+    icons: RefCell<HashMap<String, IconReply>>,
+}
+
+impl FakeTools {
+    /// Answers the oldest items call still waiting.
+    pub fn answer_items(&self, result: Result<ItemsPage, LinkError>) {
+        let sender = self
+            .items
+            .borrow_mut()
+            .pop_front()
+            .expect("an items call waits for an answer");
+        let _ = sender.send(result);
+    }
+
+    /// Answers the oldest values call still waiting.
+    pub fn answer_values(&self, result: Result<ValuesPage, LinkError>) {
+        let sender = self
+            .values
+            .borrow_mut()
+            .pop_front()
+            .expect("a values call waits for an answer");
+        let _ = sender.send(result);
+    }
+
+    /// How many values calls wait for an answer that something still
+    /// waits for: a call whose asker was dropped is not counted.
+    pub fn values_awaited(&self) -> usize {
+        self.values
+            .borrow()
+            .iter()
+            .filter(|sender| !sender.is_canceled())
+            .count()
+    }
+
+    /// What every icon call for the tool `tool_id` (its full id,
+    /// `<plugin>:<tool>`) answers.
+    pub fn set_icon(&self, tool_id: &str, result: IconReply) {
+        self.icons.borrow_mut().insert(tool_id.to_owned(), result);
+    }
+
+    /// The resource and the params of each items call, in order.
+    pub fn items_params(&self) -> Vec<(String, PluginItemsParams)> {
+        self.calls
+            .borrow()
+            .iter()
+            .filter_map(|call| match call {
+                ToolCall::Items {
+                    resource, params, ..
+                } => Some((resource.clone(), params.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The daemon's refusal with this status, code and message.
+    pub fn api_error(status: u16, code: &str, message: &str) -> LinkError {
+        LinkError::Client(ClientError::Api {
+            status,
+            code: code.to_owned(),
+            message: message.to_owned(),
+        })
+    }
+}
+
+/// `error` once more, for a reply given more than once. Only the errors a
+/// test can build are copied: the daemon's refusals and the link's own.
+fn again(error: &LinkError) -> LinkError {
+    match error {
+        LinkError::NotConnected => LinkError::NotConnected,
+        LinkError::Stopped => LinkError::Stopped,
+        LinkError::Client(ClientError::Api {
+            status,
+            code,
+            message,
+        }) => FakeTools::api_error(*status, code, message),
+        other => panic!("FakeTools cannot answer {other:?} twice"),
+    }
+}
+
+/// A call that waits on `pending` until the test answers it.
+fn waiting<T: 'static>(
+    pending: &RefCell<VecDeque<oneshot::Sender<Result<T, LinkError>>>>,
+) -> LocalBoxFuture<'static, Result<T, LinkError>> {
+    let (tx, rx) = oneshot::channel();
+    pending.borrow_mut().push_back(tx);
+    async move { rx.await.unwrap_or(Err(LinkError::Stopped)) }.boxed_local()
+}
+
+impl ToolCommands for FakeTools {
+    fn plugin_items(
+        &self,
+        plugin: &str,
+        resource: &str,
+        params: PluginItemsParams,
+    ) -> LocalBoxFuture<'static, Result<ItemsPage, LinkError>> {
+        self.calls.borrow_mut().push(ToolCall::Items {
+            plugin: plugin.to_owned(),
+            resource: resource.to_owned(),
+            params,
+        });
+        waiting(&self.items)
+    }
+
+    fn plugin_values(
+        &self,
+        plugin: &str,
+        resource: &str,
+        field: &str,
+    ) -> LocalBoxFuture<'static, Result<ValuesPage, LinkError>> {
+        self.calls.borrow_mut().push(ToolCall::Values {
+            plugin: plugin.to_owned(),
+            resource: resource.to_owned(),
+            field: field.to_owned(),
+        });
+        waiting(&self.values)
+    }
+
+    fn tool_icon(
+        &self,
+        plugin: &str,
+        tool: &str,
+    ) -> LocalBoxFuture<'static, Result<(Vec<u8>, String), LinkError>> {
+        self.calls.borrow_mut().push(ToolCall::Icon {
+            plugin: plugin.to_owned(),
+            tool: tool.to_owned(),
+        });
+        let reply = match self.icons.borrow().get(&format!("{plugin}:{tool}")) {
+            Some(Ok(icon)) => Ok(icon.clone()),
+            Some(Err(error)) => Err(again(error)),
+            None => Err(Self::api_error(
+                404,
+                "icon_not_found",
+                "this icon is not a file the daemon serves",
+            )),
+        };
+        async move { reply }.boxed_local()
+    }
+}

@@ -34,6 +34,7 @@ use smithagents_core::intent::{
     AgentDefaults, CreateIntentRequest, Intent, IntentKind, IntentState, SeedInput,
 };
 use smithagents_core::limits::{Limits, LimitsStatus};
+use smithagents_core::plugin::{PluginState, PluginStatus, ToolInfo};
 use smithagents_core::{PROTOCOL, VERSION};
 use tokio::sync::mpsc::Receiver;
 
@@ -97,13 +98,21 @@ fn client_for(home: &TestHome) -> Client {
     Client::new(&read_lockfile(home.path()).unwrap().expect("lockfile"))
 }
 
+/// What the link loads at connect, as [`loads_then_connected`] returns it.
+type Loads = (
+    Vec<Intent>,
+    AgentDefaults,
+    FeedbackSettings,
+    LimitsStatus,
+    Vec<PluginStatus>,
+    Vec<ToolInfo>,
+);
+
 /// What follows a snapshot: the intent list, the agent defaults, the feedback
-/// settings, the limits status, the daemon's host (this computer's), no
-/// path (the daemon is on this computer), then `Connected`. Returns the four
-/// loads.
-async fn loads_then_connected(
-    rx: &mut Receiver<Action>,
-) -> (Vec<Intent>, AgentDefaults, FeedbackSettings, LimitsStatus) {
+/// settings, the limits status, the plugins and their tools, the daemon's
+/// host (this computer's), no path (the daemon is on this computer), then
+/// `Connected`. Returns the six loads.
+async fn loads_then_connected(rx: &mut Receiver<Action>) -> Loads {
     let intents = match next(rx, "intents").await {
         Action::IntentsLoaded(intents) => intents,
         other => panic!("expected the intents, got {other:?}"),
@@ -120,6 +129,10 @@ async fn loads_then_connected(
         Action::LimitsLoaded(status) => status,
         other => panic!("expected the limits status, got {other:?}"),
     };
+    let (plugins, tools) = match next(rx, "plugins").await {
+        Action::PluginsLoaded { plugins, tools } => (plugins, tools),
+        other => panic!("expected the plugins and their tools, got {other:?}"),
+    };
     assert_eq!(
         next(rx, "the daemon's host").await,
         Action::DaemonHostLoaded(Some(HostInfo::this_machine()))
@@ -129,7 +142,7 @@ async fn loads_then_connected(
         next(rx, "connected").await,
         Action::ConnectionChanged(Connection::Connected)
     );
-    (intents, defaults, feedback, limits)
+    (intents, defaults, feedback, limits, plugins, tools)
 }
 
 async fn connected(home: &TestHome) -> (DaemonLink, Receiver<Action>) {
@@ -152,7 +165,7 @@ async fn snapshot_then_connected() {
         }
         other => panic!("expected a snapshot, got {other:?}"),
     }
-    let (intents, defaults, feedback, limits) = loads_then_connected(&mut rx).await;
+    let (intents, defaults, feedback, limits, plugins, tools) = loads_then_connected(&mut rx).await;
     assert!(intents.is_empty());
     assert_eq!(defaults, AgentDefaults::default());
     assert_eq!(feedback, FeedbackSettings::default());
@@ -160,6 +173,20 @@ async fn snapshot_then_connected() {
     // nothing holds, and nothing has run yet.
     assert!(limits.holds.is_empty() && limits.plan.is_empty());
     assert_eq!(limits.usage.day.runs, 0);
+    // The built-in Feedback plugin is always there; every tool is a listed
+    // plugin's.
+    let ids: Vec<&str> = plugins.iter().map(|p| p.id.as_str()).collect();
+    assert!(
+        plugins.iter().any(|p| p.id == "feedback" && p.builtin),
+        "{ids:?}"
+    );
+    for tool in &tools {
+        assert!(
+            plugins.iter().any(|p| p.id == tool.plugin_id),
+            "{} is no listed plugin's",
+            tool.id
+        );
+    }
     let info = link.connection_info().expect("connection info");
     let lock = read_lockfile(home.path()).unwrap().unwrap();
     assert_eq!(info, (lock.port, lock.token));
@@ -270,7 +297,7 @@ async fn intents_and_defaults_arrive_before_connected() {
         next(&mut rx, "snapshot").await,
         Action::Snapshot { .. }
     ));
-    let (intents, loaded, feedback, _) = loads_then_connected(&mut rx).await;
+    let (intents, loaded, feedback, ..) = loads_then_connected(&mut rx).await;
     let ids: Vec<IntentId> = intents.iter().map(|i| i.id).collect();
     assert_eq!(ids, [created.id]);
     assert_eq!(loaded, defaults);
@@ -336,6 +363,35 @@ async fn changing_a_limit_brings_a_limits_event() {
         _ => None,
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_plugin_event_is_followed_by_the_tools_the_daemon_lists() {
+    // The test daemon has the built-in Feedback plugin: turning it off
+    // through its route publishes `plugin_updated`.
+    let home = TestHome::new();
+    let (_link, mut rx) = connected(&home).await;
+    let other = client_for(&home);
+    let off = other.set_plugin_enabled("feedback", false).await.unwrap();
+    assert_eq!(off.state, PluginState::Disabled);
+    until(&mut rx, "feedback turned off", |a| match a {
+        Action::Event(e) => match &e.kind {
+            EventKind::PluginUpdated(status)
+                if status.id == "feedback" && status.state == PluginState::Disabled =>
+            {
+                Some(())
+            }
+            _ => None,
+        },
+        _ => None,
+    })
+    .await;
+    // The plugins are known, so the link reads the tools again, at once.
+    let tools = match next(&mut rx, "the tools").await {
+        Action::ToolsLoaded(tools) => tools,
+        other => panic!("expected the tools, got {other:?}"),
+    };
+    assert_eq!(tools, other.tools().await.unwrap());
 }
 
 #[tokio::test]
@@ -850,6 +906,7 @@ async fn loads_then_connected_on(rx: &mut Receiver<Action>, path: Option<PathInU
         "agent defaults",
         "feedback settings",
         "limits status",
+        "plugins",
     ] {
         next(rx, what).await;
     }
@@ -1208,6 +1265,7 @@ async fn an_ssh_link_connects_through_the_relay_and_says_the_path() {
             "AgentDefaultsLoaded",
             "FeedbackSettingsLoaded",
             "LimitsLoaded",
+            "PluginsLoaded",
             "DaemonHostLoaded",
             "DataPathChanged",
             "Connected"
@@ -1215,15 +1273,15 @@ async fn an_ssh_link_connects_through_the_relay_and_says_the_path() {
         "{:?}",
         actions.iter().map(kind_of).collect::<Vec<_>>()
     );
-    let Action::DaemonHostLoaded(Some(host)) = &actions[from + 5] else {
-        panic!("no host: {:?}", actions[from + 5]);
+    let Action::DaemonHostLoaded(Some(host)) = &actions[from + 6] else {
+        panic!("no host: {:?}", actions[from + 6]);
     };
     assert_eq!(
         (host.os.as_str(), host.arch.as_str()),
         (std::env::consts::OS, std::env::consts::ARCH)
     );
     assert_eq!(
-        actions[from + 6],
+        actions[from + 7],
         Action::DataPathChanged(Some(PathInUse::Https {
             host: "127.0.0.1".into(),
             port: tls.port
@@ -1494,6 +1552,8 @@ fn kind_of(action: &Action) -> &'static str {
         Action::FeedbackSettingsLoaded(_) => "FeedbackSettingsLoaded",
         Action::LimitsLoaded(_) => "LimitsLoaded",
         Action::LimitsUnknown => "LimitsUnknown",
+        Action::PluginsLoaded { .. } => "PluginsLoaded",
+        Action::PluginsUnknown => "PluginsUnknown",
         Action::DaemonHostLoaded(_) => "DaemonHostLoaded",
         Action::DataPathChanged(_) => "DataPathChanged",
         Action::ConnectionChanged(Connection::Connected) => "Connected",

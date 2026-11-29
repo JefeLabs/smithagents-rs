@@ -3,7 +3,7 @@
 use std::fmt;
 
 use smithagents_core::secrets::{PointerInput, SecretOrigin};
-use smithagents_plugin_protocol::PluginId;
+use smithagents_plugin_protocol::{CommandDecl, PluginId, SecretsCommand};
 
 /// The route's sentence for a command pointer the app sent.
 pub(crate) const COMMAND_BY_HAND: &str =
@@ -16,6 +16,9 @@ pub(crate) const BAD_REFERENCE: &str =
     "A reference is 1 to 1024 characters, holds no control character and does not begin with -.";
 /// The route's sentence for a provider that is not named by a plugin id.
 pub(crate) const BAD_PROVIDER: &str = "A provider is named by its plugin id.";
+/// The route's sentence for a provider pointer asked for a provider's own
+/// secret: a provider's first credential comes from the machine.
+pub(crate) const PROVIDER_OWN_SECRET: &str = "A provider's own secret cannot point at a provider.";
 
 /// Where a secret's value is found: one entry of `secrets.toml`, or what the
 /// app asked for. A command's arguments may hold a pasted token, so they are
@@ -115,22 +118,18 @@ fn program_and_count(argv: &[String]) -> (&str, usize) {
     }
 }
 
-/// `^[A-Za-z_][A-Za-z0-9_]{0,127}$`.
+/// `^[A-Za-z_][A-Za-z0-9_]{0,127}$`: the one rule for a variable's name,
+/// a command's `env` names' too ([`CommandDecl::is_valid_env_name`]).
 pub(crate) fn is_variable_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    chars
-        .next()
-        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
-        && name.len() <= 128
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    CommandDecl::is_valid_env_name(name)
 }
 
 /// 1 to 1024 characters, no control character, not beginning with `-` (a
-/// provider's command must never read a reference as an option).
+/// provider's command must never read a reference as an option): the
+/// provider binding's own rule ([`SecretsCommand::is_reference`]), which
+/// [`SecretsCommand::args_for`] checks again.
 pub(crate) fn is_reference(text: &str) -> bool {
-    (1..=1024).contains(&text.chars().count())
-        && !text.starts_with('-')
-        && !text.chars().any(char::is_control)
+    SecretsCommand::is_reference(text)
 }
 
 #[cfg(test)]

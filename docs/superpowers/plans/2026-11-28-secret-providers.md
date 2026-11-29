@@ -19,7 +19,7 @@ Not in this plan: `[agent_env]` and everything an agent is given (plan 3, which 
 ## Global Constraints
 
 - **Everything in plan 1's Global Constraints holds** (the anti-goal, the token, words, the public repository, the tests' rules, `unsafe`, the sentences and wire names, the full check, commits). Repeated here where this plan's tasks need them.
-- **The anti-goal.** No value is written to disk, logged, put in an event, a route's answer, an error message or a `Debug` output. A secret reaches a command only as a variable, never as an argument (arguments show in the process list). `Secret::expose` is called only in `crates/plugin-host/src/services.rs` and in `set_command_env`. Logs never hold a value, a reference, a command's arguments, or anything a command printed. The service's log line for a failed resolution goes through `resolve::logged` (plan 1), which today gives every failure of a file's provider pointer one fixed sentence; when this plan lets a provider answer `signed_out`, `failed` or `unavailable`, extend `logged` with one fixed sentence per state, so the log still repeats neither the provider's id as the owner wrote it, nor its reference, nor its sentence.
+- **The anti-goal.** No value is written to disk, logged, put in an event, a route's answer, an error message or a `Debug` output. A secret reaches a command only as a variable, never as an argument (arguments show in the process list). `Secret::expose` is called only in `crates/plugin-host/src/services.rs` and in `set_command_env`. Logs never hold a value, a reference, a command's arguments, anything a command printed, or any text of `secrets.toml` (an entry's variable or provider, a table or a key: while the file cannot be used, the log gives the reason's class, such as `an entry has the wrong shape`, and the overview and the API's answers the full sentence). The service's log line for a failed resolution goes through `resolve::logged` (plan 1), which today gives every failure of a file's provider pointer one fixed sentence; when this plan lets a provider answer `signed_out`, `failed` or `unavailable`, extend `logged` with one fixed sentence per state, so the log still repeats neither the provider's id as the owner wrote it, nor its reference, nor its sentence.
 - **Tests** run no real provider, `gh`, `mise` or other installed program: the provider is `crates/server/tests/bin/fake-vault`, copied into the test's own scratch `bin`, the only place its `CommandFinder` looks. No test depends on a variable being set on this machine; a variable a test sets has a name no other test uses. The made-up provider is `fake-vault` ("Fake Vault", command label "Fake Vault CLI").
 - **The contract stays 1.** `CONTRACT_VERSION`, the WIT and the dylib ABI do not change: the role and its binding are declarations read by the host only. Every new manifest table is `#[serde(deny_unknown_fields)]` and `#[non_exhaustive]`; every new `ManifestError` variant has a sentence in `rule()` that quotes nothing from the file.
 - **`smithagents_core::PROTOCOL` does not change here.** Plan 1 merges into `main` on its own with protocol 5, and this plan changes nothing a peer relies on (plan 1's decision 2), so it keeps the number on `main`.
@@ -86,7 +86,7 @@ Not in this plan: `[agent_env]` and everything an agent is given (plan 3, which 
 6. **Exit codes** in `not_found_exit` and `signed_out_exit` are 1 to 255, and a code is in at most one list.
 7. **`reference_label`** is filled with `Reference` by `Manifest::parse` when absent, so the overview never has to.
 8. **The provider's command is checked (found, new enough) before each run** that memory does not answer; the overview's `usable` comes only from what runs nothing (turned off, command not found).
-9. **A command whose `env` secret does not resolve** is `ManagerError::CommandSecret(String)`, answered as `409 plugin_not_ready` with its sentence: no new error code. The feedback plugin's own command has no `env`, so its paths do not change.
+9. **A command whose `env` secret does not resolve** is `ManagerError::CommandSecret { key, sentence }`, answered as `409 plugin_not_ready` with `KEY: SENTENCE`: no new error code. Its text and its `Debug` name the key only, so it is safe to log as it is (the sentence can name what `secrets.toml` points at; changed in Task 3's review). The feedback plugin's own command has no `env`, so its paths do not change.
 10. **Forgetting a provider plugin** (enabled, given settings, synced by hand) also drops what its references answered, so enabling the vault counts at once.
 11. **Renewal is per plugin in the check's scope**; waking the intent queue after a check is plan 3's (it has no consumer before then).
 12. **The guide.** Providers and command variables are documented in the Secrets section; outside it only what this plan would otherwise leave false changes: the two rows of the manifest rules table (`from_command.command`, a secret's `hosts`), the manifest example's `hosts` comment, and the secrets bullet of "Not built yet".
@@ -279,9 +279,9 @@ Not in this plan: `[agent_env]` and everything an agent is given (plan 3, which 
   #[async_trait]
   pub trait SecretSource {
       /// The variables `decl` (a command of `plugin`) names in its `env`, each with
-      /// its secret; or, for the first that does not resolve, `KEY: SENTENCE`.
+      /// its secret; or, for the first that does not resolve, its key and its sentence, apart.
       async fn command_env(&self, plugin: &PluginId, decl: &CommandDecl)
-          -> Result<Vec<(String, Secret)>, Unresolved>;     // default, through `resolve`
+          -> Result<Vec<(String, Secret)>, (String, Unresolved)>;     // default, through `resolve`
       // get, resolve, forget as plan 1 left them
   }
   ```
@@ -323,7 +323,7 @@ Not in this plan: `[agent_env]` and everything an agent is given (plan 3, which 
   #[tokio::test]
   async fn command_env_names_the_first_secret_that_does_not_resolve() {
       // a CommandDecl read from JSON with env {"A_VAR": "one", "B_VAR": "two"};
-      // StaticSecrets with only `one`: Err(Unresolved("two: nothing is configured for it"))
+      // StaticSecrets with only `one`: Err(("two", Unresolved("nothing is configured for it")))
       // with both: Ok([("A_VAR", one), ("B_VAR", two)]) in the map's order
   }
   ```
@@ -349,8 +349,10 @@ Not in this plan: `[agent_env]` and everything an agent is given (plan 3, which 
 - Produces:
   ```rust
   // ManagerError gains
-  /// A secret the command's `env` names does not resolve: `KEY: SENTENCE`. The command did not run.
-  #[error("{0}")] CommandSecret(String),          // API: 409 plugin_not_ready, the sentence
+  /// A secret the command's `env` names does not resolve. The command did not run.
+  /// Its text and `Debug` name the key only; only the 409 carries the sentence.
+  #[error("the command's secret {key} did not resolve")]
+  CommandSecret { key: String, sentence: String },  // API: 409 plugin_not_ready, `KEY: SENTENCE`
 
   /// What the secrets service may ask of the manager without keeping it alive.
   #[derive(Clone)]
@@ -381,7 +383,7 @@ Not in this plan: `[agent_env]` and everything an agent is given (plan 3, which 
       let m = env.start_with(vec![builtin(manifest, rt)], secrets(&[("env-plug", "token", "env-5ecret")]), cfg).await;
       assert_eq!(m.run_command("env-plug", "dump", run_in(&[], work)).await.unwrap().as_deref(), Some("done"));
       assert!(dumped().lines().any(|l| l == "DUMP_TOKEN=env-5ecret"));
-      // without the secret: Err(ManagerError::CommandSecret("token: nothing is configured for it")),
+      // without the secret: Err(ManagerError::CommandSecret { key: "token", sentence: "nothing is configured for it" }),
       // and bin/dump did not run (the file is not written again)
       // command_state("env-plug", "dump") with a min_version: the version run's env has no DUMP_TOKEN
   }
@@ -405,7 +407,7 @@ Not in this plan: `[agent_env]` and everything an agent is given (plan 3, which 
   }
   ```
 
-  In `crates/server/tests/plugin_api.rs` (or wherever `sync_plugin_resource` is tested), nothing changes; `api.rs` maps `CommandSecret` to `409 plugin_not_ready` with its message.
+  In `crates/server/tests/plugin_api.rs` (or wherever `sync_plugin_resource` is tested), nothing changes; `api.rs` maps `CommandSecret` to `409 plugin_not_ready` with `KEY: SENTENCE`.
 
 - [ ] **Step 2: Run them and see them fail** — `cargo test -p smithagents-server --test plugin_manager command_is_given 2>&1 | head -20`.
 

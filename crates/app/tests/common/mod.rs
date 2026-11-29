@@ -1,8 +1,9 @@
 //! Helpers for the integration tests: the daemon binary, a temporary home
 //! that stops its daemon on drop, and a git fixture (the link tests), plus
 //! [`ui`] for the headless shell tests, [`root`] for those of the window's
-//! root view, [`intents`] for the intent tests and [`remote`] for the link
-//! of a Workspace on another machine.
+//! root view, [`intents`] for the intent tests, [`remote`] for the link of
+//! a Workspace on another machine and [`tools`] for those of the plugins'
+//! tools.
 #![allow(dead_code)]
 
 pub mod feedback;
@@ -10,6 +11,7 @@ pub mod feedback_submit;
 pub mod intents;
 pub mod remote;
 pub mod root;
+pub mod tools;
 pub mod ui;
 
 use std::path::{Path, PathBuf};

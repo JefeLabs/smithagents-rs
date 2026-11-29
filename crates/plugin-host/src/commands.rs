@@ -1,6 +1,7 @@
 //! Command-line programs a built-in plugin depends on: finding them, checking
-//! their version, installing one through mise when the user asks, and
-//! running one for the daemon's own code.
+//! their version, installing one through mise when the user asks, running
+//! one for the daemon's own code (with the secrets its declaration names),
+//! and running a secrets provider's.
 //!
 //! The daemon runs these programs; a plugin never does. Each is found by its
 //! bare name in a fixed list of absolute directories (never through a shell,
@@ -14,7 +15,9 @@ use std::time::Duration;
 
 use smithagents_plugin_protocol::CommandDecl;
 
-use crate::secrets::{run_command, RunError, Secret, Stdout, COMMAND_TIMEOUT};
+use crate::secrets::{
+    run_command, Discard, FirstLine, OneLine, RunError, Secret, Stdout, COMMAND_TIMEOUT,
+};
 
 /// Where mise's own installation is explained. The daemon never installs
 /// mise itself.
@@ -73,10 +76,12 @@ fn exit_text(status: &Option<i32>) -> String {
     }
 }
 
-/// One run of a command by [`CommandFinder::run`]: `<command> <args>` in `cwd`,
-/// with `env` added to the daemon's environment (any `SMITHAGENTS_*` variable,
-/// the daemon's or one given here, is left out), stopped after `timeout` on
-/// tokio's clock.
+/// One run of a command by [`CommandFinder::run`],
+/// [`CommandFinder::run_with_secrets`], [`CommandFinder::run_status`] or
+/// [`CommandFinder::run_provider`]:
+/// `<command> <args>` in `cwd`, with `env` added to the daemon's environment
+/// (any `SMITHAGENTS_*` variable, the daemon's or one given here, is left
+/// out), stopped after `timeout` on tokio's clock.
 #[derive(Debug, Clone, Copy)]
 pub struct CommandRun<'a> {
     /// Each one reaches the command as one argument, as it is (no shell). An
@@ -91,8 +96,28 @@ pub struct CommandRun<'a> {
     /// this directory and its parents: when the command does not need a
     /// repository, prefer a neutral directory.
     pub cwd: &'a Path,
+    /// What the daemon's code sets for this run: it wins over the daemon's
+    /// own variables and over the secrets a manifest's `env` names.
     pub env: &'a [(&'a str, &'a str)],
     pub timeout: Duration,
+}
+
+/// What a secrets provider's command answered when it exited 0, judged by
+/// lines: its output (at most 64 KiB) is split at each `\n`, each line is
+/// trimmed of ASCII white space (so a `\r` before the `\n` goes too, and a
+/// no-break space stays), and empty lines are ignored. Nothing inside a line
+/// is changed. `Debug` shows no value: `Value(Secret(..))`.
+#[derive(Debug)]
+pub enum ProviderAnswer {
+    /// Exactly one line was left: the value.
+    Value(Secret),
+    /// No line was left: it printed nothing, or white space only.
+    Nothing,
+    /// Two lines or more were left.
+    MoreThanOneLine,
+    /// What it printed is not UTF-8, or holds a NUL: no value can be made
+    /// of it without changing it (a NUL can reach no command as a variable).
+    NotText,
 }
 
 /// Why [`CommandFinder::run`] has no answer. Carries nothing the command
@@ -216,12 +241,14 @@ impl CommandFinder {
                 version: None,
             };
         };
+        // Never given the command's secrets: its version is read without them.
         let args = ["--version".to_string()];
         let line = run_command(
             command_at(&path, &args),
             &[],
+            &[],
             COMMAND_TIMEOUT,
-            Stdout::FirstLine,
+            FirstLine,
         )
         .await
         .ok()
@@ -242,7 +269,8 @@ impl CommandFinder {
     /// spec (installing the command and adding it to the user's global mise
     /// configuration, so it is on the user's `PATH` too), then checks the
     /// command again. mise's output is discarded; it may run for 10 minutes.
-    /// Run only when the user asks for it.
+    /// Neither mise nor the check is given the command's secrets. Run only
+    /// when the user asks for it.
     pub async fn install(&self, decl: &CommandDecl) -> Result<CommandState, InstallError> {
         let spec = decl
             .install
@@ -253,15 +281,8 @@ impl CommandFinder {
             install_url: MISE_INSTALL_URL.to_string(),
         })?;
         let args = ["use".to_string(), "--global".to_string(), spec.clone()];
-        match run_command(
-            command_at(&mise, &args),
-            &[],
-            INSTALL_TIMEOUT,
-            Stdout::Discard,
-        )
-        .await
-        {
-            Ok(_) => Ok(self.check(decl).await),
+        match run_command(command_at(&mise, &args), &[], &[], INSTALL_TIMEOUT, Discard).await {
+            Ok(()) => Ok(self.check(decl).await),
             Err(RunError::Status(status)) => Err(InstallError::Failed {
                 status: status.code(),
             }),
@@ -287,6 +308,69 @@ impl CommandFinder {
         name: &str,
         run: CommandRun<'_>,
     ) -> Result<Option<String>, CommandRunError> {
+        self.run_with_secrets(name, run, &[]).await
+    }
+
+    /// [`Self::run`], with `secrets` as the declared layer: each a variable
+    /// and its secret (the variables a manifest's `env` names, as
+    /// [`SecretSource::command_env`](crate::SecretSource::command_env) gives
+    /// them). A secret reaches the command as a variable only, never as an
+    /// argument. A variable of the daemon's of the same name is replaced;
+    /// one `run.env` sets wins; a `SMITHAGENTS_*` name is left out.
+    pub async fn run_with_secrets(
+        &self,
+        name: &str,
+        run: CommandRun<'_>,
+        secrets: &[(String, Secret)],
+    ) -> Result<Option<String>, CommandRunError> {
+        self.run_reading(name, run, secrets, FirstLine).await
+    }
+
+    /// [`Self::run_with_secrets`] for its exit status alone: neither its
+    /// standard output nor its standard error is read (both go to
+    /// `/dev/null`, so nothing it prints is ever in memory, and printing
+    /// more than 64 KiB is no error). `Ok` when it exits 0; otherwise the
+    /// error says only which way it failed.
+    pub async fn run_status(
+        &self,
+        name: &str,
+        run: CommandRun<'_>,
+        secrets: &[(String, Secret)],
+    ) -> Result<(), CommandRunError> {
+        self.run_reading(name, run, secrets, Discard).await
+    }
+
+    /// A secrets provider's command: as [`Self::run_with_secrets`], but its
+    /// answer is read whole (at most 64 KiB) and judged by lines (see
+    /// [`ProviderAnswer`]). Reading waits for the END of its standard
+    /// output, not for the command's exit: a background process it leaves
+    /// holding the pipe keeps the answer waiting, so an exit 0 becomes
+    /// `Timeout` at `run.timeout`, and the command's process group is then
+    /// killed (that process with it only if it stayed in the group). It has
+    /// no standard input to prompt on, and what it prints on its standard
+    /// error is never read. The error says only
+    /// which way it failed: `NotFound`, `NotStarted` (also a relative
+    /// `run.cwd`), `OutputLost`, `Timeout`, `TooMuchOutput` (more than
+    /// 64 KiB, of which nothing is kept), or `Failed` with its exit code
+    /// (`None` when a signal ended it).
+    pub async fn run_provider(
+        &self,
+        name: &str,
+        run: CommandRun<'_>,
+        secrets: &[(String, Secret)],
+    ) -> Result<ProviderAnswer, CommandRunError> {
+        self.run_reading(name, run, secrets, OneLine).await
+    }
+
+    /// `name` found and run in `run.cwd` with both layers, its output read
+    /// as `stdout` says.
+    async fn run_reading<S: Stdout>(
+        &self,
+        name: &str,
+        run: CommandRun<'_>,
+        secrets: &[(String, Secret)],
+        stdout: S,
+    ) -> Result<S::Answer, CommandRunError> {
         let path = self.find(name).ok_or(CommandRunError::NotFound)?;
         if !run.cwd.is_absolute() {
             // `name` is a bare command name now. The directory is not logged.
@@ -295,9 +379,10 @@ impl CommandFinder {
         }
         let mut cmd = tokio::process::Command::new(&path);
         cmd.args(run.args).current_dir(run.cwd);
-        // `run.env` is the command's own layer: `set_command_env` leaves out
-        // any `SMITHAGENTS_*` name in it, as it does the daemon's.
-        run_command(cmd, run.env, run.timeout, Stdout::FirstLine)
+        // `secrets` is the declared layer and `run.env` the command's own:
+        // `set_command_env` leaves out any `SMITHAGENTS_*` name in either, as
+        // it does the daemon's.
+        run_command(cmd, secrets, run.env, run.timeout, stdout)
             .await
             .map_err(|e| run_error(e, Some(name)))
     }
@@ -315,8 +400,9 @@ impl CommandFinder {
         match run_command(
             command_at(&path, args),
             &[],
+            &[],
             COMMAND_TIMEOUT,
-            Stdout::FirstLine,
+            FirstLine,
         )
         .await
         {

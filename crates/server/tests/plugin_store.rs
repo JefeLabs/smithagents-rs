@@ -9,7 +9,7 @@ use smithagents_core::plugin::ItemsPage;
 use smithagents_plugin_protocol::{
     Filter, Item, Manifest, ResourceDecl, SortDecl, SortDir, SyncPage,
 };
-use smithagents_server::store::{ItemsQuery, PluginConfig, Store, StoreError, SyncState};
+use smithagents_server::store::{Applied, ItemsQuery, PluginConfig, Store, StoreError, SyncState};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use sqlx::{ConnectOptions, Connection};
 
@@ -170,7 +170,13 @@ async fn apply(
             m,
         )
         .await
+        .map(counts)
         .unwrap()
+}
+
+/// What a page or a sweep changed of its own resource: `(upserted, deleted)`.
+fn counts(applied: Applied) -> (u32, u32) {
+    (applied.upserted, applied.deleted)
 }
 
 type ValueRow = (String, i64, Option<f64>, Option<String>);
@@ -727,6 +733,7 @@ async fn reapplying_an_identical_page_changes_nothing_but_the_run() {
                 &untyped_manifest()
             )
             .await
+            .map(counts)
             .unwrap(),
         (2, 0)
     );
@@ -743,15 +750,17 @@ async fn reapplying_an_identical_page_changes_nothing_but_the_run() {
                 &untyped_manifest()
             )
             .await
+            .map(counts)
             .unwrap(),
         (0, 0)
     );
     // The unchanged rows carry run2 now, so run2 leaves them alone.
     assert_eq!(
         store
-            .delete_unseen("p", "r", "run2", &untyped_manifest())
+            .delete_unseen("p", "r", "run2", time(AT), &untyped_manifest())
             .await
-            .unwrap(),
+            .unwrap()
+            .deleted,
         0
     );
     assert_eq!(store.count_items("p", "r").await.unwrap(), 2);
@@ -811,6 +820,7 @@ async fn each_changed_column_counts_once() {
                     &untyped_manifest()
                 )
                 .await
+                .map(counts)
                 .unwrap(),
             (1, 0),
             "variant {i}"
@@ -848,7 +858,7 @@ async fn deletes_remove_rows_and_count_only_existing() {
         )
         .await
         .unwrap();
-    let counts = store
+    let applied = store
         .apply_page(
             "p",
             "r",
@@ -861,7 +871,7 @@ async fn deletes_remove_rows_and_count_only_existing() {
         )
         .await
         .unwrap();
-    assert_eq!(counts, (0, 1));
+    assert_eq!(counts(applied), (0, 1));
     assert_eq!(ids(&store, "p", "r").await, ["b"]);
 }
 
@@ -918,9 +928,10 @@ async fn delete_unseen_removes_exactly_the_untouched_rows() {
         .unwrap();
     assert_eq!(
         store
-            .delete_unseen("p", "r", "new", &untyped_manifest())
+            .delete_unseen("p", "r", "new", time(AT), &untyped_manifest())
             .await
-            .unwrap(),
+            .unwrap()
+            .deleted,
         1
     );
     assert_eq!(ids(&store, "p", "r").await, ["a", "b"]);
@@ -1234,9 +1245,10 @@ async fn plugins_with_the_same_resource_kind_do_not_mix() {
     );
     assert_eq!(
         store
-            .delete_unseen("one", "issues", "other", &untyped_manifest())
+            .delete_unseen("one", "issues", "other", time(AT), &untyped_manifest())
             .await
-            .unwrap(),
+            .unwrap()
+            .deleted,
         1
     );
     assert_eq!(ids(&store, "two", "issues").await, ["b"]);
@@ -1509,33 +1521,40 @@ async fn deleting_a_parent_deletes_its_children_and_theirs() {
 }
 
 #[tokio::test]
-async fn a_complete_listing_removes_the_children_of_what_it_no_longer_returns() {
+async fn a_cascade_restarts_the_listing_of_every_resource_it_removed_rows_from() {
+    // org <- repository <- branch, as seed_three_levels makes them.
     let (store, m) = store_and_three_level_manifest().await;
-    let repository = |id: &str| fields_item(id, json!({"org": "o1"}));
-    let branch = |id: &str, repository: &str| fields_item(id, json!({ "repository": repository }));
-    apply(
-        &store,
-        &m,
-        "repository",
-        vec![repository("r1"), repository("r2")],
-        &[],
-    )
-    .await;
-    apply(
-        &store,
-        &m,
-        "branch",
-        vec![branch("b1", "r1"), branch("b2", "r2"), branch("b3", "r2")],
-        &[],
-    )
-    .await;
-    // A whole listing "L2" returns only r1.
+    seed_three_levels(&store, &m).await;
     store
+        .restart_listing("p", "branch", "fp-branch", time(AT))
+        .await
+        .unwrap();
+    let midway = |cursor: &str| SyncState {
+        cursor: Some(cursor.into()),
+        listing_id: Some("L1".into()),
+        listing_from_start: false,
+        next_due_at: Some(time("2026-12-01T00:00:00Z")),
+        last_run_at: Some(time("2026-11-26T09:00:00Z")),
+        last_error: Some("timed out".into()),
+        failures: 2,
+        ..SyncState::default()
+    };
+    store
+        .save_sync_state("p", "repository", &midway("r-cur"))
+        .await
+        .unwrap();
+    store
+        .save_sync_state("p", "branch", &midway("b-cur"))
+        .await
+        .unwrap();
+
+    // o2 has no stored repository: nothing below it goes, nothing restarts.
+    let quiet = store
         .apply_page(
             "p",
-            "repository",
-            "L2",
-            &page(vec![repository("r1")], &[], None),
+            "org",
+            "run",
+            &page(vec![], &["o2"], None),
             time(AT),
             None,
             false,
@@ -1544,16 +1563,165 @@ async fn a_complete_listing_removes_the_children_of_what_it_no_longer_returns() 
         .await
         .unwrap();
     assert_eq!(
-        store
-            .delete_unseen("p", "repository", "L2", &m)
-            .await
-            .unwrap(),
-        1
+        (quiet.deleted, quiet.restarted.as_slice()),
+        (1, &[] as &[String])
     );
+    assert_eq!(
+        store
+            .sync_state("p", "branch")
+            .await
+            .unwrap()
+            .cursor
+            .as_deref(),
+        Some("b-cur")
+    );
+
+    // o1 takes r1 and r2, and b1 and b2 with them.
+    let applied = store
+        .apply_page(
+            "p",
+            "org",
+            "run",
+            &page(vec![], &["o1"], Some("o-cur")),
+            time(AT),
+            None,
+            false,
+            &m,
+        )
+        .await
+        .unwrap();
+    assert_eq!(applied.restarted, ["branch", "repository"]);
+    for kind in ["repository", "branch"] {
+        let s = store.sync_state("p", kind).await.unwrap();
+        assert_eq!(
+            (s.cursor, s.listing_id, s.listing_from_start, s.next_due_at),
+            (None, None, true, Some(time(AT))),
+            "{kind}"
+        );
+        // The rest of the row stays.
+        let before = midway("");
+        assert_eq!(
+            (s.last_run_at, s.last_error, s.failures),
+            (before.last_run_at, before.last_error, before.failures),
+            "{kind}"
+        );
+    }
+    assert_eq!(
+        store
+            .sync_state("p", "branch")
+            .await
+            .unwrap()
+            .schema
+            .as_deref(),
+        Some("fp-branch")
+    );
+    assert_eq!(
+        store
+            .sync_state("p", "org")
+            .await
+            .unwrap()
+            .cursor
+            .as_deref(),
+        Some("o-cur")
+    );
+    // No value row of a removed item stays behind.
+    assert_eq!(count_value_rows(&store, "repository").await, 0);
+    assert_eq!(count_value_rows(&store, "branch").await, 1);
+}
+
+/// Repositories `r1` and `r2` under `o1`, which is not stored; branch `b1`
+/// under `r1`, and `b2` and `b3` under `r2`.
+async fn seed_repositories_and_branches(store: &Store, m: &Manifest) {
+    let branch = |id: &str, repository: &str| fields_item(id, json!({ "repository": repository }));
+    apply(
+        store,
+        m,
+        "repository",
+        vec![repository_of_o1("r1"), repository_of_o1("r2")],
+        &[],
+    )
+    .await;
+    apply(
+        store,
+        m,
+        "branch",
+        vec![branch("b1", "r1"), branch("b2", "r2"), branch("b3", "r2")],
+        &[],
+    )
+    .await;
+}
+
+fn repository_of_o1(id: &str) -> Item {
+    fields_item(id, json!({"org": "o1"}))
+}
+
+/// The whole listing `listing` of `repository`, which returns only `r1`:
+/// its one page, then the sweep after it.
+async fn list_only_r1(store: &Store, m: &Manifest, listing: &str) -> Applied {
+    store
+        .apply_page(
+            "p",
+            "repository",
+            listing,
+            &page(vec![repository_of_o1("r1")], &[], None),
+            time(AT),
+            None,
+            false,
+            m,
+        )
+        .await
+        .unwrap();
+    store
+        .delete_unseen("p", "repository", listing, time(AT), m)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_complete_listing_removes_the_children_of_what_it_no_longer_returns() {
+    let (store, m) = store_and_three_level_manifest().await;
+    seed_repositories_and_branches(&store, &m).await;
+    assert_eq!(list_only_r1(&store, &m, "L2").await.deleted, 1);
     assert_eq!(ids(&store, "p", "repository").await, ["r1"]);
     assert_eq!(ids(&store, "p", "branch").await, ["b1"]);
     assert_eq!(count_value_rows(&store, "repository").await, 1);
     assert_eq!(count_value_rows(&store, "branch").await, 1);
+}
+
+#[tokio::test]
+async fn the_sweep_of_a_complete_listing_restarts_the_children_it_removed() {
+    let (store, m) = store_and_three_level_manifest().await;
+    seed_repositories_and_branches(&store, &m).await;
+    let midway = SyncState {
+        cursor: Some("b-cur".into()),
+        listing_id: Some("B1".into()),
+        next_due_at: Some(time("2026-12-01T00:00:00Z")),
+        ..SyncState::default()
+    };
+    store.save_sync_state("p", "branch", &midway).await.unwrap();
+
+    // r2 goes, and b2 and b3 with it.
+    let swept = list_only_r1(&store, &m, "L2").await;
+    assert_eq!(
+        (swept.deleted, swept.restarted.as_slice()),
+        (1, ["branch".to_string()].as_slice())
+    );
+    let s = store.sync_state("p", "branch").await.unwrap();
+    assert_eq!(
+        (s.cursor, s.listing_id, s.listing_from_start, s.next_due_at),
+        (None, None, true, Some(time(AT)))
+    );
+
+    // r3 has no branch: the sweep that removes it restarts nothing.
+    store.save_sync_state("p", "branch", &midway).await.unwrap();
+    apply(&store, &m, "repository", vec![repository_of_o1("r3")], &[]).await;
+    let swept = list_only_r1(&store, &m, "L3").await;
+    assert_eq!(
+        (swept.deleted, swept.restarted.as_slice()),
+        (1, &[] as &[String])
+    );
+    assert_eq!(store.sync_state("p", "branch").await.unwrap(), midway);
+    assert_eq!(ids(&store, "p", "branch").await, ["b1"]);
 }
 
 #[tokio::test]
@@ -1790,7 +1958,11 @@ async fn one_complete_listing_removes_thousands_of_parents_with_their_descendant
         .await
         .unwrap();
     assert_eq!(
-        store.delete_unseen("p", "org", "L2", &m).await.unwrap(),
+        store
+            .delete_unseen("p", "org", "L2", time(AT), &m)
+            .await
+            .unwrap()
+            .deleted,
         ORGS
     );
     assert_eq!(ids(&store, "p", "org").await, ["kept"]);

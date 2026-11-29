@@ -77,7 +77,7 @@ use crate::feedback::text::{
     EMPTY_TEXT, HELP_LINES, HELP_TITLE, SUBMIT_EMPTY_TOOLTIP,
 };
 use crate::shell::FEEDBACK_PANEL;
-use crate::shell_state::ShellState;
+use crate::shell_state::{RightView, ShellState};
 use crate::theme_adapter::{region_paint, token_paint, Region};
 use crate::view_models::NOT_CONNECTED_TEXT;
 use crate::views::pane_heading;
@@ -531,7 +531,7 @@ impl BasePanel for FeedbackPane {
     /// Drawn only while the rail has Feedback selected, so the dock's group
     /// has one visible panel and draws no tab bar.
     fn visible(&self, cx: &App) -> bool {
-        self.state.read(cx).right_entry() == RailEntry::Feedback
+        self.state.read(cx).right_view() == RightView::Entry(RailEntry::Feedback)
     }
 
     /// The dock is locked to the shell's layout; its panels never close.

@@ -1,6 +1,7 @@
 //! GPUI-free shell state: the agent list, open tabs, selection, the
-//! connection, the intents, the agent defaults, the limits status, and the
-//! daemon's machine and the path to it, driven by [`Action`]s.
+//! connection, the intents, the agent defaults, the limits status, the
+//! plugins and their tools ([`PluginsModel`]), and the daemon's machine and
+//! the path to it, driven by [`Action`]s.
 //! Applying one returns the [`Effect`]s the view layer must carry out. Chat
 //! content is not kept here; it belongs to the web tab.
 
@@ -14,6 +15,9 @@ use smithagents_core::feedback::FeedbackSettings;
 use smithagents_core::ids::{AgentId, IntentId};
 use smithagents_core::intent::{AgentDefaults, Intent};
 use smithagents_core::limits::LimitsStatus;
+use smithagents_core::plugin::{PluginStatus, ToolInfo};
+
+use crate::plugins_model::PluginsModel;
 
 /// State of the link to the daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -79,6 +83,20 @@ pub enum Action {
     /// SSH port-forward and why), as at each connect; `None` for a daemon
     /// on this computer. Kept until replaced.
     DataPathChanged(Option<PathInUse>),
+    /// Every plugin's status and the tools, as the link reads them at
+    /// connect, or after a plugin event while they are not known: replaces
+    /// both.
+    PluginsLoaded {
+        plugins: Vec<PluginStatus>,
+        tools: Vec<ToolInfo>,
+    },
+    /// The plugins or the tools could not be read at connect, and this is
+    /// sent in the place of `PluginsLoaded`: drops both, which may be from a
+    /// daemon that has restarted since, so nothing of the plugins is drawn.
+    PluginsUnknown,
+    /// The tools, as the link reads them again after a plugin event:
+    /// replaces the tools; ignored while the plugins are not known.
+    ToolsLoaded(Vec<ToolInfo>),
 }
 
 /// Work for the view layer after an action.
@@ -108,6 +126,7 @@ pub struct ShellModel {
     limits: Option<LimitsStatus>,
     daemon_host: Option<HostInfo>,
     data_path: Option<PathInUse>,
+    plugins: PluginsModel,
     /// Counts the changes to what the shell draws from the model.
     revision: u64,
 }
@@ -203,13 +222,20 @@ impl ShellModel {
         self.data_path.as_ref()
     }
 
+    /// The daemon's plugins and their tools; kept across a reconnect until
+    /// the next connect's load answers, and dropped when it fails
+    /// ([`Action::PluginsUnknown`]).
+    pub fn plugins(&self) -> &PluginsModel {
+        &self.plugins
+    }
+
     /// Counts the changes to what the shell draws from the model: the agents,
     /// the repositories, the selection, the tabs, the connection, the intents,
-    /// the agent defaults, the limits status, the daemon's host and the
-    /// path. An action that leaves it
-    /// unchanged (a streamed chunk, a replayed event, an older copy of an
-    /// intent, a limits status that differs only in its time, chat content
-    /// the web tab shows) needs no redraw.
+    /// the agent defaults, the limits status, the plugins, their tools and
+    /// their records' data revisions, the daemon's host and the path. An
+    /// action that leaves it unchanged (a streamed chunk, a replayed event,
+    /// an older copy of an intent, a limits status that differs only in its
+    /// time, chat content the web tab shows) needs no redraw.
     pub fn revision(&self) -> u64 {
         self.revision
     }
@@ -298,6 +324,9 @@ impl ShellModel {
             }
             Action::LimitsLoaded(status) => self.replace_limits(status),
             Action::LimitsUnknown => self.limits.take().is_some(),
+            Action::PluginsLoaded { plugins, tools } => self.plugins.load(plugins, tools),
+            Action::PluginsUnknown => self.plugins.forget(),
+            Action::ToolsLoaded(tools) => self.plugins.load_tools(tools),
             Action::DaemonHostLoaded(host) => {
                 std::mem::replace(&mut self.daemon_host, host) != self.daemon_host
             }
@@ -345,11 +374,16 @@ impl ShellModel {
                 self.upsert_intent(intent)
             }
             EventKind::LimitsUpdated(status) => self.replace_limits(status),
+            EventKind::PluginUpdated(status) => self.plugins.apply_update(status),
+            EventKind::ResourceSynced {
+                plugin_id,
+                resource,
+                deleted,
+                ..
+            } => self.plugins.apply_synced(&plugin_id, &resource, deleted),
             // Chat content belongs to the web tab.
             EventKind::MessageAppended(_)
             | EventKind::TurnDelta { .. }
-            | EventKind::PluginUpdated(_)
-            | EventKind::ResourceSynced { .. }
             | EventKind::SecretsUpdated {} => false,
         }
     }

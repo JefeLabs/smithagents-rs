@@ -28,7 +28,7 @@ use smithagents_client::{
 };
 use smithagents_core::agent::{AddSourceControl, Agent, Repo};
 use smithagents_core::daemon::{read_lockfile, DaemonToken, DaemonVersion};
-use smithagents_core::event::Event;
+use smithagents_core::event::{Event, EventKind};
 use smithagents_core::feedback::{
     FeedbackOutcome, FeedbackRequest, FeedbackSettings, FeedbackTargets, SubmissionId,
 };
@@ -44,13 +44,18 @@ use tokio::time::{Instant, MissedTickBehavior};
 use crate::model::{Action, Connection};
 use crate::workspace_vm::remote_failure_text;
 
+mod tools;
+
+pub use tools::ToolCommands;
+
 /// Actions buffered between the link and the UI.
 const CHANNEL_CAPACITY: usize = 256;
 
 /// How long a read of the limits status while connected may take before it
 /// counts as failed. The events wait while it runs, and the daemon closes a
 /// subscriber that falls too far behind, so a read that hangs must not hold
-/// them long. The read at connect has the whole `snapshot_timeout`.
+/// them long. The reads at connect the connect does not need (the limits
+/// status, the plugins, the tools) run at once, each with this limit too.
 const LIMITS_READ_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// How long after a connect the limits status is first read again: a daemon
@@ -348,12 +353,15 @@ impl DaemonLink {
     /// Starts the link thread. The receiver yields what the UI must apply:
     /// `Snapshot`, `IntentsLoaded`, `AgentDefaultsLoaded`, `FeedbackSettingsLoaded`,
     /// `LimitsLoaded` (`LimitsUnknown` when the limits status cannot be read),
-    /// `DaemonHostLoaded`, `DataPathChanged` (`None` for a daemon on this
-    /// computer), `ConnectionChanged(Connected)`, then daemon events, with
-    /// `LimitsLoaded` again [`LinkConfig::limits_first`] after connecting and
-    /// then every [`LinkConfig::limits_interval`]; after a loss
-    /// `ConnectionChanged(Reconnecting)` and the same loads again. After a
-    /// failure it does not retry ([`LinkFailure::Stopped`]) the link sends
+    /// `PluginsLoaded` (`PluginsUnknown` when the plugins or their tools
+    /// cannot be read), `DaemonHostLoaded`, `DataPathChanged` (`None` for a
+    /// daemon on this computer), `ConnectionChanged(Connected)`, then daemon
+    /// events, each `plugin_updated` followed by `ToolsLoaded`
+    /// (`PluginsLoaded` while the plugins are not known) when that read
+    /// succeeds, with `LimitsLoaded` again [`LinkConfig::limits_first`] after
+    /// connecting and then every [`LinkConfig::limits_interval`]; after a
+    /// loss `ConnectionChanged(Reconnecting)` and the same loads again. After
+    /// a failure it does not retry ([`LinkFailure::Stopped`]) the link sends
     /// `ConnectionChanged(Reconnecting)` and waits until it is dropped.
     ///
     /// Nothing here waits for the network: the connector of a daemon on
@@ -1301,7 +1309,9 @@ async fn connect_and_forward(
     // subscription is replayed rather than missed; the model drops duplicates.
     // A 410 on subscribing (events too old, or a restarted daemon) is a
     // failure like any other: the next round takes a fresh snapshot. The
-    // limits status alone is kept as it came: the connect does not need it.
+    // limits status, the plugins and the tools alone are kept as they came:
+    // the connect does not need them, so they are read at once, and each
+    // read counts as failed after 3 s.
     let fetch = async {
         let health = client.health().await?;
         let latest_seq = health.latest_seq;
@@ -1310,7 +1320,13 @@ async fn connect_and_forward(
         let intents = client.list_intents(IntentFilter::default()).await?;
         let defaults = client.agent_defaults().await?;
         let feedback = client.feedback_settings().await?;
-        let limits = client.limits().await;
+        let (limits, plugins) = tools::optional_reads_at_connect(
+            LIMITS_READ_TIMEOUT,
+            client.limits(),
+            client.plugins(),
+            client.tools(),
+        )
+        .await;
         let events = if remote {
             client
                 .events_until_silent(Some(latest_seq), config.events_silence)
@@ -1328,10 +1344,11 @@ async fn connect_and_forward(
             defaults,
             feedback,
             limits,
+            plugins,
             events,
         ))
     };
-    let (host, latest_seq, repos, agents, intents, defaults, feedback, limits, events) =
+    let (host, latest_seq, repos, agents, intents, defaults, feedback, limits, plugins, events) =
         match tokio::time::timeout(config.snapshot_timeout, fetch).await {
             Ok(fetched) => fetched.map_err(unreachable)?,
             Err(_) => return Err(unreachable("the daemon did not answer in time")),
@@ -1350,6 +1367,8 @@ async fn connect_and_forward(
     send(tx, Action::AgentDefaultsLoaded(defaults)).await?;
     send(tx, Action::FeedbackSettingsLoaded(feedback)).await?;
     send_limits_at_connect(tx, limits).await?;
+    let plugins_known = matches!(plugins, Action::PluginsLoaded { .. });
+    send(tx, plugins).await?;
     send(tx, Action::DaemonHostLoaded(host)).await?;
     send(tx, Action::DataPathChanged(path)).await?;
     // Commands work from here on; the UI sees `Connected` after this.
@@ -1373,6 +1392,7 @@ async fn connect_and_forward(
             read
         }
     };
+    let reread = |known| tools::reread(client.clone(), known);
     let lost_connection = async {
         match &lost {
             Some(lost) => lost.notified().await,
@@ -1385,6 +1405,8 @@ async fn connect_and_forward(
             config.limits_first,
             config.limits_interval,
             read_limits,
+            plugins_known,
+            reread,
             tx,
         ) => forwarded,
         () = lost_connection => {
@@ -1402,7 +1424,7 @@ async fn connect_and_forward(
 /// trying. Fails only when the UI is gone.
 async fn send_limits_at_connect(
     tx: &mpsc::Sender<Action>,
-    read: Result<LimitsStatus, ClientError>,
+    read: Result<LimitsStatus, tools::ReadFailed>,
 ) -> Result<(), Exit> {
     match read {
         Ok(status) => send(tx, Action::LimitsLoaded(status)).await,
@@ -1425,16 +1447,30 @@ async fn send_limits_at_connect(
 /// time. A read that fails or takes longer than [`LIMITS_READ_TIMEOUT`] is
 /// logged and sends nothing: the last status stays, and the link stays
 /// connected. The reads end with the stream.
-async fn forward<R, Fut>(
+///
+/// After each `plugin_updated` event it sends, it calls `reread` with
+/// whether the plugins are known (`plugins_known` until a reread answers
+/// `Action::PluginsLoaded`) and sends its answer, if any: an event leaves out
+/// a plugin's tools, which the daemon's other routes give. While the plugins
+/// are not known, each read of the status is followed by `reread(false)`
+/// too: a plugin that never runs (one without its settings, or held) sends
+/// no event, and the tools would otherwise wait for one until a reconnect.
+/// The events wait for a reread too, so one runs at a time, and one that
+/// takes longer than [`LIMITS_READ_TIMEOUT`] sends nothing.
+async fn forward<R, Fut, P, PFut>(
     mut events: impl Stream<Item = Event> + Unpin,
     first: Duration,
     every: Duration,
     mut read: R,
+    mut plugins_known: bool,
+    mut reread: P,
     tx: &mpsc::Sender<Action>,
 ) -> Result<(), Exit>
 where
     R: FnMut() -> Fut,
     Fut: Future<Output = Result<LimitsStatus, ClientError>>,
+    P: FnMut(bool) -> PFut,
+    PFut: Future<Output = Option<Action>>,
 {
     let shortest = Duration::from_millis(1);
     let (first, every) = (first.max(shortest), every.max(shortest));
@@ -1443,16 +1479,47 @@ where
     loop {
         tokio::select! {
             event = events.next() => match event {
-                Some(event) => send(tx, Action::Event(event)).await?,
+                Some(event) => {
+                    let plugin = matches!(event.kind, EventKind::PluginUpdated(_));
+                    send(tx, Action::Event(event)).await?;
+                    if plugin {
+                        plugins_known |= send_reread(reread(plugins_known), tx).await?;
+                    }
+                }
                 None => return Ok(()),
             },
-            _ = ticks.tick() => match tokio::time::timeout(LIMITS_READ_TIMEOUT, read()).await {
-                Ok(Ok(status)) => send(tx, Action::LimitsLoaded(status)).await?,
-                Ok(Err(e)) => tracing::debug!("cannot read the limits status: {e}"),
-                Err(_) => tracing::debug!(
-                    "the limits status did not come in {LIMITS_READ_TIMEOUT:?}"
-                ),
-            },
+            _ = ticks.tick() => {
+                match tokio::time::timeout(LIMITS_READ_TIMEOUT, read()).await {
+                    Ok(Ok(status)) => send(tx, Action::LimitsLoaded(status)).await?,
+                    Ok(Err(e)) => tracing::debug!("cannot read the limits status: {e}"),
+                    Err(_) => tracing::debug!(
+                        "the limits status did not come in {LIMITS_READ_TIMEOUT:?}"
+                    ),
+                }
+                if !plugins_known {
+                    plugins_known = send_reread(reread(false), tx).await?;
+                }
+            }
+        }
+    }
+}
+
+/// Sends what the reread `read` answers within [`LIMITS_READ_TIMEOUT`], if
+/// anything; whether that was `Action::PluginsLoaded`.
+async fn send_reread(
+    read: impl Future<Output = Option<Action>>,
+    tx: &mpsc::Sender<Action>,
+) -> Result<bool, Exit> {
+    match tokio::time::timeout(LIMITS_READ_TIMEOUT, read).await {
+        Ok(Some(action)) => {
+            let loaded = matches!(action, Action::PluginsLoaded { .. });
+            send(tx, action).await?;
+            Ok(loaded)
+        }
+        Ok(None) => Ok(false),
+        Err(_) => {
+            tracing::debug!("the tools did not come in {LIMITS_READ_TIMEOUT:?}");
+            Ok(false)
         }
     }
 }
@@ -1463,6 +1530,9 @@ async fn send(tx: &mpsc::Sender<Action>, action: Action) -> Result<(), Exit> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
     use super::*;
 
     #[test]
@@ -1533,6 +1603,10 @@ mod tests {
             }
             Action::LimitsUnknown => "no status".to_owned(),
             Action::Event(event) => format!("event {}", event.seq),
+            Action::ToolsLoaded(tools) => format!("tools {}", tools.len()),
+            Action::PluginsLoaded { plugins, tools } => {
+                format!("plugins {}, tools {}", plugins.len(), tools.len())
+            }
             other => panic!("forward sent {other:?}"),
         }
     }
@@ -1619,7 +1693,12 @@ mod tests {
         };
         // Bounded: should the forwarding end early, the UI would wait for
         // ever.
-        let both = async { tokio::join!(forward(events, first, every, read, &tx), ui) };
+        let both = async {
+            tokio::join!(
+                forward(events, first, every, read, true, |_| async { None }, &tx),
+                ui
+            )
+        };
         let (forwarded, seen) = tokio::time::timeout(Duration::from_secs(10), both)
             .await
             .expect("the UI saw the actions it waits for");
@@ -1683,7 +1762,7 @@ mod tests {
             code: "store_error".into(),
             message: "the store failed".into(),
         });
-        let connect = send_limits_at_connect(&tx, refused).await;
+        let connect = send_limits_at_connect(&tx, refused.map_err(tools::ReadFailed::from)).await;
         if let Err(Exit::Failed(failure)) = &connect {
             panic!("the connect failed: {}", failure.message());
         }
@@ -1703,7 +1782,12 @@ mod tests {
             first
         };
         let (soon, hour) = (Duration::from_millis(10), Duration::from_secs(3600));
-        let both = async { tokio::join!(forward(events, soon, hour, read, &tx), ui) };
+        let both = async {
+            tokio::join!(
+                forward(events, soon, hour, read, true, |_| async { None }, &tx),
+                ui
+            )
+        };
         let (forwarded, first) = tokio::time::timeout(Duration::from_secs(10), both)
             .await
             .expect("a read while connected sent the status");
@@ -1717,5 +1801,208 @@ mod tests {
         assert!(connect.is_ok());
         assert_eq!(short(&rx.try_recv().unwrap()), "status 1");
         assert!(rx.try_recv().is_err(), "nothing else is sent");
+    }
+
+    /// The GitHub plugin, ready, with no resource, as an event carries it.
+    fn github() -> smithagents_core::plugin::PluginStatus {
+        serde_json::from_value(serde_json::json!({
+            "id": "github", "name": "GitHub", "version": "0.1.0", "host": "dylib",
+            "builtin": true, "enabled": true, "state": {"kind": "ready"},
+            "hosts": [], "secrets": [], "settings": [], "resources": []
+        }))
+        .unwrap()
+    }
+
+    /// A `plugin_updated` event of [`github`].
+    fn plugin_event(seq: u64) -> Event {
+        Event {
+            seq,
+            at: "2026-11-29T10:00:00Z".parse().unwrap(),
+            kind: smithagents_core::event::EventKind::PluginUpdated(github()),
+        }
+    }
+
+    /// The GitHub plugin's Issues tool.
+    fn issues_tool() -> smithagents_core::plugin::ToolInfo {
+        use smithagents_core::plugin::{PluginState, SortInfo, ToolInfo, ViewInfo};
+        ToolInfo {
+            id: "github:issues".into(),
+            plugin_id: "github".into(),
+            tool_id: "issues".into(),
+            label: "Issues".into(),
+            icon: None,
+            placement: "bottom".into(),
+            view: ViewInfo {
+                id: "issue".into(),
+                resource: "issue".into(),
+                columns: vec!["title".into()],
+                sort: SortInfo {
+                    by: "updated_at".into(),
+                    dir: "desc".into(),
+                },
+                filters: Vec::new(),
+                filter: None,
+                children: None,
+            },
+            state: PluginState::Ready,
+        }
+    }
+
+    /// Forwards `events`, the plugins known or not and `reread` after each
+    /// plugin event, with no limits read (the first would come an hour
+    /// later); returns what reached the UI, in order, once the stream ended.
+    async fn forwarded<P, Fut>(events: Vec<Event>, known: bool, reread: P) -> Vec<String>
+    where
+        P: FnMut(bool) -> Fut,
+        Fut: Future<Output = Option<Action>>,
+    {
+        forwarded_actions(events, known, reread)
+            .await
+            .iter()
+            .map(short)
+            .collect()
+    }
+
+    /// [`forwarded`], the actions as they were sent.
+    async fn forwarded_actions<P, Fut>(events: Vec<Event>, known: bool, reread: P) -> Vec<Action>
+    where
+        P: FnMut(bool) -> Fut,
+        Fut: Future<Output = Option<Action>>,
+    {
+        let (tx, mut rx) = mpsc::channel(16);
+        let hour = Duration::from_secs(3600);
+        let read = || async { Ok(status(1.0)) };
+        let forwarding = forward(
+            futures::stream::iter(events),
+            hour,
+            hour,
+            read,
+            known,
+            reread,
+            &tx,
+        );
+        let forwarded = tokio::time::timeout(Duration::from_secs(10), forwarding)
+            .await
+            .expect("the forwarding ends with the stream");
+        assert!(matches!(forwarded, Ok(())));
+        let mut seen = Vec::new();
+        while let Ok(action) = rx.try_recv() {
+            seen.push(action);
+        }
+        seen
+    }
+
+    /// A reread that records the `known` of each call in `calls` and answers
+    /// the n-th call (from 1) with `answer(n)`.
+    fn recording_reread(
+        calls: &Rc<RefCell<Vec<bool>>>,
+        answer: impl Fn(usize) -> Option<Action>,
+    ) -> impl FnMut(bool) -> std::future::Ready<Option<Action>> {
+        let calls = calls.clone();
+        move |known| {
+            calls.borrow_mut().push(known);
+            let n = calls.borrow().len();
+            std::future::ready(answer(n))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plugin_event_is_followed_by_a_fresh_read_of_the_tools() {
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        // The first read answers; the second fails, and sends nothing.
+        let reread = recording_reread(&calls, |n| {
+            (n == 1).then(|| Action::ToolsLoaded(vec![issues_tool()]))
+        });
+        let events = vec![plugin_event(1), event(2), plugin_event(3)];
+        let seen = forwarded(events, true, reread).await;
+        assert_eq!(seen, ["event 1", "tools 1", "event 2", "event 3"]);
+        assert_eq!(*calls.borrow(), [true, true], "one read per plugin event");
+    }
+
+    #[tokio::test]
+    async fn while_the_plugins_are_unknown_a_reread_asks_for_them_too() {
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let reread = recording_reread(&calls, |n| {
+            (n == 1).then(|| Action::PluginsLoaded {
+                plugins: Vec::new(),
+                tools: vec![issues_tool()],
+            })
+        });
+        let seen = forwarded(vec![plugin_event(1), plugin_event(2)], false, reread).await;
+        assert_eq!(seen, ["event 1", "plugins 0, tools 1", "event 2"]);
+        assert_eq!(*calls.borrow(), [false, true], "known from the load on");
+
+        // A read that fails leaves them unknown.
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let reread = recording_reread(&calls, |_| None);
+        let seen = forwarded(vec![plugin_event(1), plugin_event(2)], false, reread).await;
+        assert_eq!(seen, ["event 1", "event 2"]);
+        assert_eq!(*calls.borrow(), [false, false]);
+    }
+
+    #[tokio::test]
+    async fn plugins_left_unknown_at_connect_are_read_again_with_the_status() {
+        // No event comes: a plugin that never runs sends none.
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let reread = recording_reread(&calls, |_| {
+            Some(Action::PluginsLoaded {
+                plugins: Vec::new(),
+                tools: vec![issues_tool()],
+            })
+        });
+        let (tx, mut rx) = mpsc::channel(16);
+        let (events_tx, events) = futures::channel::mpsc::unbounded::<Event>();
+        let read = || async { Ok(status(1.0)) };
+        let ui = async {
+            // The first tick's status and plugins, then the second tick's
+            // status alone: the plugins are known from the first on.
+            let mut seen = Vec::new();
+            while seen.len() < 3 {
+                seen.push(short(&rx.recv().await.expect("the link goes on")));
+            }
+            drop(events_tx);
+            seen
+        };
+        let every = Duration::from_millis(10);
+        let both =
+            async { tokio::join!(forward(events, every, every, read, false, reread, &tx), ui) };
+        let (forwarded, seen) = tokio::time::timeout(Duration::from_secs(10), both)
+            .await
+            .expect("the ticks sent the status and the plugins");
+        assert_eq!(seen, ["status 1", "plugins 0, tools 1", "status 1"]);
+        assert_eq!(*calls.borrow(), [false], "one read, while unknown");
+        assert!(matches!(forwarded, Ok(())));
+    }
+
+    #[tokio::test]
+    async fn a_reread_that_does_not_answer_sends_nothing_and_the_events_go_on() {
+        use crate::model::ShellModel;
+
+        let start = Instant::now();
+        let reread = |_| std::future::pending::<Option<Action>>();
+        let sent = forwarded_actions(vec![plugin_event(1), event(2)], true, reread).await;
+        assert!(
+            start.elapsed() >= LIMITS_READ_TIMEOUT,
+            "given up on after {:?}",
+            start.elapsed()
+        );
+        let seen: Vec<String> = sent.iter().map(short).collect();
+        assert_eq!(seen, ["event 1", "event 2"], "the event after it passes");
+
+        // The model keeps the tools it held.
+        let mut model = ShellModel::new();
+        model.apply(Action::Snapshot {
+            agents: Vec::new(),
+            repos: Vec::new(),
+            latest_seq: 0,
+        });
+        model.apply(Action::PluginsLoaded {
+            plugins: vec![github()],
+            tools: vec![issues_tool()],
+        });
+        for action in sent {
+            model.apply(action);
+        }
+        assert_eq!(model.plugins().tools(), [issues_tool()]);
     }
 }

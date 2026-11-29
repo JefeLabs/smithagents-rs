@@ -7923,10 +7923,13 @@ name = "smithagents-core"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "roxmltree 0.21.2",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "smithagents-plugin-protocol",
  "tempfile",
+ "thiserror 2.0.21",
  "uuid",
 ]
 
@@ -7992,10 +7995,10 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "reqwest",
- "roxmltree 0.21.2",
  "rustix 1.1.6",
  "semver",
  "serde_json",
+ "smithagents-core",
  "smithagents-plugin-fixture",
  "smithagents-plugin-loader",
  "smithagents-plugin-protocol",

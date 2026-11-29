@@ -703,7 +703,7 @@ transitions, plugin install/update UX, test strategy.
 10. Write-back v1: comments, status transitions, PR links, description diffs;
     upstream change blocks approval with a conflict view.
 11. v1 connects to existing hosts and installs/upgrades the daemon over SSH;
-    creating Coder/RunPod hosts is a later plugin.
+    creating Coder, RunPod or Thunder Compute hosts is a later plugin.
 12. Daemon exposes AI SDK UI stream, PTY and graph endpoints for center tabs.
 13. Crate and package names.
 14. Intent editor and steering cards are native typed UI in the right pane,
@@ -749,16 +749,49 @@ transitions, plugin install/update UX, test strategy.
 From a design conversation about using SmithAgents without git. Each line is
 [decided] unless it says otherwise.
 
-- **Workspace.** The logical grouping of a runtime, dashboards, repositories,
-  agents, the agent queue and routines is a Workspace. The word "Space" in
-  earlier revisions came from Coder; a machine on Coder is a "Coder space".
-  One daemon home is one Workspace, and the client may connect to several
-  (item 7 already said so).
+- **Workspace.** A Workspace is the logical grouping of runtimes (a local
+  runtime and/or remote runtimes) and their agents [owner, 2026-11-29]. With
+  them go its dashboards, repositories, agent queue and routines.
+  - A **runtime** is the machine or container where a daemon runs agents:
+    this computer, or a remote machine (a Coder space, a RunPod pod, a
+    Thunder Compute instance, any SSH host). The word is "runtime" [owner,
+    2026-11-29]; "space", used for it while this entry was being settled,
+    is not used.
+  - **Docker, in two ways, both planned** [owner, 2026-11-29]. A runtime is
+    wherever its DAEMON lives. (1) A container that holds a daemon and its
+    agents is a runtime of its own, "a container on this computer": the same
+    hardware, but its own home, tools, sign-ins and limits, reached over a
+    port as a remote machine is (roadmap part B2). "This computer" means the
+    daemon the app starts natively, not the hardware **[my call]**. (2) A
+    daemon that runs each agent in a container of its own is still ONE
+    runtime: an agent in a container is an isolation pattern for the
+    agent's execution, not a runtime.
+  - **Agent isolation** has three strategies [owner, 2026-11-29]: **folder**
+    (the agent works in the repository's folder itself, as a repository
+    without source control does today), **worktree** (a git worktree of its
+    own, as a repository with source control does today) and **container**
+    (a container of its own, started by the runtime's daemon, which stays
+    outside it). The container strategy assumes source control: what the
+    agent changed is delivered as a pull request [owner, 2026-11-29], so it
+    is not offered for a repository without source control. Roadmap part B4
+    makes the strategy a choice and builds the third.
+  - The grouping itself is never called a "Space": that use in earlier
+    revisions came from Coder, where a machine is a "Coder space".
+  - **Where each lives** [owner, 2026-11-29]: a Workspace's definition (its
+    name and its runtimes) lives in the client, in the app's own list
+    (`app-workspaces.json` in the app home); a daemon lives on each runtime
+    and knows nothing of the grouping. So the client is the only place that
+    sees a whole Workspace, and another client has its own list.
+  - A Workspace has one or more runtimes. Each has its own daemon, with its
+    own home and its own limits. Until one Workspace can span several
+    (roadmap part B3) a Workspace has exactly one, so one daemon home is
+    one Workspace, and the client may connect to several (item 7 already
+    said so).
 - **Repositories and META.** A Workspace has one or more repositories, and
   exactly one is the META repository, which holds its intents and feedback.
 - **Creating a Workspace** chooses, in this order: the runtime (local, or
-  remote: Coder, RunPod, a VPS or a machine on the local network; every
-  remote needs SSH access); then per repository, source control: none or a
+  remote: Coder, RunPod, Thunder Compute, a VPS or a machine on the local
+  network; every remote needs SSH access); then per repository, source control: none or a
   provider. With none: a folder path. With a provider: an existing
   repository, a clone from the provider, or a new repository. A Coder
   runtime picks an existing Coder space or creates one.
@@ -809,9 +842,15 @@ Chain A  credentials and hosts
 Chain B  where a Workspace runs
   B1 several Workspaces and remote runtimes (SSH to install and recover,
      HTTPS and WebSockets for data)
-  B2 runtime providers that create Coder spaces and RunPod pods
+  B2 runtime providers that create Coder spaces, RunPod pods, Thunder
+     Compute instances, and a container on this computer (the daemon runs
+     inside it: a runtime of its own)
                                                    needs B1 and A2
   B3 one Workspace across several runtimes (open question below)
+                                                   needs B1
+  B4 agent isolation: the strategy a runtime's daemon runs an agent with,
+     one of three: folder, worktree or container (the daemon stays outside
+     the container)
                                                    needs B1
 
 Chain C  resource and usage limits (stands alone)

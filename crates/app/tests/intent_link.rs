@@ -210,6 +210,10 @@ async fn create_review_send_through_the_link() {
         Action::LimitsLoaded(_)
     ));
     assert!(matches!(
+        shell.next("plugins").await,
+        Action::PluginsLoaded { .. }
+    ));
+    assert!(matches!(
         shell.next("the daemon's host").await,
         Action::DaemonHostLoaded(Some(_))
     ));

@@ -1,0 +1,381 @@
+//! What the link reads of the daemon's plugins and their tools (with the
+//! limits status, the other read at connect the connect does not need), and
+//! the commands a tool's view sends: a page of a resource's records, a
+//! field's values for a filter's menu, and a tool's icon file.
+
+use std::future::Future;
+use std::time::Duration;
+
+use futures::future::LocalBoxFuture;
+use futures::FutureExt as _;
+use smithagents_client::{Client, ClientError, PluginItemsParams};
+use smithagents_core::limits::LimitsStatus;
+use smithagents_core::plugin::{ItemsPage, PluginStatus, ToolInfo, ValuesPage};
+
+use super::{DaemonLink, LinkError};
+use crate::model::Action;
+
+/// Why a read at connect gave nothing: the limits status, the plugins or
+/// the tools.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum ReadFailed {
+    #[error(transparent)]
+    Client(#[from] ClientError),
+    #[error("no answer in {0:?}")]
+    TimedOut(Duration),
+}
+
+/// The commands a tool's view sends to the daemon. [`DaemonLink`] is the
+/// production implementation; headless tests inject a fake through
+/// `ShellOptions::tool_commands`. They only read: the model learns nothing
+/// from them, and the futures are `'static` and need not be `Send`, as for
+/// [`AgentCommands`](super::AgentCommands).
+pub trait ToolCommands {
+    /// One page of `resource`'s records, as `params` asks.
+    fn plugin_items(
+        &self,
+        plugin: &str,
+        resource: &str,
+        params: PluginItemsParams,
+    ) -> LocalBoxFuture<'static, Result<ItemsPage, LinkError>>;
+    /// The distinct values of `resource`'s `field`, for a filter's menu.
+    fn plugin_values(
+        &self,
+        plugin: &str,
+        resource: &str,
+        field: &str,
+    ) -> LocalBoxFuture<'static, Result<ValuesPage, LinkError>>;
+    /// The bytes and version of the icon file the tool shows. The app does
+    /// not call it yet: it draws no icon file (decision 14 of
+    /// `docs/superpowers/plans/2026-11-29-plugin-tools-in-the-app.md`).
+    fn tool_icon(
+        &self,
+        plugin: &str,
+        tool: &str,
+    ) -> LocalBoxFuture<'static, Result<(Vec<u8>, String), LinkError>>;
+}
+
+impl ToolCommands for DaemonLink {
+    fn plugin_items(
+        &self,
+        plugin: &str,
+        resource: &str,
+        params: PluginItemsParams,
+    ) -> LocalBoxFuture<'static, Result<ItemsPage, LinkError>> {
+        let (plugin, resource) = (plugin.to_owned(), resource.to_owned());
+        self.cmd
+            .clone()
+            .run(move |c, _| async move { Ok(c.plugin_items(&plugin, &resource, &params).await?) })
+            .boxed_local()
+    }
+
+    fn plugin_values(
+        &self,
+        plugin: &str,
+        resource: &str,
+        field: &str,
+    ) -> LocalBoxFuture<'static, Result<ValuesPage, LinkError>> {
+        let (plugin, resource, field) = (plugin.to_owned(), resource.to_owned(), field.to_owned());
+        self.cmd
+            .clone()
+            .run(move |c, _| async move { Ok(c.plugin_values(&plugin, &resource, &field).await?) })
+            .boxed_local()
+    }
+
+    fn tool_icon(
+        &self,
+        plugin: &str,
+        tool: &str,
+    ) -> LocalBoxFuture<'static, Result<(Vec<u8>, String), LinkError>> {
+        let (plugin, tool) = (plugin.to_owned(), tool.to_owned());
+        self.cmd
+            .clone()
+            .run(move |c, _| async move { Ok(c.tool_icon(&plugin, &tool).await?) })
+            .boxed_local()
+    }
+}
+
+/// The reads at connect that the connect does not need, all at once, each
+/// given up on after `limit`: the limits status with `limits`, and the
+/// plugins and their tools with `plugins` and `tools` (as
+/// [`plugins_at_connect`] makes them one action). So together they add at
+/// most `limit` to the connect, and none of them can fail it: the daemon may
+/// check a plugin's commands to answer (`<command> --version`, up to 10 s),
+/// and the connect must not wait for that. The limits status's failure is
+/// the caller's to report.
+pub(super) async fn optional_reads_at_connect(
+    limit: Duration,
+    limits: impl Future<Output = Result<LimitsStatus, ClientError>>,
+    plugins: impl Future<Output = Result<Vec<PluginStatus>, ClientError>>,
+    tools: impl Future<Output = Result<Vec<ToolInfo>, ClientError>>,
+) -> (Result<LimitsStatus, ReadFailed>, Action) {
+    let (limits, plugins, tools) = tokio::join!(
+        within(limit, limits),
+        within(limit, plugins),
+        within(limit, tools)
+    );
+    (limits, plugins_at_connect(plugins, tools))
+}
+
+/// `read`'s answer, or [`ReadFailed::TimedOut`] once `limit` has passed.
+async fn within<T>(
+    limit: Duration,
+    read: impl Future<Output = Result<T, ClientError>>,
+) -> Result<T, ReadFailed> {
+    match tokio::time::timeout(limit, read).await {
+        Ok(answer) => Ok(answer?),
+        Err(_) => Err(ReadFailed::TimedOut(limit)),
+    }
+}
+
+/// What the plugins and tools read at connect send: `Action::PluginsLoaded`
+/// when both were read. The connect does not depend on them: when either
+/// read failed or did not answer in time, this is logged once and is
+/// `Action::PluginsUnknown`, so the UI drops what it kept from an earlier
+/// connection (a daemon that restarted since may have other plugins), and
+/// the link connects without them.
+pub(super) fn plugins_at_connect(
+    plugins: Result<Vec<PluginStatus>, ReadFailed>,
+    tools: Result<Vec<ToolInfo>, ReadFailed>,
+) -> Action {
+    match (plugins, tools) {
+        (Ok(plugins), Ok(tools)) => Action::PluginsLoaded { plugins, tools },
+        (Err(e), _) | (_, Err(e)) => {
+            tracing::warn!(
+                "cannot read the plugins or their tools at connect, connecting without them: {e}"
+            );
+            Action::PluginsUnknown
+        }
+    }
+}
+
+/// The read after a `plugin_updated` event: the tools again
+/// (`Action::ToolsLoaded`) while the plugins are `known`, else the plugins
+/// and the tools (`Action::PluginsLoaded`). A read that fails is logged and
+/// answers nothing: what the model holds stays.
+pub(super) async fn reread(client: Client, known: bool) -> Option<Action> {
+    let read = async {
+        if known {
+            return Ok(Action::ToolsLoaded(client.tools().await?));
+        }
+        let plugins = client.plugins().await?;
+        let tools = client.tools().await?;
+        Ok::<_, ClientError>(Action::PluginsLoaded { plugins, tools })
+    };
+    match read.await {
+        Ok(action) => Some(action),
+        Err(e) => {
+            tracing::debug!("cannot read the tools after a plugin event: {e}");
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+
+    use tokio::sync::mpsc;
+
+    use super::*;
+
+    /// Log lines written while a test runs.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Captured {
+        /// The warnings logged since the last call.
+        fn take_warnings(&self) -> Vec<String> {
+            let bytes = std::mem::take(&mut *self.0.lock().unwrap());
+            String::from_utf8_lossy(&bytes)
+                .lines()
+                .filter(|line| line.contains("WARN"))
+                .map(str::to_owned)
+                .collect()
+        }
+    }
+
+    /// Captures this thread's log until the guard drops. Every test that
+    /// reaches the warning listens for it: `tracing` records once, for every
+    /// thread, whether anyone wants a log line, and a test reaching it with
+    /// no subscriber could record "never" while another listens.
+    fn capture() -> (Captured, tracing::subscriber::DefaultGuard) {
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || writer.clone())
+            .finish();
+        (captured, tracing::subscriber::set_default(subscriber))
+    }
+
+    fn refused() -> ReadFailed {
+        ReadFailed::Client(ClientError::Api {
+            status: 500,
+            code: "internal".into(),
+            message: "the store failed".into(),
+        })
+    }
+
+    fn short(action: &Action) -> String {
+        match action {
+            Action::PluginsLoaded { plugins, tools } => {
+                format!("plugins {}, tools {}", plugins.len(), tools.len())
+            }
+            Action::PluginsUnknown => "unknown".to_owned(),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn either_read_failing_at_connect_sends_unknown_with_one_warning() {
+        let (log, _guard) = capture();
+        let cases = [
+            (Err(refused()), Ok(Vec::new()), "unknown"),
+            (Ok(Vec::new()), Err(refused()), "unknown"),
+            (
+                Err(ReadFailed::TimedOut(Duration::from_secs(3))),
+                Err(refused()),
+                "unknown",
+            ),
+            (Ok(Vec::new()), Ok(Vec::new()), "plugins 0, tools 0"),
+        ];
+        for (i, (plugins, tools, expected)) in cases.into_iter().enumerate() {
+            let action = plugins_at_connect(plugins, tools);
+            assert_eq!(short(&action), expected, "case {i}");
+            let warnings = log.take_warnings();
+            let wanted = usize::from(expected == "unknown");
+            assert_eq!(warnings.len(), wanted, "case {i}: {warnings:?}");
+        }
+    }
+
+    /// A read that never answers, and counts in `started` the reads begun
+    /// when the first of them is given up on (dropped), into `at_first_drop`.
+    struct Silent {
+        started: Rc<Cell<usize>>,
+        at_first_drop: Rc<Cell<Option<usize>>>,
+    }
+
+    impl Drop for Silent {
+        fn drop(&mut self) {
+            if self.at_first_drop.get().is_none() {
+                self.at_first_drop.set(Some(self.started.get()));
+            }
+        }
+    }
+
+    fn silent<T>(
+        started: &Rc<Cell<usize>>,
+        at_first_drop: &Rc<Cell<Option<usize>>>,
+    ) -> impl Future<Output = Result<T, ClientError>> {
+        let silent = Silent {
+            started: started.clone(),
+            at_first_drop: at_first_drop.clone(),
+        };
+        async move {
+            let read = silent;
+            read.started.set(read.started.get() + 1);
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn the_optional_reads_at_connect_run_at_once_and_none_fails_it() {
+        let (log, _guard) = capture();
+        let (started, at_first_drop) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(None)));
+        let limit = Duration::from_millis(20);
+        let reads = optional_reads_at_connect(
+            limit,
+            silent(&started, &at_first_drop),
+            silent(&started, &at_first_drop),
+            silent(&started, &at_first_drop),
+        );
+        let (limits, plugins) = tokio::time::timeout(Duration::from_secs(10), reads)
+            .await
+            .expect("each read is given up on after its limit");
+        // All three had begun when the first was given up on: together they
+        // add one limit to the connect, not three.
+        assert_eq!(at_first_drop.get(), Some(3), "the reads ran at once");
+        // Each is reported as a failure is today: the connect goes on
+        // without the status and without the plugins.
+        let (tx, mut rx) = mpsc::channel(4);
+        assert!(super::super::send_limits_at_connect(&tx, limits)
+            .await
+            .is_ok());
+        assert!(matches!(rx.try_recv(), Ok(Action::LimitsUnknown)));
+        assert_eq!(short(&plugins), "unknown");
+        let warnings = log.take_warnings();
+        assert_eq!(warnings.len(), 2, "one each: {warnings:?}");
+        for said in [
+            "cannot read the plugins or their tools at connect",
+            "cannot read the limits status at connect",
+        ] {
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.contains(said) && w.contains("no answer in 20ms")),
+                "{said}: {warnings:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_read_that_does_not_answer_at_connect_counts_as_failed() {
+        let (log, _guard) = capture();
+        let limit = Duration::from_millis(20);
+        let no_status = || async {
+            Err::<LimitsStatus, _>(ClientError::Api {
+                status: 500,
+                code: "internal".into(),
+                message: "the store failed".into(),
+            })
+        };
+        let plugins_hang = async {
+            let start = Instant::now();
+            let reads =
+                optional_reads_at_connect(limit, no_status(), std::future::pending(), async {
+                    Ok(Vec::new())
+                });
+            (reads.await.1, start.elapsed())
+        };
+        let tools_hang = async {
+            let start = Instant::now();
+            let reads = optional_reads_at_connect(
+                limit,
+                no_status(),
+                async { Ok(Vec::new()) },
+                std::future::pending(),
+            );
+            (reads.await.1, start.elapsed())
+        };
+        // Bounded: a read with no limit would wait for ever.
+        let both = async { tokio::join!(plugins_hang, tools_hang) };
+        let ((first, first_took), (second, second_took)) =
+            tokio::time::timeout(Duration::from_secs(10), both)
+                .await
+                .expect("each read is given up on after its limit");
+        assert_eq!(short(&first), "unknown");
+        assert!(first_took >= limit, "{first_took:?}");
+        assert_eq!(short(&second), "unknown");
+        assert!(second_took >= limit, "{second_took:?}");
+        let warnings = log.take_warnings();
+        assert_eq!(warnings.len(), 2, "one each: {warnings:?}");
+        assert!(
+            warnings.iter().all(|w| w.contains("no answer in 20ms")),
+            "{warnings:?}"
+        );
+    }
+}

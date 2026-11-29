@@ -10,7 +10,7 @@ Contents: [how it works](#how-it-works), [the contract](#the-contract),
 [the manifest](#the-manifest),
 [typed fields, roles and shapes](#typed-fields-roles-and-shapes),
 [views and filters](#views-and-filters), [icons](#icons),
-[HTTP policy](#http-policy), [secrets](#secrets), [commands](#commands),
+[in the app](#in-the-app), [HTTP policy](#http-policy), [secrets](#secrets), [commands](#commands),
 [host modes and discovery](#host-modes-and-discovery),
 [the API](#the-api), [the GitHub plugin](#the-github-plugin),
 [the feedback plugin](#the-feedback-plugin), [packing](#packing-plugins),
@@ -136,7 +136,7 @@ install = { mise = "gh", brew = "gh" }   # optional hints; only `mise` is ever r
 key = "token"
 label = "GitHub sign-in"
 help = "Run: gh auth login"   # optional
-hosts = ["api.github.com"]    # optional when the manifest has exactly one host
+hosts = ["api.github.com"]    # optional with exactly one manifest host, or when a command's env names the secret (it then has none)
 from_command = { command = "gh", args = ["auth", "token"] }   # optional, built-in plugins only
 
 [[settings]]
@@ -208,10 +208,20 @@ plugin does not load; where the reason goes is said below):
 | `entry` | a plain file name: no `/`, no `\`, no `..` |
 | `install_url` | `https`, at most 2048 bytes |
 | duplicates | a secret key, setting key, resource kind, command name, tool id or view id may appear once; a field key once in its resource, an enum value once in its field, a known role once in a resource, a column once in a view or in its children, and an offered filter once in its view |
-| `name`, every `label`, a secret's `help`, an enum `value` | not blank, at most 128 characters (`help` 512), no control characters, line or paragraph separators or bidi marks |
+| `name`, every `label`, a secret's `help`, an enum `value` | not blank, at most 128 characters (`help` 512), no hidden character (below) |
 | `type`, `tone`, `placement`, a sort's `dir` | one of the words listed in this guide; any other refuses the manifest |
-| `from_command.command` | must name one of the manifest's `[[commands]]` |
-| a secret's `hosts` | each must be one of the manifest's `hosts`; may be left out only when the manifest has exactly one host |
+| `from_command.command` | must name one of the manifest's `[[commands]]`, and not one that has `env` |
+| a secret's `hosts` | each must be one of the manifest's `hosts`; may be left out when the manifest has exactly one host, which the secret is then bound to, or when a command's `env` names the secret, which then has none, whatever the manifest's hosts (see [a command's secrets](#secrets)) |
+
+A **hidden character** is a control character, or one that draws nothing
+(or only a blank) or reorders or breaks the text around it: U+00AD,
+U+034F, U+061C, U+115F to U+1160, U+17B4 to U+17B5, U+180B to U+180F,
+U+200B to U+200F, U+2028 to U+202E, U+2060 to U+206F, U+2800, U+3164,
+U+FE00 to U+FE0F, U+FEFF, U+FFA0, U+FFF0 to U+FFFB, U+1BCA0 to U+1BCA3,
+U+1D173 to U+1D17A and U+E0000 to U+E0FFF. A label holding one could read as
+blank or as another, so it is refused; the zero-width joiner (U+200D) and the
+variation selector U+FE0F are hidden too, so a label holding a joined emoji
+is refused, and the app shows such an emoji in a record as its parts.
 
 The id and the secret key rules are chosen so that the environment variable
 for a secret, `SMITHAGENTS_SECRET_<PLUGIN>__<KEY>`, names one plugin and key
@@ -222,16 +232,15 @@ The scheduler starts a resource's next run `interval_secs` after the last one
 (sooner after a failure, per the back-off above, and later after a rate
 limit); a manual sync (`POST .../sync`) queues a run at once.
 
-**Tools.** A plugin declares up to 16 tools, the entries it is to have on
-the app's icon rail (the app does not show them yet: see
-[not built yet](#not-built-yet)). A tool's full id is
-`<plugin id>:<tool id>` (`github:issues`), by which the app is to remember
-the open tool, so never change a tool's id once it has shipped. A tool
-names exactly one of `view` (a `[[views]]` id) or `resource` (a kind, whose
-[default view](#views-and-filters) it opens). `placement` says where the
-app is to open the view: `bottom` (the bottom pane, the default) or `right`
-(the right pane, for a small tool). A tool without an `icon` shows the
-plugin's (see [icons](#icons)).
+**Tools.** A plugin declares up to 16 tools, the entries the app shows on
+its icon rail (see [in the app](#in-the-app)). A tool's full id is
+`<plugin id>:<tool id>` (`github:issues`), by which the app remembers the
+tool its bottom pane shows, so never change a tool's id once it has
+shipped. A tool names exactly one of `view` (a `[[views]]` id) or
+`resource` (a kind, whose [default view](#views-and-filters) it opens).
+`placement` says where the app shows the view: `bottom` (the bottom pane,
+the default) or `right` (the right pane, for a small tool). A tool without
+an `icon` shows the plugin's (see [icons](#icons)).
 `GET /v1/tools` lists them in the rail's order: the enabled plugins by name,
 ignoring case, then by id; each plugin's tools in manifest order.
 
@@ -372,12 +381,15 @@ following parents never leads back to where it started.
   value does not fit (a number, an empty string, or a string over 4096
   bytes) has none, so it is not removed with its parent, only by its own
   resource's next complete listing.
-- A known limit: when a complete listing removes a parent, its children go
-  at once, but the cursor of the children's resource is not reset. A
-  plugin that keeps a mark in that cursor and lists only what changed since
-  it will not list those children again until they change, should the
-  parent come back while the old mark holds, and nothing reports it. The
-  [GitHub plugin](#the-github-plugin) says when that can happen to it.
+- When a cascade removes records of a resource, that resource's listing
+  starts again from the beginning: its cursor and its listing are dropped in
+  the same transaction, and it is due at once, for that one run even while
+  it waits out a failure's back-off or a rate limit. So a plugin that keeps a
+  mark in its cursor lists a returning parent's children in full. It lists
+  every parent's children again, not only that one's; a record it lists
+  again replaces the stored one, so nothing is doubled. A plugin whose
+  complete listing of the parents drops one with children at every run
+  therefore lists all the children again at every such run.
 - A view can show a record's children, and the items route lists them with
   `parent=<id>` (see [views and filters](#views-and-filters)).
 
@@ -414,8 +426,9 @@ children = { resource = "branch", columns = ["title", "protected"] }
 
 - **Columns** are field keys, in order, 1 to 16: declared fields of the
   resource, `title`, `url` or `updated_at`. A view sets no widths and no
-  colours: how the app is to draw a cell follows from its field's type (a
-  tone chip for an enum, chips for tags, a relative time for a datetime).
+  colours: how the app shows a cell follows from its field's type (a tone
+  chip for an enum, chips for tags, a relative time for a datetime, a
+  figure on the right for a number).
 - **`sort`** is the order the view opens in: a sortable field, `title` or
   `updated_at`, with `dir` `asc` or `desc` (`desc` when left out). Without
   one, a view sorts by `updated_at`, newest first; so does a listing that
@@ -423,13 +436,12 @@ children = { resource = "branch", columns = ["title", "protected"] }
 - **`filters`** are the filters the view offers: filterable fields of the
   resource, or `updated_at`.
 - **`where`** is a preset filter, in the grammar below. Its texts are
-  screened like a label (not blank, no control characters, line or paragraph
-  separators or bidi marks), since the app may show them as written. As
-  compact JSON it is at most 4096 bytes, the most the items route takes as
-  its `filter`.
+  screened like a label (not blank, no [hidden character](#the-manifest)),
+  since the app may show them as written. As compact JSON it is at most
+  4096 bytes, the most the items route takes as its `filter`.
 - **`children`** names a resource whose parent `ref` points at the view's
   resource, with its own `columns` and an optional `sort`, under the same
-  rules. A row is then to expand to its children in the app. One level
+  rules. The app shows a row that expands to its children. One level
   only.
 - A plugin declares at most 32 views.
 
@@ -489,18 +501,26 @@ A plugin may have an icon, and each tool one of its own, in two forms:
 - **A catalog name**: `icon = "git-pull-request"`, a name from the app's
   icon catalog in the catalog's own spelling (Lucide, kebab case),
   `^[a-z][a-z0-9-]{0,63}$`. The catalog lives in the app: the daemon does not
-  know it and checks only the name's form. For a name the catalog does not
-  have, the app is to draw its fallback.
+  know it and checks only the name's form. The app shows the name from its
+  catalog, and its generic plugin icon for a name the catalog does not
+  have.
 - **A file**: `icon = { file = "icons/github.svg" }`, an SVG file in the
   plugin's directory. Its path is relative: 1 to 3 parts of
   `[A-Za-z0-9._-]{1,64}`, none starting with `.`, ending in `.svg`, at most
   128 bytes in all. `cargo plugins pack` copies the files a manifest names
-  beside the entry file.
+  beside the entry file. The daemon checks the file and serves it (below),
+  but the app does not draw it, for now: it shows its generic plugin icon
+  in its place and never asks for the file. Drawing a third party's SVG
+  safely needs more than a check of the file (see
+  [not built yet](#not-built-yet)), so give a catalog name where one fits.
 
 An icon file is read once, when the daemon discovers the plugin, through the
 plugin's directory only. It is meant to be drawn as one shape in the theme's
-icon colour, so colours in it do not count, and it must hold plain shapes
-only. The daemon refuses a file when:
+icon colour, so colours in it do not count, and it must be small line art:
+plain shapes, with plain attributes and small numbers. An SVG parser does
+work that grows with what it is given (an arc is split into curves by its
+radius), and a check of the file cannot bound every such multiplier, which
+is why the app does not draw files yet. The daemon refuses a file when:
 
 - the file, or a directory on its path, is a symbolic link; it is not a
   regular file; or the file or a directory it is read through is not owned
@@ -510,14 +530,48 @@ only. The daemon refuses a file when:
 - an element is not in the SVG namespace (`http://www.w3.org/2000/svg`) or
   is not one of `svg`, `g`, `path`, `circle`, `ellipse`, `rect`, `line`,
   `polyline`, `polygon`, `title` and `desc` (so no `script`, `style`,
-  `image`, `use`, `a` or `foreignObject`);
-- elements nest more than 64 deep;
+  `image`, `use`, `a` or `foreignObject`), or an `svg` is anywhere but the
+  root (a nested one is a viewport of its own);
+- it holds more than 512 elements, or elements nest more than 16 deep;
 - an attribute is an event handler (its name starts with `on`, in any case);
 - an `href` attribute, with or without a prefix, does not start with `#`;
 - an attribute's value holds a backslash or a quote, or a `url(` (in any
   case) that does not go on with `#`: nothing may refer outside the file;
+- an attribute is not one of a plain shape's: `id`, `class`, `version`,
+  `viewBox`, `width`, `height`, `preserveAspectRatio`, `x`, `y`, `x1`,
+  `y1`, `x2`, `y2`, `cx`, `cy`, `r`, `rx`, `ry`, `d`, `points`, `transform`,
+  `fill`, `fill-rule`, `fill-opacity`, `clip-rule`, `stroke`,
+  `stroke-width`, `stroke-linecap`, `stroke-linejoin`, `stroke-miterlimit`,
+  `stroke-opacity`, `color`, `opacity`, `role`, `focusable`, `aria-hidden`,
+  `aria-label`, `xml:space` and `xml:lang`, by name without its prefix, in
+  any case. So no `style`, `filter`, `mask`, `clip-path`, font, dash
+  (`stroke-dasharray`), `mix-blend-mode`, `isolation` or local `href`
+  either; namespace declarations are not attributes;
+- `opacity` is on an `svg` or a `g` (which would make a layer of its own)
+  rather than on a shape; `fill-opacity` and `stroke-opacity` may be
+  anywhere;
+- a number in an attribute's value, as SVG writes numbers (`12`, `-0.5`,
+  `.5`, `1e3`), is larger than 1,000,000 in size once its exponent is
+  applied, or has an exponent of more than two digits. A `#` colour such as
+  `#9e9e9e` holds no number; but a number in any value counts, an `id` or an
+  `aria-label` too;
+- the picture's size is unclear or a strip: the root gives `viewBox`,
+  `width` or `height` more than once (in any case or namespace, such as
+  `viewbox` beside `viewBox`); its `width` or `height` is not a plain number
+  (`24px` and `100%` are refused); or its `viewBox` is not four numbers whose
+  width and height are above 0 and neither more than 4 times the other, or
+  its `width` and `height`, when it has both, are not. The size is read as
+  an SVG parser reads it: `viewBox`, `width` and `height` in that case, with
+  no prefix or one bound to the SVG, XLink or XML namespace;
 - a text, a comment or a processing instruction holds `<`, or an
   `xml-stylesheet` instruction names a style sheet.
+
+Each of the 1,818 Lucide icons in the app's catalog (24 by 24, a few paths
+and circles in `stroke="currentColor"`) passes all of this; so does one
+drawn in the same style. The catalog's few icons of the kit's own are not
+all drawn that way: five of them (`resize-corner` and the four `window-`
+icons) give their size with a unit (`width="24px"`), so a copy of one would
+be refused. A file that passes is served; the app still does not draw it.
 
 **A refused file never stops the plugin.** The plugin loads without that
 icon, and its status's `not_honoured` says whose icon it was and why:
@@ -527,8 +581,8 @@ every icon file its manifest names is refused.
 
 **Fallback.** A tool without an icon, or whose file was refused, shows the
 plugin's icon. A plugin without one, or whose file was refused, shows none
-(its `icon` is `null`), for which the app is to draw its generic plugin
-icon.
+(its `icon` is `null`), for which the app shows its generic plugin icon, as
+it does for an icon file.
 
 **Serving.** The status and `GET /v1/tools` name an icon as
 `{"kind": "name", "name": "circle-dot"}` or
@@ -545,6 +599,150 @@ plugin's route when the plugin names a catalog name, none, or a file that
 was refused; a tool's route when what the tool shows, by the fallback
 above, is a catalog name or none. So a tool whose own file was refused
 answers 200 with its plugin's file when that loaded.
+
+## In the app
+
+What the desktop app shows of a plugin comes from the open Workspace's
+daemon (`GET /v1/plugins`, `GET /v1/tools` and the items and values
+routes). Nothing of it is drawn in another Workspace: switching Workspaces
+drops the tools, their records, the bottom pane's tool and the selected
+record with the shell that showed them.
+
+**The rail.** Below the built-in entries, after a divider, each tool the
+daemon lists has a button, in the daemon's order, in a group that scrolls
+when it does not fit. Its tooltip and accessible name are
+`<label> (<plugin>)`, `<plugin>` being the plugin's name, else its id, so
+two plugins' tools of one label, or a tool that copies a built-in entry's
+label and icon, read apart. A tool whose plugin is not ready carries a dot
+at its top right, `status-warn` while the plugin needs a sign-in, settings
+or a command (`needs_auth`, `needs_settings`, `needs_setup`) and
+`status-error` once it has stopped or did not load (`failed`,
+`load_failed`), and its name is then `<label> (<plugin>, needs
+attention)`. A plugin that needs settings while none of its resources has
+ever synced was never set up (the GitHub plugin ships enabled), so its tools
+carry no dot and no `(needs attention)`; their pane still says what it
+needs. A plugin that is turned off is not in `GET /v1/tools`, so its tools
+leave the rail.
+
+**Where a tool opens.** A `bottom` tool opens in the bottom pane, which
+runs under the center and the right pane, between the left pane and the
+rail; its button again, or its `Close` button, closes the pane. The pane is
+280 px high at first, and 120 to 1,000 px as it is dragged, the panes above
+it keeping at least 160 px. Whether it is open and its height are the
+app's, kept in `app-layout.json` as the right pane's width is; the tool it
+shows is the Workspace's, kept as `"bottom_tool": "<plugin>:<tool>"` in its
+`app-state.json`, and shown once the daemon lists it again. A `right` tool
+(any other placement is `bottom`) opens in the right pane in place of the
+built-in pane there; its button again closes the pane. A right tool and a
+record's detail are not remembered: the right pane comes back on its last
+built-in entry.
+
+**The table.** A tool's pane shows its view's records in a table, in the
+view's columns, its cells by type: an enum's label in its tone's colour,
+tags as chips (at most 50, then `and <n> more`), a number on the right with
+`,` between thousands and at most two decimals (`1,234`, `2.5`), a bool as
+`Yes` or `No`, a datetime as its age (`now`, `5m`, `4h`, `3d`) and a text on
+one line. Sorting and filtering are the daemon's:
+
+- Clicking a sortable column's header sorts by it, in turn descending,
+  ascending and back to the view's own sort. In this version sorting needs
+  the pointer, and each visible row's disclosure is a tab stop of its own.
+- The view's `filters` are chips above the table, and its preset (`where`)
+  is the filter it starts with, each condition a chip that can be changed
+  or cleared; `Reset filters` goes back to the preset. An `enum` or `tags`
+  field takes a menu of values (an enum's declared labels, then the values
+  the daemon lists for the field, at most 200: `More values are not
+  listed.`; a value over 128 characters, which a condition does not take,
+  is left out), of which at most 50 can be chosen (`At most 50 values can be
+  chosen. Clear one to choose another.`); a `ref` field a menu of the
+  record ids the daemon lists, of which one; a `bool` takes `Yes`, `No` or
+  `Any`; a `datetime` and `updated_at` a span (`Last hour` … `Over 30 days
+  ago`, `Any time`); a `text` or `link` field a `contains` text of 1 to 256
+  characters; a `number` `At least` and `At most` (`The first number must
+  not be more than the second.`). A condition this app cannot read is a chip
+  that says so, and is sent as it was. A change that would make a filter
+  the items route refuses is not made, and the bar says why: a ninth
+  condition (`A filter holds at most 8 conditions. Clear one to add
+  another.`), or more than 4,096 bytes of compact JSON (`This filter is too
+  long. Clear a condition to add another.`).
+- The table reads pages of 100 records (`limit=100`) as its end comes into
+  view, and holds at most 2,000: then it says `Showing the first 2,000
+  records. Sort or filter to see the others.` It reads its rows again when
+  they may have changed (a sync of its resource, records removed under a
+  parent, a changed count), and swaps the new ones in at once.
+- A view with `children` has a row that expands to its children: one page of
+  at most 200 (`Showing the first 200.`), drawn in the parent's columns. At
+  most 20 rows are expanded at once; expanding another collapses the one
+  expanded longest ago.
+
+**A record's detail.** Selecting a row, with the mouse or the arrow keys (a
+child row too), shows its record in the right pane, in place of the pane
+there, opening it if it is closed; the focus stays in the table, so the
+arrow keys go on moving the selection, unless the table was itself in the
+right pane: then the detail takes the tool's place and the focus, and the
+way back to the tool is its button on the rail. The detail's heading is the
+record's title; under it is each declared field with a value, as its
+label over its value, in the resource's order, then `URL` and
+`Updated` (the time it changed, in full); then `Other fields`, collapsed,
+which shows the record's other members of `fields` as JSON: the undeclared
+ones, and a declared one whose value does not fit its type (stored before a
+declaration changed). A field with no value is left out. A newer copy of the
+record, read by a table, shows at once; a record a refresh no longer lists
+keeps its last copy; the detail closes when its tool is no longer listed or
+its plugin is turned off. A record's texts are drawn whole up to 65,536
+characters and 2,000 lines together (a record the daemon accepts has at
+most 64 KiB of `fields`), its title up to 512 and its first 64 fields; past
+a bound, a text ends with `… (<n> more characters)`. `Other fields` is
+drawn up to 65,536 characters and 16 levels deep, a container deeper still
+as `{…}` or `[…]`.
+
+**What opens.** A table's cells open nothing. In the detail, the record's
+`url` and a `link` field's value are links only when they are an absolute
+`http` or `https` address read exactly as written: a host and a port the
+URL parser reads as they are written (ASCII case aside), no user or
+password, and no space, [hidden character](#the-manifest) or backslash, in
+at most 4,096 characters. What opens is the very text the link shows,
+in the system's browser. Anything else is drawn as text and opens nothing.
+
+**What a plugin says is cleaned.** A label, a name, a message, a cell, a
+chip, a filter's text and a title are drawn on one line, with each
+[hidden character](#the-manifest) made a space and each run of white space
+one space, so none can reorder or hide the app's own words around it or make
+one label look like another, and cut with an ellipsis at their bounds. A
+text in the detail keeps its line breaks and its spaces, and each other
+hidden character is made a space; in `Other fields` each hidden character,
+and each white-space character but a plain space, is written as `\uXXXX`.
+
+**A plugin that is not ready.** Its tools stay on the rail, marked, and a
+tool's pane says, above the table, which still lists the records stored
+(`<name>` is the plugin's name, else its id; `<message>` is the daemon's,
+which says what to run, on one line):
+
+| State | The pane says |
+| --- | --- |
+| `needs_auth`, a secret did not resolve (`missing` names it) | `<name> is waiting for a secret. <message>` |
+| `needs_auth`, the plugin's call was refused (`missing` is empty) | `<name> could not sign in: <message>` |
+| `needs_settings` | `<name> needs settings: <message> Plugins are configured through the daemon's API until the app has a screen for it.` |
+| `needs_setup` | `<name> cannot start: <message>` |
+| `failed` | `<name> has stopped: <message>` |
+| `load_failed` | `<name> did not load: <message>` |
+| `disabled` | `<name> is turned off.` |
+
+For `needs_auth`, a fix takes effect when the daemon looks again: a check of
+the secrets when a secret was missing (`POST /v1/secrets/check`; see **A
+check renews** below), a sync by hand, enabling the plugin, a change of its
+settings or a restart of the daemon; the app has no control for it yet. The
+other states say in their own message what to do. A resource whose last sync
+failed adds `The last sync failed: <error>` only while the pane says none of
+these, so the failure that put a plugin in one of them is not said twice.
+
+**Icons.** The app carries the Lucide catalog that `gpui-kit-assets` 0.11
+bundles, so any name in it can be a tool's icon. A name is drawn when it
+matches `^[a-z][a-z0-9-]{0,63}$` and the catalog has it; anything else
+(no icon, a name the catalog does not have, a name with path characters or
+upper case) shows the generic plugin icon, Lucide's `puzzle`. So does an
+icon file: the app does not draw files and never asks the daemon for their
+bytes, for now (see [icons](#icons) and [not built yet](#not-built-yet)).
 
 ## HTTP policy
 
@@ -646,9 +844,13 @@ under the rules of every command the daemon runs (see
 [commands](#commands)): stdin closed, stderr discarded, no `SMITHAGENTS_*`
 variable, for at most 10 seconds and 64 KiB of output. Use an absolute path
 for its program, such as `/path/to/acme-cli`: a daemon started from the app
-may not have your shell's `PATH`. No plugin provides secrets yet, so a
-provider entry resolves to `unavailable`,
-`no plugin named fake-vault provides secrets`.
+may not have your shell's `PATH`. The value is the first line it prints
+(up to the first `\n`, without a `\r` before it), trimmed of white space at
+both ends as Unicode counts it; bytes of it that are not UTF-8 are replaced
+(with U+FFFD), not refused. So a secret that begins or ends with a space,
+or that is not text, cannot be given this way. A provider entry is resolved
+by its provider's command, whose output is read more strictly: see
+**Providers** below.
 
 **The file is yours.** The daemon reads it, and writes it only for an edit
 asked for through the routes below.
@@ -666,10 +868,11 @@ asked for through the routes below.
 - **A file with a mistake stops every resolution until it is fixed.** A
   mistake is not skipped: that would send a secret to the daemon's variable
   or to the plugin's own command (another account's `gh`, say) without a
-  word. A plugin already held in `needs_auth` starts again only when it is
-  synced by hand, enabled again or given settings, or when the daemon next
-  starts; a check does not restart it yet (see **Not here yet**). The
-  sentence is `secrets.toml cannot be used: REASON`, the reason one of:
+  word. A plugin held in `needs_auth` meanwhile starts again when a check
+  after the fix finds its secrets resolving (see **A check renews** below),
+  when it is synced by hand, enabled again or given settings, or when the
+  daemon next starts. The sentence is `secrets.toml cannot be used: REASON`,
+  the reason one of:
   - `it is writable by group or others`
   - `it cannot be read` (also a folder, or a file larger than 1 MiB)
   - `it is not valid TOML (line N)` (also text that is not UTF-8), or
@@ -684,11 +887,28 @@ asked for through the routes below.
   A sentence names a table, a key or a line, never what a line holds, which
   may be a value pasted where a pointer belongs. A table's or a key's name is
   cut to its first 64 characters (then `…`), with control and format
-  characters escaped (`\u{202e}`).
+  characters escaped (`\u{202e}`). The sentence is for the overview and the
+  API's answers. The daemon's log gives the reason's class instead, never a
+  table or a key, since a token pasted as one would stay in the log after
+  the file is fixed. After
+  `a secret did not resolve: secrets.toml cannot be used:` it says:
+
+  | The reason | The log says |
+  | --- | --- |
+  | `it is writable by group or others` | the same |
+  | `it cannot be read` | the same |
+  | `it is not valid TOML (line N)`, `it is not valid TOML` | the same (a line number is all it holds of the file) |
+  | `[TABLE] is not a plugin id` | `a table is not a plugin id` |
+  | `TABLE must be a table of secrets` | `a table does not hold secrets` |
+  | `TABLE.KEY must be { env = ... }, ...` | `an entry has the wrong shape` |
+  | `TABLE.KEY: a variable's name is ...` | `an entry's variable name is not valid` |
+  | `TABLE.KEY: a reference is ...` | `an entry's reference is not valid` |
+  | `TABLE.KEY: a provider is named by its plugin id` | `an entry's provider is not a plugin id` |
 - **A command pointer is written by hand**, on the daemon's machine, so which
   programs the daemon runs is decided there. The routes, and so the app, set
-  only a variable's name, `{ env = "NAME" }`, and a provider's reference once
-  a plugin provides secrets; they can replace or remove a command entry.
+  only a variable's name, `{ env = "NAME" }`, and a provider's reference,
+  `{ provider = ..., reference = ... }`; they can replace or remove a command
+  entry.
 - **The daemon's edit** reads the file again, changes the one entry, and
   replaces the whole file atomically with mode 0600. A symbolic link is
   followed: its target is replaced. Comments, blank lines, the order of keys
@@ -700,8 +920,10 @@ asked for through the routes below.
   or one whose text does not read as exactly the entries read with the one
   change made, is not written (`io_error`). When you save the file between
   the edit's read and its write, it is read and the edit made once more, so
-  your save is kept; a second save in that moment fails the edit, and
-  nothing is written. The edit's temporary file beside the target has a name
+  your save is kept, unless it lands in the instant between the daemon's
+  last look at the file and its rename, when the edit replaces it. A second
+  save between the read and the write fails the edit, and nothing is
+  written. The edit's temporary file beside the target has a name
   of its own: a `secrets.toml.tmp` of yours is left alone.
 
 **States**, kept in memory only (after a restart every secret is
@@ -712,9 +934,9 @@ asked for through the routes below.
 | `unchecked` | Nothing was found for the secret under what it points to now: nothing resolved it since the daemon started or since its pointer changed, or it failed with the file's sentence and the file no longer gives that sentence. | |
 | `ok` | It resolved to a value. | |
 | `not_set` | Nothing points anywhere: no entry, no variable, no command. | `nothing is configured for it` |
-| `empty` | A pointer gave nothing. | `the variable NAME is not set`, `its command printed nothing` |
-| `signed_out` | The plugin's own command failed or printed nothing. | `LABEL is not signed in`, or `LABEL is not signed in. HELP` when the secret has `help` |
-| `unavailable` | What it needs is not there. | `needs LABEL (NAME): not installed` (the plugin's own command), `no plugin named ID provides secrets` (a provider entry) |
+| `empty` | A pointer gave nothing. | `the variable NAME is not set`, `its command printed nothing`, `NAME has nothing at its reference` (a provider entry) |
+| `signed_out` | The plugin's own command failed or printed nothing, or a provider's command exited with one of its `signed_out_exit` codes. | `LABEL is not signed in`, or `LABEL is not signed in. HELP` when the secret has `help`; `NAME is not signed in` (a provider entry) |
+| `unavailable` | What it needs is not there. | `needs LABEL (NAME): not installed` (the plugin's own command); for a provider entry, `no plugin named ID provides secrets`, `NAME is turned off`, `NAME needs LABEL (COMMAND): REASON` or `NAME is not set up: SENTENCE` (see **Providers**) |
 | `failed` | Resolving it went wrong, or the file cannot be used. | below |
 
 A `failed` secret's sentence is one of:
@@ -728,6 +950,8 @@ A `failed` secret's sentence is one of:
 - for the plugin's own command: `LABEL did not answer within 10 s`,
   `LABEL printed more than 64 KiB`, `LABEL could not be started` or
   `LABEL's answer was lost`
+- for a provider entry, one of the provider's sentences under
+  **Providers**, such as `NAME failed (exit status N)`
 - the file's sentence.
 
 For a plugin's own command, `LABEL` and `NAME` are its `[[commands]]`
@@ -740,27 +964,301 @@ sentence when `gh` is signed out is
 - At use, never at start: the daemon resolves nothing when it starts, and
   `GET /v1/secrets` resolves nothing. A plugin's secrets are resolved when a
   run of the plugin begins (every declared secret, before the plugin is
-  called), when a request of the run carries one, when a check asks for
-  them, and once after a pointer is set or removed.
+  called), when a request of the run carries one, when a command whose
+  `env` names one is about to run (a provider's command, below), when a
+  check asks for them, and once after a pointer is set or removed.
 - A variable, an `env` entry's or the daemon's, is read at each use and never
   remembered.
-- What a command answered, a `command` entry or a plugin's own command, is
-  remembered per pointer: a value for five minutes, a failure (or nothing
-  printed) for 30 seconds. Two uses of one pointer at once run it once: the
-  second waits for the first. A plugin's own command that is **not
-  installed** is not remembered, so an install counts at the next use.
+- What a command answered, a `command` entry, a plugin's own command or a
+  provider for a reference, is remembered per pointer: a value for five
+  minutes, a failure (or nothing printed) for 30 seconds. Two uses of one
+  pointer at once run it once: the second waits for the first. A plugin's
+  own command that is **not installed** is not remembered, so an install
+  counts at the next use.
 - Everything remembered is dropped when a changed file is read, when the
   daemon writes the file, and when everything is checked; a plugin's when it
-  is checked, enabled, given settings or synced by hand, and when its service
-  refuses the credential (an `Auth` error), so a fresh sign-in counts at once.
+  is checked, enabled, given settings, synced by hand or one of its commands
+  is installed through the API, and when its service refuses the credential
+  (an `Auth` error), so a fresh sign-in counts at once. For a provider, that
+  is also what every reference of it answered.
 
 **A plugin without its secrets.** When a declared secret has no value as a
 run begins, the plugin is not called. Its state is `needs_auth`, naming the
 missing keys, with one `KEY: SENTENCE` per missing secret, joined by `; `,
 such as `token: GitHub CLI is not signed in. Run: gh auth login` or
 `token: the variable WORK_NPM_TOKEN is not set`. Its scheduled runs stop
-until its settings change, it is enabled again, it is synced by hand or the
-daemon starts again; a check of its secrets does not restart it.
+until a check finds every secret it declares resolving (below), its
+settings change, it is enabled again, it is synced by hand or the daemon
+starts again.
+
+**A check renews what it finds resolving.** Once a check
+(`POST /v1/secrets/check`) has resolved its scope, each plugin of that scope
+whose declared secrets all resolved, and that is held in `needs_auth`
+because a secret did not resolve (`missing` names a key), starts again as
+enabling does: `needs_auth` is cleared and its resources are due now, so it
+runs at once. So after you sign in to a vault, one check brings back every
+plugin that waited on it, with no other step.
+
+- A check of one plugin renews that plugin at most. A check of everything
+  renews each held plugin once; a check merged with it renews nothing more.
+- A plugin with one secret resolving and another not stays held.
+- A plugin whose own service refused the credentials it was given (an
+  `Auth` error: `needs_auth` with no `missing` key) is not renewed, so a
+  check does not cost that service another refused sign-in. It starts again
+  when it is synced by hand, enabled again or given settings, or when the
+  daemon starts again.
+- A plugin that is not held is left as it is: no extra run, and its back-off
+  after a failure is kept. Nor is a disabled plugin renewed.
+- The renewed plugin's run resolves its secrets again, and finds the answers
+  the check just remembered: a provider's command is not run again for it.
+
+**Providers.** A provider is a built-in plugin that fills the secrets role:
+it resolves a reference, such as a path in a vault, to a secret, for the
+secrets of other plugins. An entry points at it with
+`{ provider = "<plugin id>", reference = "<text>" }`, which the `PUT` route
+below can also set. The plugin declares the role with `[provides.secrets]`
+and fulfils it with one of its commands. The example is the made-up Fake
+Vault: no real vault or password manager is supported, and none ships (see
+[not built yet](#not-built-yet)). Beside its `id` (`fake-vault`), `name`
+(`Fake Vault`), `version`, `contract` and `host`, its manifest holds:
+
+```toml
+[[commands]]
+name = "fake-vault"
+label = "Fake Vault CLI"
+env = { FAKE_VAULT_CONFIG = "config" }     # variable name -> one of the manifest's [[secrets]] keys
+
+[[secrets]]
+key = "config"
+label = "Device configuration"
+help = "Set FAKE_VAULT_CONFIG where the daemon starts."
+
+[provides.secrets]
+reference_label = "Path"                   # default "Reference"; 1 to 64 characters
+reference_example = "team/github-token"    # optional; at most 128 characters
+
+[provides.secrets.command]                 # the binding
+name = "fake-vault"                        # one of the manifest's [[commands]]
+args = ["get", "{reference}"]
+timeout_secs = 10                          # default 10; 1 to 60
+not_found_exit = [3]                       # optional
+signed_out_exit = [4]                      # optional
+```
+
+With it, the entry `{ provider = "fake-vault", reference = "team/jira-token" }`
+runs `fake-vault get team/jira-token`.
+
+- **The declaration and its binding.** `[provides.secrets]` says what the
+  plugin is, and `[provides.secrets.command]` how the role is fulfilled; a
+  command is the only binding built. A manifest that breaks one of these
+  rules is refused:
+  - `[provides.secrets]` without `command`:
+    `a secrets provider fulfilled by code needs a newer contract`.
+  - `reference_label`, what the provider calls a reference (for the app to
+    show): 1 to 64 characters, `Reference` when left out.
+    `reference_example`: optional, at most 128 characters. Neither may be
+    blank or hold a control character, a line or paragraph separator or a
+    bidi mark, as for a label.
+  - `name` is one of the manifest's `[[commands]]`.
+  - `args`: at most 16, each 1 to 128 characters, none empty or blank, under
+    the same rule. Exactly one of them is `{reference}`, as a whole
+    argument; no other holds it. The reference takes its place as it is,
+    never split or joined, with no shell.
+  - `timeout_secs`: 1 to 60 seconds, 10 when left out.
+  - `not_found_exit` and `signed_out_exit`: exit codes from 1 to 255 (0 is
+    success), each listed once, and never in both lists.
+
+  A reference that begins with `-` is refused (when the file is read, by
+  the route, and again before it is given to the command), so it is never
+  read as an option; nothing else is added to the arguments. That is the only prefix refused: if your command reads other
+  argument prefixes (`@file` response files, `+opt`), check it against
+  them, and write `--` before `{reference}` when it reads options after its
+  other arguments.
+- **Only a built-in plugin is a provider**, because only a built-in plugin's
+  commands run. An installed plugin that declares the role stays
+  `needs_setup`, as any installed plugin with commands does; it is never
+  listed in `providers`, and an entry that points at it resolves to
+  `no plugin named ID provides secrets`.
+- **The contract stays 1.** The role and its binding are declarations the
+  host reads; no function and no type on the wire is added. A provider
+  fulfilled by the plugin's own code needs a function in the contract, and
+  so waits for a later contract version.
+- **A provider's own secrets come from the machine**: its entry's variable
+  or command, the daemon's variable (`SMITHAGENTS_SECRET_FAKE_VAULT__CONFIG`)
+  or its own `from_command`, by the order above. They never point at a
+  provider: the `PUT` route refuses it (`invalid_pointer`), and an entry
+  written by hand fails with
+  `a provider's own secret cannot point at a provider`. So a chain of
+  pointers has one provider in it at most, and nothing waits on itself.
+
+**How a reference is resolved**, in this order, stopping at the first that
+fails:
+
+1. A loaded built-in plugin of that id must declare the role; else
+   `no plugin named ID provides secrets` (also for an installed plugin that
+   declares it, and for an id no plugin has). That plugin must be enabled
+   and not failed, its runtime must have loaded, and the daemon must not be
+   stopping; else `NAME is turned off`. This is asked before anything
+   remembered: a provider that is turned off answers so at once, also when
+   a value it gave is still remembered, and enabling it again forgets what
+   it answered before.
+2. Its command must be found and, with `min_version`, new enough; else
+   `NAME needs LABEL (COMMAND): REASON`. With `min_version`, its version is
+   read before each run that nothing remembered answers, without its
+   secrets. That answer is remembered for 30 seconds, as a failure is: a
+   command installed by hand counts within 30 seconds, or at the next
+   check; one installed through the API
+   (`POST /v1/plugins/{id}/commands/{name}/install`, as the app installs
+   it) counts at once, since an install forgets what the provider answered.
+3. The secrets its command's `env` names must resolve; else
+   `NAME is not set up: SENTENCE`, that secret's own sentence, also
+   remembered for 30 seconds.
+4. The daemon runs the command without a shell, in the daemon's home, with
+   the reference as the one argument `{reference}` stands for and those
+   secrets as variables, under every rule commands have (see
+   [commands](#commands)): standard input `/dev/null`, standard error
+   discarded, in a process group of its own that is stopped after
+   `timeout_secs`. Its environment is the daemon's own without any
+   `SMITHAGENTS_*` variable, as for every command the daemon runs, plus the
+   provider's own declared secrets: nothing resolved for the plugin that
+   asked is given to it.
+5. At most 64 KiB of what it prints is read. Output that is not UTF-8, or
+   that holds a NUL, is refused whole
+   (`NAME printed something that is not text`). Else it is split at each
+   `\n`, each line trimmed of ASCII white space at both ends (space, tab,
+   carriage return, form feed), and empty lines left out: the one line left
+   is the value. A second line is a failure, not cut off: half a secret used
+   in silence is worse than none. A secret that begins or ends with a space
+   cannot be given by a provider. (A command entry is read otherwise: see
+   above.)
+
+- **Its command must end its output.** The daemon reads until the output is
+  closed, so a command that leaves a process in the background holding its
+  standard output is taken as not answering (`NAME did not answer within N s`),
+  and its process group is stopped: a background process that stayed in the
+  command's group is stopped with it, and one that left the group (one that
+  made itself a session or a group of its own) is not.
+- **A command that prompts.** A provider's command has no input to prompt
+  on: its standard input is `/dev/null`. A daemon the app starts has no
+  terminal, so a command that opens the terminal to prompt (a
+  vault asking to be unlocked) fails at once. A daemon started by hand in a
+  terminal has one: there the command is suspended as soon as it reads from
+  the terminal (it is not the terminal's foreground job), so the resolution
+  waits for `timeout_secs` and then says `NAME did not answer within N s`.
+  Whatever is typed in that terminal goes to its foreground job, not to the
+  vault: never type a master password there. Unlock the vault its own way,
+  then check.
+
+**A provider's sentences.** `NAME` is the provider plugin's `name`, `LABEL`
+and `COMMAND` its command's `label` and `name`, `ID` the provider as the
+entry names it, and `N` an exit status or `timeout_secs`. The log gives the
+last column in place of the sentence, which names the provider and can
+repeat its own secret's sentence:
+
+| When | State | Sentence | The log says |
+| --- | --- | --- | --- |
+| the command exits 0 and prints one line | `ok` | | |
+| it exits 0 and prints nothing (or white space only), or exits with a `not_found_exit` code | `empty` | `NAME has nothing at its reference` | `its entry's provider has nothing at its reference` |
+| it exits with a `signed_out_exit` code | `signed_out` | `NAME is not signed in` | `its entry's provider is not signed in` |
+| it exits with any other code | `failed` | `NAME failed (exit status N)` | `its entry's provider failed` |
+| it is ended by a signal | `failed` | `NAME failed (no exit status)` | `its entry's provider failed (no exit status)` |
+| it runs past `timeout_secs` | `failed` | `NAME did not answer within N s` | `its entry's provider did not answer in time` |
+| it prints a second line, or more than 64 KiB | `failed` | `NAME printed more than one line` | `its entry's provider printed more than one line` |
+| it prints something that is not text (not UTF-8, or holding a NUL) | `failed` | `NAME printed something that is not text` | `its entry's provider printed something that is not text` |
+| it could not be started | `failed` | `NAME could not be started` | `its entry's provider could not be started` |
+| it started, and its answer was lost | `failed` | `NAME's answer was lost` | `its entry's provider's answer was lost` |
+| no loaded built-in plugin of that id provides secrets | `unavailable` | `no plugin named ID provides secrets` | `its entry's provider does not provide secrets` |
+| the provider is disabled, failed or did not load, or the daemon is stopping | `unavailable` | `NAME is turned off` | `its entry's provider is turned off` |
+| its command is not installed | `unavailable` | `NAME needs LABEL (COMMAND): not installed` | `its entry's provider's command is not installed` |
+| its command's version cannot be read | `unavailable` | `NAME needs LABEL (COMMAND): could not read its version` | `its entry's provider's command's version could not be read` |
+| its command is older than its `min_version` V | `unavailable` | `NAME needs LABEL (COMMAND): older than the required version V` | `its entry's provider's command is too old` |
+| a secret its command needs does not resolve | `unavailable` | `NAME is not set up: SENTENCE` (that secret's own) | `its entry's provider is not set up` |
+| a provider's own secret points at a provider | `failed` | `a provider's own secret cannot point at a provider` | the same |
+
+Nothing the command printed reaches a sentence, a log line or an event.
+
+**How often a provider's command runs.** It can ask its owner for something
+(a vault to be unlocked), so it runs for a reference no more often than this:
+
+- once while its answer is remembered, per pointer (the provider and the
+  reference, whichever plugins point at it): a value for five minutes,
+  anything else for 30 seconds;
+- once for any number of resolutions of one pointer at once: the others
+  wait for it;
+- once per distinct pointer in a check of everything; a check of one plugin
+  first drops what its own entries answered (a pointer another plugin
+  shares is dropped for both);
+- never while the provider is turned off, its command is missing or too old
+  (a `min_version` check runs `--version` only), or its own secrets do not
+  resolve, and never for an id no provider has. Not installed, too old and
+  not set up are each remembered for 30 seconds, as a failure is: a command
+  installed by hand counts within 30 seconds or at the next check, and one
+  installed through the API counts at once.
+
+What every reference of a provider answered is dropped when the provider is
+checked, enabled, given settings or has a command installed through the
+API, besides when everything is dropped (above).
+
+**Before you point a secret at a real vault**, know that:
+
+- **A scheduled run asks the vault again, with nobody at the machine.** A
+  plugin's runs resolve its secrets as they begin, so once the value's five
+  minutes are past, the next scheduled run runs the vault's command again.
+  A vault that has locked itself meanwhile answers that it is signed out
+  (or fails), and every plugin that points at it waits in `needs_auth`,
+  each as its run meets that answer, until a check after you unlock it.
+- **Each daemon remembers on its own.** Each Workspace has its own daemon,
+  and each daemon its own memory, so two daemons whose files point at one
+  vault run its command twice, and a vault that asks to be unlocked asks
+  each of them.
+- **Enabling the provider does not bring anything back.** A plugin held in
+  `needs_auth` because its provider was turned off, or because the
+  provider's command was missing, starts again at a check that finds its
+  secrets resolving (see **A check renews** above), not when the provider
+  is enabled or its command installed: after either, check.
+
+**The overview** lists each provider in `providers`, sorted by id:
+`{"plugin_id": "fake-vault", "name": "Fake Vault", "usable": true, "message": null, "reference_label": "Path", "reference_example": "team/github-token"}`.
+`usable` is found without running anything: it is `false`, with
+`NAME is turned off` or `NAME needs LABEL (COMMAND): not installed` as
+`message`, when the provider cannot run its commands or its command is not
+found. It does not say whether the provider is signed in, whether its own
+secrets resolve or whether its command is new enough: a check does.
+
+**A command's secrets.** A built-in plugin's command can be given secrets:
+`[[commands]]` takes `env`, a variable's name for each of the manifest's
+`[[secrets]]` keys the command needs, as the Fake Vault's command above is
+given its `config` as `FAKE_VAULT_CONFIG`.
+
+- The daemon sets those variables whenever it runs that command for that
+  plugin, a provider's command or one the daemon's own code runs, except
+  to read its version (`--version`) or to install it (mise is given none
+  either). Today only a provider's command has them: the daemon's own
+  plugins' commands (`gh`) declare no `env`.
+- A secret reaches a command only as a variable, never as an argument:
+  arguments show in the process list.
+- A variable's name matches `^[A-Za-z_][A-Za-z0-9_]{0,127}$` and is not
+  reserved: one that starts with `SMITHAGENTS_`, `LD_` or `DYLD_`, and
+  `PATH` and `HOME` (compared as written: `Path` is another variable). At
+  most 16 per command, and each names a secret the manifest declares. A
+  manifest that breaks this is refused.
+- The command's environment is built in layers: one snapshot of the
+  daemon's environment, then its `env` secrets (which replace a daemon
+  variable of the same name), then what the daemon's own code sets for the
+  run, which wins. Every `SMITHAGENTS_*` name is left out, whichever layer
+  set it.
+- They are resolved by variable name, and none after the first that does
+  not resolve: then the command is not run. The caller is told which
+  secret did not resolve and why (through the API, `409 plugin_not_ready`
+  with `KEY: SENTENCE`); for a provider's command, the secret that points
+  at the reference is `unavailable` with `NAME is not set up: SENTENCE`.
+- A secret that a command's `env` names may leave `hosts` out, whatever the
+  manifest's hosts (also when it has exactly one): it then has none, and
+  the host refuses to put it in any request, also under the tests' loopback
+  exemption. A secret no command names keeps the rule below.
+- A secret's `from_command` may not name a command that has `env`: a
+  command that prints a secret from its own store needs none from the
+  daemon, and the two would wait on each other.
 
 The daemon's own environment reaches agents and `git`, except every
 `SMITHAGENTS_SECRET_*` variable, which the daemon removes from the processes
@@ -770,18 +1268,26 @@ the `SMITHAGENTS_SECRET_...` form.
 
 Secrets are bound to hosts. The `hosts` list inside a `[[secrets]]` table
 names the hosts the secret may be sent to; with a single manifest host it may
-be left out. A request that carries a secret to any other host is refused.
+be left out, and so may it for a secret a command's `env` names, which then
+goes in no request (above). A request that carries a secret to any other host
+is refused.
 
 No secret value appears in a log line, an error message, an event, an API
 response or a `Debug` output, and a plugin never receives one. The daemon's
-own API token is held to the same rule. Nor does the log name what an entry
-of `secrets.toml` holds, since a token pasted where a name belongs would stay
-in it after the file is fixed: where the overview says
-`the variable NAME is not set` (or `... is not valid UTF-8`) or
-`no plugin named ID provides secrets` for an entry, the log says
+own API token is held to the same rule. **The log never holds text from
+`secrets.toml`**, since a token pasted into it, where a name belongs or as a
+table or a key, would stay in the log after the file is fixed. The overview
+and the API's answers give the full sentence; the log gives its class. Where
+the overview says `the variable NAME is not set` (or
+`... is not valid UTF-8`) or `no plugin named ID provides secrets` for an
+entry, the log says
 `its entry's variable is not set` (`... is not valid UTF-8`) or
-`its entry's provider does not provide secrets`. The daemon's own variable
-is named.
+`its entry's provider does not provide secrets`; for each other sentence of a
+provider, the fixed one of the table under **Providers**; and while the file
+cannot be used, its reason's class (the table under **The file is yours**).
+The daemon's own variable and a key the plugin declares are named. Nor does
+the log hold a reference, an entry's command's arguments, or anything a
+provider or an entry's command printed.
 
 **The routes** are the daemon's, behind its token, as every route of
 [the API](#the-api). A plugin id and a key are each one percent-encoded path
@@ -790,8 +1296,8 @@ segment.
 | Route | Body | Answer |
 | --- | --- | --- |
 | `GET /v1/secrets` | none | 200, the overview below. It runs nothing. |
-| `POST /v1/secrets/check` | `{}` (every plugin's secrets) or `{"plugin_id": "<id>"}`; `{"plugin_id": null}` is refused | 200, the overview, after dropping what is remembered for that scope and resolving it now, four secrets at a time. One check runs at a time; another waits for it. Checks of everything are merged: one that waited while a check of everything began after it was asked answers the overview that check left, without running again, so any number sent together run at most two. A check of one plugin is never merged. |
-| `PUT /v1/secrets/plugins/{plugin_id}/{key}` | a pointer: `{"kind": "env", "name": "WORK_NPM_TOKEN"}`, or `{"kind": "provider", "provider": "fake-vault", "reference": "team/jira-token"}` | 200, the secret's status after one resolution. The entry is written even when it does not resolve: the state says so. |
+| `POST /v1/secrets/check` | `{}` (every plugin's secrets) or `{"plugin_id": "<id>"}`; `{"plugin_id": null}` is refused | 200, the overview, after dropping what is remembered for that scope, resolving it now, four secrets at a time, and renewing each plugin of the scope that waited in `needs_auth` for a secret and whose secrets all resolved (see **A check renews**). One check runs at a time; another waits for it. Checks of everything are merged: one that waited while a check of everything began after it was asked answers the overview that check left, without running again, so any number sent together run at most two. A check of one plugin is never merged. |
+| `PUT /v1/secrets/plugins/{plugin_id}/{key}` | a pointer: `{"kind": "env", "name": "WORK_NPM_TOKEN"}`, or `{"kind": "provider", "provider": "fake-vault", "reference": "team/jira-token"}` | 200, the secret's status after one resolution. The entry is written even when it does not resolve: the state says so. A provider pointer must name a loaded built-in plugin that provides secrets, and is refused for a provider's own secret. |
 | `DELETE /v1/secrets/plugins/{plugin_id}/{key}` | none | 200, the secret's status after one resolution, by whatever applies now: the daemon's variable, the plugin's own command or nothing. Nothing is written when there is no entry. |
 
 The overview:
@@ -815,7 +1321,9 @@ The overview:
 
 - `file.state` is `ok`, `missing` (no file: no entries) or `unusable`, with
   the file's sentence as `message`.
-- `providers` is empty until a plugin provides secrets.
+- `providers` lists the loaded built-in plugins that provide secrets (see
+  **Providers**); it is empty in this example, as it is while none is
+  loaded.
 - `plugins` lists every loaded plugin that declares a secret, sorted by id,
   enabled or not, and its secrets in the manifest's order. `PUT` and
   `DELETE` answer one such secret.
@@ -839,8 +1347,8 @@ The overview:
 | Status | Code | Message |
 | --- | --- | --- |
 | 400 | `bad_request` | `PUT`: `the body must be {"kind": "env", "name": ...} or {"kind": "provider", "provider": ..., "reference": ...}`; a check: `the body must be {} or {"plugin_id": "<id>"}`, also for `{"plugin_id": null}`. Fixed: a parser's own message could quote a value pasted into the wrong field. |
-| 400 | `invalid_pointer` | `A command pointer is written in secrets.toml on the daemon's machine.`, `A variable's name is a letter or _, then up to 127 letters, digits or _.`, `A reference is 1 to 1024 characters, holds no control character and does not begin with -.` or `A provider is named by its plugin id.` |
-| 400 | `unknown_provider` | `no plugin by that name provides secrets`: no plugin provides secrets yet. |
+| 400 | `invalid_pointer` | `A command pointer is written in secrets.toml on the daemon's machine.`, `A variable's name is a letter or _, then up to 127 letters, digits or _.`, `A reference is 1 to 1024 characters, holds no control character and does not begin with -.`, `A provider is named by its plugin id.` or `A provider's own secret cannot point at a provider.` |
+| 400 | `unknown_provider` | `no plugin by that name provides secrets`: no loaded built-in plugin of that id provides secrets. The id is not repeated. |
 | 401 | `unauthorized` | `missing or invalid bearer token` |
 | 404 | `plugin_not_found` | `no such plugin`, also for a check of an id no plugin has. |
 | 404 | `secret_not_declared` | `the plugin declares no secret with that key` |
@@ -849,8 +1357,9 @@ The overview:
 
 A `PUT` checks its body first (a `command` body is refused there, before the
 plugin is looked at), then the plugin and the key, then the pointer's rules,
-then whether a plugin provides the named provider (`unknown_provider`), then
-the file. A refusal never quotes the request.
+then, for a provider pointer, that the secret is not a provider's own
+(`invalid_pointer`) and that a plugin provides the named provider
+(`unknown_provider`), then the file. A refusal never quotes the request.
 
 **The event.** `{"type": "secrets_updated", "data": {}}` on `/v1/events`,
 sent when the daemon writes the file, when it reads a file that has changed
@@ -867,14 +1376,11 @@ unusable now). After upgrading, read `GET /v1/secrets` and look at
 
 **Not here yet**, in the order they come:
 
-1. Providers: a plugin that provides secrets, resolving a provider entry's
-   reference, the app setting a provider pointer, and a check that restarts a
-   plugin held in `needs_auth` once its secrets resolve.
-2. The agent's own environment: the variables every agent's process is given
+1. The agent's own environment: the variables every agent's process is given
    (`[agent_env]`). Until then a file with `[agent_env]` cannot be used:
    `[agent_env] is not a plugin id`.
-3. The app's Secrets section. Until then the file and the routes above (or
-   `curl`) are the way.
+2. The app's Secrets section, setting a provider pointer among the rest.
+   Until then the file and the routes above (or `curl`) are the way.
 
 ## Commands
 
@@ -1084,8 +1590,9 @@ it refused). Each resource has `kind`, `label`, `item_count`, `last_run_at`,
 left out there. `state` is an object with a `kind`: `disabled`, `ready`,
 `needs_auth` (names the missing secrets), `needs_settings` (a required
 setting is missing or invalid), `needs_setup` (a command is missing or too
-old), `failed`, or `load_failed`. Messages in states and errors are cleaned
-of control characters and cut to 1 KiB.
+old), `failed`, or `load_failed`. Messages in states and errors are made one
+line, each [hidden character](#the-manifest) a space and each run of white
+space one space, and cut to 1 KiB.
 
 Error codes: `unauthorized` (401, missing or wrong token);
 `plugin_not_found`, `resource_not_found`, `command_not_found`,
@@ -1176,12 +1683,10 @@ Details that matter when something looks off:
   record is deleted, and with it, by the
   [parent rule](#typed-fields-roles-and-shapes), its branches, issues and
   pull requests. (Issues and pull requests are listed by update time, never
-  as a complete snapshot, so nothing else deletes them.) A known limit:
-  their resources' cursors keep each repository's mark, and removing the
-  records does not reset them. So if a repository is removed and added
-  again before the issue and the pull-request listings have each stored a
-  page under the shorter list, its old marks still hold, only its issues
-  and pull requests updated since then come back, and nothing reports it.
+  as a complete snapshot, so nothing else deletes them.) Each of the issue,
+  pull-request and branch listings that lost a record with it then starts
+  again from the beginning, so a repository added back lists all its issues
+  and pull requests.
 - **Upgrading from a build before typed fields.** That build stored
   records under other ids (`octo/alpha`, `octo/alpha#7`). At the first start
   of the new build every resource's declaration has changed, so each is
@@ -1539,7 +2044,7 @@ Do not paste it into a bug report; it is not in the daemon's log by design.
 | A `tags` value | 50 tags, each at most 128 characters |
 | A `ref` value | 1 to 4096 bytes |
 | An indexed `text`, `enum` or `link` value | 1024 bytes; a longer one is stored but reads as no value in sorts and filters |
-| Icon file | 32 KiB, elements nested at most 64 deep |
+| Icon file | 32 KiB, at most 512 elements nested at most 16 deep, numbers at most 1,000,000 |
 | Icon file path; catalog icon name | 128 bytes, 1 to 3 parts of at most 64 bytes; 64 bytes |
 | Conditions of a filter | 8 |
 | A view's `where`, as compact JSON | 4096 bytes |
@@ -1572,12 +2077,16 @@ refused as a whole and the run fails.
 
 Be aware before relying on these; they do not exist today.
 
-- The app's side of plugin data: plugin tools on the icon rail, the table
-  view with its sorting, filter chips and children, icons drawn from the
-  catalog at run time, and a settings or sign-in screen. The daemon declares
-  and serves tools, views, icons and records; the app shows none of them
-  yet. Today a plugin is configured, and a built-in plugin's commands are
-  installed, through the API (or `curl`) and `secrets.toml`.
+- The app's screens for a plugin's settings and sign-in. Today a plugin is
+  configured, and a built-in plugin's commands are installed, through the
+  API (or `curl`) and `secrets.toml`.
+- Drawing icon files. The app draws a catalog name and shows its generic
+  plugin icon for a file, which it never asks for: an SVG parser's work
+  grows with multipliers that compose (an arc's radius, units, the
+  `viewBox`'s scale, transforms, nested viewports, the stroker's tolerance),
+  and no check of a third party's file bounds them all. Drawing them safely,
+  for example from a fresh SVG the daemon writes in one fixed form, comes
+  later.
 - Actions: a plugin's writes, with proposals, approval, conflict detection
   and audit, and the host's own actions on records of a shape. During a sync
   a plugin can only read, and `POST` and friends are refused.
@@ -1591,8 +2100,11 @@ Be aware before relying on these; they do not exist today.
 - Prompt-based operations: a prompt sent to a new agent from records or an
   alert.
 - Resetting a plugin's stored records: no route clears them.
-- The Keeper as a secrets source (only `secrets.toml`, the environment and
-  `from_command` exist).
+- More secrets providers: a provider fulfilled by the plugin's own code
+  (it needs a newer contract), an installed plugin as a provider, and a
+  plugin for a real vault or password manager. None ships: the Fake Vault
+  of this guide and of the tests is made up, and is the only provider
+  written.
 - A log tail or streaming resource kind.
 - The `process` host mode.
 - Signing: built-in libraries are not signed or notarized with our Team ID,

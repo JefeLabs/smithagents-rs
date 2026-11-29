@@ -473,6 +473,7 @@ async fn start_plugins(
         cfg,
     )
     .await?;
+    secrets.connect(manager.view());
     Ok((manager, secrets))
 }
 

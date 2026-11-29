@@ -9,12 +9,19 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+# The one rule for the characters a plugin's text may not show, and the line
+# it is shown as (`text`): the daemon's, and the app's through this crate.
+smithagents-plugin-protocol = { path = "../plugin-protocol" }
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 # The fingerprint of the daemon's HTTPS certificate.
 sha2.workspace = true
+# The check of an icon file (`icon`), which the daemon runs as it loads one.
+# The app draws no icon file, so it does not run it.
+roxmltree.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

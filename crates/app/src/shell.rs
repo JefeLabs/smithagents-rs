@@ -4,10 +4,10 @@
 //! Layout, top to bottom: the title bar, the main row, and the status bar
 //! ([`status_bar`](crate::views::status_bar)) across the full width. The main
 //! row, left to right: the left pane, a gpui-component
-//! [`DockArea`] (the center and the right dock; no left or bottom dock), and
-//! the icon rail at the far right edge. The center panel ([`CenterPanel`])
-//! stacks the connection banner, the tab strip and the content area the web
-//! engine will cover.
+//! [`DockArea`] (the center and the right dock; no left or bottom dock) over
+//! the bottom pane, and the icon rail at the far right edge. The center panel
+//! ([`CenterPanel`]) stacks the connection banner, the tab strip and the
+//! content area the web engine will cover.
 //!
 //! The left pane is never hidden. It is expanded (resizable from its trailing
 //! edge) or compact (a fixed
@@ -21,6 +21,19 @@
 //! the dock's one tab group, and only the entry the state holds
 //! ([`ShellState::right_entry`]) answers `visible`, so one pane is drawn and
 //! the group draws no tab bar. [`Shell::show_rail_entry`] switches it.
+//!
+//! A plugin's tools follow the entries on the rail ([`Shell::select_tool`]).
+//! A right-placed tool shows in the same group, in the `Tool` panel, which
+//! answers `visible` in the entries' place while the state's
+//! [`ShellState::right_view`] is that tool. A bottom-placed tool shows in
+//! the bottom pane ([`bottom_pane`](crate::views::bottom_pane)), the shell's
+//! own flex child below the dock area, so it runs under the center and the
+//! right dock between the left pane and the rail: gpui-base draws a dock
+//! area's bottom dock inside the center's column instead. Its open state and
+//! height go in the layout file, as the left pane's do; its tool goes in the
+//! Workspace's `app-state.json`. A row selected in a tool's table shows its
+//! record in the same group too, in the `Record` panel
+//! ([`ShellEvent::ShowRecord`]), while the right view is the record.
 //!
 //! State lives in a separate [`ShellState`] entity, which the panes observe,
 //! so no view holds a handle back to its owner.
@@ -53,7 +66,7 @@ use gpui_kit::{
     div, px, AnyView, App, AppContext as _, Axis, Context, DragMoveEvent, Empty, Entity,
     FocusHandle, Focusable as _, InteractiveElement as _, IntoElement, KeyBinding, Menu, MenuItem,
     MouseButton, ParentElement as _, Pixels, Render, Styled as _, Subscription, Task,
-    TestSupportExt as _, WeakFocusHandle, Window,
+    TestSupportExt as _, WeakEntity, WeakFocusHandle, Window,
 };
 use smithagents_center_host::CenterTabHost;
 use smithagents_theme::tokens::ThemeSet;
@@ -63,26 +76,35 @@ use crate::appearance::AppearanceRuntime;
 use crate::feedback::draft::AttachmentId;
 use crate::feedback::state::{Feedback, FeedbackEvent, FeedbackOptions};
 use crate::layout_store::{
-    fitted_right_width, left_pane_extent, saved_dock, saved_left_pane, saved_window,
-    with_left_pane, with_right_preferred, LayoutStore, LeftPaneLayout, SavedWindow,
-    DEFAULT_RIGHT_DOCK_SIZE, LAYOUT_VERSION, MIN_DOCK_SIZE,
+    bottom_pane_extent, fitted_right_width, left_pane_extent, saved_bottom_pane, saved_dock,
+    saved_left_pane, saved_window, status_bar_height, title_bar_height, with_bottom_pane,
+    with_left_pane, with_right_preferred, BottomPaneLayout, LayoutStore, LeftPaneLayout,
+    SavedWindow, DEFAULT_RIGHT_DOCK_SIZE, LAYOUT_VERSION, MIN_BOTTOM_PANE_HEIGHT, MIN_DOCK_SIZE,
 };
-use crate::link::{AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkConfig};
+use crate::link::{
+    AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkConfig, ToolCommands,
+};
 use crate::model::{Action, ShellModel};
 use crate::settings::AppSettingsStore;
-use crate::shell_state::{Clock, ConnectionInfoSource, LinkFailureSource, ShellEvent, ShellState};
+use crate::shell_state::{
+    Clock, ConnectionInfoSource, LinkFailureSource, RightView, ShellEvent, ShellState,
+};
 use crate::tabs::{PlaceholderHost, DEFAULT_PAGE_ORIGIN};
 use crate::theme_adapter::{region_paint, OsAppearance, Region, SystemAppearanceSource};
+use crate::tools_vm::{placement, rail_tools, Placement};
 use crate::update::{NoUpdater, Updater};
 use crate::view_models::{update_button, LeftPaneMode};
 use crate::views::agents::AgentsPane;
+use crate::views::bottom_pane::{bottom_pane, BottomPane, BottomPaneResize};
 use crate::views::center::{notify_tab_failure, CenterPanel};
 use crate::views::feedback::{Annotator, FeedbackPane, HoldButton, HoldEvent};
 use crate::views::intents::{IntentsPane, Screen as IntentScreen};
 use crate::views::rail::{rail, RailEntry, RAIL_WIDTH};
+use crate::views::record_pane::RecordPanel;
 use crate::views::settings::SettingsPane;
 use crate::views::status_bar::status_bar;
 use crate::views::title_bar::title_bar;
+use crate::views::tool_view::{ToolPanel, ToolView, ToolViewEvent};
 
 gpui_kit::actions!(
     smithagents_shell,
@@ -124,6 +146,12 @@ pub const SETTINGS_PANEL: &str = "Settings";
 pub const FEEDBACK_PANEL: &str = "Feedback";
 /// The Intents pane's persisted panel name. Never change it once shipped.
 pub const INTENTS_PANEL: &str = "Intents";
+/// The persisted name of the right dock's panel of right-placed tools.
+/// Never change it once shipped.
+pub const TOOL_PANEL: &str = "Tool";
+/// The persisted name of the right dock's panel of the selected record's
+/// detail. Never change it once shipped.
+pub const RECORD_PANEL: &str = "Record";
 /// Element id of the left pane's frame.
 pub const LEFT_PANE_ID: &str = "left-pane";
 /// Element id of the left pane's resize handle (expanded only).
@@ -285,6 +313,9 @@ pub struct ShellOptions {
     /// pane's Submit, Settings → Source repositories); `None` sends them
     /// through the link.
     pub feedback_commands: Option<Rc<dyn FeedbackCommands>>,
+    /// Replaces the daemon link for the tools' commands (a page of records,
+    /// a filter's values, an icon file); `None` sends them through the link.
+    pub tool_commands: Option<Rc<dyn ToolCommands>>,
     /// The clock the views read ([`ShellState::now`]); `None` is the local
     /// clock. Headless tests inject a fixed one.
     pub clock: Option<Clock>,
@@ -324,6 +355,19 @@ pub struct Shell {
     workspace_card: Option<AnyView>,
     /// The Intents pane, which [`ShellEvent::OpenIntent`] opens on a detail.
     intents: Entity<IntentsPane>,
+    /// The right dock's Tool panel, and its panel in the dock's group.
+    tool_panel: Entity<ToolPanel>,
+    tool_panel_id: PanelId,
+    /// The right dock's Record panel, and its panel in the dock's group.
+    record_panel: Entity<RecordPanel>,
+    record_panel_id: PanelId,
+    /// The bottom pane's tool views.
+    bottom_pane: Entity<BottomPane>,
+    /// Whether the bottom pane is open, and its height (as saved or
+    /// dragged; drawn fitted to the window).
+    bottom: BottomPaneLayout,
+    /// This shell, for the saves a click asks for.
+    this: WeakEntity<Shell>,
     feedback: Entity<Feedback>,
     /// The rail's Feedback button: a click toggles the pane, a hold
     /// captures.
@@ -352,6 +396,9 @@ pub struct Shell {
     /// the Feedback pane, took it ([`Shell::open_annotator`]): closing the
     /// dock gives it back.
     focus_before_right: Option<WeakFocusHandle>,
+    /// Where the focus was, outside the bottom pane, when the pane took it
+    /// ([`Shell::select_tool`]): closing the pane gives it back.
+    focus_before_bottom: Option<WeakFocusHandle>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -375,6 +422,7 @@ impl Shell {
             link_failure,
             intent_commands,
             feedback_commands,
+            tool_commands,
             clock,
             feedback,
             workspace_name,
@@ -394,6 +442,10 @@ impl Shell {
             .as_ref()
             .and_then(|saved| saved_dock(saved, DockPlacement::Right));
         let left = saved.as_ref().and_then(saved_left_pane).unwrap_or_default();
+        let bottom = saved
+            .as_ref()
+            .and_then(saved_bottom_pane)
+            .unwrap_or_default();
         let preferred_right = saved_right.map_or(DEFAULT_RIGHT_DOCK_SIZE, |right| right.size);
         let right_size = fit_right(left, preferred_right, window);
         if saved.is_some() {
@@ -402,6 +454,7 @@ impl Shell {
                 expanded_width = ?left.expanded_width,
                 right = ?saved_right,
                 ?right_size,
+                ?bottom,
                 "restoring the layout"
             );
         }
@@ -440,6 +493,9 @@ impl Shell {
             if let Some(commands) = feedback_commands {
                 state.set_feedback_commands(commands);
             }
+            if let Some(commands) = tool_commands {
+                state.set_tool_commands(commands);
+            }
             if let Some(clock) = clock {
                 state.set_clock(clock);
             }
@@ -467,6 +523,11 @@ impl Shell {
         let feedback_pane =
             cx.new(|cx| FeedbackPane::new(state.clone(), feedback.clone(), window, cx));
         let hold_button = cx.new(|cx| HoldButton::new(window, cx));
+        let tool_panel = cx.new(|cx| ToolPanel::new(state.clone(), cx));
+        let tool_panel_id = PanelId::from(tool_panel.entity_id());
+        let record_panel = cx.new(|cx| RecordPanel::new(state.clone(), cx));
+        let record_panel_id = PanelId::from(record_panel.entity_id());
+        let bottom_pane = cx.new(|_| BottomPane::new(state.clone()));
         let right_panels = vec![
             (RailEntry::Settings, PanelId::from(settings.entity_id())),
             (
@@ -484,7 +545,9 @@ impl Shell {
             let right = DockLayout::tabs()
                 .panel_view(panel_handle(settings), cx)
                 .panel_view(panel_handle(feedback_pane), cx)
-                .panel_view(panel_handle(intents.clone()), cx);
+                .panel_view(panel_handle(intents.clone()), cx)
+                .panel_view(panel_handle(tool_panel.clone()), cx)
+                .panel_view(panel_handle(record_panel.clone()), cx);
             area.set_center(center, window, cx);
             area.set_dock(DockPlacement::Right, right, window, cx);
             area.set_dock_size(DockPlacement::Right, right_size, window, cx);
@@ -555,6 +618,10 @@ impl Shell {
                     }
                     // The settings view handles its own focus.
                     ShellEvent::FocusSettings(_) => {}
+                    ShellEvent::ShowRecord => {
+                        this.show_record(window, cx);
+                        cx.notify();
+                    }
                 }
             }),
             cx.subscribe_in(&hold_button, window, |this, _, event: &HoldEvent, window, cx| {
@@ -594,6 +661,14 @@ impl Shell {
                     }
                 }
             }),
+            // A bottom tool's Close.
+            cx.subscribe_in(
+                &bottom_pane,
+                window,
+                |this, _, event: &ToolViewEvent, window, cx| match event {
+                    ToolViewEvent::Close => this.close_bottom_pane(window, cx),
+                },
+            ),
             // Toggles made by the dock skin itself; the shell's own entry
             // points log theirs.
             cx.subscribe(&dock, |_, _, event: &DockToggleEvent, _| {
@@ -648,6 +723,13 @@ impl Shell {
             left_pane,
             workspace_card: None,
             intents,
+            tool_panel,
+            tool_panel_id,
+            record_panel,
+            record_panel_id,
+            bottom_pane,
+            bottom,
+            this: cx.weak_entity(),
             feedback,
             hold_button,
             annotator: None,
@@ -660,6 +742,7 @@ impl Shell {
             pending_save: None,
             focus,
             focus_before_right: None,
+            focus_before_bottom: None,
             _subscriptions: subscriptions,
         }
     }
@@ -761,9 +844,12 @@ impl Shell {
     }
 
     /// The rail entry whose view is on screen: the state's right entry while
-    /// the right dock is open, else `None`.
+    /// the right dock is open and shows it, else `None` (the dock is closed,
+    /// or shows a right tool).
     pub fn rail_active(&self, cx: &App) -> Option<RailEntry> {
-        let entry = self.state.read(cx).right_entry();
+        let RightView::Entry(entry) = self.state.read(cx).right_view() else {
+            return None;
+        };
         self.dock
             .read(cx)
             .is_dock_open(entry.placement())
@@ -788,11 +874,14 @@ impl Shell {
         }
     }
 
-    /// Whether the focus is inside one of the right panes.
+    /// Whether the focus is inside one of the right panes, the Tool and the
+    /// Record panel among them.
     fn right_pane_has_focus(&self, window: &Window, cx: &App) -> bool {
         let dock = self.dock.read(cx);
-        self.right_panels.iter().any(|(_, panel)| {
-            dock.panel(*panel)
+        let panels = self.right_panels.iter().map(|(_, panel)| *panel);
+        let others = [self.tool_panel_id, self.record_panel_id];
+        panels.chain(others).any(|panel| {
+            dock.panel(panel)
                 .is_some_and(|pane| pane.focus_handle(cx).contains_focused(window, cx))
         })
     }
@@ -829,8 +918,9 @@ impl Shell {
             self.focus_before_right = window.focused(cx).map(|focus| focus.downgrade());
         }
         let placement = entry.placement();
-        self.state
-            .update(cx, |state, cx| state.set_right_entry(entry, cx));
+        self.state.update(cx, |state, cx| {
+            state.set_right_view(RightView::Entry(entry), cx)
+        });
         self.dock.update(cx, |area, cx| {
             // The panel's `visible` follows the state; selecting it also
             // redraws the group, which the state change alone does not.
@@ -847,6 +937,227 @@ impl Shell {
             .map(|pane| pane.focus_handle(cx));
         if let Some(focus) = focus {
             focus.focus(window, cx);
+        }
+    }
+
+    /// The rail's click on a plugin tool. A tool the model does not list
+    /// (its plugin went away since the rail was drawn) does nothing. A bottom
+    /// tool shown in the bottom pane already closes the pane; another becomes
+    /// the bottom tool, the pane opens on it and its view takes the focus. A
+    /// right tool shown in the right dock already closes the dock; another
+    /// is shown there as [`Shell::show_rail_entry`] shows an entry. Closing
+    /// either with the focus inside gives the focus back to where it was
+    /// before, or to the shell.
+    pub fn select_tool(&mut self, id: &str, window: &mut Window, cx: &mut App) {
+        let Some(tool) = self.state.read(cx).model().plugins().tool(id) else {
+            tracing::debug!(tool = %id, "the tool is not listed; nothing to show");
+            return;
+        };
+        match placement(tool) {
+            Placement::Bottom => {
+                let shown =
+                    self.bottom_pane_shown(cx) && self.state.read(cx).bottom_tool() == Some(id);
+                if shown {
+                    self.close_bottom_pane(window, cx);
+                } else {
+                    self.show_bottom_tool(id, window, cx);
+                }
+            }
+            Placement::Right => {
+                let shown = self.state.read(cx).right_view() == RightView::Tool(id.to_owned())
+                    && self.dock.read(cx).is_dock_open(DockPlacement::Right);
+                if shown {
+                    let had_focus = self.right_pane_has_focus(window, cx);
+                    self.dock.update(cx, |area, cx| {
+                        area.toggle_dock(DockPlacement::Right, window, cx)
+                    });
+                    if had_focus {
+                        self.restore_focus_after_right_pane(window, cx);
+                    }
+                } else {
+                    self.show_right_tool(id, window, cx);
+                }
+            }
+        }
+    }
+
+    /// Whether the bottom pane is drawn: open, and its tool listed as a
+    /// bottom tool.
+    pub fn bottom_pane_shown(&self, cx: &App) -> bool {
+        self.bottom.open && self.shown_bottom_tool(cx).is_some()
+    }
+
+    /// The bottom pane's tool while the model lists it as a bottom tool.
+    fn shown_bottom_tool(&self, cx: &App) -> Option<String> {
+        let state = self.state.read(cx);
+        let id = state.bottom_tool()?;
+        let tool = state.model().plugins().tool(id)?;
+        (placement(tool) == Placement::Bottom).then(|| id.to_owned())
+    }
+
+    /// Whether the bottom pane is open, and its height.
+    pub fn bottom_layout(&self) -> BottomPaneLayout {
+        self.bottom
+    }
+
+    /// The tools whose pane is on screen: the bottom pane's, then the right
+    /// dock's.
+    pub fn shown_tools(&self, cx: &App) -> Vec<String> {
+        let mut shown = Vec::new();
+        if self.bottom.open {
+            shown.extend(self.shown_bottom_tool(cx));
+        }
+        if let RightView::Tool(id) = self.state.read(cx).right_view() {
+            if self.dock.read(cx).is_dock_open(DockPlacement::Right) {
+                shown.push(id);
+            }
+        }
+        shown
+    }
+
+    /// The view the bottom pane or the right dock keeps for the tool `id`
+    /// (its full id), while one is alive; for tests, as
+    /// [`ToolView::table`] is.
+    pub fn tool_view(&self, id: &str, cx: &App) -> Option<Entity<ToolView>> {
+        self.bottom_pane
+            .read(cx)
+            .existing(id)
+            .or_else(|| self.tool_panel.read(cx).existing(id))
+    }
+
+    /// Opens the bottom pane on tool `id` and focuses its view, remembering
+    /// where the focus was when that is outside the pane.
+    fn show_bottom_tool(&mut self, id: &str, window: &mut Window, cx: &mut App) {
+        if !self.bottom_pane.read(cx).contains_focus(window, cx) {
+            self.focus_before_bottom = window.focused(cx).map(|focus| focus.downgrade());
+        }
+        self.state
+            .update(cx, |state, cx| state.set_bottom_tool(id.to_owned(), cx));
+        if !self.bottom.open {
+            self.bottom.open = true;
+            self.request_layout_save(cx);
+        }
+        let view = self
+            .bottom_pane
+            .update(cx, |pane, cx| pane.view(id, window, cx));
+        view.read(cx).focus_handle(cx).focus(window, cx);
+        self.notify(cx);
+    }
+
+    /// Closes the bottom pane (its tool is kept). A pane that held the focus
+    /// gives it back to where it was before it took it, or to the shell when
+    /// that is no longer drawn.
+    fn close_bottom_pane(&mut self, window: &mut Window, cx: &mut App) {
+        if !self.bottom.open {
+            return;
+        }
+        let had_focus = self.bottom_pane.read(cx).contains_focus(window, cx);
+        self.bottom.open = false;
+        self.request_layout_save(cx);
+        if had_focus {
+            let before = self
+                .focus_before_bottom
+                .take()
+                .and_then(|weak| weak.upgrade())
+                .filter(|focus| focus.is_rendered(window));
+            tracing::debug!(
+                restored = before.is_some(),
+                "the bottom pane closed with the focus"
+            );
+            before
+                .unwrap_or_else(|| self.focus.clone())
+                .focus(window, cx);
+        }
+        self.notify(cx);
+    }
+
+    /// Shows the right tool `id` in the right dock's Tool panel, as
+    /// [`Shell::show_rail_entry`] shows an entry's pane.
+    fn show_right_tool(&mut self, id: &str, window: &mut Window, cx: &mut App) {
+        if !self.right_pane_has_focus(window, cx) {
+            self.focus_before_right = window.focused(cx).map(|focus| focus.downgrade());
+        }
+        self.state.update(cx, |state, cx| {
+            state.set_right_view(RightView::Tool(id.to_owned()), cx)
+        });
+        self.tool_panel
+            .update(cx, |panel, cx| panel.view(id, window, cx));
+        let panel = self.tool_panel_id;
+        self.dock.update(cx, |area, cx| {
+            area.select_panel(panel, window, cx);
+            if !area.is_dock_open(DockPlacement::Right) {
+                area.toggle_dock(DockPlacement::Right, window, cx);
+            }
+        });
+        self.refit_right_dock(window, cx);
+        self.tool_panel.read(cx).focus_handle(cx).focus(window, cx);
+    }
+
+    /// Shows the selected record's detail in the right dock's Record panel
+    /// ([`ShellEvent::ShowRecord`]): makes it the right view, displays its
+    /// panel, opens the dock if it is closed and fits it. The focus stays
+    /// where it is, in the table whose row was selected, so its arrow keys
+    /// go on moving the selection; only a table in the right dock, which the
+    /// detail now covers, gives it to the Record panel.
+    fn show_record(&mut self, window: &mut Window, cx: &mut App) {
+        let had_focus = self.right_pane_has_focus(window, cx);
+        self.state
+            .update(cx, |state, cx| state.set_right_view(RightView::Record, cx));
+        let panel = self.record_panel_id;
+        self.dock.update(cx, |area, cx| {
+            area.select_panel(panel, window, cx);
+            if !area.is_dock_open(DockPlacement::Right) {
+                area.toggle_dock(DockPlacement::Right, window, cx);
+            }
+        });
+        self.refit_right_dock(window, cx);
+        if had_focus {
+            self.record_panel
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+        }
+    }
+
+    /// Redraws this shell, from a call that has only the app (and may run
+    /// inside this shell's own update).
+    fn notify(&self, cx: &mut App) {
+        cx.notify(self.this.entity_id());
+    }
+
+    /// Asks for [`Shell::schedule_layout_save`] from a call that has only
+    /// the app: after the current update, which holds this shell.
+    fn request_layout_save(&self, cx: &mut App) {
+        let this = self.this.clone();
+        cx.defer(move |cx| {
+            let _ = this.update(cx, |this, cx| this.schedule_layout_save(cx));
+        });
+    }
+
+    /// Follows a drag of the bottom pane's top edge. `event.bounds` is the
+    /// column of the dock area and the pane, whose bottom is the pane's. A
+    /// move without the left button held ends the drag, as the left pane's
+    /// does.
+    fn on_bottom_pane_drag(
+        &mut self,
+        event: &DragMoveEvent<BottomPaneResize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.event.pressed_button != Some(MouseButton::Left) {
+            tracing::debug!("bottom pane resize ended without a mouse-up");
+            cx.stop_active_drag(window);
+            return;
+        }
+        let wanted = event.bounds.bottom() - event.event.position.y;
+        // The same fit as drawing: the dock area keeps its minimum.
+        let height =
+            bottom_pane_extent(wanted, event.bounds.size.height).max(MIN_BOTTOM_PANE_HEIGHT);
+        if height != self.bottom.height {
+            tracing::trace!(?height, "bottom pane height");
+            self.bottom.height = height;
+            self.schedule_layout_save(cx);
+            cx.notify();
         }
     }
 
@@ -1032,9 +1343,12 @@ impl Shell {
         let Some(store) = &self.layout else {
             return;
         };
-        let state = with_left_pane(
-            with_right_preferred(self.dock.read(cx).dump(cx), self.preferred_right),
-            self.state.read(cx).left_pane_layout(),
+        let state = with_bottom_pane(
+            with_left_pane(
+                with_right_preferred(self.dock.read(cx).dump(cx), self.preferred_right),
+                self.state.read(cx).left_pane_layout(),
+            ),
+            self.bottom,
         );
         if self.last_saved_layout.as_ref() != Some(&state) {
             match store.save(&state) {
@@ -1103,6 +1417,11 @@ impl Render for Shell {
             tracing::debug!(source = "rail", ?entry, "rail select");
             let _ = shell.update(cx, |this, cx| this.select_rail_entry(entry, window, cx));
         };
+        let shell = cx.entity().downgrade();
+        let on_tool = move |id: &str, window: &mut Window, cx: &mut App| {
+            tracing::debug!(source = "rail", tool = %id, "rail select");
+            let _ = shell.update(cx, |this, cx| this.select_tool(id, window, cx));
+        };
         let state = self.state.downgrade();
         let on_update = move |_: &mut Window, cx: &mut App| {
             tracing::debug!(source = "title bar", "update chip");
@@ -1114,6 +1433,26 @@ impl Render for Shell {
         let left_width = self.fitted_left_width(self.state.read(cx).left_pane_layout(), window, cx);
         let native = self.state.read(cx).shared_native_theme();
         let rail_active = self.rail_active(cx);
+        let tools = rail_tools(
+            self.state.read(cx).model(),
+            self.state.read(cx).tool_icons(),
+            &self.shown_tools(cx),
+        );
+        // The bottom pane's view while it is drawn, at its height fitted to
+        // the main row (the window less the title and status bars).
+        let bottom = self
+            .bottom
+            .open
+            .then(|| self.shown_bottom_tool(cx))
+            .flatten()
+            .map(|id| {
+                self.bottom_pane
+                    .update(cx, |pane, cx| pane.view(&id, window, cx))
+            });
+        let rem = window.rem_size();
+        let main_row =
+            window.viewport_size().height - title_bar_height(rem) - status_bar_height(rem);
+        let bottom_height = bottom_pane_extent(self.bottom.height, main_row);
         // The Feedback button is its own view: it draws as the rail does.
         let (_, rail_foreground) = region_paint(native.as_deref(), Region::Rail, cx);
         self.hold_button.update(cx, |button, cx| {
@@ -1165,11 +1504,23 @@ impl Render for Shell {
             .min_h_0()
             .w_full()
             .child(left_pane)
-            .child(div().flex_1().min_w_0().h_full().child(self.dock.clone()))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .on_drag_move(cx.listener(Self::on_bottom_pane_drag))
+                    .child(div().flex_1().min_h_0().w_full().child(self.dock.clone()))
+                    .when_some(bottom, |this, view| {
+                        this.child(bottom_pane(view, bottom_height, theme.border))
+                    }),
+            )
             .child(rail(
                 rail_active,
                 on_select,
                 self.hold_button.clone().into_any_element(),
+                tools,
+                on_tool,
                 native.as_deref(),
                 cx,
             ));

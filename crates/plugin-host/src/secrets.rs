@@ -10,10 +10,10 @@ use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use smithagents_plugin_protocol::PluginId;
+use smithagents_plugin_protocol::{CommandDecl, PluginId};
 use tokio::io::AsyncReadExt;
 
-use crate::commands::{run_error, CommandRunError};
+use crate::commands::{run_error, CommandRunError, ProviderAnswer};
 
 /// How long a command that prints a secret, or its own version, may run.
 pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
@@ -82,6 +82,30 @@ pub trait SecretSource: Send + Sync {
         }
     }
 
+    /// The variables `decl` (a command of `plugin`) names in its `env`, each
+    /// with its secret, in the map's order (by variable name); or, for the
+    /// first that does not resolve, its key (the manifest's own `[[secrets]]`
+    /// key, as `env` names it) and [`Self::resolve`]'s sentence, apart: a
+    /// caller can then say which secret failed without repeating the
+    /// sentence, which may name what the secret points at. Each is resolved
+    /// through [`Self::resolve`], one after the other, and none after the
+    /// first that does not resolve: a provider behind a later one is not run
+    /// for nothing. A command without `env` asks for nothing.
+    async fn command_env(
+        &self,
+        plugin: &PluginId,
+        decl: &CommandDecl,
+    ) -> Result<Vec<(String, Secret)>, (String, Unresolved)> {
+        let mut vars = Vec::with_capacity(decl.env.len());
+        for (name, key) in &decl.env {
+            match self.resolve(plugin, key).await {
+                Ok(secret) => vars.push((name.clone(), secret)),
+                Err(unresolved) => return Err((key.clone(), unresolved)),
+            }
+        }
+        Ok(vars)
+    }
+
     /// Drops the values this source remembers for `plugin`, so the next
     /// `get` resolves them again (after a fresh sign-in, say). Sources that
     /// remember nothing do nothing.
@@ -116,7 +140,7 @@ pub async fn secret_from_argv(argv: &[String]) -> Result<Option<Secret>, Command
     };
     let mut cmd = tokio::process::Command::new(program);
     cmd.args(args);
-    match run_command(cmd, &[], COMMAND_TIMEOUT, Stdout::FirstLine).await {
+    match run_command(cmd, &[], &[], COMMAND_TIMEOUT, FirstLine).await {
         Ok(line) => Ok(line.map(Secret)),
         Err(e) => Err(run_error(e, None)),
     }
@@ -125,14 +149,69 @@ pub async fn secret_from_argv(argv: &[String]) -> Result<Option<Secret>, Command
 /// The most of a command's output the host reads.
 const MAX_OUTPUT_BYTES: u64 = 64 * 1024;
 
-/// What [`run_command`] does with the command's standard output.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Stdout {
-    /// Returns the first line, trimmed; `None` when it is empty. More than
-    /// 64 KiB of output is an error.
-    FirstLine,
-    /// Never reads it.
-    Discard,
+/// What [`run_command`] does with the command's standard output, and the
+/// answer it makes of it. More than 64 KiB of output is
+/// [`RunError::TooMuchOutput`] in every mode that reads it.
+pub(crate) trait Stdout {
+    type Answer;
+    /// Whether the output is read; when it is not, it goes to `/dev/null`.
+    const READ: bool;
+    /// The answer from what the command printed (at most 64 KiB; nothing
+    /// when the output is not read).
+    fn answer(printed: Vec<u8>) -> Self::Answer;
+}
+
+/// The first line, trimmed; `None` when it is empty. Bytes that are not
+/// UTF-8 are replaced.
+pub(crate) struct FirstLine;
+
+impl Stdout for FirstLine {
+    type Answer = Option<String>;
+    const READ: bool = true;
+
+    fn answer(printed: Vec<u8>) -> Option<String> {
+        let text = String::from_utf8_lossy(&printed);
+        let first = text.lines().next().unwrap_or("").trim();
+        (!first.is_empty()).then(|| first.to_string())
+    }
+}
+
+/// A secrets provider's answer: the output whole, judged by lines (see
+/// [`ProviderAnswer`]). The value goes into a [`Secret`] and nowhere else;
+/// what it is made from is dropped with this call.
+pub(crate) struct OneLine;
+
+impl Stdout for OneLine {
+    type Answer = ProviderAnswer;
+    const READ: bool = true;
+
+    fn answer(printed: Vec<u8>) -> ProviderAnswer {
+        let Ok(text) = String::from_utf8(printed) else {
+            return ProviderAnswer::NotText;
+        };
+        if text.contains('\0') {
+            return ProviderAnswer::NotText;
+        }
+        let mut lines = text
+            .split('\n')
+            .map(|line| line.trim_matches(|c: char| c.is_ascii_whitespace()))
+            .filter(|line| !line.is_empty());
+        match (lines.next(), lines.next()) {
+            (None, _) => ProviderAnswer::Nothing,
+            (Some(value), None) => ProviderAnswer::Value(Secret::new(value)),
+            (Some(_), Some(_)) => ProviderAnswer::MoreThanOneLine,
+        }
+    }
+}
+
+/// Never reads it.
+pub(crate) struct Discard;
+
+impl Stdout for Discard {
+    type Answer = ();
+    const READ: bool = false;
+
+    fn answer(_: Vec<u8>) {}
 }
 
 /// Why a command the host ran did not succeed. Never carries its output.
@@ -150,35 +229,49 @@ pub(crate) enum RunError {
 }
 
 /// The one way the host runs a program: `cmd` as given (a program and its
-/// arguments, never through a shell), stdin closed, stderr discarded, and
-/// with the environment [`set_command_env`] builds: one snapshot of the
-/// daemon's, then `own`, without any `SMITHAGENTS_*` variable (plugin secrets
-/// among them). It runs in a process group of its own; when `timeout` passes
-/// on tokio's clock, or its output is too long, the whole group is killed, so
-/// nothing it started is left behind.
+/// arguments, never through a shell), stdin `/dev/null`, stderr discarded
+/// (never read), stdout read as `stdout` says, and with the environment
+/// [`set_command_env`] builds: one snapshot of the daemon's, then `declared`,
+/// then `own`, without any `SMITHAGENTS_*` variable (plugin secrets among
+/// them). It runs in a process group of its own; when `timeout` passes on
+/// tokio's clock, or its output passes 64 KiB, the whole group is killed, so
+/// nothing it started is left behind. At most 64 KiB and one byte of output
+/// are read: a command that prints more is stopped there, whatever its
+/// `timeout`, and what was read is dropped.
+///
+/// It stays in the daemon's session, so it keeps the daemon's controlling
+/// terminal when the daemon has one (leaving the session needs `setsid` in
+/// the child, which only `unsafe` code or an unstable `std` call can ask for).
+/// A daemon the app starts has none: a program that opens `/dev/tty` to
+/// prompt fails at once. Under a terminal, its group is not the terminal's
+/// foreground group, so reading from it stops the program until `timeout`
+/// kills its group.
 ///
 /// The command then holds the program's whole environment, values included,
-/// so a command built here must never be formatted (`{:?}`) or logged. What a
-/// caller set on `cmd`'s environment itself (`env`, `env_remove`,
-/// `env_clear`) is not honoured: a variable the program needs is given in
-/// `own`.
-pub(crate) async fn run_command(
+/// so a command built here must never be formatted (`{:?}`) or logged; it is
+/// dropped once the program is started. What a caller set on `cmd`'s
+/// environment itself (`env`, `env_remove`, `env_clear`) is not honoured: a
+/// variable the program needs is given in `declared` or `own`.
+pub(crate) async fn run_command<S: Stdout>(
     mut cmd: tokio::process::Command,
+    declared: &[(String, Secret)],
     own: &[(&str, &str)],
     timeout: Duration,
-    stdout: Stdout,
-) -> Result<Option<String>, RunError> {
-    set_command_env(&mut cmd, own);
+    _stdout: S,
+) -> Result<S::Answer, RunError> {
+    set_command_env(&mut cmd, declared, own);
     cmd.stdin(Stdio::null())
-        .stdout(match stdout {
-            Stdout::FirstLine => Stdio::piped(),
-            Stdout::Discard => Stdio::null(),
+        .stdout(if S::READ {
+            Stdio::piped()
+        } else {
+            Stdio::null()
         })
         .stderr(Stdio::null())
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
     let mut child = cmd.spawn().map_err(RunError::Spawn)?;
+    drop(cmd);
     // The group's id: the child's pid, which stays reserved until the child
     // is reaped, and nothing below reaps it before the group is killed.
     let group = child.id();
@@ -210,27 +303,45 @@ pub(crate) async fn run_command(
     if !status.success() {
         return Err(RunError::Status(status));
     }
-    Ok(match stdout {
-        Stdout::FirstLine => {
-            let text = String::from_utf8_lossy(&out);
-            let first = text.lines().next().unwrap_or("").trim();
-            (!first.is_empty()).then(|| first.to_string())
-        }
-        Stdout::Discard => None,
-    })
+    Ok(S::answer(out))
 }
 
-/// Clears `cmd`'s environment, then sets every variable of one snapshot of the
-/// daemon's environment (`std::env::vars_os()`, read once) whose name does not
-/// start with `SMITHAGENTS_`, then each of `own` (what the daemon's code sets for
-/// this command, which wins; a `SMITHAGENTS_*` name in it is left out).
+/// Clears `cmd`'s environment, then sets, in this order, each layer over the
+/// one before:
+///
+/// 1. every variable of one snapshot of the daemon's environment
+///    (`std::env::vars_os()`, read once);
+/// 2. `declared`, the variables a manifest's `env` names, set to their
+///    secrets' values: one of the same name as the daemon's replaces it. A
+///    name that is reserved ([`CommandDecl::is_reserved_env_name`]: the
+///    daemon's own, the loaders', `PATH`, `HOME`) or that breaks the rule
+///    ([`CommandDecl::is_valid_env_name`]) is left out: the manifest refuses
+///    one in `env`, but the layer is built the same whatever its caller;
+/// 3. `own`, what the daemon's code sets for this run, which wins over both:
+///    a manifest cannot override a variable the daemon fixes. It may set a
+///    reserved name (`HOME`, say), which only the daemon's code chooses.
+///
+/// Last, every name that starts with `SMITHAGENTS_` is left out, whichever
+/// layer set it.
 ///
 /// The child is spawned with exactly that: nothing it would otherwise
 /// inherit, so a variable the daemon sets after the snapshot, a plugin secret
 /// say, cannot reach it. What was set on `cmd`'s environment before is
 /// dropped with the rest.
-pub(crate) fn set_command_env(cmd: &mut tokio::process::Command, own: &[(&str, &str)]) {
+pub(crate) fn set_command_env(
+    cmd: &mut tokio::process::Command,
+    declared: &[(String, Secret)],
+    own: &[(&str, &str)],
+) {
     let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+    env.extend(
+        declared
+            .iter()
+            .filter(|(name, _)| {
+                CommandDecl::is_valid_env_name(name) && !CommandDecl::is_reserved_env_name(name)
+            })
+            .map(|(name, secret)| (OsString::from(name), OsString::from(secret.expose()))),
+    );
     env.extend(
         own.iter()
             .map(|&(name, value)| (OsString::from(name), OsString::from(value))),
@@ -274,6 +385,7 @@ mod tests {
         cmd.env("SET_ON_THE_COMMAND_K5", "dropped");
         set_command_env(
             &mut cmd,
+            &[],
             &[
                 ("GIVEN_TO_THE_COMMAND_K5", "given"),
                 ("SMITHAGENTS_GIVEN_K5", "given-5ecret"),
@@ -311,5 +423,67 @@ mod tests {
         // What `own` gives wins over the snapshot.
         let homes: Vec<&str> = text.lines().filter(|l| l.starts_with("HOME=")).collect();
         assert_eq!(homes, ["HOME=/k5-given-home"]);
+    }
+
+    // The manifest refuses a reserved name or one that is no variable's name
+    // in a command's `env`; the declared layer drops one too, whoever built
+    // it. `own`, the daemon's own code, still sets what it needs (HOME).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_declared_layer_sets_no_reserved_name_and_no_name_that_breaks_the_rule() {
+        let declared: Vec<(String, Secret)> = [
+            ("K6_DECLARED_OK", "kept"),
+            ("PATH", "/k6-declared-path"),
+            ("HOME", "/k6-declared-home"),
+            ("LD_K6_DECLARED", "dropped"),
+            ("DYLD_K6_DECLARED", "dropped"),
+            ("SMITHAGENTS_K6_DECLARED", "dropped"),
+            ("1K6_DECLARED", "dropped"),
+            ("K6-DECLARED", "dropped"),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.to_string(), Secret::new(value)))
+        .collect();
+        let mut cmd = tokio::process::Command::new("/usr/bin/env");
+        set_command_env(&mut cmd, &declared, &[("HOME", "/k6-own-home")]);
+        let out = cmd.output().await.unwrap();
+        // The status and names only: the output is the test process's
+        // environment, values included.
+        assert!(out.status.success(), "{:?}", out.status);
+        let text = String::from_utf8(out.stdout).unwrap();
+        let names: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+            .collect();
+        assert!(
+            text.lines().any(|l| l == "K6_DECLARED_OK=kept"),
+            "{names:?}"
+        );
+        for dropped in [
+            "LD_K6_DECLARED",
+            "DYLD_K6_DECLARED",
+            "SMITHAGENTS_K6_DECLARED",
+            "1K6_DECLARED",
+            "K6-DECLARED",
+        ] {
+            assert!(!names.contains(&dropped), "{dropped} reached the command");
+        }
+        assert!(
+            !text.lines().any(|l| l == "PATH=/k6-declared-path"),
+            "a declared PATH reached the command"
+        );
+        let homes: Vec<&str> = text.lines().filter(|l| l.starts_with("HOME=")).collect();
+        assert_eq!(homes, ["HOME=/k6-own-home"]);
+
+        // Without `own`'s, the daemon's HOME is kept, not the declared one.
+        let mut cmd = tokio::process::Command::new("/usr/bin/env");
+        set_command_env(&mut cmd, &declared, &[]);
+        let out = cmd.output().await.unwrap();
+        assert!(out.status.success(), "{:?}", out.status);
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            !text.lines().any(|l| l == "HOME=/k6-declared-home"),
+            "a declared HOME reached the command"
+        );
     }
 }

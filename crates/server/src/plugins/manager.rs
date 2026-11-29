@@ -13,7 +13,9 @@
 //! Secrets come from the [`SecretSource`] the manager is started with, as it
 //! is: the daemon gives it the secrets service ([`crate::secrets`]), made
 //! from the same plugins and with the same [`CommandFinder`], which runs a
-//! built-in plugin's `from_command`.
+//! built-in plugin's `from_command`. The secrets a command's `env` names come
+//! from it too, before the command runs. The service is lent a weak
+//! [`PluginsView`] of the manager, never the manager itself.
 //!
 //! Scheduling uses tokio's clock; the times it stores come from a wall clock,
 //! which tests replace. A call into a plugin is never cancelled: a native
@@ -26,11 +28,13 @@ mod run;
 mod schedule;
 mod status;
 
+pub(crate) use commands::missing_command;
 pub(crate) use status::{clean_message, clean_text};
 
 use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -41,11 +45,11 @@ use smithagents_core::plugin::{
 };
 use smithagents_plugin_host::{
     CommandFinder, CommandRun, CommandRunError, CommandState, HostServices, HttpPolicy,
-    InstallError, PluginRuntime, SecretSource, ServicesError,
+    InstallError, PluginRuntime, Secret, SecretSource, ServicesError, Unresolved,
 };
 use smithagents_plugin_protocol::{
-    FieldType, Filter, FilterError, IconDecl, Manifest, ResourceDecl, SortDecl, SortDir, ToolDecl,
-    BUILT_IN_FIELDS, FILTER_GRAMMAR,
+    CommandDecl, FieldType, Filter, FilterError, IconDecl, Manifest, ResourceDecl, SortDecl,
+    SortDir, ToolDecl, BUILT_IN_FIELDS, FILTER_GRAMMAR,
 };
 use tokio::sync::{watch, Notify, Semaphore};
 use tokio::task::JoinHandle;
@@ -108,7 +112,10 @@ pub struct LoadedPlugin {
     pub notes: Vec<String>,
 }
 
-#[derive(Debug, thiserror::Error)]
+/// Why the manager did not do what it was asked. Every variant's text and
+/// `Debug` may be logged: none carries a secret's value, what a command
+/// printed, or the secrets service's sentence (see [`Self::CommandSecret`]).
+#[derive(thiserror::Error)]
 pub enum ManagerError {
     #[error("no such plugin")]
     UnknownPlugin,
@@ -143,6 +150,15 @@ pub enum ManagerError {
     /// [`PluginManager::run_command`]. Carries nothing the command printed.
     #[error(transparent)]
     Command(CommandRunError),
+    /// A secret the command's `env` names does not resolve; the command did
+    /// not run. `key` is the manifest's own `[[secrets]]` key. `sentence` is
+    /// the secrets service's, the one the owner's app is shown: it can name
+    /// what an entry of `secrets.toml` points at (a variable, a provider), so
+    /// only the answer to the holder of the daemon's token carries it (`KEY:
+    /// SENTENCE`). The error's text and its `Debug` name the key only, so it
+    /// is safe to log as it is.
+    #[error("the command's secret {key} did not resolve")]
+    CommandSecret { key: String, sentence: String },
     /// A listing's sort is not `title`, `updated_at` or a sortable field of
     /// the resource, or its way is neither `asc` nor `desc`.
     #[error("cannot sort by {0}")]
@@ -153,6 +169,36 @@ pub enum ManagerError {
     InvalidFilter(FilterError),
     #[error(transparent)]
     Store(#[from] StoreError),
+}
+
+/// As derived, except `CommandSecret { key: "token", .. }`: its sentence is
+/// never shown.
+impl fmt::Debug for ManagerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ManagerError::UnknownPlugin => f.write_str("UnknownPlugin"),
+            ManagerError::UnknownResource => f.write_str("UnknownResource"),
+            ManagerError::Disabled => f.write_str("Disabled"),
+            ManagerError::Busy => f.write_str("Busy"),
+            ManagerError::InvalidSettings(message) => {
+                f.debug_tuple("InvalidSettings").field(message).finish()
+            }
+            ManagerError::NotAllowed => f.write_str("NotAllowed"),
+            ManagerError::UnknownCommand => f.write_str("UnknownCommand"),
+            ManagerError::UnknownTool => f.write_str("UnknownTool"),
+            ManagerError::NoIconFile => f.write_str("NoIconFile"),
+            ManagerError::InstallInProgress => f.write_str("InstallInProgress"),
+            ManagerError::Install(e) => f.debug_tuple("Install").field(e).finish(),
+            ManagerError::Command(e) => f.debug_tuple("Command").field(e).finish(),
+            ManagerError::CommandSecret { key, sentence: _ } => f
+                .debug_struct("CommandSecret")
+                .field("key", key)
+                .finish_non_exhaustive(),
+            ManagerError::InvalidSort(by) => f.debug_tuple("InvalidSort").field(by).finish(),
+            ManagerError::InvalidFilter(e) => f.debug_tuple("InvalidFilter").field(e).finish(),
+            ManagerError::Store(e) => f.debug_tuple("Store").field(e).finish(),
+        }
+    }
 }
 
 /// What a caller asks of a listing, as text from a request.
@@ -181,6 +227,56 @@ pub type WallClock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
 #[derive(Clone)]
 pub struct PluginManager {
     inner: Arc<Inner>,
+}
+
+/// What the secrets service may ask of the manager without keeping it alive
+/// ([`PluginManager::view`]). The manager holds the service as its secret
+/// source, so the service holds the manager only weakly: there is no loop,
+/// and once every [`PluginManager`] is dropped the view answers `false` to
+/// everything. A call holds the manager only while it runs.
+///
+/// Neither call asks the secrets service anything, and neither holds a lock
+/// of the manager's across a call into the service: the service may ask the
+/// view from inside its own work (a check, a provider's resolution).
+#[derive(Clone)]
+pub struct PluginsView(Weak<Inner>);
+
+impl PluginsView {
+    /// Whether the plugin `id`'s commands may run now, by
+    /// [`PluginManager::run_command`]'s rule: built in, loaded and allowed to
+    /// run, enabled, not stopped, and the manager not shut down. Needing
+    /// setup, settings or a secret does not count. False for an unknown id
+    /// and when the manager is gone.
+    pub fn commands_usable(&self, id: &str) -> bool {
+        let Some(inner) = self.0.upgrade() else {
+            return false;
+        };
+        inner.plugins.get(id).is_some_and(|plugin| {
+            commands::builtin(plugin).is_ok() && inner.commands_usable(plugin).is_ok()
+        })
+    }
+
+    /// Renews `id` as enabling does when it is held in `needs_auth` because a
+    /// secret it declares did not resolve (loaded, allowed to run, enabled,
+    /// not stopped, its settings valid, and the manager not shutting down):
+    /// its problem and failures forgotten, its last command check dropped and
+    /// every resource due now; its sync rows saved, the scheduler woken and
+    /// its status published. Whether it did. A plugin in any other state is
+    /// left as it is, one whose own service refused its credentials among
+    /// them, and so is everything when the manager is gone. Its secrets are
+    /// not forgotten: the service renews after it resolved them.
+    ///
+    /// Two renewals at once renew once: the second finds the plugin no longer
+    /// held and answers `false`.
+    pub async fn renew_held(&self, id: &str) -> bool {
+        let Some(inner) = self.0.upgrade() else {
+            return false;
+        };
+        match inner.plugins.get(id) {
+            Some(plugin) => inner.renew_held(plugin).await,
+            None => false,
+        }
+    }
 }
 
 struct Inner {
@@ -787,24 +883,97 @@ impl PluginManager {
     /// Runs the command `command` that the built-in plugin `id` declares, for
     /// the daemon's own code: `<command> <args>` in `run.cwd`, found and run as
     /// every command is (no shell, no `SMITHAGENTS_*` variable, a timeout, at
-    /// most 64 KiB of output). The answer is the first line it printed. The
-    /// same refusals as [`Self::command_state`]: disabling the plugin is the
-    /// user's off switch for its commands. A run that fails is
-    /// `ManagerError::Command`, which carries nothing the command printed.
+    /// most 64 KiB of output), with the secrets its declaration's `env` names
+    /// as variables, all resolved before it starts. The answer is the first
+    /// line it printed, given to the caller only: the manager neither logs nor
+    /// keeps it. The same refusals as [`Self::command_state`]: disabling the
+    /// plugin is the user's off switch for its commands. A secret that does
+    /// not resolve is `ManagerError::CommandSecret`, and nothing is started. A
+    /// run that fails is `ManagerError::Command`, which carries nothing the
+    /// command printed.
     pub async fn run_command(
         &self,
         id: &str,
         command: &str,
         run: CommandRun<'_>,
     ) -> Result<Option<String>, ManagerError> {
+        let (decl, secrets) = self.command_secrets(id, command).await?;
+        self.inner
+            .commands
+            .run_with_secrets(&decl.name, run, &secrets)
+            .await
+            .map_err(ManagerError::Command)
+    }
+
+    /// [`Self::run_command`] for the command's exit status alone, with its
+    /// refusals and its `env` secrets: neither its standard output nor its
+    /// standard error is read (both go to `/dev/null`). `Ok` when it exits 0;
+    /// a non-zero exit is `ManagerError::Command(CommandRunError::Failed)`,
+    /// and running past `run.timeout` is
+    /// `ManagerError::Command(CommandRunError::Timeout)`.
+    pub async fn run_command_status(
+        &self,
+        id: &str,
+        command: &str,
+        run: CommandRun<'_>,
+    ) -> Result<(), ManagerError> {
+        let (decl, secrets) = self.command_secrets(id, command).await?;
+        self.inner
+            .commands
+            .run_status(&decl.name, run, &secrets)
+            .await
+            .map_err(ManagerError::Command)
+    }
+
+    /// The declaration of the built-in plugin `id`'s command `command`, and
+    /// the secrets its `env` names, resolved through the manager's source in
+    /// the map's order. Refused, before anything is resolved, as
+    /// [`Self::command_state`] is. The first secret that does not resolve is
+    /// `CommandSecret` with its key and sentence (the source has logged it
+    /// with what a log may say of it; the manager logs only the plugin, the
+    /// command and the key). Resolving may take a while (a provider can ask
+    /// its owner to unlock a vault), so the plugin is asked again afterwards,
+    /// whether its secrets resolved or not: one turned off meanwhile runs
+    /// nothing and is `Disabled`. No lock of the manager is held while the
+    /// source resolves.
+    async fn command_secrets(
+        &self,
+        id: &str,
+        command: &str,
+    ) -> Result<(&CommandDecl, Vec<(String, Secret)>), ManagerError> {
         let plugin = self.inner.plugin(id)?;
         let decl = commands::builtin_command(plugin, command)?;
         self.inner.commands_usable(plugin)?;
-        self.inner
-            .commands
-            .run(&decl.name, run)
+        let secrets = match self
+            .inner
+            .secrets
+            .command_env(&plugin.manifest.id, decl)
             .await
-            .map_err(ManagerError::Command)
+        {
+            Ok(secrets) => secrets,
+            Err((key, Unresolved(sentence))) => {
+                // A plugin turned off meanwhile is off, whatever its secret.
+                self.inner.commands_usable(plugin)?;
+                tracing::debug!(
+                    plugin = %plugin.id,
+                    command = %decl.name,
+                    key = %key,
+                    "a secret the command needs did not resolve; it was not run"
+                );
+                return Err(ManagerError::CommandSecret {
+                    key,
+                    sentence: clean_message(&sentence),
+                });
+            }
+        };
+        self.inner.commands_usable(plugin)?;
+        Ok((decl, secrets))
+    }
+
+    /// A view of this manager for the secrets service, which never keeps it
+    /// alive: see [`PluginsView`].
+    pub fn view(&self) -> PluginsView {
+        PluginsView(Arc::downgrade(&self.inner))
     }
 
     /// One page of a resource's items, as `req` asks. The request is checked
@@ -972,6 +1141,42 @@ impl Inner {
             return Err(ManagerError::Disabled);
         }
         Ok(())
+    }
+
+    /// See [`PluginsView::renew_held`]. Takes the plugin's `config_writes`,
+    /// then its `live` (no `.await` under it) to look and reset; then, as
+    /// enabling does after them, `sync_writes` and `live` for each resource's
+    /// row, and `live` for the status: the order every other path takes them
+    /// in, so no two wait on each other. The check and the reset are one hold
+    /// of `live`, so a run, a sync, enabling or shutdown sees the plugin
+    /// either held or renewed, never between.
+    async fn renew_held(&self, plugin: &Managed) -> bool {
+        {
+            // Serialises the renewal with enabling and new settings, which
+            // reset the plugin under it too.
+            let _config = plugin.config_writes.lock().await;
+            let mut live = plugin.live();
+            // Held because a secret did not resolve: a plugin whose own
+            // service refused the credentials it was given (`missing` empty)
+            // learns nothing from a check that finds its secrets resolving.
+            let held = matches!(
+                &live.problem,
+                Some(Problem::NeedsAuth { missing, .. }) if !missing.is_empty()
+            );
+            if !held
+                || !plugin.can_run()
+                || !live.enabled
+                || live.settings_error.is_some()
+                || self.stopping.load(Ordering::SeqCst)
+            {
+                return false;
+            }
+            live.reset(Instant::now(), self.now());
+        }
+        self.persist_all(plugin).await;
+        self.wake.notify_one();
+        self.publish_status(plugin).await;
+        true
     }
 
     /// Replaces the rows of a plugin whose stored state could not be read:
@@ -1241,6 +1446,29 @@ mod tests {
             due_from(Some(wall + TimeDelta::seconds(90)), now, wall),
             now + Duration::from_secs(90)
         );
+    }
+
+    #[test]
+    fn an_error_s_debug_is_the_derived_one_but_hides_a_command_secret_s_sentence() {
+        assert_eq!(format!("{:?}", ManagerError::Disabled), "Disabled");
+        assert_eq!(
+            format!("{:?}", ManagerError::InvalidSettings("bad".into())),
+            "InvalidSettings(\"bad\")"
+        );
+        assert_eq!(
+            format!(
+                "{:?}",
+                ManagerError::Command(CommandRunError::Failed { status: Some(1) })
+            ),
+            "Command(Failed { status: Some(1) })"
+        );
+        let e = ManagerError::CommandSecret {
+            key: "token".into(),
+            sentence: "the variable ghp_unit5ecret000000000000000000 is not set".into(),
+        };
+        assert_eq!(format!("{e:?}"), "CommandSecret { key: \"token\", .. }");
+        assert!(!format!("{e:#?}").contains("5ecret"));
+        assert_eq!(e.to_string(), "the command's secret token did not resolve");
     }
 
     #[test]
