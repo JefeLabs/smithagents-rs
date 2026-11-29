@@ -7,11 +7,19 @@
 //! outside any update of the shell, since opening a Workspace drops the
 //! shell.
 //!
-//! From the top: `Back to <name>` (the open Workspace's), the heading, the
-//! sentence that says what a Workspace is, the notice of a list whose
-//! changes are not saved (when there is one), then one row per Workspace:
-//! its name, where it runs, and `Open` (`Back to it` on the open one, no
-//! button on an entry of a newer kind).
+//! From the top: `Back to <name>` (the open Workspace's); the heading and
+//! the sentence that says what a Workspace is, with `New Workspace` beside
+//! them; the notice of a list whose changes are not saved (when there is
+//! one); the New form while it is open; then one row per Workspace: its
+//! name, where it runs, and `Open` (`Back to it` on the open one, no button
+//! on an entry of a newer kind).
+
+mod form;
+
+pub use form::{
+    CloseForm, CANCEL_FORM_ID, CREATE_ID, FORM_ERROR_ID, FORM_ID, FORM_KEY_CONTEXT, FORM_TITLE_ID,
+    NAME_ERROR_ID, NAME_INPUT_ID, WHERE_ID,
+};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -25,8 +33,11 @@ use gpui_kit::{
 };
 
 use crate::views::pane_heading;
-use crate::workspace_vm::{back_label, WorkspaceRowVm, PAGE_INTRO, PAGE_TITLE};
+use crate::workspace_vm::{
+    back_label, WorkspaceRowVm, NEW_WORKSPACE_LABEL, PAGE_INTRO, PAGE_TITLE,
+};
 use crate::workspaces::WorkspaceId;
+use form::NewForm;
 
 /// Key context of the page, for its key bindings (Escape closes it, see
 /// [`crate::app_root::init`]).
@@ -48,6 +59,8 @@ pub const LIST_ID: &str = "workspaces-list";
 pub const ROW_NAME_ID: &str = "workspace-row-name";
 /// Element id of a row's runtime line, inside the row.
 pub const ROW_LINE_ID: &str = "workspace-row-line";
+/// Element id of `New Workspace`, which opens the New form.
+pub const NEW_WORKSPACE_ID: &str = "new-workspace";
 
 /// Element id of Workspace `id`'s row.
 pub fn workspace_row_id(id: &WorkspaceId) -> ElementId {
@@ -66,6 +79,9 @@ pub enum PageEvent {
     Open(WorkspaceId),
     /// `Back to <name>`.
     Back,
+    /// The New form's `Create Workspace`, with a name already checked and
+    /// trimmed ([`crate::workspace_vm::validate_name`]).
+    Create { name: String },
 }
 
 /// The start page. It shows what it was last given ([`WorkspacesPage::set_list`]).
@@ -76,6 +92,8 @@ pub struct WorkspacesPage {
     open_name: String,
     /// The notice of a list whose changes are not saved.
     notice: Option<String>,
+    /// The New form, while it is open.
+    form: Option<NewForm>,
 }
 
 impl WorkspacesPage {
@@ -85,6 +103,38 @@ impl WorkspacesPage {
             rows: Vec::new(),
             open_name: String::new(),
             notice: None,
+            form: None,
+        }
+    }
+
+    /// The New form: an empty name, focused.
+    pub fn open_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        tracing::debug!("opening the New Workspace form");
+        let form = NewForm::new(window, cx);
+        form.focus(window, cx);
+        self.form = Some(form);
+        cx.notify();
+    }
+
+    /// The form stays open with `text` under its buttons.
+    pub fn form_failed(&mut self, text: String, cx: &mut Context<Self>) {
+        match self.form.as_mut() {
+            Some(form) => {
+                form.set_error(text);
+                cx.notify();
+            }
+            None => tracing::debug!("a create failed with no form open"),
+        }
+    }
+
+    /// Closes the New form, if it is open, and forgets what was typed in it.
+    ///
+    /// When the focus was in the form, the root gives it to the page (its
+    /// focus-lost guard).
+    pub fn close_form(&mut self, cx: &mut Context<Self>) {
+        if self.form.take().is_some() {
+            tracing::debug!("closing the New Workspace form");
+            cx.notify();
         }
     }
 
@@ -180,6 +230,16 @@ impl Render for WorkspacesPage {
                 .child(text)
         });
         let rows: Vec<_> = self.rows.iter().map(|row| self.row(row, cx)).collect();
+        let form = self.form.as_ref().map(|form| form.render(cx));
+        // The form takes the button's place while it is open.
+        let new_workspace = self.form.is_none().then(|| {
+            Button::new(NEW_WORKSPACE_ID)
+                .icon(Icon::new(IconName::Plus).text_color(foreground))
+                .label(NEW_WORKSPACE_LABEL)
+                .outline()
+                .small()
+                .on_click(cx.listener(|page, _, window, cx| page.open_form(window, cx)))
+        });
         v_flex()
             .id(PAGE_ID)
             .test_support()
@@ -210,17 +270,27 @@ impl Render for WorkspacesPage {
                         ),
                     )
                     .child(
-                        v_flex()
-                            .gap_1()
-                            .child(pane_heading(HEADING_ID, PAGE_TITLE, foreground))
+                        h_flex()
+                            .w_full()
+                            .items_start()
+                            .gap_3()
                             .child(
-                                Label::new(PAGE_INTRO)
-                                    .id(INTRO_ID)
-                                    .text_sm()
-                                    .text_color(muted),
-                            ),
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(pane_heading(HEADING_ID, PAGE_TITLE, foreground))
+                                    .child(
+                                        Label::new(PAGE_INTRO)
+                                            .id(INTRO_ID)
+                                            .text_sm()
+                                            .text_color(muted),
+                                    ),
+                            )
+                            .children(new_workspace),
                     )
                     .children(notice)
+                    .children(form)
                     .child(
                         v_flex()
                             .id(LIST_ID)

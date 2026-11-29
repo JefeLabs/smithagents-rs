@@ -1,7 +1,11 @@
 //! What the start page shows for the list of Workspaces
-//! ([`crate::views::workspaces`]). Pure: no GPUI.
+//! ([`crate::views::workspaces`]), its New form's texts, and how a name is
+//! checked ([`validate_name`]) and shown ([`shown_name`]). Pure: no GPUI.
 
-use crate::workspaces::{Entry, Runtime, WorkspaceId, WorkspaceList};
+use std::io;
+use std::path::Path;
+
+use crate::workspaces::{Entry, Runtime, WorkspaceId, WorkspaceList, MAX_NAME_CHARS};
 
 /// The page's heading.
 pub const PAGE_TITLE: &str = "Workspaces";
@@ -16,6 +20,66 @@ pub const BACK_TO_IT_LABEL: &str = "Back to it";
 pub const THIS_COMPUTER: &str = "This computer";
 /// The line of an entry of a kind this version does not know.
 pub const NEWER_KIND_TEXT: &str = "Needs a newer SmithAgents";
+
+/// The page's button that opens the New form, and the form's title.
+pub const NEW_WORKSPACE_LABEL: &str = "New Workspace";
+/// The form's name field.
+pub const NAME_LABEL: &str = "Name";
+/// The form's line that says where the Workspace runs ([`THIS_COMPUTER`]).
+pub const WHERE_LABEL: &str = "Where it runs";
+/// The form's primary button.
+pub const CREATE_LABEL: &str = "Create Workspace";
+/// The form's button that closes it.
+pub const CANCEL_LABEL: &str = "Cancel";
+/// Under the name field: the name is blank.
+pub const NAME_REQUIRED: &str = "Enter a name";
+/// Under the name field: the name is longer than [`MAX_NAME_CHARS`].
+pub const NAME_TOO_LONG: &str = "A name has at most 60 characters.";
+
+/// The trimmed name, or the sentence under the field.
+///
+/// A name is one line: its lines and tabs are joined by a space, as the
+/// banner shows the name on its first line. It is then 1 to
+/// [`MAX_NAME_CHARS`] characters (`char`s).
+pub fn validate_name(input: &str) -> Result<String, &'static str> {
+    let name = one_line(input);
+    if name.is_empty() {
+        Err(NAME_REQUIRED)
+    } else if name.chars().count() > MAX_NAME_CHARS {
+        Err(NAME_TOO_LONG)
+    } else {
+        Ok(name)
+    }
+}
+
+/// A name as the app shows it, whatever the file holds (the owner may
+/// edit it by hand): trimmed, on one line and cut to [`MAX_NAME_CHARS`]
+/// characters. The list keeps the name as read.
+pub fn shown_name(name: &str) -> String {
+    let cut: String = one_line(name).chars().take(MAX_NAME_CHARS).collect();
+    cut.trim_end().to_owned()
+}
+
+/// `text`'s lines, each trimmed, joined by one space; a tab or another
+/// control character ends a line too, and blank lines are left out.
+fn one_line(text: &str) -> String {
+    text.split(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Under the form's buttons: the list, with the new Workspace in it, could
+/// not be saved, so nothing was created.
+pub fn save_failed_text(error: &io::Error) -> String {
+    format!("Could not save the list of Workspaces: {error}")
+}
+
+/// Under the form's buttons: the new Workspace's folder could not be made.
+pub fn folder_failed_text(folder: &Path, error: &io::Error) -> String {
+    format!("Could not create the folder {}: {error}", folder.display())
+}
 
 /// The page's way back: `Back to <name>`, `name` being the open Workspace's.
 pub fn back_label(name: &str) -> String {
@@ -33,8 +97,9 @@ pub fn runtime_line(runtime: &Runtime) -> &'static str {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceRowVm {
     pub id: WorkspaceId,
-    /// Its name; its id when the name is blank (only an entry of a newer
-    /// kind, kept as read, can have one), so the row always shows something.
+    /// Its name as shown ([`shown_name`]); its id when that is blank (only
+    /// an entry of a newer kind, kept as read, can have such a name), so the
+    /// row always shows something.
     pub name: String,
     /// Where it runs, or [`NEWER_KIND_TEXT`].
     pub line: String,
@@ -49,10 +114,9 @@ pub fn workspace_rows(list: &WorkspaceList, open: &WorkspaceId) -> Vec<Workspace
         .iter()
         .map(|entry| {
             let id = entry.id().clone();
-            let name = if entry.name().trim().is_empty() {
-                id.to_string()
-            } else {
-                entry.name().to_owned()
+            let name = match shown_name(entry.name()) {
+                name if name.is_empty() => id.to_string(),
+                name => name,
             };
             match entry {
                 Entry::Known(workspace) => {

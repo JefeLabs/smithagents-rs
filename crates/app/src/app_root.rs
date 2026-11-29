@@ -29,7 +29,14 @@
 //! gives the focus back to where it was. What the page chooses reaches the
 //! root as a [`PageEvent`], after the page's own update and outside any
 //! update of the shell, so a switch from it can drop the shell.
+//!
+//! The page's New form creates a Workspace on this computer
+//! ([`AppRoot::create_workspace`]): the list is saved with it first, then
+//! its folder is made, then it opens.
 
+use std::fs::DirBuilder;
+use std::io;
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::prelude::FluentBuilder as _;
@@ -45,8 +52,10 @@ use crate::layout_store::TITLE_BAR_HEIGHT_REMS;
 use crate::shell::{Shell, ShellOptions, TabHostFactory};
 use crate::tabs::PlaceholderHost;
 use crate::view_models::StatusMessage;
-use crate::views::workspaces::{PageEvent, WorkspacesPage};
-use crate::workspace_vm::workspace_rows;
+use crate::views::workspaces::{CloseForm, PageEvent, WorkspacesPage};
+use crate::workspace_vm::{
+    folder_failed_text, save_failed_text, shown_name, validate_name, workspace_rows,
+};
 use crate::workspaces::{
     save_for_switch, workspace_folder, LoadedList, Workspace, WorkspaceId, WorkspaceList,
     WorkspacesStore,
@@ -67,6 +76,9 @@ gpui_kit::actions!(
 pub const KEY_CONTEXT: &str = "SmithAgentsApp";
 
 /// cmd-shift-o: ShowWorkspaces (KEY_CONTEXT); escape: CloseWorkspaces (the page's context).
+/// Escape in the page's New form is CloseForm, in the form's context: it is
+/// deeper than the page's, so its binding comes first, and the form's text
+/// box, which handles Escape and passes it on, closes the form, not the page.
 ///
 /// Call it after [`crate::shell::init`]. The menu bar shows ⇧⌘O on its
 /// "Workspaces…" item ([`crate::shell::app_menus`]).
@@ -77,6 +89,11 @@ pub fn init(cx: &mut App) {
             "escape",
             CloseWorkspaces,
             Some(crate::views::workspaces::KEY_CONTEXT),
+        ),
+        KeyBinding::new(
+            "escape",
+            CloseForm,
+            Some(crate::views::workspaces::FORM_KEY_CONTEXT),
         ),
     ]);
 }
@@ -177,6 +194,28 @@ impl AppRoot {
                     this.page.focus_handle(cx).focus(window, cx);
                 }
             }),
+            // The guard above acts on the next drawn frame. When the focus is
+            // lost altogether (a dialog over the page closes, or a focused
+            // field on the page goes away), the shell's own fallback gives
+            // the shell the focus within that frame, and nothing need draw
+            // another. So, once the frame is done, the page takes the focus
+            // if the shell has it or nothing does: run then, this wins over
+            // the fallback whichever of the two hears the loss first.
+            cx.on_focus_lost(window, |this, window, cx| {
+                if !this.page_shown {
+                    return;
+                }
+                cx.defer_in(window, |this, window, cx| {
+                    let lost = window.focused(cx).is_none()
+                        || this.shell_area.contains_focused(window, cx);
+                    if this.page_shown && lost {
+                        tracing::debug!(
+                            "the focus was lost under the start page; giving it to the page"
+                        );
+                        this.page.focus_handle(cx).focus(window, cx);
+                    }
+                });
+            }),
             // The app quits (a signal, or the system's own Quit) with the
             // window still open.
             cx.on_app_quit(|this, cx| {
@@ -238,30 +277,48 @@ impl AppRoot {
     /// The page says once, above the rows, that the list's changes are not
     /// saved when the list could not be read or set aside: the status bar
     /// that says it too is under the page.
+    ///
+    /// Shown again while it is shown, the page keeps its New form, what was
+    /// typed in it and a focus already on the page.
     pub fn show_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         tracing::debug!(workspace = %self.open_id, "showing the start page");
-        let rows = workspace_rows(&self.list, &self.open_id);
-        let open_name = self.open_name();
+        self.list_on_page(cx);
         let notice = self.held_notice.clone();
-        self.page.update(cx, |page, cx| {
-            page.set_list(rows, open_name, cx);
-            page.set_notice(notice, cx);
-        });
+        self.page.update(cx, |page, cx| page.set_notice(notice, cx));
         self.engine.set_hidden(true);
         if !self.page_shown {
             self.focus_before_page = window.focused(cx).map(|focus| focus.downgrade());
         }
         self.page_shown = true;
-        self.page.focus_handle(cx).focus(window, cx);
+        let page_focus = self.page.focus_handle(cx);
+        if !page_focus.contains_focused(window, cx) {
+            page_focus.focus(window, cx);
+        }
         cx.notify();
+    }
+
+    /// The page, with the New form open (the card's "New Workspace…").
+    pub fn show_page_with_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_page(window, cx);
+        self.page.update(cx, |page, cx| page.open_form(window, cx));
+    }
+
+    /// Gives the page the rows of the list as it is now: they are a
+    /// snapshot, taken again after every change to the list while it shows.
+    fn list_on_page(&mut self, cx: &mut Context<Self>) {
+        let rows = workspace_rows(&self.list, &self.open_id);
+        let open_name = self.open_name();
+        self.page
+            .update(cx, |page, cx| page.set_list(rows, open_name, cx));
     }
 
     /// Shows the chat pages again and gives the focus back to what had it
     /// when the page was shown, when that is still drawn; else to the
-    /// shell.
+    /// shell. The New form closes with the page.
     pub fn hide_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         tracing::debug!(workspace = %self.open_id, "closing the start page");
         self.page_shown = false;
+        self.page.update(cx, |page, cx| page.close_form(cx));
         self.engine.set_hidden(false);
         let before = self
             .focus_before_page
@@ -276,9 +333,11 @@ impl AppRoot {
     }
 
     /// `Open` (or `Back to it`, which opens nothing) then closes the page;
-    /// `Back` closes it. This runs after the page's update, never inside the
-    /// shell's, so the switch may drop the shell. After a switch the new
-    /// shell has the focus: what had it before was the old shell's.
+    /// `Back` closes it; `Create` creates a Workspace, whose failure the
+    /// form says, the page and the form staying. This runs after the page's
+    /// update, never inside the shell's, so the switch may drop the shell.
+    /// After a switch the new shell has the focus: what had it before was
+    /// the old shell's.
     fn on_page_event(&mut self, event: &PageEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             PageEvent::Open(id) => {
@@ -290,7 +349,54 @@ impl AppRoot {
                 self.hide_page(window, cx);
             }
             PageEvent::Back => self.hide_page(window, cx),
+            PageEvent::Create { name } => {
+                if let Err(text) = self.create_workspace(name.clone(), window, cx) {
+                    self.page.update(cx, |page, cx| page.form_failed(text, cx));
+                }
+            }
         }
+    }
+
+    /// Adds a local Workspace, saves the list, makes its folder (0700, and `workspaces/`
+    /// 0700 when missing), then opens it and hides the page. A failed save adds nothing and
+    /// answers save_failed_text; a folder that cannot be made leaves the Workspace in the
+    /// list (it can be opened from its row) and answers folder_failed_text.
+    ///
+    /// The name is checked again ([`validate_name`]): a refused one answers
+    /// its sentence and adds nothing. Only the store that loaded the list
+    /// saves it, so a list that could not be read or set aside is never
+    /// written: the save fails, nothing is made on disk and nothing opens.
+    /// A `workspaces/` the owner made with another mode keeps it. While the
+    /// page shows, its rows are the list's again after any change.
+    pub fn create_workspace(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<WorkspaceId, String> {
+        let name = validate_name(&name).map_err(str::to_owned)?;
+        let id = self.list.add_local(name);
+        tracing::info!(workspace = %id, "creating a Workspace on this computer");
+        if let Err(e) = self.store.save(&self.list) {
+            tracing::warn!(
+                workspace = %id,
+                "cannot save the list of Workspaces to {}: {e}",
+                self.store.path().display()
+            );
+            self.list.remove(&id);
+            return Err(save_failed_text(&e));
+        }
+        if let Err((folder, e)) = make_folder(&self.app_home, &id) {
+            tracing::warn!(workspace = %id, "cannot create the folder {}: {e}", folder.display());
+            if self.page_shown {
+                self.list_on_page(cx);
+            }
+            return Err(folder_failed_text(&folder, &e));
+        }
+        self.open_workspace(&id, window, cx);
+        self.focus_before_page = None;
+        self.hide_page(window, cx);
+        Ok(id)
     }
 
     fn on_show_workspaces(
@@ -311,11 +417,11 @@ impl AppRoot {
         self.hide_page(window, cx);
     }
 
-    /// The open Workspace's name.
+    /// The open Workspace's name, as shown.
     fn open_name(&self) -> String {
         self.list
             .workspace(&self.open_id)
-            .map_or_else(|| self.open_id.to_string(), |open| open.name.clone())
+            .map_or_else(|| self.open_id.to_string(), |open| shown_name(&open.name))
     }
 
     /// Opens Workspace `id`. Not a Workspace this version opens: nothing (a debug log).
@@ -380,8 +486,24 @@ impl AppRoot {
     }
 }
 
+/// Makes Workspace `id`'s folder, `<app home>/workspaces/<id>/`, with mode
+/// 0700, after `workspaces/` itself when it is missing (0700 too), before
+/// its daemon's start could make them with the default mode. What is
+/// already there is left as it is. The error names the folder it is about.
+fn make_folder(app_home: &Path, id: &WorkspaceId) -> Result<(), (PathBuf, io::Error)> {
+    let folder = workspace_folder(app_home, id);
+    let owner_only = |path: &Path| match DirBuilder::new().mode(0o700).create(path) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err((path.to_owned(), e)),
+        _ => Ok(()),
+    };
+    if let Some(workspaces) = folder.parent() {
+        owner_only(workspaces)?;
+    }
+    owner_only(&folder)
+}
+
 /// The shell of `workspace`: its options from `shells` for its folder, on
-/// its own host on `engine`, with its name. It takes the focus.
+/// its own host on `engine`, with its name as shown. It takes the focus.
 fn build_shell(
     shells: &mut ShellFactory,
     engine: &Engine,
@@ -391,7 +513,7 @@ fn build_shell(
     cx: &mut Context<AppRoot>,
 ) -> Entity<Shell> {
     let mut options = shells(&workspace_folder(app_home, &workspace.id));
-    options.workspace_name = Some(workspace.name.clone());
+    options.workspace_name = Some(shown_name(&workspace.name));
     let shell_host = engine.shell_host();
     options.tab_host = Some(Box::new(move |_: &mut App| {
         Box::new(shell_host) as Box<dyn CenterTabHost>

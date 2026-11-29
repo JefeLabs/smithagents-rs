@@ -1,13 +1,19 @@
 //! The start page's texts and rows ([`workspace_rows`]): one row per
 //! Workspace, the open one saying "Back to it", one of a newer kind with no
-//! way to open it. Pure: no GPUI. Every list is read from a scratch app home.
+//! way to open it; how a name is checked ([`validate_name`]) and shown
+//! ([`shown_name`]). Pure: no GPUI. Every list is read from a scratch app
+//! home.
 
 use std::fs;
+use std::io;
+use std::path::Path;
 
 use serde_json::{json, Value};
 use smithagents_app::workspace_vm::{
-    back_label, runtime_line, workspace_rows, WorkspaceRowVm, BACK_TO_IT_LABEL, NEWER_KIND_TEXT,
-    OPEN_LABEL, PAGE_INTRO, PAGE_TITLE, THIS_COMPUTER,
+    back_label, folder_failed_text, runtime_line, save_failed_text, shown_name, validate_name,
+    workspace_rows, WorkspaceRowVm, BACK_TO_IT_LABEL, CANCEL_LABEL, CREATE_LABEL, NAME_LABEL,
+    NAME_REQUIRED, NAME_TOO_LONG, NEWER_KIND_TEXT, NEW_WORKSPACE_LABEL, OPEN_LABEL, PAGE_INTRO,
+    PAGE_TITLE, THIS_COMPUTER, WHERE_LABEL,
 };
 use smithagents_app::workspaces::{
     Runtime, WorkspaceId, WorkspaceList, WorkspacesStore, WORKSPACES_FILE,
@@ -101,4 +107,80 @@ fn a_row_whose_name_is_blank_shows_its_id() {
         .map(|row| row.name)
         .collect();
     assert_eq!(names, ["Local", BLANK, NEWER]);
+}
+
+#[test]
+fn a_name_is_trimmed_and_1_to_60_characters() {
+    assert_eq!(validate_name("  Studio "), Ok("Studio".to_owned()));
+    assert_eq!(validate_name(" \t "), Err(NAME_REQUIRED));
+    assert_eq!(validate_name(&"é".repeat(60)), Ok("é".repeat(60)));
+    assert_eq!(validate_name(&"é".repeat(61)), Err(NAME_TOO_LONG));
+}
+
+#[test]
+fn a_name_is_one_line() {
+    // Its lines are joined by a space, a tab is a space: the banner shows
+    // the name on its first line.
+    assert_eq!(
+        validate_name(" Studio \r\n\r\n north\twing \n"),
+        Ok("Studio north wing".to_owned())
+    );
+    assert_eq!(validate_name("\n\r\n"), Err(NAME_REQUIRED));
+    // Counted as it is stored: 30, a space, 30.
+    let two_lines = format!("{}\n{}", "é".repeat(30), "é".repeat(30));
+    assert_eq!(validate_name(&two_lines), Err(NAME_TOO_LONG));
+    let two_lines = format!("{}\n{}", "é".repeat(30), "é".repeat(29));
+    assert_eq!(
+        validate_name(&two_lines),
+        Ok(format!("{} {}", "é".repeat(30), "é".repeat(29)))
+    );
+}
+
+#[test]
+fn the_form_says_what_the_plan_says() {
+    assert_eq!(
+        (NEW_WORKSPACE_LABEL, NAME_LABEL, WHERE_LABEL),
+        ("New Workspace", "Name", "Where it runs")
+    );
+    assert_eq!((CREATE_LABEL, CANCEL_LABEL), ("Create Workspace", "Cancel"));
+    assert_eq!(
+        (NAME_REQUIRED, NAME_TOO_LONG),
+        ("Enter a name", "A name has at most 60 characters.")
+    );
+    assert_eq!(
+        save_failed_text(&io::Error::other("the disk is full")),
+        "Could not save the list of Workspaces: the disk is full"
+    );
+    assert_eq!(
+        folder_failed_text(
+            Path::new("/path/to/home/workspaces/x"),
+            &io::Error::other("permission denied")
+        ),
+        "Could not create the folder /path/to/home/workspaces/x: permission denied"
+    );
+}
+
+#[test]
+fn a_hand_edited_name_is_shown_trimmed_on_one_line_and_cut_to_60_characters() {
+    assert_eq!(shown_name("  Studio "), "Studio");
+    assert_eq!(shown_name("Studio\n  north\r\nwing"), "Studio north wing");
+    assert_eq!(shown_name(&"é".repeat(70)), "é".repeat(60));
+    // Cut where a space would end it: no space is left at the end.
+    assert_eq!(shown_name(&format!("{} x", "é".repeat(59))), "é".repeat(59));
+
+    let long = format!("  Studio\nnorth {}  ", "é".repeat(60));
+    let list = list_of(json!([
+        {"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": long, "runtime": {"kind": "local"}},
+        {"id": NEWER, "name": "\n\t", "runtime": {"kind": "orbital"}},
+    ]));
+    let names: Vec<String> = workspace_rows(&list, &WorkspaceId::local())
+        .into_iter()
+        .map(|row| row.name)
+        .collect();
+    let shown = format!("Studio north {}", "é".repeat(47));
+    assert_eq!(shown.chars().count(), 60);
+    assert_eq!(names, ["Local", shown.as_str(), NEWER]);
+    // The list keeps the name as read: only what is shown changes.
+    assert_eq!(list.entries()[1].name(), long);
 }
