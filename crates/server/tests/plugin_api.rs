@@ -33,6 +33,7 @@ use smithagents_server::intents::IntentService;
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{LoadedIcon, LoadedPlugin, ManagerConfig, Origin, PluginManager};
 use smithagents_server::queue::{Scheduler, SchedulerHandle};
+use smithagents_server::secrets::SecretsService;
 use smithagents_server::service::AgentService;
 use smithagents_server::store::Store;
 use tempfile::TempDir;
@@ -188,6 +189,7 @@ async fn app(
     )
     .await
     .unwrap();
+    let secrets = SecretsService::new(&paths, &[], CommandFinder::new(Vec::new()), bus.clone());
     let feedback = FeedbackService::new(
         store.clone(),
         intents.clone(),
@@ -202,6 +204,7 @@ async fn app(
         bus,
         store,
         plugins: manager,
+        secrets,
         token: Arc::from(TOKEN),
         instance_id: Arc::from("0123456789abcdef"),
         ws_clients: Arc::new(AtomicUsize::new(0)),

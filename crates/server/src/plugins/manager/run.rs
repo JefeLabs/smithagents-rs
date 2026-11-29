@@ -160,7 +160,8 @@ async fn ready<'a>(
     let missing = missing_secrets(inner, plugin).await;
     if !missing.is_empty() {
         let message = clean_message(&auth_message(&missing));
-        tracing::warn!(plugin = %plugin.id, "{message}");
+        // The daemon's secrets service warned of each missing secret already.
+        tracing::debug!(plugin = %plugin.id, "{message}");
         let mut live = plugin.live();
         if live.generation == generation {
             live.problem = Some(Problem::NeedsAuth {

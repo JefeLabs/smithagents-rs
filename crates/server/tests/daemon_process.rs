@@ -224,6 +224,78 @@ async fn daemon_writes_lockfile_and_serves_health() {
     );
 }
 
+// The daemon's own start reads no `secrets.toml` and logs nothing of it; the
+// overview reads it when asked, and a file that cannot be used runs nothing.
+// The daemon's `PATH` starts with a `gh` that records its runs, so a `gh`
+// looked for by name would be this one; no plugin beside this daemon
+// declares a secret, and an unusable file follows no pointer.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_secrets_toml_that_cannot_be_used_is_not_read_at_start_and_the_overview_says_why() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let file = home.join("secrets.toml");
+    std::fs::write(
+        &file,
+        "[plain-plug]\ntoken = { env = \"A1_DAEMON_FILE_V8\" }\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let runs = tmp.path().join("gh-runs");
+    let gh = bin.join("gh");
+    std::fs::write(
+        &gh,
+        format!("#!/bin/sh\necho \"$*\" >> '{}'\n", runs.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:/usr/bin:/bin", bin.display());
+    let mut daemon = Daemon::spawn_with_env(
+        tmp.path(),
+        "daemon",
+        &home,
+        &[],
+        None,
+        &[("PATH", Some(OsStr::new(&path)))],
+    );
+    let info = daemon.wait_for_lockfile(&home).await;
+    let token = Some(info.token.expose());
+    assert_eq!(http_get(info.port, "/v1/health", token).await.0, 200);
+    assert!(
+        !daemon.log_text().contains("secrets.toml"),
+        "{}",
+        daemon.log_text()
+    );
+
+    let (status, body) = http_get(info.port, "/v1/secrets", token).await;
+    assert_eq!(status, 200, "{body}");
+    let overview: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        overview["file"],
+        json!({
+            "state": "unusable",
+            "message": "secrets.toml cannot be used: it is writable by group or others"
+        })
+    );
+    assert_eq!(overview["unused"], json!([]));
+    assert!(
+        !runs.exists(),
+        "gh ran: {:?}",
+        std::fs::read_to_string(&runs)
+    );
+    assert!(
+        !daemon.log_text().contains("secrets.toml"),
+        "{}",
+        daemon.log_text()
+    );
+    assert!(daemon.exited().is_none(), "log:\n{}", daemon.log_text());
+}
+
 #[tokio::test]
 async fn concurrent_start_single_instance() {
     let tmp = tempfile::tempdir().unwrap();

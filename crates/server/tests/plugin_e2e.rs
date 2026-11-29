@@ -43,6 +43,7 @@ use smithagents_server::intents::IntentService;
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{LoadedPlugin, ManagerConfig, Origin, PluginManager};
 use smithagents_server::queue::{Scheduler, SchedulerHandle};
+use smithagents_server::secrets::SecretsService;
 use smithagents_server::service::AgentService;
 use smithagents_server::store::{PluginConfig, Store};
 use tempfile::TempDir;
@@ -629,6 +630,7 @@ async fn github_on(store: Store) -> Github {
     )
     .await
     .unwrap();
+    let secrets = SecretsService::new(&paths, &[], CommandFinder::new(Vec::new()), bus.clone());
     let feedback = FeedbackService::new(
         store.clone(),
         intents.clone(),
@@ -643,6 +645,7 @@ async fn github_on(store: Store) -> Github {
         bus,
         store,
         plugins: manager,
+        secrets,
         token: Arc::from(DAEMON_TOKEN),
         instance_id: Arc::from("0123456789abcdef"),
         ws_clients: Arc::new(AtomicUsize::new(0)),

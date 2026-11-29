@@ -3491,6 +3491,20 @@ async fn a_command_that_is_not_signed_in_needs_auth_with_its_help_and_none_of_it
                 && line.contains("plugin=helped key=token state=signed_out")),
         "{log}"
     );
+    // One missing secret is one warning, the service's: the manager's
+    // `KEY: SENTENCE` line, which repeats it, is a debug line.
+    assert!(
+        log.lines().any(|line| line.contains("DEBUG")
+            && line.contains("plugin=helped")
+            && line.contains("token: GitHub CLI is not signed in. Run: gh auth login")),
+        "{log}"
+    );
+    assert!(
+        !log.lines().any(
+            |line| line.contains("WARN") && line.contains("token: GitHub CLI is not signed in")
+        ),
+        "{log}"
+    );
     let text = said(&m.list().await, &env.drain()) + &log;
     assert!(!text.contains("5ecret"), "{text}");
 }

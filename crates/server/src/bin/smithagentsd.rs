@@ -256,7 +256,7 @@ async fn run(paths: &Paths, opts: Options) -> Result<(), Box<dyn Error>> {
     // From here a sample wakes the queue while a limit holds intents.
     limits.set_kicker(scheduler.kicker());
     let sampler = limits.spawn_sampler();
-    let (plugins, _secrets) = start_plugins(paths, &store, &bus).await?;
+    let (plugins, secrets) = start_plugins(paths, &store, &bus).await?;
     let ws_clients = Arc::new(AtomicUsize::new(0));
     let feedback = FeedbackService::new(
         store.clone(),
@@ -275,6 +275,7 @@ async fn run(paths: &Paths, opts: Options) -> Result<(), Box<dyn Error>> {
         bus,
         store,
         plugins: plugins.clone(),
+        secrets,
         token: Arc::from(token.as_str()),
         instance_id: Arc::from(instance_id.as_str()),
         ws_clients: Arc::clone(&ws_clients),

@@ -6,8 +6,6 @@ use smithagents_core::secrets::{PointerInput, SecretOrigin};
 use smithagents_plugin_protocol::PluginId;
 
 /// The route's sentence for a command pointer the app sent.
-// Task 7's `PUT` route is the first to send it.
-#[allow(dead_code)]
 pub(crate) const COMMAND_BY_HAND: &str =
     "A command pointer is written in secrets.toml on the daemon's machine.";
 /// The route's sentence for a variable's name that breaks [`is_variable_name`].

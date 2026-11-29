@@ -1,0 +1,1338 @@
+//! The secrets routes through the daemon's router: the overview and a check,
+//! setting and removing a plugin's pointer and each refusal's code, the CORS
+//! method, the `secrets_updated` event a connected client gets, the client's
+//! calls, and the proof that no value reaches an answer, an event, a log,
+//! `secrets.toml` or the database.
+//!
+//! Every program a test runs is `sh`, a standard tool, or a script the test
+//! wrote into its own scratch folders: the service's and the manager's
+//! `CommandFinder` look in the fixture's own `bin` only, and each fixture has
+//! a home of its own. A variable a test sets has a name no other test uses,
+//! and a guard removes it also when an assertion fails. A fake value always
+//! holds `5ecret`, which no answer, event, log line or file may hold.
+#![cfg(unix)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::http::{header, HeaderMap, Method, Request, StatusCode};
+use axum::middleware::{self, Next};
+use futures::StreamExt;
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
+use smithagents_client::{Client, ClientError};
+use smithagents_core::daemon::{DaemonInfo, DaemonToken};
+use smithagents_core::secrets::{PointerInput, SecretOrigin, SecretState, SecretStatus};
+use smithagents_plugin_host::{CallPurpose, CommandFinder, HostServices, HttpPolicy};
+use smithagents_plugin_protocol::{Auth, HttpMethod, HttpRequest, Manifest};
+use smithagents_server::api::{router, AppState};
+use smithagents_server::events::EventBus;
+use smithagents_server::feedback::FeedbackService;
+use smithagents_server::harness::fake::FakeHarness;
+use smithagents_server::intents::IntentService;
+use smithagents_server::paths::Paths;
+use smithagents_server::plugins::{LoadedPlugin, ManagerConfig, Origin, PluginManager};
+use smithagents_server::secrets::SecretsService;
+use smithagents_server::service::AgentService;
+use smithagents_server::store::Store;
+use tempfile::TempDir;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Message;
+use tower::ServiceExt;
+
+const TOKEN: &str = "test-token-123";
+
+/// The PUT route's refusal of a body that is not a pointer the app may set.
+const POINTER_BODY: &str = r#"the body must be {"kind": "env", "name": ...} or {"kind": "provider", "provider": ..., "reference": ...}"#;
+/// The check route's refusal of a body that is not a check request.
+const CHECK_BODY: &str = r#"the body must be {} or {"plugin_id": "<id>"}"#;
+const COMMAND_BY_HAND: &str =
+    "A command pointer is written in secrets.toml on the daemon's machine.";
+const BAD_VARIABLE_NAME: &str =
+    "A variable's name is a letter or _, then up to 127 letters, digits or _.";
+const BAD_REFERENCE: &str =
+    "A reference is 1 to 1024 characters, holds no control character and does not begin with -.";
+const BAD_PROVIDER: &str = "A provider is named by its plugin id.";
+const OTHERS_CAN_WRITE: &str = "secrets.toml cannot be used: it is writable by group or others";
+
+const GH_COMMAND: &str = "[[commands]]\nname = \"gh\"\nlabel = \"GitHub CLI\"\n";
+const GH_TOKEN: &str = "[[secrets]]\nkey = \"token\"\nlabel = \"GitHub sign-in\"\n\
+                        help = \"Run: gh auth login\"\n\
+                        from_command = { command = \"gh\", args = [\"auth\", \"token\"] }\n";
+const TOKEN_SECRET: &str = "[[secrets]]\nkey = \"token\"\nlabel = \"Token\"\n";
+
+fn manifest(id: &str, extra: &str) -> Manifest {
+    Manifest::parse(&format!(
+        "id = \"{id}\"\nname = \"Plugin {id}\"\nversion = \"1.0.0\"\ncontract = 1\n\
+         host = \"in-process\"\nhosts = [\"api.example.com\"]\n{extra}"
+    ))
+    .unwrap()
+}
+
+/// `plain-plug`'s manifest plus `localhost`, the one name that resolves
+/// without the network. `Manifest::parse` refuses it (it has no dot), so it
+/// is added after parsing, as `crates/plugin-host/tests/http_policy.rs` does.
+fn plain_manifest() -> Manifest {
+    let mut m = manifest("plain-plug", TOKEN_SECRET);
+    m.hosts.push("localhost".into());
+    for secret in &mut m.secrets {
+        secret.hosts.push("localhost".into());
+    }
+    m
+}
+
+/// A plugin whose runtime never loads: the service reads only its manifest,
+/// and the manager lists it as failed to load and never calls it.
+fn loaded(manifest: Manifest, origin: Origin) -> LoadedPlugin {
+    LoadedPlugin {
+        manifest,
+        origin,
+        runtime: Err("never runs".into()),
+        icons: Vec::new(),
+        notes: Vec::new(),
+    }
+}
+
+/// `fixture-gh` (built in, its token from `gh auth token` when nothing else
+/// points anywhere), `plain-plug` (installed), `leak-plug` and `fail-plug`
+/// (installed), each declaring `token`.
+fn plugins() -> Vec<LoadedPlugin> {
+    vec![
+        loaded(
+            manifest("fixture-gh", &format!("{GH_COMMAND}{GH_TOKEN}")),
+            Origin::Builtin,
+        ),
+        loaded(plain_manifest(), Origin::Installed),
+        loaded(manifest("leak-plug", TOKEN_SECRET), Origin::Installed),
+        loaded(manifest("fail-plug", TOKEN_SECRET), Origin::Installed),
+    ]
+}
+
+/// Writes an executable shell script at `path`.
+fn script(path: &Path, body: &str) {
+    fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// The lines of a file, none when it is missing.
+fn lines(path: &Path) -> Vec<String> {
+    fs::read_to_string(path)
+        .map(|text| text.lines().map(str::to_owned).collect())
+        .unwrap_or_default()
+}
+
+/// Removes a variable the test set when dropped, also when an assertion
+/// fails first.
+struct Unset(&'static str);
+
+impl Drop for Unset {
+    fn drop(&mut self) {
+        std::env::remove_var(self.0);
+    }
+}
+
+fn set_var(name: &'static str, value: &str) -> Unset {
+    std::env::set_var(name, value);
+    Unset(name)
+}
+
+/// Captured log output.
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logs {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Logs {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+/// Everything this test binary logs, from every test and every thread, at
+/// every level. Global on purpose, as in `plugin_manager.rs`: a subscriber
+/// set for one thread misses events whose call site another test's thread
+/// reached first, and a line logged off the test's thread (a detached
+/// route, a blocking task, another worker) is seen too.
+fn logs() -> &'static Logs {
+    static LOGS: OnceLock<Logs> = OnceLock::new();
+    LOGS.get_or_init(|| {
+        let logs = Logs::default();
+        let sink = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || sink.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).expect("the only global subscriber");
+        logs
+    })
+}
+
+/// A router over a scratch home, with the store in a file beside it, the
+/// four plugins given to the secrets service and to the manager, and a
+/// `bin` that only their `CommandFinder` searches.
+struct Fx {
+    tmp: TempDir,
+    home: PathBuf,
+    bin: PathBuf,
+    scratch: PathBuf,
+    state: AppState,
+}
+
+async fn fixture() -> Fx {
+    let tmp = TempDir::new().unwrap();
+    let store = Store::open(&tmp.path().join("smithagents.db"))
+        .await
+        .unwrap();
+    let bus = EventBus::new(1024);
+    let paths = Paths {
+        home: tmp.path().join("home"),
+    };
+    paths.ensure_dirs().unwrap();
+    let dir = |name: &str| {
+        let path = tmp.path().join(name);
+        fs::create_dir(&path).unwrap();
+        path
+    };
+    let (bin, scratch) = (dir("bin"), dir("scratch"));
+    let harness = FakeHarness::scripted(vec![]);
+    let service = AgentService::new(
+        store.clone(),
+        bus.clone(),
+        Arc::new(harness.clone()),
+        paths.clone(),
+        Duration::from_secs(3600),
+    );
+    let intents = IntentService::new(
+        store.clone(),
+        bus.clone(),
+        Arc::new(harness),
+        service.clone(),
+        paths.clone(),
+    );
+    let commands = CommandFinder::new(vec![bin.clone()]);
+    let secrets = SecretsService::new(&paths, &plugins(), commands.clone(), bus.clone());
+    let plugins = PluginManager::start(
+        store.clone(),
+        bus.clone(),
+        Arc::new(secrets.clone()),
+        plugins(),
+        ManagerConfig {
+            commands,
+            ..ManagerConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+    let feedback = FeedbackService::new(
+        store.clone(),
+        intents.clone(),
+        service.clone(),
+        plugins.clone(),
+        paths.clone(),
+    );
+    let state = AppState {
+        service,
+        intents,
+        feedback,
+        bus,
+        store,
+        plugins,
+        secrets,
+        token: Arc::from(TOKEN),
+        instance_id: Arc::from("0123456789abcdef"),
+        ws_clients: Arc::new(AtomicUsize::new(0)),
+        started_at: Instant::now(),
+    };
+    Fx {
+        home: paths.home.clone(),
+        tmp,
+        bin,
+        scratch,
+        state,
+    }
+}
+
+impl Fx {
+    /// Sends `body` as it is, with the valid token; the status and the
+    /// answer's text.
+    async fn send(&self, method: Method, uri: &str, body: &str) -> (StatusCode, String) {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_owned()))
+            .unwrap();
+        let resp = router(self.state.clone()).oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    /// [`Fx::send`] of `body` as JSON (none for `None`), the answer as JSON.
+    async fn call(&self, method: Method, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+        let body = body.map(|v| v.to_string()).unwrap_or_default();
+        let (status, text) = self.send(method, uri, &body).await;
+        let json = serde_json::from_str(&text).unwrap_or_else(|_| panic!("not JSON: {text}"));
+        (status, json)
+    }
+
+    fn file(&self) -> PathBuf {
+        self.home.join("secrets.toml")
+    }
+
+    /// Replaces `secrets.toml` with `text` and `mode`, as an editor that
+    /// saves to a new file and renames it does.
+    fn write(&self, text: &str, mode: u32) {
+        let new = self.home.join("secrets.toml.new");
+        fs::write(&new, text).unwrap();
+        fs::set_permissions(&new, fs::Permissions::from_mode(mode)).unwrap();
+        fs::rename(&new, self.file()).unwrap();
+    }
+
+    fn read(&self) -> String {
+        fs::read_to_string(self.file()).unwrap_or_default()
+    }
+
+    /// Writes `bin/gh`, which logs each run's arguments and then runs `body`.
+    fn gh(&self, body: &str) {
+        let log = self.scratch.join("gh.log");
+        script(
+            &self.bin.join("gh"),
+            &format!("printf '%s\\n' \"$*\" >> '{}'\n{body}", log.display()),
+        );
+    }
+
+    /// Every run of `bin/gh`, as its arguments.
+    fn gh_runs(&self) -> Vec<String> {
+        lines(&self.scratch.join("gh.log"))
+    }
+
+    /// Every event the bus carried, as the WebSocket would send them.
+    fn events(&self) -> String {
+        let backlog = self.state.bus.subscribe(Some(0)).unwrap().backlog;
+        serde_json::to_string(&backlog).unwrap()
+    }
+
+    /// Serves the router on a loopback listener, recording each request's
+    /// method, path and body as the router received them.
+    async fn serve(&self) -> (std::net::SocketAddr, Arc<Mutex<Vec<Seen>>>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = seen.clone();
+        let app = router(self.state.clone()).layer(middleware::from_fn(
+            move |req: Request<Body>, next: Next| {
+                let record = record.clone();
+                async move {
+                    let (parts, body) = req.into_parts();
+                    let bytes = body.collect().await.unwrap().to_bytes();
+                    record.lock().unwrap().push(Seen {
+                        method: parts.method.to_string(),
+                        path: parts.uri.path().to_owned(),
+                        body: String::from_utf8_lossy(&bytes).into_owned(),
+                    });
+                    next.run(Request::from_parts(parts, Body::from(bytes)))
+                        .await
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (addr, seen)
+    }
+
+    async fn wait_for_clients(&self, want: usize) {
+        for _ in 0..200 {
+            if self.state.ws_clients.load(Ordering::SeqCst) == want {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("ws_clients never reached {want}");
+    }
+}
+
+/// A request as the router received it.
+#[derive(Debug, Clone, PartialEq)]
+struct Seen {
+    method: String,
+    path: String,
+    body: String,
+}
+
+fn seen(method: &str, path: &str, body: &str) -> Seen {
+    Seen {
+        method: method.into(),
+        path: path.into(),
+        body: body.into(),
+    }
+}
+
+/// The status of `plugin`'s `key` in an overview's JSON.
+fn secret_in<'a>(overview: &'a Value, plugin: &str, key: &str) -> &'a Value {
+    overview["plugins"]
+        .as_array()
+        .and_then(|plugins| plugins.iter().find(|p| p["plugin_id"] == plugin))
+        .and_then(|p| p["secrets"].as_array())
+        .and_then(|secrets| secrets.iter().find(|s| s["key"] == key))
+        .unwrap_or_else(|| panic!("{plugin}.{key} is in {overview}"))
+}
+
+/// `status` without its `checked_at`, which must be a time.
+fn timeless(mut status: Value) -> Value {
+    let at = status["checked_at"].take();
+    assert!(
+        at.as_str()
+            .is_some_and(|at| chrono::DateTime::parse_from_rfc3339(at).is_ok()),
+        "checked_at {at}"
+    );
+    status
+}
+
+fn assert_no_value(text: &str) {
+    assert!(!text.contains("5ecret"), "{text}");
+}
+
+#[tokio::test]
+async fn the_overview_and_a_check() {
+    let logs = logs();
+    let fx = fixture().await;
+    fx.gh("echo gh-5ecret");
+    let (status, body) = fx.call(Method::GET, "/v1/secrets", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        secret_in(&body, "fixture-gh", "token")["state"],
+        "unchecked"
+    );
+    assert_eq!(fx.gh_runs(), Vec::<String>::new());
+
+    let (status, body) = fx
+        .call(
+            Method::POST,
+            "/v1/secrets/check",
+            Some(json!({"plugin_id": "fixture-gh"})),
+        )
+        .await;
+    assert_eq!(
+        (status, &secret_in(&body, "fixture-gh", "token")["state"]),
+        (StatusCode::OK, &json!("ok"))
+    );
+    // Only the scope ran.
+    assert_eq!(
+        secret_in(&body, "plain-plug", "token")["state"],
+        "unchecked"
+    );
+    assert_eq!(fx.gh_runs(), ["auth token"]);
+    assert_no_value(&body.to_string());
+
+    // An unknown plugin id is not echoed back.
+    let (status, body) = fx
+        .call(
+            Method::POST,
+            "/v1/secrets/check",
+            Some(json!({"plugin_id": "no-such-5ecret"})),
+        )
+        .await;
+    assert_eq!(
+        (status, body),
+        (
+            StatusCode::NOT_FOUND,
+            json!({"error": "plugin_not_found", "message": "no such plugin"})
+        )
+    );
+
+    // A body that is not a check request is refused with the fixed
+    // sentence, never the parser's, which would quote what it met.
+    for body in [
+        json!({"plugin_id": 7}).to_string(),
+        json!({"plugin_id": "fixture-gh", "token": "check-5ecret"}).to_string(),
+        json!({"agent_env": "check-5ecret"}).to_string(),
+        json!({"plugin_id": ["check-5ecret"]}).to_string(),
+        json!("check-5ecret").to_string(),
+        // serde reads a struct from a list of its fields too: not here.
+        json!(["fixture-gh"]).to_string(),
+        "not JSON check-5ecret".to_string(),
+        String::new(),
+    ] {
+        let (status, text) = fx.send(Method::POST, "/v1/secrets/check", &body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {text}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap(),
+            json!({"error": "bad_request", "message": CHECK_BODY}),
+            "{body}"
+        );
+    }
+    assert_eq!(fx.gh_runs(), ["auth token"], "a refusal runs nothing");
+    assert_no_value(&logs.text());
+}
+
+#[tokio::test]
+async fn a_plugin_pointer_is_set_and_removed_and_each_refusal_has_its_code() {
+    let logs = logs();
+    let fx = fixture().await;
+    let url = "/v1/secrets/plugins/plain-plug/token";
+    let (status, body) = fx
+        .call(
+            Method::PUT,
+            url,
+            Some(json!({"kind": "env", "name": "A1_API_SET_V1"})),
+        )
+        .await;
+    assert_eq!(
+        (status, &body["origin"]),
+        (
+            StatusCode::OK,
+            &json!({"kind": "env", "name": "A1_API_SET_V1"})
+        )
+    );
+    assert_eq!(body["state"], "empty");
+    assert_eq!(body["message"], "the variable A1_API_SET_V1 is not set");
+    assert!(fx.read().contains("A1_API_SET_V1"), "{}", fx.read());
+
+    let (status, body) = fx.call(Method::DELETE, url, None).await;
+    assert_eq!(
+        (status, &body["origin"], &body["state"]),
+        (StatusCode::OK, &json!({"kind": "none"}), &json!("not_set"))
+    );
+    assert!(!fx.read().contains("A1_API_SET_V1"), "{}", fx.read());
+
+    // Each refusal: its status, code and fixed sentence, and a fake value in
+    // the wrong place, or in the path, is never echoed back.
+    let unknown_plugin = "/v1/secrets/plugins/no-such-5ecret/token";
+    let unknown_key = "/v1/secrets/plugins/plain-plug/nope-5ecret";
+    for (method, path, body, want, code, message) in [
+        (
+            Method::PUT,
+            url,
+            json!({"kind": "command", "program": "sh", "args": ["cmd-5ecret"]}).to_string(),
+            400,
+            "invalid_pointer",
+            COMMAND_BY_HAND,
+        ),
+        (
+            Method::PUT,
+            url,
+            json!({"kind": "command", "command": ["sh", "-c", "echo cmd-5ecret"]}).to_string(),
+            400,
+            "invalid_pointer",
+            COMMAND_BY_HAND,
+        ),
+        (
+            Method::PUT,
+            url,
+            json!({"kind": "env", "name": "1X-5ecret"}).to_string(),
+            400,
+            "invalid_pointer",
+            BAD_VARIABLE_NAME,
+        ),
+        (
+            Method::PUT,
+            url,
+            json!({"kind": "provider", "provider": "fake-vault", "reference": "-x-5ecret"})
+                .to_string(),
+            400,
+            "invalid_pointer",
+            BAD_REFERENCE,
+        ),
+        (
+            Method::PUT,
+            url,
+            json!({"kind": "provider", "provider": "Fake_5ecret", "reference": "team/x"})
+                .to_string(),
+            400,
+            "invalid_pointer",
+            BAD_PROVIDER,
+        ),
+        (
+            Method::PUT,
+            url,
+            json!({"kind": "provider", "provider": "fake-vault", "reference": "team/x-5ecret"})
+                .to_string(),
+            400,
+            "unknown_provider",
+            "no plugin named fake-vault provides secrets",
+        ),
+        (
+            Method::PUT,
+            url,
+            json!({"kind": "env", "name": "X", "value": "body-5ecret"}).to_string(),
+            400,
+            "bad_request",
+            POINTER_BODY,
+        ),
+        (
+            Method::PUT,
+            url,
+            json!({"kind": "env", "name": 12}).to_string(),
+            400,
+            "bad_request",
+            POINTER_BODY,
+        ),
+        (
+            Method::PUT,
+            url,
+            json!({"kind": "provider", "provider": 7, "reference": "ref-5ecret"}).to_string(),
+            400,
+            "bad_request",
+            POINTER_BODY,
+        ),
+        (
+            Method::PUT,
+            url,
+            json!({"kind": "kind-5ecret"}).to_string(),
+            400,
+            "bad_request",
+            POINTER_BODY,
+        ),
+        // serde reads an enum tagged inside from a list too: not here.
+        (
+            Method::PUT,
+            url,
+            json!(["env", "body-5ecret"]).to_string(),
+            400,
+            "bad_request",
+            POINTER_BODY,
+        ),
+        (
+            Method::PUT,
+            url,
+            json!(["command", "cmd-5ecret"]).to_string(),
+            400,
+            "bad_request",
+            POINTER_BODY,
+        ),
+        (
+            Method::PUT,
+            url,
+            "not JSON body-5ecret".to_string(),
+            400,
+            "bad_request",
+            POINTER_BODY,
+        ),
+        (
+            Method::PUT,
+            url,
+            String::new(),
+            400,
+            "bad_request",
+            POINTER_BODY,
+        ),
+        (
+            Method::PUT,
+            unknown_plugin,
+            json!({"kind": "env", "name": "X"}).to_string(),
+            404,
+            "plugin_not_found",
+            "no such plugin",
+        ),
+        (
+            Method::PUT,
+            unknown_key,
+            json!({"kind": "env", "name": "X"}).to_string(),
+            404,
+            "secret_not_declared",
+            "the plugin declares no secret with that key",
+        ),
+        (
+            Method::DELETE,
+            unknown_key,
+            String::new(),
+            404,
+            "secret_not_declared",
+            "the plugin declares no secret with that key",
+        ),
+        (
+            Method::DELETE,
+            unknown_plugin,
+            String::new(),
+            404,
+            "plugin_not_found",
+            "no such plugin",
+        ),
+    ] {
+        let (status, text) = fx.send(method.clone(), path, &body).await;
+        assert_eq!(status.as_u16(), want, "{method} {path} {body}: {text}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap(),
+            json!({"error": code, "message": message}),
+            "{method} {path} {body}"
+        );
+    }
+    assert!(!fx.file().exists() || !fx.read().contains("5ecret"));
+    // A path segment that is not UTF-8 is refused before the route, naming
+    // the segment only.
+    for method in [Method::PUT, Method::DELETE] {
+        let (status, text) = fx
+            .send(method, "/v1/secrets/plugins/plain-plug/%FF-5ecret", "{}")
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert_no_value(&text);
+    }
+
+    // A file that cannot be used is not written over: its sentence, and its
+    // bytes as they were.
+    let text = "# the owner's own notes\n[plain-plug]\ntoken = { env = \"A1_API_SET_V1\" }\n";
+    fx.write(text, 0o666);
+    for (method, body) in [
+        (
+            Method::PUT,
+            json!({"kind": "env", "name": "A1_API_OTHER_V1"}).to_string(),
+        ),
+        (Method::DELETE, String::new()),
+    ] {
+        let (status, text) = fx.send(method.clone(), url, &body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{method}: {text}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap(),
+            json!({"error": "secrets_file_unusable", "message": OTHERS_CAN_WRITE})
+        );
+    }
+    assert_eq!(fx.read(), text);
+    let mode = fs::metadata(fx.file()).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o666);
+
+    // The file's sentence names a table, a key or a line, never what a line
+    // holds.
+    for (text, sentence) in [
+        (
+            "[plain-plug]\ntoken = { value = \"file-5ecret\" }\n",
+            "secrets.toml cannot be used: plain-plug.token must be { env = ... }, \
+             { command = [...] } or { provider = ..., reference = ... }",
+        ),
+        (
+            "[plain-plug]\ntoken = \"file-5ecret\n",
+            "secrets.toml cannot be used: it is not valid TOML (line 2)",
+        ),
+    ] {
+        fx.write(text, 0o600);
+        let (status, answer) = fx
+            .send(
+                Method::PUT,
+                url,
+                &json!({"kind": "env", "name": "A1_API_OTHER_V1"}).to_string(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&answer).unwrap(),
+            json!({"error": "secrets_file_unusable", "message": sentence})
+        );
+        assert_eq!(fx.read(), text);
+    }
+
+    // A home the daemon cannot write in.
+    fs::remove_file(fx.file()).unwrap();
+    fs::set_permissions(&fx.home, fs::Permissions::from_mode(0o500)).unwrap();
+    struct Restore<'a>(&'a Path);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+    let restore = Restore(&fx.home);
+    // A user the file system lets write anyway (root) has nothing to test.
+    let probe = fx.home.join("probe");
+    if fs::write(&probe, "").is_ok() {
+        fs::remove_file(&probe).unwrap();
+    } else {
+        let (status, body) = fx
+            .call(
+                Method::PUT,
+                url,
+                Some(json!({"kind": "env", "name": "A1_API_OTHER_V1"})),
+            )
+            .await;
+        assert_eq!(
+            (status, body),
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": "io_error", "message": "secrets.toml could not be written."})
+            )
+        );
+        assert!(!fx.file().exists());
+    }
+    drop(restore);
+    let mode = fs::metadata(&fx.home).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700);
+    assert_no_value(&logs.text());
+}
+
+#[tokio::test]
+async fn delete_is_among_the_cors_methods() {
+    let fx = fixture().await;
+    // A preflight carries no token.
+    let req = Request::builder()
+        .method(Method::OPTIONS)
+        .uri("/v1/secrets/plugins/plain-plug/token")
+        .header(header::ORIGIN, "http://localhost:5173")
+        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "DELETE")
+        .body(Body::empty())
+        .unwrap();
+    let resp = router(fx.state.clone()).oneshot(req).await.unwrap();
+    assert!(resp.status().is_success(), "{}", resp.status());
+    let headers: &HeaderMap = resp.headers();
+    let methods = headers
+        .get(header::ACCESS_CONTROL_ALLOW_METHODS)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    assert!(
+        methods.split(',').any(|m| m.trim() == "DELETE"),
+        "{methods:?}"
+    );
+}
+
+type Ws =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+/// The next frame's text, as the daemon sent it.
+async fn next_frame(ws: &mut Ws) -> Value {
+    let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("timed out waiting for a frame")
+        .expect("the socket ended")
+        .unwrap();
+    match msg {
+        Message::Text(text) => serde_json::from_str(text.as_str()).unwrap(),
+        other => panic!("unexpected frame {other:?}"),
+    }
+}
+
+/// Reads the frames of the events published since `seq` and checks that
+/// each is a `secrets_updated` that carries nothing but its type; answers
+/// how many there were.
+async fn updates_since(fx: &Fx, ws: &mut Ws, seq: u64) -> u64 {
+    let latest = fx.state.bus.latest_seq();
+    for want in seq + 1..=latest {
+        let frame = next_frame(ws).await;
+        let mut keys: Vec<&str> = frame
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["at", "kind", "seq"], "{frame}");
+        assert_eq!(frame["seq"], want, "{frame}");
+        assert_eq!(
+            frame["kind"],
+            json!({"type": "secrets_updated", "data": {}}),
+            "{frame}"
+        );
+        assert_no_value(&frame.to_string());
+    }
+    latest - seq
+}
+
+// A client connected to the event stream hears of a write of the file, of a
+// changed file read (not of the first read), and of a state or sentence that
+// changed; never what changed.
+#[tokio::test]
+async fn secrets_updated_reaches_a_connected_client_and_carries_nothing_but_its_type() {
+    let fx = fixture().await;
+    fx.write(
+        "[plain-plug]\ntoken = { env = \"A1_API_EVENT_V5\" }\n",
+        0o600,
+    );
+    let (addr, _) = fx.serve().await;
+    let mut req = format!("ws://{addr}/v1/events")
+        .into_client_request()
+        .unwrap();
+    req.headers_mut().insert(
+        header::AUTHORIZATION,
+        format!("Bearer {TOKEN}").parse().unwrap(),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    fx.wait_for_clients(1).await;
+
+    // The first read of the file is no change.
+    let seq = fx.state.bus.latest_seq();
+    let (status, _) = fx.call(Method::GET, "/v1/secrets", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fx.state.bus.latest_seq(), seq);
+
+    // The service writes the file, and the state it then finds is new.
+    let (status, body) = fx
+        .call(
+            Method::PUT,
+            "/v1/secrets/plugins/plain-plug/token",
+            Some(json!({"kind": "env", "name": "A1_API_EVENT_V5B"})),
+        )
+        .await;
+    assert_eq!((status, &body["state"]), (StatusCode::OK, &json!("empty")));
+    assert_eq!(
+        updates_since(&fx, &mut ws, seq).await,
+        2,
+        "the write, the state"
+    );
+
+    // A file changed by hand, read by the overview.
+    let seq = fx.state.bus.latest_seq();
+    fx.write(
+        "[plain-plug]\ntoken = { env = \"A1_API_EVENT_V5B\" }\n[other-plug]\nkey = { env = \"X\" }\n",
+        0o600,
+    );
+    let (_, body) = fx.call(Method::GET, "/v1/secrets", None).await;
+    assert_eq!(
+        body["unused"],
+        json!([{"table": "other-plug", "key": "key"}])
+    );
+    assert_eq!(
+        updates_since(&fx, &mut ws, seq).await,
+        1,
+        "the changed file"
+    );
+
+    // A check that finds the same state and sentence says nothing; one that
+    // finds another state does.
+    let seq = fx.state.bus.latest_seq();
+    let check = json!({"plugin_id": "plain-plug"});
+    let (_, body) = fx
+        .call(Method::POST, "/v1/secrets/check", Some(check.clone()))
+        .await;
+    assert_eq!(secret_in(&body, "plain-plug", "token")["state"], "empty");
+    assert_eq!(fx.state.bus.latest_seq(), seq);
+    let _unset = set_var("A1_API_EVENT_V5B", "event-5ecret");
+    let (_, body) = fx
+        .call(Method::POST, "/v1/secrets/check", Some(check))
+        .await;
+    assert_eq!(secret_in(&body, "plain-plug", "token")["state"], "ok");
+    assert_eq!(updates_since(&fx, &mut ws, seq).await, 1, "the state");
+}
+
+// The client's four calls against the router: each request as the router
+// received it, each answer in the core types, and an error with the
+// daemon's own code and message.
+#[tokio::test]
+async fn the_client_s_calls_reach_each_route_and_keep_the_daemon_s_refusals() {
+    let fx = fixture().await;
+    fx.gh("echo gh-5ecret");
+    let (addr, seen_by_router) = fx.serve().await;
+    let client = Client::new(&DaemonInfo {
+        pid: 0,
+        port: addr.port(),
+        token: DaemonToken::new(TOKEN),
+        version: smithagents_core::VERSION.to_owned(),
+    });
+    let ours = |o: &smithagents_core::secrets::SecretsOverview, plugin: &str| -> SecretStatus {
+        o.plugins
+            .iter()
+            .find(|p| p.plugin_id == plugin)
+            .and_then(|p| p.secrets.iter().find(|s| s.key == "token"))
+            .cloned()
+            .unwrap_or_else(|| panic!("{plugin} is listed"))
+    };
+
+    let o = client.secrets().await.unwrap();
+    assert_eq!(ours(&o, "fixture-gh").state, SecretState::Unchecked);
+    // Everything, in this fixture's own plugins: a router in the test's
+    // process, whose `CommandFinder` searches the fixture's `bin` only.
+    let o = client.check_secrets(None).await.unwrap();
+    assert_eq!(ours(&o, "fixture-gh").state, SecretState::Ok);
+    assert_eq!(ours(&o, "plain-plug").state, SecretState::NotSet);
+    let o = client.check_secrets(Some("fixture-gh")).await.unwrap();
+    assert_eq!(ours(&o, "fixture-gh").state, SecretState::Ok);
+    let pointer = PointerInput::Env {
+        name: "A1_API_CLIENT_V6".into(),
+    };
+    let status = client
+        .set_plugin_secret("plain-plug", "token", &pointer)
+        .await
+        .unwrap();
+    assert_eq!(
+        (status.origin, status.state, status.message.as_deref()),
+        (
+            SecretOrigin::Env {
+                name: "A1_API_CLIENT_V6".into()
+            },
+            SecretState::Empty,
+            Some("the variable A1_API_CLIENT_V6 is not set")
+        )
+    );
+    let status = client
+        .remove_plugin_secret("plain-plug", "token")
+        .await
+        .unwrap();
+    assert_eq!(
+        (status.origin, status.state),
+        (SecretOrigin::None, SecretState::NotSet)
+    );
+    let url = "/v1/secrets/plugins/plain-plug/token";
+    assert_eq!(
+        seen_by_router.lock().unwrap()[..],
+        [
+            seen("GET", "/v1/secrets", ""),
+            seen("POST", "/v1/secrets/check", "{}"),
+            seen("POST", "/v1/secrets/check", r#"{"plugin_id":"fixture-gh"}"#),
+            seen("PUT", url, r#"{"kind":"env","name":"A1_API_CLIENT_V6"}"#),
+            seen("DELETE", url, ""),
+        ]
+    );
+
+    let api = |result: Result<_, ClientError>| match result {
+        Err(ClientError::Api {
+            status,
+            code,
+            message,
+        }) => (status, code, message),
+        other => panic!("not a refusal: {other:?}"),
+    };
+    let provider = PointerInput::Provider {
+        provider: "fake-vault".into(),
+        reference: "team/x".into(),
+    };
+    assert_eq!(
+        api(client
+            .set_plugin_secret("plain-plug", "token", &provider)
+            .await
+            .map(drop)),
+        (
+            400,
+            "unknown_provider".into(),
+            "no plugin named fake-vault provides secrets".into()
+        )
+    );
+    assert_eq!(
+        api(client.check_secrets(Some("no-such")).await.map(drop)),
+        (404, "plugin_not_found".into(), "no such plugin".into())
+    );
+    assert_eq!(
+        api(client
+            .remove_plugin_secret("plain-plug", "nope")
+            .await
+            .map(drop)),
+        (
+            404,
+            "secret_not_declared".into(),
+            "the plugin declares no secret with that key".into()
+        )
+    );
+    // Each segment is percent-encoded, so no id names another route; one a
+    // URL cannot carry is not found here.
+    for odd in ["a/b", "..", ".", "a?b", ""] {
+        let (status, _, _) = api(client.remove_plugin_secret(odd, "token").await.map(drop));
+        assert_eq!(status, 404, "{odd:?}");
+        let (status, _, _) = api(client
+            .set_plugin_secret("plain-plug", odd, &pointer)
+            .await
+            .map(drop));
+        assert_eq!(status, 404, "{odd:?}");
+    }
+    let seen_by_router = seen_by_router.lock().unwrap();
+    for path in [
+        "/v1/secrets/plugins/a%2Fb/token",
+        "/v1/secrets/plugins/a%3Fb/token",
+    ] {
+        assert!(
+            seen_by_router
+                .iter()
+                .any(|s| s.method == "DELETE" && s.path == path),
+            "{seen_by_router:?}"
+        );
+    }
+    assert!(!fx.read().contains("A1_API_CLIENT_V6"));
+}
+
+// Each route's request and answer, spelled out once through the router.
+#[tokio::test]
+async fn each_route_s_answer_has_its_pinned_json() {
+    let fx = fixture().await;
+    fx.gh("echo gh-5ecret");
+    let (status, body) = fx.call(Method::GET, "/v1/secrets", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        (&body["file"], &body["providers"], &body["unused"]),
+        (
+            &json!({"state": "missing", "message": null}),
+            &json!([]),
+            &json!([])
+        )
+    );
+    let ids: Vec<&Value> = body["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| &p["plugin_id"])
+        .collect();
+    assert_eq!(ids, ["fail-plug", "fixture-gh", "leak-plug", "plain-plug"]);
+    let gh = body["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["plugin_id"] == "fixture-gh")
+        .unwrap();
+    assert_eq!(
+        gh,
+        &json!({
+            "plugin_id": "fixture-gh",
+            "name": "Plugin fixture-gh",
+            "secrets": [{
+                "key": "token",
+                "label": "GitHub sign-in",
+                "help": "Run: gh auth login",
+                "origin": {"kind": "plugin_command", "command": "gh", "label": "GitHub CLI"},
+                "state": "unchecked",
+                "message": null,
+                "checked_at": null
+            }]
+        })
+    );
+
+    let (status, body) = fx
+        .send(
+            Method::POST,
+            "/v1/secrets/check",
+            r#"{"plugin_id":"fixture-gh"}"#,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let body: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        timeless(secret_in(&body, "fixture-gh", "token").clone()),
+        json!({
+            "key": "token",
+            "label": "GitHub sign-in",
+            "help": "Run: gh auth login",
+            "origin": {"kind": "plugin_command", "command": "gh", "label": "GitHub CLI"},
+            "state": "ok",
+            "message": null,
+            "checked_at": null
+        })
+    );
+
+    let url = "/v1/secrets/plugins/plain-plug/token";
+    let (status, body) = fx
+        .send(
+            Method::PUT,
+            url,
+            r#"{"kind":"provider","provider":"fake-vault","reference":"team/x"}"#,
+        )
+        .await;
+    assert_eq!(
+        (status, serde_json::from_str::<Value>(&body).unwrap()),
+        (
+            StatusCode::BAD_REQUEST,
+            json!({"error": "unknown_provider", "message": "no plugin named fake-vault provides secrets"})
+        )
+    );
+    let (status, body) = fx
+        .send(Method::PUT, url, r#"{"kind":"env","name":"A1_API_PIN_V7"}"#)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        timeless(serde_json::from_str(&body).unwrap()),
+        json!({
+            "key": "token",
+            "label": "Token",
+            "help": null,
+            "origin": {"kind": "env", "name": "A1_API_PIN_V7"},
+            "state": "empty",
+            "message": "the variable A1_API_PIN_V7 is not set",
+            "checked_at": null
+        })
+    );
+    let (status, body) = fx.send(Method::DELETE, url, "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        timeless(serde_json::from_str(&body).unwrap()),
+        json!({
+            "key": "token",
+            "label": "Token",
+            "help": null,
+            "origin": {"kind": "none"},
+            "state": "not_set",
+            "message": "nothing is configured for it",
+            "checked_at": null
+        })
+    );
+}
+
+/// A loopback server that records the `Authorization` header of each
+/// request; answers its address.
+async fn recording_server(seen: Arc<Mutex<Vec<String>>>) -> std::net::SocketAddr {
+    let app = axum::Router::new().fallback(move |headers: HeaderMap| {
+        let seen = seen.clone();
+        async move {
+            let auth = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_owned();
+            seen.lock().unwrap().push(auth);
+            "ok"
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    addr
+}
+
+// Review Focus 2: the proof that a value goes nowhere, for what this plan
+// adds. Each value ends in "-5ecret":
+//   var-5ecret     in A1_API_LEAK_VAR, behind plain-plug.token = { env = .. }
+//                  set through PUT
+//   cmd-5ecret     printed by a command pointer written by hand for
+//                  fixture-gh.token, whose argument list also holds
+//                  arg-5ecret (a pasted token, in the file until the entry
+//                  is DELETEd)
+//   daemon-5ecret  in SMITHAGENTS_SECRET_LEAK_PLUG__TOKEN, leak-plug's only
+//                  source
+//   gh-5ecret      printed by bin/gh for fixture-gh after its entry is
+//                  DELETEd
+//   fail-5ecret    printed on both streams by a command pointer of fail-plug
+//                  that exits 2
+// The commands' scripts are files of their own, so the only fake value the
+// owner's file holds is the pasted argument.
+#[tokio::test]
+async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_database() {
+    let logs = logs();
+    let fx = fixture().await;
+    let _var = set_var("A1_API_LEAK_VAR", "var-5ecret");
+    let _daemon = set_var("SMITHAGENTS_SECRET_LEAK_PLUG__TOKEN", "daemon-5ecret");
+    fx.gh("echo gh-5ecret");
+    let (cmd, fail) = (fx.scratch.join("cmd.sh"), fx.scratch.join("fail.sh"));
+    script(&cmd, "echo cmd-5ecret");
+    script(&fail, "echo fail-5ecret; echo fail-5ecret >&2; exit 2");
+    fx.write(
+        &format!(
+            "[fixture-gh]\n\
+             token = {{ command = [\"sh\", \"{}\", \"arg-5ecret\"] }}\n\
+             [fail-plug]\n\
+             token = {{ command = [\"sh\", \"{}\"] }}\n",
+            cmd.display(),
+            fail.display()
+        ),
+        0o600,
+    );
+    let mut answers = Vec::new();
+    let mut statuses: Vec<SecretStatus> = Vec::new();
+
+    let (status, body) = fx.send(Method::GET, "/v1/secrets", "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    answers.push(body);
+    let (status, body) = fx.send(Method::POST, "/v1/secrets/check", "{}").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let o: Value = serde_json::from_str(&body).unwrap();
+    for (plugin, state) in [
+        ("fixture-gh", "ok"),
+        ("leak-plug", "ok"),
+        ("fail-plug", "failed"),
+        ("plain-plug", "not_set"),
+    ] {
+        assert_eq!(secret_in(&o, plugin, "token")["state"], state, "{plugin}");
+    }
+    assert_eq!(
+        secret_in(&o, "fixture-gh", "token")["origin"],
+        json!({"kind": "command", "program": "sh", "args": 2})
+    );
+    assert_eq!(
+        secret_in(&o, "fail-plug", "token")["message"],
+        "its command failed (exit status 2)"
+    );
+    answers.push(body);
+    let (status, body) = fx
+        .send(
+            Method::PUT,
+            "/v1/secrets/plugins/plain-plug/token",
+            &json!({"kind": "env", "name": "A1_API_LEAK_VAR"}).to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let set: SecretStatus = serde_json::from_str(&body).unwrap();
+    assert_eq!(set.state, SecretState::Ok);
+    statuses.push(set);
+    answers.push(body);
+    let (status, body) = fx
+        .send(Method::DELETE, "/v1/secrets/plugins/fixture-gh/token", "")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let removed: SecretStatus = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        (&removed.origin, removed.state),
+        (
+            &SecretOrigin::PluginCommand {
+                command: "gh".into(),
+                label: "GitHub CLI".into()
+            },
+            SecretState::Ok
+        )
+    );
+    assert_eq!(fx.gh_runs(), ["auth token"]);
+    statuses.push(removed);
+    answers.push(body);
+
+    // A plugin's request, its secret resolved by the service.
+    let headers = Arc::new(Mutex::new(Vec::new()));
+    let addr = recording_server(headers.clone()).await;
+    let services = Arc::new(
+        HostServices::new(
+            &plain_manifest(),
+            Arc::new(fx.state.secrets.clone()),
+            HttpPolicy {
+                allow_insecure_loopback: true,
+                ..HttpPolicy::default()
+            },
+        )
+        .unwrap(),
+    );
+    let call = services.begin_call(CallPurpose::Sync);
+    let response = call
+        .http(HttpRequest {
+            method: HttpMethod::Get,
+            url: format!("http://127.0.0.1:{}/", addr.port()),
+            headers: Vec::new(),
+            body: None,
+            auth: Some(Auth::Bearer {
+                secret: "token".into(),
+            }),
+        })
+        .await
+        .unwrap();
+    assert_eq!(response.status, 200);
+    assert_eq!(headers.lock().unwrap()[..], ["Bearer var-5ecret"]);
+
+    let (_, body) = fx.send(Method::GET, "/v1/secrets", "").await;
+    answers.push(body);
+    for answer in &answers {
+        assert_no_value(answer);
+    }
+    assert_no_value(&fx.events());
+    assert_no_value(&fx.read());
+    assert!(fx.read().contains("[fail-plug]"), "{}", fx.read());
+    let overview = fx.state.secrets.overview().await;
+    assert_no_value(&format!("{overview:?} {overview:#?}"));
+    for status in &statuses {
+        assert_no_value(&format!("{status:?}"));
+    }
+    assert_no_value(&serde_json::to_string(&fx.state.plugins.list().await).unwrap());
+    for name in ["smithagents.db", "smithagents.db-wal"] {
+        let bytes = fs::read(fx.tmp.path().join(name)).unwrap_or_default();
+        assert!(
+            !bytes.windows(b"5ecret".len()).any(|w| w == b"5ecret"),
+            "{name}"
+        );
+    }
+    let log = logs.text();
+    assert_no_value(&log);
+    assert!(
+        log.lines().any(|line| line
+            .contains("a secret did not resolve: its command failed (exit status 2)")
+            && line.contains("plugin=fail-plug key=token state=failed")),
+        "{log}"
+    );
+}

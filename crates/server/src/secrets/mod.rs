@@ -42,6 +42,9 @@ use smithagents_plugin_protocol::{Manifest, PluginId, SecretDecl};
 
 use self::file::{shown, write_entry, Edit, Entries, FileRead, SecretsFile, WriteError};
 use self::pointer::Pointer;
+/// The `PUT` route's `invalid_pointer` sentence for a command pointer, which
+/// the app never sets.
+pub(crate) use self::pointer::COMMAND_BY_HAND;
 use self::resolve::{Memory, Outcome, Source};
 use crate::events::EventBus;
 use crate::paths::Paths;
