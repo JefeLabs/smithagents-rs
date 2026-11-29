@@ -46,6 +46,9 @@ use tokio_tungstenite::tungstenite::Message;
 use tower::ServiceExt;
 
 const TOKEN: &str = "test-token-123";
+/// The most a wait for a connection or a frame is given: an upper bound for
+/// a busy machine, never a pace anything must keep.
+const PATIENCE: Duration = Duration::from_secs(60);
 
 /// The PUT route's refusal of a body that is not a pointer the app may set.
 const POINTER_BODY: &str = r#"the body must be {"kind": "env", "name": ...} or {"kind": "provider", "provider": ..., "reference": ...}"#;
@@ -398,14 +401,17 @@ impl Fx {
         (addr, seen)
     }
 
+    /// Waits until `want` clients are connected. The bound is only an upper
+    /// one, for a busy machine: nothing needs the count to move fast.
     async fn wait_for_clients(&self, want: usize) {
-        for _ in 0..200 {
+        let deadline = Instant::now() + PATIENCE;
+        while Instant::now() < deadline {
             if self.state.ws_clients.load(Ordering::SeqCst) == want {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        panic!("ws_clients never reached {want}");
+        panic!("ws_clients never reached {want} within {PATIENCE:?}");
     }
 }
 
@@ -852,9 +858,9 @@ async fn delete_is_among_the_cors_methods() {
 type Ws =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-/// The next frame's text, as the daemon sent it.
+/// The next frame's text, as the daemon sent it, within [`PATIENCE`].
 async fn next_frame(ws: &mut Ws) -> Value {
-    let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+    let msg = tokio::time::timeout(PATIENCE, ws.next())
         .await
         .expect("timed out waiting for a frame")
         .expect("the socket ended")
@@ -1304,7 +1310,9 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
         (&vault["state"], &vault["message"]),
         (
             &json!("unavailable"),
-            &json!(format!("no plugin named {PASTED_PROVIDER} provides secrets"))
+            &json!(format!(
+                "no plugin named {PASTED_PROVIDER} provides secrets"
+            ))
         )
     );
     assert_eq!(
@@ -1416,9 +1424,10 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
         ),
     ] {
         assert!(
-            log.lines().any(|line| line
-                .contains(&format!("a secret did not resolve: {sentence}"))
-                && line.contains(fields)),
+            log.lines().any(
+                |line| line.contains(&format!("a secret did not resolve: {sentence}"))
+                    && line.contains(fields)
+            ),
             "{sentence}: {log}"
         );
     }

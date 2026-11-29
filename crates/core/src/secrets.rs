@@ -301,5 +301,15 @@ mod tests {
                 .plugin_id,
             None
         );
+        // A check of everything is sent as `{}`: the route refuses
+        // `{"plugin_id": null}`.
+        let check = |plugin_id: Option<&str>| {
+            serde_json::to_string(&CheckRequest {
+                plugin_id: plugin_id.map(Into::into),
+            })
+            .unwrap()
+        };
+        assert_eq!(check(None), "{}");
+        assert_eq!(check(Some("github")), r#"{"plugin_id":"github"}"#);
     }
 }
