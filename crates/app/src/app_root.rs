@@ -19,23 +19,65 @@
 //! and on the same engine. Only the store that loaded the list saves it; a
 //! list that could not be read or set aside is never saved, and every shell
 //! says so.
+//!
+//! The root also owns the start page ([`WorkspacesPage`]), made once. ⇧⌘O
+//! ([`ShowWorkspaces`], the app menu's "Workspaces…") draws it over the
+//! shell, from the title bar's bottom to the window's: the open Workspace
+//! stays connected underneath and its chat pages are hidden on the engine
+//! ([`Engine::set_hidden`]). Escape ([`CloseWorkspaces`]) or the page's way
+//! back closes it. What the page chooses reaches the root as a
+//! [`PageEvent`], after the page's own update and outside any update of the
+//! shell, so a switch from it can drop the shell.
 
 use std::path::{Path, PathBuf};
 
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render,
-    Styled as _, Subscription, Window,
+    div, rems, App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement, KeyBinding, ParentElement as _, Render, Styled as _, Subscription, Window,
 };
 use smithagents_center_host::CenterTabHost;
 
 use crate::engine::Engine;
+use crate::layout_store::TITLE_BAR_HEIGHT_REMS;
 use crate::shell::{Shell, ShellOptions, TabHostFactory};
 use crate::tabs::PlaceholderHost;
 use crate::view_models::StatusMessage;
+use crate::views::workspaces::{PageEvent, WorkspacesPage};
+use crate::workspace_vm::workspace_rows;
 use crate::workspaces::{
     save_for_switch, workspace_folder, LoadedList, Workspace, WorkspaceId, WorkspaceList,
     WorkspacesStore,
 };
+
+gpui_kit::actions!(
+    smithagents_app,
+    [
+        /// Show the start page, the list of Workspaces, over the open
+        /// Workspace.
+        ShowWorkspaces,
+        /// Close the start page: back to the open Workspace.
+        CloseWorkspaces,
+    ]
+);
+
+/// Key context of the root view, for its key bindings.
+pub const KEY_CONTEXT: &str = "SmithAgentsApp";
+
+/// cmd-shift-o: ShowWorkspaces (KEY_CONTEXT); escape: CloseWorkspaces (the page's context).
+///
+/// Call it after [`crate::shell::init`]. The menu bar shows ⇧⌘O on its
+/// "Workspaces…" item ([`crate::shell::app_menus`]).
+pub fn init(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("cmd-shift-o", ShowWorkspaces, Some(KEY_CONTEXT)),
+        KeyBinding::new(
+            "escape",
+            CloseWorkspaces,
+            Some(crate::views::workspaces::KEY_CONTEXT),
+        ),
+    ]);
+}
 
 /// Builds the options of the shell for the Workspace whose folder on this
 /// computer is given (its daemon home and the folder of its app files).
@@ -55,13 +97,16 @@ pub struct AppRootOptions {
     pub shells: ShellFactory,
 }
 
-/// The main window's root view: the engine, the list of Workspaces, and the
-/// one shell, for the open Workspace.
+/// The main window's root view: the engine, the list of Workspaces, the
+/// one shell, for the open Workspace, and the start page.
 pub struct AppRoot {
     engine: Engine,
     app_home: PathBuf,
     shells: ShellFactory,
     shell: Entity<Shell>,
+    /// The start page, drawn over the shell while `page_shown`.
+    page: Entity<WorkspacesPage>,
+    page_shown: bool,
     /// The one writer of the list's file: only the store that loaded the
     /// list may save it.
     store: WorkspacesStore,
@@ -105,8 +150,22 @@ impl AppRoot {
         if let Some(notice) = notice {
             say_lasting(&shell, notice, cx);
         }
+        let page = cx.new(|cx| WorkspacesPage::new(window, cx));
+        let page_focus = page.focus_handle(cx);
 
         let subscriptions = vec![
+            cx.subscribe_in(&page, window, |this, _, event: &PageEvent, window, cx| {
+                this.on_page_event(event, window, cx)
+            }),
+            // The title bar is the shell's: a click there gives the shell
+            // under the page the focus, and its keys would act on what is
+            // hidden. The page keeps it while it is shown.
+            cx.on_focus_out(&page_focus, window, |this, _, window, cx| {
+                if this.page_shown {
+                    tracing::debug!("the focus left the start page; taking it back");
+                    this.page.focus_handle(cx).focus(window, cx);
+                }
+            }),
             // The app quits (a signal, or the system's own Quit) with the
             // window still open.
             cx.on_app_quit(|this, cx| {
@@ -122,6 +181,8 @@ impl AppRoot {
             app_home,
             shells,
             shell,
+            page,
+            page_shown: false,
             store,
             list,
             held_notice,
@@ -146,6 +207,83 @@ impl AppRoot {
 
     pub fn engine(&self) -> &Engine {
         &self.engine
+    }
+
+    /// The start page.
+    pub fn page(&self) -> &Entity<WorkspacesPage> {
+        &self.page
+    }
+
+    /// Whether the start page is drawn over the shell.
+    pub fn page_shown(&self) -> bool {
+        self.page_shown
+    }
+
+    /// Hides the chat pages, lists the Workspaces on the page and focuses it.
+    ///
+    /// The page says once, above the rows, that the list's changes are not
+    /// saved when the list could not be read or set aside: the status bar
+    /// that says it too is under the page.
+    pub fn show_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        tracing::debug!(workspace = %self.open_id, "showing the start page");
+        let rows = workspace_rows(&self.list, &self.open_id);
+        let open_name = self.open_name();
+        let notice = self.held_notice.clone();
+        self.page.update(cx, |page, cx| {
+            page.set_list(rows, open_name, cx);
+            page.set_notice(notice, cx);
+        });
+        self.engine.set_hidden(true);
+        self.page_shown = true;
+        self.page.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    /// Shows the chat pages again and focuses the shell.
+    pub fn hide_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        tracing::debug!(workspace = %self.open_id, "closing the start page");
+        self.page_shown = false;
+        self.engine.set_hidden(false);
+        self.shell.update(cx, |shell, cx| shell.focus(window, cx));
+        cx.notify();
+    }
+
+    /// `Open` (or `Back to it`, which opens nothing) then closes the page;
+    /// `Back` closes it. This runs after the page's update, never inside the
+    /// shell's, so the switch may drop the shell.
+    fn on_page_event(&mut self, event: &PageEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            PageEvent::Open(id) => {
+                self.open_workspace(id, window, cx);
+                self.hide_page(window, cx);
+            }
+            PageEvent::Back => self.hide_page(window, cx),
+        }
+    }
+
+    fn on_show_workspaces(
+        &mut self,
+        _: &ShowWorkspaces,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_page(window, cx);
+    }
+
+    fn on_close_workspaces(
+        &mut self,
+        _: &CloseWorkspaces,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.hide_page(window, cx);
+    }
+
+    /// The open Workspace's name.
+    fn open_name(&self) -> String {
+        self.list
+            .workspace(&self.open_id)
+            .map_or_else(|| self.open_id.to_string(), |open| open.name.clone())
     }
 
     /// Opens Workspace `id`. Not a Workspace this version opens: nothing (a debug log).
@@ -239,7 +377,34 @@ fn say_lasting(shell: &Entity<Shell>, text: String, cx: &mut App) {
 }
 
 impl Render for AppRoot {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().child(self.shell.clone())
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let annotating = self.shell.read(cx).annotator().is_some();
+        div()
+            .key_context(KEY_CONTEXT)
+            // Not while a screenshot is annotated: the menu's "Workspaces…"
+            // is then disabled, as the shell's own items are.
+            .when(!annotating, |this| {
+                this.on_action(cx.listener(Self::on_show_workspaces))
+            })
+            .when(self.page_shown, |this| {
+                this.on_action(cx.listener(Self::on_close_workspaces))
+            })
+            .relative()
+            .size_full()
+            .child(self.shell.clone())
+            // Below the title bar, which stays the shell's; the page takes
+            // every click over the shell.
+            .when(self.page_shown, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top(rems(TITLE_BAR_HEIGHT_REMS))
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .occlude()
+                        .child(self.page.clone()),
+                )
+            })
     }
 }

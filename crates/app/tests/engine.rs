@@ -1,8 +1,9 @@
 //! The window's one web engine ([`Engine`]) and each shell's host on it
 //! ([`ShellTabs`]), against a [`RecordingHost`]: one attach whatever the
 //! number of shells, tab ids from one counter, a shell's shutdown closing
-//! only its own tabs, and nothing reaching the host after the engine shuts
-//! down. No GPUI.
+//! only its own tabs, nothing reaching the host after the engine shuts
+//! down, and the chat pages hidden under the start page and shown again at
+//! the last rectangle. No GPUI.
 
 mod common;
 
@@ -245,6 +246,81 @@ fn the_engine_shuts_down_once_and_nothing_reaches_it_after() {
         host.borrow().calls().len(),
         before,
         "no call after the shutdown"
+    );
+}
+
+/// `rect` with no size: where a hidden page sits.
+fn hidden(rect: PixelRect) -> PixelRect {
+    PixelRect {
+        w: 0.0,
+        h: 0.0,
+        ..rect
+    }
+}
+
+#[test]
+fn hidden_pages_have_no_size_until_shown_again() {
+    let mercury = agent("Mercury");
+    let (engine, host) = engine();
+    engine.attach(&NoWindow).unwrap();
+    let calls_after_attach = || host.borrow().calls()[1..].to_vec();
+    let last = || host.borrow().calls().last().cloned().expect("a call");
+
+    engine.set_hidden(true);
+    assert!(engine.is_hidden());
+    engine.set_hidden(false);
+    assert!(!engine.is_hidden());
+    assert!(calls_after_attach().is_empty(), "no tab open: no bounds");
+
+    let mut a = manager(engine.shell_host());
+    open(&mut a, &mercury);
+    a.on_bounds(rect(500.0));
+    engine.set_hidden(true);
+    assert_eq!(last(), HostCall::SetBounds(hidden(rect(500.0))));
+    a.on_bounds(rect(600.0));
+    assert_eq!(
+        last(),
+        HostCall::SetBounds(hidden(rect(500.0))),
+        "only remembered"
+    );
+    let before = host.borrow().calls().len();
+    engine.set_hidden(true);
+    assert_eq!(host.borrow().calls().len(), before, "hidden once");
+
+    engine.set_hidden(false);
+    assert_eq!(last(), HostCall::SetBounds(rect(600.0)));
+}
+
+#[test]
+fn hidden_pages_still_hear_the_theme_and_a_page_opened_under_them_has_no_size() {
+    let (mercury, venus) = (agent("Mercury"), agent("Venus"));
+    let (engine, host) = engine();
+    let mut a = manager(engine.shell_host());
+    open(&mut a, &mercury);
+    a.on_bounds(rect(500.0));
+    engine.set_hidden(true);
+
+    a.set_theme(theme_state(Appearance::Light));
+    assert_eq!(
+        host.borrow().calls().last(),
+        Some(&HostCall::PushTheme(theme_state(Appearance::Light)))
+    );
+
+    // The first shell goes and the next opens a page while they are hidden:
+    // it has no size either, and the next shell's rectangle is remembered.
+    a.shutdown();
+    let mut b = manager(engine.shell_host());
+    b.on_bounds(rect(700.0));
+    let before = host.borrow().calls().len();
+    open(&mut b, &venus);
+    let opened = host.borrow().calls()[before..].to_vec();
+    assert_eq!(kinds(opened.clone()), ["open 2 Venus", "bounds", "show 2"]);
+    assert_eq!(opened[1], HostCall::SetBounds(hidden(rect(500.0))));
+
+    engine.set_hidden(false);
+    assert_eq!(
+        host.borrow().calls().last(),
+        Some(&HostCall::SetBounds(rect(700.0)))
     );
 }
 

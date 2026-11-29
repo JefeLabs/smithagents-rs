@@ -28,6 +28,7 @@ pub mod theme_adapter;
 pub mod update;
 pub mod view_models;
 pub mod views;
+pub mod workspace_vm;
 pub mod workspaces;
 
 use std::path::{Path, PathBuf};
@@ -113,11 +114,12 @@ pub fn shell_options(app: &AppConfig, folder: &Path) -> ShellOptions {
 /// `SMITHAGENTS_WEB_ORIGIN` when set (the Vite dev server,
 /// `http://localhost:5173`).
 ///
-/// The menu bar ([`shell::app_menus`]) has Quit (⌘Q), the pane toggles and
-/// Close Tab. The app quits when its last window closes (not the macOS
-/// default, which keeps the app alive), on Quit and, on Unix, on the first
-/// SIGTERM or SIGINT; each closes the window first, so the layout is saved
-/// the same way. The daemon keeps running either way.
+/// The menu bar ([`shell::app_menus`]) has Workspaces… (⇧⌘O, the start
+/// page), Quit (⌘Q), the pane toggles and Close Tab. The app quits when its
+/// last window closes (not the macOS default, which keeps the app alive), on
+/// Quit and, on Unix, on the first SIGTERM or SIGINT; each closes the window
+/// first, so the layout is saved the same way. The daemon keeps running
+/// either way.
 pub fn run(
     app: AppConfig,
     tab_host: impl FnOnce(&mut App) -> Box<dyn CenterTabHost> + 'static,
@@ -129,6 +131,7 @@ pub fn run(
         .run(move |cx| {
             gpui_kit::init(cx);
             shell::init(cx);
+            app_root::init(cx);
             cx.set_menus(shell::app_menus());
             #[cfg(unix)]
             quit_on_termination_signals(cx);

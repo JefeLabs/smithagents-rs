@@ -30,7 +30,8 @@ use smithagents_theme::tokens::Appearance;
 use super::ui::{fake_connection, FakeAppearance};
 
 /// Opens the root from `options` in a 1200x800 test window, after
-/// `gpui_kit::init` and `smithagents_app::shell::init`.
+/// `gpui_kit::init`, `smithagents_app::shell::init` and
+/// `smithagents_app::app_root::init`, as the app does.
 pub fn open_root(
     cx: &mut TestAppContext,
     options: AppRootOptions,
@@ -38,6 +39,7 @@ pub fn open_root(
     cx.update(|cx| {
         gpui_kit::init(cx);
         smithagents_app::shell::init(cx);
+        smithagents_app::app_root::init(cx);
         let bounds = Bounds {
             origin: Point::default(),
             size: size(px(1200.), px(800.)),

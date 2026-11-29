@@ -10,6 +10,11 @@
 //! the adapter gives each tab the engine's next id, from one counter, so no
 //! id is used twice on the engine whichever shell opened it. A shell's own
 //! shutdown closes only its tabs: the engine stays up for the next shell.
+//!
+//! While the start page shows, the chat pages are hidden
+//! ([`Engine::set_hidden`]): the engine, not a shell, holds that, so no
+//! shell's rectangle reaches a page until they are shown again. The theme
+//! still reaches them.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -27,7 +32,8 @@ const SHUT_DOWN: &str = "the web engine has shut down";
 ///
 /// Clones share the engine. Invariants: the host is attached at most once
 /// and shut down at most once, and no call reaches it after its shutdown;
-/// tab ids on the host come from one counter, from 1, and are never reused.
+/// tab ids on the host come from one counter, from 1, and are never reused;
+/// while hidden, every rectangle the host is told has no size.
 #[derive(Clone)]
 pub struct Engine {
     inner: Rc<RefCell<EngineState>>,
@@ -40,6 +46,28 @@ struct EngineState {
     /// The id the host gives the next tab.
     next_id: u64,
     shut_down: bool,
+    /// The chat pages are hidden: they have bounds of size zero.
+    hidden: bool,
+    /// The last rectangle a shell gave.
+    bounds: Option<PixelRect>,
+    /// How many tabs are open on the host, whichever shell opened them.
+    open_tabs: usize,
+}
+
+impl EngineState {
+    /// The last rectangle a shell gave, with no size while hidden.
+    fn placed(&self) -> Option<PixelRect> {
+        let rect = self.bounds?;
+        Some(if self.hidden {
+            PixelRect {
+                w: 0.0,
+                h: 0.0,
+                ..rect
+            }
+        } else {
+            rect
+        })
+    }
 }
 
 impl Engine {
@@ -50,6 +78,9 @@ impl Engine {
                 attached: None,
                 next_id: 1,
                 shut_down: false,
+                hidden: false,
+                bounds: None,
+                open_tabs: 0,
             })),
         }
     }
@@ -94,6 +125,30 @@ impl Engine {
         self.inner.borrow().shut_down
     }
 
+    /// Hidden: every chat page gets bounds of size zero (the last rectangle's x, y and scale)
+    /// and a shell's `set_bounds` is only remembered. Shown again: the last rectangle a shell
+    /// gave. Bounds reach the host only while a tab is open on it and a rectangle is known.
+    ///
+    /// A page opened while hidden gets bounds of size zero too. The theme
+    /// reaches the pages either way.
+    pub fn set_hidden(&self, hidden: bool) {
+        let mut engine = self.inner.borrow_mut();
+        if std::mem::replace(&mut engine.hidden, hidden) == hidden {
+            return;
+        }
+        tracing::debug!(hidden, "the chat pages are hidden or shown");
+        if engine.shut_down || engine.open_tabs == 0 {
+            return;
+        }
+        if let Some(rect) = engine.placed() {
+            engine.host.set_bounds(rect);
+        }
+    }
+
+    pub fn is_hidden(&self) -> bool {
+        self.inner.borrow().hidden
+    }
+
     /// Makes `call` on the host, unless the engine has shut down.
     fn with_host(&self, call: impl FnOnce(&mut dyn CenterTabHost)) {
         let mut engine = self.inner.borrow_mut();
@@ -105,10 +160,13 @@ impl Engine {
 
 /// One shell's host on the engine. `attach` is [`Engine::attach`]. `open`
 /// gives the tab the engine's next id (from 1, never reused, also when the
-/// host refuses it) and keeps the shell's id -> engine id; `close` and
-/// `show` translate (an unknown id: nothing); `set_bounds`, `push_theme`,
-/// `open_external` pass through. `shutdown` closes on the host every tab of
-/// this shell still open, oldest first, and never shuts the host down. Once
+/// host refuses it) and keeps the shell's id -> engine id; while the pages
+/// are hidden, a page it opens gets bounds of size zero. `close` and `show`
+/// translate (an unknown id: nothing). `set_bounds` is remembered as the
+/// engine's last rectangle and passes through unless the pages are hidden
+/// ([`Engine::set_hidden`]); `push_theme` and `open_external` pass through.
+/// `shutdown` closes on the host every tab of this shell still open, oldest
+/// first, and never shuts the host down. Once
 /// the engine is shut down nothing reaches the host, and `open` answers
 /// `HostError::Engine("the web engine has shut down".into())`.
 pub struct ShellTabs {
@@ -146,6 +204,14 @@ impl CenterTabHost for ShellTabs {
             "opening a tab on the engine"
         );
         engine.host.open(TabSpec { id, ..spec }, boot)?;
+        engine.open_tabs += 1;
+        if engine.hidden {
+            // The shell's own rectangle follows the open, and is only
+            // remembered: the page is hidden from the start.
+            if let Some(rect) = engine.placed() {
+                engine.host.set_bounds(rect);
+            }
+        }
         self.open.push((shells, id));
         Ok(())
     }
@@ -155,6 +221,7 @@ impl CenterTabHost for ShellTabs {
             return;
         };
         let (_, engine_id) = self.open.remove(at);
+        self.engine.inner.borrow_mut().open_tabs -= 1;
         self.engine.with_host(|host| host.close(engine_id));
     }
 
@@ -165,7 +232,11 @@ impl CenterTabHost for ShellTabs {
     }
 
     fn set_bounds(&mut self, rect: PixelRect) {
-        self.engine.with_host(|host| host.set_bounds(rect));
+        let mut engine = self.engine.inner.borrow_mut();
+        engine.bounds = Some(rect);
+        if !engine.hidden && !engine.shut_down {
+            engine.host.set_bounds(rect);
+        }
     }
 
     fn push_theme(&mut self, state: &ThemeState) {
@@ -179,6 +250,7 @@ impl CenterTabHost for ShellTabs {
     fn shutdown(&mut self) {
         let open = std::mem::take(&mut self.open);
         tracing::debug!(tabs = open.len(), "closing a shell's tabs on the engine");
+        self.engine.inner.borrow_mut().open_tabs -= open.len();
         for (_, engine_id) in open {
             self.engine.with_host(|host| host.close(engine_id));
         }

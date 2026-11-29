@@ -176,16 +176,18 @@ pub fn init(cx: &mut App) {
     crate::views::feedback::init(cx);
 }
 
-/// The macOS menu bar: the app menu (Quit), View (the pane toggles) and
-/// Window (Close Tab, enabled only while a tab is active: the shell
+/// The macOS menu bar: the app menu ("Workspaces…", the start page, which
+/// the root view handles; then "Quit SmithAgents"), View (the pane toggles)
+/// and Window (Close Tab, enabled only while a tab is active: the shell
 /// handles [`CloseActiveTab`] only then). Set once with `App::set_menus`;
 /// each item shows its key binding.
 pub fn app_menus() -> Vec<Menu> {
     vec![
-        Menu::new(crate::WINDOW_TITLE).items([MenuItem::action(
-            format!("Quit {}", crate::WINDOW_TITLE),
-            Quit,
-        )]),
+        Menu::new(crate::WINDOW_TITLE).items([
+            MenuItem::action("Workspaces…", crate::app_root::ShowWorkspaces),
+            MenuItem::separator(),
+            MenuItem::action(format!("Quit {}", crate::WINDOW_TITLE), Quit),
+        ]),
         Menu::new("View").items([
             MenuItem::action("Toggle Agents Pane", ToggleAgentsPane),
             MenuItem::action("Toggle Settings", ToggleSettingsPane),
@@ -654,6 +656,12 @@ impl Shell {
 
     pub fn state(&self) -> &Entity<ShellState> {
         &self.state
+    }
+
+    /// Gives the shell the focus, as it takes it when built: its keys act
+    /// again (the start page closed over it).
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.focus.focus(window, cx);
     }
 
     /// The feedback draft and its capture sequence.
