@@ -79,6 +79,10 @@ const STILL_STARTING: Duration = Duration::from_secs(60);
 /// The longest reconnect delay of a link to a daemon on another machine: a
 /// reconnect over a port-forward costs an SSH call.
 const REMOTE_BACKOFF_MAX: Duration = Duration::from_secs(30);
+/// The delays after a refused key or an unknown host key on the way to a
+/// daemon on another machine: see [`LinkConfig::refused_backoff_min`].
+const REFUSED_BACKOFF_MIN: Duration = Duration::from_secs(30);
+const REFUSED_BACKOFF_MAX: Duration = Duration::from_secs(600);
 
 /// Where the daemon is, and how the link connects to it.
 #[derive(Debug, Clone)]
@@ -91,6 +95,15 @@ pub struct LinkConfig {
     pub backoff_min: Duration,
     /// Longest reconnect delay.
     pub backoff_max: Duration,
+    /// For a daemon on another machine, after a key that was refused or a
+    /// host key that is not known ([`RemoteError::permission_failure`],
+    /// [`RemoteError::host_key_failure`]): the first delay, which doubles
+    /// up to `refused_backoff_max`. 30 s to 10 minutes: such a failure
+    /// needs the owner, and asking again often can make that machine ban
+    /// this computer. Every other failure keeps `backoff_min` to
+    /// `backoff_max`.
+    pub refused_backoff_min: Duration,
+    pub refused_backoff_max: Duration,
     /// How long health, the lists and the subscription may take together
     /// before the daemon counts as unreachable.
     pub snapshot_timeout: Duration,
@@ -189,6 +202,8 @@ impl LinkConfig {
             version,
             backoff_min: Duration::from_millis(500),
             backoff_max: Duration::from_secs(10),
+            refused_backoff_min: REFUSED_BACKOFF_MIN,
+            refused_backoff_max: REFUSED_BACKOFF_MAX,
             snapshot_timeout: Duration::from_secs(10),
             limits_first: LIMITS_FIRST_READ,
             limits_interval: LIMITS_READ_EVERY,
@@ -979,6 +994,10 @@ enum Exit {
     /// found its connection lost.
     StreamEnded,
     Failed(LinkFailure),
+    /// A key refused, or a host key not known, on the way to a daemon on
+    /// another machine: retried as `Failed`, after the slower backoff of
+    /// [`LinkConfig::refused_backoff_min`].
+    Refused(LinkFailure),
 }
 
 fn unreachable(e: impl std::fmt::Display) -> Exit {
@@ -991,6 +1010,9 @@ fn unreachable(e: impl std::fmt::Display) -> Exit {
 async fn run(config: LinkConfig, shared: Arc<Shared>, tx: mpsc::Sender<Action>) {
     let (backoff_min, backoff_max) = clamp_backoff(config.backoff_min, config.backoff_max);
     let mut delay = backoff_min;
+    let (refused_min, refused_max) =
+        clamp_backoff(config.refused_backoff_min, config.refused_backoff_max);
+    let mut refused_delay = refused_min;
     let mut announced = false;
     let mut source = match Source::open(&config).await {
         Ok(source) => source,
@@ -1006,7 +1028,9 @@ async fn run(config: LinkConfig, shared: Arc<Shared>, tx: mpsc::Sender<Action>) 
         if reached {
             announced = false;
             delay = backoff_min;
+            refused_delay = refused_min;
         }
+        let mut wait = None;
         match exit {
             Exit::ReceiverGone => return,
             Exit::StreamEnded => tracing::debug!("event stream ended; reconnecting"),
@@ -1021,6 +1045,12 @@ async fn run(config: LinkConfig, shared: Arc<Shared>, tx: mpsc::Sender<Action>) 
                 tracing::debug!("daemon link failed: {}", failure.message());
                 *lock(&shared.last_error) = Some(failure);
             }
+            Exit::Refused(failure) => {
+                tracing::debug!("daemon link failed: {}", failure.message());
+                *lock(&shared.last_error) = Some(failure);
+                wait = Some(refused_delay);
+                refused_delay = next_delay(refused_delay, refused_max);
+            }
         }
         if !announced {
             announced = true;
@@ -1032,8 +1062,13 @@ async fn run(config: LinkConfig, shared: Arc<Shared>, tx: mpsc::Sender<Action>) 
                 return;
             }
         }
-        tokio::time::sleep(delay).await;
-        delay = next_delay(delay, backoff_max);
+        match wait {
+            Some(wait) => tokio::time::sleep(wait).await,
+            None => {
+                tokio::time::sleep(delay).await;
+                delay = next_delay(delay, backoff_max);
+            }
+        }
     }
 }
 
@@ -1170,7 +1205,12 @@ impl RemoteSource {
             }
             Err(error) => {
                 tracing::debug!("the daemon on the other machine was not reached: {error}");
-                Err(Exit::Failed(self.failure(&error, patience)))
+                let failure = self.failure(&error, patience);
+                if error.permission_failure() || error.host_key_failure() {
+                    Err(Exit::Refused(failure))
+                } else {
+                    Err(Exit::Failed(failure))
+                }
             }
         }
     }

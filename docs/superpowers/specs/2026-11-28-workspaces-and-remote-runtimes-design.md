@@ -720,7 +720,7 @@ repository. [decided] Nothing about META changes here.
 | | What happens |
 |---|---|
 | The daemon | keeps working: turns run, the queue advances, messages are stored. It never learns the app is gone except by its client count. |
-| The link | the event stream ends; it reports "Reconnecting" and runs "Connecting, every time" with a delay that doubles from 0.5 s to 30 s |
+| The link | the event stream ends; it reports "Reconnecting" and runs "Connecting, every time" with a delay that doubles from 0.5 s to 30 s (after a refused key or an unknown host key, from 30 s to 10 minutes) |
 | The banner and the status bar | "Reconnecting to build box…", with the last failure on a second line, such as "SSH to dev@build.example failed: Connection timed out" |
 | The panes | keep the last lists; the card's dot shows reconnecting; a command answers "Not connected to the daemon" |
 | A chat page | shows its own lost-connection state and asks again at the same address |
@@ -755,8 +755,8 @@ An upgrade is never automatic. [my call]
 | `ssh` is not found | The ssh program was not found on this computer. | no retry |
 | `ssh` is there but cannot be started (not executable, too many open files) | SSH to dev@build.example failed: ssh could not be started: `<the system's reason>` | retried by the link |
 | `ssh` exits 255 | SSH to dev@build.example failed: `<the last line ssh printed>` | retried by the link |
-| …and that line is a host-key failure | adds: Run "ssh dev@build.example" once in a terminal to accept that machine's host key. | |
-| …or a permission failure | adds: SmithAgents uses your SSH keys and agent and never asks for a password. Check that "ssh dev@build.example" works in a terminal without asking anything. | |
+| …and that line is a host-key failure | adds: Run "ssh dev@build.example" once in a terminal to accept that machine's host key. | retried, the wait doubling from 30 s to 10 minutes (as built, B1 plan 2's wave: a machine may ban a computer that keeps trying) |
+| …or a permission failure | adds: SmithAgents uses your SSH keys and agent and never asks for a password. Check that "ssh dev@build.example" works in a terminal without asking anything. | retried, the wait doubling from 30 s to 10 minutes (as built, the same) |
 | no answer within the limit | SSH to dev@build.example did not answer in time. | retried |
 | no `smithagents_check=1` in the answer | dev@build.example answered, but SmithAgents could not run its check there. It needs a POSIX sh on that machine. | no retry |
 | no daemon there | SmithAgents is not installed on build box. | "Install…" |

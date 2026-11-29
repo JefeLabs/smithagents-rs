@@ -893,6 +893,127 @@ fn remote_config(remote: Arc<dyn Remote>) -> LinkConfig {
     config
 }
 
+/// A remote whose every check fails with one error, and which notes when
+/// each check was asked.
+struct FailingChecks {
+    config: smithagents_client::remote::RemoteConfig,
+    error: RemoteError,
+    asked: std::sync::Mutex<Vec<Instant>>,
+}
+
+impl FailingChecks {
+    fn new(error: RemoteError) -> Arc<Self> {
+        Arc::new(Self {
+            config: scripted_config(None),
+            error,
+            asked: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    /// The waits between the checks so far.
+    fn gaps(&self) -> Vec<Duration> {
+        let asked = self.asked.lock().unwrap();
+        asked.windows(2).map(|w| w[1] - w[0]).collect()
+    }
+}
+
+impl Remote for FailingChecks {
+    fn config(&self) -> &smithagents_client::remote::RemoteConfig {
+        &self.config
+    }
+
+    fn check(
+        &self,
+    ) -> futures::future::BoxFuture<'_, Result<smithagents_client::remote::CheckReport, RemoteError>>
+    {
+        self.asked.lock().unwrap().push(Instant::now());
+        let error = self.error.clone();
+        Box::pin(async move { Err(error) })
+    }
+
+    fn start(&self) -> futures::future::BoxFuture<'_, Result<DaemonInfo, RemoteError>> {
+        unreachable!("no check passes")
+    }
+
+    fn route(
+        &self,
+    ) -> futures::future::BoxFuture<'_, Result<smithagents_client::remote::Route, RemoteError>>
+    {
+        unreachable!("no check passes")
+    }
+
+    fn forward(
+        &self,
+        _remote_port: u16,
+    ) -> futures::future::BoxFuture<'_, Result<smithagents_client::remote::Forward, RemoteError>>
+    {
+        unreachable!("no check passes")
+    }
+}
+
+/// A key refused or a host key not known needs the owner, and asking again
+/// often can make that machine ban this computer: the link waits from
+/// `refused_backoff_min`, doubling up to `refused_backoff_max` (30 s and 10
+/// minutes by default), and says the same sentence and hint as before. Any
+/// other retried failure keeps the backoff it had. The limits are passed in
+/// short; only how long the link waited at least is asserted.
+#[tokio::test]
+async fn a_refused_key_or_an_unknown_host_key_is_asked_again_slowly() {
+    let remote = ScriptedRemote::new(scripted_config(None));
+    let defaults = remote_config(remote);
+    assert_eq!(
+        (defaults.refused_backoff_min, defaults.refused_backoff_max),
+        (Duration::from_secs(30), Duration::from_secs(600))
+    );
+    let ms = Duration::from_millis;
+    for (line, hint) in [
+        (
+            "dev@build.example: Permission denied (publickey).",
+            "never asks for a password",
+        ),
+        (
+            "Host key verification failed.",
+            "to accept that machine's host key",
+        ),
+    ] {
+        let remote = FailingChecks::new(RemoteError::SshFailed {
+            last_line: line.into(),
+        });
+        let mut cfg = remote_config(Arc::clone(&remote) as Arc<dyn Remote>);
+        (cfg.backoff_min, cfg.backoff_max) = (ms(10), ms(20));
+        (cfg.refused_backoff_min, cfg.refused_backoff_max) = (ms(150), ms(300));
+        let (link, _rx) = DaemonLink::start(cfg);
+        until_true("four checks", || remote.gaps().len() >= 3).await;
+        let gaps = remote.gaps();
+        assert!(gaps[0] >= ms(150), "{line}: {gaps:?}");
+        assert!(gaps[1] >= ms(300), "{line}: {gaps:?}");
+        assert!(gaps[2] >= ms(300), "{line}: {gaps:?}");
+        let message = link.last_error().unwrap();
+        assert!(
+            message.starts_with(&format!("SSH to dev@build.example failed: {line} "))
+                && message.contains(hint),
+            "{message}"
+        );
+        assert_eq!(link.last_error_kind(), Some(LinkErrorKind::Unreachable));
+    }
+
+    // Any other retried failure: the backoff it had, whatever the slow one.
+    for error in [
+        RemoteError::SshTimedOut,
+        RemoteError::SshFailed {
+            last_line: "ssh: connect to host build.example port 22: Connection refused".into(),
+        },
+    ] {
+        let remote = FailingChecks::new(error);
+        let mut cfg = remote_config(Arc::clone(&remote) as Arc<dyn Remote>);
+        (cfg.backoff_min, cfg.backoff_max) = (ms(10), ms(20));
+        (cfg.refused_backoff_min, cfg.refused_backoff_max) =
+            (Duration::from_secs(3600), Duration::from_secs(3600));
+        let (_link, _rx) = DaemonLink::start(cfg);
+        until_true("four checks", || remote.gaps().len() >= 3).await;
+    }
+}
+
 /// [`remote_config`] on a scripted remote.
 fn scripted_link(remote: &Arc<ScriptedRemote>) -> LinkConfig {
     remote_config(Arc::clone(remote) as Arc<dyn Remote>)
