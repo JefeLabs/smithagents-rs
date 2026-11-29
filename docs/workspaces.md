@@ -85,7 +85,7 @@ A new Workspace's daemon starts on an empty home. Nothing is copied from another
 
 - **Repositories.** Add them in Settings → Source repositories.
 - **Installed plugins.** They live in `<home>/plugins/`: install them again in the new Workspace. The built-in plugins beside the daemon, and Feedback, which is compiled into it, are there in every Workspace.
-- **`secrets.toml`.** Each daemon reads its own `<home>/secrets.toml`: copy the file into the new folder (it must not be writable by group or others) or write the entries again. Secrets taken from `SMITHAGENTS_SECRET_…` variables reach every daemon the app starts.
+- **`secrets.toml`.** Each daemon reads its own `<home>/secrets.toml`: copy the file into the new folder (it must not be writable by group or others) or write the entries again. Secrets taken from `SMITHAGENTS_SECRET_…` variables reach every daemon the app starts on this computer. A daemon on another machine gets none of this computer's variables, nor those its login shell's profile exports there (it takes only that shell's `PATH`): give it its secrets in its own `secrets.toml`.
 - **Limits** and the rest of the agent defaults (**Agents working at once** among them) start as a new daemon has them: every limit off (see [limits](#limits)).
 - Agents, intents, chats, the queue, routines and the Feedback draft: none.
 

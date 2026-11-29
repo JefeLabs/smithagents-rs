@@ -142,7 +142,7 @@ Screen readers hear the same, on one line, after the runtime's line. **The mark*
 
 ## The API
 
-All routes are on the daemon's loopback port, with the header `Authorization: Bearer <daemon token>`. Errors are JSON: `{"error": "<code>", "message": "<text>"}`.
+All routes are on the daemon's loopback port and, for a daemon started with `--listen <ip>:<port>` (the daemon of a Workspace on another machine, with HTTPS), over HTTPS on that address too: the same routes on both, each with the header `Authorization: Bearer <daemon token>`. Errors are JSON: `{"error": "<code>", "message": "<text>"}`.
 
 | Route | What it does |
 | --- | --- |

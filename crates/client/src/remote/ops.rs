@@ -232,7 +232,7 @@ mod tests {
         // The log's lines are shown in a sentence: cleaned of control and
         // format characters, bounded, without blank lines, the last 20.
         let mut log: Vec<String> = (1..=30).map(|n| format!("line {n}")).collect();
-        log.push("\u{1b}[31mred\u{1b}[0m \u{202e}reversed".into());
+        log.push("\u{1b}[31mred\u{1b}[0m \u{202e}rever\u{ad}sed\u{2028}\u{206b}\u{e007f}".into());
         log.push("x".repeat(1000));
         log.push("   ".into());
         let lines: Vec<&str> = log.iter().map(String::as_str).collect();

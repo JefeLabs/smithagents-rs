@@ -1534,8 +1534,10 @@ still stops the daemon at start.
 
 ## The API
 
-The routes are on the daemon's loopback port, with the header
-`Authorization: Bearer <daemon token>`. Errors are JSON:
+The routes are on the daemon's loopback port and, for a daemon started with
+`--listen <ip>:<port>` (the daemon of a Workspace on another machine, with
+HTTPS), over HTTPS on that address too: the same routes on both, each with
+the header `Authorization: Bearer <daemon token>`. Errors are JSON:
 `{"error": "<code>", "message": "<text>"}`.
 
 | Route | What it does |

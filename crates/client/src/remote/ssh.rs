@@ -19,7 +19,8 @@
 //! call's whole process group is killed. Standard output can carry the daemon's lockfile, token
 //! included: it is never logged, and is read up to 1 MiB. Of standard error
 //! only the last 4 KiB are kept, for its last line, which is cleaned of
-//! control characters and cut to 256 characters.
+//! control and format characters (`smithagents_core::text::hidden`) and cut
+//! to 256 characters.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -30,6 +31,7 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
+use smithagents_core::text;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 
@@ -565,9 +567,7 @@ impl Tail {
         self.0.drain(..over);
     }
 
-    /// The last line that is not blank: control characters, bidirectional
-    /// controls and zero-width characters removed (a tab becomes a space),
-    /// trimmed, at most [`LAST_LINE_CHARS`] characters.
+    /// The last line that is not blank, [`clean`]ed.
     fn last_line(&self) -> String {
         String::from_utf8_lossy(&self.0)
             .lines()
@@ -578,34 +578,23 @@ impl Tail {
     }
 }
 
-/// A line another program printed, for a sentence of the app's: control
-/// and format characters removed (a tab becomes a space), trimmed, at most
-/// [`LAST_LINE_CHARS`] characters.
+/// A line another program printed, for a sentence of the app's: a tab
+/// becomes a space, the other characters [`text::hidden`] names are removed
+/// (control characters, and those that draw nothing, reorder or break the
+/// text: with them a remote could reorder or hide the app's own words in the
+/// sentence that quotes its line), trimmed, at most [`LAST_LINE_CHARS`]
+/// characters. [`text::hidden`] is the list the daemon and the app clean a
+/// plugin's text by too.
 pub(super) fn clean(line: &str) -> String {
     let line: String = line
         .chars()
         .filter_map(|c| match c {
             '\t' => Some(' '),
-            c if c.is_control() || unseen(c) => None,
+            c if text::hidden(c) => None,
             c => Some(c),
         })
         .collect();
     line.trim().chars().take(LAST_LINE_CHARS).collect()
-}
-
-/// The bidirectional controls and the zero-width characters: with them a
-/// remote could reorder or hide the app's own words in the sentence that
-/// quotes its line.
-fn unseen(c: char) -> bool {
-    matches!(
-        c,
-        '\u{061C}'
-            | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-    )
 }
 
 /// Reads `ssh -G`'s `key value` lines.
@@ -964,13 +953,17 @@ mod tests {
         tail.push(format!("{}\n", "x".repeat(1000)).as_bytes());
         assert_eq!(tail.last_line(), "x".repeat(LAST_LINE_CHARS));
         assert_eq!(Tail::default().last_line(), "");
-        // Format characters cannot reorder or hide the app's own words.
+        // Format characters cannot reorder or hide the app's own words: no
+        // character the shared rule names reaches the line, the line and
+        // paragraph separators, the soft hyphen, the deprecated format
+        // controls and the tags among them.
         let mut tail = Tail::default();
         tail.push(
-            "a\u{202E}b\u{200B}c\u{FEFF}d\u{2066}e\u{061C}f\u{2060}g\u{200F}h\u{2064}i\u{2069}j\n"
+            "a\u{202E}b\u{200B}c\u{FEFF}d\u{2066}e\u{061C}f\u{2060}g\u{200F}h\u{2064}i\u{2069}j\
+             \u{2028}k\u{2029}l\u{AD}m\u{206A}n\u{206F}o\u{E0001}p\u{E0041}q\n"
                 .as_bytes(),
         );
-        assert_eq!(tail.last_line(), "abcdefghij");
+        assert_eq!(tail.last_line(), "abcdefghijklmnopq");
         for kept in ["d\u{e9}j\u{e0} vu", "\u{4e2d}\u{6587}", "\u{1F600}"] {
             let mut tail = Tail::default();
             tail.push(format!("{kept}\n").as_bytes());
@@ -1027,8 +1020,10 @@ mod tests {
         }
         // Shown in a sentence, it is cleaned as ssh's own lines are.
         assert_eq!(
-            read_route("proxyjump bastion\nhostname b\u{202e}x\u{7}y\n"),
-            Ok(Route::Proxied { host: "bxy".into() })
+            read_route("proxyjump bastion\nhostname b\u{202e}x\u{7}y\u{2028}z\u{e0020}w\n"),
+            Ok(Route::Proxied {
+                host: "bxyzw".into()
+            })
         );
         // Reached directly, it must be an address, whichever line comes first.
         for text in [
