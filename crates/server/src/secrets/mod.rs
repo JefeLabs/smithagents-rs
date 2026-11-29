@@ -18,7 +18,8 @@
 //! ([`provider`]): the provider is a built-in plugin that fills the secrets
 //! role, which the service asks the manager about through the
 //! [`PluginsView`] the daemon gives it with [`SecretsService::connect`]. A
-//! provider's own secrets never point at a provider.
+//! provider's own secrets never point at a provider. Through the same view,
+//! a check renews each plugin of its scope that it finds resolving again.
 //!
 //! What the last resolution of each secret found (its origin, state and
 //! sentence) is kept in memory for the overview, and a change of it is
@@ -259,13 +260,20 @@ impl SecretsService {
     }
 
     /// Drops what is remembered for the scope, resolves it now, four at a time,
-    /// and answers the overview. One check at a time; a second waits.
+    /// renews the plugins it finds resolving again, and answers the overview.
+    /// One check at a time; a second waits.
     ///
     /// Checks of everything are merged: one that waited while a check of
     /// everything began after it was asked answers the overview that check
     /// left, without running again (that check did this one's work since it
     /// was asked), so any number asked together run at most two. A check of
     /// one plugin is merged with nothing.
+    ///
+    /// Once the scope is resolved, each plugin of it that declares secrets,
+    /// every one of which resolved, is renewed through the manager's view
+    /// ([`PluginsView::renew_held`]): one held in `needs_auth` because a
+    /// secret did not resolve runs again at once; any other is left as it is.
+    /// A merged check renews nothing: the check that did its work did.
     pub async fn check(&self, scope: CheckScope) -> Result<SecretsOverview, SecretsError> {
         let inner = &*self.inner;
         let plugins: Vec<&Plugin> = match &scope {
@@ -275,7 +283,7 @@ impl SecretsService {
             }
         };
         let asked = inner.checks_begun.load(Ordering::SeqCst);
-        let _turn = inner.checking.lock().await;
+        let turn = inner.checking.lock().await;
         match scope {
             CheckScope::All => {
                 if inner.checks_begun.load(Ordering::SeqCst) != asked {
@@ -287,20 +295,36 @@ impl SecretsService {
             CheckScope::Plugin(_) => plugins.iter().for_each(|plugin| inner.forget(&plugin.id)),
         }
         // Made here, run below: a future does nothing until it is polled.
+        // Each answers its plugin's place in `plugins` and whether the
+        // secret resolved; the value is dropped at once.
         let shared = &self.inner;
         let resolutions: Vec<_> = plugins
             .iter()
-            .flat_map(|plugin| {
-                plugin
-                    .secrets
-                    .iter()
-                    .map(|decl| shared.resolve(plugin, decl))
+            .enumerate()
+            .flat_map(|(at, plugin)| {
+                plugin.secrets.iter().map(move |decl| async move {
+                    (at, shared.resolve(plugin, decl).await.1.is_ok())
+                })
             })
             .collect();
+        let mut resolved = vec![true; plugins.len()];
         stream::iter(resolutions)
             .buffer_unordered(CHECKED_AT_ONCE)
-            .for_each(|_| std::future::ready(()))
+            .for_each(|(at, ok)| {
+                resolved[at] &= ok;
+                std::future::ready(())
+            })
             .await;
+        // The view is asked holding none of the service's locks: the manager
+        // may call `forget` meanwhile (enabling a plugin), and the next check
+        // need not wait for the renewals.
+        drop(turn);
+        let resolving = plugins
+            .iter()
+            .zip(resolved)
+            .filter(|(plugin, all)| *all && !plugin.secrets.is_empty())
+            .map(|(plugin, _)| &plugin.id);
+        inner.renew(resolving).await;
         Ok(inner.overview())
     }
 
@@ -645,6 +669,21 @@ impl Inner {
         // What the provider of that id answered for any plugin's reference.
         if self.provider(plugin).is_some() {
             self.memory.drop_provider(plugin);
+        }
+    }
+
+    /// Asks the manager to renew each of `plugins`, one after another, whose
+    /// declared secrets a check found all resolving. The manager renews only
+    /// a plugin it holds in `needs_auth` because a secret did not resolve,
+    /// under that plugin's own locks (`config_writes`, then `live`); it
+    /// leaves any other as it is. Nothing before `connect`. The caller holds
+    /// none of the service's locks.
+    async fn renew(&self, plugins: impl Iterator<Item = &PluginId>) {
+        let Some(view) = self.view.borrow().clone() else {
+            return;
+        };
+        for plugin in plugins {
+            view.renew_held(plugin.as_ref()).await;
         }
     }
 

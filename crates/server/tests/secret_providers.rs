@@ -16,17 +16,21 @@ mod common;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::json;
+use smithagents_core::event::EventKind;
+use smithagents_core::plugin::PluginState;
 use smithagents_core::secrets::{
     PointerInput, ProviderInfo, SecretOrigin, SecretState, SecretStatus, SecretsOverview,
 };
 use smithagents_plugin_host::{CallError, CallHandle, PluginRuntime, SecretSource};
-use smithagents_plugin_protocol::{HostMode, Manifest, PluginId, SyncPage, SyncRequest};
+use smithagents_plugin_protocol::{
+    HostMode, Manifest, PluginError, PluginId, SyncPage, SyncRequest,
+};
 use smithagents_server::events::EventBus;
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{LoadedPlugin, ManagerConfig, Origin, PluginManager};
@@ -53,9 +57,20 @@ fn id(text: &str) -> PluginId {
     text.parse().unwrap()
 }
 
-/// A runtime that counts its calls and answers each with an empty last page.
+/// A runtime that counts its calls and answers each with an empty last page,
+/// or, once it `refuses`, as a service that refused the credentials it was
+/// given.
 #[derive(Default)]
-struct Counting(AtomicUsize);
+struct Counting {
+    calls: AtomicUsize,
+    refuses: AtomicBool,
+}
+
+impl Counting {
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
 
 #[async_trait]
 impl PluginRuntime for Counting {
@@ -64,7 +79,12 @@ impl PluginRuntime for Counting {
     }
 
     async fn sync(&self, _call: CallHandle, _req: SyncRequest) -> Result<SyncPage, CallError> {
-        self.0.fetch_add(1, Ordering::SeqCst);
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if self.refuses.load(Ordering::SeqCst) {
+            return Err(CallError::Plugin(PluginError::Auth {
+                message: "the service refused the token".into(),
+            }));
+        }
         Ok(SyncPage {
             upserts: vec![],
             deletes: vec![],
@@ -78,10 +98,18 @@ impl PluginRuntime for Counting {
 /// A built-in plugin with one resource and one secret, `token`, which the
 /// tests point at the vault.
 fn consumer(id: &str, runtime: &Arc<Counting>) -> LoadedPlugin {
+    consumer_of(id, &["token"], runtime)
+}
+
+/// A built-in plugin with one resource and the secrets `keys`.
+fn consumer_of(id: &str, keys: &[&str], runtime: &Arc<Counting>) -> LoadedPlugin {
+    let secrets: String = keys
+        .iter()
+        .map(|key| format!("[[secrets]]\nkey = \"{key}\"\nlabel = \"Secret {key}\"\n"))
+        .collect();
     let manifest = Manifest::parse(&format!(
         "id = \"{id}\"\nname = \"Plugin {id}\"\nversion = \"1.0.0\"\ncontract = 1\n\
-         host = \"in-process\"\nhosts = [\"api.example.com\"]\n\
-         [[secrets]]\nkey = \"token\"\nlabel = \"Token\"\n\
+         host = \"in-process\"\nhosts = [\"api.example.com\"]\n{secrets}\
          [[resources]]\nkind = \"items\"\nlabel = \"Items\"\ninterval_secs = 3600\n"
     ))
     .unwrap();
@@ -106,6 +134,9 @@ struct Setup {
     consumer: &'static str,
     /// A second built-in provider, `spare-vault`, with the same command.
     spare: bool,
+    /// A third plugin, `pair-plug`, which declares two secrets: `token` and
+    /// `zone`.
+    pair: bool,
     /// Whether the service is connected to the manager.
     connect: bool,
 }
@@ -116,6 +147,7 @@ impl Default for Setup {
             vault: VAULT_MANIFEST.to_owned(),
             consumer: "jira-plug",
             spare: false,
+            pair: false,
             connect: true,
         }
     }
@@ -134,6 +166,11 @@ struct Fx {
     bus: EventBus,
     svc: SecretsService,
     m: PluginManager,
+    /// The runtimes of the setup's first plugin (`jira-plug` by default),
+    /// `other-plug` and `pair-plug` (loaded only when the setup asks).
+    jira: Arc<Counting>,
+    other: Arc<Counting>,
+    pair: Arc<Counting>,
 }
 
 impl Fx {
@@ -147,7 +184,11 @@ impl Fx {
         let home = dir.path().join("home");
         fs::create_dir(&home).unwrap();
         let vault = FakeVault::new(dir.path());
-        let (jira, other) = (Arc::<Counting>::default(), Arc::<Counting>::default());
+        let (jira, other, pair) = (
+            Arc::<Counting>::default(),
+            Arc::<Counting>::default(),
+            Arc::<Counting>::default(),
+        );
         let plugins = || {
             let mut plugins = vec![
                 vault_plugin_of(&setup.vault, Origin::Builtin),
@@ -166,6 +207,9 @@ impl Fx {
                     Origin::Builtin,
                 ));
             }
+            if setup.pair {
+                plugins.push(consumer_of("pair-plug", &["token", "zone"], &pair));
+            }
             plugins
         };
         let bus = EventBus::new(4096);
@@ -176,7 +220,8 @@ impl Fx {
             bus.clone(),
         );
         let store = Store::open_in_memory().await.unwrap();
-        for consumer in [setup.consumer, "other-plug"] {
+        let pair_plug = setup.pair.then_some("pair-plug");
+        for consumer in [setup.consumer, "other-plug"].into_iter().chain(pair_plug) {
             store
                 .set_plugin_config(
                     consumer,
@@ -210,6 +255,9 @@ impl Fx {
             bus,
             svc,
             m,
+            jira,
+            other,
+            pair,
         };
         fx.write(file);
         fx
@@ -246,6 +294,33 @@ impl Fx {
     fn events(&self) -> String {
         let backlog = self.bus.subscribe(Some(0)).unwrap().backlog;
         serde_json::to_string(&backlog).unwrap()
+    }
+
+    /// How many `plugin_updated` events the bus carried for `plugin`: a
+    /// renewal publishes one, even for a plugin whose run then finds a
+    /// secret missing again and calls nothing.
+    fn updates_of(&self, plugin: &str) -> usize {
+        let backlog = self.bus.subscribe(Some(0)).unwrap().backlog;
+        backlog
+            .iter()
+            .filter(|e| matches!(&e.kind, EventKind::PluginUpdated(status) if status.id == plugin))
+            .count()
+    }
+
+    /// What the manager says `plugin` is.
+    async fn state(&self, plugin: &str) -> PluginState {
+        self.m.get(plugin).await.expect("plugin listed").state
+    }
+
+    /// Enables each of `plugins` and runs what is due, one plugin at a time.
+    /// Enabling a plugin forgets what its entries answered, a reference it
+    /// shares included, so each one's first run asks the vault once, after
+    /// the run before it has ended.
+    async fn enable_one_by_one(&self, plugins: &[&str]) {
+        for plugin in plugins {
+            self.m.set_enabled(plugin, true).await.unwrap();
+            self.m.run_due().await;
+        }
     }
 }
 
@@ -313,6 +388,12 @@ fn script(path: &Path, body: &str) {
 /// How many lines the file holds: one per run of the script that writes it.
 fn count(path: &Path) -> usize {
     fs::read_to_string(path).map_or(0, |text| text.lines().count())
+}
+
+/// Whether `state` is `needs_auth` because a secret did not resolve (its
+/// `missing` names a key), not because the plugin's service refused it.
+fn held_for_a_secret(state: &PluginState) -> bool {
+    matches!(state, PluginState::NeedsAuth { missing, .. } if !missing.is_empty())
 }
 
 /// Captured log output.
@@ -1205,4 +1286,152 @@ async fn a_provider_s_command_is_checked_for_its_version_before_it_runs() {
         .filter(|line| line.starts_with("FAKE_VAULT_CONFIG="))
         .count();
     assert_eq!(given, 1, "only the run for the reference had its secret");
+}
+
+// Review Focus 1: a vault signed out, then signed in. Every plugin that
+// points at it waits in `needs_auth`; after the sign-in, one check brings
+// them all back, with no other step, and their runs ask the vault nothing
+// more.
+#[tokio::test]
+async fn one_check_after_signing_in_renews_every_plugin_that_waited_on_the_vault() {
+    let fx = Fx::new(&format!("{CONFIG}{JIRA}{}", token("other-plug", TEAM_JIRA))).await;
+    let both = ["jira-plug", "other-plug"];
+    let held = PluginState::NeedsAuth {
+        missing: vec!["token".into()],
+        message: "token: Fake Vault is not signed in".into(),
+    };
+    fx.vault.set("signed-out", "");
+    fx.enable_one_by_one(&both).await;
+    for id in both {
+        assert_eq!(fx.state(id).await, held, "{id}");
+    }
+    assert_eq!(fx.vault.calls().len(), 2, "one run as each was enabled");
+
+    // A check while the vault is still signed out renews nothing.
+    fx.svc.check(CheckScope::All).await.unwrap();
+    fx.m.run_due().await;
+    for id in both {
+        assert_eq!(fx.state(id).await, held, "{id}: still signed out");
+    }
+    assert_eq!(fx.vault.calls().len(), 3, "the check asked it once");
+
+    // Signed in: the plugins are held until a check asks again (the vault's
+    // answer was remembered for 30 s).
+    fx.vault.clear("signed-out");
+    fx.vault.set("value", "vault-5ecret\n");
+    fx.m.run_due().await;
+    for id in both {
+        assert_eq!(fx.state(id).await, held, "{id}: held until asked");
+    }
+    assert_eq!(fx.vault.calls().len(), 3);
+
+    let o = fx.svc.check(CheckScope::All).await.unwrap();
+    for id in both {
+        assert_eq!(secret(&o, id, "token").state, SecretState::Ok, "{id}");
+    }
+    fx.m.run_due().await;
+    for id in both {
+        assert_eq!(fx.state(id).await, PluginState::Ready, "{id}");
+    }
+    assert_eq!(
+        (fx.jira.calls(), fx.other.calls()),
+        (1, 1),
+        "each ran once, with no other step"
+    );
+    assert_eq!(
+        fx.vault.calls().len(),
+        4,
+        "one run for the check, shared by both plugins; none for their runs"
+    );
+
+    // A check that finds nothing held renews nothing: no plugin runs again.
+    fx.svc.check(CheckScope::All).await.unwrap();
+    fx.m.run_due().await;
+    assert_eq!((fx.jira.calls(), fx.other.calls()), (1, 1));
+}
+
+// Which plugins a check renews: those of its scope that are held because a
+// secret did not resolve, and whose every declared secret now resolves.
+// Never one whose own service refused the credentials it was given (a check
+// would cost that service another refused sign-in), and never one that is
+// not held.
+#[tokio::test]
+async fn a_check_renews_only_the_held_plugins_of_its_scope_whose_every_secret_resolves() {
+    let fx = Fx::start(
+        &format!(
+            "{CONFIG}{JIRA}{}[pair-plug]\ntoken = {TEAM_JIRA}\nzone = {{ env = \"A1P2_T5_UNSET_ZONE_V1\" }}\n",
+            token("other-plug", TEAM_JIRA)
+        ),
+        Setup {
+            pair: true,
+            ..Setup::default()
+        },
+    )
+    .await;
+    let all = ["jira-plug", "other-plug", "pair-plug"];
+    fx.vault.set("signed-out", "");
+    fx.enable_one_by_one(&all).await;
+    for id in all {
+        let state = fx.state(id).await;
+        assert!(held_for_a_secret(&state), "{id}: {state:?}");
+    }
+    fx.vault.clear("signed-out");
+    fx.vault.set("value", "vault-5ecret\n");
+    let calls = || (fx.jira.calls(), fx.other.calls(), fx.pair.calls());
+    // A plugin renewed and held again at once (its run finds a secret
+    // missing) calls nothing, but its renewal is published.
+    let updates = || all.map(|id| fx.updates_of(id));
+
+    // A check of one plugin renews that plugin only.
+    let before = updates();
+    assert_eq!(
+        fx.check_one("jira-plug", "token").await.state,
+        SecretState::Ok
+    );
+    fx.m.run_due().await;
+    assert_eq!(fx.state("jira-plug").await, PluginState::Ready);
+    for id in ["other-plug", "pair-plug"] {
+        let state = fx.state(id).await;
+        assert!(held_for_a_secret(&state), "{id}: {state:?}");
+    }
+    assert_eq!(calls(), (1, 0, 0));
+    assert_eq!(updates()[1..], before[1..], "only jira-plug was renewed");
+
+    // A check of everything: `other-plug` is renewed, and its service then
+    // refuses the token. `pair-plug`'s token resolves but its zone does not:
+    // it is not renewed. `jira-plug`, not held, does not run again.
+    fx.other.refuses.store(true, Ordering::SeqCst);
+    let before = updates();
+    let o = fx.svc.check(CheckScope::All).await.unwrap();
+    assert_eq!(secret(&o, "pair-plug", "token").state, SecretState::Ok);
+    assert_ne!(secret(&o, "pair-plug", "zone").state, SecretState::Ok);
+    fx.m.run_due().await;
+    let refused = fx.state("other-plug").await;
+    assert!(
+        matches!(&refused, PluginState::NeedsAuth { missing, .. } if missing.is_empty()),
+        "{refused:?}"
+    );
+    let pair = fx.state("pair-plug").await;
+    assert!(held_for_a_secret(&pair), "{pair:?}");
+    assert_eq!(fx.state("jira-plug").await, PluginState::Ready);
+    assert_eq!(calls(), (1, 1, 0));
+    let after = updates();
+    assert_eq!(
+        after[0], before[0],
+        "jira-plug, not held, was left as it is"
+    );
+    assert_eq!(after[2], before[2], "pair-plug was not renewed");
+
+    // Its secrets still resolve, but its service refused them: a check does
+    // not renew it, and nothing else runs either.
+    let before = updates();
+    fx.svc.check(CheckScope::All).await.unwrap();
+    assert_eq!(
+        fx.check_one("other-plug", "token").await.state,
+        SecretState::Ok
+    );
+    fx.m.run_due().await;
+    assert_eq!(fx.state("other-plug").await, refused);
+    assert_eq!(calls(), (1, 1, 0));
+    assert_eq!(updates(), before, "nothing was renewed");
 }

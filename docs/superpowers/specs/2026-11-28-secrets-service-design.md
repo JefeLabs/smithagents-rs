@@ -328,6 +328,7 @@ signed_out_exit = [4]                      # optional
 | exits with any other code | `failed` | `Fake Vault failed (exit status 1)` |
 | runs past `timeout_secs` | `failed` | `Fake Vault did not answer within 10 s` |
 | prints a second line, or more than 64 KiB | `failed` | `Fake Vault printed more than one line` |
+| prints something that is not text (not UTF-8, or holding a NUL) | `failed` | `Fake Vault printed something that is not text` |
 | cannot be reached at all | `unavailable` | `Fake Vault is turned off`, `Fake Vault needs Fake Vault CLI (fake-vault): not installed`, `Fake Vault is not set up: the variable FAKE_VAULT_CONFIG is not set`, or `no plugin named fake-vault provides secrets` |
 
 - **A provider's own secrets cannot point at a provider.** Its first
