@@ -284,8 +284,9 @@ impl CommandFinder {
         let mut cmd = tokio::process::Command::new(&path);
         cmd.args(run.args).current_dir(run.cwd);
         for (key, value) in run.env {
-            // `run_command` removes the daemon's own; this keeps a caller
-            // from adding one.
+            // `run_command` drops every `SMITHAGENTS_*` variable, the
+            // daemon's own and any set on the command; leaving out a
+            // caller's here as well keeps that from resting on it alone.
             if !key.starts_with("SMITHAGENTS_") {
                 cmd.env(key, value);
             }

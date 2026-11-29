@@ -18,7 +18,7 @@ compile_error!("smithagents plugins rely on unwinding to contain panics");
 use std::any::Any;
 use std::cell::Cell;
 use std::panic::{self, AssertUnwindSafe};
-use std::sync::Once;
+use std::sync::{Mutex, MutexGuard, Once, PoisonError};
 
 use stabby::vec::Vec as StableVec;
 
@@ -42,6 +42,63 @@ pub type BoxedDylibPlugin = stabby::dynptr!(stabby::boxed::Box<dyn DylibPlugin +
 
 /// The library's entry: it receives the host and returns the plugin.
 pub type DylibEntry = extern "C" fn(BoxedDylibHost) -> BoxedDylibPlugin;
+
+/// `host` as the [`BoxedDylibHost`] a library's entry takes. Make every one
+/// this way: like the entry [`export_dylib_plugin!`](crate::export_dylib_plugin)
+/// defines, it holds this module's lock on stabby's vtable registry while it
+/// converts.
+pub fn boxed_host<H: DylibHost + Send + Sync + 'static>(host: H) -> BoxedDylibHost {
+    into_dynptr(host)
+}
+
+/// `value` in a stabby `Box`, turned into the `dynptr!` `D` while holding
+/// [`one_conversion_at_a_time`]. The one place in the Cargo workspace that
+/// makes a stabby `Box`: `clippy.toml` refuses its constructors everywhere
+/// else, so no conversion can skip the lock.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the conversion holds one_conversion_at_a_time"
+)]
+fn into_dynptr<T, D>(value: T) -> D
+where
+    stabby::boxed::Box<T>: Into<D>,
+{
+    let _registry = one_conversion_at_a_time();
+    stabby::boxed::Box::new(value).into()
+}
+
+/// Held while a value is turned into a stabby `dynptr!`, such as
+/// [`BoxedDylibHost`] or [`BoxedDylibPlugin`]; [`into_dynptr`] is the only
+/// conversion in the Cargo workspace.
+///
+/// stabby (72.1.16) keeps the vtable of each type turned into a `dynptr!` in
+/// a registry of its own: a lock-free tree (`AtomicArcBTreeSet` in
+/// `stabby-abi/src/alloc/collections/arc_btree.rs`, the `VTABLES` static in
+/// `stabby-abi/src/vtable/mod.rs`) that every conversion reads, and the first
+/// conversion of a type replaces with a tree that holds its vtable. A reader
+/// loads the tree's root and only then counts its reference to it; a thread
+/// that replaces the root in between frees the old one, and the reader goes
+/// on with freed memory: a crash, or a wrong vtable. With two types converted
+/// on two threads at once this happens now and then. Conversions that hold
+/// this lock never meet in the registry.
+///
+/// Conversions are not the only way in. Each of these looks up, and if need
+/// be adds, a type's vtable in the same registry, and must hold this lock as
+/// well: the downcasts `Dyn::downcast_ref`, `Dyn::downcast_mut` and
+/// `DynRef::downcast`; `DynRef::from` (or `.into()`) of a reference; a
+/// `dynptr!` made from a reference (`&T`, `&mut T`), a stabby `Arc` or its
+/// `Weak`. `clippy.toml` refuses the downcasts and the constructors of
+/// stabby's `Box` and `Arc`. Clippy cannot name a `From` impl (a call of
+/// `from` or `into` is resolved to the trait's method, whatever the types),
+/// so the test `tests/stabby_registry.rs` refuses a `DynRef` or a `dynptr!`
+/// of a reference anywhere in the Cargo workspace's sources instead.
+///
+/// Each library carries its own copy of stabby and of this crate, so each
+/// registry has its own lock.
+fn one_conversion_at_a_time() -> MutexGuard<'static, ()> {
+    static REGISTRY: Mutex<()> = Mutex::new(());
+    REGISTRY.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// The entry's symbol, as [`export_dylib_plugin!`](crate::export_dylib_plugin)
 /// names it. A new version gets a new name.
@@ -258,7 +315,7 @@ pub mod __private {
         let handler =
             catch(make).map_err(|message| format!("the plugin panicked while starting: {message}"));
         let host = HostConnection { host };
-        stabby::boxed::Box::new(Exported { handler, host }).into()
+        into_dynptr(Exported { handler, host })
     }
 }
 
@@ -318,7 +375,7 @@ mod tests {
     }
 
     fn refusing_host(seen: &'static Mutex<Vec<HostCall>>) -> BoxedDylibHost {
-        stabby::boxed::Box::new(RefusingHost(seen)).into()
+        boxed_host(RefusingHost(seen))
     }
 
     struct Probe;
@@ -427,6 +484,49 @@ mod tests {
                 other => panic!("expected Panicked, got {other:?}"),
             }
         }
+    }
+
+    /// A host of a type of its own for each number, which answers every
+    /// call with that number.
+    struct Numbered<const N: usize>;
+
+    impl<const N: usize> DylibHost for Numbered<N> {
+        extern "C" fn call(&self, _input: StableVec<u8>) -> StableVec<u8> {
+            StableVec::from(N.to_string().as_bytes())
+        }
+    }
+
+    // Each type's first conversion adds its vtable to stabby's registry.
+    // Without `one_conversion_at_a_time` in `into_dynptr`, eight threads
+    // doing this at once crashed about two runs in three, or came back with
+    // a vtable that was not their type's.
+    #[test]
+    fn hosts_of_many_types_made_on_many_threads_at_once_each_answer_as_their_own() {
+        macro_rules! makers {
+            ($($n:literal)*) => { [$(|| boxed_host(Numbered::<$n>)),*] };
+        }
+        let makers: [fn() -> BoxedDylibHost; 64] = makers!(
+            0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
+            16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31
+            32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47
+            48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63
+        );
+        let threads = 8;
+        let start = std::sync::Barrier::new(threads);
+        std::thread::scope(|scope| {
+            for thread in 0..threads {
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    for i in 0..makers.len() {
+                        let n = (i * 7 + thread * 5) % makers.len();
+                        let host = makers[n]();
+                        let answer = host.call(StableVec::new());
+                        assert_eq!(answer.as_slice(), n.to_string().as_bytes());
+                    }
+                });
+            }
+        });
     }
 
     #[test]

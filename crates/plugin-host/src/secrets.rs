@@ -1,6 +1,7 @@
 //! Where secret values come from. A plugin names a secret; only the host sees its value.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsString;
 use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -354,19 +355,21 @@ pub(crate) enum RunError {
 /// The one way the host runs a program: `cmd` as given (a program and its
 /// arguments, never through a shell), stdin closed, stderr discarded, and
 /// without any `SMITHAGENTS_*` variable (plugin secrets among them) in its
-/// environment. It runs in a process group of its own; when `timeout` passes
-/// on tokio's clock, or its output is too long, the whole group is killed,
-/// so nothing it started is left behind.
+/// environment, which [`set_child_env`] builds from one snapshot of the
+/// daemon's taken here. It runs in a process group of its own; when `timeout`
+/// passes on tokio's clock, or its output is too long, the whole group is
+/// killed, so nothing it started is left behind.
+///
+/// The command then holds the program's whole environment, values included,
+/// so a command built here must never be formatted (`{:?}`) or logged. A
+/// caller's own `env_clear()` on `cmd` is not honoured: the program still gets
+/// the snapshot, with the variables the caller set laid over it.
 pub(crate) async fn run_command(
     mut cmd: tokio::process::Command,
     timeout: Duration,
     stdout: Stdout,
 ) -> Result<Option<String>, RunError> {
-    for (name, _) in std::env::vars_os() {
-        if name.as_encoded_bytes().starts_with(b"SMITHAGENTS_") {
-            cmd.env_remove(&name);
-        }
-    }
+    set_child_env(&mut cmd, std::env::vars_os());
     cmd.stdin(Stdio::null())
         .stdout(match stdout {
             Stdout::FirstLine => Stdio::piped(),
@@ -416,6 +419,26 @@ pub(crate) async fn run_command(
         }
         Stdout::Discard => None,
     })
+}
+
+/// Gives `cmd` exactly this environment: `inherited` (a snapshot of the
+/// daemon's), with the variables set on `cmd` itself laid over it, less every
+/// `SMITHAGENTS_*` one. What the child would otherwise inherit when it is
+/// spawned is cleared, so a variable the daemon sets after the snapshot,
+/// a plugin secret say, cannot reach it.
+fn set_child_env(
+    cmd: &mut tokio::process::Command,
+    inherited: impl IntoIterator<Item = (OsString, OsString)>,
+) {
+    let mut env: BTreeMap<OsString, OsString> = inherited.into_iter().collect();
+    for (name, value) in cmd.as_std().get_envs() {
+        match value {
+            Some(value) => env.insert(name.to_owned(), value.to_owned()),
+            None => env.remove(name),
+        };
+    }
+    env.retain(|name, _| !name.as_encoded_bytes().starts_with(b"SMITHAGENTS_"));
+    cmd.env_clear().envs(env);
 }
 
 /// Kills the process group led by `leader`. It may be gone already.
@@ -540,6 +563,42 @@ mod tests {
             Entry::Command(vec!["gh".into(), "auth".into(), "token".into()])
         );
         assert_eq!(entries[&key("other")], Entry::Env("X".into()));
+    }
+
+    // A command once got the environment it inherited when it was spawned,
+    // less the `SMITHAGENTS_*` names found earlier: a secret set in between
+    // reached it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_variable_set_after_the_snapshot_does_not_reach_the_command() {
+        let mut cmd = tokio::process::Command::new("/usr/bin/env");
+        cmd.env("GIVEN_TO_THE_COMMAND_K5", "given")
+            .env("SMITHAGENTS_GIVEN_K5", "given-5ecret");
+        set_child_env(&mut cmd, std::env::vars_os());
+        // Names no other test uses, set only for this test's length.
+        std::env::set_var("SMITHAGENTS_SECRET_LATE_PLUG__TOKEN", "late-5ecret");
+        std::env::set_var("SET_AFTER_THE_SNAPSHOT_K5", "late");
+
+        let out = cmd.output().await;
+        std::env::remove_var("SMITHAGENTS_SECRET_LATE_PLUG__TOKEN");
+        std::env::remove_var("SET_AFTER_THE_SNAPSHOT_K5");
+
+        let out = out.unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        let names: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+            .collect();
+        assert!(names.contains(&"PATH"), "{names:?}");
+        assert!(names.contains(&"GIVEN_TO_THE_COMMAND_K5"), "{names:?}");
+        for late in [
+            "SMITHAGENTS_SECRET_LATE_PLUG__TOKEN",
+            "SET_AFTER_THE_SNAPSHOT_K5",
+        ] {
+            assert!(!names.contains(&late), "{late} reached the command");
+        }
+        assert!(!names.contains(&"SMITHAGENTS_GIVEN_K5"), "{names:?}");
     }
 
     #[test]

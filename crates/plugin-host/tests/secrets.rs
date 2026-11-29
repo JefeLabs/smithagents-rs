@@ -1,11 +1,20 @@
 //! Secret sources. Each test that sets an environment variable uses a name no
-//! other test reads or writes, so the tests can run in parallel.
+//! other test reads or writes, and holds [`environment`] while it runs.
 
 use std::collections::HashMap;
 use std::path::Path;
 
 use smithagents_plugin_host::{ConfiguredSecrets, SecretError, SecretSource, StaticSecrets};
 use smithagents_plugin_protocol::PluginId;
+use tokio::sync::MutexGuard;
+
+/// Taken by every test that changes the process's environment, and by the
+/// one that reads all of it through a command, so that one sees no other
+/// test's variables come or go while it runs.
+async fn environment() -> MutexGuard<'static, ()> {
+    static ENVIRONMENT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    ENVIRONMENT.lock().await
+}
 
 fn id(s: &str) -> PluginId {
     s.parse().unwrap()
@@ -53,6 +62,7 @@ fn assert_hides(err: &SecretError, forbidden: &[&str]) {
 
 #[tokio::test]
 async fn the_environment_fallback_separates_plugin_and_key_with_a_double_underscore() {
+    let _environment = environment().await;
     std::env::set_var("SMITHAGENTS_SECRET_MY_PLUG__API_KEY", "fallback-5ecret");
     let home = tempfile::tempdir().unwrap();
 
@@ -66,6 +76,7 @@ async fn the_environment_fallback_separates_plugin_and_key_with_a_double_undersc
 
 #[tokio::test]
 async fn fallback_names_cannot_collide_across_plugins() {
+    let _environment = environment().await;
     // Under a single `_` separator both pairs were SMITHAGENTS_SECRET_GITHUB_API_TOKEN.
     std::env::set_var("SMITHAGENTS_SECRET_GITHUB__API_TOKEN", "for-github");
     std::env::set_var("SMITHAGENTS_SECRET_GITHUB_API__TOKEN", "for-github-api");
@@ -83,6 +94,7 @@ async fn fallback_names_cannot_collide_across_plugins() {
 
 #[tokio::test]
 async fn a_key_outside_the_manifest_rules_has_no_fallback() {
+    let _environment = environment().await;
     // `api.key` would otherwise map onto the same name as `api-key`.
     std::env::set_var("SMITHAGENTS_SECRET_DOT_PLUG__API_KEY", "dot-5ecret");
     let secrets = ConfiguredSecrets::default();
@@ -107,6 +119,7 @@ async fn a_secret_configured_nowhere_is_none() {
 
 #[tokio::test]
 async fn an_env_entry_reads_the_named_variable_and_wins_over_the_fallback() {
+    let _environment = environment().await;
     std::env::set_var("SMITHAGENTS_TEST_ENV_ENTRY_7Q3", "entry-5ecret");
     std::env::set_var("SMITHAGENTS_SECRET_ENV_PLUG__TOKEN", "fallback-5ecret");
     let (_home, secrets) = load(
@@ -374,6 +387,7 @@ async fn static_secrets_and_the_secret_debug_output() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_command_sees_no_smithagents_variable() {
+    let _environment = environment().await;
     std::env::set_var("SMITHAGENTS_SECRET_CMD_LEAK__TOKEN", "leak-5ecret");
     std::env::set_var("SMITHAGENTS_TEST_OTHER_CMD_J1", "other-5ecret");
     let home = tempfile::tempdir().unwrap();

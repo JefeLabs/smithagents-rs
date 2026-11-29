@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 use smithagents_plugin_loader::{builtin_dir, load, load_unchecked, DylibLoadError, LoadedPlugin};
-use smithagents_plugin_protocol::dylib::{BoxedDylibHost, DylibHost, DYLIB_ENTRY_SYMBOL};
+use smithagents_plugin_protocol::dylib::{
+    boxed_host, BoxedDylibHost, DylibHost, DYLIB_ENTRY_SYMBOL,
+};
 use smithagents_plugin_protocol::{HostReply, Manifest, PluginCall, PluginReply, SyncRequest};
 use smithagents_plugins_tool::{pack_fixtures_once, pack_library, workspace_root, BuiltinScratch};
 
@@ -23,7 +25,7 @@ impl DylibHost for NoHost {
 }
 
 fn host() -> BoxedDylibHost {
-    stabby::boxed::Box::new(NoHost).into()
+    boxed_host(NoHost)
 }
 
 /// The packed `fixture-dylib` library, as its manifest names it: where the
