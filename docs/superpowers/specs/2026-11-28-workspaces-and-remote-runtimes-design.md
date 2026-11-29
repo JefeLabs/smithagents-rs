@@ -559,8 +559,11 @@ The sequence the link runs for an SSH runtime:
    port-forward. The port is the one the running daemon reports, so a
    changed setting takes effect when the daemon next starts.
 6. **Health** through the relay: the pid must be the lockfile's, and the
-   version and protocol this app's. Then the snapshot and the event
-   subscription, as today.
+   version and protocol this app's. On HTTPS, a failure tries the
+   port-forward. When that fails too with an answer or a closed connection
+   (a daemon that restarted after the check has a new token and new ports),
+   the lockfile is read again once, from step 2. Then the snapshot and the
+   event subscription, as today.
 
 **When the fingerprint changes.** It changes with every start of the
 daemon, like the token, and that is the normal case: step 1 fails, and step

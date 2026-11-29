@@ -860,9 +860,13 @@ Tests: tokio tests in `crates/client/tests/connect.rs`: with a scripted `Remote`
       pub host: Option<HostInfo>,
   }
   pub struct Connector { /* remote, expected version, relay, last known daemon, forward, failures in a row */ }
+  /// Default: health through the relay within 5 s (a test passes it short).
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  pub struct ConnectLimits { pub health: Duration }
   impl Connector {
       /// Starts the relay; it keeps its port for the Connector's life.
       pub async fn start(remote: Arc<dyn Remote>, expected: DaemonVersion) -> io::Result<Self>;
+      pub async fn start_with(remote: Arc<dyn Remote>, expected: DaemonVersion, limits: ConnectLimits) -> io::Result<Self>;
       pub fn relay_port(&self) -> u16;
       /// The design's six steps; see below.
       pub async fn connect(&mut self) -> Result<Connected, RemoteError>;
@@ -874,6 +878,7 @@ Tests: tokio tests in `crates/client/tests/connect.rs`: with a scripted `Remote`
   4. With `https` set and a `tls` entry in the lockfile: the address is `https_address`, else `route()`'s host; `Proxied` skips HTTPS (`ForwardReason::Proxied`).
   5. One `connect_pinned` probe: success sets the relay to `Upstream::Tls`; `Unreachable` and `Mismatch` start a forward (reasons `Unreachable`, `Impostor`). No `https`: `Always`; no `tls`: `NoHttps`. A forward is opened afresh (the previous one dropped) whenever this step picks it; the relay is set to `Upstream::Plain { socket: forward.socket() }`.
   6. Health through the relay (5 s): the pid must be the lockfile's and the version and protocol this app's. On HTTPS, a failure tries the forward before giving up. A failure on both paths is `NotAnswering { in_a_row }`, counted across calls and reset by a success.
+  - As built (Task 6): the lockfile's pid answering with another version or protocol is `Older` or `Newer`, at once. When the last path fails with an answer (a 401, another pid) or a closed connection, not a timeout, the lockfile is read again once, from step 2: a daemon that restarted after the check has a new token and new ports. Every `connect` hands back a new `Client` (`Connected`'s doc says so). The relay is switched to a new forward before the one before is dropped, so it never carries to a socket that was removed; a `connect` that fails leaves the relay with no upstream and holds no forward; dropping the Connector stops the relay, then the forward. `the_token_is_in_no_ssh_argument_and_no_log_line` is in `crates/client/tests/connect_secrets.rs`, alone in its binary.
 
 - [ ] **Step 1: Write the failing tests**
 

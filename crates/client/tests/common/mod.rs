@@ -1,11 +1,13 @@
 //! Helpers shared by the client integration tests: the daemon binary, a
 //! temporary home that stops its daemon on drop, a start that waits for a
 //! slow daemon, the installed wasm fixture plugin, git fixtures, TLS test
-//! servers on loopback with certificates made in memory, and `fake-ssh` with
-//! a fake remote machine in a scratch folder, with or without a daemon put
-//! there by hand.
+//! servers on loopback with certificates made in memory, `fake-ssh` with a
+//! fake remote machine in a scratch folder, with or without a daemon put
+//! there by hand, a scripted `Remote` whose answers a test queues, and a
+//! capture of the logs.
 #![allow(dead_code)]
 
+use std::collections::VecDeque;
 use std::fs;
 use std::future::Future;
 use std::io;
@@ -13,21 +15,29 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use futures::future::BoxFuture;
+use futures::StreamExt;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use rustls::ServerConfig;
-use smithagents_client::remote::{Destination, HttpsListen, RemoteConfig, RemoteHome};
+use smithagents_client::remote::{
+    CheckReport, Connected, Connector, DaemonFound, Destination, Forward, HttpsListen, Remote,
+    RemoteConfig, RemoteError, RemoteHome, Route,
+};
 use smithagents_client::{ensure_daemon_with, Client, EnsureError, SpawnOptions};
-use smithagents_core::daemon::{read_lockfile, Fingerprint};
+use smithagents_core::agent::{AddSourceControl, AgentState, Role};
+use smithagents_core::daemon::{read_lockfile, DaemonInfo, Fingerprint};
+use smithagents_core::event::EventKind;
 use smithagents_core::VERSION;
 use smithagents_plugins_tool::pack_fixtures_once;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use tokio::task::{AbortHandle, JoinSet};
 use tokio_rustls::TlsAcceptor;
 
 /// How long a stopped daemon gets to remove its lockfile before SIGKILL. Covers
@@ -399,6 +409,377 @@ impl Drop for FakeRemote {
             stop_a_starting_daemon(&home);
         }
     }
+}
+
+/// What a [`ScriptedRemote`] was asked, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asked {
+    Check,
+    Start,
+    Route,
+    /// A forward to this port of the remote's loopback.
+    Forward(u16),
+}
+
+/// How a [`ScriptedRemote`] answers a forward.
+#[derive(Debug, Clone)]
+pub enum Forwards {
+    /// As `ssh -L <socket>:127.0.0.1:<port>` does, for the port asked: a
+    /// socket in a private scratch folder whose connections are each carried
+    /// to `127.0.0.1:<port>` (closed when nothing listens there).
+    AsAsked,
+    /// The forward fails with this error.
+    Fails(RemoteError),
+}
+
+/// A [`Remote`] whose answers a test queues and which records what it was
+/// asked. Each kind of answer is given in turn, and the last one again and
+/// again; one never given panics. It runs no `ssh`: its forward is a task
+/// of the test's runtime.
+///
+/// Its forwards can be made to die as a forward whose `ssh` died does
+/// ([`ScriptedRemote::kill_forwards`]: the socket then refuses), or to take
+/// each new connection and answer nothing, as a forward whose connection
+/// hangs does ([`ScriptedRemote::silence_forwards`]). A forward dropped by
+/// its holder ends its connections and removes its folder.
+pub struct ScriptedRemote {
+    config: RemoteConfig,
+    checks: Mutex<VecDeque<Result<CheckReport, RemoteError>>>,
+    starts: Mutex<VecDeque<Result<DaemonInfo, RemoteError>>>,
+    routes: Mutex<VecDeque<Result<Route, RemoteError>>>,
+    forwards: Mutex<Forwards>,
+    silent: Arc<AtomicBool>,
+    asked: Mutex<Vec<Asked>>,
+    open: Arc<AtomicUsize>,
+    tasks: Mutex<Vec<AbortHandle>>,
+}
+
+impl ScriptedRemote {
+    /// With no answer yet, and forwards [`Forwards::AsAsked`].
+    pub fn new(config: RemoteConfig) -> Arc<Self> {
+        Arc::new(Self {
+            config,
+            checks: Mutex::new(VecDeque::new()),
+            starts: Mutex::new(VecDeque::new()),
+            routes: Mutex::new(VecDeque::new()),
+            forwards: Mutex::new(Forwards::AsAsked),
+            silent: Arc::new(AtomicBool::new(false)),
+            asked: Mutex::new(Vec::new()),
+            open: Arc::new(AtomicUsize::new(0)),
+            tasks: Mutex::new(Vec::new()),
+        })
+    }
+
+    /// The checks from now on: these in turn, then the last again.
+    pub fn answer_checks(&self, answers: Vec<Result<CheckReport, RemoteError>>) {
+        *self.checks.lock().unwrap() = answers.into();
+    }
+
+    /// The starts from now on: these in turn, then the last again.
+    pub fn answer_starts(&self, answers: Vec<Result<DaemonInfo, RemoteError>>) {
+        *self.starts.lock().unwrap() = answers.into();
+    }
+
+    /// The routes from now on: these in turn, then the last again.
+    pub fn answer_routes(&self, answers: Vec<Result<Route, RemoteError>>) {
+        *self.routes.lock().unwrap() = answers.into();
+    }
+
+    /// How the forwards asked from now on answer.
+    pub fn forward_as(&self, how: Forwards) {
+        *self.forwards.lock().unwrap() = how;
+    }
+
+    /// What it was asked, in order.
+    pub fn asked(&self) -> Vec<Asked> {
+        self.asked.lock().unwrap().clone()
+    }
+
+    /// The forwards it gave that were not dropped yet.
+    pub fn open_forwards(&self) -> usize {
+        self.open.load(Ordering::SeqCst)
+    }
+
+    /// Every forward it gave dies, as when its `ssh` dies: its socket stays
+    /// but refuses, and the connections it carried end.
+    pub fn kill_forwards(&self) {
+        for task in self.tasks.lock().unwrap().drain(..) {
+            task.abort();
+        }
+    }
+
+    /// From now on, every forward takes each new connection and answers
+    /// nothing on it (`true`), or carries it again (`false`).
+    pub fn silence_forwards(&self, silent: bool) {
+        self.silent.store(silent, Ordering::SeqCst);
+    }
+
+    fn ask(&self, what: Asked) {
+        self.asked.lock().unwrap().push(what);
+    }
+
+    /// A socket at `<a private scratch folder>/forward` that carries each
+    /// connection to `127.0.0.1:port`, in a task of the test's runtime.
+    fn open_forward(&self, port: u16) -> Forward {
+        // tempfile makes its folders 0700.
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("forward");
+        assert!(
+            socket.as_os_str().len() <= 100,
+            "a scratch path too long for a socket"
+        );
+        let listener = UnixListener::bind(&socket).unwrap();
+        let silent = Arc::clone(&self.silent);
+        let task = tokio::spawn(async move {
+            // Dropped with the task: the connections end with the forward.
+            let mut carried = JoinSet::new();
+            loop {
+                tokio::select! {
+                    Some(_) = carried.join_next() => {}
+                    accepted = listener.accept() => match accepted {
+                        Ok((local, _)) => {
+                            carried.spawn(carry_to(local, port, silent.load(Ordering::SeqCst)));
+                        }
+                        Err(_) => return,
+                    },
+                }
+            }
+        });
+        let task = task.abort_handle();
+        self.tasks.lock().unwrap().push(task.clone());
+        self.open.fetch_add(1, Ordering::SeqCst);
+        Forward::new(
+            socket,
+            ScriptedForward {
+                task,
+                open: Arc::clone(&self.open),
+                _dir: dir,
+            },
+        )
+    }
+}
+
+/// The next of `answers`: each in turn, the last again and again.
+fn next_answer<T: Clone>(answers: &Mutex<VecDeque<T>>, what: &str) -> T {
+    let mut answers = answers.lock().unwrap();
+    match answers.len() {
+        0 => panic!("the scripted remote was asked for a {what}, and has no answer"),
+        1 => answers[0].clone(),
+        _ => answers.pop_front().unwrap(),
+    }
+}
+
+/// One connection of a scripted forward: carried to `127.0.0.1:port`, or,
+/// when `silent`, held with nothing answered until its peer closes it.
+async fn carry_to(mut local: UnixStream, port: u16, silent: bool) {
+    if silent {
+        let mut buf = [0u8; 1024];
+        while let Ok(1..) = local.read(&mut buf).await {}
+        return;
+    }
+    if let Ok(mut tcp) = TcpStream::connect(("127.0.0.1", port)).await {
+        let _ = tokio::io::copy_bidirectional(&mut local, &mut tcp).await;
+    }
+}
+
+/// What holds a scripted forward open: its task, then its folder.
+struct ScriptedForward {
+    task: AbortHandle,
+    open: Arc<AtomicUsize>,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for ScriptedForward {
+    fn drop(&mut self) {
+        self.task.abort();
+        self.open.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Remote for ScriptedRemote {
+    fn config(&self) -> &RemoteConfig {
+        &self.config
+    }
+
+    fn check(&self) -> BoxFuture<'_, Result<CheckReport, RemoteError>> {
+        self.ask(Asked::Check);
+        let answer = next_answer(&self.checks, "check");
+        Box::pin(async move { answer })
+    }
+
+    fn start(&self) -> BoxFuture<'_, Result<DaemonInfo, RemoteError>> {
+        self.ask(Asked::Start);
+        let answer = next_answer(&self.starts, "start");
+        Box::pin(async move { answer })
+    }
+
+    fn route(&self) -> BoxFuture<'_, Result<Route, RemoteError>> {
+        self.ask(Asked::Route);
+        let answer = next_answer(&self.routes, "route");
+        Box::pin(async move { answer })
+    }
+
+    fn forward(&self, remote_port: u16) -> BoxFuture<'_, Result<Forward, RemoteError>> {
+        self.ask(Asked::Forward(remote_port));
+        let how = self.forwards.lock().unwrap().clone();
+        Box::pin(async move {
+            match how {
+                Forwards::AsAsked => Ok(self.open_forward(remote_port)),
+                Forwards::Fails(e) => Err(e),
+            }
+        })
+    }
+}
+
+/// A [`RemoteConfig`] for a [`ScriptedRemote`]: `dev@build.example`, the home
+/// `~/.smithagents`, `https` and `https_address` as given. Its `ssh` program
+/// is a path where nothing is: a scripted remote runs none.
+pub fn scripted_config(https: Option<HttpsListen>, https_address: Option<&str>) -> RemoteConfig {
+    RemoteConfig {
+        ssh_program: PathBuf::from("/path/to/no-ssh"),
+        destination: Destination::parse("dev@build.example").unwrap(),
+        ssh_port: None,
+        home: RemoteHome::parse("~/.smithagents").unwrap(),
+        https,
+        https_address: https_address.map(str::to_owned),
+    }
+}
+
+/// A check's report of this machine, with `daemon` in the home and
+/// `running` the lockfile of the one running there.
+pub fn check_report(daemon: DaemonFound, running: Option<DaemonInfo>) -> CheckReport {
+    CheckReport {
+        os: std::env::consts::OS.to_owned(),
+        arch: std::env::consts::ARCH.to_owned(),
+        user_home: Some("/path/to/home".to_owned()),
+        home: "/path/to/home/.smithagents".to_owned(),
+        daemon,
+        running,
+    }
+}
+
+/// `c.connect()`, asked again while the daemon it started on `fake` is
+/// still starting (as the link asks again), for up to a minute. Panics, with
+/// the daemon's log, on any other failure.
+pub async fn connect_patiently(c: &mut Connector, fake: &FakeRemote) -> Connected {
+    let deadline = Instant::now() + READY_PATIENCE;
+    loop {
+        let answer = tokio::time::timeout(READY_PATIENCE, c.connect())
+            .await
+            .expect("a connect did not finish within a minute");
+        match answer {
+            Ok(connected) => return connected,
+            Err(RemoteError::DidNotStart { exit: None, .. }) if Instant::now() < deadline => {}
+            Err(e) => panic!(
+                "the connect failed: {e:?}; daemon log:\n{}",
+                fake.log(&fake.daemon_home())
+            ),
+        }
+    }
+}
+
+/// What fake-claude replays with [`claude_fixture`]: its streamed reply.
+pub fn fixture_reply() -> String {
+    let raw = std::fs::read_to_string(claude_fixture()).unwrap();
+    let mut reply = String::new();
+    for line in raw.lines().filter(|line| !line.trim().is_empty()) {
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        if v["type"] == "stream_event" && v["event"]["delta"]["type"] == "text_delta" {
+            reply.push_str(v["event"]["delta"]["text"].as_str().unwrap());
+        }
+    }
+    assert!(!reply.is_empty(), "the fixture streams no text");
+    reply
+}
+
+/// Through `client`, a daemon on `fake`: a repository on the plain folder
+/// `folder`, an agent on it, and "hi" sent with the events socket open. The
+/// turn ends Done, and its reply is fake-claude's.
+pub async fn an_agent_answers(client: &Client, folder: &Path, fake: &FakeRemote) {
+    let log = || fake.log(&fake.daemon_home());
+    std::fs::create_dir_all(folder).unwrap();
+    let repo = client
+        .add_repo(folder, AddSourceControl::None)
+        .await
+        .unwrap();
+    let agent = client.create_agent(repo.id).await.unwrap();
+    let seq = client.health().await.unwrap().latest_seq;
+    let mut events = tokio::time::timeout(READY_PATIENCE, client.events(Some(seq)))
+        .await
+        .expect("the events socket did not open within a minute")
+        .unwrap();
+    client.send_message(agent.id, "hi").await.unwrap();
+    let ended = tokio::time::timeout(READY_PATIENCE, async {
+        while let Some(event) = events.next().await {
+            if let EventKind::AgentUpdated(a) = event.kind {
+                if a.id == agent.id && matches!(a.state, AgentState::Done | AgentState::Dead) {
+                    return a.state;
+                }
+            }
+        }
+        panic!("the event stream ended first; daemon log:\n{}", log());
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "the turn did not end within a minute; daemon log:\n{}",
+            log()
+        )
+    });
+    assert_eq!(ended, AgentState::Done, "daemon log:\n{}", log());
+    let said: Vec<(Role, String)> = client
+        .messages(agent.id, 0)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|m| (m.role, m.text))
+        .collect();
+    assert_eq!(
+        said,
+        [
+            (Role::User, "hi".to_owned()),
+            (Role::Assistant, fixture_reply())
+        ]
+    );
+}
+
+/// A log writer that keeps everything written to it.
+#[derive(Clone, Default)]
+pub struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl Captured {
+    /// Everything written so far.
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+impl io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Every log line of this thread, at every level, until the guard is
+/// dropped: a subscriber at TRACE writing to a buffer, set with
+/// `tracing::subscriber::set_default`. For a current-thread test (whose
+/// runtime's tasks run on its thread) alone in its test binary: tracing
+/// keeps whether a log statement is enabled in one cache for the whole
+/// process, so another test of the same process could find a statement
+/// switched off.
+pub fn log_capture() -> (tracing::subscriber::DefaultGuard, Captured) {
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || writer.clone())
+        .finish();
+    (tracing::subscriber::set_default(subscriber), captured)
 }
 
 /// `crates/server/tests/bin/fake-claude`, the test double for the claude CLI.

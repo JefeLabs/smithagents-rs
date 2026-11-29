@@ -12,9 +12,15 @@
 //! [`Remote`] is what the app does there: [`Remote::check`] what the machine
 //! has ([`CheckReport`]), [`Remote::start`] its daemon, and reach it;
 //! [`SshRemote`] does it with [`CHECK_SCRIPT`] and [`START_SCRIPT`].
+//!
+//! A [`Connector`] puts these together every time the link connects: it
+//! checks, starts the daemon if it must, and points its relay at HTTPS or
+//! at a port-forward ([`PathInUse`]), giving a [`Client`](crate::Client) on
+//! the relay ([`Connected`]).
 
 mod check;
 mod config;
+mod connect;
 mod error;
 mod ops;
 mod pin;
@@ -26,6 +32,7 @@ pub use check::{parse_check, version_order, CheckReport, DaemonFound, VersionOrd
 pub use config::{
     parse_address, Destination, HttpsListen, InvalidRemote, RemoteConfig, RemoteHome,
 };
+pub use connect::{ConnectLimits, Connected, Connector, ForwardReason, PathInUse};
 pub use error::RemoteError;
 pub use ops::{Remote, SshRemote};
 pub use pin::{connect_pinned, PinError};
