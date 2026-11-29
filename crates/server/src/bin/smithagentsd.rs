@@ -1,7 +1,8 @@
 //! `smithagentsd`: the SmithAgents daemon.
 //!
 //! Startup: take the instance lock (exit 3 if another daemon holds it), bind
-//! the `--listen` address if one was given (exit 4 if it cannot be bound),
+//! the `--listen` address if one was given (exit 4 if it cannot be bound,
+//! and the line says [`LISTEN_IN_USE`] when it is in use),
 //! open the store, bind 127.0.0.1 on a random port, generate the token (and,
 //! with `--listen`, the HTTPS certificate), write the lockfile, then serve
 //! on both until idle (never with `--no-idle-exit`), SIGTERM, SIGHUP or
@@ -19,7 +20,7 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use smithagents_core::daemon::{DaemonInfo, DaemonVersion, TlsEndpoint};
+use smithagents_core::daemon::{DaemonInfo, DaemonVersion, TlsEndpoint, LISTEN_IN_USE};
 use smithagents_plugin_host::WasmEngine;
 use smithagents_server::api::{https_router, router, AppState};
 use smithagents_server::events::EventBus;
@@ -214,7 +215,14 @@ fn main() -> ExitCode {
         Some(address) => match std::net::TcpListener::bind(address) {
             Ok(listener) => Some(listener),
             Err(e) => {
-                eprintln!("smithagentsd: could not listen on {address}: {e}");
+                // "In use" has a word of its own, for a client to read: the
+                // system's sentence after it is not one to match.
+                let in_use = if e.kind() == io::ErrorKind::AddrInUse {
+                    format!("{LISTEN_IN_USE}: ")
+                } else {
+                    String::new()
+                };
+                eprintln!("smithagentsd: could not listen on {address}: {in_use}{e}");
                 return ExitCode::from(EXIT_CANNOT_LISTEN);
             }
         },

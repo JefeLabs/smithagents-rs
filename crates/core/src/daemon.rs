@@ -202,6 +202,13 @@ impl DaemonVersion {
     }
 }
 
+/// What the daemon's line says, before the system's own reason, when its
+/// `--listen` address is already in use: `smithagentsd: could not listen on
+/// <ip>:<port>: address in use: <reason>`. The daemon exits 4 whenever that
+/// address cannot be bound; a client tells "in use" from any other reason by
+/// this word, never by the system's sentence after it.
+pub const LISTEN_IN_USE: &str = "address in use";
+
 /// The machine a daemon runs on, as its health answer says it: Rust's
 /// names for the system and the processor (`macos`, `linux`; `x86_64`,
 /// `aarch64`) and the home of the user it runs as, a path on that machine.

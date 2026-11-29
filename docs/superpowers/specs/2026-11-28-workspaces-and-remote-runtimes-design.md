@@ -333,7 +333,11 @@ and "Cancel"; Cancel is the default.
   router, the same token check. A handshake gets 10 seconds; at most 128
   TLS connections are open at once and further ones are closed. When the
   address cannot be bound the daemon exits with the new code 4 and
-  `smithagentsd: could not listen on <ip>:<port>: <reason>`.
+  `smithagentsd: could not listen on <ip>:<port>: <reason>`; when the address
+  is in use, the reason starts with `address in use: ` before the system's
+  sentence, a word of the daemon's own that the app reads to say "port in
+  use" (any other exit 4 is "did not start") [ruled at Task 2's review, done
+  in Task 5].
 - Anyone who can reach that port can open a connection, so one without the
   token is kept short [ruled at Task 2's review]:
   - each request head (its request line and headers) must arrive within

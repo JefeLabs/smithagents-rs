@@ -7903,6 +7903,7 @@ dependencies = [
  "reqwest",
  "rustix 1.1.6",
  "rustls",
+ "semver",
  "serde",
  "serde_json",
  "smithagents-core",

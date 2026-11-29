@@ -25,6 +25,7 @@ use std::ffi::OsString;
 use std::fmt;
 use std::future::Future;
 use std::io;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
@@ -80,8 +81,8 @@ fn in_quotes(text: &str) -> String {
 }
 
 /// One word for the remote shell: no single quote, backslash, line break or
-/// NUL, so [`quote`] carries it as it is.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// NUL, so [`quote`] carries it as it is. The default is the empty word.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ShellWord(String);
 
 impl ShellWord {
@@ -101,6 +102,14 @@ impl ShellWord {
 impl From<&RemoteHome> for ShellWord {
     fn from(home: &RemoteHome) -> Self {
         Self(home.as_str().to_owned())
+    }
+}
+
+/// `<ip>:<port>` or `[<ipv6>]:<port>` (a scope as `%<number>`): digits, hex
+/// digits and `. : [ ] %`, none of which is refused.
+impl From<SocketAddr> for ShellWord {
+    fn from(address: SocketAddr) -> Self {
+        Self(address.to_string())
     }
 }
 
@@ -562,7 +571,10 @@ impl Tail {
     }
 }
 
-fn clean(line: &str) -> String {
+/// A line another program printed, for a sentence of the app's: control
+/// and format characters removed (a tab becomes a space), trimmed, at most
+/// [`LAST_LINE_CHARS`] characters.
+pub(super) fn clean(line: &str) -> String {
     let line: String = line
         .chars()
         .filter_map(|c| match c {

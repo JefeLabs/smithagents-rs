@@ -8,18 +8,27 @@
 //!
 //! What runs on the other machine runs through the system's `ssh`
 //! ([`Ssh`]), with values checked before they get there ([`Destination`],
-//! [`RemoteHome`], [`parse_address`], [`Script`], [`ShellWord`]).
+//! [`RemoteHome`], [`parse_address`], [`Script`], [`ShellWord`]). A
+//! [`Remote`] is what the app does there: [`Remote::check`] what the machine
+//! has ([`CheckReport`]), [`Remote::start`] its daemon, and reach it;
+//! [`SshRemote`] does it with [`CHECK_SCRIPT`] and [`START_SCRIPT`].
 
+mod check;
 mod config;
 mod error;
+mod ops;
 mod pin;
 mod relay;
+mod scripts;
 mod ssh;
 
+pub use check::{parse_check, version_order, CheckReport, DaemonFound, VersionOrder};
 pub use config::{
     parse_address, Destination, HttpsListen, InvalidRemote, RemoteConfig, RemoteHome,
 };
 pub use error::RemoteError;
+pub use ops::{Remote, SshRemote};
 pub use pin::{connect_pinned, PinError};
 pub use relay::{Relay, RelayLimits, Upstream};
+pub use scripts::{CHECK_SCRIPT, START_SCRIPT};
 pub use ssh::{quote, Forward, Route, Script, ShellWord, Ssh, SshOutput};

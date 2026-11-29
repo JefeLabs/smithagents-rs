@@ -18,6 +18,8 @@ futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+# Comparing a remote daemon's version with this app's.
+semver.workspace = true
 tracing.workspace = true
 # The pinned connection to a remote daemon's HTTPS listener (`remote`): the
 # provider, aws-lc-rs, is named where the configuration is built.

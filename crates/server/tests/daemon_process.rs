@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use smithagents_client::ClientError;
 use smithagents_core::agent::{AddSourceControl, Agent, AgentState, Repo, SourceControl};
 use smithagents_core::daemon::{
-    lockfile_path, read_lockfile, DaemonInfo, Fingerprint, TlsEndpoint,
+    lockfile_path, read_lockfile, DaemonInfo, Fingerprint, TlsEndpoint, LISTEN_IN_USE,
 };
 use smithagents_core::ids::{AgentId, IntentId, ItemId, RepoId};
 use smithagents_core::intent::{
@@ -1057,8 +1057,12 @@ async fn a_busy_listen_address_exits_4() {
         .unwrap_or_else(|| panic!("started on a busy port; log:\n{}", daemon.log_text()));
     let log = daemon.log_text();
     assert_eq!(status.code(), Some(4), "log:\n{log}");
+    // A client tells a port in use from any other failure to listen by the
+    // daemon's own word, not by the system's sentence after it.
     assert!(
-        log.starts_with(&format!("smithagentsd: could not listen on {address}: ")),
+        log.starts_with(&format!(
+            "smithagentsd: could not listen on {address}: {LISTEN_IN_USE}: "
+        )),
         "log:\n{log}"
     );
     assert!(read_lockfile(&home).unwrap().is_none());

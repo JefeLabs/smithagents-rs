@@ -2,7 +2,8 @@
 //! temporary home that stops its daemon on drop, a start that waits for a
 //! slow daemon, the installed wasm fixture plugin, git fixtures, TLS test
 //! servers on loopback with certificates made in memory, and `fake-ssh` with
-//! a fake remote machine in a scratch folder.
+//! a fake remote machine in a scratch folder, with or without a daemon put
+//! there by hand.
 #![allow(dead_code)]
 
 use std::fs;
@@ -13,14 +14,14 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use rustls::ServerConfig;
-use smithagents_client::remote::{Destination, RemoteConfig, RemoteHome};
+use smithagents_client::remote::{Destination, HttpsListen, RemoteConfig, RemoteHome};
 use smithagents_client::{ensure_daemon_with, Client, EnsureError, SpawnOptions};
 use smithagents_core::daemon::{read_lockfile, Fingerprint};
 use smithagents_core::VERSION;
@@ -254,6 +255,140 @@ impl FakeSsh {
             home: RemoteHome::parse(home).unwrap(),
             https: None,
             https_address: None,
+        }
+    }
+
+    /// The remote's `SHELL` from now on is `program` (by default a login
+    /// shell that reads no profile).
+    pub fn login_shell(&self, program: &Path) {
+        std::fs::write(self.dir.join("shell"), program.to_str().unwrap()).unwrap();
+    }
+}
+
+/// A fake remote machine with a daemon put there by hand: a [`FakeSsh`]
+/// whose remote home holds `.smithagents/bin/smithagentsd`, a wrapper that
+/// exports fake-claude's fixture and execs the built daemon with
+/// `--claude-bin <fake-claude>` and its own arguments. The wrapper writes the
+/// arguments of each run but `--version` to `smithagentsd.args` beside it,
+/// one per line, and its `PATH` to `smithagentsd.path`.
+///
+/// Dropping it stops the daemon of each home it put a program in, and one
+/// still starting there, before its scratch folder goes: a failing test
+/// leaves no daemon behind.
+pub struct FakeRemote {
+    ssh: FakeSsh,
+    homes: Mutex<Vec<PathBuf>>,
+    scratch: tempfile::TempDir,
+}
+
+impl FakeRemote {
+    /// With the daemon in `~/.smithagents`.
+    pub fn new() -> Self {
+        let remote = Self::without_daemon();
+        remote.install_daemon(&remote.daemon_home());
+        remote
+    }
+
+    /// With nothing in the remote home.
+    pub fn without_daemon() -> Self {
+        let scratch = tempfile::tempdir().unwrap();
+        Self {
+            ssh: FakeSsh::new(scratch.path()),
+            homes: Mutex::new(Vec::new()),
+            scratch,
+        }
+    }
+
+    pub fn ssh(&self) -> &FakeSsh {
+        &self.ssh
+    }
+
+    /// Scratch space beside the remote home.
+    pub fn scratch(&self) -> &Path {
+        self.scratch.path()
+    }
+
+    /// The fake remote's `HOME`.
+    pub fn remote_home(&self) -> &Path {
+        self.ssh.remote_home()
+    }
+
+    /// `~/.smithagents` there.
+    pub fn daemon_home(&self) -> PathBuf {
+        self.remote_home().join(".smithagents")
+    }
+
+    /// `dev@build.example`, the home `~/.smithagents`, `https` as given and
+    /// HTTPS reached at 127.0.0.1.
+    pub fn config(&self, https: Option<HttpsListen>) -> RemoteConfig {
+        self.config_for("~/.smithagents", https)
+    }
+
+    /// [`FakeRemote::config`] with another home, as the owner types it.
+    pub fn config_for(&self, home: &str, https: Option<HttpsListen>) -> RemoteConfig {
+        RemoteConfig {
+            https,
+            https_address: Some("127.0.0.1".into()),
+            ..self.ssh.config("dev@build.example", home)
+        }
+    }
+
+    /// Puts the wrapper of the built daemon in `<home>/bin/smithagentsd`.
+    pub fn install_daemon(&self, home: &Path) {
+        let quoted = |path: &Path| {
+            let text = path.to_str().unwrap();
+            assert!(!text.contains('\''), "a path with a quote: {text}");
+            format!("'{text}'")
+        };
+        self.install_program(
+            home,
+            &format!(
+                "case \" $* \" in *\" --version \"*) ;; *) printf \"%s\\n\" \"$@\" > \"$0.args\"; \
+                 printf \"%s\" \"$PATH\" > \"$0.path\";; esac\n\
+                 FAKE_CLAUDE_FIXTURE={}\nexport FAKE_CLAUDE_FIXTURE\n\
+                 exec {} --claude-bin {} \"$@\"",
+                quoted(&claude_fixture()),
+                quoted(daemon_bin()),
+                quoted(&fake_claude()),
+            ),
+        );
+    }
+
+    /// Puts a script of `body` in `<home>/bin/smithagentsd`, and stops the
+    /// daemon of `home` when dropped.
+    pub fn install_program(&self, home: &Path, body: &str) {
+        let bin = home.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        shell_script(&bin.join("smithagentsd"), body);
+        let mut homes = self.homes.lock().unwrap();
+        if !homes.iter().any(|h| h == home) {
+            homes.push(home.to_owned());
+        }
+    }
+
+    /// The arguments the wrapper in `home` was last started with.
+    pub fn started_args(&self, home: &Path) -> Vec<String> {
+        let text = std::fs::read_to_string(home.join("bin").join("smithagentsd.args")).unwrap();
+        text.lines().map(str::to_owned).collect()
+    }
+
+    /// The `PATH` the wrapper in `home` was last started with.
+    pub fn started_path(&self, home: &Path) -> String {
+        std::fs::read_to_string(home.join("bin").join("smithagentsd.path")).unwrap()
+    }
+
+    /// `run/daemon.log` in `home`.
+    pub fn log(&self, home: &Path) -> String {
+        std::fs::read_to_string(home.join("run").join("daemon.log")).unwrap_or_default()
+    }
+}
+
+impl Drop for FakeRemote {
+    fn drop(&mut self) {
+        let homes = std::mem::take(&mut *self.homes.lock().unwrap_or_else(|e| e.into_inner()));
+        for home in homes {
+            stop_daemon(&home);
+            stop_a_starting_daemon(&home);
         }
     }
 }
