@@ -9,8 +9,10 @@ use common::intents::{intent, model_with};
 use smithagents_app::limits_vm::*;
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_core::ids::RepoId;
-use smithagents_core::intent::{IntentState, Phase};
-use smithagents_core::limits::{Hold, Limits, LimitsStatus, MemoryReading, PlanStatus, PlanWindow};
+use smithagents_core::intent::{AgentDefaults, IntentState, Phase};
+use smithagents_core::limits::{
+    Hold, Limits, LimitsStatus, MemoryReading, PlanStatus, PlanWindow, GIB,
+};
 
 /// The design's moment: Saturday 2026-11-28, on a machine five hours behind
 /// UTC.
@@ -51,12 +53,41 @@ const EXAMPLE: &str = r#"{
   ]
 }"#;
 
-fn local(text: &str) -> DateTime<FixedOffset> {
-    DateTime::parse_from_rfc3339(text).unwrap()
+/// The instant of an RFC 3339 time, and its offset as a zone of one offset.
+fn local(text: &str) -> (DateTime<Utc>, FixedOffset) {
+    let time = DateTime::parse_from_rfc3339(text).unwrap();
+    (time.with_timezone(&Utc), *time.offset())
 }
 
-fn now() -> DateTime<FixedOffset> {
-    local(NOW)
+fn now() -> DateTime<Utc> {
+    local(NOW).0
+}
+
+fn zone() -> FixedOffset {
+    local(NOW).1
+}
+
+/// A zone that moves from one offset to another at `change`, as a zone
+/// does at a clock change.
+struct Changing {
+    before: FixedOffset,
+    after: FixedOffset,
+    change: DateTime<Utc>,
+}
+
+impl LocalZone for Changing {
+    fn local(&self, at: DateTime<Utc>) -> DateTime<FixedOffset> {
+        let offset = if at < self.change {
+            self.before
+        } else {
+            self.after
+        };
+        at.with_timezone(&offset)
+    }
+}
+
+fn hours(n: i32) -> FixedOffset {
+    FixedOffset::east_opt(n * 3600).unwrap()
 }
 
 fn t(text: &str) -> DateTime<Utc> {
@@ -174,38 +205,174 @@ fn numbers_read_as_the_design_shows_them() {
 }
 
 #[test]
+fn readings_beside_a_limit_round_toward_the_side_they_are_on() {
+    // Free space rounds down, and the design's byte counts, each the nearest
+    // to its tenth, keep their text.
+    for (bytes, text) in [
+        (6_549_825_126, "6.1 GB"),
+        (8_804_682_957, "8.2 GB"),
+        (3_328_599_654, "3.1 GB"),
+        (17_179_869_184, "16 GB"),
+        (85_899_345_920, "80 GB"),
+        (128_849_018_880, "120 GB"),
+        (0, "0 GB"),
+        (4_262_755_041, "3.9 GB"),
+        (4 * GIB - 1, "3.9 GB"),
+        (4 * GIB, "4 GB"),
+        (10_694_468_567, "9.9 GB"),
+        (10 * GIB - 1, "9.9 GB"),
+        (10 * GIB, "10 GB"),
+        (11 * GIB - 1, "10 GB"),
+    ] {
+        assert_eq!(free_gb_text(bytes), text, "{bytes}");
+    }
+    // Tokens used round down.
+    for (n, text) in [
+        (3_200_000, "3.2M"),
+        (18_900_000, "18.9M"),
+        (4_960_000, "4.9M"),
+        (4_999_999, "4.9M"),
+        (5_000_000, "5M"),
+        (999_999, "999.9K"),
+        (1_000_000, "1M"),
+        (22_693, "22.6K"),
+        (950, "950"),
+        (0, "0"),
+    ] {
+        assert_eq!(used_tokens_text(n), text, "{n}");
+    }
+    // CPU use reads on the side of its limit it is on.
+    for (percent, max, text) in [
+        (91.3, Some(85), "91%"),
+        (85.3, Some(85), "86%"),
+        (85.6, Some(85), "86%"),
+        (85.0, Some(85), "85%"),
+        (84.6, Some(85), "85%"),
+        (84.4, Some(85), "84%"),
+        (42.0, None, "42%"),
+        (85.3, None, "85%"),
+    ] {
+        assert_eq!(cpu_text(percent, max), text, "{percent} {max:?}");
+    }
+}
+
+/// `at_text` of `at`, read at `now` in `now`'s offset.
+fn at(at: &str, now: &str) -> String {
+    let (now, zone) = local(now);
+    at_text(t(at), now, &zone)
+}
+
+/// `moment_text` of `at`, read at `now` in `now`'s offset.
+fn moment(at: &str, now: &str) -> String {
+    let (now, zone) = local(now);
+    moment_text(t(at), now, &zone)
+}
+
+#[test]
 fn times_read_in_the_apps_zone_today_or_on_another_day() {
-    let now = now();
-    assert_eq!(at_text(t("2026-11-28T17:40:00Z"), now), "at 12:40 PM");
-    // The midnight that ends today.
-    assert_eq!(at_text(t("2026-11-29T05:00:00Z"), now), "at 12:00 AM");
-    assert_eq!(
-        at_text(t("2026-11-29T05:00:01Z"), now),
-        "on Nov 29 at 12:00 AM"
-    );
-    assert_eq!(
-        at_text(t("2026-11-30T05:00:00Z"), now),
-        "on Nov 30 at 12:00 AM"
-    );
-    assert_eq!(moment_text(t("2026-11-28T17:40:00Z"), now), "12:40 PM");
-    assert_eq!(
-        moment_text(t("2026-11-30T05:00:00Z"), now),
-        "Nov 30 at 12:00 AM"
-    );
+    assert_eq!(at("2026-11-28T17:40:00Z", NOW), "at 12:40 PM");
+    // The last second of today, and the midnight that ends it.
+    assert_eq!(at("2026-11-29T04:59:59Z", NOW), "at 11:59 PM");
+    assert_eq!(at("2026-11-29T05:00:00Z", NOW), "at 12:00 AM");
+    // After that midnight, another day.
+    assert_eq!(at("2026-11-29T05:00:01Z", NOW), "on Nov 29 at 12:00 AM");
+    assert_eq!(at("2026-11-30T05:00:00Z", NOW), "on Nov 30 at 12:00 AM");
+    // A day before today is another day too.
+    assert_eq!(at("2026-11-27T17:40:00Z", NOW), "on Nov 27 at 12:40 PM");
+    assert_eq!(at("2026-11-28T04:59:59Z", NOW), "on Nov 27 at 11:59 PM");
+    assert_eq!(moment("2026-11-28T17:40:00Z", NOW), "12:40 PM");
+    assert_eq!(moment("2026-11-30T05:00:00Z", NOW), "Nov 30 at 12:00 AM");
+    assert_eq!(moment("2026-11-27T17:40:00Z", NOW), "Nov 27 at 12:40 PM");
     // West of UTC late in the evening, when UTC is on the next day already.
-    assert_eq!(at_text(t("2026-11-29T03:30:00Z"), now), "at 10:30 PM");
+    assert_eq!(at("2026-11-29T03:30:00Z", NOW), "at 10:30 PM");
 
     // East of UTC: the reset at 15:00 UTC is the midnight that ends the day.
-    let east = local("2026-11-28T23:30:00+09:00");
-    assert_eq!(at_text(t("2026-11-28T15:00:00Z"), east), "at 12:00 AM");
-    assert_eq!(
-        at_text(t("2026-11-28T15:00:01Z"), east),
-        "on Nov 29 at 12:00 AM"
-    );
+    let east = "2026-11-28T23:30:00+09:00";
+    assert_eq!(at("2026-11-28T15:00:00Z", east), "at 12:00 AM");
+    assert_eq!(at("2026-11-28T15:00:01Z", east), "on Nov 29 at 12:00 AM");
     // East of UTC in the morning, when UTC is still on the day before.
-    let morning = local("2026-11-29T08:00:00+09:00");
-    assert_eq!(at_text(t("2026-11-29T05:00:00Z"), morning), "at 2:00 PM");
-    assert_eq!(moment_text(t("2026-11-29T15:00:00Z"), morning), "12:00 AM");
+    let morning = "2026-11-29T08:00:00+09:00";
+    assert_eq!(at("2026-11-29T05:00:00Z", morning), "at 2:00 PM");
+    assert_eq!(at("2026-11-28T14:00:00Z", morning), "on Nov 28 at 11:00 PM");
+    assert_eq!(moment("2026-11-29T15:00:00Z", morning), "12:00 AM");
+}
+
+#[test]
+fn a_time_across_a_clock_change_reads_its_own_hour() {
+    let week_until = |until: &str| Hold::TokensWeek {
+        used: 50_200_000,
+        budget: 50_000_000,
+        until: t(until),
+    };
+
+    // Clocks go back an hour at 2:00 AM on Sunday, Nov 1 (06:00 UTC). Read
+    // at 10:00 AM on the Saturday before, the week ends at Monday's
+    // midnight, which the Saturday's offset alone reads as 1:00 AM.
+    let back = Changing {
+        before: hours(-4),
+        after: hours(-5),
+        change: t("2026-11-01T06:00:00Z"),
+    };
+    let saturday = t("2026-10-31T14:00:00Z");
+    assert_eq!(
+        hold_reason(&week_until("2026-11-02T05:00:00Z"), saturday, &back),
+        "Waiting: this week's token budget (50M) is used. A new week starts on Nov 2 at 12:00 AM."
+    );
+    assert_eq!(
+        at_text(t("2026-11-02T05:00:00Z"), saturday, &hours(-4)),
+        "on Nov 2 at 1:00 AM"
+    );
+    // On the day itself, before and after the change.
+    let early = t("2026-11-01T04:30:00Z");
+    assert_eq!(moment_text(early, early, &back), "12:30 AM");
+    assert_eq!(
+        moment_text(t("2026-11-01T06:30:00Z"), early, &back),
+        "1:30 AM"
+    );
+    assert_eq!(
+        at_text(t("2026-11-02T05:00:00Z"), early, &back),
+        "at 12:00 AM"
+    );
+
+    // Clocks go forward an hour at 2:00 AM on Sunday, Mar 8 (07:00 UTC).
+    // The Saturday's offset alone reads Monday's midnight as Sunday 11:00 PM.
+    let forward = Changing {
+        before: hours(-5),
+        after: hours(-4),
+        change: t("2026-03-08T07:00:00Z"),
+    };
+    let saturday = t("2026-03-07T15:00:00Z");
+    assert_eq!(
+        hold_reason(&week_until("2026-03-09T04:00:00Z"), saturday, &forward),
+        "Waiting: this week's token budget (50M) is used. A new week starts on Mar 9 at 12:00 AM."
+    );
+    assert_eq!(
+        at_text(t("2026-03-09T04:00:00Z"), saturday, &hours(-5)),
+        "on Mar 8 at 11:00 PM"
+    );
+    // The plan's reset in the `Now` block and the status bar the same way.
+    let mut status = example();
+    status.plan[0].resets_at = Some(t("2026-03-09T04:00:00Z"));
+    status.plan[0].seen_at = saturday;
+    assert_eq!(
+        texts(now_lines(&status, &Limits::default(), saturday, &forward))[5],
+        "5-hour window: 82% used, resets on Mar 9 at 12:00 AM, read just now"
+    );
+    let model = connected_with(
+        Some(holding(vec![Hold::Plan {
+            window: "five_hour".to_owned(),
+            resets_at: None,
+            until: t("2026-03-09T04:00:00Z"),
+        }])),
+        true,
+    );
+    assert_eq!(
+        limits_zone(&model, saturday, &forward),
+        zone_vm(
+            "Queue held: the plan's limit is reached until Mar 9 at 12:00 AM",
+            true
+        )
+    );
 }
 
 #[test]
@@ -214,7 +381,7 @@ fn the_now_block_of_the_designs_example() {
         tokens_per_day: Some(5_000_000),
         ..Default::default()
     };
-    let lines = now_lines(&example(), &limits, now());
+    let lines = now_lines(&example(), &limits, now(), &zone());
     let ids: Vec<&str> = lines.iter().map(|line| line.id.as_str()).collect();
     assert_eq!(
         ids,
@@ -245,7 +412,7 @@ fn the_now_block_of_the_designs_example() {
         tokens_per_week: Some(50_000_000),
         ..Default::default()
     };
-    let lines = texts(now_lines(&example(), &limits, now()));
+    let lines = texts(now_lines(&example(), &limits, now(), &zone()));
     assert_eq!(
         lines[3..5],
         [
@@ -258,7 +425,7 @@ fn the_now_block_of_the_designs_example() {
     let mut rejected = example();
     rejected.plan[0].status = PlanStatus::Rejected;
     assert_eq!(
-        texts(now_lines(&rejected, &Limits::default(), now()))[5],
+        texts(now_lines(&rejected, &Limits::default(), now(), &zone()))[5],
         "5-hour window: limit reached, resets at 12:40 PM, read 12m ago"
     );
 
@@ -266,7 +433,7 @@ fn the_now_block_of_the_designs_example() {
     let mut home = example();
     home.machine.disks.truncate(1);
     assert_eq!(
-        texts(now_lines(&home, &Limits::default(), now()))[2],
+        texts(now_lines(&home, &Limits::default(), now(), &zone()))[2],
         "Disk 120 GB free"
     );
 
@@ -279,7 +446,7 @@ fn the_now_block_of_the_designs_example() {
         resets_at: Some(t("2026-11-30T05:00:00Z")),
         seen_at: t("2026-11-28T12:04:00Z"),
     });
-    let lines = now_lines(&two, &Limits::default(), now());
+    let lines = now_lines(&two, &Limits::default(), now(), &zone());
     assert_eq!(
         lines[5..]
             .iter()
@@ -310,7 +477,7 @@ fn what_is_not_known_is_said_or_left_out() {
     status.plan.clear();
     status.usage.day.cost_usd = None;
     status.usage.day.runs = 1;
-    let lines = now_lines(&status, &Limits::default(), now());
+    let lines = now_lines(&status, &Limits::default(), now(), &zone());
     assert_eq!(
         lines
             .iter()
@@ -342,13 +509,13 @@ fn what_is_not_known_is_said_or_left_out() {
     let mut one = example();
     one.machine.disks[0].available_bytes = None;
     assert_eq!(
-        texts(now_lines(&one, &Limits::default(), now()))[2],
+        texts(now_lines(&one, &Limits::default(), now(), &zone()))[2],
         "Disk 80 GB free"
     );
     let mut one = example();
     one.machine.disks[1].available_bytes = None;
     assert_eq!(
-        texts(now_lines(&one, &Limits::default(), now()))[2],
+        texts(now_lines(&one, &Limits::default(), now(), &zone()))[2],
         "Disk 120 GB free"
     );
 
@@ -358,7 +525,7 @@ fn what_is_not_known_is_said_or_left_out() {
         total_bytes: 17_179_869_184,
     });
     assert_eq!(
-        texts(now_lines(&status, &Limits::default(), now()))[1],
+        texts(now_lines(&status, &Limits::default(), now(), &zone()))[1],
         "Memory 0 GB free of 16 GB"
     );
 
@@ -368,7 +535,7 @@ fn what_is_not_known_is_said_or_left_out() {
         status,
         utilization,
         resets_at: resets_at.map(t),
-        seen_at: now().with_timezone(&Utc) - ago,
+        seen_at: now() - ago,
     };
     for (window, text) in [
         (
@@ -394,7 +561,7 @@ fn what_is_not_known_is_said_or_left_out() {
         ),
     ] {
         status.plan = vec![window];
-        let lines = now_lines(&status, &Limits::default(), now());
+        let lines = now_lines(&status, &Limits::default(), now(), &zone());
         assert_eq!(
             (lines[5].id.as_str(), lines[5].text.as_str()),
             ("limits-now-plan-seven_day", text)
@@ -460,7 +627,7 @@ fn each_hold_has_its_sentence() {
             "Waiting: measuring the machine before the next agent starts.",
         ),
     ] {
-        assert_eq!(hold_reason(&hold, now()), sentence, "{hold:?}");
+        assert_eq!(hold_reason(&hold, now(), &zone()), sentence, "{hold:?}");
     }
 }
 
@@ -484,7 +651,15 @@ fn an_intent_is_held_by_a_hold_on_every_intent_or_by_its_repositorys_disk() {
         Some(&disk_hold(None))
     );
     // The daemon lists spacing before the repositories' disks: the disk is
-    // the reason, and spacing only when nothing else applies.
+    // the reason (the first in the list would be spacing), and spacing only
+    // when nothing else applies.
+    let status = holding(vec![spacing_hold(), disk_hold(Some(repo()))]);
+    let hold = hold_for(&status, repo());
+    assert_eq!(hold, Some(&disk_hold(Some(repo()))));
+    assert_eq!(
+        hold_reason(hold.unwrap(), now(), &zone()),
+        "Waiting: 8.2 GB of disk space is free where this repository is. The limit is 10 GB."
+    );
     assert_eq!(
         hold_for(
             &holding(vec![
@@ -519,7 +694,7 @@ fn connected_with(status: Option<LimitsStatus>, queued: bool) -> ShellModel {
     model
 }
 
-fn zone(text: &str, held: bool) -> Option<LimitsZoneVm> {
+fn zone_vm(text: &str, held: bool) -> Option<LimitsZoneVm> {
     Some(LimitsZoneVm {
         text: text.to_owned(),
         held,
@@ -530,12 +705,12 @@ fn zone(text: &str, held: bool) -> Option<LimitsZoneVm> {
 fn the_left_zone_shows_numbers_or_the_first_hold_on_every_intent() {
     const NUMBERS: &str = "CPU 91% · Memory 6.1 GB free · Disk 80 GB free";
     assert_eq!(
-        limits_zone(&connected_with(Some(example()), true), now()),
-        zone("Queue held: CPU use is at 91%", true)
+        limits_zone(&connected_with(Some(example()), true), now(), &zone()),
+        zone_vm("Queue held: CPU use is at 91%", true)
     );
     assert_eq!(
-        limits_zone(&connected_with(Some(example()), false), now()),
-        zone(NUMBERS, false)
+        limits_zone(&connected_with(Some(example()), false), now(), &zone()),
+        zone_vm(NUMBERS, false)
     );
 
     for (hold, text) in [
@@ -554,7 +729,11 @@ fn the_left_zone_shows_numbers_or_the_first_hold_on_every_intent() {
         (cpu_hold(), "Queue held: CPU use is at 91%"),
     ] {
         let model = connected_with(Some(holding(vec![hold, cpu_hold()])), true);
-        assert_eq!(limits_zone(&model, now()), zone(text, true), "{text}");
+        assert_eq!(
+            limits_zone(&model, now(), &zone()),
+            zone_vm(text, true),
+            "{text}"
+        );
     }
 
     // Spacing and a repository's disk are passed over for the first hold
@@ -568,8 +747,8 @@ fn the_left_zone_shows_numbers_or_the_first_hold_on_every_intent() {
         true,
     );
     assert_eq!(
-        limits_zone(&model, now()),
-        zone("Queue held: 3.1 GB of memory is free", true)
+        limits_zone(&model, now(), &zone()),
+        zone_vm("Queue held: 3.1 GB of memory is free", true)
     );
     for holds in [
         vec![spacing_hold()],
@@ -577,30 +756,33 @@ fn the_left_zone_shows_numbers_or_the_first_hold_on_every_intent() {
         vec![spacing_hold(), disk_hold(Some(repo()))],
     ] {
         let model = connected_with(Some(holding(holds)), true);
-        assert_eq!(limits_zone(&model, now()), zone(NUMBERS, false));
+        assert_eq!(limits_zone(&model, now(), &zone()), zone_vm(NUMBERS, false));
     }
 
     // A number that is not known is left out; with none, nothing to say.
     let mut status = holding(vec![]);
     status.machine.memory = None;
     assert_eq!(
-        limits_zone(&connected_with(Some(status.clone()), true), now()),
-        zone("CPU 91% · Disk 80 GB free", false)
+        limits_zone(&connected_with(Some(status.clone()), true), now(), &zone()),
+        zone_vm("CPU 91% · Disk 80 GB free", false)
     );
     status.machine.cpu_percent = None;
     for disk in &mut status.machine.disks {
         disk.available_bytes = None;
     }
     assert_eq!(
-        limits_zone(&connected_with(Some(status), true), now()),
+        limits_zone(&connected_with(Some(status), true), now(), &zone()),
         None
     );
 
     // Not connected, or no status yet: nothing.
     let mut model = connected_with(Some(example()), true);
     model.apply(Action::ConnectionChanged(Connection::Reconnecting));
-    assert_eq!(limits_zone(&model, now()), None);
-    assert_eq!(limits_zone(&connected_with(None, true), now()), None);
+    assert_eq!(limits_zone(&model, now(), &zone()), None);
+    assert_eq!(
+        limits_zone(&connected_with(None, true), now(), &zone()),
+        None
+    );
 }
 
 #[test]
@@ -751,4 +933,137 @@ fn the_settings_controls_offer_the_designs_values() {
         }
         assert_eq!(field.value(&field.with(&l, None)), None, "{field:?}");
     }
+}
+
+#[test]
+fn a_crossed_limit_never_reads_as_met() {
+    // 3.97 GB of memory free under a limit of 4, 9.96 GB of disk under 10,
+    // CPU at 85.3% over 85.
+    let memory = Hold::Memory {
+        available_bytes: 4_262_755_041,
+        min_free_gb: 4,
+    };
+    let disk = Hold::Disk {
+        repo_id: None,
+        available_bytes: 10_694_468_567,
+        min_free_gb: 10,
+    };
+    let cpu = Hold::Cpu {
+        percent: 85.3,
+        max_percent: 85,
+    };
+    for (hold, sentence, held) in [
+        (
+            &memory,
+            "Waiting: 3.9 GB of memory is free. The limit is 4 GB.",
+            "Queue held: 3.9 GB of memory is free",
+        ),
+        (
+            &disk,
+            "Waiting: 9.9 GB of disk space is free where SmithAgents keeps its data. The limit \
+             is 10 GB.",
+            "Queue held: 9.9 GB of disk space is free",
+        ),
+        (
+            &cpu,
+            "Waiting: CPU use is at 86%. The limit is 85%.",
+            "Queue held: CPU use is at 86%",
+        ),
+    ] {
+        assert_eq!(hold_reason(hold, now(), &zone()), sentence);
+        let model = connected_with(Some(holding(vec![hold.clone()])), true);
+        assert_eq!(limits_zone(&model, now(), &zone()), zone_vm(held, true));
+    }
+    // A byte under the limit is under it.
+    let memory = Hold::Memory {
+        available_bytes: 4 * GIB - 1,
+        min_free_gb: 4,
+    };
+    assert_eq!(
+        hold_reason(&memory, now(), &zone()),
+        "Waiting: 3.9 GB of memory is free. The limit is 4 GB."
+    );
+
+    // The `Now` block, under the limits and on them.
+    let limits = Limits {
+        cpu_max_percent: Some(85),
+        memory_min_free_gb: Some(4),
+        disk_min_free_gb: Some(10),
+        tokens_per_day: Some(5_000_000),
+        ..Default::default()
+    };
+    let reading = |cpu: f64, memory: u64, disk: u64, tokens: u64| {
+        let mut status = holding(vec![]);
+        status.machine.cpu_percent = Some(cpu);
+        status.machine.memory = Some(MemoryReading {
+            available_bytes: memory,
+            total_bytes: 16 * GIB,
+        });
+        status.machine.disks.truncate(1);
+        status.machine.disks[0].available_bytes = Some(disk);
+        status.usage.day.counted_tokens = tokens;
+        status
+    };
+    let block = |status: &LimitsStatus, limits: &Limits| {
+        texts(now_lines(status, limits, now(), &zone()))[..4].to_vec()
+    };
+    // The status bar reads the numbers as Settings does, against the limits
+    // the model has.
+    let bar = |status: &LimitsStatus, limits: &Limits| {
+        let mut model = connected_with(Some(status.clone()), false);
+        model.apply(Action::AgentDefaultsLoaded(AgentDefaults {
+            queue_limit: None,
+            limits: limits.clone(),
+        }));
+        limits_zone(&model, now(), &zone()).map(|zone| zone.text)
+    };
+    let under = reading(85.3, 4_262_755_041, 10_694_468_567, 4_960_000);
+    assert_eq!(
+        block(&under, &limits),
+        [
+            "CPU 86% over the last minute",
+            "Memory 3.9 GB free of 16 GB",
+            "Disk 9.9 GB free",
+            "Today: 4.9M of 5M tokens, est. $41.20, 57 runs",
+        ]
+    );
+    assert_eq!(
+        bar(&under, &limits).as_deref(),
+        Some("CPU 86% · Memory 3.9 GB free · Disk 9.9 GB free")
+    );
+    let on = reading(85.0, 4 * GIB, 10 * GIB, 5_000_000);
+    assert_eq!(
+        block(&on, &limits),
+        [
+            "CPU 85% over the last minute",
+            "Memory 4 GB free of 16 GB",
+            "Disk 10 GB free",
+            "Today: 5M of 5M tokens, est. $41.20, 57 runs",
+        ]
+    );
+    assert_eq!(
+        bar(&on, &limits).as_deref(),
+        Some("CPU 85% · Memory 4 GB free · Disk 10 GB free")
+    );
+    // CPU just under its limit never reads above it; with no limit, the
+    // nearest percent.
+    let just_under = reading(85.4, 4 * GIB, 10 * GIB, 5_000_000);
+    let near = reading(84.6, 4 * GIB, 10 * GIB, 5_000_000);
+    assert_eq!(block(&near, &limits)[0], "CPU 85% over the last minute");
+    assert_eq!(
+        block(&just_under, &Limits::default())[0],
+        "CPU 85% over the last minute"
+    );
+    let limit_86 = Limits {
+        cpu_max_percent: Some(86),
+        ..Default::default()
+    };
+    assert_eq!(
+        block(&reading(85.6, GIB, GIB, 0), &limit_86)[0],
+        "CPU 86% over the last minute"
+    );
+    assert_eq!(
+        block(&reading(86.4, GIB, GIB, 0), &limit_86)[0],
+        "CPU 87% over the last minute"
+    );
 }

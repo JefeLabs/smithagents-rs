@@ -53,26 +53,27 @@
   | `cpu` | `Waiting: CPU use is at 91%. The limit is 85%.` |
   | `spacing` | `Waiting: measuring the machine before the next agent starts.` |
 
-- Times are in the app's own time zone (`ShellState::now`'s offset). "est." because the cost is the agent CLI's own figure at list prices.
+- Times are in the app's own time zone, each moment with the offset the zone has at that moment (a `LocalZone`: `chrono::Local` in the app, a zone the test makes in a test, never the machine's). "est." because the cost is the agent CLI's own figure at list prices.
 
 ## Review Focus
 
 1. **Changing one limit keeps every other value.** The queue limit and the five other limits the model has go out unchanged with the one that changed; a second choice while one is in flight sends nothing (Task 3, `choosing_a_limit_sends_the_whole_record_with_one_value_changed`).
-2. **What is not known reads as not known.** A `null` CPU, memory or disk, an empty plan list, a period with no cost, a window with no utilization or no reset: never "0%", "0 GB" or "$0.00" (Task 2, `what_is_not_known_is_said_or_left_out`).
-3. **Times near midnight and on other days.** A day's end reads "at 12:00 AM", a week's end two days away "on Nov 30 at 12:00 AM", in the app's own zone east and west of UTC (Task 2, `times_read_in_the_apps_zone_today_or_on_another_day`).
+2. **What is not known reads as not known.** A `null` CPU, memory or disk, an empty plan list, a period with no cost, a window with no utilization or no reset: never "0%", "0 GB" or "$0.00" (Task 2, `what_is_not_known_is_said_or_left_out`). A reading that has crossed its limit never reads as the limit, nor one under it as crossed (Task 2, `a_crossed_limit_never_reads_as_met`).
+3. **Times near midnight and on other days.** A day's end reads "at 12:00 AM", a week's end two days away "on Nov 30 at 12:00 AM", a moment on a past day with its date, in the app's own zone east and west of UTC (Task 2, `times_read_in_the_apps_zone_today_or_on_another_day`), and with its own offset across a clock change (Task 2, `a_time_across_a_clock_change_reads_its_own_hour`).
 4. **The right reason on the right intent.** A disk hold of another repository is never this intent's reason; dependencies and the folder come first; `spacing` comes after every other hold (Task 5, `a_queued_intent_names_the_first_hold_that_applies_to_it`).
 5. **The left zone never disturbs the bar.** A long left text is cut and never moves the centered message; `spacing` alone, a repository's disk hold alone, or no queued intent never shows "Queue held" (Task 4).
 
 ## Decisions made while planning
 
 1. **The status reaches the model as `Action::LimitsLoaded` at connect** (after the feedback settings, before `Connected`) and every 15 seconds while connected, for the machine's numbers, which no event carries when they only move; and as `limits_updated` events for everything else. The model keeps the last status across a reconnect; the Settings block and the status bar draw it only while connected, and a queued intent's reason uses the last one known.
-2. **Numbers.** GB of 2^30 bytes with one decimal under 10 GB (a trailing `.0` dropped) and whole GB from 10 up, which gives every example (`6.1 GB`, `16 GB`, `120 GB`, `8.2 GB`, `3.1 GB`). Tokens with one decimal of `K`, `M` or `B` (`.0` dropped; a value that rounds to 1000 of a unit takes the next), below 1000 as they are. CPU and utilization rounded to whole percent. Cost with two decimals. `1 run`, `2 runs`.
-3. **Times.** A moment up to and including the midnight that ends today reads `12:40 PM` (so a day budget's end is "at 12:00 AM", as the design's sentence has it); a later one `Nov 30 at 12:00 AM`. "at" and "on" go before them (`resets at 12:40 PM`, `starts on Nov 30 at 12:00 AM`); "until" takes the bare form (`until Nov 30 at 12:00 AM`).
+2. **Numbers.** GB of 2^30 bytes with one decimal under 10 GB (a trailing `.0` dropped) and whole GB from 10 up, which gives every example (`6.1 GB`, `16 GB`, `120 GB`, `8.2 GB`, `3.1 GB`). Tokens with one decimal of `K`, `M` or `B` (`.0` dropped; a value that rounds to 1000 of a unit takes the next), below 1000 as they are. CPU and utilization rounded to whole percent. Cost with two decimals. `1 run`, `2 runs`. A reading is never shown on the other side of its limit: free memory and disk space are rounded down (a byte count half a byte short of a tenth counts as it, so the examples keep their text), tokens used are rounded down, and CPU use is moved to the side of its limit it is on (`86%` for 85.3 over 85; `91%` for 91.3), in the hold sentences, the status bar and the `Now` block alike.
+3. **Times.** A moment whose local date is today, or that is exactly the midnight that ends today, reads `12:40 PM` (so a day budget's end is "at 12:00 AM", as the design's sentence has it); any other day, past or future, reads with its date, `Nov 30 at 12:00 AM` or `Nov 27 at 12:40 PM`. Each moment is read with the offset the zone has at that moment, so a week that ends after a clock change reads its own hour. "at" and "on" go before them (`resets at 12:40 PM`, `starts on Nov 30 at 12:00 AM`); "until" takes the bare form (`until Nov 30 at 12:00 AM`).
 4. **A part that is not known is left out of its line**: no "est." without a cost, no "% used" without a utilization, no "resets" without a reset time. A reading less than a minute old reads `read just now`.
 5. **The plan's switch is a menu of `Off` and `On`**, drawn and sent through the same control as the five numbers.
 6. **One change in flight for the whole section**, the queue limit included; while it runs every control of the section is disabled and the one sent shows loading. A refusal shows under the control that sent it.
 7. **The `Now` block is not drawn while not connected or before the first status**; `Disk` is the least free of the disks with a reading, and says it cannot be read only when none has one.
-8. **`queued_reason` takes the time** (`queued_reason(model, intent, now)`), as `intent_cards` does.
+8. **`queued_reason` takes the time and the zone** (`queued_reason(model, intent, now, zone)`), as `intent_cards` takes the time.
+9. **The app's zone.** The texts take the instant now and a `LocalZone` (Task 2). `ShellState::zone()`, added by the first task that draws a time (Task 3), gives `chrono::Local`, or, with an injected clock (`ShellOptions::clock`), that clock's offset as a zone of one offset, so no test reads the machine's zone.
 
 ---
 
@@ -187,13 +188,21 @@ Every number and sentence of the part, as pure functions.
   }
 
   pub fn gb_text(bytes: u64) -> String;                   // "6.1 GB", "16 GB", "120 GB"
+  pub fn free_gb_text(bytes: u64) -> String;              // rounded down: "3.9 GB" for 3.97 GB
   pub fn tokens_text(tokens: u64) -> String;              // "950", "22.7K", "3.2M", "5B"
+  pub fn used_tokens_text(tokens: u64) -> String;         // rounded down: "4.9M" for 4,960,000
   pub fn cost_text(usd: f64) -> String;                   // "$41.20"
   pub fn percent_text(percent: f64) -> String;            // "91%"
-  /// "12:40 PM", or "Nov 30 at 12:00 AM" after the midnight that ends `now`'s day.
-  pub fn moment_text(at: DateTime<Utc>, now: DateTime<FixedOffset>) -> String;
+  /// CPU use on the side of its limit it is on: "86%" for 85.3 over 85.
+  pub fn cpu_text(percent: f64, max_percent: Option<u8>) -> String;
+  /// The local time of an instant, with the offset the zone has at that instant.
+  pub trait LocalZone { fn local(&self, at: DateTime<Utc>) -> DateTime<FixedOffset>; }
+  impl LocalZone for chrono::Local;                       // the app's
+  impl LocalZone for FixedOffset;                         // one offset all year
+  /// "12:40 PM" on `now`'s day in `zone` or at the midnight that ends it, else "Nov 30 at 12:00 AM".
+  pub fn moment_text(at: DateTime<Utc>, now: DateTime<Utc>, zone: &dyn LocalZone) -> String;
   /// "at 12:40 PM", or "on Nov 30 at 12:00 AM".
-  pub fn at_text(at: DateTime<Utc>, now: DateTime<FixedOffset>) -> String;
+  pub fn at_text(at: DateTime<Utc>, now: DateTime<Utc>, zone: &dyn LocalZone) -> String;
   pub fn window_name(window: &str) -> String;
 
   #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,21 +210,21 @@ Every number and sentence of the part, as pure functions.
   /// The `Now` block, in order: CPU, memory, disk, today, this week, then one line per
   /// plan window (or PLAN_NOT_KNOWN). Ids: "limits-now-cpu", "-memory", "-disk", "-day",
   /// "-week", "limits-now-plan-<window>" (or "limits-now-plan").
-  pub fn now_lines(status: &LimitsStatus, limits: &Limits, now: DateTime<FixedOffset>) -> Vec<NowLine>;
+  pub fn now_lines(status: &LimitsStatus, limits: &Limits, now: DateTime<Utc>, zone: &dyn LocalZone) -> Vec<NowLine>;
 
   #[derive(Debug, Clone, PartialEq, Eq)]
   pub struct LimitsZoneVm { pub text: String, /** a hold, drawn in status-warn */ pub held: bool }
   /// The status bar's left zone: `None` unless connected with a status, or when it has nothing to say.
-  pub fn limits_zone(model: &ShellModel, now: DateTime<FixedOffset>) -> Option<LimitsZoneVm>;
+  pub fn limits_zone(model: &ShellModel, now: DateTime<Utc>, zone: &dyn LocalZone) -> Option<LimitsZoneVm>;
 
-  /// The first hold of `status` that applies to an intent of `repo`: one on every
-  /// intent, or a `disk` hold of `repo`.
+  /// The first hold of `status` that applies to an intent of `repo`, with `spacing`
+  /// after every other: one on every intent, or a `disk` hold of `repo`.
   pub fn hold_for(status: &LimitsStatus, repo: RepoId) -> Option<&Hold>;
   /// A queued intent's sentence for `hold` (the table in Global Constraints).
-  pub fn hold_reason(hold: &Hold, now: DateTime<FixedOffset>) -> String;
+  pub fn hold_reason(hold: &Hold, now: DateTime<Utc>, zone: &dyn LocalZone) -> String;
   ```
 
-- [ ] **Step 1: Write the failing tests** (`NOW` is `2026-11-28T10:04:05-05:00`, the design's Saturday; `example()` is the design's status example as a `LimitsStatus`)
+- [ ] **Step 1: Write the failing tests** (`NOW` is `2026-11-28T10:04:05-05:00`, the design's Saturday, as an instant, and `ZONE` its offset; `example()` is the design's status example as a `LimitsStatus`)
 
   ```rust
   #[test]
@@ -235,20 +244,36 @@ Every number and sentence of the part, as pure functions.
 
   #[test]
   fn times_read_in_the_apps_zone_today_or_on_another_day() {
-      let now = local("2026-11-28T10:04:05-05:00");
-      assert_eq!(at_text(t("2026-11-28T17:40:00Z"), now), "at 12:40 PM");
-      assert_eq!(at_text(t("2026-11-29T05:00:00Z"), now), "at 12:00 AM");   // the midnight ending today
-      assert_eq!(at_text(t("2026-11-29T05:00:01Z"), now), "on Nov 29 at 12:00 AM");
-      assert_eq!(at_text(t("2026-11-30T05:00:00Z"), now), "on Nov 30 at 12:00 AM");
-      assert_eq!(moment_text(t("2026-11-30T05:00:00Z"), now), "Nov 30 at 12:00 AM");
+      let (now, zone) = local("2026-11-28T10:04:05-05:00");   // the instant, and its offset as a zone
+      assert_eq!(at_text(t("2026-11-28T17:40:00Z"), now, &zone), "at 12:40 PM");
+      assert_eq!(at_text(t("2026-11-29T04:59:59Z"), now, &zone), "at 11:59 PM");
+      assert_eq!(at_text(t("2026-11-29T05:00:00Z"), now, &zone), "at 12:00 AM");   // the midnight ending today
+      assert_eq!(at_text(t("2026-11-29T05:00:01Z"), now, &zone), "on Nov 29 at 12:00 AM");
+      assert_eq!(at_text(t("2026-11-30T05:00:00Z"), now, &zone), "on Nov 30 at 12:00 AM");
+      assert_eq!(at_text(t("2026-11-27T17:40:00Z"), now, &zone), "on Nov 27 at 12:40 PM");   // a past day
+      assert_eq!(moment_text(t("2026-11-30T05:00:00Z"), now, &zone), "Nov 30 at 12:00 AM");
       // east of UTC: now 2026-11-28T23:30:00+09:00, the reset at 2026-11-28T15:00:00Z is "at 12:00 AM"
+  }
+
+  #[test]
+  fn a_time_across_a_clock_change_reads_its_own_hour() {
+      // a zone of the test's own, -04:00 then -05:00 from 2026-11-01T06:00:00Z: read on Saturday
+      // Oct 31, a week ending 2026-11-02T05:00:00Z starts "on Nov 2 at 12:00 AM" (not 1:00 AM);
+      // and -05:00 then -04:00 from 2026-03-08T07:00:00Z: one ending 2026-03-09T04:00:00Z starts
+      // "on Mar 9 at 12:00 AM" (not Mar 8 at 11:00 PM)
+  }
+
+  #[test]
+  fn a_crossed_limit_never_reads_as_met() {
+      // 3.97 GB free under 4: "3.9 GB"; 9.96 GB under 10: "9.9 GB"; CPU 85.3 over 85: "86%";
+      // 4,960,000 tokens of a 5M budget: "4.9M of 5M"; exactly on each limit, the limit
   }
 
   #[test]
   fn the_now_block_of_the_designs_example() {
       let mut limits = Limits::default();
       limits.tokens_per_day = Some(5_000_000);
-      let lines: Vec<String> = now_lines(&example(), &limits, NOW).into_iter().map(|l| l.text).collect();
+      let lines: Vec<String> = now_lines(&example(), &limits, NOW, &ZONE).into_iter().map(|l| l.text).collect();
       assert_eq!(lines, [
           "CPU 91% over the last minute",
           "Memory 6.1 GB free of 16 GB",
@@ -333,7 +358,7 @@ Every number and sentence of the part, as pure functions.
 - Test: `crates/app/tests/agent_defaults.rs`
 
 **Interfaces:**
-- Consumes: Task 2's `LimitField`, texts and `now_lines`; Task 1's `ShellModel::limits`; `ShellState::now`.
+- Consumes: Task 2's `LimitField`, texts, `now_lines` and `LocalZone`; Task 1's `ShellModel::limits`; `ShellState::now`, and `ShellState::zone` (Decision 9), which this task adds.
 - Produces (`smithagents_app::views::settings`):
   ```rust
   pub const LIMITS_CAPTION_ID: &str = "limits-caption";
@@ -419,7 +444,7 @@ Every number and sentence of the part, as pure functions.
   pub fn status_bar(message: Option<StatusMessage>, limits: Option<LimitsZoneVm>,
                     native: Option<&NativeTheme>, cx: &App) -> impl IntoElement;
   // shell_state
-  impl ShellState { pub fn limits_zone(&self) -> Option<LimitsZoneVm>; }  // limits_zone(model, self.now())
+  impl ShellState { pub fn limits_zone(&self) -> Option<LimitsZoneVm>; }  // limits_zone(model, now, zone) with self.now() and self.zone()
   ```
 - The left zone keeps its `flex_1` with a zero basis, so it and the right zone still share the spare room; inside it a `Status` node `STATUS_LIMITS_ID`, named by its text, truncated with an ellipsis, in the bar's foreground, or `status-warn` when `held`. The module doc says what the left zone shows.
 
@@ -473,18 +498,18 @@ Every number and sentence of the part, as pure functions.
   /// Why a queued intent has not started yet: its dependencies not resolved; else, on a
   /// plain folder, what holds the folder; else the first hold of the model's limits status
   /// that applies to it (`hold_for`); else that it waits for a free agent slot.
-  pub fn queued_reason(model: &ShellModel, intent: &Intent, now: DateTime<FixedOffset>) -> String;
+  pub fn queued_reason(model: &ShellModel, intent: &Intent, now: DateTime<Utc>, zone: &dyn LocalZone) -> String;
   ```
-- Every existing call passes a time: the tests a fixed one, `actions.rs` `self.state.read(cx).now()`.
+- Every existing call passes a time and a zone: the tests a fixed time and a zone of one offset, `actions.rs` the state's `now()` and `zone()`.
 
 - [ ] **Step 1: Write the failing tests**
 
   ```rust
   #[test]
   fn a_queued_intent_names_the_first_hold_that_applies_to_it() {
-      let now = local("2026-11-28T10:04:05-05:00");
+      let (now, zone) = local("2026-11-28T10:04:05-05:00");
       // a model with the status: holds [Disk of another repository, Memory 3_328_599_654 min 4, Spacing]
-      assert_eq!(queued_reason(&model, &me, now), "Waiting: 3.1 GB of memory is free. The limit is 4 GB.");
+      assert_eq!(queued_reason(&model, &me, now, &zone), "Waiting: 3.1 GB of memory is free. The limit is 4 GB.");
       // holds [Disk of another repository]: "Waiting for a free agent slot."
       // holds [Disk of me's repository 8_804_682_957 min 10]:
       //   "Waiting: 8.2 GB of disk space is free where this repository is. The limit is 10 GB."

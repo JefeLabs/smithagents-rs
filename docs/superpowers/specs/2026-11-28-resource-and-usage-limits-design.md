@@ -651,8 +651,8 @@ Under them, a block captioned `Now`, drawn from the status while connected:
 
 **A queued intent's reason** (`queued_reason`). Dependencies come first and
 the folder second, as today. Then the first hold of the status that applies
-to the intent: any hold on every intent, or a `disk` hold of its repository.
-With none, the slot sentence stays.
+to the intent, with `spacing` after every other: any hold on every intent, or
+a `disk` hold of its repository. With none, the slot sentence stays.
 
 | Hold | Sentence |
 |---|---|

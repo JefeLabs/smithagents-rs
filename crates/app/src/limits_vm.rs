@@ -3,7 +3,8 @@
 //! be unit-tested.
 //!
 //! A reading that is not known is said to be so, or left out of its line; it
-//! never reads as zero. A time reads in the zone of the `now` it is given.
+//! never reads as zero, and a reading beside its limit never reads on the
+//! other side of it. A time reads in the [`LocalZone`] it is given.
 
 use chrono::{DateTime, FixedOffset, NaiveTime, Utc};
 use smithagents_core::ids::RepoId;
@@ -174,27 +175,55 @@ impl LimitField {
 
 // ---- Numbers -----------------------------------------------------------------
 
-/// Bytes in GB of 2^30: one decimal under 10 GB, a trailing ".0" dropped,
-/// and whole GB from 10 up: "6.1 GB", "16 GB", "120 GB".
+/// Bytes in GB of 2^30, to the nearest: one decimal under 10 GB, a trailing
+/// ".0" dropped, and whole GB from 10 up: "6.1 GB", "16 GB", "120 GB".
 pub fn gb_text(bytes: u64) -> String {
     let (bytes, gib) = (u128::from(bytes), u128::from(GIB));
-    let tenths = rounded_div(bytes * 10, gib);
+    let tenths = (bytes * 10 + gib / 2) / gib;
     if tenths < 100 {
         format!("{} GB", one_decimal(tenths))
     } else {
-        format!("{} GB", rounded_div(bytes, gib))
+        format!("{} GB", (bytes + gib / 2) / gib)
     }
 }
 
-/// A count of tokens with one decimal of K, M or B, a trailing ".0" dropped
-/// ("22.7K", "3.2M", "5B"); one that rounds to 1000 of a unit takes the next
-/// ("1M", not "1000K"). Below 1000 as it is.
+/// Free memory or disk space, as [`gb_text`] reads it but rounded down, so
+/// that space under a limit never reads as the limit: "3.9 GB", not "4 GB",
+/// for 3.97 GB. A count half a byte short of a tenth counts as that tenth: a
+/// tenth of 2^30 bytes is no whole number of bytes, and the count nearest to
+/// it reads as it ("6.1 GB" for 6,549,825,126 bytes). A limit is a whole
+/// number of GB, so this never lifts space under it to it.
+pub fn free_gb_text(bytes: u64) -> String {
+    let tenths = (u128::from(bytes) * 10 + 5) / u128::from(GIB);
+    if tenths < 100 {
+        format!("{} GB", one_decimal(tenths))
+    } else {
+        format!("{} GB", tenths / 10)
+    }
+}
+
+/// A count of tokens, to the nearest, with one decimal of K, M or B, a
+/// trailing ".0" dropped ("22.7K", "3.2M", "5B"); one that rounds to 1000 of
+/// a unit takes the next ("1M", not "1000K"). Below 1000 as it is.
 pub fn tokens_text(tokens: u64) -> String {
+    tokens_in(tokens, |n, unit| (n + unit / 2) / unit)
+}
+
+/// Tokens used, as [`tokens_text`] reads them but rounded down, so that a
+/// count under its budget never reads as the budget: "4.9M of 5M", not
+/// "5M of 5M", for 4,960,000.
+pub fn used_tokens_text(tokens: u64) -> String {
+    tokens_in(tokens, |n, unit| n / unit)
+}
+
+/// `tokens` in the first of K, M and B in which `divide` gives fewer than
+/// 10,000 tenths (B when none does), with one decimal.
+fn tokens_in(tokens: u64, divide: fn(u128, u128) -> u128) -> String {
     const UNITS: [(u128, &str); 3] = [(1_000, "K"), (1_000_000, "M"), (1_000_000_000, "B")];
     if tokens < 1_000 {
         return tokens.to_string();
     }
-    let tenths_of = |unit: u128| rounded_div(u128::from(tokens) * 10, unit);
+    let tenths_of = |unit: u128| divide(u128::from(tokens) * 10, unit);
     let (unit, suffix) = UNITS
         .into_iter()
         .find(|&(unit, _)| tenths_of(unit) < 10_000)
@@ -212,9 +241,18 @@ pub fn percent_text(percent: f64) -> String {
     format!("{}%", percent.round())
 }
 
-/// `n / d`, rounded to the nearest whole number, halves up.
-fn rounded_div(n: u128, d: u128) -> u128 {
-    (n + d / 2) / d
+/// CPU use, as [`percent_text`] reads it but on the side of `max_percent`
+/// it is on: above the limit it reads at least one more than the limit
+/// ("86%" for 85.3 over 85), at or below it no more than the limit. With no
+/// limit, the nearest percent.
+pub fn cpu_text(percent: f64, max_percent: Option<u8>) -> String {
+    let shown = percent.round();
+    let shown = match max_percent.map(f64::from) {
+        Some(max) if percent > max => shown.max(max + 1.0),
+        Some(max) => shown.min(max),
+        None => shown,
+    };
+    format!("{shown}%")
 }
 
 /// A count of tenths with one decimal, a trailing ".0" dropped: "6.1", "16".
@@ -235,12 +273,35 @@ fn runs_text(runs: u64) -> String {
 
 // ---- Times -------------------------------------------------------------------
 
-/// `at` in `now`'s zone: "12:40 PM" up to and including the midnight that
-/// ends `now`'s day, "Nov 30 at 12:00 AM" after it.
-pub fn moment_text(at: DateTime<Utc>, now: DateTime<FixedOffset>) -> String {
-    let local = at.with_timezone(now.offset());
+/// The local time of an instant, in the zone the app shows times in: with
+/// the offset the zone has at that instant, so a time on the other side of
+/// a clock change reads its own hour. The app gives [`chrono::Local`]; a
+/// test gives a zone of its own, never the machine's.
+pub trait LocalZone {
+    fn local(&self, at: DateTime<Utc>) -> DateTime<FixedOffset>;
+}
+
+/// The machine's zone, with its clock changes.
+impl LocalZone for chrono::Local {
+    fn local(&self, at: DateTime<Utc>) -> DateTime<FixedOffset> {
+        at.with_timezone(self).fixed_offset()
+    }
+}
+
+/// A zone with one offset all year.
+impl LocalZone for FixedOffset {
+    fn local(&self, at: DateTime<Utc>) -> DateTime<FixedOffset> {
+        at.with_timezone(self)
+    }
+}
+
+/// `at` in `zone`: "12:40 PM" on the day `now` is on there, or at the
+/// midnight that ends it; "Nov 30 at 12:00 AM" on any other day, before or
+/// after.
+pub fn moment_text(at: DateTime<Utc>, now: DateTime<Utc>, zone: &dyn LocalZone) -> String {
+    let local = zone.local(at);
     let time = local.format("%-I:%M %p");
-    if by_tonight(at, now) {
+    if is_today(at, now, zone) {
         time.to_string()
     } else {
         format!("{} at {time}", local.format("%b %-d"))
@@ -248,18 +309,20 @@ pub fn moment_text(at: DateTime<Utc>, now: DateTime<FixedOffset>) -> String {
 }
 
 /// "at 12:40 PM", or "on Nov 30 at 12:00 AM", as [`moment_text`] reads `at`.
-pub fn at_text(at: DateTime<Utc>, now: DateTime<FixedOffset>) -> String {
-    let preposition = if by_tonight(at, now) { "at" } else { "on" };
-    format!("{preposition} {}", moment_text(at, now))
+pub fn at_text(at: DateTime<Utc>, now: DateTime<Utc>, zone: &dyn LocalZone) -> String {
+    let preposition = if is_today(at, now, zone) { "at" } else { "on" };
+    format!("{preposition} {}", moment_text(at, now, zone))
 }
 
-/// Whether `at` is no later than the midnight that ends `now`'s day, in
-/// `now`'s zone.
-fn by_tonight(at: DateTime<Utc>, now: DateTime<FixedOffset>) -> bool {
-    let local = at.with_timezone(now.offset()).naive_local();
-    now.date_naive()
-        .succ_opt()
-        .is_none_or(|tomorrow| local <= tomorrow.and_time(NaiveTime::MIN))
+/// Whether `at` is on the day `now` is on in `zone`, or is the midnight that
+/// ends it.
+fn is_today(at: DateTime<Utc>, now: DateTime<Utc>, zone: &dyn LocalZone) -> bool {
+    let at = zone.local(at).naive_local();
+    let today = zone.local(now).date_naive();
+    at.date() == today
+        || today
+            .succ_opt()
+            .is_some_and(|tomorrow| at == tomorrow.and_time(NaiveTime::MIN))
 }
 
 /// When a plan reading was read: "read just now" under a minute, else
@@ -308,28 +371,32 @@ fn now_line(id: impl Into<String>, text: impl Into<String>) -> NowLine {
 /// "limits-now-plan").
 ///
 /// A machine reading that is not available says so; the disk is the least
-/// free of those with a reading. `limits` gives the budgets the periods are
-/// read against.
+/// free of those with a reading. `limits` gives the CPU limit and the
+/// budgets the readings are shown against.
 pub fn now_lines(
     status: &LimitsStatus,
     limits: &Limits,
-    now: DateTime<FixedOffset>,
+    now: DateTime<Utc>,
+    zone: &dyn LocalZone,
 ) -> Vec<NowLine> {
     let machine = &status.machine;
     let cpu = match machine.cpu_percent {
-        Some(percent) => format!("CPU {} over the last minute", percent_text(percent)),
+        Some(percent) => format!(
+            "CPU {} over the last minute",
+            cpu_text(percent, limits.cpu_max_percent)
+        ),
         None => not_read_text("CPU use"),
     };
     let memory = match machine.memory {
         Some(memory) => format!(
             "Memory {} free of {}",
-            gb_text(memory.available_bytes),
+            free_gb_text(memory.available_bytes),
             gb_text(memory.total_bytes)
         ),
         None => not_read_text("Memory"),
     };
     let disk = match least_free_disk(machine) {
-        Some(bytes) => format!("Disk {} free", gb_text(bytes)),
+        Some(bytes) => format!("Disk {} free", free_gb_text(bytes)),
         None => not_read_text("Disk space"),
     };
     let mut lines = vec![
@@ -351,7 +418,7 @@ pub fn now_lines(
     lines.extend(status.plan.iter().map(|window| {
         now_line(
             format!("limits-now-plan-{}", window.window),
-            window_text(window, now),
+            window_text(window, now, zone),
         )
     }));
     lines
@@ -374,7 +441,7 @@ fn least_free_disk(machine: &MachineStatus) -> Option<u64> {
 /// "Today: 3.2M of 5M tokens, est. $41.20, 57 runs": the budget and the
 /// cost only when there is one.
 fn period_text(name: &str, period: &PeriodUsage, budget: Option<u64>) -> String {
-    let used = tokens_text(period.counted_tokens);
+    let used = used_tokens_text(period.counted_tokens);
     let tokens = match budget {
         Some(budget) => format!("{name}: {used} of {} tokens", tokens_text(budget)),
         None => format!("{name}: {used} tokens"),
@@ -392,7 +459,7 @@ fn period_text(name: &str, period: &PeriodUsage, budget: Option<u64>) -> String 
 /// "5-hour window: 82% used, resets at 12:40 PM, read 12m ago"; a rejected
 /// one reads "limit reached" in place of its share. The share and the reset
 /// only when known; when it was read, always.
-fn window_text(window: &PlanWindow, now: DateTime<FixedOffset>) -> String {
+fn window_text(window: &PlanWindow, now: DateTime<Utc>, zone: &dyn LocalZone) -> String {
     let mut parts = Vec::new();
     match (window.status, window.utilization) {
         (PlanStatus::Rejected, _) => parts.push("limit reached".to_owned()),
@@ -402,9 +469,9 @@ fn window_text(window: &PlanWindow, now: DateTime<FixedOffset>) -> String {
     parts.extend(
         window
             .resets_at
-            .map(|at| format!("resets {}", at_text(at, now))),
+            .map(|at| format!("resets {}", at_text(at, now, zone))),
     );
-    parts.push(read_text(window.seen_at, now.with_timezone(&Utc)));
+    parts.push(read_text(window.seen_at, now));
     format!("{}: {}", window_name(&window.window), parts.join(", "))
 }
 
@@ -424,8 +491,13 @@ pub struct LimitsZoneVm {
 /// While an intent is Queued and a hold on every intent other than `spacing`
 /// exists, the first such hold ("Queue held: CPU use is at 91%"); else the
 /// machine's numbers that are known ("CPU 91% · Memory 6.1 GB free · Disk
-/// 80 GB free").
-pub fn limits_zone(model: &ShellModel, now: DateTime<FixedOffset>) -> Option<LimitsZoneVm> {
+/// 80 GB free"), read against the model's limits as the `Now` block reads
+/// them.
+pub fn limits_zone(
+    model: &ShellModel,
+    now: DateTime<Utc>,
+    zone: &dyn LocalZone,
+) -> Option<LimitsZoneVm> {
     if model.connection() != Connection::Connected {
         return None;
     }
@@ -438,20 +510,24 @@ pub fn limits_zone(model: &ShellModel, now: DateTime<FixedOffset>) -> Option<Lim
         if let Some(text) = status
             .holds
             .iter()
-            .find_map(|hold| queue_held_text(hold, now))
+            .filter(|hold| hold.on_every_intent())
+            .find_map(|hold| queue_held_text(hold, now, zone))
         {
             return Some(LimitsZoneVm { text, held: true });
         }
     }
     let machine = &status.machine;
+    let max_percent = model
+        .agent_defaults()
+        .and_then(|defaults| defaults.limits.cpu_max_percent);
     let numbers: Vec<String> = [
         machine
             .cpu_percent
-            .map(|percent| format!("CPU {}", percent_text(percent))),
+            .map(|percent| format!("CPU {}", cpu_text(percent, max_percent))),
         machine
             .memory
-            .map(|memory| format!("Memory {} free", gb_text(memory.available_bytes))),
-        least_free_disk(machine).map(|bytes| format!("Disk {} free", gb_text(bytes))),
+            .map(|memory| format!("Memory {} free", free_gb_text(memory.available_bytes))),
+        least_free_disk(machine).map(|bytes| format!("Disk {} free", free_gb_text(bytes))),
     ]
     .into_iter()
     .flatten()
@@ -462,45 +538,41 @@ pub fn limits_zone(model: &ShellModel, now: DateTime<FixedOffset>) -> Option<Lim
     })
 }
 
-/// The left zone's text for `hold`; `None` for the holds it never shows:
-/// `spacing`, and a repository's `disk`.
-fn queue_held_text(hold: &Hold, now: DateTime<FixedOffset>) -> Option<String> {
+/// The left zone's text for a hold on every intent; `None` for `spacing`,
+/// which it never shows.
+fn queue_held_text(hold: &Hold, now: DateTime<Utc>, zone: &dyn LocalZone) -> Option<String> {
     let what = match hold {
         Hold::Plan { until, .. } => format!(
             "the plan's limit is reached until {}",
-            moment_text(*until, now)
+            moment_text(*until, now, zone)
         ),
         Hold::TokensWeek { .. } => "this week's token budget is used".to_owned(),
         Hold::TokensDay { .. } => "today's token budget is used".to_owned(),
         Hold::Disk {
-            repo_id: None,
-            available_bytes,
-            ..
-        } => format!("{} of disk space is free", gb_text(*available_bytes)),
+            available_bytes, ..
+        } => format!("{} of disk space is free", free_gb_text(*available_bytes)),
         Hold::Memory {
             available_bytes, ..
-        } => format!("{} of memory is free", gb_text(*available_bytes)),
-        Hold::Cpu { percent, .. } => format!("CPU use is at {}", percent_text(*percent)),
-        Hold::Disk {
-            repo_id: Some(_), ..
-        }
-        | Hold::Spacing { .. } => return None,
+        } => format!("{} of memory is free", free_gb_text(*available_bytes)),
+        Hold::Cpu {
+            percent,
+            max_percent,
+        } => format!("CPU use is at {}", cpu_text(*percent, Some(*max_percent))),
+        Hold::Spacing { .. } => return None,
     };
     Some(format!("Queue held: {what}"))
 }
 
 // ---- A queued intent ---------------------------------------------------------
 
-/// The first hold of `status` that applies to an intent of `repo`: one on
-/// every intent, or a `disk` hold of `repo`. `spacing` only when no other
-/// applies: the daemon lists it before the repositories' disks, and a
+/// The first hold of `status` that applies to an intent of `repo`, with
+/// `spacing` after every other: one on every intent, or a `disk` hold of
+/// `repo`. The daemon lists `spacing` before the repositories' disks, and a
 /// minute's wait is the least of the reasons.
 pub fn hold_for(status: &LimitsStatus, repo: RepoId) -> Option<&Hold> {
-    let applies = |hold: &&Hold| match hold {
-        Hold::Disk {
-            repo_id: Some(id), ..
-        } => *id == repo,
-        _ => true,
+    let applies = |hold: &&Hold| {
+        hold.on_every_intent()
+            || matches!(hold, Hold::Disk { repo_id: Some(id), .. } if *id == repo)
     };
     let mut holds = status.holds.iter().filter(applies);
     holds
@@ -511,14 +583,14 @@ pub fn hold_for(status: &LimitsStatus, repo: RepoId) -> Option<&Hold> {
 
 /// A queued intent's sentence for `hold`: "Waiting: CPU use is at 91%. The
 /// limit is 85%."
-pub fn hold_reason(hold: &Hold, now: DateTime<FixedOffset>) -> String {
+pub fn hold_reason(hold: &Hold, now: DateTime<Utc>, zone: &dyn LocalZone) -> String {
     match hold {
         Hold::Plan {
             resets_at: Some(at),
             ..
         } => format!(
             "Waiting: the plan's usage limit is reached. It resets {}.",
-            at_text(*at, now)
+            at_text(*at, now, zone)
         ),
         Hold::Plan {
             resets_at: None,
@@ -526,17 +598,17 @@ pub fn hold_reason(hold: &Hold, now: DateTime<FixedOffset>) -> String {
             ..
         } => format!(
             "Waiting: the plan's usage limit is reached. The queue tries again {}.",
-            at_text(*until, now)
+            at_text(*until, now, zone)
         ),
         Hold::TokensWeek { budget, until, .. } => format!(
             "Waiting: this week's token budget ({}) is used. A new week starts {}.",
             tokens_text(*budget),
-            at_text(*until, now)
+            at_text(*until, now, zone)
         ),
         Hold::TokensDay { budget, until, .. } => format!(
             "Waiting: today's token budget ({}) is used. A new day starts {}.",
             tokens_text(*budget),
-            at_text(*until, now)
+            at_text(*until, now, zone)
         ),
         Hold::Disk {
             repo_id,
@@ -549,7 +621,7 @@ pub fn hold_reason(hold: &Hold, now: DateTime<FixedOffset>) -> String {
             };
             format!(
                 "Waiting: {} of disk space is free {place}. The limit is {}.",
-                gb_text(*available_bytes),
+                free_gb_text(*available_bytes),
                 LimitField::Disk.value_label(Some(u64::from(*min_free_gb)))
             )
         }
@@ -558,7 +630,7 @@ pub fn hold_reason(hold: &Hold, now: DateTime<FixedOffset>) -> String {
             min_free_gb,
         } => format!(
             "Waiting: {} of memory is free. The limit is {}.",
-            gb_text(*available_bytes),
+            free_gb_text(*available_bytes),
             LimitField::Memory.value_label(Some(u64::from(*min_free_gb)))
         ),
         Hold::Cpu {
@@ -566,7 +638,7 @@ pub fn hold_reason(hold: &Hold, now: DateTime<FixedOffset>) -> String {
             max_percent,
         } => format!(
             "Waiting: CPU use is at {}. The limit is {}.",
-            percent_text(*percent),
+            cpu_text(*percent, Some(*max_percent)),
             LimitField::Cpu.value_label(Some(u64::from(*max_percent)))
         ),
         Hold::Spacing { .. } => {
