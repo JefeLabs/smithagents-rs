@@ -114,9 +114,9 @@ A start changes the machine after the decision that allowed it. So while a CPU, 
 
 - while an intent is Queued and a hold on every intent other than `spacing` exists, the first such hold, in the warning colour: "Queue held: the plan's limit is reached until 12:40 PM", "Queue held: this week's token budget is used", "Queue held: today's token budget is used", "Queue held: 8.2 GB of disk space is free", "Queue held: 3.1 GB of memory is free", or "Queue held: CPU use is at 91%". `spacing` alone, or a repository's disk alone, never shows there;
 - then the machine's numbers the daemon last measured, one per line: `CPU 42%`, `Memory 6.1 GB free`, `Disk 120 GB free` (the least free disk, as in the Now block), a number that is not available left out;
-- "No readings yet." before the daemon's status is known.
+- "No readings yet." before the daemon's status is known, and also while it is known with no hold to show and no number (on a machine where none of the three can be read, it stays).
 
-Screen readers hear the same, on one line, after the runtime's line. **The mark**: while the queue is held so, a dot in the warning colour sits at the end of the runtime's line (in the compact pane, at the card's top right), and the card's names end with ", queue held", so a hold is seen without opening the popover. The status bar shows none of this; it keeps the app's own message and version.
+The line's description (in the compact pane, the card's) is what the popover says, on one line. **The mark**: while the queue is held so, a dot in the warning colour sits at the end of the runtime's line (in the compact pane, at the card's top right), and the card's names end with ", queue held", so a hold is seen without opening the popover. The status bar shows none of this; it keeps the app's own message and version.
 
 **A queued intent** says why it waits, on the first of these that applies: its dependencies ("Waiting for a-one to be resolved."); then, on a plain folder, what holds the folder; then the first hold that applies to it, any hold on every intent or a disk hold of its own repository, with `spacing` after every other; and with none of these, "Waiting for a free agent slot."
 
