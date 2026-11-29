@@ -9,14 +9,20 @@
 //! answer, object keys included; [`masked_events`] does it in a turn's
 //! events as they stream.
 //!
+//! A value is matched without the `\r` and `\n` at its end (a key pasted
+//! into a file often keeps one, and a line of output never ends with one),
+//! and masked only when what is left is [`MIN_MASKED_BYTES`] or more; a line
+//! break after it is left as text.
+//!
 //! A text is read from its start, one character at a time. Where a value
 //! starts, the longest value that does is replaced and the reading goes on
 //! after it; so a value inside another is not cut. A turn's streamed text is
-//! read the same way, so however it is cut into pieces it masks as the whole
-//! text would: it is held back only from the first place where a value may
-//! start once more text comes, which is a proper start of a value, so what
-//! is held is always shorter than the longest value and ordinary text is
-//! never held.
+//! read the same way, so however it is cut into pieces it masks as
+//! [`Masker::mask`] masks the whole text (`mask` also has the rules of a
+//! failure's stderr tail below, which a turn's text does not hold): it is
+//! held back only from the first place where a value may start once more
+//! text comes, which is a proper start of a value, so what is held is always
+//! shorter than the longest value and ordinary text is never held.
 //!
 //! Where the harness cut a text before it came here, the part of a value on
 //! the kept side of the cut is masked too, when it is
@@ -25,9 +31,18 @@
 //! characters), where a proper start of a value just before the mark is
 //! masked; and after the harness's words `; stderr: ` in a failure, where the
 //! tail of the program's error output begins once its start was dropped, and
-//! a proper end of a value just after the mark is masked. Where several
-//! values fit, the longest fragment is masked, with the longer value's name
-//! of two alike. A `…` anywhere else is no cut.
+//! an end of a value (the whole value included), or a first line that is an
+//! end of a line of a value, just after the mark is masked. Of what starts at
+//! one place, the longest is masked, with the longer value's name of two
+//! alike; so a whole value is never masked by less than itself. A `…`
+//! anywhere else is no cut.
+//!
+//! In a failure's stderr tail (after the harness's `; stderr: `, cut or not),
+//! each line equal to a whole line of [`MIN_MASKED_BYTES`] or more of a value
+//! of several lines (compared without its `\r`) is masked too: so a tail that
+//! is the middle of a long key, or a key stored with `\r\n` and printed with
+//! `\n`, shows none of those lines. A turn's text keeps the whole-value rule
+//! only.
 //!
 //! What masking cannot do:
 //! - Only an exact occurrence of a value is recognised. A value an agent
@@ -38,6 +53,12 @@
 //! - At a cut, up to 3 bytes of a value can show: a fragment shorter than
 //!   [`MIN_CUT_FRAGMENT_BYTES`] is left, so that ordinary text that happens
 //!   to end in the first letters of a value is not turned into a mask.
+//! - In a stderr tail that holds a value of several lines but not the whole
+//!   of it, a line of that value shorter than [`MIN_MASKED_BYTES`] shows (a
+//!   key's short last line can), and so does a line of it that the program
+//!   printed with other text on the same line. A tail that is only the
+//!   middle of a value of one line, whose end was never read (the program
+//!   stopped writing, or the harness stopped reading), shows that middle.
 //! - The mask `[NAME]` tells a reader which variable was printed.
 //! - Where two values overlap in a text (the end of one is the start of the
 //!   other), the one that starts first is masked whole and what is left of
@@ -49,10 +70,12 @@
 //! - In an answer, a number, a boolean and null are not text and are left
 //!   (the polish pass's schemas ask for strings only).
 //!
-//! A value's bytes are read here in three places only: [`Masker::new`] takes
-//! each value's length and first byte, `Masker::next` compares a value with
-//! the text, and `Masker::end_of_value_at_start` compares a value's ends with
-//! the start of a cut text. Nothing here logs, and no error carries text.
+//! A value's bytes are read through one function, `matched`, the only call
+//! of `Secret::expose` here: [`Masker::new`] takes each value's length and
+//! first byte, `Masker::next` compares a value with the text, and the stderr
+//! tail's rules (`Masker::line_at`, `Masker::end_at_cut`) compare a value's
+//! lines and ends with the tail. Nothing here logs, and no error carries
+//! text.
 
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
@@ -85,8 +108,8 @@ const LOGGED_MASK: &str = "[secret]";
 /// `secrets.toml`: it is never logged. A text that is logged goes through
 /// [`Masker::mask_for_log`], whose mask names nothing.
 pub(crate) struct Masker {
-    /// Each value of [`MIN_MASKED_BYTES`] or more with its variable's name:
-    /// longest first, then by name.
+    /// Each value whose [`matched`] part is [`MIN_MASKED_BYTES`] or more,
+    /// with its variable's name: longest first, then by name.
     values: Vec<(String, Secret)>,
     /// Whether a value begins with this byte. Where the text's byte begins
     /// none, no value starts.
@@ -94,20 +117,21 @@ pub(crate) struct Masker {
 }
 
 impl Masker {
-    /// The values of `env` of [`MIN_MASKED_BYTES`] or more.
+    /// The values of `env` of [`MIN_MASKED_BYTES`] or more, each without the
+    /// line break at its end.
     pub(crate) fn new(env: &AgentEnv) -> Masker {
         let mut values: Vec<(String, Secret)> = env
             .iter()
-            .filter(|(_, value)| value.expose().len() >= MIN_MASKED_BYTES)
+            .filter(|(_, value)| matched(value).len() >= MIN_MASKED_BYTES)
             .map(|(name, value)| (name.to_owned(), value.clone()))
             .collect();
         values.sort_by(|(a, a_value), (b, b_value)| {
-            let longer = b_value.expose().len().cmp(&a_value.expose().len());
+            let longer = matched(b_value).len().cmp(&matched(a_value).len());
             longer.then_with(|| a.cmp(b))
         });
         let mut starts = [false; 256];
         for (_, value) in &values {
-            if let Some(&first) = value.expose().as_bytes().first() {
+            if let Some(&first) = matched(value).as_bytes().first() {
                 starts[usize::from(first)] = true;
             }
         }
@@ -118,59 +142,56 @@ impl Masker {
         self.values.is_empty()
     }
 
-    /// Every exact occurrence of a value replaced by `[NAME]`; and where a
-    /// failure's stderr tail was cut at its start, a proper end of a value
-    /// just after the mark too.
+    /// Every exact occurrence of a value replaced by `[NAME]`; and in a
+    /// failure's stderr tail, the tail's rules too (the module's doc).
     pub(crate) fn mask(&self, text: &str) -> String {
         self.masked(text, false, Mask::Name)
     }
 
-    /// As [`Masker::mask`], but each value, and each part of one at a cut,
-    /// becomes `[secret]`: for a text that is logged, which never names a
-    /// variable.
+    /// As [`Masker::mask`], but each value, and each part of one, becomes
+    /// `[secret]`: for a text that is logged, which never names a variable.
     pub(crate) fn mask_for_log(&self, text: &str) -> String {
         self.masked(text, false, Mask::Log)
     }
 
-    /// `text` masked as `mask` says. Where a stderr tail was cut at its
-    /// start (the harness's [`STDERR_TAIL`], then the mark), a proper end of
-    /// a value just after the mark is masked; when `cut_at_end` (a tool's
-    /// summary) and the text ends with the mark, a proper start of a value
-    /// just before it.
-    fn masked(&self, text: &str, cut_at_end: bool, mask: Mask) -> String {
+    /// `text` masked as `mask` says. A tool's summary (`summary`) that ends
+    /// with the mark has a proper start of a value just before it masked
+    /// too. Any other text that holds a failure's stderr tail has the tail's
+    /// rules ([`Masker::read_tail`]).
+    fn masked(&self, text: &str, summary: bool, mask: Mask) -> String {
         if self.is_empty() {
             return text.to_owned();
         }
         let mut masked = String::with_capacity(text.len());
-        let mut rest = text;
-        if let Some((before, tail)) = cut_stderr_tail(text) {
+        if summary {
+            match text.strip_suffix(CUT) {
+                Some(kept) => {
+                    // What still waits at the end is a proper start of a
+                    // value: masked from MIN_CUT_FRAGMENT_BYTES on, else left
+                    // (too short to hold a whole value). A whole value before
+                    // it was masked by the reading; one that is itself a
+                    // start of a longer value waits, and so is inside it.
+                    match self.read(kept, true, mask, &mut masked) {
+                        (start, Some(name)) if start.len() >= MIN_CUT_FRAGMENT_BYTES => {
+                            mask.put(&mut masked, name);
+                        }
+                        (start, _) => masked.push_str(start),
+                    }
+                    masked.push(CUT);
+                }
+                None => {
+                    self.read(text, false, mask, &mut masked);
+                }
+            }
+        } else if let Some((before, cut, tail)) = stderr_tail(text) {
             self.read(before, false, mask, &mut masked);
             masked.push_str(STDERR_TAIL);
-            masked.push(CUT);
-            rest = match self.end_of_value_at_start(tail) {
-                Some((name, after)) => {
-                    mask.put(&mut masked, name);
-                    after
-                }
-                None => tail,
-            };
-        }
-        match rest.strip_suffix(CUT).filter(|_| cut_at_end) {
-            Some(kept) => {
-                // What still waits at the end is a proper start of a value:
-                // masked from MIN_CUT_FRAGMENT_BYTES on, else left (too short
-                // to hold a whole value).
-                match self.read(kept, true, mask, &mut masked) {
-                    (start, Some(name)) if start.len() >= MIN_CUT_FRAGMENT_BYTES => {
-                        mask.put(&mut masked, name);
-                    }
-                    (start, _) => masked.push_str(start),
-                }
+            if cut {
                 masked.push(CUT);
             }
-            None => {
-                self.read(rest, false, mask, &mut masked);
-            }
+            self.read_tail(tail, cut, mask, &mut masked);
+        } else {
+            self.read(text, false, mask, &mut masked);
         }
         masked
     }
@@ -204,27 +225,97 @@ impl Masker {
         (rest, None)
     }
 
-    /// The longest start of `text`, of [`MIN_CUT_FRAGMENT_BYTES`] or more,
-    /// that is a proper end of a value: that value's name (of two alike, the
-    /// longer value's), and the text after it.
-    fn end_of_value_at_start<'t>(&self, text: &'t str) -> Option<(&str, &'t str)> {
+    /// Reads a failure's stderr tail into `masked`: as any text, and
+    /// besides, at each line's start, a line equal to a line of a value
+    /// ([`Masker::line_at`]); at the start of a tail that was `cut`, an end
+    /// of a value or of a value's line ([`Masker::end_at_cut`]). Of what
+    /// starts at one place, the longest is masked (of two alike, a whole
+    /// value first), so nothing is ever masked by less than a whole value
+    /// that starts there.
+    fn read_tail(&self, tail: &str, cut: bool, mask: Mask, masked: &mut String) {
+        let mut rest = tail;
+        let mut line_start = true;
+        let mut at_cut = cut;
+        while let Some(next) = self.next(rest, false) {
+            let mut found = match next {
+                Next::Value(name, after) => Some((name, after)),
+                Next::Kept(..) | Next::Wait(_) => None,
+            };
+            if line_start {
+                found = longer(found, self.line_at(rest));
+            }
+            if at_cut {
+                found = longer(found, self.end_at_cut(rest));
+                at_cut = false;
+            }
+            rest = match (found, next) {
+                (Some((name, after)), _) => {
+                    mask.put(masked, name);
+                    line_start = false;
+                    after
+                }
+                (None, Next::Kept(c, after)) => {
+                    masked.push(c);
+                    line_start = c == '\n';
+                    after
+                }
+                // A value is `found`, and nothing waits with no more text.
+                (None, Next::Value(..) | Next::Wait(_)) => break,
+            };
+        }
+    }
+
+    /// Where `rest` begins with a whole line (to its `\n` or its end) equal
+    /// to a line of [`MIN_MASKED_BYTES`] or more of a value of several lines,
+    /// each compared without its `\r`: that value's name, and the text after
+    /// the line.
+    fn line_at<'t>(&self, rest: &'t str) -> Option<(&str, &'t str)> {
+        let line = first_line(rest);
+        if line.len() < MIN_MASKED_BYTES {
+            return None;
+        }
+        let (name, _) = self
+            .values
+            .iter()
+            .find(|(_, value)| lines_of(matched(value)).any(|own| own == line))?;
+        Some((name, rest.strip_prefix(line)?))
+    }
+
+    /// At the start of a tail that was cut: the longest start of `rest`, of
+    /// [`MIN_CUT_FRAGMENT_BYTES`] or more, that is an end of a value (the
+    /// whole value included), or that is `rest`'s first line and an end of a
+    /// line of [`MIN_MASKED_BYTES`] or more of a value of several lines: that
+    /// value's name (of two alike, the longer value's), and the text after
+    /// it.
+    fn end_at_cut<'t>(&self, rest: &'t str) -> Option<(&str, &'t str)> {
         // The fragment's length, its value's name and the text after it.
         let mut found: Option<(usize, &str, &'t str)> = None;
         for (name, value) in &self.values {
-            let value = value.expose();
-            // The value's proper ends, longest first, down to the shortest
+            let value = matched(value);
+            // The value's ends, the whole value first, down to the shortest
             // masked and while longer than one found already.
-            for (at, _) in value.char_indices().skip(1) {
+            for (at, _) in value.char_indices() {
                 let Some(end) = value.get(at..) else { continue };
                 if end.len() < MIN_CUT_FRAGMENT_BYTES
                     || found.is_some_and(|(len, _, _)| end.len() <= len)
                 {
                     break;
                 }
-                if let Some(after) = text.strip_prefix(end) {
+                if let Some(after) = rest.strip_prefix(end) {
                     found = Some((end.len(), name, after));
                     break;
                 }
+            }
+        }
+        let line = first_line(rest);
+        if line.len() >= MIN_CUT_FRAGMENT_BYTES && found.is_none_or(|(len, _, _)| line.len() > len)
+        {
+            let of_a_line = self.values.iter().find(|(_, value)| {
+                lines_of(matched(value))
+                    .any(|own| own.len() >= MIN_MASKED_BYTES && own.ends_with(line))
+            });
+            if let (Some((name, _)), Some(after)) = (of_a_line, rest.strip_prefix(line)) {
+                found = Some((line.len(), name, after));
             }
         }
         found.map(|(_, name, after)| (name, after))
@@ -295,13 +386,13 @@ impl Masker {
     /// one that is whole); else its first character, kept. `None` once
     /// `rest` is empty.
     ///
-    /// The one place a value's text is compared with the text, beside
-    /// [`Masker::end_of_value_at_start`] at a cut.
+    /// Where a value is compared with the text, beside the stderr tail's
+    /// rules.
     fn next<'t>(&self, rest: &'t str, more: bool) -> Option<Next<'_, 't>> {
         let first = *rest.as_bytes().first()?;
         if self.starts[usize::from(first)] {
             for (name, value) in &self.values {
-                let value = value.expose();
+                let value = matched(value);
                 if let Some(after) = rest.strip_prefix(value) {
                     return Some(Next::Value(name, after));
                 }
@@ -315,17 +406,58 @@ impl Masker {
     }
 }
 
-/// Where `text` holds a stderr tail cut at its start: the text before the
-/// harness's [`STDERR_TAIL`], and the tail after the mark.
+/// The part of a value that is matched: the value without the `\r` and `\n`
+/// at its end, which a line of output never ends with. The only call of
+/// `Secret::expose` here.
+fn matched(value: &Secret) -> &str {
+    value.expose().trim_end_matches(['\r', '\n'])
+}
+
+/// The lines of a value of several lines, each without its `\r`; none for a
+/// value of one line.
+fn lines_of(value: &str) -> impl Iterator<Item = &str> {
+    value
+        .contains('\n')
+        .then(|| value.split('\n'))
+        .into_iter()
+        .flatten()
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+}
+
+/// `text`'s first line, to its `\n` or its end, without a `\r` at its end.
+fn first_line(text: &str) -> &str {
+    let line = text.split('\n').next().unwrap_or(text);
+    line.strip_suffix('\r').unwrap_or(line)
+}
+
+/// Of two matches that start at one place (each a name and the text after
+/// it), the longer; of two alike, `found`.
+fn longer<'m, 't>(
+    found: Option<(&'m str, &'t str)>,
+    other: Option<(&'m str, &'t str)>,
+) -> Option<(&'m str, &'t str)> {
+    match (found, other) {
+        (Some((_, after)), Some((_, other_after))) if other_after.len() < after.len() => other,
+        (None, other) => other,
+        (found, _) => found,
+    }
+}
+
+/// Where `text` holds a failure's stderr tail: the text before the harness's
+/// [`STDERR_TAIL`], whether the tail was cut at its start (it begins with
+/// the mark), and the tail after the words and the mark.
 ///
 /// Only the FIRST `STDERR_TAIL` counts, and it is always the harness's own:
 /// what comes before it is the harness's words and the exit status
 /// (`claude exited with …`, `failed to wait for claude: …`), nothing an agent
-/// controls. The same words with the mark further on are the program's own
-/// output, and no cut.
-fn cut_stderr_tail(text: &str) -> Option<(&str, &str)> {
+/// controls. The same words further on are the program's own output: read
+/// as part of the tail, and no cut.
+fn stderr_tail(text: &str) -> Option<(&str, bool, &str)> {
     let (before, after) = text.split_once(STDERR_TAIL)?;
-    Some((before, after.strip_prefix(CUT)?))
+    Some(match after.strip_prefix(CUT) {
+        Some(tail) => (before, true, tail),
+        None => (before, false, after),
+    })
 }
 
 impl fmt::Debug for Masker {
@@ -336,6 +468,7 @@ impl fmt::Debug for Masker {
 }
 
 /// What [`Masker::next`] found at the beginning of a text.
+#[derive(Clone, Copy)]
 enum Next<'m, 't> {
     /// A value starts here: its variable's name, and the text after it.
     Value(&'m str, &'t str),
@@ -1289,6 +1422,186 @@ mod tests {
         let out = masked(masker(), vec![failure_with(&lines)]);
         let want = "claude exited with exit status: 1; stderr: 5ecret and [GH_TOKEN]";
         assert_eq!(out, [failed(want)]);
+    }
+
+    /// A made-up key in PEM form: its first line, `body` lines of 42 bytes,
+    /// each its own, and its last, joined by `line_break`.
+    fn fake_key(tag: &str, body: usize, line_break: &str) -> String {
+        let mut lines = vec![format!("-----BEGIN FAKE {tag} KEY-----")];
+        lines.extend((1..=body).map(|n| format!("FAKE{tag}LINE{n:02}{}", "A".repeat(29))));
+        lines.push(format!("-----END FAKE {tag} KEY-----"));
+        lines.join(line_break)
+    }
+
+    /// A failure's message with the tail of `printed`, kept as the harness
+    /// keeps stderr's lines.
+    fn failure_of<'a>(printed: impl IntoIterator<Item = &'a str>) -> String {
+        let mut lines = VecDeque::new();
+        for line in printed {
+            keep_line(&mut lines, line.to_owned());
+        }
+        format!(
+            "claude exited with exit status: 1{STDERR_TAIL}{}",
+            tail_of(&lines)
+        )
+    }
+
+    #[test]
+    fn a_whole_value_at_the_start_of_a_cut_tail_is_masked_whole() {
+        // A key's last `-----` is also every key's first: a whole key at the
+        // start of a cut tail is masked whole, not by that end.
+        let one = fake_key("ONE", 3, "\n");
+        let two = fake_key("TWO", 3, "\n");
+        let m = Masker::new(&env_of(&[
+            ("KEY_ONE", one.as_str()),
+            ("KEY_TWO", two.as_str()),
+        ]));
+        // The line limit dropped exactly the line before the key.
+        let noise: Vec<String> = (1..=15).map(|n| format!("noise {n}")).collect();
+        let printed = std::iter::once("noise 0")
+            .chain(one.lines())
+            .chain(noise.iter().map(String::as_str));
+        let message = failure_of(printed);
+        assert!(message.contains("; stderr: …-----BEGIN FAKE ONE KEY-----\n"));
+        let rest = noise.join("\n");
+        assert_eq!(
+            m.mask(&message),
+            format!("claude exited with exit status: 1; stderr: …[KEY_ONE]\n{rest}")
+        );
+        assert_eq!(
+            m.mask_for_log(&message),
+            format!("claude exited with exit status: 1; stderr: …[secret]\n{rest}")
+        );
+        // A value whose end is its own start.
+        let m = Masker::new(&env_of(&[("SAME_ENDS", "abcd-5ecret-abcd")]));
+        let cut = format!("failed{STDERR_TAIL}…abcd-5ecret-abcd ok");
+        assert_eq!(m.mask(&cut), "failed; stderr: …[SAME_ENDS] ok");
+        assert_eq!(m.mask_for_log(&cut), "failed; stderr: …[secret] ok");
+    }
+
+    #[test]
+    fn a_value_is_matched_without_the_line_break_at_its_end() {
+        let env = env_of(&[
+            ("LF_TOKEN", "lf-5ecret-value\n"),
+            ("CRLF_TOKEN", "crlf-5ecret-value\r\n"),
+            ("SHORT_LINE", "7-bytes\n"),
+        ]);
+        let m = Masker::new(&env);
+        // What is left must be 8 bytes or more: `7-bytes\n` is not masked.
+        assert_eq!(format!("{m:?}"), r#"Masker(["CRLF_TOKEN", "LF_TOKEN"])"#);
+        assert_eq!(m.mask("7-bytes"), "7-bytes");
+        // The last thing of a text; a line break after a value is left as text.
+        assert_eq!(m.mask("a lf-5ecret-value"), "a [LF_TOKEN]");
+        assert_eq!(m.mask("b crlf-5ecret-value"), "b [CRLF_TOKEN]");
+        assert_eq!(
+            m.mask("c crlf-5ecret-value\r\nnext lf-5ecret-value\n"),
+            "c [CRLF_TOKEN]\r\nnext [LF_TOKEN]\n"
+        );
+        // The last thing of a streamed text, cut anywhere.
+        streams_as_whole(
+            &env,
+            "x lf-5ecret-value and crlf-5ecret-value",
+            "x [LF_TOKEN] and [CRLF_TOKEN]",
+        );
+        // The last thing of a stderr tail that was not cut.
+        assert_eq!(
+            m.mask(&failure_of([
+                "error",
+                "crlf-5ecret-value",
+                "lf-5ecret-value"
+            ])),
+            "claude exited with exit status: 1; stderr: error\n[CRLF_TOKEN]\n[LF_TOKEN]"
+        );
+    }
+
+    #[test]
+    fn a_tail_that_is_the_middle_of_a_long_key_shows_none_of_its_lines() {
+        for line_break in ["\n", "\r\n"] {
+            // 40 lines; the program printed the first 30, and the tail keeps
+            // lines 11 to 30: neither a start nor an end of the key.
+            let key = fake_key("BIG", 38, line_break);
+            let m = Masker::new(&env_of(&[("BIG_KEY", key.as_str())]));
+            let message = failure_of(key.lines().take(30));
+            assert!(message.contains("; stderr: …FAKEBIGLINE10"), "{message}");
+            assert_eq!(
+                m.mask(&message),
+                format!(
+                    "claude exited with exit status: 1; stderr: …{}",
+                    ["[BIG_KEY]"; 20].join("\n")
+                )
+            );
+            assert_eq!(
+                m.mask_for_log(&message),
+                format!(
+                    "claude exited with exit status: 1; stderr: …{}",
+                    ["[secret]"; 20].join("\n")
+                )
+            );
+            // Uncut, a part of the key is masked line by line, however it is
+            // stored.
+            let message = failure_of(key.lines().take(3));
+            assert_eq!(
+                m.mask(&message),
+                "claude exited with exit status: 1; stderr: [BIG_KEY]\n[BIG_KEY]\n[BIG_KEY]"
+            );
+        }
+        // An ordinary stderr of several lines is left as it is.
+        let m = Masker::new(&env_of(&[("BIG_KEY", fake_key("BIG", 38, "\n").as_str())]));
+        let ordinary = failure_of([
+            "Error: the request failed",
+            "  at step two of the plan",
+            "AAAAAAAAAAAAAAAAAAAAAAAA",
+        ]);
+        assert_eq!(m.mask(&ordinary), ordinary);
+        // A line of a value under 8 bytes is left; a longer one is masked,
+        // as a whole line of the tail only.
+        let m = Masker::new(&env_of(&[(
+            "SHORT_LINES",
+            "first-line-5ecret\nAB==\nlast-line-5ecret",
+        )]));
+        let message = failure_of(["AB==", "first-line-5ecret", "see first-line-5ecret"]);
+        assert_eq!(
+            m.mask(&message),
+            "claude exited with exit status: 1; stderr: AB==\n[SHORT_LINES]\nsee first-line-5ecret"
+        );
+        // Streamed text keeps the whole-value rule only.
+        assert_eq!(m.mask("first-line-5ecret"), "first-line-5ecret");
+    }
+
+    #[test]
+    fn a_cut_summary_with_a_whole_value_and_a_fragment_masks_both() {
+        let x = |n: usize| "x".repeat(n);
+        // A whole value, then a fragment at the cut.
+        let event = bash(&format!("echo ghx-12345-5ecret {}npm-5ecret-longer", x(52)));
+        let want = format!("echo [GH_TOKEN] {}[NPM_TOKEN]…", x(52));
+        assert_eq!(masked(masker(), vec![event]), [tool("Bash", &want)]);
+        // The kept part ends with a whole value that is a proper start of a
+        // longer one: masked from that value's start, under the longer one's
+        // name, so the whole value is inside the mask.
+        let env = env_of(&[("PRE", "pre-5ecret"), ("PRE_LONG", "pre-5ecret-and-more")]);
+        let event = bash(&format!("echo pre-5ecret {}pre-5ecret-and-more", x(54)));
+        let want = format!("echo [PRE] {}[PRE_LONG]…", x(54));
+        assert_eq!(
+            masked(Masker::new(&env), vec![event]),
+            [tool("Bash", &want)]
+        );
+    }
+
+    #[test]
+    fn both_stderr_limits_at_once_give_one_mark() {
+        // 25 lines of 300 bytes: lines are dropped, and then bytes.
+        let lines: Vec<String> = (0..25)
+            .map(|n| format!("{n:02}{}", "z".repeat(298)))
+            .chain(["ghx-12345-5ecret".to_owned()])
+            .collect();
+        let message = failure_of(lines.iter().map(String::as_str));
+        let tail = message.split_once(STDERR_TAIL).map_or("", |(_, tail)| tail);
+        assert!(tail.starts_with('…'), "{tail}");
+        assert_eq!(tail.matches('…').count(), 1);
+        assert_eq!(tail.len(), '…'.len_utf8() + 4096);
+        let masked = masker().mask(&message);
+        assert!(masked.ends_with("\n[GH_TOKEN]"));
+        assert_eq!(masked.matches('…').count(), 1);
     }
 
     #[test]
