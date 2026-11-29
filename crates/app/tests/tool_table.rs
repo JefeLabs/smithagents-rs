@@ -755,26 +755,27 @@ fn views_of_tools_no_longer_listed_are_dropped_with_their_reads(cx: &mut TestApp
 
 #[gpui_kit::test]
 fn a_long_state_line_is_clamped_and_leaves_the_table_its_room(cx: &mut TestAppContext) {
+    // In the right pane, where it takes up to three lines (in the bottom
+    // pane it is one: `tools_pane`). A stopped plugin's sentence, short
+    // enough there to start on one line.
     let opened = open(cx);
     let window = opened.window;
-    let settings = |message: &str| PluginState::NeedsSettings {
+    let stopped = |message: &str| PluginState::Failed {
         message: message.into(),
+    };
+    let on_the_right = |state: PluginState| {
+        let mut status = with_state(github_status(), state);
+        status.tools[1].placement = "right".into();
+        status
     };
     load(
         cx,
         &opened,
-        vec![with_state(
-            github_status(),
-            settings("Set the repositories."),
-        )],
+        vec![on_the_right(stopped("Set the repositories."))],
     );
     open_tool(cx, &opened, "github:issues");
     let state_height = |cx: &mut TestAppContext, message: &str| {
-        load(
-            cx,
-            &opened,
-            vec![with_state(github_status(), settings(message))],
-        );
+        load(cx, &opened, vec![on_the_right(stopped(message))]);
         with_window(cx, window, |window, _| {
             window.find(TOOL_STATE_ID).bounds().size.height
         })
@@ -799,7 +800,7 @@ fn a_long_state_line_is_clamped_and_leaves_the_table_its_room(cx: &mut TestAppCo
 
     let long = "Set the repositories to follow. ".repeat(32);
     let height = state_height(cx, &long);
-    let said = plugin_state_text("GitHub", &settings(&long)).unwrap();
+    let said = plugin_state_text("GitHub", &stopped(&long)).unwrap();
     with_window(cx, window, |window, _| {
         let state = window.find(TOOL_STATE_ID);
         assert_eq!(state.label(), Some(said.as_str()), "named in full");
@@ -986,6 +987,38 @@ fn an_expansion_above_the_selection_keeps_it_on_its_record(cx: &mut TestAppConte
     assert_eq!(selected_row(cx, &view), Some(3), "below alpha's branches");
     click(cx, window, disclosure_id(0));
     assert_eq!(selected_row(cx, &view), Some(1));
+}
+
+#[gpui_kit::test]
+fn the_twenty_first_expansion_collapsing_a_row_above_the_selection_keeps_it(
+    cx: &mut TestAppContext,
+) {
+    let (opened, view) = github_tool(cx, "github:repos");
+    let (window, tools) = (opened.window, &opened.tools);
+    let names: Vec<String> = (0..22).map(|n| format!("repo{n:02}")).collect();
+    tools.answer_items(Ok(page(
+        names.iter().map(|name| repository(name)).collect(),
+        None,
+    )));
+    frame(cx, window);
+    // Twenty rows expanded, each followed by its "Loading…": record `n` is
+    // row `2n`, and repo20 row 40.
+    for n in 0..20 {
+        scroll_to_row(cx, &opened, &view, 2 * n);
+        click(cx, window, disclosure_id(n));
+    }
+    scroll_to_row(cx, &opened, &view, 40);
+    click(cx, window, "table-cell-40:1");
+    assert_eq!(selected_row(cx, &view), Some(40));
+    assert_eq!(titles(cx, &view, 0)[40], "octo/repo20");
+
+    // The twenty-first, of repo21 below the selection, collapses repo00,
+    // above it: the selection stays on repo20, a row higher.
+    scroll_to_row(cx, &opened, &view, 41);
+    click(cx, window, disclosure_id(21));
+    assert_eq!(titles(cx, &view, 0)[1], "octo/repo01", "repo00 collapsed");
+    assert_eq!(selected_row(cx, &view), Some(39));
+    assert_eq!(titles(cx, &view, 0)[39], "octo/repo20");
 }
 
 #[gpui_kit::test]

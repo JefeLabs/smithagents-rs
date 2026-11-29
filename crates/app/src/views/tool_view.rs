@@ -29,7 +29,9 @@ use std::collections::HashMap;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{BasePanel, Panel, PanelControl, PanelEvent};
+use gpui_kit::component::label::Label;
 use gpui_kit::component::table::{DataTable, TableEvent, TableState};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -256,14 +258,22 @@ impl ToolView {
     }
 }
 
-/// The most lines a status line takes, so a long message never hides the
-/// table under it.
+/// The most lines a status line takes in the right pane, so a long message
+/// never hides the table under it.
 const STATUS_LINES: usize = 3;
 
 /// One line of what the view says, a status named by its own text, cut at
-/// [`STATUS_LINES`] lines (its name keeps the whole text).
-fn status_line(id: &'static str, text: String, color: Hsla) -> impl IntoElement {
+/// `lines` lines (its name keeps the whole text). In the bottom pane, which
+/// can be 120 px high, it is one line, and its tooltip says all of it.
+fn status_line(
+    id: &'static str,
+    text: String,
+    color: Hsla,
+    placement: Placement,
+) -> impl IntoElement {
     let text = SharedString::from(text);
+    let bottom = placement == Placement::Bottom;
+    let tooltip = text.clone();
     div()
         .id(id)
         .role(Role::Status)
@@ -275,7 +285,13 @@ fn status_line(id: &'static str, text: String, color: Hsla) -> impl IntoElement 
         .pb_2()
         .text_xs()
         .text_color(color)
-        .line_clamp(STATUS_LINES)
+        .line_clamp(if bottom { 1 } else { STATUS_LINES })
+        .when(bottom, |line| {
+            line.tooltip(move |window, cx| {
+                let text = tooltip.clone();
+                Tooltip::element(move |_, _| Label::new(text.clone())).build(window, cx)
+            })
+        })
         .child(text)
 }
 
@@ -351,10 +367,15 @@ impl Render for ToolView {
                         }),
                 )
                 .when_some(said.state, |this, text| {
-                    this.child(status_line(TOOL_STATE_ID, text, foreground))
+                    this.child(status_line(TOOL_STATE_ID, text, foreground, self.placement))
                 })
                 .when_some(said.sync_error, |this, text| {
-                    this.child(status_line(TOOL_SYNC_ERROR_ID, text, destructive))
+                    this.child(status_line(
+                        TOOL_SYNC_ERROR_ID,
+                        text,
+                        destructive,
+                        self.placement,
+                    ))
                 })
                 .child(self.filter_bar.clone())
                 .child(

@@ -23,7 +23,7 @@ use common::tools::{
     AUTH_REJECTED_ERROR,
 };
 use common::ui::{dark_native, open_shell_options, painted_at, token_background};
-use gpui_kit::base::Root;
+use gpui_kit::base::{test_support, Root};
 use gpui_kit::component::dock::DockPlacement;
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
@@ -46,7 +46,7 @@ use smithagents_app::views::tool_view::{
     TOOL_CLOSE_ID, TOOL_STATE_ID, TOOL_SYNC_ERROR_ID, TOOL_TITLE_ID, TOOL_VIEW_ID,
 };
 use smithagents_core::event::{Event, EventKind};
-use smithagents_core::plugin::{PluginStatus, ToolInfo};
+use smithagents_core::plugin::{PluginState, PluginStatus, ToolInfo};
 
 fn frame(cx: &mut TestAppContext, window: WindowHandle<Root>) {
     cx.run_until_parked();
@@ -313,6 +313,69 @@ fn a_tool_whose_plugin_is_not_ready_is_marked_and_says_why(cx: &mut TestAppConte
         label_of(cx, window, tool_button_id("github:issues")).as_deref(),
         Some("Issues (GitHub)")
     );
+}
+
+/// The GitHub plugin and the notes plugin needing settings, with `message`,
+/// and something synced, so their tools are marked.
+fn needing_settings(message: &str) -> Vec<PluginStatus> {
+    let state = PluginState::NeedsSettings {
+        message: message.into(),
+    };
+    vec![
+        with_state(github_status(), state.clone()),
+        with_state(right_tool_status(), state),
+    ]
+}
+
+fn state_line_height(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Pixels {
+    with_window(cx, window, |window, _| {
+        window.find(TOOL_STATE_ID).bounds().size.height
+    })
+}
+
+#[gpui_kit::test]
+fn in_the_bottom_pane_a_state_line_is_one_line_and_its_tooltip_says_all(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let window = opened.window;
+    load(cx, &opened, needing_settings("short"));
+    click(cx, window, tool_button_id("github:issues"));
+    let one_line = state_line_height(cx, window);
+
+    // A message long enough to wrap many times at this width.
+    let long = "a setting is missing ".repeat(40);
+    load(cx, &opened, needing_settings(&long));
+    let said = plugin_state_text(
+        "GitHub",
+        &PluginState::NeedsSettings {
+            message: long.clone(),
+        },
+    )
+    .unwrap();
+    assert_eq!(state_line_height(cx, window), one_line, "one line");
+    assert_eq!(
+        label_of(cx, window, TOOL_STATE_ID).as_deref(),
+        Some(said.as_str())
+    );
+    let shown = |cx: &mut TestAppContext| {
+        with_window(cx, window, |window, _| {
+            test_support::texts(window)
+                .iter()
+                .any(|text| text.text() == said)
+        })
+    };
+    assert!(!shown(cx), "no tooltip before hovering");
+    cx.update_window(window.into(), |_, window, cx| {
+        window.hover(TOOL_STATE_ID, cx)
+    })
+    .unwrap();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(shown(cx), "the tooltip says all of it");
+
+    // In the right pane, with more room for its table, it takes up to three.
+    click(cx, window, TOOL_CLOSE_ID);
+    click(cx, window, tool_button_id("notes:recent"));
+    assert!(state_line_height(cx, window) > one_line);
 }
 
 #[gpui_kit::test]
