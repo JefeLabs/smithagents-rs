@@ -38,7 +38,7 @@ In this plan: the shared test helpers; the link's backoff for the forward, its p
 
 - **No test runs the real `ssh`**: every SSH call goes to `fake-ssh` through `smithagents_test_support::FakeSsh` (its `program()`), or to a scripted `Remote`.
 - **No test opens a connection beyond loopback or binds anything but `127.0.0.1` on port 0.** A daemon a test starts on the fake remote listens with `--listen 127.0.0.1:0`.
-- **No test can reach a real `claude`, `agy`, `codex`, `mise` or `gh`.** `fake-ssh` runs a command with the environment cleared, then `HOME`, `SHELL`, `PATH=/usr/bin:/bin` and `LC_ALL=C`; the fake remote's login shell reads no profile. The tools the check looks for are stand-in scripts in the fake remote's `remote-bin` folder that answer `--version` only (`claude`: `2.1.332 (Claude Code)`; `git`: `git version 2.43.0`; `mise`: `2026.10.19 macos-arm64 (2026-10-19)`; `agy`: `1.5.18`; `codex`: `codex-cli 0.151.0`), and a test that wants one missing leaves it out. A daemon a test starts is the wrapper `FakeRemote` puts there (the built `smithagentsd` with `--claude-bin <fake-claude>` and fake-claude's fixture).
+- **No test can reach a real `claude`, `agy`, `codex`, `mise` or `gh`.** `fake-ssh` runs a command with the environment cleared, then `HOME`, `SHELL`, `PATH=/usr/bin:/bin` and `LC_ALL=C`; the fake remote's login shell reads no profile. The tools the check looks for are stand-in scripts in the fake remote's `remote-bin` folder that answer `--version` only (`claude`: `2.1.332 (Claude Code)`; `git`: `git version 2.43.0`; `mise`: `2026.10.19 macos-arm64 (2026-10-19)`; `agy`: `1.5.18`; `codex`: `codex-cli 0.151.0`), and a test that wants one missing leaves it out. The fake remote's default login `PATH` also holds `/usr/bin:/bin`, so the support crate refuses loudly, naming the program, when `claude`, `agy`, `codex` or `mise` is in either (decision 27). A daemon a test starts is the wrapper `FakeRemote` puts there (the built `smithagentsd` with `--claude-bin <fake-claude>` and fake-claude's fixture).
 - **A bundle in a test** is a temporary folder holding that wrapper as `smithagentsd` (its `--version` is the built daemon's, this build's line), or a test script standing in for a daemon of another machine or protocol, with a `plugins/` folder of fixture files when the test needs one. No test reads or writes `<app home>/daemons` of the real home. `SMITHAGENTS_DAEMONS_DIR` is read only by `smithagents_app::run` and passed to `BundleRoots::for_app` as an argument; no test sets or reads it.
 - Every daemon a test starts on the fake remote is stopped by the fixture's `Drop`, which signals only a process that is that home's daemon.
 - No test or build of this branch opens the real `~/.smithagents`.
@@ -124,7 +124,7 @@ Other branches change `crates/app/src/link.rs`, `shell.rs`, `shell_state.rs`, `m
 
 ### Dependency
 
-- `tar` (new; nothing in `Cargo.lock` writes a tar stream): the newest version that builds on the workspace's toolchain, `default-features = false`, in `crates/client`. Read its documentation in the Cargo registry folder before using it (`Header::new_ustar`, `set_mode`, `set_uid`, `set_mtime`, `Builder::append`). No other new third-party crate.
+- `tar` (new; nothing in `Cargo.lock` writes a tar stream): the newest version that builds on the workspace's toolchain, `default-features = false` (which leaves out its `xattr`), in `crates/client`; and `filetime`, which every `tar` 0.4 requires and which is not in `Cargo.lock` either. No other new third-party crate. Neither is in the Cargo registry folder yet: read `tar`'s documentation there once the first build has fetched it, before using it (`Header::new_ustar`, `set_mode`, `set_uid`, `set_mtime`, `Builder::append`).
 
 ### The full check and commits
 
@@ -133,7 +133,7 @@ Other branches change `crates/app/src/link.rs`, `shell.rs`, `shell_state.rs`, `m
 
 ## Review Focus
 
-1. **A working daemon stopped or replaced by a copy that is not right**: a copy that fails halfway, a bundle built for another machine or of another protocol. The running daemon stays, `bin` is untouched, `bin.new` is removed. Pinned in Task 5 (`a_wrong_bundle_is_removed_there_and_the_running_daemon_is_untouched`) and Task 7 (`an_upgrade_whose_copy_fails_leaves_the_old_daemon_running`).
+1. **A working daemon stopped or replaced by a copy that is not right**: a copy that fails halfway, a bundle built for another machine or of another protocol. The running daemon stays and `bin` is untouched; a copy that ran there and was refused removes `bin.new`, and one killed in the middle leaves it for the next copy to remove (decision 28). Pinned in Task 5 (`a_wrong_bundle_is_removed_there_and_the_running_daemon_is_untouched`) and Task 7 (`an_upgrade_whose_copy_fails_leaves_the_old_daemon_running`).
 2. **A signal to a process that is not the daemon**: a lockfile whose pid now belongs to another program. Stop and activate send nothing to it. Pinned in Task 5 (`stop_signals_only_the_daemon`).
 3. **A newer daemon replaced by this app's older one.** No kind of run copies or stops anything; the banner offers nothing. Pinned in Task 7 (`a_newer_daemon_is_never_replaced`) and Task 10 (`a_newer_daemon_offers_nothing`).
 4. **A check that changes the machine it checks**, or one that hangs on a program that never answers. Nothing on the fake remote differs after "Check the machine", and a `--version` that never ends costs 5 s, not the check. Pinned in Task 6 (`the_machine_check_changes_nothing_there`, `a_program_that_never_answers_its_version_costs_five_seconds`).
@@ -146,19 +146,19 @@ Other branches change `crates/app/src/link.rs`, `shell.rs`, `shell_state.rs`, `m
 3. **"Try again" runs every step again from the first**: the check is cheap, and the machine may have changed meanwhile.
 4. **After an install, upgrade, reinstall or restart of the open Workspace, `AppRoot` reopens it** (a new shell and link): a link that stopped on "not installed" does not retry by itself, and a restarted daemon has a new token.
 5. **The banner's "Edit…" opens the Edit form of the open Workspace**, and saving it reopens the Workspace. Today `AppRoot::edit_workspace` refuses the open Workspace (`OPEN_ANOTHER_FIRST`); Task 10 lets it through while that Workspace's link has stopped (nothing is connected to get out of step). The row menu keeps Edit disabled on the open one. Cost if wrong: one condition.
-6. **The scripts share their shell by the fragments plan 2 built** (`home!`, `digits!`, `running!` in `scripts.rs`, joined with `concat!`), not a prelude joined at run time: Task 4 adds `lingers!` and `launch!` (start and activate start the daemon through the same text), Task 5 `stop!`, Task 6 `check_body!` (the link's check and the machine check share it, and `CHECK_SCRIPT` stays the same text) and `login_path!` (start's `PATH` from the login shell, now also the tools' lookup). Cost if wrong: none (a compile-time join).
+6. **The scripts share their shell by the fragments plan 2 built** (`home!`, `digits!`, `running!` in `scripts.rs`, joined with `concat!`), not a prelude joined at run time: Task 4 adds `lingers!` and `launch!`, Task 5 `stop!` and `start_body!` (all of start after the home, which start and activate both run, so activate re-types none of it), Task 6 `check_body!` (the link's check and the machine check share it, and `CHECK_SCRIPT` stays the same text) and `login_path!` (carved out of `start_body!`: start's `PATH` from the login shell, now also the tools' lookup). Cost if wrong: none (a compile-time join).
 7. **Sizes are decimal megabytes**, rounded to the nearest whole, at least 1 (`48 MB`, `31 of 48 MB`); from 1000 MB on, whole gigabytes (`12 GB`).
 8. **The app's own bundle** is the folder of `AppConfig::daemon_bin`: only its `smithagentsd` and `plugins/` are taken, never anything else in that folder (the app bundle's `Contents/MacOS` also holds the app).
 9. **One dev-only crate of test helpers, first** (`tools/test-support`, package `smithagents-test-support`, found by the Cargo workspace's `tools/*`). Both crates' `tests/common` keep their own helpers and re-export the moved ones, so no test file changes but where two copies' signatures differed. Integration tests only (a unit test of the client would see a second copy of its types). Cost if wrong: an import line per test file.
 10. **"Check the machine" is three SSH calls, one implementation** (`Remote::check_machine`, used by the start page and by the install's "Check the machine" step): the link's check with the machine's readings (20 s), the tools (35 s), and a connection of its own (20 s). The link's own check at every connect stays `CHECK_SCRIPT`, unchanged, so a connect costs nothing more. A failure of the first call ends the check; the other two keep their own failure. Cost if wrong: one SSH sign-in more per check than one call would take.
-11. **A blocker is what would stop an install, and nothing in the check stops Create.** A line is a blocker when its error is one of `install_stops` (Task 7), or when SSH itself fails; the rest are fine or warnings. Create saves the Workspace whatever the check said and runs its steps, which stop at the first blocker with "Try again", as the design has a failed step retried from the row ("a machine can be set up afterwards"). Cost if wrong: Create would need to be disabled while a blocker shows (one condition in Task 8's form).
+11. **A blocker is what would stop an install, and nothing in the check stops Create.** A line is a blocker when its error is one of `install_stops` (Task 7), or when SSH itself fails; the rest are fine or warnings. Create saves the Workspace whatever the check said and runs its steps, which stop at the first blocker with "Try again", as the design has a failed step retried from the row ("a machine can be set up afterwards"). Ruled so by the coordinator: nothing in the check refuses Create, a blocker included, since the check is optional and refusing Create after one would punish checking.
 12. **Whether a program is signed in is "not checked" for all three.** Claude Code's `claude auth status` has no verified exit codes yet (the sign-in part, A2, verifies and uses them), and a status command may refresh a stored login, which writes on the machine; agy's only status is its plan run, which needs its own folder there and writes logs; Codex's `login status` prints part of a key and has no recordings (decision 65). So each found program's line ends `· sign-in not checked`, and the install's note says how to sign in. Cost if wrong: a line says "not checked" where a check was possible; A2 fills it.
 13. **Each program's `--version` gets 5 s without writing a file and without `$!`** (which holds a `!`): inside the command substitution that reads its output, a background job is watched with `kill -0 %%` and ended with `kill %%` then `kill -s KILL %%` after 5 s. Where a shell cannot do that, the program is bounded by the tools call's 35 s only, which then fails alone ("The tools there could not be checked: …"), never the machine's or the daemon's lines. Cost if wrong: on such a shell a hanging program hides the other tools' versions.
 14. **The daemon is started outside the SSH session's scope where the machine allows it.** On a systemd machine where this user lingers (logind's `Linger` for `user/_<uid>` reads `b true`) and `systemd-run --user --scope --quiet -- true` succeeds, start and activate run the daemon's command line as built after `systemd-run --user --scope --quiet --`: it then lives in a scope of the user's own service manager, which outlives the session (lingering keeps that manager), whether or not logind ends a session's processes at logout. Everywhere else it is started as today, inside the session, which survives logout wherever logind does not end a session's processes (most distributions' default). Where logind ends them (`KillUserProcesses` reads `b true`) and the user does not linger, nothing without root keeps it: the check's line says so and names `loginctl enable-linger` (which may ask for an administrator), which SmithAgents never runs. No root, no service installed, no setting changed. Cost if wrong: where the user lingers, the daemon lives and ends with that user's service manager (it ends when lingering is turned off and the last session closes, or by `systemctl --user` there), and a probe that fails falls back to today's way; the readings are `busctl` property reads, unverified on a real systemd machine (the acceptance container has no systemd).
 15. **A refused sign-in of the port-forward itself backs off like a refused key** (30 s doubling to 10 minutes): `permission_failure()` and `host_key_failure()` read `ForwardFailed` as they read `SshFailed`, and its sentence gains the same hints, the permission one naming the forward's own test (`ssh -o ControlMaster=no -o ControlPath=none <destination> true`). Cost if wrong: such a failure waits longer before the next try, as the check's already does.
 16. **A remote daemon's error bodies are cleaned and bounded in the client, for a remote daemon only** (`Client::from_another_machine`, used by the Connector): a local daemon's texts reach the app as on `main`. Cost if wrong: a local daemon's error with a control character shows it, as today.
 17. **A remote link whose session ends soon after its connect waits longer each time.** The backoff is reset only by a session that stayed connected for `LinkConfig::steady` (30 s for a remote link; zero, which always resets, for a local one, as on `main`); a shorter one leaves it doubling, as a failed connect does. Cost if wrong: a remote daemon that drops its stream every 20 s is asked again more slowly.
-18. **An events handshake over tungstenite's limit reads a sentence of the app's**: `Error::AttackAttempt` (an answer head over 64 KiB, or in too many pieces) becomes `the daemon's answer to the event stream's handshake is too large to read`.
+18. **An events handshake over tungstenite's limit reads a sentence of the client's own**: `Error::AttackAttempt` (an answer head over 64 KiB, or in too many pieces) becomes a `ClientError` variant of its own, `EventsHandshakeTooLarge`, reading `event stream failed: the daemon's answer to the event stream's handshake is too large to read`, with no word of the library's in it (wrapping it in `tungstenite::Error::Io` would put `IO error:` there). Cost: the four exhaustive matches of `ClientError` in the app gain it beside `Ws`.
 19. **Show daemon log reads the end of `run/daemon.log` only**: at most its last 256 KiB, of those the last 200 lines, and its size; `daemon.log.1` is never read. The log is rotated only at a start (over 10 MiB), and a remote daemon never restarts by itself, so the view says how large the whole log is. Cost if wrong: an older error is in `daemon.log.1`, read by hand.
 20. **A kind of machine names a folder only when its names are plain**: an `os` and an `arch` of 1 to 32 of `a-z 0-9 _` each (Rust's names are) make `<daemons>/<os>-<arch>`; anything else finds no bundle, and its sentence names no folder. The other machine's `uname` answer can never steer a path on this computer.
 21. **The guide stays `docs/workspaces.md`** ("A Workspace on another machine"), where plan 2 wrote it, rather than a second document `docs/remote-runtimes.md` as the design first named it; the acceptance run's own `README.md` sits with its tool. Cost if wrong: a file name.
@@ -167,6 +167,8 @@ Other branches change `crates/app/src/link.rs`, `shell.rs`, `shell_state.rs`, `m
 24. **The check's sentences for missing programs are the agent-programs design's, one function each, without its "install … from Settings, Agent defaults" clause**, which is not true until that part's app plan; that plan adds the clause in the same functions. The machine's name in a check line is the Workspace's name as shown, or, for the New form's check before a name is typed, the SSH destination.
 25. **One SSH operation of the page at a time** (a check, the steps or a log read): while one runs, the items that would start another are disabled under `Wait for the steps under way to end.`; the link's own calls are not counted. There is no Cancel for the steps: each has a limit, and killing `ssh` in the middle of activate would leave the machine half done.
 26. **The acceptance run is a Cargo workspace member binary** (`tools/remote-acceptance`, so the gate compiles it against the code) **with a shell script and an image definition**, run by a person on purpose (`run.sh`): never a test, never part of the gate, never run by an implementer or a reviewer.
+27. **The fake remote's default login `PATH` ends in `/usr/bin:/bin`**, so a tool a test leaves out of `remote-bin` is looked up there too. Rather than trust that no real `claude`, `agy`, `codex` or `mise` lives there, the support crate checks before any check through a `FakeRemote` and panics, naming the program and the folder, when one does (Task 6). Cost: on a machine that has one of them in `/usr/bin` or `/bin` (a distribution's package, say), every test that checks the machine through a `FakeRemote` fails, loudly, until the stand-in machine gets a lookup path of its own (a login `PATH` of the test's folders only, with what the login shell itself needs); the gate's machine has none there.
+28. **A copy killed in the middle leaves `bin.new` there** (a stall, an input error, a dropped connection: nothing on the other machine runs to remove it); the next copy removes it before anything else, and `bin` and the running daemon are never touched by it. Review Focus 1's halfway copy is pinned by a copy that runs there and is refused (Task 7).
 
 ---
 
@@ -176,7 +178,7 @@ Tests: none of its own: a refactor whose tests are every existing test of `crate
 
 **Files:**
 - Create: `tools/test-support/Cargo.toml` (package `smithagents-test-support`, version, edition, license and `publish` from the workspace, `[lints] workspace = true`; dependencies `smithagents-client` and `smithagents-core` by path, and the workspace's `tokio`, `futures`, `tempfile`, `tracing`, `tracing-subscriber`, `rustix` with `process`), `tools/test-support/src/lib.rs`, `tools/test-support/src/daemon.rs`, `tools/test-support/src/remote.rs`, `tools/test-support/src/logs.rs`
-- Modify: `crates/client/Cargo.toml` and `crates/app/Cargo.toml` (`[dev-dependencies] smithagents-test-support = { path = "../../tools/test-support" }`), `crates/client/tests/common/mod.rs`, `crates/app/tests/common/mod.rs`, `crates/app/tests/common/remote.rs` (the moved items' definitions go; each keeps its own and re-exports the moved ones with `pub use smithagents_test_support::…`), `crates/client/tests/remote.rs` (its local `https_on` goes), the call sites listed under Interfaces, `Cargo.lock` (the new package's entry and its dependency lines, nothing else)
+- Modify: `crates/client/Cargo.toml` and `crates/app/Cargo.toml` (`[dev-dependencies] smithagents-test-support = { path = "../../tools/test-support" }`), `crates/client/tests/common/mod.rs`, `crates/app/tests/common/mod.rs`, `crates/app/tests/common/remote.rs` (the moved items' definitions go; each keeps its own and re-exports the moved ones with `pub use smithagents_test_support::…`), `crates/client/tests/remote.rs` (only its local `https_on` goes) and `crates/client/tests/connect.rs` (only its local `https_on` and `running` go), the call sites listed under Interfaces, `Cargo.lock` (the new package's entry and its dependency lines, nothing else)
 
 **Interfaces:**
 - Consumes: the helpers as built in `crates/client/tests/common/mod.rs` and `crates/app/tests/common/{mod,remote}.rs`.
@@ -187,14 +189,15 @@ Tests: none of its own: a refactor whose tests are every existing test of `crate
 | `daemon_bin`, `fake_ssh_bin`, `fake_claude`, `claude_fixture`, `shell_script`, `chmod`, `git`, `init_repo`, `READY_PATIENCE` | both crates' tests |
 | `TestHome`, `stop_daemon`, `stop_a_starting_daemon`, `runs_the_daemon_of`, `pid_alive` | both (the client's `stop_daemon`, which signals only a process that is that home's daemon, is the one kept) |
 | `FakeSsh`, `FakeRemote`, `ScriptedRemote`, `Asked`, `Forwards`, `scripted_config`, `check_report` | both |
-| `https_on`, `running`, `not_running`, `local_daemon` | the app's `common/remote.rs` and the client's `tests/remote.rs` |
+| `https_on`, `running`, `not_running`, `local_daemon` | the app's `common/remote.rs`, and the client's `tests/remote.rs` (`https_on`) and `tests/connect.rs` (`https_on`, `running`) |
 | `log_capture`, `Captured` | the client's (later tasks use them from both crates) |
 
   ```rust
-  /// The client's: the app's one-argument calls pass `None` as the address.
+  /// The client's: the app's one-argument calls pass `Some("127.0.0.1")`, the address the
+  /// app's copy always set.
   pub fn scripted_config(https: Option<HttpsListen>, https_address: Option<&str>) -> RemoteConfig;
   impl FakeRemote {
-      /// `run/daemon.log` in `home` (the app's calls of `log()` become `log(&fake.daemon_home())`).
+      /// The client's: `run/daemon.log` in `home` (the app's `log()` has no caller in its tests).
       pub fn log(&self, home: &Path) -> String;
       /// The app's: renames `~/.smithagents/bin/smithagentsd`, a running daemon goes on.
       pub fn remove_daemon(&self);
@@ -211,7 +214,7 @@ Tests: none of its own: a refactor whose tests are every existing test of `crate
 
 - [ ] **Step 1: Make the crate** with the table's items, copied from the client's `tests/common/mod.rs` and, for what only the app had, from the app's; where the copies differ, the union, with the client's behaviour kept under the shared name.
 
-- [ ] **Step 2: Make both crates' tests use it**: remove the moved definitions from their `tests/common`, re-export them, and change only the calls whose signature differed (`scripted_config(https)` becomes `scripted_config(https, None)`; `fake.log()` becomes `fake.log(&fake.daemon_home())`). No assertion is changed or removed.
+- [ ] **Step 2: Make both crates' tests use it**: remove the moved definitions from their `tests/common`, re-export them, and change only the calls whose signature differed (the app's `scripted_config(https)` becomes `scripted_config(https, Some("127.0.0.1"))`, so a later app test with HTTPS through a `ScriptedRemote` still names an address and never asks a route). No assertion is changed or removed.
 
 - [ ] **Step 3: Check that nothing is defined twice**: `grep -rn "pub struct FakeSsh\|pub struct ScriptedRemote\|pub struct FakeRemote\|pub fn daemon_bin\|pub struct TestHome\|pub fn stop_daemon" crates/*/tests tools/test-support` lists `tools/test-support` only. Then `cargo test -p smithagents-client --tests` and `cargo test -p smithagents-app --tests`: every test as before.
 
@@ -226,7 +229,8 @@ Tests: none of its own: a refactor whose tests are every existing test of `crate
 Tests: unit tests in `crates/client/src/remote/error.rs` and `crates/app/src/link.rs`; tokio tests in `crates/client/tests/{answer_limits,connect}.rs` and `crates/app/tests/link.rs`; pure tests in `crates/app/tests/workspace_vm.rs`.
 
 **Files:**
-- Modify: `crates/client/src/remote/error.rs` (`ssh_message` reads `ForwardFailed` too), `crates/client/src/api.rs` (`Client::from_another_machine`, the error bodies, `open_events`'s sentence), `crates/client/src/remote/connect.rs` (its three `Client::new` become `Client::new(..).from_another_machine()`), `crates/app/src/workspace_vm.rs` (`remote_failure_text`'s `ForwardFailed` arm), `crates/app/src/link.rs` (`LinkConfig::steady`, the pace in `run`), `crates/app/tests/common/remote.rs` (`Switch::end_each_events_socket`)
+- Modify: `crates/client/src/remote/error.rs` (`ssh_message` reads `ForwardFailed` too), `crates/client/src/api.rs` (`Client::from_another_machine`, the error bodies, `ClientError::EventsHandshakeTooLarge` and `open_events`'s use of it), `crates/client/src/remote/connect.rs` (`client_for`, `connect.rs:534`, the one production `Client::new` there, becomes `Client::new(..).from_another_machine()`; the two in its `#[cfg(test)]` module stay), `crates/app/src/workspace_vm.rs` (`remote_failure_text`'s `ForwardFailed` arm), `crates/app/src/link.rs` (`LinkConfig::steady`, the pace in `run`), `crates/app/tests/common/remote.rs` (`Switch::end_each_events_socket`)
+- Modify, to keep compiling, each edit limited to adding `| ClientError::EventsHandshakeTooLarge` beside `ClientError::Ws(_)` in an exhaustive match, read as `Ws` is: `crates/app/src/intent_vm.rs` (`daemon_text`), `crates/app/src/view_models.rs` (`repo_error_text`), `crates/app/src/feedback/submit_vm.rs` (`send_failure`, `submit_error_text`)
 - Test: as above
 
 **Interfaces:**
@@ -239,10 +243,12 @@ Tests: unit tests in `crates/client/src/remote/error.rs` and `crates/app/src/lin
   // crates/client/src/api.rs
   /// The most characters of a remote daemon's error message the client keeps.
   pub const MAX_ERROR_MESSAGE_CHARS: usize = 500;
-  /// What `ClientError::Ws` says when tungstenite refuses the events handshake's answer for
-  /// its size or its pieces (`tungstenite::Error::AttackAttempt`).
-  pub const EVENTS_HANDSHAKE_TOO_LARGE: &str =
-      "the daemon's answer to the event stream's handshake is too large to read";
+  pub enum ClientError { /* as built, plus */
+      /// tungstenite refused the events handshake's answer for its size or its pieces
+      /// (`tungstenite::Error::AttackAttempt`): a text of the client's own, none of the library's.
+      #[error("event stream failed: the daemon's answer to the event stream's handshake is too large to read")]
+      EventsHandshakeTooLarge,
+  }
   impl Client {
       /// For a daemon on another machine: every `ClientError::Api` it makes has its message as
       /// `text::line(message, MAX_ERROR_MESSAGE_CHARS)`, and its code only when it is 1 to 64
@@ -265,8 +271,8 @@ Tests: unit tests in `crates/client/src/remote/error.rs` and `crates/app/src/lin
   }
   ```
 - `remote_failure_text`'s `ForwardFailed { last_line }`: `The SSH port-forward to <destination> failed: <last_line>` as built, then for a host-key failure ` Run "ssh <destination>" once in a terminal to accept that machine's host key.`, and for a permission failure ` The port-forward signs in on a connection of its own: check that "ssh -o ControlMaster=no -o ControlPath=none <destination> true" works in a terminal without asking anything.`
-- `open_events`: `Ok(Err(tungstenite::Error::AttackAttempt))` is `ClientError::Ws(tungstenite::Error::Io(io::Error::new(io::ErrorKind::InvalidData, EVENTS_HANDSHAKE_TOO_LARGE)))`, so the banner's second line reads `could not reach the daemon: event stream failed: the daemon's answer to the event stream's handshake is too large to read`. For a local daemon too (it never sends one).
-- `run`: on `reached`, `delay = backoff_min` only when the session was connected for at least `config.steady`; `refused_delay` and `announced` as built.
+- `open_events`: `Ok(Err(tungstenite::Error::AttackAttempt))` is `ClientError::EventsHandshakeTooLarge`, whose text holds no word of the library's (no `IO error:`, no `Attack attempt detected`), so the banner's second line reads `could not reach the daemon: event stream failed: the daemon's answer to the event stream's handshake is too large to read`. For a local daemon too (it never sends one). The app reads it wherever it reads `ClientError::Ws`: the daemon could not be reached.
+- `run`: on `reached`, `delay = backoff_min` only when the session was connected for at least `config.steady`; `refused_delay` and `announced` as built. A running link's `LinkConfig` does not change, so a test of two `steady` values starts two links.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -306,11 +312,13 @@ Tests: unit tests in `crates/client/src/remote/error.rs` and `crates/app/src/lin
       // a local daemon behind a Switch with end_each_events_socket(); a ScriptedRemote whose
       // check answers running(<its info with the Switch's port>), forwards AsAsked;
       // backoff 100 ms to 2 s, steady 1 h: the checks come at least 100, 200 and 400 ms apart
-      // then switch.carry() and steady 300 ms: after a session of more than 300 ms ends, the next
-      // wait is back to about 100 ms
+      // then a second link, steady 300 ms, behind a Switch that carries: after a session of more
+      // than 300 ms is ended (switch.take_over(), then switch.carry()), the next wait is back to
+      // about 100 ms
   }
 
-  // link.rs unit test
+  // link.rs unit test (no support crate in a unit test: the remote is an SshRemote of a
+  // RemoteConfig made by hand, which runs nothing until asked)
   #[test]
   fn a_local_link_always_resets_its_backoff() {
       assert_eq!(LinkConfig::new(home, bin, "0.1.0".into()).steady, Duration::ZERO);
@@ -319,6 +327,7 @@ Tests: unit tests in `crates/client/src/remote/error.rs` and `crates/app/src/lin
 
   // crates/client/tests/answer_limits.rs: a_snapshot_or_an_events_answer_over_its_limit_says_so
   // now expects "event stream failed: the daemon's answer to the event stream's handshake is too large to read"
+  // as the whole of error.to_string(), and no "IO error" and no "Attack attempt" in it
 
   // crates/client/tests/connect.rs (a stand-in loopback server behind the relay)
   #[tokio::test]
@@ -347,7 +356,7 @@ Tests: unit and integration tests in `crates/client` on temporary folders (no SS
 
 **Files:**
 - Create: `crates/client/src/remote/bundle.rs`
-- Modify: `Cargo.toml` (workspace: `tar`), `crates/client/Cargo.toml`, `crates/client/src/remote/mod.rs` (exports)
+- Modify: `Cargo.toml` (workspace: `tar`), `crates/client/Cargo.toml`, `crates/client/src/remote/mod.rs` (exports), `Cargo.lock` (limited to the `tar` and `filetime` package entries and the client's new dependency line; no other line changes)
 - Test: `crates/client/tests/bundle.rs`
 
 **Interfaces:**
@@ -379,16 +388,21 @@ Tests: unit and integration tests in `crates/client` on temporary folders (no SS
   pub enum BundleError {
       /// No smithagentsd for that kind of machine; where it would go, when its names can name a folder.
       NoBundle { folder: Option<PathBuf> },
-      /// A symbolic link, or a file that is neither a regular file nor a folder.
-      NotAFile { path: PathBuf },
-      /// A name ustar cannot hold.
-      TooLong { path: PathBuf },
-      Io { path: PathBuf, source: io::Error },
+      /// In the bundle `folder`, `file` (relative to it) is a symbolic link, or neither a regular
+      /// file nor a folder.
+      NotAFile { folder: PathBuf, file: PathBuf },
+      /// In the bundle `folder`, `file` has a name ustar cannot hold.
+      TooLong { folder: PathBuf, file: PathBuf },
+      /// In the bundle `folder`, `file` could not be read.
+      Io { folder: PathBuf, file: PathBuf, source: io::Error },
   }
   /// The bundle's tar stream (ustar): smithagentsd 0700; a file under plugins/ 0700 when it has
   /// an execute bit in the bundle, else 0600; folders 0700; owner and group 0, times 0, no names
   /// but the bundle's own; written as it goes.
   pub fn write_tar(bundle: &Bundle, out: impl Write) -> io::Result<()>;
+  /// The exact length of `write_tar`'s stream, headers, padding and end blocks included,
+  /// computed from the bundle's files without reading them: what a copy's progress counts to.
+  pub fn tar_len(bundle: &Bundle) -> u64;
   /// "48 MB": decimal megabytes, rounded, at least 1.
   pub fn megabytes(bytes: u64) -> u64;
   ```
@@ -413,8 +427,9 @@ Tests: unit and integration tests in `crates/client` on temporary folders (no SS
 
   #[test]
   fn a_kind_that_cannot_name_a_folder_finds_nothing() {
+      let long = "a".repeat(33);
       for (os, arch) in [("../x", "x86_64"), ("linux", "x86_64/.."), ("Linux", "x86_64"), ("", "x86_64"),
-                         ("linux", &"a".repeat(33))] {
+                         ("linux", long.as_str())] {
           assert!(matches!(roots.find(os, arch), Err(BundleError::NoBundle { folder: None })), "{os} {arch}");
       }
   }
@@ -428,8 +443,8 @@ Tests: unit and integration tests in `crates/client` on temporary folders (no SS
 
   #[test]
   fn a_link_or_special_file_in_a_bundle_is_refused() {
-      // plugins/x a symbolic link to a folder outside: NotAFile { path: .. plugins/x }
-      // smithagentsd itself a symbolic link: NotAFile; a FIFO under plugins/: NotAFile
+      // plugins/x a symbolic link to a folder outside: NotAFile { folder: a, file: "plugins/x" }
+      // smithagentsd itself a symbolic link: NotAFile { file: "smithagentsd", .. }; a FIFO under plugins/: NotAFile
       // no error's Display holds the scratch folder's path
   }
 
@@ -437,7 +452,8 @@ Tests: unit and integration tests in `crates/client` on temporary folders (no SS
   fn the_tar_stream_has_the_modes_and_nothing_else() {
       // write_tar into a Vec; read back with tar::Archive: the entries are exactly the bundle's,
       // ustar, with its modes, uid 0, mtime 0, no entry a link; unpacked with /usr/bin/tar -x -f - -C <tmp>
-      // (as the remote does) the files' bytes equal the bundle's
+      // (as the remote does) the files' bytes equal the bundle's; the Vec's length is tar_len(&bundle),
+      // for an empty plugins/ and for files of 0, 1, 511, 512 and 513 bytes
   }
 
   #[test]
@@ -463,14 +479,14 @@ Tests: unit and integration tests in `crates/client` on temporary folders (no SS
 Tests: the scripts' unit tests in `crates/client/src/remote/scripts.rs` (its fake machine, every `sh` of `shells()` and every login shell installed); tokio tests in `crates/client/tests/remote.rs`.
 
 **Files:**
-- Modify: `crates/client/src/remote/scripts.rs` (fragments `lingers!` and `launch!`; `START_SCRIPT` launches through `launch!`; its doc comment)
+- Modify: `crates/client/src/remote/scripts.rs` (fragments `lingers!` and `launch!`; `START_SCRIPT` launches through `launch!`; its doc comment; the tests' `Machine` gains `systemd(..)` and its stand-in daemon writes `smithagentsd.pid`)
 - Test: `crates/client/src/remote/scripts.rs` (tests), `crates/client/tests/remote.rs`
 
 **Interfaces:**
 - Consumes: plan 2's `START_SCRIPT`, `home!`, `digits!`, `running!`, `parse_start`.
 - Produces (fragments, for Tasks 5 and 6):
   - `lingers!`: `lg=1` when `busctl --timeout=2 get-property org.freedesktop.login1 /org/freedesktop/login1/user/_<id -u> org.freedesktop.login1.User Linger` prints `b true`, `lg=0` for `b false`, else empty (no `busctl`, no answer, anything else).
-  - `launch!`: with `p` (the login shell's `PATH`), `h`, `g` and the arguments set as `START_SCRIPT` sets them: when `lg=1`, `sr="$(command -v systemd-run)"` is not empty and `"$sr" --user --scope --quiet -- true </dev/null >/dev/null 2>&1` succeeds, runs `PATH="$p" "$sr" --user --scope --quiet -- nohup "$h/bin/smithagentsd" --home "$h" --no-idle-exit "$@" </dev/null >>"$g" 2>&1 &`; else the same command line without `"$sr" --user --scope --quiet --`, as built. `systemd-run --scope` execs the command in its own process, so `jobs -p` still gives the daemon's pid and `running!` its name.
+  - `launch!`: with `p` (the login shell's `PATH`), `h`, `g`, `lg` (`START_SCRIPT` runs `lingers!` before it) and the arguments set as `START_SCRIPT` sets them: when `lg=1`, `sr="$(command -v systemd-run)"` is not empty and `"$sr" --user --scope --quiet -- true </dev/null >/dev/null 2>&1` succeeds, runs `PATH="$p" "$sr" --user --scope --quiet -- nohup "$h/bin/smithagentsd" --home "$h" --no-idle-exit "$@" </dev/null >>"$g" 2>&1 &`; else the same command line without `"$sr" --user --scope --quiet --`, as built. `systemd-run --scope` execs the command in its own process, so `jobs -p` still gives the daemon's pid and `running!` its name.
 - `START_SCRIPT`'s answer is unchanged (`parse_start` is not touched). The busctl and systemd-run command lines are from systemd's `busctl(1)`, `systemd-run(1)` and `org.freedesktop.login1(5)`; no test runs a real one (stand-ins on the fake machine's `PATH`; the gate's machine has neither program), and the acceptance container has no systemd. On a Linux machine with systemd where the test user lingers, a fake remote's start would go through that machine's real `systemd-run --user --scope`: harmless (the fixture still stops the daemon by its pid), and said in the test module's comment.
 
 - [ ] **Step 1: Write the failing tests**
@@ -479,8 +495,10 @@ Tests: the scripts' unit tests in `crates/client/src/remote/scripts.rs` (its fak
   // scripts.rs tests: Machine gains systemd(linger: Option<bool>, scope_works: bool): stand-ins
   // busctl (prints "b true"/"b false" for the Linger property of user/_<uid>, exit 1 for anything
   // else or when linger is None) and systemd-run (requires "--user --scope --quiet --", appends
-  // its arguments to <scratch>/systemd-run.calls, then exits 1 when !scope_works, else shifts
-  // past "--" and execs the rest)
+  // its arguments to <scratch>/systemd-run.calls, then exits 1 when !scope_works, else writes its
+  // own $$ to <scratch>/systemd-run.pid, shifts past "--" and execs the rest). The Machine's
+  // stand-in daemon also writes its own $$ to smithagentsd.pid beside smithagentsd.args (its
+  // lockfile names this test's process, so the lockfile proves nothing about who launched it)
   #[test]
   fn the_daemon_is_started_outside_the_session_where_the_user_lingers() {
       for shell in shells() {
@@ -488,15 +506,17 @@ Tests: the scripts' unit tests in `crates/client/src/remote/scripts.rs` (its fak
           // the start answers started=1 with the stand-in daemon's lockfile, and systemd-run.calls is
           // "--user --scope --quiet -- true" then
           // "--user --scope --quiet -- nohup <home>/bin/smithagentsd --home <home> --no-idle-exit"
-          // the lockfile's pid is alive and named smithagentsd (the systemd-run stand-in exec'd it)
+          // systemd-run.pid (the launch's: the probe, which execs `true`, writes it first and the launch then writes it again) equals smithagentsd.pid:
+          // the daemon runs in the process systemd-run exec'd into
       }
   }
 
   #[test]
   fn without_lingering_or_a_user_manager_it_starts_as_before() {
       // systemd(Some(false), true), systemd(None, true), systemd(Some(true), false), and no stand-ins at all:
-      // started=1 as before; systemd-run.calls holds at most the probe line; the daemon's arguments
-      // are those of plan 2's test the_daemon_put_by_hand_is_found_started_and_found_running
+      // started=1 as before; systemd-run.calls holds at most the probe line, and smithagentsd.pid is
+      // not systemd-run.pid; the daemon's arguments are those of plan 2's test
+      // the_daemon_put_by_hand_is_found_started_and_found_running
   }
 
   // the_scripts_arrive_whole_through_every_login_shell also runs a start with systemd(Some(true), true)
@@ -525,12 +545,13 @@ Tests: the scripts' unit tests in `crates/client/src/remote/scripts.rs` (its fak
 Tests: unit tests of the parsers and the scripts (`scripts.rs`'s fake machine, every shell); tokio tests in `crates/client/tests/{ssh,remote}.rs` with `FakeRemote` and the wrapper of the real daemon; `fake-ssh`'s own unit tests; pure tests in `crates/app/tests/workspace_vm.rs`.
 
 **Files:**
-- Modify: `crates/client/src/remote/ssh.rs` (`run_with_input`; `ShellWord`'s `From<u16>` comes in Task 6), `crates/client/src/remote/scripts.rs` (`stop!`; `COPY_SCRIPT`, `ACTIVATE_SCRIPT`, `STOP_SCRIPT`, `LOG_SCRIPT`), `crates/client/src/remote/ops.rs` (the trait's four methods; `SshRemote`'s; `parse_copy`, `parse_activate`, `parse_stop`, `parse_log`; `DaemonLog`), `crates/client/src/remote/error.rs` (three variants), `crates/client/src/remote/mod.rs` (exports), `tools/fake-ssh/src/main.rs` (`Compression=yes`), `tools/test-support/src/remote.rs` (`ScriptedRemote`'s answers; `FakeRemote::bundle_of_this_daemon`, `bundle_script`, `bundle_with_file`), `crates/app/src/workspace_vm.rs` (`remote_failure_text`'s three arms)
+- Modify: `crates/client/src/remote/ssh.rs` (`run_with_input`; `ShellWord`'s `From<u16>` comes in Task 6), `crates/client/src/remote/scripts.rs` (`stop!`; `start_body!`, carved out of `START_SCRIPT`, which keeps the same text; `COPY_SCRIPT`, `ACTIVATE_SCRIPT`, `STOP_SCRIPT`, `LOG_SCRIPT`), `crates/client/src/remote/ops.rs` (the trait's four methods; `SshRemote`'s; `parse_copy`, `parse_activate`, `parse_stop`, `parse_log`; `DaemonLog`), `crates/client/src/remote/error.rs` (three variants), `crates/client/src/remote/mod.rs` (exports), `tools/fake-ssh/src/main.rs` (`Compression=yes`), `tools/test-support/src/remote.rs` (`ScriptedRemote`'s answers; `FakeRemote::bundle_of_this_daemon`, `bundle_script`, `bundle_with_file`; and, limited to this, `FakeRemote::without_daemon()` puts `daemon_home()` among the homes its `Drop` stops, so a daemon that copy and activate start there is stopped too: `stop_daemon` does nothing where there is no lockfile), `crates/app/src/workspace_vm.rs` (`remote_failure_text`'s three arms)
 - Modify, to keep compiling: `crates/app/tests/link.rs` (`FailingChecks`: the four methods `unreachable!`), `crates/client/tests/connect.rs` (`GatedChecks`: the four delegate to `inner`)
+- Create: `crates/client/tests/install_secrets.rs` (the token test alone in its binary, as `connect_secrets.rs` is: `log_capture` captures only there)
 - Test: as above
 
 **Interfaces:**
-- Consumes: Task 3's `Bundle`, `write_tar`; Task 4's `launch!`, `lingers!`; plan 2's `Remote`, `Ssh::run`, `Ssh::args`, `RUN_OPTIONS`, `clean`, `parse_start`, `running!`, `RemoteError`, `DaemonVersion::line`.
+- Consumes: Task 3's `Bundle`, `write_tar`, `tar_len`; Task 4's `launch!`, `lingers!`; plan 2's `Remote`, `Ssh::run`, `Ssh::args`, `RUN_OPTIONS`, `clean`, `parse_start`, `running!`, `RemoteError`, `DaemonVersion::line`.
 - Produces:
   ```rust
   // ssh.rs
@@ -539,7 +560,8 @@ Tests: unit tests of the parsers and the scripts (`scripts.rs`'s fake machine, e
   /// runs on a thread of its own, writing into a pipe of at most four 64 KiB chunks; each chunk
   /// `ssh` takes is told to `progress` with the bytes taken so far. No byte taken for `stall`:
   /// the call's process group is killed, SshTimedOut. Once `input` returned, standard input is
-  /// closed and the answer gets `finish`: else SshTimedOut. An `input` that fails kills the call:
+  /// closed and the answer gets `finish`: else SshTimedOut, the same error (a caller cannot tell
+  /// the two apart, and says nothing that would). An `input` that fails kills the call:
   /// BadAnswer("what was sent could not be read: <error>"). `ssh` ending before it took everything
   /// (a broken pipe) is no error of its own: the call ends as its exit says (255: SshFailed).
   pub async fn run_with_input(&self, script: &Script, args: &[ShellWord],
@@ -576,12 +598,13 @@ Tests: unit tests of the parsers and the scripts (`scripts.rs`'s fake machine, e
 - Scripts (POSIX `sh`, `Script` constants, `printf "key=%s" "$v"; echo` for every value):
   - **Copy** (`$1` home, `$2` the expected line `ShellWord::new(&expected.line())`): a home that is not absolute once `~/` is expanded prints `copied=0` and `failed=the folder is not an absolute path there`; else makes the home when missing (`mkdir -p`, then 0700 when it made it), removes `bin.new`, makes it (0700), `tar -x -f - -C <home>/bin.new` from standard input; a failure of `mkdir` or `tar` removes `bin.new` and prints `copied=0` and `failed=<its last stderr line>`. Then `[ -f bin.new/smithagentsd ]` and `bin.new/smithagentsd --version </dev/null 2>/dev/null`, its first line of the first 4 KiB: the exact `$2` prints `copied=1`; anything else removes `bin.new` and prints `copied=0` and `got=<that line, or empty>`.
   - **Stop** (`$1` home), fragment `stop!`: when `running!` says the lockfile's pid is the daemon, SIGTERM, `kill -0` every 0.2 s for up to 15 s, then SIGKILL and 2 s more; prints `stopped=1` (also when nothing ran) or `stopped=0`.
-  - **Activate** (`$1` home, `$2` listen or empty): no `bin.new` prints `moved=0` and `failed=nothing was copied there` and stops nothing. Else `stop!` (`stopped=0` ends it there, nothing moved); then `bin.old` removed, `bin` moved to `bin.old`, `bin.new` to `bin`, `bin.old` removed, `moved=1`; a move that fails puts `bin.old` back as `bin` and prints `moved=0` and `failed=<its last line>`. Then, once the daemon was stopped, start's text from `running!` on (`lingers!`, `launch!`, the wait), so the daemon in `bin` (the new one, or the old one put back) runs again, and its answer as start prints it.
+  - **Start**, fragment `start_body!`: `START_SCRIPT` from `a="$2"` to its end (the `running!` answer, `run/`, the log's move, `login_path`'s text, `lingers!`, `launch!`, the wait), the same text; `START_SCRIPT` becomes `concat!(home!(), start_body!())`, byte for byte what it was (a test compares it with the text at the end of Task 4).
+  - **Activate** (`$1` home, `$2` listen or empty): no `bin.new` prints `moved=0` and `failed=nothing was copied there` and stops nothing. Else `stop!` (`stopped=0` ends it there, nothing moved); then `bin.old` removed, `bin`, when there (a first install has none), moved to `bin.old`, `bin.new` to `bin`, `bin.old` removed when there, `moved=1`; a move that fails puts `bin.old`, when there, back as `bin` and prints `moved=0` and `failed=<its last line>`. Then, once the daemon was stopped, `start_body!`, so the daemon in `bin` (the new one, or the old one put back) runs, and its answer as start prints it. ACTIVATE re-types none of START's text.
   - **Log** (`$1` home): `log_bytes=<the size of run/daemon.log, digits>` (`0` when there is none), `log_begin=1`, then `tail -c 262144 run/daemon.log | tail -n 200`. It reads nothing else.
-- `SshRemote::copy`: `copied=1` is Ok; `got=` is `WrongBundle { folder: bundle.folder, got: (non-empty).then(clean), needed: expected }`; `failed=` is `CopyFailed { last_line: clean(..) }`; a runner error is `CopyFailed` with ssh's last line, `no byte was taken for 60 seconds` for a stall, or the input's error. `stop`: `stopped=0` is DidNotStop. `activate`: `stopped=0` is DidNotStop; `moved=0` is `CopyFailed`; then `parse_start` on the rest (PortInUse, DidNotStart as built).
+- `SshRemote::copy`: `copied=1` is Ok; `got=` is `WrongBundle { folder: bundle.folder, got: (non-empty).then(clean), needed: expected }`; `failed=` is `CopyFailed { last_line: clean(..) }`; a runner error is `CopyFailed` with ssh's last line, `no answer in time` for `SshTimedOut` (a stall, or no answer once all was sent: the runner does not tell them apart), or the input's error. A copy that is killed (a stall, an input error) can leave `bin.new` there; the next copy removes it before anything else. `stop`: `stopped=0` is DidNotStop. `activate`: `stopped=0` is DidNotStop; `moved=0` is `CopyFailed`; then `parse_start` on the rest (PortInUse, DidNotStart as built).
 - `fake-ssh`: `Compression=yes` joins `KNOWN_OPTIONS`, allowed on a command only (refused on a forward and on `-G`). A command's standard input already reaches the fake remote's `sh` as it is (`run` inherits it): nothing else to learn for the stream. `hang` reads none of it, so a writer stalls once the pipe is full; `fail` exits before reading, so the writer meets a broken pipe.
 - `remote_failure_text` gains: `CopyFailed` `Copying the daemon to <name> failed: <last_line>`; `WrongBundle` `The daemon in <folder> is <got, or "not a program that machine can run">; this app needs smithagentsd <version> protocol <n>.`; `DidNotStop` `The daemon on <name> did not stop.`
-- Support crate: `Asked::{Copy, Activate, Stop, Log}`; `ScriptedRemote::{answer_copies, answer_activates, answer_stops, answer_logs}` (each `Vec<Result<_, RemoteError>>`, in turn then the last again; a scripted copy reports its bundle's `size` to `progress` in two halves); `FakeRemote::bundle_of_this_daemon(&self) -> Bundle` (a folder of its scratch with the wrapper as `smithagentsd` and `plugins/fixture/` holding `lib.so` 0755 and `plugin.toml` 0644), `bundle_script(&self, version_line: &str) -> Bundle` (a `smithagentsd` script printing that line for `--version`; `""` prints nothing and exits 126), `bundle_with_file(&self, bytes: u64) -> Bundle` (this daemon's bundle plus `plugins/big.bin` of that size).
+- Support crate: `Asked::{Copy, Activate, Stop, Log}`; `ScriptedRemote::{answer_copies, answer_activates, answer_stops, answer_logs}` (each `Vec<Result<_, RemoteError>>`, in turn then the last again; a scripted copy reports `tar_len(bundle)` to `progress` in two halves, as a real one counts the stream's bytes); `FakeRemote::bundle_of_this_daemon(&self) -> Bundle` (a folder of its scratch with the wrapper as `smithagentsd` and `plugins/fixture/` holding `lib.so` 0755 and `plugin.toml` 0644), `bundle_script(&self, version_line: &str) -> Bundle` (a `smithagentsd` script printing that line for `--version`; `""` prints nothing and exits 126), `bundle_with_file(&self, bytes: u64) -> Bundle` (this daemon's bundle plus `plugins/big.bin` of that size).
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -654,11 +677,12 @@ Tests: unit tests of the parsers and the scripts (`scripts.rs`'s fake machine, e
       // the answer holds "[hidden]" twice, the commit id as it is, and no 64-hex run
   }
 
+  // crates/client/tests/install_secrets.rs (alone in its binary, a current-thread test)
   #[tokio::test]
   async fn the_install_puts_no_token_in_an_argument_or_a_log_line() {
       // log_capture(); copy, activate, log: the activated daemon's token and fingerprint (from its
-      // lockfile) are in no fake-ssh call's arguments, in no captured log line, in no DaemonLog line,
-      // and in no RemoteError's Display or Debug
+      // lockfile) are in no fake-ssh call's arguments, in no captured log line and in no DaemonLog
+      // line; the capture holds the runner's own debug lines (so it did capture)
   }
 
   // fake-ssh unit test
@@ -675,7 +699,7 @@ Tests: unit tests of the parsers and the scripts (`scripts.rs`'s fake machine, e
   }
   ```
 
-  The scripts' unit tests add `copy_activate_stop_and_log_read_the_same_in_every_shell` (each script under every `sh` of `shells()`, on the fake machine, with a stand-in daemon) and the scripts' `Script` check (`the_scripts_travel_in_single_quotes`) covers the four new constants.
+  The scripts' unit tests add `copy_activate_stop_and_log_read_the_same_in_every_shell` (each script under every `sh` of `shells()`, on the fake machine, with a stand-in daemon; activate with and without a `bin` there) and `the_start_is_the_same_text` (`START_SCRIPT` against the text Task 4 left), and the scripts' `Script` check (`the_scripts_travel_in_single_quotes`) covers the four new constants.
 
 - [ ] **Step 2: Run them and see them fail** — `cargo test -p smithagents-client --test remote copied 2>&1 | head -20`.
 
@@ -698,7 +722,7 @@ Tests: unit tests of the parsers and the scripts (`scripts.rs`'s fake machine, e
 - Test: as above
 
 **Interfaces:**
-- Consumes: Task 4's `lingers!`; plan 2's `CHECK_SCRIPT`, `parse_check`, `CheckReport`, `Ssh::args`, `clean`.
+- Consumes: Task 4's `lingers!`; Task 5's `start_body!`; plan 2's `CHECK_SCRIPT`, `parse_check`, `CheckReport`, `Ssh::args`, `clean`.
 - Produces:
   ```rust
   // machine.rs
@@ -743,7 +767,9 @@ Tests: unit tests of the parsers and the scripts (`scripts.rs`'s fake machine, e
       pub fn command(self) -> &'static str;     // "git", "mise", "claude", "agy", "codex"
       pub fn shown(self) -> &'static str;       // "git", "mise", "Claude Code", "agy", "Codex"
   }
-  #[derive(Debug, Clone, PartialEq, Eq)]
+  /// Its `Debug` leaves out `path` (as `SshOutput`'s leaves out stdout), so a `?check` log line,
+  /// or anything that prints a MachineCheck's Debug, carries no path of that machine.
+  #[derive(Clone, PartialEq, Eq)]
   pub struct ToolFound {
       /// Where command -v found it under the login shell's PATH (text::line, 1024): never shown or logged here.
       pub path: String,
@@ -779,12 +805,13 @@ Tests: unit tests of the parsers and the scripts (`scripts.rs`'s fake machine, e
   fn check_machine(&self) -> BoxFuture<'_, Result<MachineCheck, RemoteError>>;
   ```
 - Scripts:
-  - `check_body!` is `CHECK_SCRIPT`'s whole text; `CHECK_SCRIPT = checked(check_body!())` is the same text as at 5286173 (a test compares it). `login_path!` is start's `PATH` from the login shell (`p=…`), the same text in `START_SCRIPT`.
+  - `check_body!` is `CHECK_SCRIPT`'s whole text; `CHECK_SCRIPT = checked(check_body!())` is the same text as at 5286173 (a test compares it). `login_path!` is carved out of Task 5's `start_body!`: start's `PATH` from the login shell (`p=…`), so `START_SCRIPT` and `ACTIVATE_SCRIPT` keep the same text (Task 5's `the_start_is_the_same_text` still passes).
   - **Machine** (`$1` home, `$2` port or empty): `check_body!`, then `smithagents_machine=1` and, one line each: `login_shell=$SHELL`; `tar=1|0` (`command -v tar`); `home_exists=1|0`; `writable=1|0|` (`test -w` of the home or its nearest existing folder above; empty when none); `free_kb=<digits>|` (the fourth field of `df -Pk <that folder>`'s second line); `logout_kill=1|0|` (`busctl --timeout=2 get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager KillUserProcesses`); `linger=1|0|` (`lingers!`); `user_manager=1|0|` (`busctl --user --timeout=2 get-property org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager Version` answers); `port_listening=1|0|` (with `$2`: a line of `/proc/net/tcp` or `/proc/net/tcp6` whose local address ends in `:<$2 as four hex digits>` and whose state is `0A`, read by `while read -r`; empty without `/proc/net/tcp` or without `$2`). It writes nothing, starts nothing that stays, and reads no lockfile but `running!`'s.
   - **Tools** (no argument): `login_path!`, then `smithagents_tools=1` and, for each of `git`, `mise`, `claude`, `agy`, `codex` in that order, `<name>=<command -v <name> under PATH="$p">` and `<name>_version=<the first line of its --version, at most 4 KiB read, within 5 s>` (both empty when not found; `agy`'s with `AGY_CLI_DISABLE_AUTO_UPDATE=true`), the 5 s by decision 13.
   - **Own connection**: `echo smithagents_alone=1`; Ok when the line came back, else BadAnswer.
 - `fake-ssh`: on a command, `ControlMaster=no` and `ControlPath=none` may be given together (a connection of its own) or not at all; one alone is refused; a forward must still have both; `-G` neither.
-- Support crate: `machine_check(daemon: DaemonFound, running: Option<DaemonInfo>) -> MachineCheck` (a Linux x86_64 machine with tar, a writable home, 50 GB free, no logind readings, git and Claude Code found, both connections fine); `FakeRemote::with_tools(&self, tools: &[Tool])` (the stand-ins of the Global Constraints in `<scratch>/remote-bin`), `FakeRemote::login_path(&self, dirs: &[&Path])` (the fake remote's login shell gives its commands `PATH` of these folders; by default `<scratch>/remote-bin:/usr/bin:/bin`).
+- Support crate: `machine_check(daemon: DaemonFound, running: Option<DaemonInfo>) -> MachineCheck` (a Linux x86_64 machine, its `CheckReport` built here with `os: "linux"`, `arch: "x86_64"`, not through `check_report`, which gives this computer's kind; with tar, a writable home, 50 GB free, no logind readings, git and Claude Code found, both connections fine); `FakeRemote::with_tools(&self, tools: &[Tool])` (the stand-ins of the Global Constraints in `<scratch>/remote-bin`), `FakeRemote::login_path(&self, dirs: &[&Path])` (the fake remote's login shell gives its commands `PATH` of these folders; by default `<scratch>/remote-bin:/usr/bin:/bin`).
+- **No test reaches a real agent program or mise through that default `PATH`**: before any check through a `FakeRemote`, the support crate looks in `/usr/bin` and `/bin` for `claude`, `agy`, `codex` and `mise`, and panics, naming the program and the folder, when one is there (decision 27). On the gate's machine none is.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -811,6 +838,7 @@ Tests: unit tests of the parsers and the scripts (`scripts.rs`'s fake machine, e
       // "2.1.332 (Claude Code)" -> "2.1.332"; "git version 2.43.0" -> "2.43.0";
       // "mise 2026.10.19 macos-arm64 (2026-10-19)" -> "2026.10.19"; "codex-cli 0.151.0" -> "0.151.0";
       // "1.5.18" -> "1.5.18"; "unknown build" -> "unknown build"; version_line None -> None
+      // format!("{found:?}") and format!("{check:?}") hold no tool's path
   }
 
   // scripts.rs tests
@@ -844,8 +872,10 @@ Tests: unit tests of the parsers and the scripts (`scripts.rs`'s fake machine, e
 
   #[tokio::test]
   async fn a_program_that_never_answers_its_version_costs_five_seconds() {
-      // remote-bin/agy sleeps 60 s on --version: check_machine() returns within 15 s, agy found with
-      // version_line None, the other tools' lines read; no stand-in process is left alive
+      // remote-bin/agy execs a 60 s sleep on --version (exec: without job control, kill %% signals the
+      // job's own process only, and a sleep run as its child would hold the pipe): check_machine()
+      // returns within 15 s, agy found with version_line None, the other tools' lines read; no
+      // stand-in process is left alive
   }
 
   #[tokio::test]
@@ -897,6 +927,8 @@ Tests: tokio tests in `crates/client/tests/install.rs` with a scripted `Remote` 
   #[derive(Debug, Clone, PartialEq)]
   pub enum InstallEvent {
       Running(Step),
+      /// `done`: the tar stream's bytes `ssh` took so far; `total`: `tar_len(&bundle)`, the
+      /// stream's exact length, so the progress a person sees never ends above its total.
       Progress { done: u64, total: u64 },
       Done(Step, StepNote),
       Failed(Step, RemoteError),
@@ -912,11 +944,14 @@ Tests: tokio tests in `crates/client/tests/install.rs` with a scripted `Remote` 
                            expected: &DaemonVersion, events: &(dyn Fn(InstallEvent) + Send + Sync))
       -> Result<DaemonInfo, (Step, RemoteError)>;
 
-  // error.rs: RemoteError gains (none retried by the link; their Display names no path)
+  // error.rs: RemoteError gains (none retried by the link; their Display names no path, and
+  // NoBundle's names neither its os nor its arch, which are the other machine's uname words)
   NoTar,
   /// `folder`: where a bundle would go; None when the kind's names cannot name a folder.
   NoBundle { os: String, arch: String, folder: Option<PathBuf> },
-  /// A file of the bundle cannot be copied: BundleError's NotAFile, TooLong or Io, as `reason`.
+  /// `path`: the bundle's folder; `reason`: "<the file, relative to it>: <what is wrong>", made in
+  /// install.rs from Task 3's BundleError fields (NotAFile: "is a link or a special file";
+  /// TooLong: "has a name too long to copy"; Io: "could not be read: <the io error>").
   BadBundle { path: PathBuf, reason: String },
   /// The home there, or the folder it would be made in, cannot be written.
   NotWritable,
@@ -932,10 +967,10 @@ Tests: tokio tests in `crates/client/tests/install.rs` with a scripted `Remote` 
 - The rules, in order:
   1. `check_machine`: an SSH failure (`SshMissing`, `SshFailed`, `SshTimedOut`) fails `Ssh`; any other error (`NoCheck`, `BadAnswer`) fails `Check`; else `Ssh` and `Check` are done (`Machine`).
   2. `install_stops`, for every kind: a newer daemon is `Newer`. For `Install`, an older one is `Older` (the owner goes through Upgrade). For `Restart`: `Missing` is `NotInstalled`, `Unusable` `Unusable`, an older one `Older` (a restart replaces nothing). Each of these fails `Check`.
-  3. The copy is needed for `Reinstall`, or when the daemon is missing, unusable or older; else `Copy` is done `AlreadyInstalled`. When needed, `install_stops` goes on: `!machine.tar` is `NoTar`; `writable == Some(false)` is `NotWritable`; `bundles.find(os, arch)` failing is `NoBundle` or `BadBundle`; `free_bytes` known and below the bundle's size plus 100 MB is `NoRoom { free, needed }`. The first of them fails `Copy`; otherwise `copy`, with `Progress` events, done `Copied`.
+  3. The copy is needed for `Reinstall`, or when the daemon is missing, unusable or older; else `Copy` is done `AlreadyInstalled`. When needed, `install_stops` goes on: `!machine.tar` is `NoTar`; `writable == Some(false)` is `NotWritable`; `bundles.find(os, arch)` failing is `NoBundle` or `BadBundle`; `free_bytes` known and below the bundle's size plus 100 MB is `NoRoom { free, needed }` (only with a bundle found: without one there is no size to need). The first of them fails `Copy`; otherwise `copy`, with `Progress { done, total: tar_len(&bundle) }` events, done `Copied { bytes: tar_len(&bundle) }`.
   4. `Start`: after a copy, `activate`; for `Restart`, `stop` then `start`; else `start`. Done `Started`.
   - The old daemon is stopped only inside `activate` or `Restart`'s `stop`, both after every check and the copy succeeded. A connection of its own that failed stops nothing here (the app's "Connect" step tells).
-- `remote_failure_text` gains: `NoTar` `tar is not installed on <name>. SmithAgents needs it to copy the daemon.`; `NoBundle` with a folder `There is no SmithAgents daemon for <machine_kind_text> on this computer. Put smithagentsd for that kind of machine in <folder>, then try again.`, without one `There is no SmithAgents daemon for <machine_kind_text>, a kind of machine SmithAgents does not know.`; `BadBundle` `The daemon in <the bundle's folder> cannot be copied: <reason>` (the path inside `reason`); `NotWritable` `The folder of this Workspace on <name> cannot be written, so the daemon cannot be put there. Choose another folder with Edit…, or make it writable there.`; `NoRoom` `Only <size_text(free)> free on <name>; the daemon needs <size_text(needed)>.`
+- `remote_failure_text` gains: `NoTar` `tar is not installed on <name>. SmithAgents needs it to copy the daemon.`; `NoBundle` with a folder `There is no SmithAgents daemon for <machine_kind_text> on this computer. Put smithagentsd for that kind of machine in <folder>, then try again.`, without one `There is no SmithAgents daemon for <machine_kind_text>, a kind of machine SmithAgents does not know.`; `BadBundle` `The daemon in <path> cannot be copied: <reason>` (`plugins/x: is a link or a special file`); `NotWritable` `The folder of this Workspace on <name> cannot be written, so the daemon cannot be put there. Choose another folder with Edit…, or make it writable there.`; `NoRoom` `Only <size_text(free)> free on <name>; the daemon needs <size_text(needed)>.`
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -970,9 +1005,10 @@ Tests: tokio tests in `crates/client/tests/install.rs` with a scripted `Remote` 
   #[tokio::test]
   async fn an_upgrade_whose_copy_fails_leaves_the_old_daemon_running() {
       // Found(older), running Some(old); copy fails CopyFailed: Err((Copy, ..)); asked [CheckMachine, Copy]
-      // end to end with FakeRemote::new() (its daemon running): a Reinstall whose copy is made to
-      // fail (fake.ssh().fail for the copy call): the daemon's pid is still alive, bin is unchanged,
-      // and bin.new is gone
+      // end to end with FakeRemote::new() (its daemon running): a Reinstall whose bundle is
+      // bundle_script("smithagentsd 0.1.0 protocol 99") under daemons_dir/<os>-<arch>: the copy runs
+      // there, makes bin.new and refuses it: Err((Copy, WrongBundle { .. })), the daemon's pid is
+      // still alive, bin is unchanged (same bytes), and bin.new is gone
   }
 
   #[tokio::test]
@@ -1000,7 +1036,16 @@ Tests: tokio tests in `crates/client/tests/install.rs` with a scripted `Remote` 
       // "There is no SmithAgents daemon for Linux x86_64 on this computer. Put smithagentsd for that kind of machine in /path/to/daemons/linux-x86_64, then try again."
       // NoTar: "tar is not installed on build box. SmithAgents needs it to copy the daemon."
       // NoRoom { 120_000_000, 148_000_000 }: "Only 120 MB free on build box; the daemon needs 148 MB."
-      // NotWritable, BadBundle, NoBundle without a folder: their sentences above
+      // BadBundle { "/path/to/daemons/linux-x86_64", "plugins/x: is a link or a special file" }:
+      // "The daemon in /path/to/daemons/linux-x86_64 cannot be copied: plugins/x: is a link or a special file"
+      // NotWritable, NoBundle without a folder: their sentences above
+      // no new variant's Display holds a path, an os or an arch
+  }
+
+  #[tokio::test]
+  async fn the_progress_ends_at_its_total() {
+      // scripted copy reporting tar_len(&bundle) in two halves: the last Progress has done == total
+      // == tar_len(&bundle), and Done(Copy, Copied { bytes }) has the same number
   }
   ```
 
@@ -1020,7 +1065,7 @@ Tests: pure (`crates/app/tests/check_vm.rs`, `tests/workspace_vm.rs`) and headle
 
 **Files:**
 - Create: `crates/app/src/remote_runner.rs`, `crates/app/src/check_vm.rs`, `crates/app/src/views/workspaces/check.rs`
-- Modify: `crates/app/src/lib.rs` (modules; `open_main_window` builds `RemoteOptions`), `crates/app/src/app_root.rs` (`RemoteOptions` in `AppRootOptions`; the runner; `run_check`; one operation at a time), `crates/app/src/workspace_vm.rs` (`RowMenuVm::check`), `crates/app/src/views/workspaces/{mod,form}.rs` (the form's button and the list under its fields; the row's item; `PageEvent::Check`), `crates/app/tests/common/root.rs` (`no_remote()`), every `AppRootOptions { .. }` of `crates/app/tests/app_root.rs` and `crates/app/tests/start_page_log.rs` (gains `remote: no_remote(..)`)
+- Modify: `crates/app/src/lib.rs` (modules; `open_main_window` builds `RemoteOptions`), `crates/app/src/app_root.rs` (`RemoteOptions` in `AppRootOptions`; the runner; `run_check`; one operation at a time), `crates/app/src/workspace_vm.rs` (`RowMenuVm::check`), `crates/app/src/views/workspaces/{mod,form}.rs` (the form's button and the list under its fields; the row's item; `PageEvent::Check`), `crates/app/tests/common/root.rs` (`no_remote()`), every `AppRootOptions { .. }` of `crates/app/tests/app_root.rs` and `crates/app/tests/start_page_log.rs` (gains `remote: no_remote(..)`), `tools/test-support/src/remote.rs` (limited to `ScriptedRemote::hold_machine_checks`)
 - Test: `crates/app/tests/check_vm.rs`, `crates/app/tests/workspace_vm.rs`, `crates/app/tests/app_root.rs`
 
 **Interfaces:**
@@ -1044,6 +1089,20 @@ Tests: pure (`crates/app/tests/check_vm.rs`, `tests/workspace_vm.rs`) and headle
   pub struct AppRootOptions { /* as built, plus */ pub remote: RemoteOptions }
   #[derive(Debug, Clone, PartialEq, Eq)]
   pub enum CheckTarget { New { name: Option<String>, runtime: SshRuntime }, Listed(WorkspaceId) }
+  // views/workspaces/mod.rs: PageEvent gains
+  /// The New form's `Check the machine` (its fields checked as Create's), or a row's.
+  Check(CheckTarget),
+  // and the element ids of the list
+  pub const CHECK_ID: &str = "workspace-check";               // the list, in the form or the page
+  pub const CHECK_BUTTON_ID: &str = "workspace-form-check";   // the New form's button
+  pub const CHECK_AGAIN_ID: &str = "workspace-check-again";
+  /// Line `line` of section `section` (both from 0).
+  pub fn check_line_id(section: usize, line: usize) -> ElementId;  // "workspace-check-<section>-<line>"
+  // tools/test-support/src/remote.rs
+  impl ScriptedRemote {
+      /// Until the returned function is called, every check_machine waits (then answers as queued).
+      pub fn hold_machine_checks(&self) -> impl FnOnce() + Send;
+  }
   impl AppRoot {
       /// Runs "Check the machine" for `target` on the runner and shows its list (in the New form,
       /// or in the page for a listed Workspace); a second while one operation runs is refused.
@@ -1093,7 +1152,8 @@ Tests: pure (`crates/app/tests/check_vm.rs`, `tests/workspace_vm.rs`) and headle
 | Section | When | Severity | Text |
 | --- | --- | --- | --- |
 | SSH | the first call passed | Fine | `<destination> answers over SSH: its host key is known on this computer, and your key is accepted without a prompt.` |
-| SSH | it failed | Blocker | `remote_failure_text(name, destination, error)` (its host-key and permission hints included), then the list ends with the Fine line `Nothing else could be checked until SSH gets through.` |
+| SSH | it failed (`SshMissing`, `SshFailed`, `SshTimedOut`) | Blocker | `remote_failure_text(name, destination, error)` (its host-key and permission hints included), then the list ends with the Fine line `Nothing else could be checked until SSH gets through.` |
+| SSH | SSH got through, but the check could not run there (`NoCheck`, `BadAnswer`) | Blocker | its `remote_failure_text`, then the list ends with the Fine line `Nothing else could be checked.` |
 | SSH | its own connection passed | Fine | `A connection of its own, as the SSH port-forward makes, signs in without a prompt too.` |
 | SSH | it failed | Blocker when the Workspace always uses the port-forward, else Warning | `own_connection_text`: `A connection of its own to <destination>, as the SSH port-forward makes, did not sign in: <ssh's last line, or "no answer in time">. Check that "ssh -o ControlMaster=no -o ControlPath=none <destination> true" works in a terminal without asking anything.` |
 | The machine | a bundle found, or none needed | Fine | `<OS> <arch>. This app has a daemon for it.` (none needed: `<OS> <arch>.`) |
@@ -1105,7 +1165,7 @@ Tests: pure (`crates/app/tests/check_vm.rs`, `tests/workspace_vm.rs`) and headle
 | The machine | free read: at least 1 GB / under that / `NoRoom` | Fine / Warning / Blocker | `<size> free there.` / `Only <size> free there; agents' worktrees need room.` / its sentence |
 | The machine | tar there / `NoTar` | Fine / Blocker (Warning when no copy is needed) | `tar is there.` / its sentence |
 | The machine | logind keeps processes | Fine | `This machine keeps a user's processes after logout, so the daemon keeps running.` |
-| The machine | it ends them, lingering on, the user manager answers | Fine | `This machine ends a user's processes at logout. Lingering is on, so SmithAgents starts the daemon outside the SSH session, and it keeps running.` |
+| The machine | it ends them, lingering on, the user manager answers | Fine | `This machine ends a user's processes at logout. Lingering is on, so SmithAgents starts the daemon outside the SSH session where "systemd-run --user" works there, and it keeps running.` (the start's own probe decides, decision 14: the line does not promise more) |
 | The machine | it ends them, lingering on, no user manager | Warning | `This machine ends a user's processes at logout, and your user's service manager does not answer over SSH there, so the daemon stops when the SSH session that started it closes. The next connect starts it again.` |
 | The machine | it ends them, no lingering | Warning | `This machine ends a user's processes at logout, so the daemon stops when the SSH session that started it closes. The next connect starts it again. To keep it running, run "loginctl enable-linger" on that machine once (it may ask for an administrator): SmithAgents then starts the daemon outside the SSH session. SmithAgents never changes that setting itself.` |
 | Tools | a tool found with a version | Fine | `<tool> <version>`; an agent program's ends ` · sign-in not checked` |
@@ -1137,9 +1197,12 @@ Tests: pure (`crates/app/tests/check_vm.rs`, `tests/workspace_vm.rs`) and headle
 
   #[test]
   fn what_stops_an_install_is_a_blocker_and_nothing_else_is() {
-      // tar false, no bundle, free 50 MB: the tar, bundle and NoRoom lines are Blockers with
-      // install_stops' sentences; git missing is a Warning; mise missing is Fine "mise: not found."
+      // tar false, no bundle, free 50 MB: the tar and bundle lines are Blockers with install_stops'
+      // sentences; the free line is the Warning "Only 50 MB free there; agents' worktrees need room."
+      // (no bundle: no size to need); with a 48 MB bundle and 120 MB free, the NoRoom line is a
+      // Blocker; git missing is a Warning; mise missing is Fine "mise: not found."
       // Found(this build) with tar false: the tar line is a Warning (no copy needed)
+      // Err(NoCheck): one SSH Blocker line, its sentence, then "Nothing else could be checked."
   }
 
   #[test]
@@ -1181,8 +1244,9 @@ Tests: pure (`crates/app/tests/check_vm.rs`, `tests/workspace_vm.rs`) and headle
 
   #[gpui_kit::test]
   fn one_operation_runs_at_a_time(cx: &mut TestAppContext) {
-      // a check whose answer is held: the form's button and the rows' items are disabled under
-      // "Wait for the steps under way to end."; they come back when it ends
+      // let release = scripted.hold_machine_checks(); a row's Check the machine: the form's button
+      // and the rows' items are disabled under "Wait for the steps under way to end."; release():
+      // the list shows and they come back
   }
   ```
 
@@ -1204,7 +1268,8 @@ Tests: pure (`tests/install_vm.rs`) and headless (`tests/app_root.rs`), with a s
 
 **Files:**
 - Create: `crates/app/src/install_vm.rs`, `crates/app/src/views/workspaces/steps.rs`, `crates/app/src/views/workspaces/daemon_log.rs`, `crates/app/src/views/workspaces/confirm.rs`
-- Modify: `crates/app/src/lib.rs` (modules), `crates/app/src/app_root.rs` (`run_steps`, `reopen`, `show_daemon_log`; Create for an SSH runtime runs Install), `crates/app/src/workspace_vm.rs` (`RowMenuVm`'s daemon items; `install_sign_in_note`), `crates/app/src/views/workspaces/{mod,remove}.rs` (the row menu; the Remove question asked through `confirm::ask`)
+- Modify: `crates/app/src/lib.rs` (modules), `crates/app/src/app_root.rs` (`run_steps`, `reopen`, `show_daemon_log`; Create for an SSH runtime runs Install; `PageEvent::Steps` and `PageEvent::ShowLog`), `crates/app/src/workspace_vm.rs` (`RowMenuVm`'s daemon items; `install_sign_in_note`), `crates/app/src/views/workspaces/{mod,remove}.rs` (the row menu; `WorkspacesPage::ask_steps`; the two events; the Remove question asked through `confirm::ask`, its ids `REMOVE_*` as built)
+- Modify, two plan 2 tests whose Create no longer opens an SSH Workspace (`crates/app/tests/app_root.rs`), limited to what they read after `Create`: `a_new_ssh_workspace_is_saved_then_opened` (at 4479-4498) now asserts the Workspace saved and listed with the same JSON, `last_opened` and the open id unchanged, and the page shown on the steps with `Connect over SSH` failed with `The ssh program was not found on this computer.` (its `no_remote` answers `SshMissing`); `the_form_refuses_under_each_field_and_sends_nothing` (at 4598-4599) takes the new id from the list, not from `open_id`
 - Test: `crates/app/tests/install_vm.rs`, `crates/app/tests/app_root.rs`, `crates/app/tests/workspace_vm.rs`
 
 **Interfaces:**
@@ -1254,12 +1319,48 @@ Tests: pure (`tests/install_vm.rs`) and headless (`tests/app_root.rs`), with a s
   pub const LOG_LABEL: &str = "Show daemon log";
 
   // views/workspaces/confirm.rs
+  /// The element ids of a question's parts.
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  pub struct QuestionIds { pub title: &'static str, pub text: &'static str,
+      pub cancel: &'static str, pub confirm: &'static str }
+  /// The Remove question's: REMOVE_TITLE_ID, REMOVE_DESCRIPTION_ID, REMOVE_CANCEL_ID, REMOVE_CONFIRM_ID, as built.
+  pub const REMOVE_QUESTION: QuestionIds;
+  /// The questions before an upgrade, a reinstall and a restart.
+  pub const DAEMON_QUESTION: QuestionIds = QuestionIds { title: "workspace-daemon-question-title",
+      text: "workspace-daemon-question-text", cancel: "workspace-daemon-question-cancel",
+      confirm: "workspace-daemon-question-confirm" };
   /// The start page's one question (decision 22): title, text, Cancel (focused, and what Enter
   /// does) and the confirm button, the only way to `go_ahead`; danger for Remove, primary else.
   pub(super) struct Question { pub title: String, pub text: String, pub confirm: &'static str,
       pub danger: bool, pub ids: QuestionIds }
   pub(super) fn ask(question: Question, go_ahead: impl Fn(&mut Window, &mut App) + 'static,
       window: &mut Window, cx: &mut App);
+
+  // views/workspaces/mod.rs
+  impl WorkspacesPage {
+      /// Asks confirm_texts(kind, name)'s question for Workspace `id` (none for Install), then says
+      /// PageEvent::Steps; Cancel says nothing. The root calls it for the banner's Upgrade… (Task 10).
+      pub fn ask_steps(&mut self, id: WorkspaceId, kind: InstallKind, window: &mut Window, cx: &mut Context<Self>);
+  }
+  // PageEvent gains
+  /// Run `kind`'s steps for `id`, its question (if any) answered.
+  Steps { id: WorkspaceId, kind: InstallKind },
+  /// A row's Show daemon log.
+  ShowLog(WorkspaceId),
+  // element ids (these, QuestionIds and the two questions' ids re-exported from views::workspaces,
+  // as its other ids are)
+  pub const STEPS_ID: &str = "workspace-steps";
+  pub const STEPS_TITLE_ID: &str = "workspace-steps-title";
+  /// Row `n` of the steps (from 0), its label and its state's text inside it.
+  pub fn step_row_id(n: usize) -> ElementId;                  // "workspace-step-<n>"
+  pub const TRY_AGAIN_ID: &str = "workspace-steps-try-again";
+  pub const STEPS_WARNINGS_ID: &str = "workspace-steps-warnings";
+  pub const STEPS_NOTE_ID: &str = "workspace-steps-note";
+  pub const LOG_ID: &str = "workspace-daemon-log";
+  pub const LOG_TITLE_ID: &str = "workspace-daemon-log-title";
+  pub const LOG_CAPTION_ID: &str = "workspace-daemon-log-caption";
+  pub const LOG_BACK_ID: &str = "workspace-daemon-log-back";
+  /// The row menu's items, by label: RESTART_LABEL, REINSTALL_LABEL, LOG_LABEL, CHECK_LABEL.
 
   // app_root.rs
   impl AppRoot {
@@ -1273,7 +1374,7 @@ Tests: pure (`tests/install_vm.rs`) and headless (`tests/app_root.rs`), with a s
       pub fn show_daemon_log(&mut self, id: &WorkspaceId, window: &mut Window, cx: &mut Context<Self>);
   }
   ```
-- `Create Workspace` for an SSH runtime saves the entry (as built), keeps the page shown, and runs `run_steps(id, Install)` there instead of opening the Workspace at once. The row menu of an SSH Workspace shows `Check the machine`, `Restart daemon…`, `Reinstall daemon…` and `Show daemon log` after a separator below `Edit…` and `Remove…` (the line `Open another Workspace first.` stays above those two only); all four stay enabled on the open Workspace, and are disabled under `ONE_OPERATION_TEXT` while an operation runs. `Show daemon log` shows `daemon_log_title`, `daemon_log_caption`, the lines in a monospaced, scrollable block, and `Back`; the lines are never logged and never saved. "Connect" is done when the open shell's model is `Connected` (its text `connect_step_text(model.data_path())`), and failed with the banner's text when its link reports `LinkFailure::Stopped`. "Try again" runs the steps again from the first. While the steps run, the page's way back and Escape still close the page; the steps go on and the page shows them again when it is shown.
+- `Create Workspace` for an SSH runtime saves the entry (as built), keeps the page shown, and runs `run_steps(id, Install)` there instead of opening the Workspace at once. The row menu of an SSH Workspace shows `Check the machine`, `Restart daemon…`, `Reinstall daemon…` and `Show daemon log` after a separator below `Edit…` and `Remove…` (the line `Open another Workspace first.` stays above those two only); all four stay enabled on the open Workspace, and are disabled under `ONE_OPERATION_TEXT` while an operation runs. `Show daemon log` shows `daemon_log_title`, `daemon_log_caption`, the lines in a monospaced, scrollable block, and `Back`; the lines are never logged and never saved. "Connect" is done when the open shell's model is `Connected` (its text `connect_step_text(model.data_path())`), and failed with the banner's text when its link reports `LinkFailure::Stopped`; while the link retries it stays running (its link's banner says why), as long as it takes. The page's one operation (decision 25) ends when `run_install` returns: "Connect" and "Add the repository" do not hold it, so the check, the steps and the log are offered again while the link connects. "Try again" runs the steps again from the first. While the steps run, the page's way back and Escape still close the page; the steps go on and the page shows them again when it is shown.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -1350,6 +1451,12 @@ Tests: pure (`tests/install_vm.rs`) and headless (`tests/app_root.rs`), with a s
   }
 
   #[gpui_kit::test]
+  fn the_operation_ends_when_the_steps_do(cx: &mut TestAppContext) {
+      // an install whose steps end, the shell's link still connecting: Connect is running, and the
+      // rows' Check the machine and Show daemon log are enabled again
+  }
+
+  #[gpui_kit::test]
   fn the_remove_question_is_the_pages_one_question(cx: &mut TestAppContext) {
       // Remove…: the question as before (its ids, Cancel focused, Enter cancels, Remove removes)
   }
@@ -1373,10 +1480,11 @@ Tests: pure (`tests/view_models.rs`) and headless (`tests/app_root.rs`).
 
 **Files:**
 - Modify: `crates/app/src/link.rs` (`LinkErrorKind::PortInUse`, `LinkErrorKind::NotAnswering`; `stopped_kind` and `RemoteSource::sentence`), `crates/app/src/view_models.rs` (`BannerVm::action`, `BannerAction`, in `connection_banner` only), `crates/app/src/views/banner.rs` (the button), `crates/app/src/shell_state.rs` (`ShellEvent::BannerAction`), `crates/app/src/app_root.rs` (handles it; the open Workspace's Edit while its link stopped)
+- Modify, each edit limited to what is said: `crates/app/src/shell.rs` (its exhaustive match on `ShellEvent`, `shell.rs:591-624`, gains `ShellEvent::BannerAction(_) => {}`: the root acts on it; nothing else there changes), `crates/app/src/workspace_vm.rs` (`cannot_listen_on`, `workspace_vm.rs:713`, becomes `pub(crate)`, so `stopped_kind` reads the daemon's line with the one function that `remote_failure_text` reads it with), `crates/app/tests/link.rs` (in `final_failures_stop_the_link_and_transient_ones_retry`, the awaited "is not answering" failure's `kind` becomes `LinkErrorKind::NotAnswering`; no other expectation changes)
 - Test: `crates/app/tests/view_models.rs`, `crates/app/tests/app_root.rs`
 
 **Interfaces:**
-- Consumes: Task 9's `run_steps`, `reopen`; plan 2's `LinkFailure::Stopped`, `RemoteError::{PortInUse, DidNotStart, NotAnswering}`.
+- Consumes: Task 9's `run_steps`, `reopen`, `WorkspacesPage::ask_steps`, `DAEMON_QUESTION`; plan 2's `LinkFailure::Stopped`, `RemoteError::{PortInUse, DidNotStart, NotAnswering}`, `cannot_listen_on`.
 - Produces:
   ```rust
   // link.rs: LinkErrorKind gains PortInUse (a stop on RemoteError::PortInUse, or DidNotStart with
@@ -1388,12 +1496,13 @@ Tests: pure (`tests/view_models.rs`) and headless (`tests/app_root.rs`).
   pub struct BannerVm { pub text: String, pub severity: BannerSeverity, pub action: Option<BannerAction> }
   ShellEvent::BannerAction(BannerAction)
   ```
-- `connection_banner`: `Stopped` of kind `NotInstalled` offers Install, `Older` Upgrade, `PortInUse` Edit; `Other` of kind `NotAnswering` offers Workspaces; `Newer` and everything else, none. The banner draws the action as a button after its text; a click asks the state to emit the event. `AppRoot`: Install runs `run_steps(open, Install)`; Upgrade shows the page on the Upgrade question; Edit shows the page with the open Workspace's Edit form, which `edit_workspace` accepts while that Workspace's link has stopped (decision 5), and saving it reopens the Workspace; Workspaces shows the page.
+- `connection_banner`: `Stopped` of kind `NotInstalled` offers Install, `Older` Upgrade, `PortInUse` Edit; `Other` of kind `NotAnswering` offers Workspaces; `Newer` and everything else, none. The banner draws the action as a button after its text; a click asks the state to emit the event. `AppRoot`: Install runs `run_steps(open, Install)`; Upgrade shows the page and calls `page.ask_steps(open, InstallKind::Upgrade, ..)` (its question's ids `DAEMON_QUESTION`); Edit shows the page with the open Workspace's Edit form, which `edit_workspace` accepts while that Workspace's link has stopped (decision 5), and saving it reopens the Workspace; Workspaces shows the page.
 
 - [ ] **Step 1: Write the failing tests**
 
   ```rust
-  // crates/app/tests/view_models.rs
+  // crates/app/tests/view_models.rs (`banner(failure)` is a helper of this test file, written over
+  // `connection_banner("build box", &Connection::Reconnecting, Some(failure)).unwrap()`)
   #[test]
   fn the_banner_offers_what_the_owner_can_do() {
       let stopped = |kind| LinkFailure::Stopped { message: "x".into(), kind };
@@ -1445,11 +1554,11 @@ Tests: pure (`tests/view_models.rs`) and headless (`tests/app_root.rs`).
 Tests: pure (`tests/workspace_vm.rs`) and headless (`tests/app_root.rs`).
 
 **Files:**
-- Modify: `crates/app/src/views/workspaces/form.rs` (the field), `crates/app/src/views/workspaces/mod.rs` (`PageEvent::Create` gains `first`), `crates/app/src/workspace_vm.rs` (`validate_first_repository`), `crates/app/src/app_root.rs` (`create_workspace` gains `first`; kept until connected, then added), `crates/app/src/install_vm.rs` (the step's result)
+- Modify: `crates/app/src/views/workspaces/form.rs` (the field), `crates/app/src/views/workspaces/mod.rs` (`PageEvent::Create` gains `first`), `crates/app/src/workspace_vm.rs` (`validate_first_repository`), `crates/app/src/app_root.rs` (`create_workspace` gains `first`; kept until connected, then added), `crates/app/src/install_vm.rs` (the step's result), the test calls of `create_workspace` (`crates/app/tests/app_root.rs:4291`, `:4703`, `:5005`, limited to passing `None`)
 - Test: `crates/app/tests/workspace_vm.rs`, `crates/app/tests/app_root.rs`
 
 **Interfaces:**
-- Consumes: folder mode's `ADD_CHOICES`, `validate_repo_path_input_in`, `repo_error_text`, `CLONE_UNSUPPORTED_TEXT`, `ABSOLUTE_PATH_TEXT`; plan 2's `ShellState::repo_path_home`, `DaemonLink::add_repo`, `ShellState::request_settings_focus`; Task 9's steps.
+- Consumes: folder mode's `ADD_CHOICES`, `validate_repo_path_input_in`, `repo_error_text`, `CLONE_UNSUPPORTED_TEXT`, `ABSOLUTE_PATH_TEXT`; `ShellState::agent_commands()` and `AgentCommands::add_repo` (`link.rs:735`; the app's `DaemonLink` is one, a test's recording fake another, as Settings adds a repository at `views/settings/repositories.rs:346-349`); plan 2's `ShellState::repo_path_home`, `ShellState::request_settings_focus`; Task 9's steps.
 - Produces:
   ```rust
   // workspace_vm.rs
@@ -1468,8 +1577,8 @@ Tests: pure (`tests/workspace_vm.rs`) and headless (`tests/app_root.rs`).
   // app_root.rs
   impl AppRoot {
       /// As built, with the first repository: kept until the new Workspace's shell is connected,
-      /// then added through its link with the path expanded by
-      /// `validate_repo_path_input_in(path, state.repo_path_home())`.
+      /// then added through the shell's `AgentCommands` (`state.agent_commands()`: the link in the
+      /// app) with the path expanded by `validate_repo_path_input_in(path, state.repo_path_home().as_deref())`.
       pub fn create_workspace(&mut self, name: String, runtime: Runtime, first: Option<FirstRepository>,
                               window: &mut Window, cx: &mut Context<Self>) -> Result<WorkspaceId, String>;
   }
@@ -1489,7 +1598,10 @@ Tests: pure (`tests/workspace_vm.rs`) and headless (`tests/app_root.rs`).
                  Ok(Some(FirstRepository { choice: AddSourceControl::NewGit, path: "~/src/app".into() })));
   }
 
-  // crates/app/tests/app_root.rs (headless; offline shells whose fake agent commands record add_repo)
+  // crates/app/tests/app_root.rs (headless; shells built with `commands: Some(<a fake AgentCommands
+  // that records add_repo and answers as told>)` and a model that is not connected yet (the offline
+  // shells of tests/common/root.rs are Connected as they are built); the test applies the actions,
+  // DaemonHostLoaded and ConnectionChanged(Connected), itself)
   #[gpui_kit::test]
   fn the_first_repository_is_added_once_connected(cx: &mut TestAppContext) {
       // local Workspace, "An existing git repository", "/path/to/repo": after Create, the new
@@ -1500,7 +1612,8 @@ Tests: pure (`tests/workspace_vm.rs`) and headless (`tests/app_root.rs`).
   fn a_refused_first_repository_leaves_the_workspace_and_says_why(cx: &mut TestAppContext) {
       // the fake answers repo_overlaps: the Workspace is still listed and open, the Settings pane
       // is shown on Source repositories, the status reads
-      // "That folder overlaps another repository of this Workspace." as an Error
+      // "That folder overlaps another repository of this Workspace, or SmithAgents' own folder."
+      // as an Error (repo_error_text's text for repo_overlaps, view_models.rs:850-851)
   }
 
   #[gpui_kit::test]
@@ -1527,6 +1640,7 @@ Tests: none of their own; the gate compiles the acceptance tool (a Cargo workspa
 **Files:**
 - Modify: `docs/workspaces.md` ("A Workspace on another machine" and its parts, "A new Workspace", "What a new Workspace starts without", "Switching and quitting", "Not built / known gaps")
 - Create: `tools/remote-acceptance/Cargo.toml` (package `remote-acceptance`, workspace fields, `[lints] workspace = true`; dependencies `smithagents-client` and `smithagents-core` by path, the workspace's `tokio`), `tools/remote-acceptance/src/main.rs`, `tools/remote-acceptance/run.sh`, `tools/remote-acceptance/image/Dockerfile`, `tools/remote-acceptance/README.md`
+- Modify: `Cargo.lock` (limited to the new package's entry; no other line changes)
 
 **The guide** (`docs/workspaces.md`, in its voice, nothing personal: `dev@build.example`, `/path/to/...`). Check each sentence against the code before writing it:
 - **Before the first connect** becomes **What that machine needs**: an SSH server you reach without a prompt (`ssh dev@build.example` works in a terminal; a key with a passphrase is in the agent), also on a connection of its own (item 3 as built, now with "Check the machine" testing it); a POSIX `sh` (not Windows) and the login shells the design lists; `tar`; free space; an agent program (Claude Code, agy or Codex) and `git` on the login shell's `PATH`, installed and signed in there by you (`ssh dev@build.example`, then `claude`, `agy` or `codex`); the logout item rewritten: where logind ends a user's processes at logout, `loginctl enable-linger` once (it may ask for an administrator) makes SmithAgents start the daemon outside the SSH session, so it keeps running; without lingering it ends with the SSH session that started it, and the next connect starts it again. Your own forwards: item 5 as built.
@@ -1539,8 +1653,8 @@ Tests: none of their own; the gate compiles the acceptance tool (a Cargo workspa
 - **Not built / known gaps**: no Windows; the logout limit without lingering; no automatic way back after an upgrade; whether a program is signed in is not checked; an agent program is installed by hand there until the agent-programs part; the remove and Restart items' questions.
 
 **The acceptance run** (`tools/remote-acceptance/`), the coordinator's scratch run made a tool of the repository:
-- `main.rs` drives the client's real code: `SshRemote` with the `ssh` program it is given, `check_machine`, `run_install` with `BundleRoots { own: None, daemons_dir }`, the `Connector` (two connects, health through the relay), `stop`, `log`, and prints one line per step (what it answered; a token or a fingerprint never: the types hide them, and the tool prints no `DaemonInfo` field but the pid). Its arguments: `--ssh <program> --destination <dest> --home <home> --https <port|none> --daemons <dir> <steps…>`, steps `check-machine`, `install`, `upgrade`, `reinstall`, `connect`, `restart`, `log`, `stop`. It has no default `ssh` program: without `--ssh` it refuses to run, so it can never use the owner's own SSH configuration by accident.
-- `run.sh` (POSIX `sh`; it needs Docker and installs nothing): makes `target/remote-acceptance/` (git-ignored with `target/`); makes a scratch key pair there (`ssh-keygen -t ed25519 -N ""`); builds the image `smithagents-acceptance` from `image/Dockerfile` and starts the container `smithagents-acceptance` with its SSH port and its HTTPS port published on `127.0.0.1` only; puts the public key in the container's `dev` user's `authorized_keys`; writes a `known_hosts` of its own from the container's host key and an SSH configuration of its own (`Host build.example.local`, `HostName 127.0.0.1`, the published port, `User dev`, `IdentityFile` the scratch key, `IdentitiesOnly yes`, `IdentityAgent none`, `UserKnownHostsFile` its own, `GlobalKnownHostsFile /dev/null`, `StrictHostKeyChecking yes`, `ControlMaster no`), and an `ssh` wrapper that runs `ssh -F <that file> "$@"`, so no file of yours is read; builds the daemon for Linux inside the container from the worktree mounted read-only (`cargo build -p smithagents-server --bin smithagentsd` and `cargo plugins pack`) and copies it into `target/remote-acceptance/daemons/linux-<the container's arch>/`; then runs `cargo run -p remote-acceptance --` with that wrapper and the steps, for each login shell and `/bin/sh` asked (`--login-shell`, `--sh`, set in the container with `usermod -s` and a link of `/bin/sh`, as the scratch run did); removes the container at the end unless `--keep`. It holds no key, no home path and no host name of anyone's.
+- `main.rs` drives the client's real code: `SshRemote` with the `ssh` program it is given, `check_machine`, `run_install` with `BundleRoots { own: None, daemons_dir }`, the `Connector` (two connects, health through the relay), `stop`, `log`, and prints one line per step (what it answered, in lines of its own as `machine_text` writes them: the kind of machine and each tool's version, never a tool's path, never a `Debug` of a whole report; a token or a fingerprint never: the types hide them, and the tool prints no `DaemonInfo` field but the pid). Its arguments: `--ssh <program> --destination <dest> --home <home> --https <port|none> --daemons <dir> <steps…>`; `--https <port>` makes the daemon listen on `0.0.0.0:<port>` there (`HttpsListen { ip: 0.0.0.0, port }`), so the container's published port reaches it; steps `check-machine`, `install`, `upgrade`, `reinstall`, `connect`, `restart`, `log`, `stop`. It has no default `ssh` program: without `--ssh` it refuses to run, so it can never use the owner's own SSH configuration by accident.
+- `run.sh` (POSIX `sh`; it needs Docker and installs nothing): makes `target/remote-acceptance/` (git-ignored with `target/`); makes a scratch key pair there (`ssh-keygen -t ed25519 -N ""`); builds the image `smithagents-acceptance` from `image/Dockerfile` and starts the container `smithagents-acceptance` with its SSH port and its HTTPS port published on `127.0.0.1` only; puts the public key in the container's `dev` user's `authorized_keys`; writes a `known_hosts` of its own from the container's host key and an SSH configuration of its own (`Host build.example.local`, `HostName 127.0.0.1`, the published port, `User dev`, `IdentityFile` the scratch key, `IdentitiesOnly yes`, `IdentityAgent none`, `UserKnownHostsFile` its own, `GlobalKnownHostsFile /dev/null`, `StrictHostKeyChecking yes`, `ControlMaster no`), and an `ssh` wrapper that runs `ssh -F <that file> "$@"`, so no file of yours is read; builds the daemon for Linux inside the container from the worktree mounted read-only (`cargo build -p smithagents-server --bin smithagentsd` and `cargo plugins pack`, with `CARGO_TARGET_DIR` in a folder of the container's own, so nothing is written into the mount) and copies it into `target/remote-acceptance/daemons/linux-<the container's arch>/`; then runs `cargo run -p remote-acceptance --` with that wrapper and the steps, for each login shell and `/bin/sh` asked (`--login-shell`, `--sh`, set in the container with `usermod -s` and a link of `/bin/sh`, as the scratch run did); removes the container at the end unless `--keep`. It holds no key, no home path and no host name of anyone's.
 - `image/Dockerfile`: a Debian system with an SSH server that takes keys only, the usual tools, the login shells the design lists, busybox, and a Rust toolchain to build the daemon, its one user `dev`; with a comment saying what it is for:
 
   ```dockerfile
