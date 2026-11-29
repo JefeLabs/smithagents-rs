@@ -141,11 +141,14 @@ enum Moment {
     Edited,
 }
 
+/// What a unit test does at a [`Moment`].
+#[cfg(test)]
+type Hook = Box<dyn FnMut(Moment)>;
+
 #[cfg(test)]
 thread_local! {
-    /// What a unit test does at each [`Moment`] on its own thread.
-    static AT: std::cell::RefCell<Option<Box<dyn FnMut(Moment)>>> =
-        const { std::cell::RefCell::new(None) };
+    /// The unit test's hook, on its own thread.
+    static AT: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Runs the unit test's hook at `moment`; outside unit tests, nothing.
