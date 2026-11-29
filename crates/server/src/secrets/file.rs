@@ -20,7 +20,7 @@ use smithagents_plugin_protocol::PluginId;
 use toml_edit::{DocumentMut, InlineTable, Item, Key, KeyMut, RawString, Table, TableLike, Value};
 
 use super::pointer::{is_reference, is_variable_name, Pointer};
-use crate::paths::write_private_file;
+use crate::paths::replace_private_file;
 
 /// The first line of a file the daemon makes.
 pub(crate) const HEADER: &str =
@@ -78,22 +78,29 @@ impl SecretsFile {
     /// first read and when nothing changed.
     ///
     /// An edit in place within the clock's resolution that keeps the size is
-    /// not seen; a file replaced by rename is, by its inode.
+    /// not seen; a file replaced by rename is, by its inode. A save in place
+    /// read half-written can parse as a shorter file, so the stamp is looked
+    /// at again after the read, and the file read again when it moved: twice
+    /// at most, then what was read last is used (with its own stamp, so the
+    /// next look reads it again if it moved since).
     pub(crate) fn refresh(&mut self) -> bool {
         let opened = Opened::open(&self.path);
-        let stamp = opened.stamp();
+        let mut stamp = opened.stamp();
         if self.stamp == Some(stamp) {
             return false;
         }
         let first = self.stamp.is_none();
-        self.current = match opened
-            .text()
-            .and_then(|text| text.as_deref().map(parse).transpose())
-        {
-            Ok(None) => FileRead::Missing,
-            Ok(Some(entries)) => FileRead::Read(entries),
-            Err(reason) => FileRead::Unusable(unusable(&reason)),
-        };
+        let mut current = read(opened);
+        for _ in 0..2 {
+            at(Moment::Read);
+            let again = Opened::open(&self.path);
+            if again.stamp() == stamp {
+                break;
+            }
+            stamp = again.stamp();
+            current = read(again);
+        }
+        self.current = current;
         self.stamp = Some(stamp);
         !first
     }
@@ -110,6 +117,49 @@ impl SecretsFile {
         };
         FileStatus { state, message }
     }
+}
+
+/// What one read of the file found.
+fn read(opened: Opened) -> FileRead {
+    match opened
+        .text()
+        .and_then(|text| text.as_deref().map(parse).transpose())
+    {
+        Ok(None) => FileRead::Missing,
+        Ok(Some(entries)) => FileRead::Read(entries),
+        Err(reason) => FileRead::Unusable(unusable(&reason)),
+    }
+}
+
+/// The moments a unit test can act at: between a read of the file and the
+/// second look at its stamp that follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Moment {
+    /// [`SecretsFile::refresh`] has read the file.
+    Read,
+    /// [`write_entry`] has read the file and made the text it would write.
+    Edited,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What a unit test does at each [`Moment`] on its own thread.
+    static AT: std::cell::RefCell<Option<Box<dyn FnMut(Moment)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs the unit test's hook at `moment`; outside unit tests, nothing.
+fn at(moment: Moment) {
+    #[cfg(test)]
+    {
+        let hook = AT.with(|hook| hook.borrow_mut().take());
+        if let Some(mut hook) = hook {
+            hook(moment);
+            AT.with(|slot| *slot.borrow_mut() = Some(hook));
+        }
+    }
+    #[cfg(not(test))]
+    let _ = moment;
 }
 
 /// What tells a changed file from the one last read.
@@ -430,32 +480,72 @@ pub(crate) enum WriteError {
 /// - A file that did not exist, or was empty, starts with [`HEADER`] and a
 ///   blank line.
 ///
-/// Callers serialize writes: the temporary file beside the target has a
-/// fixed name, so two writes at once could lose an edit or show a partial
-/// file. The service holds one lock around every write.
+/// The written text must read as exactly the entries that were read, with
+/// the edit applied, or nothing is written. The owner may save the file
+/// while it is edited: when its stamp moved between the read and the write,
+/// it is read and the edit applied once more; when it moved again, nothing is
+/// written (`ResourceBusy`). The temporary file is one no one else's can be
+/// (see [`replace_private_file`]); an existing `secrets.toml.tmp` is left
+/// alone.
+///
+/// Callers serialize writes: two edits at once would each apply to the same
+/// read, and one of them would be lost. The service holds one lock around
+/// every write.
 pub(crate) fn write_entry(path: &Path, edit: Edit<'_>) -> Result<bool, WriteError> {
     let refused = |reason: String| WriteError::Unusable(unusable(&reason));
-    let text = Opened::open(path).text().map_err(refused)?;
-    let (mut doc, crlf) = match text.filter(|text| !text.is_empty()) {
-        Some(text) => (document(&text).map_err(refused)?.0, uses_crlf(&text)),
-        None if matches!(edit, Edit::Remove { .. }) => return Ok(false),
-        // A missing or empty file starts with the comment line.
-        None => {
-            let mut doc = DocumentMut::new();
-            doc.set_trailing(format!("{HEADER}\n\n"));
-            (doc, false)
+    for _ in 0..2 {
+        let opened = Opened::open(path);
+        let stamp = opened.stamp();
+        let text = opened.text().map_err(refused)?;
+        let (doc, entries, crlf) = match text.filter(|text| !text.is_empty()) {
+            Some(text) => {
+                let (doc, entries) = document(&text).map_err(refused)?;
+                (doc, entries, uses_crlf(&text))
+            }
+            None if matches!(edit, Edit::Remove { .. }) => return Ok(false),
+            // A missing or empty file starts with the comment line.
+            None => {
+                let mut doc = DocumentMut::new();
+                doc.set_trailing(format!("{HEADER}\n\n"));
+                (doc, Entries::new(), false)
+            }
+        };
+        if let Some(written) = apply(path, stamp, doc, entries, crlf, edit)? {
+            return Ok(written);
         }
-    };
+    }
+    Err(WriteError::Io(io::Error::new(
+        io::ErrorKind::ResourceBusy,
+        "secrets.toml changed twice while it was edited",
+    )))
+}
+
+/// Applies `edit` to `doc`, read from `path` with the stamp `stamp`, whose
+/// entries are `entries`, and replaces the file with the result while its
+/// stamp is still `stamp`. `Some(false)`: there was nothing to change;
+/// `None`: the file changed since it was read, and nothing was written.
+fn apply(
+    path: &Path,
+    stamp: Stamp,
+    mut doc: DocumentMut,
+    mut expected: Entries,
+    crlf: bool,
+    edit: Edit<'_>,
+) -> Result<Option<bool>, WriteError> {
     match edit {
         Edit::Set {
             table,
             key,
             pointer,
-        } => set(&mut doc, table, key, pointer),
+        } => {
+            set(&mut doc, table, key, pointer);
+            expected.insert((table.to_owned(), key.to_owned()), pointer.clone());
+        }
         Edit::Remove { table, key } => {
-            if !remove(&mut doc, table, key) {
-                return Ok(false);
+            if expected.remove(&(table.to_owned(), key.to_owned())).is_none() {
+                return Ok(Some(false));
             }
+            remove(&mut doc, table, key);
         }
     }
     let mut text = doc.to_string();
@@ -471,15 +561,25 @@ pub(crate) fn write_entry(path: &Path, edit: Edit<'_>) -> Result<bool, WriteErro
             "the edit would make secrets.toml larger than 1 MiB",
         )));
     }
-    if parse(&text).is_err() {
+    // Nor one that is not the file as read with this one edit made. No file
+    // known reaches this (the entries come from the very document edited,
+    // and each edit changes its one entry); it is kept as a guard, so that an
+    // edit that did nothing (`set` and `replace_lines` stop where they cannot
+    // find their place) or changed another entry is refused, not answered as
+    // done.
+    if parse(&text).ok() != Some(expected) {
         return Err(WriteError::Io(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "the edit would leave secrets.toml unusable",
+            "the edit would not leave secrets.toml as asked",
         )));
     }
+    at(Moment::Edited);
+    if Opened::open(path).stamp() != stamp {
+        return Ok(None);
+    }
     let target = link_target(path).map_err(WriteError::Io)?;
-    write_private_file(&target, text.as_bytes()).map_err(WriteError::Io)?;
-    Ok(true)
+    replace_private_file(&target, text.as_bytes()).map_err(WriteError::Io)?;
+    Ok(Some(true))
 }
 
 /// Whether every line of `text` ends with CRLF.
@@ -1593,14 +1693,18 @@ mod tests {
             pointer: &Pointer::Env("B".into()),
         };
 
-        // A temporary file a crash left, of any mode, is not reused.
+        // A file of the owner's named as a temporary file is the owner's:
+        // the edit's own temporary file has another name, and none is left.
         write_private(&path, text);
         let tmp = home.join("secrets.toml.tmp");
-        fs::write(&tmp, "left by a crash").unwrap();
-        chmod(&tmp, 0o666);
+        fs::write(&tmp, "the owner's own").unwrap();
+        chmod(&tmp, 0o644);
         assert!(write_entry(&path, set).unwrap());
-        assert_eq!(names(&home), ["secrets.toml"]);
+        assert_eq!(names(&home), ["secrets.toml", "secrets.toml.tmp"]);
+        assert_eq!(fs::read_to_string(&tmp).unwrap(), "the owner's own");
+        assert_eq!(mode(&tmp), 0o644);
         assert_eq!(mode(&path), 0o600);
+        fs::remove_file(&tmp).unwrap();
 
         // A directory that cannot be written to (root writes anyway).
         if rustix::process::geteuid().is_root() {
@@ -1613,6 +1717,194 @@ mod tests {
         assert!(matches!(result, Err(WriteError::Io(_))), "{result:?}");
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
         assert_eq!(names(&home), ["secrets.toml"]);
+    }
+
+    /// Removes this thread's hook when dropped, also when an assertion fails
+    /// first.
+    struct Unhook;
+
+    impl Drop for Unhook {
+        fn drop(&mut self) {
+            AT.with(|slot| slot.borrow_mut().take());
+        }
+    }
+
+    /// Runs `hook` at each [`Moment`] on this test's thread until the guard
+    /// is dropped.
+    fn hook(hook: impl FnMut(Moment) + 'static) -> Unhook {
+        AT.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        Unhook
+    }
+
+    /// Replaces the file at `path` with `text` (mode 0600), as an editor that
+    /// saves to a new file and renames it does.
+    #[cfg(unix)]
+    fn save_by_rename(path: &Path, text: &str) {
+        let new = path.with_extension("new");
+        write_private(&new, text);
+        fs::rename(&new, path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_changes_while_it_is_read_is_read_again() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets.toml");
+        // What a save in place shows when it is read half-written: the
+        // first table, and the second not yet.
+        write_private(&path, "[gh]\ntoken = { env = \"A\" }\n");
+        let whole = "[gh]\ntoken = { env = \"A\" }\n[jira]\ntoken = { env = \"J\" }\n";
+        let looks = Rc::new(Cell::new(0));
+        let _hook = hook({
+            let (looks, path) = (looks.clone(), path.clone());
+            move |moment| {
+                assert_eq!(moment, Moment::Read);
+                looks.set(looks.get() + 1);
+                if looks.get() == 1 {
+                    fs::write(&path, whole).unwrap();
+                }
+            }
+        });
+        let mut file = SecretsFile::new(path.clone());
+        file.refresh();
+        assert_eq!(
+            entries(&file).get(&k("jira", "token")),
+            Some(&Pointer::Env("J".into())),
+            "the rest of the save is read"
+        );
+        assert_eq!(looks.get(), 2, "read twice, the second time unchanged");
+        assert!(!file.refresh(), "and the stamp kept is the second read's");
+        drop(_hook);
+
+        // A file that moves at every look is read three times at most, and
+        // the last read is used.
+        fs::write(&path, "[gh]\ntoken = { env = \"V\" }\n").unwrap();
+        let looks = Rc::new(Cell::new(0));
+        let _hook = hook({
+            let (looks, path) = (looks.clone(), path.clone());
+            move |_| {
+                looks.set(looks.get() + 1);
+                let name = format!("V{}", "x".repeat(looks.get()));
+                fs::write(&path, format!("[gh]\ntoken = {{ env = \"{name}\" }}\n")).unwrap();
+            }
+        });
+        assert!(file.refresh());
+        assert_eq!(looks.get(), 2);
+        assert_eq!(
+            entries(&file)[&k("gh", "token")],
+            Pointer::Env("Vxx".into())
+        );
+        drop(_hook);
+        assert!(!file.refresh());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_owner_s_save_during_an_edit_is_read_again_and_kept() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets.toml");
+        write_private(&path, "[gh]\ntoken = { env = \"A\" }\n");
+        let owner = "[gh]\ntoken = { env = \"A\" }\nowner = { env = \"OWNER\" }\n";
+        let b = Pointer::Env("B".into());
+        let set = Edit::Set {
+            table: "gh",
+            key: "other",
+            pointer: &b,
+        };
+
+        // Saved between the edit's read and its write: read once more, and
+        // the owner's entry is kept beside the edit's.
+        let looks = Rc::new(Cell::new(0));
+        let _hook = hook({
+            let (looks, path) = (looks.clone(), path.clone());
+            move |moment| {
+                assert_eq!(moment, Moment::Edited);
+                looks.set(looks.get() + 1);
+                if looks.get() == 1 {
+                    save_by_rename(&path, owner);
+                }
+            }
+        });
+        assert!(write_entry(&path, set).unwrap());
+        assert_eq!(looks.get(), 2);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{owner}other = {{ env = \"B\" }}\n")
+        );
+        assert_eq!(names(dir.path()), ["secrets.toml"]);
+        drop(_hook);
+
+        // Saved again before the second write: nothing is written, and the
+        // owner's last save is the file.
+        let saves = Rc::new(Cell::new(0));
+        let _hook = hook({
+            let (saves, path) = (saves.clone(), path.clone());
+            move |_| {
+                saves.set(saves.get() + 1);
+                let text = format!("[gh]\ntoken = {{ env = \"SAVE{}\" }}\n", saves.get());
+                save_by_rename(&path, &text);
+            }
+        });
+        match write_entry(&path, set) {
+            Err(WriteError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::ResourceBusy),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(saves.get(), 2);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[gh]\ntoken = { env = \"SAVE2\" }\n"
+        );
+        assert_eq!(names(dir.path()), ["secrets.toml"]);
+    }
+
+    // No file reaches these (see `apply`): the document and the entries are
+    // given here as no read would give them.
+    #[cfg(unix)]
+    #[test]
+    fn an_edit_whose_result_is_not_the_entries_asked_for_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets.toml");
+        let text = "[gh]\ntoken = { env = \"A\" }\n";
+        write_private(&path, text);
+        let stamp = Opened::open(&path).stamp();
+        let b = Pointer::Env("B".into());
+        let refused = |doc: &str, entries: Entries, edit: Edit<'_>| {
+            let doc: DocumentMut = doc.parse().unwrap();
+            match apply(&path, stamp, doc, entries, false, edit) {
+                Err(WriteError::Io(e)) => assert_eq!(e.kind(), io::ErrorKind::InvalidInput),
+                other => panic!("{other:?}"),
+            }
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+            assert_eq!(names(dir.path()), ["secrets.toml"]);
+        };
+        let set = |table, key| Edit::Set {
+            table,
+            key,
+            pointer: &b,
+        };
+
+        // The result would hold an entry that was not read: another entry
+        // than the one asked for changed.
+        refused(text, Entries::new(), set("gh", "other"));
+        // The edit cannot find its place (a table written as a value), and
+        // does nothing.
+        refused("gh = 1\n", Entries::new(), set("gh", "token"));
+        // A removal the document cannot make: the entry is not in it.
+        let read = Entries::from([(k("gh", "token"), Pointer::Env("A".into()))]);
+        refused(
+            "[gh]\nother = { env = \"O\" }\n",
+            read,
+            Edit::Remove {
+                table: "gh",
+                key: "token",
+            },
+        );
     }
 
     #[cfg(unix)]

@@ -127,9 +127,9 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> io::Result<()> {
 ///
 /// Callers serialize their writes to one `path`: the temporary file's name is
 /// fixed, so a second writer would remove the first one's temporary file,
-/// and an edit could be lost or a partial file shown. The lockfile has one
-/// writer, the daemon holding the instance lock; the secrets service holds
-/// one lock around every write of `secrets.toml`.
+/// and an edit could be lost or a partial file shown. This is the lockfile's
+/// writer, and the lockfile has one writer, the daemon holding the instance
+/// lock. A file of the owner's is written with [`replace_private_file`].
 pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut name = path
         .file_name()
@@ -142,14 +142,62 @@ pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
+    let file = new_private_file(&tmp)?;
+    rename_over(file, &tmp, path, bytes)
+}
+
+/// Replaces the file at `path` with `bytes` atomically, as
+/// [`write_private_file`] does, through a temporary file beside it whose
+/// name the owner's own files cannot have: `.<name>.<pid>-<n>.smithagents-tmp`,
+/// `n` counting this process's writes. It is created new: a file of that
+/// name already there is never opened, replaced or removed, and the next
+/// name is tried. A write that fails removes its own temporary file and
+/// leaves `path` as it was. `path` itself is replaced: a link there is not
+/// followed.
+pub(crate) fn replace_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    /// The next temporary file's number in this process.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    /// How many names are tried before the write gives up.
+    const TRIES: usize = 16;
+
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("the path names no file"))?
+        .to_string_lossy()
+        .into_owned();
+    let mut last = io::Error::other("no temporary file could be made");
+    for _ in 0..TRIES {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(
+            ".{name}.{}-{n}.smithagents-tmp",
+            std::process::id()
+        ));
+        match new_private_file(&tmp) {
+            Ok(file) => return rename_over(file, &tmp, path, bytes),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last = e,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last)
+}
+
+/// Creates `path`, which must not exist, owner-only (0600) whatever the
+/// umask, for writing.
+fn new_private_file(path: &Path) -> io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    let file = opts.open(&tmp)?;
-    let written = fill(file, bytes).and_then(|()| std::fs::rename(&tmp, path));
+    opts.open(path)
+}
+
+/// Writes `bytes` to `file`, the new file at `tmp`, and renames it over
+/// `path`; removes `tmp` when either fails.
+fn rename_over(file: std::fs::File, tmp: &Path, path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let written = fill(file, bytes).and_then(|()| std::fs::rename(tmp, path));
     if written.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp);
     }
     written
 }

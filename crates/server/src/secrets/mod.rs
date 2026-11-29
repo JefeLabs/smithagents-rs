@@ -115,9 +115,9 @@ struct Inner {
     bus: EventBus,
     /// Taken for a whole check: one check at a time.
     checking: tokio::sync::Mutex<()>,
-    /// Taken for every write of the file: the file module's temporary file
-    /// has one name, so two writes at once could lose an edit. Held by the
-    /// write itself, on its blocking thread, until it ends.
+    /// Taken for every write of the file: two edits at once would each apply
+    /// to the same read, and one would be lost. Held by the write itself, on
+    /// its blocking thread, until it ends.
     writing: Arc<tokio::sync::Mutex<()>>,
 }
 
