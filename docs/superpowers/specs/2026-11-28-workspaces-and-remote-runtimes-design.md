@@ -879,7 +879,8 @@ Worth a test, because easy to miss:
 
 ## Compatibility
 
-- **`PROTOCOL` does not change** (4 on `main`). The lockfile's `tls` and
+- **`PROTOCOL` does not change** (it is `main`'s: 4 when this was written,
+  5 when the remote daemon merged). The lockfile's `tls` and
   health's `host` are fields an older peer ignores or defaults. No route
   changes.
 - **No database migration.** A Workspace's name and how to reach it are the
