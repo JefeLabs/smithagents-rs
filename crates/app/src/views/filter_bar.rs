@@ -47,7 +47,7 @@ use smithagents_core::plugin::{FieldInfo, ValuesPage};
 use crate::filters_vm::{
     chips, condition_of, differs_from_preset, newer_text, older_text, preset_of, typed_contains,
     typed_range, value_choices, with_condition, ChipVm, Condition, Editor, Typed, MAX_CHOSEN,
-    MAX_MENU_VALUES, SPANS,
+    MAX_CONTAINS_CHARS, MAX_MENU_VALUES, SPANS,
 };
 use crate::link::LinkError;
 use crate::model::Connection;
@@ -510,7 +510,10 @@ impl FilterBar {
             return;
         }
         let (first_text, second_text) = match self.condition(key, cx) {
-            Some(Condition::Contains(text)) if editor == Editor::Contains => (text, String::new()),
+            // A preset's text is the plugin's: cleaned as its chip shows it.
+            Some(Condition::Contains(text)) if editor == Editor::Contains => {
+                (shown_text(&text, MAX_CONTAINS_CHARS), String::new())
+            }
             Some(Condition::Range { min, max }) if editor == Editor::Range => {
                 let bound = |n: Option<f64>| n.map(|n| n.to_string()).unwrap_or_default();
                 (bound(min), bound(max))

@@ -6,16 +6,18 @@
 //!
 //! Everything a plugin says is drawn as text the app does not control: a
 //! tool's label, a plugin's name, the message in its state and a resource's
-//! last error. Each is shown on one line, with every control character, line
-//! or paragraph separator and bidirectional mark, override or isolate made a
-//! space, so none can start a line of its own or reorder or hide the app's
-//! words around it, and each is cut to a bound ([`MAX_SHOWN_LABEL_CHARS`],
+//! last error. Each is shown on one line ([`shown_text`]), with every hidden
+//! character (the one rule of [`smithagents_core::text::hidden`]) made a
+//! space, so none can start a line of its own, reorder or hide the app's
+//! words around it, or make a label read as blank or as another, and each
+//! is cut to a bound ([`MAX_SHOWN_LABEL_CHARS`],
 //! [`MAX_SHOWN_MESSAGE_CHARS`]). The daemon already holds a manifest's label
 //! and name to the first bound and cleans a message to 1 KiB; the app does
 //! not count on it.
 
 use gpui_kit::ElementId;
 use smithagents_core::plugin::{PluginState, ResourceStatus, ToolInfo};
+use smithagents_core::text;
 
 use crate::model::ShellModel;
 use crate::plugins_model::PluginsModel;
@@ -27,9 +29,6 @@ pub const MAX_SHOWN_LABEL_CHARS: usize = 128;
 /// The most characters of a plugin's message or a resource's last error
 /// shown.
 pub const MAX_SHOWN_MESSAGE_CHARS: usize = 1024;
-
-/// What a cut text ends with.
-const ELLIPSIS: char = '…';
 
 /// Where a tool's view opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,40 +192,11 @@ pub fn tool_button_id(id: &str) -> ElementId {
     ElementId::Name(format!("rail-tool-{id}").into())
 }
 
-/// `text` as the app shows what a plugin says: each control character, line
-/// or paragraph separator and bidirectional mark, override or isolate a
-/// space, the spaces of each run made one, trimmed, and cut to `max`
-/// characters, the last of them an ellipsis when cut.
+/// `text` as the app shows what a plugin says: the plugin contract's
+/// [`line`](smithagents_core::text::line), with each
+/// [`hidden`](smithagents_core::text::hidden) character a space, the spaces
+/// of each run made one, trimmed, and cut to `max` characters, the last of
+/// them an ellipsis when cut. It reads no further into `text` than it keeps.
 pub(crate) fn shown_text(text: &str, max: usize) -> String {
-    let cleaned: String = text
-        .chars()
-        .map(|c| if hides_or_reorders(c) { ' ' } else { c })
-        .collect();
-    let line = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    if line.chars().count() <= max {
-        return line;
-    }
-    let mut cut: String = line.chars().take(max.saturating_sub(1)).collect();
-    cut.truncate(cut.trim_end().len());
-    cut.push(ELLIPSIS);
-    cut
-}
-
-/// A control character (tabs and line breaks among them), U+2028 and
-/// U+2029, and the bidirectional formatting characters: the marks U+061C,
-/// U+200E and U+200F, the embeddings and overrides U+202A to U+202E and the
-/// isolates U+2066 to U+2069. The record's detail cleans its texts by the
-/// same rule ([`crate::detail_vm`]).
-pub(crate) fn hides_or_reorders(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{061c}'
-                | '\u{200e}'
-                | '\u{200f}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2066}'..='\u{2069}'
-        )
+    text::line(text, max)
 }

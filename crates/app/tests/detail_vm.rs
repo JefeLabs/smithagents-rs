@@ -388,6 +388,37 @@ fn other_fields_escape_what_could_hide_or_reorder_and_stay_json() {
 }
 
 #[test]
+fn the_detail_cleans_by_the_one_rule() {
+    // Zero-width characters, fillers and variation selectors are hidden like
+    // the direction marks: a title, a text and a chip lose them.
+    let it = item(
+        "x",
+        "Look\u{200b}alike\u{3164}\u{fe0f}",
+        json!({ "body": "a\u{200d}b\nc\u{2800}d\u{34f}e" }),
+    );
+    let d = record_detail(&it, &issue_fields(), utc());
+    assert_eq!(d.title, "Look alike");
+    assert_eq!(text(&field(&d, "body").value), "a b\nc d e");
+
+    // In Other fields each is written as \uXXXX, a pair above U+FFFF, and
+    // so is any white space but a plain space.
+    let sly = "a\u{a0}b\u{3000}c\u{34f}d\u{1bca0}e f";
+    let it = item("x", "Sly", json!({ "note": sly }));
+    let drawn = record_detail(&it, &[], utc()).other.unwrap();
+    for c in ['\u{a0}', '\u{3000}', '\u{34f}', '\u{1bca0}'] {
+        assert!(!drawn.contains(c), "{c:?} is drawn in {drawn}");
+    }
+    assert!(drawn.contains("\\u00a0"), "{drawn}");
+    assert!(drawn.contains("\\u3000"), "{drawn}");
+    assert!(drawn.contains("\\ud82f\\udca0"), "{drawn}");
+    assert!(drawn.contains("e f"), "a plain space stays: {drawn}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&drawn).unwrap(),
+        json!({ "note": sly })
+    );
+}
+
+#[test]
 fn other_fields_are_bounded_in_size_and_depth() {
     // Ten thousand keys: cut, and says how much more.
     let many: Map<String, Value> = (0..10_000)

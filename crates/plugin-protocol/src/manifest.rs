@@ -124,17 +124,11 @@ const MAX_FILTERABLE: usize = 8;
 const MAX_ENUM_VALUES: usize = 64;
 
 /// Text the daemon shows as the manifest gives it: not blank, at most `max`
-/// characters, and no control character, line or paragraph separator or
-/// bidi mark (which could forge lines or reorder what a reader sees).
+/// characters, and no [`hidden`](crate::text::hidden) character (which could
+/// forge lines, reorder what a reader sees, or make a label read as blank or
+/// as another).
 pub(crate) fn is_shown_text(s: &str, max: usize) -> bool {
-    let unsafe_char = |c: char| {
-        c.is_control()
-            || matches!(
-                c,
-                '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-            )
-    };
-    !s.trim().is_empty() && s.chars().count() <= max && !s.chars().any(unsafe_char)
+    !s.trim().is_empty() && s.chars().count() <= max && !s.chars().any(crate::text::hidden)
 }
 
 /// `Ok` if `text` may be shown; else the error naming `field`.

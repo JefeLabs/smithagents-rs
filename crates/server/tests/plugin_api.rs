@@ -1453,11 +1453,7 @@ async fn what_is_not_honoured_is_cleaned_and_capped() {
         .collect();
     assert_eq!(notes.len(), 2, "{notes:?}");
     assert!(notes[0].contains("moodxxx"), "{}", notes[0]);
-    assert!(
-        notes[1].starts_with("icon for b:  [31mred "),
-        "{}",
-        notes[1]
-    );
+    assert!(notes[1].starts_with("icon for b: [31mred "), "{}", notes[1]);
     for note in notes {
         assert!(note.len() <= 1024 && note.ends_with('…'), "{note}");
         assert!(

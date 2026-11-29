@@ -400,6 +400,9 @@ fn names_labels_and_help_are_plain_short_text() {
             "esc \\u001b[31m",
             "bidi \\u202e",
             "sep \\u2028",
+            "zero\\u200bwidth",
+            "joined 👩\\u200d💻",
+            "filler \\u3164",
         ] {
             let text = COMMANDS_SAMPLE.replace(from, &to.replace("{}", bad));
             assert_eq!(err(&text), bad_text(field, max), "{field}: {bad:?}");

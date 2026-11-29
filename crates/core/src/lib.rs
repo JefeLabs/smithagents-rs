@@ -24,3 +24,7 @@ pub mod limits;
 pub mod palette;
 pub mod plugin;
 pub mod secrets;
+/// The one rule for the characters a plugin's text may not show
+/// ([`text::hidden`]) and the line such a text is shown as ([`text::line`]),
+/// from the plugin contract, so the daemon and the app clean by one rule.
+pub use smithagents_plugin_protocol::text;

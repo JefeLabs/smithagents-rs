@@ -12,10 +12,11 @@
 //!   own bound; the record's id when nothing of it is left.
 //! - **A text** (a `text`, `link` or `ref` field, and the address) keeps
 //!   its line breaks (`\r\n`, `\r`, U+2028 and U+2029 each become one), and
-//!   every other control character and bidirectional mark, override or
-//!   isolate becomes a space, as the rail's cleaning makes them, so none can
-//!   reorder or hide the app's words around it. The texts of one record
-//!   together are at most [`MAX_DETAIL_TEXT_CHARS`] characters; a text past
+//!   every other hidden character (the one rule of
+//!   [`smithagents_core::text::hidden`]) becomes a space, as the rail's
+//!   cleaning makes them, so none can reorder or hide the app's words around
+//!   it. The texts of one record together are at most
+//!   [`MAX_DETAIL_TEXT_CHARS`] characters; a text past
 //!   what is left of that is cut, and the line `… (N more characters)`
 //!   follows it. The address is at most [`MAX_CELL_CHARS`], the most a link
 //!   that opens can be.
@@ -28,9 +29,10 @@
 //! - **"Other fields"** is the plugin's JSON written again, two spaces to a
 //!   level, at most [`MAX_OTHER_CHARS`] characters and then the same
 //!   `… (N more characters)` line, with a container nested [`MAX_OTHER_DEPTH`]
-//!   deep written as `{…}` or `[…]`. JSON's escaping leaves bidirectional and
-//!   zero-width characters as they are, so in a key or a string each of them,
-//!   and every control character, is written as `\uXXXX`.
+//!   deep written as `{…}` or `[…]`. JSON's escaping leaves most hidden
+//!   characters as they are, so in a key or a string each hidden character,
+//!   and each white-space character other than a plain space, is written as
+//!   `\uXXXX` (a pair of them above U+FFFF).
 //!
 //! Decision 11: a field with no value is left out (an absent key, `null`, a
 //! text with nothing left to show, no tags), and a declared field whose
@@ -42,10 +44,11 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, FixedOffset, Utc};
 use serde_json::{Map, Value};
 use smithagents_core::plugin::{FieldInfo, ResourceItem};
+use smithagents_core::text::hidden;
 
 use crate::intent_vm::created_text;
 use crate::table_vm::{cell, cell_link, columns, Cell, CellKind, ColumnVm, MAX_CELL_CHARS};
-use crate::tools_vm::{hides_or_reorders, shown_text};
+use crate::tools_vm::shown_text;
 
 /// The most characters of a record's title shown: the daemon's own bound.
 pub const MAX_TITLE_CHARS: usize = 512;
@@ -305,7 +308,7 @@ fn shown_lines(text: &str, budget: &mut usize) -> Option<String> {
                 cleaned.push('\n');
             }
             '\n' | '\u{2028}' | '\u{2029}' => cleaned.push('\n'),
-            c if hides_or_reorders(c) => cleaned.push(' '),
+            c if hidden(c) => cleaned.push(' '),
             c => cleaned.push(c),
         }
     }
@@ -433,8 +436,8 @@ impl Json {
         self.push('}');
     }
 
-    /// `text` as a JSON string, with every control, bidirectional and
-    /// invisible character written as `\uXXXX`.
+    /// `text` as a JSON string, with every hidden character and every
+    /// white-space character but a plain space written as `\uXXXX`.
     fn string(&mut self, text: &str) {
         self.push('"');
         for c in text.chars() {
@@ -446,7 +449,7 @@ impl Json {
                 '\t' => self.push_str("\\t"),
                 '\u{8}' => self.push_str("\\b"),
                 '\u{c}' => self.push_str("\\f"),
-                c if hides_or_reorders(c) || invisible(c) => {
+                c if hidden(c) || (c.is_whitespace() && c != ' ') => {
                     let mut units = [0u16; 2];
                     for unit in c.encode_utf16(&mut units) {
                         self.push_str(&format!("\\u{unit:04x}"));
@@ -457,30 +460,6 @@ impl Json {
         }
         self.push('"');
     }
-}
-
-/// A character that draws nothing, or nothing but a blank, and so could
-/// make a JSON string read as another: the soft hyphen, the zero-width
-/// spaces and joiners, the word joiner and the invisible operators, the
-/// other format characters from U+2060 to U+206F, the byte order mark, the
-/// Mongolian vowel separator, the Hangul and Braille blank fillers, the
-/// interlinear annotation marks and the tag characters.
-fn invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{00ad}'
-            | '\u{115f}'
-            | '\u{1160}'
-            | '\u{180e}'
-            | '\u{200b}'..='\u{200d}'
-            | '\u{2060}'..='\u{206f}'
-            | '\u{2800}'
-            | '\u{3164}'
-            | '\u{feff}'
-            | '\u{ffa0}'
-            | '\u{fff9}'..='\u{fffb}'
-            | '\u{e0000}'..='\u{e007f}'
-    )
 }
 
 /// `n` with `,` between thousands.

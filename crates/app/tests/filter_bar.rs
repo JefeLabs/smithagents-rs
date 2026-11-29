@@ -511,6 +511,16 @@ fn a_contains_filter_is_typed_on_the_editor_line(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_editor_starts_with_a_presets_text_cleaned(cx: &mut TestAppContext) {
+    // The daemon refuses such a preset; the app does not count on it.
+    let preset = json!({"author": {"contains": "oc\u{200b}to\u{202e}\nx"}});
+    let (opened, _view) = open_tool(cx, github_with_preset(preset), "github:issues", vec![]);
+    let window = opened.window;
+    click(cx, window, filter_chip_id("author"));
+    assert_eq!(value_of(cx, window, FILTER_INPUT_ID), "oc to x");
+}
+
+#[gpui_kit::test]
 fn a_filter_change_starts_at_the_first_row_with_nothing_selected(cx: &mut TestAppContext) {
     // Hold 200 rows, and look at row 150, selected.
     let (opened, view) = open_tool(cx, github_status(), "github:issues", issues(0, 200));

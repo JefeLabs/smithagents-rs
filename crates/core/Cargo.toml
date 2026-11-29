@@ -9,6 +9,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+# The one rule for the characters a plugin's text may not show, and the line
+# it is shown as (`text`): the daemon's, and the app's through this crate.
+smithagents-plugin-protocol = { path = "../plugin-protocol" }
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true

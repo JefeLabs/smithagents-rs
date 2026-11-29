@@ -208,10 +208,20 @@ plugin does not load; where the reason goes is said below):
 | `entry` | a plain file name: no `/`, no `\`, no `..` |
 | `install_url` | `https`, at most 2048 bytes |
 | duplicates | a secret key, setting key, resource kind, command name, tool id or view id may appear once; a field key once in its resource, an enum value once in its field, a known role once in a resource, a column once in a view or in its children, and an offered filter once in its view |
-| `name`, every `label`, a secret's `help`, an enum `value` | not blank, at most 128 characters (`help` 512), no control characters, line or paragraph separators or bidi marks |
+| `name`, every `label`, a secret's `help`, an enum `value` | not blank, at most 128 characters (`help` 512), no hidden character (below) |
 | `type`, `tone`, `placement`, a sort's `dir` | one of the words listed in this guide; any other refuses the manifest |
 | `from_command.command` | must name one of the manifest's `[[commands]]`, and not one that has `env` |
 | a secret's `hosts` | each must be one of the manifest's `hosts`; may be left out when the manifest has exactly one host, which the secret is then bound to, or when a command's `env` names the secret, which then has none, whatever the manifest's hosts (see [a command's secrets](#secrets)) |
+
+A **hidden character** is a control character, or one that draws nothing
+(or only a blank) or reorders or breaks the text around it: U+00AD,
+U+034F, U+061C, U+115F to U+1160, U+17B4 to U+17B5, U+180B to U+180F,
+U+200B to U+200F, U+2028 to U+202E, U+2060 to U+206F, U+2800, U+3164,
+U+FE00 to U+FE0F, U+FEFF, U+FFA0, U+FFF0 to U+FFFB, U+1BCA0 to U+1BCA3,
+U+1D173 to U+1D17A and U+E0000 to U+E0FFF. A label holding one could read as
+blank or as another, so it is refused; the zero-width joiner (U+200D) and the
+variation selector U+FE0F are hidden too, so a label holding a joined emoji
+is refused, and the app shows such an emoji in a record as its parts.
 
 The id and the secret key rules are chosen so that the environment variable
 for a secret, `SMITHAGENTS_SECRET_<PLUGIN>__<KEY>`, names one plugin and key
@@ -423,8 +433,8 @@ children = { resource = "branch", columns = ["title", "protected"] }
 - **`filters`** are the filters the view offers: filterable fields of the
   resource, or `updated_at`.
 - **`where`** is a preset filter, in the grammar below. Its texts are
-  screened like a label (not blank, no control characters, line or paragraph
-  separators or bidi marks), since the app may show them as written. As
+  screened like a label (not blank, no [hidden character](#the-manifest)),
+  since the app may show them as written. As
   compact JSON it is at most 4096 bytes, the most the items route takes as
   its `filter`.
 - **`children`** names a resource whose parent `ref` points at the view's
@@ -674,17 +684,18 @@ text ends with `… (<n> more characters)`. `Other fields` is drawn up to
 `url` and a `link` field's value are links only when they are an absolute
 `http` or `https` address read exactly as written: a host and a port the
 URL parser reads as they are written (ASCII case aside), no user or
-password, and no space, control character, bidirectional mark or backslash,
-in at most 4,096 characters. What opens is the very text the link shows,
+password, and no space, [hidden character](#the-manifest) or backslash, in
+at most 4,096 characters. What opens is the very text the link shows,
 in the system's browser. Anything else is drawn as text and opens nothing.
 
 **What a plugin says is cleaned.** A label, a name, a message, a cell, a
-chip and a title are drawn on one line, with each control character, line
-or paragraph separator and bidirectional mark, override or isolate made a
-space, so none can reorder or hide the app's own words around it, and cut
-with an ellipsis at their bounds. A text in the detail keeps its line
-breaks and is cleaned of the rest the same way; in `Other fields` such
-characters, and the invisible ones, are written as `\uXXXX`.
+chip, a filter's text and a title are drawn on one line, with each
+[hidden character](#the-manifest) made a space and each run of white space
+one space, so none can reorder or hide the app's own words around it or make
+one label look like another, and cut with an ellipsis at their bounds. A
+text in the detail keeps its line breaks and is cleaned of the rest the same
+way; in `Other fields` each hidden character, and each white-space character
+but a plain space, is written as `\uXXXX`.
 
 **A plugin that is not ready.** Its tools stay on the rail, marked, and a
 tool's pane says, above the table, which still lists the records stored
@@ -1561,8 +1572,9 @@ it refused). Each resource has `kind`, `label`, `item_count`, `last_run_at`,
 left out there. `state` is an object with a `kind`: `disabled`, `ready`,
 `needs_auth` (names the missing secrets), `needs_settings` (a required
 setting is missing or invalid), `needs_setup` (a command is missing or too
-old), `failed`, or `load_failed`. Messages in states and errors are cleaned
-of control characters and cut to 1 KiB.
+old), `failed`, or `load_failed`. Messages in states and errors are made one
+line, each [hidden character](#the-manifest) a space and each run of white
+space one space, and cut to 1 KiB.
 
 Error codes: `unauthorized` (401, missing or wrong token);
 `plugin_not_found`, `resource_not_found`, `command_not_found`,
