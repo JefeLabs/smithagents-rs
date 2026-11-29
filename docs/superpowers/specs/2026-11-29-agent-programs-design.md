@@ -1,0 +1,1069 @@
+# Agents run by Claude Code, agy or Codex (Design)
+
+Status: draft for the coordinator's approval, written 2026-11-29.
+Part E1 of the roadmap (added by the owner on 2026-11-29; decisions 61 and 62
+of the coordinator's record). Plans (later): four, listed under "Suggested
+split into plans".
+
+Legend: **[owner]** = the owner's words. **[decided]** = already in the
+architecture design or a recorded decision. **[my call]** = the designer's;
+collected at the end for the owner to verify. **[unconfirmed]** = read from a
+program's documentation or `--help` but not seen in a real run; each is settled
+by one of the real runs listed under "Real runs needed".
+
+**The reading this design takes as given, for the owner to correct.** "deamon
+is limited to one per type of each" [owner] means: one daemon has at most one
+sign-in of each agent program, one Claude Code sign-in, one agy sign-in, one
+Codex sign-in. The unit of an assigned sign-in is (daemon, program): never two
+accounts of one program in one daemon, never one per agent or per container.
+Two accounts of the same program mean two daemons, so two runtimes.
+
+## What was read, and when
+
+On 2026-11-29, reading only; no prompt, `exec`, `--print`, `acp`, `login`,
+`logout`, `models`, `agents` or `mcp` was run, and no program's own folder was
+opened.
+
+- `--help` of `claude` (2.1.332), `agy` (1.5.18) and `codex` (codex-cli
+  0.151.0) on this computer; `agy help acp|models|agents|mcp|plugin|install|
+  remote-control|changelog`; `codex exec --help`, `codex exec resume --help`,
+  `codex login --help`, `codex login status --help`, `codex logout --help`,
+  `codex doctor --help`, `codex sandbox --help`, `codex app-server --help`.
+- Antigravity's documentation as Markdown, `antigravity.google/docs/...`:
+  `cli/headless`, `cli/reference`, `cli/acp`, `cli/conversations`,
+  `cli/modes`, `cli/credits`, `cli/commands/usage`, `cli/troubleshooting`,
+  `cli/using`, `cli/best-practices`, `cli/gcli-migration`, `install` (sign-in),
+  `settings`, `permissions`, `sandbox`, `plans`, `faq`, `ide/extensions/acp`.
+  One public GitHub issue (`google-antigravity/antigravity-cli#76`) and one
+  public forum thread (`discuss.ai.google.dev`, "external orchestration of
+  Antigravity CLI headless mode").
+- Codex's documentation as Markdown, `developers.openai.com/codex/...` and
+  `learn.chatgpt.com/docs/...`: `noninteractive`, `auth`, `cli/reference`,
+  `config-reference`, `config-advanced`, `app-server`.
+- `agy` is the Antigravity CLI: its documentation describes exactly the flags
+  its `--help` shows (`--print`, `--output-format text|json|stream-json`,
+  `--input-format stream-json`, `--conversation`, `--json-schema`,
+  `--settings`, `acp`), and `agy acp --help` names its Google endpoints. The
+  coordinator's reading is confirmed.
+- In this repository: the architecture design (section 9 and 4.4), the
+  parallel-work board, folder mode's design, `crates/server/src/harness/`,
+  `service.rs`, `intents.rs`, `polish.rs`, `brief.rs`, `child_env.rs`,
+  `limits/`, `store.rs` and the migrations, `bin/smithagentsd.rs`,
+  `crates/core/src/{agent,intent,limits,lib}.rs`, the app's agents pane,
+  Agent defaults and view models, `web/src/Chat.tsx`, `fake-claude`; on other
+  branches (read, not changed): the agent's environment plan
+  (`docs/superpowers/plans/2026-11-29-the-agents-environment.md` on `main`),
+  the sign-in design (`.worktrees/sign-in-service`), the remote daemon's check
+  and start scripts (`.worktrees/remote-runtimes`, `crates/client/src/remote/`).
+
+## Intent
+
+An agent today is Claude Code: one seam (`trait Harness`) has one
+implementation, and Claude Code's name, flags, output and sign-in are written
+into the daemon, the limits, the polish passes, the app's texts and two
+designs not yet built. The owner wants "to support claude, agy and codex"
+[owner]. This part makes the agent program something each agent has: chosen
+when the agent is made, defaulted per Workspace, run through its own
+non-interactive mode, its output mapped to the same events, its tokens to the
+same usage, its sign-in kept apart per program, and its absence or age said in
+a sentence. Where a program cannot do what SmithAgents relies on, the design
+says what happens instead.
+
+## Goals
+
+- An agent runs under Claude Code, agy or Codex; it keeps its program for its
+  whole life.
+- A Workspace has a default program; New agent and Send use it unless the
+  owner chooses another for that agent or intent.
+- Every ability SmithAgents relies on is supplied by each program, or the
+  design says what replaces it: resume (a hard requirement [decided]), the
+  turn's events, unattended running, the structured answer of the polish
+  passes, tokens, version.
+- Each program's sign-in is its own: one per program per daemon [owner]; the
+  sign-in variables of one program never reach another program's agents.
+- A program that is not installed, too old, or signed out is said in a
+  sentence, before anything is kept or made.
+- Tests never run a real program; each program has a stand-in that prints
+  what the real one printed once.
+
+## Non-goals
+
+- A custom SDK, GitHub Copilot (later parts).
+- Choosing a program automatically per task.
+- Installing a program, or running one the owner has not installed.
+- Changing an agent's program after it was made.
+- A model or effort per message (the architecture's composer sketch); this
+  part has one model and effort per program per Workspace.
+- Reading a program's plan windows where its non-interactive output carries
+  none (agy, Codex); the room left is named.
+- Stopping a turn from the app (still a non-goal, as in folder mode).
+
+## Anti-goals
+
+- A turn running under a program other than the agent's.
+- One program's sign-in variable in another program's agent process.
+- A queued intent burning through agents, worktrees and branches because its
+  program is missing.
+- A real program run by a test.
+- Text a program printed in a log line, a sentence or an event, beyond what
+  is already kept today (the transcript).
+
+## Constraints (from what is built)
+
+- `crates/server/src/harness/mod.rs`: `trait Harness { run_turn, run_structured }`,
+  `TurnRequest { prompt, cwd, resume_session_id, model, system_prompt_append }`,
+  `StructuredRequest { prompt, cwd, schema, model, system_prompt_append,
+  allowed_tools, timeout }`, `HarnessEvent` (`SessionStarted`,
+  `TextBlockStarted`, `AssistantText`, `ToolUse`, `TurnCompleted`, `Failed`,
+  `Usage`, `RateLimit`), `HarnessError` (`Spawn`, `MissingCwd`, `Timeout`,
+  `Failed`, `InvalidOutput`).
+- `harness/claude.rs`: spawns `claude` in its own process group with the
+  prompt on stdin, a stderr tail, `GroupKiller` (TERM, then KILL after 2 s),
+  the drain deadlines; `claude_parser.rs` reads stream-json lines one at a
+  time, statelessly; `structured.rs` reads `structured_output`.
+- `service.rs`: one `Arc<dyn Harness>`; `TurnRequest.model` is always `None`;
+  the session id is saved as `agents.harness_session_id`; a turn that cannot
+  start is recorded as `Agent process failed: <reason>` and the agent is
+  `Dead`.
+- `intents.rs`: the polish passes call `run_structured`; their sentences say
+  "the claude CLI" (`PassFailure::user_message`); the polish model comes from
+  `SMITHAGENTS_POLISH_MODEL` (`bin/smithagentsd.rs`).
+- `polish.rs`: the prompt names Claude Code's tools ("Read, Grep, Glob") and
+  `allowed_tools` holds those names.
+- `brief.rs`: the brief is composed by the daemon (no run): a system-prompt
+  append and a first message. Only the two polish passes are structured runs.
+- `bin/smithagentsd.rs`: `--claude-bin` (default `claude`, found on `PATH`).
+- `child_env.rs`: `remove_plugin_secrets`; the agent's environment plan adds
+  `agent_process_env` and `set_agent_env` there.
+- Limits (`limits/`, `docs/limits.md`, migration `0007_limits.sql`): `run_usage`
+  rows and `plan_windows` keyed by window name alone; `Hold::Plan` holds every
+  intent; the plan's readings come from Claude Code's `rate_limit_event`.
+- Store: `agents` (no program), `intents` (columns), `settings` (JSON per key;
+  `agent_defaults` holds `AgentDefaults { queue_limit, limits }`). Migrations
+  `0001` to `0007` on `main`; D2's second plan expects `0008`.
+- `PROTOCOL` is 5 on `main`.
+- The app: agent rows (`view_models.rs`, `AgentRowVm`), Agent defaults
+  (`views/settings/agent_defaults.rs`), the chat page's header (`web/src/Chat.tsx`,
+  `{agent.name}`).
+- The remote daemon's start script takes `PATH` from the owner's login shell
+  (`START_SCRIPT`); its check script runs no agent program (`CHECK_SCRIPT`).
+
+## The contract of an agent program
+
+One row per ability, one column per program. "Cannot" says what SmithAgents
+does instead. Every command line below runs with the agent's folder as its
+working directory, its own process group, stdin piped, and the agent's
+environment (see "The agent's environment per program").
+
+| Ability | Claude Code (`claude`) | agy (`agy`) | Codex (`codex`) |
+| --- | --- | --- | --- |
+| **Start a session in a folder** | `claude -p --output-format stream-json --verbose --include-partial-messages --dangerously-skip-permissions`; the prompt on stdin; the id is `system/init`'s `session_id` | `agy --input-format stream-json --output-format stream-json --dangerously-skip-permissions --settings <JSON>`; stdin is one line `{"event":"user","message":{"content":"<prompt>"}}`, then closed; the id is `init`'s `conversation_id` | `codex exec --json --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check -C <folder> -`; the prompt on stdin (`-`); the id is `thread.started`'s `thread_id` |
+| **Continue it later** (hard requirement) | `--resume <id>` | `--conversation <id>` (documented with `-p`; with stream-json input [unconfirmed]) | `codex exec <the same flags> resume <id> -` (flags before `resume` [unconfirmed order]) |
+| **Text** | `stream_event` `text_delta`, `content_block_start` of a text block | `step_update` of `step_type` `agent_response`: `text_delta` of each `ACTIVE` and `DONE` update; a new `step_index` starts a block | `item.completed` of type `agent_message`: its whole `text` (no deltas) |
+| **Tool use** | `assistant` `tool_use` blocks | `step_update` of `step_type` `tool`: `tool_name`, `tool_info.parameters` | `item.started` of type `command_execution` (`command`), `mcp_tool_call`, `web_search`; `item.completed` of type `file_change` (`changes[].path`) |
+| **Completion** | `result` (`is_error`, `result`, `session_id`) | `result` (`status`, `response`, `error`, `conversation_id`) | `turn.completed`; `turn.failed` (`error.message`) |
+| **Errors** | non-zero exit and stderr tail; `result.is_error` | `status` other than `SUCCESS`/`WAITING`; non-zero exit | `turn.failed`; an `error` line; non-zero exit |
+| **Stop a running turn** | TERM to the group, KILL after 2 s (as today) | the same; agy documents `INTERRUPTED` for SIGINT [unconfirmed for TERM] | the same [unconfirmed what it prints] |
+| **Run unattended** | `--dangerously-skip-permissions`: every tool, no prompt | `--dangerously-skip-permissions` (`always-proceed`) and `artifactReviewPolicy: always-proceed` in `--settings`, so it never waits on a plan review | `--dangerously-bypass-approvals-and-sandbox`: no approval, no sandbox |
+| **What it risks; sandbox** | everything the user can do; no sandbox used | the same; `--sandbox` exists (blocks `~/.ssh`, `.env`, unapproved network): not used, since an agent pushes over SSH and calls `gh` | the same; `--sandbox workspace-write` exists but blocks the network and writes outside the folder, and a worktree's git data is outside it (commits would fail): not used for turns |
+| **Model** | `--model <name>` | `--model <slug>` | `-m <name>` |
+| **Effort** | `--effort low\|medium\|high\|xhigh\|max` | `--effort low\|medium\|high\|xhigh\|max` | `-c model_reasoning_effort="<level>"` |
+| **System-prompt append** | `--append-system-prompt <text>`, every turn | cannot: the append opens the session's first message (below) | `-c developer_instructions=<TOML string>`, every turn |
+| **Structured answer (polish)** | `-p --output-format json --json-schema <schema> --dangerously-skip-permissions --no-session-persistence --strict-mcp-config --tools Read,Grep,Glob`; `structured_output` | stream-json in and out, `--json-schema <schema>`, `--settings` with a read-only deny list, no skip-permissions; the `result` event's `structured_output` | `codex exec --json --ephemeral --sandbox read-only --ignore-user-config --skip-git-repo-check -C <repo> --output-schema <file> -`; the last `agent_message`'s text parsed as JSON |
+| **Tokens and cost** | `result.usage`, `total_cost_usd` | the sum of every `DONE` `step_update`'s `usage` (`input_tokens`, `output_tokens`, `cache_read_tokens`); no cost | `turn.completed.usage`: `input_tokens` less `cached_input_tokens`, `cached_input_tokens`, `output_tokens`; no cost |
+| **Plan or account limits** | `rate_limit_event` | cannot in its stream (`/usage` is an interactive panel); no reading, the plan hold holds nothing for agy | cannot in `exec` (the experimental app-server's `account/rateLimits/read` has them: later); no reading |
+| **Version; minimum** | `claude --version` (`2.1.332 (Claude Code)`); minimum `2.1.331`, the version the committed recordings came from | `agy --version` (not in `--help`; a public issue shows it) [unconfirmed format]; minimum: the version of the recordings (expected `1.5.18`) | `codex --version` (`codex-cli 0.151.0`); minimum: the version of the recordings (expected `0.151.0`) |
+| **Extra folders** (nothing in SmithAgents uses them today) | `--add-dir` | `--add-dir` | `--add-dir` |
+| **MCP servers and per-run settings** | turns: the user's and the repository's servers load, as today; polish: `--strict-mcp-config` loads none | turns: `~/.gemini/config/mcp_config.json` and the folder's `.agents/mcp_config.json` load; polish: `mcp(*)` denied | turns: `config.toml`'s servers load; a repository's own only for a project the owner trusted; polish: `--ignore-user-config` loads none |
+| **A refused sign-in in its output** | A2's readings: an `assistant` `error` of `authentication_failed`, `account_on_hold`, `oauth_org_not_allowed`; `api_error_status` 401; `apiKeySource` | `status: "ERROR"` with `error` containing `authentication required` (documented for a run with no cached credentials) | text of `turn.failed` / `error` [unconfirmed shape] |
+
+Notes on the table:
+
+- **agy's prompt goes on stdin through stream-json input.** With `-p` the
+  prompt is an argument, and an argument is bounded (128 KiB for one argument
+  on Linux) while a polish seed may be 200 KiB; stream-json input carries it on
+  stdin, as Claude Code's and Codex's do. The documentation says stream-json
+  input requires stream-json output and that the process exits once stdin is
+  closed and the turn completed.
+- **agy's `--settings`** is "a JSON object of settings.json keys … for this
+  session only, never saved". A turn passes `{"artifactReviewPolicy":
+  "always-proceed"}`, and `"modelProvider": "gemini"` too when the agent's
+  environment holds `GEMINI_API_KEY` (the documented way to run on an API key).
+  A polish pass passes `{"agentMode": "", "toolPermission": "request-review",
+  "permissions": {"deny": ["write_file(*)", "command(*)", "mcp(*)",
+  "execute_url(*)"]}}`: deny wins over every allow [documented], and in
+  headless mode an action that would ask is refused and the run goes on
+  [documented]. Whether these keys merge with the owner's `settings.json` or
+  replace them is [unconfirmed]; either way the deny list applies.
+- **agy's `WAITING`** ("the run ended while waiting on input") is a completed
+  turn: its text is the agent's question, and the owner answers in the chat.
+- **The append for agy** has no flag. On a turn with no session yet (the
+  first message), the agy harness sends `<append>` then a blank line then the
+  message; later turns send the message alone. A compaction inside agy may
+  drop it (a risk, below).
+- **Codex's `-c developer_instructions=`** takes a TOML value; the harness
+  writes the text as a TOML basic string (`"` and `\` escaped, control
+  characters as `\uXXXX`) so no text can change the meaning of the flag.
+  Whether a resumed thread takes the value of the resuming run is
+  [unconfirmed]; the text is the same at every turn, so either is right.
+- **Codex's `--output-schema`** takes a file: the harness writes the schema to
+  `<home>/run/schemas/<uuid>.json` (mode 0600, in the daemon's private run
+  folder) and removes it when the run ends, however it ends.
+- **Codex needs `--skip-git-repo-check`** because a plain folder (folder mode)
+  is not a git repository; it is passed always.
+- **Codex's tokens:** its `input_tokens` include the cached ones (its sample:
+  24763 input, 24448 cached), so the cached ones are taken out, and
+  SmithAgents' `input_tokens` means the same for the three programs: input
+  that was not a cache read. agy's do not include them (its documented second
+  turn: 278 input, 30214 cache reads). Whether Codex's `output_tokens` includes
+  `reasoning_output_tokens` is [unconfirmed]; agy's `total_tokens` equals input
+  plus output with `thinking_tokens` inside output.
+- **Per turn, not per thread.** agy documents its `result.usage` as cumulative
+  over a streaming session, so the harness sums its steps instead. Whether
+  Codex's `turn.completed.usage` is the turn's or the thread's running total
+  on a resumed thread is [unconfirmed] (real run C2). If it is a running
+  total, plan 2 keeps each agent's last total in memory and in a column of its
+  own (`agents.program_usage_total`, added by plan 2's own migration only
+  then), records the difference, and records a total smaller than the last one
+  whole (a new thread).
+- **Minimum versions** are the versions whose output a committed recording
+  proves. The programs update themselves (no maximum is set); a newer version
+  that changes its output fails a turn with the parser's sentence, and the
+  owner's report brings a new recording.
+
+## Approaches considered: one way in or three
+
+agy speaks the Agent Client Protocol (`agy acp`); Claude Code and Codex do not
+(each has an adapter maintained by a third party, not installed here). Codex
+also has an experimental JSON-RPC app server.
+
+| | A. Each program's own non-interactive mode | B. ACP for agy, own mode for the others | C. ACP for all, through bridges |
+| --- | --- | --- | --- |
+| Resume | all three by id | ACP `session/load` for agy | through each bridge |
+| Structured answer (polish) | all three have a schema flag | ACP has none: agy's polish would need its own mode anyway | none for any |
+| Tokens | all three report them | ACP's prompt answer has a stop reason, no documented usage | lost or partial |
+| Plan windows | Claude Code's line, as today | the same | Claude Code's line lost |
+| Unattended | each program's flag | ACP asks the client for each permission; the client must answer, or agy runs with its flag | each bridge's own rules |
+| Stop | signals | `session/cancel`, a clean stop | `session/cancel` |
+| Cost | three parsers and three stand-ins over one shared process runner | a JSON-RPC client (a new crate), two shapes of adapter | two programs the owner has not installed (out of scope), a Node runtime |
+
+**Chosen: A.** [my call] It is the only way that keeps resume, the structured
+answer and the token readings for all three, with nothing new installed. Its
+cost is held down by one shared runner: everything `claude.rs` does with a
+process today (spawn in a group, the prompt on stdin, the stderr tail, the
+drain after exit, the stop) moves into `harness/run.rs`, and each program adds
+only its command line and its parser. B gains a clean stop and loses agy's
+tokens and schema; C fails the scope. Codex's app server (rate limits through
+`account/rateLimits/read`, `turn/interrupt`, `account/read`) is the room left
+for Codex's plan windows: experimental, one long-lived process per agent, and
+its documentation warns that its authentication endpoints "never [were]
+permitted for commercial or hosted services". Not this part.
+
+## The design
+
+### Words
+
+| Word | Meaning here |
+| --- | --- |
+| Agent program | The command-line program that runs an agent's turns: Claude Code, agy or Codex. |
+| Harness | The code seam of that name, `crate::harness`. |
+| The Workspace's default program | The program New agent and Send use unless another is chosen. |
+| Program status | What the daemon found of a program where it runs: installed or not, its version. |
+
+### The program of an agent
+
+```rust
+// smithagents_core::agent
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentProgram {
+    #[default]
+    ClaudeCode,
+    Agy,
+    Codex,
+}
+
+impl AgentProgram {
+    pub const ALL: [AgentProgram; 3] = [Self::ClaudeCode, Self::Agy, Self::Codex];
+    /// "Claude Code", "agy", "Codex": every text the owner reads.
+    pub fn name(self) -> &'static str;
+    /// "claude", "agy", "codex": the command found on the daemon's PATH.
+    pub fn command(self) -> &'static str;
+}
+
+pub struct Agent {
+    // as before, and:
+    /// The program that runs this agent's turns, for its whole life.
+    #[serde(default)]
+    pub program: AgentProgram,
+}
+```
+
+- On the wire: `"program": "claude_code"`, `"agy"` or `"codex"`. A record
+  without it reads as `claude_code`.
+- **An agent keeps its program** [my call], as it keeps its way of working
+  (folder mode): its session id means nothing to another program.
+- **Existing agents become Claude Code agents**, by the migration's default.
+- **The Workspace's default** is `AgentDefaults.program`, `claude_code` when
+  absent, so an existing Workspace changes nothing until its owner chooses.
+- **Per agent, with a default per Workspace** — the architecture's sketch —
+  is confirmed, with one addition [my call]: an intent may name a program
+  (`Intent.program`, `null` for the Workspace's default when its agent is
+  made). Without it, sending one intent to Codex would mean changing the
+  Workspace's default and back.
+- **The polish passes run under the Workspace's default program** when a pass
+  starts [my call]: they are the daemon's own runs, not an agent's.
+
+`AgentDefaults` gains:
+
+```rust
+pub struct AgentDefaults {
+    pub queue_limit: Option<u32>,
+    #[serde(default)]
+    pub limits: Limits,
+    #[serde(default)]
+    pub program: AgentProgram,
+    #[serde(default)]
+    pub programs: ProgramSettings,
+}
+
+#[derive(Default)]
+pub struct ProgramSettings {
+    #[serde(default)] pub claude_code: ProgramDefaults,
+    #[serde(default)] pub agy: ProgramDefaults,
+    #[serde(default)] pub codex: ProgramDefaults,
+}
+
+#[derive(Default)]
+pub struct ProgramDefaults {
+    /// `None`: the program's own default.
+    pub model: Option<String>,
+    pub effort: Option<Effort>,
+}
+
+#[serde(rename_all = "snake_case")]
+pub enum Effort { Low, Medium, High, Xhigh, Max }
+```
+
+```json
+{"queue_limit": 3, "limits": {"cpu_max_percent": null, "...": "..."},
+ "program": "claude_code",
+ "programs": {
+   "claude_code": {"model": null, "effort": null},
+   "agy": {"model": "gemini-3.8-flash-medium", "effort": "medium"},
+   "codex": {"model": null, "effort": "high"}}}
+```
+
+- A model is 1 to 100 characters of letters, digits and `. _ : / @ [ ] -`,
+  not starting with `-` (it is an argument after `--model`); otherwise 400
+  `invalid_model`. Models are typed, not listed: listing them (`agy models`)
+  reaches a service.
+- The model and effort are read at each turn and each polish pass, so a
+  change applies at the agent's next turn. An effort the model does not
+  accept fails that turn with the program's own message.
+- `SMITHAGENTS_POLISH_MODEL`, when set, still wins for a polish pass under
+  Claude Code, and only there (it holds a Claude model's name).
+
+### The seam
+
+```rust
+pub struct TurnRequest {
+    pub program: AgentProgram,
+    pub prompt: String,
+    pub cwd: PathBuf,
+    pub resume_session_id: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<Effort>,
+    pub system_prompt_append: Option<String>,
+    pub env: AgentEnv,                 // the agent's environment plan
+}
+
+pub struct StructuredRequest {
+    pub program: AgentProgram,
+    pub prompt: String,
+    pub cwd: PathBuf,
+    pub schema: serde_json::Value,
+    pub model: Option<String>,
+    pub effort: Option<Effort>,
+    pub system_prompt_append: Option<String>,
+    pub timeout: Duration,
+    pub env: AgentEnv,
+}
+```
+
+- `StructuredRequest` loses `allowed_tools`: a structured run is read-only by
+  definition (its only users are the polish passes), and each harness makes it
+  read-only its own way (the table's polish row). The polish prompt's opening
+  stops naming tools: "You may read the repository with read-only tools; you
+  cannot change anything."
+- **`Programs`**, a harness of its own (`harness/programs.rs`), holds one
+  harness per program and passes each request to the one its `program` names.
+  `AgentService` and `IntentService` keep their one `Arc<dyn Harness>`; the
+  daemon gives them a `Programs`. A program without a harness in this build is
+  `program_unavailable` (state `unsupported`, below).
+- **The shared runner** (`harness/run.rs`): spawn (the agent's environment
+  set by `child_env`), the prompt written on stdin by its own task (agy's as
+  one stream-json line), stderr's tail (20 lines, 4 KiB), the drain after exit
+  (1 s, at most 10 s), `GroupKiller`, `folder_is_missing`. Each program gives
+  it a command line and a **parser for one run**: a value with state, fed one
+  line at a time, giving `HarnessEvent`s, and asked once at the end for what
+  the run's end means (Codex's `turn.completed` carries no thread id; agy's
+  usage is summed over steps). Claude Code's parser keeps its stateless
+  `parse_events` inside.
+- `HarnessEvent` does not change. `RateLimit` comes from Claude Code only.
+
+### Mapping each program's output
+
+**Claude Code**: as today.
+
+**agy** (`--output-format stream-json`; one JSON object per line, `event`
+naming its kind):
+
+| Line | Events |
+| --- | --- |
+| `{"event":"init","conversation_id":…}` | `SessionStarted` |
+| `step_update`, `step_type` `agent_response`, a `step_index` not seen yet | `TextBlockStarted`, then the line's `text_delta` as `AssistantText` |
+| `step_update`, `agent_response`, a `step_index` seen | its `text_delta` as `AssistantText` |
+| `step_update`, `step_type` `tool`, a `step_index` not seen yet | `ToolUse { name: tool_name, summary }` |
+| `step_update` with `subagent_info` | nothing (a subagent's work, as Claude Code's sub-agent lines) |
+| any `step_update` in state `DONE` with `usage` | added to the run's usage |
+| `result` | `Usage` (the sum), then `TurnCompleted { session_id: conversation_id, is_error, result_text }` |
+
+`is_error` is false for `SUCCESS` and `WAITING`; for `ERROR`, `INVALID`,
+`RUNNING`, `CANCELED` and `INTERRUPTED` it is true and `result_text` is
+`error`, or `the turn was interrupted` for the last two. A tool's summary is
+the first string of its `parameters` under `CommandLine`, `AbsolutePath`,
+`TargetFile`, `Path`, `Query`, `Url` (the keys beyond `CommandLine` are
+[unconfirmed], real run A3), else its first string parameter, cut to 80
+characters as Claude Code's are.
+
+**Codex** (`--json`; `type` naming each line's kind):
+
+| Line | Events |
+| --- | --- |
+| `thread.started` | `SessionStarted { thread_id }` |
+| `item.completed`, `agent_message` | `TextBlockStarted`, `AssistantText { text }`; its text kept as the last message |
+| `item.started`, `command_execution` | `ToolUse { name: "command", summary: command }` |
+| `item.started`, `mcp_tool_call` | `ToolUse { name: "<server>.<tool>", summary: "" }` |
+| `item.started`, `web_search` | `ToolUse { name: "web_search", summary: query }` |
+| `item.completed`, `file_change` | `ToolUse { name: "file_change", summary: the first path }` |
+| `reasoning`, `todo_list` and other items | nothing |
+| `error` | its message kept, used if the run ends without a turn line |
+| `turn.completed` | `Usage`, then `TurnCompleted { session_id: the thread id, is_error: false, result_text: the last message }` |
+| `turn.failed` | `Usage` when it has one, then `TurnCompleted { is_error: true, result_text: error.message }` |
+
+Codex prints a message whole, so a Codex agent reads "quiet" while it thinks
+for more than 30 seconds; the state is right, the agent is silent.
+
+### Structured runs (the polish passes)
+
+| | Read from | `is_error` / failure | Usage |
+| --- | --- | --- | --- |
+| Claude Code | the last JSON object's `structured_output` (as today) | `is_error: true` | `usage`, `total_cost_usd` |
+| agy | the `result` event's `structured_output` | `status` other than `SUCCESS` | the sum of the steps |
+| Codex | the last `agent_message`'s text, parsed as one JSON object | `turn.failed`, or a text that is not a JSON object (`InvalidOutput`) | `turn.completed.usage` |
+
+The polish schemas already mark `additionalProperties: false` and list every
+property as required, which OpenAI's strict schemas demand; whether Codex
+accepts their `minItems` and `maxItems` is [unconfirmed] (real run C4 uses
+pass 1's own schema). agy and Claude Code take the schema inline.
+
+### Where a program must be
+
+- **On the daemon's machine** [decided: "the daemon should run on same
+  [place] that the agents run"], found as `claude` is today: the daemon's
+  flags `--claude-bin <path>`, `--agy-bin <path>`, `--codex-bin <path>`, each
+  defaulting to the command's name looked up on the daemon's `PATH`. The
+  local daemon gets the app's `PATH`; a remote daemon gets its owner's
+  login-shell `PATH` from the start script. No setting in the app [my call]:
+  a program the login shell cannot find is fixed in the login shell.
+- **The daemon checks each program**: at its start (in the background, never
+  delaying readiness), on `POST /v1/programs/check`, and again before it
+  refuses anything for a program whose last check is more than 10 seconds
+  old (so installing a program and retrying works without Check again). A
+  check finds the file (a path given, or the first executable of that name on
+  `PATH`), runs `<bin> --version` with stdin closed, at most 5 seconds, at
+  most 4 KiB read, with the daemon's environment less `SMITHAGENTS_SECRET_*`
+  (and `AGY_CLI_DISABLE_AUTO_UPDATE=true` for agy), and reads the first
+  `N.N.N` in what it printed. The rest of the output is dropped.
+- **States**: `unchecked`, `ready`, `unknown_version` (found, version not
+  read: it runs), `missing`, `too_old` (older than its minimum, compared as
+  three numbers), `unsupported` (this build has no harness for it). A program
+  is **usable** in `unchecked`, `ready` and `unknown_version`.
+- **A program that is not usable**: a message to one of its agents is refused
+  before it is kept (409 `program_unavailable`, the sentence); New agent with
+  it is refused the same way; an intent's start fails before anything is
+  made (`last_start_error`: `could not start the agent: <sentence>`) and is
+  tried again at later passes and on `programs_updated`; a polish pass fails
+  to start (`polish pass N could not start: <sentence>`). A turn whose spawn
+  finds no file marks the program `missing` and publishes `programs_updated`.
+- **agy's auto-updater** runs in the background whenever agy starts and holds
+  a lock; several agents starting at once can wait on it [documented in agy's
+  troubleshooting]. Every agy process the daemon starts gets
+  `AGY_CLI_DISABLE_AUTO_UPDATE=true` [my call]; agy updates when its owner
+  runs it.
+- **A remote daemon's check** (the app's check over SSH, before a daemon
+  runs) reports, per program, `program_claude=`, `program_agy=`,
+  `program_codex=` with the path `command -v` finds under the owner's
+  login-shell `PATH`, or empty. It runs no program. The version is the
+  daemon's to find once it runs. The app says after a check that finds none:
+  `Not found on build.example: agy, Codex. Agents there can use Claude Code
+  only, until they are installed.` (only the missing ones named; nothing when
+  all three are found).
+
+### Sign-in per program
+
+| | Claude Code | agy | Codex |
+| --- | --- | --- | --- |
+| **Variables it reads for its sign-in** | the 19 of the agent's environment plan (6 provider switches, 11 credentials, `ANTHROPIC_BASE_URL`, `ANTHROPIC_CUSTOM_HEADERS`) | the switch `AGY_ADC_AUTH`; the credential `GEMINI_API_KEY` (used only with `modelProvider: "gemini"`); where requests go, `GOOGLE_GEMINI_BASE_URL` | the credentials `CODEX_API_KEY`, `OPENAI_API_KEY`, `CODEX_ACCESS_TOKEN`; where requests go, `OPENAI_BASE_URL` |
+| **Its folder variable** | `CLAUDE_CONFIG_DIR` | none | `CODEX_HOME` |
+| **Precedence, highest first** | as the agent's environment plan says | an API key (`modelProvider` gemini with `GEMINI_API_KEY`); Application Default Credentials (`AGY_ADC_AUTH=true`); the stored login | `CODEX_API_KEY` (documented for `exec`); the stored login in `CODEX_HOME` (ChatGPT, or an API key given to `codex login --with-api-key`). Whether `exec` reads `OPENAI_API_KEY`, `CODEX_ACCESS_TOKEN` or `OPENAI_BASE_URL` itself is [unconfirmed]; they are listed because inheriting them could only send a credential elsewhere |
+| **Left inherited on purpose** | as the agent's environment plan says | `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`, `GOOGLE_CLOUD_QUOTA_PROJECT`, `GOOGLE_APPLICATION_CREDENTIALS` (inert without the switch; an agent's tools use them) | `CODEX_CA_CERTIFICATE`, `SSL_CERT_FILE` |
+| **Where a login is kept** | `.credentials.json` in its folder (Linux, Windows) or the Keychain, keyed to the folder (macOS) | the OS keyring (the Keychain item "Antigravity CLI"; Linux's secret service over D-Bus; Windows' Credential Manager), one per OS user, shared with Antigravity's app and IDE extensions on that user | `$CODEX_HOME/auth.json` or the OS keyring, as `cli_auth_credentials_store` says |
+| **Kept apart per daemon by** | `CLAUDE_CONFIG_DIR=<home>/claude-config` (A2's own folder) | nothing documented: two daemons of one OS user share agy's login. Apart only by a Gemini API key per daemon, or by another OS user, machine or container | `CODEX_HOME=<home>/codex-home`, with `-c cli_auth_credentials_store="file"` on the login command and on every run, so the login is that folder's `auth.json` (whether a keyring entry is keyed per `CODEX_HOME` is not documented) |
+| **A check that spends nothing** | `claude auth status --json` (exit 0 signed in, 1 not) | none documented. `agy -p /usage` prints a quota report from the service without a model turn [unconfirmed: real run A5]; until settled, agy's row "cannot tell" | `codex login status`: exit 0 when credentials are present [documented]; only the exit status is read (its text may show part of a key) |
+| **How a refusal shows** | A2's three readings | `status: "ERROR"`, `error` containing `authentication required` | [unconfirmed]: real run C5 |
+
+- **One sign-in of each program per daemon** [owner]: `[agent_env]` is per
+  daemon and each program's variables are its own list, so a daemon can name
+  one of each. A2's own folders are one per program per daemon.
+- **agy and the owner's Google account.** Antigravity's FAQ: "Antigravity
+  CLI headless mode (`agy -p`) is intended for direct scripting and CI
+  workflows. Wrapping `agy` inside third-party coding agents or applications,
+  or automating account rotation, is not supported under consumer plans."
+  A forum reply by a staff member says the opposite for a local orchestrator
+  launching the official binary. SmithAgents does what the reply describes
+  (it runs the official `agy` and never touches its credentials), but the FAQ
+  is the official page. SmithAgents runs agy under whatever sign-in agy has;
+  agy's group in Agent defaults says, always: `Google's Antigravity FAQ says
+  that running agy inside another application is not supported on consumer
+  plans. A Gemini API key (GEMINI_API_KEY in Secrets) keeps within it.`
+  [my call: support it and say so; the owner decides whether to use agy on a
+  personal Google account]
+- **agy on a remote Linux machine** needs an unlocked secret service over
+  D-Bus for its login [documented]; a daemon started over SSH has none. The
+  API key way works there; the guide says so.
+
+### The agent's environment per program
+
+The agent's environment plan's rule, made per program. For an agent of
+program P, what its process is given, in order, the later winning:
+
+1. The daemon's environment without `SMITHAGENTS_SECRET_*`, and without any
+   of P's sign-in variables when `[agent_env]` assigns P a sign-in (names one
+   of P's sign-in variables or P's folder variable).
+2. Each variable of `[agent_env]`, **except a sign-in or folder variable of
+   another program**: `CLAUDE_CODE_OAUTH_TOKEN` named in `[agent_env]` reaches
+   Claude Code's agents only, `CODEX_API_KEY` Codex's only. Every other
+   variable (`GH_TOKEN`, `NPM_TOKEN`) reaches every agent.
+3. What the daemon sets itself: `AGY_CLI_DISABLE_AUTO_UPDATE=true` for agy's
+   processes; nothing for the others.
+
+Polish passes get the same as an agent of the program they run under. A
+variable inherited from the daemon of another program's list is left as it is
+(an agent may run another program as a tool); only what `[agent_env]` names
+is kept to its program.
+
+```rust
+// smithagents_core::secrets
+pub struct SignInRule {
+    pub program: AgentProgram,
+    pub variables: &'static [&'static str],
+    pub folder: Option<&'static str>,
+}
+pub const CLAUDE_CODE_SIGN_IN: SignInRule;   // the 19, CLAUDE_CONFIG_DIR
+pub const AGY_SIGN_IN: SignInRule;           // AGY_ADC_AUTH, GEMINI_API_KEY, GOOGLE_GEMINI_BASE_URL; none
+pub const CODEX_SIGN_IN: SignInRule;         // CODEX_API_KEY, OPENAI_API_KEY, CODEX_ACCESS_TOKEN, OPENAI_BASE_URL; CODEX_HOME
+pub fn sign_in_rule(program: AgentProgram) -> &'static SignInRule;
+/// Whether `name` is a sign-in or folder variable of `rule`'s program.
+pub fn assigns_sign_in(rule: &SignInRule, name: &str) -> bool;
+/// The program whose sign-in or folder variable `name` is, if any.
+pub fn sign_in_program(name: &str) -> Option<AgentProgram>;
+
+// crate::child_env
+pub(crate) fn agent_process_env(snapshot: impl IntoIterator<Item = (OsString, OsString)>,
+                                given: &AgentEnv, rule: &SignInRule) -> Vec<(OsString, OsString)>;
+pub(crate) fn set_agent_env(cmd: &mut Command, given: &AgentEnv, rule: &SignInRule) -> &mut Command;
+```
+
+No name is in two lists (a test says so). Masking is unchanged: the values a
+turn is given are masked in what it prints.
+
+### Limits per program
+
+- **`TurnUsage` does not change**; each parser fills it as the table says:
+  `input_tokens` never includes cache reads, `cache_creation_tokens` is 0 and
+  `cost_usd` `None` for agy and Codex. A budget counts input, output and
+  cache-write tokens of all programs together.
+- **Budgets, the machine's limits, spacing and "Agents working at once"
+  stay per daemon** [owner: "limit is owned by each instance of a daemon"],
+  not split per program.
+- **The plan hold becomes per program** [my call], because a plan is one
+  program's account: Claude Code's 5-hour window refusing says nothing about
+  Codex's account, and holding a Codex intent for it would be wrong. A
+  reading is kept per (program, window). The `plan` hold names its program
+  and holds the queued intents that would start under that program (the
+  intent's `program`, else the Workspace's default); the others start.
+  Only Claude Code reports windows today, so for agy and Codex "the plan's
+  limit is reached" holds nothing: their windows are "not known".
+- **The status bar's sentence** shows a `plan` hold while an intent of its
+  program is queued.
+- **Usage rows record their program** (`run_usage.program`), so a later view
+  can split them; nothing in this part reads it but the per-program plan.
+
+```json
+{"plan": [{"program": "claude_code", "window": "five_hour", "status": "allowed_warning",
+           "utilization": 0.82, "resets_at": "2026-11-28T17:40:00Z", "seen_at": "2026-11-28T14:52:00Z"}],
+ "holds": [{"kind": "plan", "program": "claude_code", "window": "five_hour",
+            "resets_at": "2026-11-28T17:40:00Z", "until": "2026-11-28T17:40:00Z"}]}
+```
+
+### Routes, events and errors
+
+All behind the daemon's token; errors `{"error", "message"}`; no refusal
+repeats what the client sent.
+
+| Route | Body | Answer |
+| --- | --- | --- |
+| `GET /v1/programs` | | 200, the three programs' status; runs nothing |
+| `POST /v1/programs/check` | `{}` | 200, the status after checking all three (at most 5 s each, at once) |
+| `POST /v1/agents` | `{"repo_id": "…", "program": "codex"}` (`program` optional: the Workspace's default) | as today; 409 `program_unavailable` |
+| `PUT /v1/intents/{id}/program` | `{"program": "codex"}` or `{"program": null}` | 200, the intent; 409 `invalid_state` once it is Sent or Resolved |
+| `GET`, `PUT /v1/agent-defaults` | the record above | as today; 400 `invalid_model` |
+| `POST /v1/agents/{id}/messages`, `.../chat`, `POST /v1/intents/{id}/send` | as today | also 409 `program_unavailable` |
+
+```json
+{"programs": [
+  {"program": "claude_code", "name": "Claude Code", "command": "claude", "state": "ready",
+   "path": "/path/to/claude", "version": "2.1.332", "minimum": "2.1.331",
+   "message": null, "checked_at": "2026-11-29T10:00:00Z"},
+  {"program": "agy", "name": "agy", "command": "agy", "state": "unknown_version",
+   "path": "/path/to/agy", "version": null, "minimum": "1.5.18",
+   "message": "agy did not say its version; SmithAgents runs it anyway.", "checked_at": "2026-11-29T10:00:00Z"},
+  {"program": "codex", "name": "Codex", "command": "codex", "state": "missing",
+   "path": null, "version": null, "minimum": "0.151.0",
+   "message": "Codex is not installed where this Workspace's agents run: no codex on the daemon's PATH. Install it there, then Check again in Settings, Agent defaults.",
+   "checked_at": "2026-11-29T10:00:00Z"}]}
+```
+
+`path` is on the daemon's machine and is shown to the owner; it is never
+logged. Event: `{"type": "programs_updated", "data": {}}`, when any state,
+version or path changes; it also wakes the scheduler.
+
+| Status | Code | Message |
+| --- | --- | --- |
+| 409 | `program_unavailable` | the program's sentence (below) |
+| 400 | `unknown_program` | `The program is claude_code, agy or codex.` |
+| 400 | `invalid_model` | `A model is 1 to 100 letters, digits and . _ : / @ [ ] -, and does not start with -.` |
+
+### What is stored
+
+The next free migration number when this part merges (`0008` unless D2's
+second plan merged first and took it; then `0009`), `NNNN_agent_programs.sql`:
+
+- `agents` gains `program TEXT NOT NULL DEFAULT 'claude_code'`: every
+  existing agent is a Claude Code agent.
+- `intents` gains `program TEXT` (null: the Workspace's default).
+- `run_usage` gains `program TEXT NOT NULL DEFAULT 'claude_code'`.
+- `plan_windows` is rebuilt with `program TEXT NOT NULL` and the primary key
+  `(program, window)`; its rows move with `program = 'claude_code'`.
+- The agent defaults' new members live in the `settings` row as JSON; a row
+  without them reads as Claude Code with every model and effort the
+  program's own.
+- Program status is in memory only.
+
+### The app
+
+**Settings, Agent defaults** gains, above "Agents working at once":
+
+- `Program`, a menu button: `Claude Code`, `agy`, `Codex`, the current one
+  checked; a program that is not usable is in the menu, disabled, with its
+  state's short line under its name. Help: `New agents and intents use this
+  program unless you choose another. An agent keeps the program it was made
+  with.`
+- A group `Agent programs`, one block per program, its name as the title:
+  - its status line (texts below);
+  - `Model`, a text field, placeholder `The program's default`;
+  - `Effort`, a menu: `The program's default`, `Low`, `Medium`, `High`,
+    `Extra high`, `Max`;
+  - for agy only, under its status: the FAQ sentence above.
+  - At the group's foot: **Check again** (`POST /v1/programs/check`); while
+    it runs, `Checking…`.
+
+| State | Status line |
+| --- | --- |
+| `ready` | `Version 2.1.332 · /path/to/claude` |
+| `unknown_version` | `Installed at /path/to/agy. Its version could not be read; it runs anyway.` |
+| `missing` | `Not installed on this computer.` (on another machine: `Not installed on build.example.`) |
+| `too_old` | `Version 0.140.0 is older than 0.151.0, the oldest SmithAgents works with. Update it, then Check again.` |
+| `unsupported` | `This version of SmithAgents cannot run agy yet.` |
+| `unchecked` | `Not checked yet.` |
+| no status (an older daemon, or not read yet) | nothing |
+
+**New agent** keeps its click: an agent of the Workspace's default program.
+Beside it a small menu button (accessible label `Choose the program for a new
+agent`) lists `New agent with Claude Code`, `New agent with agy`, `New agent
+with Codex`, the default's item ending ` (default)`, an unusable one disabled
+with its status line as its tooltip. Choosing one then picks the repository
+as New agent does today.
+
+**An agent's row** shows, after its name, the program's name in the muted
+tone when it is not the Workspace's default (`Mercury  Codex`); the
+accessible label and the compact marker's tooltip always name it: `Mercury,
+Codex, Working`. When the program is not usable, the row's status mark gains
+the warning tone and its tooltip ends with the status line.
+
+**An agent's chat page** header reads `Mercury · Codex` (the web page's
+agent gains `program`; its name comes from the same three names).
+
+**The intent editor**, beside Send while the intent is not Sent: `Program:`
+and a menu, `Workspace default (Claude Code)`, `Claude Code`, `agy`, `Codex`
+(`PUT /v1/intents/{id}/program`). A queued intent's card names the program
+when it is not the default. A Sent intent's card shows its agent's.
+
+**The Limits section's Now block** names the program before each window:
+`Claude Code, 5-hour window: 82% used, resets at 12:40 PM, read 12m ago`.
+
+**What a person reads**:
+
+- A program missing or too old: the menus above; a message to its agent is
+  refused with the daemon's sentence in the chat's notice; a queued intent
+  reads `The agent could not start: <sentence>`.
+- A program signed out or refused: A2's sentences, made per program (see the
+  changes A2 needs).
+- A program that refuses a turn: the chat shows `Agent process failed:` and
+  the program's own message, as today.
+
+### Every sentence the daemon writes
+
+`PROGRAM` is the program's name; `WHERE` is `where this Workspace's agents run`.
+
+| Case | Sentence |
+| --- | --- |
+| missing, found by name | `PROGRAM is not installed WHERE: no COMMAND on the daemon's PATH. Install it there, then Check again in Settings, Agent defaults.` |
+| missing, a path given | `PROGRAM is not installed WHERE: nothing can run at PATH. Install it there, then Check again in Settings, Agent defaults.` |
+| too old | `PROGRAM VERSION is older than MINIMUM, the oldest version SmithAgents works with. Update it WHERE, then Check again in Settings, Agent defaults.` |
+| unsupported | `This daemon cannot run PROGRAM yet.` |
+| version unreadable (usable) | `PROGRAM did not say its version; SmithAgents runs it anyway.` |
+| a polish pass cannot start it | `polish pass N could not start PROGRAM; check that it is installed, then retry` |
+| a polish pass failed in it | `polish pass N failed in PROGRAM; retry` |
+| agy's run ended interrupted | `the turn was interrupted` |
+| a Codex answer that is not JSON | `PROGRAM's answer was not the JSON that was asked for` (log and `InvalidOutput`) |
+
+The two polish sentences replace today's "the claude CLI" ones. The
+not-usable sentences follow `could not start the agent: ` and `polish pass N
+could not start: ` unchanged.
+
+## How it is tested
+
+No real `claude`, `agy` or `codex`; no network beyond loopback.
+
+- **Stand-ins** beside `fake-claude`, in `crates/server/tests/bin/`:
+  `fake-agy` and `fake-codex`, POSIX `sh` like it. Each is driven by its own
+  variables (`FAKE_AGY_…`, `FAKE_CODEX_…`): `FIXTURE` (the JSONL printed on
+  stdout), `ARGS_FILE`, `STDIN_FILE`, `EXIT`, `SLEEP`, `PID_FILE`,
+  `TERM_FILE`, `STDERR`, `CONTROL_DIR`, `ENV_NAMES_FILE`, `ENV_VALUES` and
+  `ENV_VALUES_FILE` (as the agent's environment plan gives `fake-claude`),
+  `VERSION` (printed for `--version`; default the minimum), and
+  `STRUCTURED_FILE` (agy: printed as the `result`'s `structured_output` when
+  argv has `--json-schema`; Codex: printed as the last `agent_message`'s text
+  when argv has `--output-schema`, and the schema file copied to
+  `FAKE_CODEX_SCHEMA_COPY`, so a test sees it existed while the run ran).
+  `fake-codex` answers `login status` with `FAKE_CODEX_LOGIN_STATUS_EXIT`
+  (A2's check) and appends each `login`/`logout` run to `FAKE_CODEX_AUTH_LOG`.
+- **Fixtures**, each made from a real recording (below) with only what must
+  go removed: `agy_stream_hello.jsonl`, `agy_stream_resumed.jsonl`,
+  `agy_stream_tool_use.jsonl`, `agy_stream_structured.jsonl`,
+  `agy_stream_signed_out.jsonl`, `agy_stream_interrupted.jsonl`;
+  `codex_exec_hello.jsonl`, `codex_exec_resumed.jsonl`,
+  `codex_exec_tool_use.jsonl`, `codex_exec_structured.jsonl`,
+  `codex_exec_signed_out.jsonl`, `codex_exec_interrupted.jsonl`.
+- **Parsers**: unit tests per fixture, as `claude_parser.rs` has (every event
+  in order; usage; the session id; text joined equals the result's text);
+  lines that miss fields never panic; an unknown line is skipped.
+- **Harnesses**: `crates/server/tests/agy_harness.rs` and
+  `codex_harness.rs` check the argv of a new and a resumed turn, the prompt
+  on stdin (agy's as one stream-json line), model and effort, the append (agy:
+  on the first message only; Codex: the TOML string, with a text holding `"`,
+  `\` and a line break), `--settings` (and `modelProvider` when the
+  environment holds `GEMINI_API_KEY`), the structured run's flags, the schema
+  file removed after success, failure and timeout. The process's life (exit,
+  stderr tail, grandchildren, stop) is tested once, on the shared runner,
+  through `claude_harness.rs` as today.
+- **The daemon**: `Programs` passes each request to its program; a
+  `FakeHarness` records `program`; a message to an agent whose program is
+  `missing` is refused with 409 and not kept, and is accepted after the
+  stand-in appears and 10 s pass (a paused clock); a queued intent on a
+  missing program leaves nothing and starts on `programs_updated`; New agent
+  with `program` absent uses the default; the version check reads `2.1.332
+  (Claude Code)`, `codex-cli 0.151.0`, nothing, and an older version;
+  `AGY_CLI_DISABLE_AUTO_UPDATE` is set for agy only.
+- **The environment**: an agent of each program gets its own program's
+  assigned variables and none of another's; `[agent_env]` naming both
+  `CLAUDE_CODE_OAUTH_TOKEN` and `CODEX_API_KEY` gives each to its program
+  only; `GH_TOKEN` reaches all three; the three lists share no name.
+- **Limits**: a migrated database's plan readings are Claude Code's; a
+  `rejected` Claude Code reading holds a queued Claude Code intent and not a
+  Codex one; budgets add up all three programs.
+- **The app**: headless GPUI tests and view models for every text above; the
+  web page's header.
+
+### Real runs needed (none made; the coordinator asks the owner)
+
+Each in a scratch folder made for it (`git init` in an empty folder), with
+the program's smallest model and low effort, recorded with stdout to a file
+and stderr to another. Spend is an estimate, not a quote: each run is one
+short turn; each program sends a large system prompt (tens of thousands of
+input tokens, mostly cache reads after the first).
+
+| # | Program | Run | Shows |
+| --- | --- | --- | --- |
+| C1 | Codex | the turn command line above, prompt `Reply with the single word: hello.` | `thread.started`, items, `turn.completed` usage |
+| C2 | Codex | `resume <C1's id>`, prompt `Reply with the single word: again.` | the flag order around `resume`; per-turn or running usage; the same id |
+| C3 | Codex | prompt `Run ls here, then create a file note.txt containing hi, then say done.` | `command_execution`, `file_change` items |
+| C4 | Codex | the polish command line with pass 1's schema, prompt `Return the title probe, kind task, current behavior none, and no questions.` | `--output-schema` with the real schema; the answer's text |
+| C5 | Codex | C1 with `CODEX_HOME` an empty folder; and `codex login status` there and in the signed-in folder; and `codex --version` | a refusal's lines (spends nothing); status exits |
+| C6 | Codex | prompt `Run sleep 60, then say done.`; TERM to its group after 5 s; then C2's resume on that id | what a stopped turn prints; resume after a stop |
+| A1 | agy | the turn command line above, prompt `Reply with exactly the word: hello.` | `init`, `step_update`s, `result` |
+| A2 | agy | the same with `--conversation <A1's id>`, prompt `Reply with exactly the word: again.` | resume with stream-json input; `num_turns`; usage scope |
+| A3 | agy | prompt `Run ls here, then create a file note.txt containing hi, then say done.` | tool steps' `tool_name` and `parameters` keys |
+| A4 | agy | the polish command line with pass 1's schema and the deny list | `structured_output`; denied tools refused without waiting |
+| A5 | agy | `agy --version`; `agy -p /usage` | the version's format; whether `/usage` answers without a model turn, and how it exits |
+| A6 | agy | A1 with `--settings '{"modelProvider":"gemini"}'` and `GEMINI_API_KEY=not-a-key` | a refused credential's `result` (spends nothing) |
+| A7 | agy | prompt `Run sleep 60, then say done.`; TERM after 5 s; then A2's resume on that id | what a stopped turn prints; resume after a stop |
+
+Codex C1 to C4 and C6, and agy A1 to A4 and A7, each spend one small turn: on
+a subscription a small share of its 5-hour window; on an API key, cents.
+C5, A5 and A6 spend no model turn. No run signs in, out, or changes a stored
+login (C5 uses an empty folder of its own; A6 an invented key).
+
+**Removed from a recording before it is committed**, by hand, then read
+again: session, conversation and thread ids (replaced by made-up UUIDs, the
+same one throughout a file); every absolute path (agy's `init.cwd`, Codex's
+`command` strings, `tool_info.output`, `log_uri`, `workspace_uris`) as
+`/path/to/project`; the folder listing of `ls` beyond `note.txt`; any account
+name, email, organization or plan name; any token or key, and the invented
+key of A6; host names. Kept: event kinds, field names, usage numbers, model
+names, `status` and error texts that hold none of the above.
+
+## Compatibility
+
+- **`PROTOCOL`: raised by one**, set by the coordinator after the rebase
+  (decision 11): new routes and an event the app relies on, a field New agent
+  sends that an older daemon would ignore (making a Claude Code agent where
+  Codex was asked for), and a hold that names its program. An older app and a
+  newer daemon, or the reverse, meet the version banner.
+- **Migration** as above. A daemon built before it refuses the newer
+  database, as after `0006` and `0007`; copy the database first if going back
+  matters.
+- **What an older peer sees** is only the banner; within one protocol nothing
+  is older. Every record written before reads as Claude Code.
+- **The daemon's flags**: `--claude-bin` stays; `--agy-bin` and `--codex-bin`
+  are new, with defaults, so a start script that passes none is unchanged.
+- **Plugin contract**: unchanged (1).
+- **Error codes**: new `program_unavailable`, `unknown_program`,
+  `invalid_model`; `invalid_state` reused with its meaning. Look again after
+  the rebase.
+- **The guides**: `docs/limits.md` (per-program plan windows; the other two
+  programs report none), a new `docs/agent-programs.md` (choosing a program,
+  each program's command lines, sign-ins, the agy FAQ sentence, versions,
+  `--agy-bin` and `--codex-bin`).
+
+## Suggested split into plans
+
+Four, in this order, one implementer in the worktree at a time:
+
+1. **The program as a thing an agent has.** `AgentProgram`, `Effort`,
+   `AgentDefaults`' members, `Agent.program`, `Intent.program`; the
+   migration; the shared runner out of `claude.rs`; `Programs`; the
+   per-program sign-in rules in `child_env`; the program status (discovery,
+   version, states, route, event, the refusals and the start errors); the
+   polish passes under the default program, their sentences and the prompt's
+   opening; model and effort through to Claude Code; the per-program plan
+   readings and hold; `PROTOCOL`; the client's calls; the guides' first
+   part. Claude Code alone is behind it; agy and Codex are `unsupported`.
+2. **Codex**: its harness, parser and structured run, `fake-codex`, the
+   fixtures from C1 to C6, its tests, its part of the guide.
+3. **agy**: the same, from A1 to A7.
+4. **The app**: Agent defaults' rows, New agent's menu, rows, tooltips, the
+   chat page's header, the intent editor's menu, the Now block, the status
+   lines and Check again; the remote check's three keys (after B1's plans
+   2 and 3 merge).
+
+Plans 2 and 3 wait for their recordings; whichever arrives first goes first.
+Plan 4 needs plan 1 only and may go before 2 and 3 (agy and Codex then show
+`unsupported`).
+
+**Earlier plans that must change first.** The agent's environment plan
+(A1's third, built next) must not hard-code Claude Code's list inside the
+builder of an agent's process: see its changes below. A2's plans are written
+after plan 1 here, against `AgentProgram`. B1's check script gains its keys
+in plan 4, after B1 merges.
+
+## Changes the two other documents need (for the coordinator)
+
+### The agent's environment plan (`docs/superpowers/plans/2026-11-29-the-agents-environment.md`)
+
+What it must not hard-code, at no cost to it now: the sign-in list inside the
+builder, and "the agent CLI" as if there were one.
+
+- **Global Constraints, "What an agent's process is given":** step (1) reads
+  "without any of the sign-in variables of the agent's program when
+  `[agent_env]` assigns that program a sign-in"; step (3) stays "nothing",
+  with "E1 adds `AGY_CLI_DISABLE_AUTO_UPDATE=true` for agy" noted.
+- **Global Constraints, "The sign-in variables":** the 19 are Claude Code's:
+  one constant `CLAUDE_CODE_SIGN_IN: SignInRule { variables: [the 19],
+  folder: Some("CLAUDE_CONFIG_DIR") }` in place of `SIGN_IN_VARIABLES`; its
+  doc says E1 adds agy's and Codex's beside it. (`SignInRule` takes a
+  program; until E1 plan 1 adds `AgentProgram`, the plan defines the struct
+  without the `program` member and E1 adds it.)
+- **Task 1, Interfaces and tests:** `assigns_sign_in(rule: &SignInRule, name:
+  &str)`; the test asserts the Claude Code rule as written today.
+- **Task 4, Interfaces:** `agent_process_env(snapshot, given, rule)` and
+  `set_agent_env(cmd, given, rule)` take the rule; `ClaudeCodeHarness::command`
+  passes `&CLAUDE_CODE_SIGN_IN`. Both stay in `child_env.rs`, callable by any
+  harness.
+- **Decision 1:** "the agent CLI ranks…" becomes "Claude Code ranks…"; the
+  rule is said for "the agent's program".
+- **Task 8, the guides:** the sign-in rule's paragraph says the 19 are Claude
+  Code's, and that each program has its own list (E1).
+- **Review Focus 1 and Task 8's test** are unchanged (they prove Claude
+  Code's case); E1's plan 1 adds "another program's variable never reaches
+  an agent".
+
+### The sign-in design (`.worktrees/sign-in-service/docs/superpowers/specs/2026-11-29-sign-in-service-design.md`)
+
+- **Intent, Goals:** "its agents (Claude Code, under some subscription)"
+  becomes "its agents' programs (Claude Code, agy, Codex), one sign-in of
+  each per daemon [owner]".
+- **What the agent CLI's documentation says:** becomes one subsection per
+  program; agy's and Codex's facts are this design's "Sign-in per program"
+  table, with its [unconfirmed] marks.
+- **Words, What a sign-in is:** the one `agents` row becomes one row per
+  program in use: id `agents:<program>` (`agents:claude_code`,
+  `agents:agy`, `agents:codex`), kind `agents`, a `program` member, `name`
+  the program's name. A program is in use when it is the Workspace's default
+  or an open agent or an unresolved intent uses it. Rows in program order,
+  then providers, then plugins.
+- **On the wire:** the example's agents row gains `"program"`; `sign_in.run`
+  and `sign_out.run` per program; `{"how": "token", "variable": …}` names the
+  program's credential (`CLAUDE_CODE_OAUTH_TOKEN`, `CODEX_API_KEY`,
+  `GEMINI_API_KEY`).
+- **The assignment:** per program. `own_folder`: Claude Code's
+  `<home>/claude-config/` (`CLAUDE_CONFIG_DIR`); Codex's `<home>/codex-home/`
+  (`CODEX_HOME`, with `-c cli_auth_credentials_store="file"` on every run and
+  in the shown login command); agy has none (the choice is not offered).
+  `secrets`: the program's own list. `sign_in_assigned_in_file` names the
+  program's variable. The agy FAQ sentence on agy's row and in its Assign form.
+- **Several subscriptions, step by step:** per program; agy's login is one
+  per OS user, so two Workspaces on one computer share it unless each uses an
+  API key.
+- **Checks:** per program: `claude auth status --json`; `codex login status`
+  (exit status only: 0 `signed_in`, any other `signed_out`; output unread);
+  agy: none, its row `unknown` with `agy has no command that checks its
+  sign-in without a turn; its turns say when it is not signed in.` (until
+  real run A5 settles `agy -p /usage`). The expected-method table is Claude
+  Code's only.
+- **The hold:** per program: `agent_env(program)` answers that program's
+  hold; Claude Code's agents keep working while Codex's are held. The
+  readings per program: Claude Code's three; agy's `result` `ERROR` with
+  `authentication required` (`signed_out`); Codex's after real run C5 (until
+  then `nothing`). The hold's sentences name the program.
+- **Signing out:** the daemon runs `claude auth logout` or `codex logout`
+  (with `CODEX_HOME`) for an own folder; agy's is shown: `run agy, then type
+  /logout`.
+- **Routes:** `POST /v1/sign-ins/check` takes `{"id": "agents:codex"}`; `PUT
+  /v1/sign-ins/agents/{program}`; `POST
+  /v1/sign-ins/agents/{program}/sign-out`.
+- **What is stored:** `sign_ins.agents` becomes a map by program, the hold
+  per program; the record's `version` 2 reads a version 1 record as Claude
+  Code's.
+- **The app:** a popover row per program; the Assign form's caption `Assign a
+  PROGRAM sign-in`; every "Claude Code" in its texts becomes the program's
+  name; the status bar's held sentences name the program.
+- **Every sentence the daemon writes:** "Claude Code" becomes `PROGRAM`.
+- **How it is tested:** `fake-codex`'s `login status` and `logout` branches;
+  `fake-agy` has none.
+- **Suggested split into plans; What this part needs:** A2's plans follow
+  E1's plan 1 and use `AgentProgram`, `sign_in_rule(program)`,
+  `TurnRequest.program` and the per-program `set_agent_env`.
+
+## Risks
+
+- **agy on a personal Google account**: the official FAQ says running agy
+  inside another application is not supported on consumer plans, and
+  breaking Google's terms "can result in suspension or termination of your
+  account". The design says so in the app; the owner decides.
+- **agy's login cannot be kept apart per daemon** on one OS user, and needs a
+  desktop keyring: a remote Linux daemon started over SSH may not reach it.
+  The API key way works everywhere.
+- **Output that no one promises**: neither agy's stream nor Codex's JSONL has
+  a versioned schema (Codex's changed shape in 2025, its own pull request
+  says). Each parser is proven against one recording; the programs update
+  themselves. A change fails turns with a parser's sentence, not silently,
+  and needs a new recording.
+- **Codex's usage may be a running total** on a resumed thread (C2 settles
+  it; the design says what plan 2 does then).
+- **No plan windows for agy or Codex**: a queue of their intents can start
+  one after another into a usage limit, each failing. A2's hold covers
+  sign-ins only.
+- **agy's append rides in the first message** and may be summarised away by
+  a compaction inside agy.
+- **Unattended in three ways**: each program's flag bypasses everything; each
+  program loads MCP servers and settings its own way. The blast radius stays
+  the runtime's machine [decided], now through three programs.
+- **Codex's text arrives whole**: its agents read "quiet" while working.
+- **A big first plan** touching shared files (the harness, the store, the
+  limits, the defaults) beside A1's third plan and A2.
+
+## Left to the builder
+
+- The shape of a per-run parser (a trait or an enum) and where Claude Code's
+  stateless parser sits in it.
+- How the program status is shared between the routes, the agent service,
+  the intent service and the scheduler, without a loop.
+- The layout of the Program menu, the Agent programs group, the New agent
+  menu and the intent editor's menu, in the app's voice for sentences not
+  quoted here.
+- How the per-program plan hold is split in `StartGate` (a set of held
+  programs beside the held repositories).
+- The test names, with the cases under "How it is tested".
+
+## Calls made for the owner (to verify)
+
+1. "One per type of each" read as one sign-in of each program per daemon.
+2. One adapter per program's own non-interactive mode, over one shared
+   process runner; not ACP, not Codex's app server.
+3. An agent keeps its program; existing agents become Claude Code agents; the
+   Workspace's default is Claude Code until changed.
+4. An intent may name its program (`null`: the default when its agent is
+   made); the polish passes run under the Workspace's default.
+5. One model and one effort per program per Workspace, read at each turn;
+   models typed, not listed; `SMITHAGENTS_POLISH_MODEL` stays Claude Code's.
+6. agy's prompt through stream-json input (stdin); its append opens the
+   first message; `artifactReviewPolicy: always-proceed` for turns; a deny
+   list for polish; `WAITING` is a completed turn.
+7. No sandbox for any program's turns (each would stop pushes or commits);
+   Codex's read-only sandbox for its polish passes.
+8. Minimum versions are the recorded ones; an older program is refused with a
+   sentence, a newer one runs; a version that cannot be read runs.
+9. Programs found by `--claude-bin`, `--agy-bin`, `--codex-bin` or `PATH`,
+   with no setting in the app; checked at start, on request, and before a
+   refusal older than 10 s.
+10. `AGY_CLI_DISABLE_AUTO_UPDATE=true` for every agy process the daemon
+    starts.
+11. A program's sign-in variables named in `[agent_env]` reach that
+    program's agents only; each program has its own list; agy has no folder,
+    Codex's own folder forces the file store.
+12. The plan hold per program; budgets, machine limits, spacing and the queue
+    limit per daemon; usage rows record their program.
+13. agy is supported under any sign-in it has, with the FAQ's sentence
+    always shown in its settings; a Gemini API key is the way the app points
+    to.
+14. agy's sign-in has no check until real run A5 settles `agy -p /usage`;
+    Codex's check reads only `codex login status`'s exit status.
+15. The remote check reports where each program is (`command -v`) and runs
+    none of them.
+16. The names: `claude_code`, `agy`, `codex`; "Claude Code", "agy", "Codex";
+    `/v1/programs`, `programs_updated`, `program_unavailable`,
+    `unknown_program`, `invalid_model`, `<home>/codex-home`.
