@@ -36,6 +36,15 @@
 
 mod agent_env;
 mod file;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "a turn's events and a polish pass's answer are masked by the tasks that wire \
+                  the agent's environment into them"
+    )
+)]
+mod mask;
 mod pointer;
 mod provider;
 mod resolve;
