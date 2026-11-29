@@ -187,12 +187,14 @@ pub fn gb_text(bytes: u64) -> String {
     }
 }
 
-/// Free memory or disk space, as [`gb_text`] reads it but rounded down, so
-/// that space under a limit never reads as the limit: "3.9 GB", not "4 GB",
-/// for 3.97 GB. A count half a byte short of a tenth counts as that tenth: a
-/// tenth of 2^30 bytes is no whole number of bytes, and the count nearest to
-/// it reads as it ("6.1 GB" for 6,549,825,126 bytes). A limit is a whole
-/// number of GB, so this never lifts space under it to it.
+/// Free memory or disk space, as [`gb_text`] reads it but rounded down. The
+/// queue holds while free space is below its limit, so space under a limit
+/// never reads as the limit ("3.9 GB", not "4 GB", for 3.97 GB), and space at
+/// or above it never reads as under it. A count half a byte short of a tenth
+/// counts as that tenth: a tenth of 2^30 bytes is no whole number of bytes,
+/// and the count nearest to it reads as it ("6.1 GB" for 6,549,825,126 bytes,
+/// as the design shows it). A limit is a whole number of GB, a whole number
+/// of bytes, so that half byte never lifts space under it to it.
 pub fn free_gb_text(bytes: u64) -> String {
     let tenths = (u128::from(bytes) * 10 + 5) / u128::from(GIB);
     if tenths < 100 {
@@ -209,9 +211,13 @@ pub fn tokens_text(tokens: u64) -> String {
     tokens_in(tokens, |n, unit| (n + unit / 2) / unit)
 }
 
-/// Tokens used, as [`tokens_text`] reads them but rounded down, so that a
-/// count under its budget never reads as the budget: "4.9M of 5M", not
-/// "5M of 5M", for 4,960,000.
+/// Tokens used, as [`tokens_text`] reads them but rounded down. The queue
+/// holds once the count reaches its budget, so a count under the budget
+/// never reads as it ("4.9M of 5M", not "5M of 5M", for 4,960,000). That
+/// holds for every budget Settings offers, each a whole tenth of its unit. A
+/// budget set otherwise through the API is read to the nearest by
+/// [`tokens_text`], and a count that has reached it can then read under it
+/// ("7.5M of 7.6M" for 7,560,000 of 7,560,000).
 pub fn used_tokens_text(tokens: u64) -> String {
     tokens_in(tokens, |n, unit| n / unit)
 }
@@ -241,10 +247,17 @@ pub fn percent_text(percent: f64) -> String {
     format!("{}%", percent.round())
 }
 
-/// CPU use, as [`percent_text`] reads it but on the side of `max_percent`
+/// CPU use, to the nearest whole percent but on the side of `max_percent`
 /// it is on: above the limit it reads at least one more than the limit
 /// ("86%" for 85.3 over 85), at or below it no more than the limit. With no
 /// limit, the nearest percent.
+///
+/// The queue holds while CPU use is above its limit, so a use that holds it
+/// never reads as the limit itself, nor one that does not as over it. Away
+/// from the limit the figure stays the nearest ("91%" for 91.3 over 85, as
+/// the design shows it), where rounding up would say more than was read.
+/// The hold sentence, the status bar and the `Now` block all read CPU use
+/// through this, so they never disagree.
 pub fn cpu_text(percent: f64, max_percent: Option<u8>) -> String {
     let shown = percent.round();
     let shown = match max_percent.map(f64::from) {

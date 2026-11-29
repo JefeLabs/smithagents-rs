@@ -969,6 +969,12 @@ fn a_crossed_limit_never_reads_as_met() {
             "Waiting: CPU use is at 86%. The limit is 85%.",
             "Queue held: CPU use is at 86%",
         ),
+        // Away from the limit, the nearest percent, as the design shows it.
+        (
+            &cpu_hold(),
+            "Waiting: CPU use is at 91%. The limit is 85%.",
+            "Queue held: CPU use is at 91%",
+        ),
     ] {
         assert_eq!(hold_reason(hold, now(), &zone()), sentence);
         let model = connected_with(Some(holding(vec![hold.clone()])), true);
@@ -1044,6 +1050,14 @@ fn a_crossed_limit_never_reads_as_met() {
     assert_eq!(
         bar(&on, &limits).as_deref(),
         Some("CPU 85% · Memory 4 GB free · Disk 10 GB free")
+    );
+    // CPU well over its limit reads the nearest percent, in Settings and in
+    // the status bar alike.
+    let over = reading(91.3, 4 * GIB, 10 * GIB, 5_000_000);
+    assert_eq!(block(&over, &limits)[0], "CPU 91% over the last minute");
+    assert_eq!(
+        bar(&over, &limits).as_deref(),
+        Some("CPU 91% · Memory 4 GB free · Disk 10 GB free")
     );
     // CPU just under its limit never reads above it; with no limit, the
     // nearest percent.
