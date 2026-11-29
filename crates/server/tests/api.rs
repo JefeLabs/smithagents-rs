@@ -1520,6 +1520,45 @@ async fn limits_out_of_range_are_invalid_and_nothing_is_stored() {
 }
 
 #[tokio::test]
+async fn limits_that_are_not_of_their_type_are_a_bad_request_and_nothing_is_stored() {
+    let fx = default_fx().await;
+    let (status, stored) = fx
+        .call(
+            Method::PUT,
+            "/v1/settings/agent-defaults",
+            Some(json!({ "limits": { "cpu_max_percent": 80 } })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{stored}");
+    for body in [
+        json!({ "limits": { "cpu_max_percent": 256 } }),
+        json!({ "limits": { "memory_min_free_gb": -4 } }),
+        json!({ "limits": { "cpu_max_percent": 80.5 } }),
+        json!({ "limits": null }),
+    ] {
+        let (status, answer) = fx
+            .call(
+                Method::PUT,
+                "/v1/settings/agent-defaults",
+                Some(body.clone()),
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {answer}");
+        assert_error(&answer, "bad_request");
+        assert!(
+            answer["message"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("invalid JSON: ")),
+            "{answer}"
+        );
+        let (_, now) = fx
+            .call(Method::GET, "/v1/settings/agent-defaults", None)
+            .await;
+        assert_eq!(now, stored, "{body}");
+    }
+}
+
+#[tokio::test]
 async fn a_body_without_limits_turns_every_limit_off() {
     let fx = default_fx().await;
     let (status, body) = fx

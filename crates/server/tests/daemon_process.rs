@@ -1078,6 +1078,41 @@ async fn an_intent_held_only_by_a_limit_keeps_an_idle_daemon_up() {
     stays_up_until_every_limit_is_off(&mut daemon, &home, id).await;
 }
 
+/// A hold that ends by the clock lets its intent go with nobody asking: the
+/// daemon's sampler wakes the queue, which the daemon connects to it once
+/// the scheduler has started. The plan's hold ends at its reset time,
+/// whatever the machine's numbers. On a machine that is not loaded the
+/// daemon is up within the 3 seconds, so its first pass finds the queue
+/// held and only a wake can start the intent.
+#[tokio::test]
+async fn an_intent_held_until_the_plans_reset_starts_by_itself() {
+    let tmp = tempfile::tempdir().unwrap();
+    let now = Utc::now();
+    let refused = PlanWindow {
+        window: "five_hour".into(),
+        status: PlanStatus::Rejected,
+        utilization: Some(1.0),
+        resets_at: Some(now + TimeDelta::seconds(3)),
+        seen_at: now,
+    };
+    let (home, id) = home_with_a_queued_intent(
+        tmp.path(),
+        json!({"queue_limit": null, "limits": {"hold_on_plan_limit": true}}),
+        Some(refused),
+    )
+    .await;
+    let mut daemon = spawn_idle_after_a_second(tmp.path(), &home);
+    daemon.wait_for_lockfile(&home).await;
+    let status = daemon.wait_exit(PATIENCE).await.unwrap_or_else(|| {
+        panic!(
+            "no exit once the plan's hold ended; log:\n{}",
+            daemon.log_text()
+        )
+    });
+    assert_eq!(status.code(), Some(0), "log:\n{}", daemon.log_text());
+    assert_eq!(stored_state(&home, id).await, IntentState::Sent);
+}
+
 /// The queue's first pass is judged on a sample of the machine that has
 /// ended: before one, a memory floor holds nothing, and the intent would
 /// start at once.
