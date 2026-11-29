@@ -471,6 +471,7 @@ fn the_relays_limits_are_the_designs() {
     assert_eq!(
         RelayLimits::default(),
         RelayLimits {
+            held: 128,
             tls_carried: 16,
             waiting: 64,
             turn: Duration::from_secs(10),
@@ -579,6 +580,7 @@ async fn a_connection_that_gets_no_turn_in_time_is_closed() {
         tls_carried: 1,
         waiting: 4,
         turn,
+        ..RelayLimits::default()
     };
     let relay = relay_to(server.upstream(), limits).await;
     let _open = carried(&relay, b'x').await;
@@ -708,6 +710,74 @@ impl PlainServer {
             _dir: dir,
         }
     }
+}
+
+/// At least `wanted` open files for this test process, when the system
+/// lets it raise its own limit (a soft limit of 256, macOS's default for a
+/// shell, is too few for 129 connections held at both ends here).
+fn at_least_open_files(wanted: u64) {
+    use rustix::process::{getrlimit, setrlimit, Resource};
+
+    let limit = getrlimit(Resource::Nofile);
+    if limit.current.is_some_and(|current| current < wanted) {
+        let current = Some(limit.maximum.map_or(wanted, |most| most.min(wanted)));
+        setrlimit(
+            Resource::Nofile,
+            rustix::process::Rlimit { current, ..limit },
+        )
+        .unwrap();
+    }
+}
+
+/// A connection to the relay that is carried to an echoing upstream, asked
+/// again while the relay closes it: a place given back a moment ago may not
+/// be free yet.
+async fn carried_once_free(relay: &Relay, byte: u8) -> TcpStream {
+    within("a place in the relay", async {
+        loop {
+            let mut local = sends(relay, &[byte]).await;
+            let mut back = [0u8; 1];
+            if local.read_exact(&mut back).await.is_ok() {
+                assert_eq!(back, [byte]);
+                return local;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+}
+
+/// One cap for the whole relay: 128 connections at once, a port-forward's
+/// included. The 129th is closed at accept, nothing read from it, and never
+/// reaches the upstream. One that ends gives its place back.
+#[tokio::test]
+async fn the_relay_holds_at_most_128_connections_a_forward_s_included() {
+    at_least_open_files(2048);
+    let forward = PlainServer::start().await;
+    let relay = Relay::start().await.unwrap();
+    relay.set_upstream(Some(Upstream::Plain {
+        socket: forward.socket.clone(),
+    }));
+    let mut open = Vec::new();
+    for n in 0..128u32 {
+        open.push(carried(&relay, (n % 200) as u8).await);
+    }
+    assert_eq!(forward.open.load(Ordering::SeqCst), 128);
+
+    let mut the_129th = sends(&relay, b"x").await;
+    assert_closed(&mut the_129th).await;
+    assert_eq!(forward.most_open.load(Ordering::SeqCst), 128);
+
+    // One ends: a place comes back.
+    drop(open.pop());
+    let _again = carried_once_free(&relay, b'y').await;
+    assert_eq!(forward.most_open.load(Ordering::SeqCst), 128);
+    // Over HTTPS too: the place is the relay's, whatever the upstream.
+    let server = TlsServer::start(Answers::LikeADaemon, echo).await;
+    relay.set_upstream(Some(server.upstream()));
+    let mut over_https = sends(&relay, b"z").await;
+    assert_closed(&mut over_https).await;
+    assert_eq!(server.accepted.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

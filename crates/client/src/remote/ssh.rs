@@ -13,7 +13,9 @@
 //!
 //! A forward's local end is a Unix-domain socket in a fresh folder of this
 //! user's alone, never a loopback port another program could take first;
-//! the forward is Unix only, as the process-group kill is.
+//! the forward is Unix only, as the process-group kill is. The folder is
+//! made only in a place no other user can write in (or a sticky one), and
+//! the socket is trusted only when what accepts on it runs as this user.
 //!
 //! Each call has a time limit; when it passes, or the call is dropped, the
 //! call's whole process group is killed. Standard output can carry the daemon's lockfile, token
@@ -292,8 +294,12 @@ impl Ssh {
     /// `ssh` with the call's options plus `-N -o ExitOnForwardFailure=yes
     /// -o StreamLocalBindMask=0177 -o ControlMaster=no -o ControlPath=none
     /// -L <socket>:127.0.0.1:<remote_port>`, held open. The socket is
-    /// `forward` in a fresh folder of mode 0700; the forward is ready once it
-    /// accepts (15 s), else ForwardFailed with the last line `ssh` printed.
+    /// `forward` in a fresh folder of mode 0700, made only in a place that
+    /// is this user's or root's and that no one else can write in unless it
+    /// is sticky; the forward is ready once a process of this user's accepts
+    /// on it (15 s), else ForwardFailed with the last line `ssh` printed (or,
+    /// when another user's accepted, or no place can be trusted, a sentence
+    /// that says so and names no path).
     /// It never rides the owner's shared connection (a ControlMaster would
     /// keep the forward after this handle is gone), so it signs in on a
     /// connection of its own. Dropped before it is ready, as when it fails
@@ -628,6 +634,22 @@ fn read_route(text: &str) -> Result<Route, RemoteError> {
     Ok(Route::Direct { host })
 }
 
+/// This process's user (its effective user id): the user a forward's
+/// socket must be accepted by.
+#[cfg(unix)]
+pub(super) fn this_user() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
+/// Whether the process at the other end of `stream`, a connection to a
+/// forward's socket, runs as `user` (the system's `peer_cred`). One whose
+/// user cannot be read does not. A path alone proves nothing: the folder
+/// it is in may not be what it was when the forward was set up.
+#[cfg(unix)]
+pub(super) fn accepted_by(stream: &tokio::net::UnixStream, user: u32) -> bool {
+    stream.peer_cred().is_ok_and(|peer| peer.uid() == user)
+}
+
 /// The port-forward: `ssh -N -L <socket>:127.0.0.1:<port>`, its socket in a
 /// fresh folder of this user's alone. Unix only.
 #[cfg(unix)]
@@ -644,8 +666,8 @@ mod socket {
     use tokio::task::JoinHandle;
 
     use super::{
-        describe, kill, options_of, read_chunks, reap, Forward, RemoteError, Running, Ssh, Tail,
-        DRAIN_AFTER_EXIT,
+        accepted_by, describe, kill, options_of, read_chunks, reap, this_user, Forward,
+        RemoteError, Running, Ssh, Tail, DRAIN_AFTER_EXIT,
     };
 
     /// What a forward adds to the options of every call: no command; an exit
@@ -677,6 +699,14 @@ mod socket {
     /// What [`SocketDir::new`] says when it cannot make a folder: it names
     /// no path.
     pub(super) const NO_FOLDER: &str = "a private folder for the port-forward could not be made";
+    /// What [`SocketDir::new`] says when the only places it could use are
+    /// another user's, or open to other users' writes: it names no path.
+    pub(super) const UNTRUSTED_FOLDER: &str =
+        "the temporary folder cannot be trusted: another user owns it or can write in it";
+    /// What a forward says when its socket was accepted on by a process of
+    /// another user: it is not this forward's `ssh`.
+    pub(super) const FOREIGN_SOCKET: &str =
+        "the port-forward's socket was answered by another user's program";
 
     pub(super) async fn forward(ssh: &Ssh, remote_port: u16) -> Result<Forward, RemoteError> {
         let dir = SocketDir::new()?;
@@ -714,16 +744,19 @@ mod socket {
             dir,
         };
         let socket = process.dir.socket.clone();
+        let user = this_user();
 
         let ready = tokio::time::timeout(FORWARD_READY, async {
             loop {
                 if let Some(status) = process.ssh.try_wait().map_err(NotReady::Lost)? {
                     return Err(NotReady::Exited(status));
                 }
-                // Only this user can bind in the folder, and only this ssh
-                // was given the path: what accepts is this forward.
-                if UnixStream::connect(&socket).await.is_ok() {
-                    return Ok(());
+                // Only this ssh was given the path, in a folder of this
+                // user's alone; what accepts is checked to be this user's.
+                match probe(&socket, user).await {
+                    Probe::Accepted => return Ok(()),
+                    Probe::Foreign => return Err(NotReady::Foreign),
+                    Probe::Nothing => {}
                 }
                 tokio::select! {
                     status = process.ssh.wait() => {
@@ -748,10 +781,11 @@ mod socket {
         reap(&mut process.ssh).await;
         let status = match &failed {
             NotReady::Exited(status) => status.code(),
-            NotReady::Lost(_) | NotReady::TimedOut => None,
+            NotReady::Lost(_) | NotReady::TimedOut | NotReady::Foreign => None,
         };
         tracing::debug!(?options, ?status, "the SSH port-forward did not start");
         let last_line = match failed {
+            NotReady::Foreign => FOREIGN_SOCKET.to_owned(),
             _ if !last_line.is_empty() => last_line,
             NotReady::Exited(status) => describe(status),
             NotReady::Lost(e) => format!("ssh could not be waited for: {e}"),
@@ -769,6 +803,30 @@ mod socket {
         Exited(ExitStatus),
         Lost(io::Error),
         TimedOut,
+        /// Its socket was accepted on by a process of another user.
+        Foreign,
+    }
+
+    /// What one try of a forward's socket found.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) enum Probe {
+        /// A process of `user`'s accepted: the forward is ready.
+        Accepted,
+        /// A process of another user accepted. The connection is closed at
+        /// once, nothing written on it.
+        Foreign,
+        /// Nothing accepts there yet.
+        Nothing,
+    }
+
+    /// One try of the forward's `socket`, which a process of `user` must
+    /// accept on. Nothing is written on the connection either way.
+    pub(super) async fn probe(socket: &Path, user: u32) -> Probe {
+        match UnixStream::connect(socket).await {
+            Ok(stream) if accepted_by(&stream, user) => Probe::Accepted,
+            Ok(_) => Probe::Foreign,
+            Err(_) => Probe::Nothing,
+        }
     }
 
     fn lock(tail: &Mutex<Tail>) -> MutexGuard<'_, Tail> {
@@ -820,12 +878,21 @@ mod socket {
             Self::new_in(&[std::env::temp_dir(), PathBuf::from("/tmp")])
         }
 
-        /// In the first of `places` where the socket's path fits (see
+        /// In the first of `places` that can be trusted (see
+        /// [`trusted_place`]), where the socket's path fits (see
         /// [`socket_path_fits`]) and a folder can be made. A name that is
         /// taken, a symbolic link too, is never used: another is tried, at
-        /// most [`SOCKET_DIR_TRIES`] in each place.
+        /// most [`SOCKET_DIR_TRIES`] in each place. When none gave a folder
+        /// and one was passed over as untrusted, [`UNTRUSTED_FOLDER`].
         pub(super) fn new_in(places: &[PathBuf]) -> Result<Self, RemoteError> {
+            let mut untrusted = false;
             for place in places {
+                if !trusted_place(place, this_user()) {
+                    // The place may be in the owner's home: no path.
+                    tracing::debug!("a place for a port-forward's folder cannot be trusted");
+                    untrusted |= std::fs::metadata(place).is_ok_and(|found| found.is_dir());
+                    continue;
+                }
                 for _ in 0..SOCKET_DIR_TRIES {
                     let dir = place.join(fresh_name());
                     let socket = dir.join(SOCKET_NAME);
@@ -844,9 +911,32 @@ mod socket {
                 }
             }
             Err(RemoteError::ForwardFailed {
-                last_line: NO_FOLDER.to_owned(),
+                last_line: if untrusted {
+                    UNTRUSTED_FOLDER
+                } else {
+                    NO_FOLDER
+                }
+                .to_owned(),
             })
         }
+    }
+
+    /// Whether a forward's folder may be made in `place`: a folder (a
+    /// symbolic link to one is followed, as making the folder in it does)
+    /// that is `user`'s or root's, and that no group or other user can write
+    /// in, unless it has the sticky bit (only a name's owner may then remove
+    /// or rename it, as in `/tmp`). Anyone else who can write there could
+    /// put another folder in the place of this forward's.
+    pub(super) fn trusted_place(place: &Path, user: u32) -> bool {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let Ok(found) = std::fs::metadata(place) else {
+            return false;
+        };
+        let mode = found.permissions().mode();
+        found.is_dir()
+            && (found.uid() == user || found.uid() == 0)
+            && (mode & 0o022 == 0 || mode & 0o1000 != 0)
     }
 
     impl Drop for SocketDir {
@@ -1123,6 +1213,99 @@ mod tests {
                 last_line: NO_FOLDER.into()
             }
         );
+    }
+
+    /// The ready probe of a forward accepts its socket only when a process
+    /// of this user's accepted on it; on another user's it writes nothing
+    /// and says so.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_forward_s_socket_answered_by_another_user_is_not_the_forward() {
+        use tokio::io::AsyncReadExt;
+
+        use super::socket::{probe, Probe};
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("forward");
+        assert_eq!(probe(&socket, this_user()).await, Probe::Nothing);
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        // Each connection's bytes, once it ends.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let accepting = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let mut got = Vec::new();
+                    let _ = stream.read_to_end(&mut got).await;
+                    let _ = tx.send(got);
+                });
+            }
+        });
+        assert_eq!(
+            probe(&socket, this_user().wrapping_add(1)).await,
+            Probe::Foreign
+        );
+        let received = tokio::time::timeout(Duration::from_secs(30), rx.recv())
+            .await
+            .expect("the probe's connection was not closed")
+            .unwrap();
+        assert!(received.is_empty(), "the probe wrote {received:?}");
+        assert_eq!(probe(&socket, this_user()).await, Probe::Accepted);
+        accepting.abort();
+    }
+
+    /// A forward's folder is made only in a place that is this user's or
+    /// root's and that no one else can write in, unless it is sticky: anyone
+    /// who can write there could put another folder in its place, and take
+    /// the socket. A place that is not is passed over, without its path in
+    /// the log; when no other place is left, the forward says so.
+    #[cfg(unix)]
+    #[test]
+    fn a_forward_s_folder_is_made_only_in_a_place_that_can_be_trusted() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use super::socket::{trusted_place, SocketDir, UNTRUSTED_FOLDER};
+
+        let scratch = tempfile::tempdir().unwrap();
+        // Short names: the socket's path must fit in 100 bytes.
+        let place = |name: &str, mode: u32| {
+            let dir = scratch.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            dir
+        };
+        let open = place("o", 0o777);
+        let group = place("g", 0o775);
+        let others = place("w", 0o757);
+        let sticky = place("s", 0o1777);
+        let private = place("p", 0o700);
+        let me = this_user();
+        for refused in [&open, &group, &others] {
+            assert!(!trusted_place(refused, me), "{refused:?}");
+            let Err(e) = SocketDir::new_in(std::slice::from_ref(refused)) else {
+                panic!("a folder was made in {refused:?}");
+            };
+            assert_eq!(
+                e,
+                RemoteError::ForwardFailed {
+                    last_line: UNTRUSTED_FOLDER.into()
+                }
+            );
+            assert_eq!(std::fs::read_dir(refused).unwrap().count(), 0);
+        }
+        for trusted in [&sticky, &private] {
+            assert!(trusted_place(trusted, me), "{trusted:?}");
+        }
+        // Another user's place, here the test's own seen as another user's.
+        assert!(!trusted_place(&private, me.wrapping_add(1)));
+        // Root's are trusted: the system's temporary folder is root's and
+        // sticky.
+        assert!(trusted_place(Path::new("/tmp"), me));
+        // An untrusted place is passed over for the next.
+        let folder = SocketDir::new_in(&[open.clone(), sticky.clone()]).unwrap();
+        assert_eq!(folder.dir.parent(), Some(sticky.as_path()));
+        drop(folder);
+        assert_eq!(std::fs::read_dir(&open).unwrap().count(), 0);
     }
 
     #[test]

@@ -15,7 +15,8 @@
 //!
 //! A port-forward's local end is a Unix-domain socket in a private folder
 //! (see [`super::Ssh::forward`]), never a loopback port another program
-//! could take first. That path is Unix only.
+//! could take first, and a connection to it is carried only when what
+//! accepted runs as this user. That path is Unix only.
 
 use std::fmt;
 use std::io;
@@ -31,6 +32,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 
 use super::pin::{connect_pinned, CONNECT_LIMIT};
+#[cfg(unix)]
+use super::ssh::accepted_by;
 
 /// How long closing the upstream after the local side ended may take: a
 /// TLS close is one small record, and a peer that cannot take it in this
@@ -51,11 +54,17 @@ pub enum Upstream {
     Plain { socket: PathBuf },
 }
 
-/// The limits a [`Relay`] keeps. [`Relay::start`] uses the default: 16
-/// connections carried to an HTTPS upstream, 64 waiting, a turn within
-/// 10 s.
+/// The limits a [`Relay`] keeps. [`Relay::start`] uses the default: 128
+/// connections held in all, 16 carried to an HTTPS upstream, 64 waiting, a
+/// turn within 10 s.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RelayLimits {
+    /// Connections the relay holds at once, whatever their upstream: those
+    /// it carries, a port-forward's included, and those waiting for a turn.
+    /// One more is closed as soon as it is accepted, nothing read from it.
+    /// Each holds file descriptors of this process, which any local process
+    /// could otherwise use up.
+    pub held: usize,
     /// Connections carried at once to one [`Upstream::Tls`], its handshake
     /// included; one more waits its turn. Each counts against this
     /// computer's address at the daemon's HTTPS listener, which lets one
@@ -73,6 +82,7 @@ pub struct RelayLimits {
 impl Default for RelayLimits {
     fn default() -> Self {
         Self {
+            held: 128,
             tls_carried: 16,
             waiting: 64,
             turn: Duration::from_secs(10),
@@ -104,6 +114,9 @@ struct Shared {
     limits: RelayLimits,
     /// Where the next accepted connection is carried.
     route: Mutex<Option<Route>>,
+    /// The user a port-forward's socket must be accepted by: this
+    /// process's.
+    user: u32,
 }
 
 impl Shared {
@@ -125,9 +138,9 @@ impl Shared {
 /// wait (one more is closed at accept). Each [`Relay::set_upstream`] starts
 /// a count of its own: connections still carried to the upstream before do
 /// not count against the new one. A port-forward's connections are carried
-/// at once and not counted: what bounds them is this process's file
-/// descriptors and the forward's `ssh`, as a local daemon's connections are
-/// bounded by that daemon's.
+/// at once, with no turn. Over all of these, the relay holds at most
+/// [`RelayLimits::held`] connections at once, whatever their upstream: one
+/// more is closed at accept.
 pub struct Relay {
     port: u16,
     shared: Arc<Shared>,
@@ -153,11 +166,17 @@ impl Relay {
 
     /// [`Relay::start`] with these limits.
     pub async fn start_with(limits: RelayLimits) -> io::Result<Relay> {
+        Self::start_for(limits, this_user()).await
+    }
+
+    /// [`Relay::start_with`], taking a port-forward's socket for `user`'s.
+    async fn start_for(limits: RelayLimits, user: u32) -> io::Result<Relay> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let port = listener.local_addr()?.port();
         let shared = Arc::new(Shared {
             limits,
             route: Mutex::new(None),
+            user,
         });
         let mut tasks = JoinSet::new();
         tasks.spawn(accept(listener, Arc::clone(&shared)));
@@ -184,6 +203,7 @@ impl Relay {
 /// Accepts connections until dropped, each carried in a task of its own.
 async fn accept(listener: TcpListener, shared: Arc<Shared>) {
     let limits = shared.limits;
+    let held = Arc::new(Semaphore::new(limits.held));
     let waiting = Arc::new(Semaphore::new(limits.waiting));
     let mut connections = JoinSet::new();
     loop {
@@ -193,10 +213,11 @@ async fn accept(listener: TcpListener, shared: Arc<Shared>) {
             accepted = listener.accept() => match accepted {
                 Ok((local, _)) => {
                     let route = shared.route().clone();
-                    // With no upstream, or no turn and no place to wait for
-                    // one, `local` is dropped: closed.
-                    if let Some(route) = route {
-                        admit(&mut connections, local, route, &waiting, limits.turn);
+                    // With no upstream, no place left in the relay, or no
+                    // turn and no place to wait for one, `local` is
+                    // dropped: closed.
+                    if let (Some(route), Ok(place)) = (route, Arc::clone(&held).try_acquire_owned()) {
+                        admit(&mut connections, local, route, &waiting, &shared, place);
                     }
                 }
                 Err(e) => accept_failed(e).await,
@@ -207,26 +228,29 @@ async fn accept(listener: TcpListener, shared: Arc<Shared>) {
 
 /// Carries `local` at once when its route has a turn free or counts none;
 /// else lets it wait for one when there is a place to wait; else drops it.
+/// `held`, its place in the relay, goes with it.
 fn admit(
     connections: &mut JoinSet<()>,
     local: TcpStream,
     Route { upstream, turns }: Route,
     waiting: &Arc<Semaphore>,
-    turn_limit: Duration,
+    shared: &Shared,
+    held: OwnedSemaphorePermit,
 ) {
+    let (turn_limit, user) = (shared.limits.turn, shared.user);
     let Some(turns) = turns else {
-        connections.spawn(carry(local, upstream, None));
+        connections.spawn(carry(local, upstream, None, user, held));
         return;
     };
     if let Ok(turn) = Arc::clone(&turns).try_acquire_owned() {
-        connections.spawn(carry(local, upstream, Some(turn)));
+        connections.spawn(carry(local, upstream, Some(turn), user, held));
     } else if let Ok(place) = Arc::clone(waiting).try_acquire_owned() {
         connections.spawn(async move {
             let turn = tokio::time::timeout(turn_limit, turns.acquire_owned()).await;
             drop(place);
             // No turn in time: `local` is dropped, closed.
             if let Ok(Ok(turn)) = turn {
-                carry(local, upstream, Some(turn)).await;
+                carry(local, upstream, Some(turn), user, held).await;
             }
         });
     }
@@ -249,10 +273,18 @@ async fn accept_failed(e: io::Error) {
 }
 
 /// Opens the upstream connection, then copies both ways until either side
-/// ends. When the upstream cannot be reached `local` is closed with nothing
-/// read from it. The turn, if any, is held until then and given back
-/// whatever happened.
-async fn carry(local: TcpStream, to: Upstream, _turn: Option<OwnedSemaphorePermit>) {
+/// ends. When the upstream cannot be reached, or a port-forward's socket is
+/// accepted by a process of another user than `user`, `local` is closed
+/// with nothing read from it and nothing written upstream. The turn, if
+/// any, and the connection's place in the relay are held until then and
+/// given back whatever happened.
+async fn carry(
+    local: TcpStream,
+    to: Upstream,
+    _turn: Option<OwnedSemaphorePermit>,
+    user: u32,
+    _held: OwnedSemaphorePermit,
+) {
     let _ = local.set_nodelay(true);
     match to {
         Upstream::Tls {
@@ -264,7 +296,7 @@ async fn carry(local: TcpStream, to: Upstream, _turn: Option<OwnedSemaphorePermi
             Err(e) => tracing::debug!("the relay could not reach the daemon over HTTPS: {e}"),
         },
         // The system's reason names no path.
-        Upstream::Plain { socket } => match connect_plain(&socket).await {
+        Upstream::Plain { socket } => match connect_plain(&socket, user).await {
             Ok(plain) => pipe(local, plain).await,
             Err(e) => tracing::debug!("the relay could not reach the port-forward: {e}"),
         },
@@ -293,24 +325,121 @@ async fn pipe(local: TcpStream, upstream: impl AsyncRead + AsyncWrite + Unpin) {
     }
 }
 
-/// A connection to a port-forward's socket, within [`CONNECT_LIMIT`].
+/// A connection to a port-forward's socket, within [`CONNECT_LIMIT`],
+/// accepted by a process of `user` (this process's): one of another user's
+/// is closed at once, nothing written on it.
 #[cfg(unix)]
-async fn connect_plain(socket: &Path) -> io::Result<tokio::net::UnixStream> {
+async fn connect_plain(socket: &Path, user: u32) -> io::Result<tokio::net::UnixStream> {
     let connect = tokio::net::UnixStream::connect(socket);
-    match tokio::time::timeout(CONNECT_LIMIT, connect).await {
-        Ok(connected) => connected,
-        Err(_) => Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "no connection within 5 s",
-        )),
+    let stream = match tokio::time::timeout(CONNECT_LIMIT, connect).await {
+        Ok(connected) => connected?,
+        Err(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "no connection within 5 s",
+            ))
+        }
+    };
+    if !accepted_by(&stream, user) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the port-forward's socket was answered by another user's program",
+        ));
     }
+    Ok(stream)
+}
+
+/// This process's user.
+#[cfg(unix)]
+fn this_user() -> u32 {
+    super::ssh::this_user()
+}
+
+#[cfg(not(unix))]
+fn this_user() -> u32 {
+    0
 }
 
 /// A port-forward's socket is a Unix-domain one.
 #[cfg(not(unix))]
-async fn connect_plain(_socket: &Path) -> io::Result<TcpStream> {
+async fn connect_plain(_socket: &Path, _user: u32) -> io::Result<TcpStream> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "a port-forward needs a Unix system",
     ))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpStream, UnixListener};
+
+    use super::*;
+
+    const PATIENCE: Duration = Duration::from_secs(30);
+
+    /// A stand-in for a forward's socket, in a private scratch folder: it
+    /// accepts one connection and gives back all that came on it.
+    fn stand_in() -> (tempfile::TempDir, PathBuf, tokio::task::JoinHandle<Vec<u8>>) {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("forward");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let received = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut got = Vec::new();
+            let _ = stream.read_to_end(&mut got).await;
+            got
+        });
+        (dir, socket, received)
+    }
+
+    /// What a relay for `user` does with a request carried to the stand-in,
+    /// the client's side then ended: what came back to the client, and what
+    /// the stand-in received.
+    async fn through_a_relay_for(user: u32) -> (Vec<u8>, Vec<u8>) {
+        let (_dir, socket, received) = stand_in();
+        let relay = Relay::start_for(RelayLimits::default(), user)
+            .await
+            .unwrap();
+        relay.set_upstream(Some(Upstream::Plain { socket }));
+        let mut local = TcpStream::connect((Ipv4Addr::LOCALHOST, relay.port()))
+            .await
+            .unwrap();
+        local
+            .write_all(b"GET /v1/health HTTP/1.1\r\nAuthorization: Bearer s3cr3t-t0ken\r\n\r\n")
+            .await
+            .unwrap();
+        local.shutdown().await.unwrap();
+        let mut back = Vec::new();
+        let _ = tokio::time::timeout(PATIENCE, local.read_to_end(&mut back))
+            .await
+            .expect("the relay did not close the connection");
+        let received = tokio::time::timeout(PATIENCE, received)
+            .await
+            .expect("the stand-in's connection did not end")
+            .unwrap();
+        (back, received)
+    }
+
+    /// A forward's socket accepted by a process of another user is not
+    /// this forward's `ssh`: the relay closes the client's connection and
+    /// writes nothing on the socket, the request and its token included.
+    #[tokio::test]
+    async fn a_socket_answered_by_another_user_is_sent_nothing() {
+        let (back, received) = through_a_relay_for(this_user().wrapping_add(1)).await;
+        assert!(back.is_empty(), "the client was answered");
+        assert!(
+            received.is_empty(),
+            "{} bytes reached the socket",
+            received.len()
+        );
+        // The same socket accepted by this user's own process is carried.
+        let (_, received) = through_a_relay_for(this_user()).await;
+        assert!(
+            received.starts_with(b"GET /v1/health"),
+            "nothing was carried"
+        );
+    }
 }
