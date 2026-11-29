@@ -31,6 +31,7 @@ rand.workspace = true
 rustix = { workspace = true, features = ["process", "fs"] }
 tracing-subscriber.workspace = true
 tower-http.workspace = true
+toml_edit.workspace = true
 # The machine's CPU use and memory, for the limits. 0.31.4 is the copy GPUI
 # already brings into `Cargo.lock`, so the lock keeps one.
 sysinfo = { version = "0.31.4", default-features = false, features = ["system"] }
@@ -115,4 +116,9 @@ required-features = ["test-util"]
 [[test]]
 name = "plugin_e2e"
 path = "tests/plugin_e2e.rs"
+required-features = ["test-util"]
+
+[[test]]
+name = "secrets_api"
+path = "tests/secrets_api.rs"
 required-features = ["test-util"]

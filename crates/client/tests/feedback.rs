@@ -39,7 +39,7 @@ use std::time::{Duration, Instant};
 
 use futures::{Stream, StreamExt};
 use serde_json::{json, Value};
-use smithagents_client::{ensure_daemon_with, Client, ClientError, FeedbackFile, SpawnOptions};
+use smithagents_client::{Client, ClientError, FeedbackFile, SpawnOptions};
 use smithagents_core::agent::{AddSourceControl, Agent, AgentState};
 use smithagents_core::daemon::read_lockfile;
 use smithagents_core::event::{Event, EventKind};
@@ -50,11 +50,10 @@ use smithagents_core::feedback::{
 use smithagents_core::ids::{IntentId, RepoId};
 use smithagents_core::intent::{AnswerInput, Intent, IntentKind, IntentState, ItemStatus, Phase};
 use smithagents_core::plugin::PluginState;
-use smithagents_core::VERSION;
 
 use common::{
-    claude_fixture, daemon_bin, fake_claude, fake_commands, git, github_repo_with_local_origin,
-    TestHome, GITHUB_REMOTE,
+    claude_fixture, daemon_bin, ensure_ready, fake_claude, fake_commands, git,
+    github_repo_with_local_origin, TestHome, GITHUB_REMOTE,
 };
 
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -178,12 +177,7 @@ async fn start(pass1: &Value, gh_controls: &[(&str, &str)]) -> Fx {
             ("FAKE_CLAUDE_CONTROL_DIR".into(), claude_dir.clone().into()),
         ],
     };
-    let client = within(
-        "ensure_daemon_with",
-        ensure_daemon_with(home.path(), daemon_bin(), VERSION, &options),
-    )
-    .await
-    .unwrap_or_else(|e| panic!("ensure failed: {e}; log:\n{}", home.log()));
+    let client = ensure_ready(&home, daemon_bin(), &options).await;
     Fx {
         home,
         client,

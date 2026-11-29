@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use smithagents_core::daemon::DaemonInfo;
-use smithagents_plugin_host::{ConfiguredSecrets, SecretError, SecretSource, WasmEngine};
+use smithagents_plugin_host::WasmEngine;
 use smithagents_server::api::{router, AppState};
 use smithagents_server::events::EventBus;
 use smithagents_server::feedback::FeedbackService;
@@ -36,6 +36,7 @@ use smithagents_server::plugins::{
     PluginManager,
 };
 use smithagents_server::queue::Scheduler;
+use smithagents_server::secrets::SecretsService;
 use smithagents_server::service::AgentService;
 use smithagents_server::store::Store;
 use tokio::net::TcpListener;
@@ -255,7 +256,7 @@ async fn run(paths: &Paths, opts: Options) -> Result<(), Box<dyn Error>> {
     // From here a sample wakes the queue while a limit holds intents.
     limits.set_kicker(scheduler.kicker());
     let sampler = limits.spawn_sampler();
-    let plugins = start_plugins(paths, &store, &bus).await?;
+    let (plugins, secrets) = start_plugins(paths, &store, &bus).await?;
     let ws_clients = Arc::new(AtomicUsize::new(0));
     let feedback = FeedbackService::new(
         store.clone(),
@@ -274,6 +275,7 @@ async fn run(paths: &Paths, opts: Options) -> Result<(), Box<dyn Error>> {
         bus,
         store,
         plugins: plugins.clone(),
+        secrets,
         token: Arc::from(token.as_str()),
         instance_id: Arc::from(instance_id.as_str()),
         ws_clients: Arc::clone(&ws_clients),
@@ -319,18 +321,19 @@ async fn run(paths: &Paths, opts: Options) -> Result<(), Box<dyn Error>> {
     Ok(served?)
 }
 
-/// Finds the plugins, builds a runtime for each and starts the manager. The
-/// plugins compiled into the daemon come first ([`embedded_first`]):
-/// discovery already refuses a directory with one of their ids, and the
-/// manager would keep the first of two equal ids anyway. A plugin that
-/// cannot load stays listed with its failure; one that is rejected is only
-/// logged. Logs name directories and fixed reasons, never a manifest's text,
-/// a setting or anything from `secrets.toml`.
+/// Finds the plugins, builds a runtime for each and starts the manager with
+/// the secrets service, made from the same plugins. The plugins compiled
+/// into the daemon come first ([`embedded_first`]): discovery already
+/// refuses a directory with one of their ids, and the manager and the
+/// service keep the first of two equal ids anyway. A plugin that cannot load
+/// stays listed with its failure; one that is rejected is only logged. Logs
+/// name directories and fixed reasons, never a manifest's text or a setting.
+/// `secrets.toml` is not read here.
 async fn start_plugins(
     paths: &Paths,
     store: &Store,
     bus: &EventBus,
-) -> Result<PluginManager, Box<dyn Error>> {
+) -> Result<(PluginManager, SecretsService), Box<dyn Error>> {
     let (found, rejected) = discover(builtin_plugins_dir().as_deref(), &paths.plugins_dir());
     for r in &rejected {
         tracing::warn!(dir = %r.dir.display(), reason = %r.reason, "plugin rejected");
@@ -354,29 +357,21 @@ async fn start_plugins(
         });
     }
     let plugins = embedded_first(discovered);
-    let secrets: Arc<dyn SecretSource> = match ConfiguredSecrets::load(&paths.home) {
-        Ok(secrets) => Arc::new(secrets),
-        Err(e) => {
-            let reason = match &e {
-                // A parse message can quote the file.
-                SecretError::Parse { path, .. } => {
-                    format!("{} is not valid (contents not shown)", path.display())
-                }
-                other => other.to_string(),
-            };
-            tracing::error!("secrets.toml is not used: {reason}");
-            Arc::new(ConfiguredSecrets::default())
-        }
-    };
+    // Of the same plugins, with the manager's own finder, so the two agree
+    // on what a plugin declares and whether its command is installed. It
+    // reads and runs nothing until a secret is asked for.
+    let cfg = ManagerConfig::default();
+    let secrets = SecretsService::new(paths, &plugins, cfg.commands.clone(), bus.clone());
     tracing::info!(count = plugins.len(), "plugins found");
-    Ok(PluginManager::start(
+    let manager = PluginManager::start(
         store.clone(),
         bus.clone(),
-        secrets,
+        Arc::new(secrets.clone()),
         plugins,
-        ManagerConfig::default(),
+        cfg,
     )
-    .await?)
+    .await?;
+    Ok((manager, secrets))
 }
 
 /// One engine for every wasm plugin, caching compiled code in a directory

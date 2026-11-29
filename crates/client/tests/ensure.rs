@@ -11,9 +11,7 @@ use std::time::Duration;
 use chrono::Utc;
 use futures::{SinkExt, Stream, StreamExt};
 use serde_json::json;
-use smithagents_client::{
-    ensure_daemon, ensure_daemon_with, Client, ClientError, EnsureError, SpawnOptions,
-};
+use smithagents_client::{ensure_daemon, Client, ClientError, EnsureError, SpawnOptions};
 use smithagents_core::agent::{AddSourceControl, AgentState, ChatMessage, Role};
 use smithagents_core::daemon::{lockfile_path, read_lockfile, DaemonInfo};
 use smithagents_core::event::{Event, EventKind};
@@ -26,7 +24,9 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
 
-use common::{claude_fixture, daemon_bin, fake_claude, init_repo, shell_script, TestHome};
+use common::{
+    claude_fixture, daemon_bin, ensure_ready, fake_claude, init_repo, shell_script, TestHome,
+};
 
 /// Bounds each wait in these tests: a hang is a failure, not a stuck run.
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -59,6 +59,12 @@ async fn ensure(home: &TestHome) -> Client {
     )
     .await
     .unwrap_or_else(|e| panic!("ensure_daemon failed: {e}; daemon log:\n{}", home.log()))
+}
+
+/// A client for a daemon a test only uses, not one whose start it is
+/// about: [`ensure_ready`], which asks again while the daemon is starting.
+async fn ready(home: &TestHome, options: &SpawnOptions) -> Client {
+    ensure_ready(home, daemon_bin(), options).await
 }
 
 fn write_lockfile(home: &TestHome, info: &DaemonInfo) {
@@ -785,7 +791,7 @@ async fn restarted_daemon_rejects_a_seq_from_before_the_restart() {
     bounded(async {
         let repo_dir = home.scratch().join("repo");
         init_repo(&repo_dir);
-        let client = ensure(&home).await;
+        let client = ready(&home, &SpawnOptions::default()).await;
         let repo = client
             .add_repo(&repo_dir, AddSourceControl::Git)
             .await
@@ -799,7 +805,7 @@ async fn restarted_daemon_rejects_a_seq_from_before_the_restart() {
         drop(client);
 
         common::stop_daemon(home.path());
-        let client = ensure(&home).await;
+        let client = ready(&home, &SpawnOptions::default()).await;
         let after = client.health().await.unwrap();
         assert_ne!(after.pid, before.pid, "the daemon was not restarted");
         assert_ne!(after.instance_id, before.instance_id);
@@ -830,7 +836,7 @@ async fn events_stream_yields_agent_created() {
     bounded(async {
         let repo_dir = home.scratch().join("repo");
         init_repo(&repo_dir);
-        let client = ensure(&home).await;
+        let client = ready(&home, &SpawnOptions::default()).await;
         let repo = client
             .add_repo(&repo_dir, AddSourceControl::Git)
             .await
@@ -859,12 +865,7 @@ async fn client_covers_the_api() {
             args: vec!["--claude-bin".into(), fake_claude().into()],
             env: vec![("FAKE_CLAUDE_FIXTURE".into(), claude_fixture().into())],
         };
-        let client = within(
-            "ensure_daemon_with",
-            ensure_daemon_with(home.path(), daemon_bin(), VERSION, &options),
-        )
-        .await
-        .unwrap_or_else(|e| panic!("ensure_daemon_with failed: {e}; log:\n{}", home.log()));
+        let client = ready(&home, &options).await;
 
         assert_eq!(client.list_repos().await.unwrap(), vec![]);
         let repo = client.add_repo(&repo_dir, AddSourceControl::Git).await.unwrap();

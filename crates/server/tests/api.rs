@@ -14,7 +14,7 @@ use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::AgentId;
 use smithagents_core::limits::{DiskReading, MemoryReading, GIB};
 use smithagents_core::palette::palette;
-use smithagents_plugin_host::StaticSecrets;
+use smithagents_plugin_host::{CommandFinder, StaticSecrets};
 use smithagents_server::api::{router, AppState};
 use smithagents_server::events::EventBus;
 use smithagents_server::feedback::FeedbackService;
@@ -25,6 +25,7 @@ use smithagents_server::limits::{FixedClock, LimitsMonitor, ScriptedProbe};
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{ManagerConfig, PluginManager};
 use smithagents_server::queue::{Scheduler, SchedulerHandle};
+use smithagents_server::secrets::SecretsService;
 use smithagents_server::service::AgentService;
 use smithagents_server::store::Store;
 use tempfile::TempDir;
@@ -117,6 +118,7 @@ async fn fixture_with(harness: FakeHarness, bus_capacity: usize, setup: Setup) -
     )
     .await
     .unwrap();
+    let secrets = SecretsService::new(&paths, &[], CommandFinder::new(Vec::new()), bus.clone());
     let feedback = FeedbackService::new(
         store.clone(),
         intents.clone(),
@@ -131,6 +133,7 @@ async fn fixture_with(harness: FakeHarness, bus_capacity: usize, setup: Setup) -
         bus,
         store,
         plugins,
+        secrets,
         token: Arc::from(TOKEN),
         instance_id: Arc::from(INSTANCE_ID),
         ws_clients: Arc::new(AtomicUsize::new(0)),

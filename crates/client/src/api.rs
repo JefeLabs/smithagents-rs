@@ -28,6 +28,7 @@ use smithagents_core::intent::{
 };
 use smithagents_core::limits::LimitsStatus;
 use smithagents_core::plugin::{Catalog, ItemsPage, PluginStatus, ToolInfo, ValuesPage};
+use smithagents_core::secrets::{CheckRequest, PointerInput, SecretStatus, SecretsOverview};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -483,16 +484,43 @@ impl Client {
         segments: &[&str],
         params: &[(&str, &str)],
     ) -> Result<reqwest::Url, ClientError> {
+        self.segments_url(
+            "/v1/plugins",
+            segments,
+            params,
+            "no such plugin or resource",
+        )
+    }
+
+    /// `/v1/secrets/plugins/<plugin id>/<key>`, built as [`Self::plugin_url`]
+    /// builds its paths.
+    fn plugin_secret_url(&self, plugin_id: &str, key: &str) -> Result<reqwest::Url, ClientError> {
+        self.segments_url(
+            "/v1/secrets/plugins",
+            &[plugin_id, key],
+            &[],
+            "no such plugin or secret",
+        )
+    }
+
+    /// `<base>/<segments>?<params>`, each segment percent-encoded; an empty,
+    /// `.` or `..` segment is answered here as not found, with `not_found`.
+    fn segments_url(
+        &self,
+        base: &str,
+        segments: &[&str],
+        params: &[(&str, &str)],
+        not_found: &str,
+    ) -> Result<reqwest::Url, ClientError> {
         if segments.iter().any(|s| matches!(*s, "" | "." | "..")) {
             return Err(ClientError::Api {
                 status: 404,
                 code: "not_found".into(),
-                message: "no such plugin or resource".into(),
+                message: not_found.into(),
             });
         }
         // An address of the form `http://127.0.0.1:<port>/<path>` always parses.
-        let mut url =
-            reqwest::Url::parse(&self.url("/v1/plugins")).expect("the daemon's URL parses");
+        let mut url = reqwest::Url::parse(&self.url(base)).expect("the daemon's URL parses");
         if let Ok(mut path) = url.path_segments_mut() {
             path.extend(segments);
         }
@@ -648,6 +676,60 @@ impl Client {
             .map(|tag| tag.trim_matches('"').to_owned())
             .unwrap_or_default();
         Ok((response.bytes().await?.to_vec(), version))
+    }
+
+    // ------------------------------------------------------------ secrets
+
+    /// Where each loaded plugin's secrets point and how the last check or use
+    /// found them, and whether `secrets.toml` can be used; never a value.
+    /// The daemon runs nothing to answer. `secrets_updated` says when it
+    /// changes.
+    pub async fn secrets(&self) -> Result<SecretsOverview, ClientError> {
+        self.fetch(self.http.get(self.url("/v1/secrets"))).await
+    }
+
+    /// Resolves the plugin's secrets now, `None`: every plugin's, running the
+    /// commands they point to, and answers the overview. One check runs at a
+    /// time in the daemon. Fails with `plugin_not_found` for an unknown id.
+    pub async fn check_secrets(
+        &self,
+        plugin_id: Option<&str>,
+    ) -> Result<SecretsOverview, ClientError> {
+        let body = CheckRequest {
+            plugin_id: plugin_id.map(str::to_owned),
+        };
+        self.fetch(self.http.post(self.url("/v1/secrets/check")).json(&body))
+            .await
+    }
+
+    /// Points the plugin's secret `key` at a variable of the daemon or a
+    /// provider's reference, in the daemon's `secrets.toml`, and answers the
+    /// secret's status after one resolution. Fails with `invalid_pointer`,
+    /// `unknown_provider`, `plugin_not_found`, `secret_not_declared`,
+    /// `secrets_file_unusable` (the message is the file's sentence) or
+    /// `io_error`.
+    pub async fn set_plugin_secret(
+        &self,
+        plugin_id: &str,
+        key: &str,
+        pointer: &PointerInput,
+    ) -> Result<SecretStatus, ClientError> {
+        let url = self.plugin_secret_url(plugin_id, key)?;
+        self.fetch(self.http.put(url).json(pointer)).await
+    }
+
+    /// Removes the plugin's entry for `key` from the daemon's `secrets.toml`
+    /// (nothing is written when there is none), and answers the secret's
+    /// status after one resolution, by whatever applies now. Fails with
+    /// `plugin_not_found`, `secret_not_declared`, `secrets_file_unusable`
+    /// (the message is the file's sentence) or `io_error`.
+    pub async fn remove_plugin_secret(
+        &self,
+        plugin_id: &str,
+        key: &str,
+    ) -> Result<SecretStatus, ClientError> {
+        let url = self.plugin_secret_url(plugin_id, key)?;
+        self.fetch(self.http.delete(url)).await
     }
 
     /// Subscribes to the daemon's events: with `since`, the retained events

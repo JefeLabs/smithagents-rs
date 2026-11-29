@@ -10,16 +10,15 @@ use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use smithagents_plugin_host::{
-    CommandFinder, CommandRun, CommandRunError, CommandSecrets, CommandState, ConfiguredSecrets,
-    InstallError, MissingReason, Secret, SecretError, SecretSource, StaticSecrets,
-    MISE_INSTALL_URL,
+    secret_from_argv, CommandFinder, CommandRun, CommandRunError, CommandState, InstallError,
+    MissingReason, Secret, MISE_INSTALL_URL,
 };
-use smithagents_plugin_protocol::{CommandDecl, CommandSource, PluginId};
+use smithagents_plugin_protocol::CommandDecl;
 use tempfile::TempDir;
 
 fn set_mode(path: &Path, mode: u32) {
@@ -383,178 +382,6 @@ async fn an_install_that_runs_for_ten_minutes_is_stopped() {
     );
 }
 
-// ---------------------------------------------------------------- secrets
-
-fn id(s: &str) -> PluginId {
-    s.parse().unwrap()
-}
-
-fn gh_token() -> CommandSource {
-    serde_json::from_value(serde_json::json!({ "command": "gh", "args": ["auth", "token"] }))
-        .unwrap()
-}
-
-fn command_secrets(dir: &TempDir, inner: Arc<dyn SecretSource>, plugin: &str) -> CommandSecrets {
-    let mut secrets = CommandSecrets::new(inner, finder(dir));
-    secrets.register(&id(plugin), "token", gh_token());
-    secrets
-}
-
-fn nothing() -> Arc<dyn SecretSource> {
-    Arc::new(StaticSecrets(HashMap::new()))
-}
-
-async fn value(source: &dyn SecretSource, plugin: &str, key: &str) -> Option<String> {
-    source
-        .get(&id(plugin), key)
-        .await
-        .unwrap()
-        .map(|s| s.expose().to_string())
-}
-
-#[tokio::test]
-async fn a_registered_command_supplies_the_secret_from_its_first_line() {
-    let dir = TempDir::new().unwrap();
-    fake_gh(dir.path(), "  command-5ecret  \\nsecond line\\n");
-    let secrets = command_secrets(&dir, nothing(), "command-plug");
-
-    assert_eq!(
-        value(&secrets, "command-plug", "token").await.as_deref(),
-        Some("command-5ecret")
-    );
-    assert_eq!(gh_runs(dir.path()), ["auth token"]);
-}
-
-#[tokio::test]
-async fn the_command_value_is_cached() {
-    let dir = TempDir::new().unwrap();
-    fake_gh(dir.path(), "command-5ecret\\n");
-    let secrets = command_secrets(&dir, nothing(), "cache-command");
-    for _ in 0..3 {
-        assert_eq!(
-            value(&secrets, "cache-command", "token").await.as_deref(),
-            Some("command-5ecret")
-        );
-    }
-    assert_eq!(gh_runs(dir.path()).len(), 1);
-}
-
-#[tokio::test]
-async fn configured_sources_win_over_the_command() {
-    let dir = TempDir::new().unwrap();
-    fake_gh(dir.path(), "command-5ecret\\n");
-
-    // Any inner source: here fixed values.
-    let fixed: Arc<dyn SecretSource> = Arc::new(StaticSecrets(
-        [(
-            ("fixed-command".into(), "token".into()),
-            "fixed-5ecret".into(),
-        )]
-        .into_iter()
-        .collect(),
-    ));
-    let secrets = command_secrets(&dir, fixed, "fixed-command");
-    assert_eq!(
-        value(&secrets, "fixed-command", "token").await.as_deref(),
-        Some("fixed-5ecret")
-    );
-
-    // secrets.toml.
-    std::env::set_var("SMITHAGENTS_TEST_COMMAND_FILE_ENTRY_9W2", "file-5ecret");
-    let home = TempDir::new().unwrap();
-    let path = home.path().join("secrets.toml");
-    fs::write(
-        &path,
-        "[file-command]\ntoken = { env = \"SMITHAGENTS_TEST_COMMAND_FILE_ENTRY_9W2\" }\n",
-    )
-    .unwrap();
-    set_mode(&path, 0o600);
-    let configured: Arc<dyn SecretSource> = Arc::new(ConfiguredSecrets::load(home.path()).unwrap());
-    let secrets = command_secrets(&dir, configured, "file-command");
-    assert_eq!(
-        value(&secrets, "file-command", "token").await.as_deref(),
-        Some("file-5ecret")
-    );
-
-    // The environment fallback.
-    std::env::set_var("SMITHAGENTS_SECRET_ENV_COMMAND__TOKEN", "env-5ecret");
-    let secrets = command_secrets(&dir, Arc::new(ConfiguredSecrets::default()), "env-command");
-    assert_eq!(
-        value(&secrets, "env-command", "token").await.as_deref(),
-        Some("env-5ecret")
-    );
-
-    assert_eq!(gh_runs(dir.path()), Vec::<String>::new(), "the command ran");
-}
-
-#[tokio::test]
-async fn only_a_registered_plugin_and_key_run_the_command() {
-    let dir = TempDir::new().unwrap();
-    fake_gh(dir.path(), "command-5ecret\\n");
-    let secrets = command_secrets(&dir, nothing(), "reg-command");
-
-    assert_eq!(value(&secrets, "other-command", "token").await, None);
-    assert_eq!(value(&secrets, "reg-command", "other").await, None);
-    assert_eq!(gh_runs(dir.path()), Vec::<String>::new());
-}
-
-#[tokio::test]
-async fn a_command_that_is_not_found_provides_nothing() {
-    let dir = TempDir::new().unwrap();
-    let secrets = command_secrets(&dir, nothing(), "gone-command");
-    assert_eq!(value(&secrets, "gone-command", "token").await, None);
-}
-
-#[tokio::test]
-async fn a_failing_command_is_an_error_that_carries_none_of_its_output() {
-    let dir = TempDir::new().unwrap();
-    script(
-        dir.path(),
-        "gh",
-        "echo out-5ecret; echo err-5ecret >&2; exit 4",
-    );
-    let secrets = command_secrets(&dir, nothing(), "fail-command");
-
-    let err = secrets.get(&id("fail-command"), "token").await.unwrap_err();
-
-    assert!(matches!(err, SecretError::Command { .. }), "{err:?}");
-    for text in [format!("{err:?}"), err.to_string()] {
-        assert!(!text.contains("5ecret"), "{text}");
-    }
-
-    // Printing nothing is no secret either.
-    script(dir.path(), "gh", "exit 0");
-    let secrets = command_secrets(&dir, nothing(), "empty-command");
-    assert_eq!(value(&secrets, "empty-command", "token").await, None);
-}
-
-/// A source that cannot resolve anything.
-struct Broken;
-
-#[async_trait]
-impl SecretSource for Broken {
-    async fn get(&self, _: &PluginId, _: &str) -> Result<Option<Secret>, SecretError> {
-        Err(SecretError::NotUnicode {
-            name: "SOMETHING".into(),
-        })
-    }
-}
-
-#[tokio::test]
-async fn an_error_of_the_configured_sources_is_not_papered_over_by_the_command() {
-    let dir = TempDir::new().unwrap();
-    fake_gh(dir.path(), "command-5ecret\\n");
-    let secrets = command_secrets(&dir, Arc::new(Broken), "broken-command");
-
-    let err = secrets
-        .get(&id("broken-command"), "token")
-        .await
-        .unwrap_err();
-
-    assert!(matches!(err, SecretError::NotUnicode { .. }), "{err:?}");
-    assert_eq!(gh_runs(dir.path()), Vec::<String>::new());
-}
-
 // ---------------------------------------------------------------- fix round 1
 
 /// Whether `pid` is still a live process (a zombie counts as gone).
@@ -615,11 +442,12 @@ async fn no_smithagents_variable_reaches_a_command_or_mise() {
     let f = finder(&dir);
 
     f.check(&decl("gh", Some("2.40.0"), &[])).await;
-    let secrets = command_secrets(&dir, nothing(), "env-leak");
-    assert_eq!(
-        value(&secrets, "env-leak", "token").await.as_deref(),
-        Some("command-token")
-    );
+    let token = f
+        .secret("gh", &["auth".into(), "token".into()])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(token.expose(), "command-token");
     f.install(&decl("gh", None, &[("mise", "gh")]))
         .await
         .unwrap();
@@ -723,9 +551,11 @@ async fn more_than_64_kib_of_output_is_refused() {
             reason: MissingReason::UnreadableVersion
         }
     );
-    let secrets = command_secrets(&dir, nothing(), "big-command");
-    let err = secrets.get(&id("big-command"), "token").await.unwrap_err();
-    assert!(matches!(err, SecretError::TooMuchOutput { .. }), "{err:?}");
+    let err = finder(&dir)
+        .secret("gh", &["auth".into(), "token".into()])
+        .await
+        .unwrap_err();
+    assert_eq!(err, CommandRunError::TooMuchOutput);
     assert!(!format!("{err:?} {err}").contains("xxxx"), "{err}");
 
     // Exactly 64 KiB is fine.
@@ -738,33 +568,6 @@ async fn more_than_64_kib_of_output_is_refused() {
         finder(&dir).check(&decl("gh", Some("2.40.0"), &[])).await,
         CommandState::Ready { .. }
     ));
-}
-
-// J6: an explicit secrets.toml entry decides alone.
-#[tokio::test]
-async fn an_explicit_entry_that_resolves_to_nothing_is_missing_without_env_or_command() {
-    std::env::set_var("SMITHAGENTS_SECRET_EXPLICIT_COMMAND__TOKEN", "env-5ecret");
-    let dir = TempDir::new().unwrap();
-    fake_gh(dir.path(), "command-5ecret\\n");
-    let home = TempDir::new().unwrap();
-    let path = home.path().join("secrets.toml");
-    fs::write(
-        &path,
-        "[explicit-command]\ntoken = { env = \"SMITHAGENTS_TEST_NEVER_SET_J6\" }\n\
-         [empty-command]\ntoken = { command = [\"true\"] }\n",
-    )
-    .unwrap();
-    set_mode(&path, 0o600);
-    let configured: Arc<dyn SecretSource> = Arc::new(ConfiguredSecrets::load(home.path()).unwrap());
-    let mut secrets = CommandSecrets::new(Arc::clone(&configured), finder(&dir));
-    secrets.register(&id("explicit-command"), "token", gh_token());
-    secrets.register(&id("empty-command"), "token", gh_token());
-
-    assert_eq!(value(&secrets, "explicit-command", "token").await, None);
-    assert_eq!(value(&secrets, "empty-command", "token").await, None);
-    assert_eq!(gh_runs(dir.path()), Vec::<String>::new(), "the command ran");
-    assert!(configured.is_explicit(&id("explicit-command"), "token"));
-    assert!(!configured.is_explicit(&id("explicit-command"), "other"));
 }
 
 // J7: a mise that cannot start is logged with the OS error kind.
@@ -1005,4 +808,208 @@ async fn run_errors_carry_no_output() {
         "{:?}",
         started.elapsed()
     );
+}
+
+// ---------------------------------------------------------------- a secret's command
+
+/// What an `env` dump at `path`, written in `round`, must hold: `PATH` and
+/// `HOME`, no name that starts with `SMITHAGENTS_` and no `race-5ecret`, and
+/// `GIVEN_A1=yes` exactly when the command was `given` it.
+fn assert_clean(path: &Path, round: usize, given: bool) {
+    let text = fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let names: Vec<&str> = text
+        .lines()
+        .filter_map(|l| l.split_once('=').map(|(k, _)| k))
+        .collect();
+    assert!(
+        names.contains(&"PATH") && names.contains(&"HOME"),
+        "round {round}: {names:?}"
+    );
+    let leaked: Vec<_> = names
+        .iter()
+        .filter(|n| n.starts_with("SMITHAGENTS_"))
+        .collect();
+    assert!(leaked.is_empty(), "round {round}: {leaked:?}");
+    assert!(
+        !text.contains("race-5ecret"),
+        "round {round}: a value reached the command"
+    );
+    assert_eq!(
+        text.lines().any(|l| l == "GIVEN_A1=yes"),
+        given,
+        "round {round}: GIVEN_A1"
+    );
+}
+
+/// A thread that sets and removes two `SMITHAGENTS_*` variables until it is
+/// dropped: then it is stopped and joined, also when an assertion fails
+/// first, so it never spins on the environment's lock for the rest of the
+/// test binary. Each pass removes both before it looks at `stop`.
+struct Setter {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Setter {
+    fn start() -> Setter {
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = std::thread::spawn({
+            let stop = Arc::clone(&stop);
+            move || {
+                while !stop.load(Ordering::Relaxed) {
+                    std::env::set_var("SMITHAGENTS_SECRET_RACE_A1__TOKEN", "race-5ecret");
+                    std::env::set_var("SMITHAGENTS_TEST_RACE_A1", "race-5ecret");
+                    std::env::remove_var("SMITHAGENTS_SECRET_RACE_A1__TOKEN");
+                    std::env::remove_var("SMITHAGENTS_TEST_RACE_A1");
+                }
+            }
+        });
+        Setter {
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Setter {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+// Review Focus 2; the design's "while another thread sets one".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_never_sees_a_smithagents_variable_while_another_thread_sets_one() {
+    let setter = Setter::start();
+    let (commands, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let dump = work.path().join("env.txt");
+    script(
+        commands.path(),
+        "dump",
+        &format!("env > '{}'; echo dumped", dump.display()),
+    );
+    let argv = vec![
+        "/bin/sh".to_string(),
+        "-c".into(),
+        format!("env > '{}'; echo dumped", dump.display()),
+    ];
+    // Each step's dump is removed before it, so a check reads only the dump
+    // that step wrote.
+    let fresh = || match fs::remove_file(&dump) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => panic!("{e}"),
+        _ => {}
+    };
+    for round in 0..30 {
+        let given = [("GIVEN_A1", "yes"), ("SMITHAGENTS_GIVEN_A1", "race-5ecret")];
+        fresh();
+        finder(&commands)
+            .run("dump", run_in(&[], work.path(), &given))
+            .await
+            .unwrap();
+        assert_clean(&dump, round, true);
+        fresh();
+        assert_eq!(
+            secret_from_argv(&argv)
+                .await
+                .unwrap()
+                .map(|s| s.expose().to_owned())
+                .as_deref(),
+            Some("dumped")
+        );
+        assert_clean(&dump, round, false);
+        fresh();
+        assert!(finder(&commands)
+            .secret("dump", &[])
+            .await
+            .unwrap()
+            .is_some());
+        assert_clean(&dump, round, false);
+    }
+    drop(setter);
+}
+
+/// Removes a variable the test set when dropped, also when an assertion
+/// fails first.
+struct Unset(&'static str);
+
+impl Drop for Unset {
+    fn drop(&mut self) {
+        std::env::remove_var(self.0);
+    }
+}
+
+#[tokio::test]
+async fn a_secret_command_gives_its_first_line_and_errors_carry_no_output() {
+    // Set for the whole test, by a name no other test uses: one
+    // `secret_from_argv` run's environment never holds it.
+    const SET_ALL_ALONG: &str = "SMITHAGENTS_TEST_ARGV_S4";
+    std::env::set_var(SET_ALL_ALONG, "argv-5ecret");
+    let _unset = Unset(SET_ALL_ALONG);
+    let logs = logs();
+    let dir = TempDir::new().unwrap();
+    let sh = |body: &str| vec!["/bin/sh".to_string(), "-c".into(), body.to_string()];
+    let line =
+        |r: Result<Option<Secret>, CommandRunError>| r.map(|s| s.map(|s| s.expose().to_owned()));
+    // The names only: no value of the test's environment is written down.
+    let dump = dir.path().join("argv.names");
+    let names_only = format!("env | cut -d= -f1 > '{}'; echo dumped", dump.display());
+    assert_eq!(
+        line(secret_from_argv(&sh(&names_only)).await),
+        Ok(Some("dumped".into()))
+    );
+    let text = fs::read_to_string(&dump).unwrap();
+    let names: Vec<&str> = text.lines().collect();
+    assert!(names.contains(&"PATH"), "{names:?}");
+    assert!(!names.contains(&SET_ALL_ALONG), "{names:?}");
+    assert_eq!(
+        line(secret_from_argv(&sh("printf '  cmd-5ecret  \\nsecond\\n'")).await),
+        Ok(Some("cmd-5ecret".into()))
+    );
+    assert_eq!(line(secret_from_argv(&sh("exit 0")).await), Ok(None));
+    assert_eq!(
+        line(secret_from_argv(&sh("echo out-5ecret; echo err-5ecret >&2; exit 3")).await),
+        Err(CommandRunError::Failed { status: Some(3) })
+    );
+    assert_eq!(
+        line(secret_from_argv(&sh("head -c 70000 /dev/zero | tr '\\0' x")).await),
+        Err(CommandRunError::TooMuchOutput)
+    );
+    assert_eq!(
+        line(secret_from_argv(&["/nonexistent/smithagents-no-such-program".into()]).await),
+        Err(CommandRunError::NotStarted)
+    );
+    // Logged with the error's kind only: the program is the file's text.
+    let text = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+    assert!(
+        text.lines()
+            .any(|l| l.contains("a command could not be started")
+                && l.contains("kind=NotFound")
+                && !l.contains("command=")),
+        "{text}"
+    );
+    assert!(!text.contains("smithagents-no-such-program"), "{text}");
+    assert_eq!(
+        line(secret_from_argv(&[]).await),
+        Err(CommandRunError::NotStarted)
+    );
+    // Without a shell, `$HOME;` reaches the program as it is.
+    assert_eq!(
+        line(secret_from_argv(&["echo".into(), "$HOME;".into(), "x".into()]).await),
+        Ok(Some("$HOME; x".into()))
+    );
+    script(dir.path(), "gh", "echo gh-5ecret");
+    assert!(finder(&dir)
+        .secret("gh", &["auth".into(), "token".into()])
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        finder(&dir).secret("absent", &[]).await.unwrap_err(),
+        CommandRunError::NotFound
+    );
+    let secret = finder(&dir).secret("gh", &[]).await.unwrap().unwrap();
+    assert_eq!(format!("{secret:?}"), "Secret(..)");
 }

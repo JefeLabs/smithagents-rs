@@ -22,19 +22,22 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::json;
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::plugin::{MissingCommand, PluginState, PluginStatus, ResourceStatus};
+use smithagents_core::secrets::{SecretOrigin, SecretState, SecretStatus, SecretsOverview};
 use smithagents_plugin_fixture::Fixture;
 use smithagents_plugin_host::{
-    CallError, CallHandle, CommandFinder, ConfiguredSecrets, InstallError, LinkedRuntime,
-    PluginRuntime, Secret, SecretError, SecretSource, StaticSecrets,
+    CallError, CallHandle, CommandFinder, InstallError, LinkedRuntime, PluginRuntime, Secret,
+    SecretError, SecretSource, StaticSecrets,
 };
 use smithagents_plugin_protocol::{
     FilterError, HostApi, HostMode, Item, Manifest, Plugin, PluginError, PluginId, SyncPage,
     SyncRequest,
 };
 use smithagents_server::events::EventBus;
+use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{
     ItemsRequest, LoadedPlugin, ManagerConfig, ManagerError, Origin, PluginManager, WallClock,
 };
+use smithagents_server::secrets::{CheckScope, SecretsService};
 use smithagents_server::store::{PluginConfig, Store, StoreError};
 use tokio::sync::{broadcast, Semaphore};
 use tokio::time::Instant;
@@ -141,6 +144,29 @@ impl Env {
         )
         .await
         .unwrap()
+    }
+
+    /// [`Self::start_cfg`] with the daemon's secrets service over `home`,
+    /// made as the daemon makes it: from the plugins the manager is given,
+    /// with the manager's own `CommandFinder`.
+    async fn start_served(
+        &self,
+        plugins: Vec<LoadedPlugin>,
+        home: &Path,
+        cfg: ManagerConfig,
+    ) -> (PluginManager, SecretsService) {
+        let service = SecretsService::new(
+            &Paths {
+                home: home.to_path_buf(),
+            },
+            &plugins,
+            cfg.commands.clone(),
+            self.bus.clone(),
+        );
+        let m = self
+            .start_cfg(plugins, Arc::new(service.clone()), cfg)
+            .await;
+        (m, service)
     }
 
     /// Every event published since the last call.
@@ -904,7 +930,7 @@ async fn a_missing_secret_needs_auth_naming_it_and_the_plugin_is_not_called() {
     match &s.state {
         PluginState::NeedsAuth { missing, message } => {
             assert_eq!(missing, &["token".to_string()]);
-            assert!(message.contains("token"), "{message}");
+            assert_eq!(message, "token: nothing is configured for it");
         }
         other => panic!("expected NeedsAuth, got {other:?}"),
     }
@@ -940,7 +966,10 @@ async fn a_missing_secret_needs_auth_naming_it_and_the_plugin_is_not_called() {
     match status(&m, "signed").await.state {
         PluginState::NeedsAuth { missing, message } => {
             assert_eq!(missing, ["token", "other"]);
-            assert!(!message.contains("SOMETHING"), "{message}");
+            assert_eq!(
+                message,
+                "token: it could not be resolved; other: it could not be resolved"
+            );
         }
         other => panic!("expected NeedsAuth, got {other:?}"),
     }
@@ -3043,6 +3072,42 @@ fn said(statuses: &[PluginStatus], events: &[EventKind]) -> String {
     text
 }
 
+/// Writes `<home>/secrets.toml` with `mode`, as an editor that saves to a
+/// new file and renames it does.
+fn write_secrets(home: &Path, text: &str, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let new = home.join("secrets.toml.new");
+    std::fs::write(&new, text).unwrap();
+    std::fs::set_permissions(&new, std::fs::Permissions::from_mode(mode)).unwrap();
+    std::fs::rename(&new, home.join("secrets.toml")).unwrap();
+}
+
+/// A secret of the overview.
+fn secret_of<'a>(o: &'a SecretsOverview, plugin: &str, key: &str) -> &'a SecretStatus {
+    o.plugins
+        .iter()
+        .find(|p| p.plugin_id == plugin)
+        .and_then(|p| p.secrets.iter().find(|s| s.key == key))
+        .unwrap_or_else(|| panic!("{plugin}.{key} is in the overview"))
+}
+
+/// Removes a variable the test set when dropped, also when an assertion
+/// fails first.
+struct Unset(&'static str);
+
+impl Unset {
+    fn set(name: &'static str, value: &str) -> Unset {
+        std::env::set_var(name, value);
+        Unset(name)
+    }
+}
+
+impl Drop for Unset {
+    fn drop(&mut self) {
+        std::env::remove_var(self.0);
+    }
+}
+
 #[tokio::test]
 async fn a_builtin_plugin_with_a_missing_command_needs_setup_and_is_not_called() {
     let mut env = env().await;
@@ -3085,6 +3150,53 @@ async fn a_builtin_plugin_with_a_missing_command_needs_setup_and_is_not_called()
     m.run_due().await;
     assert_eq!(rt.calls(), 3);
     assert_eq!(status(&m, "needs-gh").await.state, PluginState::Ready);
+}
+
+// One plugin list and one `CommandFinder` for the manager and the secrets
+// service: what the manager holds a plugin for and what the overview shows
+// of its secret agree.
+#[tokio::test]
+async fn a_missing_command_needs_setup_and_its_secret_is_unavailable_with_the_same_sentence() {
+    let env = env().await;
+    let (dir, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let rt = Scripted::new(|req| ok(three_pages(req.cursor.as_deref())));
+    let (m, service) = env
+        .start_served(
+            vec![builtin(
+                manifest(
+                    "unfound",
+                    &[("items", 60)],
+                    &format!("{GH_COMMAND}{GH_TOKEN}"),
+                ),
+                rt.runtime(),
+            )],
+            home.path(),
+            commands_cfg(dir.path()),
+        )
+        .await;
+    m.run_due().await;
+
+    assert_eq!(rt.calls(), 0);
+    let s = status(&m, "unfound").await;
+    let (commands, message) = needs_setup(&s.state);
+    assert_eq!(commands, [missing_gh("not installed")]);
+    assert_eq!(message, "needs GitHub CLI (gh): not installed");
+    let o = service
+        .check(CheckScope::Plugin("unfound".into()))
+        .await
+        .unwrap();
+    let token = secret_of(&o, "unfound", "token");
+    assert_eq!(
+        (&token.origin, token.state, token.message.as_deref()),
+        (
+            &SecretOrigin::PluginCommand {
+                command: "gh".into(),
+                label: "GitHub CLI".into()
+            },
+            SecretState::Unavailable,
+            Some(message)
+        )
+    );
 }
 
 #[tokio::test]
@@ -3177,9 +3289,10 @@ async fn an_installed_plugin_declaring_a_command_is_never_run() {
     let dir = tempfile::tempdir().unwrap();
     // The command is there, signed in, and new enough.
     fake_gh(dir.path(), "gh version 2.41.0", SIGNED_IN);
+    let home = tempfile::tempdir().unwrap();
     let rt = Scripted::new(|req| ok(three_pages(req.cursor.as_deref())));
-    let m = env
-        .start_cfg(
+    let (m, _service) = env
+        .start_served(
             vec![installed(
                 manifest(
                     "third",
@@ -3188,7 +3301,7 @@ async fn an_installed_plugin_declaring_a_command_is_never_run() {
                 ),
                 rt.runtime(),
             )],
-            no_secrets(),
+            home.path(),
             commands_cfg(dir.path()),
         )
         .await;
@@ -3232,17 +3345,17 @@ async fn an_installed_plugin_declaring_a_command_is_never_run() {
 #[tokio::test]
 async fn a_command_backed_secret_signs_a_builtin_plugin_in_after_the_configured_sources() {
     let mut env = env().await;
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     fake_gh(dir.path(), "gh version 2.41.0", SIGNED_IN);
     let rt = Scripted::new(|req| ok(three_pages(req.cursor.as_deref())));
     let extra = format!("{GH_COMMAND}{GH_TOKEN}");
-    let m = env
-        .start_cfg(
+    let (m, _service) = env
+        .start_served(
             vec![builtin(
                 manifest("signed", &[("items", 60)], &extra),
                 rt.runtime(),
             )],
-            no_secrets(),
+            home.path(),
             commands_cfg(dir.path()),
         )
         .await;
@@ -3254,15 +3367,21 @@ async fn a_command_backed_secret_signs_a_builtin_plugin_in_after_the_configured_
     assert!(!text.contains("command-5ecret"), "{text}");
     m.shutdown().await;
 
-    // A configured value wins: the command is not asked.
+    // An entry in secrets.toml wins: the command is not asked.
     std::fs::remove_file(dir.path().join("gh.log")).unwrap();
-    let m = env
-        .start_cfg(
+    let _unset = Unset::set("A1_MANAGER_ENTRY_M1", "entry-5ecret");
+    write_secrets(
+        home.path(),
+        "[signed]\ntoken = { env = \"A1_MANAGER_ENTRY_M1\" }\n",
+        0o600,
+    );
+    let (m, _service) = env
+        .start_served(
             vec![builtin(
                 manifest("signed", &[("items", 60)], &extra),
                 rt.runtime(),
             )],
-            secrets(&[("signed", "token", "s3cr3t-value")]),
+            home.path(),
             commands_cfg(dir.path()),
         )
         .await;
@@ -3315,7 +3434,7 @@ fn logs() -> &'static Logs {
 async fn a_command_that_is_not_signed_in_needs_auth_with_its_help_and_none_of_its_output() {
     let logs = logs();
     let mut env = env().await;
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     fake_gh(
         dir.path(),
         "gh version 2.41.0",
@@ -3323,8 +3442,8 @@ async fn a_command_that_is_not_signed_in_needs_auth_with_its_help_and_none_of_it
     );
     let rt = Scripted::new(|_| ok(page(vec![], None, true)));
     let without_help = GH_TOKEN.replace("help = \"Run: gh auth login\"\n", "");
-    let m = env
-        .start_cfg(
+    let (m, _service) = env
+        .start_served(
             vec![
                 builtin(
                     manifest(
@@ -3343,7 +3462,7 @@ async fn a_command_that_is_not_signed_in_needs_auth_with_its_help_and_none_of_it
                     rt.runtime(),
                 ),
             ],
-            no_secrets(),
+            home.path(),
             commands_cfg(dir.path()),
         )
         .await;
@@ -3354,24 +3473,40 @@ async fn a_command_that_is_not_signed_in_needs_auth_with_its_help_and_none_of_it
         status(&m, "helped").await.state,
         PluginState::NeedsAuth {
             missing: vec!["token".into()],
-            message: "GitHub CLI is not signed in. Run: gh auth login".into()
+            message: "token: GitHub CLI is not signed in. Run: gh auth login".into()
         }
     );
     assert_eq!(
         status(&m, "unhelped").await.state,
         PluginState::NeedsAuth {
             missing: vec!["token".into()],
-            message: "GitHub CLI is not signed in".into()
+            message: "token: GitHub CLI is not signed in".into()
         }
     );
-    let text = said(&m.list().await, &env.drain()) + &logs.text();
+    // The log is every thread's (see `logs`).
+    let log = logs.text();
     assert!(
-        text.contains(
-            "cannot resolve a plugin secret plugin=helped key=token \
-             error=secret command failed: exit status: 1"
-        ),
-        "{text}"
+        log.lines()
+            .any(|line| line.contains("a secret did not resolve")
+                && line.contains("plugin=helped key=token state=signed_out")),
+        "{log}"
     );
+    // One missing secret is one warning, the service's: the manager's line
+    // is a debug line that names the missing keys, not their sentences.
+    assert!(
+        log.lines().any(|line| line.contains("DEBUG")
+            && line.contains("plugin=helped")
+            && line.contains("missing=token")
+            && !line.contains("not signed in")),
+        "{log}"
+    );
+    assert!(
+        !log.lines().any(
+            |line| line.contains("WARN") && line.contains("token: GitHub CLI is not signed in")
+        ),
+        "{log}"
+    );
+    let text = said(&m.list().await, &env.drain()) + &log;
     assert!(!text.contains("5ecret"), "{text}");
 }
 
@@ -3449,7 +3584,7 @@ async fn an_auth_error_and_each_renewal_drop_the_plugins_cached_secrets() {
 #[tokio::test]
 async fn after_a_fresh_sign_in_the_next_run_asks_the_command_again() {
     let env = env().await;
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     fake_gh(dir.path(), "gh version 2.41.0", "echo old-5ecret");
     let first = Arc::new(AtomicBool::new(true));
     let rt = Scripted::new(move |req| {
@@ -3461,8 +3596,8 @@ async fn after_a_fresh_sign_in_the_next_run_asks_the_command_again() {
             ok(three_pages(req.cursor.as_deref()))
         }
     });
-    let m = env
-        .start_cfg(
+    let (m, _service) = env
+        .start_served(
             vec![builtin(
                 manifest(
                     "relogin",
@@ -3471,7 +3606,7 @@ async fn after_a_fresh_sign_in_the_next_run_asks_the_command_again() {
                 ),
                 rt.runtime(),
             )],
-            no_secrets(),
+            home.path(),
             commands_cfg(dir.path()),
         )
         .await;
@@ -3500,20 +3635,14 @@ async fn a_secrets_toml_entry_without_a_value_is_named_rather_than_the_command()
     let dir = tempfile::tempdir().unwrap();
     fake_gh(dir.path(), "gh version 2.41.0", SIGNED_IN);
     let home = tempfile::tempdir().unwrap();
-    let path = home.path().join("secrets.toml");
-    std::fs::write(
-        &path,
+    write_secrets(
+        home.path(),
         "[pinned]\ntoken = { env = \"SMITHAGENTS_TEST_UNSET_PINNED_TOKEN\" }\n",
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    let configured = Arc::new(ConfiguredSecrets::load(home.path()).unwrap());
+        0o600,
+    );
     let rt = Scripted::new(|_| ok(page(vec![], None, true)));
-    let m = env
-        .start_cfg(
+    let (m, _service) = env
+        .start_served(
             vec![builtin(
                 manifest(
                     "pinned",
@@ -3522,7 +3651,7 @@ async fn a_secrets_toml_entry_without_a_value_is_named_rather_than_the_command()
                 ),
                 rt.runtime(),
             )],
-            configured,
+            home.path(),
             commands_cfg(dir.path()),
         )
         .await;
@@ -3532,21 +3661,183 @@ async fn a_secrets_toml_entry_without_a_value_is_named_rather_than_the_command()
         status(&m, "pinned").await.state,
         PluginState::NeedsAuth {
             missing: vec!["token".into()],
-            message: "the secrets.toml entry for token has no value".into()
+            message: "token: the variable SMITHAGENTS_TEST_UNSET_PINNED_TOKEN is not set".into()
         }
     );
     // The entry decides alone: gh was not asked for a token.
     assert_eq!(gh_runs(dir.path()), ["--version"]);
 }
 
+// A token pasted where a variable's name belongs is a name by the rule and
+// never a set variable. The plugin's state names it, for the owner's app; no
+// log line does, at any level: a log outlives the file's fix.
+#[tokio::test]
+async fn a_token_pasted_as_a_variable_s_name_is_in_no_log_line() {
+    const PASTED: &str = "ghp_fake5ecret0000000000000000000000000000";
+    let logs = logs();
+    let env = env().await;
+    let (dir, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    fake_gh(dir.path(), "gh version 2.41.0", SIGNED_IN);
+    write_secrets(
+        home.path(),
+        &format!("[pasted-name]\ntoken = {{ env = \"{PASTED}\" }}\n"),
+        0o600,
+    );
+    let rt = Scripted::new(|_| ok(page(vec![], None, true)));
+    let (m, _service) = env
+        .start_served(
+            vec![builtin(
+                manifest(
+                    "pasted-name",
+                    &[("items", 60)],
+                    &format!("{GH_COMMAND}{GH_TOKEN}"),
+                ),
+                rt.runtime(),
+            )],
+            home.path(),
+            commands_cfg(dir.path()),
+        )
+        .await;
+    m.run_due().await;
+    assert_eq!(
+        status(&m, "pasted-name").await.state,
+        PluginState::NeedsAuth {
+            missing: vec!["token".into()],
+            message: format!("token: the variable {PASTED} is not set")
+        }
+    );
+    let log = logs.text();
+    assert!(
+        log.lines().any(|line| line
+            .contains("a secret did not resolve: its entry's variable is not set")
+            && line.contains("plugin=pasted-name key=token state=empty")),
+        "{log}"
+    );
+    assert!(
+        log.lines().any(|line| line.contains("DEBUG")
+            && line.contains("plugin=pasted-name")
+            && line.contains("missing=token")),
+        "{log}"
+    );
+    assert!(!log.contains(PASTED), "{log}");
+}
+
+// Review Focus 1: while secrets.toml cannot be used, a built-in plugin whose
+// own command is signed in does not fall back to it. Fixing the file is not
+// enough for a plugin already held: it starts again when it is synced by
+// hand (or enabled again, given settings, or at the daemon's next start), and
+// the daemon is not restarted.
+#[tokio::test]
+async fn a_secrets_toml_that_cannot_be_used_holds_every_plugin_until_fixed_and_synced_by_hand() {
+    let env = env().await;
+    let (dir, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    fake_gh(dir.path(), "gh version 2.41.0", SIGNED_IN);
+    write_secrets(home.path(), "[other-plug]\nkey = { env = \"X\" }\n", 0o666);
+    let rt = Scripted::new(|req| ok(three_pages(req.cursor.as_deref())));
+    let plain = "[[secrets]]\nkey = \"token\"\nlabel = \"Token\"\n";
+    let (m, _service) = env
+        .start_served(
+            vec![
+                builtin(
+                    manifest("held", &[("items", 60)], &format!("{GH_COMMAND}{GH_TOKEN}")),
+                    rt.runtime(),
+                ),
+                builtin(
+                    manifest("held-plain", &[("items", 60)], plain),
+                    rt.runtime(),
+                ),
+            ],
+            home.path(),
+            commands_cfg(dir.path()),
+        )
+        .await;
+    m.run_due().await;
+
+    assert_eq!(rt.calls(), 0);
+    let held = |missing: &str| PluginState::NeedsAuth {
+        missing: vec![missing.into()],
+        message: "token: secrets.toml cannot be used: it is writable by group or others".into(),
+    };
+    assert_eq!(status(&m, "held").await.state, held("token"));
+    assert_eq!(status(&m, "held-plain").await.state, held("token"));
+    assert_eq!(gh_runs(dir.path()), ["--version"], "no fallback to gh");
+
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = home.path().join("secrets.toml");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    m.sync_now("held", "items").await.unwrap();
+    m.run_due().await;
+    assert_eq!(rt.calls(), 3);
+    assert_eq!(status(&m, "held").await.state, PluginState::Ready);
+    assert_eq!(
+        gh_runs(dir.path()),
+        ["--version", "--version", "auth token"]
+    );
+}
+
+// The daemon's start reads no secrets.toml, runs no plugin's command and
+// resolves nothing: a run is the first to.
+#[tokio::test]
+async fn the_start_reads_no_secrets_toml_and_resolves_nothing() {
+    let logs = logs();
+    let mut env = env().await;
+    let (dir, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    fake_gh(dir.path(), "gh version 2.41.0", SIGNED_IN);
+    write_secrets(home.path(), "[quiet-start]\ntoken = {\n", 0o600);
+    let rt = Scripted::new(|req| ok(three_pages(req.cursor.as_deref())));
+    let (m, service) = env
+        .start_served(
+            vec![builtin(
+                manifest(
+                    "quiet-start",
+                    &[("items", 60)],
+                    &format!("{GH_COMMAND}{GH_TOKEN}"),
+                ),
+                rt.runtime(),
+            )],
+            home.path(),
+            commands_cfg(dir.path()),
+        )
+        .await;
+
+    // Nothing has yielded to the scheduler since the start.
+    assert_eq!(gh_runs(dir.path()), Vec::<String>::new());
+    let updated = |events: &[EventKind]| {
+        events
+            .iter()
+            .filter(|e| **e == EventKind::SecretsUpdated {})
+            .count()
+    };
+    assert_eq!(updated(&env.drain()), 0, "nothing was resolved");
+    assert!(
+        !logs.text().contains("plugin=quiet-start"),
+        "{}",
+        logs.text()
+    );
+    // A file read before would make this read a change, which is published.
+    write_secrets(home.path(), "[other-plug]\nkey = { env = \"X\" }\n", 0o600);
+    let o = service.overview().await;
+    assert_eq!(updated(&env.drain()), 0, "the file was read at the start");
+    assert_eq!(
+        secret_of(&o, "quiet-start", "token").state,
+        SecretState::Unchecked
+    );
+
+    m.run_due().await;
+    assert_eq!(status(&m, "quiet-start").await.state, PluginState::Ready);
+    assert_eq!(gh_runs(dir.path()), ["--version", "auth token"]);
+}
+
 #[tokio::test]
 async fn installing_a_command_runs_mise_and_the_plugin_runs_at_once() {
     let mut env = env().await;
-    let dir = tempfile::tempdir().unwrap();
+    let (dir, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     fake_mise(dir.path(), &installs_gh(dir.path()));
     let rt = Scripted::new(|req| ok(three_pages(req.cursor.as_deref())));
-    let m = env
-        .start_cfg(
+    let (m, _service) = env
+        .start_served(
             vec![builtin(
                 manifest(
                     "needs-gh",
@@ -3555,7 +3846,7 @@ async fn installing_a_command_runs_mise_and_the_plugin_runs_at_once() {
                 ),
                 rt.runtime(),
             )],
-            no_secrets(),
+            home.path(),
             commands_cfg(dir.path()),
         )
         .await;

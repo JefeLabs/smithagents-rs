@@ -22,7 +22,7 @@ use axum::extract::{DefaultBodyLimit, Multipart, Path, Request, State};
 use axum::http::{header, Method, StatusCode, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post};
+use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -41,6 +41,7 @@ use smithagents_core::limits::LimitsStatus;
 use smithagents_core::plugin::{
     Catalog, ItemsPage, PluginState, PluginStatus, ToolInfo, ValuesPage,
 };
+use smithagents_core::secrets::{CheckRequest, PointerInput, SecretStatus, SecretsOverview};
 use smithagents_plugin_host::InstallError;
 use smithagents_plugin_protocol::MAX_FILTER_BYTES;
 use subtle::ConstantTimeEq;
@@ -52,6 +53,7 @@ use crate::feedback::{upload, FeedbackError, FeedbackService};
 use crate::git;
 use crate::intents::{IntentError, IntentService};
 use crate::plugins::{clean_message, ItemsRequest, LoadedIcon, ManagerError, PluginManager};
+use crate::secrets::{CheckScope, SecretsError, SecretsService, COMMAND_BY_HAND};
 use crate::service::{AgentService, ServiceError};
 use crate::store::{Store, StoreError};
 use crate::ui_stream::{Chunk, DONE_SSE, STREAM_HEADER};
@@ -68,6 +70,7 @@ pub struct AppState {
     pub bus: EventBus,
     pub store: Store,
     pub plugins: PluginManager,
+    pub secrets: SecretsService,
     pub token: Arc<str>,
     /// Identifies this daemon process; see `lifecycle::generate_instance_id`.
     pub instance_id: Arc<str>,
@@ -147,6 +150,12 @@ pub fn router(state: AppState) -> Router {
             "/v1/plugins/{id}/commands/{name}/install",
             post(install_plugin_command),
         )
+        .route("/v1/secrets", get(get_secrets))
+        .route("/v1/secrets/check", post(check_secrets))
+        .route(
+            "/v1/secrets/plugins/{plugin_id}/{key}",
+            put(put_plugin_secret).delete(delete_plugin_secret),
+        )
         .route("/v1/events", get(events))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(state.clone(), authenticate))
@@ -168,6 +177,7 @@ fn cors_layer() -> CorsLayer {
             Method::POST,
             Method::PUT,
             Method::PATCH,
+            Method::DELETE,
             Method::OPTIONS,
         ])
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
@@ -396,6 +406,24 @@ fn install_error(e: InstallError) -> ApiError {
         ),
     };
     ApiError::new(status, code, clean_message(&message))
+}
+
+impl From<SecretsError> for ApiError {
+    /// Each message is a fixed sentence or the file's own sentence (a table,
+    /// a key or a line, never what a line holds), so it is answered as it
+    /// is. The service logged an `Io`'s kind already.
+    fn from(e: SecretsError) -> Self {
+        use StatusCode as S;
+        let (status, code) = match &e {
+            SecretsError::UnknownPlugin => (S::NOT_FOUND, "plugin_not_found"),
+            SecretsError::NotDeclared => (S::NOT_FOUND, "secret_not_declared"),
+            SecretsError::InvalidPointer(_) => (S::BAD_REQUEST, "invalid_pointer"),
+            SecretsError::UnknownProvider => (S::BAD_REQUEST, "unknown_provider"),
+            SecretsError::FileUnusable(_) => (S::CONFLICT, "secrets_file_unusable"),
+            SecretsError::Io => (S::INTERNAL_SERVER_ERROR, "io_error"),
+        };
+        Self::new(status, code, e.to_string())
+    }
 }
 
 // ------------------------------------------------------------------ auth
@@ -731,6 +759,90 @@ async fn plugin_values(
     let q: ValuesQuery = query(&uri)?;
     let (values, more) = s.plugins.values(&id, &kind, &q.field).await?;
     Ok(Json(ValuesPage { values, more }))
+}
+
+// --------------------------------------------------------------- secrets
+
+/// The refusal of a `PUT` body that is not a pointer the app may set. Fixed,
+/// as [`CHECK_BODY`] is: a parser's message quotes what it did not expect,
+/// and a person may paste a token into the wrong field.
+const POINTER_BODY: &str = r#"the body must be {"kind": "env", "name": ...} or {"kind": "provider", "provider": ..., "reference": ...}"#;
+/// The refusal of a check's body that is not a [`CheckRequest`].
+const CHECK_BODY: &str = r#"the body must be {} or {"plugin_id": "<id>"}"#;
+
+/// Runs nothing: the service reads `secrets.toml` when it changed.
+async fn get_secrets(State(s): State<AppState>) -> Json<SecretsOverview> {
+    Json(s.secrets.overview().await)
+}
+
+/// Detached, as every route that changes something: a check runs the
+/// commands secrets point to, and records what it found.
+async fn check_secrets(
+    State(s): State<AppState>,
+    body: Bytes,
+) -> Result<Json<SecretsOverview>, ApiError> {
+    let refused = || ApiError::bad_request(CHECK_BODY);
+    let value: serde_json::Value = json_object(&body).ok_or_else(refused)?;
+    // serde reads `null` as an absent `plugin_id`, a check of everything:
+    // neither of the two forms.
+    if value
+        .get("plugin_id")
+        .is_some_and(serde_json::Value::is_null)
+    {
+        return Err(refused());
+    }
+    let CheckRequest { plugin_id } = serde_json::from_value(value).map_err(|_| refused())?;
+    let scope = plugin_id.map_or(CheckScope::All, CheckScope::Plugin);
+    let secrets = s.secrets;
+    detached(async move { secrets.check(scope).await })
+        .await
+        .map(Json)
+}
+
+async fn put_plugin_secret(
+    State(s): State<AppState>,
+    Path((plugin_id, key)): Path<(String, String)>,
+    body: Bytes,
+) -> Result<Json<SecretStatus>, ApiError> {
+    let pointer = pointer_body(&body)?;
+    let secrets = s.secrets;
+    detached(async move { secrets.set_pointer(&plugin_id, &key, &pointer).await })
+        .await
+        .map(Json)
+}
+
+async fn delete_plugin_secret(
+    State(s): State<AppState>,
+    Path((plugin_id, key)): Path<(String, String)>,
+) -> Result<Json<SecretStatus>, ApiError> {
+    let secrets = s.secrets;
+    detached(async move { secrets.remove_pointer(&plugin_id, &key).await })
+        .await
+        .map(Json)
+}
+
+/// The pointer a `PUT` body names. A command pointer, which is written in the
+/// file by hand, gets its own sentence; anything else that is not a
+/// [`PointerInput`] is refused with [`POINTER_BODY`].
+fn pointer_body(body: &Bytes) -> Result<PointerInput, ApiError> {
+    let refused = || ApiError::bad_request(POINTER_BODY);
+    let value: serde_json::Value = json_object(body).ok_or_else(refused)?;
+    if value.get("kind").and_then(serde_json::Value::as_str) == Some("command") {
+        return Err(SecretsError::InvalidPointer(COMMAND_BY_HAND).into());
+    }
+    serde_json::from_value(value).map_err(|_| refused())
+}
+
+/// `body` as a `T`, when it is a JSON object that is one. Only an object:
+/// serde also reads a struct, or an enum tagged inside, from a list of its
+/// values (`["env", "NAME"]`), a form no route documents. The parser's
+/// message is dropped, since it can quote what it read.
+fn json_object<T: DeserializeOwned>(body: &Bytes) -> Option<T> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    if !value.is_object() {
+        return None;
+    }
+    serde_json::from_value(value).ok()
 }
 
 // ------------------------------------------------------------- extractors

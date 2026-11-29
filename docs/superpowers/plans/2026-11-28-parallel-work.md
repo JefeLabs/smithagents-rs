@@ -22,22 +22,26 @@ Last updated 2026-11-29.
 | D1 | plugin typed data and tools in the daemon | merged into `main`, 2026-11-28 (`plans/2026-11-28-plugin-typed-data-and-tools.md`) | (merged) | (removed) | `smithagents-rs-51` | nothing |
 | C1 | resource and usage limits | merged into `main`, 2026-11-28 (`specs/2026-11-28-resource-and-usage-limits-design.md`; plans `2026-11-28-resource-limits-daemon.md` and `2026-11-28-resource-limits-app.md`; the guide is `docs/limits.md`) | (merged) | (removed) | `smithagents-rs-51` | nothing |
 | B1 | several Workspaces and remote runtimes | the first of its three plans, several Workspaces on this computer, is merged into `main`, 2026-11-29 (`plans/2026-11-28-several-workspaces.md`; the guide is `docs/workspaces.md`); the other two (`2026-11-28-a-remote-daemon.md`, `2026-11-28-install-over-ssh.md`; design `specs/2026-11-28-workspaces-and-remote-runtimes-design.md`) are built next, on the same branch | `feat/remote-runtimes` | `.worktrees/remote-runtimes` | `smithagents-rs-51` | nothing |
-| A1 | secrets service and the agent environment | designed and planned (`specs/2026-11-28-secrets-service-design.md`; plans `2026-11-28-secrets-service.md` and `2026-11-28-secret-providers.md`, on its branch); the first plan is being built, task by task with a review after each; two more plans (the agent's environment, the app) are still to be written | `feat/secrets-service` | `.worktrees/secrets-service` | `smithagents-rs-51` | nothing |
-| D2 to D7, A2, A3, B2, B3 | see the roadmap | not started; D2 can be planned now that C1 and B1's first plan are on `main` (it is app work in the same files), and its plan begins with one fix carried over from D1 (restart a child resource's listing when a parent's removal takes its records) | | | | the part before each; a build slot |
+| A1 | secrets service and the agent environment | the first of its four plans, the secrets service in the daemon, is merged into `main`, 2026-11-29 (`plans/2026-11-28-secrets-service.md`; design `specs/2026-11-28-secrets-service-design.md`; the guide is the Secrets section of `docs/plugins.md`, which also says what the upgrade changes); the other three are written and are built next, on the same branch: providers (`2026-11-28-secret-providers.md`), the agent's environment (`2026-11-29-the-agents-environment.md`), secrets in the app (`2026-11-29-secrets-in-the-app.md`) | `feat/secrets-service` | `.worktrees/secrets-service` | `smithagents-rs-51` | nothing |
+| D2 | plugin tools in the app | planned in two plans on its branch (`2026-11-29-plugin-tools-in-the-app.md`, then `2026-11-29-plugin-tools-host-actions.md`); the first is being built. The app draws a tool's icon from its catalog by name; an icon FILE a plugin ships is checked and served by the daemon and shown as the generic icon for now (drawing a third party's SVG safely is a later piece of chain D) | `feat/plugin-tools-app` | `.worktrees/plugin-tools-app` | `smithagents-rs-51` | nothing |
+| A2 | sign-in service and its Settings section | its design is being written | `feat/sign-in-service` | `.worktrees/sign-in-service` | `smithagents-rs-51` | A1's later plans, to build |
+| D3 to D7, A3, B2, B3 | see the roadmap | not started | | | | the part before each; a build slot |
 
 Branch and worktree names are reserved, not made: make them when the work
 starts, from `main` as it is then.
 
 ## What may run side by side
 
-- **Now:** B1's build (its second and third plans) and A1's build. They touch
-  different parts of the code (below).
+- **Now:** B1's build (its second and third plans), A1's build (its second
+  to fourth plans) and D2's build. They touch different parts of the code
+  (below); D2 and B1 both edit the app's shell, each only where its task says.
 - **D1 and C1 have merged.** A plugin manifest says `[[commands]]` and
   `from_command`; the limits are in `main` with their own Settings section.
   A branch cut before either rebases onto `main` before its next task.
-- **At most two builds at once on one machine.** The full check uses every
-  core for about six minutes, and two of them at once make tests that start
-  real processes time out. Designs and plans cost nothing and can always run.
+- **At most three builds at once on one machine**, and only one full check
+  at a time (the check script takes its turn by itself). The full check uses
+  every core for about six minutes. Designs and plans cost nothing and can
+  always run.
 
 ## Who touches what
 
@@ -64,7 +68,7 @@ Take a number here before you write the file that uses it.
 | Thing | In use | Reserved | Rule |
 |---|---|---|---|
 | Database migrations (`crates/server/migrations`) | `0001` to `0007` on `main` (`0006_plugin_fields` is D1's, `0007_limits` is C1's) | none | A migration's number is final once it is on `main`. An unmerged branch renames its file if another branch merged first; a development database made from the unmerged branch is then thrown away. A file that was only added is not noticed by an incremental build: rebuild `crates/server` from clean before the last full check of a merge. |
-| `smithagents_core::PROTOCOL` | `4` on `main` (D1 took 3: a renamed route and error codes; C1 took 4: the limits in the agent defaults, their route and event) | none | It goes up by one, at merge time, in every branch that changes what goes over the wire incompatibly: rebase, then take `main`'s number plus one. A1 will. |
+| `smithagents_core::PROTOCOL` | `5` on `main` (D1 took 3: a renamed route and error codes; C1 took 4: the limits in the agent defaults, their route and event; A1's first plan took 5: the secrets routes, their event, and a plugin's secrets resolved at use) | none | It goes up by one, at merge time, in every branch that changes what goes over the wire incompatibly: rebase, then take `main`'s number plus one. A1's plan for the agent's environment and D2's second plan will. |
 | Plugin contract version | `1` | `2` for D3 (actions) | D1 keeps it at 1 on purpose. |
 | Error codes | the nine of folder mode (see its plan) | | A code is never reused with another meaning. Search `status_and_code` before adding one. |
 

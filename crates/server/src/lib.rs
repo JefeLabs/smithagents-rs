@@ -12,6 +12,9 @@ pub mod paths;
 pub mod plugins;
 pub mod polish;
 pub mod queue;
+pub mod secrets;
 pub mod service;
 pub mod store;
+#[cfg(test)]
+mod test_log;
 pub mod ui_stream;

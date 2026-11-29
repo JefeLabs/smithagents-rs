@@ -589,44 +589,178 @@ request goes to one of the secret's `hosts`, before it resolves the value.
 
 ## Secrets
 
-A plugin declares the secrets it needs with `[[secrets]]`. The user supplies
-the values; they live outside the plugin and outside the database. The daemon
-looks for a value in this order:
+A plugin declares the secrets it needs with `[[secrets]]`; the owner says
+where each one is found. SmithAgents keeps no secret. The daemon's secrets
+service follows a **pointer** when a secret is needed: a variable's name, a
+command, or a reference a provider resolves. A value is never written to
+disk, put in the database or sent to the app; it is held only in the
+daemon's memory, for a short while (see below).
 
-1. `<home>/secrets.toml` (default home `~/.smithagents`; for a Workspace
-   other than the first, that Workspace's folder, see
-   [Workspaces](workspaces.md)), a table per plugin
-   id. Each key is either `{ env = "NAME" }` (read that environment variable
-   of the daemon) or `{ command = ["program", "arg", ...] }` (run it without a
-   shell; the first line it prints is the value). A key that appears in the
-   file is resolved only from its entry. **An entry is authoritative even when
-   it resolves to nothing**: an empty variable or a command that prints
-   nothing leaves the secret missing; the daemon does not fall through to the
-   variable below or to the secret's `from_command`.
-2. The environment variable `SMITHAGENTS_SECRET_<PLUGIN>__<KEY>`: upper case,
-   `-` written as `_`, and a **double** underscore between the plugin and the
-   key. For plugin `fixture-dylib` and key `api-key`:
-   `SMITHAGENTS_SECRET_FIXTURE_DYLIB__API_KEY`.
+**The order.** A plugin's secret is looked for in this order:
+
+1. Its entry in `<home>/secrets.toml` (default home `~/.smithagents`; for a
+   Workspace other than the first, that Workspace's folder, see
+   [Workspaces](workspaces.md)). **An entry decides alone, also when it
+   resolves to nothing**: an empty
+   variable, a command that prints nothing or fails, or a provider that
+   cannot answer leaves the secret missing. The daemon does not fall back to
+   the variable below or to the plugin's own command.
+2. The daemon's variable `SMITHAGENTS_SECRET_<PLUGIN>__<KEY>`, when it is set
+   and not empty: upper case, `-` written as `_`, and a **double** underscore
+   between the plugin and the key. For plugin `fixture-dylib` and key
+   `api-key`: `SMITHAGENTS_SECRET_FIXTURE_DYLIB__API_KEY`.
 3. For a built-in plugin, the secret's `from_command`, if it has one (see
-   [commands](#commands)).
+   [commands](#commands)). An installed plugin's is never run.
+4. Else nothing: the secret is `not_set`.
 
-`secrets.toml` must not be writable by group or others (the daemon refuses
-it otherwise): `chmod 600 ~/.smithagents/secrets.toml`. It holds pointers, not
-values. An example that takes the GitHub token from the GitHub CLI:
+While `secrets.toml` cannot be used, **nothing resolves**: every secret fails
+with the file's sentence, and neither the daemon's variable nor a plugin's
+own command is tried.
+
+**`secrets.toml`.** One table per plugin id, and in it one key per secret,
+by the secret's key, set to one of three pointers (an entry that no loaded
+plugin declares is listed as `unused`, below):
+
+| Pointer | What it gives | Its rule |
+| --- | --- | --- |
+| `{ env = "NAME" }` | The daemon's variable `NAME`, set where the daemon starts and read each time the secret is used. Unset or empty, it gives nothing. | `NAME` is a letter or `_`, then up to 127 letters, digits or `_` (`^[A-Za-z_][A-Za-z0-9_]{0,127}$`). |
+| `{ command = ["program", "arg", ...] }` | The first line the command prints, trimmed. | At least one item, all strings, the first not empty. |
+| `{ provider = "<plugin id>", reference = "<text>" }` | What a plugin that provides secrets answers for the reference. | The provider is a plugin id. The reference is 1 to 1024 characters, holds no control character and does not begin with `-`. |
 
 ```toml
-# ~/.smithagents/secrets.toml
-[github]
+# Where SmithAgents finds secrets. Pointers only: never put a value here.
+
+[github]                                   # a plugin's secrets, by key
 token = { command = ["/opt/homebrew/bin/gh", "auth", "token"] }
+
+[fake-vault]
+config = { env = "FAKE_VAULT_CONFIG" }
+
+[jira]
+token = { provider = "fake-vault", reference = "team/jira-token" }
 ```
 
-Use an absolute path for the program: a daemon started from the app may not
-have your shell's `PATH`. Resolved values are cached in memory for five
-minutes; a plugin's cached values are dropped when the service refuses them
-(an `Auth` error) and when the plugin is enabled, given new settings or
-synced by hand, so a fresh sign-in counts at once. When a declared secret has
-no value, the plugin shows `needs_auth` and is not called; when that secret
-has a `secrets.toml` entry, the message says the entry has no value.
+The first line is the one the daemon writes at the top of a file it makes.
+A command entry runs without a shell, in the daemon's working directory,
+under the rules of every command the daemon runs (see
+[commands](#commands)): stdin closed, stderr discarded, no `SMITHAGENTS_*`
+variable, for at most 10 seconds and 64 KiB of output. Use an absolute path
+for its program, such as `/path/to/acme-cli`: a daemon started from the app
+may not have your shell's `PATH`. No plugin provides secrets yet, so a
+provider entry resolves to `unavailable`,
+`no plugin named fake-vault provides secrets`.
+
+**The file is yours.** The daemon reads it, and writes it only for an edit
+asked for through the routes below.
+
+- It must not be writable by group or others:
+  `chmod 600 ~/.smithagents/secrets.toml`. It must be a file, in UTF-8, and
+  never larger than 1 MiB. A missing file is no entries.
+- It is read again whenever it has changed (its modification time, size,
+  device, inode or permission bits differ from the last read), at the next
+  use of a secret, check or overview, with no restart. A file replaced by
+  rename, or a `chmod 600` that makes it usable, counts at once; an edit in
+  place that keeps the size within the clock's resolution is not seen. Save
+  it by replacing it, as editors do: a file written in place can be read
+  half-written.
+- **A file with a mistake stops every resolution until it is fixed.** A
+  mistake is not skipped: that would send a secret to the daemon's variable
+  or to the plugin's own command (another account's `gh`, say) without a
+  word. A plugin already held in `needs_auth` starts again only when it is
+  synced by hand, enabled again or given settings, or when the daemon next
+  starts; a check does not restart it yet (see **Not here yet**). The
+  sentence is `secrets.toml cannot be used: REASON`, the reason one of:
+  - `it is writable by group or others`
+  - `it cannot be read` (also a folder, or a file larger than 1 MiB)
+  - `it is not valid TOML (line N)` (also text that is not UTF-8), or
+    `it is not valid TOML` when the parser names no place
+  - `[TABLE] is not a plugin id`
+  - `TABLE must be a table of secrets`
+  - `TABLE.KEY must be { env = ... }, { command = [...] } or { provider = ..., reference = ... }`
+  - `TABLE.KEY: a variable's name is a letter or _, then up to 127 letters, digits or _`
+  - `TABLE.KEY: a reference is 1 to 1024 characters, holds no control character and does not begin with -`
+  - `TABLE.KEY: a provider is named by its plugin id`
+
+  A sentence names a table, a key or a line, never what a line holds, which
+  may be a value pasted where a pointer belongs. A table's or a key's name is
+  cut to its first 64 characters (then `…`), with control and format
+  characters escaped (`\u{202e}`).
+- **A command pointer is written by hand**, on the daemon's machine, so which
+  programs the daemon runs is decided there. The routes, and so the app, set
+  only a variable's name, `{ env = "NAME" }`, and a provider's reference once
+  a plugin provides secrets; they can replace or remove a command entry.
+- **The daemon's edit** reads the file again, changes the one entry, and
+  replaces the whole file atomically with mode 0600. A symbolic link is
+  followed: its target is replaced. Comments, blank lines, the order of keys
+  and every other entry are kept as written; a changed entry keeps its place
+  and its comments, a removed one takes the comment lines directly above it,
+  and a table goes with its last key. A file that did not exist starts with
+  the comment line above and a blank line. A file that cannot be used is
+  never written over, and an edit that would make one the daemon cannot use,
+  or one whose text does not read as exactly the entries read with the one
+  change made, is not written (`io_error`). When you save the file between
+  the edit's read and its write, it is read and the edit made once more, so
+  your save is kept; a second save in that moment fails the edit, and
+  nothing is written. The edit's temporary file beside the target has a name
+  of its own: a `secrets.toml.tmp` of yours is left alone.
+
+**States**, kept in memory only (after a restart every secret is
+`unchecked`):
+
+| State | When | Its sentence |
+| --- | --- | --- |
+| `unchecked` | Nothing was found for the secret under what it points to now: nothing resolved it since the daemon started or since its pointer changed, or it failed with the file's sentence and the file no longer gives that sentence. | |
+| `ok` | It resolved to a value. | |
+| `not_set` | Nothing points anywhere: no entry, no variable, no command. | `nothing is configured for it` |
+| `empty` | A pointer gave nothing. | `the variable NAME is not set`, `its command printed nothing` |
+| `signed_out` | The plugin's own command failed or printed nothing. | `LABEL is not signed in`, or `LABEL is not signed in. HELP` when the secret has `help` |
+| `unavailable` | What it needs is not there. | `needs LABEL (NAME): not installed` (the plugin's own command), `no plugin named ID provides secrets` (a provider entry) |
+| `failed` | Resolving it went wrong, or the file cannot be used. | below |
+
+A `failed` secret's sentence is one of:
+
+- `the variable NAME is not valid UTF-8`
+- for a command entry: `its command failed (exit status N)`,
+  `its command failed (no exit status)` (it was ended by a signal),
+  `its command did not finish within 10 s`,
+  `its command printed more than 64 KiB`,
+  `its command could not be started` or `its command's answer was lost`
+- for the plugin's own command: `LABEL did not answer within 10 s`,
+  `LABEL printed more than 64 KiB`, `LABEL could not be started` or
+  `LABEL's answer was lost`
+- the file's sentence.
+
+For a plugin's own command, `LABEL` and `NAME` are its `[[commands]]`
+entry's `label` and `name`, and `HELP` the secret's `help`. GitHub's
+sentence when `gh` is signed out is
+`GitHub CLI is not signed in. Run: gh auth login`.
+
+**When a secret is resolved, and how long it is held.**
+
+- At use, never at start: the daemon resolves nothing when it starts, and
+  `GET /v1/secrets` resolves nothing. A plugin's secrets are resolved when a
+  run of the plugin begins (every declared secret, before the plugin is
+  called), when a request of the run carries one, when a check asks for
+  them, and once after a pointer is set or removed.
+- A variable, an `env` entry's or the daemon's, is read at each use and never
+  remembered.
+- What a command answered, a `command` entry or a plugin's own command, is
+  remembered per pointer: a value for five minutes, a failure (or nothing
+  printed) for 30 seconds. Two uses of one pointer at once run it once: the
+  second waits for the first. A plugin's own command that is **not
+  installed** is not remembered, so an install counts at the next use.
+- Everything remembered is dropped when a changed file is read, when the
+  daemon writes the file, and when everything is checked; a plugin's when it
+  is checked, enabled, given settings or synced by hand, and when its service
+  refuses the credential (an `Auth` error), so a fresh sign-in counts at once.
+
+**A plugin without its secrets.** When a declared secret has no value as a
+run begins, the plugin is not called. Its state is `needs_auth`, naming the
+missing keys, with one `KEY: SENTENCE` per missing secret, joined by `; `,
+such as `token: GitHub CLI is not signed in. Run: gh auth login` or
+`token: the variable WORK_NPM_TOKEN is not set`. Its scheduled runs stop
+until its settings change, it is enabled again, it is synced by hand or the
+daemon starts again; a check of its secrets does not restart it.
 
 The daemon's own environment reaches agents and `git`, except every
 `SMITHAGENTS_SECRET_*` variable, which the daemon removes from the processes
@@ -640,7 +774,107 @@ be left out. A request that carries a secret to any other host is refused.
 
 No secret value appears in a log line, an error message, an event, an API
 response or a `Debug` output, and a plugin never receives one. The daemon's
-own API token is held to the same rule.
+own API token is held to the same rule. Nor does the log name what an entry
+of `secrets.toml` holds, since a token pasted where a name belongs would stay
+in it after the file is fixed: where the overview says
+`the variable NAME is not set` (or `... is not valid UTF-8`) or
+`no plugin named ID provides secrets` for an entry, the log says
+`its entry's variable is not set` (`... is not valid UTF-8`) or
+`its entry's provider does not provide secrets`. The daemon's own variable
+is named.
+
+**The routes** are the daemon's, behind its token, as every route of
+[the API](#the-api). A plugin id and a key are each one percent-encoded path
+segment.
+
+| Route | Body | Answer |
+| --- | --- | --- |
+| `GET /v1/secrets` | none | 200, the overview below. It runs nothing. |
+| `POST /v1/secrets/check` | `{}` (every plugin's secrets) or `{"plugin_id": "<id>"}`; `{"plugin_id": null}` is refused | 200, the overview, after dropping what is remembered for that scope and resolving it now, four secrets at a time. One check runs at a time; another waits for it. Checks of everything are merged: one that waited while a check of everything began after it was asked answers the overview that check left, without running again, so any number sent together run at most two. A check of one plugin is never merged. |
+| `PUT /v1/secrets/plugins/{plugin_id}/{key}` | a pointer: `{"kind": "env", "name": "WORK_NPM_TOKEN"}`, or `{"kind": "provider", "provider": "fake-vault", "reference": "team/jira-token"}` | 200, the secret's status after one resolution. The entry is written even when it does not resolve: the state says so. |
+| `DELETE /v1/secrets/plugins/{plugin_id}/{key}` | none | 200, the secret's status after one resolution, by whatever applies now: the daemon's variable, the plugin's own command or nothing. Nothing is written when there is no entry. |
+
+The overview:
+
+```json
+{
+  "file": {"state": "ok", "message": null},
+  "providers": [],
+  "plugins": [
+    {"plugin_id": "github", "name": "GitHub", "secrets": [
+      {"key": "token", "label": "GitHub sign-in", "help": "Run: gh auth login",
+       "origin": {"kind": "plugin_command", "command": "gh", "label": "GitHub CLI"},
+       "state": "signed_out",
+       "message": "GitHub CLI is not signed in. Run: gh auth login",
+       "checked_at": "2026-11-28T10:15:00Z"}
+    ]}
+  ],
+  "unused": [{"table": "gihub", "key": "token"}]
+}
+```
+
+- `file.state` is `ok`, `missing` (no file: no entries) or `unusable`, with
+  the file's sentence as `message`.
+- `providers` is empty until a plugin provides secrets.
+- `plugins` lists every loaded plugin that declares a secret, sorted by id,
+  enabled or not, and its secrets in the manifest's order. `PUT` and
+  `DELETE` answer one such secret.
+- `origin` is where the secret is taken from now: `{"kind": "none"}`,
+  `{"kind": "env", "name": "WORK_NPM_TOKEN"}`,
+  `{"kind": "command", "program": "/opt/homebrew/bin/gh", "args": 2}`,
+  `{"kind": "provider", "provider": "fake-vault", "reference": "team/jira-token"}`,
+  `{"kind": "daemon_variable", "name": "SMITHAGENTS_SECRET_GITHUB__TOKEN"}` or
+  `{"kind": "plugin_command", "command": "gh", "label": "GitHub CLI"}`. A
+  command's arguments are counted, never sent: a person may have pasted a
+  token into one. While the file cannot be used, the origin is shown as if
+  the file had no entries.
+- `message` is the state's sentence, `null` for `ok` and `unchecked`;
+  `checked_at` is when the state was found (for a command's answer taken
+  from memory, when it was asked for again, not when the command ran),
+  `null` while `unchecked`.
+- `unused` lists the file's entries that no loaded plugin declares, most often
+  a misspelt plugin id, named as a sentence names them; it is empty while the
+  file cannot be used.
+
+| Status | Code | Message |
+| --- | --- | --- |
+| 400 | `bad_request` | `PUT`: `the body must be {"kind": "env", "name": ...} or {"kind": "provider", "provider": ..., "reference": ...}`; a check: `the body must be {} or {"plugin_id": "<id>"}`, also for `{"plugin_id": null}`. Fixed: a parser's own message could quote a value pasted into the wrong field. |
+| 400 | `invalid_pointer` | `A command pointer is written in secrets.toml on the daemon's machine.`, `A variable's name is a letter or _, then up to 127 letters, digits or _.`, `A reference is 1 to 1024 characters, holds no control character and does not begin with -.` or `A provider is named by its plugin id.` |
+| 400 | `unknown_provider` | `no plugin by that name provides secrets`: no plugin provides secrets yet. |
+| 401 | `unauthorized` | `missing or invalid bearer token` |
+| 404 | `plugin_not_found` | `no such plugin`, also for a check of an id no plugin has. |
+| 404 | `secret_not_declared` | `the plugin declares no secret with that key` |
+| 409 | `secrets_file_unusable` | The file's sentence. The file cannot be used, and nothing is written. |
+| 500 | `io_error` | `secrets.toml could not be written.` |
+
+A `PUT` checks its body first (a `command` body is refused there, before the
+plugin is looked at), then the plugin and the key, then the pointer's rules,
+then whether a plugin provides the named provider (`unknown_provider`), then
+the file. A refusal never quotes the request.
+
+**The event.** `{"type": "secrets_updated", "data": {}}` on `/v1/events`,
+sent when the daemon writes the file, when it reads a file that has changed
+(not its first read), and when a secret's state or sentence changes. It
+carries nothing: a client reads `GET /v1/secrets` again.
+
+**Changed from earlier versions.** A `secrets.toml` with a mistake no longer
+runs on fallbacks: an earlier daemon logged the mistake and went on with the
+daemon's variable or the plugin's own command; now nothing resolves until
+the file is fixed. An `env` entry's name must now match the variable-name
+rule above (`{ env = "my-var" }` was read before, and makes the file
+unusable now). After upgrading, read `GET /v1/secrets` and look at
+`file.state`: `unusable` comes with the sentence that says what to fix.
+
+**Not here yet**, in the order they come:
+
+1. Providers: a plugin that provides secrets, resolving a provider entry's
+   reference, the app setting a provider pointer, and a check that restarts a
+   plugin held in `needs_auth` once its secrets resolve.
+2. The agent's own environment: the variables every agent's process is given
+   (`[agent_env]`). Until then a file with `[agent_env]` cannot be used:
+   `[agent_env] is not a plugin id`.
+3. The app's Secrets section. Until then the file and the routes above (or
+   `curl`) are the way.
 
 ## Commands
 

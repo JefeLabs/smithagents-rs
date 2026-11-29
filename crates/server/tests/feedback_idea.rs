@@ -33,7 +33,7 @@ use smithagents_core::event::EventKind;
 use smithagents_core::feedback::{FeedbackStep, IdeaOptions, IdeaPackage, SubmissionId};
 use smithagents_core::ids::IntentId;
 use smithagents_core::intent::{Intent, IntentFilter, IntentState, ItemStatus, Phase};
-use smithagents_plugin_host::StaticSecrets;
+use smithagents_plugin_host::{CommandFinder, StaticSecrets};
 use smithagents_server::api::{router, AppState};
 use smithagents_server::brief::idea_instructions;
 use smithagents_server::events::EventBus;
@@ -48,6 +48,7 @@ use smithagents_server::intents::{IntentError, IntentService, PolishRunner};
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{embedded_plugins, ManagerConfig, PluginManager};
 use smithagents_server::polish::{IDEA_PASS1_NOTE, IDEA_PASS2_ASK, IDEA_PASS2_NOTE};
+use smithagents_server::secrets::SecretsService;
 use smithagents_server::service::AgentService;
 use smithagents_server::store::Store;
 use tempfile::TempDir;
@@ -189,6 +190,7 @@ async fn fixture_with(opts: Opts) -> Fx {
         let minutes = Arc::clone(&minutes);
         Arc::new(move || now() + chrono::Duration::minutes(minutes.load(Ordering::SeqCst)))
     };
+    let secrets = SecretsService::new(&paths, &[], CommandFinder::new(Vec::new()), bus.clone());
     let mut feedback = FeedbackService::new(
         store.clone(),
         intents.clone(),
@@ -207,6 +209,7 @@ async fn fixture_with(opts: Opts) -> Fx {
         bus,
         store,
         plugins,
+        secrets,
         token: Arc::from(TOKEN),
         instance_id: Arc::from("0123456789abcdef"),
         ws_clients: Arc::new(AtomicUsize::new(0)),

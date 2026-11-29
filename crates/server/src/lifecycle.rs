@@ -6,7 +6,7 @@
 
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write as _};
+use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -17,7 +17,7 @@ use rand::TryRng;
 use smithagents_core::daemon::{lockfile_path, read_lockfile, DaemonInfo};
 use tokio::time::Instant;
 
-use crate::paths::{ensure_private_dir, Paths};
+use crate::paths::{ensure_private_dir, write_private_file, Paths};
 
 const INSTANCE_LOCK_FILE: &str = "daemon.lock";
 const TOKEN_BYTES: usize = 32;
@@ -31,25 +31,7 @@ const MAX_IDLE_SAMPLE: Duration = Duration::from_secs(1);
 /// `run/` with mode 0700 if needed.
 pub fn write_lockfile(paths: &Paths, info: &DaemonInfo) -> io::Result<()> {
     ensure_run_dir(paths)?;
-    let path = lockfile_path(&paths.home);
-    let tmp = path.with_extension("json.tmp");
-    // A temp file left by a crash may have any mode; always start from a new one.
-    match fs::remove_file(&tmp) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-        _ => {}
-    }
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    let mut file = opts.open(&tmp)?;
-    // The umask can only clear bits, but make the mode independent of it.
-    #[cfg(unix)]
-    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
-    file.write_all(&serde_json::to_vec(info)?)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&tmp, &path)
+    write_private_file(&lockfile_path(&paths.home), &serde_json::to_vec(info)?)
 }
 
 /// Removes the lockfile if it still names this process; a lockfile written by

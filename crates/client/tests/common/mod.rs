@@ -1,17 +1,49 @@
 //! Helpers shared by the client integration tests: the daemon binary, a
-//! temporary home that stops its daemon on drop, and git fixtures.
+//! temporary home that stops its daemon on drop, a start that waits for a
+//! slow daemon, the installed wasm fixture plugin, and git fixtures.
 #![allow(dead_code)]
 
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use smithagents_client::{ensure_daemon_with, Client, EnsureError, SpawnOptions};
 use smithagents_core::daemon::read_lockfile;
+use smithagents_core::VERSION;
+use smithagents_plugins_tool::pack_fixtures_once;
 
 /// How long a stopped daemon gets to remove its lockfile before SIGKILL. Covers
 /// the daemon's 5 s shutdown grace.
 const STOP_PATIENCE: Duration = Duration::from_secs(10);
+/// How long [`ensure_ready`] asks again for a daemon that is still starting,
+/// and how long a home being dropped waits for one to finish starting. Only
+/// an upper bound, for a busy machine.
+const READY_PATIENCE: Duration = Duration::from_secs(60);
+
+/// A client for the daemon of `home`, started from `bin` with `options` when
+/// none runs: `ensure_daemon_with` for this crate's version, asked again
+/// while it answers that no daemon became ready in time, for up to 60 s, as
+/// the app's link asks again. Each attempt is the product's own, with its
+/// 5 s deadline, and a daemon an attempt started is found by the next one:
+/// a slow start (a cold build, a wasm plugin to compile, a busy machine) is
+/// not a failure. Panics, with the daemon's log, on any other error and when
+/// 60 s have passed.
+pub async fn ensure_ready(home: &TestHome, bin: &Path, options: &SpawnOptions) -> Client {
+    let deadline = Instant::now() + READY_PATIENCE;
+    loop {
+        match ensure_daemon_with(home.path(), bin, VERSION, options).await {
+            Ok(client) => return client,
+            Err(EnsureError::StartTimeout { .. }) if Instant::now() < deadline => {}
+            Err(e) => panic!(
+                "ensure_daemon_with failed: {e}; daemon log:\n{}",
+                home.log()
+            ),
+        }
+    }
+}
 
 fn workspace_root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -75,16 +107,76 @@ pub fn claude_tool_fixture() -> PathBuf {
 
 /// Writes an executable `sh` script, `body` after the shebang line.
 pub fn shell_script(path: &Path, body: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-
     std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     path.to_owned()
 }
 
-/// A unique temporary SmithAgents home. Dropping it stops the daemon its
-/// lockfile names before the directory is deleted, so a failing test never
-/// leaves a daemon running.
+/// Sets the permission bits of `path` to `mode`.
+pub fn chmod(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// The packed wasm fixture's entry file.
+const FIXTURE_ENTRY: &str = "smithagents_plugin_fixture_wasm.wasm";
+/// The icon files [`install_plugin`] gives the fixture and its tool: plain
+/// shapes, which pass the daemon's check.
+pub const PLUGIN_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 4h16v16H4z"/></svg>"#;
+pub const TOOL_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></svg>"#;
+
+/// Installs the packed wasm fixture as `fixture-wasm` in `home`'s `plugins/`
+/// directory, with a manifest of its own: the packed one declares hostile
+/// test resources the scheduler would run once enabled. Its own manifest
+/// declares one secret, `token`, an icon file, a tool with an icon file of
+/// its own, and a resource, `items`, with a filterable field the fixture's
+/// items leave out. An installed plugin starts disabled.
+pub fn install_plugin(home: &Path) {
+    let dir = home.join("plugins").join("fixture-wasm");
+    fs::create_dir_all(&dir).unwrap();
+    chmod(home, 0o700);
+    chmod(&home.join("plugins"), 0o755);
+    let wasm = dir.join(FIXTURE_ENTRY);
+    fs::copy(
+        pack_fixtures_once()
+            .dir
+            .join("fixture-wasm")
+            .join(FIXTURE_ENTRY),
+        &wasm,
+    )
+    .unwrap();
+    chmod(&wasm, 0o644);
+    let manifest = dir.join("plugin.toml");
+    fs::write(
+        &manifest,
+        format!(
+            "id = \"fixture-wasm\"\nname = \"Fixture\"\nversion = \"0.1.0\"\ncontract = 1\n\
+             host = \"wasm\"\nentry = \"{FIXTURE_ENTRY}\"\nhosts = [\"fixture.invalid\"]\n\
+             icon = {{ file = \"icons/plugin.svg\" }}\n\
+             [[secrets]]\nkey = \"token\"\nlabel = \"Token\"\nhosts = [\"fixture.invalid\"]\n\
+             [[settings]]\nkey = \"note\"\nlabel = \"Note\"\nkind = \"text\"\n\
+             [[resources]]\nkind = \"items\"\nlabel = \"Items\"\ninterval_secs = 3600\n\
+             [[resources.fields]]\nkey = \"note\"\nlabel = \"Note\"\ntype = \"text\"\nfilterable = true\n\
+             [[tools]]\nid = \"items\"\nlabel = \"Items\"\nresource = \"items\"\n\
+             icon = {{ file = \"icons/items.svg\" }}\n"
+        ),
+    )
+    .unwrap();
+    chmod(&manifest, 0o644);
+    let icons = dir.join("icons");
+    fs::create_dir_all(&icons).unwrap();
+    for (name, svg) in [("plugin.svg", PLUGIN_SVG), ("items.svg", TOOL_SVG)] {
+        fs::write(icons.join(name), svg).unwrap();
+        chmod(&icons.join(name), 0o644);
+    }
+    chmod(&icons, 0o755);
+    chmod(&dir, 0o755);
+}
+
+/// A unique temporary SmithAgents home. Dropping it, however the test ends,
+/// stops the daemon its lockfile names before the directory is deleted, and
+/// one that is still starting (it holds the home's instance lock and has not
+/// yet written its lockfile) once it has, so a failing test never leaves a
+/// daemon running.
 pub struct TestHome {
     home: PathBuf,
     tmp: tempfile::TempDir,
@@ -116,7 +208,32 @@ impl TestHome {
 impl Drop for TestHome {
     fn drop(&mut self) {
         stop_daemon(&self.home);
+        stop_a_starting_daemon(&self.home);
     }
+}
+
+/// When a daemon holds `home`'s instance lock and no lockfile names it yet,
+/// it is still starting (a test gave up on it first): waits, up to 60 s,
+/// until it writes its lockfile, then stops it, or until it lets the lock go.
+fn stop_a_starting_daemon(home: &Path) {
+    let lock = home.join("run").join("daemon.lock");
+    let deadline = Instant::now() + READY_PATIENCE;
+    while Instant::now() < deadline && held_by_another(&lock) {
+        if matches!(read_lockfile(home), Ok(Some(_))) {
+            stop_daemon(home);
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Whether another process holds the lock on `path`: a daemon's instance
+/// lock. The look takes the lock for a moment when it is free.
+fn held_by_another(path: &Path) -> bool {
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock))
 }
 
 /// Stops the daemon named by `home`'s lockfile: SIGTERM, wait for it to remove
@@ -211,8 +328,6 @@ pub const GITHUB_REMOTE: &str = "https://github.com/smithagents-test-invalid/wid
 /// 0755), and the fake `gh`'s control directory `<scratch>/gh` (what
 /// `FAKE_GH_DIR` names: its logs and control files). Returns both.
 pub fn fake_commands(scratch: &Path) -> (PathBuf, PathBuf) {
-    use std::os::unix::fs::PermissionsExt;
-
     let (bin, dir) = (scratch.join("bin"), scratch.join("gh"));
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();

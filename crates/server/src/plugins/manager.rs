@@ -8,8 +8,12 @@
 //! - [`status`]: the [`PluginStatus`] the API and events carry.
 //! - [`commands`]: the command-line programs a built-in plugin depends on:
 //!   checks before runs (and, for a plugin without resources, when its status
-//!   is read), installs on request, secrets a command prints, and runs for the
-//!   daemon's own code.
+//!   is read), installs on request, and runs for the daemon's own code.
+//!
+//! Secrets come from the [`SecretSource`] the manager is started with, as it
+//! is: the daemon gives it the secrets service ([`crate::secrets`]), made
+//! from the same plugins and with the same [`CommandFinder`], which runs a
+//! built-in plugin's `from_command`.
 //!
 //! Scheduling uses tokio's clock; the times it stores come from a wall clock,
 //! which tests replace. A call into a plugin is never cancelled: a native
@@ -512,7 +516,6 @@ impl PluginManager {
                 first
             })
             .collect();
-        let secrets = commands::with_command_secrets(secrets, &plugins, &cfg.commands);
         let mut managed = BTreeMap::new();
         for plugin in plugins {
             let id = plugin.manifest.id.to_string();
