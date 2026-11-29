@@ -714,10 +714,10 @@ for real time.
 
 ## Compatibility
 
-- **Protocol: one more than `main`'s at merge time** (3 if nothing else
-  raised it first). [my call] The app's connect now needs `GET /v1/limits`,
-  the status has enums a peer must know, and an older app's `PUT` of agent
-  defaults would turn the limits off.
+- **Protocol: one more than `main`'s at merge time**: 4, since the plugin
+  work on `main` raised it to 3 first. [my call] The app's connect now
+  needs `GET /v1/limits`, the status has enums a peer must know, and an
+  older app's `PUT` of agent defaults would turn the limits off.
 - **What an older app sees.** Its start finds a daemon of another protocol
   and shows the version banner that asks before restarting it, as after
   folder mode. It never attaches to a daemon whose holds it could not
