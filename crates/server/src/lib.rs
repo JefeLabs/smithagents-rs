@@ -7,6 +7,7 @@ pub mod git;
 pub mod harness;
 pub mod intents;
 pub mod lifecycle;
+pub mod limits;
 pub mod paths;
 pub mod plugins;
 pub mod polish;

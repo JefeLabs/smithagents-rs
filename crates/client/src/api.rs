@@ -26,6 +26,7 @@ use smithagents_core::ids::{AgentId, IntentId, ItemId, QuestionId, RepoId};
 use smithagents_core::intent::{
     AgentDefaults, AnswerInput, CreateIntentRequest, Intent, IntentFilter, IntentVersion, Patch,
 };
+use smithagents_core::limits::LimitsStatus;
 use smithagents_core::plugin::{Catalog, ItemsPage, PluginStatus, ToolInfo, ValuesPage};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
@@ -373,6 +374,14 @@ impl Client {
                 .json(&defaults),
         )
         .await
+    }
+
+    /// What the daemon's limits monitor knows now: the machine as last
+    /// sampled, the day's and the week's usage, the plan's readings and what
+    /// holds the queue. `limits_updated` says when the holds, the usage or
+    /// the plan change; the machine's numbers are read here.
+    pub async fn limits(&self) -> Result<LimitsStatus, ClientError> {
+        self.fetch(self.http.get(self.url("/v1/limits"))).await
     }
 
     pub async fn feedback_settings(&self) -> Result<FeedbackSettings, ClientError> {

@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::stream::{self, BoxStream, StreamExt};
+use smithagents_core::limits::TurnUsage;
 
 use super::{
     Harness, HarnessError, HarnessEvent, StructuredRequest, StructuredResult, TurnRequest,
@@ -19,6 +20,7 @@ pub struct FakeHarness {
     delay: Duration,
     structured: Arc<Mutex<VecDeque<Result<serde_json::Value, HarnessError>>>>,
     structured_requests: Arc<Mutex<Vec<StructuredRequest>>>,
+    structured_usage: Arc<Mutex<Option<TurnUsage>>>,
 }
 
 impl FakeHarness {
@@ -30,6 +32,7 @@ impl FakeHarness {
             delay: Duration::ZERO,
             structured: Arc::default(),
             structured_requests: Arc::default(),
+            structured_usage: Arc::default(),
         }
     }
 
@@ -42,6 +45,11 @@ impl FakeHarness {
     /// Each `run_structured` call consumes the next entry, in order.
     pub fn script_structured(&self, results: Vec<Result<serde_json::Value, HarnessError>>) {
         self.structured.lock().unwrap().extend(results);
+    }
+
+    /// Every structured result from now on carries `usage`.
+    pub fn set_structured_usage(&self, usage: Option<TurnUsage>) {
+        *self.structured_usage.lock().unwrap() = usage;
     }
 
     pub fn structured_calls(&self) -> Vec<StructuredRequest> {
@@ -85,7 +93,7 @@ impl Harness for FakeHarness {
         match next {
             Some(Ok(value)) => Ok(StructuredResult {
                 value,
-                cost_usd: None,
+                usage: *self.structured_usage.lock().unwrap(),
             }),
             Some(Err(e)) => Err(e),
             None => Err(HarnessError::InvalidOutput(
@@ -156,6 +164,36 @@ mod tests {
             Err(HarnessError::InvalidOutput(_))
         ));
         assert_eq!(h.structured_calls().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn structured_results_carry_the_usage_set() {
+        let h = FakeHarness::scripted(vec![]);
+        let sreq = || StructuredRequest {
+            prompt: "p".into(),
+            cwd: PathBuf::from("/tmp/x"),
+            schema: serde_json::json!({}),
+            model: None,
+            system_prompt_append: None,
+            allowed_tools: vec![],
+            timeout: Duration::from_secs(1),
+        };
+        let usage = TurnUsage {
+            output_tokens: 7,
+            cost_usd: Some(0.01),
+            ..Default::default()
+        };
+        h.script_structured(vec![
+            Ok(serde_json::json!({"a":1})),
+            Ok(serde_json::json!({"a":2})),
+            Ok(serde_json::json!({"a":3})),
+        ]);
+        assert_eq!(h.run_structured(sreq()).await.unwrap().usage, None);
+        // Set on a clone: the usage is shared like the scripts.
+        h.clone().set_structured_usage(Some(usage));
+        assert_eq!(h.run_structured(sreq()).await.unwrap().usage, Some(usage));
+        h.set_structured_usage(None);
+        assert_eq!(h.run_structured(sreq()).await.unwrap().usage, None);
     }
 
     #[tokio::test]

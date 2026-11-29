@@ -24,8 +24,9 @@
 //! Execution: [`IntentService::send`] accepts a `Complete` intent and either
 //! starts its agent at once or leaves it `Queued` for the scheduler
 //! ([`crate::queue`]), which calls [`IntentService::start`] when its
-//! dependencies are `Resolved` and a slot is free. Deciding to start and
-//! starting happen under one service-wide start lock (`send` and every
+//! dependencies are `Resolved`, no limit holds it and a slot is free; both
+//! decide through one helper, `IntentService::startable`. Deciding to start
+//! and starting happen under one service-wide start lock (`send` and every
 //! scheduler pass take it), so intent starts never overrun the queue limit
 //! by a race (agents the user messages directly may; they never wait).
 //! A start re-reads the intent under its reservation, does nothing to an
@@ -39,6 +40,16 @@
 //! itself, so its intents take turns: the queue starts none on a folder
 //! that `IntentService::held_folders` names, and Send on such a folder
 //! queues the intent.
+//!
+//! The limits ([`crate::limits`]) are a second reason an intent waits: it
+//! starts only when its accepted dependencies are resolved, its plain folder
+//! is not held, no hold is on every intent, its repository's disk is not
+//! under the floor, and a slot is free; an intent held by its folder or by
+//! its repository's disk takes no slot. With every limit off a start asks
+//! the limits nothing, so nothing there can fail or hold it; while starts
+//! are spaced, the oldest ready intent is the one that may start. A chat
+//! message, an agent the owner starts, a polish pass and a turn in flight
+//! are never held.
 
 use std::any::Any;
 use std::collections::{HashMap, HashSet};
@@ -60,6 +71,7 @@ use smithagents_core::intent::{
     IntentFilter, IntentKind, IntentState, IntentVersion, Item, ItemStatus, Patch, Phase,
     ReviewAction, Seed, SeedInput, SeedSource, VersionAuthor,
 };
+use smithagents_core::limits::TurnUsage;
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, OwnedMutexGuard};
 
@@ -77,7 +89,7 @@ use crate::service::{AgentService, CreateAgentOptions, ServiceError};
 use crate::store::{Store, StoreError};
 
 /// Settings key of [`AgentDefaults`].
-const AGENT_DEFAULTS_KEY: &str = "agent_defaults";
+pub(crate) const AGENT_DEFAULTS_KEY: &str = "agent_defaults";
 /// Highest queue limit accepted (0 or none means no limit).
 const QUEUE_LIMIT_MAX: u32 = 64;
 /// Hex digits of the intent id appended to an intent branch name that is taken.
@@ -272,6 +284,16 @@ struct Inner {
 /// A test hook run with the intent's id at the beginning of every start.
 #[cfg(feature = "test-util")]
 pub type StartHook = Arc<dyn Fn(IntentId) + Send + Sync>;
+
+/// What [`IntentService::startable`] decides.
+#[derive(Debug)]
+pub(crate) struct Startable {
+    /// The queued intents that may start now, oldest first.
+    pub now: Vec<IntentId>,
+    /// Of the intents that would start now if no limit were set, how many
+    /// may not.
+    pub waiting: usize,
+}
 
 #[derive(Clone)]
 pub struct IntentService {
@@ -951,12 +973,14 @@ impl IntentService {
 
     /// Sends a `Complete` intent to a new agent, writing its `Send` version.
     /// It starts now when every accepted dependency is `Resolved`, the queue
-    /// has a slot for it (older ready intents go first) and its folder is not
-    /// held; otherwise it becomes `Queued` for the scheduler. So it does when
-    /// another agent's turn takes its plain folder before the new agent's
-    /// first message: `folder_busy` is answered only to a chat message. A
-    /// failed immediate start returns the error and leaves the intent
-    /// `Complete` with `last_start_error` set.
+    /// has a slot for it (older ready intents go first), its folder is not
+    /// held and no limit holds it; otherwise it becomes `Queued` for the
+    /// scheduler. So it does when another agent's turn takes its plain folder
+    /// before the new agent's first message: `folder_busy` is answered only
+    /// to a chat message. A failed immediate start returns the error and
+    /// leaves the intent `Complete` with `last_start_error` set. A gate that
+    /// cannot read the store returns the store's error and leaves the intent
+    /// `Complete`, with no start error.
     pub async fn send(&self, id: IntentId) -> Result<Intent, IntentError> {
         let svc = self.clone();
         detached(async move { svc.send_now(id).await }).await
@@ -979,11 +1003,11 @@ impl IntentService {
         let mut queued = store.queued_intents().await?;
         queued.push(candidate);
         let resolved = queue::resolved_ids(store).await?;
-        let running = queue::running_count(&self.inner.agents);
-        let held = self.held_folders().await?;
-        let limit = self.agent_defaults().await?.queue_limit;
-        if queue::next_startable(&queued, &resolved, running, limit, &held).contains(&id) {
-            return self.start_reserved(intent).await;
+        if self.startable(&queued, &resolved).await?.now.contains(&id) {
+            return self
+                .start_reserved(intent)
+                .await
+                .map_err(|failure| failure.error);
         }
         self.save_queued(&mut intent, now).await?;
         drop(reservation);
@@ -1010,6 +1034,52 @@ impl IntentService {
             .await?;
         self.publish_updated(intent);
         Ok(())
+    }
+
+    /// Which of `queued` may start now, as both the scheduler and Send decide
+    /// it: `next_startable` with the held folders (no limits); with every
+    /// limit off (or no monitor) that is all, and `waiting` is 0: the gate is
+    /// not asked, so nothing in the limits can fail or hold a start. Else,
+    /// when the gate has no hold on every intent, `next_startable` with the
+    /// held folders and the gate's repositories, of which only the first
+    /// while starts are spaced (so Send and the scheduler start the same,
+    /// oldest intent); with a hold on every intent, none. `waiting` counts
+    /// the ids of the first list that are not in the second. A gate that
+    /// cannot read the store is the store's error, and nothing starts.
+    pub(crate) async fn startable(
+        &self,
+        queued: &[Intent],
+        resolved: &HashSet<IntentId>,
+    ) -> Result<Startable, IntentError> {
+        let running = queue::running_count(&self.inner.agents);
+        let AgentDefaults {
+            queue_limit: limit,
+            limits,
+        } = self.agent_defaults().await?;
+        let mut held = self.held_folders().await?;
+        let free = queue::next_startable(queued, resolved, running, limit, &held);
+        let Some(monitor) = self.inner.agents.limits().filter(|_| !limits.is_off()) else {
+            return Ok(Startable {
+                now: free,
+                waiting: 0,
+            });
+        };
+        let gate = monitor.gate().await?;
+        let mut now = if gate.all.is_empty() {
+            // A repository whose disk is under the floor waits as a held
+            // folder does: its intents take no slot.
+            held.extend(gate.repos);
+            queue::next_startable(queued, resolved, running, limit, &held)
+        } else {
+            Vec::new()
+        };
+        if limits.spaces_starts() {
+            // One start, then a minute: the oldest ready intent is the one,
+            // whoever asks, and the others count as waiting.
+            now.truncate(1);
+        }
+        let waiting = free.iter().filter(|id| !now.contains(id)).count();
+        Ok(Startable { now, waiting })
     }
 
     /// Plain repositories the queue may not start an intent on now. Their
@@ -1058,12 +1128,19 @@ impl IntentService {
     /// Starts the intent's agent now, from `Complete` (writing the `Send`
     /// version, as `send` does) or `Queued`. An intent already `Sent` is
     /// returned unchanged, so repeated or concurrent starts make one agent.
-    /// Dependencies, the queue limit and held folders are not checked here:
-    /// the scheduler and [`Self::send`] decide when to start. An intent whose
-    /// plain folder another agent's turn takes before its agent's first
-    /// message is returned `Queued` (a `Complete` one queued as `send`
-    /// queues it), with no start error.
+    /// Dependencies, the queue limit, held folders and the limits are not
+    /// checked here: the scheduler and [`Self::send`] decide when to start.
+    /// An intent whose plain folder another agent's turn takes before its
+    /// agent's first message is returned `Queued` (a `Complete` one queued
+    /// as `send` queues it), with no start error.
     pub async fn start(&self, id: IntentId) -> Result<Intent, IntentError> {
+        self.try_start(id).await.map_err(|failure| failure.error)
+    }
+
+    /// [`Self::start`], saying of a failure whether the start recorded it
+    /// as the intent's `last_start_error`, which it then logged itself: the
+    /// queue's scheduler logs the others.
+    pub(crate) async fn try_start(&self, id: IntentId) -> Result<Intent, StartFailure> {
         let svc = self.clone();
         detached(async move {
             let _reservation = svc.reserve(id).await;
@@ -1071,7 +1148,7 @@ impl IntentService {
             match intent.state {
                 IntentState::Sent => Ok(intent),
                 IntentState::Complete | IntentState::Queued => svc.start_reserved(intent).await,
-                _ => Err(wrong_state_or_phase(&intent, "complete or queued")),
+                _ => Err(wrong_state_or_phase(&intent, "complete or queued").into()),
             }
         })
         .await
@@ -1079,9 +1156,14 @@ impl IntentService {
 
     /// The start itself; the caller holds the intent's reservation and has
     /// checked that it is `Complete` or `Queued`. In order: the agent (its
-    /// branch and worktree), its first message (the brief), then the intent
+    /// branch and worktree), its first message (the brief), the limits
+    /// monitor told of the start (spacing counts from it), then the intent
     /// saved as `Sent`. On a failure the intent keeps its state, with the
-    /// error in `last_start_error`; an agent already made is closed.
+    /// error in `last_start_error`; an agent already made is closed. A
+    /// failure recorded so is logged here, at warn, or at debug when it is
+    /// the error the intent has recorded already: a queued start that fails
+    /// is tried again at every pass, and while another intent waits for a
+    /// limit that is every sample.
     ///
     /// A first message refused with `FolderBusy` is no failed start: another
     /// agent's turn took the plain folder after the decision to start, so the
@@ -1092,7 +1174,7 @@ impl IntentService {
     /// stopped between creating it and saving `Sent`, or by a failed start
     /// whose agent could not be closed) blocks the start until it is closed,
     /// so an intent never has two agents. Closing it wakes the scheduler.
-    async fn start_reserved(&self, mut intent: Intent) -> Result<Intent, IntentError> {
+    async fn start_reserved(&self, mut intent: Intent) -> Result<Intent, StartFailure> {
         #[cfg(feature = "test-util")]
         self.run_start_hook(intent.id);
         let open = self.inner.store.list_agents(false).await?;
@@ -1101,9 +1183,13 @@ impl IntentService {
                 "agent {} is already attached to this intent; close it to start again",
                 attached.name
             );
-            tracing::warn!(intent_id = %intent.id, agent_id = %attached.id, "not starting the intent: {message}");
+            if repeats_start_error(&intent, &message) {
+                tracing::debug!(intent_id = %intent.id, agent_id = %attached.id, "not starting the intent: {message}");
+            } else {
+                tracing::warn!(intent_id = %intent.id, agent_id = %attached.id, "not starting the intent: {message}");
+            }
             self.record_start_error(&mut intent, message.clone()).await;
-            return Err(IntentError::Invalid(message));
+            return Err(StartFailure::recorded(IntentError::Invalid(message)));
         }
         let agent_id = match self.launch_agent(&intent).await {
             Ok(id) => id,
@@ -1116,12 +1202,19 @@ impl IntentService {
                 return Ok(intent);
             }
             Err(e) => {
-                tracing::warn!(intent_id = %intent.id, "could not start the intent's agent: {e}");
-                self.record_start_error(&mut intent, format!("could not start the agent: {e}"))
-                    .await;
-                return Err(e);
+                let message = agent_start_error(&e);
+                if repeats_start_error(&intent, &message) {
+                    tracing::debug!(intent_id = %intent.id, "could not start the intent's agent: {e}");
+                } else {
+                    tracing::warn!(intent_id = %intent.id, "could not start the intent's agent: {e}");
+                }
+                self.record_start_error(&mut intent, message).await;
+                return Err(StartFailure::recorded(e));
             }
         };
+        if let Some(limits) = self.inner.agents.limits() {
+            limits.note_start().await;
+        }
         let mut sent = intent.clone();
         sent.state = IntentState::Sent;
         sent.agent_id = Some(agent_id);
@@ -1146,7 +1239,7 @@ impl IntentService {
                 format!("could not save the intent after starting its agent: {e}"),
             )
             .await;
-            return Err(e.into());
+            return Err(StartFailure::recorded(e.into()));
         }
         self.publish_updated(&sent);
         Ok(sent)
@@ -1208,7 +1301,11 @@ impl IntentService {
             // kept: the start error is a fixed sentence, the log a code.
             Err(ServiceError::Git(_)) if base.is_some() => {
                 let e = IntentError::BaseBranchFailed;
-                tracing::warn!(intent_id = %intent.id, code = e.code(), "the agent's worktree could not be made");
+                if repeats_start_error(intent, &agent_start_error(&e)) {
+                    tracing::debug!(intent_id = %intent.id, code = e.code(), "the agent's worktree could not be made");
+                } else {
+                    tracing::warn!(intent_id = %intent.id, code = e.code(), "the agent's worktree could not be made");
+                }
                 return Err(e);
             }
             Err(e) => return Err(e.into()),
@@ -1299,7 +1396,7 @@ impl IntentService {
     /// The same error again (a queued start retried on every pass) is not
     /// written or published again.
     async fn record_start_error(&self, intent: &mut Intent, message: String) {
-        if intent.last_start_error.as_deref() == Some(message.as_str()) {
+        if repeats_start_error(intent, &message) {
             return;
         }
         intent.last_start_error = Some(message);
@@ -1360,18 +1457,18 @@ impl IntentService {
         Ok(intent)
     }
 
-    /// The stored agent defaults; a queue limit of 0 reads as none.
+    /// The stored agent defaults (see [`stored_agent_defaults`]).
     pub async fn agent_defaults(&self) -> Result<AgentDefaults, IntentError> {
-        let stored: Option<AgentDefaults> =
-            self.inner.store.get_setting(AGENT_DEFAULTS_KEY).await?;
-        let mut defaults = stored.unwrap_or_default();
-        defaults.queue_limit = defaults.queue_limit.filter(|&n| n > 0);
-        Ok(defaults)
+        Ok(stored_agent_defaults(&self.inner.store).await?)
     }
 
-    /// Stores the agent defaults and wakes the scheduler. A queue limit of 0
-    /// is stored as none (no limit); above [`QUEUE_LIMIT_MAX`] is `Invalid`.
-    /// Returns what was stored.
+    /// Stores the agent defaults, has the limits monitor publish its status
+    /// at once, and wakes the scheduler (a limit turned off starts the
+    /// intents it held without waiting for a sample). A queue limit or a
+    /// limit of 0 is stored as none (off); a queue limit above
+    /// [`QUEUE_LIMIT_MAX`], or a limit outside its range, is `Invalid` and
+    /// nothing is stored. The record is replaced whole: a body without
+    /// `limits` turns every limit off. Returns what was stored.
     pub async fn set_agent_defaults(
         &self,
         defaults: AgentDefaults,
@@ -1384,11 +1481,18 @@ impl IntentService {
                     "queue limit must be 0 to {QUEUE_LIMIT_MAX} (0 or none means no limit)"
                 )));
             }
-            let defaults = AgentDefaults { queue_limit };
+            let limits = defaults.limits.validated().map_err(IntentError::Invalid)?;
+            let defaults = AgentDefaults {
+                queue_limit,
+                limits,
+            };
             svc.inner
                 .store
                 .set_setting(AGENT_DEFAULTS_KEY, &defaults)
                 .await?;
+            if let Some(limits) = svc.inner.agents.limits() {
+                limits.refresh().await;
+            }
             svc.kick_scheduler();
             Ok(defaults)
         })
@@ -1451,7 +1555,9 @@ impl IntentService {
         };
         let root = self.repo_root(&intent).await?;
         let request = pass1_request(&intent, &root, self.polish_model());
-        let raw = self.inner.harness.run_structured(request).await?.value;
+        let result = self.inner.harness.run_structured(request).await?;
+        self.record_polish(id, result.usage.as_ref()).await;
+        let raw = result.value;
         let mut polished = intent.content.clone();
         apply_pass1(&mut polished, &raw)?;
 
@@ -1491,7 +1597,9 @@ impl IntentService {
         let root = self.repo_root(&intent).await?;
         let ctx = self.dep_context(&intent).await?;
         let request = pass2_request(&intent, &root, self.polish_model(), &ctx.candidates);
-        let raw = self.inner.harness.run_structured(request).await?.value;
+        let result = self.inner.harness.run_structured(request).await?;
+        self.record_polish(id, result.usage.as_ref()).await;
+        let raw = result.value;
         let mut polished = intent.content.clone();
         let report = apply_pass2(&mut polished, &raw, &ctx)?;
         for (given, why) in &report.dropped_dependencies {
@@ -1523,6 +1631,19 @@ impl IntentService {
             .await?;
         self.publish_updated(&intent);
         Ok(())
+    }
+
+    /// Records the usage a pass reported, when it reported any, through the
+    /// limits monitor, as soon as its run returns: a pass whose output is
+    /// then refused still counts. A record that cannot be saved is logged
+    /// and the pass goes on.
+    async fn record_polish(&self, id: IntentId, usage: Option<&TurnUsage>) {
+        let (Some(usage), Some(monitor)) = (usage, self.inner.agents.limits()) else {
+            return;
+        };
+        if let Err(e) = monitor.record_polish(id, usage).await {
+            tracing::warn!(intent_id = %id, "could not record the usage of a polish pass: {e}");
+        }
     }
 
     /// The intent, if it still exists and is in `Polishing{pass}`.
@@ -1678,6 +1799,18 @@ impl IntentService {
     }
 }
 
+/// The stored record: none is the default; a queue limit or a limit of 0
+/// reads as off, and a record stored before the limits existed reads as
+/// every limit off.
+pub(crate) async fn stored_agent_defaults(store: &Store) -> Result<AgentDefaults, StoreError> {
+    let stored: Option<AgentDefaults> = store.get_setting(AGENT_DEFAULTS_KEY).await?;
+    let stored = stored.unwrap_or_default();
+    Ok(AgentDefaults {
+        queue_limit: stored.queue_limit.filter(|&n| n > 0),
+        limits: stored.limits.without_zeros(),
+    })
+}
+
 async fn load_messages(
     store: &Store,
     agent_id: AgentId,
@@ -1752,10 +1885,11 @@ async fn close_after_turn(agents: AgentService, id: AgentId, mut live: broadcast
 /// store write of `Polishing{pass}` and the start of that pass, which would
 /// leave the intent polishing with no job until a restart, or between
 /// creating an agent and saving the intent that owns it.
-async fn detached<T, F>(op: F) -> Result<T, IntentError>
+async fn detached<T, E, F>(op: F) -> Result<T, E>
 where
     T: Send + 'static,
-    F: Future<Output = Result<T, IntentError>> + Send + 'static,
+    E: Send + 'static,
+    F: Future<Output = Result<T, E>> + Send + 'static,
 {
     match tokio::spawn(op).await {
         Ok(result) => result,
@@ -1767,6 +1901,48 @@ where
             Err(e) => panic!("intent operation cancelled: {e}"),
         },
     }
+}
+
+/// A start that failed, as [`IntentService::try_start`] answers it.
+pub(crate) struct StartFailure {
+    pub(crate) error: IntentError,
+    /// The start saved the error as the intent's `last_start_error` and
+    /// logged it itself.
+    pub(crate) recorded: bool,
+}
+
+impl StartFailure {
+    fn recorded(error: IntentError) -> Self {
+        StartFailure {
+            error,
+            recorded: true,
+        }
+    }
+}
+
+impl From<IntentError> for StartFailure {
+    fn from(error: IntentError) -> Self {
+        StartFailure {
+            error,
+            recorded: false,
+        }
+    }
+}
+
+impl From<StoreError> for StartFailure {
+    fn from(e: StoreError) -> Self {
+        IntentError::from(e).into()
+    }
+}
+
+/// The start error saved when an intent's agent could not be started.
+fn agent_start_error(e: &IntentError) -> String {
+    format!("could not start the agent: {e}")
+}
+
+/// Whether `message` is the start error `intent` has recorded already.
+fn repeats_start_error(intent: &Intent, message: &str) -> bool {
+    intent.last_start_error.as_deref() == Some(message)
 }
 
 /// `InvalidState` for an intent outside `expected_phase`: names the phase

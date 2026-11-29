@@ -27,11 +27,13 @@ use smithagents_core::agent::{
 use smithagents_core::event::EventKind;
 use smithagents_core::ids::{AgentId, IntentId, RepoId};
 use smithagents_core::intent::{IntentFilter, IntentState};
+use smithagents_core::limits::{RateLimitReading, TurnUsage};
 use smithagents_core::palette::AgentColor;
 
 use crate::events::EventBus;
 use crate::git::{self, GitError};
 use crate::harness::{Harness, HarnessEvent, TurnRequest};
+use crate::limits::LimitsMonitor;
 use crate::paths::Paths;
 use crate::store::{Store, StoreError};
 
@@ -168,12 +170,19 @@ struct Inner {
     /// the store of the META choice.
     repos_lock: tokio::sync::Mutex<()>,
     reserved: Mutex<Reserved>,
+    /// The limits monitor; `None` until one is connected.
+    limits: Mutex<Option<LimitsMonitor>>,
 }
 
 impl Inner {
     fn reserved(&self) -> MutexGuard<'_, Reserved> {
         // Map and set operations cannot leave it inconsistent, so a poisoned lock is still usable.
         self.reserved.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn limits(&self) -> MutexGuard<'_, Option<LimitsMonitor>> {
+        // Only ever replaced whole.
+        self.limits.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -244,6 +253,45 @@ enum TurnEnd {
     Dead,
 }
 
+/// Records what a turn reports for the limits through the monitor, when one
+/// is connected: the run's usage, and every reading of the plan. A record
+/// that cannot be saved is logged and the turn goes on.
+struct TurnRecorder {
+    monitor: Option<LimitsMonitor>,
+    agent_id: AgentId,
+    /// The intent the agent was started for, read at the turn's start.
+    intent_id: Option<IntentId>,
+    /// The run reported its usage already: it is recorded once.
+    usage_reported: bool,
+}
+
+impl TurnRecorder {
+    async fn usage(&mut self, usage: &TurnUsage) {
+        if std::mem::replace(&mut self.usage_reported, true) {
+            tracing::debug!(agent_id = %self.agent_id, "a run's second usage report is not recorded");
+            return;
+        }
+        let Some(monitor) = &self.monitor else {
+            return;
+        };
+        if let Err(e) = monitor
+            .record_turn(self.agent_id, self.intent_id, usage)
+            .await
+        {
+            tracing::warn!(agent_id = %self.agent_id, "could not record the usage of a turn: {e}");
+        }
+    }
+
+    async fn plan(&self, reading: &RateLimitReading) {
+        let Some(monitor) = &self.monitor else {
+            return;
+        };
+        if let Err(e) = monitor.record_plan(reading).await {
+            tracing::warn!(agent_id = %self.agent_id, "could not record the plan's reading: {e}");
+        }
+    }
+}
+
 /// Assistant text of the running turn that is not saved yet.
 ///
 /// Text is saved as its own message whenever a tool call follows it, so the
@@ -308,8 +356,20 @@ impl AgentService {
                 create_lock: tokio::sync::Mutex::new(()),
                 repos_lock: tokio::sync::Mutex::new(()),
                 reserved: Mutex::default(),
+                limits: Mutex::default(),
             }),
         }
+    }
+
+    /// Connects the limits monitor, which records usage and which the queue asks
+    /// (the daemon does this before the scheduler starts).
+    pub fn set_limits(&self, monitor: LimitsMonitor) {
+        *self.inner.limits() = Some(monitor);
+    }
+
+    /// The limits monitor, once one is connected.
+    pub fn limits(&self) -> Option<LimitsMonitor> {
+        self.inner.limits().clone()
     }
 
     /// Registers the folder at `path` as a repository, as `choice` says:
@@ -713,6 +773,12 @@ impl AgentService {
             .await?
             .ok_or(ServiceError::AgentNotFound)?;
         let mut session = agent.harness_session_id.clone();
+        let mut recorder = TurnRecorder {
+            monitor: self.limits(),
+            agent_id: id,
+            intent_id: agent.intent_id,
+            usage_reported: false,
+        };
         let request = TurnRequest {
             prompt,
             cwd: agent.worktree_path,
@@ -778,7 +844,7 @@ impl AgentService {
                             .filter(|t| !t.is_empty())
                             .unwrap_or_else(|| "the turn ended with an error".into());
                         let end = self.record_failure(id, reply.take(), &reason).await?;
-                        wait_for_exit(id, stream).await;
+                        wait_for_exit(id, stream, &mut recorder).await;
                         return Ok(end);
                     }
                     self.save_reply(id, &mut reply).await?;
@@ -790,7 +856,7 @@ impl AgentService {
                         }
                     }
                     // The reply is complete, but a process that then fails still failed.
-                    return match wait_for_exit(id, stream).await {
+                    return match wait_for_exit(id, stream, &mut recorder).await {
                         Some(failure) => self.record_failure(id, None, &failure).await,
                         None => Ok(TurnEnd::Done),
                     };
@@ -798,6 +864,8 @@ impl AgentService {
                 HarnessEvent::Failed { message } => {
                     return self.record_failure(id, reply.take(), &message).await;
                 }
+                HarnessEvent::Usage(usage) => recorder.usage(&usage).await,
+                HarnessEvent::RateLimit(reading) => recorder.plan(&reading).await,
             }
         }
     }
@@ -854,25 +922,32 @@ impl AgentService {
 }
 
 /// Drains the rest of a completed turn's stream, bounded by [`EXIT_GRACE`], and
-/// returns the first failure reported (such as a non-zero exit).
+/// returns the first failure reported (such as a non-zero exit). The order of
+/// the CLI's lines is not documented, so a usage report or a reading of the
+/// plan that comes after the result is recorded too. Only the wait for the
+/// next event is bounded, so a record is never cut off half saved.
 async fn wait_for_exit(
     id: AgentId,
     mut stream: BoxStream<'static, HarnessEvent>,
+    recorder: &mut TurnRecorder,
 ) -> Option<String> {
-    let drained = tokio::time::timeout(EXIT_GRACE, async {
-        let mut failure = None;
-        while let Some(event) = stream.next().await {
-            if let HarnessEvent::Failed { message } = event {
+    let deadline = tokio::time::Instant::now() + EXIT_GRACE;
+    let mut failure = None;
+    loop {
+        match tokio::time::timeout_at(deadline, stream.next()).await {
+            Ok(Some(HarnessEvent::Failed { message })) => {
                 failure.get_or_insert(message);
             }
+            Ok(Some(HarnessEvent::Usage(usage))) => recorder.usage(&usage).await,
+            Ok(Some(HarnessEvent::RateLimit(reading))) => recorder.plan(&reading).await,
+            Ok(Some(_)) => {}
+            Ok(None) => return failure,
+            Err(_) => {
+                tracing::warn!(agent_id = %id, "harness still running {EXIT_GRACE:?} after the turn; stopping it");
+                return None;
+            }
         }
-        failure
-    })
-    .await;
-    drained.unwrap_or_else(|_| {
-        tracing::warn!(agent_id = %id, "harness still running {EXIT_GRACE:?} after the turn; stopping it");
-        None
-    })
+    }
 }
 
 fn git_of(default_branch: String) -> SourceControl {
@@ -964,9 +1039,11 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
 
 #[cfg(all(test, feature = "test-util"))]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
     use async_trait::async_trait;
+    use chrono::{DateTime, FixedOffset};
     use futures::stream::{self, BoxStream, StreamExt};
     use smithagents_core::agent::{AddSourceControl, AgentState, Role};
     use smithagents_core::event::{Event, EventKind};
@@ -975,15 +1052,19 @@ mod tests {
         Content, Intent, IntentKind, IntentState, IntentVersion, Phase, Seed, SeedSource,
         VersionAuthor,
     };
+    use smithagents_core::limits::{PlanStatus, PlanWindow, RateLimitReading, TurnUsage};
     use smithagents_core::palette::palette;
     use tempfile::TempDir;
     use tokio::sync::broadcast;
 
     use super::*;
+    use crate::harness::claude::ClaudeCodeHarness;
     use crate::harness::fake::FakeHarness;
     use crate::harness::{
         HarnessError, HarnessEvent, StructuredRequest, StructuredResult, TurnRequest,
     };
+    use crate::limits::{FixedClock, LimitsMonitor, ScriptedProbe, WallClock};
+    use crate::store::{RunKind, RunUsageRow};
 
     /// A `quiet_after` long enough that no test without a delay ever goes quiet.
     const NEVER_QUIET: Duration = Duration::from_secs(60);
@@ -998,6 +1079,8 @@ mod tests {
         repo: Repo,
         repo_dir: PathBuf,
         tmp: TempDir,
+        /// The clock of the limits monitor connected to `svc`.
+        clock: Arc<FixedClock>,
     }
 
     impl Fx {
@@ -1065,6 +1148,17 @@ mod tests {
             paths.clone(),
             quiet_after,
         );
+        let clock = Arc::new(FixedClock::new(
+            t("2026-11-28T15:04:05Z"),
+            FixedOffset::west_opt(5 * 3600).unwrap(),
+        ));
+        svc.set_limits(LimitsMonitor::new(
+            store.clone(),
+            bus.clone(),
+            paths.home.clone(),
+            Arc::new(ScriptedProbe::plenty()),
+            clock.clone(),
+        ));
         let repo = svc
             .add_repo(&repo_dir, AddSourceControl::Git)
             .await
@@ -1078,7 +1172,14 @@ mod tests {
             repo,
             repo_dir,
             tmp,
+            clock,
         }
+    }
+
+    fn t(rfc3339: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(rfc3339)
+            .unwrap()
+            .with_timezone(&Utc)
     }
 
     async fn fixture(turns: Vec<Vec<HarnessEvent>>) -> Fx {
@@ -2812,5 +2913,297 @@ mod tests {
             assert_eq!(fx.agent(id).await.state, AgentState::Done);
         }
         assert!(!fx.svc.folder_busy(fx.repo.id));
+    }
+
+    // ------------------------------------------------------------ recording
+
+    fn usage(input_tokens: u64) -> TurnUsage {
+        TurnUsage {
+            input_tokens,
+            output_tokens: 13,
+            cache_creation_tokens: 22_678,
+            cache_read_tokens: 12_067,
+            cost_usd: Some(0.0920527),
+        }
+    }
+
+    fn turn_row(fx: &Fx, agent: &Agent, usage: TurnUsage) -> RunUsageRow {
+        RunUsageRow {
+            kind: RunKind::Turn,
+            agent_id: Some(agent.id),
+            intent_id: agent.intent_id,
+            ended_at: fx.clock.now(),
+            usage,
+        }
+    }
+
+    /// A `rejected` reading of the five-hour window.
+    fn refused() -> RateLimitReading {
+        RateLimitReading {
+            status: PlanStatus::Rejected,
+            window: "five_hour".into(),
+            resets_at: Some(t("2026-11-28T17:40:00Z")),
+            utilization: Some(1.0),
+        }
+    }
+
+    /// `reading` as the store keeps it when the monitor's clock saw it.
+    fn window(fx: &Fx, reading: RateLimitReading) -> PlanWindow {
+        PlanWindow {
+            window: reading.window,
+            status: reading.status,
+            utilization: reading.utilization,
+            resets_at: reading.resets_at,
+            seen_at: fx.clock.now(),
+        }
+    }
+
+    /// Sends a message to `agent` through `svc`, waits for the end of its
+    /// turn and returns the state the agent ended in.
+    async fn run_one_turn(fx: &Fx, svc: &AgentService, agent: AgentId) -> AgentState {
+        let mut rx = fx.live();
+        svc.send_message(agent, "go".into()).await.unwrap();
+        until_turn_ends(&mut rx, agent).await;
+        fx.agent(agent).await.state
+    }
+
+    #[tokio::test]
+    async fn a_turn_records_its_usage_and_the_plans_reading() {
+        let usage = usage(2);
+        let reading = RateLimitReading {
+            status: PlanStatus::AllowedWarning,
+            window: "five_hour".into(),
+            resets_at: Some(t("2026-11-28T17:40:00Z")),
+            utilization: Some(0.82),
+        };
+        let fx = fixture(vec![vec![
+            started("s1"),
+            HarnessEvent::RateLimit(reading),
+            text("Hi"),
+            HarnessEvent::Usage(usage),
+            completed("s1", Some("Hi")),
+        ]])
+        .await;
+        // A chat agent: started for no intent.
+        let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
+
+        assert_eq!(run_one_turn(&fx, &fx.svc, agent.id).await, AgentState::Done);
+        assert_eq!(
+            fx.store.run_usage_rows().await.unwrap(),
+            [RunUsageRow {
+                kind: RunKind::Turn,
+                agent_id: Some(agent.id),
+                intent_id: None,
+                ended_at: fx.clock.now(),
+                usage,
+            }]
+        );
+        assert_eq!(
+            fx.store.plan_windows().await.unwrap(),
+            [PlanWindow {
+                window: "five_hour".into(),
+                status: PlanStatus::AllowedWarning,
+                utilization: Some(0.82),
+                resets_at: Some(t("2026-11-28T17:40:00Z")),
+                seen_at: fx.clock.now(),
+            }]
+        );
+        assert_eq!(
+            fx.messages(agent.id).await.last().unwrap(),
+            &(Role::Assistant, "Hi".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_ends_in_an_error_records_its_usage_too() {
+        // The reading that follows the error result is recorded as well.
+        let fx = fixture(vec![vec![
+            started("s1"),
+            HarnessEvent::Usage(usage(3)),
+            HarnessEvent::TurnCompleted {
+                session_id: "s1".into(),
+                is_error: true,
+                result_text: Some("The plan's limit is reached.".into()),
+            },
+            HarnessEvent::RateLimit(refused()),
+        ]])
+        .await;
+        // An intent's agent: its row names the intent.
+        let intent_id = IntentId::new();
+        let agent = fx
+            .svc
+            .create_agent_with(
+                fx.repo.id,
+                CreateAgentOptions {
+                    intent_id: Some(intent_id),
+                    ..CreateAgentOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(run_one_turn(&fx, &fx.svc, agent.id).await, AgentState::Dead);
+        let rows = fx.store.run_usage_rows().await.unwrap();
+        assert_eq!(rows, [turn_row(&fx, &agent, usage(3))]);
+        assert_eq!(rows[0].intent_id, Some(intent_id));
+        assert_eq!(
+            fx.store.plan_windows().await.unwrap(),
+            [window(&fx, refused())]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_result_without_a_session_id_still_records_its_usage_once() {
+        // What the harness yields for a `result` line with no session id: its
+        // usage, and no `TurnCompleted`; the stream then ends.
+        let fx = fixture(vec![vec![started("s1"), HarnessEvent::Usage(usage(5))]]).await;
+        let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
+
+        assert_eq!(run_one_turn(&fx, &fx.svc, agent.id).await, AgentState::Dead);
+        assert_eq!(
+            fx.messages(agent.id).await.last().unwrap(),
+            &(Role::Assistant, format!("{FAILURE_PREFIX}{STREAM_ENDED}"))
+        );
+        assert_eq!(
+            fx.store.run_usage_rows().await.unwrap(),
+            [turn_row(&fx, &agent, usage(5))]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_report_after_the_result_is_recorded_and_usage_once_per_run() {
+        let fx = fixture(vec![
+            // The usage comes only after the result.
+            vec![
+                started("s1"),
+                completed("s1", Some("one")),
+                HarnessEvent::Usage(usage(1)),
+            ],
+            // A second usage report of one run is not recorded.
+            vec![
+                started("s1"),
+                HarnessEvent::Usage(usage(2)),
+                completed("s1", Some("two")),
+                HarnessEvent::Usage(usage(3)),
+                HarnessEvent::RateLimit(refused()),
+            ],
+        ])
+        .await;
+        let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
+
+        for _ in 0..2 {
+            assert_eq!(run_one_turn(&fx, &fx.svc, agent.id).await, AgentState::Done);
+        }
+        assert_eq!(
+            fx.store.run_usage_rows().await.unwrap(),
+            [
+                turn_row(&fx, &agent, usage(1)),
+                turn_row(&fx, &agent, usage(2))
+            ]
+        );
+        assert_eq!(
+            fx.store.plan_windows().await.unwrap(),
+            [window(&fx, refused())]
+        );
+    }
+
+    /// A turn the CLI ends with its `result` line, then a rate-limit line,
+    /// written by hand.
+    const RATE_LIMIT_AFTER_RESULT: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/claude_stream_rate_limit_after_result.jsonl"
+    );
+
+    /// The claude harness over `tests/bin/fake-claude`, printing `fixture`.
+    fn fake_claude(dir: &Path, fixture: &str) -> ClaudeCodeHarness {
+        let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/fake-claude");
+        let wrapper = dir.join("claude");
+        std::fs::write(
+            &wrapper,
+            format!("#!/bin/sh\nexport FAKE_CLAUDE_FIXTURE='{fixture}'\nexec '{fake}' \"$@\"\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ClaudeCodeHarness { bin: wrapper }
+    }
+
+    #[tokio::test]
+    async fn a_rate_limit_line_after_the_result_line_is_recorded() {
+        let fx = fixture(vec![]).await;
+        let svc = AgentService::new(
+            fx.store.clone(),
+            fx.bus.clone(),
+            Arc::new(fake_claude(fx.tmp.path(), RATE_LIMIT_AFTER_RESULT)),
+            fx.paths.clone(),
+            NEVER_QUIET,
+        );
+        svc.set_limits(fx.svc.limits().unwrap());
+        let agent = svc.create_agent(fx.repo.id).await.unwrap();
+
+        svc.send_message(agent.id, "go".into()).await.unwrap();
+        // The turn starts a process: the bound only guards against a hang,
+        // however slow a loaded machine is to start one.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while svc.turn_in_flight(agent.id) {
+            assert!(tokio::time::Instant::now() < deadline, "the turn hangs");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(fx.agent(agent.id).await.state, AgentState::Done);
+        assert_eq!(
+            fx.messages(agent.id).await.last().unwrap(),
+            &(Role::Assistant, "Done for now.".to_string())
+        );
+        assert_eq!(
+            fx.store.run_usage_rows().await.unwrap(),
+            [turn_row(
+                &fx,
+                &agent,
+                TurnUsage {
+                    input_tokens: 4,
+                    output_tokens: 9,
+                    cache_creation_tokens: 120,
+                    cache_read_tokens: 11_800,
+                    cost_usd: Some(0.0031),
+                }
+            )]
+        );
+        assert_eq!(
+            fx.store.plan_windows().await.unwrap(),
+            [window(
+                &fx,
+                RateLimitReading {
+                    status: PlanStatus::AllowedWarning,
+                    window: "seven_day".into(),
+                    resets_at: Some(t("2026-11-28T17:40:00Z")),
+                    utilization: Some(0.91),
+                }
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_monitor_a_turn_records_nothing() {
+        let fx = fixture(vec![vec![
+            started("s1"),
+            HarnessEvent::RateLimit(refused()),
+            HarnessEvent::Usage(usage(2)),
+            completed("s1", Some("Hi")),
+        ]])
+        .await;
+        let svc = AgentService::new(
+            fx.store.clone(),
+            fx.bus.clone(),
+            Arc::new(fx.harness.clone()),
+            fx.paths.clone(),
+            NEVER_QUIET,
+        );
+        assert!(svc.limits().is_none());
+        let agent = svc.create_agent(fx.repo.id).await.unwrap();
+
+        assert_eq!(run_one_turn(&fx, &svc, agent.id).await, AgentState::Done);
+        let rows = fx.store.run_usage_rows().await.unwrap();
+        assert!(rows.is_empty(), "{rows:?}");
+        let plan = fx.store.plan_windows().await.unwrap();
+        assert!(plan.is_empty(), "{plan:?}");
     }
 }

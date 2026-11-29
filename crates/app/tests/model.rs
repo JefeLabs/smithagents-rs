@@ -3,6 +3,9 @@ use smithagents_app::model::{Action, Connection, Effect, ShellModel};
 use smithagents_core::agent::{Agent, AgentState, Repo, SourceControl};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::{AgentId, RepoId};
+use smithagents_core::limits::{
+    Hold, LimitsStatus, MachineStatus, PeriodUsage, PlanStatus, PlanWindow, UsageStatus,
+};
 use smithagents_core::palette::AgentColor;
 
 fn t(min: u32) -> DateTime<Utc> {
@@ -596,4 +599,130 @@ fn reverting_an_open_gives_back_the_active_tab_and_the_selection() {
     assert_eq!(effects, vec![Effect::CloseCenterTab(a.id)]);
     assert_eq!((m.active_tab(), m.selected()), (None, None));
     assert!(m.tabs().is_empty());
+}
+
+/// A limits status whose CPU mean is `cpu`; nothing else is known or used.
+fn status(cpu: Option<f64>) -> LimitsStatus {
+    let period = PeriodUsage {
+        from: t(0),
+        to: t(59),
+        counted_tokens: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_creation_tokens: 0,
+        cache_read_tokens: 0,
+        cost_usd: None,
+        runs: 0,
+    };
+    LimitsStatus {
+        at: t(30),
+        machine: MachineStatus {
+            cpu_percent: cpu,
+            memory: None,
+            disks: vec![],
+        },
+        usage: UsageStatus {
+            day: period.clone(),
+            week: period,
+        },
+        plan: vec![],
+        holds: vec![],
+    }
+}
+
+#[test]
+fn the_limits_status_is_loaded_then_replaced_by_its_event() {
+    let mut m = ShellModel::new();
+    m.apply(snapshot(vec![], 5));
+    assert_eq!(m.limits(), None);
+    let first = status(Some(42.0));
+    let r0 = m.revision();
+    m.apply(Action::LimitsLoaded(first.clone()));
+    assert_eq!((m.limits(), m.revision()), (Some(&first), r0 + 1));
+    m.apply(ev(6, EventKind::LimitsUpdated(first.clone())));
+    assert_eq!(m.revision(), r0 + 1, "an equal status changes nothing");
+    let second = status(Some(43.0));
+    m.apply(ev(7, EventKind::LimitsUpdated(second.clone())));
+    assert_eq!((m.limits(), m.revision()), (Some(&second), r0 + 2));
+    // A read that brings the same status again changes nothing either.
+    m.apply(Action::LimitsLoaded(second.clone()));
+    assert_eq!(m.revision(), r0 + 2);
+    m.apply(Action::ConnectionChanged(Connection::Reconnecting));
+    assert_eq!(m.limits(), Some(&second), "kept across a reconnect");
+}
+
+#[test]
+fn a_read_that_fails_at_connect_leaves_no_status() {
+    // The status of an earlier connection may be from a daemon that has
+    // restarted since: a reconnect whose read fails drops it.
+    let mut m = ShellModel::new();
+    let first = status(Some(42.0));
+    m.apply(Action::LimitsLoaded(first.clone()));
+    m.apply(Action::ConnectionChanged(Connection::Reconnecting));
+    let r = m.revision();
+    m.apply(Action::LimitsUnknown);
+    assert_eq!((m.limits(), m.revision()), (None, r + 1));
+    m.apply(Action::LimitsUnknown);
+    assert_eq!(m.revision(), r + 1, "with no status, nothing changes");
+
+    // The next read that succeeds brings it back.
+    m.apply(Action::LimitsLoaded(first.clone()));
+    assert_eq!((m.limits(), m.revision()), (Some(&first), r + 2));
+}
+
+#[test]
+fn a_status_read_again_unchanged_is_kept_without_a_redraw() {
+    // The daemon stamps every read with its time (`at`): a status that
+    // differs only there is stored, so `at` stays current, but nothing the
+    // shell draws changed.
+    let base = status(Some(42.0));
+    let mut m = ShellModel::new();
+    m.apply(Action::LimitsLoaded(base.clone()));
+    let r = m.revision();
+    let later = LimitsStatus {
+        at: t(45),
+        ..base.clone()
+    };
+    m.apply(Action::LimitsLoaded(later.clone()));
+    assert_eq!((m.limits(), m.revision()), (Some(&later), r));
+    let latest = LimitsStatus {
+        at: t(50),
+        ..base.clone()
+    };
+    m.apply(ev(1, EventKind::LimitsUpdated(latest.clone())));
+    assert_eq!((m.limits(), m.revision()), (Some(&latest), r));
+
+    // The usage, the plan and the holds each count, as the machine does.
+    let changed = [
+        LimitsStatus {
+            usage: UsageStatus {
+                day: PeriodUsage {
+                    runs: 1,
+                    ..base.usage.day.clone()
+                },
+                ..base.usage.clone()
+            },
+            ..base.clone()
+        },
+        LimitsStatus {
+            plan: vec![PlanWindow {
+                window: "five_hour".into(),
+                status: PlanStatus::Allowed,
+                utilization: Some(0.5),
+                resets_at: None,
+                seen_at: t(20),
+            }],
+            ..base.clone()
+        },
+        LimitsStatus {
+            holds: vec![Hold::Spacing { until: t(31) }],
+            ..base.clone()
+        },
+    ];
+    for status in changed {
+        m.apply(Action::LimitsLoaded(base.clone()));
+        let r = m.revision();
+        m.apply(Action::LimitsLoaded(status.clone()));
+        assert_eq!(m.revision(), r + 1, "{status:?}");
+    }
 }

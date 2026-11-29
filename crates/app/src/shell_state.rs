@@ -20,7 +20,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::Duration;
 
-use chrono::{DateTime, FixedOffset};
+use chrono::{DateTime, FixedOffset, Utc};
 use gpui_kit::{App, Context, EventEmitter, Pixels, Task, WeakEntity};
 use raw_window_handle::HasWindowHandle;
 use smithagents_center_host::{validated_origin, CenterTabHost, PixelRect};
@@ -34,6 +34,7 @@ use tokio::sync::mpsc;
 use crate::app_state::{AppState, AppStateStore};
 use crate::appearance::AppearanceRuntime;
 use crate::layout_store::{LeftPaneLayout, MAX_LEFT_PANE_WIDTH, MIN_LEFT_PANE_WIDTH};
+use crate::limits_vm::{limits_zone, LimitsZoneVm, LocalZone};
 use crate::link::{AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkFailure};
 use crate::model::{Action, Connection, Effect, ShellModel};
 use crate::tabs::{PlaceholderHost, TabError, TabManager, DEFAULT_PAGE_ORIGIN};
@@ -340,6 +341,22 @@ impl ShellState {
             Some(clock) => clock(),
             None => chrono::Local::now().fixed_offset(),
         }
+    }
+
+    /// The zone the views show times in: the machine's, with its clock
+    /// changes, or, with an injected clock, that clock's offset all year, so
+    /// a headless test never reads the machine's zone.
+    pub fn zone(&self) -> Box<dyn LocalZone> {
+        match &self.clock {
+            Some(clock) => Box::new(*clock().offset()),
+            None => Box::new(chrono::Local),
+        }
+    }
+
+    /// The status bar's left zone: the limits as [`limits_zone`] reads them
+    /// at [`Self::now`] in [`Self::zone`].
+    pub fn limits_zone(&self) -> Option<LimitsZoneVm> {
+        limits_zone(&self.model, self.now().with_timezone(&Utc), &*self.zone())
     }
 
     /// Replaces the local clock.

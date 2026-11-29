@@ -513,10 +513,22 @@ async fn agent_defaults_round_trip() {
     let first = fx.client.agent_defaults().await.unwrap();
     let set = smithagents_core::intent::AgentDefaults {
         queue_limit: Some(first.queue_limit.map_or(3, |n| n + 1)),
+        ..Default::default()
     };
     let echoed = fx.client.set_agent_defaults(set.clone()).await.unwrap();
     assert_eq!(echoed, set);
     assert_eq!(fx.client.agent_defaults().await.unwrap(), set);
+}
+
+/// A real daemon reads the real machine: nothing here depends on its numbers.
+#[tokio::test]
+async fn limits_say_nothing_is_held_and_nothing_used_yet() {
+    let fx = start().await;
+    let s = fx.client.limits().await.unwrap();
+    assert!(s.holds.is_empty() && s.plan.is_empty(), "{s:?}");
+    assert_eq!((s.usage.day.runs, s.usage.week.runs), (0, 0));
+    assert!(s.usage.day.from <= s.at && s.at < s.usage.day.to, "{s:?}");
+    assert_eq!(s.machine.disks[0].repo_id, None);
 }
 
 #[tokio::test]

@@ -1,6 +1,6 @@
 //! The Settings view in the right dock (drawn while the rail has it
 //! selected; Intents shares the dock): a scrollable pane of collapsible
-//! sections, both expanded until the user collapses one (remembered in
+//! sections, each expanded until the user collapses it (remembered in
 //! `app-state.json`):
 //!
 //! - **Appearance** (app scope, [`appearance`]): the theme ("System" or a
@@ -16,20 +16,30 @@
 //!   turns it on or off, and an "Add repository" form: which of the three a
 //!   folder is (a plain folder, an existing or a new git repository), and a
 //!   field for its local path.
+//! - **Limits** (Workspace scope, [`limits`]): the limits that hold the
+//!   queue ("Hold the queue while"): CPU use, free memory, free disk space,
+//!   the tokens of today and of this week, each a menu of "Off" and the
+//!   values offered, and the plan's limit, "Off" or "On"; their two help
+//!   lines; and, while connected, the `Now` block of what the daemon
+//!   measures. The limits are part of the Agent defaults record, which the
+//!   daemon replaces whole, so one change of the record is in flight at a
+//!   time across both sections, and the daemon's answer, not the press,
+//!   changes the value shown.
 //!
 //! Each section is a labeled group; its header is a button that exposes
 //! whether it is expanded. The New agent button, when there is no repository,
 //! asks for Source repositories ([`ShellEvent::FocusSettings`]): the section
 //! is expanded and scrolled toward the top of the pane, as far as the content
-//! below it allows (it is the last section, so in a short pane it ends at the
-//! bottom, fully in view), and its path field takes the focus. No other
-//! section is ever asked for.
+//! below it allows (with Limits collapsed below it, that may leave it at the
+//! bottom of the pane, still in view), and its path field takes the focus. No
+//! other section is ever asked for.
 //!
 //! The pane paints its whole area from `Region::RightPane` (`card`,
 //! `card-foreground`); muted text, errors and borders come from tokens.
 
 mod agent_defaults;
 mod appearance;
+mod limits;
 mod repositories;
 
 use std::collections::HashSet;
@@ -57,6 +67,7 @@ use crate::view_models::{SettingsSection, ADD_CHOICES};
 use crate::views::pane_heading;
 use crate::views::rail::RailEntry;
 
+use agent_defaults::DefaultsControl;
 pub use agent_defaults::{
     queue_limit_item_id, QUEUE_LIMIT_ERROR_ID, QUEUE_LIMIT_HELP, QUEUE_LIMIT_HELP_ID,
     QUEUE_LIMIT_ID, QUEUE_LIMIT_LABEL, QUEUE_LIMIT_LABEL_ID,
@@ -65,6 +76,10 @@ pub use appearance::{
     init, SelectNextOption, SelectPreviousOption, FONT_LABEL, FONT_OPTIONS_ID, RADIO_KEY_CONTEXT,
     TEXT_SIZE_DOWN_ID, TEXT_SIZE_ID, TEXT_SIZE_LABEL, TEXT_SIZE_UP_ID, TEXT_SIZE_VALUE_ID,
     THEME_LABEL, THEME_OPTIONS_ID,
+};
+pub use limits::{
+    limit_error_id, limit_item_id, BUDGETS_HELP_ID, LIMITS_CAPTION_ID, LIMITS_HELP_ID,
+    LIMITS_NOW_ID,
 };
 pub use repositories::{
     repo_meta_tag_id, repo_row_id, repo_source_control_id, repo_switch_error_id, repo_switch_id,
@@ -113,10 +128,13 @@ pub struct SettingsPane {
     given_up: Option<SentAdd>,
     /// The folder picker, while it is open.
     browsing: Option<Task<()>>,
-    /// The queue limit change in flight, if any. Dropping it gives it up.
-    defaults_command: Option<Task<()>>,
-    /// The line under the queue limit: why the last change failed.
-    defaults_error: Option<String>,
+    /// The change of the agent defaults in flight, if any (one for the
+    /// whole section), and the control it was sent from. Dropping it gives
+    /// it up.
+    defaults_command: Option<(DefaultsControl, Task<()>)>,
+    /// Why the last change of the agent defaults failed, and the control it
+    /// was sent from, under which the line shows.
+    defaults_error: Option<(DefaultsControl, String)>,
     /// The meta repository choice in flight, if any, and the repository it
     /// was sent for. Dropping it gives it up.
     meta_command: Option<(RepoId, Task<()>)>,
@@ -372,6 +390,7 @@ impl Render for SettingsPane {
                     SettingsSection::Repositories => {
                         self.repositories_content(&paint, cx).into_any_element()
                     }
+                    SettingsSection::Limits => self.limits_content(&paint, cx).into_any_element(),
                 };
                 self.section(section, content, &paint, cx)
             })

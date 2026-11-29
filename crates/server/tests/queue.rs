@@ -3,13 +3,14 @@
 
 mod common;
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use futures::stream::{self, BoxStream, StreamExt};
 use smithagents_core::agent::{AddSourceControl, Agent, AgentState, ChatMessage, Repo, Role};
 use smithagents_core::event::EventKind;
@@ -18,6 +19,10 @@ use smithagents_core::intent::{
     AgentDefaults, Content, Intent, IntentKind, IntentState, IntentVersion, Item, ItemStatus,
     Phase, Seed, SeedSource, VersionAuthor,
 };
+use smithagents_core::limits::{
+    DiskReading, Hold, Limits, MemoryReading, PlanStatus, PlanWindow, RateLimitReading, TurnUsage,
+    GIB,
+};
 use smithagents_server::brief::{compose, DepSummary};
 use smithagents_server::events::EventBus;
 use smithagents_server::git::GitError;
@@ -25,10 +30,12 @@ use smithagents_server::harness::{
     Harness, HarnessError, HarnessEvent, StructuredRequest, StructuredResult, TurnRequest,
 };
 use smithagents_server::intents::{IntentError, IntentService, PolishRunner};
+use smithagents_server::limits::rules::Cadence;
+use smithagents_server::limits::{FixedClock, LimitsMonitor, ScriptedProbe, WallClock};
 use smithagents_server::paths::Paths;
 use smithagents_server::queue::{Scheduler, SchedulerHandle};
 use smithagents_server::service::{AgentService, CreateAgentOptions, ServiceError};
-use smithagents_server::store::Store;
+use smithagents_server::store::{RunKind, RunUsageRow, Store};
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::SqlitePool;
 use tempfile::TempDir;
@@ -39,9 +46,11 @@ const WAIT: Duration = Duration::from_secs(10);
 /// A `quiet_after` no test reaches unless it means to.
 const NEVER_QUIET: Duration = Duration::from_secs(3600);
 
-/// Turn harness under test control: every turn is one event, `TurnCompleted`
-/// (or `Failed` after [`Self::die_next`]). While [`Self::hold`] is on, a
-/// turn started from then waits for a [`Self::release`] before that event,
+/// Turn harness under test control: a turn is one `TurnCompleted` (or
+/// `Failed` after [`Self::die_next`]), with a plan's reading before the
+/// `TurnCompleted` while [`Self::report_plan`] is set, and then a `Usage`
+/// report while [`Self::report_usage`] is set. While [`Self::hold`] is on, a
+/// turn started from then waits for a [`Self::release`] before its events,
 /// so its agent stays `Working` (or `Quiet`).
 struct GateHarness {
     held: AtomicBool,
@@ -49,6 +58,8 @@ struct GateHarness {
     die: Arc<AtomicUsize>,
     /// Turns the harness was asked to run.
     turns: AtomicUsize,
+    usage: Mutex<Option<TurnUsage>>,
+    plan: Mutex<Option<RateLimitReading>>,
 }
 
 impl GateHarness {
@@ -58,7 +69,21 @@ impl GateHarness {
             gate: Arc::new(Semaphore::new(0)),
             die: Arc::new(AtomicUsize::new(0)),
             turns: AtomicUsize::new(0),
+            usage: Mutex::new(None),
+            plan: Mutex::new(None),
         }
+    }
+
+    /// While set, each turn started from now on reports `usage` before its
+    /// `TurnCompleted`.
+    fn report_usage(&self, usage: Option<TurnUsage>) {
+        *self.usage.lock().unwrap() = usage;
+    }
+
+    /// While set, each turn started from now on reports `reading` of the
+    /// plan before its `TurnCompleted`.
+    fn report_plan(&self, reading: Option<RateLimitReading>) {
+        *self.plan.lock().unwrap() = reading;
     }
 
     /// Waits until the harness has been asked to run `n` turns, so a hold
@@ -103,25 +128,33 @@ impl Harness for GateHarness {
         let gate = self.held.load(Ordering::SeqCst).then(|| self.gate.clone());
         self.turns.fetch_add(1, Ordering::SeqCst);
         let die = self.die.clone();
+        let usage = *self.usage.lock().unwrap();
+        let plan = self.plan.lock().unwrap().clone();
         Ok(stream::once(async move {
             if let Some(gate) = gate {
                 gate.acquire().await.unwrap().forget();
             }
-            if die
+            let events = if die
                 .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
                 .is_ok()
             {
-                HarnessEvent::Failed {
+                vec![HarnessEvent::Failed {
                     message: "the agent died".into(),
-                }
+                }]
             } else {
-                HarnessEvent::TurnCompleted {
-                    session_id: "s1".into(),
-                    is_error: false,
-                    result_text: Some("done".into()),
-                }
-            }
+                plan.map(HarnessEvent::RateLimit)
+                    .into_iter()
+                    .chain(usage.map(HarnessEvent::Usage))
+                    .chain([HarnessEvent::TurnCompleted {
+                        session_id: "s1".into(),
+                        is_error: false,
+                        result_text: Some("done".into()),
+                    }])
+                    .collect()
+            };
+            stream::iter(events)
         })
+        .flatten()
         .boxed())
     }
 
@@ -151,6 +184,12 @@ struct Fx {
     sched: Option<SchedulerHandle>,
     repo: Repo,
     repo_dir: PathBuf,
+    /// The limits monitor connected to `agents`, the machine it reads and
+    /// its clock. Every limit is off, over a machine with nothing free and a
+    /// plan that refuses: what holds nothing must hold no test of the queue.
+    probe: ScriptedProbe,
+    clock: Arc<FixedClock>,
+    limits: LimitsMonitor,
 }
 
 async fn fx() -> Fx {
@@ -158,7 +197,8 @@ async fn fx() -> Fx {
 }
 
 /// A file database (as the daemon uses), one registered repository, an
-/// intent service and a running scheduler.
+/// intent service, a limits monitor over a starved machine with a refusing
+/// plan (every limit off) and a running scheduler, which the monitor wakes.
 async fn fx_with(quiet_after: Duration) -> Fx {
     let tmp = TempDir::new().unwrap();
     let db = tmp.path().join("smithagents.db");
@@ -183,7 +223,23 @@ async fn fx_with(quiet_after: Duration) -> Fx {
         .await
         .unwrap();
     let svc = service(&store, &bus, &h, &agents, &paths);
+    let probe = ScriptedProbe::starved();
+    let clock = Arc::new(FixedClock::new(
+        now(),
+        FixedOffset::west_opt(5 * 3600).unwrap(),
+    ));
+    let limits = LimitsMonitor::new(
+        store.clone(),
+        bus.clone(),
+        paths.home.clone(),
+        Arc::new(probe.clone()),
+        clock.clone(),
+    );
+    agents.set_limits(limits.clone());
+    limits.record_plan(&refusing_plan()).await.unwrap();
+    limits.sample_now().await;
     let sched = Scheduler::start(svc.clone(), agents.clone(), store.clone(), bus.clone());
+    limits.set_kicker(sched.kicker());
     Fx {
         tmp,
         db,
@@ -196,6 +252,25 @@ async fn fx_with(quiet_after: Duration) -> Fx {
         sched: Some(sched),
         repo,
         repo_dir,
+        probe,
+        clock,
+        limits,
+    }
+}
+
+/// The time of the limits monitor's clock when a test starts.
+fn now() -> DateTime<Utc> {
+    "2026-11-28T15:04:05Z".parse().unwrap()
+}
+
+/// The plan's reading every test starts with: the five-hour window refused
+/// for another hour.
+fn refusing_plan() -> RateLimitReading {
+    RateLimitReading {
+        status: PlanStatus::Rejected,
+        window: "five_hour".into(),
+        resets_at: Some(now() + TimeDelta::hours(1)),
+        utilization: Some(1.0),
     }
 }
 
@@ -614,6 +689,7 @@ async fn limit_one_starts_queued_intents_one_at_a_time_in_queued_order() {
     f.svc
         .set_agent_defaults(AgentDefaults {
             queue_limit: Some(1),
+            ..AgentDefaults::default()
         })
         .await
         .unwrap();
@@ -671,6 +747,7 @@ async fn manual_agents_count_but_never_wait() {
     f.svc
         .set_agent_defaults(AgentDefaults {
             queue_limit: Some(1),
+            ..AgentDefaults::default()
         })
         .await
         .unwrap();
@@ -723,6 +800,7 @@ async fn a_resolved_intent_whose_agent_still_works_counts() {
     f.svc
         .set_agent_defaults(AgentDefaults {
             queue_limit: Some(1),
+            ..AgentDefaults::default()
         })
         .await
         .unwrap();
@@ -748,6 +826,7 @@ async fn raising_the_limit_starts_waiting_intents() {
     f.svc
         .set_agent_defaults(AgentDefaults {
             queue_limit: Some(1),
+            ..AgentDefaults::default()
         })
         .await
         .unwrap();
@@ -758,7 +837,10 @@ async fn raising_the_limit_starts_waiting_intents() {
     assert_eq!(f.svc.send(y.id).await.unwrap().state, IntentState::Queued);
 
     f.svc
-        .set_agent_defaults(AgentDefaults { queue_limit: None })
+        .set_agent_defaults(AgentDefaults {
+            queue_limit: None,
+            ..AgentDefaults::default()
+        })
         .await
         .unwrap();
     f.wait_sent(y.id).await;
@@ -770,6 +852,7 @@ async fn a_started_agent_counts_before_its_state_is_recorded() {
     f.svc
         .set_agent_defaults(AgentDefaults {
             queue_limit: Some(1),
+            ..AgentDefaults::default()
         })
         .await
         .unwrap();
@@ -799,6 +882,7 @@ async fn racing_sends_for_the_last_slot_start_one() {
     f.svc
         .set_agent_defaults(AgentDefaults {
             queue_limit: Some(1),
+            ..AgentDefaults::default()
         })
         .await
         .unwrap();
@@ -995,6 +1079,7 @@ async fn two_intents_on_one_folder(f: &Fx) -> (Repo, Intent, Intent) {
     f.svc
         .set_agent_defaults(AgentDefaults {
             queue_limit: Some(2),
+            ..AgentDefaults::default()
         })
         .await
         .unwrap();
@@ -1275,6 +1360,817 @@ async fn failed_save_after_the_start_closes_the_agent() {
     assert_eq!(agent.branch, Some(format!("intent/x-{}", hex6(x.id))));
 }
 
+// ---------------------------------------------------------------- recording
+
+/// The usage the recording tests' turns report.
+fn a_usage() -> TurnUsage {
+    TurnUsage {
+        input_tokens: 2,
+        output_tokens: 13,
+        cache_creation_tokens: 22_678,
+        cache_read_tokens: 12_067,
+        cost_usd: Some(0.0920527),
+    }
+}
+
+/// The plan's reading the recording tests' turns report: the seven-day
+/// window close to its limit.
+fn a_warning() -> RateLimitReading {
+    RateLimitReading {
+        status: PlanStatus::AllowedWarning,
+        window: "seven_day".into(),
+        resets_at: Some(now() + TimeDelta::days(3)),
+        utilization: Some(0.91),
+    }
+}
+
+impl Fx {
+    /// `reading` as the store keeps it when the monitor's clock saw it.
+    fn window(&self, reading: RateLimitReading) -> PlanWindow {
+        PlanWindow {
+            window: reading.window,
+            status: reading.status,
+            utilization: reading.utilization,
+            resets_at: reading.resets_at,
+            seen_at: self.clock.now(),
+        }
+    }
+
+    /// `chat`'s usage row for [`a_usage`], stamped by the monitor's clock.
+    fn usage_row(&self, chat: &Agent) -> RunUsageRow {
+        RunUsageRow {
+            kind: RunKind::Turn,
+            agent_id: Some(chat.id),
+            intent_id: None,
+            ended_at: self.clock.now(),
+            usage: a_usage(),
+        }
+    }
+
+    /// Sends `text` to `chat`, waits for its turn to end and checks that it
+    /// ended `Done`, its reply kept.
+    async fn chat_turn(&self, chat: &Agent, text: &str) {
+        self.agents
+            .send_message(chat.id, text.into())
+            .await
+            .unwrap();
+        wait_running(&self.agents, 0).await;
+        assert_eq!(self.agent(chat.id).await.state, AgentState::Done);
+        let last = self.messages(chat.id).await.pop().unwrap();
+        assert_eq!((last.role, last.text.as_str()), (Role::Assistant, "done"));
+    }
+}
+
+#[tokio::test]
+async fn a_turns_usage_and_plan_reading_are_stored() {
+    let f = fx().await;
+    f.h.report_usage(Some(a_usage()));
+    f.h.report_plan(Some(a_warning()));
+    let chat = f.agents.create_agent(f.repo.id).await.unwrap();
+
+    f.chat_turn(&chat, "hello").await;
+
+    assert_eq!(
+        f.store.run_usage_rows().await.unwrap(),
+        [f.usage_row(&chat)]
+    );
+    assert_eq!(
+        f.store.plan_windows().await.unwrap(),
+        [f.window(refusing_plan()), f.window(a_warning())]
+    );
+    assert_eq!(f.limits.status().await.unwrap().usage.day.runs, 1);
+}
+
+#[tokio::test]
+async fn usage_and_a_reading_that_cannot_be_saved_do_not_fail_the_turn() {
+    let f = fx().await;
+    let raw = raw_db(&f.db).await;
+    for refuse in [
+        "CREATE TRIGGER refuse_usage BEFORE INSERT ON run_usage \
+         BEGIN SELECT RAISE(ABORT, 'injected failure'); END",
+        "CREATE TRIGGER refuse_plan BEFORE INSERT ON plan_windows \
+         BEGIN SELECT RAISE(ABORT, 'injected failure'); END",
+    ] {
+        sqlx::query(refuse).execute(&raw).await.unwrap();
+    }
+    f.h.report_usage(Some(a_usage()));
+    f.h.report_plan(Some(a_warning()));
+    let chat = f.agents.create_agent(f.repo.id).await.unwrap();
+
+    f.chat_turn(&chat, "hello").await;
+
+    let texts: Vec<(Role, String)> = f
+        .messages(chat.id)
+        .await
+        .into_iter()
+        .map(|m| (m.role, m.text))
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            (Role::User, "hello".to_string()),
+            (Role::Assistant, "done".to_string())
+        ]
+    );
+    let rows = f.store.run_usage_rows().await.unwrap();
+    assert!(rows.is_empty(), "{rows:?}");
+    // Only the reading every test starts with.
+    assert_eq!(
+        f.store.plan_windows().await.unwrap(),
+        [f.window(refusing_plan())]
+    );
+
+    // With the store taking rows again, the next turn's are saved: the
+    // triggers alone kept them out.
+    for drop in ["DROP TRIGGER refuse_usage", "DROP TRIGGER refuse_plan"] {
+        sqlx::query(drop).execute(&raw).await.unwrap();
+    }
+    f.chat_turn(&chat, "again").await;
+    assert_eq!(
+        f.store.run_usage_rows().await.unwrap(),
+        [f.usage_row(&chat)]
+    );
+    assert_eq!(
+        f.store.plan_windows().await.unwrap(),
+        [f.window(refusing_plan()), f.window(a_warning())]
+    );
+    assert_eq!(f.limits.status().await.unwrap().usage.day.runs, 1);
+}
+
+// ------------------------------------------------------------------- limits
+
+fn t(rfc3339: &str) -> DateTime<Utc> {
+    rfc3339.parse().unwrap()
+}
+
+fn gib(free: u64, total: u64) -> MemoryReading {
+    MemoryReading {
+        available_bytes: free * GIB,
+        total_bytes: total * GIB,
+    }
+}
+
+fn disk_gib(free: u64, total: u64) -> DiskReading {
+    DiskReading {
+        available_bytes: free * GIB,
+        total_bytes: total * GIB,
+    }
+}
+
+/// A floor of `gb` GiB of free memory, every other limit off.
+fn memory_floor(gb: u32) -> Limits {
+    Limits {
+        memory_min_free_gb: Some(gb),
+        ..Limits::default()
+    }
+}
+
+impl Fx {
+    /// Stores `limits` in the agent defaults, with no queue limit.
+    async fn set_limits(&self, limits: Limits) {
+        self.svc
+            .set_agent_defaults(AgentDefaults {
+                queue_limit: None,
+                limits,
+            })
+            .await
+            .unwrap();
+    }
+
+    /// The machine gets plenty free (CPU at 10 %, 16 of 32 GiB of memory,
+    /// every disk 500 of 1000 GiB), and the monitor samples it.
+    async fn plenty(&self) {
+        self.probe.set_cpu(Some(10.0));
+        self.probe.set_memory(Some(gib(16, 32)));
+        self.probe.set_disks(Some(disk_gib(500, 1000)));
+        self.limits.sample_now().await;
+    }
+
+    /// Moves the monitor's clock `secs` seconds on.
+    fn later(&self, secs: i64) {
+        self.clock.advance(TimeDelta::seconds(secs));
+    }
+
+    /// Another git repository, beside the first.
+    async fn git_repo(&self, name: &str) -> Repo {
+        let dir = self.tmp.path().join(name);
+        common::init_repo(&dir);
+        self.agents
+            .add_repo(&dir, AddSourceControl::Git)
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn with_every_limit_off_a_starved_machine_and_a_refusing_plan_hold_nothing() {
+    let f = fx().await;
+    for slug in ["x", "y", "z"] {
+        let i = f.intent(slug, &[]).await;
+        assert_eq!(f.svc.send(i.id).await.unwrap().state, IntentState::Sent);
+    }
+    // One more waits for its dependency, so the pass asks what may start.
+    let base = f.intent("base", &[]).await;
+    let w = f.intent("w", &[base.id]).await;
+    assert_eq!(f.svc.send(w.id).await.unwrap().state, IntentState::Queued);
+    f.sched().run_pass().await;
+    assert_eq!(f.limits.waiting(), 0);
+    assert!(f.limits.status().await.unwrap().holds.is_empty());
+}
+
+#[tokio::test]
+async fn with_every_limit_off_tables_the_limits_cannot_read_hold_no_start() {
+    let f = fx().await;
+    let base = f.intent("base", &[]).await;
+    let q = f.intent("q", &[base.id]).await;
+    assert_eq!(f.svc.send(q.id).await.unwrap().state, IntentState::Queued);
+    let x = f.intent("x", &[]).await;
+    let raw = raw_db(&f.db).await;
+    sqlx::query("DROP TABLE plan_windows")
+        .execute(&raw)
+        .await
+        .unwrap();
+
+    // Send starts x, and a pass starts q once its dependency is resolved:
+    // with every limit off, a start reads nothing of the limits.
+    assert_eq!(f.svc.send(x.id).await.unwrap().state, IntentState::Sent);
+    f.mark_resolved(base.id).await;
+    f.sched().run_pass().await;
+    assert_eq!(f.state(q.id).await, IntentState::Sent);
+    assert_eq!(f.limits.waiting(), 0);
+}
+
+#[tokio::test]
+async fn while_starts_are_spaced_send_does_not_pass_an_older_intent() {
+    let f = fx().await;
+    f.plenty().await;
+    f.set_limits(memory_floor(4)).await;
+    let (x, y, w) = (
+        f.intent("x", &[]).await,
+        f.intent("y", &[]).await,
+        f.intent("w", &[]).await,
+    );
+    let x = f.svc.send(x.id).await.unwrap();
+    assert_eq!(x.state, IntentState::Sent);
+    assert_eq!(f.svc.send(y.id).await.unwrap().state, IntentState::Queued);
+    f.wait_agent(x.agent_id.unwrap(), |a| a.state == AgentState::Done)
+        .await;
+    f.sched().run_pass().await;
+    assert_eq!(f.limits.waiting(), 1);
+
+    // The minute is up, and no sample has woken the queue yet: w, the
+    // newer, waits behind y.
+    f.later(60);
+    assert_eq!(f.svc.send(w.id).await.unwrap().state, IntentState::Queued);
+
+    // Send's own wake starts y; w waits a minute from y's start.
+    f.wait_sent(y.id).await;
+    f.sched().run_pass().await;
+    assert_eq!(
+        (f.state(w.id).await, f.limits.waiting()),
+        (IntentState::Queued, 1)
+    );
+}
+
+#[tokio::test]
+async fn the_plans_reset_time_ends_its_hold() {
+    let f = fx().await;
+    // The reading every test starts with refuses until its reset time.
+    f.set_limits(Limits {
+        hold_on_plan_limit: true,
+        ..Limits::default()
+    })
+    .await;
+    let x = f.intent("x", &[]).await;
+    assert_eq!(f.svc.send(x.id).await.unwrap().state, IntentState::Queued);
+    f.sched().run_pass().await;
+    assert_eq!(f.limits.waiting(), 1);
+    let reset = now() + TimeDelta::hours(1);
+    assert_eq!(
+        f.limits.status().await.unwrap().holds,
+        [Hold::Plan {
+            window: "five_hour".into(),
+            resets_at: Some(reset),
+            until: reset
+        }]
+    );
+
+    // The reset time passes: the next sample starts x, with no other call.
+    f.clock.set(reset + TimeDelta::seconds(1));
+    f.limits.sample_now().await;
+    f.wait_sent(x.id).await;
+}
+
+#[tokio::test]
+async fn send_under_a_hold_queues_and_the_intent_starts_when_it_ends() {
+    let f = fx().await;
+    f.h.hold();
+    let manual = f.agents.create_agent(f.repo.id).await.unwrap();
+    f.agents
+        .send_message(manual.id, "hello".into())
+        .await
+        .unwrap();
+    f.wait_agent(manual.id, |a| a.state == AgentState::Working)
+        .await;
+    f.probe.set_memory(Some(gib(1, 32)));
+    f.set_limits(memory_floor(4)).await;
+    f.limits.sample_now().await;
+    let x = f.intent("x", &[]).await;
+
+    let queued = f.svc.send(x.id).await.unwrap();
+    assert_eq!(
+        (queued.state, queued.last_start_error),
+        (IntentState::Queued, None)
+    );
+    f.sched().run_pass().await;
+    assert_eq!(
+        (f.state(x.id).await, f.limits.waiting()),
+        (IntentState::Queued, 1)
+    );
+    assert!(f.agents_for(x.id).await.is_empty());
+
+    // The hold stops no running turn and holds no chat message: the manual
+    // turn is still Working, and its agent takes another message after it.
+    assert_eq!(f.agent(manual.id).await.state, AgentState::Working);
+    f.h.release(1);
+    f.wait_agent(manual.id, |a| a.state == AgentState::Done)
+        .await;
+    f.agents
+        .send_message(manual.id, "again".into())
+        .await
+        .unwrap();
+    f.wait_agent(manual.id, |a| a.state == AgentState::Working)
+        .await;
+    assert_eq!(f.state(x.id).await, IntentState::Queued);
+
+    // The memory comes back: the next sample starts x, with no other call.
+    f.probe.set_memory(Some(gib(8, 32)));
+    f.limits.sample_now().await;
+    f.wait_sent(x.id).await;
+    // The manual turn ends Done, not stopped.
+    f.h.release(2);
+    f.wait_agent(manual.id, |a| a.state == AgentState::Done)
+        .await;
+}
+
+#[tokio::test]
+async fn starts_are_a_minute_apart_while_a_machine_limit_is_on() {
+    let f = fx().await;
+    f.plenty().await;
+    f.set_limits(memory_floor(4)).await;
+    let (x, y, z) = (
+        f.intent("x", &[]).await,
+        f.intent("y", &[]).await,
+        f.intent("z", &[]).await,
+    );
+    assert_eq!(f.svc.send(x.id).await.unwrap().state, IntentState::Sent);
+    for i in [&y, &z] {
+        assert_eq!(f.svc.send(i.id).await.unwrap().state, IntentState::Queued);
+    }
+    f.sched().run_pass().await;
+    assert_eq!(f.limits.waiting(), 2);
+
+    // A second short of the minute: nothing starts.
+    f.later(59);
+    f.limits.sample_now().await;
+    f.sched().run_pass().await;
+    assert_eq!(f.state(y.id).await, IntentState::Queued);
+
+    // The minute is up: the sample starts y, and z waits a minute from it.
+    f.later(1);
+    f.limits.sample_now().await;
+    f.wait_sent(y.id).await;
+    f.sched().run_pass().await;
+    assert_eq!(
+        (f.state(z.id).await, f.limits.waiting()),
+        (IntentState::Queued, 1)
+    );
+
+    f.later(60);
+    f.limits.sample_now().await;
+    f.wait_sent(z.id).await;
+}
+
+#[tokio::test]
+async fn a_token_budget_alone_spaces_nothing() {
+    let f = fx().await;
+    f.plenty().await;
+    f.set_limits(Limits {
+        tokens_per_day: Some(5_000_000),
+        ..Limits::default()
+    })
+    .await;
+    for slug in ["x", "y", "z"] {
+        let i = f.intent(slug, &[]).await;
+        assert_eq!(f.svc.send(i.id).await.unwrap().state, IntentState::Sent);
+    }
+}
+
+#[tokio::test]
+async fn a_repository_short_of_disk_holds_its_own_intents_and_takes_no_slot() {
+    let f = fx().await;
+    f.plenty().await;
+    let other = f.git_repo("other").await;
+    f.probe.set_disk(&f.repo.path, Some(disk_gib(5, 1000)));
+    f.limits.sample_now().await;
+    f.svc
+        .set_agent_defaults(AgentDefaults {
+            queue_limit: Some(1),
+            limits: Limits {
+                disk_min_free_gb: Some(10),
+                ..Limits::default()
+            },
+        })
+        .await
+        .unwrap();
+    f.h.hold();
+    let a = f.intent("a", &[]).await;
+    let b = f.intent_on(&other, "b", &[]).await;
+
+    assert_eq!(f.svc.send(a.id).await.unwrap().state, IntentState::Queued);
+    // a, held by its repository's disk, takes no slot: b takes the only one.
+    assert_eq!(f.svc.send(b.id).await.unwrap().state, IntentState::Sent);
+    assert!(f.agents_for(a.id).await.is_empty());
+
+    // The disk has room again and the minute of spacing is up, but b's turn
+    // has the only slot.
+    f.probe.set_disk(&f.repo.path, Some(disk_gib(500, 1000)));
+    f.later(60);
+    f.limits.sample_now().await;
+    f.sched().run_pass().await;
+    assert_eq!(f.state(a.id).await, IntentState::Queued);
+
+    f.h.release(1);
+    f.wait_sent(a.id).await;
+}
+
+#[tokio::test]
+async fn a_budget_reached_by_a_turn_holds_the_next_until_the_new_day() {
+    let f = fx().await;
+    // 23:59 local, five hours behind UTC.
+    f.clock.set(t("2026-11-29T04:59:00Z"));
+    f.set_limits(Limits {
+        tokens_per_day: Some(1_000),
+        ..Limits::default()
+    })
+    .await;
+    f.h.report_usage(Some(TurnUsage {
+        input_tokens: 400,
+        output_tokens: 700,
+        cache_creation_tokens: 0,
+        cache_read_tokens: 9_000,
+        cost_usd: None,
+    }));
+    let x = f.intent("x", &[]).await;
+    let y = f.intent("y", &[]).await;
+
+    let sent = f.svc.send(x.id).await.unwrap();
+    assert_eq!(sent.state, IntentState::Sent);
+    f.wait_agent(sent.agent_id.unwrap(), |a| a.state == AgentState::Done)
+        .await;
+    assert_eq!(f.svc.send(y.id).await.unwrap().state, IntentState::Queued);
+    f.sched().run_pass().await;
+    assert_eq!(f.limits.waiting(), 1);
+    assert_eq!(
+        f.limits.status().await.unwrap().holds,
+        [Hold::TokensDay {
+            used: 1_100,
+            budget: 1_000,
+            until: t("2026-11-29T05:00:00Z")
+        }]
+    );
+
+    // A new day: the next sample starts y, and nothing else is called.
+    f.clock.set(t("2026-11-29T05:00:01Z"));
+    f.limits.sample_now().await;
+    f.wait_sent(y.id).await;
+}
+
+#[tokio::test]
+async fn an_intent_waits_for_its_folder_before_it_waits_for_a_limit() {
+    let f = fx().await;
+    f.plenty().await;
+    let folder = f.plain_repo().await;
+    let a = f.intent_on(&folder, "a", &[]).await;
+    let b = f.intent_on(&folder, "b", &[]).await;
+    let sent = f.svc.send(a.id).await.unwrap();
+    assert_eq!(sent.state, IntentState::Sent);
+    f.wait_agent(sent.agent_id.unwrap(), |x| x.state == AgentState::Done)
+        .await;
+    f.probe.set_memory(Some(gib(1, 32)));
+    f.set_limits(memory_floor(4)).await;
+    f.limits.sample_now().await;
+
+    assert_eq!(f.svc.send(b.id).await.unwrap().state, IntentState::Queued);
+    f.sched().run_pass().await;
+    assert_eq!(
+        f.limits.waiting(),
+        0,
+        "b waits for the folder, not only for a limit"
+    );
+
+    // a is resolved and frees the folder: b waits for the limit alone.
+    f.svc.resolve(a.id).await.unwrap();
+    f.sched().run_pass().await;
+    assert_eq!(
+        (f.state(b.id).await, f.limits.waiting()),
+        (IntentState::Queued, 1)
+    );
+
+    // Room in memory, and the minute since a started is up.
+    f.probe.set_memory(Some(gib(8, 32)));
+    f.later(60);
+    f.limits.sample_now().await;
+    f.wait_sent(b.id).await;
+}
+
+#[tokio::test]
+async fn turning_a_limit_off_starts_waiting_intents_at_once() {
+    let f = fx().await;
+    // The machine has no memory free: the floor holds.
+    f.set_limits(memory_floor(4)).await;
+    let x = f.intent("x", &[]).await;
+    assert_eq!(f.svc.send(x.id).await.unwrap().state, IntentState::Queued);
+
+    f.set_limits(Limits::default()).await;
+
+    // No sample: storing the limits wakes the queue.
+    f.wait_sent(x.id).await;
+}
+
+#[tokio::test]
+async fn a_gate_that_cannot_read_the_store_starts_nothing() {
+    let f = fx().await;
+    // The plan's refusal holds every intent: q waits in the queue.
+    f.set_limits(Limits {
+        hold_on_plan_limit: true,
+        ..Limits::default()
+    })
+    .await;
+    let q = f.intent("q", &[]).await;
+    assert_eq!(f.svc.send(q.id).await.unwrap().state, IntentState::Queued);
+    let x = f.intent("x", &[]).await;
+    let raw = raw_db(&f.db).await;
+    sqlx::query("DROP TABLE plan_windows")
+        .execute(&raw)
+        .await
+        .unwrap();
+
+    let err = f.svc.send(x.id).await.unwrap_err();
+    assert_eq!(err.code(), "store_error");
+    assert_eq!(f.state(x.id).await, IntentState::Complete);
+    assert_eq!(f.authors(x.id).await, [VersionAuthor::Seed]);
+
+    // With the plan's hold off but a token budget on (not reached), the
+    // gate is still asked and cannot be read: the queue starts nothing.
+    f.set_limits(Limits {
+        tokens_per_day: Some(5_000_000),
+        ..Limits::default()
+    })
+    .await;
+    f.sched().run_pass().await;
+    assert_eq!(f.state(q.id).await, IntentState::Queued);
+    assert!(f.all_agents().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_hold_that_ends_between_two_disk_samples_ends_at_the_next_sample() {
+    let f = fx().await;
+    // The reading every test starts with refuses until its reset time.
+    f.set_limits(Limits {
+        hold_on_plan_limit: true,
+        ..Limits::default()
+    })
+    .await;
+    let x = f.intent("x", &[]).await;
+    assert_eq!(f.svc.send(x.id).await.unwrap().state, IntentState::Queued);
+    f.sched().run_pass().await;
+    assert_eq!(f.limits.waiting(), 1);
+
+    // The sampler's first sample reads the disks; the pass it wakes is over
+    // before the clock moves.
+    let mut cadence = Cadence::default();
+    let home = &f.paths.home;
+    let read = f.probe.disk_reads(home);
+    f.limits.sample_next(&mut cadence).await;
+    assert_eq!(f.probe.disk_reads(home), read + 1);
+    f.sched().run_pass().await;
+    assert_eq!(f.state(x.id).await, IntentState::Queued);
+
+    // The reset time passes long before the disks are due again: the next
+    // sample, of CPU and memory only, starts x with no other call.
+    f.clock
+        .set(now() + TimeDelta::hours(1) + TimeDelta::seconds(1));
+    f.limits.sample_next(&mut cadence).await;
+    assert_eq!(f.probe.disk_reads(home), read + 1, "no disk was read");
+    f.wait_sent(x.id).await;
+}
+
+#[tokio::test]
+async fn after_a_failed_pass_an_intent_counts_as_waiting_while_a_limit_is_on() {
+    let f = fx().await;
+    // A budget far from reached: the gate is asked, and holds nothing.
+    f.set_limits(Limits {
+        tokens_per_day: Some(5_000_000),
+        ..Limits::default()
+    })
+    .await;
+    let base = f.intent("base", &[]).await;
+    let q = f.intent("q", &[base.id]).await;
+    assert_eq!(f.svc.send(q.id).await.unwrap().state, IntentState::Queued);
+    f.sched().run_pass().await;
+    assert_eq!(f.limits.waiting(), 0, "q waits for its dependency alone");
+
+    // The gate cannot read the store, and the pass that would start q fails.
+    let raw = raw_db(&f.db).await;
+    sqlx::query("ALTER TABLE plan_windows RENAME TO plan_windows_away")
+        .execute(&raw)
+        .await
+        .unwrap();
+    f.mark_resolved(base.id).await;
+    f.sched().run_pass().await;
+    assert_eq!(f.state(q.id).await, IntentState::Queued);
+    assert_eq!(
+        f.limits.waiting(),
+        1,
+        "a limit may hold q: the daemon stays up for it"
+    );
+
+    // The store reads again: the next sample runs the pass, which starts q.
+    sqlx::query("ALTER TABLE plan_windows_away RENAME TO plan_windows")
+        .execute(&raw)
+        .await
+        .unwrap();
+    f.limits.sample_now().await;
+    f.wait_sent(q.id).await;
+    f.sched().run_pass().await;
+    assert_eq!(f.limits.waiting(), 0);
+}
+
+#[tokio::test]
+async fn after_a_failed_pass_with_every_limit_off_nothing_counts_as_waiting() {
+    let f = fx().await;
+    // The machine has no memory free: the floor holds x.
+    f.set_limits(memory_floor(4)).await;
+    let x = f.intent("x", &[]).await;
+    assert_eq!(f.svc.send(x.id).await.unwrap().state, IntentState::Queued);
+    f.sched().run_pass().await;
+    assert_eq!(f.limits.waiting(), 1);
+
+    // Every limit is turned off, and each pass that would start x panics.
+    let panicking = Arc::new(AtomicBool::new(true));
+    let armed = panicking.clone();
+    f.svc.set_start_hook(Some(Arc::new(move |_id| {
+        if armed.load(Ordering::SeqCst) {
+            panic!("test start panic");
+        }
+    })));
+    f.set_limits(Limits::default()).await;
+    f.sched().run_pass().await;
+    assert_eq!(f.state(x.id).await, IntentState::Queued);
+    assert_eq!(f.limits.waiting(), 0, "as before there were limits");
+
+    panicking.store(false, Ordering::SeqCst);
+    f.sched().kick();
+    f.wait_sent(x.id).await;
+}
+
+thread_local! {
+    /// Where this thread's log lines go while a test captures them.
+    static CAPTURING: RefCell<Option<Arc<Mutex<Vec<u8>>>>> = const { RefCell::new(None) };
+}
+
+/// Writes to the capture of the thread it is on, if there is one. A line
+/// logged while the thread's locals are torn down is dropped.
+struct ThreadLog;
+
+impl std::io::Write for ThreadLog {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let _ = CAPTURING.try_with(|capturing| {
+            if let Some(log) = &*capturing.borrow() {
+                log.lock().unwrap().extend_from_slice(bytes);
+            }
+        });
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// What this thread logs at `info` and above while it lives (a
+/// `#[tokio::test]` runs the scheduler on its thread). One subscriber serves
+/// the whole binary, set once.
+struct Logged(Arc<Mutex<Vec<u8>>>);
+
+impl Logged {
+    fn capture() -> Logged {
+        static SUBSCRIBER: OnceLock<()> = OnceLock::new();
+        SUBSCRIBER.get_or_init(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::INFO)
+                .with_ansi(false)
+                .with_writer(|| ThreadLog)
+                .finish();
+            tracing::subscriber::set_global_default(subscriber)
+                .expect("no other test of this binary sets a global subscriber");
+        });
+        // Lines reached before the subscriber was set are asked about again.
+        tracing::callsite::rebuild_interest_cache();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        CAPTURING.with(|capturing| *capturing.borrow_mut() = Some(log.clone()));
+        Logged(log)
+    }
+
+    /// The lines logged so far that contain `text`.
+    fn lines(&self, text: &str) -> usize {
+        self.lines_with(&[text])
+    }
+
+    /// The lines logged so far that contain every one of `texts`.
+    fn lines_with(&self, texts: &[&str]) -> usize {
+        String::from_utf8(self.0.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .filter(|line| texts.iter().all(|text| line.contains(text)))
+            .count()
+    }
+}
+
+impl Drop for Logged {
+    fn drop(&mut self) {
+        let _ = CAPTURING.try_with(|capturing| *capturing.borrow_mut() = None);
+    }
+}
+
+#[tokio::test]
+async fn passes_that_keep_failing_are_logged_once() {
+    let f = fx().await;
+    let base = f.intent("base", &[]).await;
+    let q = f.intent("q", &[base.id]).await;
+    assert_eq!(f.svc.send(q.id).await.unwrap().state, IntentState::Queued);
+    f.sched().run_pass().await;
+    let log = Logged::capture();
+
+    // The stored agent defaults cannot be read, so every pass fails.
+    f.store
+        .set_setting("agent_defaults", &"not a record")
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        f.sched().run_pass().await;
+    }
+    assert_eq!(
+        log.lines("queue pass failed"),
+        1,
+        "the first, not the repeats"
+    );
+
+    f.store
+        .set_setting("agent_defaults", &AgentDefaults::default())
+        .await
+        .unwrap();
+    f.sched().run_pass().await;
+    f.sched().run_pass().await;
+    assert_eq!(log.lines("queue passes succeed again"), 1);
+    assert_eq!(log.lines("queue pass failed"), 1);
+}
+
+#[tokio::test]
+async fn a_start_that_keeps_failing_the_same_way_is_logged_once() {
+    let f = fx().await;
+    let base = f.intent("base", &[]).await;
+    let q = f.intent("q", &[base.id]).await;
+    assert_eq!(f.svc.send(q.id).await.unwrap().state, IntentState::Queued);
+    // An open agent attached to q fails each of its starts the same way.
+    let stray = f.stray_agent(&q).await;
+    let log = Logged::capture();
+    let id = q.id.to_string();
+    let warnings = || log.lines_with(&["WARN", &id]);
+
+    f.mark_resolved(base.id).await;
+    for _ in 0..3 {
+        f.sched().run_pass().await;
+    }
+    let attached = Some(attached_message(&stray));
+    assert_eq!(f.get(q.id).await.last_start_error, attached);
+    assert_eq!(warnings(), 1, "the first failure, not the repeats");
+
+    // Another error is logged again: with the repository moved, closing the
+    // stray agent lets the starts fail on the worktree instead.
+    std::fs::rename(&f.repo_dir, f.tmp.path().join("moved")).unwrap();
+    f.agents.close_agent(stray.id).await.unwrap();
+    f.wait_intent(q.id, |i| {
+        i.last_start_error.is_some() && i.last_start_error != attached
+    })
+    .await;
+    f.sched().run_pass().await;
+    f.sched().run_pass().await;
+    assert_eq!(f.state(q.id).await, IntentState::Queued);
+    assert_eq!(warnings(), 2, "the new error once");
+}
+
 // ------------------------------------------------------------------ resolve
 
 #[tokio::test]
@@ -1326,8 +2222,10 @@ async fn restart_starts_an_intent_whose_dependency_resolved_while_down() {
         f.paths.clone(),
         NEVER_QUIET,
     );
+    agents.set_limits(f.limits.clone());
     let svc = service(&f.store, &f.bus, &f.h, &agents, &f.paths);
-    let _sched = Scheduler::start(svc, agents, f.store.clone(), f.bus.clone());
+    let sched = Scheduler::start(svc, agents, f.store.clone(), f.bus.clone());
+    f.limits.set_kicker(sched.kicker());
     let sent = f.wait_sent(x.id).await;
     let agent = f.agent(sent.agent_id.unwrap()).await;
     assert_eq!(agent.intent_id, Some(x.id));
@@ -1345,6 +2243,7 @@ async fn agent_defaults_validate_and_normalize_the_limit() {
         .svc
         .set_agent_defaults(AgentDefaults {
             queue_limit: Some(100),
+            ..AgentDefaults::default()
         })
         .await
         .unwrap_err();
@@ -1354,6 +2253,7 @@ async fn agent_defaults_validate_and_normalize_the_limit() {
         .svc
         .set_agent_defaults(AgentDefaults {
             queue_limit: Some(65),
+            ..AgentDefaults::default()
         })
         .await
         .unwrap_err();
@@ -1364,6 +2264,7 @@ async fn agent_defaults_validate_and_normalize_the_limit() {
         .svc
         .set_agent_defaults(AgentDefaults {
             queue_limit: Some(64),
+            ..AgentDefaults::default()
         })
         .await
         .unwrap();
@@ -1375,6 +2276,7 @@ async fn agent_defaults_validate_and_normalize_the_limit() {
         .svc
         .set_agent_defaults(AgentDefaults {
             queue_limit: Some(0),
+            ..AgentDefaults::default()
         })
         .await
         .unwrap();

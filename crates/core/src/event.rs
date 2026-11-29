@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::agent::{Agent, ChatMessage};
 use crate::ids::AgentId;
 use crate::intent::Intent;
+use crate::limits::LimitsStatus;
 use crate::plugin::PluginStatus;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -45,13 +46,19 @@ pub enum EventKind {
         deleted: u32,
         at: DateTime<Utc>,
     },
+    /// What the daemon knows of the machine, the usage and the plan, and what
+    /// holds the queue (the body of `GET /v1/limits`). Published when the
+    /// holds, the plan's readings shown, the usage or the limits change, and
+    /// when an intent starts; never for the machine's numbers moving alone,
+    /// so a client that shows those reads `GET /v1/limits`.
+    LimitsUpdated(LimitsStatus),
 }
 
 impl EventKind {
     /// The `type` of every kind this version knows. A client meeting another
     /// one (sent by a newer daemon) can skip that event. Tests check that it
     /// matches [`EventKind::type_name`] of every kind.
-    pub const TYPES: [&'static str; 9] = [
+    pub const TYPES: [&'static str; 10] = [
         "agent_created",
         "agent_updated",
         "agent_closed",
@@ -61,6 +68,7 @@ impl EventKind {
         "intent_updated",
         "plugin_updated",
         "resource_synced",
+        "limits_updated",
     ];
 
     /// The `type` this kind is sent with.
@@ -75,6 +83,7 @@ impl EventKind {
             EventKind::IntentUpdated(_) => "intent_updated",
             EventKind::PluginUpdated(_) => "plugin_updated",
             EventKind::ResourceSynced { .. } => "resource_synced",
+            EventKind::LimitsUpdated(_) => "limits_updated",
         }
     }
 }
@@ -89,6 +98,10 @@ mod tests {
     use crate::agent::{AgentState, Role};
     use crate::ids::{MessageId, RepoId};
     use crate::intent::{Content, IntentKind, IntentState, Phase, Seed, SeedSource};
+    use crate::limits::{
+        DiskStatus, Hold, MachineStatus, MemoryReading, PeriodUsage, PlanStatus, PlanWindow,
+        UsageStatus,
+    };
     use crate::palette::AgentColor;
     use crate::plugin::{PluginState, ResourceStatus, SettingField};
 
@@ -199,6 +212,60 @@ mod tests {
         }
     }
 
+    fn limits_status() -> LimitsStatus {
+        LimitsStatus {
+            at: time("2026-11-28T15:04:05Z"),
+            machine: MachineStatus {
+                cpu_percent: Some(42.5),
+                memory: Some(MemoryReading {
+                    available_bytes: 6_549_825_126,
+                    total_bytes: 17_179_869_184,
+                }),
+                disks: vec![DiskStatus {
+                    repo_id: None,
+                    available_bytes: Some(128_849_018_880),
+                    total_bytes: Some(494_384_795_648),
+                }],
+            },
+            usage: UsageStatus {
+                day: PeriodUsage {
+                    from: time("2026-11-28T05:00:00Z"),
+                    to: time("2026-11-29T05:00:00Z"),
+                    counted_tokens: 15,
+                    input_tokens: 2,
+                    output_tokens: 13,
+                    cache_creation_tokens: 0,
+                    cache_read_tokens: 7,
+                    cost_usd: Some(0.5),
+                    runs: 1,
+                },
+                week: PeriodUsage {
+                    from: time("2026-11-23T05:00:00Z"),
+                    to: time("2026-11-30T05:00:00Z"),
+                    counted_tokens: 15,
+                    input_tokens: 2,
+                    output_tokens: 13,
+                    cache_creation_tokens: 0,
+                    cache_read_tokens: 7,
+                    cost_usd: None,
+                    runs: 1,
+                },
+            },
+            plan: vec![PlanWindow {
+                window: "five_hour".into(),
+                status: PlanStatus::Rejected,
+                utilization: None,
+                resets_at: Some(time("2026-11-28T17:40:00Z")),
+                seen_at: time("2026-11-28T14:52:00Z"),
+            }],
+            holds: vec![Hold::Spacing {
+                until: time("2026-11-28T15:05:00Z"),
+            }],
+        }
+    }
+
+    const LIMITS_JSON: &str = r#"{"at":"2026-11-28T15:04:05Z","machine":{"cpu_percent":42.5,"memory":{"available_bytes":6549825126,"total_bytes":17179869184},"disks":[{"repo_id":null,"available_bytes":128849018880,"total_bytes":494384795648}]},"usage":{"day":{"from":"2026-11-28T05:00:00Z","to":"2026-11-29T05:00:00Z","counted_tokens":15,"input_tokens":2,"output_tokens":13,"cache_creation_tokens":0,"cache_read_tokens":7,"cost_usd":0.5,"runs":1},"week":{"from":"2026-11-23T05:00:00Z","to":"2026-11-30T05:00:00Z","counted_tokens":15,"input_tokens":2,"output_tokens":13,"cache_creation_tokens":0,"cache_read_tokens":7,"cost_usd":null,"runs":1}},"plan":[{"window":"five_hour","status":"rejected","utilization":null,"resets_at":"2026-11-28T17:40:00Z","seen_at":"2026-11-28T14:52:00Z"}],"holds":[{"kind":"spacing","until":"2026-11-28T15:05:00Z"}]}"#;
+
     const PLUGIN_JSON: &str = r#"{"id":"github","name":"GitHub","version":"1.0.0","host":"wasm","builtin":true,"enabled":true,"state":{"kind":"needs_auth","missing":["token"],"message":"add a token"},"hosts":["api.github.com"],"secrets":["token"],"settings":[{"key":"org","label":"Org","kind":"string","required":false}],"resources":[{"kind":"issues","label":"Issues","item_count":4,"last_run_at":"2026-11-26T08:00:00Z","last_ok_at":null,"next_due_at":null,"last_error":null,"syncing":false,"shape":null,"fields":[]}],"icon":null,"tools":[],"views":[],"not_honoured":[]}"#;
 
     /// One event of every kind, with the exact JSON the daemon sends for it.
@@ -262,6 +329,10 @@ mod tests {
                     at: time("2026-11-26T08:00:00Z"),
                 },
                 r#"{"type":"resource_synced","data":{"plugin_id":"github","resource":"issues","upserted":2,"deleted":1,"at":"2026-11-26T08:00:00Z"}}"#.into(),
+            ),
+            (
+                EventKind::LimitsUpdated(limits_status()),
+                format!(r#"{{"type":"limits_updated","data":{LIMITS_JSON}}}"#),
             ),
         ]
     }

@@ -11,6 +11,7 @@ use smithagents_core::intent::{
     Answer, Content, Intent, IntentKind, IntentState, Item, ItemStatus, Phase, Question,
 };
 
+use crate::limits_vm::{hold_for, hold_reason, LocalZone};
 use crate::link::LinkError;
 use crate::model::{Connection, ShellModel};
 use crate::view_models::{
@@ -573,11 +574,23 @@ pub fn dependency_vm(model: &ShellModel, item: &Item) -> DependencyVm {
     }
 }
 
-/// Why a queued intent has not started yet: the dependencies not resolved;
+/// Why a queued intent has not started yet: its dependencies not resolved;
 /// else, on a plain folder (one intent works in it at a time), the intent
 /// that holds the folder ([`folder_holder`]), or that another agent is
-/// working in it; else that it waits for a free agent slot.
-pub fn queued_reason(model: &ShellModel, intent: &Intent) -> String {
+/// working in it; else the first hold of the model's limits status that
+/// applies to it ([`hold_for`]), as [`hold_reason`] reads it at `now` in
+/// `zone`; else that it waits for a free agent slot.
+///
+/// The status is the last one the model has, also while the app is not
+/// connected, so the reason shown then is the last one known and can be out
+/// of date: a hold that has ended since, or a time that has passed (which
+/// reads with its date).
+pub fn queued_reason(
+    model: &ShellModel,
+    intent: &Intent,
+    now: DateTime<Utc>,
+    zone: &dyn LocalZone,
+) -> String {
     let waiting: Vec<&str> = intent
         .content
         .depends_on
@@ -609,6 +622,12 @@ pub fn queued_reason(model: &ShellModel, intent: &Intent) -> String {
         if busy {
             return "Waiting: another agent is working in this folder.".to_owned();
         }
+    }
+    if let Some(hold) = model
+        .limits()
+        .and_then(|status| hold_for(status, intent.repo_id))
+    {
+        return hold_reason(hold, now, zone);
     }
     "Waiting for a free agent slot.".to_owned()
 }

@@ -153,6 +153,8 @@ struct Setup {
     system: Rc<FakeAppearance>,
     commands: Rc<FakeRepos>,
     command_timeout: Option<Duration>,
+    /// The window's size; by default tall enough for every section, Limits,
+    /// the last and tallest, included.
     size: (f32, f32),
 }
 
@@ -164,7 +166,7 @@ impl Setup {
             system: FakeAppearance::new(Appearance::Dark),
             commands: Rc::new(FakeRepos::default()),
             command_timeout: None,
-            size: (1200., 800.),
+            size: (1200., 1600.),
         }
     }
 
@@ -503,7 +505,7 @@ fn reopening_with_the_same_home_restores_every_choice(cx: &mut TestAppContext) {
     // Tall enough that, at the larger monospace text, the pane still has
     // empty card below its sections where `painted` looks.
     let setup = Setup {
-        size: (1200., 1000.),
+        size: (1200., 1600.),
         ..Setup::new().home(home.path())
     };
     let (window, _, state) = setup.open(cx);

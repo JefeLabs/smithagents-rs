@@ -14,9 +14,12 @@ use smithagents_core::event::EventKind;
 use smithagents_core::feedback::FeedbackOrigin;
 use smithagents_core::ids::{AgentId, IntentId, ItemId, QuestionId, RepoId};
 use smithagents_core::intent::{
-    Answer, AnswerInput, CreateIntentRequest, Intent, IntentFilter, IntentKind, IntentState, Item,
-    ItemStatus, Patch, Phase, Question, QuestionOption, ReviewAction, SeedInput, SeedSource,
-    VersionAuthor,
+    AgentDefaults, Answer, AnswerInput, CreateIntentRequest, Intent, IntentFilter, IntentKind,
+    IntentState, Item, ItemStatus, Patch, Phase, Question, QuestionOption, ReviewAction, SeedInput,
+    SeedSource, VersionAuthor,
+};
+use smithagents_core::limits::{
+    Hold, Limits, MemoryReading, PlanStatus, RateLimitReading, TurnUsage, GIB,
 };
 use smithagents_server::brief::{compose, PLAIN_SYSTEM_APPEND};
 use smithagents_server::events::{EventBus, Subscription};
@@ -25,10 +28,11 @@ use smithagents_server::harness::{
     Harness, HarnessError, HarnessEvent, StructuredRequest, StructuredResult, TurnRequest,
 };
 use smithagents_server::intents::{CreateExtras, IntentError, IntentService, PolishRunner};
+use smithagents_server::limits::{FixedClock, LimitsMonitor, ScriptedProbe, WallClock};
 use smithagents_server::paths::Paths;
 use smithagents_server::polish::MAX_SEED_BYTES;
 use smithagents_server::service::AgentService;
-use smithagents_server::store::Store;
+use smithagents_server::store::{RunKind, Store};
 use tempfile::TempDir;
 use tokio::sync::Semaphore;
 
@@ -159,6 +163,12 @@ struct Fx {
     svc: IntentService,
     runner: Arc<Recorder>,
     h: Arc<TestHarness>,
+    /// The limits monitor connected to `agents`, the machine it reads and
+    /// its clock. Every limit is off, over a machine with nothing free and a
+    /// plan that refuses: what holds nothing must hold no test of intents.
+    probe: ScriptedProbe,
+    limits: LimitsMonitor,
+    clock: Arc<FixedClock>,
 }
 
 /// Service whose polish runner only records starts (nothing polishes).
@@ -200,6 +210,21 @@ async fn build(real_runner: bool, file_db: bool) -> Fx {
         paths.clone(),
         Duration::from_secs(3600),
     );
+    let probe = ScriptedProbe::starved();
+    let clock = Arc::new(FixedClock::new(
+        now(),
+        chrono::FixedOffset::west_opt(5 * 3600).unwrap(),
+    ));
+    let limits = LimitsMonitor::new(
+        store.clone(),
+        bus.clone(),
+        paths.home.clone(),
+        Arc::new(probe.clone()),
+        clock.clone(),
+    );
+    agents.set_limits(limits.clone());
+    limits.record_plan(&refusing_plan()).await.unwrap();
+    limits.sample_now().await;
     let runner = Arc::new(Recorder::default());
     let mut svc = IntentService::new(
         store.clone(),
@@ -220,6 +245,25 @@ async fn build(real_runner: bool, file_db: bool) -> Fx {
         svc,
         runner,
         h,
+        probe,
+        limits,
+        clock,
+    }
+}
+
+/// The time of the limits monitor's clock when a test starts.
+fn now() -> chrono::DateTime<chrono::Utc> {
+    "2026-11-28T15:04:05Z".parse().unwrap()
+}
+
+/// The plan's reading every test starts with: the five-hour window refused
+/// for another hour.
+fn refusing_plan() -> RateLimitReading {
+    RateLimitReading {
+        status: PlanStatus::Rejected,
+        window: "five_hour".into(),
+        resets_at: Some(now() + chrono::TimeDelta::hours(1)),
+        utilization: Some(1.0),
     }
 }
 
@@ -1217,6 +1261,129 @@ async fn polish_model_is_passed_to_the_harness() {
         models,
         [Some("haiku".to_string()), Some("haiku".to_string())]
     );
+}
+
+#[tokio::test]
+async fn each_polish_pass_records_its_usage_for_the_intent() {
+    let f = real_fx().await;
+    let repo = f.repo("r1").await;
+    let usage = TurnUsage {
+        input_tokens: 1_200,
+        output_tokens: 340,
+        cache_creation_tokens: 5_000,
+        cache_read_tokens: 18_000,
+        cost_usd: Some(0.021),
+    };
+    f.h.fake.set_structured_usage(Some(usage));
+    f.h.script(vec![pass1("Faster builds", 0), empty_pass2()]);
+    let i = f.text_intent(&repo).await;
+    f.wait_phase(i.id, Phase::Review).await;
+
+    let rows = f.store.run_usage_rows().await.unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.kind, r.agent_id, r.intent_id))
+            .collect::<Vec<_>>(),
+        [
+            (RunKind::Polish, None, Some(i.id)),
+            (RunKind::Polish, None, Some(i.id))
+        ]
+    );
+    assert!(
+        rows.iter()
+            .all(|r| r.usage == usage && r.ended_at == f.clock.now()),
+        "{rows:?}"
+    );
+
+    // A pass whose output is then refused (unusable output) still leaves its row.
+    f.h.script(vec![Ok(
+        json!({"title": "  ", "kind": "bug", "current_behavior": "", "questions": []}),
+    )]);
+    let refused = f.text_intent(&repo).await;
+    f.wait(refused.id, is_failed).await;
+    let rows = f.store.run_usage_rows().await.unwrap();
+    assert_eq!(
+        rows.iter().map(|r| r.intent_id).collect::<Vec<_>>(),
+        [Some(i.id), Some(i.id), Some(refused.id)]
+    );
+    // The monitor counts all three in its day.
+    let day = f.limits.status().await.unwrap().usage.day;
+    assert_eq!(day.runs, 3);
+}
+
+#[tokio::test]
+async fn a_polish_pass_runs_while_the_queue_is_held() {
+    let f = real_fx().await;
+    let repo = f.repo("r1").await;
+    f.probe.set_memory(Some(MemoryReading {
+        available_bytes: GIB,
+        total_bytes: 32 * GIB,
+    }));
+    f.limits.sample_now().await;
+    f.svc
+        .set_agent_defaults(AgentDefaults {
+            queue_limit: None,
+            limits: Limits {
+                memory_min_free_gb: Some(4),
+                ..Limits::default()
+            },
+        })
+        .await
+        .unwrap();
+    let holds = f.limits.status().await.unwrap().holds;
+    assert!(matches!(holds[..], [Hold::Memory { .. }]), "{holds:?}");
+
+    f.h.script(vec![pass1("Faster builds", 0), pass2(&[])]);
+    let i = f.text_intent(&repo).await;
+
+    // Both passes run under the hold.
+    f.wait_phase(i.id, Phase::Review).await;
+    assert_eq!(
+        f.versions_of(i.id).await,
+        [
+            VersionAuthor::Seed,
+            VersionAuthor::Polish1,
+            VersionAuthor::Polish2
+        ]
+    );
+}
+
+#[tokio::test]
+async fn send_with_every_limit_off_reads_nothing_of_the_limits() {
+    let f = file_fx(true).await;
+    let repo = f.repo("r1").await;
+    let x = f.complete_intent(&repo, None, None).await;
+    let raw = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new().filename(f.tmp.path().join("smithagents.db")),
+    )
+    .await
+    .unwrap();
+    sqlx::query("DROP TABLE plan_windows")
+        .execute(&raw)
+        .await
+        .unwrap();
+
+    // With a limit on, Send asks the limits, which cannot be read.
+    f.svc
+        .set_agent_defaults(AgentDefaults {
+            queue_limit: None,
+            limits: Limits {
+                tokens_per_day: Some(5_000_000),
+                ..Limits::default()
+            },
+        })
+        .await
+        .unwrap();
+    let err = f.svc.send(x.id).await.unwrap_err();
+    assert_eq!(err.code(), "store_error");
+    assert_eq!(f.svc.get(x.id).await.unwrap().state, IntentState::Complete);
+
+    // With every limit off it asks them nothing, and x starts.
+    f.svc
+        .set_agent_defaults(AgentDefaults::default())
+        .await
+        .unwrap();
+    assert_eq!(f.svc.send(x.id).await.unwrap().state, IntentState::Sent);
 }
 
 /// Pass 1 fails with whatever is scripted (or panics); retry then succeeds.

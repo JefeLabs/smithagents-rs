@@ -1,5 +1,6 @@
 //! GPUI-free shell state: the agent list, open tabs, selection, the
-//! connection, the intents and the agent defaults, driven by [`Action`]s.
+//! connection, the intents, the agent defaults and the limits status, driven
+//! by [`Action`]s.
 //! Applying one returns the [`Effect`]s the view layer must carry out. Chat
 //! content is not kept here; it belongs to the web tab.
 
@@ -10,6 +11,7 @@ use smithagents_core::event::{Event, EventKind};
 use smithagents_core::feedback::FeedbackSettings;
 use smithagents_core::ids::{AgentId, IntentId};
 use smithagents_core::intent::{AgentDefaults, Intent};
+use smithagents_core::limits::LimitsStatus;
 
 /// State of the link to the daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -58,6 +60,16 @@ pub enum Action {
     AgentDefaultsLoaded(AgentDefaults),
     /// The feedback settings, as loaded at connect or as a change answers them.
     FeedbackSettingsLoaded(FeedbackSettings),
+    /// The daemon's limits status, as loaded at connect and read again 5
+    /// seconds later and then every 15 seconds while connected: replaces the
+    /// status, as a `limits_updated` event does.
+    LimitsLoaded(LimitsStatus),
+    /// The limits status could not be read at connect, and is sent in the
+    /// place of `LimitsLoaded`: drops the status the model has, which may be
+    /// from a daemon that has restarted since, so nothing is drawn from it
+    /// until a read succeeds. A read that fails while connected sends
+    /// nothing, and the last status stays.
+    LimitsUnknown,
 }
 
 /// Work for the view layer after an action.
@@ -84,6 +96,7 @@ pub struct ShellModel {
     intents_loaded: bool,
     agent_defaults: Option<AgentDefaults>,
     feedback_settings: Option<FeedbackSettings>,
+    limits: Option<LimitsStatus>,
     /// Counts the changes to what the shell draws from the model.
     revision: u64,
 }
@@ -159,11 +172,19 @@ impl ShellModel {
         self.feedback_settings.as_ref()
     }
 
+    /// The daemon's limits status, once loaded; kept across a reconnect
+    /// until the read at the next connect answers, and gone when that read
+    /// fails ([`Action::LimitsUnknown`]).
+    pub fn limits(&self) -> Option<&LimitsStatus> {
+        self.limits.as_ref()
+    }
+
     /// Counts the changes to what the shell draws from the model: the agents,
-    /// the repositories, the selection, the tabs, the connection, the intents
-    /// and the agent defaults. An action that leaves it unchanged (a streamed
-    /// chunk, a replayed event, an older copy of an intent, chat content the
-    /// web tab shows) needs no redraw.
+    /// the repositories, the selection, the tabs, the connection, the intents,
+    /// the agent defaults and the limits status. An action that leaves it
+    /// unchanged (a streamed chunk, a replayed event, an older copy of an
+    /// intent, a limits status that differs only in its time, chat content
+    /// the web tab shows) needs no redraw.
     pub fn revision(&self) -> u64 {
         self.revision
     }
@@ -250,6 +271,8 @@ impl ShellModel {
                 self.feedback_settings = Some(settings);
                 changed
             }
+            Action::LimitsLoaded(status) => self.replace_limits(status),
+            Action::LimitsUnknown => self.limits.take().is_some(),
         };
         if changed {
             self.revision += 1;
@@ -290,12 +313,36 @@ impl ShellModel {
             EventKind::IntentCreated(intent) | EventKind::IntentUpdated(intent) => {
                 self.upsert_intent(intent)
             }
+            EventKind::LimitsUpdated(status) => self.replace_limits(status),
             // Chat content belongs to the web tab.
             EventKind::MessageAppended(_)
             | EventKind::TurnDelta { .. }
             | EventKind::PluginUpdated(_)
             | EventKind::ResourceSynced { .. } => false,
         }
+    }
+
+    /// Stores `status` in place of the one the model has; returns whether
+    /// it says something else. Its time (`at`) does not count: the daemon
+    /// stamps every read with it, so a status read again every 15 seconds
+    /// would otherwise always be a change.
+    fn replace_limits(&mut self, status: LimitsStatus) -> bool {
+        let changed = self.limits.as_ref().is_none_or(|old| {
+            // Every member is named: one added later must be decided here.
+            let LimitsStatus {
+                at: _,
+                machine,
+                usage,
+                plan,
+                holds,
+            } = old;
+            *machine != status.machine
+                || *usage != status.usage
+                || *plan != status.plan
+                || *holds != status.holds
+        });
+        self.limits = Some(status);
+        changed
     }
 
     /// Stores `intent`, or replaces the stored copy unless that one changed

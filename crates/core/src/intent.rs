@@ -6,6 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::feedback::FeedbackOrigin;
 use crate::ids::{AgentId, IntentId, ItemId, QuestionId, RepoId};
+use crate::limits::Limits;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -373,6 +374,10 @@ pub enum ReviewAction {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AgentDefaults {
     pub queue_limit: Option<u32>,
+    /// A record without `limits` (stored before they existed, or sent
+    /// without them) reads as every limit off.
+    #[serde(default)]
+    pub limits: Limits,
 }
 
 #[cfg(test)]
@@ -636,11 +641,16 @@ mod tests {
         assert_eq!(IntentFilter::default().state, None);
         assert_eq!(
             serde_json::to_string(&AgentDefaults {
-                queue_limit: Some(3)
+                queue_limit: Some(3),
+                ..Default::default()
             })
             .unwrap(),
-            r#"{"queue_limit":3}"#
+            r#"{"queue_limit":3,"limits":{"cpu_max_percent":null,"memory_min_free_gb":null,"disk_min_free_gb":null,"tokens_per_day":null,"tokens_per_week":null,"hold_on_plan_limit":false}}"#
         );
+        // A record stored before the limits existed reads as every limit off.
+        let old: AgentDefaults = serde_json::from_str(r#"{"queue_limit":3}"#).unwrap();
+        assert_eq!(old.queue_limit, Some(3));
+        assert_eq!(old.limits, Limits::default());
     }
 }
 

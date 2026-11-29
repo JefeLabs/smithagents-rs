@@ -13,6 +13,7 @@ mod atomic_file;
 pub mod feedback;
 pub mod intent_vm;
 pub mod layout_store;
+pub mod limits_vm;
 pub mod link;
 pub mod model;
 pub mod settings;

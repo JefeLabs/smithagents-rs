@@ -37,6 +37,7 @@ use smithagents_core::intent::{
     AgentDefaults, AnswerInput, CreateIntentRequest, Intent, IntentFilter, IntentState,
     IntentVersion, Patch, ReviewAction,
 };
+use smithagents_core::limits::LimitsStatus;
 use smithagents_core::plugin::{
     Catalog, ItemsPage, PluginState, PluginStatus, ToolInfo, ValuesPage,
 };
@@ -108,6 +109,7 @@ pub fn router(state: AppState) -> Router {
             "/v1/settings/agent-defaults",
             get(get_agent_defaults).put(put_agent_defaults),
         )
+        .route("/v1/limits", get(get_limits))
         .route(
             "/v1/settings/feedback",
             get(get_feedback_settings).put(put_feedback_settings),
@@ -1330,6 +1332,21 @@ async fn put_agent_defaults(
     detached(async move { svc.set_agent_defaults(defaults).await })
         .await
         .map(Json)
+}
+
+/// What the limits monitor knows now, built for this request from its last
+/// sample: `limits_updated` is not published for the machine's numbers
+/// moving, so this is where a client reads them. The daemon always connects
+/// a monitor; a router built without one (tests only) answers 503.
+async fn get_limits(State(s): State<AppState>) -> Result<Json<LimitsStatus>, ApiError> {
+    let monitor = s.service.limits().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "limits_unavailable",
+            "this daemon does not measure limits",
+        )
+    })?;
+    Ok(Json(monitor.status().await?))
 }
 
 async fn get_feedback_settings(

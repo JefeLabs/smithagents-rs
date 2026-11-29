@@ -2,6 +2,7 @@
 
 use serde_json::Value;
 
+use super::claude_parser::usage_of;
 use super::{HarnessError, StructuredResult};
 
 /// Parse the CLI's stdout: the last JSON object wins, noise lines before it
@@ -20,7 +21,7 @@ pub fn parse_cli_result(stdout: &str) -> Result<StructuredResult, HarnessError> 
     match obj.get("structured_output") {
         Some(v) if !v.is_null() => Ok(StructuredResult {
             value: v.clone(),
-            cost_usd: obj.get("total_cost_usd").and_then(Value::as_f64),
+            usage: usage_of(&obj),
         }),
         _ => Err(HarnessError::InvalidOutput(
             "claude result has no structured_output".into(),
@@ -44,6 +45,8 @@ fn last_json_object(stdout: &str) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
+    use smithagents_core::limits::TurnUsage;
+
     use super::*;
 
     #[test]
@@ -51,7 +54,28 @@ mod tests {
         let out = r#"{"type":"result","subtype":"success","is_error":false,"result":"{\"title\":\"probe\"}","structured_output":{"title":"probe","count":2},"total_cost_usd":0.007,"session_id":"s"}"#;
         let r = parse_cli_result(out).unwrap();
         assert_eq!(r.value, serde_json::json!({"title":"probe","count":2}));
-        assert_eq!(r.cost_usd, Some(0.007));
+        assert_eq!(
+            r.usage,
+            Some(TurnUsage {
+                cost_usd: Some(0.007),
+                ..Default::default()
+            })
+        );
+    }
+
+    #[test]
+    fn reads_the_runs_token_counts() {
+        let out = r#"{"is_error":false,"structured_output":{"a":1},"total_cost_usd":0.02,"usage":{"input_tokens":4,"output_tokens":90,"cache_creation_input_tokens":1500,"cache_read_input_tokens":12000}}"#;
+        assert_eq!(
+            parse_cli_result(out).unwrap().usage,
+            Some(TurnUsage {
+                input_tokens: 4,
+                output_tokens: 90,
+                cache_creation_tokens: 1_500,
+                cache_read_tokens: 12_000,
+                cost_usd: Some(0.02),
+            })
+        );
     }
 
     #[test]
@@ -74,7 +98,7 @@ mod tests {
         let out = "warming up\nnot json {\n{\"is_error\":false,\"structured_output\":{\"a\":1}}\n";
         let r = parse_cli_result(out).unwrap();
         assert_eq!(r.value, serde_json::json!({"a":1}));
-        assert_eq!(r.cost_usd, None);
+        assert_eq!(r.usage, None);
     }
 
     #[test]

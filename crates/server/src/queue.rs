@@ -4,17 +4,27 @@
 //! folder is not held (`IntentService::held_folders`); oldest `queued_at`
 //! first. An intent that waits for its folder takes no slot meanwhile.
 //!
+//! The limits ([`crate::limits`]) are a second reason an intent waits: it
+//! starts only when its accepted dependencies are resolved, its plain folder
+//! is not held, no hold is on every intent, its repository's disk is not
+//! under the floor, and a slot is free; an intent held by its folder or by
+//! its repository's disk takes no slot. The scheduler and Send decide alike,
+//! through `IntentService::startable`.
+//!
 //! One background task ([`Scheduler`]) makes those decisions in passes. A pass
 //! runs at startup, on [`SchedulerHandle::kick`] (or a [`Kicker`] clone), and
 //! after `AgentUpdated` bus events, since an agent leaving `Working`/`Quiet`
 //! frees a slot and the folder its turn held, and `AgentClosed` events, since
 //! closing an agent left attached to an intent lets that intent start, and
-//! closing the agent of a sent intent frees its folder. Triggers that arrive
-//! while a pass runs coalesce into one more pass after it, so none is lost
-//! and passes never overlap. Each pass also holds the intent service's start lock, which
-//! `IntentService::send` takes too, so the limit is checked and used
-//! atomically by both. A pass that panics is logged and the scheduler keeps
-//! running.
+//! closing the agent of a sent intent frees its folder. A pass tells the
+//! limits monitor how many intents a limit kept waiting (a pass that fails,
+//! that it failed); while any do, the monitor kicks the scheduler after each
+//! sample, so an intent starts within a sample of its hold's end with no
+//! other call. Triggers that arrive while a pass runs coalesce into one more
+//! pass after it, so none is lost and passes never overlap. Each pass also
+//! holds the intent service's start lock, which `IntentService::send` takes
+//! too, so the limit is checked and used atomically by both. A pass that
+//! panics is logged and the scheduler keeps running.
 //!
 //! The slot rule (spec: "Agents working at once"): `running` counts every
 //! agent with a turn in flight (`Working` or `Quiet`), whatever started it:
@@ -175,6 +185,9 @@ pub struct Scheduler {
     intents: IntentService,
     agents: AgentService,
     store: Store,
+    /// Whether the last pass failed, so a run of failed passes is logged
+    /// once.
+    failing: bool,
 }
 
 impl Scheduler {
@@ -202,6 +215,7 @@ impl Scheduler {
             intents,
             agents,
             store,
+            failing: false,
         };
         let task = tokio::spawn(scheduler.run(rx, events));
         SchedulerHandle {
@@ -211,7 +225,7 @@ impl Scheduler {
     }
 
     async fn run(
-        self,
+        mut self,
         mut rx: mpsc::UnboundedReceiver<Msg>,
         mut events: Option<broadcast::Receiver<Event>>,
     ) {
@@ -263,40 +277,85 @@ impl Scheduler {
     /// One pass; errors are logged, and the next trigger tries again. A panic
     /// (in a start, say) is caught and logged too, so it cannot end the
     /// scheduler task; the locks the pass held are released as it unwinds.
-    async fn pass(&self) {
+    /// A run of failed passes is logged once, at its first (the others at
+    /// `debug`), and once when a pass succeeds again: while a limit is on,
+    /// each sample runs the pass again. A pass that fails tells the limits
+    /// monitor so, since the count it would have reported is not known.
+    async fn pass(&mut self) {
         let _starts = self.intents.lock_starts().await;
-        match AssertUnwindSafe(self.start_ready()).catch_unwind().await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::warn!("queue pass failed: {e}"),
-            Err(panic) => tracing::error!("queue pass panicked: {}", panic_text(&*panic)),
+        let outcome = AssertUnwindSafe(self.start_ready()).catch_unwind().await;
+        let was_failing = self.failing;
+        self.failing = !matches!(outcome, Ok(Ok(())));
+        match outcome {
+            Ok(Ok(())) => {
+                if was_failing {
+                    tracing::info!("queue passes succeed again");
+                }
+                return;
+            }
+            Ok(Err(e)) if was_failing => tracing::debug!("queue pass failed: {e}"),
+            Ok(Err(e)) => tracing::warn!(
+                "queue pass failed: {e}; until a pass succeeds, failures are logged at debug"
+            ),
+            Err(panic) if was_failing => {
+                tracing::debug!("queue pass panicked: {}", panic_text(&*panic));
+            }
+            Err(panic) => tracing::error!(
+                "queue pass panicked: {}; until a pass succeeds, failures are logged at debug",
+                panic_text(&*panic)
+            ),
+        }
+        if let Some(limits) = self.agents.limits() {
+            limits.pass_failed().await;
         }
     }
 
+    /// Starts the ready intents one by one, and tells the limits monitor how
+    /// many a limit kept waiting (0 when nothing is queued).
     async fn start_ready(&self) -> Result<(), IntentError> {
         let mut queued = self.store.queued_intents().await?;
         if queued.is_empty() {
+            self.report_waiting(0);
             return Ok(());
         }
         let resolved = resolved_ids(&self.store).await?;
-        let limit = self.intents.agent_defaults().await?.queue_limit;
         loop {
-            // Counted afresh for each start: the agent just started holds its
-            // slot (and, in place, its folder) already, and any turn that
-            // ended meanwhile has freed one.
-            let running = running_count(&self.agents);
-            let held = self.intents.held_folders().await?;
-            let Some(id) = next_startable(&queued, &resolved, running, limit, &held)
-                .into_iter()
-                .next()
-            else {
+            // Decided afresh for each start: the agent just started holds its
+            // slot (and, in place, its folder) already, its start spaces the
+            // next while starts are spaced, and any turn that ended meanwhile
+            // has freed a slot.
+            let startable = self.intents.startable(&queued, &resolved).await?;
+            let Some(&id) = startable.now.first() else {
+                self.report_waiting(startable.waiting);
                 return Ok(());
             };
             queued.retain(|i| i.id != id);
-            if let Err(e) = self.intents.start(id).await {
-                // `start` kept it queued and recorded the error; the next
-                // candidate may still take the slot.
-                tracing::warn!(intent_id = %id, "could not start a queued intent: {e}");
+            // A failed start keeps the intent queued; the next candidate may
+            // still take the slot. A failure the start recorded as the
+            // intent's error it has logged itself: at warn, and at debug
+            // while the same error repeats.
+            match self.intents.try_start(id).await {
+                Ok(_) => {}
+                Err(failure) if failure.recorded => tracing::debug!(
+                    intent_id = %id,
+                    "could not start a queued intent: {}",
+                    failure.error
+                ),
+                Err(failure) => tracing::warn!(
+                    intent_id = %id,
+                    "could not start a queued intent: {}",
+                    failure.error
+                ),
             }
+        }
+    }
+
+    /// Tells the limits monitor, when one is connected, how many intents a
+    /// limit kept waiting: while any do, it wakes the scheduler after each
+    /// sample.
+    fn report_waiting(&self, intents: usize) {
+        if let Some(limits) = self.agents.limits() {
+            limits.set_waiting(intents);
         }
     }
 }

@@ -205,6 +205,10 @@ async fn create_review_send_through_the_link() {
         shell.next("feedback settings").await,
         Action::FeedbackSettingsLoaded(_)
     ));
+    assert!(matches!(
+        shell.next("limits status").await,
+        Action::LimitsLoaded(_)
+    ));
     assert_eq!(
         shell.next("connected").await,
         Action::ConnectionChanged(Connection::Connected)

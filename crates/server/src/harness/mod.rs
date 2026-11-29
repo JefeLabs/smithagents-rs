@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
+use smithagents_core::limits::{RateLimitReading, TurnUsage};
 
 /// Everything needed to run a single turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +47,12 @@ pub enum HarnessEvent {
     Failed {
         message: String,
     },
+    /// The tokens and cost the run reported, from its `result` line; it
+    /// comes just before that line's `TurnCompleted`, or alone when the line
+    /// has no session id and so completes no turn.
+    Usage(TurnUsage),
+    /// What the CLI said about one of the plan's windows.
+    RateLimit(RateLimitReading),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -81,7 +88,8 @@ pub struct StructuredRequest {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StructuredResult {
     pub value: serde_json::Value,
-    pub cost_usd: Option<f64>,
+    /// The tokens and cost the run reported, when it reported any.
+    pub usage: Option<TurnUsage>,
 }
 
 #[async_trait]

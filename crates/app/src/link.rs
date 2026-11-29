@@ -13,12 +13,13 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use futures::future::LocalBoxFuture;
-use futures::{FutureExt as _, StreamExt};
+use futures::{FutureExt as _, Stream, StreamExt};
 use smithagents_client::{
     ensure_daemon_with, Client, ClientError, EnsureError, FeedbackFile, SpawnOptions,
 };
 use smithagents_core::agent::{AddSourceControl, Agent, Repo};
 use smithagents_core::daemon::{read_lockfile, DaemonToken};
+use smithagents_core::event::Event;
 use smithagents_core::feedback::{
     FeedbackOutcome, FeedbackRequest, FeedbackSettings, FeedbackTargets, SubmissionId,
 };
@@ -26,13 +27,29 @@ use smithagents_core::ids::{AgentId, IntentId, ItemId, QuestionId, RepoId};
 use smithagents_core::intent::{
     AgentDefaults, AnswerInput, CreateIntentRequest, Intent, IntentFilter, Patch, ReviewAction,
 };
+use smithagents_core::limits::LimitsStatus;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, Notify};
+use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::model::{Action, Connection};
 
 /// Actions buffered between the link and the UI.
 const CHANNEL_CAPACITY: usize = 256;
+
+/// How long a read of the limits status while connected may take before it
+/// counts as failed. The events wait while it runs, and the daemon closes a
+/// subscriber that falls too far behind, so a read that hangs must not hold
+/// them long. The read at connect has the whole `snapshot_timeout`.
+const LIMITS_READ_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// How long after a connect the limits status is first read again: a daemon
+/// that has just started has no CPU figure in its first sample, and has one
+/// in the next, 5 seconds later.
+const LIMITS_FIRST_READ: Duration = Duration::from_secs(5);
+
+/// How often the limits status is read again after that, while connected.
+const LIMITS_READ_EVERY: Duration = Duration::from_secs(15);
 
 /// How to find or start the daemon.
 #[derive(Debug, Clone)]
@@ -50,10 +67,17 @@ pub struct LinkConfig {
     /// How long health, the lists and the subscription may take together
     /// before the daemon counts as unreachable.
     pub snapshot_timeout: Duration,
+    /// How long after connecting the limits status is first read again.
+    pub limits_first: Duration,
+    /// How often the limits status is read again after that while
+    /// connected: no event says that the machine's numbers moved, so this is
+    /// how old they may be.
+    pub limits_interval: Duration,
 }
 
 impl LinkConfig {
-    /// Defaults: backoff from 0.5 s to 10 s, no extra daemon arguments.
+    /// Defaults: backoff from 0.5 s to 10 s, the limits status read again
+    /// 5 s after connecting and then every 15 s, no extra daemon arguments.
     pub fn new(home: PathBuf, daemon_bin: PathBuf, version: String) -> Self {
         Self {
             home,
@@ -63,6 +87,8 @@ impl LinkConfig {
             backoff_min: Duration::from_millis(500),
             backoff_max: Duration::from_secs(10),
             snapshot_timeout: Duration::from_secs(10),
+            limits_first: LIMITS_FIRST_READ,
+            limits_interval: LIMITS_READ_EVERY,
         }
     }
 }
@@ -178,7 +204,10 @@ pub struct DaemonLink {
 impl DaemonLink {
     /// Starts the link thread. The receiver yields what the UI must apply:
     /// `Snapshot`, `IntentsLoaded`, `AgentDefaultsLoaded`, `FeedbackSettingsLoaded`,
-    /// `ConnectionChanged(Connected)`, then daemon events; after a loss
+    /// `LimitsLoaded` (`LimitsUnknown` when the limits status cannot be read),
+    /// `ConnectionChanged(Connected)`, then daemon events, with `LimitsLoaded`
+    /// again [`LinkConfig::limits_first`] after connecting and then every
+    /// [`LinkConfig::limits_interval`]; after a loss
     /// `ConnectionChanged(Reconnecting)` and the same loads again.
     pub fn start(config: LinkConfig) -> (DaemonLink, mpsc::Receiver<Action>) {
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
@@ -850,7 +879,8 @@ async fn connect_and_forward(
     // The seq is read before listing, so an event between the lists and the
     // subscription is replayed rather than missed; the model drops duplicates.
     // A 410 on subscribing (events too old, or a restarted daemon) is a
-    // failure like any other: the next round takes a fresh snapshot.
+    // failure like any other: the next round takes a fresh snapshot. The
+    // limits status alone is kept as it came: the connect does not need it.
     let fetch = async {
         let latest_seq = client.health().await?.latest_seq;
         let repos = client.list_repos().await?;
@@ -858,12 +888,13 @@ async fn connect_and_forward(
         let intents = client.list_intents(IntentFilter::default()).await?;
         let defaults = client.agent_defaults().await?;
         let feedback = client.feedback_settings().await?;
+        let limits = client.limits().await;
         let events = client.events(Some(latest_seq)).await?;
         Ok::<_, ClientError>((
-            latest_seq, repos, agents, intents, defaults, feedback, events,
+            latest_seq, repos, agents, intents, defaults, feedback, limits, events,
         ))
     };
-    let (latest_seq, repos, agents, intents, defaults, feedback, mut events) =
+    let (latest_seq, repos, agents, intents, defaults, feedback, limits, events) =
         match tokio::time::timeout(config.snapshot_timeout, fetch).await {
             Ok(fetched) => fetched.map_err(unreachable)?,
             Err(_) => return Err(unreachable("the daemon did not answer in time")),
@@ -881,9 +912,10 @@ async fn connect_and_forward(
     send(tx, Action::IntentsLoaded(intents)).await?;
     send(tx, Action::AgentDefaultsLoaded(defaults)).await?;
     send(tx, Action::FeedbackSettingsLoaded(feedback)).await?;
+    send_limits_at_connect(tx, limits).await?;
     // Commands work from here on; the UI sees `Connected` after this.
     *lock(&shared.connected) = Some((
-        client,
+        client.clone(),
         Endpoint {
             port: info.port,
             token: info.token,
@@ -893,10 +925,81 @@ async fn connect_and_forward(
     send(tx, Action::ConnectionChanged(Connection::Connected)).await?;
     *reached = true;
 
-    while let Some(event) = events.next().await {
-        send(tx, Action::Event(event)).await?;
+    let read_limits = || {
+        let client = client.clone();
+        async move { client.limits().await }
+    };
+    forward(
+        events,
+        config.limits_first,
+        config.limits_interval,
+        read_limits,
+        tx,
+    )
+    .await
+}
+
+/// Sends the limits status read at connect as `Action::LimitsLoaded`. The
+/// connect does not depend on it: a read that failed is logged and sends
+/// `Action::LimitsUnknown` instead, so the UI drops the status it kept from
+/// an earlier connection (a daemon that restarted since may have another),
+/// the link connects without a status, and the reads while connected keep
+/// trying. Fails only when the UI is gone.
+async fn send_limits_at_connect(
+    tx: &mpsc::Sender<Action>,
+    read: Result<LimitsStatus, ClientError>,
+) -> Result<(), Exit> {
+    match read {
+        Ok(status) => send(tx, Action::LimitsLoaded(status)).await,
+        Err(e) => {
+            tracing::warn!("cannot read the limits status at connect, connecting without it: {e}");
+            send(tx, Action::LimitsUnknown).await
+        }
     }
-    Ok(())
+}
+
+/// Forwards `events` to the UI until the stream ends, and reads the limits
+/// status with `read` `first` from now and then every `every` (each at
+/// least 1 ms), sending it as `Action::LimitsLoaded`: the daemon sends
+/// `limits_updated` only for a real change, never because the machine's
+/// numbers moved.
+///
+/// The events wait while a read runs, so an event published after the
+/// status the read answers always reaches the UI after it (the model keeps
+/// the last status it is given), and there is never more than one read at a
+/// time. A read that fails or takes longer than [`LIMITS_READ_TIMEOUT`] is
+/// logged and sends nothing: the last status stays, and the link stays
+/// connected. The reads end with the stream.
+async fn forward<R, Fut>(
+    mut events: impl Stream<Item = Event> + Unpin,
+    first: Duration,
+    every: Duration,
+    mut read: R,
+    tx: &mpsc::Sender<Action>,
+) -> Result<(), Exit>
+where
+    R: FnMut() -> Fut,
+    Fut: Future<Output = Result<LimitsStatus, ClientError>>,
+{
+    let shortest = Duration::from_millis(1);
+    let (first, every) = (first.max(shortest), every.max(shortest));
+    let mut ticks = tokio::time::interval_at(Instant::now() + first, every);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            event = events.next() => match event {
+                Some(event) => send(tx, Action::Event(event)).await?,
+                None => return Ok(()),
+            },
+            _ = ticks.tick() => match tokio::time::timeout(LIMITS_READ_TIMEOUT, read()).await {
+                Ok(Ok(status)) => send(tx, Action::LimitsLoaded(status)).await?,
+                Ok(Err(e)) => tracing::debug!("cannot read the limits status: {e}"),
+                Err(_) => tracing::debug!(
+                    "the limits status did not come in {LIMITS_READ_TIMEOUT:?}"
+                ),
+            },
+        }
+    }
 }
 
 async fn send(tx: &mpsc::Sender<Action>, action: Action) -> Result<(), Exit> {
@@ -924,5 +1027,206 @@ mod tests {
         assert_eq!(clamp_backoff(Duration::ZERO, ms(200)), (ms(1), ms(200)));
         assert_eq!(clamp_backoff(ms(500), ms(200)), (ms(200), ms(200)));
         assert_eq!(clamp_backoff(ms(5), Duration::ZERO), (ms(1), ms(1)));
+    }
+
+    /// A status whose CPU mean is `cpu`; nothing else is known.
+    fn status(cpu: f64) -> LimitsStatus {
+        use smithagents_core::limits::{MachineStatus, PeriodUsage, UsageStatus};
+        let at = "2026-11-28T15:00:00Z".parse().unwrap();
+        let period = PeriodUsage {
+            from: at,
+            to: at,
+            counted_tokens: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_creation_tokens: 0,
+            cache_read_tokens: 0,
+            cost_usd: None,
+            runs: 0,
+        };
+        LimitsStatus {
+            at,
+            machine: MachineStatus {
+                cpu_percent: Some(cpu),
+                memory: None,
+                disks: Vec::new(),
+            },
+            usage: UsageStatus {
+                day: period.clone(),
+                week: period,
+            },
+            plan: Vec::new(),
+            holds: Vec::new(),
+        }
+    }
+
+    fn event(seq: u64) -> Event {
+        Event {
+            seq,
+            at: "2026-11-28T15:00:00Z".parse().unwrap(),
+            kind: smithagents_core::event::EventKind::AgentClosed {
+                agent_id: AgentId::new(),
+            },
+        }
+    }
+
+    /// An action as the test compares it.
+    fn short(action: &Action) -> String {
+        match action {
+            Action::LimitsLoaded(status) => {
+                format!("status {}", status.machine.cpu_percent.unwrap_or(-1.0))
+            }
+            Action::LimitsUnknown => "no status".to_owned(),
+            Action::Event(event) => format!("event {}", event.seq),
+            other => panic!("forward sent {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_status_is_read_again_one_read_at_a_time_and_a_failure_changes_nothing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (events_tx, events) = futures::channel::mpsc::unbounded::<Event>();
+        let (tx, mut rx) = mpsc::channel(16);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let read = {
+            let calls = calls.clone();
+            let mut publisher = Some(events_tx.clone());
+            move || {
+                let n = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                let (calls, publisher) = (calls.clone(), publisher.take());
+                async move {
+                    match n {
+                        // An event comes in while the first read runs, which
+                        // takes three ticks: it reaches the UI after the
+                        // read's status, and no second read starts meanwhile.
+                        1 => {
+                            let publisher = publisher.expect("the first read");
+                            publisher.unbounded_send(event(1)).unwrap();
+                            tokio::time::sleep(Duration::from_millis(30)).await;
+                            assert_eq!(calls.load(Ordering::SeqCst), 1, "two reads at once");
+                            Ok(status(1.0))
+                        }
+                        2 => Err(ClientError::Api {
+                            status: 500,
+                            code: "internal".into(),
+                            message: "the store failed".into(),
+                        }),
+                        // Given up on after the read limit.
+                        3 => std::future::pending().await,
+                        n => Ok(status(n as f64)),
+                    }
+                }
+            }
+        };
+        // The first read waits longer than the ones after it, as the first
+        // after a connect waits for the daemon's second sample.
+        let first = Duration::from_millis(200);
+        let every = Duration::from_millis(10);
+        let start = Instant::now();
+        let mut publisher = Some(events_tx);
+        let ui = async {
+            // Until the event and the fourth read's status have both come.
+            // Their order is not fixed: once a read has run long, a tick and
+            // the event can be ready together, and either goes first.
+            let mut seen: Vec<String> = Vec::new();
+            while !(seen.iter().any(|s| s == "event 1") && seen.iter().any(|s| s == "status 4")) {
+                let action = short(&rx.recv().await.expect("the link goes on"));
+                if seen.is_empty() {
+                    assert!(
+                        start.elapsed() >= first,
+                        "the first read came after {:?}",
+                        start.elapsed()
+                    );
+                }
+                if action == "status 4" {
+                    // The fourth read waited for the third to be given up on.
+                    assert!(
+                        start.elapsed() >= LIMITS_READ_TIMEOUT,
+                        "{:?}",
+                        start.elapsed()
+                    );
+                }
+                seen.push(action);
+            }
+            // The link is still connected after the refused and the
+            // unanswered read: an event still passes, then the stream ends.
+            let publisher = publisher.take().unwrap();
+            publisher.unbounded_send(event(2)).unwrap();
+            drop(publisher);
+            loop {
+                let action = short(&rx.recv().await.expect("the link goes on"));
+                if action == "event 2" {
+                    break;
+                }
+            }
+            seen
+        };
+        // Bounded: should the forwarding end early, the UI would wait for
+        // ever.
+        let both = async { tokio::join!(forward(events, first, every, read, &tx), ui) };
+        let (forwarded, seen) = tokio::time::timeout(Duration::from_secs(10), both)
+            .await
+            .expect("the UI saw the actions it waits for");
+        // The event published during the first read came after its status.
+        assert_eq!(seen[0], "status 1", "{seen:?}");
+        // The refused read (2) and the one that never answered (3) sent
+        // nothing: the status of the first stays until the fourth.
+        let statuses: Vec<&str> = seen
+            .iter()
+            .map(String::as_str)
+            .filter(|s| s.starts_with("status"))
+            .collect();
+        assert_eq!(statuses[..2], ["status 1", "status 4"], "{seen:?}");
+        assert!(
+            matches!(forwarded, Ok(())),
+            "the forwarding, and its reads, end with the stream"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_read_that_fails_at_connect_clears_the_status_and_the_link_still_connects() {
+        // Each part has a channel of its own, so none reads what another
+        // sent.
+        let (tx, mut rx) = mpsc::channel(16);
+        let refused = Err(ClientError::Api {
+            status: 500,
+            code: "store_error".into(),
+            message: "the store failed".into(),
+        });
+        let connect = send_limits_at_connect(&tx, refused).await;
+        if let Err(Exit::Failed(failure)) = &connect {
+            panic!("the connect failed: {}", failure.message());
+        }
+        assert!(connect.is_ok(), "the connect goes on");
+        assert_eq!(short(&rx.try_recv().unwrap()), "no status");
+        assert!(rx.try_recv().is_err(), "nothing else is sent");
+
+        // The reads while connected keep trying: the first that succeeds
+        // sends the status. The next would come an hour later, so the
+        // forwarding ends with one read however long anything takes.
+        let (tx, mut rx) = mpsc::channel(16);
+        let (events_tx, events) = futures::channel::mpsc::unbounded::<Event>();
+        let read = || async { Ok(status(7.0)) };
+        let ui = async {
+            let first = short(&rx.recv().await.expect("the link goes on"));
+            drop(events_tx);
+            first
+        };
+        let (soon, hour) = (Duration::from_millis(10), Duration::from_secs(3600));
+        let both = async { tokio::join!(forward(events, soon, hour, read, &tx), ui) };
+        let (forwarded, first) = tokio::time::timeout(Duration::from_secs(10), both)
+            .await
+            .expect("a read while connected sent the status");
+        assert_eq!(first, "status 7");
+        assert!(matches!(forwarded, Ok(())));
+        assert!(rx.try_recv().is_err(), "one read");
+
+        // A read that succeeds at connect sends its status.
+        let (tx, mut rx) = mpsc::channel(16);
+        let connect = send_limits_at_connect(&tx, Ok(status(1.0))).await;
+        assert!(connect.is_ok());
+        assert_eq!(short(&rx.try_recv().unwrap()), "status 1");
+        assert!(rx.try_recv().is_err(), "nothing else is sent");
     }
 }
