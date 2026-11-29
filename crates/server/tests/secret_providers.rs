@@ -978,8 +978,9 @@ async fn a_provider_s_own_secret_cannot_point_at_a_provider() {
     }
 
     // Written by hand: itself, or another provider. Nothing waits on
-    // itself, and the vault never runs.
-    tokio::time::timeout(Duration::from_secs(5), async {
+    // itself, and the vault never runs. The bound catches a wait on itself
+    // only: it is no pace the checks must keep.
+    tokio::time::timeout(Duration::from_secs(60), async {
         for provider in [vault, "spare-vault"] {
             fx.write(&file(&format!(
                 "{{ provider = \"{provider}\", reference = \"x\" }}"
@@ -1003,7 +1004,7 @@ async fn a_provider_s_own_secret_cannot_point_at_a_provider() {
         }
     })
     .await
-    .expect("the whole test finishes within 5 s");
+    .expect("nothing waited on itself (the checks did not end within 60 s)");
     assert!(fx.vault.calls().is_empty());
     assert!(logged(vault, "config", "failed", OWN_SECRET));
     assert!(logged(
@@ -1117,18 +1118,23 @@ async fn the_provider_runs_once_per_reference_while_its_answer_is_remembered() {
     assert_eq!(fx.vault.calls().len(), vault_runs + 1);
 
     // A failure is remembered 30 s, and then asked again. The clock is
-    // paused only while no command runs.
+    // paused only while no command runs. The failure arrived between
+    // `asked` and `answered`, however long the machine took to get to the
+    // pause: the clock is moved to 29 s after `asked`, so less than 30 s
+    // after the failure, and then to 31 s after `answered`, so more.
     fx.vault.set("signed-out", "");
     fx.svc.forget(&id("jira-plug"));
+    let asked = tokio::time::Instant::now();
     assert_eq!(value(&fx, "jira-plug", "token").await, None);
+    let answered = tokio::time::Instant::now();
     tokio::time::pause();
     let runs = fx.vault.calls().len();
-    tokio::time::advance(Duration::from_secs(29)).await;
+    tokio::time::advance(Duration::from_secs(29).saturating_sub(asked.elapsed())).await;
     for _ in 0..3 {
         assert_eq!(value(&fx, "jira-plug", "token").await, None);
     }
     assert_eq!(fx.vault.calls().len(), runs, "remembered, not run");
-    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::advance(Duration::from_secs(31).saturating_sub(answered.elapsed())).await;
     tokio::time::resume();
     assert_eq!(value(&fx, "jira-plug", "token").await, None);
     assert_eq!(fx.vault.calls().len(), runs + 1, "run again past 30 s");
@@ -1307,12 +1313,16 @@ async fn one_check_after_signing_in_renews_every_plugin_that_waited_on_the_vault
     }
     assert_eq!(fx.vault.calls().len(), 2, "one run as each was enabled");
 
-    // A check while the vault is still signed out renews nothing.
+    // A check while the vault is still signed out renews nothing: a
+    // renewal would publish the plugin, even one held again at once.
+    let updates = || both.map(|id| fx.updates_of(id));
+    let before = updates();
     fx.svc.check(CheckScope::All).await.unwrap();
     fx.m.run_due().await;
     for id in both {
         assert_eq!(fx.state(id).await, held, "{id}: still signed out");
     }
+    assert_eq!(updates(), before, "nothing was renewed");
     assert_eq!(fx.vault.calls().len(), 3, "the check asked it once");
 
     // Signed in: the plugins are held until a check asks again (the vault's
