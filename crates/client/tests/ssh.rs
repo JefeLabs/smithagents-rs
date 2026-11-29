@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use smithagents_client::remote::{
     parse_address, quote, Destination, InvalidRemote, RemoteConfig, RemoteError, RemoteHome, Route,
-    Ssh,
+    Script, ShellWord, Ssh,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -78,6 +78,16 @@ fn pwned_files(dir: &Path) -> Vec<String> {
 const EACH_ARGUMENT: &str =
     "printf \"%s\" \"$#\"; for a in \"$@\"; do printf \"[%s]\" \"$a\"; done";
 
+/// A test's script, checked as the crate's own are.
+fn script(text: &'static str) -> Script {
+    Script::new(text).unwrap()
+}
+
+/// Arguments for a script, each checked.
+fn words(values: &[&str]) -> Vec<ShellWord> {
+    values.iter().map(|v| ShellWord::new(v).unwrap()).collect()
+}
+
 #[test]
 fn a_destination_or_home_that_could_escape_is_refused() {
     let long = "a".repeat(256);
@@ -92,6 +102,11 @@ fn a_destination_or_home_that_could_escape_is_refused() {
         "dev@host'x",
         "dev@host\"x",
         "dev@host\tx",
+        "dev@-oProxyCommand",
+        "a@b@-x",
+        "@build.example",
+        "dev@",
+        "@",
         "a\nb",
         "a\rb",
         "",
@@ -102,10 +117,21 @@ fn a_destination_or_home_that_could_escape_is_refused() {
     assert_eq!(Destination::parse(""), Err(InvalidRemote::Empty));
     assert_eq!(Destination::parse(&long), Err(InvalidRemote::TooLong));
     assert_eq!(Destination::parse("-p"), Err(InvalidRemote::Characters));
+    for d in ["dev@-x", "@build.example", "dev@"] {
+        assert_eq!(
+            Destination::parse(d),
+            Err(InvalidRemote::Characters),
+            "{d:?}"
+        );
+    }
     for d in [
         "dev@build.example",
         "build",
+        "build.example",
         "dev@[2001:db8::1]",
+        "[2001:db8::1]",
+        "a@b@build.example",
+        "dev@build-",
         "dev@host:22",
         "a%b",
         "dev_1@build-2.example",
@@ -116,7 +142,8 @@ fn a_destination_or_home_that_could_escape_is_refused() {
 
     let long_home = format!("/{}", "a".repeat(1024));
     for h in [
-        "relative", "~user/x", "~", "~/it's", "/a\nb", "/a\rb", "/a\0b", "", &long_home,
+        "relative", "~user/x", "~", "~/it's", "/a\nb", "/a\rb", "/a\0b", "~/a\\", "/a\\b", "",
+        &long_home,
     ] {
         assert!(RemoteHome::parse(h).is_err(), "{h:?}");
     }
@@ -126,6 +153,7 @@ fn a_destination_or_home_that_could_escape_is_refused() {
         Err(InvalidRemote::NotAbsolute)
     );
     assert_eq!(RemoteHome::parse("~/it's"), Err(InvalidRemote::Characters));
+    assert_eq!(RemoteHome::parse("~/a\\"), Err(InvalidRemote::Characters));
     assert_eq!(RemoteHome::parse(&long_home), Err(InvalidRemote::TooLong));
     assert!(RemoteHome::parse("~/.smithagents").is_ok() && RemoteHome::parse("/srv/sa").is_ok());
     assert!(RemoteHome::parse(&long_home[..1024]).is_ok());
@@ -140,6 +168,39 @@ fn a_destination_or_home_that_could_escape_is_refused() {
     assert_eq!(quote("a b $(x) `y` \"z\"").unwrap(), "'a b $(x) `y` \"z\"'");
     assert_eq!(quote("").unwrap(), "''");
     assert!(quote("it's").is_err() && quote("a\nb").is_err() && quote("a\rb").is_err());
+    assert!(quote("a\\").is_err() && quote("a\0b").is_err());
+}
+
+#[test]
+fn a_word_or_a_script_that_a_login_shell_could_misread_is_refused() {
+    for bad in ["it's", "a\\", "\\'", "a\nb", "a\rb", "a\0b"] {
+        assert_eq!(
+            ShellWord::new(bad),
+            Err(InvalidRemote::Characters),
+            "{bad:?}"
+        );
+        assert_eq!(Script::new(bad), Err(InvalidRemote::Characters), "{bad:?}");
+    }
+    // fish reads \\ and \' inside single quotes as escapes: with these three
+    // words it would run `touch pwned`. The first is refused.
+    let hostile = ["a\\", "; touch pwned; #", "x"];
+    assert_eq!(ShellWord::new(hostile[0]), Err(InvalidRemote::Characters));
+    for ok in [
+        "",
+        "a b",
+        "$HOME",
+        "*",
+        "x\ty",
+        "\"q\"",
+        "-oProxyCommand=x",
+        "; touch pwned; #",
+    ] {
+        assert_eq!(ShellWord::new(ok).unwrap().as_str(), ok);
+    }
+    assert_eq!(script(EACH_ARGUMENT).as_str(), EACH_ARGUMENT);
+    // Every home is a word as it is.
+    let home = RemoteHome::parse("~/sa $(touch pwned) `touch pwned2`").unwrap();
+    assert_eq!(ShellWord::from(&home).as_str(), home.as_str());
 }
 
 #[test]
@@ -201,10 +262,11 @@ fn every_call_has_the_same_options_and_the_destination_after_two_dashes() {
 async fn a_script_runs_on_the_fake_remote_with_its_arguments_as_given() {
     let s = setup();
     let remote = s.fake.remote_home();
-    let script = "printf \"%s|%s\" \"$HOME\" \"$1\"";
+    let printf = script("printf \"%s|%s\" \"$HOME\" \"$1\"");
     let out = within(
         "the call",
-        s.ssh.run(script, &["a b $(touch pwned)"], secs(20)),
+        s.ssh
+            .run(&printf, &words(&["a b $(touch pwned)"]), secs(20)),
     )
     .await
     .unwrap();
@@ -248,11 +310,11 @@ async fn strange_values_reach_the_remote_script_as_one_argument_each() {
         "x\ty",
         "a;b",
         "\"q\"",
-        "back\\slash",
         "-oProxyCommand=x",
         "",
     ];
-    let out = within("the call", s.ssh.run(EACH_ARGUMENT, &values, secs(20)))
+    let each = script(EACH_ARGUMENT);
+    let out = within("the call", s.ssh.run(&each, &words(&values), secs(20)))
         .await
         .unwrap();
     let expected: String = values.iter().map(|v| format!("[{v}]")).collect();
@@ -269,7 +331,7 @@ async fn the_fake_remote_sees_nothing_of_this_machine() {
     let out = within(
         "the call",
         s.ssh.run(
-            "env; printf \"login PATH=%s\\n\" \"$(\"$SHELL\" -lc \"echo \\$PATH\")\"; pwd",
+            &script("env; printf \"login %s\" \"$(\"$SHELL\" -lc env | grep ^PATH=)\"; echo; pwd"),
             &[],
             secs(20),
         ),
@@ -319,8 +381,11 @@ async fn a_command_that_fails_there_is_its_exit_status() {
     let s = setup();
     let out = within(
         "the call",
-        s.ssh
-            .run("echo first >&2; echo oops >&2; exit 3", &[], secs(20)),
+        s.ssh.run(
+            &script("echo first >&2; echo oops >&2; exit 3"),
+            &[],
+            secs(20),
+        ),
     )
     .await
     .unwrap();
@@ -333,14 +398,16 @@ async fn output_is_read_up_to_a_mebibyte() {
     let s = setup();
     let out = within(
         "the call",
-        s.ssh.run("head -c 1048576 /dev/zero", &[], secs(20)),
+        s.ssh
+            .run(&script("head -c 1048576 /dev/zero"), &[], secs(20)),
     )
     .await
     .unwrap();
     assert_eq!(out.stdout.len(), 1024 * 1024);
     let err = within(
         "the call",
-        s.ssh.run("head -c 1048577 /dev/zero", &[], secs(20)),
+        s.ssh
+            .run(&script("head -c 1048577 /dev/zero"), &[], secs(20)),
     )
     .await
     .unwrap_err();
@@ -353,7 +420,7 @@ async fn ssh_failures_say_what_ssh_said() {
     // The texts OpenSSH prints, quoted from its sources and documentation
     // (not from a run of ssh).
     s.fake.fail(255, "Host key verification failed.");
-    let err = within("the call", s.ssh.run("true", &[], secs(20)))
+    let err = within("the call", s.ssh.run(&script("true"), &[], secs(20)))
         .await
         .unwrap_err();
     assert_eq!(
@@ -366,7 +433,7 @@ async fn ssh_failures_say_what_ssh_said() {
 
     s.fake
         .fail(255, "dev@build.example: Permission denied (publickey).");
-    let err = within("the call", s.ssh.run("true", &[], secs(20)))
+    let err = within("the call", s.ssh.run(&script("true"), &[], secs(20)))
         .await
         .unwrap_err();
     assert!(err.permission_failure() && err.retried() && !err.host_key_failure());
@@ -375,7 +442,7 @@ async fn ssh_failures_say_what_ssh_said() {
         255,
         "ssh: connect to host build.example port 22: Connection refused",
     );
-    let err = within("the call", s.ssh.run("true", &[], secs(20)))
+    let err = within("the call", s.ssh.run(&script("true"), &[], secs(20)))
         .await
         .unwrap_err();
     assert_eq!(
@@ -390,7 +457,7 @@ async fn ssh_failures_say_what_ssh_said() {
         ssh_program: s.scratch.path().join("no-such-ssh"),
         ..s.config.clone()
     });
-    let err = within("the call", missing.run("true", &[], secs(20)))
+    let err = within("the call", missing.run(&script("true"), &[], secs(20)))
         .await
         .unwrap_err();
     assert_eq!(err, RemoteError::SshMissing);
@@ -422,7 +489,7 @@ async fn a_call_that_does_not_answer_is_given_up_and_killed() {
     // fake-ssh writes its pid first thing; the limit leaves it room to get
     // there on a stalled machine.
     let started = Instant::now();
-    let err = within("the call", s.ssh.run("true", &[], secs(2)))
+    let err = within("the call", s.ssh.run(&script("true"), &[], secs(2)))
         .await
         .unwrap_err();
     assert_eq!(err, RemoteError::SshTimedOut);
@@ -440,8 +507,8 @@ async fn a_call_given_up_leaves_nothing_behind() {
     let s = setup();
     // The remote command starts a process of its own and waits for it: only
     // killing the call's whole process group ends that one too.
-    let script = "sleep 60 & echo $! > child.pid; wait";
-    let err = within("the call", s.ssh.run(script, &[], secs(2)))
+    let waits = script("sleep 60 & echo $! > child.pid; wait");
+    let err = within("the call", s.ssh.run(&waits, &[], secs(2)))
         .await
         .unwrap_err();
     assert_eq!(err, RemoteError::SshTimedOut);

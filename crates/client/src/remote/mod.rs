@@ -8,7 +8,7 @@
 //!
 //! What runs on the other machine runs through the system's `ssh`
 //! ([`Ssh`]), with values checked before they get there ([`Destination`],
-//! [`RemoteHome`], [`parse_address`], [`quote`]).
+//! [`RemoteHome`], [`parse_address`], [`Script`], [`ShellWord`]).
 
 mod config;
 mod error;
@@ -22,4 +22,4 @@ pub use config::{
 pub use error::RemoteError;
 pub use pin::{connect_pinned, PinError};
 pub use relay::{Relay, RelayLimits, Upstream};
-pub use ssh::{quote, Forward, Route, Ssh, SshOutput};
+pub use ssh::{quote, Forward, Route, Script, ShellWord, Ssh, SshOutput};

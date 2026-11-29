@@ -7,8 +7,9 @@
 //! `ssh -G` has `-p` alone). The destination is a checked [`Destination`],
 //! which never starts with `-`, and is one argument after `--`. A remote
 //! command is `sh -c '<script>' smithagents <arguments>`: the script is a
-//! fixed text of this crate and each argument one single-quoted word, so the
-//! remote shell reads no value as anything but itself.
+//! fixed text of this crate checked once ([`Script`]) and each argument one
+//! checked word ([`ShellWord`]) in single quotes, so the owner's login shell
+//! and then `sh` read no value as anything but itself.
 //!
 //! Each call has a time limit; when it passes, the call's whole process
 //! group is killed. Standard output can carry the daemon's lockfile, token
@@ -31,7 +32,9 @@ use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
 use tokio::task::JoinHandle;
 
-use super::config::{parse_address, unquotable, Destination, InvalidRemote, RemoteConfig};
+use super::config::{
+    parse_address, unquotable, Destination, InvalidRemote, RemoteConfig, RemoteHome,
+};
 use super::error::RemoteError;
 
 /// The options of every call but `ssh -G`, before `-p`.
@@ -69,23 +72,79 @@ const DRAIN_AFTER_EXIT: Duration = Duration::from_secs(1);
 /// that tokio reaps it once it ends.
 const REAP_LIMIT: Duration = Duration::from_secs(2);
 
-/// One argument in single quotes for a POSIX sh; refuses a single quote, a
-/// line break and a NUL, which no quoting here can carry.
+/// One argument in single quotes for the owner's login shell, which reads
+/// the command line `ssh` sends before `sh` does. It refuses a single quote
+/// (it ends the quotes), a backslash (`fish` reads `\\` and `\'` inside
+/// single quotes as escapes), a line break (`csh` refuses one inside quotes)
+/// and a NUL (no argument can hold one). With none of these inside the
+/// quotes, POSIX shells, `csh` and `fish` all read the same one word.
 pub fn quote(arg: &str) -> Result<String, InvalidRemote> {
-    if arg.chars().any(unquotable) {
-        return Err(InvalidRemote::Characters);
+    ShellWord::new(arg).map(|word| in_quotes(&word.0))
+}
+
+fn in_quotes(text: &str) -> String {
+    format!("'{text}'")
+}
+
+/// One word for the remote shell: no single quote, backslash, line break or
+/// NUL, so [`quote`] carries it as it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellWord(String);
+
+impl ShellWord {
+    pub fn new(text: &str) -> Result<Self, InvalidRemote> {
+        if text.chars().any(unquotable) {
+            return Err(InvalidRemote::Characters);
+        }
+        Ok(Self(text.to_owned()))
     }
-    Ok(format!("'{arg}'"))
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A home is checked for the same characters when it is made.
+impl From<&RemoteHome> for ShellWord {
+    fn from(home: &RemoteHome) -> Self {
+        Self(home.as_str().to_owned())
+    }
+}
+
+/// A script of this crate for `sh -c`, checked once for what a [`ShellWord`]
+/// refuses: it is one line, with no single quote and no backslash. `new` is
+/// a `const fn`, so a script constant can be checked when it is compiled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Script(&'static str);
+
+impl Script {
+    pub const fn new(text: &'static str) -> Result<Self, InvalidRemote> {
+        let bytes = text.as_bytes();
+        let mut at = 0;
+        // Every character refused is ASCII: a byte that is one never sits
+        // inside another character's bytes.
+        while at < bytes.len() {
+            if unquotable(bytes[at] as char) {
+                return Err(InvalidRemote::Characters);
+            }
+            at += 1;
+        }
+        Ok(Self(text))
+    }
+
+    pub const fn as_str(&self) -> &'static str {
+        self.0
+    }
 }
 
 /// `sh -c '<script>' smithagents <args, each quoted>`.
-fn remote_command(script: &str, args: &[&str]) -> Result<String, InvalidRemote> {
-    let mut command = format!("sh -c {} smithagents", quote(script)?);
+fn remote_command(script: &Script, args: &[ShellWord]) -> String {
+    let mut command = format!("sh -c {} smithagents", in_quotes(script.0));
     for arg in args {
         command.push(' ');
-        command.push_str(&quote(arg)?);
+        command.push_str(&in_quotes(&arg.0));
     }
-    Ok(command)
+    command
 }
 
 /// Runs `ssh` to one destination.
@@ -182,20 +241,13 @@ impl Ssh {
     /// program that cannot be started: SshMissing; more than 1 MiB of
     /// output: BadAnswer. Any other exit is the command's, in the output.
     /// Standard output is never logged.
-    ///
-    /// # Panics
-    ///
-    /// If `script` or an argument has a single quote, a line break or a
-    /// NUL: the scripts are this crate's own, and every value passed is
-    /// one this crate checked (a [`super::RemoteHome`], an address).
     pub async fn run(
         &self,
-        script: &str,
-        args: &[&str],
+        script: &Script,
+        args: &[ShellWord],
         limit: Duration,
     ) -> Result<SshOutput, RemoteError> {
-        let command = remote_command(script, args)
-            .expect("a script or an argument of an SSH call cannot be quoted");
+        let command = remote_command(script, args);
         let ended = self.call(self.args(&command), limit).await?;
         match ended.status.code() {
             Some(255) | None => Err(RemoteError::SshFailed {
@@ -634,17 +686,25 @@ mod tests {
 
     #[test]
     fn a_remote_command_is_its_script_and_each_argument_in_quotes() {
+        let words: Vec<ShellWord> = ["a b", "$(x)", ""]
+            .iter()
+            .map(|w| ShellWord::new(w).unwrap())
+            .collect();
+        let echo = Script::new("echo \"$1\"").unwrap();
         assert_eq!(
-            remote_command("echo \"$1\"", &["a b", "$(x)", ""]).unwrap(),
+            remote_command(&echo, &words),
             "sh -c 'echo \"$1\"' smithagents 'a b' '$(x)' ''"
         );
-        assert_eq!(
-            remote_command("true", &[]).unwrap(),
-            "sh -c 'true' smithagents"
-        );
-        assert!(remote_command("echo 'x'", &[]).is_err());
-        assert!(remote_command("true", &["a'b"]).is_err());
+        let nothing = Script::new("true").unwrap();
+        assert_eq!(remote_command(&nothing, &[]), "sh -c 'true' smithagents");
+        assert!(Script::new("echo 'x'").is_err() && Script::new("printf \"%s\\n\" x").is_err());
         assert!(quote("a\0b").is_err());
+        // A script constant can be checked when it is compiled.
+        const CHECKED: Script = match Script::new("true") {
+            Ok(script) => script,
+            Err(_) => panic!("a script that cannot travel in single quotes"),
+        };
+        assert_eq!(CHECKED.as_str(), "true");
     }
 
     #[test]

@@ -2,9 +2,10 @@
 //! there, and its HTTPS listener.
 //!
 //! Each value that reaches `ssh` or the remote shell is checked when it is
-//! made, so it can never be read as an option of `ssh` (a destination never
-//! starts with `-`) or end the single quotes it travels in (a home has no
-//! single quote and no line break).
+//! made, so it can never be read as an option of `ssh` (a destination and
+//! its host part never start with `-`) or be read as anything but itself
+//! inside the single quotes it travels in (a home has no single quote, no
+//! backslash and no line break).
 
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -16,11 +17,12 @@ fn destination_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '@' | ':' | '%' | '[' | ']' | '-')
 }
 
-/// What `quote` cannot put inside single quotes: a single quote ends them,
-/// a line break would end the command line, and a NUL cannot be passed in
-/// an argument at all.
-pub(super) fn unquotable(c: char) -> bool {
-    matches!(c, '\'' | '\n' | '\r' | '\0')
+/// What cannot travel inside single quotes: a single quote ends them, a
+/// backslash is an escape there for a `fish` login shell, a line break ends
+/// the command line for `csh`, and a NUL cannot be passed in an argument at
+/// all. Without these, POSIX shells, `csh` and `fish` read the same word.
+pub(super) const fn unquotable(c: char) -> bool {
+    matches!(c, '\'' | '\\' | '\n' | '\r' | '\0')
 }
 
 /// Why a destination, a home or an address was refused.
@@ -38,14 +40,22 @@ pub enum InvalidRemote {
 
 /// What the owner types after `ssh`: `user@host`, or a Host of their SSH
 /// configuration. 1 to 255 of `A-Z a-z 0-9 . _ @ : % [ ] -`, not starting
-/// with `-`.
+/// with `-`. With an `@`, the user (before the last one) and the host (after
+/// it) are not empty, and the host does not start with `-` either: an older
+/// `ssh` puts it in the owner's `ProxyCommand` as `%h`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Destination(String);
 
 impl Destination {
     pub fn parse(text: &str) -> Result<Self, InvalidRemote> {
-        check_host(text, destination_char, 255).map(|()| Self(text.to_owned()))
+        check_host(text, destination_char, 255)?;
+        if let Some((user, host)) = text.rsplit_once('@') {
+            if user.is_empty() || host.is_empty() || host.starts_with('-') {
+                return Err(InvalidRemote::Characters);
+            }
+        }
+        Ok(Self(text.to_owned()))
     }
 
     pub fn as_str(&self) -> &str {
@@ -68,8 +78,8 @@ impl From<Destination> for String {
 }
 
 /// The daemon's home on the remote: absolute or starting with `~/` (which
-/// the remote expands), at most 1024 characters, no single quote, no line
-/// break (nor a NUL).
+/// the remote expands), at most 1024 characters, no single quote, no
+/// backslash, no line break (nor a NUL).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct RemoteHome(String);
