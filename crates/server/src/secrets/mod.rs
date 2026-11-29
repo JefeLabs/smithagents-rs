@@ -537,7 +537,11 @@ impl Inner {
         let (source, outcome) = match plan {
             Plan::Unusable { source, unusable } => (
                 source,
-                Outcome::logged_as(SecretState::Failed, unusable.sentence, unusable.logged),
+                Outcome::logged_as(
+                    SecretState::Failed,
+                    unusable.sentence(),
+                    unusable.logged().to_owned(),
+                ),
             ),
             Plan::Nothing => (
                 None,
@@ -700,7 +704,7 @@ impl Inner {
             let read = file.current();
             // The file's sentence while it cannot be used.
             let unusable = match read {
-                FileRead::Unusable(unusable) => Some(unusable.sentence.clone()),
+                FileRead::Unusable(unusable) => Some(unusable.sentence().to_owned()),
                 FileRead::Missing | FileRead::Read(_) => None,
             };
             let sources: Vec<Vec<Option<Source>>> = self

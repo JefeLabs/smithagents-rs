@@ -878,10 +878,10 @@ runs `fake-vault get team/jira-token`.
 
   A reference that begins with `-` is refused (when the file is read, by
   the route, and again before it is given to the command), so it is never
-  read as an option; nothing else is added to the arguments. That is the only prefix refused: if your command reads other
-  argument prefixes (`@file` response files, `+opt`), check it against
-  them, and write `--` before `{reference}` when it reads options after its
-  other arguments.
+  read as an option; nothing else is added to the arguments. That is the
+  only prefix refused: if your command reads other argument prefixes
+  (`@file` response files, `+opt`), check it against them, and write `--`
+  before `{reference}` when it reads options after its other arguments.
 - **Only a built-in plugin is a provider**, because only a built-in plugin's
   commands run. An installed plugin that declares the role stays
   `needs_setup`, as any installed plugin with commands does; it is never

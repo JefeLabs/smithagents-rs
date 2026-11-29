@@ -137,7 +137,9 @@ fn answer_lost(label: &str) -> String {
 }
 
 /// What a secret's value comes from. `Debug` names and counts only, as
-/// [`Pointer`]'s: a command's arguments are counted, never printed.
+/// [`Pointer`]'s: a command's arguments are counted, never printed. Never
+/// log one, nor its `Debug`: a file's source names a variable, a program or a
+/// provider as the owner wrote it in `secrets.toml`.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Source {
     /// The plugin's entry in `secrets.toml`.
@@ -661,20 +663,24 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("secrets.toml");
         fs::write(&path, "[ghp_fake5ecret0]\ntoken = { env = \"X\" }\n").unwrap();
+        // 0600 whatever the umask: under 002 the file is one group can
+        // write, which cannot be used for that reason first.
+        #[cfg(unix)]
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let mut file = SecretsFile::new(path);
         file.refresh();
         let FileRead::Unusable(unusable) = file.current().clone() else {
             panic!("a table that is not a plugin id: {:?}", file.status());
         };
         assert_eq!(
-            unusable.sentence,
+            unusable.sentence(),
             "secrets.toml cannot be used: [ghp_fake5ecret0] is not a plugin id"
         );
         let Outcome::Missing {
             state,
             sentence,
             log,
-        } = Outcome::logged_as(Failed, unusable.sentence, unusable.logged)
+        } = Outcome::logged_as(Failed, unusable.sentence(), unusable.logged().to_owned())
         else {
             panic!("the file's outcome gives no value");
         };

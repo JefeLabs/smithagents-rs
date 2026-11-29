@@ -56,7 +56,8 @@ pub(crate) const MAX_AGENT_VARIABLES: usize = 64;
 /// The file's pointers by `(table, key)`.
 pub(crate) type Entries = BTreeMap<(String, String), Pointer>;
 
-/// What the last read found.
+/// What the last read found. Never log one, nor its `Debug`: it holds the
+/// file's tables, keys and pointers, or the sentence that names them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum FileRead {
     /// There is no file: no entries.
@@ -67,16 +68,28 @@ pub(crate) enum FileRead {
 }
 
 /// Why the file cannot be used, in its two texts, both made from one
-/// [`Reason`].
+/// [`Reason`] (`From<Reason>` is the only way to make one, so the two always
+/// belong together). Never log one, nor its `Debug`, which prints the
+/// sentence: log [`Unusable::logged`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Unusable {
+    sentence: String,
+    logged: String,
+}
+
+impl Unusable {
     /// `secrets.toml cannot be used: REASON`, for the overview and the
     /// API's answers, which reach the holder of the daemon's token only. It
     /// can name a table or a key as the owner wrote it.
-    pub(crate) sentence: String,
+    pub(crate) fn sentence(&self) -> &str {
+        &self.sentence
+    }
+
     /// `secrets.toml cannot be used: CLASS`, for the daemon's log: it names
     /// no table and no key, and holds nothing of the file but a line number.
-    pub(crate) logged: String,
+    pub(crate) fn logged(&self) -> &str {
+        &self.logged
+    }
 }
 
 impl From<Reason> for Unusable {
@@ -176,7 +189,8 @@ impl fmt::Debug for Reason {
     }
 }
 
-/// `secrets.toml` as it was last read.
+/// `secrets.toml` as it was last read. Never log one, nor its `Debug`: it
+/// holds what [`FileRead`] holds.
 #[derive(Debug)]
 pub(crate) struct SecretsFile {
     path: PathBuf,
@@ -237,7 +251,9 @@ impl SecretsFile {
         let (state, message) = match &self.current {
             FileRead::Missing => (FileState::Missing, None),
             FileRead::Read(_) => (FileState::Ok, None),
-            FileRead::Unusable(unusable) => (FileState::Unusable, Some(unusable.sentence.clone())),
+            FileRead::Unusable(unusable) => {
+                (FileState::Unusable, Some(unusable.sentence().to_owned()))
+            }
         };
         FileStatus { state, message }
     }
@@ -1750,15 +1766,23 @@ mod tests {
             assert_eq!(format!("{found:?}"), format!("Reason({class:?})"));
             let unusable = Unusable::from(found);
             let sentence = format!("secrets.toml cannot be used: {reason}");
-            assert_eq!(unusable.sentence, sentence, "{text:?}");
+            assert_eq!(unusable.sentence(), sentence, "{text:?}");
             assert_eq!(
-                unusable.logged,
+                unusable.logged(),
                 format!("secrets.toml cannot be used: {class}"),
                 "{text:?}"
             );
-            assert!(!unusable.logged.contains("5ecret"), "{}", unusable.logged);
+            assert!(
+                !unusable.logged().contains("5ecret"),
+                "{}",
+                unusable.logged()
+            );
             if let Some(name) = names {
-                assert!(unusable.sentence.contains(name), "{}", unusable.sentence);
+                assert!(
+                    unusable.sentence().contains(name),
+                    "{}",
+                    unusable.sentence()
+                );
             }
             // The overview's file and the route's refusal keep the sentence.
             write_private(&path, text);
@@ -1778,37 +1802,29 @@ mod tests {
         }
 
         // The parser that names no place, and the two the file system gives.
-        let unknown = Unusable::from(Reason::NotToml(None));
+        let texts = |read: &FileRead| match read {
+            FileRead::Unusable(unusable) => {
+                (unusable.sentence().to_owned(), unusable.logged().to_owned())
+            }
+            other => panic!("usable: {other:?}"),
+        };
+        let not_toml = "secrets.toml cannot be used: it is not valid TOML".to_string();
         assert_eq!(
-            (unknown.sentence.as_str(), unknown.logged.as_str()),
-            (
-                "secrets.toml cannot be used: it is not valid TOML",
-                "secrets.toml cannot be used: it is not valid TOML"
-            )
+            texts(&FileRead::Unusable(Reason::NotToml(None).into())),
+            (not_toml.clone(), not_toml)
         );
         write_private(&path, format!("[{table}]\n{key} = {{ env = \"X\" }}\n"));
         chmod(&path, 0o666);
         let mut file = SecretsFile::new(path.clone());
         file.refresh();
-        assert_eq!(
-            file.current(),
-            &FileRead::Unusable(Unusable {
-                sentence: GROUP_OR_OTHERS.into(),
-                logged: GROUP_OR_OTHERS.into(),
-            })
-        );
+        let others = GROUP_OR_OTHERS.to_string();
+        assert_eq!(texts(file.current()), (others.clone(), others));
         fs::remove_file(&path).unwrap();
         fs::create_dir(&path).unwrap();
         let mut file = SecretsFile::new(path.clone());
         file.refresh();
-        let cannot = "secrets.toml cannot be used: it cannot be read";
-        assert_eq!(
-            file.current(),
-            &FileRead::Unusable(Unusable {
-                sentence: cannot.into(),
-                logged: cannot.into(),
-            })
-        );
+        let cannot = "secrets.toml cannot be used: it cannot be read".to_string();
+        assert_eq!(texts(file.current()), (cannot.clone(), cannot));
     }
 
     #[cfg(unix)]
