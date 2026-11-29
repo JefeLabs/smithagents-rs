@@ -35,7 +35,9 @@ use crate::app_state::{AppState, AppStateStore};
 use crate::appearance::AppearanceRuntime;
 use crate::layout_store::{LeftPaneLayout, MAX_LEFT_PANE_WIDTH, MIN_LEFT_PANE_WIDTH};
 use crate::limits_vm::{limits_zone, LimitsZoneVm, LocalZone};
-use crate::link::{AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkFailure};
+use crate::link::{
+    AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkFailure, ToolCommands,
+};
 use crate::model::{Action, Connection, Effect, ShellModel};
 use crate::tabs::{PlaceholderHost, TabError, TabManager, DEFAULT_PAGE_ORIGIN};
 use crate::theme_adapter::apply_framework_theme;
@@ -147,6 +149,8 @@ pub struct ShellState {
     intent_commands: Option<Rc<dyn IntentCommands>>,
     /// Replaces the link for feedback commands (headless tests).
     feedback_commands: Option<Rc<dyn FeedbackCommands>>,
+    /// Replaces the link for tool commands (headless tests).
+    tool_commands: Option<Rc<dyn ToolCommands>>,
     /// Replaces the local clock (headless tests).
     clock: Option<Clock>,
     command_timeout: Duration,
@@ -224,6 +228,7 @@ impl ShellState {
             commands,
             intent_commands: None,
             feedback_commands: None,
+            tool_commands: None,
             clock: None,
             command_timeout: DEFAULT_COMMAND_TIMEOUT,
             app_state_store,
@@ -352,6 +357,20 @@ impl ShellState {
     /// Replaces the link for intent commands.
     pub(crate) fn set_intent_commands(&mut self, commands: Rc<dyn IntentCommands>) {
         self.intent_commands = Some(commands);
+    }
+
+    /// Where a tool's commands go: the injected commands if any, else the
+    /// link; `None` when the shell runs offline.
+    pub fn tool_commands(&self) -> Option<&dyn ToolCommands> {
+        match &self.tool_commands {
+            Some(commands) => Some(commands.as_ref()),
+            None => self.link.as_ref().map(|link| link as &dyn ToolCommands),
+        }
+    }
+
+    /// Replaces the link for tool commands.
+    pub(crate) fn set_tool_commands(&mut self, commands: Rc<dyn ToolCommands>) {
+        self.tool_commands = Some(commands);
     }
 
     /// The current time as the views show it: the injected clock's, else the

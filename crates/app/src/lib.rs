@@ -21,6 +21,7 @@ pub mod layout_store;
 pub mod limits_vm;
 pub mod link;
 pub mod model;
+pub mod plugins_model;
 pub mod settings;
 pub mod shell;
 pub mod shell_state;

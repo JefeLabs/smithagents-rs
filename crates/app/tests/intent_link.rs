@@ -209,6 +209,10 @@ async fn create_review_send_through_the_link() {
         shell.next("limits status").await,
         Action::LimitsLoaded(_)
     ));
+    assert!(matches!(
+        shell.next("plugins").await,
+        Action::PluginsLoaded { .. }
+    ));
     assert_eq!(
         shell.next("connected").await,
         Action::ConnectionChanged(Connection::Connected)

@@ -19,6 +19,7 @@ use smithagents_core::intent::{
     AgentDefaults, CreateIntentRequest, Intent, IntentKind, IntentState, SeedInput,
 };
 use smithagents_core::limits::{Limits, LimitsStatus};
+use smithagents_core::plugin::{PluginStatus, ToolInfo};
 use tokio::sync::mpsc::Receiver;
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -76,11 +77,20 @@ fn client_for(home: &TestHome) -> Client {
     Client::new(&read_lockfile(home.path()).unwrap().expect("lockfile"))
 }
 
+/// What the link loads at connect, as [`loads_then_connected`] returns it.
+type Loads = (
+    Vec<Intent>,
+    AgentDefaults,
+    FeedbackSettings,
+    LimitsStatus,
+    Vec<PluginStatus>,
+    Vec<ToolInfo>,
+);
+
 /// What follows a snapshot: the intent list, the agent defaults, the feedback
-/// settings, the limits status, then `Connected`. Returns the four loads.
-async fn loads_then_connected(
-    rx: &mut Receiver<Action>,
-) -> (Vec<Intent>, AgentDefaults, FeedbackSettings, LimitsStatus) {
+/// settings, the limits status, the plugins and their tools, then
+/// `Connected`. Returns the six loads.
+async fn loads_then_connected(rx: &mut Receiver<Action>) -> Loads {
     let intents = match next(rx, "intents").await {
         Action::IntentsLoaded(intents) => intents,
         other => panic!("expected the intents, got {other:?}"),
@@ -97,11 +107,15 @@ async fn loads_then_connected(
         Action::LimitsLoaded(status) => status,
         other => panic!("expected the limits status, got {other:?}"),
     };
+    let (plugins, tools) = match next(rx, "plugins").await {
+        Action::PluginsLoaded { plugins, tools } => (plugins, tools),
+        other => panic!("expected the plugins and their tools, got {other:?}"),
+    };
     assert_eq!(
         next(rx, "connected").await,
         Action::ConnectionChanged(Connection::Connected)
     );
-    (intents, defaults, feedback, limits)
+    (intents, defaults, feedback, limits, plugins, tools)
 }
 
 async fn connected(home: &TestHome) -> (DaemonLink, Receiver<Action>) {
@@ -124,7 +138,7 @@ async fn snapshot_then_connected() {
         }
         other => panic!("expected a snapshot, got {other:?}"),
     }
-    let (intents, defaults, feedback, limits) = loads_then_connected(&mut rx).await;
+    let (intents, defaults, feedback, limits, plugins, tools) = loads_then_connected(&mut rx).await;
     assert!(intents.is_empty());
     assert_eq!(defaults, AgentDefaults::default());
     assert_eq!(feedback, FeedbackSettings::default());
@@ -132,6 +146,20 @@ async fn snapshot_then_connected() {
     // nothing holds, and nothing has run yet.
     assert!(limits.holds.is_empty() && limits.plan.is_empty());
     assert_eq!(limits.usage.day.runs, 0);
+    // The built-in Feedback plugin is always there; every tool is a listed
+    // plugin's.
+    let ids: Vec<&str> = plugins.iter().map(|p| p.id.as_str()).collect();
+    assert!(
+        plugins.iter().any(|p| p.id == "feedback" && p.builtin),
+        "{ids:?}"
+    );
+    for tool in &tools {
+        assert!(
+            plugins.iter().any(|p| p.id == tool.plugin_id),
+            "{} is no listed plugin's",
+            tool.id
+        );
+    }
     let info = link.connection_info().expect("connection info");
     let lock = read_lockfile(home.path()).unwrap().unwrap();
     assert_eq!(info, (lock.port, lock.token));
@@ -242,7 +270,7 @@ async fn intents_and_defaults_arrive_before_connected() {
         next(&mut rx, "snapshot").await,
         Action::Snapshot { .. }
     ));
-    let (intents, loaded, feedback, _) = loads_then_connected(&mut rx).await;
+    let (intents, loaded, feedback, ..) = loads_then_connected(&mut rx).await;
     let ids: Vec<IntentId> = intents.iter().map(|i| i.id).collect();
     assert_eq!(ids, [created.id]);
     assert_eq!(loaded, defaults);

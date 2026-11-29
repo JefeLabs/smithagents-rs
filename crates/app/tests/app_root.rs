@@ -27,6 +27,7 @@ use common::feedback::{act, capture_now, FeedbackSetup};
 use common::feedback_submit::{outcome_with_issue, targets, FakeFeedback};
 use common::intents::{intent, model_with, FakeIntents};
 use common::root::{engine_on, offline_shells, open_root, recording_engine, NoWindowHost};
+use common::tools::{github_status, github_tools};
 use common::ui::{
     agent, allow_link_threads, dark_native, open_shell_options, painted_at, theme_state,
     token_background, FakeAppearance,
@@ -834,6 +835,36 @@ fn a_switch_drops_the_limits_status_of_the_workspace_it_leaves(cx: &mut TestAppC
         "Studio's daemon has said nothing yet"
     );
     assert!(shell_state(cx, &root).read_with(cx, |state, _| state.limits_zone().is_none()));
+}
+
+#[gpui_kit::test]
+fn a_switch_drops_the_plugins_of_the_workspace_it_leaves(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened { window, root, .. } = open_two(cx, dir.path());
+    // Local's daemon has listed its GitHub plugin and its tools.
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(
+            Action::PluginsLoaded {
+                plugins: vec![github_status()],
+                tools: github_tools(),
+            },
+            cx,
+        )
+    });
+    assert!(
+        shell_state(cx, &root).read_with(cx, |state, _| state.model().plugins().known()),
+        "local's plugins are held"
+    );
+
+    open_workspace(cx, window, &root, &studio());
+
+    assert_eq!(open_id(cx, &root), studio());
+    shell_state(cx, &root).read_with(cx, |state, _| {
+        let plugins = state.model().plugins();
+        assert!(!plugins.known(), "Studio's daemon has listed nothing yet");
+        assert!(plugins.tools().is_empty());
+        assert!(plugins.plugin("github").is_none());
+    });
 }
 
 /// A repository with git at `path`.

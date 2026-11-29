@@ -67,7 +67,9 @@ use crate::layout_store::{
     with_left_pane, with_right_preferred, LayoutStore, LeftPaneLayout, SavedWindow,
     DEFAULT_RIGHT_DOCK_SIZE, LAYOUT_VERSION, MIN_DOCK_SIZE,
 };
-use crate::link::{AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkConfig};
+use crate::link::{
+    AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkConfig, ToolCommands,
+};
 use crate::model::{Action, ShellModel};
 use crate::settings::AppSettingsStore;
 use crate::shell_state::{Clock, ConnectionInfoSource, LinkFailureSource, ShellEvent, ShellState};
@@ -285,6 +287,9 @@ pub struct ShellOptions {
     /// pane's Submit, Settings → Source repositories); `None` sends them
     /// through the link.
     pub feedback_commands: Option<Rc<dyn FeedbackCommands>>,
+    /// Replaces the daemon link for the tools' commands (a page of records,
+    /// a filter's values, an icon file); `None` sends them through the link.
+    pub tool_commands: Option<Rc<dyn ToolCommands>>,
     /// The clock the views read ([`ShellState::now`]); `None` is the local
     /// clock. Headless tests inject a fixed one.
     pub clock: Option<Clock>,
@@ -371,6 +376,7 @@ impl Shell {
             link_failure,
             intent_commands,
             feedback_commands,
+            tool_commands,
             clock,
             feedback,
             workspace_name,
@@ -433,6 +439,9 @@ impl Shell {
             }
             if let Some(commands) = feedback_commands {
                 state.set_feedback_commands(commands);
+            }
+            if let Some(commands) = tool_commands {
+                state.set_tool_commands(commands);
             }
             if let Some(clock) = clock {
                 state.set_clock(clock);
