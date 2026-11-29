@@ -36,16 +36,20 @@ use gpui_kit::component::dock::DockPlacement;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AppContext as _, ElementId, Entity, Focusable as _, Role, TestAppContext, WindowHandle,
+    AppContext as _, ElementId, Entity, Focusable as _, InputEvent as _, Modifiers, MouseButton,
+    MouseDownEvent, MouseUpEvent, Role, TestAppContext, WindowHandle,
 };
 use serde_json::{json, Value};
 use smithagents_app::layout_store::{saved_dock, LayoutStore};
+use smithagents_app::link::LinkError;
 use smithagents_app::model::{Action, Connection};
-use smithagents_app::record_actions_vm::{host_action_id, HostAction, CREATE_INTENT_LABEL};
+use smithagents_app::record_actions_vm::{
+    host_action_id, HostAction, CREATE_INTENT_LABEL, CREATE_INTENT_SILENT_TEXT, INTENT_CREATED_TEXT,
+};
 use smithagents_app::shell::{Shell, ShellOptions, RECORD_PANEL};
 use smithagents_app::shell_state::{Clock, RightView, SelectedRecord, ShellState};
 use smithagents_app::tools_vm::tool_button_id;
-use smithagents_app::view_models::DAEMON_SILENT_TEXT;
+use smithagents_app::view_models::NOT_CONNECTED_TEXT;
 use smithagents_app::views::intents::DETAIL_TITLE_ID;
 use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::record_pane::{
@@ -906,9 +910,12 @@ fn settle(cx: &mut TestAppContext, window: WindowHandle<Root>) {
     frame(cx, window);
 }
 
+/// Dismisses the notifications, and lets them finish leaving.
 fn clear_notices(cx: &mut TestAppContext, window: WindowHandle<Root>) {
     with_window(cx, window, |window, cx| window.clear_notifications(cx));
+    cx.executor().advance_clock(Duration::from_secs(1));
     frame(cx, window);
+    assert_eq!(notice(cx, window), None);
 }
 
 /// Holds `key` down: a press, three repeats, then the release.
@@ -1243,18 +1250,24 @@ fn the_question_sends_the_record_it_named(cx: &mut TestAppContext) {
     );
     click(cx, window, CREATE_INTENT_CONFIRM_ID);
     assert_eq!(tools.record_intents(), [request_for(7, &alpha)]);
-    // #8's detail is on screen now: #7's intent does not open over it.
+    // #8's detail is on screen now: #7's intent does not open over it, and
+    // the pane says where it is.
     let made = intent_from(7, &alpha);
     tools.answer_intent(Ok(made.clone()));
     dispatch(cx, &opened, Action::IntentUpserted(made.clone()));
     assert_eq!(right_view(cx, &opened), RightView::Record);
     assert_eq!(title(cx, &opened).as_deref(), Some("Slow start"));
     assert!(!intent_shown(cx, window, &made));
+    assert_eq!(notice(cx, window).as_deref(), Some(INTENT_CREATED_TEXT));
     assert_eq!(disabled(cx, window, create_button()), Some(false));
 
     // A sync replaces the record while the question is open: the question
     // keeps what it asked, the same record is sent (the daemon reads its own
     // stored copy), and, its detail still on screen, the intent opens.
+    // (The notices are cleared first: time passing while a question is open
+    // lets the kit animate its closing, which then outlives the test's
+    // frames.)
+    clear_notices(cx, window);
     click(cx, window, "table-cell-0:1");
     click(cx, window, create_button());
     let mut newer = issue(7, "Crash on save, again");
@@ -1280,6 +1293,7 @@ fn the_question_sends_the_record_it_named(cx: &mut TestAppContext) {
         RightView::Entry(RailEntry::Intents)
     );
     assert!(intent_shown(cx, window, &again));
+    assert_eq!(notice(cx, window), None, "an intent it opens needs no word");
 
     // A sync leaves the record out of its table while the question is open:
     // the detail keeps its last copy (as it always does), Create intent
@@ -1309,7 +1323,8 @@ fn the_question_sends_the_record_it_named(cx: &mut TestAppContext) {
 
     // The record's tool leaves the rail while the question is open: the
     // detail goes, the question stays, Create intent sends the record it
-    // named, and the answer opens nothing.
+    // named, and the answer opens nothing but is said.
+    clear_notices(cx, window);
     click(cx, window, "table-cell-0:1");
     assert_eq!(title(cx, &opened).as_deref(), Some("Slow start"));
     click(cx, window, create_button());
@@ -1329,6 +1344,7 @@ fn the_question_sends_the_record_it_named(cx: &mut TestAppContext) {
     dispatch(cx, &opened, Action::IntentUpserted(eight.clone()));
     assert_eq!(right_view(cx, &opened), before);
     assert!(!intent_shown(cx, window, &eight));
+    assert_eq!(notice(cx, window).as_deref(), Some(INTENT_CREATED_TEXT));
     assert_eq!(tools.record_intents().len(), 4);
 }
 
@@ -1391,7 +1407,7 @@ fn an_answer_opens_nothing_the_owner_left(cx: &mut TestAppContext) {
     let made = intent_from(7, &alpha);
 
     // Settings shown in the right dock while it waits: the answer opens
-    // nothing.
+    // nothing, and the pane says where the intent is.
     create_intent(cx, window);
     click(cx, window, RailEntry::Settings.element_id());
     assert_eq!(
@@ -1406,13 +1422,15 @@ fn an_answer_opens_nothing_the_owner_left(cx: &mut TestAppContext) {
     );
     assert!(drawn(cx, window, SETTINGS_TITLE_ID));
     assert!(!intent_shown(cx, window, &made));
+    assert_eq!(notice(cx, window).as_deref(), Some(INTENT_CREATED_TEXT));
     // #7 shown again: nothing spins.
     click(cx, window, "table-cell-0:1");
     assert_eq!(right_view(cx, &opened), RightView::Record);
     assert_eq!(disabled(cx, window, create_button()), Some(false));
 
     // The tool leaves the rail while it waits: the detail goes, the answer
-    // opens nothing, and a refusal is still said.
+    // opens nothing but is said, and a refusal is still said.
+    clear_notices(cx, window);
     create_intent(cx, window);
     github_tools_leave(cx, &opened);
     tools.answer_intent(Ok(made.clone()));
@@ -1422,6 +1440,7 @@ fn an_answer_opens_nothing_the_owner_left(cx: &mut TestAppContext) {
         RightView::Entry(RailEntry::Settings)
     );
     assert!(!intent_shown(cx, window, &made));
+    assert_eq!(notice(cx, window).as_deref(), Some(INTENT_CREATED_TEXT));
 
     // Listed again, the tool is back in the bottom pane, and #7's detail
     // with an enabled button: nothing spins.
@@ -1476,7 +1495,10 @@ fn a_create_the_daemon_does_not_answer_is_given_up(cx: &mut TestAppContext) {
         Some(false),
         "given up after the timeout"
     );
-    assert_eq!(notice(cx, window).as_deref(), Some(DAEMON_SILENT_TEXT));
+    assert_eq!(
+        notice(cx, window).as_deref(),
+        Some(CREATE_INTENT_SILENT_TEXT)
+    );
 
     // The link is lost while it waits: given up at once, and said the same
     // way.
@@ -1489,15 +1511,23 @@ fn a_create_the_daemon_does_not_answer_is_given_up(cx: &mut TestAppContext) {
         Action::ConnectionChanged(Connection::Reconnecting),
     );
     assert_eq!(disabled(cx, window, create_button()), Some(false));
-    assert_eq!(notice(cx, window).as_deref(), Some(DAEMON_SILENT_TEXT));
+    assert_eq!(
+        notice(cx, window).as_deref(),
+        Some(CREATE_INTENT_SILENT_TEXT)
+    );
 
-    // A late answer to either opens nothing.
+    // A late answer to either opens nothing, and says nothing more: the
+    // wait was given up.
     let made = intent_from(7, &alpha);
     tools.answer_intent(Ok(made.clone()));
     tools.answer_intent(Ok(made.clone()));
     dispatch(cx, &opened, Action::IntentUpserted(made.clone()));
     assert_eq!(right_view(cx, &opened), RightView::Record);
     assert!(!intent_shown(cx, window, &made));
+    assert_eq!(
+        notice(cx, window).as_deref(),
+        Some(CREATE_INTENT_SILENT_TEXT)
+    );
 }
 
 #[gpui_kit::test]
@@ -1552,4 +1582,118 @@ fn the_button_and_its_question_work_from_the_keyboard(cx: &mut TestAppContext) {
     click(cx, window, create_button());
     click(cx, window, CREATE_INTENT_CANCEL_ID);
     assert!(is_focused(cx, window, create_button()));
+}
+
+#[gpui_kit::test]
+fn a_press_asks_only_about_the_record_its_button_was_drawn_for(cx: &mut TestAppContext) {
+    let (opened, alpha) = ticket_shown(cx);
+    let (window, tools) = (opened.window, opened.tools.clone());
+    let at = with_window(cx, window, |window, _| {
+        window.find(create_button()).bounds().center()
+    });
+    with_window(cx, window, |window, cx| window.pointer_move(at, None, cx));
+
+    // The selection moves to #8 and the button is pressed before a frame
+    // shows #8: the press is #7's button's, #7 is no longer the record, and
+    // it asks nothing.
+    let eight = SelectedRecord {
+        tool_id: "github:issues".into(),
+        plugin_id: "github".into(),
+        resource: "issue".into(),
+        item: issue(8, "Slow start"),
+    };
+    cx.update_window(window.into(), |_, window, cx| {
+        opened
+            .state
+            .update(cx, |state, cx| state.select_record(eight, cx));
+        let down = MouseDownEvent {
+            button: MouseButton::Left,
+            position: at,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        };
+        let up = MouseUpEvent {
+            button: MouseButton::Left,
+            position: at,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        };
+        window.dispatch_event(down.to_platform_input(), cx);
+        window.dispatch_event(up.to_platform_input(), cx);
+    })
+    .unwrap();
+    frame(cx, window);
+    assert!(
+        !dialog_open(cx, window),
+        "nothing asked of a record not shown"
+    );
+    assert!(tools.record_intents().is_empty());
+
+    // Drawn for #8 now, the button asks about #8.
+    assert_eq!(title(cx, &opened).as_deref(), Some("Slow start"));
+    click(cx, window, create_button());
+    assert_eq!(
+        label_of(cx, window, CREATE_INTENT_DESCRIPTION_ID).as_deref(),
+        Some(QUESTION_7.replace("#7", "#8").as_str())
+    );
+    click(cx, window, CREATE_INTENT_CONFIRM_ID);
+    assert_eq!(tools.record_intents(), [request_for(8, &alpha)]);
+}
+
+#[gpui_kit::test]
+fn a_create_without_a_link_says_so_and_leaves_nothing_disabled(cx: &mut TestAppContext) {
+    // The link is lost while the question is open, and Create intent is then
+    // chosen: the link refuses at once (`Commander::run` answers that it is
+    // not connected), which the pane says.
+    let (opened, _alpha) = ticket_shown(cx);
+    let (window, tools) = (opened.window, opened.tools.clone());
+    click(cx, window, create_button());
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Reconnecting),
+    );
+    assert!(dialog_open(cx, window));
+    click(cx, window, CREATE_INTENT_CONFIRM_ID);
+    assert_eq!(tools.record_intents().len(), 1);
+    tools.answer_intent(Err(LinkError::NotConnected));
+    frame(cx, window);
+    assert_eq!(notice(cx, window).as_deref(), Some(NOT_CONNECTED_TEXT));
+    assert_eq!(disabled(cx, window, create_button()), Some(false));
+    assert_eq!(right_view(cx, &opened), RightView::Record);
+
+    // A shell with no tool commands at all (offline: no link, none
+    // injected): Create intent sends nothing and says so.
+    let mut model = model_with(vec![], vec![], vec![alpha()]);
+    model.apply(Action::PluginsLoaded {
+        plugins: vec![github_status()],
+        tools: github_status().tools,
+    });
+    let options = ShellOptions {
+        model,
+        clock: Some(fixed_clock()),
+        ..Default::default()
+    };
+    let (window, shell) = open_shell_options(cx, options, (1200., 800.));
+    let state = shell.read_with(cx, |shell, _| shell.state().clone());
+    let seven = SelectedRecord {
+        tool_id: "github:issues".into(),
+        plugin_id: "github".into(),
+        resource: "issue".into(),
+        item: issue(7, "Crash on save"),
+    };
+    state.update(cx, |state, cx| state.select_record(seven, cx));
+    frame(cx, window);
+    assert!(state.read_with(cx, |state, _| state.tool_commands().is_none()));
+    assert_eq!(
+        label_of(cx, window, RECORD_TITLE_ID).as_deref(),
+        Some("Crash on save")
+    );
+    click(cx, window, create_button());
+    assert!(dialog_open(cx, window));
+    click(cx, window, CREATE_INTENT_CONFIRM_ID);
+    assert!(!dialog_open(cx, window));
+    assert_eq!(notice(cx, window).as_deref(), Some(NOT_CONNECTED_TEXT));
+    assert_eq!(disabled(cx, window, create_button()), Some(false));
 }

@@ -27,19 +27,20 @@
 //! in the app's own words ([`create_intent_question`]): Cancel has the focus
 //! and is what Enter does, Escape cancels too, and only "Create intent"
 //! sends the request, for the record the question named when the button was
-//! pressed, whatever is selected by then. However the question closes, the
-//! focus goes back to the button. While the request waits (at most the
-//! shell's command timeout) the button is disabled: one at a time. The
-//! answer opens the Intents pane on the new intent while the pane still
-//! shows that record (an owner who went elsewhere is not pulled away; the
-//! intent is in the Intents list all the same); a refusal, no answer, or a
-//! connection that drops while it waits is a notification.
+//! pressed, whatever is selected by then. A press asks only about the record
+//! its button was drawn for. However the question closes, the focus goes
+//! back to the button. While the request waits (at most the shell's command
+//! timeout) the button is disabled: one at a time. The answer opens the
+//! Intents pane on the new intent while the pane still shows that record;
+//! an owner who went elsewhere is not pulled away, and a notification says
+//! the intent is in the Intents list. A refusal is a notification; so is no
+//! answer, or a connection that drops while it waits, which also says that
+//! the intent may still be created.
 //!
 //! The pane reads the record at every render, so a newer copy
 //! ([`ShellState::refresh_selected`]) shows at once; the detail is worked
 //! out again only when the record, its fields or the time offset change.
 
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -47,7 +48,6 @@ use chrono::FixedOffset;
 use futures::channel::oneshot;
 use futures::future::{select, Either};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::dock::{BasePanel, Panel, PanelControl, PanelEvent};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::notification::{Notification, NotificationType};
@@ -75,13 +75,14 @@ use crate::link::LinkError;
 use crate::model::Connection;
 use crate::record_actions_vm::{
     create_intent_question, host_action_id, host_actions, HostAction, CREATE_INTENT_CONFIRM_LABEL,
-    CREATE_INTENT_LABEL, CREATE_INTENT_TITLE,
+    CREATE_INTENT_LABEL, CREATE_INTENT_SILENT_TEXT, CREATE_INTENT_TITLE, INTENT_CREATED_TEXT,
+    INTENT_CREATED_TITLE,
 };
 use crate::shell::RECORD_PANEL;
 use crate::shell_state::{RightView, SelectedRecord, ShellState};
 use crate::theme_adapter::{region_paint, token_paint, Region};
 use crate::tools_vm::{plugin_name, shown_text, MAX_SHOWN_MESSAGE_CHARS};
-use crate::view_models::DAEMON_SILENT_TEXT;
+use crate::views::question::{self, Question};
 use crate::views::{answered, pane_heading};
 
 /// Element id of the panel's frame, which holds its focus.
@@ -105,7 +106,6 @@ pub const CREATE_INTENT_CANCEL_ID: &str = "record-create-intent-cancel";
 pub const CREATE_INTENT_CONFIRM_ID: &str = "record-create-intent-confirm";
 const RECORD_SCROLL_ID: &str = "record-scroll";
 
-const CANCEL_LABEL: &str = "Cancel";
 /// The title of the notification of a create that failed.
 const CREATE_FAILED_TITLE: &str = "Could not create the intent";
 
@@ -237,17 +237,29 @@ impl RecordPanel {
         cx.notify();
     }
 
-    /// "Create an intent from this…": asks first, about the record shown
-    /// now, which is the one "Create intent" then sends. Nothing while a
-    /// create waits.
-    fn ask_to_create_intent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// "Create an intent from this…" on the detail of `drawn`, the record
+    /// the button was drawn for: asks first, about that record, which is the
+    /// one "Create intent" then sends. Nothing while a create waits, nor when
+    /// the selection moved on before a frame showed it.
+    fn ask_to_create_intent(
+        &mut self,
+        drawn: &RecordKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.creating.is_some() {
             return;
         }
         let asked = {
             let state = self.state.read(cx);
             let plugins = state.model().plugins();
-            state.selected_record().map(|record| {
+            let shown = state
+                .selected_record()
+                .filter(|record| RecordKey::of(record) == *drawn);
+            if shown.is_none() {
+                tracing::debug!("the record changed since its button was drawn; nothing asked");
+            }
+            shown.map(|record| {
                 let fields = plugins
                     .resource(&record.plugin_id, &record.resource)
                     .map_or(&[][..], |resource| resource.fields.as_slice());
@@ -338,7 +350,7 @@ impl RecordPanel {
         match answer {
             None => {
                 tracing::warn!("the daemon did not answer a create in time");
-                notify_failure(DAEMON_SILENT_TEXT, window, cx);
+                notify_failure(CREATE_INTENT_SILENT_TEXT, window, cx);
             }
             Some(Ok(intent)) => {
                 let shown = self.shows(&creating.record, cx) && self.focus.is_rendered(window);
@@ -346,6 +358,14 @@ impl RecordPanel {
                 if shown {
                     self.state
                         .update(cx, |state, cx| state.open_intent(intent.id, cx));
+                } else {
+                    notify(
+                        NotificationType::Success,
+                        INTENT_CREATED_TITLE,
+                        INTENT_CREATED_TEXT,
+                        window,
+                        cx,
+                    );
                 }
             }
             Some(Err(e)) => {
@@ -423,7 +443,10 @@ impl RecordPanel {
             .track_focus(&self.create_focus)
             .disabled(waiting.is_some())
             .loading(waiting == Some(record))
-            .on_click(cx.listener(|this, _, window, cx| this.ask_to_create_intent(window, cx)))
+            .on_click(cx.listener({
+                let drawn = record.clone();
+                move |this, _, window, cx| this.ask_to_create_intent(&drawn, window, cx)
+            }))
             .into_any_element()
     }
 
@@ -734,79 +757,68 @@ impl Render for RecordPanel {
     }
 }
 
-/// Asks first, in the form of the Intents pane's confirmations: the title,
-/// `question`, then Cancel (focused, and what Enter does) and "Create
+/// Asks first ([`question::ask`], which holds the question's rules): the
+/// title, `text`, then Cancel (focused, and what Enter does) and "Create
 /// intent", the only way to send the request, for `record`, the record the
-/// question names, whatever is selected by then. However it closes, the kit
-/// gives the focus back to what had it when it opened.
+/// question names, whatever is selected by then.
 fn confirm_create_intent(
     pane: WeakEntity<RecordPanel>,
-    question: SharedString,
+    text: SharedString,
     record: RecordRef,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let cancel_focus = cx.focus_handle();
-    // The builder runs again whenever the dialog layer rebuilds; focus only
-    // on the first run, so a rebuild never steals the focus back.
-    let first_build = Rc::new(Cell::new(true));
-    window.open_alert_dialog(cx, move |alert, window, cx| {
-        if first_build.replace(false) {
-            cancel_focus.focus(window, cx);
-        }
-        let pane = pane.clone();
-        let record = record.clone();
-        alert
-            .title(
-                Label::new(CREATE_INTENT_TITLE)
-                    .id(CREATE_INTENT_TITLE_ID)
-                    .text_color(cx.theme().popover_foreground),
-            )
-            .description(
-                Label::new(question.clone())
-                    .id(CREATE_INTENT_DESCRIPTION_ID)
-                    .text_color(cx.theme().muted_foreground),
-            )
-            // Enter dispatches the dialog's `Confirm`, which runs this: here it
-            // dismisses, like Cancel. Returning `true` closes the dialog.
-            .on_ok(|_, _, _| true)
-            .footer(
-                DialogFooter::new()
-                    .child(
-                        Button::new(CREATE_INTENT_CANCEL_ID)
-                            .label(CANCEL_LABEL)
-                            .outline()
-                            .track_focus(&cancel_focus)
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(
-                        Button::new(CREATE_INTENT_CONFIRM_ID)
-                            .label(CREATE_INTENT_CONFIRM_LABEL)
-                            .primary()
-                            .on_click(move |_, window, cx| {
-                                let record = record.clone();
-                                let _ = pane
-                                    .update(cx, |pane, cx| pane.create_intent(record, window, cx));
-                                window.close_dialog(cx);
-                            }),
-                    ),
-            )
-    });
+    let asked = Question {
+        title_id: CREATE_INTENT_TITLE_ID,
+        title: CREATE_INTENT_TITLE.into(),
+        description_id: CREATE_INTENT_DESCRIPTION_ID,
+        description: text,
+        cancel_id: CREATE_INTENT_CANCEL_ID,
+        confirm_id: CREATE_INTENT_CONFIRM_ID,
+        confirm: CREATE_INTENT_CONFIRM_LABEL.into(),
+    };
+    question::ask(
+        asked,
+        move |window, cx| {
+            let record = record.clone();
+            let _ = pane.update(cx, |pane, cx| pane.create_intent(record, window, cx));
+        },
+        window,
+        cx,
+    );
 }
 
 /// The pane's notifications replace each other rather than stack.
 struct RecordNotice;
 
-/// A create that failed: a transient notification, "Could not create the
-/// intent" over `text`, a [`Label`] with id [`RECORD_NOTICE_ID`] (readable
-/// by assistive technology and by tests), as the agents pane shows one.
+/// A create that failed: [`notify`] "Could not create the intent" over
+/// `text`.
 fn notify_failure(text: impl Into<SharedString>, window: &mut Window, cx: &mut App) {
+    notify(
+        NotificationType::Error,
+        CREATE_FAILED_TITLE,
+        text,
+        window,
+        cx,
+    );
+}
+
+/// A transient notification of `kind`, `title` over `text`, a [`Label`]
+/// with id [`RECORD_NOTICE_ID`] (readable by assistive technology and by
+/// tests), as the agents pane shows one.
+fn notify(
+    kind: NotificationType,
+    title: &'static str,
+    text: impl Into<SharedString>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let text: SharedString = text.into();
     window.push_notification(
         Notification::new()
             .id::<RecordNotice>()
-            .with_type(NotificationType::Error)
-            .title(CREATE_FAILED_TITLE)
+            .with_type(kind)
+            .title(title)
             .content(move |_, _, cx| {
                 Label::new(text.clone())
                     .id(RECORD_NOTICE_ID)

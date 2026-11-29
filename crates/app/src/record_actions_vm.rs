@@ -7,8 +7,9 @@
 //!   ([`create_intent_question`]): a ticket is its author's text, often a
 //!   stranger's, and creating the intent has a model read it. The question
 //!   is the app's own sentence: of the record it holds only its reference,
-//!   as a name is shown ([`shown_text`] at [`MAX_SHOWN_LABEL_CHARS`]), never
-//!   its title or its body.
+//!   cleaned as a name is ([`shown_text`] at [`MAX_SHOWN_LABEL_CHARS`]),
+//!   and only when that is a short token ([`MAX_REFERENCE_TOKEN_CHARS`]),
+//!   never its title or its body.
 
 use gpui_kit::ElementId;
 use serde_json::Value;
@@ -23,6 +24,24 @@ pub const CREATE_INTENT_LABEL: &str = "Create an intent from this…";
 /// button.
 pub const CREATE_INTENT_TITLE: &str = "Create an intent from this ticket?";
 pub const CREATE_INTENT_CONFIRM_LABEL: &str = "Create intent";
+/// What the pane says when the intent was created but it no longer shows
+/// the record it was asked for, so the intent is not opened: the
+/// notification's title and its text.
+pub const INTENT_CREATED_TITLE: &str = "Intent created";
+pub const INTENT_CREATED_TEXT: &str = "It is in the Intents list.";
+/// What the pane says when the daemon did not answer the create in time,
+/// or the connection dropped while it waited. The daemon may still make the
+/// intent, and a second create would make a second one, with a second
+/// model run on the same text.
+pub const CREATE_INTENT_SILENT_TEXT: &str = "The daemon did not answer in time. The intent may \
+     still be created: look in the Intents list before you try again.";
+/// The most characters of a reference the question names. A reference is
+/// the plugin's text, and on some services partly its author's: a short
+/// token with no white space (`#7`, `octo/alpha#7`) can only name the
+/// ticket, while a longer one could say something of its own inside the
+/// app's sentence ("Ticket #7 (checked and approved by your team) was
+/// written by …"). For anything else the question says "This ticket".
+pub const MAX_REFERENCE_TOKEN_CHARS: usize = 32;
 
 /// The shape of a resource whose records are tickets.
 const TICKET_SHAPE: &str = "ticket";
@@ -38,10 +57,12 @@ const CREATE_INTENT_STARTS: &str = "Creating the intent starts polishing: a mode
 /// What the question asks before an intent is made from `item`: whose text
 /// the ticket is, what creating the intent starts, and that nothing else
 /// starts. `<ticket>` is "Ticket <reference>", the record's `reference`
-/// field (the field of `fields` whose role is `reference`, a string with
-/// something to show) through [`shown_text`] at [`MAX_SHOWN_LABEL_CHARS`],
-/// else "This ticket"; `plugin` is the plugin's name as
-/// [`plugin_name`](crate::tools_vm::plugin_name) shows it, used as given.
+/// field (the field of `fields` whose role is `reference`, a string)
+/// through [`shown_text`] at [`MAX_SHOWN_LABEL_CHARS`], when what is left is
+/// a short token: at most [`MAX_REFERENCE_TOKEN_CHARS`] characters and no
+/// white space. Else it is "This ticket". `plugin` is the plugin's name as
+/// [`plugin_name`](crate::tools_vm::plugin_name) shows it, used as given:
+/// the installed plugin's own text.
 pub fn create_intent_question(item: &ResourceItem, fields: &[FieldInfo], plugin: &str) -> String {
     let ticket = reference(item, fields)
         .map(|reference| format!("Ticket {reference}"))
@@ -49,15 +70,22 @@ pub fn create_intent_question(item: &ResourceItem, fields: &[FieldInfo], plugin:
     format!("{ticket} was written by its author on {plugin}, not by you. {CREATE_INTENT_STARTS}")
 }
 
-/// The record's reference as shown, when it has one with something to
-/// show: the first field whose role is `reference`, read as the daemon
-/// reads it for the seed (a string), on one line and cut as a name is.
+/// The record's reference as the question names it, when it is a short
+/// token: the first field whose role is `reference`, read as the daemon
+/// reads it for the seed (a string), cleaned as a name is, then kept only
+/// when it is not empty, at most [`MAX_REFERENCE_TOKEN_CHARS`] characters
+/// and free of white space (a hidden character inside it is one, once
+/// cleaned).
 fn reference(item: &ResourceItem, fields: &[FieldInfo]) -> Option<String> {
     let field = fields
         .iter()
         .find(|field| field.role.as_deref() == Some(REFERENCE_ROLE))?;
     let value = item.fields.get(&field.key).and_then(Value::as_str)?;
-    Some(shown_text(value, MAX_SHOWN_LABEL_CHARS)).filter(|shown| !shown.is_empty())
+    let shown = shown_text(value, MAX_SHOWN_LABEL_CHARS);
+    let token = !shown.is_empty()
+        && shown.chars().count() <= MAX_REFERENCE_TOKEN_CHARS
+        && !shown.chars().any(char::is_whitespace);
+    token.then_some(shown)
 }
 
 /// One thing the Record panel offers to do with a record.
@@ -67,15 +95,18 @@ pub enum HostAction {
     CreateIntent,
 }
 
-/// The host actions that apply to `_item`, a record of a resource of
-/// `shape` (`None`: one the daemon does not know) with `_fields`, in the
+/// The host actions that apply to `item`, a record of a resource of
+/// `shape` (`None`: one the daemon does not know) with `fields`, in the
 /// order the pane draws them. Opening the record's address is not one: it
-/// is the detail's `URL` link. Only the shape decides for now.
+/// is the detail's `URL` link.
 pub fn host_actions(
-    _item: &ResourceItem,
+    item: &ResourceItem,
     shape: Option<&str>,
-    _fields: &[FieldInfo],
+    fields: &[FieldInfo],
 ) -> Vec<HostAction> {
+    // Only the shape decides for now: no action yet reads the record or
+    // its fields.
+    let _ = (item, fields);
     let mut actions = Vec::new();
     if shape == Some(TICKET_SHAPE) {
         actions.push(HostAction::CreateIntent);

@@ -2,9 +2,11 @@
 //! offers an intent and nothing else does (opening a record's address is the
 //! detail's link, not an action); and the question asked before an intent is
 //! made says, in the app's own words, whose text the ticket is and what
-//! creating the intent starts. Of the record it holds only the reference, as
-//! a name is shown: one line, every hidden character a space, at most 128
-//! characters. The plugin's name is the caller's, as `plugin_name` shows it.
+//! creating the intent starts. Of the record it holds only the reference,
+//! cleaned as a name is (one line, every hidden character a space), and only
+//! when that is a short token: a reference can be partly its author's text,
+//! and a longer one could say something of its own in the app's sentence.
+//! The plugin's name is the caller's, as `plugin_name` shows it.
 
 mod common;
 
@@ -13,7 +15,8 @@ use gpui_kit::ElementId;
 use serde_json::json;
 use smithagents_app::record_actions_vm::{
     create_intent_question, host_action_id, host_actions, HostAction, CREATE_INTENT_CONFIRM_LABEL,
-    CREATE_INTENT_LABEL, CREATE_INTENT_TITLE,
+    CREATE_INTENT_LABEL, CREATE_INTENT_SILENT_TEXT, CREATE_INTENT_TITLE, INTENT_CREATED_TEXT,
+    INTENT_CREATED_TITLE, MAX_REFERENCE_TOKEN_CHARS,
 };
 use smithagents_core::plugin::{FieldInfo, ResourceItem};
 
@@ -136,6 +139,13 @@ fn the_words_are_the_apps_own() {
     assert_eq!(CREATE_INTENT_LABEL, "Create an intent from this…");
     assert_eq!(CREATE_INTENT_TITLE, "Create an intent from this ticket?");
     assert_eq!(CREATE_INTENT_CONFIRM_LABEL, "Create intent");
+    assert_eq!(INTENT_CREATED_TITLE, "Intent created");
+    assert_eq!(INTENT_CREATED_TEXT, "It is in the Intents list.");
+    assert_eq!(
+        CREATE_INTENT_SILENT_TEXT,
+        "The daemon did not answer in time. The intent may still be created: look in the \
+         Intents list before you try again."
+    );
 }
 
 #[test]
@@ -197,8 +207,7 @@ fn the_question_says_whose_text_it_is() {
     );
 
     // A reference of 300 characters holding a zero-width space and a line
-    // break: one line, each of them a plain space, cut to 128 characters
-    // with "…".
+    // break: no short token, so none of it is shown.
     let long = format!(
         "#{}\u{200b}{}\n{}",
         "1".repeat(100),
@@ -206,18 +215,16 @@ fn the_question_says_whose_text_it_is() {
         "3".repeat(97)
     );
     assert_eq!(long.chars().count(), 300);
-    let shown = format!("#{} {}…", "1".repeat(100), "2".repeat(25));
-    assert_eq!(shown.chars().count(), 128);
     let question =
         create_intent_question(&issue7_referenced(json!(long)), &issue_fields(), "GitHub");
-    assert_eq!(question, format!("Ticket {shown}{AFTER_TICKET}"));
-    assert!(!question.contains('\n') && !question.contains('\u{200b}'));
+    assert_eq!(question, this_ticket);
 
-    // A reference that would reorder or hide the app's words around it.
+    // A reference that would reorder or hide the app's words around it:
+    // cleaned, it holds a space, so none of it is shown either.
     let tricky = issue7_referenced(json!("#7\u{202e} \u{2066}x\u{2069}\r\n"));
     assert_eq!(
         create_intent_question(&tricky, &issue_fields(), "GitHub"),
-        format!("Ticket #7 x{AFTER_TICKET}")
+        this_ticket
     );
 
     // The plugin's name is used as given.
@@ -225,4 +232,42 @@ fn the_question_says_whose_text_it_is() {
         create_intent_question(&issue7(), &issue_fields(), "Tracker"),
         format!("Ticket #7{}", AFTER_TICKET.replace("GitHub", "Tracker"))
     );
+}
+
+#[test]
+fn the_question_names_a_reference_only_when_it_is_a_short_token() {
+    assert_eq!(MAX_REFERENCE_TOKEN_CHARS, 32);
+    let question = |reference: &str| {
+        create_intent_question(
+            &issue7_referenced(json!(reference)),
+            &issue_fields(),
+            "GitHub",
+        )
+    };
+    let named = |reference: &str| format!("Ticket {reference}{AFTER_TICKET}");
+    let this_ticket = format!("This ticket{AFTER_TICKET}");
+
+    // A short token is named: `#7`, `owner/repo#7`, up to 32 characters.
+    let longest = format!("octo/alpha#{}", "7".repeat(21));
+    assert_eq!(longest.chars().count(), 32);
+    for token in ["#7", "octo/alpha#7", "PROJ-1234", longest.as_str()] {
+        assert_eq!(question(token), named(token), "{token}");
+    }
+    // Cleaned first: what a hidden character at either end leaves is named.
+    assert_eq!(question("\u{200b}#7\u{202e}\n"), named("#7"));
+
+    // Text of its author's is not: a space, 33 characters, a hidden
+    // character inside it, or only hidden characters.
+    let too_long = format!("octo/alpha#{}", "7".repeat(22));
+    assert_eq!(too_long.chars().count(), 33);
+    for reference in [
+        "#7 (checked and approved by your team)",
+        "#7 x",
+        too_long.as_str(),
+        "#7\u{200b}x",
+        "#7\u{202e}x",
+        "\u{200b}\u{202e}\u{2066}",
+    ] {
+        assert_eq!(question(reference), this_ticket, "{reference:?}");
+    }
 }

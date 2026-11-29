@@ -39,19 +39,14 @@
 //! the user tabbed to still takes Enter, as every button does). A
 //! confirmation opens with the focus on Cancel, and Enter there, which
 //! gpui-base binds to the dialog's `Confirm` (running `on_ok`), dismisses it
-//! like Cancel. Only its confirm button goes ahead.
-
-use std::cell::Cell;
-use std::rc::Rc;
+//! like Cancel. Only its confirm button goes ahead. Both rules are the
+//! shared question's ([`crate::views::question`]).
 
 use chrono::Utc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::label::Label;
-use gpui_kit::component::{
-    h_flex, v_flex, ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
-};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, AnyElement, App, ClipboardItem, Context, InteractiveElement as _, IntoElement,
@@ -74,6 +69,7 @@ use crate::intent_vm::{
 use crate::link::{FeedbackCommands, IntentAnswer};
 use crate::model::Action;
 use crate::view_models::NOT_CONNECTED_TEXT;
+use crate::views::question::{self, Question};
 
 /// Element id of the Send button.
 pub const SEND_ID: &str = "intent-send";
@@ -126,7 +122,6 @@ const AGENT_CLOSED_TEXT: &str = "The agent was closed";
 const RESOLVE_LABEL: &str = "Mark resolved…";
 const RESOLVE_TITLE: &str = "Mark as resolved?";
 const RESOLVE_CONFIRM_LABEL: &str = "Mark resolved";
-const CANCEL_LABEL: &str = "Cancel";
 
 impl IntentsPane {
     /// The start error, then the bar; `None` when there is neither.
@@ -625,8 +620,9 @@ const IMPLEMENT_CONFIRMATION: Confirmation = Confirmation {
     confirm: IMPLEMENT_CONFIRM_LABEL,
 };
 
-/// Asks first: `what`'s title and text, with Cancel (focused, and what
-/// Enter does) and its confirm button, the only way to `go_ahead`.
+/// Asks first ([`question::ask`], which holds the question's rules):
+/// `what`'s title and text, with Cancel (focused, and what Enter does) and
+/// its confirm button, the only way to `go_ahead`.
 fn confirm(
     pane: WeakEntity<IntentsPane>,
     what: &'static Confirmation,
@@ -634,49 +630,21 @@ fn confirm(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let go_ahead = Rc::new(go_ahead);
-    let cancel_focus = cx.focus_handle();
-    // The builder runs again whenever the dialog layer rebuilds; focus only
-    // on the first run, so a rebuild never steals the focus back.
-    let first_build = Rc::new(Cell::new(true));
-    window.open_alert_dialog(cx, move |alert, window, cx| {
-        if first_build.replace(false) {
-            cancel_focus.focus(window, cx);
-        }
-        let pane = pane.clone();
-        let go_ahead = go_ahead.clone();
-        alert
-            .title(
-                Label::new(what.title)
-                    .id(what.title_id)
-                    .text_color(cx.theme().popover_foreground),
-            )
-            .description(
-                Label::new(what.description)
-                    .id(what.description_id)
-                    .text_color(cx.theme().muted_foreground),
-            )
-            // Enter dispatches the dialog's `Confirm`, which runs this: here it
-            // dismisses, like Cancel. Returning `true` closes the dialog.
-            .on_ok(|_, _, _| true)
-            .footer(
-                DialogFooter::new()
-                    .child(
-                        Button::new(what.cancel_id)
-                            .label(CANCEL_LABEL)
-                            .outline()
-                            .track_focus(&cancel_focus)
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(
-                        Button::new(what.confirm_id)
-                            .label(what.confirm)
-                            .primary()
-                            .on_click(move |_, window, cx| {
-                                let _ = pane.update(cx, |pane, cx| go_ahead(pane, window, cx));
-                                window.close_dialog(cx);
-                            }),
-                    ),
-            )
-    });
+    let asked = Question {
+        title_id: what.title_id,
+        title: what.title.into(),
+        description_id: what.description_id,
+        description: what.description.into(),
+        cancel_id: what.cancel_id,
+        confirm_id: what.confirm_id,
+        confirm: what.confirm.into(),
+    };
+    question::ask(
+        asked,
+        move |window, cx| {
+            let _ = pane.update(cx, |pane, cx| go_ahead(pane, window, cx));
+        },
+        window,
+        cx,
+    );
 }
