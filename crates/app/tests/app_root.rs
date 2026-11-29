@@ -57,7 +57,7 @@ use smithagents_app::views::center::CHAT_NOTICE_ID;
 use smithagents_app::views::feedback::{FEEDBACK_SUBMIT_ID, SUBMIT_CONFIRM_ID, SUBMIT_IDEA_ID};
 use smithagents_app::views::intents::{CREATE_INPUT_ID, INTENTS_NEW_ID};
 use smithagents_app::views::rail::RailEntry;
-use smithagents_app::views::status_bar::{STATUS_BAR_ID, STATUS_MESSAGE_ID};
+use smithagents_app::views::status_bar::{STATUS_BAR_ID, STATUS_LIMITS_ID, STATUS_MESSAGE_ID};
 use smithagents_app::views::title_bar::{TITLE_BAR_ID, TITLE_TEXT_ID};
 use smithagents_app::views::workspaces::{
     workspace_choice_id, workspace_menu_id, workspace_open_id, workspace_row_id, BACK_ID,
@@ -78,6 +78,7 @@ use smithagents_core::agent::{Agent, Repo, SourceControl};
 use smithagents_core::feedback::FeedbackSettings;
 use smithagents_core::ids::RepoId;
 use smithagents_core::intent::{IntentState, Phase};
+use smithagents_core::limits::LimitsStatus;
 use smithagents_theme::state::{AppearanceSettings, ThemeChoice};
 use smithagents_theme::tokens::Appearance;
 
@@ -773,6 +774,66 @@ fn each_workspace_keeps_its_own_app_state(cx: &mut TestAppContext) {
     );
     let studio_folder = workspace_folder(&home, &studio());
     assert_eq!(AppStateStore::new(&studio_folder).load().right_pane, None);
+}
+
+/// The status bar's limits zone as a new frame draws it, if one is drawn.
+fn limits_zone_text(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Option<String> {
+    let mut text = None;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        text = window
+            .try_find(STATUS_LIMITS_ID)
+            .and_then(|zone| zone.label().map(str::to_owned));
+    })
+    .unwrap();
+    text
+}
+
+#[gpui_kit::test]
+fn a_switch_drops_the_limits_status_of_the_workspace_it_leaves(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened { window, root, .. } = open_two(cx, dir.path());
+    // Local's daemon has said its limits: its machine, none held.
+    let status: LimitsStatus = serde_json::from_value(json!({
+        "at": "2026-11-28T15:04:05Z",
+        "machine": {
+            "cpu_percent": 12.0,
+            "memory": {"available_bytes": 6549825126u64, "total_bytes": 17179869184u64},
+            "disks": [{"repo_id": null, "available_bytes": 128849018880u64,
+                       "total_bytes": 494384795648u64}]
+        },
+        "usage": {
+            "day": {"from": "2026-11-28T05:00:00Z", "to": "2026-11-29T05:00:00Z",
+                    "counted_tokens": 0, "input_tokens": 0, "output_tokens": 0,
+                    "cache_creation_tokens": 0, "cache_read_tokens": 0,
+                    "cost_usd": 0.0, "runs": 0},
+            "week": {"from": "2026-11-23T05:00:00Z", "to": "2026-11-30T05:00:00Z",
+                     "counted_tokens": 0, "input_tokens": 0, "output_tokens": 0,
+                     "cache_creation_tokens": 0, "cache_read_tokens": 0,
+                     "cost_usd": 0.0, "runs": 0}
+        },
+        "plan": [],
+        "holds": []
+    }))
+    .unwrap();
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::LimitsLoaded(status), cx)
+    });
+    assert_eq!(
+        limits_zone_text(cx, window).as_deref(),
+        Some("CPU 12% · Memory 6.1 GB free · Disk 120 GB free"),
+        "local's limits are shown"
+    );
+
+    open_workspace(cx, window, &root, &studio());
+
+    assert_eq!(open_id(cx, &root), studio());
+    assert_eq!(
+        limits_zone_text(cx, window),
+        None,
+        "Studio's daemon has said nothing yet"
+    );
+    assert!(shell_state(cx, &root).read_with(cx, |state, _| state.limits_zone().is_none()));
 }
 
 /// A repository with git at `path`.
