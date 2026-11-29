@@ -1,7 +1,8 @@
 //! Helpers shared by the client integration tests: the daemon binary, a
 //! temporary home that stops its daemon on drop, a start that waits for a
-//! slow daemon, the installed wasm fixture plugin, git fixtures, and TLS test
-//! servers on loopback with certificates made in memory.
+//! slow daemon, the installed wasm fixture plugin, git fixtures, TLS test
+//! servers on loopback with certificates made in memory, and `fake-ssh` with
+//! a fake remote machine in a scratch folder.
 #![allow(dead_code)]
 
 use std::fs;
@@ -19,6 +20,7 @@ use std::time::{Duration, Instant};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use rustls::ServerConfig;
+use smithagents_client::remote::{Destination, RemoteConfig, RemoteHome};
 use smithagents_client::{ensure_daemon_with, Client, EnsureError, SpawnOptions};
 use smithagents_core::daemon::{read_lockfile, Fingerprint};
 use smithagents_core::VERSION;
@@ -100,6 +102,153 @@ pub fn daemon_bin() -> &'static Path {
         assert!(bin.is_file(), "no daemon binary at {}", bin.display());
         bin
     })
+}
+
+/// Builds `fake-ssh` (`tools/fake-ssh`) once per test process and returns
+/// its path, as [`daemon_bin`] does for the daemon.
+pub fn fake_ssh_bin() -> &'static Path {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        let root = workspace_root();
+        let cargo = std::env::var_os("CARGO").unwrap_or_else(|| env!("CARGO").into());
+        let out = Command::new(cargo)
+            .args(["build", "--quiet", "-p", "fake-ssh", "--bin", "fake-ssh"])
+            .current_dir(root)
+            .output()
+            .expect("could not run cargo");
+        assert!(
+            out.status.success(),
+            "building fake-ssh failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let target = std::env::var_os("CARGO_TARGET_DIR")
+            .map(|dir| root.join(dir))
+            .unwrap_or_else(|| root.join("target"));
+        let bin = target
+            .join("debug")
+            .join(format!("fake-ssh{}", std::env::consts::EXE_SUFFIX));
+        assert!(bin.is_file(), "no fake-ssh binary at {}", bin.display());
+        bin
+    })
+}
+
+/// A fake remote machine for `fake-ssh`, in a test's scratch folder:
+/// `<scratch>/fake-ssh` is its control folder, `<scratch>/remote` the remote
+/// `HOME`, `<scratch>/login-sh` the remote `SHELL` (a login shell that reads
+/// no profile), and `<scratch>/ssh` the program a [`RemoteConfig`] names: a
+/// script that sets `FAKE_SSH_DIR` for `fake-ssh` alone and execs it, so no
+/// test changes its own process's environment.
+pub struct FakeSsh {
+    dir: PathBuf,
+    remote: PathBuf,
+    program: PathBuf,
+}
+
+impl FakeSsh {
+    pub fn new(scratch: &Path) -> Self {
+        let (dir, remote) = (scratch.join("fake-ssh"), scratch.join("remote"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&remote).unwrap();
+        // "-l" would make /bin/sh read this machine's profiles, which can
+        // change PATH; the fake remote's login shell drops it.
+        let login = shell_script(
+            &scratch.join("login-sh"),
+            "if [ \"$1\" = -l ]; then shift; fi\n\
+             if [ \"$1\" = -lc ]; then shift; set -- -c \"$@\"; fi\n\
+             exec /bin/sh \"$@\"",
+        );
+        std::fs::write(dir.join("home"), remote.to_str().unwrap()).unwrap();
+        std::fs::write(dir.join("shell"), login.to_str().unwrap()).unwrap();
+        let quoted = |path: &Path| {
+            let text = path.to_str().unwrap();
+            assert!(!text.contains('\''), "a scratch path with a quote: {text}");
+            format!("'{text}'")
+        };
+        let program = shell_script(
+            &scratch.join("ssh"),
+            &format!(
+                "FAKE_SSH_DIR={}\nexport FAKE_SSH_DIR\nexec {} \"$@\"",
+                quoted(&dir),
+                quoted(fake_ssh_bin())
+            ),
+        );
+        Self {
+            dir,
+            remote,
+            program,
+        }
+    }
+
+    /// What `RemoteConfig::ssh_program` names.
+    pub fn program(&self) -> &Path {
+        &self.program
+    }
+
+    /// The fake remote's `HOME`.
+    pub fn remote_home(&self) -> &Path {
+        &self.remote
+    }
+
+    /// The control folder, what `FAKE_SSH_DIR` names.
+    pub fn control_dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The arguments of each call so far, in order.
+    pub fn calls(&self) -> Vec<Vec<String>> {
+        let Ok(entries) = std::fs::read_dir(self.dir.join("calls")) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = entries
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.len() == 6 && name.bytes().all(|b| b.is_ascii_digit()))
+            .collect();
+        names.sort();
+        names
+            .iter()
+            .map(|name| {
+                let bytes = std::fs::read(self.dir.join("calls").join(name)).unwrap();
+                String::from_utf8_lossy(&bytes)
+                    .split_terminator('\0')
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Every later call prints `line` to stderr and exits with `code`,
+    /// running nothing.
+    pub fn fail(&self, code: u8, line: &str) {
+        std::fs::write(self.dir.join("fail"), format!("{code}\n{line}\n")).unwrap();
+    }
+
+    /// Every later call writes its pid to `hang.pid` and sleeps until killed.
+    pub fn hang(&self) {
+        std::fs::write(self.dir.join("hang"), "").unwrap();
+    }
+
+    /// The pid a hanging call wrote.
+    pub fn hang_pid(&self) -> Option<u32> {
+        let text = std::fs::read_to_string(self.dir.join("hang.pid")).ok()?;
+        text.trim().parse().ok()
+    }
+
+    /// What `ssh -G` prints.
+    pub fn answer_g(&self, text: &str) {
+        std::fs::write(self.dir.join("G"), text).unwrap();
+    }
+
+    /// A configuration that reaches this fake remote: no SSH port, no HTTPS.
+    pub fn config(&self, destination: &str, home: &str) -> RemoteConfig {
+        RemoteConfig {
+            ssh_program: self.program.clone(),
+            destination: Destination::parse(destination).unwrap(),
+            ssh_port: None,
+            home: RemoteHome::parse(home).unwrap(),
+            https: None,
+            https_address: None,
+        }
+    }
 }
 
 /// `crates/server/tests/bin/fake-claude`, the test double for the claude CLI.

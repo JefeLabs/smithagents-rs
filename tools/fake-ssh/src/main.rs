@@ -1,0 +1,460 @@
+//! `fake-ssh`: a stand-in for `ssh` in the tests, passed in by path where
+//! the real program would be. The "remote machine" is a folder on this
+//! computer. Nothing here opens a connection beyond 127.0.0.1, reads `~/.ssh`
+//! or any SSH configuration, or runs `ssh`.
+//!
+//! `FAKE_SSH_DIR` names its control folder; without it the call exits 255
+//! with `fake-ssh: FAKE_SSH_DIR is not set`. Each call writes its arguments,
+//! each followed by a NUL, to `calls/<6-digit sequence>` (from `000001`),
+//! then does the first of these that applies:
+//!
+//! - the file `fail` (a code on its first line, a line on its second): that
+//!   line to stderr, exit with the code, nothing run;
+//! - the file `hang`: write the pid to `hang.pid`, then sleep until killed;
+//! - `-G`: print the file `G` (nothing when there is none);
+//! - `-N -L 127.0.0.1:F:127.0.0.1:P`: listen on 127.0.0.1:F and copy each
+//!   connection to 127.0.0.1:P until killed. A forward with any other
+//!   address is refused, and a busy F prints `bind [127.0.0.1]:F: Address
+//!   already in use`; both exit 255;
+//! - otherwise the command, the words after the destination joined with
+//!   spaces as `ssh` joins them, runs as `/bin/sh -c <command>` in the folder
+//!   the file `home` names, with the environment cleared, then `HOME` (that
+//!   folder), `SHELL` (the file `shell`, default `/bin/sh`),
+//!   `PATH=/usr/bin:/bin` and `LC_ALL=C`: nothing of this machine's
+//!   environment reaches it. Stdin, stdout and stderr pass through, and the
+//!   call's exit code is the command's.
+//!
+//! The options it reads are `-T`, `-N`, `-G`, `-o <value>`, `-p <port>`,
+//! `-L <spec>` and `--`; the next word is the destination. Any other option
+//! is refused (exit 255), so a runner that passes one is caught.
+//!
+//! A hanging call and a forward also end by themselves once the process that
+//! started them is gone, so a test that dies leaves neither behind.
+
+use std::convert::Infallible;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Write};
+use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
+use std::path::Path;
+use std::process::{Command, ExitCode};
+use std::thread;
+use std::time::Duration;
+
+/// What a call asks for, once its options are read.
+#[derive(Debug, PartialEq, Eq)]
+enum Ask {
+    /// `-G`: the configuration, from the file `G`.
+    Config,
+    /// `-N -L`: a port-forward from 127.0.0.1:`local` to 127.0.0.1:`remote`.
+    Forward { local: u16, remote: u16 },
+    /// A command to run on the fake remote.
+    Run(String),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Call {
+    destination: String,
+    ask: Ask,
+}
+
+fn main() -> ExitCode {
+    match fake_ssh() {
+        Ok(code) => code,
+        Err(message) => {
+            eprintln!("fake-ssh: {message}");
+            ExitCode::from(255)
+        }
+    }
+}
+
+fn fake_ssh() -> Result<ExitCode, String> {
+    let dir = std::env::var_os("FAKE_SSH_DIR").ok_or("FAKE_SSH_DIR is not set")?;
+    let dir = Path::new(&dir);
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    record(dir, &args).map_err(|e| format!("cannot record the call in {}: {e}", dir.display()))?;
+    if let Some((code, line)) = read_fail(dir)? {
+        eprintln!("{line}");
+        return Ok(ExitCode::from(code));
+    }
+    if dir.join("hang").exists() {
+        match hang(dir)? {}
+    }
+    let args = args
+        .into_iter()
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|arg| format!("an argument that is not UTF-8: {arg:?}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let call = read_call(&args)?;
+    match call.ask {
+        Ask::Config => {
+            match fs::read(dir.join("G")) {
+                Ok(text) => io::stdout()
+                    .write_all(&text)
+                    .map_err(|e| format!("cannot print G: {e}"))?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("cannot read G: {e}")),
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Ask::Forward { local, remote } => forward(local, remote),
+        Ask::Run(command) => run(dir, &command),
+    }
+}
+
+/// Reads a call's options, as `ssh` would for the ones it knows.
+fn read_call(args: &[String]) -> Result<Call, String> {
+    let (mut config, mut no_command, mut forward) = (false, false, None);
+    let mut words = args.iter().map(String::as_str);
+    let destination = loop {
+        let Some(word) = words.next() else {
+            return Err("no destination".into());
+        };
+        match word {
+            "-T" => {}
+            "-N" => no_command = true,
+            "-G" => config = true,
+            "-o" => {
+                value(&mut words, "-o")?;
+            }
+            "-p" => {
+                let port = value(&mut words, "-p")?;
+                read_port(port).ok_or_else(|| format!("-p {port} is not a port"))?;
+            }
+            "-L" => forward = Some(value(&mut words, "-L")?),
+            "--" => break words.next().ok_or("no destination after --")?,
+            option if option.starts_with('-') => return Err(format!("unknown option {option}")),
+            destination => break destination,
+        }
+    };
+    let command = words.collect::<Vec<_>>().join(" ");
+    let ask = if config {
+        Ask::Config
+    } else if let Some(spec) = forward {
+        if !no_command || !command.is_empty() {
+            return Err("a forward is served only with -N and no command".into());
+        }
+        let (local, remote) = read_forward(spec)?;
+        Ask::Forward { local, remote }
+    } else if no_command {
+        return Err("-N without -L".into());
+    } else if command.is_empty() {
+        return Err("no command".into());
+    } else {
+        Ask::Run(command)
+    };
+    Ok(Call {
+        destination: destination.to_owned(),
+        ask,
+    })
+}
+
+/// The word after `option`.
+fn value<'a>(words: &mut impl Iterator<Item = &'a str>, option: &str) -> Result<&'a str, String> {
+    words
+        .next()
+        .ok_or_else(|| format!("{option} needs a value"))
+}
+
+fn read_port(text: &str) -> Option<u16> {
+    text.parse().ok().filter(|&port| port != 0)
+}
+
+/// `127.0.0.1:<local>:127.0.0.1:<remote>`, and nothing else.
+fn read_forward(spec: &str) -> Result<(u16, u16), String> {
+    let refused = || format!("a forward goes from 127.0.0.1 to 127.0.0.1 only, not {spec}");
+    let parts: Vec<&str> = spec.split(':').collect();
+    let [bind, local, host, remote] = parts[..] else {
+        return Err(refused());
+    };
+    if bind != "127.0.0.1" || host != "127.0.0.1" {
+        return Err(refused());
+    }
+    Ok((
+        read_port(local).ok_or_else(refused)?,
+        read_port(remote).ok_or_else(refused)?,
+    ))
+}
+
+/// Writes the call's arguments to the next free `calls/<sequence>`: they go
+/// to a file of this process's own first, which is then linked under the
+/// first free number, so two calls at once never share one.
+fn record(dir: &Path, args: &[OsString]) -> io::Result<()> {
+    let calls = dir.join("calls");
+    fs::create_dir_all(&calls)?;
+    let mut bytes = Vec::new();
+    for arg in args {
+        bytes.extend_from_slice(arg.as_encoded_bytes());
+        bytes.push(0);
+    }
+    let own = calls.join(format!(".call-{}", std::process::id()));
+    fs::write(&own, &bytes)?;
+    let mut next = fs::read_dir(&calls)?
+        .filter_map(Result::ok)
+        .filter(|entry| !entry.file_name().as_encoded_bytes().starts_with(b"."))
+        .count();
+    let linked = loop {
+        next += 1;
+        match fs::hard_link(&own, calls.join(format!("{next:06}"))) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            done => break done,
+        }
+    };
+    fs::remove_file(&own)?;
+    linked
+}
+
+/// The file `fail`: a code from 0 to 255, and the line to print.
+fn read_fail(dir: &Path) -> Result<Option<(u8, String)>, String> {
+    let text = match fs::read_to_string(dir.join("fail")) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read fail: {e}")),
+    };
+    let (code, line) = text.split_once('\n').unwrap_or((&text, ""));
+    let code = code
+        .trim()
+        .parse()
+        .map_err(|_| format!("the code in fail is not 0 to 255: {code:?}"))?;
+    Ok(Some((code, line.trim_end_matches('\n').to_owned())))
+}
+
+/// Writes this pid to `hang.pid` (whole, through a rename), then sleeps
+/// until killed.
+fn hang(dir: &Path) -> Result<Infallible, String> {
+    let own = dir.join(format!(".hang.pid-{}", std::process::id()));
+    fs::write(&own, std::process::id().to_string())
+        .and_then(|()| fs::rename(&own, dir.join("hang.pid")))
+        .map_err(|e| format!("cannot write hang.pid: {e}"))?;
+    end_with_parent();
+    loop {
+        thread::sleep(Duration::from_secs(3600));
+    }
+}
+
+/// Listens on 127.0.0.1:`local` and carries each connection to
+/// 127.0.0.1:`remote`, until killed.
+fn forward(local: u16, remote: u16) -> Result<ExitCode, String> {
+    let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, local)) {
+        Ok(listener) => listener,
+        Err(e) => {
+            // As OpenSSH says it.
+            let reason = match e.kind() {
+                io::ErrorKind::AddrInUse => "Address already in use".to_owned(),
+                _ => e.to_string(),
+            };
+            eprintln!("bind [127.0.0.1]:{local}: {reason}");
+            return Ok(ExitCode::from(255));
+        }
+    };
+    end_with_parent();
+    for (channel, client) in listener.incoming().enumerate() {
+        if let Ok(client) = client {
+            thread::spawn(move || carry(channel, client, remote));
+        }
+    }
+    Err("the forward's listener failed".into())
+}
+
+/// Copies one connection both ways, each until its side ends.
+fn carry(channel: usize, client: TcpStream, remote: u16) {
+    let upstream = match TcpStream::connect((Ipv4Addr::LOCALHOST, remote)) {
+        Ok(upstream) => upstream,
+        Err(e) => {
+            eprintln!("channel {channel}: open failed: connect failed: {e}");
+            return;
+        }
+    };
+    let (Ok(from_client), Ok(from_upstream)) = (client.try_clone(), upstream.try_clone()) else {
+        return;
+    };
+    let up = thread::spawn(move || copy_then_end(from_client, upstream));
+    copy_then_end(from_upstream, client);
+    let _ = up.join();
+}
+
+/// Copies `from` to `to` until `from` ends, then ends `to`'s writing; a
+/// failed copy ends both connections.
+fn copy_then_end(mut from: TcpStream, mut to: TcpStream) {
+    match io::copy(&mut from, &mut to) {
+        Ok(_) => {
+            let _ = to.shutdown(Shutdown::Write);
+        }
+        Err(_) => {
+            let _ = to.shutdown(Shutdown::Both);
+            let _ = from.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+/// Runs `command` on the fake remote, as its exit code says.
+fn run(dir: &Path, command: &str) -> Result<ExitCode, String> {
+    let read = |name: &str| match fs::read_to_string(dir.join(name)) {
+        Ok(text) => Ok(Some(text.trim_end_matches('\n').to_owned())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot read {name}: {e}")),
+    };
+    let home = read("home")?.ok_or("there is no file home in FAKE_SSH_DIR")?;
+    let shell = read("shell")?.unwrap_or_else(|| "/bin/sh".to_owned());
+    let status = Command::new("/bin/sh")
+        .arg("-c")
+        .arg(command)
+        .current_dir(&home)
+        .env_clear()
+        .env("HOME", &home)
+        .env("SHELL", &shell)
+        .env("PATH", "/usr/bin:/bin")
+        .env("LC_ALL", "C")
+        .status()
+        .map_err(|e| format!("cannot run /bin/sh in {home}: {e}"))?;
+    // A command ended by a signal: ssh then exits 255.
+    let code = status.code().and_then(|code| u8::try_from(code).ok());
+    Ok(ExitCode::from(code.unwrap_or(255)))
+}
+
+/// Ends this process once the one that started it is gone (this one is then
+/// adopted by another), checking five times a second.
+#[cfg(unix)]
+fn end_with_parent() {
+    let parent = std::os::unix::process::parent_id();
+    thread::spawn(move || loop {
+        thread::sleep(Duration::from_millis(200));
+        if std::os::unix::process::parent_id() != parent {
+            std::process::exit(255);
+        }
+    });
+}
+
+#[cfg(not(unix))]
+fn end_with_parent() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(words: &[&str]) -> Result<Call, String> {
+        let words: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+        read_call(&words)
+    }
+
+    fn run_on(destination: &str, command: &str) -> Call {
+        Call {
+            destination: destination.into(),
+            ask: Ask::Run(command.into()),
+        }
+    }
+
+    #[test]
+    fn the_destination_comes_after_the_options() {
+        let options = [
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=3",
+        ];
+        let mut words = options.to_vec();
+        words.extend([
+            "--",
+            "dev@build.example",
+            "sh",
+            "-c",
+            "'true'",
+            "smithagents",
+        ]);
+        assert_eq!(
+            read(&words).unwrap(),
+            run_on("dev@build.example", "sh -c 'true' smithagents")
+        );
+        // Without "--" too, and a destination after "--" that looks like an
+        // option is still the destination.
+        assert_eq!(
+            read(&["-T", "dev@build.example", "true"]).unwrap(),
+            run_on("dev@build.example", "true")
+        );
+        assert_eq!(read(&["--", "-p", "true"]).unwrap(), run_on("-p", "true"));
+    }
+
+    #[test]
+    fn a_port_is_skipped_with_its_value() {
+        assert_eq!(
+            read(&["-p", "22", "--", "dev@build.example", "true"]).unwrap(),
+            run_on("dev@build.example", "true")
+        );
+        assert_eq!(
+            read(&["-G", "-p", "2222", "--", "dev@build.example"]).unwrap(),
+            Call {
+                destination: "dev@build.example".into(),
+                ask: Ask::Config
+            }
+        );
+    }
+
+    #[test]
+    fn a_forward_reads_its_two_loopback_ends() {
+        let words = [
+            "-T",
+            "-N",
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-L",
+            "127.0.0.1:5000:127.0.0.1:7443",
+            "--",
+            "dev@build.example",
+        ];
+        assert_eq!(
+            read(&words).unwrap(),
+            Call {
+                destination: "dev@build.example".into(),
+                ask: Ask::Forward {
+                    local: 5000,
+                    remote: 7443
+                }
+            }
+        );
+    }
+
+    #[test]
+    fn a_forward_beyond_loopback_is_refused() {
+        for spec in [
+            "127.0.0.1:5000:10.0.0.1:80",
+            "10.0.0.1:5000:127.0.0.1:80",
+            "0.0.0.0:5000:127.0.0.1:80",
+            "localhost:5000:127.0.0.1:80",
+            "5000:127.0.0.1:80",
+            "127.0.0.1:5000:127.0.0.1",
+            "127.0.0.1:0:127.0.0.1:80",
+            "127.0.0.1:5000:127.0.0.1:x",
+        ] {
+            assert!(
+                read(&["-N", "-L", spec, "--", "dev@build.example"]).is_err(),
+                "{spec}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_it_cannot_read_is_refused() {
+        let spec = "127.0.0.1:5000:127.0.0.1:80";
+        for words in [
+            &[][..],
+            &["-T"],
+            &["-x", "dev@build.example", "true"],
+            &["-o"],
+            &["-p", "x", "dev@build.example", "true"],
+            &["-p", "0", "dev@build.example", "true"],
+            &["dev@build.example"],
+            &["-N", "dev@build.example"],
+            &["-L", spec, "dev@build.example"],
+            &["-N", "-L", spec, "dev@build.example", "true"],
+        ] {
+            assert!(read(words).is_err(), "{words:?}");
+        }
+    }
+}

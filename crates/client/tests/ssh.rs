@@ -1,0 +1,655 @@
+//! The SSH runner, against `fake-ssh` only: the real `ssh` is never run, and
+//! nothing reads this machine's SSH configuration, keys or agent. The "remote
+//! machine" is a scratch folder; a forward reaches a server on 127.0.0.1.
+//!
+//! Limits are passed in small where a test needs to reach them, and every
+//! wait for something to end is bounded by a generous patience instead of
+//! asking it to be fast.
+
+mod common;
+
+use std::future::Future;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use smithagents_client::remote::{
+    parse_address, quote, Destination, InvalidRemote, RemoteConfig, RemoteError, RemoteHome, Route,
+    Ssh,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+use common::{fake_ssh_bin, pid_alive, FakeSsh};
+
+/// Bounds each wait: a hang is a failure, not a stuck run.
+const PATIENCE: Duration = Duration::from_secs(30);
+/// Interval of the polls on what no event reports (a process, a port).
+const POLL: Duration = Duration::from_millis(25);
+
+fn secs(n: u64) -> Duration {
+    Duration::from_secs(n)
+}
+
+async fn within<T>(what: &str, fut: impl Future<Output = T>) -> T {
+    tokio::time::timeout(PATIENCE, fut)
+        .await
+        .unwrap_or_else(|_| panic!("{what} did not finish within {PATIENCE:?}"))
+}
+
+/// A fake remote in a scratch folder, and a runner for `dev@build.example`
+/// with the home `~/.smithagents` that reaches it.
+struct Setup {
+    scratch: tempfile::TempDir,
+    fake: FakeSsh,
+    config: RemoteConfig,
+    ssh: Ssh,
+}
+
+fn setup() -> Setup {
+    let scratch = tempfile::tempdir().unwrap();
+    let fake = FakeSsh::new(scratch.path());
+    let config = fake.config("dev@build.example", "~/.smithagents");
+    let ssh = Ssh::new(&config);
+    Setup {
+        scratch,
+        fake,
+        config,
+        ssh,
+    }
+}
+
+/// Every file named `pwned` or `pwned2` under `dir`.
+fn pwned_files(dir: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        if entry.file_type().unwrap().is_dir() {
+            found.extend(pwned_files(&path));
+        } else if matches!(entry.file_name().to_str(), Some("pwned" | "pwned2")) {
+            found.push(path.display().to_string());
+        }
+    }
+    found
+}
+
+/// Prints the number of its arguments, then each one in brackets.
+const EACH_ARGUMENT: &str =
+    "printf \"%s\" \"$#\"; for a in \"$@\"; do printf \"[%s]\" \"$a\"; done";
+
+#[test]
+fn a_destination_or_home_that_could_escape_is_refused() {
+    let long = "a".repeat(256);
+    for d in [
+        "-oProxyCommand=x",
+        "-p",
+        "dev@host name",
+        "user@host -oX=y",
+        "dev@host;rm",
+        "dev@$(x)",
+        "dev@`x`",
+        "dev@host'x",
+        "dev@host\"x",
+        "dev@host\tx",
+        "a\nb",
+        "a\rb",
+        "",
+        &long,
+    ] {
+        assert!(Destination::parse(d).is_err(), "{d:?}");
+    }
+    assert_eq!(Destination::parse(""), Err(InvalidRemote::Empty));
+    assert_eq!(Destination::parse(&long), Err(InvalidRemote::TooLong));
+    assert_eq!(Destination::parse("-p"), Err(InvalidRemote::Characters));
+    for d in [
+        "dev@build.example",
+        "build",
+        "dev@[2001:db8::1]",
+        "dev@host:22",
+        "a%b",
+        "dev_1@build-2.example",
+        &"a".repeat(255),
+    ] {
+        assert_eq!(Destination::parse(d).unwrap().as_str(), d);
+    }
+
+    let long_home = format!("/{}", "a".repeat(1024));
+    for h in [
+        "relative", "~user/x", "~", "~/it's", "/a\nb", "/a\rb", "/a\0b", "", &long_home,
+    ] {
+        assert!(RemoteHome::parse(h).is_err(), "{h:?}");
+    }
+    assert_eq!(RemoteHome::parse(""), Err(InvalidRemote::Empty));
+    assert_eq!(
+        RemoteHome::parse("relative"),
+        Err(InvalidRemote::NotAbsolute)
+    );
+    assert_eq!(RemoteHome::parse("~/it's"), Err(InvalidRemote::Characters));
+    assert_eq!(RemoteHome::parse(&long_home), Err(InvalidRemote::TooLong));
+    assert!(RemoteHome::parse("~/.smithagents").is_ok() && RemoteHome::parse("/srv/sa").is_ok());
+    assert!(RemoteHome::parse(&long_home[..1024]).is_ok());
+
+    for a in ["dev@build.example", "-x", "", "a b", "host;x", &long] {
+        assert!(parse_address(a).is_err(), "{a:?}");
+    }
+    for a in ["build.example", "192.0.2.1", "2001:db8::1", "[2001:db8::1]"] {
+        assert_eq!(parse_address(a).unwrap(), a);
+    }
+
+    assert_eq!(quote("a b $(x) `y` \"z\"").unwrap(), "'a b $(x) `y` \"z\"'");
+    assert_eq!(quote("").unwrap(), "''");
+    assert!(quote("it's").is_err() && quote("a\nb").is_err() && quote("a\rb").is_err());
+}
+
+#[test]
+fn a_destination_or_home_read_from_a_file_is_checked_too() {
+    let d: Destination = serde_json::from_str("\"dev@build.example\"").unwrap();
+    assert_eq!(serde_json::to_string(&d).unwrap(), "\"dev@build.example\"");
+    assert!(serde_json::from_str::<Destination>("\"-oProxyCommand=x\"").is_err());
+    let h: RemoteHome = serde_json::from_str("\"~/.smithagents\"").unwrap();
+    assert_eq!(h.as_str(), "~/.smithagents");
+    assert!(serde_json::from_str::<RemoteHome>("\"~/it's\"").is_err());
+}
+
+#[test]
+fn every_call_has_the_same_options_and_the_destination_after_two_dashes() {
+    let s = setup();
+    let with_port = Ssh::new(&RemoteConfig {
+        ssh_port: Some(2222),
+        ..s.config.clone()
+    });
+    assert_eq!(
+        with_port.args("true"),
+        [
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=3",
+            "-p",
+            "2222",
+            "--",
+            "dev@build.example",
+            "true"
+        ]
+    );
+    assert_eq!(
+        s.ssh.args("true"),
+        [
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=3",
+            "--",
+            "dev@build.example",
+            "true"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_script_runs_on_the_fake_remote_with_its_arguments_as_given() {
+    let s = setup();
+    let remote = s.fake.remote_home();
+    let script = "printf \"%s|%s\" \"$HOME\" \"$1\"";
+    let out = within(
+        "the call",
+        s.ssh.run(script, &["a b $(touch pwned)"], secs(20)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.status, 0);
+    assert_eq!(
+        out.stdout,
+        format!("{}|a b $(touch pwned)", remote.display())
+    );
+    assert!(!remote.join("pwned").exists());
+
+    // The one call made: the options, the destination, and the script and
+    // its argument each in single quotes, after `sh -c` and `$0`.
+    let command = "sh -c 'printf \"%s|%s\" \"$HOME\" \"$1\"' smithagents 'a b $(touch pwned)'";
+    let expected: Vec<String> = s
+        .ssh
+        .args(command)
+        .into_iter()
+        .map(|a| a.into_string().unwrap())
+        .collect();
+    assert_eq!(s.fake.calls(), [expected]);
+}
+
+#[tokio::test]
+async fn strange_values_reach_the_remote_script_as_one_argument_each() {
+    let s = setup();
+    let homes = [
+        "~/sa $(touch pwned) `touch pwned2`",
+        "/path with spaces/*",
+        "~/$HOME;x|y&z",
+    ];
+    for home in homes {
+        assert!(RemoteHome::parse(home).is_ok(), "{home:?}");
+    }
+    let values = [
+        homes[0],
+        homes[1],
+        homes[2],
+        "a b",
+        "$HOME",
+        "*",
+        "x\ty",
+        "a;b",
+        "\"q\"",
+        "back\\slash",
+        "-oProxyCommand=x",
+        "",
+    ];
+    let out = within("the call", s.ssh.run(EACH_ARGUMENT, &values, secs(20)))
+        .await
+        .unwrap();
+    let expected: String = values.iter().map(|v| format!("[{v}]")).collect();
+    assert_eq!(out.stdout, format!("{}{expected}", values.len()));
+    assert_eq!(pwned_files(s.scratch.path()), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn the_fake_remote_sees_nothing_of_this_machine() {
+    let s = setup();
+    let remote = s.fake.remote_home();
+    // A login shell on the fake remote reads no profile, not even its own.
+    std::fs::write(remote.join(".profile"), "echo profile-was-read\n").unwrap();
+    let out = within(
+        "the call",
+        s.ssh.run(
+            "env; printf \"login PATH=%s\\n\" \"$(\"$SHELL\" -lc \"echo \\$PATH\")\"; pwd",
+            &[],
+            secs(20),
+        ),
+    )
+    .await
+    .unwrap();
+    let mut names = Vec::new();
+    for line in out.stdout.lines() {
+        if let Some((name, _)) = line.split_once('=') {
+            names.push(name.to_owned());
+        }
+    }
+    for name in &names {
+        assert!(
+            [
+                "HOME",
+                "SHELL",
+                "PATH",
+                "LC_ALL",
+                "PWD",
+                "SHLVL",
+                "_",
+                "OLDPWD",
+                "login PATH"
+            ]
+            .contains(&name.as_str()),
+            "the fake remote sees {name}"
+        );
+    }
+    let lines: Vec<&str> = out.stdout.lines().collect();
+    assert!(lines.contains(&format!("HOME={}", remote.display()).as_str()));
+    assert!(lines.contains(&"PATH=/usr/bin:/bin"));
+    assert!(lines.contains(&"LC_ALL=C"));
+    let login = s.scratch.path().join("login-sh");
+    assert!(lines.contains(&format!("SHELL={}", login.display()).as_str()));
+    assert!(lines.contains(&"login PATH=/usr/bin:/bin"));
+    assert!(!out.stdout.contains("profile-was-read"));
+    // It runs in the fake remote's home.
+    assert_eq!(
+        std::fs::canonicalize(lines.last().unwrap()).unwrap(),
+        std::fs::canonicalize(remote).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_command_that_fails_there_is_its_exit_status() {
+    let s = setup();
+    let out = within(
+        "the call",
+        s.ssh
+            .run("echo first >&2; echo oops >&2; exit 3", &[], secs(20)),
+    )
+    .await
+    .unwrap();
+    assert_eq!((out.status, out.stdout.as_str()), (3, ""));
+    assert_eq!(out.stderr_last_line, "oops");
+}
+
+#[tokio::test]
+async fn output_is_read_up_to_a_mebibyte() {
+    let s = setup();
+    let out = within(
+        "the call",
+        s.ssh.run("head -c 1048576 /dev/zero", &[], secs(20)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.stdout.len(), 1024 * 1024);
+    let err = within(
+        "the call",
+        s.ssh.run("head -c 1048577 /dev/zero", &[], secs(20)),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, RemoteError::BadAnswer(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn ssh_failures_say_what_ssh_said() {
+    let s = setup();
+    // The texts OpenSSH prints, quoted from its sources and documentation
+    // (not from a run of ssh).
+    s.fake.fail(255, "Host key verification failed.");
+    let err = within("the call", s.ssh.run("true", &[], secs(20)))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        RemoteError::SshFailed {
+            last_line: "Host key verification failed.".into()
+        }
+    );
+    assert!(err.host_key_failure() && err.retried() && !err.permission_failure());
+
+    s.fake
+        .fail(255, "dev@build.example: Permission denied (publickey).");
+    let err = within("the call", s.ssh.run("true", &[], secs(20)))
+        .await
+        .unwrap_err();
+    assert!(err.permission_failure() && err.retried() && !err.host_key_failure());
+
+    s.fake.fail(
+        255,
+        "ssh: connect to host build.example port 22: Connection refused",
+    );
+    let err = within("the call", s.ssh.run("true", &[], secs(20)))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        RemoteError::SshFailed {
+            last_line: "ssh: connect to host build.example port 22: Connection refused".into()
+        }
+    );
+    assert!(!err.permission_failure() && !err.host_key_failure());
+
+    let missing = Ssh::new(&RemoteConfig {
+        ssh_program: s.scratch.path().join("no-such-ssh"),
+        ..s.config.clone()
+    });
+    let err = within("the call", missing.run("true", &[], secs(20)))
+        .await
+        .unwrap_err();
+    assert_eq!(err, RemoteError::SshMissing);
+    assert!(!err.retried());
+}
+
+/// Waits until `pid` is gone. At the deadline it is still the process this
+/// test started (each one here lives longer than the wait unless killed):
+/// it is killed, and the test fails.
+async fn assert_gone(pid: u32, what: &str) {
+    use rustix::process::{kill_process, Pid, Signal};
+
+    let deadline = Instant::now() + PATIENCE;
+    while pid_alive(pid) {
+        if Instant::now() >= deadline {
+            if let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) {
+                let _ = kill_process(pid, Signal::KILL);
+            }
+            panic!("{what} was not killed");
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+#[tokio::test]
+async fn a_call_that_does_not_answer_is_given_up_and_killed() {
+    let s = setup();
+    s.fake.hang();
+    // fake-ssh writes its pid first thing; the limit leaves it room to get
+    // there on a stalled machine.
+    let started = Instant::now();
+    let err = within("the call", s.ssh.run("true", &[], secs(2)))
+        .await
+        .unwrap_err();
+    assert_eq!(err, RemoteError::SshTimedOut);
+    assert!(err.retried());
+    assert!(started.elapsed() >= secs(2), "given up before its limit");
+    let pid = s
+        .fake
+        .hang_pid()
+        .expect("fake-ssh did not write its pid within the 2 s limit");
+    assert_gone(pid, "the hanging ssh").await;
+}
+
+#[tokio::test]
+async fn a_call_given_up_leaves_nothing_behind() {
+    let s = setup();
+    // The remote command starts a process of its own and waits for it: only
+    // killing the call's whole process group ends that one too.
+    let script = "sleep 60 & echo $! > child.pid; wait";
+    let err = within("the call", s.ssh.run(script, &[], secs(2)))
+        .await
+        .unwrap_err();
+    assert_eq!(err, RemoteError::SshTimedOut);
+    let pid = std::fs::read_to_string(s.fake.remote_home().join("child.pid"))
+        .expect("the remote command did not start its process within the 2 s limit");
+    assert_gone(
+        pid.trim().parse().unwrap(),
+        "the remote command's own process",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn the_route_comes_from_ssh_g() {
+    let s = setup();
+    s.fake
+        .answer_g("user dev\nhostname 127.0.0.1\nport 22\nproxycommand none\nproxyjump none\n");
+    assert_eq!(
+        within("ssh -G", s.ssh.route()).await.unwrap(),
+        Route::Direct {
+            host: "127.0.0.1".into()
+        }
+    );
+    s.fake
+        .answer_g("hostname build.example\nproxyjump bastion\n");
+    assert_eq!(
+        within("ssh -G", s.ssh.route()).await.unwrap(),
+        Route::Proxied {
+            host: "build.example".into()
+        }
+    );
+    s.fake
+        .answer_g("hostname build.example\nproxycommand nc -X connect %h %p\n");
+    assert_eq!(
+        within("ssh -G", s.ssh.route()).await.unwrap(),
+        Route::Proxied {
+            host: "build.example".into()
+        }
+    );
+    // The -G call has no BatchMode and no command.
+    assert_eq!(
+        s.fake.calls()[0],
+        ["-G", "--", "dev@build.example"].map(String::from)
+    );
+    let with_port = Ssh::new(&RemoteConfig {
+        ssh_port: Some(2222),
+        ..s.config.clone()
+    });
+    within("ssh -G", with_port.route()).await.unwrap();
+    assert_eq!(
+        s.fake.calls().last().unwrap(),
+        &["-G", "-p", "2222", "--", "dev@build.example"].map(String::from)
+    );
+
+    // No hostname, or one that could be read as something else: not an
+    // address to use.
+    for g in ["user dev\n", "hostname -oProxyCommand=x\n"] {
+        s.fake.answer_g(g);
+        let err = within("ssh -G", s.ssh.route()).await.unwrap_err();
+        assert!(matches!(err, RemoteError::BadAnswer(_)), "{g:?}: {err:?}");
+    }
+    s.fake
+        .fail(255, "command-line line 0: garbage at end of line");
+    assert_eq!(
+        within("ssh -G", s.ssh.route()).await.unwrap_err(),
+        RemoteError::SshFailed {
+            last_line: "command-line line 0: garbage at end of line".into()
+        }
+    );
+}
+
+/// A TCP server on 127.0.0.1 that writes back what it reads; it stands for
+/// the daemon's port on the remote.
+async fn echo_server() -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let (mut from, mut to) = stream.split();
+                let _ = tokio::io::copy(&mut from, &mut to).await;
+            });
+        }
+    });
+    port
+}
+
+#[tokio::test]
+async fn a_forward_carries_a_loopback_port_and_ends_with_its_handle() {
+    let s = setup();
+    let echo_port = echo_server().await;
+    let forward = within("the forward", s.ssh.forward(echo_port))
+        .await
+        .unwrap();
+    let local = forward.local_port();
+    assert_ne!(local, echo_port);
+
+    let mut stream = TcpStream::connect(("127.0.0.1", local)).await.unwrap();
+    stream.write_all(b"ping").await.unwrap();
+    let mut back = [0u8; 4];
+    within("the echo", stream.read_exact(&mut back))
+        .await
+        .unwrap();
+    assert_eq!(&back, b"ping");
+    drop(stream);
+
+    let spec = format!("127.0.0.1:{local}:127.0.0.1:{echo_port}");
+    assert_eq!(
+        s.fake.calls(),
+        [[
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            "-o",
+            "ServerAliveInterval=15",
+            "-o",
+            "ServerAliveCountMax=3",
+            "-N",
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-L",
+            &spec,
+            "--",
+            "dev@build.example",
+        ]
+        .map(String::from)]
+    );
+
+    drop(forward);
+    let deadline = Instant::now() + PATIENCE;
+    while TcpStream::connect(("127.0.0.1", local)).await.is_ok() {
+        assert!(
+            Instant::now() < deadline,
+            "the forward still answers after its handle was dropped"
+        );
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+#[tokio::test]
+async fn a_forward_that_cannot_bind_fails_with_ssh_s_line() {
+    let s = setup();
+    s.fake.fail(255, "Could not request local forwarding.");
+    let err = within("the forward", s.ssh.forward(1)).await.unwrap_err();
+    assert_eq!(
+        err,
+        RemoteError::ForwardFailed {
+            last_line: "Could not request local forwarding.".into()
+        }
+    );
+    assert!(err.retried());
+}
+
+/// Runs the built `fake-ssh` itself with `args`, `FAKE_SSH_DIR` set on it
+/// alone (or not at all), and returns how it ended; it is killed if it has
+/// not ended within the patience.
+fn run_fake_ssh(dir: Option<&Path>, args: &[&str]) -> Output {
+    let mut cmd = Command::new(fake_ssh_bin());
+    cmd.args(args)
+        .env_remove("FAKE_SSH_DIR")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(dir) = dir {
+        cmd.env("FAKE_SSH_DIR", dir);
+    }
+    let mut child = cmd.spawn().unwrap();
+    let deadline = Instant::now() + PATIENCE;
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("fake-ssh {args:?} did not end");
+        }
+        std::thread::sleep(POLL);
+    }
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn fake_ssh_keeps_to_its_contract() {
+    let s = setup();
+    let out = run_fake_ssh(None, &["--", "dev@build.example", "true"]);
+    assert_eq!(out.status.code(), Some(255));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "fake-ssh: FAKE_SSH_DIR is not set\n"
+    );
+
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = busy.local_addr().unwrap().port();
+    let spec = format!("127.0.0.1:{port}:127.0.0.1:9");
+    let dir = s.fake.control_dir();
+    let out = run_fake_ssh(Some(dir), &["-N", "-L", &spec, "--", "dev@build.example"]);
+    assert_eq!(out.status.code(), Some(255));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        format!("bind [127.0.0.1]:{port}: Address already in use\n")
+    );
+
+    for spec in [
+        "127.0.0.1:1:10.0.0.1:80",
+        "0.0.0.0:1:127.0.0.1:80",
+        "1:127.0.0.1:80",
+    ] {
+        let out = run_fake_ssh(Some(dir), &["-N", "-L", spec, "--", "dev@build.example"]);
+        assert_eq!(out.status.code(), Some(255), "{spec}");
+    }
+}
