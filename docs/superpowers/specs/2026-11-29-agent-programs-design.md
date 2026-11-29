@@ -204,10 +204,10 @@ and `/usage` run has `--gemini_dir <home>/agy-home` and `--log-file <file>`
 | **Stop a running turn** | TERM to the group, KILL after 2 s (as today) | the same: a `result` at once, `status` `ERROR`, `finished_reason` `interrupted`, exit 1, no child left; the conversation resumes after it | the same [unconfirmed what it prints] |
 | **Run unattended** | `--dangerously-skip-permissions`: every tool, no prompt | `--dangerously-skip-permissions` (`always-proceed`) and `artifactReviewPolicy: always-proceed` in `--settings`, so it never waits on a plan review | `--dangerously-bypass-approvals-and-sandbox`: no approval, no sandbox |
 | **What it risks; sandbox** | everything the user can do; no sandbox used | the same; `--sandbox` exists (blocks `~/.ssh`, `.env`, unapproved network): not used, since an agent pushes over SSH and calls `gh` | the same; `--sandbox workspace-write` exists but blocks the network and writes outside the folder, and a worktree's git data is outside it (commits would fail): not used for turns |
-| **Model** | `--model <name>` | `--model <slug>`; the slug carries the effort (`gemini-3.8-flash-low`, `-medium`, `-high`; `agy models` lists them) | `-m <name>` |
+| **Model** | `--model <name>` | `--model <slug>`, always passed (the default slug when none is set); the slug carries the effort (`gemini-3.8-flash-low`, `-medium`, `-high`; `agy models` lists them) | `-m <name>` |
 | **Effort** | `--effort low\|medium\|high\|xhigh\|max` | in the model's slug; `--effort` exists but is not passed (how it combines with a slug's effort [unconfirmed]) | `-c model_reasoning_effort="<level>"` |
 | **System-prompt append** | `--append-system-prompt <text>`, every turn | cannot: the append opens the session's first message (below) | `-c developer_instructions=<TOML string>`, every turn |
-| **Structured answer (polish)** | `-p --output-format json --json-schema <schema> --dangerously-skip-permissions --no-session-persistence --strict-mcp-config --tools Read,Grep,Glob`; `structured_output` | the turn's command line and stdin line without `--dangerously-skip-permissions`, with `--json-schema <schema>` and `--settings` holding a read-only deny list; `result.structured_output` | `codex exec --json --ephemeral --sandbox read-only --ignore-user-config --skip-git-repo-check -C <repo> --output-schema <file> -`; the last `agent_message`'s text parsed as JSON |
+| **Structured answer (polish)** | `-p --output-format json --json-schema <schema> --dangerously-skip-permissions --no-session-persistence --strict-mcp-config --tools Read,Grep,Glob`; `structured_output` | the turn's command line and stdin line without `--dangerously-skip-permissions`, with `--json-schema <path>` (a file the daemon writes for the run; the inline form [unconfirmed], not used) and `--settings` holding a read-only deny list; `result.structured_output` | `codex exec --json --ephemeral --sandbox read-only --ignore-user-config --skip-git-repo-check -C <repo> --output-schema <file> -`; the last `agent_message`'s text parsed as JSON |
 | **Tokens and cost** | `result.usage`, `total_cost_usd` | the sum of the `usage` of the turn's `DONE` `agent_response` steps (`input_tokens`, `output_tokens`, `cache_read_tokens`); no cost; `result.usage` is the conversation's running total, not used | `turn.completed.usage`: `input_tokens` less `cached_input_tokens`, `cached_input_tokens`, `output_tokens`; no cost |
 | **Plan or account limits** | `rate_limit_event` | not in its stream; read from a run of its own, `agy --gemini_dir <home>/agy-home -p /usage`: the percent left per model group and window, with its reset, and no model turn ("Limits per program") | cannot in `exec` (the experimental app-server's `account/rateLimits/read` has them: later); no reading |
 | **Version; minimum** | `claude --version` (`2.1.332 (Claude Code)`); minimum `2.1.331`, the version the committed recordings came from | `agy --version` (not in `--help`) prints `1.5.18`; minimum `1.5.18`, the version of the recordings | `codex --version` (`codex-cli 0.151.0`); minimum: the version of the recordings (expected `0.151.0`) |
@@ -263,7 +263,8 @@ Notes on the table:
   and fails: a turn with `agy did not start the turn within 2 minutes. Its
   log is LOG on the machine where this Workspace's agents run.`, a polish
   pass with `polish pass N failed in agy; retry`. The program hold counts it
-  as a run that failed before it began. agy's own `--print-timeout` is not
+  as a run that failed before it began ("cannot tell": two in a row). agy's
+  own `--print-timeout` is not
   used: it was seen with `-p` only [unconfirmed with the stdin form].
 - **agy's `--settings`** is "a JSON object of settings.json keys … for this
   session only, never saved". A turn passes `{"artifactReviewPolicy":
@@ -293,6 +294,12 @@ Notes on the table:
 - **Codex's `--output-schema`** takes a file: the harness writes the schema to
   `<home>/run/schemas/<uuid>.json` (mode 0600, in the daemon's private run
   folder) and removes it when the run ends, however it ends.
+- **agy's `--json-schema`** is given a file's path the same way [decided]: the
+  recorded structured runs passed one, so the agy harness writes the schema
+  to its own `<home>/run/schemas/<uuid>.json` for the run (mode 0600),
+  passes that path, and removes the file when the run ends, however it ends.
+  The inline form (the JSON itself as the argument) is [unconfirmed] for agy
+  and not used.
 - **Codex needs `--skip-git-repo-check`** because a plain folder (folder mode)
   is not a git repository; it is passed always.
 - **Codex's tokens:** its `input_tokens` include the cached ones (its sample:
@@ -427,7 +434,7 @@ pub struct ProgramSettings {
 
 #[derive(Default)]
 pub struct ProgramDefaults {
-    /// `None`: the program's own default.
+    /// `None`: the program's own default (agy: this design's default slug).
     pub model: Option<String>,
     pub effort: Option<Effort>,
 }
@@ -457,6 +464,10 @@ pub enum Effort { Low, Medium, High, Xhigh, Max }
   given `--effort` (how it combines with a slug's own effort was not tried),
   so `programs.agy.effort` is not passed, and agy's block in Agent defaults
   has no Effort menu.
+- **agy is always given `--model`** [decided]: `programs.agy.model`, else
+  this design's default slug for agy, `gemini-3.8-flash-medium`. So the
+  model, and its group of plan windows ("Limits per program"), is always
+  known to the daemon.
 - `SMITHAGENTS_POLISH_MODEL`, when set, still wins for a polish pass under
   Claude Code, and only there (it holds a Claude model's name).
 
@@ -577,7 +588,8 @@ for more than 30 seconds; the state is right, the agent is silent.
 The polish schemas already mark `additionalProperties: false` and list every
 property as required, which OpenAI's strict schemas demand; whether Codex
 accepts their `minItems` and `maxItems` is [unconfirmed] (real run C4 uses
-pass 1's own schema). agy and Claude Code take the schema inline.
+pass 1's own schema). Claude Code takes the schema inline; agy and Codex a
+file's path (notes on the table).
 
 ### Where a program must be
 
@@ -643,7 +655,7 @@ pass 1's own schema). agy and Claude Code take the schema inline.
 | **Precedence, highest first** | as the agent's environment plan says | an API key (`modelProvider` gemini with `GEMINI_API_KEY`; seen: an invented key was refused, not passed over for the stored login); Application Default Credentials (`AGY_ADC_AUTH=true`); the stored login | `CODEX_API_KEY` (documented for `exec`); the stored login in `CODEX_HOME` (ChatGPT, or an API key given to `codex login --with-api-key`). Whether `exec` reads `OPENAI_API_KEY`, `CODEX_ACCESS_TOKEN` or `OPENAI_BASE_URL` itself is [unconfirmed]; they are listed because inheriting them could only send a credential elsewhere |
 | **Left inherited on purpose** | as the agent's environment plan says | `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`, `GOOGLE_CLOUD_QUOTA_PROJECT`, `GOOGLE_APPLICATION_CREDENTIALS` (inert without the switch; an agent's tools use them) | `CODEX_CA_CERTIFICATE`, `SSL_CERT_FILE` |
 | **Where a login is kept** | `.credentials.json` in its folder (Linux, Windows) or the Keychain, keyed to the folder (macOS) | the OS keyring (the Keychain item "Antigravity CLI"; Linux's secret service over D-Bus; Windows' Credential Manager), one per OS user, shared with Antigravity's app and IDE extensions on that user; seen: a run in a new empty `--gemini_dir` folder signed in from it | `$CODEX_HOME/auth.json` or the OS keyring, as `cli_auth_credentials_store` says |
-| **Kept apart per daemon by** | `CLAUDE_CONFIG_DIR=<home>/claude-config` (A2's own folder) | nothing: each daemon's own `--gemini_dir` folder keeps its conversations and settings apart, not the login, which stays in the keyring; every daemon of one OS user runs agy on the same Google account (the owner chose their personal account [decided]). Apart only by a Gemini API key per daemon, or by another OS user, machine or container | `CODEX_HOME=<home>/codex-home`, with `-c cli_auth_credentials_store="file"` on the login command and on every run, so the login is that folder's `auth.json` (whether a keyring entry is keyed per `CODEX_HOME` is not documented) |
+| **Kept apart per daemon by** | `CLAUDE_CONFIG_DIR=<home>/claude-config` (A2's own folder) | nothing: each daemon's own `--gemini_dir` folder keeps its conversations and settings apart, not the login, which stays in the keyring: agy runs on the account the OS user's agy is signed in to, whatever folder it is given, so every daemon of one OS user runs agy on the same Google account [decided]. Apart only by a Gemini API key per daemon, or by another OS user, machine or container | `CODEX_HOME=<home>/codex-home`, with `-c cli_auth_credentials_store="file"` on the login command and on every run, so the login is that folder's `auth.json` (whether a keyring entry is keyed per `CODEX_HOME` is not documented) |
 | **A check that spends nothing** | `claude auth status --json` (exit 0 signed in, 1 not) | its `/usage` run, `agy --gemini_dir <home>/agy-home -p /usage` (no model turn) [decided]: exit 0 with at least one line it can read is signed in; anything else is "cannot tell" (a signed-out agy was not seen). It reads the stored login only. agy has no `login`, `logout` or status subcommand | `codex login status`: exit 0 when credentials are present [documented]; only the exit status is read (its text may show part of a key) |
 | **How a refusal shows** | A2's three readings | `result.status` `ERROR`, `finished_reason` `error`, exit 3, `result.error` holding `API key not valid` (a refused key, seen) or `authentication required` (no login [unconfirmed]) | [unconfirmed]: real run C5 |
 
@@ -662,7 +674,7 @@ pass 1's own schema). agy and Claude Code take the schema inline.
   that running agy inside another application is not supported on consumer
   plans. A Gemini API key (GEMINI_API_KEY in Secrets) keeps within it.`
   [my call: support it and say so; the owner decides whether to use agy on a
-  personal Google account, and chose to: decided]
+  personal Google account]
 - **agy on a remote Linux machine** needs an unlocked secret service over
   D-Bus for its login [documented]; a daemon started over SSH has none. The
   API key way works there; the guide says so.
@@ -799,9 +811,11 @@ turn is given are masked in what it prints.
     that run's answer. A2's sign-in check is the same run.
   - **Which group a model belongs to**, by its slug, as `agy models` lists
     them: `gemini-…` to `gemini_models`; `claude-…` and `gpt-…` to
-    `claude_and_gpt_models`. With no model set for agy (agy's own default)
-    or another slug, the group is not known and the plan hold holds nothing
-    for agy; the program hold still does [my call].
+    `claude_and_gpt_models`. The daemon always passes `--model` for agy (the
+    Workspace's agy model, else the default slug), so a run with no model
+    cannot arise [decided]. A slug whose group the daemon cannot tell holds
+    nothing: its windows' reading is "unknown"; the program hold still
+    applies.
   - **What is held, and until when**: with C1's "The plan's limit is
     reached" On, the queued intents that would start under agy, while a
     window of the group of the Workspace's agy model reads `rejected` in its
@@ -874,8 +888,10 @@ is a refusal that counts, read by the table (a refused key is `refused`;
 another error is "cannot tell" unless it printed text or used a tool); one
 that ends `interrupted` is a stop and is not counted; a tool step in `ERROR`
 (a denied tool) is the tool's, not the run's. A run ended by the first
-step's time limit, though the daemon stopped it, is one that failed before it
-began [my call].
+step's time limit (a turn or a polish pass) is one that failed before it
+began ("cannot tell": two in a row); it counts although the other runs the
+daemon stops do not, because it is agy that did not start, not a person who
+stopped it.
 
 **What is held**, on this daemon and for P only. Queued intents that would
 start under P (the intent's `program`, else the Workspace's default) stay
@@ -1019,7 +1035,8 @@ second plan merged first and took it; then `0009`), `NNNN_agent_programs.sql`:
   with.`
 - A group `Agent programs`, one block per program, its name as the title:
   - its status line (texts below);
-  - `Model`, a text field, placeholder `The program's default`;
+  - `Model`, a text field, placeholder `The program's default` (agy's:
+    `gemini-3.8-flash-medium`, the slug used when the field is empty);
   - `Effort`, a menu: `The program's default`, `Low`, `Medium`, `High`,
     `Extra high`, `Max` (not in agy's block: under its `Model` field,
     `agy's model names carry their effort, as gemini-3.8-flash-medium does.`);
@@ -1134,9 +1151,10 @@ No real `claude`, `agy` or `codex`; no network beyond loopback.
   `ENV_VALUES_FILE` (as the agent's environment plan gives `fake-claude`),
   `VERSION` (printed for `--version`; default the minimum), and
   `STRUCTURED_FILE` (agy: printed as the `result`'s `structured_output` when
-  argv has `--json-schema`; Codex: printed as the last `agent_message`'s text
+  argv has `--json-schema`, and the schema file copied to
+  `FAKE_AGY_SCHEMA_COPY`; Codex: printed as the last `agent_message`'s text
   when argv has `--output-schema`, and the schema file copied to
-  `FAKE_CODEX_SCHEMA_COPY`, so a test sees it existed while the run ran).
+  `FAKE_CODEX_SCHEMA_COPY`; so a test sees it existed while the run ran).
   `fake-codex` answers `login status` with `FAKE_CODEX_LOGIN_STATUS_EXIT`
   (A2's check) and appends each `login`/`logout` run to `FAKE_CODEX_AUTH_LOG`.
   `fake-agy` answers `-p /usage` with `FAKE_AGY_USAGE` (default the
@@ -1172,10 +1190,11 @@ No real `claude`, `agy` or `codex`; no network beyond loopback.
   on the first message only; Codex: the TOML string, with a text holding `"`,
   `\` and a line break), `--settings` (and `modelProvider` when the
   environment holds `GEMINI_API_KEY`), the structured run's flags, the schema
-  file removed after success, failure and timeout. For agy also: every run
-  has `--gemini_dir <home>/agy-home` and `--log-file` under
-  `<home>/logs/agy/`, never `-p` for a turn or a structured run, never
-  `--effort`; the 50 newest logs are kept; `agy_stream_init_only.jsonl` with
+  file (agy's `--json-schema` path, Codex's `--output-schema`) removed after
+  success, failure and timeout. For agy also: every run has `--gemini_dir
+  <home>/agy-home` and `--log-file` under `<home>/logs/agy/`, never `-p` for
+  a turn or a structured run, always `--model` (the default slug when none
+  is set), never `--effort`; the 50 newest logs are kept; `agy_stream_init_only.jsonl` with
   `SLEEP` ends at the first step's time limit (the limit a parameter the test
   sets short) with TERM to the group and the sentence naming the log. The
   process's life (exit, stderr tail, grandchildren, stop) is tested once, on
@@ -1202,9 +1221,9 @@ No real `claude`, `agy` or `codex`; no network beyond loopback.
   that fails records nothing; two checks within a minute make one run, and a
   turn's end makes one when the last is older; with the plan hold On and
   `gemini_models.five_hour` at 0%, a queued agy intent waits until that
-  reset while the Workspace's agy model is `gemini-3.8-flash-medium`, and
-  starts once it is a `claude-` slug or none, and a Claude Code intent
-  starts meanwhile.
+  reset while the Workspace's agy model is `gemini-3.8-flash-medium` (or
+  none is set: the default slug), and starts once it is a `claude-` slug or
+  a slug of no known group, and a Claude Code intent starts meanwhile.
 - **The program hold** (a paused clock; fixtures made from the recordings,
   and A2's hand-made `claude_stream_auth_failed.jsonl`): five queued Codex
   intents, a queue limit of one, every limit off: two runs that fail before
@@ -1270,11 +1289,14 @@ thread ids (replaced by made-up UUIDs, the same one throughout a file, and a
 resume's the same as its first run's); every absolute path (agy's
 `init.cwd`, a tool's `Path`, a denied tool's error message, Codex's
 `command` strings, `tool_info.output`, `log_uri`, `workspace_uris`) as
-`/work`; the folder listing of `ls` beyond `note.txt`; any account name,
-email, organization or plan name; any token or key, and the invented key of
-A6; host names; every line of a log (agy's `--log-file` logs name the
-account; none is committed). Kept: event kinds, field names, usage numbers,
-model names, `status` and error texts that hold none of the above.
+`/work`; anything of the machine in a tool's output (`tool_info.output`,
+Codex's command output): its times, as one fixed made-up time in UTC, its
+user and group names, and its paths [decided]; the folder listing of `ls`
+beyond `note.txt`; any account name, email, organization or plan name; any
+token or key, and the invented key of A6; host names; every line of a log
+(agy's `--log-file` logs name the account; none is committed). Kept: event
+kinds, field names, usage numbers, model names, `status` and error texts
+that hold none of the above.
 
 ## Compatibility
 
@@ -1373,8 +1395,7 @@ check is its `/usage` run, and its refusal readings are as recorded.
 - **agy on a personal Google account**: the official FAQ says running agy
   inside another application is not supported on consumer plans, and
   breaking Google's terms "can result in suspension or termination of your
-  account". The design says so in the app; the owner decides, and chose to
-  run agy on their personal account [decided].
+  account". The design says so in the app; the owner decides.
 - **agy's login cannot be kept apart per daemon** on one OS user, and needs a
   desktop keyring: a remote Linux daemon started over SSH may not reach it.
   The API key way works everywhere.
@@ -1487,9 +1508,10 @@ check is its `/usage` run, and its refusal readings are as recorded.
 22. The refusal a person reads from agy (`result.error`) is cut to its first
     line and 300 characters.
 23. agy's `/usage` run: at most 15 seconds; a check or a turn's end within a
-    minute of the last run uses its answer; with no agy model set, or a slug
-    of no known group, agy's plan hold holds nothing.
-24. A run that the first step's time limit ended counts toward the program
-    hold as one that failed before it began, though the daemon stopped it;
-    a turn ended `interrupted` otherwise is a stop, and its agent ends
-    `Done`.
+    minute of the last run uses its answer. (Decided on 2026-11-29, no
+    longer a call: `--model` is always passed for agy, so only a slug of no
+    group the daemon can tell holds nothing.)
+24. A turn ended `interrupted` is a stop, and its agent ends `Done`.
+    (Decided on 2026-11-29, no longer a call: a run that the first step's
+    time limit ended, turn or polish pass, counts toward the program hold as
+    "cannot tell".)
