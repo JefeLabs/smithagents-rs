@@ -75,9 +75,9 @@ the queue when the agents' sign-in fails instead of burning through it.
   "Signing in").
 - A sign-in per agent or per container under one daemon (see "Several
   subscriptions").
-- Telling which account a sign-in belongs to: nothing in the CLI's
-  documented output names one (the SDK's `accountInfo()` does; see the
-  calls at the end).
+- Promising which account a sign-in belongs to: nothing in the CLI's
+  documented output does. The account is shown when Claude Code names it
+  ("The account"), and the label stands in when it does not.
 
 ## Anti-goals
 
@@ -153,7 +153,9 @@ named where it is used; this design depends on them as their plans say:
 
 Read on 2026-11-29, the pages themselves as Markdown from
 code.claude.com/docs: `authentication`, `cli-reference`, `env-vars`,
-`errors`, `headless`, `agent-sdk/typescript`, `settings-reference`; and
+`errors`, `headless`, `agent-sdk/typescript`, `settings-reference`,
+`claude-directory`, `settings`, `devcontainer`, `troubleshoot-install`,
+`commands`; and
 `claude --help`, `claude auth --help`, `claude auth status --help`,
 `claude auth login --help`, `claude auth logout --help`,
 `claude setup-token --help` of the CLI on this computer (2.1.332). No
@@ -177,11 +179,22 @@ Confirmed by the pages:
    `c` to copy the login URL", and paste the code back "at the `Paste code
    here if prompted` prompt". On macOS over SSH, when the Keychain refuses
    the write, it keeps the login in `.credentials.json` (mode 0600).
-4. **`CLAUDE_CONFIG_DIR`** moves the configuration folder ("All settings,
-   session history, and plugins"), its `.credentials.json`, and on macOS
-   keys the Keychain entry to that folder, "so a session with a different
-   `CLAUDE_CONFIG_DIR` reads a different entry". Project and local settings
-   cannot set it, nor `CLAUDE_CODE_OAUTH_TOKEN`.
+4. **`CLAUDE_CONFIG_DIR`** moves the configuration folder: "every
+   `~/.claude` path … lives under that directory instead. The same applies
+   to `.claude.json`, which otherwise sits at `~/.claude.json`"
+   (`claude-directory`). So it moves the user's `settings.json`,
+   `CLAUDE.md`, rules, skills, commands, subagents, output styles,
+   workflows, plugins, `projects/` (session history and auto memory),
+   keybindings and themes, and `.claude.json` ("App state, account details,
+   UI toggles, personal MCP servers", and the record that first-launch
+   setup was done: `devcontainer`). It moves `.credentials.json`, and on
+   macOS keys the Keychain entry to the folder, "so a session with a
+   different `CLAUDE_CONFIG_DIR` reads a different entry". It does not move
+   what a repository keeps: its `.claude/` folder (`settings.json`,
+   `settings.local.json`, `CLAUDE.md`, skills, subagents) and its
+   `.mcp.json` still apply; nor managed settings, nor the Anthropic profile
+   folder (`~/.config/anthropic`). Project and local settings cannot set
+   `CLAUDE_CONFIG_DIR`, nor `CLAUDE_CODE_OAUTH_TOKEN`.
 5. **Precedence**, highest first: cloud provider, `ANTHROPIC_AUTH_TOKEN`,
    `ANTHROPIC_API_KEY`, `apiKeyHelper`, `CLAUDE_CODE_OAUTH_TOKEN`, profile
    and federation, the stored login.
@@ -203,12 +216,27 @@ Confirmed by the pages:
    authenticates another way, such as a claude.ai login, a bearer token, or
    a cloud provider").
 
+What a recorded real stream shows. `crates/server/tests/fixtures/claude_stream_hello.jsonl`
+is a turn recorded from a real run of Claude Code 2.1.331 on a
+subscription login (its `system/init` line says `"claude_code_version":
+"2.1.331"`). Its `system/init` line carries `"apiKeySource": "none"`, and
+its `result` line carries `"api_error_status": null`. Its history shows
+that the `result` line also had `credential_expires_at`, removed when the
+fixture was redacted of account metadata. `claude_stream_tool_use.jsonl`
+carries `"apiKeySource": "none"` too. No recorded stream has an assistant
+`error` (none records a failing run), and `claude_stream_rate_limited.jsonl`
+and `claude_stream_rate_limit_after_result.jsonl` are hand-written: they
+carry neither `apiKeySource` nor `api_error_status`. So the CLI's own
+stream carries two of the three readings the hold uses; the third is the
+SDK's type only.
+
 Not confirmed, and how the design treats it:
 
-- That the CLI's own stream-json carries the assistant `error` and the
-  init `apiKeySource` exactly as the SDK's types do (the SDK reads that
-  stream). The parser reads them when present and ignores them when not;
-  one real failing run by the owner, never a test, settles it.
+- That the CLI's own stream carries an assistant `error` as the SDK's type
+  does. The parser reads it when present; a 401 in `api_error_status`
+  (seen in a real stream as a key) is the other way to see a refusal; one
+  real failing run by the owner, never a test, settles it. A reading that
+  is absent is "cannot tell" (see "A signal that is absent").
 - Whether `auth status` contacts Anthropic, and whether it validates a
   `CLAUDE_CODE_OAUTH_TOKEN` or only sees that it is set. The design takes
   `auth status` as "what Claude Code says it would sign in with", never as
@@ -216,12 +244,19 @@ Not confirmed, and how the design treats it:
 - Whether `auth status` applies a settings file's `env` block. If it does
   not, the per-turn `apiKeySource` still catches an API key that outranks
   the assignment.
-- What else the JSON holds (an email, an organization). The design reads
-  the exit code and the three documented fields only, and drops the rest
-  unread.
-- No documented field names the account or subscription of a turn. (The
-  SDK's `accountInfo()` call does, through the SDK's control protocol; it
-  is not used: see "Calls made for the owner".)
+- **Whether `auth status --json` names the account.** The pages promise
+  `authMethod`, `configDirectory` and `loginExpiresAt` and nothing else;
+  `/status` in an interactive session shows "Organization and Email rows"
+  (`authentication`), and the SDK's `AccountInfo` type has `email`,
+  `organization` and `subscriptionType`. The design reads those three
+  names from the JSON when they are present, as optional fields (see "The
+  account"), and works without them. If the CLI spells them otherwise,
+  nothing is shown; one real `claude auth status --json` run by the owner
+  settles the spelling.
+- What a first run in a fresh configuration folder asks for. Without
+  `.claude.json`, first-launch setup has not been done there; whether a
+  non-interactive `-p` run with permissions bypassed trips over anything
+  it would ask or record on first use is not documented (see "Risks").
 
 ## The design
 
@@ -253,7 +288,7 @@ changes shape.
 | `check(scope)` | `POST /v1/sign-ins/check`; its own timer; changes | starts checks; answers at once |
 | `agent_env()` | the agent service (A1 plan 3's `AgentEnvSource`) | the hold's sentence, or A1's environment with the own folder added |
 | `note_turn(signal)` | the agent service, from a turn or a polish pass | nothing: records a refusal, a credential source, a success |
-| `set_agents(..)`, `sign_agents_out()`, `set_settings(..)` | the routes below | the overview |
+| `set_agents(..)`, `sign_agents_out()`, `set_settings(..)` | the routes below | done, or why not |
 
 ### What a sign-in is
 
@@ -330,7 +365,10 @@ ended.
         "folder": "/path/to/home/claude-config",
         "label": "Max (personal)", "assigned_on": "2026-11-29",
         "auth_method": "claude.ai",
+        "account": {"email": "owner@example.com", "organization": "Example Org",
+                    "subscription": "max"},
         "ends_at": "2026-12-20T17:04:11Z", "ends_by": "login",
+        "last_turn": {"at": "2026-11-29T10:42:07Z", "found": "refused"},
         "hold": {"reason": "refused", "since": "2026-11-29T10:42:07Z"}
       }
     },
@@ -369,11 +407,16 @@ ended.
   sign-in variables `[agent_env]` names, sorted; `folder` the own folder's
   absolute path on the daemon's machine (with `own_folder` only);
   `auth_method` the CLI's last `authMethod` as it spells it, `null` when
-  unknown; `ends_by` is `token_year` or `login`; `hold` is `null` or
+  unknown; `account` is `null` or the account fields the last check read
+  (each optional, see "The account"); `ends_by` is `token_year` or
+  `login`; `last_turn` is `null` or what the last turn showed of the
+  sign-in, `found` one of `assigned`, `other`, `refused`, `not_sign_in`,
+  `nothing` (see "A signal that is absent"); `hold` is `null` or
   `{"reason", "since"}` with `reason` one of `refused`, `account_on_hold`,
   `organization`, `signed_out`, `other_sign_in`, `gone`.
-- No field carries a value, a reference, a command's output, or anything
-  the CLI printed but its `authMethod` and `loginExpiresAt`.
+- No field carries a value, a reference or a command's output. Of what
+  the CLI printed, only `authMethod`, `loginExpiresAt` and the account
+  fields are sent, and the account fields only in this answer.
 
 **A sign-in the app holds** (B2's Coder connection, client-side [decided]).
 The daemon never lists one. The app's model keeps its own rows, of kind
@@ -455,9 +498,9 @@ Three choices, one per daemon, kept by the sign-in service:
 
 | `choice` | What the agents' processes get | Who keeps the credential |
 | --- | --- | --- |
-| `machine` | whatever Claude Code finds where the daemon runs: the user's default configuration folder (`~/.claude`), shared by every daemon of that user there that has no assignment, and whatever the daemon's environment holds | Claude Code, in the user's default folder |
-| `own_folder` | `CLAUDE_CONFIG_DIR=<home>/claude-config`, set by the daemon itself (A1 plan 3's third layer, "what the daemon sets itself") | Claude Code, in that folder: `.credentials.json` (mode 0600) on Linux and Windows, a Keychain entry keyed to the folder on macOS |
-| `secrets` | the sign-in variables `[agent_env]` names, as A1 plan 3 builds it: a `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token` behind a pointer, or a `CLAUDE_CONFIG_DIR`, or another of `SIGN_IN_VARIABLES` | wherever the owner's pointer reads it: a vault, a password manager's command, a variable |
+| `machine` (the default) | what A1 plan 3 gives them: the sign-in variables `[agent_env]` names, if it names any ("in Secrets, not kept"); else whatever Claude Code finds where the daemon runs: the user's default configuration folder (`~/.claude`), shared by every daemon of that user there that has no assignment, and whatever the daemon's environment holds | Claude Code, in the user's default folder; or the owner's pointer |
+| `own_folder` | `CLAUDE_CONFIG_DIR=<home>/claude-config`, added by the sign-in service to the agents' environment | Claude Code, in that folder: `.credentials.json` (mode 0600) on Linux and Windows, a Keychain entry keyed to the folder on macOS |
+| `secrets` | the sign-in variables `[agent_env]` names, as A1 plan 3 builds it (a `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token` behind a pointer, or a `CLAUDE_CONFIG_DIR`, or another of `SIGN_IN_VARIABLES`), kept | wherever the owner's pointer reads it: a vault, a password manager's command, a variable |
 
 - **`own_folder` is the recommended choice** [my call]: two steps for the
   owner, no pointer, no vault, the same on every machine; Claude Code keeps
@@ -472,39 +515,71 @@ Three choices, one per daemon, kept by the sign-in service:
   folder's path is masked in what a turn prints, harmlessly.
 - `own_folder`: the daemon makes the folder (mode 0700) when the choice is
   made. SmithAgents never reads, writes, copies or removes anything in it.
-  It stays when the choice changes (it holds the login); the guide says to
-  sign out before deleting it (on macOS the Keychain entry outlives the
-  folder otherwise). The folder is also where Claude Code keeps the agents'
-  settings, history and plugins: the user's own `~/.claude` settings,
-  plugins and memory are not read by these agents. The guide says how to
-  copy a `settings.json` in.
+  It stays when the choice changes (it holds the login).
+- **What agents with their own folder stop reading.** `CLAUDE_CONFIG_DIR`
+  replaces `~/.claude` and `~/.claude.json` for them (the documentation's
+  list is under "What the agent CLI's documentation says", item 4): the
+  owner's own Claude Code settings, `CLAUDE.md`, plugins, skills, commands,
+  subagents, auto memory and personal MCP servers are not read by these
+  agents, who start from an empty folder. What a repository keeps in its
+  own `.claude/` and `.mcp.json`, and managed settings, still apply. The
+  Assign form says so before the owner chooses (texts under "The app"); the
+  guide says how to copy a `settings.json` or `CLAUDE.md` into the folder.
 - **Changing to or from `own_folder` moves the agents' Claude Code
   sessions**: a session made under one folder cannot be resumed under the
   other. So that change forgets every agent's CLI session id (the chats in
   SmithAgents are kept), and the next message of each agent starts a new
   session. It is refused while any turn is in flight: 409
   `turn_in_progress`. [my call]
-- **The choice is sticky.** [my call] An assignment that appears (the
-  owner writes a sign-in variable into `[agent_env]` by hand or through
-  Secrets) turns `machine` into `secrets` by itself. An assignment that
-  disappears (the pointer removed in Secrets, the file edited) does not
-  turn `secrets` back into `machine`: the agents' sign-in becomes
-  `signed_out` with the hold `gone`, and no turn runs until the owner
-  assigns one again or chooses the machine's own sign-in. A Workspace that
-  had a subscription of its own never runs on another one without a word.
-- `PUT /v1/sign-ins/agents` refuses what the file contradicts: `own_folder`
-  or `machine` while `[agent_env]` names a sign-in variable
-  (`sign_in_assigned_in_file`). `secrets` while it names none is accepted
-  and is the hold `gone` until a pointer is set: the app's token flow sends
-  it first and the pointer second, so no step of a change leaves the agents
-  on the machine's sign-in, even when the second call fails.
+- **The folder is in the daemon's home, and three things follow:**
+  - *A copy of the home* (a backup) copies the stored login with it on
+    Linux and Windows (`.credentials.json`); on macOS the login is in the
+    Keychain and is not in the copy. The guide says so, and that
+    `claude-config/` is the one thing in a daemon home to leave out of a
+    copy that leaves the machine.
+  - *Removing a Workspace* in the app deletes nothing (`docs/workspaces.md`,
+    "Removing a Workspace"): its folder stays, `claude-config/` and the
+    login in it stay signed in, and its daemon works through what it has
+    queued with that login, then stops once idle. Deleting the folder by
+    hand deletes the login on Linux and Windows; on macOS the Keychain
+    entry outlives the folder. So the Remove question gains a sentence
+    (texts under "The app"), and the guide's "To delete a Workspace's data"
+    says to sign its agents out first.
+  - *An agent can read its own daemon's sign-in folder.* Agents run
+    unattended, as the same user, with permissions bypassed: an agent can
+    read `<home>/claude-config/` (and on macOS ask the Keychain for its
+    entry), as an agent can read the user's default `~/.claude` today, and
+    as it can read another Workspace's folder of the same user. The folder
+    keeps Workspaces' subscriptions apart in what Claude Code signs in
+    with; it does not keep an agent from a credential, its own or another
+    Workspace's. Keeping files apart takes another user or a container
+    (B2).
+- **The choice is kept once the owner makes it.** [my call] `secrets` and
+  `own_folder` are set only through `PUT /v1/sign-ins/agents` (the Assign
+  form, or **Keep it** on a row whose sign-in variables are in Secrets but
+  not kept). With `machine`, sign-in variables written into `[agent_env]`
+  are used exactly as A1 plan 3 uses them, and the row says they are not
+  kept. With `secrets`, an assignment that disappears (the pointer removed
+  in Secrets, the file edited) does not fall back: the agents' sign-in
+  becomes `signed_out` with the hold `gone`, and no turn runs until the
+  owner assigns one again or chooses the machine's own sign-in. A Workspace
+  whose owner gave it a subscription of its own never runs on another one
+  without a word.
+- `PUT /v1/sign-ins/agents` refuses `own_folder` while `[agent_env]` names
+  a sign-in variable (`sign_in_assigned_in_file`). `machine` is accepted
+  with or without them (it means "not kept"). `secrets` while it names
+  none is accepted and is the hold `gone` until a pointer is set: the
+  app's token flow sends it first and the pointer second, so no step of a
+  change leaves the agents on the machine's sign-in, even when the second
+  call fails.
 - If `[agent_env]` gains a sign-in variable by hand while the choice is
   `own_folder`, both are set; Claude Code's precedence lets a token win
   over the folder's login, and the check reports `other_sign_in` (below).
 
 **Notes kept with the assignment.** A `label` the owner gives it
 ("Max (personal)"), shown on the card and in the popover, because nothing
-the CLI documents names the account. An `assigned_on` date: set to today
+the CLI documents promises to name the account (the account fields below
+may). An `assigned_on` date: set to today
 when the choice changes, editable (for a token, the day it was made).
 **When it ends**: for a token, `assigned_on` plus 365 days (`ends_by:
 token_year`), shown as "about"; for a login, the CLI's `loginExpiresAt`
@@ -515,6 +590,28 @@ token_year`), shown as "about"; for a login, the CLI's `loginExpiresAt`
   never logged and never in an error.
 - `assigned_on` is a date `YYYY-MM-DD`, not after today on the daemon's
   clock.
+- A turn's `credential_expires_at` (seen in a real stream), when it parses
+  as a time, also sets `ends_at` for a login.
+
+**The account.** [my call] "Which account is this Workspace on" is the
+owner's first question. When the agents' check finds, at the top of
+`claude auth status --json`, a string `email` (at most 254 characters),
+`organization` (at most 128) or `subscriptionType` (at most 64), each with
+no control character, the agents' row carries it as `account.email`,
+`account.organization`, `account.subscription`; any of them may be
+missing, and a value that breaks its bound is dropped. These are optional
+fields, read when present: the documentation does not promise them (see
+"What the agent CLI's documentation says").
+
+- Held in the daemon's memory only, replaced by each check, dropped when
+  the assignment changes; never stored, never logged, never in an event,
+  never in an error. Sent only in the answer of `GET /v1/sign-ins`, which
+  only the holder of the daemon's token gets; every other sign-in route
+  answers without a body. `Debug` of the type that holds them prints
+  `account: Some(..)`.
+- Shown in the popover and in Settings beside the label, never on the card
+  (a card is on screen whenever the app is).
+- Tests use made-up accounts only (`owner@example.com`, `Example Org`).
 
 ### Several subscriptions, step by step
 
@@ -533,14 +630,14 @@ and 3).
    and sign in in the browser with the first subscription's account. Then
    **Check now**: the daemon runs `claude auth status --json` with the
    agents' environment; it exits 0 with `authMethod` `claude.ai` and that
-   folder as `configDirectory`: "Signed in", "The login ends by …".
+   folder as `configDirectory`: "Signed in", "The login ends by …", and,
+   if Claude Code names it, the account beside the label.
 2. **Studio.** The same; its folder is
    `~/.smithagents/app-workspaces/<id>/claude-config/`; the second
    subscription's account. Two daemons, two homes, two folders: Claude Code
    keys each login to its folder, so neither daemon's agents sign in with
-   the other's. (Both run as the same user: a file one agent can read, so
-   can the other. Keeping files apart takes another user or a container,
-   B2.)
+   the other's. (Both run as the same user: see "An agent can read its own
+   daemon's sign-in folder".)
 3. **build box.** The same, through `ssh dev@build.example`; the folder is
    on that machine. Claude Code prints an address to open in a browser on
    this computer and asks for the code it then shows. Or a token: run
@@ -549,9 +646,10 @@ and 3).
    password manager's command, or a file of mode 0600); write
    `CLAUDE_CODE_OAUTH_TOKEN = { command = ["cat", "/path/to/claude-token"] }`
    under `[agent_env]` in build box's `~/.smithagents/secrets.toml` (a
-   command pointer is written by hand, A1), which makes the choice
-   `secrets` by itself; then **Change…** for the label and the day the
-   token was made; **Check now** (`authMethod` `oauth_token`).
+   command pointer is written by hand, A1); the agents' row then reads "In
+   Secrets (CLAUDE_CODE_OAUTH_TOKEN), not kept"; **Keep it** (with the label
+   and the day the token was made) makes it `secrets`; **Check now**
+   (`authMethod` `oauth_token`).
 
 **What stops one Workspace's agents from using another's subscription:**
 
@@ -572,16 +670,18 @@ and 3).
   `apiKeyHelper` or `ANTHROPIC_API_KEY` for every agent working in it. The
   check runs in the daemon's home and cannot see it; a turn's
   `apiKeySource` can, and holds after that turn.
-- *A missing assignment.* Sticky: refused, never a fallback.
+- *A missing assignment.* Once kept, refused, never a fallback.
 - *Workspaces without an assignment* share the machine's sign-in. The card
   and the popover say "Not assigned" so this is never a surprise.
 
 **What the app can and cannot verify.** It can show: what is assigned; that
 Claude Code, run with the agents' environment, says it is signed in, with
-which method and which folder; when a stored login ends; that each turn
-used a subscription and not an API key; that a turn was refused. It cannot
-show: which account or subscription a sign-in belongs to (the label is the
-owner's word); that a token is still accepted before a turn uses it; that
+which method and which folder; the account Claude Code names, when it names
+one (an optional reading); when a stored login ends; that each turn used a
+subscription and not an API key, when the turn says so; that a turn was
+refused. It cannot show: which account a sign-in belongs to when Claude
+Code does not name it (then the label is the owner's word only); that a
+token is still accepted before a turn uses it; that
 two Workspaces' pointers lead to two different tokens; a bearer token or a
 cloud credential that a repository's settings set (both read as
 `apiKeySource: none`).
@@ -660,16 +760,20 @@ can open it on the daemon's machine with the command typed and not run.
    `authMethod` is compared with what the assignment expects; with
    `own_folder`, `configDirectory`, when present, is compared with the
    folder inside the daemon and never kept or sent; `loginExpiresAt`, when
-   it parses as a time, becomes `ends_at`. Anything else is `unknown`.
+   it parses as a time, becomes `ends_at`; the account fields are read as
+   "The account" says. Anything else is `unknown`.
 
-| Assignment | Expected `authMethod` | Expected `apiKeySource` of a turn |
+What is in effect decides what is expected, whatever the choice (with
+`machine`, sign-in variables in `[agent_env]` are in effect too):
+
+| In effect | Expected `authMethod` | Expected `apiKeySource` of a turn |
 | --- | --- | --- |
-| `machine` | any | any |
-| `own_folder`; `secrets` naming only `CLAUDE_CONFIG_DIR` | `claude.ai` | `none` |
-| `secrets` naming `CLAUDE_CODE_OAUTH_TOKEN` (and no higher credential) | `oauth_token` | `none` |
-| `secrets` naming `ANTHROPIC_API_KEY` (and no `ANTHROPIC_AUTH_TOKEN`, no provider switch) | `api_key` | `ANTHROPIC_API_KEY` |
-| `secrets` naming a provider switch | `third_party` | `none` |
-| `secrets` otherwise | any | any |
+| no sign-in variable, no own folder | any | any |
+| the own folder; or only `CLAUDE_CONFIG_DIR` in `[agent_env]` | `claude.ai` | `none` |
+| `CLAUDE_CODE_OAUTH_TOKEN` (and no higher credential) | `oauth_token` | `none` |
+| `ANTHROPIC_API_KEY` (and no `ANTHROPIC_AUTH_TOKEN`, no provider switch) | `api_key` | `ANTHROPIC_API_KEY` |
+| a provider switch | `third_party` | `none` |
+| other sign-in variables | any | any |
 
 **When checks run:**
 
@@ -713,10 +817,12 @@ Workspace scope for the same reason.
 command (`gh auth token`) prints a token: A1 already keeps it only as a
 `Secret` and drops it. A declared `check` command and `claude auth status`
 may print anything: the first is never read past its exit status; of the
-second, only the exit status and the three fields above leave the code
-that parses it, each bounded (`authMethod` must be one of the six spellings
-or it is `null`; `loginExpiresAt` must parse as a time). Neither output is
-logged, kept, put in an event or an answer, or quoted in a sentence; the
+second, only the exit status, the three documented fields and the three
+account fields leave the code that parses it, each bounded (`authMethod`
+must be one of the six spellings or it is `null`; `loginExpiresAt` must
+parse as a time; the account fields as "The account" says). Neither output
+is logged, kept or quoted in a sentence, and nothing of it is put in an
+event or in any answer but the account fields in `GET /v1/sign-ins`; the
 log says "unreadable", "exit status N" or "did not answer", never a byte of
 it.
 
@@ -736,8 +842,26 @@ readings (and ignores each when it is absent):
 A polish pass's `json` result is read for `api_error_status` the same way.
 The agent service passes each to `note_turn`; the turn itself is recorded
 as today (its chat shows the CLI's own message after "Agent process
-failed:"). A turn that completes with no refusal and the expected source
-is a use: the row becomes `signed_in` with that time.
+failed:").
+
+**A signal that is absent is "cannot tell".** [my call] Another version of
+Claude Code may print none of the three readings. The rule: the service
+holds only on a reading that is there, and claims a sign-in was used only
+on a reading that is there. Each turn sets the agents' `last_turn`:
+
+| The turn | `found` | What follows |
+| --- | --- | --- |
+| a refusal reading (`error` of the three categories, or `api_error_status` 401) | `refused` | the hold |
+| an `apiKeySource` other than the expected one | `other` | the hold `other_sign_in` |
+| completed, not an error, `apiKeySource` present and as expected | `assigned` | the row becomes `signed_in`, `checked_at` the turn's end |
+| failed, its `result` line has the key `api_error_status` (null, or not 401), no refusal reading | `not_sign_in` | nothing: the row stays as it was |
+| anything else: completed without `apiKeySource`; failed with no `result` line, or one without `api_error_status`, and no `error` | `nothing` | nothing: the row stays as it was, and says it cannot tell |
+
+A `nothing` turn neither holds nor counts as a use; the row's state stays
+what the last check found, and the app shows the sentence for `nothing`
+under it (texts under "The app"). So a CLI that stops printing these
+readings makes the hold fall back to today's behaviour for that turn,
+said in a sentence, never a silent claim that the sign-in was checked.
 
 **What holds.** The agents' row holds when its state is `refused` (from a
 turn), `signed_out` (from a check, or `gone`) or `other_sign_in` (from a
@@ -802,7 +926,7 @@ so the app shows the command and says so. [my call]
 | --- | --- |
 | agents, `own_folder` | after the app asks, `POST /v1/sign-ins/agents/sign-out` runs `claude auth logout` with the agents' environment (10 seconds); the row is checked again, `signed_out`, and the queue holds |
 | agents, `machine` | shows `claude auth logout` and that it signs the user's own Claude Code and every unassigned Workspace there out |
-| agents, a token | none: a token is not signed out from SmithAgents; **Change…** assigns another, and removing the pointer leaves the hold `gone` |
+| agents, a token | none: a token is not signed out from SmithAgents; **Change…** assigns another, and removing a kept pointer leaves the hold `gone` |
 | plugin or provider with `sign_out` | shows the command and its scope |
 | plugin or provider without | none |
 
@@ -814,11 +938,14 @@ client sent.
 
 | Route | Body | Answer |
 | --- | --- | --- |
-| `GET /v1/sign-ins` | | 200, the overview; runs nothing |
-| `POST /v1/sign-ins/check` | `{}` or `{"id": "agents"}` | 202, the overview, the rows being checked with `checking: true`; results arrive as `sign_ins_updated` |
-| `PUT /v1/sign-ins/settings` | `{"interval_mins": 15}` or `{"interval_mins": null}` | 200, the overview |
-| `PUT /v1/sign-ins/agents` | `{"choice": "own_folder", "label": "Max (personal)", "assigned_on": null}` | 200, the overview (the agents' row being checked) |
-| `POST /v1/sign-ins/agents/sign-out` | `{}` | 200, the overview (the agents' row being checked) |
+| `GET /v1/sign-ins` | | 200, the overview; runs nothing; the only answer that carries the account fields |
+| `POST /v1/sign-ins/check` | `{}` or `{"id": "agents"}` | 202, no body; the rows read `checking: true` until their results arrive, each change announced by `sign_ins_updated` |
+| `PUT /v1/sign-ins/settings` | `{"interval_mins": 15}` or `{"interval_mins": null}` | 204 |
+| `PUT /v1/sign-ins/agents` | `{"choice": "own_folder", "label": "Max (personal)", "assigned_on": null}` | 204; the agents' row is checked again |
+| `POST /v1/sign-ins/agents/sign-out` | `{}` | 204, once `claude auth logout` ended; the agents' row is checked again |
+
+The client reads `GET /v1/sign-ins` after each of the others, as A1 plan
+4's link reads the secrets overview after each command.
 
 The agents' body has all three members: `choice` (`machine`,
 `own_folder`, `secrets`); `label`, a string or `null` (no label);
@@ -850,7 +977,7 @@ Nothing that is a credential.
 | What | Where |
 | --- | --- |
 | the interval, the agents' choice, label, `assigned_on`, the hold | the `settings` table, key `sign_ins`; no migration |
-| states, messages, `checked_at`, `checking`, back-off, what the CLI last said | the daemon's memory |
+| states, messages, `checked_at`, `checking`, back-off, `last_turn`, what the CLI last said (the account fields among it) | the daemon's memory |
 | the agents' own folder | `<home>/claude-config/`, made by the daemon, filled only by Claude Code |
 
 ```json
@@ -859,9 +986,7 @@ Nothing that is a credential.
  "hold": {"reason": "refused", "since": "2026-11-29T10:42:07Z", "under": "<sha256 hex>"}}
 ```
 
-A missing record is the default (15 minutes; `machine`, or `secrets` when
-`[agent_env]` already names a sign-in variable; no hold): every Workspace
-that exists today goes on as it is.
+A missing record is the default: 15 minutes, `machine`, no hold.
 
 ### The app
 
@@ -886,10 +1011,14 @@ opens the popover.
 - When the agents hold the queue, first: `The queue is held until the
   agents' sign-in is fixed.` (warn).
 - One row per sign-in, the daemon's then the app's own: its name (the
-  agents': `Claude Code · Max (personal)` with a label), the agents'
-  assignment line, the state's word, the time, the message under it, and
-  buttons: **Sign in** (any state but `signed_in`, when `sign_in` is not
-  null), **Check now**, **Sign out** (when `sign_out` is not null).
+  agents': `Claude Code · Max (personal)` with a label), for the agents
+  the account line and the assignment line, the state's word, the time,
+  the message under it, for the agents the last turn's line, and buttons:
+  **Sign in** (any state but `signed_in`, when `sign_in` is not null),
+  **Check now**, **Sign out** (when `sign_out` is not null).
+- The account line, when Claude Code named any of it: `Account:` and the
+  fields present joined by ` · `, as `Account: owner@example.com · Example
+  Org · max`. Without any: no line.
 - At its foot: **Check all** and **Settings…** (opens Settings, Sign-ins).
 - Without an overview, connected: `The daemon has not said what it is
   signed in to yet.`; not connected: `Not connected to the daemon`.
@@ -918,7 +1047,16 @@ alone; colours are tokens.
 | `secrets` with `ANTHROPIC_API_KEY` | `Assigned: an API key in Secrets (ANTHROPIC_API_KEY)` |
 | `secrets`, others | `Assigned: sign-in variables in Secrets (NAME, NAME)` |
 | `secrets`, none left (`gone`) | `Assigned, but gone from Secrets` |
-| `machine` | `Not assigned: the machine's own sign-in` |
+| `machine`, no sign-in variable | `Not assigned: the machine's own sign-in` |
+| `machine`, sign-in variables in `[agent_env]` | `In Secrets (CLAUDE_CODE_OAUTH_TOKEN), not kept: if it is removed there, the agents use the machine's own sign-in.` and a **Keep it** button |
+
+| `last_turn.found` | Line (`<time>` as C1's time texts) |
+| --- | --- |
+| `assigned` | `The last turn, <time>, used the assigned sign-in.` (with `machine` and nothing in effect: `The last turn, <time>, signed in.`) |
+| `other` | none: the state's message says it |
+| `refused` | none: the state's message says it |
+| `not_sign_in` | `The last turn, <time>, failed for another reason than the sign-in. Its chat shows Claude Code's message.` |
+| `nothing` | `The last turn, <time>, did not say which sign-in it used or why it failed, so the daemon cannot tell whether it used the assigned one. This Claude Code version may not print it.` |
 
 | When it ends | Line |
 | --- | --- |
@@ -982,7 +1120,16 @@ Appearance, Agent defaults, Sign-ins, Secrets, Source repositories, Limits
 - `How`, a choice:
   - `This Workspace's own sign-in folder`: `You sign in once with claude
     auth login. Claude Code keeps the login in <folder> and renews it.`
-    (`<folder>` as `<home>/claude-config` before the daemon has made it)
+    (`<folder>` as `<home>/claude-config` before the daemon has made it).
+    Under it, always, these two sentences:
+    `Agents with this Workspace's own sign-in folder do not use your own
+    Claude Code settings, plugins, skills, memory or connected (MCP)
+    servers: those stay in ~/.claude and ~/.claude.json, and these agents
+    start from an empty folder. What a repository keeps in its own .claude
+    folder and .mcp.json still applies.`
+    `Each agent's next message starts a new Claude Code session: what the
+    agents remember of earlier turns stays with the folder they used
+    before. Their chats are kept.`
   - `A token from claude setup-token`: `It lasts a year, and is found
     through a pointer: a variable of the daemon or a provider.` With this
     choice, A1 plan 4's pointer fields (`Points to`, the field) for
@@ -991,22 +1138,23 @@ Appearance, Agent defaults, Sign-ins, Secrets, Source repositories, Limits
   - `The machine's own sign-in`: `Shared with every Workspace on that
     machine that has no sign-in of its own.`
 - `Label`, placeholder `Max (personal)`: `A name for the subscription,
-  shown on the card. SmithAgents cannot see which account a sign-in
-  belongs to.`
+  shown on the card. Claude Code may also name the account once it is
+  checked; when it does not, the label is all there is.`
 - `Made on` (a token only), placeholder today's date as `YYYY-MM-DD`.
-- When the choice moves the folder and the Workspace has agents: `Each
-  agent's next message starts a new Claude Code session: what the agents
-  remember of earlier turns stays with the other folder. Their chats are
-  kept.`
+- Leaving the own folder for a token or the machine shows the second of
+  the two sentences above too.
 - **Save**, **Cancel**. The token choice sends `PUT /v1/sign-ins/agents`
   with `secrets` first (the agents hold as `gone` from then), then A1's
-  `PUT /v1/secrets/agent-env/CLAUDE_CODE_OAUTH_TOKEN`. Leaving a token for
-  the folder or the machine sends A1's `DELETE` of that variable first,
-  then `PUT /v1/sign-ins/agents`. So a change that stops half way leaves
-  the agents held, never on another sign-in. A refusal of either call
-  shows its sentence under the form and keeps what was typed. Nothing is
+  `PUT /v1/secrets/agent-env/CLAUDE_CODE_OAUTH_TOKEN`. Leaving sign-in
+  variables for the folder or the machine sends `PUT … secrets` first when
+  they are not kept, then A1's `DELETE` of each, then
+  `PUT /v1/sign-ins/agents`. So a change that stops half way leaves the
+  agents held, never on another sign-in. A refusal of any call shows its
+  sentence under the form and keeps what was typed. Nothing is
   optimistic: rows change when the overview the link reads after the
   answer arrives.
+- **Keep it** sends `PUT /v1/sign-ins/agents` with `secrets`, the label
+  and the date, from a small form of those two fields.
 
 **Renew…** (a token): the four token lines, `Made on` (today), **Save**
 (sends the date), **Cancel**.
@@ -1021,16 +1169,31 @@ in` (`signed_out`, `gone`), `Queue held: the agents use another sign-in`
 **After a switch** of Workspace the new shell starts with no overview, as
 for secrets and limits: nothing of the Workspace left is shown.
 
+**The Remove question** (`docs/workspaces.md`, "Removing a Workspace";
+`workspace_vm.rs`, `remove_local_text`, and B1 plan 2's `remove_ssh_text`)
+gains one sentence. The Workspace being removed is never the open one, so
+the app has no overview of it:
+
+- A Workspace on this computer whose folder holds `claude-config/` (the
+  app looks whether it is there and never reads inside it): `Its agents'
+  own Claude Code sign-in, in claude-config in that folder, stays signed
+  in. To end it, open the Workspace and sign its agents out in Sign-ins
+  first.` On macOS, then: `Deleting the folder later does not end it: the
+  login is kept in the Keychain.`
+- A Workspace on another machine (the app cannot look there): `If its
+  agents have a sign-in folder of their own on <destination>, it stays
+  signed in there.`
+
 ### Every sentence the daemon writes
 
 The agents' row (`message`; the app adds times and the fixes above):
 
 | Case | State | Message |
 | --- | --- | --- |
-| `machine`, signed in | `signed_in` | `Not assigned: the agents use the Claude Code sign-in of the machine the daemon runs on, which every Workspace there without a sign-in of its own shares.` |
-| `machine`, exit 1 | `signed_out` | `Claude Code is not signed in on the machine the daemon runs on.` |
+| nothing in effect (`machine`, no sign-in variable), signed in | `signed_in` | `Not assigned: the agents use the Claude Code sign-in of the machine the daemon runs on, which every Workspace there without a sign-in of its own shares.` |
+| nothing in effect, exit 1 | `signed_out` | `Claude Code is not signed in on the machine the daemon runs on.` |
 | `own_folder`, exit 1 | `signed_out` | `This Workspace's own sign-in folder has no Claude Code login yet.` |
-| `secrets`, exit 1 | `signed_out` | `Claude Code does not sign in with the variables assigned in Secrets.` |
+| sign-in variables in effect (`secrets`, or `machine` with them), exit 1 | `signed_out` | `Claude Code does not sign in with the variables assigned in Secrets.` |
 | a sign-in variable does not resolve | `signed_out` | `The assigned sign-in cannot be read: NAME (SENTENCE).` (A1's sentence; several joined by `; `) |
 | another variable does not | `unknown` | `The agents' environment cannot be put together, so Claude Code was not asked. See Settings, Secrets.` |
 | `gone` | `signed_out` | `The sign-in assigned to the agents is gone from Secrets. Assign one again, or choose the machine's own sign-in.` |
@@ -1136,7 +1299,11 @@ test spends anything or signs anything in or out.
   `"is_error": true, "api_error_status": 401`), one each for
   `account_on_hold` and `oauth_org_not_allowed`, and
   `claude_stream_api_key_helper.jsonl` (`system/init` with
-  `"apiKeySource": "apiKeyHelper"`).
+  `"apiKeySource": "apiKeyHelper"`), each made from the recorded
+  `claude_stream_hello.jsonl` with only those fields changed. The
+  hand-written `claude_stream_rate_limited.jsonl`, which has neither
+  `apiKeySource` nor `api_error_status`, is the stream of a version that
+  prints neither.
 - **`fake-vault`** (A1 plan 2) answers `status` by its control files
   already (`signed-out` exits 4).
 - **A fixture plugin** with `[sign_in.command]` and a `check` script in the
@@ -1147,11 +1314,16 @@ test spends anything or signs anything in or out.
   plan 4's `FakeSecrets`; every text in a GPUI-free view model.
 
 **The proof that nothing leaks.** One test makes every check print a
-marker: `auth status` answers JSON with `"token": "LEAK-5ecret"` and
-`"email": "someone@example.invalid"` and writes the marker to standard
-error; the fixture check command prints it on both streams. The marker and
-the email are absent from every answer, every event, the database bytes
-and its write-ahead log, the daemon's log, and `Debug` of every type.
+marker: `auth status` answers JSON with `"token": "LEAK-5ecret"`,
+`"email": "owner@example.com"`, `"organization": "Example Org"` and
+`"subscriptionType": "max"`, and writes the marker to standard error; the
+fixture check command prints it on both streams. The marker is absent from
+every answer, every event, the database bytes and its write-ahead log, the
+daemon's log, and `Debug` of every type. The three account values are in
+the answer of `GET /v1/sign-ins` and nowhere else: not in another route's
+answer, an event, the database, the log or a `Debug` print. With an
+`email` of 300 characters, or one holding a line break, there is no email
+and the rest still shows.
 
 **The proof that the daemon never signs in.** Every route is driven, then:
 `FAKE_CLAUDE_AUTH_LOG` holds only `auth status --json` and, after the
@@ -1188,6 +1360,21 @@ Worth a test, because the design implies it and it is easy to miss:
   again after a person's check.
 - A turn refused while the choice is `secrets` with no variable yet (the
   token flow half done) never runs: the hold `gone` came first.
+- **An absent signal is "cannot tell".** With `own_folder` and the row
+  `signed_out` from a check, then `unknown`: a turn whose stream is
+  `claude_stream_rate_limited.jsonl` (no `apiKeySource`, no
+  `api_error_status`) ends failed and holds nothing, the row's state does
+  not change, and `last_turn.found` is `nothing`; a turn whose stream is
+  `claude_stream_hello.jsonl` with its `apiKeySource` line removed
+  completes, does not make the row `signed_in`, and is `nothing` too; the
+  recorded stream as it is makes it `assigned`.
+- At the upgrade: a home with a `CLAUDE_CODE_OAUTH_TOKEN` in `[agent_env]`
+  and no `sign_ins` record is `machine`, its agents get exactly the
+  environment A1 plan 3 gives them, and removing the variable gives them
+  the machine's sign-in as before; after **Keep it**, removing it is `gone`.
+- The Remove question has its sentence when `claude-config/` is in the
+  Workspace's folder and not when it is absent; the app never opens
+  anything inside it.
 - A label of 61 characters, with a line break, or holding `sk-ant-` is
   refused, and the refusal does not repeat it.
 - Each `[sign_in]` refusal of the manifest, each with its `rule()`; the
@@ -1217,12 +1404,18 @@ Worth a test, because the design implies it and it is easy to miss:
   rebase.
 - **Events:** `sign_ins_updated` is new; an older client skips it.
 - **The agent CLI:** an older CLI without `configDirectory`,
-  `loginExpiresAt`, `apiKeySource`, `error` or `api_error_status` gives
-  fewer readings, never wrong ones; without the refusal readings a refused
-  turn burns the queue as it does today.
-- **Existing Workspaces:** no record means `machine` (or `secrets` where
-  `[agent_env]` already assigns one), no hold, 15 minutes: nothing changes
-  until the owner assigns a subscription.
+  `loginExpiresAt`, the account fields, `apiKeySource`, `error` or
+  `api_error_status` gives fewer readings, never wrong ones: an absent
+  reading is "cannot tell" and holds nothing, so a refused turn of such a
+  CLI burns the queue as it does today, and the row says it cannot tell.
+- **Existing Workspaces: nothing changes at the upgrade.** Every existing
+  Workspace is `machine` (not assigned) after the upgrade, and its agents
+  get exactly the environment they got before, sign-in variables of
+  `[agent_env]` included, until its owner assigns something in Sign-ins.
+  What is new for every Workspace, assigned or not: the daemon runs
+  `claude auth status` to check the agents' sign-in (at its start and on
+  the interval), and a turn that Claude Code says was refused holds the
+  queue instead of letting it start intent after intent.
 
 ## Suggested split into plans
 
@@ -1237,7 +1430,7 @@ In this order, one implementer in the worktree at a time, after A1's plans
    `PUT /settings`, the event, the client calls, `PROTOCOL`, the guide's
    first part (`docs/sign-ins.md`).
 2. **The agents' assignment and the hold.** The parser's three readings
-   and `note_turn`, the own folder, the sticky choice, the service as the
+   and `note_turn`, the own folder, the kept choice, the service as the
    agent service's `AgentEnvSource`, the hold, its sentences, its record
    and its lifting, `PUT /agents` and the sign-out route, forgetting CLI
    sessions, the scheduler waking on `sign_ins_updated`, the two-daemon
@@ -1250,6 +1443,59 @@ In this order, one implementer in the worktree at a time, after A1's plans
 
 Plan 2 needs plan 1's service; plan 3 needs both wires (they can be pinned
 from this document, but the plans share the worktree).
+
+## What this part needs from plans not built yet
+
+What A2 relies on that those plans do not already promise in their own
+text, each with the task that should carry it. What they do promise (the
+`AgentEnvSource` seam, `assigns_sign_in`, the 409 and start-error texts,
+the secrets overview's `agent_env` and `providers`, `SecretCommands`,
+`Destination::as_str`, `SshRuntime`'s public `destination` and `port`) is
+not repeated. The hold's record is A2's own: nothing in those plans needs
+to survive a restart for it.
+
+| Plan, task | Wanted |
+| --- | --- |
+| A1 plan 2, Task 3 (`run_command`) | A run that reports only how a built-in plugin's command ended and never reads its output: `pub async fn run_command_status(&self, id: &str, command: &str, run: CommandRun<'_>) -> Result<(), ManagerError>`, with `run_command`'s refusals and `env` secrets; a non-zero exit is `ManagerError::Command(CommandRunError::Failed { status })`, a timeout `ManagerError::Command(CommandRunError::Timeout)`; standard output and standard error are not read. For `[sign_in.command] check`. Without it, A2 reads the first line through `run_command` and drops it. |
+| A1 plan 2, Task 1 (the manifest's checks) | The rule "a secret's `from_command` may not name a command that has `env`" stays about `from_command` only: a `[sign_in.command]` may name a command that has `env` (the vault's `status` needs its device configuration). |
+| A1 plan 3, Task 2 (`AgentEnv`) | `pub fn with(self, name: impl Into<String>, value: Secret) -> AgentEnv`: adds `name`, or replaces it, keeping the names sorted. The sign-in service adds `CLAUDE_CONFIG_DIR` this way, so the own folder is a given variable like the others (masked, and counted by `assigns_sign_in`). The plan's third layer, "what the daemon sets itself", stays empty, and its Global Constraints say so: a source of agent environments may add variables to what it answers; nothing else adds any. |
+| A1 plan 3, Task 6 (`set_agent_env`, `send_message`) | The agent service asks only the `Arc<dyn AgentEnvSource>` it was given, never the secrets service directly, and asks it again for each message, start and polish pass. A source's `Err(sentence)` is shown unchanged (the 409's message; after `could not start the agent: `; after `polish pass N could not start: `), and the agent and intent services log it at `warn` the first time only and at `debug` after (the source logs its own). |
+| A1 plan 3, Task 5 (`masked_events`) | Every `HarnessEvent` it does not mask passes through unchanged and in its place: A2 adds two events without text (`apiKeySource`, a refusal reading). |
+| A1 plan 3, Task 4 (`child_env`, `fake-claude`) | `child_env::set_agent_env` usable for a process that is not a turn (`claude auth status`, `claude auth logout`) from `crate::sign_ins`. `fake-claude` writes `FAKE_CLAUDE_ENV_NAMES_FILE` before any other branch of the script, so A2's `auth` branch, which comes next and exits, still records the names. |
+| A1 plan 4, Task 4 (the form) | The `Points to` choice, its note and its one field as a part of their own that a second form can hold: a state type (`PointerFields`: the choice and the field's input) with a constructor from an origin, the providers and `providers_allowed`, a render function, and `fn pointer(&self, cx: &App) -> PointerInput` (Task 2's `pointer_of`). The Assign form uses it for `CLAUDE_CODE_OAUTH_TOKEN`. |
+| B1 plan 3, Task 4 (the install's note) | The note after a first install, `SmithAgents does not check that Claude Code is signed in. To sign in: ssh <destination>, then run claude.`, is one function in `workspace_vm` (`install_sign_in_note(destination)`), because A2 makes its first sentence untrue and replaces it with: `Claude Code there needs a sign-in: Sign-ins, on the Workspace card, says how and checks it.` |
+| B1 plan 2, Task 8 (`remove_ssh_text`) | It stays one function returning the question's text, so A2 can add its sentence for an SSH Workspace after it. |
+
+## Risks
+
+- **A first run in a fresh folder.** An own folder starts without
+  `.claude.json`, so Claude Code's first-launch setup has not been done
+  there. Whether a non-interactive `-p` turn with permissions bypassed
+  stops at anything Claude Code asks or records on first use (setup, a
+  notice about bypassed permissions, a trust question) is not documented,
+  and only one real run by the owner can settle it. What a person sees if
+  that first turn fails for a reason that is not the sign-in: the agent's
+  chat shows "Agent process failed:" and Claude Code's own message; the
+  queue is not held (the turn is `not_sign_in` or `nothing`), so the next
+  queued intent may fail the same way; the agents' row says
+  `The last turn, <time>, failed for another reason than the sign-in. Its
+  chat shows Claude Code's message.` The guide says what to try: run
+  `CLAUDE_CONFIG_DIR='<folder>' claude` once in a terminal where the daemon
+  runs, finish what it asks, and quit.
+- **Readings the CLI does not promise.** The account fields and an
+  assistant `error` are the SDK's types, not promised by the CLI; a
+  version that drops `apiKeySource` or `api_error_status` makes every turn
+  `nothing` and the hold falls back to today's behaviour, said in a
+  sentence.
+- **`auth status` is Claude Code's word.** A revoked token reads as signed
+  in until a turn is refused; a person's Check now can then lift a hold
+  that is still right, and one intent fails again.
+- **The CLI's login in the daemon's home**, with what follows for copies,
+  removal and agents reading it (above).
+- **A direct message is refused while the hold stands**, and the intents
+  whose turns were already running when the refusal came still fail.
+- **Most of what A2 stands on is not built yet** (A1 plans 2 to 4, B1
+  plans 2 and 3); the section above lists what it needs from them.
 
 ## Left to the builder
 
@@ -1285,8 +1531,12 @@ from this document, but the plans share the worktree).
    macOS), never read by SmithAgents. A token in `[agent_env]` is the
    alternative.
 6. One assignment per daemon, not per agent or container.
-7. The assignment is sticky: a removed one refuses turns instead of falling
-   back to the machine's sign-in.
+7. The assignment is kept once the owner makes it in Sign-ins (Assign…,
+   Keep it): a removed one then refuses turns instead of falling back to
+   the machine's sign-in. A sign-in variable written into `[agent_env]` by
+   hand is used as A1 plan 3 uses it and shown as "not kept" until Keep it;
+   so every existing Workspace is `machine` after the upgrade and its
+   agents get exactly what they got before.
 8. The agents' check is `claude auth status --json` with the agents'
    environment, taken as Claude Code's word, not as proof; each turn's
    `apiKeySource` is checked against the assignment.
@@ -1307,13 +1557,26 @@ from this document, but the plans share the worktree).
 14. A label of 1 to 60 characters, refused when it holds `sk-ant-`; a
     token's end is "about" a year after the date the owner gives.
 15. The label on the card's second line.
-16. The SDK's `accountInfo()` (which names the account's email and
-    subscription) is not used: it needs the SDK's control protocol, and
-    the daemon would then hold an email address.
-17. A change of assignment goes through a held state (the token flow
+16. **The account.** `email`, `organization` and `subscriptionType` are
+    read from `claude auth status --json` when present (optional: the
+    documentation does not promise them), held in memory only, sent only
+    in `GET /v1/sign-ins`, never stored, logged or put in an event, and
+    shown in the popover and Settings beside the label, not on the card.
+    The SDK's `accountInfo()` is still not used: it needs the SDK's
+    control protocol.
+17. **An absent signal is "cannot tell".** A turn that does not carry a
+    reading neither holds nor counts as a use; the row keeps its state and
+    says it cannot tell.
+18. The Remove question says that a Workspace's own sign-in folder stays
+    signed in, and on macOS that deleting the folder does not end it; the
+    guide says to leave `claude-config/` out of a copy of a home that
+    leaves the machine.
+19. The sign-in routes other than `GET` answer without a body, so the
+    account fields travel in one answer only.
+20. A change of assignment goes through a held state (the token flow
     sets the choice before the pointer; leaving a token removes the
     pointer first), so a change that stops half way never runs a turn
     under another sign-in.
-18. The names: `/v1/sign-ins`, `sign_ins_updated`, `[sign_in]`, the six
+21. The names: `/v1/sign-ins`, `sign_ins_updated`, `[sign_in]`, the six
     states, the six error codes, the `sign_ins` settings key,
     `claude-config`.
