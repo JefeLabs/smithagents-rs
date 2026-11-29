@@ -17,7 +17,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use smithagents_core::agent::{AddSourceControl, Agent, ChatMessage, Repo};
-use smithagents_core::daemon::{DaemonInfo, DaemonToken};
+use smithagents_core::daemon::{DaemonInfo, DaemonToken, HostInfo};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::feedback::{
     FeedbackOutcome, FeedbackRequest, FeedbackSettings, FeedbackTargets, SubmissionId,
@@ -68,6 +68,10 @@ pub struct Health {
     /// daemon runs no git before it is asked to.
     #[serde(default)]
     pub git: Option<bool>,
+    /// The machine the daemon runs on; `None` from a daemon built before it
+    /// said so. Its `user_home` is a path on that machine.
+    #[serde(default)]
+    pub host: Option<HostInfo>,
 }
 
 #[derive(Debug, thiserror::Error)]

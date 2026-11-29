@@ -28,6 +28,7 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::json;
 use smithagents_core::agent::{AddSourceControl, Agent, AgentState, ChatMessage, Repo};
+use smithagents_core::daemon::HostInfo;
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::feedback::{
     FeedbackOutcome, FeedbackSettings, FeedbackTargets, SubmissionId,
@@ -872,7 +873,9 @@ fn agent_id(raw: &str) -> Result<AgentId, ApiError> {
 /// `latest_seq` and `instance_id` let a client tell whether its last seen
 /// event seq still means anything: seqs restart with every daemon. `git`
 /// says whether git could be run the last time something asked for it, or
-/// is `null` before that: nothing here runs git.
+/// is `null` before that: nothing here runs git. `host` is the machine the
+/// daemon runs on, read at each request; its `user_home` goes to a client
+/// that holds the token, as every answer does, and is never logged.
 async fn health(State(s): State<AppState>) -> Json<serde_json::Value> {
     Json(json!({
         "version": smithagents_core::VERSION,
@@ -883,6 +886,7 @@ async fn health(State(s): State<AppState>) -> Json<serde_json::Value> {
         "running_agents": s.service.running_agent_count(),
         "ws_clients": s.ws_clients.load(Ordering::SeqCst),
         "git": git::installed_as_last_found(),
+        "host": HostInfo::this_machine(),
     }))
 }
 

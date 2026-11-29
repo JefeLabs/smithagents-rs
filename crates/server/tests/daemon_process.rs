@@ -210,7 +210,8 @@ async fn daemon_writes_lockfile_and_serves_health() {
     assert_eq!(health["running_agents"], 0);
     assert_eq!(health["latest_seq"], 0);
     let instance_id = health["instance_id"].as_str().unwrap();
-    assert_eq!(instance_id.len(), 16, "{health}");
+    // Not the whole answer: it holds the home of the user running the test.
+    assert_eq!(instance_id.len(), 16, "{instance_id:?}");
     assert!(instance_id.chars().all(|c| c.is_ascii_hexdigit()));
     assert!(
         !info.token.expose().contains(instance_id),
@@ -426,6 +427,108 @@ async fn daemon_exits_and_removes_lockfile_on_sigterm() {
         .unwrap_or_else(|| panic!("daemon ignored SIGTERM; log:\n{}", daemon.log_text()));
     assert_eq!(status.code(), Some(0), "log:\n{}", daemon.log_text());
     assert_eq!(read_lockfile(&home).unwrap(), None);
+}
+
+#[tokio::test]
+async fn version_prints_the_version_line_and_starts_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let mut cmd = tokio::process::Command::new(DAEMON);
+    cmd.arg("--home")
+        .arg(&home)
+        .arg("--version")
+        .env_remove("SMITHAGENTS_HOME")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(PATIENCE, cmd.output())
+        .await
+        .expect("--version did not exit")
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stdout,
+        format!(
+            "smithagentsd {} protocol {}\n",
+            smithagents_core::VERSION,
+            smithagents_core::PROTOCOL
+        ),
+        "stderr:\n{stderr}"
+    );
+    assert!(out.status.success(), "{}; stderr:\n{stderr}", out.status);
+    assert_eq!(stderr, "", "nothing is logged");
+    assert!(!home.exists(), "no home, no lock, no lockfile");
+}
+
+#[tokio::test]
+async fn no_idle_exit_keeps_an_idle_daemon_up() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let mut daemon = Daemon::spawn(
+        tmp.path(),
+        "daemon",
+        &home,
+        &["--idle-timeout-secs", "1", "--no-idle-exit"],
+        None,
+    );
+    daemon.wait_for_lockfile(&home).await;
+
+    // Well past the idle timeout, with no client.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        daemon.exited().is_none(),
+        "the daemon exited for being idle; log:\n{}",
+        daemon.log_text()
+    );
+    assert_eq!(
+        read_lockfile(&home).unwrap().map(|i| i.pid),
+        Some(daemon.pid())
+    );
+
+    let sent = Command::new("kill")
+        .args(["-TERM", &daemon.pid().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let status = daemon
+        .wait_exit(PATIENCE)
+        .await
+        .unwrap_or_else(|| panic!("daemon ignored SIGTERM; log:\n{}", daemon.log_text()));
+    assert_eq!(status.code(), Some(0), "log:\n{}", daemon.log_text());
+    assert_eq!(read_lockfile(&home).unwrap(), None);
+    assert!(
+        !daemon.log_text().contains("idle, shutting down"),
+        "log:\n{}",
+        daemon.log_text()
+    );
+}
+
+#[tokio::test]
+async fn health_says_the_host() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let mut daemon = Daemon::spawn(tmp.path(), "daemon", &home, &[], None);
+    let info = daemon.wait_for_lockfile(&home).await;
+
+    let (status, body) = http_get(info.port, "/v1/health", Some(info.token.expose())).await;
+    assert_eq!(status, 200);
+    let health: Value = serde_json::from_str(&body).unwrap();
+    let host = &health["host"];
+    assert_eq!(host["os"], std::env::consts::OS);
+    assert_eq!(host["arch"], std::env::consts::ARCH);
+    // The daemon is this test's child and sees the same user. The home is
+    // compared, never printed.
+    let user_home = std::env::home_dir().map(|dir| dir.to_str().unwrap().to_owned());
+    assert!(
+        *host
+            == json!({
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+                "user_home": user_home,
+            }),
+        "the host is not this machine's, or its home is not this user's (keys: {:?})",
+        host.as_object().map(|o| o.keys().collect::<Vec<_>>())
+    );
 }
 
 #[tokio::test]

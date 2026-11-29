@@ -11,9 +11,9 @@ use std::time::Duration;
 use chrono::Utc;
 use futures::{SinkExt, Stream, StreamExt};
 use serde_json::json;
-use smithagents_client::{ensure_daemon, Client, ClientError, EnsureError, SpawnOptions};
+use smithagents_client::{ensure_daemon, Client, ClientError, EnsureError, Health, SpawnOptions};
 use smithagents_core::agent::{AddSourceControl, AgentState, ChatMessage, Role};
-use smithagents_core::daemon::{lockfile_path, read_lockfile, DaemonInfo};
+use smithagents_core::daemon::{lockfile_path, read_lockfile, DaemonInfo, HostInfo};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::{AgentId, MessageId};
 use smithagents_core::{PROTOCOL, VERSION};
@@ -100,7 +100,8 @@ async fn ensure_starts_daemon_when_none_running() {
         assert_eq!(health.version, VERSION);
         assert_eq!(health.running_agents, 0);
         assert_eq!(health.latest_seq, 0);
-        assert_eq!(health.instance_id.len(), 16, "{health:?}");
+        // Not the whole answer: it holds the home of the user running the test.
+        assert_eq!(health.instance_id.len(), 16, "{:?}", health.instance_id);
         assert!(health.instance_id.chars().all(|c| c.is_ascii_hexdigit()));
 
         // Detached into its own process group, so signals aimed at the caller's
@@ -785,6 +786,33 @@ async fn version_mismatch_is_reported_for_a_health_answer_without_newer_fields()
     .await;
 }
 
+#[test]
+fn a_health_answer_without_host_still_decodes() {
+    // The answer of a daemon from before `host`.
+    let previous = json!({
+        "version": "0.1.0", "protocol": 4, "pid": 4123, "instance_id": "0123456789abcdef",
+        "latest_seq": 7, "running_agents": 0, "ws_clients": 1, "git": null,
+    });
+    let health: Health = serde_json::from_value(previous.clone()).unwrap();
+    assert_eq!(health.host, None);
+    assert_eq!((health.version.as_str(), health.protocol), ("0.1.0", 4));
+
+    let mut current = previous;
+    current["host"] = json!({"os": "linux", "arch": "x86_64", "user_home": "/path/to/home"});
+    let health: Health = serde_json::from_value(current.clone()).unwrap();
+    assert_eq!(
+        health.host,
+        Some(HostInfo {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            user_home: Some("/path/to/home".into()),
+        })
+    );
+    current["host"]["user_home"] = json!(null);
+    let health: Health = serde_json::from_value(current).unwrap();
+    assert_eq!(health.host.and_then(|h| h.user_home), None);
+}
+
 #[tokio::test]
 async fn restarted_daemon_rejects_a_seq_from_before_the_restart() {
     let home = TestHome::new();
@@ -799,7 +827,7 @@ async fn restarted_daemon_rejects_a_seq_from_before_the_restart() {
         client.create_agent(repo.id).await.unwrap();
         client.create_agent(repo.id).await.unwrap();
         let before = client.health().await.unwrap();
-        assert_eq!(before.latest_seq, 2, "{before:?}");
+        assert_eq!(before.latest_seq, 2);
         // The latest seq is a valid position on this daemon.
         drop(client.events(Some(before.latest_seq)).await.unwrap());
         drop(client);

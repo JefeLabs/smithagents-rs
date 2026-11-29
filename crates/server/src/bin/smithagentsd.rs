@@ -2,8 +2,10 @@
 //!
 //! Startup: take the instance lock (exit 3 if another daemon holds it), open
 //! the store, bind 127.0.0.1 on a random port, generate the token, write the
-//! lockfile, then serve until idle, SIGTERM, SIGHUP or ctrl-c. On the way
-//! out the lockfile is removed and the process exits 0.
+//! lockfile, then serve until idle (never with `--no-idle-exit`), SIGTERM,
+//! SIGHUP or ctrl-c. On the way out the lockfile is removed and the process
+//! exits 0. `--version` prints the version line and exits 0 before any of
+//! that.
 
 use std::error::Error;
 use std::ffi::OsString;
@@ -17,7 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::Router;
-use smithagents_core::daemon::DaemonInfo;
+use smithagents_core::daemon::{DaemonInfo, DaemonVersion};
 use smithagents_plugin_host::WasmEngine;
 use smithagents_server::api::{router, AppState};
 use smithagents_server::events::EventBus;
@@ -42,7 +44,7 @@ use smithagents_server::store::Store;
 use tokio::net::TcpListener;
 
 const USAGE: &str = "usage: smithagentsd [--home <dir>] [--claude-bin <path>] [--git-bin <path>] \
-                     [--idle-timeout-secs <n>]";
+                     [--idle-timeout-secs <n>] [--no-idle-exit] [--version]";
 const EXIT_USAGE: u8 = 2;
 const EXIT_ALREADY_RUNNING: u8 = 3;
 
@@ -62,20 +64,33 @@ struct Options {
     /// The git program; repositories without source control need none.
     git_bin: PathBuf,
     idle_timeout: Duration,
+    /// False with `--no-idle-exit`: the daemon then never exits for being
+    /// idle, only for a signal.
+    idle_exit: bool,
 }
 
 #[derive(Debug, PartialEq)]
 enum Invocation {
     Run(Options),
     Help,
+    /// `--version`: print [`DaemonVersion::line`] and exit.
+    Version,
 }
 
+/// `--version` anywhere among the arguments wins over everything else,
+/// an argument that is not valid included: whatever a wrapper puts before
+/// it, a client asking for the version gets the line or nothing.
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String> {
+    let args: Vec<OsString> = args.into_iter().collect();
+    if args.iter().any(|arg| arg == "--version") {
+        return Ok(Invocation::Version);
+    }
     let mut opts = Options {
         home: None,
         claude_bin: PathBuf::from("claude"),
         git_bin: PathBuf::from("git"),
         idle_timeout: DEFAULT_IDLE_TIMEOUT,
+        idle_exit: true,
     };
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -95,6 +110,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, St
                     .ok_or_else(|| format!("{flag} expects whole seconds, got {raw:?}"))?;
                 opts.idle_timeout = Duration::from_secs(secs);
             }
+            "--no-idle-exit" => opts.idle_exit = false,
             other => return Err(format!("unknown argument '{other}'")),
         }
     }
@@ -134,6 +150,11 @@ fn main() -> ExitCode {
         Ok(Invocation::Run(opts)) => opts,
         Ok(Invocation::Help) => {
             println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        // Before logging, the lock or the home: nothing is created or written.
+        Ok(Invocation::Version) => {
+            println!("{}", DaemonVersion::this_build().line());
             return ExitCode::SUCCESS;
         }
         Err(msg) => {
@@ -301,13 +322,24 @@ async fn run(paths: &Paths, opts: Options) -> Result<(), Box<dyn Error>> {
     // holds waits for the hold to end, often by the clock alone: a daemon
     // that went away would start it only when next started.
     let running_submissions = state.feedback.clone();
-    let idle = IdleMonitor::new(opts.idle_timeout, ws_clients, move || {
-        service.running_agent_count() + running_submissions.running_submissions() + limits.waiting()
+    let idle = opts.idle_exit.then(|| {
+        IdleMonitor::new(opts.idle_timeout, ws_clients, move || {
+            service.running_agent_count()
+                + running_submissions.running_submissions()
+                + limits.waiting()
+        })
     });
+    // With `--no-idle-exit` only a signal stops the daemon.
     let stop = async move {
-        tokio::select! {
-            () = idle.wait_idle_exit() => tracing::info!("idle, shutting down"),
-            name = signal => tracing::info!("received {name}, shutting down"),
+        match idle {
+            Some(idle) => tokio::select! {
+                () = idle.wait_idle_exit() => tracing::info!("idle, shutting down"),
+                name = signal => tracing::info!("received {name}, shutting down"),
+            },
+            None => {
+                let name = signal.await;
+                tracing::info!("received {name}, shutting down");
+            }
         }
     };
     let served = serve(listener, router(state), stop).await;
@@ -512,6 +544,7 @@ mod tests {
                 claude_bin: PathBuf::from("claude"),
                 git_bin: PathBuf::from("git"),
                 idle_timeout: Duration::from_secs(600),
+                idle_exit: true,
             }))
         );
     }
@@ -534,9 +567,38 @@ mod tests {
                 claude_bin: PathBuf::from("/bin/fake"),
                 git_bin: PathBuf::from("/opt/git/bin/git"),
                 idle_timeout: Duration::from_secs(5),
+                idle_exit: true,
             }))
         );
         assert_eq!(parse(&["--help"]), Ok(Invocation::Help));
+    }
+
+    #[test]
+    fn version_and_no_idle_exit_are_flags() {
+        assert_eq!(parse(&["--version"]), Ok(Invocation::Version));
+        assert_eq!(
+            parse(&["--claude-bin", "/bin/fake", "--version"]),
+            Ok(Invocation::Version)
+        );
+        // Anywhere among the arguments, whatever else is there.
+        assert_eq!(
+            parse(&["--version", "--home", "/h", "--help"]),
+            Ok(Invocation::Version)
+        );
+        assert_eq!(parse(&["--bogus", "--version"]), Ok(Invocation::Version));
+        let Ok(Invocation::Run(opts)) = parse(&["--no-idle-exit"]) else {
+            panic!("--no-idle-exit is a flag of its own")
+        };
+        assert!(!opts.idle_exit);
+        let Ok(Invocation::Run(opts)) = parse(&["--idle-timeout-secs", "1", "--no-idle-exit"])
+        else {
+            panic!("--no-idle-exit goes with an idle timeout")
+        };
+        assert_eq!(
+            (opts.idle_timeout, opts.idle_exit),
+            (Duration::from_secs(1), false)
+        );
+        assert!(USAGE.contains("[--no-idle-exit]") && USAGE.contains("[--version]"));
     }
 
     #[test]
