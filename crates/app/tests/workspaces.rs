@@ -7,8 +7,9 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 use smithagents_app::workspaces::{
-    save_for_switch, workspace_folder, Entry, LoadedList, Workspace, WorkspaceId, WorkspaceList,
-    WorkspacesStore, LIST_SET_ASIDE_TEXT, SET_ASIDE_FILE, WORKSPACES_FILE,
+    make_workspace_folder, save_for_switch, workspace_folder, Entry, LoadedList, Workspace,
+    WorkspaceId, WorkspaceList, WorkspacesStore, LIST_READ_ONLY_TEXT, LIST_SET_ASIDE_TEXT,
+    SET_ASIDE_FILE, WORKSPACES_FILE,
 };
 use smithagents_app::{shell_options, AppConfig};
 
@@ -464,4 +465,111 @@ fn a_switch_saves_the_list_or_says_why_it_could_not() {
         "{said}"
     );
     assert!(file.join("kept").is_file());
+}
+
+// ---- Another app process holds the list --------------------------------------
+
+#[test]
+fn a_read_only_store_reads_the_whole_list_and_never_writes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    write_file(
+        home,
+        &json!({"version": 1, "last_opened": A, "workspaces": [
+            {"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+            {"id": A, "name": "Studio", "runtime": {"kind": "local"}},
+            {"id": B, "name": "build box", "runtime": {"kind": "orbital"}}]}),
+    );
+    let written = fs::read(home.join(WORKSPACES_FILE)).unwrap();
+    let mut store = WorkspacesStore::read_only(home);
+    let LoadedList { mut list, notice } = store.load();
+
+    assert_eq!(names(&list), ["Local", "Studio", "build box"]);
+    assert_eq!(list.at_launch().id, id(A));
+    assert_eq!(notice.as_deref(), Some(LIST_READ_ONLY_TEXT));
+    assert_eq!(
+        LIST_READ_ONLY_TEXT,
+        "SmithAgents is already open on this computer. \
+         Changes to the list of Workspaces are not saved in this window."
+    );
+    assert!(store.is_read_only());
+    assert!(!store.is_held(), "a third state, not a held list");
+    list.add_local("Annex".to_owned());
+    assert!(store.save(&list).is_err());
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+    // A switch says the notice and saves nothing.
+    assert_eq!(
+        save_for_switch(&store, &list, Some(LIST_READ_ONLY_TEXT)),
+        Some(LIST_READ_ONLY_TEXT.to_owned())
+    );
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+}
+
+#[test]
+fn a_read_only_store_never_sets_a_file_aside_nor_makes_one() {
+    // The file is the other process's: an unreadable one is left where it is.
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    fs::write(home.join(WORKSPACES_FILE), "{not json").unwrap();
+    let mut store = WorkspacesStore::read_only(home);
+    let loaded = store.load();
+    assert_eq!(names(&loaded.list), ["Local"]);
+    assert_eq!(loaded.notice.as_deref(), Some(LIST_READ_ONLY_TEXT));
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), b"{not json");
+    assert!(!home.join(SET_ASIDE_FILE).exists());
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = WorkspacesStore::read_only(dir.path());
+    let loaded = store.load();
+    assert_eq!(names(&loaded.list), ["Local"]);
+    assert_eq!(loaded.notice.as_deref(), Some(LIST_READ_ONLY_TEXT));
+    assert!(store.save(&loaded.list).is_err());
+    assert!(!dir.path().join(WORKSPACES_FILE).exists());
+}
+
+// ---- A Workspace's folder ------------------------------------------------------
+
+#[test]
+fn a_workspace_folder_is_made_owner_only_and_says_whether_this_call_made_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let a = id(A);
+    let folder = workspace_folder(home, &a);
+
+    assert!(make_workspace_folder(home, &a).unwrap());
+    assert_eq!(mode(&home.join("workspaces")), 0o700);
+    assert_eq!(mode(&folder), 0o700);
+    // Already there: kept as it is, and not this call's.
+    assert!(!make_workspace_folder(home, &a).unwrap());
+
+    // A `workspaces/` of the owner's keeps its mode.
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    fs::create_dir(home.join("workspaces")).unwrap();
+    fs::set_permissions(home.join("workspaces"), fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(make_workspace_folder(home, &a).unwrap());
+    assert_eq!(mode(&home.join("workspaces")), 0o755);
+    assert_eq!(mode(&workspace_folder(home, &a)), 0o700);
+}
+
+#[test]
+fn something_that_is_not_a_folder_is_never_taken_for_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let a = id(A);
+    let folder = workspace_folder(home, &a);
+    fs::create_dir(home.join("workspaces")).unwrap();
+    fs::write(&folder, "").unwrap();
+    let (at, e) = make_workspace_folder(home, &a).unwrap_err();
+    assert_eq!(at, folder);
+    assert_eq!(e.to_string(), "something that is not a folder is there");
+    assert!(folder.is_file(), "left as it is");
+
+    // The same one level up.
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    fs::write(home.join("workspaces"), "").unwrap();
+    let (at, e) = make_workspace_folder(home, &a).unwrap_err();
+    assert_eq!(at, home.join("workspaces"));
+    assert_eq!(e.to_string(), "something that is not a folder is there");
 }

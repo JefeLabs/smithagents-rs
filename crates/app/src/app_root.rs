@@ -31,12 +31,15 @@
 //! update of the shell, so a switch from it can drop the shell.
 //!
 //! The page's New form creates a Workspace on this computer
-//! ([`AppRoot::create_workspace`]): the list is saved with it first, then
-//! its folder is made, then it opens.
+//! ([`AppRoot::create_workspace`]): its folder is made, then the list is
+//! saved with it, then it opens.
+//!
+//! In an app process that does not hold the app home's lock
+//! ([`AppRootOptions::list_read_only`]) the list is read and shown as
+//! always and Workspaces open, but nothing is saved to the list, a create is
+//! refused, and the shells and the page say so.
 
-use std::fs::DirBuilder;
-use std::io;
-use std::os::unix::fs::DirBuilderExt as _;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::prelude::FluentBuilder as _;
@@ -54,11 +57,11 @@ use crate::tabs::PlaceholderHost;
 use crate::view_models::StatusMessage;
 use crate::views::workspaces::{CloseForm, PageEvent, WorkspacesPage};
 use crate::workspace_vm::{
-    folder_failed_text, save_failed_text, shown_name, validate_name, workspace_rows,
+    folder_failed_text, save_failed_text, shown_name_or_id, validate_name, workspace_rows,
 };
 use crate::workspaces::{
-    save_for_switch, workspace_folder, LoadedList, Workspace, WorkspaceId, WorkspaceList,
-    WorkspacesStore,
+    make_workspace_folder, save_for_switch, workspace_folder, LoadedList, Workspace, WorkspaceId,
+    WorkspaceList, WorkspacesStore, LIST_READ_ONLY_TEXT,
 };
 
 gpui_kit::actions!(
@@ -114,6 +117,10 @@ pub struct AppRootOptions {
     /// (it replaces their `tab_host`) and names the Workspace (their
     /// `workspace_name`).
     pub shells: ShellFactory,
+    /// Another app process holds the app home's lock (`run` takes it, see
+    /// [`crate::app_lock`]): the list is read and shown as always but never
+    /// saved, and the shells and the page say so.
+    pub list_read_only: bool,
 }
 
 /// The main window's root view: the engine, the list of Workspaces, the
@@ -135,9 +142,10 @@ pub struct AppRoot {
     /// list may save it.
     store: WorkspacesStore,
     list: WorkspaceList,
-    /// The notice of a list that could not be read or set aside (the store
-    /// refuses to save it), which every shell says.
-    held_notice: Option<String>,
+    /// The notice of a list the store refuses to save, which every shell
+    /// says: one that could not be read or set aside (held), or one another
+    /// app process holds (read-only).
+    unsaved_notice: Option<String>,
     /// The Workspace the shell is for.
     open_id: WorkspaceId,
     _subscriptions: Vec<Subscription>,
@@ -154,6 +162,7 @@ impl AppRoot {
             app_home,
             tab_host,
             mut shells,
+            list_read_only,
         } = options;
         let host = match tab_host {
             Some(factory) => factory(cx),
@@ -165,9 +174,15 @@ impl AppRoot {
             tracing::debug!("the web engine cannot attach to the window: {e}");
         }
 
-        let mut store = WorkspacesStore::new(&app_home);
+        let mut store = if list_read_only {
+            WorkspacesStore::read_only(&app_home)
+        } else {
+            WorkspacesStore::new(&app_home)
+        };
         let LoadedList { list, notice } = store.load();
-        let held_notice = notice.clone().filter(|_| store.is_held());
+        let unsaved_notice = notice
+            .clone()
+            .filter(|_| store.is_held() || store.is_read_only());
         let workspace = list.at_launch().clone();
         tracing::info!(workspace = %workspace.id, "opening the Workspace");
         let shell = build_shell(&mut shells, &engine, &app_home, &workspace, window, cx);
@@ -186,12 +201,14 @@ impl AppRoot {
             // shell under the page the focus, so its keys would act on what
             // is hidden. Only the shell is guarded: what the Kit draws beside
             // the root (a dialog over the page) keeps the focus it takes.
+            // The page takes it in its New form's field while that is open,
+            // so the next Escape closes the form, not the page.
             cx.on_focus_in(&shell_area, window, |this, window, cx| {
                 if this.page_shown {
                     tracing::debug!(
                         "the shell took the focus under the start page; giving it to the page"
                     );
-                    this.page.focus_handle(cx).focus(window, cx);
+                    this.page.update(cx, |page, cx| page.focus(window, cx));
                 }
             }),
             // The guard above acts on the next drawn frame. When the focus is
@@ -212,7 +229,7 @@ impl AppRoot {
                         tracing::debug!(
                             "the focus was lost under the start page; giving it to the page"
                         );
-                        this.page.focus_handle(cx).focus(window, cx);
+                        this.page.update(cx, |page, cx| page.focus(window, cx));
                     }
                 });
             }),
@@ -237,7 +254,7 @@ impl AppRoot {
             focus_before_page: None,
             store,
             list,
-            held_notice,
+            unsaved_notice,
             open_id: workspace.id,
             _subscriptions: subscriptions,
         }
@@ -283,16 +300,15 @@ impl AppRoot {
     pub fn show_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         tracing::debug!(workspace = %self.open_id, "showing the start page");
         self.list_on_page(cx);
-        let notice = self.held_notice.clone();
+        let notice = self.unsaved_notice.clone();
         self.page.update(cx, |page, cx| page.set_notice(notice, cx));
         self.engine.set_hidden(true);
         if !self.page_shown {
             self.focus_before_page = window.focused(cx).map(|focus| focus.downgrade());
         }
         self.page_shown = true;
-        let page_focus = self.page.focus_handle(cx);
-        if !page_focus.contains_focused(window, cx) {
-            page_focus.focus(window, cx);
+        if !self.page.focus_handle(cx).contains_focused(window, cx) {
+            self.page.update(cx, |page, cx| page.focus(window, cx));
         }
         cx.notify();
     }
@@ -357,26 +373,46 @@ impl AppRoot {
         }
     }
 
-    /// Adds a local Workspace, saves the list, makes its folder (0700, and `workspaces/`
-    /// 0700 when missing), then opens it and hides the page. A failed save adds nothing and
-    /// answers save_failed_text; a folder that cannot be made leaves the Workspace in the
-    /// list (it can be opened from its row) and answers folder_failed_text.
+    /// Adds a local Workspace, makes its folder (0700, and `workspaces/`
+    /// 0700 when missing), saves the list, then opens it and hides the page.
+    /// No failure leaves an entry without a folder, nor a folder this call
+    /// made without an entry:
+    ///
+    /// - A folder that cannot be made (or something that is not a folder in
+    ///   its place) takes the entry back out and answers
+    ///   [`folder_failed_text`].
+    /// - A failed save takes the entry back out, removes the Workspace's
+    ///   folder when this call made it and it is still empty, and answers
+    ///   [`save_failed_text`]. Only the store that loaded the list saves it,
+    ///   so a list that could not be read or set aside always fails here and
+    ///   is never written.
+    /// - In an app process that does not hold the app home's lock, a create
+    ///   is refused before anything is done, with [`LIST_READ_ONLY_TEXT`].
     ///
     /// The name is checked again ([`validate_name`]): a refused one answers
-    /// its sentence and adds nothing. Only the store that loaded the list
-    /// saves it, so a list that could not be read or set aside is never
-    /// written: the save fails, nothing is made on disk and nothing opens.
-    /// A `workspaces/` the owner made with another mode keeps it. While the
-    /// page shows, its rows are the list's again after any change.
+    /// its sentence and adds nothing. Nothing opens after a failure. A
+    /// `workspaces/` the owner made with another mode keeps it.
     pub fn create_workspace(
         &mut self,
         name: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<WorkspaceId, String> {
+        if self.store.is_read_only() {
+            tracing::info!("not creating a Workspace: another app process holds the list");
+            return Err(LIST_READ_ONLY_TEXT.to_owned());
+        }
         let name = validate_name(&name).map_err(str::to_owned)?;
         let id = self.list.add_local(name);
         tracing::info!(workspace = %id, "creating a Workspace on this computer");
+        let made = match make_workspace_folder(&self.app_home, &id) {
+            Ok(made) => made,
+            Err((folder, e)) => {
+                tracing::warn!(workspace = %id, "cannot create the folder {}: {e}", folder.display());
+                self.list.remove(&id);
+                return Err(folder_failed_text(&folder, &e));
+            }
+        };
         if let Err(e) = self.store.save(&self.list) {
             tracing::warn!(
                 workspace = %id,
@@ -384,14 +420,14 @@ impl AppRoot {
                 self.store.path().display()
             );
             self.list.remove(&id);
-            return Err(save_failed_text(&e));
-        }
-        if let Err((folder, e)) = make_folder(&self.app_home, &id) {
-            tracing::warn!(workspace = %id, "cannot create the folder {}: {e}", folder.display());
-            if self.page_shown {
-                self.list_on_page(cx);
+            if made {
+                let folder = workspace_folder(&self.app_home, &id);
+                // `remove_dir` refuses a folder that is no longer empty.
+                if let Err(e) = fs::remove_dir(&folder) {
+                    tracing::warn!("cannot remove the folder {} again: {e}", folder.display());
+                }
             }
-            return Err(folder_failed_text(&folder, &e));
+            return Err(save_failed_text(&e));
         }
         self.open_workspace(&id, window, cx);
         self.focus_before_page = None;
@@ -419,9 +455,10 @@ impl AppRoot {
 
     /// The open Workspace's name, as shown.
     fn open_name(&self) -> String {
-        self.list
-            .workspace(&self.open_id)
-            .map_or_else(|| self.open_id.to_string(), |open| shown_name(&open.name))
+        self.list.workspace(&self.open_id).map_or_else(
+            || self.open_id.to_string(),
+            |open| shown_name_or_id(&open.name, &open.id),
+        )
     }
 
     /// Opens Workspace `id`. Not a Workspace this version opens: nothing (a debug log).
@@ -457,7 +494,7 @@ impl AppRoot {
         }
         tracing::info!(workspace = %id, "opening the Workspace");
         self.list.set_last_opened(id);
-        let status = save_for_switch(&self.store, &self.list, self.held_notice.as_deref());
+        let status = save_for_switch(&self.store, &self.list, self.unsaved_notice.as_deref());
 
         self.shell
             .update(cx, |shell, cx| shell.shut_down(Some(window), cx));
@@ -486,22 +523,6 @@ impl AppRoot {
     }
 }
 
-/// Makes Workspace `id`'s folder, `<app home>/workspaces/<id>/`, with mode
-/// 0700, after `workspaces/` itself when it is missing (0700 too), before
-/// its daemon's start could make them with the default mode. What is
-/// already there is left as it is. The error names the folder it is about.
-fn make_folder(app_home: &Path, id: &WorkspaceId) -> Result<(), (PathBuf, io::Error)> {
-    let folder = workspace_folder(app_home, id);
-    let owner_only = |path: &Path| match DirBuilder::new().mode(0o700).create(path) {
-        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err((path.to_owned(), e)),
-        _ => Ok(()),
-    };
-    if let Some(workspaces) = folder.parent() {
-        owner_only(workspaces)?;
-    }
-    owner_only(&folder)
-}
-
 /// The shell of `workspace`: its options from `shells` for its folder, on
 /// its own host on `engine`, with its name as shown. It takes the focus.
 fn build_shell(
@@ -513,7 +534,7 @@ fn build_shell(
     cx: &mut Context<AppRoot>,
 ) -> Entity<Shell> {
     let mut options = shells(&workspace_folder(app_home, &workspace.id));
-    options.workspace_name = Some(shown_name(&workspace.name));
+    options.workspace_name = Some(shown_name_or_id(&workspace.name, &workspace.id));
     let shell_host = engine.shell_host();
     options.tab_host = Some(Box::new(move |_: &mut App| {
         Box::new(shell_host) as Box<dyn CenterTabHost>

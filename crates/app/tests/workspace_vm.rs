@@ -10,10 +10,10 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 use smithagents_app::workspace_vm::{
-    back_label, folder_failed_text, runtime_line, save_failed_text, shown_name, validate_name,
-    workspace_rows, WorkspaceRowVm, BACK_TO_IT_LABEL, CANCEL_LABEL, CREATE_LABEL, NAME_LABEL,
-    NAME_REQUIRED, NAME_TOO_LONG, NEWER_KIND_TEXT, NEW_WORKSPACE_LABEL, OPEN_LABEL, PAGE_INTRO,
-    PAGE_TITLE, THIS_COMPUTER, WHERE_LABEL,
+    back_label, folder_failed_text, runtime_line, save_failed_text, shown_name, shown_name_or_id,
+    validate_name, workspace_rows, WorkspaceRowVm, BACK_TO_IT_LABEL, CANCEL_LABEL, CREATE_LABEL,
+    NAME_LABEL, NAME_REQUIRED, NAME_TOO_LONG, NEWER_KIND_TEXT, NEW_WORKSPACE_LABEL, OPEN_LABEL,
+    PAGE_INTRO, PAGE_TITLE, THIS_COMPUTER, WHERE_LABEL,
 };
 use smithagents_app::workspaces::{
     Runtime, WorkspaceId, WorkspaceList, WorkspacesStore, WORKSPACES_FILE,
@@ -183,4 +183,19 @@ fn a_hand_edited_name_is_shown_trimmed_on_one_line_and_cut_to_60_characters() {
     assert_eq!(names, ["Local", shown.as_str(), NEWER]);
     // The list keeps the name as read: only what is shown changes.
     assert_eq!(list.entries()[1].name(), long);
+}
+
+#[test]
+fn a_name_that_shows_as_nothing_shows_the_id() {
+    // The file's check takes a name that is not blank once trimmed, as
+    // control characters are not.
+    let studio = id(STUDIO);
+    assert_eq!(shown_name_or_id("  Studio\n", &studio), "Studio");
+    assert_eq!(shown_name_or_id("\u{7}\u{1b}", &studio), STUDIO);
+    assert_eq!(shown_name_or_id("", &studio), STUDIO);
+    let list = list_of(json!([
+        {"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "\u{7}", "runtime": {"kind": "local"}},
+    ]));
+    assert_eq!(workspace_rows(&list, &studio)[1].name, STUDIO);
 }

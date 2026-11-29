@@ -55,7 +55,8 @@ use smithagents_app::views::workspaces::{
 };
 use smithagents_app::workspace_vm::PAGE_INTRO;
 use smithagents_app::workspaces::{
-    workspace_folder, WorkspaceId, LIST_SET_ASIDE_TEXT, SET_ASIDE_FILE, WORKSPACES_FILE,
+    workspace_folder, WorkspaceId, LIST_READ_ONLY_TEXT, LIST_SET_ASIDE_TEXT, SET_ASIDE_FILE,
+    WORKSPACES_FILE,
 };
 use smithagents_app::{shell_options, AppConfig};
 use smithagents_center_host::{CenterTabHost, HostCall, PixelRect, RecordingHost, TabId};
@@ -157,6 +158,7 @@ fn open(cx: &mut TestAppContext, home: &Path, agents: Vec<Agent>) -> Opened {
             app_home: home.to_owned(),
             tab_host: Some(tab_host),
             shells,
+            list_read_only: false,
         },
     );
     frame(cx, window);
@@ -202,6 +204,12 @@ fn open_two(cx: &mut TestAppContext, home: &Path) -> TwoOpened {
 
 /// [`open_two`] on the list already in `home`.
 fn open_listed(cx: &mut TestAppContext, home: &Path) -> TwoOpened {
+    open_listed_with(cx, home, false)
+}
+
+/// [`open_listed`]; `list_read_only` as `run` passes it when another app
+/// process holds the app home's lock.
+fn open_listed_with(cx: &mut TestAppContext, home: &Path, list_read_only: bool) -> TwoOpened {
     let (mercury, venus) = (agent("Mercury"), agent("Venus"));
     let local = home.to_owned();
     let (in_local, in_studio) = (mercury.clone(), venus.clone());
@@ -219,6 +227,7 @@ fn open_listed(cx: &mut TestAppContext, home: &Path) -> TwoOpened {
             app_home: home.to_owned(),
             tab_host: Some(tab_host),
             shells,
+            list_read_only,
         },
     );
     frame(cx, window);
@@ -286,6 +295,7 @@ fn the_root_builds_the_engine_once_and_one_shell_on_it(cx: &mut TestAppContext) 
             app_home: app_home.clone(),
             tab_host: Some(tab_host),
             shells,
+            list_read_only: false,
         },
     );
     frame(cx, window);
@@ -388,6 +398,7 @@ fn an_engine_that_cannot_attach_is_said_in_the_status_bar(cx: &mut TestAppContex
             app_home: home.path().to_owned(),
             tab_host: Some(tab_host),
             shells,
+            list_read_only: false,
         },
     );
     assert_eq!(
@@ -455,6 +466,7 @@ fn the_app_opens_the_workspace_it_had_open_last(cx: &mut TestAppContext) {
             app_home: home.clone(),
             tab_host: Some(tab_host),
             shells: missing_daemon_shells(&home),
+            list_read_only: false,
         },
     );
     assert_eq!(open_id(cx, &root), studio());
@@ -499,6 +511,7 @@ fn a_first_launch_opens_local_and_writes_no_list(cx: &mut TestAppContext) {
             app_home: home.clone(),
             tab_host: Some(tab_host),
             shells,
+            list_read_only: false,
         },
     );
     assert_eq!(open_id(cx, &root), WorkspaceId::local());
@@ -525,6 +538,7 @@ fn a_last_opened_that_is_gone_opens_local(cx: &mut TestAppContext) {
             app_home: home.clone(),
             tab_host: Some(tab_host),
             shells,
+            list_read_only: false,
         },
     );
     assert_eq!(open_id(cx, &root), WorkspaceId::local());
@@ -579,6 +593,7 @@ fn a_list_that_cannot_be_set_aside_is_said_once_connected_and_kept(cx: &mut Test
             app_home: home.clone(),
             tab_host: Some(tab_host),
             shells,
+            list_read_only: false,
         },
     );
     assert_eq!(status_text(cx, window), "Connecting to Local…");
@@ -667,6 +682,7 @@ fn switching_drops_the_first_shell_and_stops_its_link(cx: &mut TestAppContext) {
             app_home: home.clone(),
             tab_host: Some(tab_host),
             shells: missing_daemon_shells(&home),
+            list_read_only: false,
         },
     );
     frame(cx, window);
@@ -824,6 +840,7 @@ fn a_switch_takes_the_old_shells_pictures_out_of_the_atlas(cx: &mut TestAppConte
             app_home: home.clone(),
             tab_host: Some(tab_host),
             shells,
+            list_read_only: false,
         },
     );
     frame(cx, window);
@@ -884,6 +901,7 @@ fn a_feedback_upload_cut_off_by_a_switch_leaves_its_draft(cx: &mut TestAppContex
             app_home: home.clone(),
             tab_host: Some(tab_host),
             shells,
+            list_read_only: false,
         },
     );
     // Tall enough for the whole Submit screen.
@@ -1010,6 +1028,7 @@ fn a_list_that_cannot_be_saved_still_switches_and_says_so(cx: &mut TestAppContex
             app_home: home.clone(),
             tab_host: Some(tab_host),
             shells,
+            list_read_only: false,
         },
     );
     // The list's file becomes a folder holding a file: no save can replace it.
@@ -1321,6 +1340,10 @@ fn shell_has_keys_now(cx: &mut TestAppContext, window: WindowHandle<Root>) -> bo
     .unwrap()
 }
 
+/// This passes without the root's focus-lost guard too: this Kit draws a
+/// second frame after an alert dialog closes, and in it the guard on the
+/// focus entering the shell's area already acts. The test that pins the
+/// focus-lost guard is `the_form_going_away_leaves_the_keys_with_the_page`.
 #[gpui_kit::test]
 fn enter_in_a_dialog_over_the_page_leaves_the_keys_with_the_page(cx: &mut TestAppContext) {
     let home = tempfile::tempdir().unwrap();
@@ -1467,6 +1490,7 @@ fn open_on_an_intent_draft(
             app_home: home.to_owned(),
             tab_host: Some(tab_host),
             shells,
+            list_read_only: false,
         },
     );
     activate(cx, window);
@@ -1574,6 +1598,7 @@ fn the_page_does_not_open_over_the_annotator(cx: &mut TestAppContext) {
             app_home: home.clone(),
             tab_host: Some(tab_host),
             shells,
+            list_read_only: false,
         },
     );
     activate(cx, window);
@@ -1740,6 +1765,25 @@ fn open_form(cx: &mut TestAppContext, home: &Path) -> TwoOpened {
     opened
 }
 
+/// What `<home>/workspaces/` holds, by name.
+fn folder_names(home: &Path) -> Vec<String> {
+    fs::read_dir(home.join("workspaces"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// How many rows the page draws, on a fresh frame.
+fn rows_drawn(cx: &mut TestAppContext, window: WindowHandle<Root>) -> usize {
+    let mut rows = 0;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        rows = window.find_all(ROW_NAME_ID).len();
+    })
+    .unwrap();
+    rows
+}
+
 /// The list's file becomes a folder holding a file: no save can replace it.
 fn block_the_list(home: &Path) {
     let file = home.join(WORKSPACES_FILE);
@@ -1876,7 +1920,11 @@ fn a_list_that_cannot_be_saved_opens_nothing(cx: &mut TestAppContext) {
     assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 1);
     assert_eq!(open_id(cx, &root), WorkspaceId::local());
     assert_eq!(folders.borrow().len(), 1, "no shell was built");
-    assert!(!home.join("workspaces").exists(), "no folder was made");
+    assert_eq!(
+        folder_names(&home),
+        Vec::<String>::new(),
+        "its folder went again"
+    );
     assert!(home.join(WORKSPACES_FILE).join("kept").is_file());
     // The page and the form stay, with what was typed.
     assert!(page_shown(cx, &root));
@@ -1912,7 +1960,11 @@ fn a_list_that_could_not_be_set_aside_creates_nothing(cx: &mut TestAppContext) {
     assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 1);
     assert_eq!(open_id(cx, &root), WorkspaceId::local());
     assert_eq!(folders.borrow().len(), 1);
-    assert!(!home.join("workspaces").exists());
+    assert_eq!(
+        folder_names(&home),
+        Vec::<String>::new(),
+        "its folder went again"
+    );
     assert_eq!(
         fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap(),
         "{not json",
@@ -1922,7 +1974,7 @@ fn a_list_that_could_not_be_set_aside_creates_nothing(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_folder_that_cannot_be_made_keeps_the_workspace_in_the_list(cx: &mut TestAppContext) {
+fn a_folder_that_cannot_be_made_creates_nothing(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_owned();
     let TwoOpened {
@@ -1937,29 +1989,24 @@ fn a_folder_that_cannot_be_made_keeps_the_workspace_in_the_list(cx: &mut TestApp
 
     click(cx, window, CREATE_ID);
 
-    let entries = root.read_with(cx, |root, _| root.list().entries().to_vec());
-    assert_eq!(entries.len(), 2);
-    let id = entries[1].id().clone();
     let said = label(cx, window, FORM_ERROR_ID);
-    let folder = home.join("workspaces").join(id.as_str());
-    assert!(
-        said.starts_with(&format!(
-            "Could not create the folder {}: ",
-            folder.display()
-        )),
-        "{said}"
+    let expected = format!(
+        "Could not create the folder {}: something that is not a folder is there",
+        home.join("workspaces").display()
     );
-    let json = read_json(&home.join(WORKSPACES_FILE));
-    assert_eq!(json["workspaces"][1]["name"], "Studio", "it was saved");
-    assert_eq!(json["last_opened"], Value::Null);
+    assert_eq!(said, expected);
+    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 1);
+    assert!(!home.join(WORKSPACES_FILE).exists(), "nothing was saved");
     assert_eq!(open_id(cx, &root), WorkspaceId::local());
     assert_eq!(folders.borrow().len(), 1, "nothing opened");
-    // The page lists it at once, so it can be opened from its row.
+    // The page and the form stay, with what was typed, and no new row.
     assert!(page_shown(cx, &root));
+    assert_eq!(name_field(cx, window).0, "Studio");
     assert_eq!(
-        row_texts(cx, window, &id),
-        ["Studio", "This computer", "Open"]
+        row_texts(cx, window, &WorkspaceId::local()),
+        ["Local", "This computer", "Back to it"]
     );
+    assert_eq!(rows_drawn(cx, window), 1);
 }
 
 #[gpui_kit::test]
@@ -2101,4 +2148,165 @@ fn a_hand_edited_name_is_shown_on_one_line_and_cut_and_its_file_kept(cx: &mut Te
     assert_eq!(open_id(cx, &root), WorkspaceId::local());
     let json = read_json(&home.join(WORKSPACES_FILE));
     assert_eq!(json["workspaces"][1]["name"], edited.as_str());
+}
+
+#[gpui_kit::test]
+fn a_name_of_only_control_characters_shows_the_id_everywhere(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // Not blank to the file's check, empty once shown.
+    let list = json!({"version": 1, "last_opened": STUDIO,
+        "workspaces": [{"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+                       {"id": STUDIO, "name": "\u{7}\u{1b}", "runtime": {"kind": "local"}}]});
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+    // Shells that start out connecting, as the app's do.
+    let (mut offline, _) = offline_shells(&home, |_| vec![]);
+    let shells: ShellFactory = Box::new(move |folder: &Path| ShellOptions {
+        model: ShellModel::new(),
+        ..offline(folder)
+    });
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+    );
+    activate(cx, window);
+
+    assert_eq!(open_id(cx, &root), studio());
+    assert_eq!(workspace_name(cx, &root), STUDIO);
+    assert_eq!(status_text(cx, window), format!("Connecting to {STUDIO}…"));
+    press(cx, window, "cmd-shift-o");
+    assert_eq!(label(cx, window, BACK_ID), format!("Back to {STUDIO}"));
+    assert_eq!(row_texts(cx, window, &studio())[0], STUDIO);
+}
+
+#[gpui_kit::test]
+fn the_guards_give_the_focus_back_to_the_open_form(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened { window, root, .. } = open_form(cx, dir.path());
+    type_text(cx, window, "Stu");
+
+    // The focus enters the shell's area: the title bar is the shell's.
+    click(cx, window, TITLE_TEXT_ID);
+    assert_eq!(name_field(cx, window), ("Stu".to_owned(), true));
+
+    // The focus is lost: a dialog over the page closes on Enter.
+    cx.update_window(window.into(), |_, window, cx| {
+        window.open_alert_dialog(cx, |alert, _, _| {
+            alert
+                .title("Remove Studio from this app?")
+                .on_ok(|_, _, _| true)
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+    frame(cx, window);
+    assert!(dialog_open(cx, window));
+    press_alone(cx, window, "enter");
+    assert!(!shell_has_keys_now(cx, window));
+    assert_eq!(name_field(cx, window), ("Stu".to_owned(), true));
+
+    // Escape closes the form only.
+    press(cx, window, "escape");
+    assert!(!drawn(cx, window, FORM_ID));
+    assert!(page_shown(cx, &root));
+}
+
+// ---- Another app process holds the list --------------------------------------
+
+/// Local, then Studio, opened last: the list a second app process reads.
+fn write_studio_last(home: &Path) -> Vec<u8> {
+    write_list(home, json!(STUDIO));
+    fs::read(home.join(WORKSPACES_FILE)).unwrap()
+}
+
+#[gpui_kit::test]
+fn a_second_app_process_shows_the_list_and_says_once_that_it_is_not_saved(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let written = write_studio_last(&home);
+
+    let TwoOpened { window, root, .. } = open_listed_with(cx, &home, true);
+    activate(cx, window);
+
+    assert_eq!(open_id(cx, &root), studio(), "the list is read as always");
+    assert_eq!(status_text(cx, window), LIST_READ_ONLY_TEXT);
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::ConnectionChanged(Connection::Connected), cx)
+    });
+    assert_eq!(status_text(cx, window), LIST_READ_ONLY_TEXT, "it lasts");
+    press(cx, window, "cmd-shift-o");
+    let mut notices = Vec::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        notices = window.find_all(NOTICE_ID).into_iter().map(reads).collect();
+    })
+    .unwrap();
+    assert_eq!(notices, [LIST_READ_ONLY_TEXT]);
+    assert_eq!(rows_drawn(cx, window), 2);
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+}
+
+#[gpui_kit::test]
+fn a_create_in_a_second_app_process_is_refused_and_changes_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let written = write_studio_last(&home);
+    let TwoOpened {
+        window,
+        root,
+        folders,
+        ..
+    } = open_listed_with(cx, &home, true);
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    click(cx, window, NEW_WORKSPACE_ID);
+    type_text(cx, window, "Annex");
+
+    click(cx, window, CREATE_ID);
+
+    assert_eq!(label(cx, window, FORM_ERROR_ID), LIST_READ_ONLY_TEXT);
+    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 2);
+    assert_eq!(rows_drawn(cx, window), 2);
+    assert!(!home.join("workspaces").exists(), "no folder was made");
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+    assert_eq!(open_id(cx, &root), studio());
+    assert_eq!(folders.borrow().len(), 1);
+    assert!(page_shown(cx, &root));
+}
+
+#[gpui_kit::test]
+fn a_switch_in_a_second_app_process_works_and_writes_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let written = write_studio_last(&home);
+    let TwoOpened {
+        window,
+        root,
+        folders,
+        ..
+    } = open_listed_with(cx, &home, true);
+
+    open_workspace(cx, window, &root, &WorkspaceId::local());
+
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    assert_eq!(
+        *folders.borrow(),
+        vec![workspace_folder(&home, &studio()), home.clone()]
+    );
+    assert_eq!(
+        fs::read(home.join(WORKSPACES_FILE)).unwrap(),
+        written,
+        "not remembered as last opened"
+    );
+    assert_eq!(
+        status_text(cx, window),
+        LIST_READ_ONLY_TEXT,
+        "the new shell says it"
+    );
 }

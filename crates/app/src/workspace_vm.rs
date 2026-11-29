@@ -60,6 +60,17 @@ pub fn shown_name(name: &str) -> String {
     cut.trim_end().to_owned()
 }
 
+/// What the app shows for Workspace `id` named `name`: the name as shown
+/// ([`shown_name`]) or, when nothing of it is left (a hand-edited name of
+/// control characters only), the id. The rows, the page's way back, and the
+/// banner and status texts all show this.
+pub fn shown_name_or_id(name: &str, id: &WorkspaceId) -> String {
+    match shown_name(name) {
+        shown if shown.is_empty() => id.to_string(),
+        shown => shown,
+    }
+}
+
 /// `text`'s lines, each trimmed, joined by one space; a tab or another
 /// control character ends a line too, and blank lines are left out.
 fn one_line(text: &str) -> String {
@@ -97,9 +108,8 @@ pub fn runtime_line(runtime: &Runtime) -> &'static str {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceRowVm {
     pub id: WorkspaceId,
-    /// Its name as shown ([`shown_name`]); its id when that is blank (only
-    /// an entry of a newer kind, kept as read, can have such a name), so the
-    /// row always shows something.
+    /// Its name as shown, or its id when nothing of the name is left
+    /// ([`shown_name_or_id`]), so the row always shows something.
     pub name: String,
     /// Where it runs, or [`NEWER_KIND_TEXT`].
     pub line: String,
@@ -114,10 +124,7 @@ pub fn workspace_rows(list: &WorkspaceList, open: &WorkspaceId) -> Vec<Workspace
         .iter()
         .map(|entry| {
             let id = entry.id().clone();
-            let name = match shown_name(entry.name()) {
-                name if name.is_empty() => id.to_string(),
-                name => name,
-            };
+            let name = shown_name_or_id(entry.name(), &id);
             match entry {
                 Entry::Known(workspace) => {
                     let is_open = &workspace.id == open;

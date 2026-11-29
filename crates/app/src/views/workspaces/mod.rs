@@ -127,6 +127,15 @@ impl WorkspacesPage {
         }
     }
 
+    /// Gives the focus to the New form's name field while the form is open,
+    /// else to the page.
+    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.form {
+            Some(form) => form.focus(window, cx),
+            None => self.focus.focus(window, cx),
+        }
+    }
+
     /// Closes the New form, if it is open, and forgets what was typed in it.
     ///
     /// When the focus was in the form, the root gives it to the page (its

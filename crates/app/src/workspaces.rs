@@ -27,15 +27,18 @@
 //! - The file is the owner's. One that cannot be read is set aside as
 //!   [`SET_ASIDE_FILE`], never deleted and never written over, and the list
 //!   starts over with `local` ([`WorkspacesStore::load`]).
+//! - Only one app process per app home changes the list (the one that holds
+//!   the app home's lock, [`crate::app_lock`]). Another reads it as always
+//!   but never writes it ([`WorkspacesStore::read_only`]).
 //! - Nothing in the file is a secret: no token, fingerprint, password or key.
 //!
 //! The file is written atomically with mode 0600 (see
 //! [`crate::atomic_file::write_private`]).
 
 use std::fmt;
-use std::fs;
+use std::fs::{self, DirBuilder};
 use std::io;
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -51,6 +54,10 @@ pub const SET_ASIDE_FILE: &str = "workspaces.json.unreadable";
 /// The status bar's text when the file was set aside.
 pub const LIST_SET_ASIDE_TEXT: &str =
     "The list of Workspaces could not be read. It was set aside as workspaces.json.unreadable.";
+/// The status bar's text, and the start page's notice, in an app process
+/// that does not hold the app home's lock.
+pub const LIST_READ_ONLY_TEXT: &str = "SmithAgents is already open on this computer. \
+     Changes to the list of Workspaces are not saved in this window.";
 /// The longest name, in `char`s after trimming.
 pub const MAX_NAME_CHARS: usize = 60;
 
@@ -272,6 +279,38 @@ pub fn workspace_folder(app_home: &Path, id: &WorkspaceId) -> PathBuf {
     }
 }
 
+/// Makes Workspace `id`'s folder ([`workspace_folder`]) with mode 0700, and
+/// `workspaces/` first when it is missing (0700 too), so a daemon's start
+/// never makes them with the default mode. A folder already there is left
+/// as it is; something else there fails. True when this call made the
+/// Workspace's own folder. The error names the folder it is about.
+pub fn make_workspace_folder(
+    app_home: &Path,
+    id: &WorkspaceId,
+) -> Result<bool, (PathBuf, io::Error)> {
+    if !id.is_local() {
+        owner_only_folder(&app_home.join(WORKSPACES_FOLDER))?;
+    }
+    owner_only_folder(&workspace_folder(app_home, id))
+}
+
+/// Makes the folder `path` with mode 0700; true when this call made it.
+fn owner_only_folder(path: &Path) -> Result<bool, (PathBuf, io::Error)> {
+    let failed = |e| Err((path.to_owned(), e));
+    match DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match fs::metadata(path) {
+            Ok(meta) if meta.is_dir() => Ok(false),
+            Ok(_) => failed(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "something that is not a folder is there",
+            )),
+            Err(e) => failed(e),
+        },
+        Err(e) => failed(e),
+    }
+}
+
 /// What [`WorkspacesStore::load`] found.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadedList {
@@ -286,6 +325,9 @@ pub struct WorkspacesStore {
     app_home: PathBuf,
     /// The file could not be read or set aside, so it is never written over.
     held: bool,
+    /// Another app process holds the app home's lock: it is the one that
+    /// writes the file, never this store.
+    read_only: bool,
 }
 
 impl WorkspacesStore {
@@ -293,6 +335,18 @@ impl WorkspacesStore {
         Self {
             app_home: app_home.to_path_buf(),
             held: false,
+            read_only: false,
+        }
+    }
+
+    /// A store for an app process that does not hold the app home's lock
+    /// ([`crate::app_lock`]): it reads the list as [`WorkspacesStore::new`]'s
+    /// does, but never writes anything, not even to set an unreadable file
+    /// aside, and every load says [`LIST_READ_ONLY_TEXT`].
+    pub fn read_only(app_home: &Path) -> Self {
+        Self {
+            read_only: true,
+            ..Self::new(app_home)
         }
     }
 
@@ -304,6 +358,12 @@ impl WorkspacesStore {
     /// set it aside, so [`WorkspacesStore::save`] refuses.
     pub fn is_held(&self) -> bool {
         self.held
+    }
+
+    /// Another app process changes the list: [`WorkspacesStore::save`]
+    /// always refuses. Not the same as held: the list is read as always.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     /// Never fails. Missing file: local alone, no notice, nothing written. Unreadable: renamed
@@ -321,6 +381,9 @@ impl WorkspacesStore {
     /// [`WorkspacesStore::load`], moving names on disk through `disk`.
     fn load_on(&mut self, disk: &impl Disk) -> LoadedList {
         self.held = false;
+        if self.read_only {
+            return self.load_read_only();
+        }
         let path = self.path();
         let reason = match fs::read(&path) {
             Ok(bytes) => match parse_list(&bytes) {
@@ -356,8 +419,43 @@ impl WorkspacesStore {
         }
     }
 
-    /// Atomic, 0600, through `atomic_file::write_private`.
+    /// A read-only store's load: the file as it is, set aside never, and
+    /// always [`LIST_READ_ONLY_TEXT`].
+    fn load_read_only(&self) -> LoadedList {
+        let path = self.path();
+        let list = match fs::read(&path) {
+            Ok(bytes) => parse_list(&bytes).unwrap_or_else(|reason| {
+                tracing::warn!(
+                    "the list of Workspaces {} is unreadable: {reason}; \
+                     another app process holds it, so it is left where it is",
+                    path.display()
+                );
+                WorkspaceList::local_only()
+            }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => WorkspaceList::local_only(),
+            Err(e) => {
+                tracing::warn!(
+                    "the list of Workspaces {} cannot be read: {e}; \
+                     another app process holds it, so it is left where it is",
+                    path.display()
+                );
+                WorkspaceList::local_only()
+            }
+        };
+        LoadedList {
+            list,
+            notice: Some(LIST_READ_ONLY_TEXT.to_owned()),
+        }
+    }
+
+    /// Atomic, 0600, through `atomic_file::write_private`. Refused when the
+    /// list is held or read-only.
     pub fn save(&self, list: &WorkspaceList) -> io::Result<()> {
+        if self.read_only {
+            return Err(io::Error::other(
+                "another SmithAgents process holds the list of Workspaces",
+            ));
+        }
         if self.held {
             return Err(io::Error::other(format!(
                 "{WORKSPACES_FILE} could not be read or set aside, so it is not written over"

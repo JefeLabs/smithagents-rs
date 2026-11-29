@@ -106,6 +106,7 @@ fn the_guard_acts_when_the_shell_takes_the_focus_not_when_the_app_is_left(cx: &m
             app_home: home.path().to_owned(),
             tab_host: Some(tab_host),
             shells,
+            list_read_only: false,
         },
     );
     activate(cx, window);

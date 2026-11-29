@@ -8,6 +8,7 @@
 //! on that engine. `host-desktop` stays a thin `main` that builds the
 //! [`AppConfig`], picks the engine and calls [`run`].
 
+pub mod app_lock;
 pub mod app_root;
 pub mod app_state;
 pub mod appearance;
@@ -42,6 +43,7 @@ use gpui_kit::{
 use smithagents_capture::XcapCapturer;
 use smithagents_center_host::CenterTabHost;
 
+use crate::app_lock::AppLock;
 use crate::app_root::{AppRoot, AppRootOptions, ShellFactory};
 use crate::app_state::AppStateStore;
 use crate::assets::AppAssets;
@@ -114,6 +116,11 @@ pub fn shell_options(app: &AppConfig, folder: &Path) -> ShellOptions {
 /// `SMITHAGENTS_WEB_ORIGIN` when set (the Vite dev server,
 /// `http://localhost:5173`).
 ///
+/// Before the list of Workspaces is read, the app takes the app home's lock
+/// ([`app_lock::AppLock`]) and holds it until the process ends. When another
+/// app process holds it, this one still opens, shows the list and switches
+/// Workspaces, but never saves the list, and says so.
+///
 /// The menu bar ([`shell::app_menus`]) has Workspaces… (⇧⌘O, the start
 /// page), Quit (⌘Q), the pane toggles and Close Tab. The app quits when its
 /// last window closes (not the macOS default, which keeps the app alive), on
@@ -124,6 +131,9 @@ pub fn run(
     app: AppConfig,
     tab_host: impl FnOnce(&mut App) -> Box<dyn CenterTabHost> + 'static,
 ) -> ! {
+    // Held to the end of `run`, which is the end of the process.
+    let app_lock = AppLock::take(&app.app_home);
+    let list_read_only = app_lock.list_read_only();
     gpui_kit::application()
         // The app's icons, then the Kit's; an icon neither has draws blank.
         .with_assets(AppAssets)
@@ -137,7 +147,7 @@ pub fn run(
             quit_on_termination_signals(cx);
             // The shell applies the saved theme as it opens, before the first
             // frame (the Kit's forced light default never paints).
-            if let Err(e) = open_main_window(app, Box::new(tab_host), cx) {
+            if let Err(e) = open_main_window(app, list_read_only, Box::new(tab_host), cx) {
                 eprintln!("smithagents: cannot open the main window: {e:#}");
                 std::process::exit(1);
             }
@@ -146,11 +156,13 @@ pub fn run(
     // On macOS `App::quit` ends in `NSApplication terminate:`, which runs the
     // quit handlers and then exits the process itself, so `run` does not
     // return there. Exit explicitly for platforms where it does.
+    drop(app_lock);
     std::process::exit(0)
 }
 
 fn open_main_window(
     app: AppConfig,
+    list_read_only: bool,
     tab_host: TabHostFactory,
     cx: &mut App,
 ) -> gpui_kit::Result<()> {
@@ -196,6 +208,7 @@ fn open_main_window(
                     app_home,
                     tab_host: Some(tab_host),
                     shells,
+                    list_read_only,
                 },
                 window,
                 cx,
