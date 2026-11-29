@@ -870,9 +870,9 @@ runs `fake-vault get team/jira-token`.
   - `not_found_exit` and `signed_out_exit`: exit codes from 1 to 255 (0 is
     success), each listed once, and never in both lists.
 
-  A reference that begins with `-` is refused (when the file is read, and by
-  the route), so it is never read as an option; nothing else is added to the
-  arguments. That is the only prefix refused: if your command reads other
+  A reference that begins with `-` is refused (when the file is read, by
+  the route, and again before it is given to the command), so it is never
+  read as an option; nothing else is added to the arguments. That is the only prefix refused: if your command reads other
   argument prefixes (`@file` response files, `+opt`), check it against
   them, and write `--` before `{reference}` when it reads options after its
   other arguments.
