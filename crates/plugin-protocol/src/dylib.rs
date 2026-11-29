@@ -45,14 +45,31 @@ pub type DylibEntry = extern "C" fn(BoxedDylibHost) -> BoxedDylibPlugin;
 
 /// `host` as the [`BoxedDylibHost`] a library's entry takes. Make every one
 /// this way: like the entry [`export_dylib_plugin!`](crate::export_dylib_plugin)
-/// defines, it holds [`one_conversion_at_a_time`] while it converts.
+/// defines, it holds this module's lock on stabby's vtable registry while it
+/// converts.
 pub fn boxed_host<H: DylibHost + Send + Sync + 'static>(host: H) -> BoxedDylibHost {
+    into_dynptr(host)
+}
+
+/// `value` in a stabby `Box`, turned into the `dynptr!` `D` while holding
+/// [`one_conversion_at_a_time`]. The one place in the Cargo workspace that
+/// makes a stabby `Box`: `clippy.toml` refuses its constructors everywhere
+/// else, so no conversion can skip the lock.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the conversion holds one_conversion_at_a_time"
+)]
+fn into_dynptr<T, D>(value: T) -> D
+where
+    stabby::boxed::Box<T>: Into<D>,
+{
     let _registry = one_conversion_at_a_time();
-    stabby::boxed::Box::new(host).into()
+    stabby::boxed::Box::new(value).into()
 }
 
 /// Held while a value is turned into a stabby `dynptr!`, such as
-/// [`BoxedDylibHost`] or [`BoxedDylibPlugin`].
+/// [`BoxedDylibHost`] or [`BoxedDylibPlugin`]; [`into_dynptr`] is the only
+/// conversion in the Cargo workspace.
 ///
 /// stabby (72.1.16) keeps the vtable of each type turned into a `dynptr!` in
 /// a registry of its own: a lock-free tree (`AtomicArcBTreeSet` in
@@ -64,6 +81,17 @@ pub fn boxed_host<H: DylibHost + Send + Sync + 'static>(host: H) -> BoxedDylibHo
 /// on with freed memory: a crash, or a wrong vtable. With two types converted
 /// on two threads at once this happens now and then. Conversions that hold
 /// this lock never meet in the registry.
+///
+/// Conversions are not the only way in. Each of these looks up, and if need
+/// be adds, a type's vtable in the same registry, and must hold this lock as
+/// well: the downcasts `Dyn::downcast_ref`, `Dyn::downcast_mut` and
+/// `DynRef::downcast`; `DynRef::from` (or `.into()`) of a reference; a
+/// `dynptr!` made from a reference (`&T`, `&mut T`), a stabby `Arc` or its
+/// `Weak`. `clippy.toml` refuses the downcasts and the constructors of
+/// stabby's `Box` and `Arc`. Clippy cannot name a `From` impl (a call of
+/// `from` or `into` is resolved to the trait's method, whatever the types),
+/// so the test `tests/stabby_registry.rs` refuses a `DynRef` or a `dynptr!`
+/// of a reference anywhere in the Cargo workspace's sources instead.
 ///
 /// Each library carries its own copy of stabby and of this crate, so each
 /// registry has its own lock.
@@ -287,8 +315,7 @@ pub mod __private {
         let handler =
             catch(make).map_err(|message| format!("the plugin panicked while starting: {message}"));
         let host = HostConnection { host };
-        let _registry = one_conversion_at_a_time();
-        stabby::boxed::Box::new(Exported { handler, host }).into()
+        into_dynptr(Exported { handler, host })
     }
 }
 
@@ -470,9 +497,9 @@ mod tests {
     }
 
     // Each type's first conversion adds its vtable to stabby's registry.
-    // Without `one_conversion_at_a_time`, eight threads doing this at once
-    // crashed about two runs in three, or came back with a vtable that was
-    // not their type's.
+    // Without `one_conversion_at_a_time` in `into_dynptr`, eight threads
+    // doing this at once crashed about two runs in three, or came back with
+    // a vtable that was not their type's.
     #[test]
     fn hosts_of_many_types_made_on_many_threads_at_once_each_answer_as_their_own() {
         macro_rules! makers {

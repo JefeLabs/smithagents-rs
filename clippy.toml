@@ -1,0 +1,25 @@
+# stabby (72.1.16) keeps the vtables of its dyn types in a process-wide
+# registry that two threads must not use at once (it can free memory another
+# thread is still reading): see `one_conversion_at_a_time` in
+# crates/plugin-protocol/src/dylib.rs. Everything that reaches the registry
+# goes through that lock. A stabby `Box` or `Arc` is only ever made to become
+# a `dynptr!`, so their constructors are refused outside the one guarded
+# conversion, and so are the downcasts. Clippy cannot name a `From` impl:
+# crates/plugin-protocol/tests/stabby_registry.rs covers those.
+disallowed-methods = [
+    { path = "stabby::boxed::Box::new", reason = "turning it into a dynptr! must hold the lock on stabby's vtable registry: use `boxed_host` or `into_dynptr` in crates/plugin-protocol/src/dylib.rs" },
+    { path = "stabby::boxed::Box::new_in", reason = "turning it into a dynptr! must hold the lock on stabby's vtable registry: use `boxed_host` or `into_dynptr` in crates/plugin-protocol/src/dylib.rs" },
+    { path = "stabby::boxed::Box::try_new_in", reason = "turning it into a dynptr! must hold the lock on stabby's vtable registry: use `boxed_host` or `into_dynptr` in crates/plugin-protocol/src/dylib.rs" },
+    { path = "stabby::boxed::Box::make", reason = "turning it into a dynptr! must hold the lock on stabby's vtable registry: use `boxed_host` or `into_dynptr` in crates/plugin-protocol/src/dylib.rs" },
+    { path = "stabby::boxed::Box::make_in", reason = "turning it into a dynptr! must hold the lock on stabby's vtable registry: use `boxed_host` or `into_dynptr` in crates/plugin-protocol/src/dylib.rs" },
+    { path = "stabby::boxed::Box::try_make_in", reason = "turning it into a dynptr! must hold the lock on stabby's vtable registry: use `boxed_host` or `into_dynptr` in crates/plugin-protocol/src/dylib.rs" },
+    { path = "stabby::sync::Arc::new", reason = "turning it into a dynptr! must hold the lock on stabby's vtable registry: see `one_conversion_at_a_time` in crates/plugin-protocol/src/dylib.rs" },
+    { path = "stabby::sync::Arc::new_in", reason = "turning it into a dynptr! must hold the lock on stabby's vtable registry: see `one_conversion_at_a_time` in crates/plugin-protocol/src/dylib.rs" },
+    { path = "stabby::sync::Arc::try_new_in", reason = "turning it into a dynptr! must hold the lock on stabby's vtable registry: see `one_conversion_at_a_time` in crates/plugin-protocol/src/dylib.rs" },
+    { path = "stabby::sync::Arc::make", reason = "turning it into a dynptr! must hold the lock on stabby's vtable registry: see `one_conversion_at_a_time` in crates/plugin-protocol/src/dylib.rs" },
+    { path = "stabby::sync::Arc::make_in", reason = "turning it into a dynptr! must hold the lock on stabby's vtable registry: see `one_conversion_at_a_time` in crates/plugin-protocol/src/dylib.rs" },
+    { path = "stabby::sync::Arc::try_make_in", reason = "turning it into a dynptr! must hold the lock on stabby's vtable registry: see `one_conversion_at_a_time` in crates/plugin-protocol/src/dylib.rs" },
+    { path = "stabby::Dyn::downcast_ref", reason = "it reads stabby's vtable registry and must hold its lock: see `one_conversion_at_a_time` in crates/plugin-protocol/src/dylib.rs" },
+    { path = "stabby::Dyn::downcast_mut", reason = "it reads stabby's vtable registry and must hold its lock: see `one_conversion_at_a_time` in crates/plugin-protocol/src/dylib.rs" },
+    { path = "stabby::DynRef::downcast", reason = "it reads stabby's vtable registry and must hold its lock: see `one_conversion_at_a_time` in crates/plugin-protocol/src/dylib.rs" },
+]
