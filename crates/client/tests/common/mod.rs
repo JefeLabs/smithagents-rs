@@ -1,19 +1,31 @@
 //! Helpers shared by the client integration tests: the daemon binary, a
 //! temporary home that stops its daemon on drop, a start that waits for a
-//! slow daemon, the installed wasm fixture plugin, and git fixtures.
+//! slow daemon, the installed wasm fixture plugin, git fixtures, and TLS test
+//! servers on loopback with certificates made in memory.
 #![allow(dead_code)]
 
 use std::fs;
+use std::future::Future;
+use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::sign::{CertifiedKey, SingleCertAndKey};
+use rustls::ServerConfig;
 use smithagents_client::{ensure_daemon_with, Client, EnsureError, SpawnOptions};
-use smithagents_core::daemon::read_lockfile;
+use smithagents_core::daemon::{read_lockfile, Fingerprint};
 use smithagents_core::VERSION;
 use smithagents_plugins_tool::pack_fixtures_once;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_rustls::TlsAcceptor;
 
 /// How long a stopped daemon gets to remove its lockfile before SIGKILL. Covers
 /// the daemon's 5 s shutdown grace.
@@ -379,4 +391,209 @@ pub fn github_repo_with_local_origin(scratch: &Path) -> (PathBuf, PathBuf) {
         &["update-ref", "refs/remotes/origin/main", "refs/heads/main"],
     );
     (repo, bare)
+}
+
+/// A port on 127.0.0.1 that nothing listens on: bound by the system's
+/// choice, then closed.
+pub fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// What a [`TlsServer`]'s handler is given: the server's side of a finished
+/// handshake, counting the application bytes it reads.
+pub type ServerStream = Counted<tokio_rustls::server::TlsStream<TcpStream>>;
+
+/// How a [`TlsServer`] answers a handshake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answers {
+    /// As a daemon does: TLS 1.3, ALPN `http/1.1`, an ECDSA P-256
+    /// certificate made for it and the handshake signed with its key.
+    LikeADaemon,
+    /// The same, but it signs the handshake with another P-256 key than
+    /// the certificate's: it shows the certificate without holding its key.
+    WithoutTheKey,
+    /// TLS 1.2 only.
+    Tls12Only,
+}
+
+/// A TLS server on `127.0.0.1`, on a port the system picks, with a
+/// certificate made in memory. It serves until its test's runtime ends.
+pub struct TlsServer {
+    pub port: u16,
+    /// The fingerprint of the certificate it shows.
+    pub fingerprint: Fingerprint,
+    /// The bytes it received after each handshake attempt: the application
+    /// bytes of a finished handshake (what the handler read), and every raw
+    /// byte that still came on a connection whose handshake failed.
+    pub received: Arc<AtomicUsize>,
+    /// The connections it is done with: the handler returned, or the
+    /// handshake failed and the peer then closed.
+    pub ended: Arc<AtomicUsize>,
+}
+
+impl TlsServer {
+    /// Starts a server that answers as `answers` says and hands each
+    /// finished handshake to `handler`.
+    pub async fn start<F, Fut>(answers: Answers, handler: F) -> Self
+    where
+        F: Fn(ServerStream) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let (config, fingerprint) = server_config(answers);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = Arc::new(AtomicUsize::new(0));
+        let ended = Arc::new(AtomicUsize::new(0));
+        let acceptor = TlsAcceptor::from(config);
+        let handler = Arc::new(handler);
+        let (counter, done) = (Arc::clone(&received), Arc::clone(&ended));
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let (acceptor, handler) = (acceptor.clone(), Arc::clone(&handler));
+                let (counter, done) = (Arc::clone(&counter), Arc::clone(&done));
+                tokio::spawn(async move {
+                    match acceptor.accept(tcp).into_fallible().await {
+                        Ok(tls) => handler(Counted::new(tls, Arc::clone(&counter))).await,
+                        Err((_, tcp)) => count_until_closed(tcp, &counter).await,
+                    }
+                    done.fetch_add(1, Ordering::SeqCst);
+                });
+            }
+        });
+        Self {
+            port,
+            fingerprint,
+            received,
+            ended,
+        }
+    }
+
+    /// Waits until the server is done with `n` connections.
+    pub async fn wait_ended(&self, n: usize) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.ended.load(Ordering::SeqCst) < n {
+            assert!(
+                Instant::now() < deadline,
+                "the TLS server did not end {n} connections"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+/// A [`TlsServer`] that answers like a daemon: its port, its certificate's
+/// fingerprint and the bytes it received after each handshake attempt.
+pub async fn tls_server<F, Fut>(handler: F) -> (u16, Fingerprint, Arc<AtomicUsize>)
+where
+    F: Fn(ServerStream) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let server = TlsServer::start(Answers::LikeADaemon, handler).await;
+    (server.port, server.fingerprint, server.received)
+}
+
+/// A handler that writes back whatever it reads, until the peer closes.
+pub async fn echo(mut stream: ServerStream) {
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => {
+                if stream.write_all(&buf[..n]).await.is_err() || stream.flush().await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// The configuration of a [`TlsServer`] and the fingerprint of the
+/// certificate it shows.
+fn server_config(answers: Answers) -> (Arc<ServerConfig>, Fingerprint) {
+    let p256 = &rcgen::PKCS_ECDSA_P256_SHA256;
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let key = rcgen::KeyPair::generate_for(p256).unwrap();
+    let cert = rcgen::CertificateParams::new(Vec::<String>::new())
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let fingerprint = Fingerprint::of_der(cert.der());
+    let signing = match answers {
+        Answers::WithoutTheKey => rcgen::KeyPair::generate_for(p256).unwrap(),
+        Answers::LikeADaemon | Answers::Tls12Only => key,
+    };
+    let signing = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signing.serialize_der()));
+    let signer = provider.key_provider.load_private_key(signing).unwrap();
+    // `CertifiedKey::new` does not check that the key is the certificate's,
+    // which is what `WithoutTheKey` needs.
+    let shown = SingleCertAndKey::from(CertifiedKey::new(vec![cert.der().clone()], signer));
+    let versions: &[&rustls::SupportedProtocolVersion] = match answers {
+        Answers::Tls12Only => &[&rustls::version::TLS12],
+        Answers::LikeADaemon | Answers::WithoutTheKey => &[&rustls::version::TLS13],
+    };
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(versions)
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(shown));
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    (Arc::new(config), fingerprint)
+}
+
+/// Counts what still comes on `tcp` after a failed handshake, until the
+/// peer closes it.
+async fn count_until_closed(mut tcp: TcpStream, counter: &AtomicUsize) {
+    let mut buf = [0u8; 4096];
+    while let Ok(n @ 1..) = tcp.read(&mut buf).await {
+        counter.fetch_add(n, Ordering::SeqCst);
+    }
+}
+
+/// A stream that adds the bytes read from it to a counter.
+pub struct Counted<S> {
+    inner: S,
+    received: Arc<AtomicUsize>,
+}
+
+impl<S> Counted<S> {
+    pub fn new(inner: S, received: Arc<AtomicUsize>) -> Self {
+        Self { inner, received }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Counted<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let read = Pin::new(&mut this.inner).poll_read(cx, buf);
+        this.received
+            .fetch_add(buf.filled().len() - before, Ordering::SeqCst);
+        read
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Counted<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
 }

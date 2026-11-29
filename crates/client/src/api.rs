@@ -36,6 +36,13 @@ use tokio_tungstenite::tungstenite::{self, Message};
 
 /// Bounds connecting, so a port nobody answers on cannot stall a call.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// A kept-alive connection idle this long is closed, not reused. A
+/// daemon's HTTPS listener closes a connection whose next request has not
+/// begun within 10 s, so a connection the relay carries there is let go of
+/// by the client first and is never cut between two requests. (One that is
+/// found closed before its request was written is retried on a fresh one
+/// by the HTTP library itself.)
+const POOL_IDLE: Duration = Duration::from_secs(5);
 /// Bounds the events WebSocket handshake.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Messages fetched per request: the daemon's maximum page size.
@@ -150,6 +157,7 @@ impl Client {
             // Loopback only: an HTTP(S)_PROXY from the environment must not apply.
             .no_proxy()
             .connect_timeout(CONNECT_TIMEOUT)
+            .pool_idle_timeout(POOL_IDLE)
             .build()
             // Without TLS backends or a custom resolver there is nothing to fail.
             .expect("plain HTTP client builds");
