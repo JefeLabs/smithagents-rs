@@ -1283,6 +1283,51 @@ async fn a_version_check_and_an_install_run_without_the_command_s_secrets() {
     );
 }
 
+// A run for its exit status alone (a sign-in check): neither stream is read,
+// so more than 64 KiB on each is no error, and nothing it printed is kept.
+#[tokio::test]
+async fn a_status_run_reads_neither_stream_and_answers_its_exit_status() {
+    let (commands, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let dump = work.path().join("env.txt");
+    script(
+        commands.path(),
+        "loud",
+        &format!(
+            "env > '{}'\n\
+             i=0; while [ $i -lt 2000 ]; do echo LEAK-out-0123456789abcdef0123456789; \
+             echo LEAK-err-0123456789abcdef0123456789 >&2; i=$((i+1)); done\n\
+             exit \"${{1:-0}}\"",
+            dump.display()
+        ),
+    );
+    let f = finder(&commands);
+    let given = [("LOUD_GIVEN_S1".to_string(), Secret::new("loud-5ecret"))];
+
+    assert_eq!(
+        f.run_status("loud", run_in(&[], work.path(), &[]), &given)
+            .await,
+        Ok(())
+    );
+    let text = fs::read_to_string(&dump).unwrap();
+    assert_eq!(
+        lines_of(&text, "LOUD_GIVEN_S1"),
+        ["LOUD_GIVEN_S1=loud-5ecret"]
+    );
+
+    let six = ["6".to_string()];
+    let err = f
+        .run_status("loud", run_in(&six, work.path(), &[]), &given)
+        .await
+        .unwrap_err();
+    assert_eq!(err, CommandRunError::Failed { status: Some(6) });
+    assert!(!format!("{err:?} {err}").contains("LEAK"), "{err}");
+    assert_eq!(
+        f.run_status("absent", run_in(&[], work.path(), &[]), &[])
+            .await,
+        Err(CommandRunError::NotFound)
+    );
+}
+
 // ---------------------------------------------------------------- a provider's answer
 
 /// A provider's answer as text: `Value(<the value>)`, another answer's name,

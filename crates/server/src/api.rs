@@ -350,6 +350,12 @@ impl From<ManagerError> for ApiError {
                 "command_failed",
                 clean_message(&e.to_string()),
             ),
+            // The secrets service's sentence, for the holder of the daemon's
+            // token; it can name what secrets.toml points at, so it is
+            // answered and never logged.
+            ManagerError::CommandSecret(message) => {
+                Self::new(S::CONFLICT, "plugin_not_ready", message)
+            }
             e @ ManagerError::InvalidSort(_) => Self::new(
                 S::BAD_REQUEST,
                 "invalid_sort",
@@ -645,6 +651,7 @@ async fn sync_plugin_resource(
             | ManagerError::InstallInProgress
             | ManagerError::Install(_)
             | ManagerError::Command(_)
+            | ManagerError::CommandSecret(_)
             | ManagerError::InvalidSort(_)
             | ManagerError::InvalidFilter(_)
             | ManagerError::Store(_)),
@@ -2020,6 +2027,17 @@ mod tests {
             ApiError::from(ManagerError::Command(T::Failed { status: Some(1) })).message,
             "the command failed (exit status 1)"
         );
+    }
+
+    #[test]
+    fn a_command_whose_secret_does_not_resolve_is_not_ready_with_its_sentence() {
+        let sentence = "token: the variable ACME_TOKEN is not set";
+        let api = ApiError::from(ManagerError::CommandSecret(sentence.into()));
+        assert_eq!(
+            (api.status, api.code.as_ref()),
+            (StatusCode::CONFLICT, "plugin_not_ready")
+        );
+        assert_eq!(api.message, sentence);
     }
 
     fn updated(agent: AgentId, state: AgentState) -> Event {

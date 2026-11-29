@@ -77,7 +77,8 @@ fn exit_text(status: &Option<i32>) -> String {
 }
 
 /// One run of a command by [`CommandFinder::run`],
-/// [`CommandFinder::run_with_secrets`] or [`CommandFinder::run_provider`]:
+/// [`CommandFinder::run_with_secrets`], [`CommandFinder::run_status`] or
+/// [`CommandFinder::run_provider`]:
 /// `<command> <args>` in `cwd`, with `env` added to the daemon's environment
 /// (any `SMITHAGENTS_*` variable, the daemon's or one given here, is left
 /// out), stopped after `timeout` on tokio's clock.
@@ -323,6 +324,20 @@ impl CommandFinder {
         secrets: &[(String, Secret)],
     ) -> Result<Option<String>, CommandRunError> {
         self.run_reading(name, run, secrets, FirstLine).await
+    }
+
+    /// [`Self::run_with_secrets`] for its exit status alone: neither its
+    /// standard output nor its standard error is read (both go to
+    /// `/dev/null`, so nothing it prints is ever in memory, and printing
+    /// more than 64 KiB is no error). `Ok` when it exits 0; otherwise the
+    /// error says only which way it failed.
+    pub async fn run_status(
+        &self,
+        name: &str,
+        run: CommandRun<'_>,
+        secrets: &[(String, Secret)],
+    ) -> Result<(), CommandRunError> {
+        self.run_reading(name, run, secrets, Discard).await
     }
 
     /// A secrets provider's command: as [`Self::run_with_secrets`], but its

@@ -92,7 +92,7 @@ async fn check_now(inner: &Inner, plugin: &Managed) -> Vec<MissingCommand> {
 
 /// What the user is told about a command that cannot be used, with the
 /// manifest's install hints. A version the command printed is not repeated.
-fn missing_command(decl: &CommandDecl, state: &CommandState) -> Option<MissingCommand> {
+pub(crate) fn missing_command(decl: &CommandDecl, state: &CommandState) -> Option<MissingCommand> {
     let reason = match state {
         CommandState::Ready { .. } => return None,
         CommandState::Missing {

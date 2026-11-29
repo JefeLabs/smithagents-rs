@@ -13,4 +13,6 @@ pub use embedded::{embedded_first, embedded_plugins, FEEDBACK_PLUGIN_ID};
 #[cfg(feature = "test-util")]
 pub use manager::WallClock;
 pub(crate) use manager::{clean_message, clean_text};
-pub use manager::{ItemsRequest, LoadedPlugin, ManagerConfig, ManagerError, PluginManager};
+pub use manager::{
+    ItemsRequest, LoadedPlugin, ManagerConfig, ManagerError, PluginManager, PluginsView,
+};
