@@ -41,8 +41,12 @@ pub enum RemoteError {
         running: DaemonVersion,
         needed: DaemonVersion,
     },
-    /// The daemon ended before it wrote its lockfile: its exit code when
-    /// known, and its log's last lines.
+    /// No daemon started: the exit code of what ended, and the log's last
+    /// lines (cleaned and bounded). What ended is the daemon, before it
+    /// wrote its lockfile, or the command that could not prepare its folder
+    /// (its own message is then the last line). `exit` is None only when no
+    /// lockfile came within the start's 10 s and the daemon had not ended:
+    /// one still starting, which a later start finds.
     #[error("the daemon did not start")]
     DidNotStart { exit: Option<i32>, log: Vec<String> },
     /// The daemon exited 4: its HTTPS port is taken there.

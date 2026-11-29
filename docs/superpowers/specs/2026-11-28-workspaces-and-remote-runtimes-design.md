@@ -184,7 +184,7 @@ certificate. [decided]
   `-`, so it can never be read as an option of `ssh`; with an `@`, neither
   the user nor the host is empty, and the host does not start with `-`. A
   remote home is absolute or starts with `~/`, at most 1024 characters,
-  with no single quote, no backslash and no line break. Ports are 1 to
+  with no single quote, no backslash, no `!` and no line break. Ports are 1 to
   65535.
 - An entry of a `kind` this version does not know is kept in the file as it
   is and listed as "Needs a newer SmithAgents". A key this version does not
@@ -468,9 +468,10 @@ default), with the owner's own configuration, keys, agent and known hosts.
 - A remote command is `sh -c '<script>' <arguments>`. The scripts are
   constants in the client crate, written for POSIX `sh`, one line each. One
   function quotes every argument and refuses a value with a single quote, a
-  backslash or a line break: without them, POSIX shells, `csh` and `fish`
-  (the owner's login shell reads the command line first) read the same
-  words. No secret is ever an argument: the token only travels from the
+  backslash, a `!` or a line break: without them, POSIX shells, `csh`,
+  `tcsh` and `fish` (the owner's login shell reads the command line first;
+  `csh` and `tcsh` read `!` as a history event even inside single quotes)
+  read the same words. The scripts hold none of these either. No secret is ever an argument: the token only travels from the
   remote to the app, on standard output, and that output is never logged.
 - The operations, each one `ssh` call:
 
@@ -511,11 +512,15 @@ lock=<the lockfile's one line of JSON>
   with `--listen <https_listen>:<https_port>` unless the Workspace always
   uses the port-forward. Output goes to `run/daemon.log` (moved to
   `daemon.log.1` first when over 10 MB), input comes from `/dev/null`, and
-  the process is put in the background so it outlives the SSH session. It
+  the process is put in the background so it outlives the SSH session (it
+  gets no SIGHUP because `ssh -T` gives the session no terminal; `nohup`
+  does not protect it, the daemon handling SIGHUP itself). A daemon of the
+  home that already runs is answered at once, and nothing is started. It
   gets the `PATH` of the owner's login shell (`$SHELL -lc`), which is the
   `PATH` the check used to look for `claude`. It prints `started=1` and
-  `lock=…`, or `started=0`, the exit code if the daemon ended, and the log's
-  last 20 lines. Starting is always safe: a second daemon for a home exits
+  `lock=…`, or `started=0`, the exit code of what ended (the daemon, or the
+  command that could not make `run/`) and the log's last 20 lines; no exit
+  code means a daemon still starting after 10 s. Starting is always safe: a second daemon for a home exits
   with code 3, and the script then reads the first one's lockfile.
 
 ### Connecting, every time
@@ -833,8 +838,8 @@ Worth a test, because easy to miss:
   port answered by another TLS server: the same, and the token never
   reaches that server.
 - A destination that starts with `-` (or whose host does), and a home with
-  a single quote or a backslash, are refused in the form and again in the
-  client crate.
+  a single quote, a backslash or a `!`, are refused in the form and again in
+  the client crate.
 - A check answer with lines of noise before the marker parses; one without
   the marker is "could not run its check".
 - A lockfile whose pid is alive but belongs to another program reads as not

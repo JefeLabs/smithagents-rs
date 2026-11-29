@@ -160,11 +160,24 @@ async fn the_daemon_put_by_hand_is_found_started_and_found_running() {
         assert!(!shown.contains(digits), "the fingerprint is shown");
     }
 
+    // Its log grew past 10 MiB. A second start finds the first: it launches
+    // nothing and moves no log.
+    let launched = fake.launches(&home);
+    let log = home.join("run").join("daemon.log");
+    let over = std::fs::metadata(&log).unwrap().len().max(10 * 1024 * 1024) + 1;
+    File::options()
+        .write(true)
+        .open(&log)
+        .unwrap()
+        .set_len(over)
+        .unwrap();
     assert_eq!(
         remote.start().await.unwrap(),
         info,
         "a second start finds the first"
     );
+    assert_eq!(fake.launches(&home), launched);
+    assert!(!home.join("run").join("daemon.log.1").exists());
     // Still the one daemon.
     assert_eq!(read_lockfile(&home).unwrap(), Some(info.clone()));
     assert!(pid_alive(info.pid));
@@ -270,6 +283,36 @@ async fn a_pid_of_another_program_is_not_the_daemon() {
     assert_eq!(r.running, None);
     // The check signals nothing: the sleep is still there.
     assert!(planted.alive());
+}
+
+#[tokio::test]
+async fn the_fixtures_never_signal_a_pid_that_is_not_their_daemon() {
+    // A lockfile left by a daemon that crashed, its pid now another
+    // program's.
+    let fake = FakeRemote::new();
+    let mut planted = Planted::new(&fake.daemon_home());
+    assert!(!common::runs_the_daemon_of(
+        planted.sleep.id(),
+        &fake.daemon_home()
+    ));
+    common::stop_daemon(&fake.daemon_home());
+    assert!(planted.alive(), "the sleep was signalled");
+}
+
+#[tokio::test]
+async fn a_folder_that_cannot_be_made_is_an_end_with_its_reason() {
+    let fake = FakeRemote::new();
+    let home = fake.daemon_home();
+    // `run` is a file: waiting would not change it.
+    std::fs::write(home.join("run"), "").unwrap();
+    let remote = SshRemote::new(fake.config(None));
+    let RemoteError::DidNotStart { exit, log } = remote.start().await.unwrap_err() else {
+        panic!("not DidNotStart")
+    };
+    assert!(exit.is_some_and(|code| code != 0), "{exit:?}");
+    let last = log.last().unwrap();
+    assert!(last.starts_with("mkdir:"), "{last}");
+    assert_eq!(fake.launches(&home), 0);
 }
 
 #[tokio::test]

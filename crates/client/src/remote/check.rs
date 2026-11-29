@@ -530,9 +530,11 @@ mod tests {
     #[test]
     fn the_scripts_travel_in_single_quotes() {
         // Task 4's review: the scripts are `Script`s; building each one checks it.
+        // The compiler already refuses one that would not pass: this says the
+        // rule where it can be read. No `!` either, for csh and tcsh.
         for script in [CHECK_SCRIPT, START_SCRIPT] {
             assert!(Script::new(script.as_str()).is_ok());
-            assert!(!script.as_str().contains(['\'', '\\', '\n', '\r']));
+            assert!(!script.as_str().contains(['\'', '\\', '!', '\n', '\r']));
         }
     }
 }

@@ -270,7 +270,8 @@ impl FakeSsh {
 /// exports fake-claude's fixture and execs the built daemon with
 /// `--claude-bin <fake-claude>` and its own arguments. The wrapper writes the
 /// arguments of each run but `--version` to `smithagentsd.args` beside it,
-/// one per line, and its `PATH` to `smithagentsd.path`.
+/// one per line, its `PATH` to `smithagentsd.path`, and a line to
+/// `smithagentsd.launches`.
 ///
 /// Dropping it stops the daemon of each home it put a program in, and one
 /// still starting there, before its scratch folder goes: a failing test
@@ -344,7 +345,7 @@ impl FakeRemote {
             home,
             &format!(
                 "case \" $* \" in *\" --version \"*) ;; *) printf \"%s\\n\" \"$@\" > \"$0.args\"; \
-                 printf \"%s\" \"$PATH\" > \"$0.path\";; esac\n\
+                 printf \"%s\" \"$PATH\" > \"$0.path\"; echo launched >> \"$0.launches\";; esac\n\
                  FAKE_CLAUDE_FIXTURE={}\nexport FAKE_CLAUDE_FIXTURE\n\
                  exec {} --claude-bin {} \"$@\"",
                 quoted(&claude_fixture()),
@@ -375,6 +376,13 @@ impl FakeRemote {
     /// The `PATH` the wrapper in `home` was last started with.
     pub fn started_path(&self, home: &Path) -> String {
         std::fs::read_to_string(home.join("bin").join("smithagentsd.path")).unwrap()
+    }
+
+    /// How many times the wrapper in `home` was started (not counting
+    /// `--version`).
+    pub fn launches(&self, home: &Path) -> usize {
+        std::fs::read_to_string(home.join("bin").join("smithagentsd.launches"))
+            .map_or(0, |text| text.lines().count())
     }
 
     /// `run/daemon.log` in `home`.
@@ -540,7 +548,10 @@ fn held_by_another(path: &Path) -> bool {
 }
 
 /// Stops the daemon named by `home`'s lockfile: SIGTERM, wait for it to remove
-/// its lockfile, SIGKILL if it does not.
+/// its lockfile, SIGKILL if it does not. Only a process that is this home's
+/// daemon is ever signalled ([`runs_the_daemon_of`]): a lockfile left by a
+/// daemon that crashed can name a pid another program has by now, and a
+/// test may plant one naming any process.
 pub fn stop_daemon(home: &Path) {
     use rustix::process::{kill_process, Pid, Signal};
 
@@ -548,7 +559,7 @@ pub fn stop_daemon(home: &Path) {
         return;
     };
     // A test may plant a lockfile naming this very process.
-    if info.pid == std::process::id() {
+    if info.pid == std::process::id() || !runs_the_daemon_of(info.pid, home) {
         return;
     }
     let Some(pid) = i32::try_from(info.pid).ok().and_then(Pid::from_raw) else {
@@ -566,7 +577,37 @@ pub fn stop_daemon(home: &Path) {
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    let _ = kill_process(pid, Signal::KILL);
+    // Asked again: in 10 s the daemon may have died and its pid gone to
+    // another program.
+    if runs_the_daemon_of(info.pid, home) {
+        let _ = kill_process(pid, Signal::KILL);
+    }
+}
+
+/// Whether `pid` is a `smithagentsd` started for `home`: its command line
+/// (`ps -p <pid> -o args=`, which reads and signals nothing) names
+/// `smithagentsd` and holds the home's path, up to its first character that
+/// is not printable ASCII (`ps` may show those otherwise). The path is a
+/// test's own scratch folder, which no other process names.
+pub fn runs_the_daemon_of(pid: u32, home: &Path) -> bool {
+    let Some(home) = home.to_str() else {
+        return false;
+    };
+    let printable: String = home
+        .chars()
+        .take_while(|c| c.is_ascii_graphic() || *c == ' ')
+        .collect();
+    let Ok(out) = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "args="])
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    let args = String::from_utf8_lossy(&out.stdout);
+    out.status.success() && args.contains("smithagentsd") && args.contains(&printable)
 }
 
 /// Whether a process with this pid exists, via `kill(pid, 0)` as the client

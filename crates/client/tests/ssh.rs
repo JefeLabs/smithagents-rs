@@ -205,6 +205,29 @@ fn a_word_or_a_script_that_a_login_shell_could_misread_is_refused() {
 }
 
 #[test]
+fn an_exclamation_mark_is_refused_for_a_csh_login_shell() {
+    // csh and tcsh read `!` as a history event even inside single quotes:
+    // `'a[!0-9]b'` is "0: Event not found.", and nothing runs.
+    for bad in ["a!b", "!", "[!0-9]", "$!", "a != b", "! kill"] {
+        assert_eq!(
+            ShellWord::new(bad),
+            Err(InvalidRemote::Characters),
+            "{bad:?}"
+        );
+        assert_eq!(Script::new(bad), Err(InvalidRemote::Characters), "{bad:?}");
+        assert_eq!(quote(bad), Err(InvalidRemote::Characters), "{bad:?}");
+    }
+    for bad in ["~/a!b", "/path/to/!home", "~/!"] {
+        assert_eq!(
+            RemoteHome::parse(bad),
+            Err(InvalidRemote::Characters),
+            "{bad:?}"
+        );
+    }
+    assert!(serde_json::from_str::<RemoteHome>("\"~/a!b\"").is_err());
+}
+
+#[test]
 fn a_destination_or_home_read_from_a_file_is_checked_too() {
     let d: Destination = serde_json::from_str("\"dev@build.example\"").unwrap();
     assert_eq!(serde_json::to_string(&d).unwrap(), "\"dev@build.example\"");
@@ -555,8 +578,9 @@ async fn pid_in(file: &Path) -> u32 {
 #[tokio::test]
 async fn a_call_dropped_before_it_ends_leaves_nothing_behind() {
     let s = setup();
-    // As a Workspace closed in the middle of a connect drops its call.
-    let waits = script("sleep 60 & echo $! > child.pid; wait");
+    // As a Workspace closed in the middle of a connect drops its call. (The
+    // pid is `jobs -p`'s: a script holds no `!`, so no `$!`.)
+    let waits = script("sleep 60 & jobs -p > child.pid; wait");
     let pid_file = s.fake.remote_home().join("child.pid");
     let mut call = Box::pin(s.ssh.run(&waits, &[], secs(20)));
     let pid = tokio::select! {
@@ -579,7 +603,7 @@ async fn a_call_given_up_leaves_nothing_behind() {
     // that it leaves nothing to check. That takes milliseconds; 2 s leaves
     // room for a stalled machine. Longer would only make the test slower,
     // since it always waits the whole limit.
-    let waits = script("sleep 60 & echo $! > child.pid; wait");
+    let waits = script("sleep 60 & jobs -p > child.pid; wait");
     let err = within("the call", s.ssh.run(&waits, &[], secs(2)))
         .await
         .unwrap_err();

@@ -94,7 +94,10 @@ impl Remote for SshRemote {
 /// sentence: cleaned and bounded as `ssh`'s last line is, blank ones
 /// dropped, the last [`LOG_LINES`] kept. `https_port` is the port the
 /// daemon was given with `--listen`, if any.
-fn parse_start(stdout: &str, https_port: Option<u16>) -> Result<DaemonInfo, RemoteError> {
+pub(super) fn parse_start(
+    stdout: &str,
+    https_port: Option<u16>,
+) -> Result<DaemonInfo, RemoteError> {
     let mut lines = stdout
         .lines()
         .skip_while(|line| !line.starts_with("started="));

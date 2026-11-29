@@ -69,9 +69,12 @@ const REAP_LIMIT: Duration = Duration::from_secs(2);
 /// One argument in single quotes for the owner's login shell, which reads
 /// the command line `ssh` sends before `sh` does. It refuses a single quote
 /// (it ends the quotes), a backslash (`fish` reads `\\` and `\'` inside
-/// single quotes as escapes), a line break (`csh` refuses one inside quotes)
-/// and a NUL (no argument can hold one). With none of these inside the
-/// quotes, POSIX shells, `csh` and `fish` all read the same one word.
+/// single quotes as escapes), an exclamation mark (`csh` and `tcsh` read
+/// `!` followed by almost anything as a history event, inside single quotes
+/// too), a line break (`csh` refuses one inside quotes) and a NUL (no
+/// argument can hold one). With none of these inside the quotes, POSIX
+/// shells, `csh`, `tcsh` and `fish` all read the same one word: inside
+/// single quotes they then give every other character its own meaning.
 pub fn quote(arg: &str) -> Result<String, InvalidRemote> {
     ShellWord::new(arg).map(|word| in_quotes(&word.0))
 }
@@ -80,8 +83,9 @@ fn in_quotes(text: &str) -> String {
     format!("'{text}'")
 }
 
-/// One word for the remote shell: no single quote, backslash, line break or
-/// NUL, so [`quote`] carries it as it is. The default is the empty word.
+/// One word for the remote shell: no single quote, backslash, exclamation
+/// mark, line break or NUL, so [`quote`] carries it as it is. The default is
+/// the empty word.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ShellWord(String);
 
@@ -114,8 +118,9 @@ impl From<SocketAddr> for ShellWord {
 }
 
 /// A script of this crate for `sh -c`, checked once for what a [`ShellWord`]
-/// refuses: it is one line, with no single quote and no backslash. `new` is
-/// a `const fn`, so a script constant can be checked when it is compiled.
+/// refuses: it is one line, with no single quote, no backslash and no
+/// exclamation mark. `new` is a `const fn`, so a script constant can be
+/// checked when it is compiled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Script(&'static str);
 
@@ -140,7 +145,7 @@ impl Script {
 }
 
 /// `sh -c '<script>' smithagents <args, each quoted>`.
-fn remote_command(script: &Script, args: &[ShellWord]) -> String {
+pub(super) fn remote_command(script: &Script, args: &[ShellWord]) -> String {
     let mut command = format!("sh -c {} smithagents", in_quotes(script.0));
     for arg in args {
         command.push(' ');

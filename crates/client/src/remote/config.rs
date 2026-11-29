@@ -5,7 +5,7 @@
 //! made, so it can never be read as an option of `ssh` (a destination and
 //! its host part never start with `-`) or be read as anything but itself
 //! inside the single quotes it travels in (a home has no single quote, no
-//! backslash and no line break).
+//! backslash, no exclamation mark and no line break).
 
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -18,11 +18,13 @@ fn destination_char(c: char) -> bool {
 }
 
 /// What cannot travel inside single quotes: a single quote ends them, a
-/// backslash is an escape there for a `fish` login shell, a line break ends
-/// the command line for `csh`, and a NUL cannot be passed in an argument at
-/// all. Without these, POSIX shells, `csh` and `fish` read the same word.
+/// backslash is an escape there for a `fish` login shell, an exclamation
+/// mark is a history event there for `csh` and `tcsh` (`'[!0-9]'` is "0:
+/// Event not found.", and nothing runs), a line break ends the command line
+/// for `csh`, and a NUL cannot be passed in an argument at all. Without
+/// these, POSIX shells, `csh`, `tcsh` and `fish` read the same word.
 pub(super) const fn unquotable(c: char) -> bool {
-    matches!(c, '\'' | '\\' | '\n' | '\r' | '\0')
+    matches!(c, '\'' | '\\' | '!' | '\n' | '\r' | '\0')
 }
 
 /// Why a destination, a home or an address was refused.
@@ -79,7 +81,7 @@ impl From<Destination> for String {
 
 /// The daemon's home on the remote: absolute or starting with `~/` (which
 /// the remote expands), at most 1024 characters, no single quote, no
-/// backslash, no line break (nor a NUL).
+/// backslash, no exclamation mark, no line break (nor a NUL).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct RemoteHome(String);

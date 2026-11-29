@@ -44,7 +44,7 @@
 - `GET /v1/health` gains `"host": {"os": .., "arch": .., "user_home": ..}`: Rust's `std::env::consts::OS` and `ARCH`, `user_home` `null` when unknown. No new route, no new error code.
 - Every SSH call: `ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 [-p <port>] -- <destination> <command>`. A remote command is `sh -c '<script>' smithagents <quoted arguments>`: the script a `Script`, each argument a `ShellWord` (Task 4). Limits: check 20 s, start 20 s, `ssh -G` 10 s. The forward adds `-N -o ExitOnForwardFailure=yes -o StreamLocalBindMask=0177 -o ControlMaster=no -o ControlPath=none -L <socket>:127.0.0.1:<port>` before `--` (Task 4's review: its local end is a Unix-domain socket in a private folder, and it never rides the owner's shared connection, so it signs in on a connection of its own).
 - The SSH paths (the runner, the forward, the relay's port-forward upstream) are Unix only, as the process-group kill is.
-- Destination: 1 to 255 characters of `A-Z a-z 0-9 . _ @ : % [ ] -`, not starting with `-`; with an `@`, the user (before the last one) and the host (after it) are not empty and the host does not start with `-`. Remote home: absolute or starting with `~/`, at most 1024 characters, no single quote, no backslash (a `fish` login shell reads it as an escape inside single quotes), no line break. Ports 1 to 65535 in the Workspace file and the form.
+- Destination: 1 to 255 characters of `A-Z a-z 0-9 . _ @ : % [ ] -`, not starting with `-`; with an `@`, the user (before the last one) and the host (after it) are not empty and the host does not start with `-`. Remote home: absolute or starting with `~/`, at most 1024 characters, no single quote, no backslash (a `fish` login shell reads it as an escape inside single quotes), no `!` (a `csh` or `tcsh` login shell reads it as a history event inside single quotes; ruled at Task 5's review), no line break. Ports 1 to 65535 in the Workspace file and the form.
 - Relay: `127.0.0.1`, a port the system picks, kept for as long as the Workspace is open. HTTPS upstream: TCP connect 5 s, handshake 10 s, TCP keepalive (idle 30 s, a probe every 10 s, three probes); health through the relay 5 s. At most 16 connections carried at once to an HTTPS upstream (each `set_upstream` with a count of its own), at most 64 waiting for a turn (one more closed at accept), a turn within 10 s or closed; a port-forward is not counted. A carried connection ends when either side ends.
 - Backoff of an SSH runtime's link: 0.5 s doubling to 30 s. A local link keeps 0.5 s to 10 s.
 - `PROTOCOL` stays 4, `main`'s (health's `host` and the lockfile's `tls` are fields an older peer ignores). No database migration.
@@ -489,7 +489,7 @@ Tests: unit tests in `tools/fake-ssh`; tokio tests in `crates/client/tests/ssh.r
   pub struct Destination(String);
   impl Destination { pub fn parse(text: &str) -> Result<Self, InvalidRemote>; pub fn as_str(&self) -> &str; }
   /// Absolute or starting with "~/", at most 1024 characters, no single quote, no backslash,
-  /// no line break (nor a NUL).
+  /// no `!`, no line break (nor a NUL).
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(try_from = "String", into = "String")]
   pub struct RemoteHome(String);
   impl RemoteHome { pub fn parse(text: &str) -> Result<Self, InvalidRemote>; pub fn as_str(&self) -> &str; }
@@ -537,8 +537,8 @@ Tests: unit tests in `tools/fake-ssh`; tokio tests in `crates/client/tests/ssh.r
   }
 
   // client::remote::ssh
-  /// One argument in single quotes; refuses a single quote, a backslash, a line break and a
-  /// NUL, so POSIX shells, csh and fish read the same word.
+  /// One argument in single quotes; refuses a single quote, a backslash, a `!`, a line break
+  /// and a NUL, so POSIX shells, csh, tcsh and fish read the same word.
   pub fn quote(arg: &str) -> Result<String, InvalidRemote>;
   /// One word `quote` carries as it is (Task 4's review: `run` takes checked values).
   #[derive(Debug, Clone, PartialEq, Eq)]
@@ -729,9 +729,9 @@ Tests: unit tests in `crates/client/src/remote/check.rs`; tokio tests in `crates
       the home and the listen address (empty for none), 20 s; exit 4 from the daemon:
       PortInUse { port }; any other end: DidNotStart */ }
   ```
-- The scripts are POSIX `sh`, one line each, with no single quote and no backslash (they travel inside single quotes, and a `fish` login shell reads `\` there as an escape): they are `Script` constants, and a unit test builds each one (Task 4's review). Print a line without `\n`: `printf "%s" "$v"; echo`. Both expand a home that starts with `~/` against `$HOME` and use it only inside double quotes.
+- The scripts are POSIX `sh`, one line each, with no single quote, no backslash and no `!` (they travel inside single quotes; a `fish` login shell reads `\` there as an escape, and a `csh` or `tcsh` one reads `!` as a history event, so `$!`, `!=`, `[!…]` and `if !` are all out): they are `Script` constants, and a unit test builds each one (Task 4's review). Print a line without `\n`: `printf "%s" "$v"; echo`. Both expand a home that starts with `~/` against `$HOME` and use it only inside double quotes.
   - **Check** prints, after any noise: `smithagents_check=1`, `os=`, `arch=`, `user_home=`, `home=`, `daemon=` (`<home>/bin/smithagentsd --version`'s line; empty when missing; `unusable` when it fails or prints anything else), `running=` (1 only when the lockfile's pid is alive, `kill -0`, and `ps -p <pid> -o comm=` ends in `smithagentsd`), and `lock=` with the lockfile's one line, only with `running=1`.
-  - **Start** takes the home and the listen address. It makes `<home>/run` (0700), moves `run/daemon.log` to `daemon.log.1` when it is over 10 MB, takes `PATH` from `"$SHELL" -lc` (keeping its own when that fails), and runs `<home>/bin/smithagentsd --home <home> --no-idle-exit [--listen <listen>]` with `nohup`, stdin from `/dev/null`, output appended to `run/daemon.log`, in the background. It waits up to 10 s for a lockfile whose pid is alive and named `smithagentsd`, then prints `started=1` and `lock=<line>`. When the daemon ends first: exit code 3 means another daemon holds the home, so it waits for that one's lockfile the same way; any other code prints `started=0`, `exit=<code>`, `log_begin=1` and the log's last 20 lines.
+  - **Start** takes the home and the listen address. A daemon of the home that runs already is answered at once with `started=1` and its `lock=`: nothing is started and no log moved (Task 5's review). Otherwise it makes `<home>/run` (0700; a failure prints `started=0`, `exit=<that command's status>`, `log_begin=1` and its message, so an empty `exit=` means only "still starting after 10 s"), moves `run/daemon.log` to `daemon.log.1` when it is over 10 MB, takes `PATH` from a marker line `"$SHELL" -lc` prints on a line of its own (keeping its own when that fails), and runs `<home>/bin/smithagentsd --home <home> --no-idle-exit [--listen <listen>]` with `nohup` (which does not protect it: the daemon handles SIGHUP itself, and it gets none because `ssh -T` gives the session no terminal), stdin from `/dev/null`, output appended to `run/daemon.log`, in the background. It waits up to 10 s for a lockfile whose pid is alive and named `smithagentsd`, then prints `started=1` and `lock=<line>`. When the daemon ends first: exit code 3 means another daemon holds the home, so it waits for that one's lockfile the same way; any other code prints `started=0`, `exit=<code>`, `log_begin=1` and the log's last 20 lines.
 - `FakeRemote` (tests): a `FakeSsh` whose remote home holds `.smithagents/bin/smithagentsd`, a wrapper script that exports the fake-claude variables and execs the built daemon with `--claude-bin <fake-claude> "$@"`; `FakeRemote::config(https: Option<HttpsListen>)` with destination `dev@build.example`, home `~/.smithagents`, `https_address: Some("127.0.0.1")`; `FakeRemote::daemon_home()`; its `Drop` stops the daemon named by that home's lockfile.
 
 - [ ] **Step 1: Write the failing tests**
