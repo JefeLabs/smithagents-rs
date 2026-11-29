@@ -190,3 +190,58 @@ fn an_unknown_or_missing_right_pane_loads_as_none() {
         assert_eq!(loaded.last_repo_id, Some(id), "{text}");
     }
 }
+
+#[test]
+fn the_bottom_tool_round_trips() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = AppStateStore::new(dir.path());
+    assert_eq!(store.load().bottom_tool, None);
+    let id = RepoId::new();
+    store
+        .save(&AppState {
+            last_repo_id: Some(id),
+            bottom_tool: Some("github:issues".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let loaded = store.load();
+    assert_eq!(loaded.bottom_tool.as_deref(), Some("github:issues"));
+    assert_eq!(loaded.last_repo_id, Some(id), "the other field survives");
+    let text = std::fs::read_to_string(dir.path().join("app-state.json")).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(json["bottom_tool"], "github:issues");
+}
+
+#[test]
+fn a_bottom_tool_not_of_the_form_plugin_colon_tool_is_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = AppStateStore::new(dir.path());
+    let file = dir.path().join("app-state.json");
+    let id = RepoId::new();
+    for value in [
+        "7",
+        r#""no-colon""#,
+        r#""""#,
+        "null",
+        r#"":issues""#,
+        r#""github:""#,
+        r#""github:issues:more""#,
+        r#""../../etc:passwd""#,
+        r#""GitHub:Issues""#,
+        r#"["github:issues"]"#,
+    ] {
+        std::fs::write(
+            &file,
+            format!(r#"{{"last_repo_id": "{id}", "bottom_tool": {value}}}"#),
+        )
+        .unwrap();
+        let loaded = store.load();
+        assert_eq!(loaded.bottom_tool, None, "{value}");
+        assert_eq!(loaded.last_repo_id, Some(id), "{value}");
+    }
+    std::fs::write(&file, r#"{"bottom_tool": "notes-2:recent-list"}"#).unwrap();
+    assert_eq!(
+        store.load().bottom_tool.as_deref(),
+        Some("notes-2:recent-list")
+    );
+}

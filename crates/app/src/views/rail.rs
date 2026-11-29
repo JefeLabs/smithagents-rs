@@ -4,24 +4,41 @@
 //! `Shell::show_rail_entry` switches it. The Feedback button is a view of its
 //! own ([`HoldButton`](crate::views::feedback::HoldButton)): holding it
 //! captures.
+//!
+//! Below the built-in entries, after a divider, the plugins' tools in the
+//! daemon's order ([`RailToolVm`]), in a group that scrolls when it does not
+//! fit. A tool whose plugin is not ready carries a dot in its mark's token
+//! at its top right. `Shell::select_tool` opens a tool in the bottom pane or
+//! the right dock.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::DockPlacement;
 use gpui_kit::component::{v_flex, ActiveTheme as _, Icon, Selectable as _, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    px, AnyElement, App, ElementId, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    Styled as _, TestSupportExt as _, Window,
+    div, px, AnyElement, App, ClickEvent, ElementId, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
 };
 use smithagents_theme::native::NativeTheme;
 
-use crate::theme_adapter::{region_paint, Region};
+use crate::theme_adapter::{region_paint, token_paint, Region};
+use crate::tool_icons::icon_element;
+use crate::tools_vm::{tool_button_id, RailToolVm};
 
 /// Element id of the rail.
 pub const RAIL_ID: &str = "icon-rail";
 
 /// Width of the rail.
 pub const RAIL_WIDTH: f32 = 40.;
+
+/// Element id of the rail's group of plugin tools, which scrolls.
+pub const RAIL_TOOLS_ID: &str = "rail-tools";
+
+/// The size of the dot on a tool whose plugin is not ready, and its inset
+/// from the button's top right corner.
+const MARK_SIZE: f32 = 6.;
+const MARK_INSET: f32 = 3.;
 
 /// One rail button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -54,8 +71,8 @@ impl RailEntry {
         }
     }
 
-    /// The button's icon (from the full catalog; one outside the Kit's
-    /// defaults must be in [`AppIcons`](crate::assets::AppIcons)).
+    /// The button's icon, from the catalog
+    /// [`AppAssets`](crate::assets::AppAssets) serves whole.
     pub fn icon(self) -> IconName {
         match self {
             RailEntry::Settings => IconName::Settings,
@@ -101,19 +118,71 @@ pub(crate) fn rail_button(entry: RailEntry, selected: bool, foreground: Hsla) ->
         .accessibility_label(entry.label())
 }
 
+/// A plugin tool's button: its icon in `foreground`, named and described by
+/// its accessible label, a click calling `on_click`; with its mark's dot in
+/// `mark` over its top right corner.
+fn tool_button(
+    tool: RailToolVm,
+    foreground: Hsla,
+    mark: Option<Hsla>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let label = tool.accessible_label();
+    let button = Button::new(tool_button_id(&tool.id))
+        .icon(icon_element(&tool.icon, foreground))
+        .ghost()
+        .small()
+        .selected(tool.selected)
+        .tooltip(label.clone())
+        .accessibility_label(label)
+        .on_click(on_click);
+    div()
+        .relative()
+        .flex_none()
+        .child(button)
+        .when_some(mark, |this, color| {
+            this.child(
+                div()
+                    .absolute()
+                    .top(px(MARK_INSET))
+                    .right(px(MARK_INSET))
+                    .size(px(MARK_SIZE))
+                    .rounded_full()
+                    .bg(color),
+            )
+        })
+        .into_any_element()
+}
+
 /// Draws the rail. `active` is the entry whose view is on screen (it draws
 /// selected); clicking an entry calls `on_select` with it. `feedback` is
-/// drawn in place of the plain button for [`RailEntry::Feedback`].
+/// drawn in place of the plain button for [`RailEntry::Feedback`]. `tools`
+/// follow, after a divider, each drawn selected while its pane is on
+/// screen; clicking one calls `on_tool` with its full id.
 pub fn rail(
     active: Option<RailEntry>,
     on_select: impl Fn(RailEntry, &mut Window, &mut App) + Clone + 'static,
     feedback: AnyElement,
+    tools: Vec<RailToolVm>,
+    on_tool: impl Fn(&str, &mut Window, &mut App) + Clone + 'static,
     native: Option<&NativeTheme>,
     cx: &App,
 ) -> impl IntoElement {
     let theme = cx.theme();
     let (surface, foreground) = region_paint(native, Region::Rail, cx);
     let mut feedback = Some(feedback);
+    let has_tools = !tools.is_empty();
+    let tool_buttons: Vec<AnyElement> = tools
+        .into_iter()
+        .map(|tool| {
+            let mark = tool.mark.map(|token| token_paint(native, token, cx));
+            let on_tool = on_tool.clone();
+            let id = tool.id.clone();
+            tool_button(tool, foreground, mark, move |_, window, cx| {
+                on_tool(&id, window, cx)
+            })
+        })
+        .collect();
     v_flex()
         .id(RAIL_ID)
         .test_support()
@@ -136,4 +205,30 @@ pub fn rail(
                 .on_click(move |_, window, cx| on_select(entry, window, cx));
             Some(button.into_any_element())
         }))
+        .when(has_tools, |this| {
+            this.child(
+                div()
+                    .flex_none()
+                    .my_1()
+                    .w(px(RAIL_WIDTH / 2.))
+                    .h(px(1.))
+                    .bg(theme.border),
+            )
+            .child(
+                div()
+                    .id(RAIL_TOOLS_ID)
+                    .test_support()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_1()
+                            .children(tool_buttons),
+                    ),
+            )
+        })
 }

@@ -40,6 +40,7 @@ mod envelope;
 mod fields;
 mod filter;
 mod manifest;
+pub mod text;
 mod tools;
 mod types;
 mod views;

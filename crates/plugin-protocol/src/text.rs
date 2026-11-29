@@ -1,0 +1,198 @@
+//! The one rule for the characters a text from a plugin may not show as they
+//! are ([`hidden`]), and the line every such text is shown as ([`line`]).
+//!
+//! A plugin's labels, names, messages and record values are drawn by the app
+//! and written into the daemon's answers and logs. A hidden character there
+//! could start a line of its own, reorder the words around it, or draw
+//! nothing at all, so that a label reads as blank or as another one. The
+//! daemon refuses a manifest's text that holds one, and every text the daemon
+//! and the app show takes [`line`]'s form (the app's record detail keeps line
+//! breaks, by the same rule).
+
+/// Whether `c` is hidden: a control character (tabs and line breaks among
+/// them), or one that draws nothing, or nothing but a blank, or reorders or
+/// breaks the text around it. These are the soft hyphen U+00AD, the
+/// combining grapheme joiner U+034F, the Arabic letter mark U+061C, the
+/// Hangul fillers U+115F, U+1160, U+3164 and U+FFA0, the Khmer vowels
+/// U+17B4 and U+17B5, the Mongolian variation selectors and vowel separator
+/// U+180B to U+180F, the zero-width spaces, joiners and direction marks
+/// U+200B to U+200F, the line and paragraph separators and the embeddings
+/// and overrides U+2028 to U+202E, the word joiner, the invisible operators,
+/// the isolates and the other format characters U+2060 to U+206F, the
+/// Braille blank U+2800, the variation selectors U+FE00 to U+FE0F, the byte
+/// order mark U+FEFF, the specials U+FFF0 to U+FFFB, the shorthand format
+/// controls U+1BCA0 to U+1BCA3, the musical format controls U+1D173 to
+/// U+1D17A, and the tags and variation selectors U+E0000 to U+E0FFF.
+///
+/// The zero-width joiner U+200D and the variation selector U+FE0F are hidden
+/// like the rest, so a joined emoji is shown as its parts.
+pub fn hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}'
+                | '\u{034f}'
+                | '\u{061c}'
+                | '\u{115f}'..='\u{1160}'
+                | '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{2800}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}'
+                | '\u{ffa0}'
+                | '\u{fff0}'..='\u{fffb}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e0fff}'
+        )
+}
+
+/// What a cut [`line`] ends with.
+pub const ELLIPSIS: char = '…';
+
+/// `text` as one line: each [`hidden`] character a space, each run of white
+/// space one space, trimmed, and cut to `max` characters, the last of them
+/// [`ELLIPSIS`] when cut.
+///
+/// It reads no further into `text` than the first character it does not
+/// keep, so a long text costs what is kept of it, not its length. (A run of
+/// white space is read to its end: only what follows it says whether the
+/// line goes on.)
+pub fn line(text: &str, max: usize) -> String {
+    line_of(text.chars(), max)
+}
+
+/// [`line`] of the characters `chars` gives, read one at a time.
+fn line_of(chars: impl Iterator<Item = char>, max: usize) -> String {
+    let mut out = String::new();
+    // The characters in `out`.
+    let mut kept = 0usize;
+    // A run of white space lies between the last kept character and the
+    // next one; it is dropped at the start and at the end.
+    let mut space = false;
+    for c in chars {
+        if hidden(c) || c.is_whitespace() {
+            space = kept > 0;
+            continue;
+        }
+        if kept + usize::from(space) + 1 > max {
+            // The line is longer than `max`: keep `max - 1` and the ellipsis.
+            if kept == max && max > 0 {
+                out.pop();
+            }
+            out.truncate(out.trim_end().len());
+            out.push(ELLIPSIS);
+            return out;
+        }
+        if space {
+            out.push(' ');
+            kept += 1;
+            space = false;
+        }
+        out.push(c);
+        kept += 1;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each range of the rule by its first and last character, with the
+    /// characters just outside it.
+    const RANGES: &[(char, char)] = &[
+        ('\u{00ad}', '\u{00ad}'),
+        ('\u{034f}', '\u{034f}'),
+        ('\u{061c}', '\u{061c}'),
+        ('\u{115f}', '\u{1160}'),
+        ('\u{17b4}', '\u{17b5}'),
+        ('\u{180b}', '\u{180f}'),
+        ('\u{200b}', '\u{200f}'),
+        ('\u{2028}', '\u{202e}'),
+        ('\u{2060}', '\u{206f}'),
+        ('\u{2800}', '\u{2800}'),
+        ('\u{3164}', '\u{3164}'),
+        ('\u{fe00}', '\u{fe0f}'),
+        ('\u{feff}', '\u{feff}'),
+        ('\u{ffa0}', '\u{ffa0}'),
+        ('\u{fff0}', '\u{fffb}'),
+        ('\u{1bca0}', '\u{1bca3}'),
+        ('\u{1d173}', '\u{1d17a}'),
+        ('\u{e0000}', '\u{e0fff}'),
+    ];
+
+    fn before(c: char) -> char {
+        char::from_u32(u32::from(c) - 1).unwrap()
+    }
+
+    fn after(c: char) -> char {
+        char::from_u32(u32::from(c) + 1).unwrap()
+    }
+
+    #[test]
+    fn each_range_is_hidden_and_its_neighbours_are_not() {
+        for &(first, last) in RANGES {
+            assert!(hidden(first), "{first:?}");
+            assert!(hidden(last), "{last:?}");
+            assert!(!hidden(before(first)), "{:?} is shown", before(first));
+            assert!(!hidden(after(last)), "{:?} is shown", after(last));
+        }
+        // The control characters: C0, DEL and C1.
+        for c in [
+            '\u{0}', '\t', '\n', '\r', '\u{1f}', '\u{7f}', '\u{80}', '\u{9f}',
+        ] {
+            assert!(hidden(c), "{c:?}");
+        }
+        for c in [' ', '~', '\u{a0}', 'a', 'é', '😀'] {
+            assert!(!hidden(c), "{c:?} is shown");
+        }
+        // A joined emoji loses its joiner and its variation selector.
+        assert_eq!(line("👩\u{200d}💻 ❤\u{fe0f}", 10), "👩 💻 ❤");
+    }
+
+    #[test]
+    fn a_line_has_no_hidden_character_and_one_space_between_words() {
+        assert_eq!(line("plain text é", 100), "plain text é");
+        assert_eq!(line("  a\nb\r\tc\u{1b}[0m\u{7f}\u{85}  ", 100), "a b c [0m");
+        assert_eq!(line("x\u{2028}y\u{202e}z\u{2066}", 100), "x y z");
+        assert_eq!(line("zero\u{200b}width\u{feff}", 100), "zero width");
+        assert_eq!(line("\u{3164}\u{200b} \u{2800}", 100), "");
+        assert_eq!(line("a\u{3000}\u{a0}b", 100), "a b", "any white space");
+    }
+
+    #[test]
+    fn a_long_line_is_cut_with_an_ellipsis() {
+        assert_eq!(line("abcd", 4), "abcd");
+        assert_eq!(line("abcde", 4), "abc…");
+        assert_eq!(line("ab cd", 4), "ab…", "no space before the ellipsis");
+        assert_eq!(line("abc d", 4), "abc…");
+        assert_eq!(
+            line("abcd   ", 4),
+            "abcd",
+            "trailing white space is not kept"
+        );
+        assert_eq!(line("ab\u{200b}\u{200b}\u{200b}c", 4), "ab c");
+        assert_eq!(line("abc", 0), "…");
+        assert_eq!(line("", 0), "");
+        let cut = line(&"é".repeat(500), 128);
+        assert_eq!(cut.chars().count(), 128);
+        assert!(cut.ends_with(ELLIPSIS));
+    }
+
+    #[test]
+    fn a_long_text_is_not_read_past_its_bound() {
+        // A 1 MiB text read through a counter: what is read past the bound is
+        // the one character that says the line is cut.
+        let text = "x".repeat(1 << 20);
+        let mut read = 0usize;
+        let shown = line_of(text.chars().inspect(|_| read += 1), 4096);
+        assert_eq!(shown.chars().count(), 4096);
+        assert!(shown.ends_with(ELLIPSIS));
+        assert_eq!(read, 4097);
+    }
+}

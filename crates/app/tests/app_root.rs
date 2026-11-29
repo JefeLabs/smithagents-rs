@@ -26,7 +26,11 @@ use chrono::{DateTime, Utc};
 use common::feedback::{act, capture_now, FeedbackSetup};
 use common::feedback_submit::{outcome_with_issue, targets, FakeFeedback};
 use common::intents::{intent, model_with, FakeIntents};
-use common::root::{engine_on, offline_shells, open_root, recording_engine, NoWindowHost};
+use common::root::{
+    engine_on, offline_shells, offline_shells_with_tools, open_root, recording_engine, BuiltTools,
+    NoWindowHost,
+};
+use common::tools::{github_status, github_tools, item, page};
 use common::ui::{
     agent, allow_link_threads, dark_native, open_shell_options, painted_at, theme_state,
     token_background, FakeAppearance,
@@ -46,19 +50,24 @@ use smithagents_app::layout_store::{saved_left_pane, LayoutStore};
 use smithagents_app::link::{LinkConfig, LinkFailure};
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::shell::{Quit, Shell, ShellOptions, ToggleAgentsPane, LEFT_PANE_ID};
-use smithagents_app::shell_state::ShellState;
+use smithagents_app::shell_state::{RightView, ShellState};
 use smithagents_app::tabs::SharedHost;
+use smithagents_app::tools_vm::tool_button_id;
 use smithagents_app::view_models::LeftPaneMode;
 use smithagents_app::views::agents::{
     EXPANDED_TITLE_ID, NEW_AGENT_ID, NOTICE_ID as AGENTS_NOTICE_ID,
 };
 use smithagents_app::views::banner::BANNER_ID;
+use smithagents_app::views::bottom_pane::BOTTOM_PANE_ID;
 use smithagents_app::views::center::CHAT_NOTICE_ID;
 use smithagents_app::views::feedback::{FEEDBACK_SUBMIT_ID, SUBMIT_CONFIRM_ID, SUBMIT_IDEA_ID};
 use smithagents_app::views::intents::{CREATE_INPUT_ID, INTENTS_NEW_ID};
 use smithagents_app::views::rail::RailEntry;
+use smithagents_app::views::record_pane::{record_field_id, RECORD_TITLE_ID};
 use smithagents_app::views::status_bar::{STATUS_BAR_ID, STATUS_LIMITS_ID, STATUS_MESSAGE_ID};
 use smithagents_app::views::title_bar::{TITLE_BAR_ID, TITLE_TEXT_ID};
+use smithagents_app::views::tool_table::TOOL_TABLE_ID;
+use smithagents_app::views::tool_view::{ToolView, TOOL_TITLE_ID};
 use smithagents_app::views::workspaces::{
     workspace_choice_id, workspace_menu_id, workspace_open_id, workspace_row_id, BACK_ID,
     CANCEL_FORM_ID, CARD_DOT_ID, CARD_ID, CREATE_ID, FORM_ERROR_ID, FORM_ID, FORM_TITLE_ID,
@@ -79,6 +88,7 @@ use smithagents_core::feedback::FeedbackSettings;
 use smithagents_core::ids::RepoId;
 use smithagents_core::intent::{IntentState, Phase};
 use smithagents_core::limits::LimitsStatus;
+use smithagents_core::plugin::ResourceItem;
 use smithagents_theme::state::{AppearanceSettings, ThemeChoice};
 use smithagents_theme::tokens::Appearance;
 
@@ -834,6 +844,286 @@ fn a_switch_drops_the_limits_status_of_the_workspace_it_leaves(cx: &mut TestAppC
         "Studio's daemon has said nothing yet"
     );
     assert!(shell_state(cx, &root).read_with(cx, |state, _| state.limits_zone().is_none()));
+}
+
+#[gpui_kit::test]
+fn a_switch_drops_the_plugins_of_the_workspace_it_leaves(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened { window, root, .. } = open_two(cx, dir.path());
+    // Local's daemon has listed its GitHub plugin and its tools.
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(
+            Action::PluginsLoaded {
+                plugins: vec![github_status()],
+                tools: github_tools(),
+            },
+            cx,
+        )
+    });
+    assert!(
+        shell_state(cx, &root).read_with(cx, |state, _| state.model().plugins().known()),
+        "local's plugins are held"
+    );
+
+    open_workspace(cx, window, &root, &studio());
+
+    assert_eq!(open_id(cx, &root), studio());
+    shell_state(cx, &root).read_with(cx, |state, _| {
+        let plugins = state.model().plugins();
+        assert!(!plugins.known(), "Studio's daemon has listed nothing yet");
+        assert!(plugins.tools().is_empty());
+        assert!(plugins.plugin("github").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn a_switch_drops_the_tools_and_the_bottom_pane_of_the_workspace_it_leaves(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let TwoOpened { window, root, .. } = open_two(cx, &home);
+    // Local's daemon has listed its GitHub plugin; Issues is open below.
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(
+            Action::PluginsLoaded {
+                plugins: vec![github_status()],
+                tools: github_tools(),
+            },
+            cx,
+        )
+    });
+    frame(cx, window);
+    click(cx, window, tool_button_id("github:issues"));
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(BOTTOM_PANE_ID).is_some(),
+            "local shows Issues"
+        );
+        assert_eq!(window.find(TOOL_TITLE_ID).label(), Some("Issues"));
+    })
+    .unwrap();
+    let left_shell = current_shell(cx, &root).downgrade();
+    let left_state = shell_state(cx, &root).downgrade();
+
+    open_workspace(cx, window, &root, &studio());
+
+    assert_eq!(open_id(cx, &root), studio());
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(tool_button_id("github:issues")).is_none());
+        assert!(window.try_find(BOTTOM_PANE_ID).is_none());
+        assert!(window.try_find(TOOL_TITLE_ID).is_none());
+    })
+    .unwrap();
+    let studio_state = shell_state(cx, &root);
+    assert_eq!(
+        studio_state.read_with(cx, |state, _| state.bottom_tool().map(str::to_owned)),
+        None
+    );
+    // The pane's open state and height are the app's, kept in the app
+    // home's layout as the right dock's width is: Studio has them, but no
+    // tool of its own to show, so it draws no pane.
+    let studio_shell = current_shell(cx, &root);
+    assert!(studio_shell.read_with(cx, |shell, _| shell.bottom_layout().open));
+    assert!(!studio_shell.read_with(cx, |shell, cx| shell.bottom_pane_shown(cx)));
+    assert!(
+        left_shell.upgrade().is_none() && left_state.upgrade().is_none(),
+        "local's shell, its state and the tool views holding it are gone"
+    );
+    // Nothing of local's tools is written into Studio's files.
+    let studio_folder = workspace_folder(&home, &studio());
+    assert_eq!(AppStateStore::new(&studio_folder).load().bottom_tool, None);
+    assert_eq!(
+        AppStateStore::new(&home).load().bottom_tool.as_deref(),
+        Some("github:issues"),
+        "local keeps its own"
+    );
+}
+
+/// The root over a recording engine, the list local then Studio with local
+/// open, each shell's tool commands a `FakeTools` (in the order the shells
+/// were built) and its clock fixed.
+fn open_two_with_tools(cx: &mut TestAppContext, home: &Path) -> (Opened, BuiltTools) {
+    write_list(home, Value::Null);
+    let (tab_host, host, _) = recording_engine();
+    let (shells, _, tools) = offline_shells_with_tools(home, |_| vec![]);
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.to_owned(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+    );
+    frame(cx, window);
+    (Opened { window, root, host }, tools)
+}
+
+/// The open shell's daemon lists the GitHub plugin; its Issues tool opens
+/// in the bottom pane. Its view.
+fn open_issues(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    root: &Entity<AppRoot>,
+) -> Entity<ToolView> {
+    shell_state(cx, root).update(cx, |state, cx| {
+        state.dispatch(
+            Action::PluginsLoaded {
+                plugins: vec![github_status()],
+                tools: github_tools(),
+            },
+            cx,
+        )
+    });
+    frame(cx, window);
+    click(cx, window, tool_button_id("github:issues"));
+    current_shell(cx, root)
+        .read_with(cx, |shell, cx| shell.tool_view("github:issues", cx))
+        .expect("the Issues view")
+}
+
+fn an_issue(n: u64, title: &str) -> ResourceItem {
+    item(
+        &format!("github.com/octo/alpha#{n}"),
+        title,
+        json!({"reference": format!("#{n}"), "status": "open"}),
+    )
+}
+
+#[gpui_kit::test]
+fn a_switch_drops_the_tables_of_the_workspace_it_leaves_and_their_reads(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (Opened { window, root, .. }, tools) = open_two_with_tools(cx, dir.path());
+    let local = open_issues(cx, window, &root);
+    let local_tools = tools.borrow()[0].clone();
+    assert_eq!(
+        local_tools.items_params().len(),
+        1,
+        "local reads its issues"
+    );
+    let local_table = local.read_with(cx, |view, _| view.table().downgrade());
+    let local_view = local.downgrade();
+    drop(local);
+
+    open_workspace(cx, window, &root, &studio());
+    assert_eq!(open_id(cx, &root), studio());
+    assert!(
+        local_view.upgrade().is_none() && local_table.upgrade().is_none(),
+        "local's view and table are gone"
+    );
+    // Local's page comes after the switch: it goes nowhere.
+    local_tools.answer_items(Ok(page(vec![an_issue(1, "Local's issue")], None)));
+    cx.run_until_parked();
+    frame(cx, window);
+    let studio_tools = tools.borrow()[1].clone();
+    assert!(studio_tools.calls.borrow().is_empty());
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(TOOL_TABLE_ID).is_none());
+    })
+    .unwrap();
+
+    // Studio's own table reads Studio's daemon only.
+    let studio = open_issues(cx, window, &root);
+    assert_eq!(studio_tools.items_params().len(), 1);
+    assert_eq!(local_tools.items_params().len(), 1);
+    studio_tools.answer_items(Ok(page(vec![an_issue(2, "Studio's issue")], None)));
+    cx.run_until_parked();
+    frame(cx, window);
+    let (_, rows) = studio.read_with(cx, |view, cx| view.table().read(cx).dump(cx));
+    let titles: Vec<&str> = rows.iter().map(|row| row[1].as_str()).collect();
+    assert_eq!(titles, ["Studio's issue"]);
+}
+
+#[gpui_kit::test]
+fn keys_do_not_reach_a_tool_under_the_start_page(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (Opened { window, root, .. }, tools) = open_two_with_tools(cx, dir.path());
+    activate(cx, window);
+    let view = open_issues(cx, window, &root);
+    let local_tools = tools.borrow()[0].clone();
+    local_tools.answer_items(Ok(page(
+        vec![an_issue(1, "One"), an_issue(2, "Two"), an_issue(3, "Three")],
+        None,
+    )));
+    cx.run_until_parked();
+    frame(cx, window);
+    let selected = |cx: &mut TestAppContext| {
+        view.read_with(cx, |view, cx| view.table().read(cx).selected_row())
+    };
+    click(cx, window, "table-cell-0:1");
+    assert_eq!(selected(cx), Some(0));
+    // With the table focused, the keys move its selection.
+    press(cx, window, "down");
+    assert_eq!(selected(cx), Some(1));
+    press(cx, window, "up");
+    assert_eq!(selected(cx), Some(0));
+
+    press(cx, window, "cmd-shift-o");
+    assert!(page_shown(cx, &root));
+    press(cx, window, "down");
+    press(cx, window, "down");
+    press(cx, window, "escape");
+    assert!(!page_shown(cx, &root));
+    assert_eq!(selected(cx), Some(0), "the keys went to the page");
+}
+
+#[gpui_kit::test]
+fn a_switch_drops_the_detail(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let (Opened { window, root, .. }, tools) = open_two_with_tools(cx, &home);
+    let local = open_issues(cx, window, &root);
+    let local_tools = tools.borrow()[0].clone();
+    local_tools.answer_items(Ok(page(vec![an_issue(7, "Local's issue")], None)));
+    cx.run_until_parked();
+    frame(cx, window);
+    click(cx, window, "table-cell-0:1");
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find(RECORD_TITLE_ID).label(), Some("Local's issue"));
+        assert!(window.try_find(record_field_id("reference")).is_some());
+    })
+    .unwrap();
+    let local_state = shell_state(cx, &root).downgrade();
+    drop(local);
+
+    open_workspace(cx, window, &root, &studio());
+
+    assert_eq!(open_id(cx, &root), studio());
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(RECORD_TITLE_ID).is_none());
+        assert!(window.try_find(record_field_id("reference")).is_none());
+    })
+    .unwrap();
+    shell_state(cx, &root).read_with(cx, |state, _| {
+        assert!(state.selected_record().is_none());
+        assert!(matches!(state.right_view(), RightView::Entry(_)));
+    });
+    assert!(
+        local_state.upgrade().is_none(),
+        "local's state, and the record it held, are gone"
+    );
+    // Nothing of the record is written, in Studio's folder (none yet) or
+    // the app's.
+    let studio_folder = workspace_folder(&home, &studio());
+    for folder in [studio_folder.as_path(), home.as_path()] {
+        for entry in fs::read_dir(folder).into_iter().flatten() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                let text = String::from_utf8_lossy(&fs::read(&path).unwrap()).into_owned();
+                assert!(
+                    !text.contains("Local's issue") && !text.contains("alpha#7"),
+                    "{} holds the record",
+                    path.display()
+                );
+            }
+        }
+    }
 }
 
 /// A repository with git at `path`.

@@ -7,7 +7,10 @@
 //!   so what it restores is the right dock's size and open state
 //!   ([`saved_dock`]), taken as the user's preferred width and fitted to the window
 //!   ([`fitted_right_width`]), and the left
-//!   pane's mode and expanded width.
+//!   pane's mode and expanded width; and a `bottom_dock` entry the shell
+//!   writes for its bottom pane, which is not a dock either
+//!   ([`with_bottom_pane`], [`saved_bottom_pane`]): whether it is open and
+//!   its height.
 //! - `<home>/app-window.json`, the main window's place and size
 //!   ([`SavedWindow`]), reused only where it can be seen
 //!   ([`restored_window_bounds`]).
@@ -77,6 +80,18 @@ pub fn title_bar_height(rem_size: Pixels) -> Pixels {
 }
 /// The persisted name of the left pane's panel. Never change it.
 pub const LEFT_PANE_PANEL: &str = "Agents";
+/// The persisted name of the bottom pane's panel. Never change it once
+/// shipped.
+pub const BOTTOM_PANE_PANEL: &str = "Tools";
+/// The bottom pane's height when nothing is saved.
+pub const DEFAULT_BOTTOM_PANE_HEIGHT: Pixels = px(280.);
+/// The lowest the bottom pane is saved or dragged to.
+pub const MIN_BOTTOM_PANE_HEIGHT: Pixels = px(120.);
+/// The highest the bottom pane is saved or dragged to (a guard against
+/// corrupt files).
+pub const MAX_BOTTOM_PANE_HEIGHT: Pixels = px(1000.);
+/// The height the dock area above the bottom pane keeps.
+pub const MIN_CENTER_HEIGHT: Pixels = px(160.);
 /// The persisted name gpui-base gives a tab group.
 const TAB_GROUP_PANEL: &str = "TabPanel";
 
@@ -464,4 +479,86 @@ pub fn saved_dock(state: &DockAreaState, placement: DockPlacement) -> Option<Sav
         size: dock.size().clamp(MIN_DOCK_SIZE, MAX_DOCK_SIZE),
         open: dock.open(),
     })
+}
+
+/// The bottom pane's layout: whether it is open (it is drawn only while its
+/// tool is listed too) and its height.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BottomPaneLayout {
+    pub open: bool,
+    pub height: Pixels,
+}
+
+impl Default for BottomPaneLayout {
+    fn default() -> Self {
+        Self {
+            open: false,
+            height: DEFAULT_BOTTOM_PANE_HEIGHT,
+        }
+    }
+}
+
+/// Writes the bottom pane into `state` as a `bottom_dock` entry shaped like
+/// the one gpui-base dumps (a tab group holding the Tools panel), so the file
+/// stays a plain [`DockAreaState`]: `size` is the height and `open` whether
+/// it is open. A build that does not know the bottom pane reads the entry as
+/// a dock it has no use for ([`saved_dock`] is `None` for the bottom) and
+/// writes the file without it.
+pub fn with_bottom_pane(mut state: DockAreaState, bottom: BottomPaneLayout) -> DockAreaState {
+    let tools = PanelState {
+        panel_name: BOTTOM_PANE_PANEL.into(),
+        children: vec![],
+        info: PanelInfo::panel(serde_json::json!({})),
+    };
+    let group = PanelState {
+        panel_name: TAB_GROUP_PANEL.into(),
+        children: vec![tools],
+        info: PanelInfo::tabs(0),
+    };
+    state.bottom_dock = Some(DockState::new(
+        group,
+        DockPlacement::Bottom,
+        bottom.height,
+        bottom.open,
+    ));
+    state
+}
+
+/// The saved bottom pane, its height clamped to
+/// [`MIN_BOTTOM_PANE_HEIGHT`]..=[`MAX_BOTTOM_PANE_HEIGHT`]; `None` (use the
+/// default) without a `bottom_dock` entry of this shape: on the bottom side,
+/// holding the Tools panel, with a finite size.
+pub fn saved_bottom_pane(state: &DockAreaState) -> Option<BottomPaneLayout> {
+    let bottom = state.bottom_dock.as_ref()?;
+    if bottom.placement() != DockPlacement::Bottom
+        || !f32::from(bottom.size()).is_finite()
+        || find_panel(bottom.panel(), BOTTOM_PANE_PANEL).is_none()
+    {
+        return None;
+    }
+    Some(BottomPaneLayout {
+        open: bottom.open(),
+        height: bottom
+            .size()
+            .clamp(MIN_BOTTOM_PANE_HEIGHT, MAX_BOTTOM_PANE_HEIGHT),
+    })
+}
+
+/// The height the bottom pane is drawn at in `available` (the main row's
+/// height): its `height` (the default when not finite, clamped to
+/// [`MIN_BOTTOM_PANE_HEIGHT`]..=[`MAX_BOTTOM_PANE_HEIGHT`]), lowered if
+/// needed so the dock area above keeps [`MIN_CENTER_HEIGHT`], but never
+/// below nothing. Pure: the height is an input and is never rewritten, so
+/// more room gives it back. An unknown `available` changes nothing.
+pub fn bottom_pane_extent(height: Pixels, available: Pixels) -> Pixels {
+    let height = if f32::from(height).is_finite() {
+        height.clamp(MIN_BOTTOM_PANE_HEIGHT, MAX_BOTTOM_PANE_HEIGHT)
+    } else {
+        DEFAULT_BOTTOM_PANE_HEIGHT
+    };
+    let room = f32::from(available) - f32::from(MIN_CENTER_HEIGHT);
+    if !room.is_finite() {
+        return height;
+    }
+    px(f32::from(height).min(room).max(0.))
 }

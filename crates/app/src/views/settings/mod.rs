@@ -61,7 +61,7 @@ use smithagents_core::ids::RepoId;
 
 use crate::model::Connection;
 use crate::shell::SETTINGS_PANEL;
-use crate::shell_state::{ShellEvent, ShellState};
+use crate::shell_state::{RightView, ShellEvent, ShellState};
 use crate::theme_adapter::{region_paint, token_paint, Region};
 use crate::view_models::{SettingsSection, ADD_CHOICES};
 use crate::views::pane_heading;
@@ -327,7 +327,7 @@ impl BasePanel for SettingsPane {
     /// Drawn only while the rail has Settings selected, so the dock's group
     /// has one visible panel and draws no tab bar.
     fn visible(&self, cx: &App) -> bool {
-        self.state.read(cx).right_entry() == RailEntry::Settings
+        self.state.read(cx).right_view() == RightView::Entry(RailEntry::Settings)
     }
 
     /// The dock is locked to the shell's layout; its panels never close.

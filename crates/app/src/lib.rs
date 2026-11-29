@@ -14,18 +14,24 @@ pub mod app_state;
 pub mod appearance;
 pub mod assets;
 mod atomic_file;
+pub mod detail_vm;
 pub mod engine;
 pub mod feedback;
+pub mod filters_vm;
 pub mod intent_vm;
 pub mod layout_store;
 pub mod limits_vm;
 pub mod link;
 pub mod model;
+pub mod plugins_model;
 pub mod settings;
 pub mod shell;
 pub mod shell_state;
+pub mod table_vm;
 pub mod tabs;
 pub mod theme_adapter;
+pub mod tool_icons;
+pub mod tools_vm;
 pub mod update;
 pub mod view_models;
 pub mod views;
@@ -135,7 +141,7 @@ pub fn run(
     let app_lock = AppLock::take(&app.app_home);
     let list_read_only = app_lock.list_read_only();
     gpui_kit::application()
-        // The app's icons, then the Kit's; an icon neither has draws blank.
+        // The whole icon catalog; an icon it does not have draws blank.
         .with_assets(AppAssets)
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
