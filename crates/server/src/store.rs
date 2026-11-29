@@ -1,9 +1,10 @@
 //! SQLite persistence for repos, agents, chat messages, intents, settings, plugin data, the
 //! usage runs reported and the plan's windows.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
@@ -169,7 +170,7 @@ fn opt_ts(r: &SqliteRow, col: &str) -> Result<Option<DateTime<Utc>>, StoreError>
         .transpose()
 }
 
-fn intent_from_row(r: &SqliteRow) -> Result<Intent, StoreError> {
+fn intent_from_row(r: &SqliteRow, warned: &UnreadableOrigins) -> Result<Intent, StoreError> {
     let id = parse_id(r.try_get("id")?)?;
     Ok(Intent {
         id,
@@ -191,22 +192,57 @@ fn intent_from_row(r: &SqliteRow) -> Result<Intent, StoreError> {
         resolved_at: opt_ts(r, "resolved_at")?,
         last_start_error: r.try_get("last_start_error")?,
         base_branch: r.try_get("base_branch")?,
-        origin: origin_from_column(id, r.try_get("origin_json")?),
+        origin: origin_from_column(id, r.try_get("origin_json")?, warned),
     })
 }
 
 /// `intents.origin_json`: the JSON of `IntentOrigin`, `NULL` for none. A
-/// value that is not one (edited by hand, or cut short) reads as no origin,
-/// so that one unreadable column neither hides the intent nor stops the
-/// daemon's start; the warning names the intent and never the value, which
-/// stays in the row until the intent is next saved.
-fn origin_from_column(id: IntentId, stored: Option<String>) -> Option<IntentOrigin> {
+/// value that is not one (edited by hand, cut short, or of a kind a later
+/// build added) reads as no origin, so that one unreadable column neither
+/// hides the intent nor stops the daemon's start. The row keeps the value:
+/// a save never replaces a stored origin with none ([`update_intent`]). The
+/// warning names the intent and never the value, once per intent while the
+/// store is open ([`UnreadableOrigins`]).
+fn origin_from_column(
+    id: IntentId,
+    stored: Option<String>,
+    warned: &UnreadableOrigins,
+) -> Option<IntentOrigin> {
     match serde_json::from_str(&stored?) {
         Ok(origin) => Some(origin),
         Err(e) => {
-            tracing::warn!(intent_id = %id, category = ?e.classify(), "the stored origin of an intent cannot be read, so it reads as none");
+            if warned.first_sight(id) {
+                tracing::warn!(intent_id = %id, category = ?e.classify(), "the stored origin of an intent cannot be read, so it reads as none");
+            }
             None
         }
+    }
+}
+
+/// How many intents with an unreadable origin a store remembers having
+/// warned about.
+const MAX_WARNED_ORIGINS: usize = 1024;
+
+/// The intents whose stored origin could not be read and was warned about,
+/// shared by a store's clones, so each is warned about once while the store
+/// is open rather than at every read. It holds at most
+/// [`MAX_WARNED_ORIGINS`]: past that, an intent it does not hold is warned
+/// about at each read, so no unreadable origin goes unreported.
+#[derive(Clone, Default)]
+struct UnreadableOrigins(Arc<Mutex<HashSet<IntentId>>>);
+
+impl UnreadableOrigins {
+    /// Whether to warn about intent `id` now: at its first unreadable read,
+    /// and at every one while the set is full and does not hold it.
+    fn first_sight(&self, id: IntentId) -> bool {
+        let mut seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if seen.contains(&id) {
+            return false;
+        }
+        if seen.len() < MAX_WARNED_ORIGINS {
+            seen.insert(id);
+        }
+        true
     }
 }
 
@@ -321,6 +357,9 @@ async fn next_version(
     .await?)
 }
 
+/// Full row update, except that an intent without an origin keeps whatever
+/// origin the row holds: one is there only when this build could not read
+/// it ([`origin_from_column`]), since nothing clears an origin once stored.
 async fn update_intent(
     conn: &mut sqlx::SqliteConnection,
     intent: &Intent,
@@ -329,7 +368,7 @@ async fn update_intent(
         "UPDATE intents SET repo_id = ?, slug = ?, state = ?, phase_json = ?, \
          seed_json = ?, content_json = ?, agent_id = ?, created_at = ?, updated_at = ?, \
          queued_at = ?, sent_at = ?, resolved_at = ?, last_start_error = ?, \
-         base_branch = ?, origin_json = ? WHERE id = ?",
+         base_branch = ?, origin_json = COALESCE(?, origin_json) WHERE id = ?",
     )
     .bind(intent.repo_id.to_string())
     .bind(&intent.slug)
@@ -356,6 +395,7 @@ async fn update_intent(
 #[derive(Clone)]
 pub struct Store {
     pool: SqlitePool,
+    unreadable_origins: UnreadableOrigins,
 }
 
 impl Store {
@@ -395,7 +435,10 @@ impl Store {
 
     async fn migrated(pool: SqlitePool) -> Result<Store, StoreError> {
         sqlx::migrate!("./migrations").run(&pool).await?;
-        Ok(Store { pool })
+        Ok(Store {
+            pool,
+            unreadable_origins: UnreadableOrigins::default(),
+        })
     }
 
     pub async fn insert_repo(&self, repo: &Repo) -> Result<(), StoreError> {
@@ -660,7 +703,9 @@ impl Store {
             .bind(id.to_string())
             .fetch_optional(&self.pool)
             .await?;
-        row.as_ref().map(intent_from_row).transpose()
+        row.as_ref()
+            .map(|r| intent_from_row(r, &self.unreadable_origins))
+            .transpose()
     }
 
     /// Newest `updated_at` first.
@@ -674,10 +719,13 @@ impl Store {
         .bind(filter.repo_id.map(|r| r.to_string()))
         .fetch_all(&self.pool)
         .await?;
-        rows.iter().map(intent_from_row).collect()
+        rows.iter()
+            .map(|r| intent_from_row(r, &self.unreadable_origins))
+            .collect()
     }
 
-    /// Full row update; touches no timestamp itself.
+    /// Full row update, except that a stored origin is kept when the intent
+    /// has none; touches no timestamp itself.
     pub async fn save_intent(&self, intent: &Intent) -> Result<(), StoreError> {
         let mut conn = self.pool.acquire().await?;
         update_intent(&mut conn, intent).await
@@ -791,7 +839,9 @@ impl Store {
         )
         .fetch_all(&self.pool)
         .await?;
-        rows.iter().map(intent_from_row).collect()
+        rows.iter()
+            .map(|r| intent_from_row(r, &self.unreadable_origins))
+            .collect()
     }
 
     /// Queued intents, oldest `queued_at` first.
@@ -800,7 +850,9 @@ impl Store {
             .bind(enum_to_str(&smithagents_core::intent::IntentState::Queued)?)
             .fetch_all(&self.pool)
             .await?;
-        rows.iter().map(intent_from_row).collect()
+        rows.iter()
+            .map(|r| intent_from_row(r, &self.unreadable_origins))
+            .collect()
     }
 
     pub async fn get_setting<T: serde::de::DeserializeOwned>(
@@ -2919,6 +2971,23 @@ mod tests {
         );
         store.set_repo_source_control(id, None).await.unwrap();
         assert!(store.get_repo(id).await.unwrap().unwrap().is_plain());
+    }
+
+    #[test]
+    fn an_unreadable_origin_is_warned_about_once_while_there_is_room() {
+        let warned = UnreadableOrigins::default();
+        let first = IntentId::new();
+        assert!(warned.first_sight(first));
+        assert!(!warned.first_sight(first));
+        assert!(!warned.clone().first_sight(first), "the clones share it");
+        for _ in 1..MAX_WARNED_ORIGINS {
+            assert!(warned.first_sight(IntentId::new()));
+        }
+        // Full: one more is warned about at each read; those it holds, not.
+        let past = IntentId::new();
+        assert!(warned.first_sight(past));
+        assert!(warned.first_sight(past));
+        assert!(!warned.first_sight(first));
     }
 
     #[tokio::test]

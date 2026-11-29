@@ -1,9 +1,11 @@
 //! Migrations 0004 and 0005 (a repository's source control), the migration
-//! that gives an intent's origin its kind, and the feedback columns and
-//! table in the store.
+//! that gives an intent's origin its kind and how the store keeps an origin
+//! it cannot read, and the feedback columns and table in the store.
 
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use smithagents_core::agent::{Repo, SourceControl};
@@ -18,6 +20,11 @@ use smithagents_core::intent::{
 };
 use smithagents_core::palette::palette;
 use smithagents_core::plugin::RecordRef;
+use smithagents_server::events::EventBus;
+use smithagents_server::harness::fake::FakeHarness;
+use smithagents_server::intents::IntentService;
+use smithagents_server::paths::Paths;
+use smithagents_server::service::AgentService;
 use smithagents_server::store::{Store, StoreError, Submission};
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::SqlitePool;
@@ -255,6 +262,25 @@ impl std::io::Write for Captured {
     }
 }
 
+/// The intent service a daemon's start builds over `store`, with its home
+/// under `dir` and an agent program that is never run.
+fn intent_service(store: &Store, dir: &Path) -> IntentService {
+    let bus = EventBus::new(16);
+    let paths = Paths {
+        home: dir.join("home"),
+    };
+    paths.ensure_dirs().unwrap();
+    let harness = Arc::new(FakeHarness::scripted(vec![]));
+    let agents = AgentService::new(
+        store.clone(),
+        bus.clone(),
+        harness.clone(),
+        paths.clone(),
+        Duration::from_secs(3600),
+    );
+    IntentService::new(store.clone(), bus, harness, agents, paths)
+}
+
 /// `origin_json` of intent `id`, as the row holds it.
 async fn stored_origin(pool: &SqlitePool, id: IntentId) -> Option<String> {
     sqlx::query_scalar("SELECT origin_json FROM intents WHERE id = ?")
@@ -276,8 +302,10 @@ async fn a_database_from_0007_keeps_its_feedback_origins() {
     const PLAIN: &str = r#"{"folder":"docs/issues/2026-11-26-x","branch":"feedback/2026-11-26-x","commit":"0123456789abcdef0123456789abcdef01234567"}"#;
     // An idea package from before "Open pull request" kept its commit.
     const FIRST_IDEA: &str = r#"{"folder":"docs/issues/2026-11-26-y","branch":"idea/y","commit":"89abcdef0123456789abcdef0123456789abcdef","idea":{"explainer":true,"diagrams":false,"demo_video":true,"pr_url":null,"not_done":null,"implementation_intent_id":null}}"#;
+    // Its "Not done" is several lines of `explainer.md`, as serde wrote
+    // them: escapes, and text that is not ASCII.
     let later_idea_json = format!(
-        r#"{{"folder":"docs/issues/2026-11-26-z","branch":"idea/z","commit":"0123456789abcdef0123456789abcdef01234567","idea":{{"explainer":false,"diagrams":true,"demo_video":false,"pr_url":"https://github.com/octo/alpha/pull/3","not_done":"The demo did not record.","implementation_intent_id":"{implementation}","pr_commit":"89abcdef0123456789abcdef0123456789abcdef","pr_pushed":true}}}}"#
+        r#"{{"folder":"docs/issues/2026-11-26-z","branch":"idea/z","commit":"0123456789abcdef0123456789abcdef01234567","idea":{{"explainer":false,"diagrams":true,"demo_video":false,"pr_url":"https://github.com/octo/alpha/pull/3","not_done":"The demo did not record.\nThe recorder said \"no display\".\n\tTried again at the café: résumé — none.","implementation_intent_id":"{implementation}","pr_commit":"89abcdef0123456789abcdef0123456789abcdef","pr_pushed":true}}}}"#
     );
     // Edited by hand: cut short, and JSON that is not an origin.
     const CUT_SHORT: &str = r#"{"folder":"docs/issues/2026-11-26-w","bra"#;
@@ -399,7 +427,10 @@ async fn a_database_from_0007_keeps_its_feedback_origins() {
         diagrams: true,
         demo_video: false,
         pr_url: Some("https://github.com/octo/alpha/pull/3".into()),
-        not_done: Some("The demo did not record.".into()),
+        not_done: Some(
+            "The demo did not record.\nThe recorder said \"no display\".\n\tTried again at the café: résumé — none."
+                .into(),
+        ),
         implementation_intent_id: Some(implementation),
         pr_commit: Some("89abcdef0123456789abcdef0123456789abcdef".into()),
         pr_pushed: true,
@@ -422,16 +453,26 @@ async fn a_database_from_0007_keeps_its_feedback_origins() {
         .map(|i| i.id)
         .collect();
     assert_eq!(polishing, vec![cut_short]);
-    // Each unreadable origin is named by its intent, never by what it holds.
+    for unreadable in [cut_short, not_an_origin] {
+        assert_eq!(
+            store.get_intent(unreadable).await.unwrap().unwrap().origin,
+            None
+        );
+    }
+    // Each unreadable origin is named by its intent, never by what it holds,
+    // and once, however often it is read.
     drop(logging);
     let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
     for unreadable in [cut_short, not_an_origin] {
-        assert!(
-            logs.lines().any(|l| l.contains("WARN")
-                && l.contains("cannot be read")
-                && l.contains(&unreadable.to_string())),
-            "{logs}"
-        );
+        let warnings = logs
+            .lines()
+            .filter(|l| {
+                l.contains("WARN")
+                    && l.contains("cannot be read")
+                    && l.contains(&unreadable.to_string())
+            })
+            .count();
+        assert_eq!(warnings, 1, "{logs}");
     }
     assert!(!logs.contains("docs/issues"), "{logs}");
 
@@ -463,6 +504,20 @@ async fn a_database_from_0007_keeps_its_feedback_origins() {
         store.get_intent(later_idea).await.unwrap().as_ref(),
         Some(&all[&later_idea])
     );
+
+    // What a daemon's start runs next: the polishing intent becomes Failed,
+    // and saving it keeps the text of its origin as it is.
+    let intents = intent_service(&store, dir.path());
+    assert_eq!(intents.recover().await.unwrap(), 1);
+    let recovered = store.get_intent(cut_short).await.unwrap().unwrap();
+    assert!(
+        matches!(recovered.phase, Phase::Failed { pass: 1, .. }),
+        "{:?}",
+        recovered.phase
+    );
+    for (id, text) in &expected {
+        assert_eq!(&stored_origin(&raw, *id).await, text);
+    }
 
     // An intent saved with a record origin reads back with it.
     let mut from_record = all[&without].clone();
@@ -504,11 +559,77 @@ async fn base_branch_and_origin_round_trip() {
     let listed = store.list_intents(IntentFilter::default()).await.unwrap();
     assert_eq!(listed, vec![i.clone()]);
 
+    // An origin, once stored, stays: a save without one is of an intent
+    // whose stored origin this build could not read (cut short, or of a
+    // kind a later build added), and must not erase it. Nothing clears an
+    // origin on purpose.
+    let kept = i.origin.clone();
     i.base_branch = None;
     i.origin = None;
     store.save_intent(&i).await.unwrap();
     let got = store.get_intent(i.id).await.unwrap().unwrap();
-    assert_eq!((got.base_branch, got.origin), (None, None));
+    assert_eq!((got.base_branch, got.origin), (None, kept));
+}
+
+#[tokio::test]
+async fn an_origin_of_a_kind_this_build_does_not_know_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("sa.db");
+    let store = Store::open(&db).await.unwrap();
+    let r = repo("/repos/a");
+    store.insert_repo(&r).await.unwrap();
+    let mut i = intent(r.id, "later", false);
+    store.insert_intent(&i, &first_version(&i)).await.unwrap();
+    // As a later build that added a kind of origin would store it.
+    const LATER: &str = r#"{"later_kind":{"source":"alert","id":"a-1"}}"#;
+    let raw = SqlitePool::connect_with(SqliteConnectOptions::new().filename(&db))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE intents SET origin_json = ? WHERE id = ?")
+        .bind(LATER)
+        .bind(i.id.to_string())
+        .execute(&raw)
+        .await
+        .unwrap();
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let logging = tracing::subscriber::set_default(subscriber);
+
+    let read = store.get_intent(i.id).await.unwrap().unwrap();
+    assert_eq!(read.origin, None);
+    assert_eq!(read, i, "the rest of the intent reads as stored");
+    // Saved with a change of its title and of its state, on both ways an
+    // intent is saved.
+    i.content.title = "Renamed".into();
+    i.state = IntentState::Complete;
+    store.save_intent(&i).await.unwrap();
+    assert_eq!(stored_origin(&raw, i.id).await.as_deref(), Some(LATER));
+    i.content.title = "Renamed again".into();
+    let mut v = first_version(&i);
+    v.author = VersionAuthor::Polish1;
+    store.save_intent_with_version(&i, &v).await.unwrap();
+    assert_eq!(stored_origin(&raw, i.id).await.as_deref(), Some(LATER));
+    let listed = store.list_intents(IntentFilter::default()).await.unwrap();
+    assert_eq!(listed, vec![i.clone()]);
+
+    drop(logging);
+    let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    let warnings: Vec<&str> = logs
+        .lines()
+        .filter(|l| l.contains("WARN") && l.contains("cannot be read"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{logs}");
+    assert!(warnings[0].contains(&i.id.to_string()), "{logs}");
+    assert!(
+        !logs.contains("later_kind") && !logs.contains("alert"),
+        "{logs}"
+    );
+    raw.close().await;
 }
 
 #[tokio::test]

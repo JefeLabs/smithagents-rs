@@ -11,7 +11,7 @@ use futures::stream::BoxStream;
 use serde_json::{json, Value};
 use smithagents_core::agent::{AddSourceControl, Agent, Repo, Role};
 use smithagents_core::event::EventKind;
-use smithagents_core::feedback::FeedbackOrigin;
+use smithagents_core::feedback::{FeedbackOrigin, IdeaPackage};
 use smithagents_core::ids::{AgentId, IntentId, ItemId, QuestionId, RepoId};
 use smithagents_core::intent::{
     AgentDefaults, Answer, AnswerInput, CreateIntentRequest, Intent, IntentFilter, IntentKind,
@@ -3291,6 +3291,57 @@ fn record_origin() -> IntentOrigin {
         resource: "issue".into(),
         id: "github.com/octo/alpha#7".into(),
     })
+}
+
+#[tokio::test]
+async fn an_idea_packages_update_is_stored() {
+    let f = fx().await;
+    let repo = f.repo("r1").await;
+    let package = IdeaPackage {
+        explainer: true,
+        diagrams: false,
+        demo_video: false,
+        pr_url: None,
+        not_done: None,
+        implementation_intent_id: None,
+        pr_commit: None,
+        pr_pushed: false,
+    };
+    let origin = FeedbackOrigin {
+        folder: "docs/issues/x".into(),
+        branch: "idea/x".into(),
+        commit: "0".repeat(40),
+        idea: Some(package.clone()),
+    };
+    let extras = CreateExtras {
+        base_branch: Some("idea/x".into()),
+        origin: Some(origin.into()),
+        ..CreateExtras::default()
+    };
+    let i = f
+        .svc
+        .create_with(text_request(&repo), extras)
+        .await
+        .unwrap();
+    f.finish_polish(i.id, IntentState::Draft).await;
+    const PR: &str = "https://github.com/octo/alpha/pull/9";
+
+    let answer = f
+        .svc
+        .update_idea(i.id, |p| p.pr_url = Some(PR.into()))
+        .await
+        .unwrap();
+
+    // The store keeps an origin it cannot read; one it is given is stored.
+    let stored = f.store.get_intent(i.id).await.unwrap().unwrap();
+    assert_eq!(stored, answer);
+    assert_eq!(
+        stored.feedback_origin().unwrap().idea,
+        Some(IdeaPackage {
+            pr_url: Some(PR.into()),
+            ..package
+        })
+    );
 }
 
 #[tokio::test]
