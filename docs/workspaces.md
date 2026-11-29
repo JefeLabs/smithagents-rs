@@ -43,6 +43,17 @@ A new Workspace's daemon starts on an empty home. Nothing is copied from another
 - **Limits** and the rest of the agent defaults (**Agents working at once** among them) start as a new daemon has them: every limit off (see [limits](#limits)).
 - Agents, intents, chats, the queue, routines and the Feedback draft: none.
 
+## A sign-in per Workspace
+
+Each Workspace's daemon reads its own `<home>/secrets.toml`, whose `[agent_env]` names the variables that Workspace's agents are given ([the agent's environment](plugins.md#the-agents-environment) says how). So each Workspace can run its agents under a sign-in of its own, such as a Claude subscription of its own:
+
+- **Give its `[agent_env]` a `CLAUDE_CODE_OAUTH_TOKEN` pointer** to a token `claude setup-token` made for that subscription, kept behind a variable, a command or a provider: `CLAUDE_CODE_OAUTH_TOKEN = { command = ["/path/to/acme-cli", "token", "studio"] }`. Never the token itself: the file holds pointers only. Or give it `CLAUDE_CONFIG_DIR`, a folder of that Workspace's own, which picks the login Claude Code stored when you signed in with that variable set, and holds that Workspace's Claude Code settings.
+- **Then none of the daemon's own sign-in variables reaches its agents**: for Claude Code, its provider switches, its credentials, `ANTHROPIC_BASE_URL` and `ANTHROPIC_CUSTOM_HEADERS`. Only what `[agent_env]` names is set. A Workspace whose `[agent_env]` names none of them gives its agents the sign-in its daemon inherited, as before. Which variables those are is the agent program's own rule: Claude Code's is the only one yet, and each agent program brings its own.
+- **Two Workspaces point at two different variables or commands, never at one.** Every daemon the app starts on this computer gets the app's environment, the same for each, so a variable both pointed at would give both the same sign-in. An agent also inherits its daemon's environment, so a variable that holds one Workspace's token is in the environment of the other Workspaces' agents too, under its own name: Claude Code does not read it, but an agent's tools can. A command or a provider keeps the token out of the daemon's environment, and so out of every agent's.
+- **A Workspace whose runtime is another machine** has its daemon read the `secrets.toml` of its home on that machine, and this computer's variables do not reach it: a pointer there names a variable, a command or a provider of that machine.
+
+What the daemon cannot do about a sign-in (an `apiKeyHelper` in Claude Code's settings outranks the token, and nothing says which account ran a turn) is under [the agent's environment](plugins.md#the-agents-environment) too.
+
 ## Limits
 
 Each Workspace has its own daemon, and the limits are that daemon's ([Limits](limits.md)): it keeps them, its token counts, the plan's readings and **Agents working at once**. A new Workspace starts with every limit off. Two Workspaces can work at once, each within its own limits; nothing is shared or added up across them. Workspaces on this computer read the same machine, so the same CPU, memory or disk limit set in each holds each of their queues while the computer is busy. A token budget or **Agents working at once** counts one Workspace only: three Workspaces with a budget of 5M tokens a day can use 15M between them.

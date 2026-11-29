@@ -261,6 +261,11 @@ async fn fixture() -> Fx {
 
 /// A fixture whose service and manager each get the list `make` makes.
 async fn fixture_with(make: fn() -> Vec<LoadedPlugin>) -> Fx {
+    fixture_with_harness(make, FakeHarness::scripted(vec![])).await
+}
+
+/// [`fixture_with`], whose agents' turns and polish passes `harness` runs.
+async fn fixture_with_harness(make: fn() -> Vec<LoadedPlugin>, harness: FakeHarness) -> Fx {
     let tmp = TempDir::new().unwrap();
     let store = Store::open(&tmp.path().join("smithagents.db"))
         .await
@@ -276,7 +281,6 @@ async fn fixture_with(make: fn() -> Vec<LoadedPlugin>) -> Fx {
         path
     };
     let (bin, scratch) = (dir("bin"), dir("scratch"));
-    let harness = FakeHarness::scripted(vec![]);
     let service = AgentService::new(
         store.clone(),
         bus.clone(),
@@ -1874,6 +1878,9 @@ async fn recording_server(seen: Arc<Mutex<Vec<String>>>) -> std::net::SocketAddr
 //                  = "fake-vault", reference = "team/jira-token" } set
 //                  through PUT; then a round where the vault fails, printing
 //                  LEAK-vault-stdout and LEAK-vault-stderr
+//   agent-5ecret   in A1_API_LEAK_AGENT, behind [agent_env] GH_TOKEN = { env
+//                  = .. } set through PUT: given to an agent's two turns and
+//                  to three polish passes, which print it (below)
 // and three tokens pasted into pasted-plug's entries: one as an `env`
 // pointer's variable, one as a provider pointer's provider, one as its
 // reference; then the first as a key and as a table, and two of them as keys
@@ -1888,8 +1895,48 @@ async fn recording_server(seen: Arc<Mutex<Vec<String>>>) -> std::net::SocketAddr
 // owner's file holds are the pasted argument and the pasted texts.
 #[tokio::test]
 async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_database() {
+    use smithagents_plugin_host::Secret;
+    use smithagents_server::harness::{HarnessError, HarnessEvent};
+
     let logs = logs();
-    let fx = fixture_with(plugins_with_leak_plug).await;
+    // The agent's two turns: the first prints the value in its text, cut in
+    // two pieces, and in a tool line (its result repeats the text, which
+    // streamed, so it is not kept again); the second in its result, kept
+    // since nothing streamed before it, and in the failure of its process.
+    let harness = FakeHarness::scripted(vec![
+        vec![
+            HarnessEvent::SessionStarted {
+                session_id: "s1".into(),
+            },
+            HarnessEvent::TextBlockStarted,
+            HarnessEvent::AssistantText {
+                text: "the token is agent-5e".into(),
+            },
+            HarnessEvent::AssistantText {
+                text: "cret, as asked".into(),
+            },
+            HarnessEvent::ToolUse {
+                name: "Bash".into(),
+                summary: "echo agent-5ecret".into(),
+            },
+            HarnessEvent::TurnCompleted {
+                session_id: "s1".into(),
+                is_error: false,
+                result_text: Some("the token is agent-5ecret, as asked".into()),
+            },
+        ],
+        vec![
+            HarnessEvent::TurnCompleted {
+                session_id: "s1".into(),
+                is_error: false,
+                result_text: Some("agent-5ecret is the token".into()),
+            },
+            HarnessEvent::Failed {
+                message: "claude exited with exit status: 1; stderr: agent-5ecret".into(),
+            },
+        ],
+    ]);
+    let fx = fixture_with_harness(plugins_with_leak_plug, harness.clone()).await;
     let vault = FakeVault::new(fx.tmp.path());
     assert_eq!(vault.bin, fx.bin, "the finder's own directory");
     let _var = set_var("A1_API_LEAK_VAR", "var-5ecret");
@@ -2232,6 +2279,215 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
     }
     assert!(!fx.read().contains("agent_env"), "{}", fx.read());
 
+    // The agent's environment, given to an agent and to polish passes, as
+    // the daemon connects it: GH_TOKEN, set through PUT, to agent-5ecret.
+    let _agent = set_var("A1_API_LEAK_AGENT", "agent-5ecret");
+    fx.state
+        .service
+        .set_agent_env(Arc::new(fx.state.secrets.clone()));
+    let (status, body) = fx
+        .send(
+            Method::PUT,
+            &variable_url("GH_TOKEN"),
+            &json!({"kind": "env", "name": "A1_API_LEAK_AGENT"}).to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        (&v["name"], &v["state"]),
+        (&json!("GH_TOKEN"), &json!("ok"))
+    );
+    assert!(
+        fx.read()
+            .contains("[agent_env]\nGH_TOKEN = { env = \"A1_API_LEAK_AGENT\" }\n"),
+        "{}",
+        fx.read()
+    );
+    answers.push(body);
+    let folder = fx.tmp.path().join("folder");
+    fs::create_dir(&folder).unwrap();
+    let (status, body) = fx
+        .send(
+            Method::POST,
+            "/v1/repos",
+            &json!({"path": folder}).to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let repo_id = serde_json::from_str::<Value>(&body).unwrap()["id"].clone();
+    answers.push(body);
+    let (status, body) = fx
+        .send(
+            Method::POST,
+            "/v1/agents",
+            &json!({"repo_id": repo_id}).to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let agent = serde_json::from_str::<Value>(&body).unwrap()["id"].clone();
+    answers.push(body);
+    let ended = |state: &'static str| {
+        let agent = agent.clone();
+        move |agents: &Value| {
+            agents
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["id"] == agent && a["state"] == state)
+        }
+    };
+    let id = agent.as_str().unwrap();
+    // The first turn through the chat route, whose answer streams it; the
+    // second through the message route.
+    let (status, body) = fx
+        .send(
+            Method::POST,
+            &format!("/v1/agents/{id}/chat"),
+            &json!({"text": "hi"}).to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains("[GH_TOKEN]"), "{body}");
+    answers.push(body);
+    answers.push(fx.wait_for("/v1/agents", ended("done")).await.to_string());
+    let (status, body) = fx
+        .send(
+            Method::POST,
+            &format!("/v1/agents/{id}/messages"),
+            &json!({"text": "again"}).to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    answers.push(body);
+    answers.push(fx.wait_for("/v1/agents", ended("dead")).await.to_string());
+    let (status, body) = fx
+        .send(Method::GET, &format!("/v1/agents/{id}/messages"), "")
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let transcript: Vec<(String, String)> = serde_json::from_str::<Vec<Value>>(&body)
+        .unwrap()
+        .iter()
+        .map(|m| {
+            (
+                m["role"].as_str().unwrap().into(),
+                m["text"].as_str().unwrap().into(),
+            )
+        })
+        .collect();
+    let kept = [
+        ("user", "hi"),
+        ("assistant", "the token is [GH_TOKEN], as asked"),
+        ("tool", "Bash: echo [GH_TOKEN]"),
+        ("user", "again"),
+        ("assistant", "[GH_TOKEN] is the token"),
+        (
+            "assistant",
+            "Agent process failed: claude exited with exit status: 1; stderr: [GH_TOKEN]",
+        ),
+    ]
+    .map(|(role, text)| (role.to_owned(), text.to_owned()));
+    assert_eq!(transcript, kept);
+    answers.push(body);
+
+    // Three polish passes: the first fails in its program, which printed the
+    // value; the second answers it as a kind that is none; each failure is
+    // logged. The third answers it in every text, which is kept.
+    harness.script_structured(vec![
+        Err(HarnessError::Failed(
+            "claude exited with exit status: 1; stderr: agent-5ecret".into(),
+        )),
+        Ok(json!({
+            "title": "Hide agent-5ecret",
+            "kind": "agent-5ecret",
+            "current_behavior": "It prints agent-5ecret.",
+            "questions": [],
+        })),
+        Ok(json!({
+            "title": "Hide agent-5ecret",
+            "kind": "bug",
+            "current_behavior": "It prints agent-5ecret.",
+            "questions": [{
+                "text": "Is agent-5ecret the only token?",
+                "options": [{"label": "Yes"}, {"label": "No, agent-5ecret is one of two"}],
+            }],
+        })),
+    ]);
+    let (status, body) = fx
+        .send(
+            Method::POST,
+            "/v1/intents",
+            &json!({"repo_id": repo_id, "seed": {"text": "hide the token"}}).to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let intent = serde_json::from_str::<Value>(&body).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    answers.push(body);
+    let uri = format!("/v1/intents/{intent}");
+    for failure in [
+        "polish pass 1 failed in the claude CLI; retry",
+        "polish pass 1 got output from the model that could not be used; retry",
+    ] {
+        let failed = fx
+            .wait_for(&uri, |i| i["phase"]["message"] == failure)
+            .await;
+        answers.push(failed.to_string());
+        let (status, body) = fx
+            .send(Method::POST, &format!("{uri}/polish/retry"), "")
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        answers.push(body);
+    }
+    let polished = fx
+        .wait_for(&uri, |i| i["phase"]["kind"] == "questions")
+        .await;
+    // The title makes the intent's slug and branch: it names no variable.
+    let content = &polished["content"];
+    assert_eq!(
+        (&polished["slug"], &content["title"]),
+        (&json!("hide-secret"), &json!("Hide [secret]"))
+    );
+    assert_eq!(content["current_behavior"], "It prints [GH_TOKEN].");
+    let question = &content["questions"][0];
+    assert_eq!(question["text"], "Is [GH_TOKEN] the only token?");
+    assert_eq!(
+        question["options"][1]["label"],
+        "No, [GH_TOKEN] is one of two"
+    );
+    answers.push(polished.to_string());
+    let (status, body) = fx.send(Method::GET, &format!("{uri}/versions"), "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    answers.push(body);
+
+    // Each turn and pass was given the value, and no request the harness
+    // was handed shows it.
+    let (turns, passes) = (harness.requests(), harness.structured_calls());
+    assert_eq!((turns.len(), passes.len()), (2, 3));
+    assert_eq!(
+        turns[0].env.get("GH_TOKEN").map(Secret::expose),
+        Some("agent-5ecret")
+    );
+    for env in turns
+        .iter()
+        .map(|r| &r.env)
+        .chain(passes.iter().map(|r| &r.env))
+    {
+        assert_eq!(
+            env.get("GH_TOKEN").map(Secret::expose),
+            Some("agent-5ecret")
+        );
+    }
+    for request in &turns {
+        assert_no_value(&format!("{request:?} {request:#?}"));
+    }
+    for request in &passes {
+        assert_no_value(&format!("{request:?} {request:#?}"));
+    }
+    assert!(fx.events().contains("[GH_TOKEN]"), "{}", fx.events());
+
     let (_, body) = fx.send(Method::GET, "/v1/secrets", "").await;
     answers.push(body);
     for answer in &answers {
@@ -2256,11 +2512,31 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
         );
     }
     // The whole log, with nothing taken out: none of the pasted texts is in
-    // it, nor the vault's reference, nor anything the vault printed.
+    // it, nor the vault's reference, nor anything the vault printed, nor the
+    // agent variable's name or its pointer's.
     let log = logs.text();
     assert_no_value(&log);
-    for text in ["team/jira-token", "LEAK-", "Fake Vault failed"] {
+    for text in [
+        "team/jira-token",
+        "LEAK-",
+        "Fake Vault failed",
+        "GH_TOKEN",
+        "A1_API_LEAK_AGENT",
+    ] {
         assert!(!log.contains(text), "{text}: {log}");
+    }
+    // Each failed pass is logged, with the value masked: so the search above
+    // read the lines that would hold it.
+    for failed in [
+        "polish pass failed: harness run failed: claude exited with exit status: 1; \
+         stderr: [secret]",
+        "polish pass failed: invalid polish output: unknown kind Some(\"[secret]\")",
+    ] {
+        assert!(
+            log.lines()
+                .any(|line| line.contains(&format!("intent_id={intent}")) && line.contains(failed)),
+            "{failed}: {log}"
+        );
     }
     for (sentence, fields) in [
         (
@@ -2312,4 +2588,21 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
         )),
         "{log}"
     );
+}
+
+impl Fx {
+    /// `GET uri` until `done` holds for its answer, which it returns. The
+    /// bound is only an upper one, for a busy machine.
+    async fn wait_for(&self, uri: &str, done: impl Fn(&Value) -> bool) -> Value {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let (status, body) = self.call(Method::GET, uri, None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            if done(&body) {
+                return body;
+            }
+            assert!(Instant::now() < deadline, "{uri} never got there: {body}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
 }

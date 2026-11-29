@@ -619,7 +619,9 @@ own command is tried.
 
 **`secrets.toml`.** One table per plugin id, and in it one key per secret,
 by the secret's key, set to one of three pointers (an entry that no loaded
-plugin declares is listed as `unused`, below):
+plugin declares is listed as `unused`, below). The one other table,
+`[agent_env]`, names the variables of
+[the agent's environment](#the-agents-environment), with the same pointers:
 
 | Pointer | What it gives | Its rule |
 | --- | --- | --- |
@@ -1070,9 +1072,12 @@ given its `config` as `FAKE_VAULT_CONFIG`.
 
 The daemon's own environment reaches agents and `git`, except every
 `SMITHAGENTS_SECRET_*` variable, which the daemon removes from the processes
-it starts. A `{ env = "NAME" }` pointer names a variable that agents still
-inherit, so for anything sensitive prefer a `{ command = [...] }` pointer or
-the `SMITHAGENTS_SECRET_...` form.
+it starts, and, for an agent whose Workspace assigns it a sign-in, the
+sign-in variables of its program (see
+[the agent's environment](#the-agents-environment)). A `{ env = "NAME" }`
+pointer names a variable that agents still inherit, so for anything
+sensitive prefer a `{ command = [...] }` pointer or the
+`SMITHAGENTS_SECRET_...` form.
 
 Secrets are bound to hosts. The `hosts` list inside a `[[secrets]]` table
 names the hosts the secret may be sent to; with a single manifest host it may
@@ -1181,10 +1186,11 @@ A `PUT` checks its body first (a `command` body is refused there, before the
 plugin is looked at), then the plugin and the key, then the pointer's rules,
 then, for a provider pointer, that the secret is not a provider's own
 (`invalid_pointer`) and that a plugin provides the named provider
-(`unknown_provider`), then the file. A variable's `PUT` checks its body first too, then the name
-(`invalid_variable`), then the pointer's rules, then the provider, then, for
-a new name, that `[agent_env]` has room for it (`invalid_variable`), then
-the file. A refusal never quotes the request, and writes nothing.
+(`unknown_provider`), then the file. A variable's `PUT` checks its body
+first too, then the name (`invalid_variable`), then the pointer's rules,
+then the provider, then, for a new name, that `[agent_env]` has room for it
+(`invalid_variable`), then the file. A refusal never quotes the request, and
+writes nothing.
 
 **The event.** `{"type": "secrets_updated", "data": {}}` on `/v1/events`,
 sent when the daemon writes the file, when it reads a file that has changed
@@ -1199,17 +1205,217 @@ rule above (`{ env = "my-var" }` was read before, and makes the file
 unusable now). After upgrading, read `GET /v1/secrets` and look at
 `file.state`: `unusable` comes with the sentence that says what to fix.
 
-**Not here yet**, in the order they come:
+<a id="the-agents-environment"></a>**The agent's environment.** `[agent_env]`
+names the variables every agent's process of the Workspace is given. Each
+key is a variable's name, each value one of the three pointers:
 
-1. The agent's own environment: the variables every agent's process is given
-   (`[agent_env]`). The daemon reads the table already (each key a
-   variable's name, none of `SMITHAGENTS_*`, `LD_*`, `DYLD_*`, `PATH` and
-   `HOME`, at most 64; a key that breaks this makes the file unusable),
-   lists its variables in the overview, resolves them in a check of
-   everything or of the agent's environment, sets and removes them through
-   the routes above, and gives an agent none of it yet.
-2. The app's Secrets section, setting a provider pointer among the rest.
-   Until then the file and the routes above (or `curl`) are the way.
+```toml
+[agent_env]                                # what every agent's process is given
+GH_TOKEN = { provider = "fake-vault", reference = "team/github-token" }
+NPM_TOKEN = { env = "WORK_NPM_TOKEN" }
+```
+
+- It is the one table that is not a plugin's: a plugin id has no `_`. A
+  variable has its entry and nothing else: neither a
+  `SMITHAGENTS_SECRET_...` variable nor a plugin's command stands in for it.
+- A name matches `^[A-Za-z_][A-Za-z0-9_]{0,127}$` and is not reserved: one
+  that starts with `SMITHAGENTS_`, `LD_` or `DYLD_`, and `PATH` and `HOME`.
+  Those decide which code a process loads or where it runs, and the
+  daemon's own are what the agent's program is found and run with. At most
+  64 variables. A file that breaks this cannot be used (its reasons are
+  under **The file is yours**), and the `PUT` route refuses it
+  (`invalid_variable`).
+- **Every variable named is required**: one that does not resolve stops
+  the work that needs it (below); nothing runs without it.
+- There is no literal form. A value that is not a secret (`AWS_REGION`) is
+  set where the daemon starts, and agents inherit it.
+- Nothing else turns it on: the daemon connects the agent's environment to
+  its agents when it starts.
+
+**What an agent's process is given**, in this order, the later winning:
+
+1. One snapshot of the daemon's environment, without any
+   `SMITHAGENTS_SECRET_*` variable, and without the variables of the agent
+   program's sign-in rule when `[agent_env]` assigns that program a sign-in
+   (below).
+2. Each variable of `[agent_env]`, set to its value, replacing an inherited
+   one of the same name.
+3. What the daemon sets itself: nothing yet.
+
+The process starts with that environment alone: it is cleared, then each
+variable is set. An agent's turn and a polish pass are both given it; `git`
+and every command the daemon runs get none of it.
+
+**The sign-in rule.** Each agent program has one: the variables that pick
+which account the program signs in with or where its requests go, and the
+variable that names the program's own folder. The code that builds an
+agent's process knows no program; it applies the rule of the agent's
+program. Claude Code's is the only rule yet: each other agent program
+brings its own. When `[agent_env]` names one of the rule's variables, or
+its folder, it assigns the program a sign-in: then none of the rule's
+variables is inherited from the daemon, and only those `[agent_env]` names
+are set. When it names none, they are inherited as before.
+
+Claude Code's folder is `CLAUDE_CONFIG_DIR`, and its 19 variables, from
+Claude Code's documentation as read on 2026-11-29, are in three groups:
+
+| Group | Variables |
+| --- | --- |
+| The provider switches | `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, `CLAUDE_CODE_USE_MANTLE`, `CLAUDE_CODE_USE_ANTHROPIC_AWS`, `CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD` |
+| The credentials | `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_OAUTH_REFRESH_TOKEN`, `AWS_BEARER_TOKEN_BEDROCK`, `ANTHROPIC_AWS_API_KEY`, `ANTHROPIC_FOUNDRY_API_KEY`, `ANTHROPIC_FOUNDRY_AUTH_TOKEN`, `ANTHROPIC_IDENTITY_TOKEN_FILE`, `ANTHROPIC_PROFILE`, `ANTHROPIC_FEDERATION_RULE_ID` |
+| Where its requests go | `ANTHROPIC_BASE_URL`, `ANTHROPIC_CUSTOM_HEADERS` |
+
+- Claude Code ranks its sign-ins, highest first: a cloud provider's
+  credentials when a provider switch is set, `ANTHROPIC_AUTH_TOKEN`,
+  `ANTHROPIC_API_KEY`, an `apiKeyHelper`'s output,
+  `CLAUDE_CODE_OAUTH_TOKEN`, profile and federation credentials, then the
+  login it stored, which `CLAUDE_CONFIG_DIR` picks. A key the daemon
+  inherited would win over the subscription token a Workspace assigns:
+  that is why none of them is inherited once one is assigned.
+- The address and the headers are in the list because an inherited
+  gateway's address or header would otherwise receive the Workspace's
+  credential. To keep a gateway beside an assigned sign-in, name
+  `ANTHROPIC_BASE_URL` in `[agent_env]` too, as a pointer to the daemon's
+  own variable, which sets it again:
+  `ANTHROPIC_BASE_URL = { env = "ANTHROPIC_BASE_URL" }`. Any other variable
+  of the list is kept the same way.
+- Left inherited on purpose: the provider-specific addresses, regions and
+  skip-auth switches (`ANTHROPIC_BEDROCK_BASE_URL`, `CLOUD_ML_REGION`,
+  `CLAUDE_CODE_SKIP_BEDROCK_AUTH` and their kin), which do nothing once the
+  provider switches are gone; `GOOGLE_APPLICATION_CREDENTIALS` and the
+  general `AWS_*` variables, which an agent's own tools use; and
+  `CLAUDE_CONFIG_DIR` unless it is named, since it also holds Claude Code's
+  settings, history and plugins.
+- An `env` pointer's own variable is inherited like any other of the
+  daemon's: `CLAUDE_CODE_OAUTH_TOKEN = { env = "WORK_TOKEN" }` gives the
+  agent `WORK_TOKEN` as well. Every daemon the app starts on this computer
+  has the app's environment, so the agents of every Workspace there inherit
+  each Workspace's variable: Claude Code reads only its own names, but an
+  agent's tools can read the rest. A `command` or a `provider` pointer
+  keeps a token out of the daemon's environment, and so out of every
+  agent's.
+
+**When they are resolved.** Only when they are needed, four at a time,
+each by its own pointer:
+
+- For each message to an agent (`POST /v1/agents/{id}/messages` and
+  `.../chat`), when it arrives, before it is kept. While a variable does
+  not resolve, the message is refused with `409 agent_env_unresolved` and
+  the sentence below: it is not kept, and no turn starts.
+- When an intent's agent is started, by Send or by the queue: after the
+  check that a plain folder takes no base branch, before the agent, its
+  worktree or its branch is made. A failure makes nothing and leaves
+  nothing. The intent keeps its state, its `last_start_error` is
+  `could not start the agent: ` and the sentence, and Send answers the same
+  409. The start resolves once: the agent's first message is given what
+  the start found.
+- A queued intent whose start failed is tried again at the queue's next
+  pass. A pass also runs when the secrets change (whenever
+  `secrets_updated` is sent: the daemon wrote the file, read a changed one,
+  or found a state changed), so a check that finds the variables resolving
+  starts it, with no other step.
+- Before each polish pass. A failure fails the pass with
+  `polish pass N could not start: ` and the sentence; the agent program is
+  not run, and Retry runs the pass again.
+
+While `secrets.toml` cannot be used, the agent's environment fails too,
+with the file's sentence, whether or not the file has `[agent_env]`: a
+mistake in a plugin's table stops every agent's messages, starts and polish
+passes until it is fixed. A missing file, or one without the table, gives
+an agent no variable and refuses nothing.
+
+The sentence names each variable that did not resolve, by name, with its
+own sentence (one of the states' sentences above), or gives the file's:
+
+> the agent's environment could not be put together: GH_TOKEN (Fake Vault
+> is not signed in); NPM_TOKEN (the variable WORK_NPM_TOKEN is not set).
+> See Settings, Secrets.
+
+> the agent's environment could not be put together: secrets.toml cannot
+> be used: it is writable by group or others. See Settings, Secrets.
+
+It is for whoever holds the daemon's token: the API's answers and the app.
+**The daemon's log holds no value and names no variable of
+`[agent_env]`.** A refused message, a failed start and a failed pass are
+logged as `the agent's environment could not be put together` alone, a
+variable's own failure as `a variable of the agent's environment did not
+resolve: ` and its class (above), a git error on a start by its code
+(`git failed: branch_exists`), and a value, or a variable's mark, as
+`[secret]`. A refused message is a warning the first time, then a debug
+line until an environment resolves again.
+
+**What a turn prints is masked.** An agent can print a variable it was
+given. So every value given to a turn or a polish pass, of 8 bytes or more,
+is replaced by `[NAME]`, its variable's name in brackets, wherever it
+appears exactly in the turn's assistant text (streamed and kept), its tool
+lines, its result and its failure, and in every string of a polish pass's
+answer (object keys too), before any of it is kept, published or logged.
+In the log a value is `[secret]`, and so is a `[NAME]` mark. In a polished
+intent's title a value is `[secret]` too: the title becomes the intent's
+slug, and so its branch and its folder, and can become a pull request's
+title. Streamed text is held back only while its end could be the start of
+a value. A value is matched without the `\r` and `\n` at its end.
+
+The harness cuts some texts before they are masked: a tool's summary to
+its input's first 80 characters, then `…`, and a failure's stderr tail (the
+program's error output after `; stderr: `) to its last lines, after `…`.
+There the part of a value on the kept side of the cut is masked too, when it
+is 4 bytes or more. In a stderr tail, each line that is a whole line, of 8
+bytes or more, of a value of several lines (a key) is masked too. What
+masking cannot do, as the masking module
+(`crates/server/src/secrets/mask.rs`) says it:
+
+- Only an exact occurrence of a value is recognised. A value an agent
+  prints transformed (in base64, reversed, one character per line, split by
+  a tool across two tool lines, or split by a tool line between two pieces
+  of text) is not.
+- A value shorter than 8 bytes is not masked at all.
+- At a cut, up to 3 bytes of a value can show: a fragment shorter than 4
+  bytes is left, so that ordinary text that happens to end in the first
+  letters of a value is not turned into a mask.
+- In a stderr tail that holds a value of several lines but not the whole
+  of it, a line of that value shorter than 8 bytes shows (a key's short
+  last line can), and so does a line of it that the program printed with
+  other text on the same line. A tail that is only the middle of a value of
+  one line, whose end was never read (the program stopped writing, or the
+  harness stopped reading), shows that middle.
+- The mask `[NAME]` tells a reader which variable was printed.
+- Where two values overlap in a text (the end of one is the start of the
+  other), the one that starts first is masked whole and what is left of
+  the other is left.
+- The `[NAME]` put in is not read again: a value that a mask and the text
+  beside it would make up together is not masked.
+- In an answer, a number, a boolean and null are not text and are left
+  (the polish pass's schemas ask for strings only).
+- In the log, a value that overlaps a mark's bracket without holding the
+  whole mark breaks the mark, and what is left of it, a part of the name,
+  shows beside the value's `[secret]`.
+- A variable's name is not a value: a name that a model writes out in
+  plain words is not a mark and is not masked, in a title too, and so in
+  the slug, the branch and the pull request's title made from it.
+- What Claude Code writes to its own files (its sessions, in its folder,
+  `CLAUDE_CONFIG_DIR` or `~/.claude`) is Claude Code's: the daemon neither
+  reads nor masks it, and a value an agent printed is there as it was.
+
+**Its routes.** `PUT /v1/secrets/agent-env/{name}` and
+`DELETE /v1/secrets/agent-env/{name}` set and remove a variable (the table
+under **The routes**). `POST /v1/secrets/check` with `{"agent_env": true}`
+resolves the variables alone, and with `{}` beside every plugin's secrets.
+`GET /v1/secrets` lists them in `agent_env`. A change of a variable's state
+sends `secrets_updated`, which wakes the queue (above).
+
+**What it cannot do**, plainly:
+
+- An `apiKeyHelper` in Claude Code's settings (your own, or a
+  repository's) outranks an assigned subscription token, and the daemon
+  cannot remove a settings key: an agent whose settings have one signs in
+  with what that helper prints.
+- Nothing Claude Code prints says which account ran a turn. The daemon sets
+  the assigned variables and does not check the account.
+
+**Not here yet**: the app's Secrets section, setting a provider pointer
+among the rest. Until then the file and the routes above (or `curl`) are
+the way.
 
 ## Commands
 
