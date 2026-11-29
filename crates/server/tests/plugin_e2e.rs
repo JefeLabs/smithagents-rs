@@ -7,6 +7,8 @@
 //! serves the plugin's own test fixtures, through the manager and the API.
 //! (c) An `#[ignore]` smoke test against the real GitHub API.
 
+mod common;
+
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
@@ -1351,6 +1353,466 @@ async fn a_rate_limit_delays_the_next_run_to_the_reset_time() {
         assert!((540..=600).contains(&wait), "{kind}: due in {wait} s");
     }
     gh.assert_token_nowhere();
+}
+
+/// The route that makes an intent from a record.
+const FROM_RECORD: &str = "/v1/intents/from-record";
+/// What the fixture's issue 1 becomes as a seed.
+const ISSUE_1_SEED: &str = "#1: Widget does not spin\n\nThe widget stops after one turn.\n\n\
+                            https://github.com/octo-org/widgets/issues/1";
+/// A password a remote can hold: made up, and never valid anywhere.
+const PASSWORD: &str = "not-a-real-token";
+
+impl Github {
+    /// Syncs the fixtures, and waits until every resource is stored.
+    async fn synced(&self) {
+        self.fake.serve_fixtures();
+        self.start_syncing().await;
+        self.until("all four resources synced", |p| {
+            item_counts(p)
+                == [
+                    ("repository".to_string(), 1),
+                    ("branch".to_string(), 2),
+                    ("issue".to_string(), 2),
+                    ("pull_request".to_string(), 3),
+                ]
+        })
+        .await;
+    }
+
+    /// Adds the repository at `dir`, with source control.
+    async fn add_repo(&self, dir: &Path) -> Value {
+        let (status, repo) = self
+            .call(
+                Method::POST,
+                "/v1/repos",
+                Some(json!({ "path": dir, "source_control": "git" })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{repo}");
+        repo
+    }
+
+    /// A git repository at `<tmp>/<name>` with `origin` at `remote` when
+    /// there is one (a made-up address that is never fetched from), added.
+    async fn repo(&self, tmp: &TempDir, name: &str, remote: Option<&str>) -> Value {
+        let dir = tmp.path().join(name);
+        common::init_repo(&dir);
+        if let Some(remote) = remote {
+            common::git(&dir, &["remote", "add", "origin", remote]);
+        }
+        self.add_repo(&dir).await
+    }
+
+    async fn make_from_record(&self, body: Value) -> (StatusCode, Value) {
+        self.call(Method::POST, FROM_RECORD, Some(body)).await
+    }
+}
+
+/// A request for the record `id` of `resource` of the GitHub plugin.
+fn record_request(resource: &str, id: &str, repo_id: &Value) -> Value {
+    json!({
+        "record": { "plugin_id": "github", "resource": resource, "id": id },
+        "repo_id": repo_id,
+    })
+}
+
+fn assert_refused(answer: (StatusCode, Value), status: StatusCode, code: &str, message: &str) {
+    let (got, body) = answer;
+    assert_eq!(got, status, "{body}");
+    assert_eq!(body, json!({ "error": code, "message": message }));
+}
+
+#[tokio::test]
+async fn a_ticket_becomes_an_intent_in_its_own_source_repository() {
+    let gh = github().await;
+    gh.synced().await;
+    let asked = gh.fake.seen().len();
+    let tmp = TempDir::new().unwrap();
+    // No remote: no repository is the record's own yet.
+    let other = gh.repo(&tmp, "other", None).await;
+    let issue = format!("{REPO_ID}#1");
+    let origin = json!({ "record": { "plugin_id": "github", "resource": "issue", "id": issue } });
+
+    let (status, intent) = gh
+        .make_from_record(record_request("issue", &issue, &other["id"]))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{intent}");
+    assert_eq!(
+        intent["repo_id"], other["id"],
+        "no source repository is the record's own"
+    );
+    assert_eq!(intent["seed"]["text"], ISSUE_1_SEED);
+    assert_eq!(intent["seed"]["source"], "text");
+    assert_eq!(intent["origin"], origin);
+    assert_eq!(intent["state"], "draft");
+    assert_eq!(intent["agent_id"], Value::Null);
+    // It is stored as it was answered.
+    let (status, stored) = gh
+        .call(
+            Method::GET,
+            &format!("/v1/intents/{}", intent["id"].as_str().unwrap()),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{stored}");
+    assert_eq!(
+        (&stored["seed"]["text"], &stored["origin"]),
+        (&json!(ISSUE_1_SEED), &origin)
+    );
+
+    // With no repository named, and none the record's own: refused, with
+    // or without the member.
+    let no_repository = "a repository is required: the record's repository is not a source repository of this Workspace";
+    assert_refused(
+        gh.make_from_record(record_request("issue", &issue, &Value::Null))
+            .await,
+        StatusCode::BAD_REQUEST,
+        "invalid",
+        no_repository,
+    );
+    assert_refused(
+        gh.make_from_record(json!({ "record": origin["record"] }))
+            .await,
+        StatusCode::BAD_REQUEST,
+        "invalid",
+        no_repository,
+    );
+    // Nor one the daemon does not have.
+    let unknown = json!(smithagents_core::ids::RepoId::new());
+    assert_refused(
+        gh.make_from_record(record_request("issue", &issue, &unknown))
+            .await,
+        StatusCode::NOT_FOUND,
+        "repo_not_found",
+        "repo not found",
+    );
+
+    // A repository whose origin is the record's, in another spelling: the
+    // same request now makes the intent there, as does one naming none or
+    // one the daemon does not have. The record's own repository wins.
+    let widgets = gh
+        .repo(&tmp, "widgets", Some("git@github.com:Octo-Org/Widgets.git"))
+        .await;
+    for repo_id in [&other["id"], &Value::Null, &unknown] {
+        let (status, intent) = gh
+            .make_from_record(record_request("issue", &issue, repo_id))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{intent}");
+        assert_eq!(intent["repo_id"], widgets["id"], "{repo_id}");
+        assert_eq!(intent["seed"]["text"], ISSUE_1_SEED);
+        assert_eq!(intent["origin"], origin);
+    }
+
+    // Only a ticket's stored record becomes an intent.
+    assert_refused(
+        gh.make_from_record(record_request(
+            "pull_request",
+            &format!("{REPO_ID}#7"),
+            &other["id"],
+        ))
+        .await,
+        StatusCode::CONFLICT,
+        "not_a_ticket",
+        "only a ticket's record can become an intent",
+    );
+    assert_refused(
+        gh.make_from_record(record_request(
+            "issue",
+            &format!("{REPO_ID}#99"),
+            &other["id"],
+        ))
+        .await,
+        StatusCode::NOT_FOUND,
+        "record_not_found",
+        "the plugin has no stored record with that id",
+    );
+    let nope = json!({
+        "record": { "plugin_id": "nope", "resource": "issue", "id": issue },
+        "repo_id": other["id"],
+    });
+    assert_refused(
+        gh.make_from_record(nope).await,
+        StatusCode::NOT_FOUND,
+        "plugin_not_found",
+        "no such plugin",
+    );
+    assert_refused(
+        gh.make_from_record(record_request("nope", &issue, &other["id"]))
+            .await,
+        StatusCode::NOT_FOUND,
+        "resource_not_found",
+        "the plugin has no such resource",
+    );
+
+    // Making an intent started no agent and asked GitHub nothing.
+    let agents = gh.get("/v1/agents").await;
+    assert_eq!(agents, json!([]));
+    assert_eq!(gh.fake.seen().len(), asked, "{:?}", gh.fake.seen());
+    gh.assert_token_nowhere();
+}
+
+#[tokio::test]
+async fn a_records_address_names_a_stored_ticket_or_nothing() {
+    let gh = github().await;
+    gh.synced().await;
+    let tmp = TempDir::new().unwrap();
+    let other = gh.repo(&tmp, "other", None).await;
+    let issue = format!("{REPO_ID}#1");
+    let long = "Q".repeat(10_000);
+
+    // Each member is checked by its own rule before anything is looked up,
+    // and refused with a sentence that quotes none of it.
+    let address = |plugin_id: &str, resource: &str, id: &str| {
+        json!({
+            "record": { "plugin_id": plugin_id, "resource": resource, "id": id },
+            "repo_id": other["id"],
+        })
+    };
+    let refusals = [
+        (
+            address("GitHub", "issue", &issue),
+            "record.plugin_id is not a plugin id",
+        ),
+        (
+            address("../github", "issue", &issue),
+            "record.plugin_id is not a plugin id",
+        ),
+        (
+            address("github\u{0}", "issue", &issue),
+            "record.plugin_id is not a plugin id",
+        ),
+        (
+            address(&long, "issue", &issue),
+            "record.plugin_id is not a plugin id",
+        ),
+        (
+            address("github", "../issue", &issue),
+            "record.resource is not a resource kind",
+        ),
+        (
+            address("github", "issue%2F..", &issue),
+            "record.resource is not a resource kind",
+        ),
+        (
+            address("github", &long, &issue),
+            "record.resource is not a resource kind",
+        ),
+        (
+            address("github", "issue", ""),
+            "record.id must be 1 to 4096 bytes",
+        ),
+        (
+            address("github", "issue", &"Q".repeat(4097)),
+            "record.id must be 1 to 4096 bytes",
+        ),
+    ];
+    for (body, message) in refusals {
+        assert_refused(
+            gh.make_from_record(body).await,
+            StatusCode::BAD_REQUEST,
+            "invalid",
+            message,
+        );
+    }
+    // An id names only a stored record of the resource asked for: never
+    // another resource's, as a path, a pattern or another spelling.
+    for id in [
+        "..".to_owned(),
+        "%2F".to_owned(),
+        format!("{issue}\u{0}"),
+        format!("{issue}/../#3"),
+        "github.com%2Focto-org%2Fwidgets#1".to_owned(),
+        format!("{REPO_ID}#%"),
+        format!("{REPO_ID}#_"),
+        "GITHUB.COM/octo-org/widgets#1".to_owned(),
+        format!(" {issue}"),
+        format!("{REPO_ID}#7"),
+        REPO_ID.to_owned(),
+        format!("{REPO_ID}@main"),
+        format!("{issue}' OR '1'='1"),
+    ] {
+        assert_refused(
+            gh.make_from_record(record_request("issue", &id, &other["id"]))
+                .await,
+            StatusCode::NOT_FOUND,
+            "record_not_found",
+            "the plugin has no stored record with that id",
+        );
+    }
+    // Only a resource of tickets: a repository and a branch are not.
+    for (resource, id) in [
+        ("repository", REPO_ID.to_owned()),
+        ("branch", format!("{REPO_ID}@main")),
+    ] {
+        assert_refused(
+            gh.make_from_record(record_request(resource, &id, &other["id"]))
+                .await,
+            StatusCode::CONFLICT,
+            "not_a_ticket",
+            "only a ticket's record can become an intent",
+        );
+    }
+
+    // A body that is not the request: one fixed sentence, quoting nothing.
+    let body_sentence = r#"the body must be {"record": {"plugin_id": ..., "resource": ..., "id": ...}}, with an optional "repo_id""#;
+    for body in [
+        "not json QQQ".to_owned(),
+        json!([{ "plugin_id": "github", "resource": "issue", "id": "QQQ" }, null]).to_string(),
+        json!({ "record": "QQQ" }).to_string(),
+        json!({ "record": { "plugin_id": "github", "resource": "issue" } }).to_string(),
+        json!({ "record": { "plugin_id": 7, "resource": "issue", "id": "QQQ" } }).to_string(),
+        json!({ "record": { "plugin_id": "github", "resource": "issue", "id": issue }, "repo_id": "QQQ" }).to_string(),
+    ] {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(FROM_RECORD)
+            .header(header::AUTHORIZATION, format!("Bearer {DAEMON_TOKEN}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.clone()))
+            .unwrap();
+        let resp = router(gh.state.clone()).oneshot(req).await.unwrap();
+        let status = resp.status();
+        let answer: Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(
+            answer,
+            json!({ "error": "bad_request", "message": body_sentence }),
+            "{body}"
+        );
+    }
+    // A body over the router's 1 MiB is refused before it is read.
+    let (status, _) = gh
+        .make_from_record(address("github", "issue", &"Q".repeat(1024 * 1024)))
+        .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // None of it made an intent.
+    assert_eq!(gh.get("/v1/intents").await, json!([]));
+}
+
+/// A log writer that keeps everything written to it.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_password_in_a_remote_reaches_no_answer_event_or_log() {
+    let gh = github().await;
+    // Everything this test's thread logs, at every level: the route and the
+    // tasks it starts run on it.
+    let log = Captured::default();
+    let writer = log.clone();
+    let _logging = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    gh.synced().await;
+    let tmp = TempDir::new().unwrap();
+    // Read on every request, and the record's own on none.
+    gh.repo(
+        &tmp,
+        "alpha-place",
+        Some(&format!(
+            "https://someone:{PASSWORD}@github.com/octo/alpha.git"
+        )),
+    )
+    .await;
+    // Its configuration names the record's repository, then cannot be read.
+    let broken = gh.repo(&tmp, "broken-place", None).await;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(tmp.path().join("broken-place/.git/config"))
+        .unwrap()
+        .write_all(
+            format!(
+                "[remote \"origin\"]\n\turl = https://someone:{PASSWORD}@github.com/octo-org/widgets.git\n[broken\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let widgets = gh
+        .repo(
+            &tmp,
+            "widgets-place",
+            Some(&format!(
+                "https://someone:{PASSWORD}@github.com/Octo-Org/Widgets.git"
+            )),
+        )
+        .await;
+
+    let (status, intent) = gh
+        .make_from_record(record_request(
+            "issue",
+            &format!("{REPO_ID}#1"),
+            &Value::Null,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{intent}");
+    assert_eq!(intent["repo_id"], widgets["id"]);
+    // And a refusal, for its text.
+    assert_refused(
+        gh.make_from_record(record_request(
+            "issue",
+            &format!("{REPO_ID}#99"),
+            &Value::Null,
+        ))
+        .await,
+        StatusCode::NOT_FOUND,
+        "record_not_found",
+        "the plugin has no stored record with that id",
+    );
+
+    let mut texts = gh.seen.lock().unwrap().clone();
+    {
+        let mut events = gh.events.lock().unwrap();
+        while let Ok(event) = events.try_recv() {
+            texts.push(serde_json::to_string(&event).unwrap());
+        }
+    }
+    let logged = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+    assert!(
+        logged.contains("DEBUG"),
+        "the whole log is captured: {logged}"
+    );
+    texts.push(logged.clone());
+    for text in &texts {
+        for leak in [PASSWORD, "someone"] {
+            assert!(!text.contains(leak), "{leak} leaked into {text:?}");
+        }
+    }
+    // Nothing else of a remote's address is logged either: `octo/alpha` is
+    // in one remote and in no record.
+    assert!(!logged.contains("octo/alpha"), "{logged}");
+    // The repository whose remote could not be read is named by its id,
+    // and only by it.
+    let id = broken["id"].as_str().unwrap();
+    let skipped: Vec<&str> = logged
+        .lines()
+        .filter(|line| line.contains("remote of a repository"))
+        .collect();
+    assert!(!skipped.is_empty(), "{logged}");
+    for line in &skipped {
+        assert!(line.contains(id) && line.contains("DEBUG"), "{line}");
+        assert!(
+            !line.contains("broken-place") && !line.contains("github.com"),
+            "{line}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

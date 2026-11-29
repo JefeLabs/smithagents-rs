@@ -19,8 +19,9 @@ use smithagents_core::agent::{AddSourceControl, AgentState, Role};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::intent::{
     Answer, AnswerInput, CreateIntentRequest, Intent, IntentFilter, IntentKind, IntentState, Patch,
-    Phase, SeedInput,
+    Phase, RecordIntentRequest, SeedInput,
 };
+use smithagents_core::plugin::RecordRef;
 
 use common::{
     claude_fixture, daemon_bin, ensure_ready, fake_claude, init_repo, pid_alive, TestHome,
@@ -520,6 +521,49 @@ async fn limits_say_nothing_is_held_and_nothing_used_yet() {
     assert_eq!((s.usage.day.runs, s.usage.week.runs), (0, 0));
     assert!(s.usage.day.from <= s.at && s.at < s.usage.day.to, "{s:?}");
     assert_eq!(s.machine.disks[0].repo_id, None);
+}
+
+/// The route and its body: a plugin the daemon does not have. The GitHub
+/// end-to-end tests of the server make a real one.
+#[tokio::test]
+async fn an_intent_from_a_record_of_a_plugin_the_daemon_does_not_have_is_refused() {
+    let fx = start().await;
+    let req = RecordIntentRequest {
+        record: RecordRef {
+            plugin_id: "nope".into(),
+            resource: "issue".into(),
+            id: "github.com/octo/alpha#1".into(),
+        },
+        repo_id: None,
+    };
+    let err = fx.client.create_intent_from_record(&req).await.unwrap_err();
+    match err {
+        ClientError::Api {
+            status,
+            code,
+            message,
+        } => {
+            assert_eq!((status, code.as_str()), (404, "plugin_not_found"));
+            assert_eq!(message, "no such plugin");
+        }
+        other => panic!("expected an API error, got {other:?}"),
+    }
+    // An address the daemon refuses before looking anything up.
+    let bad = RecordIntentRequest {
+        record: RecordRef {
+            plugin_id: "Nope".into(),
+            ..req.record.clone()
+        },
+        ..req.clone()
+    };
+    let err = fx.client.create_intent_from_record(&bad).await.unwrap_err();
+    assert_eq!(api_code(err), (400, "invalid".to_owned()));
+    assert!(fx
+        .client
+        .list_intents(IntentFilter::default())
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]

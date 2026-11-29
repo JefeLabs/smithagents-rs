@@ -358,6 +358,17 @@ pub struct CreateIntentRequest {
     pub seed: SeedInput,
 }
 
+/// The body of `POST /v1/intents/from-record`: an intent made from a
+/// plugin's ticket record. The daemon reads the seed from the record it
+/// stores, so the request carries only the record's address.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecordIntentRequest {
+    pub record: RecordRef,
+    /// Used when no source repository is the record's own.
+    #[serde(default)]
+    pub repo_id: Option<RepoId>,
+}
+
 /// Partial update of an intent's content; `None` fields are left alone.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Patch {

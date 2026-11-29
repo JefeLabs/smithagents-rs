@@ -489,6 +489,12 @@ pub struct ResourceDecl {
 }
 
 impl ResourceDecl {
+    /// Whether `kind` is a resource kind a manifest may declare:
+    /// `^[a-z][a-z0-9_-]{0,63}$`.
+    pub fn is_valid_kind(kind: &str) -> bool {
+        is_plain_name(kind)
+    }
+
     /// The declared field `key`. The members every item has
     /// ([`BUILT_IN_FIELDS`]) are never declared.
     pub fn field(&self, key: &str) -> Option<&FieldDecl> {

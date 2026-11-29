@@ -1556,6 +1556,7 @@ The routes are on the daemon's loopback port, with the header
 | `GET /v1/plugins/{id}/resources/{kind}/items?limit=&after=&q=&sort=&filter=&parent=` | One page of stored items, as `{"items": [...], "next": <token or null>}` (below). |
 | `GET /v1/plugins/{id}/resources/{kind}/values?field=` | The distinct values of a filterable `text`, `enum`, `tags`, `link` or `ref` field, for a filter's menu: `{"values": [...], "more": <bool>}`, at most 200, ordered by their lower-cased text; a `tags` field gives each tag once. |
 | `POST /v1/plugins/{id}/commands/{name}/install` | Installs a built-in plugin's command with mise (see above). |
+| `POST /v1/intents/from-record` | Makes an intent from a stored record of a resource whose shape is `ticket`: `{"record": {"plugin_id", "resource", "id"}, "repo_id": <optional>}`. 201 and the intent (below). |
 
 **Listing items.** The items route takes:
 
@@ -1626,6 +1627,50 @@ daemon ran for a built-in plugin failed; a fixed sentence with an exit status
 at most); `internal` (500; also a listing that the daemon's own checks
 allowed and its store refused, which is a fault of the daemon, logged as
 one, and never of the request).
+
+**An intent from a ticket.** `POST /v1/intents/from-record` names a record
+by its address only; the daemon reads the record it stored, so the intent is
+made of what the plugin gave, never of text the client holds. A record's
+text is untrusted (anyone can open an issue), and here it becomes the text
+an agent is later given as its task:
+
+- The address is checked first, with the rules above: `plugin_id` a plugin
+  id, `resource` a resource kind, `id` 1 to 4096 bytes (the bound on an
+  item's id). The record is then found by exact match among what that
+  plugin stored for that resource, so an address names one stored record or
+  nothing, whatever its id holds (`..`, `%2F`, a NUL).
+- The seed is plain text in one layout, each part only when the record has
+  it, parts separated by one blank line: `<reference>: <title>` (or the
+  title alone), then the `body`, then the record's `url`. Nothing else of
+  the record is in it. The title, the reference and the URL are each one
+  line, by the rule for messages above; the body keeps its line breaks and
+  has every other hidden character a space. The seed is at most 200 KiB:
+  the body is cut first, on a character boundary, ending in `…`.
+- The intent goes to the source repository whose `origin` names the
+  record's `repository` (the oldest, when several do), else to `repo_id`,
+  else the request is refused. A remote is read as the
+  [GitHub plugin](#the-github-plugin)'s ids name a repository:
+  `git@github.com:Octo/Alpha.git`, `ssh://git@github.com:22/octo/alpha` and
+  `https://user:token@github.com/octo/alpha/` all name
+  `github.com/octo/alpha`. No user name or password of a remote is kept,
+  logged or answered. Each repository's remote is read for at most 5
+  seconds, eight at a time; one that cannot be read in that time is
+  skipped, with a debug line naming its id.
+- Making the intent is all the route does: it starts no agent, runs no
+  command and opens no address. The intent is a draft, polished like any
+  other, that a person reviews and starts. Its `origin` is
+  `{"record": {"plugin_id", "resource", "id"}}`.
+
+Its refusals: `bad_request` (400, a body that is not the request, with one
+fixed sentence); `invalid` (400, an address member that breaks its rule,
+`record.plugin_id is not a plugin id`, `record.resource is not a resource
+kind` or `record.id must be 1 to 4096 bytes`; or `a repository is required:
+the record's repository is not a source repository of this Workspace`);
+`plugin_not_found`, `resource_not_found`, `record_not_found` (`the plugin
+has no stored record with that id`) and `repo_not_found` (404);
+`not_a_ticket` (409, `only a ticket's record can become an intent`); and a
+body over 1 MiB is refused with 413 before it is read. No message quotes
+the address.
 
 Events on `/v1/events` include `plugin_updated` (a plugin's state, counts or
 syncs changed) and `resource_synced` (a run stored items: plugin, resource,

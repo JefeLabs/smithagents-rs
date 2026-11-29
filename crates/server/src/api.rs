@@ -91,6 +91,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/v1/agents/{id}/chat", post(chat))
         .route("/v1/intents", post(create_intent).get(list_intents))
+        .route("/v1/intents/from-record", post(create_intent_from_record))
         .route("/v1/intents/{id}", get(get_intent).patch(patch_intent))
         .route("/v1/intents/{id}/versions", get(intent_versions))
         .route(
@@ -367,6 +368,16 @@ impl From<ManagerError> for ApiError {
                 S::BAD_REQUEST,
                 "invalid_filter",
                 clean_message(&e.to_string()),
+            ),
+            ManagerError::NotATicket => Self::new(
+                S::CONFLICT,
+                "not_a_ticket",
+                "only a ticket's record can become an intent",
+            ),
+            ManagerError::UnknownRecord => Self::new(
+                S::NOT_FOUND,
+                "record_not_found",
+                "the plugin has no stored record with that id",
             ),
             ManagerError::Store(StoreError::BadCursor) => {
                 Self::new(S::BAD_REQUEST, "bad_cursor", "malformed items cursor")
@@ -658,6 +669,8 @@ async fn sync_plugin_resource(
             | ManagerError::CommandSecret { .. }
             | ManagerError::InvalidSort(_)
             | ManagerError::InvalidFilter(_)
+            | ManagerError::NotATicket
+            | ManagerError::UnknownRecord
             | ManagerError::Store(_)),
         ) => Err(e.into()),
     }
@@ -1237,6 +1250,40 @@ async fn create_intent(
     let req: CreateIntentRequest = json_body(&body)?;
     let svc = s.intents;
     let intent = detached(async move { svc.create(req).await }).await?;
+    Ok((StatusCode::CREATED, Json(intent)))
+}
+
+/// The refusal of a body that is not a `RecordIntentRequest`. Fixed, as
+/// [`CHECK_BODY`] is: a parser's message quotes what it did not expect, and
+/// the members are a caller's or a plugin's text.
+const RECORD_BODY: &str = r#"the body must be {"record": {"plugin_id": ..., "resource": ..., "id": ...}}, with an optional "repo_id""#;
+
+impl From<crate::record_intent::FromRecordError> for ApiError {
+    fn from(e: crate::record_intent::FromRecordError) -> Self {
+        use crate::record_intent::FromRecordError as E;
+        match e {
+            E::Plugin(e) => e.into(),
+            E::Intent(e) => e.into(),
+        }
+    }
+}
+
+/// An intent from a plugin's ticket: see [`crate::record_intent`], which says
+/// what the daemon does with a record's text, which strangers may have
+/// written. The address is checked (400 `invalid`), the record read from the
+/// store (404 `plugin_not_found`, `resource_not_found`, `record_not_found`;
+/// 409 `not_a_ticket`), its repository found, and the intent made: 201 and
+/// the intent, a draft that polish works on and a person starts. Detached,
+/// as every route that changes something.
+async fn create_intent_from_record(
+    State(s): State<AppState>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<Intent>), ApiError> {
+    let req: smithagents_core::intent::RecordIntentRequest =
+        json_object(&body).ok_or_else(|| ApiError::bad_request(RECORD_BODY))?;
+    let (plugins, store, intents) = (s.plugins, s.store, s.intents);
+    let made = async move { crate::record_intent::create(&plugins, &store, &intents, req).await };
+    let intent = detached(made).await?;
     Ok((StatusCode::CREATED, Json(intent)))
 }
 

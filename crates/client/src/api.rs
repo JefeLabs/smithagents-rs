@@ -24,6 +24,7 @@ use smithagents_core::feedback::{
 };
 use smithagents_core::icon::MAX_ICON_BYTES;
 use smithagents_core::ids::{AgentId, IntentId, ItemId, QuestionId, RepoId};
+use smithagents_core::intent::RecordIntentRequest;
 use smithagents_core::intent::{
     AgentDefaults, AnswerInput, CreateIntentRequest, Intent, IntentFilter, IntentVersion, Patch,
 };
@@ -270,6 +271,22 @@ impl Client {
     pub async fn create_intent(&self, req: CreateIntentRequest) -> Result<Intent, ClientError> {
         self.fetch(self.http.post(self.url("/v1/intents")).json(&req))
             .await
+    }
+
+    /// An intent made from a plugin's ticket record. The daemon reads the
+    /// seed from the record it stores; the request names only the record and
+    /// the repository to use when none of this Workspace's source
+    /// repositories is the record's own.
+    pub async fn create_intent_from_record(
+        &self,
+        req: &RecordIntentRequest,
+    ) -> Result<Intent, ClientError> {
+        self.fetch(
+            self.http
+                .post(self.url("/v1/intents/from-record"))
+                .json(req),
+        )
+        .await
     }
 
     /// Intents matching `filter`; an absent field matches everything.

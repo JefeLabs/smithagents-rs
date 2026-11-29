@@ -12,6 +12,8 @@ pub mod paths;
 pub mod plugins;
 pub mod polish;
 pub mod queue;
+pub mod record_intent;
+pub mod repo_identity;
 pub mod secrets;
 pub mod service;
 pub mod store;

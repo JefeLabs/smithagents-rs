@@ -1027,6 +1027,7 @@ async fn intent_routes_require_a_token() {
     for (method, uri) in [
         (Method::POST, "/v1/intents".to_owned()),
         (Method::GET, "/v1/intents".to_owned()),
+        (Method::POST, "/v1/intents/from-record".to_owned()),
         (Method::GET, format!("/v1/intents/{id}")),
         (Method::POST, format!("/v1/intents/{id}/send")),
         (Method::GET, "/v1/settings/agent-defaults".to_owned()),

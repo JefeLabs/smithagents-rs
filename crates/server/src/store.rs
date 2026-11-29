@@ -1351,6 +1351,19 @@ fn stored_item(r: &SqliteRow) -> Result<Item, StoreError> {
     })
 }
 
+/// A stored item as a listing gives it, with when it was synced.
+fn resource_item_from_row(r: &SqliteRow) -> Result<ResourceItem, StoreError> {
+    Ok(ResourceItem {
+        id: r.try_get("item_id")?,
+        title: r.try_get("title")?,
+        url: r.try_get("url")?,
+        updated_at: opt_ts(r, "source_updated_at")?,
+        version: r.try_get("version")?,
+        fields: serde_json::from_str(r.try_get("fields_json")?).map_err(corrupt)?,
+        synced_at: parse_ts(r.try_get("synced_at")?)?,
+    })
+}
+
 /// Replaces the value rows of one item with `values`.
 async fn replace_values(
     conn: &mut SqliteConnection,
@@ -2072,20 +2085,31 @@ impl Store {
         };
         let items = page
             .iter()
-            .map(|r| {
-                let updated: Option<String> = r.try_get("source_updated_at")?;
-                Ok(ResourceItem {
-                    id: r.try_get("item_id")?,
-                    title: r.try_get("title")?,
-                    url: r.try_get("url")?,
-                    updated_at: updated.as_deref().map(parse_ts).transpose()?,
-                    version: r.try_get("version")?,
-                    fields: serde_json::from_str(r.try_get("fields_json")?).map_err(corrupt)?,
-                    synced_at: parse_ts(r.try_get("synced_at")?)?,
-                })
-            })
+            .map(resource_item_from_row)
             .collect::<Result<_, StoreError>>()?;
         Ok(ItemsPage { items, next })
+    }
+
+    /// The stored item of `resource` whose id is exactly `item_id`, or
+    /// `None`. The three are compared whole, byte for byte, and passed to
+    /// SQL only as binds: an id names no other plugin's or resource's item,
+    /// whatever it holds (`..`, `%`, `/`, a NUL).
+    pub async fn get_item(
+        &self,
+        id: &str,
+        resource: &str,
+        item_id: &str,
+    ) -> Result<Option<ResourceItem>, StoreError> {
+        let row = sqlx::query(
+            "SELECT item_id, title, url, source_updated_at, version, fields_json, synced_at \
+             FROM resource_items WHERE plugin_id = ? AND resource = ? AND item_id = ?",
+        )
+        .bind(id)
+        .bind(resource)
+        .bind(item_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.as_ref().map(resource_item_from_row).transpose()
     }
 
     /// The distinct `text` values of the field `field` of `resource`, a
