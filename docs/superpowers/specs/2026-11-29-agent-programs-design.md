@@ -544,10 +544,22 @@ naming its kind, and every other field nested under a member of that name,
 The step's state is `state`, never `status`. `result.status` `SUCCESS` is
 `is_error: false` with `result_text` `result.response`; so is `WAITING`
 [unconfirmed: not seen]. `finished_reason` `interrupted` (TERM or INT to agy)
-is a stop, never a failure [decided]: the turn ends with what it printed and
-the line `the turn was interrupted`, the agent `Done`, its exit status 1 is
-the stop's, and the program hold does not count it; when the stop was the
-first step's time limit, the harness gives that limit's failure instead. Any
+is a stop, never a failure the program hold counts [decided], and it leaves
+the agent exactly as a stopped Claude Code turn does today [decided]. Today
+the owner cannot stop a turn (closing an agent while a turn runs is refused,
+`crates/server/src/service.rs:618`); a Claude Code turn whose process is
+stopped otherwise ends without a completed `result`, which `drive_turn`
+records through `record_failure` (`service.rs:809`, `service.rs:900`: the
+text so far, then `Agent process failed: <reason>`, and `TurnEnd::Dead`),
+and `run_turn` stores the agent `Dead` (`service.rs:757`); a turn still
+running when the daemon stops is marked `Dead` at the next start
+(`store.rs:523`, `mark_stale_running_agents_dead`, called at
+`bin/smithagentsd.rs:202`). So agy's `interrupted` is `TurnCompleted {
+is_error: true, result_text: "the turn was interrupted" }`: the chat shows
+`Agent process failed: the turn was interrupted` after what it printed, the
+agent is `Dead` (its session kept: a message resumes it), and the program
+hold does not count it. When the stop was the first step's time limit, the
+harness gives that limit's failure instead. Any
 other `status` (`ERROR` with `finished_reason` `error`, exit 3) is `is_error:
 true`, and `result_text`, the refusal a person reads, is `result.error`'s
 first line cut to 300 characters [decided; the length is my call]; agy's
@@ -1125,7 +1137,7 @@ daemon's sentence in the chat's notice.
 | version unreadable (usable) | `PROGRAM did not say its version; SmithAgents runs it anyway.` |
 | a polish pass cannot start it | `polish pass N could not start PROGRAM; check that it is installed, then retry` |
 | a polish pass failed in it | `polish pass N failed in PROGRAM; retry` |
-| agy's run ended interrupted (a stop, not a failure) | `the turn was interrupted` |
+| agy's run ended interrupted (a stop, not counted by the program hold; the agent `Dead`, as a stopped Claude Code turn) | `the turn was interrupted` |
 | agy started no step within 120 s | `agy did not start the turn within 2 minutes. Its log is LOG on the machine where this Workspace's agents run.` (LOG the run's `--log-file`) |
 | agy refused a turn | `result.error`'s first line, cut to 300 characters, after `Agent process failed: ` |
 | a Codex answer that is not JSON | `PROGRAM's answer was not the JSON that was asked for` (log and `InvalidOutput`) |
@@ -1181,7 +1193,9 @@ No real `claude`, `agy` or `codex`; no network beyond loopback.
   `system_message`, `error_message`, `finish` and a made-up step type give
   nothing; a turn's usage sums only its `DONE` `agent_response` steps (the
   resumed turn's input is 2,251, not its `result`'s 11,762; the stopped
-  turn's 9,509, not 11,800); `interrupted` is a stop, not an error; the
+  turn's 9,509, not 11,800); `interrupted` gives `is_error: true` with
+  `the turn was interrupted` (the agent `Dead`, as a stopped Claude Code
+  turn's) and is not counted by the program hold; the
   refused key's `result_text` is one line of at most 300 characters; a
   denied tool's `ERROR` does not fail the structured run.
 - **Harnesses**: `crates/server/tests/agy_harness.rs` and
@@ -1511,7 +1525,8 @@ check is its `/usage` run, and its refusal readings are as recorded.
     minute of the last run uses its answer. (Decided on 2026-11-29, no
     longer a call: `--model` is always passed for agy, so only a slug of no
     group the daemon can tell holds nothing.)
-24. A turn ended `interrupted` is a stop, and its agent ends `Done`.
-    (Decided on 2026-11-29, no longer a call: a run that the first step's
-    time limit ended, turn or polish pass, counts toward the program hold as
-    "cannot tell".)
+24. (Decided on 2026-11-29, no longer a call, and the earlier call that an
+    `interrupted` agy turn leaves its agent `Done` is withdrawn: it leaves it
+    `Dead`, as a stopped Claude Code turn does today, `service.rs:809`,
+    `:900`, `:757`. A run that the first step's time limit ended, turn or
+    polish pass, counts toward the program hold as "cannot tell".)
