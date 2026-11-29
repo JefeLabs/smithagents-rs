@@ -157,8 +157,9 @@ async fn source_repo_within(
 /// `branch`. Both come from a record, so a stranger may have chosen them:
 /// neither is logged, and `branch` is checked by
 /// [`git::is_valid_branch_name`] before git reads it, then read only as
-/// `refs/heads/<branch>` ([`git::branch_exists`]), so a tag, a
-/// remote-tracking branch or a commit of that spelling is no branch here.
+/// `refs/heads/<branch>` spelled exactly so ([`git::local_branch_commit`]),
+/// so a tag, a remote-tracking branch, a commit of that spelling or another
+/// spelling of a branch is no branch here.
 /// Nothing is fetched: git only reads the repository's configuration and
 /// refs.
 ///
@@ -182,7 +183,9 @@ pub async fn repo_match(
     let read = async {
         Ok::<_, git::GitError>(
             git::is_valid_branch_name(&repo.path, branch).await?
-                && git::branch_exists(&repo.path, branch).await?,
+                && git::local_branch_commit(&repo.path, branch)
+                    .await?
+                    .is_some(),
         )
     };
     let until = (Instant::now() + REMOTE_READ_TIMEOUT).min(end);

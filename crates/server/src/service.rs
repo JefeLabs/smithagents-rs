@@ -555,6 +555,20 @@ impl AgentService {
         repo_id: RepoId,
         opts: CreateAgentOptions,
     ) -> Result<Agent, ServiceError> {
+        self.create_agent_at(repo_id, opts, None).await
+    }
+
+    /// [`Self::create_agent_with`]; with `commit` (a commit id: what a
+    /// branch someone else may have written pointed at), the agent's branch
+    /// is cut from that commit, whatever `opts.base` says, in a checkout
+    /// that runs no hook and downloads nothing ([`git::Checkout::Untrusted`]).
+    /// On a repository with no source control it is `NeedsSourceControl`.
+    async fn create_agent_at(
+        &self,
+        repo_id: RepoId,
+        opts: CreateAgentOptions,
+        commit: Option<String>,
+    ) -> Result<Agent, ServiceError> {
         // Held from name/color selection through the insert.
         let _serialized = self.inner.create_lock.lock().await;
         let store = &self.inner.store;
@@ -574,7 +588,7 @@ impl AgentService {
             // A plain repository: the agent works in the folder itself, and
             // no git runs.
             None => {
-                if opts.branch.is_some() || opts.base.is_some() {
+                if opts.branch.is_some() || opts.base.is_some() || commit.is_some() {
                     return Err(ServiceError::NeedsSourceControl);
                 }
                 require_folder(&repo.path).await?;
@@ -585,12 +599,18 @@ impl AgentService {
                 let worktrees = self.inner.paths.repo_worktrees_dir(&repo);
                 // Fully qualified, so a tag or remote-tracking ref of the same
                 // name is never taken instead.
-                let base = match &opts.base {
-                    Some(base) => format!("refs/heads/{base}"),
-                    None => default_branch.to_owned(),
+                let base = match (&commit, &opts.base) {
+                    (Some(commit), _) => commit.clone(),
+                    (None, Some(base)) => format!("refs/heads/{base}"),
+                    (None, None) => default_branch.to_owned(),
+                };
+                let checkout = match commit {
+                    Some(_) => git::Checkout::Untrusted,
+                    None => git::Checkout::Configured,
                 };
                 let worktree_path =
-                    git::create_worktree(&repo.path, &worktrees, &branch, &base).await?;
+                    git::create_worktree_with(&repo.path, &worktrees, &branch, &base, checkout)
+                        .await?;
                 (worktree_path, Some(branch), Some(base))
             }
         };
@@ -630,12 +650,17 @@ impl AgentService {
     /// no git runs for a plain folder, and otherwise the name is checked by
     /// [`git::is_valid_branch_name`] (and is at most
     /// [`MAX_BRANCH_BYTES`](smithagents_core::agent::MAX_BRANCH_BYTES)) before
-    /// git reads it; git then reads it only as the full `refs/heads/<base>`,
-    /// so a tag, a remote-tracking branch or a commit id of that spelling is
-    /// never taken. The local branch does not move and is checked out
+    /// git reads it. git reads it once, as `refs/heads/<base>` spelled
+    /// exactly so ([`git::local_branch_commit`]): a tag, a remote-tracking
+    /// branch, a commit id or another spelling of a branch is never taken.
+    /// The agent's branch is cut from the commit read then, so git never
+    /// reads the name again, and its checkout runs no hook and downloads
+    /// nothing through Git LFS ([`git::Checkout::Untrusted`]): the content
+    /// is someone else's. The local branch does not move and is checked out
     /// nowhere; the agent's branch and folder are named as every agent's,
     /// with nothing of `base`. What git prints when the worktree cannot be
-    /// made can quote `base`, so it is not kept.
+    /// made can quote the content's paths: the answer is a fixed sentence,
+    /// and the log one cleaned and bounded line at debug.
     pub async fn create_agent_from_branch(
         &self,
         repo_id: RepoId,
@@ -655,17 +680,17 @@ impl AgentService {
         {
             return Err(ServiceError::InvalidBranch);
         }
-        if !git::branch_exists(&repo.path, base).await? {
+        let Some(commit) = git::local_branch_commit(&repo.path, base).await? else {
             return Err(ServiceError::BranchNotFound);
-        }
-        let opts = CreateAgentOptions {
-            base: Some(base.to_owned()),
-            ..CreateAgentOptions::default()
         };
-        self.create_agent_with(repo_id, opts)
+        self.create_agent_at(repo_id, CreateAgentOptions::default(), Some(commit))
             .await
             .map_err(|e| match e {
-                ServiceError::Git(GitError::Command { .. }) => {
+                ServiceError::Git(GitError::Command { stderr }) => {
+                    // At most 256 characters: enough to tell a full disk
+                    // from a filter that failed.
+                    let reason = smithagents_core::text::line(&stderr, 256);
+                    tracing::debug!(%repo_id, %reason, "the agent's worktree could not be made from a branch");
                     ServiceError::Git(GitError::Command {
                         stderr: "the agent's worktree could not be made from that branch"
                             .to_owned(),
@@ -3296,5 +3321,26 @@ mod tests {
         assert!(rows.is_empty(), "{rows:?}");
         let plan = fx.store.plan_windows().await.unwrap();
         assert!(plan.is_empty(), "{plan:?}");
+    }
+
+    #[tokio::test]
+    async fn a_start_from_a_commit_needs_source_control() {
+        let fx = fixture(vec![]).await;
+        // A repository that lost its source control after its branch was
+        // read: no agent may work in the folder in its place.
+        let dir = fx.tmp.path().join("notes");
+        std::fs::create_dir(&dir).unwrap();
+        git(&dir, &["init", "-b", "main"]);
+        git(&dir, &["commit", "--allow-empty", "-m", "init"]);
+        let commit = git(&dir, &["rev-parse", "HEAD"]);
+        let plain = fx.svc.add_repo(&dir, AddSourceControl::None).await.unwrap();
+        let err = fx
+            .svc
+            .create_agent_at(plain.id, CreateAgentOptions::default(), Some(commit))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ServiceError::NeedsSourceControl), "{err:?}");
+        assert!(fx.store.list_agents(true).await.unwrap().is_empty());
+        assert!(!fx.paths.repo_worktrees_dir(&plain).exists());
     }
 }

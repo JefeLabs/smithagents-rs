@@ -2767,6 +2767,8 @@ async fn a_strangers_branch_name_names_only_a_local_branch() {
         "refs/heads/feat/x",
         &main,
         &feat,
+        "Main",
+        "FEAT/X",
     ];
     for base in invalid {
         let (status, body) = fx.agent_from(id.clone(), base).await;
@@ -2874,26 +2876,12 @@ async fn nothing_of_a_strangers_branch_reaches_a_name_an_answer_or_the_log() {
         assert!(!body.to_string().contains(MARKER), "{body}");
     }
 
-    // git's own words about a start that fails can quote the branch: they
-    // are not kept. Here a hook of the repository's fails the checkout of
-    // the agent's worktree, saying the branch's name.
-    let hooks = fx.tmp.path().join("hooks");
-    std::fs::create_dir(&hooks).unwrap();
-    let hook = hooks.join("post-checkout");
-    std::fs::write(
-        &hook,
-        format!("#!/bin/sh\necho \"fatal: invalid reference: refs/heads/{base}\" >&2\nexit 1\n"),
-    )
-    .unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    common::git(
-        &w.dir,
-        &["config", "core.hooksPath", hooks.to_str().unwrap()],
-    );
-    let (status, body) = fx.agent_from(id.clone(), &base).await;
+    // A start that fails: git is given the branch's commit, never its
+    // name, so what it says cannot quote the name. Here the branch's
+    // content makes a filter of the owner's fail the checkout.
+    let failing = format!("{base}-fails");
+    w.failing_branch(fx.tmp.path(), &failing, "the filter failed");
+    let (status, body) = fx.agent_from(id.clone(), &failing).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     assert_error(&body, "git_error");
     assert!(!body.to_string().contains(MARKER), "{body}");
@@ -2946,4 +2934,245 @@ async fn a_branch_git_cannot_read_in_time_is_not_there() {
         "{text}"
     );
     assert!(!text.contains(missing), "{text}");
+}
+
+/// Writes `script` to `path` as a program anyone may run.
+fn executable(path: &std::path::Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, script).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+impl Widgets {
+    /// Makes a branch `name` off `main` whose content (`.gitattributes`
+    /// and `a.txt`) has a filter of the owner's run at a checkout. The filter
+    /// says `says` on its error output and fails, and the owner's
+    /// configuration requires it, so the checkout fails. `says` holds no `'`.
+    fn failing_branch(&self, scratch: &std::path::Path, name: &str, says: &str) {
+        let filter = scratch.join("failing-filter");
+        executable(
+            &filter,
+            &format!("#!/bin/sh\ncat >/dev/null\nprintf '%s' '{says}' >&2\nexit 1\n"),
+        );
+        self.commit_on(
+            name,
+            &[(".gitattributes", "a.txt filter=fails\n"), ("a.txt", "a\n")],
+        );
+        for args in [
+            &["config", "filter.fails.smudge", filter.to_str().unwrap()][..],
+            &["config", "filter.fails.required", "true"],
+        ] {
+            common::git(&self.dir, args);
+        }
+    }
+
+    /// Commits `files` on `branch` (made off the checkout's branch when it
+    /// is not there yet), then puts the checkout back on `main`.
+    fn commit_on(&self, branch: &str, files: &[(&str, &str)]) {
+        if branch == "main" {
+            common::git(&self.dir, &["checkout", "-q", "main"]);
+        } else {
+            common::git(&self.dir, &["checkout", "-q", "-b", branch]);
+        }
+        for (path, text) in files {
+            std::fs::write(self.dir.join(path), text).unwrap();
+            common::git(&self.dir, &["add", path]);
+        }
+        common::git(&self.dir, &["commit", "-q", "-m", "files"]);
+        common::git(&self.dir, &["checkout", "-q", "main"]);
+    }
+
+    /// The message the newest entry of `branch`'s log was written with:
+    /// for a branch just made, `branch: Created from <what git was given>`.
+    fn created_from(&self, branch: &str) -> String {
+        let entries = git_out(
+            &self.dir,
+            &[
+                "reflog",
+                "show",
+                "--format=%gs",
+                &format!("refs/heads/{branch}"),
+            ],
+        );
+        // The oldest entry is the last.
+        entries.lines().last().unwrap_or_default().to_owned()
+    }
+}
+
+#[tokio::test]
+async fn a_branch_spelled_another_way_is_not_the_branch() {
+    let fx = default_fx().await;
+    let w = fx.widgets().await;
+    let id = json!(w.repo.id);
+    let (main, feat) = (w.tip("main"), w.tip("feat/x"));
+    let mut started = 0;
+    // As git keeps them at first, each in a file of its own, and then
+    // packed together into one file.
+    for packed in [false, true] {
+        if packed {
+            common::git(&w.dir, &["pack-refs", "--all"]);
+            assert!(!w.dir.join(".git/refs/heads/feat/x").exists());
+        }
+        for other in ["Main", "MAIN", "FEAT/X", "FEAT/x", "Feat/X", "feat/X"] {
+            assert_eq!(
+                fx.repo_match(WIDGETS, other).await,
+                (
+                    StatusCode::OK,
+                    json!({ "repo_id": id, "branch_exists": false })
+                ),
+                "{other}, packed: {packed}"
+            );
+            let (status, body) = fx.agent_from(id.clone(), other).await;
+            assert_eq!(
+                status,
+                StatusCode::CONFLICT,
+                "{other}, packed: {packed}: {body}"
+            );
+            assert_error(&body, "branch_not_found");
+        }
+        for (name, tip) in [("main", &main), ("feat/x", &feat)] {
+            assert_eq!(
+                fx.repo_match(WIDGETS, name).await.1["branch_exists"],
+                true,
+                "{name}, packed: {packed}"
+            );
+            let (status, agent) = fx.agent_from(id.clone(), name).await;
+            assert_eq!(status, StatusCode::OK, "{name}, packed: {packed}: {agent}");
+            started += 1;
+            let branch = agent["branch"].as_str().unwrap();
+            assert_eq!(&w.tip(branch), tip, "{name}, packed: {packed}");
+            // git was given the commit the branch had when it was read,
+            // never the name, so it did not read the name again.
+            assert_eq!(
+                w.created_from(branch),
+                format!("branch: Created from {tip}"),
+                "{name}, packed: {packed}"
+            );
+        }
+    }
+    let (_, agents) = fx.call(Method::GET, "/v1/agents", None).await;
+    assert_eq!(agents.as_array().unwrap().len(), started, "{agents}");
+    w.assert_nothing_fetched();
+}
+
+#[tokio::test]
+async fn a_start_from_a_branch_runs_no_hook_and_downloads_nothing() {
+    let fx = default_fx().await;
+    let w = fx.widgets().await;
+    let id = json!(w.repo.id);
+    // A filter of the owner's, which `main`'s content and the branch's run
+    // on `a.bin` at a checkout. It notes the `GIT_LFS_SKIP_SMUDGE` it was
+    // run with (Git LFS downloads nothing under it) and passes the file on.
+    let noted = fx.tmp.path().join("filter-runs");
+    let filter = fx.tmp.path().join("noting-filter");
+    executable(
+        &filter,
+        &format!(
+            "#!/bin/sh\necho \"skip=$GIT_LFS_SKIP_SMUDGE\" >> '{}'\ncat\n",
+            noted.display()
+        ),
+    );
+    w.commit_on(
+        "main",
+        &[
+            (".gitattributes", "a.bin filter=noting\n"),
+            ("a.bin", "a\n"),
+        ],
+    );
+    common::git(&w.dir, &["branch", "from/stranger"]);
+    // Hooks of the owner's, each noting that it ran.
+    let hooks = fx.tmp.path().join("hooks");
+    std::fs::create_dir(&hooks).unwrap();
+    let ran = |hook: &str| fx.tmp.path().join(format!("{hook}-ran"));
+    for hook in ["post-checkout", "reference-transaction"] {
+        executable(
+            &hooks.join(hook),
+            &format!("#!/bin/sh\ntouch '{}'\n", ran(hook).display()),
+        );
+    }
+    for args in [
+        &["config", "filter.noting.smudge", filter.to_str().unwrap()][..],
+        &["config", "filter.noting.required", "true"],
+        &["config", "core.hooksPath", hooks.to_str().unwrap()],
+    ] {
+        common::git(&w.dir, args);
+    }
+
+    let (status, agent) = fx.agent_from(id.clone(), "from/stranger").await;
+    assert_eq!(status, StatusCode::OK, "{agent}");
+    let worktree = std::path::PathBuf::from(agent["worktree_path"].as_str().unwrap());
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("a.bin")).unwrap(),
+        "a\n"
+    );
+    for hook in ["post-checkout", "reference-transaction"] {
+        assert!(!ran(hook).exists(), "{hook} ran");
+    }
+    assert_eq!(std::fs::read_to_string(&noted).unwrap(), "skip=1\n");
+
+    // Every other agent's checkout is as it was: the hooks run, and the
+    // filter gets the environment the daemon has.
+    let (status, agent) = fx
+        .call(
+            Method::POST,
+            "/v1/agents",
+            Some(json!({ "repo_id": w.repo.id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{agent}");
+    assert!(ran("post-checkout").exists());
+    let inherited = std::env::var("GIT_LFS_SKIP_SMUDGE").unwrap_or_default();
+    assert_eq!(
+        std::fs::read_to_string(&noted).unwrap(),
+        format!("skip=1\nskip={inherited}\n")
+    );
+    w.assert_nothing_fetched();
+    assert!(fx.harness.requests().is_empty(), "no turn ran");
+}
+
+#[tokio::test]
+async fn a_failed_checkout_says_why_in_one_bounded_line_of_the_log() {
+    let log = Captured::default();
+    let _logging = log.start();
+    let fx = default_fx().await;
+    let w = fx.widgets().await;
+    // What the filter says runs over two lines, holds a hidden character
+    // (an escape) and goes on for 5,000 characters.
+    let long = "y".repeat(5000);
+    w.failing_branch(
+        fx.tmp.path(),
+        "noisy/x",
+        &format!("first line\nsecond\u{1b}[31m line {long}"),
+    );
+    let (status, body) = fx.agent_from(json!(w.repo.id), "noisy/x").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_eq!(
+        body,
+        json!({
+            "error": "git_error",
+            "message": "git: git command failed: the agent's worktree could not be made from that branch",
+        })
+    );
+
+    let text = log.text();
+    let reasons: Vec<&str> = text.lines().filter(|l| l.contains("reason=")).collect();
+    assert_eq!(reasons.len(), 1, "{text}");
+    let line = reasons[0];
+    assert!(line.contains("DEBUG"), "{line}");
+    assert!(line.contains(&w.repo.id.to_string()), "{line}");
+    let reason = line.split_once("reason=").unwrap().1;
+    assert!(reason.chars().count() <= 256, "{reason}");
+    assert!(reason.ends_with('…'), "{reason}");
+    assert!(
+        reason.contains("first line second [31m line yyy"),
+        "{reason}"
+    );
+    assert!(!text.contains('\u{1b}'), "{text}");
+    // Of what it said, nothing is in any other line.
+    assert_eq!(
+        text.lines().filter(|l| l.contains("first line")).count(),
+        1,
+        "{text}"
+    );
+    assert!(!text.contains(&"y".repeat(300)), "{text}");
 }

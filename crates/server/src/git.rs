@@ -465,17 +465,91 @@ pub async fn branch_exists(repo_root: &Path, branch: &str) -> Result<bool, GitEr
     git_ok(repo_root, &["show-ref", "--verify", "--quiet", &reference]).await
 }
 
-/// Creates `branch` from `base` in a new worktree under `worktrees_dir`,
-/// tracking nothing (`--no-track`: with `branch.autoSetupMerge=always` a
-/// local `base` would otherwise become the branch's upstream, and a bare
-/// `git push` would go there).
-///
-/// The directory is `worktrees_dir/<branch with '/' replaced by '-'>`.
+/// The commit the local branch spelled exactly `name` points at; `None`
+/// when there is no such branch. One `git for-each-ref` of
+/// `refs/heads/<name>`, which names each ref it lists as the ref is kept,
+/// and only the ref `refs/heads/<name>`, byte for byte, counts. So, unlike
+/// [`branch_exists`], another spelling is never taken for the branch: on a
+/// file system that ignores case a loose ref's file also answers for
+/// `refs/heads/MAIN`, and the answer would change once the refs are packed.
+/// Nothing is fetched. The caller checks `name` with
+/// [`is_valid_branch_name`] first.
+pub async fn local_branch_commit(repo_root: &Path, name: &str) -> Result<Option<String>, GitError> {
+    let reference = format!("refs/heads/{name}");
+    let ran = isolated(
+        repo_root,
+        &[
+            "for-each-ref",
+            "--format=%(objectname) %(refname)",
+            &reference,
+        ],
+    )
+    .await?;
+    ran.ok()?;
+    // Each line: `<commit id> <ref>`. A ref's name holds no space.
+    Ok(ran.stdout_text().lines().find_map(|line| {
+        let (commit, listed) = line.split_once(' ')?;
+        (listed == reference && is_commit_id(commit)).then(|| commit.to_owned())
+    }))
+}
+
+/// How the checkout of a new worktree runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Checkout {
+    /// As the repository's configuration says: its hooks run, and its
+    /// filters, Git LFS's included.
+    Configured,
+    /// For content someone else may have written: no hook runs (the hooks
+    /// folder is `/dev/null`, a device and never a folder, so no hook can
+    /// be in it), and Git LFS downloads nothing (`GIT_LFS_SKIP_SMUDGE=1`:
+    /// its files stay pointer files until someone runs `git lfs pull`).
+    /// The repository's other filters still run.
+    Untrusted,
+}
+
+impl Checkout {
+    /// The git command `args` for a checkout of this kind.
+    fn command(self, cwd: &Path, args: &[&str]) -> Command {
+        match self {
+            Checkout::Configured => git_command(cwd, args),
+            Checkout::Untrusted => {
+                let all: Vec<&str> = ["-c", "core.hooksPath=/dev/null"]
+                    .iter()
+                    .chain(args)
+                    .copied()
+                    .collect();
+                let mut cmd = git_command(cwd, &all);
+                cmd.env("GIT_LFS_SKIP_SMUDGE", "1");
+                cmd
+            }
+        }
+    }
+}
+
+/// [`create_worktree_with`] a checkout as the repository's configuration
+/// says ([`Checkout::Configured`]).
 pub async fn create_worktree(
     repo_root: &Path,
     worktrees_dir: &Path,
     branch: &str,
     base: &str,
+) -> Result<PathBuf, GitError> {
+    create_worktree_with(repo_root, worktrees_dir, branch, base, Checkout::Configured).await
+}
+
+/// Creates `branch` from `base` in a new worktree under `worktrees_dir`,
+/// tracking nothing (`--no-track`: with `branch.autoSetupMerge=always` a
+/// local `base` would otherwise become the branch's upstream, and a bare
+/// `git push` would go there).
+///
+/// The directory is `worktrees_dir/<branch with '/' replaced by '-'>`, and
+/// its checkout runs as `checkout` says.
+pub async fn create_worktree_with(
+    repo_root: &Path,
+    worktrees_dir: &Path,
+    branch: &str,
+    base: &str,
+    checkout: Checkout,
 ) -> Result<PathBuf, GitError> {
     let reference = format!("refs/heads/{branch}");
     if git_ok(repo_root, &["show-ref", "--verify", "--quiet", &reference]).await? {
@@ -489,19 +563,23 @@ pub async fn create_worktree(
         return Err(GitError::WorktreeExists(dir));
     }
     let dir_arg = dir.to_string_lossy().into_owned();
-    let added = git_within(
-        repo_root,
-        &[
-            "worktree",
-            "add",
-            "--no-track",
-            "-b",
-            branch,
-            "--",
-            &dir_arg,
-            base,
-        ],
+    let added = run(
+        checkout.command(
+            repo_root,
+            &[
+                "worktree",
+                "add",
+                "--no-track",
+                "-b",
+                branch,
+                "--",
+                &dir_arg,
+                base,
+            ],
+        ),
         checkout_timeout(),
+        None,
+        OUTPUT_MAX,
     )
     .await;
     let out = match added {
@@ -3083,5 +3161,51 @@ mod tests {
             .await
             .unwrap();
         assert!(dir.is_dir());
+    }
+
+    #[tokio::test]
+    async fn a_local_branch_is_its_exact_spelling_whether_its_ref_is_loose_or_packed() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        init_repo(&repo, "main");
+        g(&repo, &["checkout", "-q", "-b", "feat/x"]);
+        g(&repo, &["commit", "-q", "--allow-empty", "-m", "feat x"]);
+        g(&repo, &["checkout", "-q", "main"]);
+        g(&repo, &["branch", "feat/xy"]);
+        g(&repo, &["tag", "only-a-tag"]);
+        let main = g(&repo, &["rev-parse", "refs/heads/main"]);
+        let feat = g(&repo, &["rev-parse", "refs/heads/feat/x"]);
+        assert_ne!(main, feat);
+        for packed in [false, true] {
+            if packed {
+                g(&repo, &["pack-refs", "--all"]);
+                assert!(!repo.join(".git/refs/heads/feat/x").exists());
+            }
+            for (name, want) in [
+                ("main", Some(&main)),
+                ("feat/x", Some(&feat)),
+                ("feat/xy", Some(&main)),
+                // Another spelling of a branch: on a file system that
+                // ignores case, a loose ref's file answers for it.
+                ("MAIN", None),
+                ("Main", None),
+                ("FEAT/X", None),
+                ("FEAT/x", None),
+                ("feat/X", None),
+                // Part of a branch's name, or more than it.
+                ("feat", None),
+                ("x", None),
+                ("feat/x/y", None),
+                // Not a branch.
+                ("only-a-tag", None),
+                ("gone", None),
+            ] {
+                assert_eq!(
+                    local_branch_commit(&repo, name).await.unwrap().as_ref(),
+                    want,
+                    "{name}, packed: {packed}"
+                );
+            }
+        }
     }
 }
