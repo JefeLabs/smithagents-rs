@@ -445,21 +445,24 @@ fn pass_two_keeps_a_fixed_dependency() {
 /// An idea intent of `seed` with two fixed criteria and one of the model's.
 fn idea_intent(seed: &str) -> Intent {
     let mut i = intent_with_seed(seed);
-    i.origin = Some(FeedbackOrigin {
-        folder: "docs/issues/2026-11-26-fix-the-zoom".into(),
-        branch: "idea/fix-the-zoom".into(),
-        commit: "0".repeat(40),
-        idea: Some(IdeaPackage {
-            explainer: true,
-            diagrams: true,
-            demo_video: false,
-            pr_url: None,
-            not_done: None,
-            implementation_intent_id: None,
-            pr_commit: None,
-            pr_pushed: false,
-        }),
-    });
+    i.origin = Some(
+        FeedbackOrigin {
+            folder: "docs/issues/2026-11-26-fix-the-zoom".into(),
+            branch: "idea/fix-the-zoom".into(),
+            commit: "0".repeat(40),
+            idea: Some(IdeaPackage {
+                explainer: true,
+                diagrams: true,
+                demo_video: false,
+                pr_url: None,
+                not_done: None,
+                implementation_intent_id: None,
+                pr_commit: None,
+                pr_pushed: false,
+            }),
+        }
+        .into(),
+    );
     let mut model = fixed("The model's own criterion.", None);
     model.fixed = false;
     model.status = ItemStatus::Pending;
@@ -633,7 +636,7 @@ fn the_polish_prompts_know_an_idea_package() {
     // A plain intent, and a feedback intent that is not an idea: none of it.
     let plain = intent_with_seed(seed);
     let mut feedback = idea_intent(seed);
-    feedback.origin.as_mut().unwrap().idea = None;
+    feedback.feedback_origin_mut().unwrap().idea = None;
     for i in [plain, feedback] {
         let p1 = pass1_request(&i, Path::new("/r"), None).prompt;
         let p2 = pass2_request(&i, Path::new("/r"), None, &[]).prompt;

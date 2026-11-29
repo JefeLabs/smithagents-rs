@@ -7,6 +7,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use crate::feedback::FeedbackOrigin;
 use crate::ids::{AgentId, IntentId, ItemId, QuestionId, RepoId};
 use crate::limits::Limits;
+use crate::plugin::RecordRef;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -220,9 +221,28 @@ pub struct Intent {
     /// The branch the agent starts from; the repository's default when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_branch: Option<String>,
-    /// Set on an intent created by a feedback submission.
+    /// Set on an intent created by a feedback submission or from a plugin's
+    /// record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub origin: Option<FeedbackOrigin>,
+    pub origin: Option<IntentOrigin>,
+}
+
+/// What an intent was made from. Wire: `{"feedback": {…}}` or
+/// `{"record": {"plugin_id", "resource", "id"}}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntentOrigin {
+    /// A feedback submission: its files are on a branch of the intent's
+    /// repository.
+    Feedback(FeedbackOrigin),
+    /// A plugin's record.
+    Record(RecordRef),
+}
+
+impl From<FeedbackOrigin> for IntentOrigin {
+    fn from(origin: FeedbackOrigin) -> Self {
+        IntentOrigin::Feedback(origin)
+    }
 }
 
 impl Intent {
@@ -230,6 +250,32 @@ impl Intent {
         self.phase == Phase::Review
             && self.content.pending_count() == 0
             && self.content.questions_open() == 0
+    }
+
+    /// Where the feedback submission that made this intent left its files;
+    /// `None` for any other intent.
+    pub fn feedback_origin(&self) -> Option<&FeedbackOrigin> {
+        match self.origin.as_ref()? {
+            IntentOrigin::Feedback(origin) => Some(origin),
+            IntentOrigin::Record(_) => None,
+        }
+    }
+
+    /// [`Self::feedback_origin`], to change.
+    pub fn feedback_origin_mut(&mut self) -> Option<&mut FeedbackOrigin> {
+        match self.origin.as_mut()? {
+            IntentOrigin::Feedback(origin) => Some(origin),
+            IntentOrigin::Record(_) => None,
+        }
+    }
+
+    /// The plugin's record this intent was made from; `None` for any other
+    /// intent.
+    pub fn record_origin(&self) -> Option<&RecordRef> {
+        match self.origin.as_ref()? {
+            IntentOrigin::Record(record) => Some(record),
+            IntentOrigin::Feedback(_) => None,
+        }
     }
 }
 
@@ -445,6 +491,61 @@ mod tests {
             base_branch: None,
             origin: None,
         }
+    }
+
+    #[test]
+    fn an_origin_says_its_kind_on_the_wire() {
+        use serde_json::json;
+
+        let feedback = FeedbackOrigin {
+            folder: "feedback/x".into(),
+            branch: "feedback/x".into(),
+            commit: "0123abcd".into(),
+            idea: None,
+        };
+        let record = RecordRef {
+            plugin_id: "github".into(),
+            resource: "issue".into(),
+            id: "github.com/octo/alpha#7".into(),
+        };
+        let mut from_feedback = intent(Phase::Review, content());
+        from_feedback.origin = Some(feedback.clone().into());
+        let mut from_record = intent(Phase::Review, content());
+        from_record.origin = Some(IntentOrigin::Record(record.clone()));
+
+        assert_eq!(
+            serde_json::to_value(&from_feedback).unwrap()["origin"],
+            json!({"feedback": {"folder": "feedback/x", "branch": "feedback/x", "commit": "0123abcd"}})
+        );
+        assert_eq!(
+            serde_json::to_value(&from_record).unwrap()["origin"],
+            json!({"record": {"plugin_id": "github", "resource": "issue", "id": "github.com/octo/alpha#7"}})
+        );
+        assert_eq!(
+            (
+                from_feedback.feedback_origin(),
+                from_feedback.record_origin()
+            ),
+            (Some(&feedback), None)
+        );
+        assert_eq!(
+            (from_record.feedback_origin(), from_record.record_origin()),
+            (None, Some(&record))
+        );
+        for sent in [&from_feedback, &from_record] {
+            let json = serde_json::to_string(sent).unwrap();
+            assert_eq!(&serde_json::from_str::<Intent>(&json).unwrap(), sent);
+        }
+        // Changing a feedback origin changes the intent's; a record has none.
+        from_feedback.feedback_origin_mut().unwrap().commit = "4567cdef".into();
+        assert_eq!(from_feedback.feedback_origin().unwrap().commit, "4567cdef");
+        assert!(from_record.feedback_origin_mut().is_none());
+        // No origin is no member, and an explicit null reads as none.
+        let none = intent(Phase::Review, content());
+        let mut json = serde_json::to_value(&none).unwrap();
+        assert!(json.get("origin").is_none());
+        json["origin"] = serde_json::Value::Null;
+        assert_eq!(serde_json::from_value::<Intent>(json).unwrap(), none);
     }
 
     #[test]

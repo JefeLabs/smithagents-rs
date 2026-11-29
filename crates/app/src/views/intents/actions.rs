@@ -142,8 +142,7 @@ impl IntentsPane {
             .map(|error| start_error_line(error, paint));
         let idea = self.idea_shown(intent, cx);
         let not_done = intent
-            .origin
-            .as_ref()
+            .feedback_origin()
             .and_then(|origin| origin.idea.as_ref())
             .and_then(|idea| idea.not_done.as_deref())
             .filter(|_| idea)
@@ -179,8 +178,7 @@ impl IntentsPane {
     /// only be refused, so only an address that exists is shown.
     fn idea_parts(&self, intent: &Intent, cx: &Context<Self>) -> Vec<AnyElement> {
         let Some(idea) = intent
-            .origin
-            .as_ref()
+            .feedback_origin()
             .and_then(|origin| origin.idea.as_ref())
             .filter(|_| self.idea_shown(intent, cx))
         else {

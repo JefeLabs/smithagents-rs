@@ -1,5 +1,9 @@
-//! Migrations 0004 and 0005 (a repository's source control), and the
-//! feedback columns and table in the store.
+//! Migrations 0004 and 0005 (a repository's source control), the migration
+//! that gives an intent's origin its kind, and the feedback columns and
+//! table in the store.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 use smithagents_core::agent::{Repo, SourceControl};
@@ -9,10 +13,11 @@ use smithagents_core::feedback::{
 };
 use smithagents_core::ids::{AgentId, IntentId, ItemId, RepoId};
 use smithagents_core::intent::{
-    Content, Intent, IntentFilter, IntentKind, IntentState, IntentVersion, Item, ItemStatus, Phase,
-    Seed, SeedSource, VersionAuthor,
+    Content, Intent, IntentFilter, IntentKind, IntentOrigin, IntentState, IntentVersion, Item,
+    ItemStatus, Phase, Seed, SeedSource, VersionAuthor,
 };
 use smithagents_core::palette::palette;
+use smithagents_core::plugin::RecordRef;
 use smithagents_server::store::{Store, StoreError, Submission};
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::SqlitePool;
@@ -235,6 +240,248 @@ async fn a_database_from_0004_migrates_its_repositories_to_git() {
     assert!(closed.closed_at.is_some());
 }
 
+/// A log writer that keeps everything written to it.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// `origin_json` of intent `id`, as the row holds it.
+async fn stored_origin(pool: &SqlitePool, id: IntentId) -> Option<String> {
+    sqlx::query_scalar("SELECT origin_json FROM intents WHERE id = ?")
+        .bind(id.to_string())
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_database_from_0007_keeps_its_feedback_origins() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("old.db");
+    let repo_id = RepoId::new();
+    let [without, plain, first_idea, later_idea, cut_short, not_an_origin] =
+        std::array::from_fn(|_| IntentId::new());
+    let implementation = IntentId::new();
+    // Each origin as a daemon before the migration wrote it.
+    const PLAIN: &str = r#"{"folder":"docs/issues/2026-11-26-x","branch":"feedback/2026-11-26-x","commit":"0123456789abcdef0123456789abcdef01234567"}"#;
+    // An idea package from before "Open pull request" kept its commit.
+    const FIRST_IDEA: &str = r#"{"folder":"docs/issues/2026-11-26-y","branch":"idea/y","commit":"89abcdef0123456789abcdef0123456789abcdef","idea":{"explainer":true,"diagrams":false,"demo_video":true,"pr_url":null,"not_done":null,"implementation_intent_id":null}}"#;
+    let later_idea_json = format!(
+        r#"{{"folder":"docs/issues/2026-11-26-z","branch":"idea/z","commit":"0123456789abcdef0123456789abcdef01234567","idea":{{"explainer":false,"diagrams":true,"demo_video":false,"pr_url":"https://github.com/octo/alpha/pull/3","not_done":"The demo did not record.","implementation_intent_id":"{implementation}","pr_commit":"89abcdef0123456789abcdef0123456789abcdef","pr_pushed":true}}}}"#
+    );
+    // Edited by hand: cut short, and JSON that is not an origin.
+    const CUT_SHORT: &str = r#"{"folder":"docs/issues/2026-11-26-w","bra"#;
+    const NOT_AN_ORIGIN: &str = r#"{"folder":"docs/issues/2026-11-26-v"}"#;
+    let rows = [
+        (without, None),
+        (plain, Some(PLAIN)),
+        (first_idea, Some(FIRST_IDEA)),
+        (later_idea, Some(later_idea_json.as_str())),
+        (cut_short, Some(CUT_SHORT)),
+        (not_an_origin, Some(NOT_AN_ORIGIN)),
+    ];
+    {
+        let opts = SqliteConnectOptions::new()
+            .filename(&db)
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = SqlitePool::connect_with(opts).await.unwrap();
+        // Every migration before this one, found by its name, not its number.
+        let mut m = sqlx::migrate!("./migrations");
+        let origin_kind = m
+            .migrations
+            .iter()
+            .find(|x| x.description == "intent origin kind")
+            .expect("the migration intent_origin_kind")
+            .version;
+        m.migrations = m
+            .migrations
+            .iter()
+            .filter(|x| x.version < origin_kind)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        m.run(&pool).await.unwrap();
+        sqlx::query("INSERT INTO repos (id, path, source_control, created_at) VALUES (?, ?, ?, ?)")
+            .bind(repo_id.to_string())
+            .bind("/repos/old")
+            .bind(r#"{"git":{"default_branch":"main"}}"#)
+            .bind("2026-11-26T10:00:00Z")
+            .execute(&pool)
+            .await
+            .unwrap();
+        for (n, (id, origin_json)) in rows.iter().enumerate() {
+            // The intent cut short was polishing, so the daemon's start reads it.
+            let phase = if *id == cut_short {
+                Phase::Polishing { pass: 1 }
+            } else {
+                Phase::Review
+            };
+            let i = intent(repo_id, "old", false);
+            sqlx::query(
+                "INSERT INTO intents (id, repo_id, slug, state, phase_json, seed_json, \
+                 content_json, created_at, updated_at, origin_json) \
+                 VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(id.to_string())
+            .bind(repo_id.to_string())
+            .bind(format!("old-{n}"))
+            .bind(serde_json::to_string(&phase).unwrap())
+            .bind(serde_json::to_string(&i.seed).unwrap())
+            .bind(serde_json::to_string(&i.content).unwrap())
+            .bind("2026-11-26T10:00:00Z")
+            .bind("2026-11-26T10:00:00Z")
+            .bind(origin_json)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        pool.close().await;
+    }
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let logging = tracing::subscriber::set_default(subscriber);
+
+    let store = Store::open(&db).await.unwrap();
+
+    let all: HashMap<IntentId, Intent> = store
+        .list_intents(IntentFilter::default())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|i| (i.id, i))
+        .collect();
+    assert_eq!(
+        all.len(),
+        rows.len(),
+        "an unreadable origin hides no intent"
+    );
+    assert_eq!(all[&without].origin, None);
+    assert_eq!(
+        all[&plain].feedback_origin(),
+        Some(&FeedbackOrigin {
+            folder: "docs/issues/2026-11-26-x".into(),
+            branch: "feedback/2026-11-26-x".into(),
+            commit: "0123456789abcdef0123456789abcdef01234567".into(),
+            idea: None,
+        })
+    );
+    assert_eq!(
+        all[&first_idea].feedback_origin().unwrap().idea,
+        Some(IdeaPackage {
+            explainer: true,
+            diagrams: false,
+            demo_video: true,
+            pr_url: None,
+            not_done: None,
+            implementation_intent_id: None,
+            pr_commit: None,
+            pr_pushed: false,
+        })
+    );
+    let package = IdeaPackage {
+        explainer: false,
+        diagrams: true,
+        demo_video: false,
+        pr_url: Some("https://github.com/octo/alpha/pull/3".into()),
+        not_done: Some("The demo did not record.".into()),
+        implementation_intent_id: Some(implementation),
+        pr_commit: Some("89abcdef0123456789abcdef0123456789abcdef".into()),
+        pr_pushed: true,
+    };
+    assert_eq!(
+        all[&later_idea].feedback_origin().unwrap().idea,
+        Some(package)
+    );
+    assert_eq!(all[&later_idea].feedback_origin().unwrap().branch, "idea/z");
+    for unreadable in [cut_short, not_an_origin] {
+        assert_eq!(all[&unreadable].origin, None);
+        assert_eq!(all[&unreadable].content.criteria[0].text, "c");
+    }
+    // The daemon's start reads the polishing one too.
+    let polishing: Vec<IntentId> = store
+        .intents_in_phase_polishing()
+        .await
+        .unwrap()
+        .iter()
+        .map(|i| i.id)
+        .collect();
+    assert_eq!(polishing, vec![cut_short]);
+    // Each unreadable origin is named by its intent, never by what it holds.
+    drop(logging);
+    let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    for unreadable in [cut_short, not_an_origin] {
+        assert!(
+            logs.lines().any(|l| l.contains("WARN")
+                && l.contains("cannot be read")
+                && l.contains(&unreadable.to_string())),
+            "{logs}"
+        );
+    }
+    assert!(!logs.contains("docs/issues"), "{logs}");
+
+    // A feedback origin is wrapped as it was, JSON that is not one too, and
+    // text that is not JSON is kept as it is.
+    let raw = SqlitePool::connect_with(SqliteConnectOptions::new().filename(&db))
+        .await
+        .unwrap();
+    let wrapped = |inner: &str| Some(format!(r#"{{"feedback":{inner}}}"#));
+    let expected = [
+        (without, None),
+        (plain, wrapped(PLAIN)),
+        (first_idea, wrapped(FIRST_IDEA)),
+        (later_idea, wrapped(&later_idea_json)),
+        (cut_short, Some(CUT_SHORT.to_owned())),
+        (not_an_origin, wrapped(NOT_AN_ORIGIN)),
+    ];
+    for (id, text) in &expected {
+        assert_eq!(&stored_origin(&raw, *id).await, text);
+    }
+
+    // Opening it again runs nothing again.
+    drop(store);
+    let store = Store::open(&db).await.unwrap();
+    for (id, text) in &expected {
+        assert_eq!(&stored_origin(&raw, *id).await, text);
+    }
+    assert_eq!(
+        store.get_intent(later_idea).await.unwrap().as_ref(),
+        Some(&all[&later_idea])
+    );
+
+    // An intent saved with a record origin reads back with it.
+    let mut from_record = all[&without].clone();
+    from_record.origin = Some(IntentOrigin::Record(RecordRef {
+        plugin_id: "github".into(),
+        resource: "issue".into(),
+        id: "github.com/octo/alpha#7".into(),
+    }));
+    store.save_intent(&from_record).await.unwrap();
+    assert_eq!(store.get_intent(without).await.unwrap(), Some(from_record));
+    assert_eq!(
+        stored_origin(&raw, without).await.as_deref(),
+        Some(
+            r#"{"record":{"plugin_id":"github","resource":"issue","id":"github.com/octo/alpha#7"}}"#
+        )
+    );
+    raw.close().await;
+}
+
 #[tokio::test]
 async fn base_branch_and_origin_round_trip() {
     let store = Store::open_in_memory().await.unwrap();
@@ -242,14 +489,17 @@ async fn base_branch_and_origin_round_trip() {
     store.insert_repo(&r).await.unwrap();
     let mut i = intent(r.id, "one", false);
     i.base_branch = Some("feedback/x".into());
-    i.origin = Some(origin(None));
+    i.origin = Some(origin(None).into());
     store.insert_intent(&i, &first_version(&i)).await.unwrap();
     assert_eq!(store.get_intent(i.id).await.unwrap().unwrap(), i);
 
     i.base_branch = Some("idea/y".into());
-    i.origin = Some(origin(Some(
-        "https://github.com/smithagents-test-invalid/widgets/pull/1",
-    )));
+    i.origin = Some(
+        origin(Some(
+            "https://github.com/smithagents-test-invalid/widgets/pull/1",
+        ))
+        .into(),
+    );
     store.save_intent(&i).await.unwrap();
     let listed = store.list_intents(IntentFilter::default()).await.unwrap();
     assert_eq!(listed, vec![i.clone()]);

@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use smithagents_core::agent::{Agent, AgentState, ChatMessage, Repo, Role, SourceControl};
 use smithagents_core::feedback::{FeedbackRequest, SubmissionId};
 use smithagents_core::ids::{AgentId, IntentId, MessageId, RepoId};
-use smithagents_core::intent::{Intent, IntentFilter, IntentVersion};
+use smithagents_core::intent::{Intent, IntentFilter, IntentOrigin, IntentVersion};
 use smithagents_core::limits::{PeriodUsage, PlanWindow, TurnUsage};
 use smithagents_core::plugin::{ItemsPage, ResourceItem};
 use smithagents_plugin_protocol::{
@@ -170,8 +170,9 @@ fn opt_ts(r: &SqliteRow, col: &str) -> Result<Option<DateTime<Utc>>, StoreError>
 }
 
 fn intent_from_row(r: &SqliteRow) -> Result<Intent, StoreError> {
+    let id = parse_id(r.try_get("id")?)?;
     Ok(Intent {
-        id: parse_id(r.try_get("id")?)?,
+        id,
         repo_id: parse_id(r.try_get("repo_id")?)?,
         slug: r.try_get("slug")?,
         state: enum_from_str(r.try_get("state")?)?,
@@ -190,13 +191,23 @@ fn intent_from_row(r: &SqliteRow) -> Result<Intent, StoreError> {
         resolved_at: opt_ts(r, "resolved_at")?,
         last_start_error: r.try_get("last_start_error")?,
         base_branch: r.try_get("base_branch")?,
-        origin: r
-            .try_get::<Option<String>, _>("origin_json")?
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()
-            .map_err(corrupt)?,
+        origin: origin_from_column(id, r.try_get("origin_json")?),
     })
+}
+
+/// `intents.origin_json`: the JSON of `IntentOrigin`, `NULL` for none. A
+/// value that is not one (edited by hand, or cut short) reads as no origin,
+/// so that one unreadable column neither hides the intent nor stops the
+/// daemon's start; the warning names the intent and never the value, which
+/// stays in the row until the intent is next saved.
+fn origin_from_column(id: IntentId, stored: Option<String>) -> Option<IntentOrigin> {
+    match serde_json::from_str(&stored?) {
+        Ok(origin) => Some(origin),
+        Err(e) => {
+            tracing::warn!(intent_id = %id, category = ?e.classify(), "the stored origin of an intent cannot be read, so it reads as none");
+            None
+        }
+    }
 }
 
 fn version_from_row(r: &SqliteRow) -> Result<IntentVersion, StoreError> {

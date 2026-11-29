@@ -137,7 +137,7 @@ preconditions, stories and depends_on are a valid answer.";
 
 /// Whether the intent prepares an idea package instead of implementing.
 fn is_idea(intent: &Intent) -> bool {
-    intent.origin.as_ref().is_some_and(|o| o.idea.is_some())
+    intent.feedback_origin().is_some_and(|o| o.idea.is_some())
 }
 
 /// Pass 2's last paragraph for an idea intent: [`IDEA_PASS2_NOTE`], its

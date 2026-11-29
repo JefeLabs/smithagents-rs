@@ -697,7 +697,7 @@ pub fn start_error_text(message: &str) -> String {
 /// and it is Resolved, or Sent with its agent (`agent`: its state, when the
 /// model has it) Done.
 pub fn idea_actions_shown(intent: &Intent, agent: Option<AgentState>) -> bool {
-    let idea = intent.origin.as_ref().is_some_and(|o| o.idea.is_some());
+    let idea = intent.feedback_origin().is_some_and(|o| o.idea.is_some());
     idea && match intent.state {
         IntentState::Resolved => true,
         IntentState::Sent => agent == Some(AgentState::Done),

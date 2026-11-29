@@ -166,7 +166,7 @@ struct Inner {
     /// Serializes adding repositories and switching their source control,
     /// so two cannot both pass the overlap check. Feedback holds it too
     /// ([`AgentService::hold_repos`]) around its check of a repository's
-    /// source control and the insert of an intent with an origin there, or
+    /// source control and the insert of an intent with a feedback origin there, or
     /// the store of the META choice.
     repos_lock: tokio::sync::Mutex<()>,
     reserved: Mutex<Reserved>,
@@ -473,7 +473,7 @@ impl AgentService {
                 .await?;
             let feedback_open = intents
                 .iter()
-                .any(|intent| intent.origin.is_some() && intent.state != IntentState::Resolved);
+                .any(|i| i.feedback_origin().is_some() && i.state != IntentState::Resolved);
             if feedback_open {
                 return Err(ServiceError::FeedbackIntentsOpen);
             }
@@ -492,7 +492,7 @@ impl AgentService {
     /// so while the guard lives: what a caller finds of a repository's
     /// source control under it stays true until the guard is dropped. The
     /// feedback service holds it while it checks a repository and makes an
-    /// intent with an origin there, or stores the META choice.
+    /// intent with a feedback origin there, or stores the META choice.
     pub(crate) async fn hold_repos(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.inner.repos_lock.lock().await
     }
@@ -1757,11 +1757,14 @@ mod tests {
             resolved_at: None,
             last_start_error: None,
             base_branch: feedback.then(|| format!("feedback/{slug}")),
-            origin: feedback.then(|| FeedbackOrigin {
-                folder: format!("docs/issues/{slug}"),
-                branch: format!("feedback/{slug}"),
-                commit: "0".repeat(40),
-                idea: None,
+            origin: feedback.then(|| {
+                FeedbackOrigin {
+                    folder: format!("docs/issues/{slug}"),
+                    branch: format!("feedback/{slug}"),
+                    commit: "0".repeat(40),
+                    idea: None,
+                }
+                .into()
             }),
         }
     }
@@ -1802,6 +1805,33 @@ mod tests {
         fx.store.save_intent(&fed).await.unwrap();
         let off = fx.svc.set_source_control(fx.repo.id, false).await.unwrap();
         assert_eq!(off.source_control, None);
+    }
+
+    #[tokio::test]
+    async fn an_intent_from_a_record_does_not_hold_source_control_on() {
+        use smithagents_core::intent::IntentOrigin;
+        use smithagents_core::plugin::RecordRef;
+
+        let fx = fixture(vec![]).await;
+        // Nothing of a record is on a branch of the repository.
+        let mut from_record = intent_in(fx.repo.id, "record", IntentState::Complete, false);
+        from_record.origin = Some(IntentOrigin::Record(RecordRef {
+            plugin_id: "github".into(),
+            resource: "issue".into(),
+            id: "github.com/octo/alpha#7".into(),
+        }));
+        insert_intent(&fx.store, &from_record).await;
+
+        let off = fx.svc.set_source_control(fx.repo.id, false).await.unwrap();
+
+        assert_eq!(off.source_control, None);
+        assert!(fx
+            .store
+            .get_repo(fx.repo.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_plain());
     }
 
     #[test]

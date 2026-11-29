@@ -15,12 +15,13 @@ use smithagents_core::feedback::FeedbackOrigin;
 use smithagents_core::ids::{AgentId, IntentId, ItemId, QuestionId, RepoId};
 use smithagents_core::intent::{
     AgentDefaults, Answer, AnswerInput, CreateIntentRequest, Intent, IntentFilter, IntentKind,
-    IntentState, Item, ItemStatus, Patch, Phase, Question, QuestionOption, ReviewAction, SeedInput,
-    SeedSource, VersionAuthor,
+    IntentOrigin, IntentState, Item, ItemStatus, Patch, Phase, Question, QuestionOption,
+    ReviewAction, SeedInput, SeedSource, VersionAuthor,
 };
 use smithagents_core::limits::{
     Hold, Limits, MemoryReading, PlanStatus, RateLimitReading, TurnUsage, GIB,
 };
+use smithagents_core::plugin::RecordRef;
 use smithagents_server::brief::{compose, PLAIN_SYSTEM_APPEND};
 use smithagents_server::events::{EventBus, Subscription};
 use smithagents_server::harness::fake::FakeHarness;
@@ -2607,7 +2608,7 @@ impl Fx {
         &self,
         repo: &Repo,
         base_branch: Option<&str>,
-        origin: Option<FeedbackOrigin>,
+        origin: Option<IntentOrigin>,
     ) -> Intent {
         self.h.script(vec![pass1("Fix the zoom", 0), pass2(&[])]);
         let extras = CreateExtras {
@@ -2685,7 +2686,7 @@ async fn send_starts_the_agent_from_the_base_branch() {
         idea: None,
     };
     let x = f
-        .complete_intent(&repo, Some("feedback/x"), Some(origin))
+        .complete_intent(&repo, Some("feedback/x"), Some(origin.into()))
         .await;
 
     let sent = f.svc.send(x.id).await.unwrap();
@@ -3104,12 +3105,15 @@ async fn a_fixed_dependency_keeps_the_intent_in_its_repository() {
 
     // With an origin as well, the fixed dependency is the reason given.
     let mut with_origin = before.clone();
-    with_origin.origin = Some(FeedbackOrigin {
-        folder: "docs/issues/x".into(),
-        branch: "feedback/x".into(),
-        commit: "0".repeat(40),
-        idea: None,
-    });
+    with_origin.origin = Some(
+        FeedbackOrigin {
+            folder: "docs/issues/x".into(),
+            branch: "feedback/x".into(),
+            commit: "0".repeat(40),
+            idea: None,
+        }
+        .into(),
+    );
     f.store.save_intent(&with_origin).await.unwrap();
     let err = f.svc.update(i.id, move_it()).await.unwrap_err();
     assert_eq!(err.code(), "fixed_dependency");
@@ -3232,7 +3236,7 @@ async fn an_intent_on_a_plain_repository_starts_in_place() {
         commit: "0".repeat(40),
         idea: None,
     };
-    for (base_branch, origin) in [(Some("feedback/x"), None), (None, Some(origin))] {
+    for (base_branch, origin) in [(Some("feedback/x"), None), (None, Some(origin.into()))] {
         let x = f.complete_intent(&repo, base_branch, origin).await;
 
         let err = f.svc.send(x.id).await.unwrap_err();
@@ -3278,6 +3282,86 @@ async fn an_intent_on_a_plain_repository_starts_in_place() {
         compose(&x, &[], true).first_message
     );
     assert!(!repo.path.join(".git").exists());
+}
+
+/// The origin of an intent made from a GitHub issue.
+fn record_origin() -> IntentOrigin {
+    IntentOrigin::Record(RecordRef {
+        plugin_id: "github".into(),
+        resource: "issue".into(),
+        id: "github.com/octo/alpha#7".into(),
+    })
+}
+
+#[tokio::test]
+async fn an_intent_from_a_record_is_not_a_feedback_intent() {
+    let feedback: IntentOrigin = FeedbackOrigin {
+        folder: "docs/issues/x".into(),
+        branch: "feedback/x".into(),
+        commit: "0".repeat(40),
+        idea: None,
+    }
+    .into();
+
+    // A draft from a record moves to another repository; one Feedback made
+    // stays with its files.
+    let f = fx().await;
+    let repo = f.repo("r1").await;
+    let other = f.repo("r2").await;
+    let mut drafts = Vec::new();
+    for origin in [record_origin(), feedback.clone()] {
+        let extras = CreateExtras {
+            origin: Some(origin.clone()),
+            ..CreateExtras::default()
+        };
+        let i = f
+            .svc
+            .create_with(text_request(&repo), extras)
+            .await
+            .unwrap();
+        assert_eq!(i.origin, Some(origin));
+        f.finish_polish(i.id, IntentState::Draft).await;
+        drafts.push(i.id);
+    }
+    let move_it = || Patch {
+        repo_id: Some(other.id),
+        ..Patch::default()
+    };
+
+    let moved = f.svc.update(drafts[0], move_it()).await.unwrap();
+
+    assert_eq!(moved.repo_id, other.id);
+    assert_eq!(moved.origin, Some(record_origin()));
+    let err = f.svc.update(drafts[1], move_it()).await.unwrap_err();
+    assert_eq!(err.code(), "evidence_in_repo");
+    assert_eq!(f.svc.get(drafts[1]).await.unwrap().repo_id, repo.id);
+
+    // On a plain repository one Feedback made needs source control, and one
+    // from a record starts in place.
+    let f = real_fx().await;
+    let repo = f.plain_repo("folder").await;
+    let y = f.complete_intent(&repo, None, Some(feedback)).await;
+    let err = f.svc.send(y.id).await.unwrap_err();
+    assert!(matches!(err, IntentError::NeedsSourceControl), "{err:?}");
+    let x = f.complete_intent(&repo, None, Some(record_origin())).await;
+
+    let sent = f.svc.send(x.id).await.unwrap();
+
+    assert_eq!(sent.state, IntentState::Sent);
+    assert_eq!(sent.last_start_error, None);
+    assert_eq!(sent.origin, Some(record_origin()));
+    let agent = f
+        .store
+        .get_agent(sent.agent_id.unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(agent.branch, None);
+    assert_eq!(agent.worktree_path, repo.path);
+    assert_eq!(
+        f.first_message(&agent).await,
+        compose(&x, &[], true).first_message
+    );
 }
 
 #[tokio::test]

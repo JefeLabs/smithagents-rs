@@ -88,7 +88,7 @@ fn relative_folder(folder: &str) -> Option<&str> {
 /// The Evidence section of an intent made by Submit (an idea intent has its
 /// own brief), naming the folder from the origin the daemon stored.
 fn evidence(intent: &Intent) -> Option<String> {
-    let origin = intent.origin.as_ref().filter(|o| o.idea.is_none())?;
+    let origin = intent.feedback_origin().filter(|o| o.idea.is_none())?;
     let folder = relative_folder(&origin.folder)?;
     Some(format!(
         "## {EVIDENCE_TITLE}\n\nThe feedback files are in `{folder}/` on this branch. Read \
@@ -163,14 +163,14 @@ pub fn idea_instructions(folder: &str, idea: &IdeaPackage) -> String {
 
 /// The idea package an idea intent asks for (its origin's), if it is one.
 fn idea_of(intent: &Intent) -> Option<&IdeaPackage> {
-    intent.origin.as_ref()?.idea.as_ref()
+    intent.feedback_origin()?.idea.as_ref()
 }
 
 /// An idea intent's "Idea package" section, naming the folder from the
 /// origin the daemon stored; none when that folder is not a plain path.
 fn idea_section(intent: &Intent) -> Option<String> {
     let idea = idea_of(intent)?;
-    let folder = relative_folder(&intent.origin.as_ref()?.folder)?;
+    let folder = relative_folder(&intent.feedback_origin()?.folder)?;
     Some(idea_instructions(folder, idea))
 }
 

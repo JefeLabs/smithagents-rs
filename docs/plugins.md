@@ -1796,7 +1796,7 @@ the daemon does not stop for idleness while one runs.
 | `GET /v1/settings/feedback`, `PUT /v1/settings/feedback` | The meta repository, the one feedback goes to by default: `{"meta_repo_id": "<repo id>" \| null}`. |
 | `POST /v1/feedback` | A submission (below). Answers with the outcome: `submission_id`, `repo_id`, `branch`, `commit`, `folder`, `pushed`, `intent`, `issue_url`, and `failed` (`step`, `code`, `message`) when a step after the commit failed. The same id again continues that submission: nothing is committed twice, and only what has not succeeded runs. |
 | `POST /v1/feedback/{id}/retry` | Runs what has not succeeded of the recorded submission `id` (the intent, or the push and then the issue); the same answer. |
-| `POST /v1/intents/{id}/pull-request` | An idea intent's "Open pull request". Optional body `{"public_acknowledged": true \| false}` (none means `false`). Answers with the intent; `origin.idea.pr_url` holds the pull request. |
+| `POST /v1/intents/{id}/pull-request` | An idea intent's "Open pull request". Optional body `{"public_acknowledged": true \| false}` (none means `false`). Answers with the intent; `origin.feedback.idea.pr_url` holds the pull request. |
 | `POST /v1/intents/{id}/implementation` | An idea intent's "Create implementation intent". Optional body `{"public_acknowledged": true \| false}` (none means `false`), as for the pull request: the new intent's agent opens a pull request that carries the idea's files. 201 with the new intent, or with the one made before. |
 
 **The submission** is `multipart/form-data`: the part `request` first, then

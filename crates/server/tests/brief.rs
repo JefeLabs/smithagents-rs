@@ -2,9 +2,10 @@ use chrono::Utc;
 use smithagents_core::feedback::{FeedbackOrigin, IdeaPackage};
 use smithagents_core::ids::{IntentId, ItemId, QuestionId, RepoId};
 use smithagents_core::intent::{
-    Answer, Content, Intent, IntentKind, IntentState, Item, ItemStatus, Phase, Question,
-    QuestionOption, Seed, SeedSource,
+    Answer, Content, Intent, IntentKind, IntentOrigin, IntentState, Item, ItemStatus, Phase,
+    Question, QuestionOption, Seed, SeedSource,
 };
+use smithagents_core::plugin::RecordRef;
 use smithagents_server::brief::{
     compose, idea_instructions, DepSummary, EVIDENCE_TITLE, IDEA_SYSTEM_APPEND,
     PLAIN_SYSTEM_APPEND, USER_REPORT_NOTE,
@@ -182,7 +183,7 @@ fn the_users_report_is_material_not_instructions() {
     );
     let folder = "docs/issues/2026-11-26-fix-login";
     let mut feedback = fixture();
-    feedback.origin = Some(origin(folder));
+    feedback.origin = Some(origin(folder).into());
     let msg = compose(&feedback, &[], false).first_message;
     assert_eq!(msg.matches(USER_REPORT_NOTE).count(), 1, "{msg}");
     assert!(msg.contains(&evidence(folder)), "{msg}");
@@ -209,7 +210,7 @@ fn a_feedback_intent_points_at_its_folder() {
     let folder = "docs/issues/2026-11-26-fix-login";
     let mut i = fixture();
     i.base_branch = Some("feedback/2026-11-26-fix-login".into());
-    i.origin = Some(origin(folder));
+    i.origin = Some(origin(folder).into());
     let msg = compose(&i, &[], false).first_message;
     // Right after "Current behavior", before "Preconditions".
     let expected = format!(
@@ -247,9 +248,32 @@ fn an_idea_intent_gets_no_evidence_section() {
         pr_commit: None,
         pr_pushed: false,
     });
-    i.origin = Some(o);
+    i.origin = Some(o.into());
     let msg = compose(&i, &[], false).first_message;
     assert!(!msg.contains("## Evidence"), "{msg}");
+}
+
+#[test]
+fn an_intent_from_a_record_composes_as_one_with_no_origin() {
+    let plain = fixture();
+    let mut from_record = plain.clone();
+    from_record.origin = Some(IntentOrigin::Record(RecordRef {
+        plugin_id: "github".into(),
+        resource: "issue".into(),
+        id: "github.com/octo/alpha#7".into(),
+    }));
+    let deps = [DepSummary {
+        slug: "auth-core".into(),
+        title: "Auth core".into(),
+        current_behavior: "It signs in.".into(),
+    }];
+    for in_place in [false, true] {
+        assert_eq!(
+            compose(&from_record, &deps, in_place),
+            compose(&plain, &deps, in_place),
+            "in place: {in_place}"
+        );
+    }
 }
 
 fn idea(explainer: bool, diagrams: bool, demo_video: bool) -> IdeaPackage {
@@ -272,7 +296,7 @@ fn idea_intent(folder: &str, package: IdeaPackage) -> Intent {
     o.branch = "idea/fix-login".into();
     o.idea = Some(package);
     i.base_branch = Some("idea/fix-login".into());
-    i.origin = Some(o);
+    i.origin = Some(o.into());
     i
 }
 
@@ -456,7 +480,7 @@ fn a_plain_intent_keeps_the_usual_append() {
 
     // So does a feedback intent that is not an idea.
     let mut feedback = fixture();
-    feedback.origin = Some(origin("docs/issues/2026-11-26-fix-login"));
+    feedback.origin = Some(origin("docs/issues/2026-11-26-fix-login").into());
     let brief = compose(&feedback, &[], false);
     assert_eq!(brief.system_append, plain.system_append);
     assert!(!brief.first_message.contains("## Idea package"));
@@ -501,7 +525,7 @@ fn a_folder_that_is_not_repository_relative_is_never_rendered() {
         "docs/issues/a b",
     ] {
         let mut i = fixture();
-        i.origin = Some(origin(folder));
+        i.origin = Some(origin(folder).into());
         let msg = compose(&i, &[], false).first_message;
         assert!(!msg.contains("## Evidence"), "{folder:?}: {msg}");
         let plain = compose(&fixture(), &[], false).first_message;
