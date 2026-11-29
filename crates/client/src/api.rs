@@ -697,6 +697,7 @@ impl Client {
     ) -> Result<SecretsOverview, ClientError> {
         let body = CheckRequest {
             plugin_id: plugin_id.map(str::to_owned),
+            agent_env: false,
         };
         self.fetch(self.http.post(self.url("/v1/secrets/check")).json(&body))
             .await

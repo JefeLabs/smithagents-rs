@@ -802,7 +802,15 @@ async fn check_secrets(
     {
         return Err(refused());
     }
-    let CheckRequest { plugin_id } = serde_json::from_value(value).map_err(|_| refused())?;
+    let CheckRequest {
+        plugin_id,
+        agent_env,
+    } = serde_json::from_value(value).map_err(|_| refused())?;
+    // The service does not check the agent's environment yet: a body that
+    // asks for it is neither of the two forms.
+    if agent_env {
+        return Err(refused());
+    }
     let scope = plugin_id.map_or(CheckScope::All, CheckScope::Plugin);
     let secrets = s.secrets;
     detached(async move { secrets.check(scope).await })

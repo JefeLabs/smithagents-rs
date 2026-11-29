@@ -699,9 +699,10 @@ async fn no_value_reaches_the_daemon_s_log_an_answer_or_an_event() {
         d.keep(&err);
         assert_api(&err, 409, "secrets_file_unusable", shape);
     }
-    // A token pasted as a key, then as a table: the sentence names it, as
-    // the owner wrote it; the log gives the reason's class only (see
-    // `holds_no_value`).
+    // A token pasted as a key, then as a table, then as a key of
+    // `[agent_env]` (a variable's name each, after a reserved prefix or with
+    // a `-`): the sentence names it, as the owner wrote it; the log gives the
+    // reason's class only (see `holds_no_value`).
     for (text, reason) in [
         (
             format!("[fixture-wasm]\n{PASTED_NAME} = \"x\"\n"),
@@ -713,6 +714,20 @@ async fn no_value_reaches_the_daemon_s_log_an_answer_or_an_event() {
         (
             format!("[{PASTED_NAME}]\ntoken = \"x\"\n"),
             format!("[{PASTED_NAME}] is not a plugin id"),
+        ),
+        (
+            format!("[agent_env]\nLD_{PASTED_NAME} = {{ env = \"X\" }}\n"),
+            format!(
+                "agent_env.LD_{PASTED_NAME}: the name is reserved (SMITHAGENTS_*, LD_*, DYLD_*, \
+                 PATH and HOME)"
+            ),
+        ),
+        (
+            format!("[agent_env]\n{PASTED_PROVIDER} = {{ env = \"X\" }}\n"),
+            format!(
+                "agent_env.{PASTED_PROVIDER}: a variable's name is a letter or _, then up to \
+                 127 letters, digits or _"
+            ),
         ),
     ] {
         d.write_file(&text);
@@ -788,6 +803,8 @@ async fn no_value_reaches_the_daemon_s_log_an_answer_or_an_event() {
         "a secret did not resolve: its command failed (exit status 3)",
         "a secret did not resolve: secrets.toml cannot be used: an entry has the wrong shape",
         "a secret did not resolve: secrets.toml cannot be used: a table is not a plugin id",
+        "a secret did not resolve: secrets.toml cannot be used: an agent variable's name is reserved",
+        "a secret did not resolve: secrets.toml cannot be used: an agent variable's name is not valid",
         "a secret did not resolve: secrets.toml cannot be used: it is not valid TOML (line 2)",
     ]);
 }

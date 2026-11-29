@@ -701,6 +701,7 @@ async fn the_overview_lists_the_first_plugin_of_an_id_and_only_those_with_secret
         ]
     );
     assert_eq!(o.plugins[1].name, "Plugin plain-plug");
+    assert!(o.agent_env.is_empty());
     assert_eq!(
         o.unused,
         [
@@ -726,6 +727,60 @@ async fn the_overview_lists_the_first_plugin_of_an_id_and_only_those_with_secret
         .check(CheckScope::Plugin("no-secrets".into()))
         .await
         .is_ok());
+}
+
+// `[agent_env]` is no plugin's table: none of its entries is unused, even
+// one whose name a plugin id could be mistaken for. A table named
+// `agent-env` is a plugin's (a plugin id), and no plugin of that id is
+// loaded. The variables are not listed yet.
+#[tokio::test]
+async fn an_agent_environment_entry_is_never_unused() {
+    let fx = Fixture::new(&[]);
+    fx.gh("echo gh-5ecret");
+    let (agent, runs) = (fx.scratch.join("agent.sh"), fx.scratch.join("agent.log"));
+    script(
+        &agent,
+        &format!("echo run >> '{}'\necho agent-5ecret", runs.display()),
+    );
+    fx.write(
+        &format!(
+            "[agent_env]\nGH_TOKEN = {{ env = \"A1_SVC_AGENT_ENV_V1\" }}\n\
+             token = {{ command = [\"sh\", \"{}\"] }}\n\
+             [gihub]\ntoken = {{ env = \"X\" }}\n\
+             [agent-env]\nGH_TOKEN = {{ env = \"X\" }}\n",
+            agent.display()
+        ),
+        0o600,
+    );
+    let o = fx.svc.overview().await;
+    assert_eq!(
+        o.file,
+        FileStatus {
+            state: FileState::Ok,
+            message: None
+        }
+    );
+    let unused = |table: &str, key: &str| UnusedEntry {
+        table: table.into(),
+        key: key.into(),
+    };
+    assert_eq!(
+        o.unused,
+        [unused("agent-env", "GH_TOKEN"), unused("gihub", "token")]
+    );
+    assert!(o.agent_env.is_empty(), "{:?}", o.agent_env);
+    // A check of everything resolves the plugins' secrets and no variable
+    // of `[agent_env]`.
+    let o = fx.svc.check(CheckScope::All).await.unwrap();
+    assert_eq!(secret(&o, "fixture-gh", "token").state, SecretState::Ok);
+    assert_eq!(fx.gh_runs(), ["auth token"]);
+    assert_eq!(lines(&runs), Vec::<String>::new(), "no agent variable ran");
+    assert!(o.agent_env.is_empty(), "{:?}", o.agent_env);
+    assert_eq!(
+        o.unused,
+        [unused("agent-env", "GH_TOKEN"), unused("gihub", "token")]
+    );
+    assert!(!format!("{o:?}").contains("5ecret"));
 }
 
 // The wire spellings of the overview: one plugin, one secret in each state
@@ -770,7 +825,7 @@ async fn the_overview_s_json_is_pinned_for_each_state() {
             r#"{"key":"f-unavailable","label":"Unavailable","help":null,"origin":{"kind":"none"},"state":"unchecked","message":null,"checked_at":null},"#,
             r#"{"key":"g-failed","label":"Failed","help":null,"origin":{"kind":"none"},"state":"unchecked","message":null,"checked_at":null},"#,
             r#"{"key":"h-daemon","label":"Daemon","help":null,"origin":{"kind":"daemon_variable","name":"SMITHAGENTS_SECRET_STATES_PLUG__H_DAEMON"},"state":"unchecked","message":null,"checked_at":null}"#,
-            r#"]}],"unused":[]}"#
+            r#"]}],"agent_env":[],"unused":[]}"#
         )
     );
 
@@ -817,7 +872,7 @@ async fn the_overview_s_json_is_pinned_for_each_state() {
             r#"{"key":"f-unavailable","label":"Unavailable","help":null,"origin":{"kind":"provider","provider":"fake-vault","reference":"team/x"},"state":"unavailable","message":"no plugin named fake-vault provides secrets","checked_at":"2026-11-28T10:15:00Z"},"#,
             r#"{"key":"g-failed","label":"Failed","help":null,"origin":{"kind":"command","program":"sh","args":2},"state":"failed","message":"its command failed (exit status 3)","checked_at":"2026-11-28T10:15:00Z"},"#,
             r#"{"key":"h-daemon","label":"Daemon","help":null,"origin":{"kind":"daemon_variable","name":"SMITHAGENTS_SECRET_STATES_PLUG__H_DAEMON"},"state":"ok","message":null,"checked_at":"2026-11-28T10:15:00Z"}"#,
-            r#"]}],"unused":[{"table":"gihub","key":"token"}]}"#
+            r#"]}],"agent_env":[],"unused":[{"table":"gihub","key":"token"}]}"#
         )
     );
 

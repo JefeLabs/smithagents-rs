@@ -526,6 +526,8 @@ async fn the_overview_and_a_check() {
         json!({"plugin_id": null}).to_string(),
         json!({"plugin_id": "fixture-gh", "token": "check-5ecret"}).to_string(),
         json!({"agent_env": "check-5ecret"}).to_string(),
+        // Read, and not yet checked: never taken for a check of everything.
+        json!({"agent_env": true}).to_string(),
         json!({"plugin_id": ["check-5ecret"]}).to_string(),
         json!("check-5ecret").to_string(),
         // serde reads a struct from a list of its fields too: not here.
@@ -1338,8 +1340,10 @@ async fn recording_server(seen: Arc<Mutex<Vec<String>>>) -> std::net::SocketAddr
 //                  LEAK-vault-stdout and LEAK-vault-stderr
 // and three tokens pasted into pasted-plug's entries: one as an `env`
 // pointer's variable, one as a provider pointer's provider, one as its
-// reference; then the first as a key and as a table, either of which makes
-// the file unusable. The overview names them to the owner's app; the log
+// reference; then the first as a key and as a table, and two of them as keys
+// of `[agent_env]`, each of which makes the file unusable (one with the wrong
+// shape, one that is no variable's name, one reserved by its prefix). The
+// overview names them to the owner's app; the log
 // never does, nor the reference team/jira-token, nor anything the vault
 // printed.
 // The commands' scripts are files of their own, so the only fake values the
@@ -1560,9 +1564,10 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
     );
     assert!(!env.contains("daemon-5ecret"));
 
-    // The pasted name written as a key, then as a table: the file cannot be
-    // used. Its sentence names what the owner wrote, on the wire; the log
-    // gives the reason's class only (below).
+    // The pasted name written as a key, then as a table, then the pasted
+    // texts as keys of `[agent_env]` (a variable's name each): the file
+    // cannot be used. Its sentence names what the owner wrote, on the wire;
+    // the log gives the reason's class only (below).
     let kept = fx.read();
     for (text, reason) in [
         (
@@ -1575,6 +1580,27 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
         (
             format!("[{PASTED_NAME}]\ntoken = \"x\"\n"),
             format!("[{PASTED_NAME}] is not a plugin id"),
+        ),
+        (
+            format!("[agent_env]\n{PASTED_NAME} = \"x\"\n"),
+            format!(
+                "agent_env.{PASTED_NAME} must be {{ env = ... }}, {{ command = [...] }} \
+                 or {{ provider = ..., reference = ... }}"
+            ),
+        ),
+        (
+            format!("[agent_env]\n{PASTED_PROVIDER} = {{ env = \"X\" }}\n"),
+            format!(
+                "agent_env.{PASTED_PROVIDER}: a variable's name is a letter or _, then up to \
+                 127 letters, digits or _"
+            ),
+        ),
+        (
+            format!("[agent_env]\nLD_{PASTED_NAME} = {{ env = \"X\" }}\n"),
+            format!(
+                "agent_env.LD_{PASTED_NAME}: the name is reserved (SMITHAGENTS_*, LD_*, DYLD_*, \
+                 PATH and HOME)"
+            ),
         ),
     ] {
         fx.write(&text, 0o600);
@@ -1651,6 +1677,14 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
         ),
         (
             "secrets.toml cannot be used: a table is not a plugin id",
+            "plugin=pasted-plug key=token state=failed",
+        ),
+        (
+            "secrets.toml cannot be used: an agent variable's name is not valid",
+            "plugin=pasted-plug key=token state=failed",
+        ),
+        (
+            "secrets.toml cannot be used: an agent variable's name is reserved",
             "plugin=pasted-plug key=token state=failed",
         ),
     ] {

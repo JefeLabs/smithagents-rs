@@ -50,7 +50,9 @@ use smithagents_plugin_host::{
 use smithagents_plugin_protocol::{Manifest, PluginId, SecretDecl};
 use tokio::sync::watch;
 
-use self::file::{shown, write_entry, Edit, Entries, FileRead, SecretsFile, Unusable, WriteError};
+use self::file::{
+    shown, write_entry, Edit, Entries, FileRead, SecretsFile, Unusable, WriteError, AGENT_ENV,
+};
 /// The `PUT` route's `invalid_pointer` sentence for a command pointer, which
 /// the app never sets.
 pub(crate) use self::pointer::COMMAND_BY_HAND;
@@ -747,13 +749,16 @@ impl Inner {
             file,
             providers,
             plugins,
+            // Nothing resolves `[agent_env]` yet, so no variable is listed.
+            agent_env: Vec::new(),
             unused,
         }
     }
 
     /// The file's entries whose table is no loaded plugin or whose key that
     /// plugin does not declare, by name as a sentence shows it. None while
-    /// the file cannot be used.
+    /// the file cannot be used. `[agent_env]` is no plugin's table: its
+    /// entries are the agent's environment, never unused.
     fn unused(&self, read: &FileRead) -> Vec<UnusedEntry> {
         let FileRead::Read(entries) = read else {
             return Vec::new();
@@ -761,10 +766,11 @@ impl Inner {
         let mut unused: Vec<UnusedEntry> = entries
             .keys()
             .filter(|(table, key)| {
-                !self
-                    .plugins
-                    .get(table)
-                    .is_some_and(|plugin| plugin.declares(key))
+                table != AGENT_ENV
+                    && !self
+                        .plugins
+                        .get(table)
+                        .is_some_and(|plugin| plugin.declares(key))
             })
             .map(|(table, key)| UnusedEntry {
                 table: shown(table),

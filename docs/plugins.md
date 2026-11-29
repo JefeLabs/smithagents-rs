@@ -685,6 +685,9 @@ asked for through the routes below.
   - `TABLE.KEY: a variable's name is a letter or _, then up to 127 letters, digits or _`
   - `TABLE.KEY: a reference is 1 to 1024 characters, holds no control character and does not begin with -`
   - `TABLE.KEY: a provider is named by its plugin id`
+  - `agent_env.NAME: a variable's name is a letter or _, then up to 127 letters, digits or _`
+  - `agent_env.NAME: the name is reserved (SMITHAGENTS_*, LD_*, DYLD_*, PATH and HOME)`
+  - `agent_env has more than 64 variables`
 
   A sentence names a table, a key or a line, never what a line holds, which
   may be a value pasted where a pointer belongs. A table's or a key's name is
@@ -706,6 +709,9 @@ asked for through the routes below.
   | `TABLE.KEY: a variable's name is ...` | `an entry's variable name is not valid` |
   | `TABLE.KEY: a reference is ...` | `an entry's reference is not valid` |
   | `TABLE.KEY: a provider is named by its plugin id` | `an entry's provider is not a plugin id` |
+  | `agent_env.NAME: a variable's name is ...` | `an agent variable's name is not valid` |
+  | `agent_env.NAME: the name is reserved ...` | `an agent variable's name is reserved` |
+  | `agent_env has more than 64 variables` | the same (it names nothing of the file) |
 - **A command pointer is written by hand**, on the daemon's machine, so which
   programs the daemon runs is decided there. The routes, and so the app, set
   only a variable's name, `{ env = "NAME" }`, and a provider's reference,
@@ -1117,6 +1123,7 @@ The overview:
        "checked_at": "2026-11-28T10:15:00Z"}
     ]}
   ],
+  "agent_env": [],
   "unused": [{"table": "gihub", "key": "token"}]
 }
 ```
@@ -1142,9 +1149,11 @@ The overview:
   `checked_at` is when the state was found (for a command's answer taken
   from memory, when it was asked for again, not when the command ran),
   `null` while `unchecked`.
+- `agent_env` lists the variables of `[agent_env]`, sorted by name; it is
+  empty until the agent's own environment comes (see **Not here yet**).
 - `unused` lists the file's entries that no loaded plugin declares, most often
   a misspelt plugin id, named as a sentence names them; it is empty while the
-  file cannot be used.
+  file cannot be used, and never holds an entry of `[agent_env]`.
 
 | Status | Code | Message |
 | --- | --- | --- |
@@ -1179,8 +1188,10 @@ unusable now). After upgrading, read `GET /v1/secrets` and look at
 **Not here yet**, in the order they come:
 
 1. The agent's own environment: the variables every agent's process is given
-   (`[agent_env]`). Until then a file with `[agent_env]` cannot be used:
-   `[agent_env] is not a plugin id`.
+   (`[agent_env]`). The daemon reads the table already (each key a
+   variable's name, none of `SMITHAGENTS_*`, `LD_*`, `DYLD_*`, `PATH` and
+   `HOME`, at most 64; a key that breaks this makes the file unusable), and
+   gives an agent none of it yet.
 2. The app's Secrets section, setting a provider pointer among the rest.
    Until then the file and the routes above (or `curl`) are the way.
 
