@@ -12,7 +12,7 @@
 
 ## Scope
 
-In this plan: the daemon fix; the rail from data; the bottom pane; the right pane for `right` tools; the table (cells by type, header sorting, filter chips, paging on scroll, rows that expand to children); the row detail; icons (any catalog name, files from the daemon, the generic fallback); the plugin guide's app side.
+In this plan: the daemon fix; the rail from data; the bottom pane; the right pane for `right` tools; the table (cells by type, header sorting, filter chips, paging on scroll, rows that expand to children); the row detail; icons (any catalog name, the generic fallback; an icon file is not drawn, decision 14); the plugin guide's app side.
 
 Not in this plan: the host actions and the record origin of an intent (the second plan); actions, runs, the approval sheet, the "Changes" tool and the form renderer (design plan 3); the selection bar and multi-select (they come with the first thing that acts on a selection, design plan 3); the "Alerts" tool and "Save this filter as a monitor" (plan 5); prompt-based operation buttons (plan 7); plugin settings and sign-in screens (a non-goal of the design).
 

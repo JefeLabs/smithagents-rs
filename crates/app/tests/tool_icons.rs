@@ -5,7 +5,8 @@
 //! generic icon. The cache's own test is pure; the shell's is headless
 //! (`#[gpui_kit::test]`): no real window, no daemon. Last, a scan of the
 //! app's sources keeps any later change from handing bytes to the SVG
-//! parser.
+//! parser, and one of the files this plan added keeps them to one opener of
+//! a link, with no image and no program.
 //!
 //! Kit names are imported one by one: with `test-support` on, a glob import
 //! would bring in GPUI's `test` attribute and shadow the built-in `#[test]`.
@@ -194,12 +195,42 @@ const REFUSED: [&str; 12] = [
 /// A comment is allowed (a line whose code starts with `//`, a doc line
 /// among them); nothing else is.
 fn is_refused(line: &str) -> bool {
+    names_one_of(line, &REFUSED)
+}
+
+/// Whether `line` is code (not a comment) that holds one of `names` once its
+/// whitespace is taken out.
+fn names_one_of(line: &str, names: &[&str]) -> bool {
     if line.trim_start().starts_with("//") {
         return false;
     }
     let code: String = line.split_whitespace().collect();
-    REFUSED.iter().any(|refused| code.contains(refused))
+    names.iter().any(|name| code.contains(name))
 }
+
+/// The files this plan added to the app, which show what plugins supply:
+/// their tools, records and details.
+const PLAN_FILES: [&str; 12] = [
+    "detail_vm.rs",
+    "filters_vm.rs",
+    "link/tools.rs",
+    "plugins_model.rs",
+    "table_vm.rs",
+    "tool_icons.rs",
+    "tools_vm.rs",
+    "views/bottom_pane.rs",
+    "views/filter_bar.rs",
+    "views/record_pane.rs",
+    "views/tool_table.rs",
+    "views/tool_view.rs",
+];
+
+/// What draws an image or starts a program: an image element or source, an
+/// image built in code, a command run.
+const NEVER_IN_PLAN_FILES: [&str; 4] = ["img(", "ImageSource", "Image::", "Command::new"];
+
+/// The one call that opens something outside the app.
+const OPENS: &str = "open_url(";
 
 /// Every `.rs` file under `dir`, into `found`.
 fn rust_sources(dir: &Path, found: &mut Vec<PathBuf>) {
@@ -238,6 +269,61 @@ fn no_app_source_hands_bytes_to_the_svg_parser() {
          not reach GPUI's SVG parser (the plan's decision 14):\n{}",
         found.join("\n")
     );
+}
+
+#[test]
+fn what_plugins_supply_opens_one_link_and_draws_no_image() {
+    // A tripwire for the plan that adds host actions: what a plugin supplies
+    // reaches the system only through the record pane's one opener, behind
+    // `detail_link`, and nothing in these files draws an image or runs a
+    // program. A change here is meant to be made on purpose.
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut opens = Vec::new();
+    let mut found = Vec::new();
+    for file in PLAN_FILES {
+        let path = src.join(file);
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{} is not there: {e}", path.display()));
+        for (n, line) in text.lines().enumerate() {
+            let at = format!("{file}:{}: {}", n + 1, line.trim());
+            if names_one_of(line, &[OPENS]) {
+                opens.push(at.clone());
+            }
+            if names_one_of(line, &NEVER_IN_PLAN_FILES) {
+                found.push(at);
+            }
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "no image and no program in what shows a plugin's data:\n{}",
+        found.join("\n")
+    );
+    assert_eq!(opens.len(), 1, "one opener: {opens:?}");
+    assert!(
+        opens[0].starts_with("views/record_pane.rs:")
+            && opens[0].ends_with("cx.open_url(address);"),
+        "the record pane's open_link is the one opener: {opens:?}"
+    );
+    let record_pane = std::fs::read_to_string(src.join("views/record_pane.rs")).unwrap();
+    let opener = record_pane
+        .find("fn open_link(")
+        .expect("the record pane has its open_link");
+    let call = record_pane.find("cx.open_url(address);").unwrap();
+    assert!(
+        call > opener && !record_pane[opener..call].contains("\nfn "),
+        "the opener is inside open_link"
+    );
+    // The scan sees each form, and skips comments.
+    for line in [
+        "img(path)",
+        "let source = ImageSource::from(bytes);",
+        "Image :: from_bytes(format, bytes)",
+        "std::process::Command::new(\"open\")",
+    ] {
+        assert!(names_one_of(line, &NEVER_IN_PLAN_FILES), "{line}");
+    }
+    assert!(!names_one_of("// cx.open_url(url)", &[OPENS]));
 }
 
 #[test]
