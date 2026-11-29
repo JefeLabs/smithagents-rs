@@ -76,6 +76,11 @@ impl Paths {
         self.home.join("tmp").join("feedback")
     }
 
+    /// Where the daemon finds secrets: pointers, never values.
+    pub fn secrets_path(&self) -> PathBuf {
+        self.home.join("secrets.toml")
+    }
+
     /// Creates the home with owner-only permissions (0700), tightening an
     /// existing one: it holds the chat transcripts and the token's lockfile.
     pub fn ensure_home(&self) -> io::Result<()> {
@@ -112,6 +117,45 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
     Ok(())
+}
+
+/// Replaces the file at `path` with `bytes` atomically: they go to a new
+/// owner-only (0600) file beside it, `<name>.tmp`, which is synced and renamed
+/// over `path`, so a reader sees the old file or the new one, never a partial
+/// write. A write that fails leaves `path` as it was and removes the
+/// temporary file. `path` itself is replaced: a link there is not followed.
+pub(crate) fn write_private_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut name = path
+        .file_name()
+        .ok_or_else(|| io::Error::other("the path names no file"))?
+        .to_owned();
+    name.push(".tmp");
+    let tmp = path.with_file_name(name);
+    // A temporary file left by a crash may have any mode; always start from a new one.
+    match std::fs::remove_file(&tmp) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let file = opts.open(&tmp)?;
+    let written = fill(file, bytes).and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
+
+/// Writes `bytes` to a new file, owner-only whatever the umask, and syncs it.
+fn fill(mut file: std::fs::File, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write as _;
+    // The umask can only clear bits, but make the mode independent of it.
+    #[cfg(unix)]
+    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    file.write_all(bytes)?;
+    file.sync_all()
 }
 
 /// Creates `dir` (a real directory owned by the current user) with mode 0700,
@@ -170,6 +214,7 @@ mod tests {
             custom.feedback_tmp_dir(),
             PathBuf::from("/state/tmp/feedback")
         );
+        assert_eq!(custom.secrets_path(), PathBuf::from("/state/secrets.toml"));
     }
 
     #[test]

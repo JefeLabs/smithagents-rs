@@ -55,6 +55,9 @@ unicode-segmentation = "1.13.3"
 raw-window-handle = "=0.6.2"
 url = "=2.5.9"
 toml = "1.2.3"
+# Already in the lock through `proc-macro-crate`; the daemon edits
+# `secrets.toml` with it, keeping the owner's comments and layout.
+toml_edit = "0.25.21"
 semver = { version = "1.0.28", features = ["serde"] }
 base64 = "0.23.1"
 # The plugin sandbox. Pinned exactly: their embedding APIs change every release.
