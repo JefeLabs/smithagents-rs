@@ -48,7 +48,7 @@ use smithagents_app::app_root::{AppRoot, AppRootOptions, ShellFactory, ShowWorks
 use smithagents_app::app_state::AppStateStore;
 use smithagents_app::feedback::draft::DraftStore;
 use smithagents_app::layout_store::{saved_left_pane, LayoutStore};
-use smithagents_app::link::{DaemonPlace, LinkConfig, LinkFailure};
+use smithagents_app::link::{DaemonPlace, LinkConfig, LinkErrorKind, LinkFailure};
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::shell::{Quit, Shell, ShellOptions, ToggleAgentsPane, LEFT_PANE_ID};
 use smithagents_app::shell_state::ShellState;
@@ -64,6 +64,7 @@ use smithagents_app::views::intents::{CREATE_INPUT_ID, INTENTS_NEW_ID};
 use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::status_bar::{STATUS_BAR_ID, STATUS_LIMITS_ID, STATUS_MESSAGE_ID};
 use smithagents_app::views::title_bar::{TITLE_BAR_ID, TITLE_TEXT_ID};
+use smithagents_app::views::workspaces::CARD_RUNTIME_ID;
 use smithagents_app::views::workspaces::{
     workspace_choice_id, workspace_menu_id, workspace_open_id, workspace_row_id, BACK_ID,
     CANCEL_FORM_ID, CARD_DOT_ID, CARD_ID, CREATE_ID, FORM_ERROR_ID, FORM_ID, FORM_TITLE_ID,
@@ -91,8 +92,9 @@ use smithagents_app::workspaces::{
 };
 use smithagents_app::{shell_options, AppConfig};
 use smithagents_center_host::{CenterTabHost, HostCall, PixelRect, RecordingHost, TabId};
-use smithagents_client::remote::{Destination, Remote};
+use smithagents_client::remote::{Destination, ForwardReason, PathInUse, Remote};
 use smithagents_core::agent::{Agent, Repo, SourceControl};
+use smithagents_core::daemon::HostInfo;
 use smithagents_core::feedback::FeedbackSettings;
 use smithagents_core::ids::RepoId;
 use smithagents_core::intent::{IntentState, Phase};
@@ -4979,4 +4981,295 @@ fn enter_in_the_field_refused_shows_its_refusal(cx: &mut TestAppContext) {
         focused_and_shown(cx, window, ADDRESS_INPUT_ID),
         (true, true)
     );
+}
+
+// ---- The card's runtime line --------------------------------------------------
+
+/// Every text the window draws, on a fresh frame.
+fn drawn_texts(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Vec<String> {
+    let mut texts = Vec::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        texts = test_support::texts(window)
+            .iter()
+            .map(|text| text.text().to_owned())
+            .collect();
+    })
+    .unwrap();
+    texts
+}
+
+/// The card's tooltip once the pointer has rested on the card: the drawn
+/// texts whose first line is the Workspace's `name` and that have more
+/// lines (the card's own are one line each). The pointer then leaves the
+/// card, and the tooltip goes.
+fn card_tooltip(cx: &mut TestAppContext, window: WindowHandle<Root>, name: &str) -> Vec<String> {
+    let first_line = format!("{name}\n");
+    let several_lines = |cx: &mut TestAppContext| -> Vec<String> {
+        drawn_texts(cx, window)
+            .into_iter()
+            .filter(|text| text.starts_with(&first_line))
+            .collect()
+    };
+    assert_eq!(several_lines(cx), Vec::<String>::new(), "no tooltip before");
+    cx.update_window(window.into(), |_, window, cx| window.hover(CARD_ID, cx))
+        .unwrap();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    let shown = several_lines(cx);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.hover(EXPANDED_TITLE_ID, cx)
+    })
+    .unwrap();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(several_lines(cx), Vec::<String>::new(), "the tooltip went");
+    shown
+}
+
+#[gpui_kit::test]
+fn the_card_of_a_remote_workspace_follows_its_path(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list_with_far(&home, far_runtime(), json!(FAR));
+    // The link's last failure, as the shell reads it.
+    let stopped = Rc::new(Cell::new(false));
+    let (mut offline, _) = offline_shells(&home, |_| vec![]);
+    let failing = stopped.clone();
+    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| {
+        let failing = failing.clone();
+        ShellOptions {
+            link_failure: Some(Rc::new(move || {
+                failing.get().then(|| LinkFailure::Stopped {
+                    message: "SmithAgents is not installed on build box.".into(),
+                    kind: LinkErrorKind::NotInstalled,
+                })
+            })),
+            ..offline(workspace, folder)
+        }
+    });
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+    );
+    frame(cx, window);
+    assert_eq!(open_id(cx, &root), far());
+    assert!(shell_state(cx, &root).read_with(cx, |state, _| state.workspace_is_remote()));
+    let dispatch = |cx: &mut TestAppContext, action: Action| {
+        shell_state(cx, &root).update(cx, |state, cx| state.dispatch(action, cx));
+        frame(cx, window);
+    };
+    let runtime = |cx: &mut TestAppContext| label(cx, window, CARD_RUNTIME_ID);
+
+    // Connected (the offline shell) before the link said its path: the
+    // destination alone.
+    assert_eq!(
+        card_label(cx, window),
+        "Workspace build box, dev@build.example, connected"
+    );
+    assert_eq!(runtime(cx), "Runtime: dev@build.example");
+
+    // A connect's last actions, in the link's order.
+    dispatch(
+        cx,
+        Action::DaemonHostLoaded(Some(HostInfo {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            user_home: Some("/path/to/home".into()),
+        })),
+    );
+    dispatch(
+        cx,
+        Action::DataPathChanged(Some(PathInUse::PortForward(ForwardReason::Always))),
+    );
+    dispatch(cx, Action::ConnectionChanged(Connection::Connected));
+    assert_eq!(
+        card_label(cx, window),
+        "Workspace build box, dev@build.example · SSH port-forward, connected"
+    );
+    assert_eq!(runtime(cx), "Runtime: dev@build.example · SSH port-forward");
+    // Its own element, under the name, in the card.
+    assert_eq!(
+        texts_in(cx, window, CARD_ID),
+        ["build box", "dev@build.example · SSH port-forward"]
+    );
+    assert_eq!(
+        texts_in(cx, window, CARD_RUNTIME_ID),
+        ["dev@build.example · SSH port-forward"]
+    );
+    let (card, line) = (
+        bounds(cx, window, CARD_ID),
+        bounds(cx, window, CARD_RUNTIME_ID),
+    );
+    assert!(card.contains(&line.center()), "{line:?} in {card:?}");
+    assert_eq!(
+        card_tooltip(cx, window, "build box"),
+        [
+            "build box\ndev@build.example · SSH port-forward\nThis Workspace always uses an SSH \
+          port-forward."
+        ]
+    );
+
+    // HTTPS comes back: the line follows at once, and says no reason.
+    dispatch(
+        cx,
+        Action::DataPathChanged(Some(PathInUse::Https {
+            host: "build.example".into(),
+            port: 7443,
+        })),
+    );
+    assert_eq!(runtime(cx), "Runtime: dev@build.example · HTTPS");
+    assert_eq!(
+        card_label(cx, window),
+        "Workspace build box, dev@build.example · HTTPS, connected"
+    );
+    assert_eq!(
+        card_tooltip(cx, window, "build box"),
+        ["build box\ndev@build.example · HTTPS"]
+    );
+
+    // The link drops: the path it had may be gone, so only the destination.
+    dispatch(cx, Action::ConnectionChanged(Connection::Reconnecting));
+    assert_eq!(runtime(cx), "Runtime: dev@build.example");
+    assert_eq!(
+        card_label(cx, window),
+        "Workspace build box, dev@build.example, connecting"
+    );
+    assert_eq!(
+        card_tooltip(cx, window, "build box"),
+        ["build box\ndev@build.example"]
+    );
+    // It connects again over the port-forward: said from the connect on.
+    dispatch(
+        cx,
+        Action::DataPathChanged(Some(PathInUse::PortForward(ForwardReason::Unreachable {
+            host: "build.example".into(),
+            port: 7443,
+        }))),
+    );
+    assert_eq!(
+        runtime(cx),
+        "Runtime: dev@build.example",
+        "not connected yet"
+    );
+    dispatch(cx, Action::ConnectionChanged(Connection::Connected));
+    assert_eq!(runtime(cx), "Runtime: dev@build.example · SSH port-forward");
+    assert_eq!(
+        card_tooltip(cx, window, "build box"),
+        ["build box\ndev@build.example · SSH port-forward\nPort 7443 on build.example cannot be \
+          reached from this computer."]
+    );
+
+    // The link stops: nothing of the path is said.
+    stopped.set(true);
+    dispatch(cx, Action::ConnectionChanged(Connection::Reconnecting));
+    assert_eq!(
+        card_label(cx, window),
+        "Workspace build box, dev@build.example, not connected"
+    );
+    assert_eq!(runtime(cx), "Runtime: dev@build.example");
+    assert_eq!(
+        texts_in(cx, window, CARD_ID),
+        ["build box", "dev@build.example"]
+    );
+    assert_eq!(
+        card_tooltip(cx, window, "build box"),
+        ["build box\ndev@build.example"]
+    );
+
+    // A switch: nothing of build box's path or machine is drawn, or kept,
+    // for the Workspace opened.
+    let left = shell_state(cx, &root).downgrade();
+    open_workspace(cx, window, &root, &WorkspaceId::local());
+    assert_eq!(
+        card_label(cx, window),
+        "Workspace Local, This computer, connected"
+    );
+    assert_eq!(runtime(cx), "Runtime: This computer");
+    let drawn = drawn_texts(cx, window);
+    assert!(
+        drawn.iter().all(|text| !text.contains("build.example")
+            && !text.contains("port-forward")
+            && !text.contains("HTTPS")),
+        "{drawn:?}"
+    );
+    assert!(left.upgrade().is_none(), "build box's state is gone");
+    let local_state = shell_state(cx, &root);
+    local_state.read_with(cx, |state, _| {
+        assert!(!state.workspace_is_remote());
+        assert_eq!(state.model().data_path(), None);
+        assert_eq!(state.model().daemon_host(), None);
+        assert_eq!(state.repo_path_home(), std::env::home_dir());
+    });
+
+    // Back to build box: a new shell, whose link has said nothing yet.
+    stopped.set(false);
+    open_workspace(cx, window, &root, &far());
+    assert_eq!(runtime(cx), "Runtime: dev@build.example");
+    assert_eq!(
+        card_label(cx, window),
+        "Workspace build box, dev@build.example, connected"
+    );
+    shell_state(cx, &root).read_with(cx, |state, _| {
+        assert!(state.workspace_is_remote());
+        assert_eq!(state.model().data_path(), None);
+        assert_eq!(
+            state.repo_path_home(),
+            None,
+            "its machine's home is not known yet"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn a_long_runtime_line_is_cut_to_the_card(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // The longest destination the file reads: 255 characters.
+    let destination = format!("dev@{}.example", "b".repeat(243));
+    write_list_with_far(
+        &home,
+        json!({"kind": "ssh", "destination": destination, "port": null,
+               "home": "~/.smithagents", "data_path": "port_forward", "https_port": 7443,
+               "https_listen": "0.0.0.0", "https_address": null}),
+        json!(FAR),
+    );
+    let TwoOpened { window, root, .. } = open_listed(cx, &home);
+    assert_eq!(open_id(cx, &root), far());
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(
+            Action::DataPathChanged(Some(PathInUse::PortForward(ForwardReason::Always))),
+            cx,
+        )
+    });
+    let line = format!("{destination} · SSH port-forward");
+    assert_eq!(
+        label(cx, window, CARD_RUNTIME_ID),
+        format!("Runtime: {line}")
+    );
+    let long = bounds(cx, window, CARD_ID);
+    let left = bounds(cx, window, LEFT_PANE_ID);
+    assert!(long.right() <= left.right(), "{long:?} in {left:?}");
+    // The line is cut to the card's width, not drawn past it.
+    let mut drawn = Bounds::default();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        drawn = test_support::texts(window)
+            .iter()
+            .find(|text| text.text() == line)
+            .expect("the line is drawn")
+            .bounds();
+    })
+    .unwrap();
+    assert!(drawn.right() <= long.right(), "{drawn:?} in {long:?}");
+
+    open_workspace(cx, window, &root, &WorkspaceId::local());
+    let short = bounds(cx, window, CARD_ID);
+    assert_eq!(long.size.height, short.size.height, "two lines either way");
 }

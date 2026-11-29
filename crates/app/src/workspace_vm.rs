@@ -5,16 +5,18 @@
 //! ([`shown_name`]), and how the fields of a Workspace on another machine
 //! are checked ([`validate_destination`], [`validate_port`],
 //! [`validate_remote_home`], [`validate_listen`], [`validate_address`]). Also the Workspace card at the top of the left pane
-//! ([`card_vm`]) and its menu ([`card_choices`]), and the sentence of each
-//! failure on the way to a daemon on another machine
-//! ([`remote_failure_text`]). Pure: no GPUI.
+//! ([`card_vm`], with how a Workspace on another machine is reached and why
+//! by an SSH port-forward, [`forward_reason_text`]) and its menu
+//! ([`card_choices`]), the sentence of each failure on the way to a daemon
+//! on another machine ([`remote_failure_text`]), and the label of the
+//! repository path in Settings ([`repo_path_label`]). Pure: no GPUI.
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
 use smithagents_client::remote::{
-    parse_address, Destination, InvalidRemote, RemoteError, RemoteHome,
+    parse_address, Destination, ForwardReason, InvalidRemote, PathInUse, RemoteError, RemoteHome,
 };
 
 use crate::link::LinkFailure;
@@ -429,31 +431,61 @@ pub struct CardVm {
     /// Its name as shown ([`shown_name_or_id`]): one line, at most
     /// [`MAX_NAME_CHARS`] characters.
     pub name: String,
-    /// Where it runs ([`runtime_line`]).
+    /// The runtime's line: where it runs ([`runtime_line`]) and, for a
+    /// Workspace on another machine while connected, how it is reached:
+    /// "{destination} · HTTPS" or "{destination} · SSH port-forward".
     pub line: String,
     /// What the compact card shows: [`agent_initial`] of the name.
     pub initial: String,
     pub status: CardStatus,
-    /// "{name}\n{line}"
+    /// "{name}\n{line}", and on an SSH port-forward why
+    /// ([`forward_reason_text`]) on a third line.
     pub tooltip: String,
     /// "Workspace {name}, {line}, {connected | connecting | not connected}"
     pub a11y_label: String,
+    /// The runtime's line's own accessible name: "Runtime: {line}".
+    pub runtime_a11y_label: String,
 }
 
-/// The card of `workspace`, its connection being `connection` and the link's
-/// last failure `failure`.
+/// How the runtime's line names the path to a daemon on another machine.
+const HTTPS_PATH: &str = "HTTPS";
+const FORWARD_PATH: &str = "SSH port-forward";
+
+/// The card of `workspace`, its connection being `connection`, the link's
+/// last failure `failure` and the path the link took at its last connect
+/// `path` ([`ShellModel::data_path`](crate::model::ShellModel::data_path)).
+///
+/// The line of a Workspace on another machine says the path only while
+/// connected, "{destination} · HTTPS" or "{destination} · SSH port-forward",
+/// and on the forward the tooltip says why on a third line. While not
+/// connected it is the destination alone: the path of the last connect may
+/// be gone, and the next connect says its own before it is connected. A
+/// Workspace on this computer has no path to say.
 pub fn card_vm(
     workspace: &Workspace,
     connection: &Connection,
     failure: Option<&LinkFailure>,
+    path: Option<&PathInUse>,
 ) -> CardVm {
-    card_vm_with(workspace, card_status(connection, failure))
+    card_vm_with(workspace, card_status(connection, failure), path)
 }
 
 /// [`card_vm`] for a status already known ([`card_status_of`]).
-pub fn card_vm_with(workspace: &Workspace, status: CardStatus) -> CardVm {
+pub fn card_vm_with(workspace: &Workspace, status: CardStatus, path: Option<&PathInUse>) -> CardVm {
     let name = shown_name_or_id(&workspace.name, &workspace.id);
-    let line = runtime_line(&workspace.runtime);
+    let mut line = runtime_line(&workspace.runtime);
+    // The tooltip's third line: why the port-forward.
+    let mut why = String::new();
+    let path = path.filter(|_| status == CardStatus::Connected);
+    if let (Runtime::Ssh(_), Some(path)) = (&workspace.runtime, path) {
+        match path {
+            PathInUse::Https { .. } => line = format!("{line} · {HTTPS_PATH}"),
+            PathInUse::PortForward(reason) => {
+                line = format!("{line} · {FORWARD_PATH}");
+                why = format!("\n{}", forward_reason_text(&name, reason));
+            }
+        }
+    }
     let state = match status {
         CardStatus::Connected => "connected",
         CardStatus::Connecting => "connecting",
@@ -461,11 +493,53 @@ pub fn card_vm_with(workspace: &Workspace, status: CardStatus) -> CardVm {
     };
     CardVm {
         initial: agent_initial(&name),
-        tooltip: format!("{name}\n{line}"),
+        tooltip: format!("{name}\n{line}{why}"),
         a11y_label: format!("Workspace {name}, {line}, {state}"),
+        runtime_a11y_label: format!("Runtime: {line}"),
         name,
         line,
         status,
+    }
+}
+
+/// Why the link of the Workspace named `workspace` (as shown) reaches its
+/// daemon by an SSH port-forward, for the card's tooltip.
+///
+/// A host here is this computer's, never the other machine's: the
+/// Workspace's own address, or the host `ssh -G` reads from this
+/// computer's SSH configuration. Both were checked when they were read: an
+/// address by [`parse_address`] (1 to 255 of `A-Z a-z 0-9 . _ : % [ ] -`),
+/// and the host of a machine reached through another one cleaned as the
+/// last line `ssh` prints is (no control, direction or zero-width
+/// character, at most 256 characters).
+pub fn forward_reason_text(workspace: &str, reason: &ForwardReason) -> String {
+    match reason {
+        ForwardReason::Always => "This Workspace always uses an SSH port-forward.".to_owned(),
+        ForwardReason::NoHttps => format!(
+            "The daemon on {workspace} was started without HTTPS. It uses HTTPS after its next \
+             start."
+        ),
+        ForwardReason::Proxied { host } => format!(
+            "{host} is reached through another machine, so this Workspace uses an SSH \
+             port-forward."
+        ),
+        ForwardReason::Unreachable { host, port } => {
+            format!("Port {port} on {host} cannot be reached from this computer.")
+        }
+        ForwardReason::Impostor { host, port } => format!(
+            "Port {port} on {host} is answered by something other than this Workspace's daemon."
+        ),
+    }
+}
+
+/// The label and accessible name of the repository path in Settings:
+/// "Repository path", or "Repository path on {workspace}" for a Workspace
+/// on another machine, where the path is one on that machine.
+pub fn repo_path_label(workspace: &str, remote: bool) -> String {
+    if remote {
+        format!("Repository path on {workspace}")
+    } else {
+        "Repository path".to_owned()
     }
 }
 

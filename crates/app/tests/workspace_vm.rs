@@ -12,6 +12,7 @@ use std::path::Path;
 use serde_json::{json, Value};
 use smithagents_app::link::{LinkErrorKind, LinkFailure};
 use smithagents_app::model::Connection;
+use smithagents_app::views::settings::REPO_PATH_LABEL;
 use smithagents_app::workspace_vm::{
     back_label, card_choices, card_dot, card_status, card_vm, edit_title, folder_failed_text,
     remote_failure_text, remove_local_text, remove_ssh_text, remove_title, row_menu, runtime_line,
@@ -28,10 +29,11 @@ use smithagents_app::workspace_vm::{
     PAGE_TITLE, PORT_INVALID, REMOVE_BUTTON, REMOVE_LABEL, SAVE_LABEL, SSH_PORT_LABEL,
     THIS_COMPUTER, UNREADABLE_TEXT, WHERE_LABEL, WORKSPACES_ITEM,
 };
+use smithagents_app::workspace_vm::{forward_reason_text, repo_path_label};
 use smithagents_app::workspaces::{
     Runtime, SshRuntime, Workspace, WorkspaceId, WorkspaceList, WorkspacesStore, WORKSPACES_FILE,
 };
-use smithagents_client::remote::{Destination, RemoteError, RemoteHome};
+use smithagents_client::remote::{Destination, ForwardReason, PathInUse, RemoteError, RemoteHome};
 use smithagents_core::daemon::DaemonVersion;
 
 const STUDIO: &str = "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11";
@@ -322,7 +324,7 @@ fn failed(message: &str) -> LinkFailure {
 
 #[test]
 fn the_card_says_where_the_workspace_runs_and_how_it_is() {
-    let vm = card_vm(&Workspace::local(), &Connection::Connected, None);
+    let vm = card_vm(&Workspace::local(), &Connection::Connected, None, None);
     assert_eq!(
         (vm.name.as_str(), vm.line.as_str(), vm.initial.as_str()),
         ("Local", "This computer", "L")
@@ -361,7 +363,7 @@ fn the_card_says_each_state_of_the_connection() {
         expected: "0.1.0".into(),
     };
     let label = |connection: Connection, failure: Option<&LinkFailure>| {
-        card_vm(&Workspace::local(), &connection, failure).a11y_label
+        card_vm(&Workspace::local(), &connection, failure, None).a11y_label
     };
     assert_eq!(
         label(Connection::Connecting, None),
@@ -397,7 +399,7 @@ fn the_card_shows_a_hand_edited_name_on_one_line() {
         name: format!("  Studio\nnorth {}  ", "é".repeat(300)),
         runtime: Runtime::Local,
     };
-    let vm = card_vm(&studio, &Connection::Connected, None);
+    let vm = card_vm(&studio, &Connection::Connected, None, None);
     let shown = format!("Studio north {}", "é".repeat(47));
     assert_eq!(vm.name, shown);
     assert_eq!(vm.initial, "S");
@@ -411,7 +413,7 @@ fn the_card_shows_a_hand_edited_name_on_one_line() {
         name: "\u{7}".into(),
         ..studio
     };
-    let vm = card_vm(&blank, &Connection::Connected, None);
+    let vm = card_vm(&blank, &Connection::Connected, None, None);
     assert_eq!((vm.name.as_str(), vm.initial.as_str()), (STUDIO, "7"));
 }
 
@@ -775,7 +777,7 @@ fn an_ssh_workspace_is_listed_by_its_destination() {
         name: "build box".into(),
         runtime: Runtime::Ssh(ssh),
     };
-    let vm = card_vm(&workspace, &Connection::Connected, None);
+    let vm = card_vm(&workspace, &Connection::Connected, None, None);
     assert_eq!(vm.line, "dev@build.example");
     assert_eq!(vm.tooltip, "build box\ndev@build.example");
 }
@@ -812,4 +814,149 @@ fn an_ssh_entry_this_version_cannot_read_has_its_own_line_and_only_remove() {
         .map(|choice| choice.id)
         .collect();
     assert_eq!(choices, [WorkspaceId::local()], "neither is offered");
+}
+
+/// `build box`, a Workspace on `dev@build.example`.
+fn build_box() -> Workspace {
+    Workspace {
+        id: id(STUDIO),
+        name: "build box".into(),
+        runtime: Runtime::Ssh(build_example()),
+    }
+}
+
+#[test]
+fn the_card_says_how_a_remote_workspace_is_reached() {
+    let ssh_ws = build_box();
+    let https = PathInUse::Https {
+        host: "build.example".into(),
+        port: 7443,
+    };
+    let vm = card_vm(&ssh_ws, &Connection::Connected, None, Some(&https));
+    assert_eq!(vm.line, "dev@build.example · HTTPS");
+    assert_eq!(vm.tooltip, "build box\ndev@build.example · HTTPS");
+    assert_eq!(
+        vm.a11y_label,
+        "Workspace build box, dev@build.example · HTTPS, connected"
+    );
+    assert_eq!(vm.runtime_a11y_label, "Runtime: dev@build.example · HTTPS");
+
+    let fwd = PathInUse::PortForward(ForwardReason::Unreachable {
+        host: "build.example".into(),
+        port: 7443,
+    });
+    let vm = card_vm(&ssh_ws, &Connection::Connected, None, Some(&fwd));
+    assert_eq!(vm.line, "dev@build.example · SSH port-forward");
+    assert_eq!(
+        vm.tooltip,
+        "build box\ndev@build.example · SSH port-forward\nPort 7443 on build.example cannot be \
+         reached from this computer."
+    );
+    assert_eq!(
+        vm.a11y_label,
+        "Workspace build box, dev@build.example · SSH port-forward, connected"
+    );
+    assert_eq!(
+        vm.runtime_a11y_label,
+        "Runtime: dev@build.example · SSH port-forward"
+    );
+
+    // Not connected: only the destination, and no reason of a path that
+    // may be gone.
+    for (connection, failure) in [
+        (Connection::Reconnecting, None),
+        (Connection::Connecting, None),
+        (
+            Connection::Reconnecting,
+            Some(LinkFailure::Stopped {
+                message: "SmithAgents is not installed on build box.".into(),
+                kind: LinkErrorKind::NotInstalled,
+            }),
+        ),
+    ] {
+        for path in [Some(&https), Some(&fwd), None] {
+            let vm = card_vm(&ssh_ws, &connection, failure.as_ref(), path);
+            assert_eq!(vm.line, "dev@build.example", "{connection:?} {path:?}");
+            assert_eq!(vm.tooltip, "build box\ndev@build.example");
+            assert_eq!(vm.runtime_a11y_label, "Runtime: dev@build.example");
+        }
+    }
+    assert_eq!(
+        card_vm(&ssh_ws, &Connection::Reconnecting, None, Some(&https)).line,
+        "dev@build.example"
+    );
+    // Connected before the link has said its path: the destination.
+    assert_eq!(
+        card_vm(&ssh_ws, &Connection::Connected, None, None).line,
+        "dev@build.example"
+    );
+    // A Workspace on this computer has no path to say.
+    let vm = card_vm(
+        &Workspace::local(),
+        &Connection::Connected,
+        None,
+        Some(&fwd),
+    );
+    assert_eq!(
+        (vm.line.as_str(), vm.tooltip.as_str()),
+        ("This computer", "Local\nThis computer")
+    );
+    assert_eq!(vm.runtime_a11y_label, "Runtime: This computer");
+
+    assert_eq!(
+        forward_reason_text(
+            "build box",
+            &ForwardReason::Impostor {
+                host: "build.example".into(),
+                port: 7443
+            }
+        ),
+        "Port 7443 on build.example is answered by something other than this Workspace's daemon."
+    );
+    assert_eq!(
+        forward_reason_text("build box", &ForwardReason::Always),
+        "This Workspace always uses an SSH port-forward."
+    );
+    assert_eq!(
+        forward_reason_text(
+            "build box",
+            &ForwardReason::Unreachable {
+                host: "build.example".into(),
+                port: 7443
+            }
+        ),
+        "Port 7443 on build.example cannot be reached from this computer."
+    );
+    assert_eq!(
+        forward_reason_text(
+            "build box",
+            &ForwardReason::Proxied {
+                host: "build.example".into()
+            }
+        ),
+        "build.example is reached through another machine, so this Workspace uses an SSH \
+         port-forward."
+    );
+    assert_eq!(
+        forward_reason_text("build box", &ForwardReason::NoHttps),
+        "The daemon on build box was started without HTTPS. It uses HTTPS after its next start."
+    );
+    // The tooltip names the Workspace as shown.
+    let renamed = Workspace {
+        name: " north\nbox ".into(),
+        ..build_box()
+    };
+    let no_https = PathInUse::PortForward(ForwardReason::NoHttps);
+    assert_eq!(
+        card_vm(&renamed, &Connection::Connected, None, Some(&no_https)).tooltip,
+        "north box\ndev@build.example · SSH port-forward\nThe daemon on north box was started \
+         without HTTPS. It uses HTTPS after its next start."
+    );
+
+    assert_eq!(
+        repo_path_label("build box", true),
+        "Repository path on build box"
+    );
+    assert_eq!(repo_path_label("Local", false), "Repository path");
+    assert_eq!(repo_path_label("Local", false), REPO_PATH_LABEL);
 }

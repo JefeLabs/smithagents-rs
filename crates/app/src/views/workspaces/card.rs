@@ -2,11 +2,17 @@
 //! open Workspace, where it runs and how its connection is, and a menu to
 //! open another Workspace or the start page.
 //!
-//! Expanded, the card is a button with the dot, the name and, under it,
-//! where the Workspace runs. Compact, it is a marker with the name's initial
-//! and the dot, whose tooltip names the Workspace and where it runs. In both
-//! the accessible label says all three ([`CardVm::a11y_label`]). The dot
-//! follows the connection: the card observes the shell's state.
+//! Expanded, the card is a button with the dot, the name and, under it, the
+//! runtime's line ([`CARD_RUNTIME_ID`]): an element of its own, named
+//! "Runtime: <line>" ([`CardVm::runtime_a11y_label`]), that says where the
+//! Workspace runs and, for one on another machine while connected, how it is
+//! reached (HTTPS or an SSH port-forward). Compact, it is a marker with the
+//! name's initial and the dot. In both the accessible label says the name,
+//! the line and the connection ([`CardVm::a11y_label`]), and the tooltip
+//! names the Workspace, its line and, on an SSH port-forward, why. The dot
+//! and the line follow the connection and the path the link took
+//! ([`ShellModel::data_path`](crate::model::ShellModel::data_path)): the
+//! card observes the shell's state.
 //!
 //! A click opens the menu: every Workspace this version opens, by name, the
 //! open one checked ([`card_choices`]), then [`NEW_WORKSPACE_ITEM`] and
@@ -30,10 +36,10 @@ use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
-    div, px, Anchor, AnyElement, App, ClickEvent, Context, ElementId, Empty, Entity, FontWeight,
-    Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, WeakEntity,
-    Window,
+    div, px, Anchor, AnyElement, App, ClickEvent, Context, Div, ElementId, Empty, Entity,
+    FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render, Role,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, Subscription,
+    TestSupportExt as _, WeakEntity, Window,
 };
 
 use crate::app_root::AppRoot;
@@ -51,12 +57,17 @@ use crate::workspaces::{Workspace, WorkspaceId};
 pub const CARD_ID: &str = "workspace-card";
 /// Element id of the card's dot.
 pub const CARD_DOT_ID: &str = "workspace-dot";
+/// Element id of the expanded card's runtime line, under the Workspace's
+/// name: its accessible name is "Runtime: <line>".
+pub const CARD_RUNTIME_ID: &str = "workspace-card-runtime";
 /// Element id of the menu's [`NEW_WORKSPACE_ITEM`].
 pub const NEW_WORKSPACE_ITEM_ID: &str = "workspace-menu-new";
 /// Element id of the menu's [`WORKSPACES_ITEM`].
 pub const WORKSPACES_ITEM_ID: &str = "workspace-menu-page";
 /// Element id of the compact card's frame, which carries its tooltip.
 const MARKER_ID: &str = "workspace-marker";
+/// Element id of the expanded card's frame, which carries its tooltip.
+const EXPANDED_ID: &str = "workspace-card-frame";
 
 /// The expanded card's dot, as an agent row's.
 const CARD_DOT: f32 = 8.;
@@ -128,7 +139,7 @@ impl Render for WorkspaceCard {
             let state = state.read(cx);
             let status = card_status_of(state.banner().as_ref());
             (
-                card_vm_with(&self.workspace, status),
+                card_vm_with(&self.workspace, status, state.model().data_path()),
                 state.left_pane_mode(),
                 state.shared_native_theme(),
             )
@@ -161,10 +172,14 @@ impl Render for WorkspaceCard {
             .border_b_1()
             .border_color(paint.border);
         match mode {
-            LeftPaneMode::Expanded => frame
-                .p_1()
-                .child(expanded(vm, &paint).dropdown_menu_with_anchor(Anchor::TopLeft, menu))
-                .into_any_element(),
+            LeftPaneMode::Expanded => {
+                frame
+                    .p_1()
+                    .child(with_tooltip(EXPANDED_ID, vm.tooltip.clone()).child(
+                        expanded(vm, &paint).dropdown_menu_with_anchor(Anchor::TopLeft, menu),
+                    ))
+                    .into_any_element()
+            }
             LeftPaneMode::Compact => frame
                 .flex()
                 .justify_center()
@@ -175,7 +190,8 @@ impl Render for WorkspaceCard {
     }
 }
 
-/// The expanded card's button: the dot, then the name over where it runs.
+/// The expanded card's button: the dot, then the name over the runtime's
+/// line.
 fn expanded(vm: CardVm, paint: &Paint) -> Button {
     Button::new(CARD_ID)
         .ghost()
@@ -208,23 +224,41 @@ fn expanded(vm: CardVm, paint: &Paint) -> Button {
                                 .truncate(),
                         )
                         .child(
-                            Label::new(vm.line)
-                                .text_xs()
-                                .text_color(paint.muted_foreground)
-                                .truncate(),
+                            // The runtime's line: an element of its own,
+                            // apart from the name.
+                            div()
+                                .id(CARD_RUNTIME_ID)
+                                .role(Role::Group)
+                                .test_support()
+                                .aria_label(vm.runtime_a11y_label)
+                                .child(
+                                    Label::new(vm.line)
+                                        .text_xs()
+                                        .text_color(paint.muted_foreground)
+                                        .truncate(),
+                                ),
                         ),
                 ),
         )
 }
 
-/// The compact card: the initial on a square, the dot at its corner, and a
-/// tooltip that names the Workspace and where it runs.
+/// A frame with the id `id` whose tooltip reads `text`, its lines as they
+/// are.
+fn with_tooltip(id: &'static str, text: String) -> Stateful<Div> {
+    let text = SharedString::from(text);
+    div().id(id).tooltip(move |window, cx| {
+        let text = text.clone();
+        Tooltip::element(move |_, _| Label::new(text.clone())).build(window, cx)
+    })
+}
+
+/// The compact card: the initial on a square, the dot at its corner, and
+/// the card's tooltip.
 fn compact(
     vm: CardVm,
     paint: &Paint,
     menu: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
 ) -> AnyElement {
-    let tooltip = SharedString::from(vm.tooltip);
     let marker = div()
         .relative()
         .size_full()
@@ -263,12 +297,7 @@ fn compact(
                     .test_support(),
                 ),
         );
-    div()
-        .id(MARKER_ID)
-        .tooltip(move |window, cx| {
-            let text = tooltip.clone();
-            Tooltip::element(move |_, _| Label::new(text.clone())).build(window, cx)
-        })
+    with_tooltip(MARKER_ID, vm.tooltip)
         .child(
             Button::new(CARD_ID)
                 .ghost()

@@ -150,8 +150,9 @@ pub struct AppRootOptions {
     /// [`PlaceholderHost`].
     pub tab_host: Option<TabHostFactory>,
     /// Builds the shell's options; the root puts the shell on its engine
-    /// (it replaces their `tab_host`) and names the Workspace (their
-    /// `workspace_name`).
+    /// (it replaces their `tab_host`), names the Workspace (their
+    /// `workspace_name`) and says whether it runs on another machine (their
+    /// `workspace_is_remote`, from its runtime).
     pub shells: ShellFactory,
     /// Another app process holds the app home's lock (`run` takes it, see
     /// [`crate::app_lock`]): the list is read and shown as always but never
@@ -739,8 +740,9 @@ impl AppRoot {
 }
 
 /// The shell of `workspace`: its options from `shells` for it and its
-/// folder, on its own host on `engine`, with its name as shown, and its
-/// Workspace card, which only the shell holds. It takes the focus.
+/// folder, on its own host on `engine`, with its name as shown and whether
+/// it runs on another machine, and its Workspace card, which only the shell
+/// holds. It takes the focus.
 fn build_shell(
     shells: &mut ShellFactory,
     engine: &Engine,
@@ -751,6 +753,7 @@ fn build_shell(
 ) -> Entity<Shell> {
     let mut options = shells(workspace, &workspace_folder(app_home, &workspace.id));
     options.workspace_name = Some(shown_name_or_id(&workspace.name, &workspace.id));
+    options.workspace_is_remote = matches!(workspace.runtime, Runtime::Ssh(_));
     let shell_host = engine.shell_host();
     options.tab_host = Some(Box::new(move |_: &mut App| {
         Box::new(shell_host) as Box<dyn CenterTabHost>
