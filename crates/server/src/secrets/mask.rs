@@ -316,8 +316,13 @@ impl Masker {
 }
 
 /// Where `text` holds a stderr tail cut at its start: the text before the
-/// harness's [`STDERR_TAIL`], and the tail after the mark. Only the first
-/// `STDERR_TAIL` is the harness's: what comes before it is its own sentence.
+/// harness's [`STDERR_TAIL`], and the tail after the mark.
+///
+/// Only the FIRST `STDERR_TAIL` counts, and it is always the harness's own:
+/// what comes before it is the harness's words and the exit status
+/// (`claude exited with …`, `failed to wait for claude: …`), nothing an agent
+/// controls. The same words with the mark further on are the program's own
+/// output, and no cut.
 fn cut_stderr_tail(text: &str) -> Option<(&str, &str)> {
     let (before, after) = text.split_once(STDERR_TAIL)?;
     Some((before, after.strip_prefix(CUT)?))
@@ -1284,6 +1289,25 @@ mod tests {
         let out = masked(masker(), vec![failure_with(&lines)]);
         let want = "claude exited with exit status: 1; stderr: 5ecret and [GH_TOKEN]";
         assert_eq!(out, [failed(want)]);
+    }
+
+    #[test]
+    fn only_the_harness_s_own_stderr_words_mark_a_cut() {
+        // The program's own output holds the harness's words and the mark.
+        let said = format!("said{STDERR_TAIL}…5ecret ok");
+        // In a tail that was not cut, they are no cut.
+        let out = masked(
+            masker(),
+            vec![failure_with(&VecDeque::from([said.clone()]))],
+        );
+        let want = format!("claude exited with exit status: 1; stderr: {said}");
+        assert_eq!(out, [failed(&want)]);
+        // In a tail that was cut, only the first, the harness's, is one.
+        let rest = "z".repeat(4096 - 6 - said.len());
+        let line = format!("{}ghx-12345-5ecret{said}{rest}", "x".repeat(200));
+        let out = masked(masker(), vec![failure_with(&VecDeque::from([line]))]);
+        let want = format!("claude exited with exit status: 1; stderr: …[GH_TOKEN]{said}{rest}");
+        assert_eq!(out, [failed(&want)]);
     }
 
     #[test]

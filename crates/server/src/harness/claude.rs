@@ -28,7 +28,9 @@ use crate::secrets::AgentEnv;
 const STDERR_MAX_LINES: usize = 20;
 const STDERR_MAX_BYTES: usize = 4096;
 /// What a failure's message puts before the tail of claude's stderr; the
-/// masker looks for it with the mark of a cut after it ([`tail_of`]).
+/// masker looks for it with the mark of a cut after it ([`tail_of`]). A
+/// harness of another agent program that puts a cut tail in a failure uses
+/// these words and the mark too, or its cut is not known to the masker.
 pub(crate) const STDERR_TAIL: &str = "; stderr: ";
 /// How long to keep waiting for more output once claude has exited. A process
 /// claude started may keep stdout or stderr open long after, so their end is
