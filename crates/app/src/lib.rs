@@ -25,6 +25,7 @@ pub mod plugins_model;
 pub mod settings;
 pub mod shell;
 pub mod shell_state;
+pub mod table_vm;
 pub mod tabs;
 pub mod theme_adapter;
 pub mod tool_icons;
