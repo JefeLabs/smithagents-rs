@@ -703,7 +703,7 @@ transitions, plugin install/update UX, test strategy.
 10. Write-back v1: comments, status transitions, PR links, description diffs;
     upstream change blocks approval with a conflict view.
 11. v1 connects to existing hosts and installs/upgrades the daemon over SSH;
-    creating Coder/RunPod hosts is a later plugin.
+    creating Coder, RunPod or Thunder Compute hosts is a later plugin.
 12. Daemon exposes AI SDK UI stream, PTY and graph endpoints for center tabs.
 13. Crate and package names.
 14. Intent editor and steering cards are native typed UI in the right pane,
@@ -757,8 +757,8 @@ From a design conversation about using SmithAgents without git. Each line is
 - **Repositories and META.** A Workspace has one or more repositories, and
   exactly one is the META repository, which holds its intents and feedback.
 - **Creating a Workspace** chooses, in this order: the runtime (local, or
-  remote: Coder, RunPod, a VPS or a machine on the local network; every
-  remote needs SSH access); then per repository, source control: none or a
+  remote: Coder, RunPod, Thunder Compute, a VPS or a machine on the local
+  network; every remote needs SSH access); then per repository, source control: none or a
   provider. With none: a folder path. With a provider: an existing
   repository, a clone from the provider, or a new repository. A Coder
   runtime picks an existing Coder space or creates one.
@@ -809,7 +809,8 @@ Chain A  credentials and hosts
 Chain B  where a Workspace runs
   B1 several Workspaces and remote runtimes (SSH to install and recover,
      HTTPS and WebSockets for data)
-  B2 runtime providers that create Coder spaces and RunPod pods
+  B2 runtime providers that create Coder spaces, RunPod pods and Thunder
+     Compute instances
                                                    needs B1 and A2
   B3 one Workspace across several runtimes (open question below)
                                                    needs B1
