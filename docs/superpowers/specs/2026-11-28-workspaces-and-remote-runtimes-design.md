@@ -535,9 +535,15 @@ What is kept, and what is read:
 
 The sequence the link runs for an SSH runtime:
 
-1. **Again, if possible.** If this link was connected before, ask
-   `/v1/health` through the relay as it stands (5 s). The same pid answering
-   means the daemon is still there: go to step 6 with no SSH.
+1. **Again, if possible.** If this link was connected before over HTTPS,
+   ask `/v1/health` through the relay as it stands (5 s). The same pid
+   answering means the daemon is still there (the certificate proves it):
+   go to step 6 with no SSH. Over a port-forward nothing proves who answers
+   the remote's port: when the daemon is gone, any process on that machine
+   can take its port and answer as it did. So the link checks first (one
+   SSH call), carrying nothing meanwhile, and keeps the forward only when
+   the lockfile names the same pid at the same port; else it goes on from
+   step 4 with that lockfile.
 2. **Check** over SSH.
 3. **Decide** from the check:
    - no daemon, or `unusable`: stop with "not installed" (the link does not
@@ -576,7 +582,8 @@ the card says so.
 
 Each SSH operation is its own SSH connection, about a second each: a
 connect costs one (check) or two (check and start), plus the forward when
-it is used.
+it is used. A reconnect costs none over HTTPS, and one (the check) on a
+forward that is kept.
 
 ### Where the daemon comes from
 
@@ -622,7 +629,14 @@ machine, or from other code, is removed there and reported, so a stale
 folder cannot be installed.
 
 Needed on the remote: an SSH server, `sh` with the usual POSIX commands, and
-`tar`. The check reports a missing `tar`.
+`tar`. The check reports a missing `tar`. `/bin/sh` may be bash, dash,
+ksh93, zsh or busybox's (Alpine), and the login shell any of those, `fish`,
+`csh` or `tcsh`. A running daemon is known by its name: the line of
+`/proc/<pid>/comm` where that can be read (Linux, busybox's whose `ps` has
+no `-p`), else `ps -p <pid> -o comm=` (macOS). Where `/bin/sh` is zsh, the
+start cannot watch the daemon it launched (its `jobs -p` prints a job line,
+not a pid): a daemon that ends at once is then "still starting" for its
+10 s, not "did not start" with its exit code.
 
 ### Install, upgrade, restart
 
@@ -948,8 +962,8 @@ Three plans, in this order. Each leaves working software.
 9. The install copies a bundle and never builds or downloads. Until
    releases exist the owner supplies the daemon for Linux; a remote of the
    app's own kind needs nothing.
-10. The remote needs `sh` and `tar`. `csh` as a login shell and Windows are
-    not supported.
+10. The remote needs `sh` and `tar` (see "Where the daemon comes from" for
+    the shells). Windows is not supported.
 11. A remote daemon never exits when idle. It is not a service: after the
     machine restarts, the next connect starts it.
 12. The link starts a stopped daemon by itself, and never installs,
