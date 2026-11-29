@@ -7,7 +7,9 @@
 //! daemon's, made of a plugin id and a key), an exit status, a provider's
 //! plugin id, and a plugin's command name, label and help (its manifest's,
 //! which the manifest's checks bound): never a value, a command's arguments
-//! or anything a command printed.
+//! or anything a command printed. The daemon's log is given the same
+//! sentences, except that it never names an entry's variable or provider
+//! (see [`logged`]).
 
 use std::collections::HashMap;
 use std::env::VarError;
@@ -32,6 +34,30 @@ const DID_NOT_FINISH: &str = "its command did not finish within 10 s";
 const PRINTED_TOO_MUCH: &str = "its command printed more than 64 KiB";
 const NOT_STARTED: &str = "its command could not be started";
 const ANSWER_LOST: &str = "its command's answer was lost";
+
+/// The log's sentences for a `secrets.toml` entry's variable and provider.
+const ENTRY_VARIABLE_NOT_SET: &str = "its entry's variable is not set";
+const ENTRY_VARIABLE_NOT_UTF8: &str = "its entry's variable is not valid UTF-8";
+const ENTRY_NO_PROVIDER: &str = "its entry's provider does not provide secrets";
+
+/// What the daemon's log says of a resolution of `source` (none: nothing
+/// points anywhere) that ended in `state` with `sentence`: the sentence,
+/// unless it names what a `secrets.toml` entry holds. An entry's variable and
+/// provider are the owner's own text, and a token pasted where a name belongs
+/// passes the rules; the log keeps it after the file is fixed. So the log
+/// says only that the entry's variable or provider gave nothing; the
+/// overview, which reaches only the owner's app, names it. The daemon's own
+/// variable is made of a plugin id and a key, and is named.
+pub(crate) fn logged<'a>(source: Option<&Source>, state: SecretState, sentence: &'a str) -> &'a str {
+    match source {
+        Some(Source::File(Pointer::Env(_))) if state == SecretState::Failed => {
+            ENTRY_VARIABLE_NOT_UTF8
+        }
+        Some(Source::File(Pointer::Env(_))) => ENTRY_VARIABLE_NOT_SET,
+        Some(Source::File(Pointer::Provider { .. })) => ENTRY_NO_PROVIDER,
+        _ => sentence,
+    }
+}
 
 fn variable_not_set(name: &str) -> String {
     format!("the variable {name} is not set")
@@ -469,6 +495,51 @@ mod tests {
                 sentence: said,
             } => assert_eq!((found, said.as_str()), (state, sentence)),
             Outcome::Value(_) => panic!("a value, where {sentence:?} was expected"),
+        }
+    }
+
+    #[test]
+    fn the_log_names_no_entry_s_variable_or_provider() {
+        let env = Source::File(Pointer::Env("ghp_fake5ecret0".into()));
+        assert_eq!(
+            logged(Some(&env), Empty, "the variable ghp_fake5ecret0 is not set"),
+            "its entry's variable is not set"
+        );
+        assert_eq!(
+            logged(
+                Some(&env),
+                Failed,
+                "the variable ghp_fake5ecret0 is not valid UTF-8"
+            ),
+            "its entry's variable is not valid UTF-8"
+        );
+        let provider = Source::File(Pointer::Provider {
+            provider: "fake-5ecret".parse().unwrap(),
+            reference: "team/x".into(),
+        });
+        assert_eq!(
+            logged(
+                Some(&provider),
+                Unavailable,
+                "no plugin named fake-5ecret provides secrets"
+            ),
+            "its entry's provider does not provide secrets"
+        );
+        // Every other sentence holds nothing of the file's: the daemon's own
+        // variable, a command's status, a plugin's own command's label.
+        let daemon = Source::DaemonVariable("SMITHAGENTS_SECRET_GITHUB__TOKEN".into());
+        let (command, gh) = (sh_source("exit 3"), gh_source(None));
+        for (source, state, sentence) in [
+            (
+                Some(&daemon),
+                Empty,
+                "the variable SMITHAGENTS_SECRET_GITHUB__TOKEN is not set",
+            ),
+            (Some(&command), Failed, "its command failed (exit status 3)"),
+            (Some(&gh), SignedOut, "GitHub CLI is not signed in"),
+            (None, SecretState::NotSet, "nothing is configured for it"),
+        ] {
+            assert_eq!(logged(source, state, sentence), sentence);
         }
     }
 

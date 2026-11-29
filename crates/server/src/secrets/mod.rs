@@ -424,7 +424,8 @@ impl Inner {
 
     /// Resolves a declared secret by the order, records what it found, and
     /// answers its status and its value or sentence. A failure is logged by
-    /// plugin, key, state and sentence.
+    /// plugin, key, state and the sentence the log is given (see
+    /// [`resolve::logged`]).
     async fn resolve(
         &self,
         plugin: &Plugin,
@@ -458,11 +459,12 @@ impl Inner {
         let (state, answer) = match outcome {
             Outcome::Value(secret) => (SecretState::Ok, Ok(secret)),
             Outcome::Missing { state, sentence } => {
+                let logged = resolve::logged(source.as_ref(), state, &sentence);
                 tracing::warn!(
                     plugin = %plugin.id,
                     key = %decl.key,
                     state = %state.name(),
-                    "a secret did not resolve: {sentence}"
+                    "a secret did not resolve: {logged}"
                 );
                 (state, Err(Unresolved(sentence)))
             }

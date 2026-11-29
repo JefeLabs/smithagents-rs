@@ -3491,12 +3491,13 @@ async fn a_command_that_is_not_signed_in_needs_auth_with_its_help_and_none_of_it
                 && line.contains("plugin=helped key=token state=signed_out")),
         "{log}"
     );
-    // One missing secret is one warning, the service's: the manager's
-    // `KEY: SENTENCE` line, which repeats it, is a debug line.
+    // One missing secret is one warning, the service's: the manager's line
+    // is a debug line that names the missing keys, not their sentences.
     assert!(
         log.lines().any(|line| line.contains("DEBUG")
             && line.contains("plugin=helped")
-            && line.contains("token: GitHub CLI is not signed in. Run: gh auth login")),
+            && line.contains("missing=token")
+            && !line.contains("not signed in")),
         "{log}"
     );
     assert!(
@@ -3665,6 +3666,60 @@ async fn a_secrets_toml_entry_without_a_value_is_named_rather_than_the_command()
     );
     // The entry decides alone: gh was not asked for a token.
     assert_eq!(gh_runs(dir.path()), ["--version"]);
+}
+
+// A token pasted where a variable's name belongs is a name by the rule and
+// never a set variable. The plugin's state names it, for the owner's app; no
+// log line does, at any level: a log outlives the file's fix.
+#[tokio::test]
+async fn a_token_pasted_as_a_variable_s_name_is_in_no_log_line() {
+    const PASTED: &str = "ghp_fake5ecret0000000000000000000000000000";
+    let logs = logs();
+    let env = env().await;
+    let (dir, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    fake_gh(dir.path(), "gh version 2.41.0", SIGNED_IN);
+    write_secrets(
+        home.path(),
+        &format!("[pasted-name]\ntoken = {{ env = \"{PASTED}\" }}\n"),
+        0o600,
+    );
+    let rt = Scripted::new(|_| ok(page(vec![], None, true)));
+    let (m, _service) = env
+        .start_served(
+            vec![builtin(
+                manifest(
+                    "pasted-name",
+                    &[("items", 60)],
+                    &format!("{GH_COMMAND}{GH_TOKEN}"),
+                ),
+                rt.runtime(),
+            )],
+            home.path(),
+            commands_cfg(dir.path()),
+        )
+        .await;
+    m.run_due().await;
+    assert_eq!(
+        status(&m, "pasted-name").await.state,
+        PluginState::NeedsAuth {
+            missing: vec!["token".into()],
+            message: format!("token: the variable {PASTED} is not set")
+        }
+    );
+    let log = logs.text();
+    assert!(
+        log.lines().any(|line| line
+            .contains("a secret did not resolve: its entry's variable is not set")
+            && line.contains("plugin=pasted-name key=token state=empty")),
+        "{log}"
+    );
+    assert!(
+        log.lines().any(|line| line.contains("DEBUG")
+            && line.contains("plugin=pasted-name")
+            && line.contains("missing=token")),
+        "{log}"
+    );
+    assert!(!log.contains(PASTED), "{log}");
 }
 
 // Review Focus 1: while secrets.toml cannot be used, a built-in plugin whose

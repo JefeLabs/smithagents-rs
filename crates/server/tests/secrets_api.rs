@@ -115,16 +115,38 @@ fn plugins() -> Vec<LoadedPlugin> {
     ]
 }
 
-/// [`plugins`] and `leak-plug` (installed, declaring `token`), for the leak
-/// test alone: its daemon variable is set for the whole process while that
-/// test runs, so no other fixture has a plugin it names.
+/// [`plugins`], `leak-plug` (installed, declaring `token`) and `pasted-plug`
+/// (installed, declaring `token` and `vault`), for the leak test alone:
+/// `leak-plug`'s daemon variable is set for the whole process while that test
+/// runs, so no other fixture has a plugin it names.
 fn plugins_with_leak_plug() -> Vec<LoadedPlugin> {
     let mut plugins = plugins();
     plugins.push(loaded(
         manifest("leak-plug", TOKEN_SECRET),
         Origin::Installed,
     ));
+    plugins.push(loaded(
+        manifest(
+            "pasted-plug",
+            &format!("{TOKEN_SECRET}[[secrets]]\nkey = \"vault\"\nlabel = \"Vault\"\n"),
+        ),
+        Origin::Installed,
+    ));
     plugins
+}
+
+/// A token pasted where a variable's name belongs: a name by the rule, so
+/// the file can be used, and never a set variable.
+const PASTED_NAME: &str = "ghp_fake5ecret0000000000000000000000000000";
+/// A token-like text pasted where a provider's id belongs: a plugin id by the
+/// rule, and no plugin's.
+const PASTED_PROVIDER: &str = "fake-5ecret-vault";
+
+/// `text` without the two pasted names, which an answer and the owner's
+/// file may hold: the overview names an entry's variable and provider, as
+/// the owner wrote them, to the owner's app. The log may hold neither.
+fn without_pasted(text: &str) -> String {
+    text.replace(PASTED_NAME, "").replace(PASTED_PROVIDER, "")
 }
 
 /// Writes an executable shell script at `path`.
@@ -1225,8 +1247,11 @@ async fn recording_server(seen: Arc<Mutex<Vec<String>>>) -> std::net::SocketAddr
 //                  DELETEd
 //   fail-5ecret    printed on both streams by a command pointer of fail-plug
 //                  that exits 2
-// The commands' scripts are files of their own, so the only fake value the
-// owner's file holds is the pasted argument.
+// and two tokens pasted where a name belongs, in pasted-plug's entries: one
+// as an `env` pointer's variable, one as a provider pointer's provider. The
+// overview names them to the owner's app; the log never does.
+// The commands' scripts are files of their own, so the only fake values the
+// owner's file holds are the pasted argument and the pasted names.
 #[tokio::test]
 async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_database() {
     let logs = logs();
@@ -1242,7 +1267,10 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
             "[fixture-gh]\n\
              token = {{ command = [\"sh\", \"{}\", \"arg-5ecret\"] }}\n\
              [fail-plug]\n\
-             token = {{ command = [\"sh\", \"{}\"] }}\n",
+             token = {{ command = [\"sh\", \"{}\"] }}\n\
+             [pasted-plug]\n\
+             token = {{ env = \"{PASTED_NAME}\" }}\n\
+             vault = {{ provider = \"{PASTED_PROVIDER}\", reference = \"team/x\" }}\n",
             cmd.display(),
             fail.display()
         ),
@@ -1262,9 +1290,23 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
         ("leak-plug", "ok"),
         ("fail-plug", "failed"),
         ("plain-plug", "not_set"),
+        ("pasted-plug", "empty"),
     ] {
         assert_eq!(secret_in(&o, plugin, "token")["state"], state, "{plugin}");
     }
+    // The wire names what the owner wrote: it goes to the owner's app only.
+    assert_eq!(
+        secret_in(&o, "pasted-plug", "token")["message"],
+        format!("the variable {PASTED_NAME} is not set")
+    );
+    let vault = secret_in(&o, "pasted-plug", "vault");
+    assert_eq!(
+        (&vault["state"], &vault["message"]),
+        (
+            &json!("unavailable"),
+            &json!(format!("no plugin named {PASTED_PROVIDER} provides secrets"))
+        )
+    );
     assert_eq!(
         secret_in(&o, "fixture-gh", "token")["origin"],
         json!({"kind": "command", "program": "sh", "args": 2})
@@ -1338,13 +1380,13 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
     let (_, body) = fx.send(Method::GET, "/v1/secrets", "").await;
     answers.push(body);
     for answer in &answers {
-        assert_no_value(answer);
+        assert_no_value(&without_pasted(answer));
     }
     assert_no_value(&fx.events());
-    assert_no_value(&fx.read());
+    assert_no_value(&without_pasted(&fx.read()));
     assert!(fx.read().contains("[fail-plug]"), "{}", fx.read());
     let overview = fx.state.secrets.overview().await;
-    assert_no_value(&format!("{overview:?} {overview:#?}"));
+    assert_no_value(&without_pasted(&format!("{overview:?} {overview:#?}")));
     for status in &statuses {
         assert_no_value(&format!("{status:?}"));
     }
@@ -1356,12 +1398,28 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
             "{name}"
         );
     }
+    // The whole log, with nothing taken out: neither pasted name is in it.
     let log = logs.text();
     assert_no_value(&log);
-    assert!(
-        log.lines().any(|line| line
-            .contains("a secret did not resolve: its command failed (exit status 2)")
-            && line.contains("plugin=fail-plug key=token state=failed")),
-        "{log}"
-    );
+    for (sentence, fields) in [
+        (
+            "its command failed (exit status 2)",
+            "plugin=fail-plug key=token state=failed",
+        ),
+        (
+            "its entry's variable is not set",
+            "plugin=pasted-plug key=token state=empty",
+        ),
+        (
+            "its entry's provider does not provide secrets",
+            "plugin=pasted-plug key=vault state=unavailable",
+        ),
+    ] {
+        assert!(
+            log.lines().any(|line| line
+                .contains(&format!("a secret did not resolve: {sentence}"))
+                && line.contains(fields)),
+            "{sentence}: {log}"
+        );
+    }
 }

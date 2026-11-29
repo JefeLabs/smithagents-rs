@@ -160,8 +160,15 @@ async fn ready<'a>(
     let missing = missing_secrets(inner, plugin).await;
     if !missing.is_empty() {
         let message = clean_message(&auth_message(&missing));
-        // The daemon's secrets service warned of each missing secret already.
-        tracing::debug!(plugin = %plugin.id, "{message}");
+        // The daemon's secrets service warned of each missing secret already,
+        // with what the log may say of it. The message can name what an
+        // entry of `secrets.toml` holds (its variable): the keys only here.
+        let keys: Vec<&str> = missing.iter().map(|(key, _)| key.as_str()).collect();
+        tracing::debug!(
+            plugin = %plugin.id,
+            missing = %keys.join(", "),
+            "the plugin's secrets did not resolve"
+        );
         let mut live = plugin.live();
         if live.generation == generation {
             live.problem = Some(Problem::NeedsAuth {
