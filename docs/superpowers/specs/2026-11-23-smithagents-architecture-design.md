@@ -758,6 +758,11 @@ From a design conversation about using SmithAgents without git. Each line is
     documents say "runtime" **[my call]**; "space" is the same thing.
   - The grouping itself is never called a "Space": that use in earlier
     revisions came from Coder, where a machine is a "Coder space".
+  - **Where each lives** [owner, 2026-11-29]: a Workspace's definition (its
+    name and its spaces) lives in the client, in the app's own list
+    (`app-workspaces.json` in the app home); a daemon lives on each space
+    and knows nothing of the grouping. So the client is the only place that
+    sees a whole Workspace, and another client has its own list.
   - A Workspace has one or more spaces. Each has its own daemon, with its
     own home and its own limits. Until one Workspace can span several
     (roadmap part B3) a Workspace has exactly one, so one daemon home is
