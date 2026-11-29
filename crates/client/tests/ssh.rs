@@ -515,8 +515,12 @@ async fn assert_gone(pid: u32, what: &str) {
 async fn a_call_that_does_not_answer_is_given_up_and_killed() {
     let s = setup();
     s.fake.hang();
-    // fake-ssh writes its pid first thing; the limit leaves it room to get
-    // there on a stalled machine.
+    // This test needs, within the 2 s limit, the `sh` wrapper to exec
+    // fake-ssh and fake-ssh to record and read its call and write hang.pid:
+    // the call is killed at the limit, and a fake-ssh killed before it wrote
+    // its pid leaves nothing to check. That takes milliseconds; 2 s leaves
+    // room for a stalled machine. Longer would only make the test slower,
+    // since it always waits the whole limit.
     let started = Instant::now();
     let err = within("the call", s.ssh.run(&script("true"), &[], secs(2)))
         .await
@@ -567,6 +571,13 @@ async fn a_call_given_up_leaves_nothing_behind() {
     let s = setup();
     // The remote command starts a process of its own and waits for it: only
     // killing the call's whole process group ends that one too.
+    //
+    // This test needs, within the 2 s limit, the `sh` wrapper to exec
+    // fake-ssh, fake-ssh to start `/bin/sh`, and that one to start `sleep`
+    // and write child.pid: the call is killed at the limit, and killed before
+    // that it leaves nothing to check. That takes milliseconds; 2 s leaves
+    // room for a stalled machine. Longer would only make the test slower,
+    // since it always waits the whole limit.
     let waits = script("sleep 60 & echo $! > child.pid; wait");
     let err = within("the call", s.ssh.run(&waits, &[], secs(2)))
         .await
@@ -750,6 +761,29 @@ fn run_fake_ssh(dir: Option<&Path>, args: &[&str]) -> Output {
     child.wait_with_output().unwrap()
 }
 
+/// What a forward made by the runner passes before its `-L`.
+const FORWARD_OPTIONS: [&str; 12] = [
+    "-T",
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ConnectTimeout=10",
+    "-o",
+    "ServerAliveInterval=15",
+    "-o",
+    "ServerAliveCountMax=3",
+    "-N",
+    "-o",
+    "ExitOnForwardFailure=yes",
+];
+
+/// [`FORWARD_OPTIONS`], `-L spec`, `--` and the destination.
+fn forward_args(spec: &str) -> Vec<&str> {
+    let mut args = FORWARD_OPTIONS.to_vec();
+    args.extend(["-L", spec, "--", "dev@build.example"]);
+    args
+}
+
 #[test]
 fn fake_ssh_keeps_to_its_contract() {
     let s = setup();
@@ -764,7 +798,7 @@ fn fake_ssh_keeps_to_its_contract() {
     let port = busy.local_addr().unwrap().port();
     let spec = format!("127.0.0.1:{port}:127.0.0.1:9");
     let dir = s.fake.control_dir();
-    let out = run_fake_ssh(Some(dir), &["-N", "-L", &spec, "--", "dev@build.example"]);
+    let out = run_fake_ssh(Some(dir), &forward_args(&spec));
     assert_eq!(out.status.code(), Some(255));
     assert_eq!(
         String::from_utf8_lossy(&out.stderr),
@@ -776,7 +810,19 @@ fn fake_ssh_keeps_to_its_contract() {
         "0.0.0.0:1:127.0.0.1:80",
         "1:127.0.0.1:80",
     ] {
-        let out = run_fake_ssh(Some(dir), &["-N", "-L", spec, "--", "dev@build.example"]);
+        let out = run_fake_ssh(Some(dir), &forward_args(spec));
         assert_eq!(out.status.code(), Some(255), "{spec}");
     }
+
+    // Its arguments are read before `fail` or `hang` apply: a call that
+    // lost an option fails as such, whatever the test asked fake-ssh to do.
+    s.fake.fail(7, "the line a test asked for");
+    s.fake.hang();
+    let out = run_fake_ssh(Some(dir), &["-T", "--", "dev@build.example", "true"]);
+    assert_eq!(out.status.code(), Some(255));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.starts_with("fake-ssh: ") && stderr.contains("BatchMode=yes"),
+        "{stderr}"
+    );
 }

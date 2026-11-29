@@ -6,7 +6,8 @@
 //! `FAKE_SSH_DIR` names its control folder; without it the call exits 255
 //! with `fake-ssh: FAKE_SSH_DIR is not set`. Each call writes its arguments,
 //! each followed by a NUL, to `calls/<6-digit sequence>` (from `000001`),
-//! then does the first of these that applies:
+//! reads them (a call it cannot read exits 255, see below), then does the
+//! first of these that applies:
 //!
 //! - the file `fail` (a code on its first line, a line on its second): that
 //!   line to stderr, exit with the code, nothing run;
@@ -25,8 +26,15 @@
 //!   call's exit code is the command's.
 //!
 //! The options it reads are `-T`, `-N`, `-G`, `-o <value>`, `-p <port>`,
-//! `-L <spec>` and `--`; the next word is the destination. Any other option
-//! is refused (exit 255), so a runner that passes one is caught.
+//! `-L <spec>` and `--`; the word after `--` is the destination. It is
+//! strict, so a test of any later task fails when the runner's argument list
+//! loses or gains something:
+//!
+//! - every call has `--` before the destination;
+//! - every call but `-G` has `-o BatchMode=yes`;
+//! - an `-o` is one of [`KNOWN_OPTIONS`], exactly;
+//! - a forward has each of [`FORWARD_ONLY`], and no other call has one;
+//! - any other option is refused.
 //!
 //! A hanging call and a forward also end by themselves once the process that
 //! started them is gone, so a test that dies leaves neither behind.
@@ -73,13 +81,6 @@ fn fake_ssh() -> Result<ExitCode, String> {
     let dir = Path::new(&dir);
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     record(dir, &args).map_err(|e| format!("cannot record the call in {}: {e}", dir.display()))?;
-    if let Some((code, line)) = read_fail(dir)? {
-        eprintln!("{line}");
-        return Ok(ExitCode::from(code));
-    }
-    if dir.join("hang").exists() {
-        match hang(dir)? {}
-    }
     let args = args
         .into_iter()
         .map(|arg| {
@@ -87,7 +88,15 @@ fn fake_ssh() -> Result<ExitCode, String> {
                 .map_err(|arg| format!("an argument that is not UTF-8: {arg:?}"))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    // Before `fail` and `hang`: a call that lost an option fails as such.
     let call = read_call(&args)?;
+    if let Some((code, line)) = read_fail(dir)? {
+        eprintln!("{line}");
+        return Ok(ExitCode::from(code));
+    }
+    if dir.join("hang").exists() {
+        match hang(dir)? {}
+    }
     match call.ask {
         Ask::Config => {
             match fs::read(dir.join("G")) {
@@ -104,20 +113,41 @@ fn fake_ssh() -> Result<ExitCode, String> {
     }
 }
 
-/// Reads a call's options, as `ssh` would for the ones it knows.
+/// The `-o` options a call may have, each exactly as the runner passes it.
+const KNOWN_OPTIONS: [&str; 5] = [
+    "BatchMode=yes",
+    "ConnectTimeout=10",
+    "ServerAliveInterval=15",
+    "ServerAliveCountMax=3",
+    "ExitOnForwardFailure=yes",
+];
+
+/// Of [`KNOWN_OPTIONS`], those a forward must have and no other call has.
+const FORWARD_ONLY: [&str; 1] = ["ExitOnForwardFailure=yes"];
+
+/// Reads a call's options, as `ssh` would for the ones it knows, and checks
+/// them as the module's documentation says.
 fn read_call(args: &[String]) -> Result<Call, String> {
     let (mut config, mut no_command, mut forward) = (false, false, None);
+    let mut options = Vec::new();
     let mut words = args.iter().map(String::as_str);
     let destination = loop {
         let Some(word) = words.next() else {
-            return Err("no destination".into());
+            return Err("no -- and destination".into());
         };
         match word {
             "-T" => {}
             "-N" => no_command = true,
             "-G" => config = true,
             "-o" => {
-                value(&mut words, "-o")?;
+                let option = value(&mut words, "-o")?;
+                if !KNOWN_OPTIONS.contains(&option) {
+                    return Err(format!(
+                        "-o {option} is not one of {}",
+                        KNOWN_OPTIONS.join(", ")
+                    ));
+                }
+                options.push(option);
             }
             "-p" => {
                 let port = value(&mut words, "-p")?;
@@ -126,7 +156,7 @@ fn read_call(args: &[String]) -> Result<Call, String> {
             "-L" => forward = Some(value(&mut words, "-L")?),
             "--" => break words.next().ok_or("no destination after --")?,
             option if option.starts_with('-') => return Err(format!("unknown option {option}")),
-            destination => break destination,
+            word => return Err(format!("{word} comes before --: a destination follows --")),
         }
     };
     let command = words.collect::<Vec<_>>().join(" ");
@@ -145,6 +175,16 @@ fn read_call(args: &[String]) -> Result<Call, String> {
     } else {
         Ask::Run(command)
     };
+    if ask != Ask::Config && !options.contains(&"BatchMode=yes") {
+        return Err("a call without -o BatchMode=yes".into());
+    }
+    if matches!(ask, Ask::Forward { .. }) {
+        if let Some(missing) = FORWARD_ONLY.iter().find(|o| !options.contains(o)) {
+            return Err(format!("a forward without -o {missing}"));
+        }
+    } else if let Some(extra) = options.iter().find(|o| FORWARD_ONLY.contains(o)) {
+        return Err(format!("-o {extra} on a call that is not a forward"));
+    }
     Ok(Call {
         destination: destination.to_owned(),
         ask,
@@ -334,6 +374,39 @@ fn end_with_parent() {}
 mod tests {
     use super::*;
 
+    /// The options of every call but `-G`, as the runner passes them.
+    const CALL: [&str; 9] = [
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=10",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+    ];
+
+    /// [`CALL`], then `rest`.
+    fn call(rest: &[&'static str]) -> Vec<&'static str> {
+        let mut words = CALL.to_vec();
+        words.extend(rest);
+        words
+    }
+
+    /// [`CALL`] with a forward's options, `-L spec`, `--` and a destination.
+    fn forward_call(spec: &'static str) -> Vec<&'static str> {
+        call(&[
+            "-N",
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-L",
+            spec,
+            "--",
+            "dev@build.example",
+        ])
+    }
+
     fn read(words: &[&str]) -> Result<Call, String> {
         let words: Vec<String> = words.iter().map(|w| w.to_string()).collect();
         read_call(&words)
@@ -348,19 +421,7 @@ mod tests {
 
     #[test]
     fn the_destination_comes_after_the_options() {
-        let options = [
-            "-T",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=10",
-            "-o",
-            "ServerAliveInterval=15",
-            "-o",
-            "ServerAliveCountMax=3",
-        ];
-        let mut words = options.to_vec();
-        words.extend([
+        let words = call(&[
             "--",
             "dev@build.example",
             "sh",
@@ -372,19 +433,18 @@ mod tests {
             read(&words).unwrap(),
             run_on("dev@build.example", "sh -c 'true' smithagents")
         );
-        // Without "--" too, and a destination after "--" that looks like an
-        // option is still the destination.
+        // A destination after "--" that looks like an option is still the
+        // destination.
         assert_eq!(
-            read(&["-T", "dev@build.example", "true"]).unwrap(),
-            run_on("dev@build.example", "true")
+            read(&call(&["--", "-p", "true"])).unwrap(),
+            run_on("-p", "true")
         );
-        assert_eq!(read(&["--", "-p", "true"]).unwrap(), run_on("-p", "true"));
     }
 
     #[test]
     fn a_port_is_skipped_with_its_value() {
         assert_eq!(
-            read(&["-p", "22", "--", "dev@build.example", "true"]).unwrap(),
+            read(&call(&["-p", "22", "--", "dev@build.example", "true"])).unwrap(),
             run_on("dev@build.example", "true")
         );
         assert_eq!(
@@ -398,18 +458,8 @@ mod tests {
 
     #[test]
     fn a_forward_reads_its_two_loopback_ends() {
-        let words = [
-            "-T",
-            "-N",
-            "-o",
-            "ExitOnForwardFailure=yes",
-            "-L",
-            "127.0.0.1:5000:127.0.0.1:7443",
-            "--",
-            "dev@build.example",
-        ];
         assert_eq!(
-            read(&words).unwrap(),
+            read(&forward_call("127.0.0.1:5000:127.0.0.1:7443")).unwrap(),
             Call {
                 destination: "dev@build.example".into(),
                 ask: Ask::Forward {
@@ -432,29 +482,110 @@ mod tests {
             "127.0.0.1:0:127.0.0.1:80",
             "127.0.0.1:5000:127.0.0.1:x",
         ] {
+            assert!(read(&forward_call(spec)).is_err(), "{spec}");
+        }
+    }
+
+    #[test]
+    fn a_call_without_two_dashes_or_batch_mode_is_refused() {
+        let err = read(&call(&["dev@build.example", "true"])).unwrap_err();
+        assert!(err.contains("--"), "{err}");
+        for words in [
+            vec!["-T", "--", "dev@build.example", "true"],
+            vec![
+                "-T",
+                "-N",
+                "-o",
+                "ExitOnForwardFailure=yes",
+                "-L",
+                "127.0.0.1:5000:127.0.0.1:7443",
+                "--",
+                "dev@build.example",
+            ],
+        ] {
+            let err = read(&words).unwrap_err();
+            assert!(err.contains("BatchMode=yes"), "{words:?}: {err}");
+        }
+        // ssh -G connects to nothing: it needs no BatchMode.
+        assert!(read(&["-G", "--", "dev@build.example"]).is_ok());
+        let err = read(&["-G", "dev@build.example"]).unwrap_err();
+        assert!(err.contains("--"), "{err}");
+    }
+
+    #[test]
+    fn an_option_it_does_not_know_is_refused() {
+        for option in [
+            "ProxyCommand=x",
+            "BatchMode=no",
+            "StrictHostKeyChecking=no",
+            "ConnectTimeout=1",
+            "batchmode=yes",
+        ] {
+            let mut words = call(&["-o", option]);
+            words.extend(["--", "dev@build.example", "true"]);
+            let err = read(&words).unwrap_err();
             assert!(
-                read(&["-N", "-L", spec, "--", "dev@build.example"]).is_err(),
-                "{spec}"
+                err.contains(option) && err.contains("BatchMode=yes, ConnectTimeout=10"),
+                "{option}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn a_forward_needs_its_own_options_and_a_command_has_none() {
+        let without = call(&[
+            "-N",
+            "-L",
+            "127.0.0.1:5000:127.0.0.1:7443",
+            "--",
+            "dev@build.example",
+        ]);
+        let err = read(&without).unwrap_err();
+        assert!(err.contains("ExitOnForwardFailure=yes"), "{err}");
+        let command = call(&[
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "--",
+            "dev@build.example",
+            "true",
+        ]);
+        let err = read(&command).unwrap_err();
+        assert!(err.contains("ExitOnForwardFailure=yes"), "{err}");
     }
 
     #[test]
     fn what_it_cannot_read_is_refused() {
         let spec = "127.0.0.1:5000:127.0.0.1:80";
         for words in [
-            &[][..],
-            &["-T"],
-            &["-x", "dev@build.example", "true"],
-            &["-o"],
-            &["-p", "x", "dev@build.example", "true"],
-            &["-p", "0", "dev@build.example", "true"],
-            &["dev@build.example"],
-            &["-N", "dev@build.example"],
-            &["-L", spec, "dev@build.example"],
-            &["-N", "-L", spec, "dev@build.example", "true"],
+            vec![],
+            call(&[]),
+            call(&["--"]),
+            call(&["-x", "--", "dev@build.example", "true"]),
+            call(&["-o"]),
+            call(&["-p", "x", "--", "dev@build.example", "true"]),
+            call(&["-p", "0", "--", "dev@build.example", "true"]),
+            call(&["--", "dev@build.example"]),
+            call(&["-N", "--", "dev@build.example"]),
+            call(&[
+                "-o",
+                "ExitOnForwardFailure=yes",
+                "-L",
+                spec,
+                "--",
+                "dev@build.example",
+            ]),
+            call(&[
+                "-N",
+                "-o",
+                "ExitOnForwardFailure=yes",
+                "-L",
+                spec,
+                "--",
+                "dev@build.example",
+                "true",
+            ]),
         ] {
-            assert!(read(words).is_err(), "{words:?}");
+            assert!(read(&words).is_err(), "{words:?}");
         }
     }
 }
