@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use futures::channel::oneshot;
 use futures::future::LocalBoxFuture;
 use futures::FutureExt as _;
@@ -85,10 +85,13 @@ fn status_field(known: &[(&str, &str, &str, &str)]) -> FieldInfo {
     field
 }
 
+/// A resource whose last run, at [`ITEM_TIME`], succeeded: as the daemon
+/// says it after such a run, it is due again `interval_secs` later.
 fn resource(
     kind: &str,
     label: &str,
-    shape: &str,
+    shape: Option<&str>,
+    interval_secs: i64,
     item_count: u64,
     fields: Vec<FieldInfo>,
 ) -> ResourceStatus {
@@ -98,10 +101,10 @@ fn resource(
         item_count,
         last_run_at: Some(item_time()),
         last_ok_at: Some(item_time()),
-        next_due_at: None,
+        next_due_at: Some(item_time() + TimeDelta::seconds(interval_secs)),
         last_error: None,
         syncing: false,
-        shape: Some(shape.into()),
+        shape: shape.map(str::to_owned),
         fields,
     }
 }
@@ -160,12 +163,14 @@ fn tool(
 /// four resources `repository`, `branch`, `issue` and `pull_request` (each
 /// record but a repository under its repository), its three views and its
 /// three tools `github:pulls`, `github:issues` and `github:repos`, all in the
-/// bottom pane. Every resource last synced at [`ITEM_TIME`].
+/// bottom pane. Every resource last synced at [`ITEM_TIME`] and is due again
+/// after its interval in the plugin's manifest.
 pub fn github_status() -> PluginStatus {
     let repository = resource(
         "repository",
         "Repositories",
-        "repository",
+        Some("repository"),
+        3600,
         2,
         vec![
             role(field("repository", "Repository", "text"), "repository"),
@@ -177,7 +182,8 @@ pub fn github_status() -> PluginStatus {
     let branch = resource(
         "branch",
         "Branches",
-        "branch",
+        Some("branch"),
+        600,
         4,
         vec![
             parent_repository(),
@@ -189,7 +195,8 @@ pub fn github_status() -> PluginStatus {
     let issue = resource(
         "issue",
         "Issues",
-        "ticket",
+        Some("ticket"),
+        300,
         12,
         vec![
             parent_repository(),
@@ -209,7 +216,8 @@ pub fn github_status() -> PluginStatus {
     let pull_request = resource(
         "pull_request",
         "Pull requests",
-        "change",
+        Some("change"),
+        300,
         3,
         vec![
             parent_repository(),
@@ -262,10 +270,11 @@ pub fn github_status() -> PluginStatus {
         &["private"],
         None,
     );
+    // The daemon fills in the children's sort when they declare none.
     repos.children = Some(ChildrenInfo {
         resource: "branch".into(),
         columns: strings(&["title", "protected", "commit"]),
-        sort: None,
+        sort: Some(newest_first()),
     });
 
     PluginStatus {
@@ -335,13 +344,11 @@ pub fn with_state(mut status: PluginStatus, state: PluginState) -> PluginStatus 
 
 /// A plugin `notes` named `Notes`, ready, with no icon: one resource `note`
 /// (no field but its title) and one tool `notes:recent`, `Recent notes`, in
-/// the right pane, on the resource's default view.
+/// the right pane, on the resource's default view (as the daemon makes it:
+/// `title`, the declared fields, then `updated_at`; every filterable field).
 pub fn right_tool_status() -> PluginStatus {
-    let note = ResourceStatus {
-        shape: None,
-        ..resource("note", "Notes", "", 1, Vec::new())
-    };
-    let recent = view("note", "note", &["title"], &[], None);
+    let note = resource("note", "Notes", None, 600, 1, Vec::new());
+    let recent = view("note", "note", &["title", "updated_at"], &[], None);
     PluginStatus {
         id: "notes".into(),
         name: "Notes".into(),

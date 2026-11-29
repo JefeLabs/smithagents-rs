@@ -19,7 +19,7 @@ use smithagents_core::intent::{
     AgentDefaults, CreateIntentRequest, Intent, IntentKind, IntentState, SeedInput,
 };
 use smithagents_core::limits::{Limits, LimitsStatus};
-use smithagents_core::plugin::{PluginStatus, ToolInfo};
+use smithagents_core::plugin::{PluginState, PluginStatus, ToolInfo};
 use tokio::sync::mpsc::Receiver;
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -336,6 +336,35 @@ async fn changing_a_limit_brings_a_limits_event() {
         _ => None,
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_plugin_event_is_followed_by_the_tools_the_daemon_lists() {
+    // The test daemon has the built-in Feedback plugin: turning it off
+    // through its route publishes `plugin_updated`.
+    let home = TestHome::new();
+    let (_link, mut rx) = connected(&home).await;
+    let other = client_for(&home);
+    let off = other.set_plugin_enabled("feedback", false).await.unwrap();
+    assert_eq!(off.state, PluginState::Disabled);
+    until(&mut rx, "feedback turned off", |a| match a {
+        Action::Event(e) => match &e.kind {
+            EventKind::PluginUpdated(status)
+                if status.id == "feedback" && status.state == PluginState::Disabled =>
+            {
+                Some(())
+            }
+            _ => None,
+        },
+        _ => None,
+    })
+    .await;
+    // The plugins are known, so the link reads the tools again, at once.
+    let tools = match next(&mut rx, "the tools").await {
+        Action::ToolsLoaded(tools) => tools,
+        other => panic!("expected the tools, got {other:?}"),
+    };
+    assert_eq!(tools, other.tools().await.unwrap());
 }
 
 #[tokio::test]

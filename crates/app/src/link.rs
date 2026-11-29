@@ -888,7 +888,8 @@ async fn connect_and_forward(
     // A 410 on subscribing (events too old, or a restarted daemon) is a
     // failure like any other: the next round takes a fresh snapshot. The
     // limits status, the plugins and the tools alone are kept as they came:
-    // the connect does not need them.
+    // the connect does not need them, and a read of the plugins or the tools
+    // that takes over 3 s counts as failed.
     let fetch = async {
         let latest_seq = client.health().await?.latest_seq;
         let repos = client.list_repos().await?;
@@ -897,14 +898,13 @@ async fn connect_and_forward(
         let defaults = client.agent_defaults().await?;
         let feedback = client.feedback_settings().await?;
         let limits = client.limits().await;
-        let plugins = client.plugins().await;
-        let tools = client.tools().await;
+        let plugins = tools::read_at_connect(client.plugins(), client.tools()).await;
         let events = client.events(Some(latest_seq)).await?;
         Ok::<_, ClientError>((
-            latest_seq, repos, agents, intents, defaults, feedback, limits, plugins, tools, events,
+            latest_seq, repos, agents, intents, defaults, feedback, limits, plugins, events,
         ))
     };
-    let (latest_seq, repos, agents, intents, defaults, feedback, limits, plugins, tools, events) =
+    let (latest_seq, repos, agents, intents, defaults, feedback, limits, plugins, events) =
         match tokio::time::timeout(config.snapshot_timeout, fetch).await {
             Ok(fetched) => fetched.map_err(unreachable)?,
             Err(_) => return Err(unreachable("the daemon did not answer in time")),
@@ -923,7 +923,6 @@ async fn connect_and_forward(
     send(tx, Action::AgentDefaultsLoaded(defaults)).await?;
     send(tx, Action::FeedbackSettingsLoaded(feedback)).await?;
     send_limits_at_connect(tx, limits).await?;
-    let plugins = tools::plugins_at_connect(plugins, tools);
     let plugins_known = matches!(plugins, Action::PluginsLoaded { .. });
     send(tx, plugins).await?;
     // Commands work from here on; the UI sees `Connected` after this.
@@ -1290,20 +1289,22 @@ mod tests {
         assert!(rx.try_recv().is_err(), "nothing else is sent");
     }
 
-    /// A `plugin_updated` event of the GitHub plugin, ready, with nothing
-    /// synced.
+    /// The GitHub plugin, ready, with no resource, as an event carries it.
+    fn github() -> smithagents_core::plugin::PluginStatus {
+        serde_json::from_value(serde_json::json!({
+            "id": "github", "name": "GitHub", "version": "0.1.0", "host": "dylib",
+            "builtin": true, "enabled": true, "state": {"kind": "ready"},
+            "hosts": [], "secrets": [], "settings": [], "resources": []
+        }))
+        .unwrap()
+    }
+
+    /// A `plugin_updated` event of [`github`].
     fn plugin_event(seq: u64) -> Event {
-        let status: smithagents_core::plugin::PluginStatus =
-            serde_json::from_value(serde_json::json!({
-                "id": "github", "name": "GitHub", "version": "0.1.0", "host": "dylib",
-                "builtin": true, "enabled": true, "state": {"kind": "ready"},
-                "hosts": [], "secrets": [], "settings": [], "resources": []
-            }))
-            .unwrap();
         Event {
             seq,
             at: "2026-11-29T10:00:00Z".parse().unwrap(),
-            kind: smithagents_core::event::EventKind::PluginUpdated(status),
+            kind: smithagents_core::event::EventKind::PluginUpdated(github()),
         }
     }
 
@@ -1341,6 +1342,19 @@ mod tests {
         P: FnMut(bool) -> Fut,
         Fut: Future<Output = Option<Action>>,
     {
+        forwarded_actions(events, known, reread)
+            .await
+            .iter()
+            .map(short)
+            .collect()
+    }
+
+    /// [`forwarded`], the actions as they were sent.
+    async fn forwarded_actions<P, Fut>(events: Vec<Event>, known: bool, reread: P) -> Vec<Action>
+    where
+        P: FnMut(bool) -> Fut,
+        Fut: Future<Output = Option<Action>>,
+    {
         let (tx, mut rx) = mpsc::channel(16);
         let hour = Duration::from_secs(3600);
         let read = || async { Ok(status(1.0)) };
@@ -1359,7 +1373,7 @@ mod tests {
         assert!(matches!(forwarded, Ok(())));
         let mut seen = Vec::new();
         while let Ok(action) = rx.try_recv() {
-            seen.push(short(&action));
+            seen.push(action);
         }
         seen
     }
@@ -1410,5 +1424,37 @@ mod tests {
         let seen = forwarded(vec![plugin_event(1), plugin_event(2)], false, reread).await;
         assert_eq!(seen, ["event 1", "event 2"]);
         assert_eq!(*calls.borrow(), [false, false]);
+    }
+
+    #[tokio::test]
+    async fn a_reread_that_does_not_answer_sends_nothing_and_the_events_go_on() {
+        use crate::model::ShellModel;
+
+        let start = Instant::now();
+        let reread = |_| std::future::pending::<Option<Action>>();
+        let sent = forwarded_actions(vec![plugin_event(1), event(2)], true, reread).await;
+        assert!(
+            start.elapsed() >= LIMITS_READ_TIMEOUT,
+            "given up on after {:?}",
+            start.elapsed()
+        );
+        let seen: Vec<String> = sent.iter().map(short).collect();
+        assert_eq!(seen, ["event 1", "event 2"], "the event after it passes");
+
+        // The model keeps the tools it held.
+        let mut model = ShellModel::new();
+        model.apply(Action::Snapshot {
+            agents: Vec::new(),
+            repos: Vec::new(),
+            latest_seq: 0,
+        });
+        model.apply(Action::PluginsLoaded {
+            plugins: vec![github()],
+            tools: vec![issues_tool()],
+        });
+        for action in sent {
+            model.apply(action);
+        }
+        assert_eq!(model.plugins().tools(), [issues_tool()]);
     }
 }

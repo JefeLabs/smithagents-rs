@@ -64,10 +64,11 @@ impl PluginsModel {
     }
 
     /// Takes in `plugins` and `tools` in place of what is held (a
-    /// `PluginsLoaded`), and raises every resource's data revision: the
-    /// records may have changed while nothing was followed. Returns whether
-    /// anything held changed, which a load always does unless it lists no
-    /// resource and the same plugins and tools as before.
+    /// `PluginsLoaded`), and raises the data revision of every resource it
+    /// lists or that was ever held: the records may have changed while
+    /// nothing was followed. Returns whether anything held changed, which a
+    /// load always does once any resource was ever held; before that, only
+    /// when the plugins or the tools differ.
     pub(crate) fn load(&mut self, plugins: Vec<PluginStatus>, tools: Vec<ToolInfo>) -> bool {
         let mut raised: BTreeSet<(String, String)> = self.revisions.keys().cloned().collect();
         raised.extend(

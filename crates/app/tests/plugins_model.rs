@@ -143,6 +143,16 @@ fn counts_and_syncs_move_a_resources_data_revision() {
     let issue = rev(&m, "issue");
     m.apply(ev(6, synced("repository", 1, 0)));
     assert_eq!(rev(&m, "issue"), issue);
+    // A deletion raises only what descends from the resource: nothing is
+    // under a branch, and the issues and pull requests are its siblings.
+    let before: Vec<u64> = KINDS.iter().map(|k| rev(&m, k)).collect();
+    m.apply(ev(7, synced("branch", 0, 1)));
+    let after: Vec<u64> = KINDS.iter().map(|k| rev(&m, k)).collect();
+    assert_eq!(
+        after,
+        [before[0], before[1] + 1, before[2], before[3]],
+        "{KINDS:?}"
+    );
 }
 
 #[test]
