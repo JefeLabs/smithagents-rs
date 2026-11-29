@@ -48,8 +48,8 @@ certificate. [decided]
 
 ## Non-goals
 
-- Creating machines: Coder spaces and RunPod pods (B2). One Workspace across
-  several runtimes (B3). Clone from a provider and host sign-in (A3). The
+- Creating machines: Coder spaces, RunPod pods and Thunder Compute instances
+  (B2). One Workspace across several runtimes (B3). Clone from a provider and host sign-in (A3). The
   secrets and sign-in services (A1, A2).
 - Building, cross-compiling or downloading the daemon. See "Where the daemon
   comes from".
