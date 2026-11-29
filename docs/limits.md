@@ -19,7 +19,7 @@ The limits are set in **Settings → Limits**, the last section of Settings, bel
 | **Tokens used this week reach** | the same | this week's counted tokens have reached it |
 | **The plan's limit is reached** | On | the plan's newest reading refuses requests |
 
-A GB is 2^30 bytes, for memory and for disk. A value set through the API that the menu does not offer is shown as it is, with no entry checked, and stays until you pick another.
+A GB is 2^30 bytes, for memory and for disk. A value set through the API reaches the app when it next connects and loads the record again; one the menu does not offer is then shown as it is, with no entry checked, and stays until you pick another.
 
 - **A choice is the daemon's to take.** It sends the whole agent defaults record (the limits and **Agents working at once** of Agent defaults are one record) with that one value changed. Nothing changes on screen until the daemon answers. One change is in flight at a time across both sections: until the answer comes, every limit and **Agents working at once** are disabled, and the one sent shows that it is loading. A refusal, or no answer in time, shows under the control that sent it.
 - **Before the daemon's record is loaded**, every limit reads **Unavailable** and is disabled, and the help line says "Not connected to the daemon".
@@ -56,7 +56,7 @@ A repository held by its disk waits as a busy plain folder does: its intents tak
 
 The daemon samples CPU use and free memory every 5 seconds, and the free space of its disks every 30 seconds, whether or not a limit is set.
 
-- **CPU use.** Each sample is the use of all cores together over the 5 seconds before it, from 0 to 100% (100% means every core is busy). The limit is judged on the mean of the samples of the last 60 seconds, and holds while that mean is above it. It is CPU use, not the system's load average.
+- **CPU use.** Each sample is the use of all cores together over the 5 seconds before it, from 0 to 100% (100% means every core is busy). The limit is judged on the mean of the samples of the last 60 seconds, and holds while that mean is above it. It is CPU use, not the system's load average. After the machine has slept for a minute or more, the samples from before are too old to count, so the figure starts again from one fresh sample, and is a minute's mean again once a minute of samples has built up.
 - **Free memory** is the memory that can be given to a new program now, without swapping: on macOS, free, inactive and purgeable memory less the compressed pages; on Linux, the kernel's `MemAvailable`. It is about what a free-memory tool reports, and lower than Activity Monitor's "Memory Pressure" suggests: macOS keeps memory in use for caches, so a healthy machine can show little free. Look at the figure in Settings before choosing a floor: one chosen without looking can hold the queue for good. The limit is judged on the latest sample.
 - **Free disk space** is what the file system says the daemon's user can still write, as `df` shows it. Finder shows more, because it counts space macOS could purge. Two kinds of folder are read: the daemon's home (`<home>` is `~/.smithagents`, or `SMITHAGENTS_HOME` when set), where the worktrees and the database are, and the folder of every repository of the Workspace (such as `/path/to/repo`). The limit is judged on the latest reading.
 
@@ -76,7 +76,7 @@ The cost shown beside the tokens reads "est.": it is the agent CLI's own figure 
 
 The agent CLI can write a line into a turn's output that names one of the plan's windows (five hours, seven days, and so on), the share of it that is used, when it resets, and whether requests are allowed (`allowed`, `allowed_warning`, `rejected`). The daemon keeps the newest reading of each window, in its database.
 
-- **Known only as of the last turn.** Nothing reads the plan without running a turn, so the reset time and the share used are what the last turn reported, each shown with when it was read. Before any turn has reported, the app says "Plan usage: not known yet. The agent reports it with each turn." A polish pass reports no window.
+- **Known only as of the last turn.** Nothing reads the plan without running a turn, so the reset time and the share used are what the last turn reported, each shown with when it was read. Before any turn has reported, and again once every reading is too old to show (see old readings, below), the app says "Plan usage: not known yet. The agent reports it with each turn." A polish pass reports no window.
 - **The share used, not what is left.** The CLI gives a share of the window, not a number of tokens left.
 - **Old readings.** A reading is no longer shown once its reset time has passed, or 8 days after it was read when it has no reset time (or one that is not believed, below).
 
@@ -126,7 +126,7 @@ A start changes the machine after the decision that allowed it. So while a CPU, 
 
 **Numbers.** Memory and disk are in GB of 2^30 bytes, with one decimal under 10 GB ("6.1 GB") and whole from 10 GB up ("120 GB"); tokens with one decimal of K, M or B ("3.2M", "5B"); CPU and the plan's share in whole percent; a cost with two decimals. Beside a limit, a reading is never shown on the other side of it, so a reading that holds never reads as its limit: free memory and disk space are rounded down ("3.9 GB", never "4 GB", under a 4 GB floor), tokens used are rounded down ("4.9M of 5M" while the budget is not reached), and CPU use is kept on its side of the limit ("86%" for 85.3% over an 85% limit; away from it, the nearest percent, "91%"). The Now block, the status bar and the sentences above all read the same way.
 
-**How fresh.** The app reads the daemon's status when it connects and then every 15 seconds, and follows the daemon's `limits_updated` events for everything else (the holds, the usage, the plan's readings). So the machine's numbers in the status bar and the Now block can be up to 15 seconds older than what the daemon last measured, while a hold that starts or ends reaches the app with its event.
+**How fresh.** The app reads the daemon's status when it connects, again 5 seconds later (a daemon that has just started has its first CPU figure by then), and then every 15 seconds, and follows the daemon's `limits_updated` events for everything else (the holds, the usage, the plan's readings). So the machine's numbers in the status bar and the Now block can be up to 15 seconds older than what the daemon last measured, while a hold that starts or ends, or a change of the usage or the plan's readings, reaches the app with its event within about 5 seconds: the daemon notices it at its next sample. If the status cannot be read when the app connects, the app connects without it, and the reads after it keep trying.
 
 **While the app is not connected**, the Now block and the status bar's left zone are not drawn. A queued intent still says why it waits, from the last status the app has: the last reason known, which can be out of date. A hold may have ended since, and a time it names may have passed, which then reads with its date ("A new day starts on Nov 29 at 12:00 AM.").
 
@@ -158,7 +158,7 @@ All routes are on the daemon's loopback port, with the header `Authorization: Be
 | `hold_on_plan_limit` | `true`, `false` | `false` |
 
 - `queue_limit` is **Agents working at once**: 1 to 64, or `null` or `0` for no limit.
-- A `0` is stored as `null`. A value outside its range answers 400 `invalid` and stores nothing, with a message that names the first such field and its range: "cpu_max_percent must be 10 to 99 (0 or null turns it off)".
+- A `0` is stored as `null`. A value outside its range answers 400 `invalid` and stores nothing, with a message that names the first such field and its range: "cpu_max_percent must be 10 to 99 (0 or null turns it off)". A value that is not of the field's type at all cannot be read: a negative number, a fraction, a `cpu_max_percent` of 256 or more, a memory or disk floor of 2^32 or more, a `hold_on_plan_limit` of `null`, or `"limits": null` answers 400 `bad_request` with "invalid JSON: …", and stores nothing either.
 - The `PUT` replaces the whole record: a body without `limits` turns every limit off, and a field missing from `limits` is off. Send the record you read with the one value changed, as the app does. A record stored before there were limits reads as every limit off.
 
 **The status** of `GET /v1/limits`, here from a machine five hours behind UTC, on a Saturday:
@@ -196,7 +196,7 @@ All routes are on the daemon's loopback port, with the header `Authorization: Be
 }
 ```
 
-- `cpu_percent` is the mean of the last minute. It, `memory`, a disk's numbers, and a window's `utilization` and `resets_at` are `null` when not known, as is a period's `cost_usd` when no run reported one. `disks` lists the home first (`repo_id: null`), then every repository; a disk that cannot be read has `null` numbers. `plan` is empty until a turn has reported, and is sorted by window name.
+- `cpu_percent` is the mean of the last minute. It, `memory`, a disk's numbers, and a window's `utilization` and `resets_at` are `null` when not known, as is a period's `cost_usd` when no run reported one. `disks` lists the home first (`repo_id: null`), then every repository; a disk that cannot be read has `null` numbers. `plan` is empty until a turn has reported, and again once every reading is too old to show ([the plan's windows](#the-plans-windows)); it is sorted by window name.
 - `holds` lists what holds the queue now, in this order: `plan`, `tokens_week`, `tokens_day`, the home's `disk`, `memory`, `cpu`, `spacing`, then the repositories' `disk` holds. The other kinds:
 
 ```json
@@ -215,7 +215,7 @@ All routes are on the daemon's loopback port, with the header `Authorization: Be
   A `plan` hold whose reset time was not believed has `resets_at: null`, and `until` is when the queue tries again.
 - The route fails only as every route can: 401 `unauthorized` without the token, 500 `store_error`.
 
-**The event.** `limits_updated` on `/v1/events` carries the same object. The daemon publishes it when the holds change (which limits hold, whatever the numbers inside them), when the plan's readings shown or the usage change, and at once after a change of the limits or an intent's start. A status that differs only in the machine's numbers is not published, nor is the first one after the daemon starts: the numbers move at every sample. A client that shows them reads the route, as the app does every 15 seconds.
+**The event.** `limits_updated` on `/v1/events` carries the same object. The daemon publishes it when the holds change (which limits hold, whatever the numbers inside them) and when the plan's readings shown or the usage change, within about 5 seconds: it notices such a change when it works out the status at its next sample, and a turn that records its usage publishes nothing by itself. After a change of the limits or an intent's start it publishes at once. A status that differs only in the machine's numbers is not published, nor is the first one after the daemon starts: the numbers move at every sample. A client that shows them reads the route, as the app does every 15 seconds.
 
 With every limit off, nothing about limits can fail a start. With a limit on, each decision to start reads the usage and the plan's readings from the daemon's database; if that read fails, nothing starts: the queue's pass logs the failure and is run again after the next sample, and a Send answers 500 `store_error`.
 

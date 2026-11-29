@@ -22,7 +22,7 @@
 - Work only in `.worktrees/resource-limits` on `feat/resource-limits`. Never push, open a pull request, run `gh`, merge, force, amend, `git reset --hard` or bare `git stash`. Never install anything. Never stop or signal a process you did not start.
 - One new crate dependency: `sysinfo` in `crates/server` only, as `default-features = false, features = ["system"]`. Its version is `0.31.4`, the one already in `Cargo.lock` (through GPUI), so the lock gains no second copy and nothing is downloaded; read that version's documentation in the Cargo registry folder before using it (the names below are those of 0.31). `fs2` is already a dependency of the daemon.
 - Migration `0007_limits.sql`. D1 takes `0006` on another branch; if the order of merges changes, the coordinator renames the file.
-- `smithagents_core::PROTOCOL` becomes `3`: the number on `main` (`2`) plus one, which the coordinator sets again after the rebase.
+- `smithagents_core::PROTOCOL` becomes `4`: the number on `main` (`3`) plus one, as the coordinator set it again after the rebase.
 
 **Tests**
 - No test runs a real `claude`, `gh`, `git` host, `mise` or `agent-browser`, uses the network beyond loopback, captures the screen or launches the desktop app. `claude` is `crates/server/tests/bin/fake-claude`; new stream lines are written by hand in the form of `crates/server/tests/fixtures/`.
@@ -77,11 +77,11 @@
 
 ### Task 1: The record and the protocol
 
-The wire types of the whole part, the limits in the agent defaults with their validation, the new event kind, and protocol 3. Nothing measures or holds yet.
+The wire types of the whole part, the limits in the agent defaults with their validation, the new event kind, and protocol 4. Nothing measures or holds yet.
 
 **Files:**
 - Create: `crates/core/src/limits.rs`
-- Modify: `crates/core/src/lib.rs` (`pub mod limits;`, `PROTOCOL = 3`), `crates/core/src/intent.rs` (`AgentDefaults`), `crates/core/src/event.rs` (`LimitsUpdated`, `TYPES`)
+- Modify: `crates/core/src/lib.rs` (`pub mod limits;`, `PROTOCOL = 4`), `crates/core/src/intent.rs` (`AgentDefaults`), `crates/core/src/event.rs` (`LimitsUpdated`, `TYPES`)
 - Modify: `crates/server/src/intents.rs` (`AGENT_DEFAULTS_KEY` `pub(crate)`, `stored_agent_defaults`, `agent_defaults`, `set_agent_defaults`)
 - Modify: `crates/app/src/model.rs` (the new kind joins the `=> false` arm), `crates/app/src/views/settings/agent_defaults.rs` (a queue-limit change sends the record the model has)
 - Modify, to keep compiling: every `AgentDefaults { .. }` literal in `crates/server/tests/queue.rs`, `crates/client/tests/intents.rs`, `crates/app/tests/agent_defaults.rs`, `crates/app/tests/intent_model.rs`, `crates/app/tests/link.rs` (add `..AgentDefaults::default()`)
@@ -274,7 +274,7 @@ The wire types of the whole part, the limits in the agent defaults with their va
 
 - [ ] **Step 2: Run them and see them fail** — `cargo test -p smithagents-core limits 2>&1 | tail -20`. Expected: `unresolved module limits`.
 
-- [ ] **Step 3: Write `core::limits`, `AgentDefaults.limits`, the event kind and `PROTOCOL = 3`** as under Interfaces. `validated` checks the fields in the struct's order and returns the first refusal.
+- [ ] **Step 3: Write `core::limits`, `AgentDefaults.limits`, the event kind and `PROTOCOL = 4`** as under Interfaces. `validated` checks the fields in the struct's order and returns the first refusal.
 
 - [ ] **Step 4: The daemon's side.** `stored_agent_defaults` reads the setting (none: the default) and applies `queue_limit.filter(n > 0)` and `Limits::without_zeros`. `IntentService::agent_defaults` returns it. `set_agent_defaults` checks the queue limit as today, then `limits.validated()` (`Err` → `IntentError::Invalid(message)`), and stores `AgentDefaults { queue_limit, limits }`.
 
@@ -282,7 +282,7 @@ The wire types of the whole part, the limits in the agent defaults with their va
 
 - [ ] **Step 6: Run the full check.** Expected: clean.
 
-- [ ] **Step 7: Commit** — `feat(core): limits in the agent defaults, the usage and status types, protocol 3`.
+- [ ] **Step 7: Commit** — `feat(core): limits in the agent defaults, the usage and status types, protocol 4`.
 
 ---
 

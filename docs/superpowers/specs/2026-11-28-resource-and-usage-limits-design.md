@@ -196,8 +196,9 @@ Smaller choices, each with the way not taken:
 - **The holds are pushed, the numbers polled.** The app keeps its model from
   events, and a change in what holds the queue, the plan or the usage comes
   as one. The machine's numbers move at every sample: the app reads them
-  from the route when it connects and every 15 seconds while connected,
-  rather than the daemon filling its event log with them. [my call]
+  from the route when it connects, 5 seconds later, and then every 15
+  seconds while connected, rather than the daemon filling its event log
+  with them. [my call]
 
 ## The design
 
@@ -274,15 +275,16 @@ A background task in the daemon, the **limits monitor**
 (`crates/server/src/limits/`), reads the machine through a probe:
 
 ```rust
-pub trait MachineProbe: Send + 'static {
-    /// CPU use of the whole machine since the previous call, as a share of
-    /// all cores, 0.0 to 100.0. `None`: it cannot be read.
-    fn cpu_percent(&mut self) -> Option<f32>;
+pub trait MachineProbe: Send + Sync + 'static {
+    /// CPU use of the whole machine since the previous call (or since the
+    /// probe was made), as a share of all cores, 0.0 to 100.0. `None`: it
+    /// cannot be read.
+    fn cpu_percent(&self) -> Option<f32>;
     /// Memory a program can still get, and the machine's memory, in bytes.
-    fn memory(&mut self) -> Option<MemoryReading>;
+    fn memory(&self) -> Option<MemoryReading>;
     /// Space the daemon's user can still write on the disk that holds
     /// `path`, and that disk's size, in bytes.
-    fn disk(&mut self, path: &Path) -> Option<DiskReading>;
+    fn disk(&self, path: &Path) -> Option<DiskReading>;
 }
 ```
 
@@ -299,8 +301,8 @@ pub trait MachineProbe: Send + 'static {
   seconds: the daemon's home (worktrees and the database are there) and the
   folder of every repository of the Workspace. The task runs whether or not
   a limit is set, so the numbers can be shown and a limit that is turned on
-  has a full minute behind it. The first CPU call only sets a starting point
-  and its answer is thrown away.
+  has a full minute behind it. The probe takes the CPU's starting point when
+  it is made, and answers none for the first 200 ms after that.
 - **What "CPU is busy" means.** [my call] Each sample is the average use of
   all cores over the 5 seconds before it (100 means every core is busy). The
   limit is judged on the mean of the samples of the last 60 seconds. It
@@ -416,7 +418,7 @@ key in both spellings:
 |---|---|---|
 | status | `status` | `allowed`, `allowed_warning` or `rejected`; any other value and the line is skipped |
 | window | `rateLimitType`, `rate_limit_type` | kept as written when it is 1 to 40 of `a-z`, `0-9`, `_`; else `unknown` |
-| reset time | `resetsAt`, `resets_at` | a number of seconds since 1970; a number of 10^11 or more is taken as milliseconds; anything else is no reset time |
+| reset time | `resetsAt`, `resets_at` | a number of seconds since 1970; a number of 10^11 or more is taken as milliseconds; a time past the year 9999 (a reset in microseconds is one), which the store could not read back, and anything else is no reset time |
 | share used | `utilization` | a finite number, brought into 0 to 1; anything else is not known |
 
 A line that cannot be read is skipped with a debug log. It never fails a
@@ -476,12 +478,14 @@ impl LimitsMonitor {
 }
 ```
 
-- A scheduler pass asks before each start. With `all` not empty it starts
+- While a limit is on, a scheduler pass asks before each start; with every
+  limit off it does not ask. With `all` not empty it starts
   nothing more. Otherwise the repositories in `repos` join the held folders
   that `next_startable` is given, so their intents wait and take no slot.
   `next_startable` keeps its signature.
-- Send asks the same way. An intent it may not start is saved `Queued`, as
-  Send does today when the queue is full. It is not an error.
+- Send asks the same way, and with every limit off does not ask either. An
+  intent it may not start is saved `Queued`, as Send does today when the
+  queue is full. It is not an error.
 - `IntentService::start` itself checks no limit, as it checks no dependency
   or slot today.
 - Never held: a chat message, an agent the owner starts, a polish pass, a
@@ -677,7 +681,7 @@ Times are in the app's own time zone.
 |---|---|
 | A reading cannot be taken | "not available"; its limit holds nothing; logged once; Settings says so |
 | A sample panics | logged; the next sample runs |
-| The store fails while the gate is asked | the pass fails and is logged, as a failed pass is today; nothing starts; Send answers 500 `store_error` |
+| The store fails while the gate is asked (a limit is on; with every limit off it is not asked) | the pass fails and is logged, as a failed pass is today; nothing starts; Send answers 500 `store_error` |
 | Usage or a plan reading cannot be saved | logged; the turn goes on |
 | A rate-limit line cannot be read | skipped, debug log |
 | A limit is out of range | 400 `invalid`; nothing is stored |
@@ -715,9 +719,10 @@ for real time.
 ## Compatibility
 
 - **Protocol: one more than `main`'s at merge time**: 4, since the plugin
-  work on `main` raised it to 3 first. [my call] The app's connect now
-  needs `GET /v1/limits`, the status has enums a peer must know, and an
-  older app's `PUT` of agent defaults would turn the limits off.
+  work on `main` raised it to 3 first. [my call] The app now reads
+  `GET /v1/limits` (its connect goes on without it when the read fails),
+  the status has enums a peer must know, and an older app's `PUT` of agent
+  defaults would turn the limits off.
 - **What an older app sees.** Its start finds a daemon of another protocol
   and shows the version banner that asks before restarting it, as after
   folder mode. It never attaches to a daemon whose holds it could not
