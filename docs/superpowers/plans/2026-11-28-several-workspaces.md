@@ -22,7 +22,7 @@
 
 ### What this plan does not touch
 
-- No database migration. `smithagents_core::PROTOCOL` stays 2. No new crate dependency.
+- No database migration. `smithagents_core::PROTOCOL` stays 4 (`main`'s). No new crate dependency.
 - Nothing in `crates/core`, `crates/client` or `crates/server` changes: `ensure_daemon_with` already starts a daemon for any home. `LinkConfig` keeps its shape (plan 2 changes it).
 - Not edited here: `crates/app/src/views/status_bar.rs`, `crates/app/src/views/settings/agent_defaults.rs`, `crates/app/src/link.rs`, `crates/app/src/model.rs`.
 - **Files this plan and C1's app plan (resource and usage limits, `feat/resource-limits`) both edit:** `crates/app/src/view_models.rs` (here only `connection_banner`, `banner_text`, `status_to_show`), `crates/app/src/shell_state.rs`, `crates/app/src/shell.rs` (here only `ShellOptions`, `Shell::shut_down`, `Shell::focus`, `Shell::set_workspace_card`, the left pane in `Shell::render`, `app_menus`), `crates/app/tests/view_models.rs`, `crates/app/tests/status_bar.rs`. Keep edits there to what the task names; whichever merges second rebases.
@@ -44,8 +44,9 @@
 - Per-Workspace app files, in the Workspace's folder: `app-state.json` and the feedback draft (`feedback/draft/`). Shared by all, in the app home: `app-layout.json`, `app-window.json`, `app-settings.json`.
 - A name is 1 to 60 characters (`char`s) after trimming, and is stored trimmed. Names need not be unique.
 - An entry whose `runtime.kind` this version does not know is kept in the file exactly as read, listed with `Needs a newer SmithAgents`, never opened and never edited; it may be removed.
-- A file that cannot be read is renamed to `app-workspaces.json.unreadable`, the list starts over with `local`, and the status bar says `The list of Workspaces could not be read. It was set aside as app-workspaces.json.unreadable.`
-- At launch the app opens `last_opened` when it names a Workspace this version opens, else `local`. Launching writes nothing. `last_opened` is written when the owner opens or creates a Workspace.
+- A key this version does not know, at the top of the file, on an entry of a known kind or inside its `runtime`, is kept and written back with its value in its place; `crates/app/Cargo.toml` names serde_json's `preserve_order` for it (a feature of a crate already used, not a new crate).
+- A file that was read and could not be understood is renamed to `app-workspaces.json.unreadable`, the list starts over with `local`, and the status bar says `The list of Workspaces could not be read. It was set aside as app-workspaces.json.unreadable.` (the start page says it too, for the whole run). A file that cannot be read at all (its permissions, an I/O error) is held where it is, as a failed set-aside is (Decision 8).
+- At launch the app opens `last_opened` when it names a Workspace this version opens, else `local`. Launching writes nothing to the list, but for setting aside a file it could not understand; it creates and holds `<app home>/app.lock`, an empty file (Decision 14). `last_opened` is written when the owner opens or creates a Workspace.
 - **Removing a Workspace removes it from the list only. Nothing on disk is deleted.**
 
 ### Texts, exactly
@@ -59,7 +60,8 @@
 | Row menu | `Edit…`, `Remove…`; on the open Workspace both disabled under `Open another Workspace first.` |
 | New | button `New Workspace`; fields `Name`, `Where it runs` with `This computer`; buttons `Create Workspace`, `Cancel`; refusal `Enter a name` |
 | Remove | title `Remove <name> from this app?`; text `Its folder, <folder>, stays on disk with its intents and chats. Work it has queued keeps running until it is done.`; buttons `Remove`, `Cancel` (Cancel is the default) |
-| Card menu, app menu | the Workspaces, then `New Workspace…` and `Workspaces…`; the app menu's `Workspaces…` is ⇧⌘O (`cmd-shift-o`) |
+| Card menu | the Workspaces this version opens, the open one checked, then `New Workspace…` and `Workspaces…` |
+| App menu | `Workspaces…` only, ⇧⌘O (`cmd-shift-o`) |
 | Status bar | `The list of Workspaces could not be read. It was set aside as app-workspaces.json.unreadable.` |
 
 Sentences the design does not quote, written for this plan in the app's voice: `A name has at most 60 characters.`; `Could not save the list of Workspaces: <error>`; `Could not create the folder <folder>: <error>`; `The list of Workspaces could not be read or set aside (<error>). Changes to the list are not saved.`; for an entry of a newer kind, `Nothing on disk is deleted.`; the edit form's title `Edit <name>` and its button `Save`.
@@ -93,12 +95,20 @@ Sentences the design does not quote, written for this plan in the app's voice: `
 5. **No first repository in this plan's form**, although the design's form has one: the design's split puts "the first repository of the form" in plan 3. "Where it runs" is a line reading `This computer`; plan 2 makes it the two-way choice.
 6. **`local` has no `Remove…`** in its row menu (rather than a disabled item). An entry of a newer kind has no `Open` and no `Edit…`, only `Remove…`, with `Nothing on disk is deleted.` as its text. The card's menu lists only Workspaces this version opens.
 7. **What else makes `app-workspaces.json` unreadable:** a `version` other than 1, an id that is neither `local` nor a canonical UUID, two entries with one id, `local` with a runtime other than local, and an entry of a known kind without a non-blank name. Ids are therefore always safe as folder names. A file of a later version is set aside rather than half-read. Cost if wrong: an owner going back to an older app finds the list set aside, not lost.
-8. **A set-aside that fails** (the rename is refused) leaves the file where it is, says so in the status bar, and the list is not saved for the rest of the run, so the unreadable file is never written over.
+8. **A set-aside that fails** (the rename is refused) leaves the file where it is, says so in the status bar, and the list is not saved for the rest of the run, so the unreadable file is never written over. A file that cannot be read at all (its permissions, an I/O error) is held the same way, without a set-aside: it may be a good list. A create on a held list is refused before any folder is made.
 9. **Create makes the folder** `<app home>/app-workspaces/<id>/` with mode 0700 (and `app-workspaces/` with 0700 if missing) before the shell opens, so the daemon's own `create_dir_all` never makes `app-workspaces/` with the default mode.
 10. **The card's dot fails only on an error banner** (another daemon version runs), the one failure that stops a local link from retrying; anything else is "connecting".
 11. **A status about the list outlasts the connection**: `ShellState::set_lasting_status` keeps it when the connection comes up, as the page-origin error already is.
 12. **The update check runs once per shell.** With `NoUpdater` nothing shows; when an updater lands it moves to `AppRoot`.
 13. **The gate's path is relative** (`../../.superpowers/roadmap/gate.sh`), because this plan is committed to a public repository.
+
+Decisions made while building (Tasks 6 to 8 and the fix wave):
+
+14. **A second app process has a read-only list.** Every open, switch and create saves the whole list, so `run` takes `<app home>/app.lock` (`crate::app_lock`) before the list is read and holds it until the process ends. A process that finds it held elsewhere reads and shows the list and switches Workspaces, but saves nothing, refuses a create, a rename and a remove, never sets a file aside, and says `SmithAgents is already open on this computer. Changes to the list of Workspaces are not saved in this window.` in its status bar and on its page. A lock that cannot be taken at all (`AppLock::Unavailable`) guards nothing, as before. Cost: the second process stays read-only after the first quits, and its sentence is then untrue until it is opened again.
+15. **A create makes the folder, then saves.** The folder (`<app home>/app-workspaces/<id>/`, 0700) is made first, then the list is saved with the entry, then the Workspace opens. A folder that cannot be made takes the entry back out; a failed save takes it back out and removes the folder this call made while it is still empty. No failure leaves an entry without a folder, or a folder of this call without an entry. Cost: none known; the design's "saves the entry first" now applies to an SSH Workspace's install steps only.
+16. **Choosing the form that is already open keeps it; choosing another replaces it.** The card's `New Workspace…` while the New form is open, and `Edit…` on the row whose Edit form is open, keep the form and what was typed, and focus it (⇧⌘O keeps whichever form is open, too). `Edit…` over the New form, and `New Workspace…` over an Edit form, take the open form's place, and what was typed in it is gone.
+17. **Names are shown through one function**, `workspace_vm::shown_name_or_id`: the name trimmed, on one line and cut to 60 characters, or the id when nothing of it is left. The rows, the page's way back, the card, the banner, the status texts, the Edit form's title and the remove question all show it. The Edit form's field gets `shown_name` alone (empty then), so Save never stores an id as a name.
+18. **The list is `app-workspaces.json` and the folders are under `app-workspaces/`** (the set-aside file `app-workspaces.json.unreadable`). The app home can be shared with an older tool that keeps a `workspaces.json` of another shape and a `workspaces/` folder; with those names the first launch would have set its file aside and later made folders in its folder. Every other file of this app in the home is named `app-…`. The app never reads, renames, writes, lists or creates `workspaces.json` or `workspaces/`. No migration: no build with the old names was released.
 
 ---
 
@@ -969,10 +979,11 @@ Tests: pure (`tests/workspace_vm.rs`) and headless (`tests/app_root.rs`).
   impl AppRoot {
       /// The page, with the New form open (the card's "New Workspace…").
       pub fn show_page_with_form(&mut self, window: &mut Window, cx: &mut Context<Self>);
-      /// Adds a local Workspace, saves the list, makes its folder (0700, and `app-workspaces/`
-      /// 0700 when missing), then opens it and hides the page. A failed save adds nothing and
-      /// answers save_failed_text; a folder that cannot be made leaves the Workspace in the
-      /// list (it can be opened from its row) and answers folder_failed_text.
+      /// Adds a local Workspace, makes its folder (0700, and `app-workspaces/` 0700 when
+      /// missing), saves the list, then opens it and hides the page (Decision 15). A folder
+      /// that cannot be made takes the entry back out and answers folder_failed_text; a failed
+      /// save takes it back out, removes the folder it made while still empty, and answers
+      /// save_failed_text.
       pub fn create_workspace(&mut self, name: String, window: &mut Window,
                               cx: &mut Context<Self>) -> Result<WorkspaceId, String>;
   }
@@ -993,7 +1004,7 @@ Tests: pure (`tests/workspace_vm.rs`) and headless (`tests/app_root.rs`).
 
   // crates/app/tests/app_root.rs
   #[gpui_kit::test]
-  fn creating_a_workspace_saves_it_first_then_opens_it(cx: &mut TestAppContext) {
+  fn creating_a_workspace_makes_its_folder_and_saves_it_then_opens_it(cx: &mut TestAppContext) {
       // offline shells; show the page; click NEW_WORKSPACE_ID
       assert_eq!(label(cx, window, WHERE_ID), "This computer");
       // type " Studio " in NAME_INPUT_ID; click CREATE_ID

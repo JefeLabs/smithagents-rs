@@ -593,7 +593,9 @@ A plugin declares the secrets it needs with `[[secrets]]`. The user supplies
 the values; they live outside the plugin and outside the database. The daemon
 looks for a value in this order:
 
-1. `<home>/secrets.toml` (default home `~/.smithagents`), a table per plugin
+1. `<home>/secrets.toml` (default home `~/.smithagents`; for a Workspace
+   other than the first, that Workspace's folder, see
+   [Workspaces](workspaces.md)), a table per plugin
    id. Each key is either `{ env = "NAME" }` (read that environment variable
    of the daemon) or `{ command = ["program", "arg", ...] }` (run it without a
    shell; the first line it prints is the value). A key that appears in the
@@ -733,7 +735,9 @@ answering and other plugins are unaffected.
   listed before every plugin directory and start enabled.
 - Built-in: `<directory of the daemon executable>/plugins/<id>/`. Built-in
   plugins start enabled.
-- Installed: `<home>/plugins/<id>/` (home defaults to `~/.smithagents`).
+- Installed: `<home>/plugins/<id>/` (home defaults to `~/.smithagents`; for a
+  Workspace other than the first, it is that Workspace's folder,
+  `~/.smithagents/app-workspaces/<id>/`).
   Installed plugins start disabled and are `wasm` only.
 
 **Discovery's trust rules** (Unix). The anchor is the directory that holds the
@@ -1246,7 +1250,8 @@ plugin, add it to the list in `tools/plugins/src/lib.rs`.
 ## Checking with curl
 
 The daemon writes `<home>/run/daemon.json` with its `port` and `token`. With a
-home of `~/.smithagents`:
+home of `~/.smithagents` (for a Workspace other than the first, use that
+Workspace's folder, `~/.smithagents/app-workspaces/<id>`, instead):
 
 ```sh
 port=$(jq -r .port ~/.smithagents/run/daemon.json)

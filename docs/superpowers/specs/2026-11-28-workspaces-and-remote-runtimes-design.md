@@ -185,10 +185,22 @@ certificate. [decided]
   absolute or starts with `~/`, at most 1024 characters, with no single
   quote and no line break. Ports are 1 to 65535.
 - An entry of a `kind` this version does not know is kept in the file as it
-  is and listed as "Needs a newer SmithAgents". A file that cannot be read
-  is set aside as `app-workspaces.json.unreadable`, the list starts over with
-  `local`, and the status bar says: "The list of Workspaces could not be
-  read. It was set aside as app-workspaces.json.unreadable."
+  is and listed as "Needs a newer SmithAgents". A key this version does not
+  know, at the top, on an entry or inside its `runtime`, is kept and written
+  back in its place.
+- A file that was read and cannot be understood is set aside as
+  `app-workspaces.json.unreadable`, the list starts over with `local`, and
+  the status bar says: "The list of Workspaces could not be read. It was set
+  aside as app-workspaces.json.unreadable." The start page says it too, for
+  as long as the app runs.
+- **A held list.** A file that cannot be read at all (its permissions, an
+  I/O error) may be a good list, so it is never moved; and a set-aside can
+  fail (something is already at `app-workspaces.json.unreadable`, which is
+  never replaced). Either way the file stays where it is, the list starts
+  over with `local`, and nothing is saved to it for the rest of the run, so
+  it is never written over: the status bar and the start page say "The list
+  of Workspaces could not be read or set aside (<error>). Changes to the list
+  are not saved.", and a create is refused before anything is made.
 - Nothing in this file is a secret, and no code path can put one there: the
   types that hold the token and the fingerprint are not serializable into
   it.
@@ -212,6 +224,19 @@ the list of Workspaces, the web engine, the start page, and at most one
   ids from one counter, so an id is never reused across shells.
 - **At launch** the app opens `last_opened`, or `local` when that entry is
   gone. A first launch therefore opens `local`, as today, and starts no SSH.
+- **One app process per app home changes the list.** Every open, switch and
+  create saves the whole list, so two app processes would write over each
+  other's changes. The app takes the lock of `<app home>/app.lock` (an empty
+  file) before it reads the list and holds it until it quits. A second
+  process on the same home reads and shows the list and switches
+  Workspaces, but saves nothing, creates, renames and removes nothing, and
+  never sets a file aside; its status bar and start page say "SmithAgents is
+  already open on this computer. Changes to the list of Workspaces are not
+  saved in this window." [my call] The cost: it stays so for as long as it
+  runs, also after the first process quits, when that sentence is no longer
+  true; opening it again ends it. Where the lock cannot be taken at all (a
+  file system without locks), nothing guards the list, as before there was
+  a lock.
 - Opening a remote Workspace shows the shell at once with the banner
   "Connecting to build box…", as opening the local one does today.
 - A feedback upload in flight when the owner switches is cut off; its draft
@@ -249,7 +274,9 @@ repositories, agents, queue and routines."
 and "Open" (the open one says "Back to it"). A row's menu has "Edit…" and
 "Remove…", and for an SSH runtime "Restart daemon…", "Reinstall daemon…" and
 "Show daemon log". Edit and Remove are disabled on the open Workspace with
-"Open another Workspace first."
+"Open another Workspace first." `local` has no "Remove…". An entry of a kind
+this version does not know has no "Open" and no "Edit…", only "Remove…",
+whose question says "Nothing on disk is deleted."
 
 **"New Workspace"** opens a form in the page [the choices and their order are
 decided; the labels are my call]:
@@ -273,9 +300,11 @@ name", "Enter an SSH destination", "An SSH destination is user@host or a
 host name, without spaces.", "Enter a port from 1 to 65535", "Enter an
 absolute path, or one that starts with ~/".
 
-"Create Workspace" saves the entry first, so a failure after it can be
-retried from the row. A local Workspace then opens. An SSH Workspace runs
-the steps of "Install, upgrade, restart" in the page, then opens. A first
+"Create Workspace" makes the Workspace's folder on this computer, then saves
+the entry. When either fails nothing is left of it (no entry, and no folder
+that the create made) and the form says why. A local Workspace then opens.
+An SSH Workspace, once saved, runs the steps of "Install, upgrade, restart"
+in the page, so a step that fails can be retried from the row, then opens. A first
 repository is added once the shell is connected; if the daemon refuses it,
 the Workspace stays, Settings shows "Source repositories", and the status
 bar has the daemon's sentence.
@@ -758,7 +787,7 @@ Worth a test, because easy to miss:
 
 ## Compatibility
 
-- **`PROTOCOL` does not change** (2 on `main`). The lockfile's `tls` and
+- **`PROTOCOL` does not change** (4 on `main`). The lockfile's `tls` and
   health's `host` are fields an older peer ignores or defaults. No route
   changes.
 - **No database migration.** A Workspace's name and how to reach it are the

@@ -44,7 +44,7 @@
 - Destination: 1 to 255 characters of `A-Z a-z 0-9 . _ @ : % [ ] -`, not starting with `-`. Remote home: absolute or starting with `~/`, at most 1024 characters, no single quote, no line break. Ports 1 to 65535 in the Workspace file and the form.
 - Relay: `127.0.0.1`, a port the system picks, kept for as long as the Workspace is open. HTTPS upstream: TCP connect 5 s, handshake 10 s; health through the relay 5 s.
 - Backoff of an SSH runtime's link: 0.5 s doubling to 30 s. A local link keeps 0.5 s to 10 s.
-- `PROTOCOL` stays 2 (health's `host` and the lockfile's `tls` are fields an older peer ignores). No database migration.
+- `PROTOCOL` stays 4, `main`'s (health's `host` and the lockfile's `tls` are fields an older peer ignores). No database migration.
 
 | When | Sentence | The link |
 |---|---|---|
