@@ -14,16 +14,17 @@ use std::time::Duration;
 
 use futures::{Stream, StreamExt};
 use serde_json::json;
-use smithagents_client::{ensure_daemon_with, Client, ClientError, SpawnOptions};
+use smithagents_client::{Client, ClientError, SpawnOptions};
 use smithagents_core::agent::{AddSourceControl, AgentState, Role};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::intent::{
     Answer, AnswerInput, CreateIntentRequest, Intent, IntentFilter, IntentKind, IntentState, Patch,
     Phase, SeedInput,
 };
-use smithagents_core::VERSION;
 
-use common::{claude_fixture, daemon_bin, fake_claude, init_repo, pid_alive, TestHome};
+use common::{
+    claude_fixture, daemon_bin, ensure_ready, fake_claude, init_repo, pid_alive, TestHome,
+};
 
 const PATIENCE: Duration = Duration::from_secs(30);
 
@@ -89,12 +90,7 @@ async fn start_with(extra_env: &[(&str, &str)]) -> Fixture {
     options
         .env
         .extend(extra_env.iter().map(|&(k, v)| (k.into(), v.into())));
-    let client = within(
-        "ensure_daemon_with",
-        ensure_daemon_with(home.path(), bin, VERSION, &options),
-    )
-    .await
-    .unwrap_or_else(|e| panic!("ensure failed: {e}; log:\n{}", home.log()));
+    let client = ensure_ready(&home, bin, &options).await;
     Fixture {
         home,
         client,
@@ -426,12 +422,7 @@ async fn daemon_crash_during_pass_one_fails_the_intent_and_retry_works() {
             ),
         ],
     };
-    let client = within(
-        "restart",
-        ensure_daemon_with(fx.home.path(), daemon_bin(), VERSION, &options),
-    )
-    .await
-    .unwrap_or_else(|e| panic!("restart failed: {e}; log:\n{}", fx.home.log()));
+    let client = ensure_ready(&fx.home, daemon_bin(), &options).await;
     let failed = client.get_intent(created.id).await.unwrap();
     assert!(
         matches!(&failed.phase, Phase::Failed { pass: 1, .. }),

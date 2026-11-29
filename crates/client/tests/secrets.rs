@@ -27,16 +27,17 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use reqwest::Method;
 use serde_json::{json, Value};
-use smithagents_client::{ensure_daemon_with, Client, ClientError, SpawnOptions};
+use smithagents_client::{Client, ClientError, SpawnOptions};
 use smithagents_core::daemon::{read_lockfile, DaemonToken};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::plugin::{PluginState, PluginStatus};
 use smithagents_core::secrets::{
     FileState, PointerInput, SecretOrigin, SecretState, SecretStatus, SecretsOverview,
 };
-use smithagents_core::VERSION;
 
-use common::{chmod, daemon_bin, install_plugin, shell_script, stop_daemon, TestHome};
+use common::{
+    chmod, daemon_bin, ensure_ready, install_plugin, shell_script, stop_daemon, TestHome,
+};
 
 const PATIENCE: Duration = Duration::from_secs(60);
 const FIXTURE: &str = "fixture-wasm";
@@ -184,12 +185,7 @@ impl Daemon {
                 .map(|(k, v)| (k.into(), v.into()))
                 .collect(),
         };
-        let client = within(
-            "ensure_daemon_with",
-            ensure_daemon_with(home.path(), bin_path, VERSION, &options),
-        )
-        .await
-        .unwrap_or_else(|e| panic!("{e}; daemon log:\n{}", home.log()));
+        let client = ensure_ready(&home, bin_path, &options).await;
         let info = read_lockfile(home.path()).unwrap().expect("a lockfile");
         Daemon {
             home,

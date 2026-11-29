@@ -10,21 +10,14 @@ use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
-use smithagents_client::{ensure_daemon_with, ClientError, PluginItemsParams, SpawnOptions};
+use smithagents_client::{ClientError, PluginItemsParams, SpawnOptions};
 use smithagents_core::daemon::read_lockfile;
 use smithagents_core::plugin::{IconRef, PluginState, ValuesPage};
-use smithagents_core::VERSION;
 
-use common::{daemon_bin, install_plugin, TestHome, PLUGIN_SVG, TOOL_SVG};
+use common::{daemon_bin, ensure_ready, install_plugin, TestHome, PLUGIN_SVG, TOOL_SVG};
 
 const PATIENCE: Duration = Duration::from_secs(60);
 const SECRET: &str = "s3cr3t-value-for-the-client-test";
-
-async fn within<T>(what: &str, fut: impl std::future::Future<Output = T>) -> T {
-    tokio::time::timeout(PATIENCE, fut)
-        .await
-        .unwrap_or_else(|_| panic!("{what} did not finish within {PATIENCE:?}"))
-}
 
 #[tokio::test]
 async fn a_client_lists_enables_syncs_and_reads_a_wasm_plugin() {
@@ -39,12 +32,7 @@ async fn a_client_lists_enables_syncs_and_reads_a_wasm_plugin() {
             SECRET.into(),
         )],
     };
-    let client = within(
-        "ensure_daemon_with",
-        ensure_daemon_with(home.path(), bin, VERSION, &options),
-    )
-    .await
-    .unwrap_or_else(|e| panic!("{e}; daemon log:\n{}", home.log()));
+    let client = ensure_ready(&home, bin, &options).await;
 
     // Other plugins may sit beside the daemon binary: look only at ours.
     let all = client.plugins().await.unwrap();

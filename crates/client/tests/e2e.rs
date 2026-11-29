@@ -17,17 +17,16 @@ use std::time::{Duration, Instant};
 
 use futures::{Stream, StreamExt};
 use serde_json::Value;
-use smithagents_client::{ensure_daemon_with, Client, SpawnOptions};
+use smithagents_client::{Client, SpawnOptions};
 use smithagents_core::agent::{AddSourceControl, Agent, AgentState, Role};
 use smithagents_core::daemon::read_lockfile;
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::AgentId;
 use smithagents_core::palette::palette;
-use smithagents_core::VERSION;
 
 use common::{
-    claude_fixture, claude_tool_fixture, daemon_bin, fake_claude, git, init_repo, pid_alive,
-    TestHome,
+    claude_fixture, claude_tool_fixture, daemon_bin, ensure_ready, fake_claude, git, init_repo,
+    pid_alive, TestHome,
 };
 
 /// Bounds each wait: a hang is a failure, not a stuck run.
@@ -190,19 +189,11 @@ fn arg_after<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     args.get(at + 1).map(String::as_str)
 }
 
-/// `ensure_daemon_with` for this crate's version, panicking with the daemon log.
+/// `ensure_daemon_with` for this crate's version, asked again while the
+/// daemon is still starting (see [`ensure_ready`]), panicking with the
+/// daemon log.
 async fn ensure(home: &TestHome, bin: &Path, options: &SpawnOptions) -> Client {
-    within(
-        "ensure_daemon_with",
-        ensure_daemon_with(home.path(), bin, VERSION, options),
-    )
-    .await
-    .unwrap_or_else(|e| {
-        panic!(
-            "ensure_daemon_with failed: {e}; daemon log:\n{}",
-            home.log()
-        )
-    })
+    ensure_ready(home, bin, options).await
 }
 
 /// The pid in `home`'s lockfile, if there is one.
