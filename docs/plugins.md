@@ -646,9 +646,12 @@ under the rules of every command the daemon runs (see
 [commands](#commands)): stdin closed, stderr discarded, no `SMITHAGENTS_*`
 variable, for at most 10 seconds and 64 KiB of output. Use an absolute path
 for its program, such as `/path/to/acme-cli`: a daemon started from the app
-may not have your shell's `PATH`. Its first line is trimmed of white space
-at both ends, so a secret that begins or ends with a space cannot be given
-this way. A provider entry is resolved by its provider's command: see
+may not have your shell's `PATH`. The value is the first line it prints
+(up to the first `\n`, without a `\r` before it), trimmed of white space at
+both ends as Unicode counts it; bytes of it that are not UTF-8 are replaced
+(with U+FFFD), not refused. So a secret that begins or ends with a space,
+or that is not text, cannot be given this way. A provider entry is resolved
+by its provider's command, whose output is read more strictly: see
 **Providers** below.
 
 **The file is yours.** The daemon reads it, and writes it only for an edit
@@ -719,8 +722,10 @@ asked for through the routes below.
   or one whose text does not read as exactly the entries read with the one
   change made, is not written (`io_error`). When you save the file between
   the edit's read and its write, it is read and the edit made once more, so
-  your save is kept; a second save in that moment fails the edit, and
-  nothing is written. The edit's temporary file beside the target has a name
+  your save is kept, unless it lands in the instant between the daemon's
+  last look at the file and its rename, when the edit replaces it. A second
+  save between the read and the write fails the edit, and nothing is
+  written. The edit's temporary file beside the target has a name
   of its own: a `secrets.toml.tmp` of yours is left alone.
 
 **States**, kept in memory only (after a restart every secret is
@@ -891,19 +896,25 @@ runs `fake-vault get team/jira-token`.
 **How a reference is resolved**, in this order, stopping at the first that
 fails:
 
-1. The provider must be loaded, built in, enabled and not failed, and the
-   daemon not stopping; else it is `NAME is turned off`. This is asked
-   before anything remembered: a provider that is turned off answers so at
-   once, also when a value it gave is still remembered, and enabling it
-   again forgets what it answered before.
+1. A loaded built-in plugin of that id must declare the role; else
+   `no plugin named ID provides secrets` (also for an installed plugin that
+   declares it, and for an id no plugin has). That plugin must be enabled
+   and not failed, its runtime must have loaded, and the daemon must not be
+   stopping; else `NAME is turned off`. This is asked before anything
+   remembered: a provider that is turned off answers so at once, also when
+   a value it gave is still remembered, and enabling it again forgets what
+   it answered before.
 2. Its command must be found and, with `min_version`, new enough; else
    `NAME needs LABEL (COMMAND): REASON`. With `min_version`, its version is
    read before each run that nothing remembered answers, without its
-   secrets. A command installed
-   through the API (`POST /v1/plugins/{id}/commands/{name}/install`) counts
-   at the next resolution.
+   secrets. That answer is remembered for 30 seconds, as a failure is: a
+   command installed by hand counts within 30 seconds, or at the next
+   check; one installed through the API
+   (`POST /v1/plugins/{id}/commands/{name}/install`, as the app installs
+   it) counts at once, since an install forgets what the provider answered.
 3. The secrets its command's `env` names must resolve; else
-   `NAME is not set up: SENTENCE`, that secret's own sentence.
+   `NAME is not set up: SENTENCE`, that secret's own sentence, also
+   remembered for 30 seconds.
 4. The daemon runs the command without a shell, in the daemon's home, with
    the reference as the one argument `{reference}` stands for and those
    secrets as variables, under every rule commands have (see
@@ -913,16 +924,22 @@ fails:
    `SMITHAGENTS_*` variable, as for every command the daemon runs, plus the
    provider's own declared secrets: nothing resolved for the plugin that
    asked is given to it.
-5. At most 64 KiB of what it prints is read, split into lines, each line
-   trimmed of white space at both ends, and empty lines left out: the one
-   line left is the value. A second line is a failure, not cut off: half a
-   secret used in silence is worse than none. A secret that begins or ends
-   with a space cannot be given by a provider.
+5. At most 64 KiB of what it prints is read. Output that is not UTF-8, or
+   that holds a NUL, is refused whole
+   (`NAME printed something that is not text`). Else it is split at each
+   `\n`, each line trimmed of ASCII white space at both ends (space, tab,
+   carriage return, form feed), and empty lines left out: the one line left
+   is the value. A second line is a failure, not cut off: half a secret used
+   in silence is worse than none. A secret that begins or ends with a space
+   cannot be given by a provider. (A command entry is read otherwise: see
+   above.)
 
 - **Its command must end its output.** The daemon reads until the output is
   closed, so a command that leaves a process in the background holding its
   standard output is taken as not answering (`NAME did not answer within N s`),
-  and its process group is stopped, that process with it.
+  and its process group is stopped: a background process that stayed in the
+  command's group is stopped with it, and one that left the group (one that
+  made itself a session or a group of its own) is not.
 - **A command that prompts.** A provider's command has no input to prompt
   on: its standard input is `/dev/null`. A daemon the app starts has no
   terminal, so a command that opens the terminal to prompt (a
@@ -975,11 +992,32 @@ Nothing the command printed reaches a sentence, a log line or an event.
   shares is dropped for both);
 - never while the provider is turned off, its command is missing or too old
   (a `min_version` check runs `--version` only), or its own secrets do not
-  resolve, and never for an id no provider has.
+  resolve, and never for an id no provider has. Not installed, too old and
+  not set up are each remembered for 30 seconds, as a failure is: a command
+  installed by hand counts within 30 seconds or at the next check, and one
+  installed through the API counts at once.
 
 What every reference of a provider answered is dropped when the provider is
 checked, enabled, given settings or has a command installed through the
 API, besides when everything is dropped (above).
+
+**Before you point a secret at a real vault**, know that:
+
+- **A scheduled run asks the vault again, with nobody at the machine.** A
+  plugin's runs resolve its secrets as they begin, so once the value's five
+  minutes are past, the next scheduled run runs the vault's command again.
+  A vault that has locked itself meanwhile answers that it is signed out
+  (or fails), and every plugin that points at it waits in `needs_auth`,
+  each as its run meets that answer, until a check after you unlock it.
+- **Each daemon remembers on its own.** Each Workspace has its own daemon,
+  and each daemon its own memory, so two daemons whose files point at one
+  vault run its command twice, and a vault that asks to be unlocked asks
+  each of them.
+- **Enabling the provider does not bring anything back.** A plugin held in
+  `needs_auth` because its provider was turned off, or because the
+  provider's command was missing, starts again at a check that finds its
+  secrets resolving (see **A check renews** above), not when the provider
+  is enabled or its command installed: after either, check.
 
 **The overview** lists each provider in `providers`, sorted by id:
 `{"plugin_id": "fake-vault", "name": "Fake Vault", "usable": true, "message": null, "reference_label": "Path", "reference_example": "team/github-token"}`.
@@ -1014,8 +1052,8 @@ given its `config` as `FAKE_VAULT_CONFIG`.
 - They are resolved by variable name, and none after the first that does
   not resolve: then the command is not run. The caller is told which
   secret did not resolve and why (through the API, `409 plugin_not_ready`
-  with `KEY: SENTENCE`); for a provider, the reference is
-  `NAME is not set up: SENTENCE`.
+  with `KEY: SENTENCE`); for a provider's command, the secret that points
+  at the reference is `unavailable` with `NAME is not set up: SENTENCE`.
 - A secret that a command's `env` names may leave `hosts` out, whatever the
   manifest's hosts (also when it has exactly one): it then has none, and
   the host refuses to put it in any request, also under the tests' loopback
