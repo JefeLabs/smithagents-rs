@@ -181,9 +181,11 @@ certificate. [decided]
   (always the port-forward; the daemon opens no network port).
 - Limits: a name is 1 to 60 characters after trimming. A destination is 1 to
   255 characters of `A-Z a-z 0-9 . _ @ : % [ ] -` and does not start with
-  `-`, so it can never be read as an option of `ssh`. A remote home is
-  absolute or starts with `~/`, at most 1024 characters, with no single
-  quote and no line break. Ports are 1 to 65535.
+  `-`, so it can never be read as an option of `ssh`; with an `@`, neither
+  the user nor the host is empty, and the host does not start with `-`. A
+  remote home is absolute or starts with `~/`, at most 1024 characters,
+  with no single quote, no backslash and no line break. Ports are 1 to
+  65535.
 - An entry of a `kind` this version does not know is kept in the file as it
   is and listed as "Needs a newer SmithAgents". A key this version does not
   know, at the top, on an entry or inside its `runtime`, is kept and written
@@ -428,8 +430,15 @@ carried to the daemon one of two ways:
   certificate. Names, dates and the system's root certificates play no part.
   Bytes are copied only after that. A certificate that does not match closes
   the connection before one byte of the request is sent.
-- **Port-forward**: a plain TCP connection to the local end of `ssh -N -L
-  127.0.0.1:<F>:127.0.0.1:<P>`, which the link runs and owns.
+- **Port-forward**: a plain connection to the local end of `ssh -N -L
+  <socket>:127.0.0.1:<P>`, which the link runs and owns. The local end is a
+  Unix-domain socket in a fresh folder that only this user can enter, so no
+  other program on this computer can stand in for it and receive the token
+  (a loopback port could be taken while `ssh` signs in). The forward never
+  uses the owner's shared SSH connection (`ControlMaster=no`,
+  `ControlPath=none`): a shared master would keep the forward after the
+  link let it go. It therefore signs in on a connection of its own. The SSH
+  paths are Unix only.
 
 The native client and the chat pages therefore reach a remote daemon exactly
 as they reach a local one: `http://127.0.0.1:<R>` and the token in the
@@ -453,9 +462,11 @@ default), with the owner's own configuration, keys, agent and known hosts.
   key that needs a passphrase must be in the agent. Host-key checking is
   left as the owner configured it; the app never weakens it.
 - A remote command is `sh -c '<script>' <arguments>`. The scripts are
-  constants in the client crate, written for POSIX `sh`. One function
-  quotes every argument and refuses a value with a single quote or a line
-  break. No secret is ever an argument: the token only travels from the
+  constants in the client crate, written for POSIX `sh`, one line each. One
+  function quotes every argument and refuses a value with a single quote, a
+  backslash or a line break: without them, POSIX shells, `csh` and `fish`
+  (the owner's login shell reads the command line first) read the same
+  words. No secret is ever an argument: the token only travels from the
   remote to the app, on standard output, and that output is never logged.
 - The operations, each one `ssh` call:
 
@@ -467,7 +478,7 @@ default), with the owner's own configuration, keys, agent and known hosts.
 | copy | unpacks a tar stream from standard input into `<home>/bin.new` and runs its `--version` | none; fails after 60 s without progress |
 | activate | stops a running daemon, moves `bin.new` to `bin`, starts the daemon | 45 s |
 | log | the last 200 lines of `run/daemon.log` | 20 s |
-| forward | `-N -o ExitOnForwardFailure=yes -L …`, held open | lives with the link |
+| forward | `-N -o ExitOnForwardFailure=yes -o StreamLocalBindMask=0177 -o ControlMaster=no -o ControlPath=none -L <socket>:127.0.0.1:<port>`, held open | lives with the link |
 
 - **check** prints one `key=value` per line; lines before
   `smithagents_check=1` are ignored, so a login script that prints
@@ -711,7 +722,8 @@ An upgrade is never automatic. [my call]
 
 | When | Sentence | Then |
 |---|---|---|
-| `ssh` cannot be started | The ssh program was not found on this computer. | no retry |
+| `ssh` is not found | The ssh program was not found on this computer. | no retry |
+| `ssh` is there but cannot be started (not executable, too many open files) | SSH to dev@build.example failed: ssh could not be started: `<the system's reason>` | retried by the link |
 | `ssh` exits 255 | SSH to dev@build.example failed: `<the last line ssh printed>` | retried by the link |
 | …and that line is a host-key failure | adds: Run "ssh dev@build.example" once in a terminal to accept that machine's host key. | |
 | …or a permission failure | adds: SmithAgents uses your SSH keys and agent and never asks for a password. Check that "ssh dev@build.example" works in a terminal without asking anything. | |
@@ -816,8 +828,9 @@ Worth a test, because easy to miss:
 - The HTTPS port closed: the link uses the port-forward and says why. The
   port answered by another TLS server: the same, and the token never
   reaches that server.
-- A destination that starts with `-`, and a home with a single quote, are
-  refused in the form and again in the client crate.
+- A destination that starts with `-` (or whose host does), and a home with
+  a single quote or a backslash, are refused in the form and again in the
+  client crate.
 - A check answer with lines of noise before the marker parses; one without
   the marker is "could not run its check".
 - A lockfile whose pid is alive but belongs to another program reads as not

@@ -42,15 +42,17 @@
 - A link already on HTTPS whose new connections are refused (the listener full) falls back to the SSH port-forward at its next reconnect.
 - Lockfile with `--listen`: `{"pid":..,"port":..,"token":"..","version":"..","tls":{"port":7443,"fingerprint":"sha256:<64 hex>"}}`; without it, no `tls` key.
 - `GET /v1/health` gains `"host": {"os": .., "arch": .., "user_home": ..}`: Rust's `std::env::consts::OS` and `ARCH`, `user_home` `null` when unknown. No new route, no new error code.
-- Every SSH call: `ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 [-p <port>] -- <destination> <command>`. A remote command is `sh -c '<script>' smithagents <quoted arguments>`. Limits: check 20 s, start 20 s, `ssh -G` 10 s.
-- Destination: 1 to 255 characters of `A-Z a-z 0-9 . _ @ : % [ ] -`, not starting with `-`. Remote home: absolute or starting with `~/`, at most 1024 characters, no single quote, no line break. Ports 1 to 65535 in the Workspace file and the form.
+- Every SSH call: `ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 [-p <port>] -- <destination> <command>`. A remote command is `sh -c '<script>' smithagents <quoted arguments>`: the script a `Script`, each argument a `ShellWord` (Task 4). Limits: check 20 s, start 20 s, `ssh -G` 10 s. The forward adds `-N -o ExitOnForwardFailure=yes -o StreamLocalBindMask=0177 -o ControlMaster=no -o ControlPath=none -L <socket>:127.0.0.1:<port>` before `--` (Task 4's review: its local end is a Unix-domain socket in a private folder, and it never rides the owner's shared connection, so it signs in on a connection of its own).
+- The SSH paths (the runner, the forward, the relay's port-forward upstream) are Unix only, as the process-group kill is.
+- Destination: 1 to 255 characters of `A-Z a-z 0-9 . _ @ : % [ ] -`, not starting with `-`; with an `@`, the user (before the last one) and the host (after it) are not empty and the host does not start with `-`. Remote home: absolute or starting with `~/`, at most 1024 characters, no single quote, no backslash (a `fish` login shell reads it as an escape inside single quotes), no line break. Ports 1 to 65535 in the Workspace file and the form.
 - Relay: `127.0.0.1`, a port the system picks, kept for as long as the Workspace is open. HTTPS upstream: TCP connect 5 s, handshake 10 s, TCP keepalive (idle 30 s, a probe every 10 s, three probes); health through the relay 5 s. At most 16 connections carried at once to an HTTPS upstream (each `set_upstream` with a count of its own), at most 64 waiting for a turn (one more closed at accept), a turn within 10 s or closed; a port-forward is not counted. A carried connection ends when either side ends.
 - Backoff of an SSH runtime's link: 0.5 s doubling to 30 s. A local link keeps 0.5 s to 10 s.
 - `PROTOCOL` stays 4, `main`'s (health's `host` and the lockfile's `tls` are fields an older peer ignores). No database migration.
 
 | When | Sentence | The link |
 |---|---|---|
-| `ssh` cannot be started | `The ssh program was not found on this computer.` | stops |
+| `ssh` is not found | `The ssh program was not found on this computer.` | stops |
+| `ssh` is there but cannot be started (not executable, too many open files) | `SSH to <destination> failed: ssh could not be started: <the system's reason>` | retries |
 | `ssh` exits 255 | `SSH to <destination> failed: <the last line ssh printed>` | retries |
 | …a host-key failure | adds ` Run "ssh <destination>" once in a terminal to accept that machine's host key.` | |
 | …a permission failure | adds ` SmithAgents uses your SSH keys and agent and never asks for a password. Check that "ssh <destination>" works in a terminal without asking anything.` | |
@@ -106,7 +108,7 @@
 7. **The daemon's host and the path in use reach the views as model actions** (`Action::DaemonHostLoaded`, `Action::DataPathChanged`), sent by the link before `Connected`, as the other loads are.
 8. **The relay is the client crate's** and lives as long as the link; dropping the link drops the relay and kills the forward's `ssh`, a process the link started.
 9. **`https_port` 0 is allowed in the client crate** (the system picks the port, for tests); the Workspace file and the form keep 1 to 65535.
-10. **A forward's local port** is found by binding `127.0.0.1:0` and closing it before `ssh` takes it; `ExitOnForwardFailure` turns the rare race into a retried "port-forward failed".
+10. **A forward's local end is a Unix-domain socket** (replaced at Task 4's review; it was a loopback port found by binding `127.0.0.1:0` and closing it, and another local program could take that port while `ssh` signed in, then receive the daemon's token): `<a fresh folder, mode 0700, in the system's temporary folder or /tmp>/forward`, at most 100 bytes and none of `: \ % $`; ready once it accepts; the guard kills `ssh`'s group, then removes the socket and the folder. Not done yet: sweeping folders a killed app left behind, and ending the forward's `ssh` when the app is killed.
 11. **Edit cannot move a Workspace between runtimes** (a non-goal of the design): in the edit form "Where it runs" is a line, not a choice.
 12. **A connection without the token is kept short** (ruled at Task 2's review and its second round): each request head gets 10 s; every request without the valid token closes its connection after its answer, decided from the request by the routes' own check, so no answer (a CORS preflight, a 404) keeps a stranger's connection; the HTTPS port has the loopback port's CORS (`api::https_router` is `api::router`), so a page's preflight is answered and then its connection closed (reversed at Task 3's review: Task 2's second round had taken CORS off the HTTPS port, but the app's pages are browsers behind the relay and their preflights carry no token); one peer holds at most 32 of the 128 slots, counted by its IPv4 address or its IPv6 /64; and the HTTPS listener is served by hyper's HTTP/1 builder (not `axum::serve`, which sets no timer) with no session tickets. Why: the handshake limit and the cap alone covered only the time before the handshake, so a peer without the token could finish 128 handshakes and then hold every slot for as long as it liked, closing the HTTPS port to everyone else; a request answered without the token, or one IPv6 network with its 2^64 addresses, would have done the same. Not done: setting slots aside for connections that have shown the token. Cost if wrong: an honest but very slow client is cut when a request head takes more than 10 s, and must reconnect; a peer spread over many networks can still fill the slots by reconnecting, and a link then uses the SSH port-forward.
 
@@ -393,8 +395,8 @@ Tests: tokio tests in `crates/client/tests/relay.rs` (loopback only; test certif
   #[derive(Clone, PartialEq, Eq)]
   pub enum Upstream {
       Tls { host: String, port: u16, fingerprint: Fingerprint },
-      /// The local end of a port-forward.
-      Plain { port: u16 },
+      /// The local end of a port-forward: a Unix-domain socket (Task 4's review).
+      Plain { socket: PathBuf },
   }
   /// A listener on 127.0.0.1 (a port the system picks) that carries each connection it
   /// accepts to the upstream set when it was accepted; with none, it is closed. Bytes are
@@ -453,7 +455,7 @@ Tests: tokio tests in `crates/client/tests/relay.rs` (loopback only; test certif
 
   #[tokio::test]
   async fn the_relay_keeps_its_port_and_follows_its_upstream() {
-      // Plain { port: <daemon's loopback port> }: health answers; then None: a new connection is
+      // Plain { socket: <a socket carried to the daemon's loopback port> }: health answers; then None: a new connection is
       // closed at once; then Tls again: answers; relay.port() never changed
   }
   ```
@@ -481,11 +483,13 @@ Tests: unit tests in `tools/fake-ssh`; tokio tests in `crates/client/tests/ssh.r
 - Produces:
   ```rust
   // client::remote::config
-  /// 1..=255 of `A-Z a-z 0-9 . _ @ : % [ ] -`, not starting with '-'.
+  /// 1..=255 of `A-Z a-z 0-9 . _ @ : % [ ] -`, not starting with '-'; with an '@', neither
+  /// part empty and the host (after the last '@') not starting with '-'.
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(try_from = "String", into = "String")]
   pub struct Destination(String);
   impl Destination { pub fn parse(text: &str) -> Result<Self, InvalidRemote>; pub fn as_str(&self) -> &str; }
-  /// Absolute or starting with "~/", at most 1024 characters, no single quote, no line break.
+  /// Absolute or starting with "~/", at most 1024 characters, no single quote, no backslash,
+  /// no line break (nor a NUL).
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(try_from = "String", into = "String")]
   pub struct RemoteHome(String);
   impl RemoteHome { pub fn parse(text: &str) -> Result<Self, InvalidRemote>; pub fn as_str(&self) -> &str; }
@@ -533,8 +537,18 @@ Tests: unit tests in `tools/fake-ssh`; tokio tests in `crates/client/tests/ssh.r
   }
 
   // client::remote::ssh
-  /// One argument in single quotes for a POSIX sh; refuses a single quote and a line break.
+  /// One argument in single quotes; refuses a single quote, a backslash, a line break and a
+  /// NUL, so POSIX shells, csh and fish read the same word.
   pub fn quote(arg: &str) -> Result<String, InvalidRemote>;
+  /// One word `quote` carries as it is (Task 4's review: `run` takes checked values).
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub struct ShellWord(String);
+  impl ShellWord { pub fn new(text: &str) -> Result<Self, InvalidRemote>; pub fn as_str(&self) -> &str; }
+  impl From<&RemoteHome> for ShellWord;
+  /// A script of this crate, checked once for the same characters: one line, no ' and no \.
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  pub struct Script(&'static str);
+  impl Script { pub const fn new(text: &'static str) -> Result<Self, InvalidRemote>; pub const fn as_str(&self) -> &'static str; }
   pub struct Ssh { /* program, destination, port */ }
   pub struct SshOutput { pub status: i32, pub stdout: String, pub stderr_last_line: String }
   #[derive(Debug, Clone, PartialEq, Eq)]
@@ -545,25 +559,29 @@ Tests: unit tests in `tools/fake-ssh`; tokio tests in `crates/client/tests/ssh.r
       /// Global Constraints, then `--`, the destination and `command`.
       pub fn args(&self, command: &str) -> Vec<OsString>;
       /// Runs `sh -c '<script>' smithagents <args quoted>` there, giving up after `limit`
-      /// (the process is killed). Exit 255: SshFailed with stderr's last line; a program that
-      /// cannot be started: SshMissing. Standard output is never logged.
-      pub async fn run(&self, script: &str, args: &[&str], limit: Duration) -> Result<SshOutput, RemoteError>;
+      /// (the process group is killed; also when the call is dropped). Exit 255: SshFailed
+      /// with stderr's last line; a program that is not found: SshMissing; any other failure
+      /// to start it: SshFailed "ssh could not be started: <the system's reason>" (Task 4's
+      /// review). Standard output is never logged.
+      pub async fn run(&self, script: &Script, args: &[ShellWord], limit: Duration) -> Result<SshOutput, RemoteError>;
       /// `ssh -G [-p <port>] -- <destination>` (no connection, 10 s): `hostname`, and Proxied
       /// when `proxyjump` or `proxycommand` is set to something other than `none`.
       pub async fn route(&self) -> Result<Route, RemoteError>;
       /// `ssh` with the call's options plus `-N -o ExitOnForwardFailure=yes
-      /// -L 127.0.0.1:<F>:127.0.0.1:<remote_port>`, held open; ready once 127.0.0.1:<F>
-      /// accepts (15 s), else ForwardFailed with the last line it printed.
+      /// -o StreamLocalBindMask=0177 -o ControlMaster=no -o ControlPath=none
+      /// -L <socket>:127.0.0.1:<remote_port>`, held open; ready once the socket accepts
+      /// (15 s), else ForwardFailed with the last line it printed. Unix only.
       pub async fn forward(&self, remote_port: u16) -> Result<Forward, RemoteError>;
   }
-  /// A port-forward held open; dropping it ends it (the `ssh` it started is killed).
-  pub struct Forward { /* local port, a guard */ }
+  /// A port-forward held open; dropping it ends it (the `ssh` it started is killed, then its
+  /// socket and folder are removed).
+  pub struct Forward { /* socket, a guard */ }
   impl Forward {
-      pub fn new(local_port: u16, guard: impl Send + Sync + 'static) -> Self;
-      pub fn local_port(&self) -> u16;
+      pub fn new(socket: PathBuf, guard: impl Send + Sync + 'static) -> Self;
+      pub fn socket(&self) -> &Path;
   }
   ```
-- `fake-ssh` (std only): `FAKE_SSH_DIR` names its control folder (missing: exit 255 with `fake-ssh: FAKE_SSH_DIR is not set`). Each call writes its arguments, NUL-separated, to `calls/<6-digit sequence>`. It skips `-T`, `-N`, `-G`, `-o <v>`, `-p <n>`, `-L <spec>` and `--`; the next word is the destination; the rest, joined with spaces, is the command. Control files: `fail` (`<code>` and a line: that line to stderr, exit with the code, nothing run), `hang` (write the pid to `hang.pid`, then sleep until killed), `G` (printed for `-G`), `home` (the fake remote's `HOME`), `shell` (its `SHELL`, default `/bin/sh`). A command runs as `/bin/sh -c <command>` in `home` with the environment cleared, then `HOME`, `SHELL`, `PATH=/usr/bin:/bin` and `LC_ALL=C`; stdin, stdout and stderr pass through; the exit code is the command's. `-N -L 127.0.0.1:F:127.0.0.1:P` listens on `127.0.0.1:F` and copies each connection to `127.0.0.1:P` until killed; any other address is refused (exit 255); a busy `F` prints `bind [127.0.0.1]:F: Address already in use` and exits 255.
+- `fake-ssh` (std only): `FAKE_SSH_DIR` names its control folder (missing: exit 255 with `fake-ssh: FAKE_SSH_DIR is not set`). Each call writes its arguments, each followed by a NUL, to `calls/<6-digit sequence>`, and its pid to `pids/<the same sequence>`. It reads `-T`, `-N`, `-G`, `-o <v>`, `-p <n>`, `-L <spec>` and `--`; the word after `--` is the destination; the rest, joined with spaces, is the command. It checks every call before `fail` or `hang` apply (Task 4's review): `--` always, `-o BatchMode=yes` on all but `-G`, only the `-o` values the runner passes, and the forward's four options on a forward and on nothing else. Control files: `fail` (`<code>` and a line: that line to stderr, exit with the code, nothing run), `hang` (write the pid to `hang.pid`, then sleep until killed), `G` (printed for `-G`), `home` (the fake remote's `HOME`), `shell` (its `SHELL`, default `/bin/sh`). A command runs as `/bin/sh -c <command>` in `home` with the environment cleared, then `HOME`, `SHELL`, `PATH=/usr/bin:/bin` and `LC_ALL=C`; stdin, stdout and stderr pass through; the exit code is the command's. `-N -L <socket>:127.0.0.1:P` listens on that Unix-domain socket (in a private folder inside a temporary folder) and copies each connection to `127.0.0.1:P` until killed; any other `-L`, the TCP form too, is refused (exit 255); a socket path that is taken prints `unix_listener: cannot bind to path <socket>: Address already in use` and `Could not request local forwarding.`, and exits 255.
 - `tests/common/mod.rs`: `fake_ssh_bin()` builds it once (`cargo build --quiet -p fake-ssh --bin fake-ssh`, as `daemon_bin` does); `FakeSsh::new(scratch)` makes the control folder, a remote home `<scratch>/remote` (its `home` file), a login shell script that reads no profile (`<scratch>/login-sh`, its `shell` file), and `<scratch>/ssh`, a wrapper script that sets `FAKE_SSH_DIR` to this test's control folder and execs the built `fake-ssh` with its arguments. `FakeSsh::program()` is that wrapper: it is what `RemoteConfig::ssh_program` names, so no test changes its own process's environment. Also `FakeSsh::calls() -> Vec<Vec<String>>`, `fail(code, line)`, `hang()`, `answer_g(text)`, `config(destination, home) -> RemoteConfig`.
 
 - [ ] **Step 1: Write the failing tests**
@@ -633,7 +651,7 @@ Tests: unit tests in `tools/fake-ssh`; tokio tests in `crates/client/tests/ssh.r
   async fn a_forward_carries_a_loopback_port_and_ends_with_its_handle() {
       // a TCP echo server on 127.0.0.1:0 stands for the remote port
       let forward = ssh.forward(echo_port).await.unwrap();
-      // 127.0.0.1:<forward.local_port()> echoes; the recorded call has -N, ExitOnForwardFailure=yes
+      // forward.socket() echoes; the recorded call has -N, ExitOnForwardFailure=yes (Task 4's review: a socket)
       // and -L 127.0.0.1:<local>:127.0.0.1:<echo_port>
       drop(forward);
       // within 5 s the local port refuses connections
@@ -711,7 +729,7 @@ Tests: unit tests in `crates/client/src/remote/check.rs`; tokio tests in `crates
       the home and the listen address (empty for none), 20 s; exit 4 from the daemon:
       PortInUse { port }; any other end: DidNotStart */ }
   ```
-- The scripts are POSIX `sh` and contain no single quote (they travel inside one; a unit test runs `quote` on each). Both expand a home that starts with `~/` against `$HOME` and use it only inside double quotes.
+- The scripts are POSIX `sh`, one line each, with no single quote and no backslash (they travel inside single quotes, and a `fish` login shell reads `\` there as an escape): they are `Script` constants, and a unit test builds each one (Task 4's review). Print a line without `\n`: `printf "%s" "$v"; echo`. Both expand a home that starts with `~/` against `$HOME` and use it only inside double quotes.
   - **Check** prints, after any noise: `smithagents_check=1`, `os=`, `arch=`, `user_home=`, `home=`, `daemon=` (`<home>/bin/smithagentsd --version`'s line; empty when missing; `unusable` when it fails or prints anything else), `running=` (1 only when the lockfile's pid is alive, `kill -0`, and `ps -p <pid> -o comm=` ends in `smithagentsd`), and `lock=` with the lockfile's one line, only with `running=1`.
   - **Start** takes the home and the listen address. It makes `<home>/run` (0700), moves `run/daemon.log` to `daemon.log.1` when it is over 10 MB, takes `PATH` from `"$SHELL" -lc` (keeping its own when that fails), and runs `<home>/bin/smithagentsd --home <home> --no-idle-exit [--listen <listen>]` with `nohup`, stdin from `/dev/null`, output appended to `run/daemon.log`, in the background. It waits up to 10 s for a lockfile whose pid is alive and named `smithagentsd`, then prints `started=1` and `lock=<line>`. When the daemon ends first: exit code 3 means another daemon holds the home, so it waits for that one's lockfile the same way; any other code prints `started=0`, `exit=<code>`, `log_begin=1` and the log's last 20 lines.
 - `FakeRemote` (tests): a `FakeSsh` whose remote home holds `.smithagents/bin/smithagentsd`, a wrapper script that exports the fake-claude variables and execs the built daemon with `--claude-bin <fake-claude> "$@"`; `FakeRemote::config(https: Option<HttpsListen>)` with destination `dev@build.example`, home `~/.smithagents`, `https_address: Some("127.0.0.1")`; `FakeRemote::daemon_home()`; its `Drop` stops the daemon named by that home's lockfile.
@@ -745,7 +763,8 @@ Tests: unit tests in `crates/client/src/remote/check.rs`; tokio tests in `crates
 
   #[test]
   fn the_scripts_travel_in_single_quotes() {
-      for script in [CHECK_SCRIPT, START_SCRIPT] { assert!(quote(script).is_ok()); }
+      // Task 4's review: the scripts are `Script`s; building each one checks it.
+      for script in [CHECK_SCRIPT, START_SCRIPT] { assert!(Script::new(script.as_str()).is_ok()); }
   }
 
   // crates/client/tests/remote.rs (FakeRemote; the real daemon)
@@ -853,7 +872,7 @@ Tests: tokio tests in `crates/client/tests/connect.rs`: with a scripted `Remote`
   1. When this Connector was connected before: health through the relay as it stands (5 s). The same pid answering: done, with no SSH.
   2. `check`. 3. Missing: `NotInstalled`; Unusable: `Unusable`; another version: `Older` or `Newer` (`version_order`); found and not running: `start`; running: its lockfile.
   4. With `https` set and a `tls` entry in the lockfile: the address is `https_address`, else `route()`'s host; `Proxied` skips HTTPS (`ForwardReason::Proxied`).
-  5. One `connect_pinned` probe: success sets the relay to `Upstream::Tls`; `Unreachable` and `Mismatch` start a forward (reasons `Unreachable`, `Impostor`). No `https`: `Always`; no `tls`: `NoHttps`. A forward is opened afresh (the previous one dropped) whenever this step picks it; the relay is set to `Upstream::Plain`.
+  5. One `connect_pinned` probe: success sets the relay to `Upstream::Tls`; `Unreachable` and `Mismatch` start a forward (reasons `Unreachable`, `Impostor`). No `https`: `Always`; no `tls`: `NoHttps`. A forward is opened afresh (the previous one dropped) whenever this step picks it; the relay is set to `Upstream::Plain { socket: forward.socket() }`.
   6. Health through the relay (5 s): the pid must be the lockfile's and the version and protocol this app's. On HTTPS, a failure tries the forward before giving up. A failure on both paths is `NotAnswering { in_a_row }`, counted across calls and reset by a success.
 
 - [ ] **Step 1: Write the failing tests**
@@ -872,7 +891,7 @@ Tests: tokio tests in `crates/client/tests/connect.rs`: with a scripted `Remote`
 
   #[tokio::test]
   async fn a_closed_https_port_uses_the_forward_and_says_why() {
-      // the lockfile given by check names tls.port = a free port; forward() answers the daemon's loopback port
+      // the lockfile given by check names tls.port = a free port; forward() gives a socket carried to the daemon's loopback port
       assert_eq!(c.connect().await.unwrap().path,
                  PathInUse::PortForward(ForwardReason::Unreachable { host: "127.0.0.1".into(), port: free }));
   }
