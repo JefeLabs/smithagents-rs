@@ -434,7 +434,7 @@ impl AppRoot {
         }
     }
 
-    /// Adds a local Workspace, makes its folder (0700, and `workspaces/`
+    /// Adds a local Workspace, makes its folder (0700, and `app-workspaces/`
     /// 0700 when missing), saves the list, then opens it and hides the page.
     /// No failure leaves an entry without a folder, nor a folder this call
     /// made without an entry:
@@ -452,7 +452,7 @@ impl AppRoot {
     ///
     /// The name is checked again ([`validate_name`]): a refused one answers
     /// its sentence and adds nothing. Nothing opens after a failure. A
-    /// `workspaces/` the owner made with another mode keeps it.
+    /// `app-workspaces/` the owner made with another mode keeps it.
     pub fn create_workspace(
         &mut self,
         name: String,
@@ -499,7 +499,7 @@ impl AppRoot {
     /// Renames Workspace `id` to `name`, checked and trimmed again
     /// ([`validate_name`]), and saves the list through the store that loaded
     /// it; the page lists the Workspaces again. Nothing on disk but
-    /// `workspaces.json` is touched. Refused, changing nothing:
+    /// `app-workspaces.json` is touched. Refused, changing nothing:
     ///
     /// - in an app process that does not hold the app home's lock, with
     ///   [`LIST_READ_ONLY_TEXT`];
@@ -540,7 +540,7 @@ impl AppRoot {
 
     /// Takes Workspace `id` out of the list and saves it through the store
     /// that loaded it; the page lists the Workspaces again. Only the list
-    /// changes: nothing on disk but `workspaces.json` is touched, so its
+    /// changes: nothing on disk but `app-workspaces.json` is touched, so its
     /// folder, daemon home, database and app files all stay. Refused,
     /// changing nothing:
     ///

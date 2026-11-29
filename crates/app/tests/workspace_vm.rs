@@ -184,10 +184,10 @@ fn the_form_says_what_the_plan_says() {
     );
     assert_eq!(
         folder_failed_text(
-            Path::new("/path/to/home/workspaces/x"),
+            Path::new("/path/to/home/app-workspaces/x"),
             &io::Error::other("permission denied")
         ),
-        "Could not create the folder /path/to/home/workspaces/x: permission denied"
+        "Could not create the folder /path/to/home/app-workspaces/x: permission denied"
     );
 }
 

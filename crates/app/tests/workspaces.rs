@@ -1,4 +1,4 @@
-//! The list of Workspaces and `workspaces.json`. Every test passes a scratch
+//! The list of Workspaces and `app-workspaces.json`. Every test passes a scratch
 //! app home; none touches the real one.
 
 use std::fs;
@@ -144,6 +144,14 @@ fn an_entry_of_a_newer_kind_is_kept_as_it_is() {
 
 #[test]
 fn an_unreadable_file_is_set_aside_and_the_list_starts_over() {
+    // Named `app-…`, as the app's other files in the app home are.
+    assert_eq!(WORKSPACES_FILE, "app-workspaces.json");
+    assert_eq!(SET_ASIDE_FILE, "app-workspaces.json.unreadable");
+    assert_eq!(
+        LIST_SET_ASIDE_TEXT,
+        "The list of Workspaces could not be read. \
+         It was set aside as app-workspaces.json.unreadable."
+    );
     let local = r#"{"id": "local", "name": "Local", "runtime": {"kind": "local"}}"#;
     let upper_a = A.to_uppercase();
     for text in [
@@ -263,7 +271,7 @@ fn a_workspace_folder_never_leaves_the_workspaces_folder() {
     assert!(!id.is_local());
     assert_eq!(
         workspace_folder(home, &id),
-        home.join("workspaces").join(id.as_str())
+        home.join("app-workspaces").join(id.as_str())
     );
     assert_eq!(id.to_string(), id.as_str());
     assert!(WorkspaceId::local().is_local());
@@ -537,18 +545,22 @@ fn a_workspace_folder_is_made_owner_only_and_says_whether_this_call_made_it() {
     let folder = workspace_folder(home, &a);
 
     assert!(make_workspace_folder(home, &a).unwrap());
-    assert_eq!(mode(&home.join("workspaces")), 0o700);
+    assert_eq!(mode(&home.join("app-workspaces")), 0o700);
     assert_eq!(mode(&folder), 0o700);
     // Already there: kept as it is, and not this call's.
     assert!(!make_workspace_folder(home, &a).unwrap());
 
-    // A `workspaces/` of the owner's keeps its mode.
+    // An `app-workspaces/` of the owner's keeps its mode.
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
-    fs::create_dir(home.join("workspaces")).unwrap();
-    fs::set_permissions(home.join("workspaces"), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::create_dir(home.join("app-workspaces")).unwrap();
+    fs::set_permissions(
+        home.join("app-workspaces"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
     assert!(make_workspace_folder(home, &a).unwrap());
-    assert_eq!(mode(&home.join("workspaces")), 0o755);
+    assert_eq!(mode(&home.join("app-workspaces")), 0o755);
     assert_eq!(mode(&workspace_folder(home, &a)), 0o700);
 }
 
@@ -558,7 +570,7 @@ fn something_that_is_not_a_folder_is_never_taken_for_one() {
     let home = dir.path();
     let a = id(A);
     let folder = workspace_folder(home, &a);
-    fs::create_dir(home.join("workspaces")).unwrap();
+    fs::create_dir(home.join("app-workspaces")).unwrap();
     fs::write(&folder, "").unwrap();
     let (at, e) = make_workspace_folder(home, &a).unwrap_err();
     assert_eq!(at, folder);
@@ -568,8 +580,8 @@ fn something_that_is_not_a_folder_is_never_taken_for_one() {
     // The same one level up.
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();
-    fs::write(home.join("workspaces"), "").unwrap();
+    fs::write(home.join("app-workspaces"), "").unwrap();
     let (at, e) = make_workspace_folder(home, &a).unwrap_err();
-    assert_eq!(at, home.join("workspaces"));
+    assert_eq!(at, home.join("app-workspaces"));
     assert_eq!(e.to_string(), "something that is not a folder is there");
 }

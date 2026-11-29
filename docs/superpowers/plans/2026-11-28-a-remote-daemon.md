@@ -31,7 +31,7 @@
 
 - The daemon's token never appears in an argument list (of `ssh`, of the daemon, of any program), a log line or a URL, in code or in a test's expected output. It travels only from the remote to the app on the standard output of `ssh`, which is never logged, and to the daemon in the `Authorization` header inside TLS or the SSH port-forward.
 - The fingerprint is treated the same way: its `Debug` does not show its digits, it has no `Display`, and it is never logged or written on this computer.
-- The app stores no credential: `workspaces.json` holds neither, and no type that holds them is serialized into it.
+- The app stores no credential: `app-workspaces.json` holds neither, and no type that holds them is serialized into it.
 - Tasks 2, 6 and 8 each have a test that pins this for what they add.
 
 ### Names, values and texts from the design
@@ -89,7 +89,7 @@
 
 1. **The token sent to something that is not the daemon.** A certificate whose SHA-256 is not the fingerprint read over SSH, or a TLS server on the HTTPS port that is not the daemon, must get no byte of a request. Pinned in Task 3 (`a_certificate_that_does_not_match_gets_no_byte`) and Task 6 (`a_port_answered_by_something_else_uses_the_forward_and_never_sees_the_token`).
 2. **A value that escapes into a shell or into `ssh`'s options**: a destination such as `-oProxyCommand=x`, a home with a single quote, `$(…)`, backticks or a line break. Refused, or passed as one literal argument. Pinned in Task 4 (`a_destination_or_home_that_could_escape_is_refused`) and Task 5 (`a_home_with_shell_characters_is_one_literal_folder`).
-3. **The token in an argument list, a log line, a URL or `workspaces.json`.** Pinned in Task 2 (`the_token_and_the_fingerprint_are_not_in_the_daemons_log`), Task 6 (`the_token_is_in_no_ssh_argument_and_no_log_line`) and Task 8 (`the_token_and_the_fingerprint_are_never_in_the_list`).
+3. **The token in an argument list, a log line, a URL or `app-workspaces.json`.** Pinned in Task 2 (`the_token_and_the_fingerprint_are_not_in_the_daemons_log`), Task 6 (`the_token_is_in_no_ssh_argument_and_no_log_line`) and Task 8 (`the_token_and_the_fingerprint_are_never_in_the_list`).
 4. **A lockfile that names a pid of another program, or a login script that prints before the check.** Never taken for the daemon; the check still parses. Pinned in Task 5 (`a_pid_of_another_program_is_not_the_daemon`, `noise_before_the_marker_is_ignored`).
 5. **The daemon restarted, or the link dropped and back**: the new token and fingerprint are read over SSH, the relay keeps its port, a transient SSH failure is retried and "not installed" is not. Pinned in Task 6 (`a_daemon_restarted_behind_the_link_is_found_again`) and Task 7 (`final_failures_stop_the_link_and_transient_ones_retry`).
 
@@ -1163,7 +1163,7 @@ Tests: pure (`tests/workspaces.rs`, `tests/workspace_vm.rs`) and headless (`test
       // an SSH Workspace whose runtime is FakeRemote's (fake-ssh, HTTPS on 127.0.0.1:0), saved;
       // its link built by shell_options and started until Connected (the production path)
       // the token (DaemonLink::connection_info) and the lockfile's fingerprint digits are known;
-      // workspaces.json's bytes contain neither, nor does any file under the Workspace's folder
+      // app-workspaces.json's bytes contain neither, nor does any file under the Workspace's folder
   }
 
   // crates/app/tests/workspace_vm.rs
@@ -1184,7 +1184,7 @@ Tests: pure (`tests/workspaces.rs`, `tests/workspace_vm.rs`) and headless (`test
   fn a_new_ssh_workspace_is_saved_then_opened(cx: &mut TestAppContext) {
       // New Workspace; choose "Another machine, over SSH": the SSH fields show with ~/.smithagents,
       // HTTPS chosen, 7443, 0.0.0.0; destination "dev@build.example"; Create
-      // workspaces.json lists it with the defaults; the factory was asked for it (its Workspace's
+      // app-workspaces.json lists it with the defaults; the factory was asked for it (its Workspace's
       // runtime is Ssh); the row reads "dev@build.example"
   }
 
@@ -1192,7 +1192,7 @@ Tests: pure (`tests/workspaces.rs`, `tests/workspace_vm.rs`) and headless (`test
   fn the_form_refuses_under_each_field_and_sends_nothing(cx: &mut TestAppContext) {
       // destination "-x": "An SSH destination is user@host or a host name, without spaces." under it;
       // HTTPS port "70000": "Enter a port from 1 to 65535"; folder "it's": "Enter an absolute path,
-      // or one that starts with ~/"; workspaces.json unchanged
+      // or one that starts with ~/"; app-workspaces.json unchanged
       // choosing "Always an SSH port-forward" hides the HTTPS port and the Advanced fields
   }
 

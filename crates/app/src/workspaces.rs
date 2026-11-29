@@ -1,4 +1,4 @@
-//! The Workspaces this app knows: `<app home>/workspaces.json`, for example
+//! The Workspaces this app knows: `<app home>/app-workspaces.json`, for example
 //!
 //! ```json
 //! { "version": 1,
@@ -13,7 +13,7 @@
 //!   home is the app home. A file without it gets it back, first, named
 //!   [`LOCAL_NAME`].
 //! - Every other entry has a UUID id (lower case, with hyphens) and the
-//!   folder `<app home>/workspaces/<id>/` ([`workspace_folder`]); for a local
+//!   folder `<app home>/app-workspaces/<id>/` ([`workspace_folder`]); for a local
 //!   runtime that folder is the daemon home. Ids are checked whenever the file
 //!   is read, so an id is always safe as a folder name.
 //! - A name is 1 to [`MAX_NAME_CHARS`] characters after trimming and is
@@ -31,6 +31,10 @@
 //!   the app home's lock, [`crate::app_lock`]). Another reads it as always
 //!   but never writes it ([`WorkspacesStore::read_only`]).
 //! - Nothing in the file is a secret: no token, fingerprint, password or key.
+//! - Like every other file of this app in the app home, the list and the
+//!   folder are named `app-…`. The app home may be shared with another tool
+//!   that keeps a `workspaces.json` or a `workspaces/` there: the app never
+//!   reads, renames, writes, lists or creates either.
 //!
 //! The file is written atomically with mode 0600 (see
 //! [`crate::atomic_file::write_private`]).
@@ -48,12 +52,12 @@ use uuid::Uuid;
 /// The name `local` gets when the list starts over or the file lacks it.
 pub const LOCAL_NAME: &str = "Local";
 /// The list's file, in the app home.
-pub const WORKSPACES_FILE: &str = "workspaces.json";
+pub const WORKSPACES_FILE: &str = "app-workspaces.json";
 /// Where a file that cannot be read is set aside, in the app home.
-pub const SET_ASIDE_FILE: &str = "workspaces.json.unreadable";
+pub const SET_ASIDE_FILE: &str = "app-workspaces.json.unreadable";
 /// The status bar's text when the file was set aside.
 pub const LIST_SET_ASIDE_TEXT: &str =
-    "The list of Workspaces could not be read. It was set aside as workspaces.json.unreadable.";
+    "The list of Workspaces could not be read. It was set aside as app-workspaces.json.unreadable.";
 /// The status bar's text, and the start page's notice, in an app process
 /// that does not hold the app home's lock.
 pub const LIST_READ_ONLY_TEXT: &str = "SmithAgents is already open on this computer. \
@@ -65,7 +69,7 @@ const VERSION: u64 = 1;
 const LOCAL_ID: &str = "local";
 const LOCAL_KIND: &str = "local";
 /// The folder, in the app home, that holds every Workspace's folder but `local`'s.
-const WORKSPACES_FOLDER: &str = "workspaces";
+const WORKSPACES_FOLDER: &str = "app-workspaces";
 
 /// `local`, or a UUID in canonical form (lower-case, hyphenated): always safe as a folder name.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -270,7 +274,7 @@ impl WorkspaceList {
     }
 }
 
-/// The app home for `local`; `<app home>/workspaces/<id>` for any other.
+/// The app home for `local`; `<app home>/app-workspaces/<id>` for any other.
 pub fn workspace_folder(app_home: &Path, id: &WorkspaceId) -> PathBuf {
     if id.is_local() {
         app_home.to_path_buf()
@@ -280,7 +284,7 @@ pub fn workspace_folder(app_home: &Path, id: &WorkspaceId) -> PathBuf {
 }
 
 /// Makes Workspace `id`'s folder ([`workspace_folder`]) with mode 0700, and
-/// `workspaces/` first when it is missing (0700 too), so a daemon's start
+/// `app-workspaces/` first when it is missing (0700 too), so a daemon's start
 /// never makes them with the default mode. A folder already there is left
 /// as it is; something else there fails. True when this call made the
 /// Workspace's own folder. The error names the folder it is about.
@@ -751,7 +755,7 @@ mod tests {
         }
     }
 
-    /// An app home holding an unreadable `workspaces.json`.
+    /// An app home holding an unreadable `app-workspaces.json`.
     fn unreadable_home() -> tempfile::TempDir {
         let home = tempfile::tempdir().unwrap();
         fs::write(home.path().join(WORKSPACES_FILE), UNREADABLE).unwrap();

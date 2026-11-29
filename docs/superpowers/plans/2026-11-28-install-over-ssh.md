@@ -31,7 +31,7 @@
 ### Secrets
 
 - The daemon's token never appears in an argument list, a log line or a URL, in code or a test's expected output. It is not an argument of the copy, activate, stop or log scripts, and the daemon log shown in the page is the daemon's own (which never holds it). Task 2 pins this.
-- The app stores no credential; `workspaces.json` holds neither the token nor the fingerprint.
+- The app stores no credential; `app-workspaces.json` holds neither the token nor the fingerprint.
 
 ### Names, values and texts from the design
 
@@ -720,7 +720,7 @@ Tests: none of its own; the gate still runs.
 - Create: `docs/remote-runtimes.md`
 
 - [ ] **Step 1: Write the document**, in the voice of `docs/feedback.md`, with these sections and facts, and nothing personal (`dev@build.example`, `/path/to/...`):
-  - **What a Workspace on another machine is**: an SSH destination, the daemon there in `<home>/bin`, its data in `<home>`; the app keeps only `workspaces.json` (no token, no fingerprint, no password, no key).
+  - **What a Workspace on another machine is**: an SSH destination, the daemon there in `<home>/bin`, its data in `<home>`; the app keeps only `app-workspaces.json` (no token, no fingerprint, no password, no key).
   - **What the machine needs**: an SSH server the owner reaches without a prompt (`ssh dev@build.example` works in a terminal; a key with a passphrase is in the agent), a POSIX `sh` (not Windows; a login shell other than `csh`), `tar`; Claude Code installed and signed in there by the owner (`ssh dev@build.example`, then `claude`).
   - **Where the daemon comes from**: the three places in order, `SMITHAGENTS_DAEMONS_DIR`, the folder names (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `macos-x86_64`), and what a bundle holds (`smithagentsd`, `plugins/`). Making one for Linux: build on a Linux machine (the remote itself will do, with Rust, a C compiler and a few gigabytes of memory) with `cargo build --release -p smithagents-server` and `cargo plugins pack --release`, then leave `target/release/smithagentsd` and `target/release/plugins/` in `<home>/bin/` there, or copy them into `<daemons folder>/linux-x86_64/` here; or cross-compile on this computer with a tool you install yourself. SmithAgents builds and downloads nothing.
   - **How the app talks to it**: HTTPS to port 7443 (changeable) with a certificate made at each start and checked against the fingerprint read over SSH, never a prompt to trust one; the SSH port-forward when the port cannot be reached, or always with "Always an SSH port-forward". **Security note**: with HTTPS, the daemon listens on every interface of that machine (`0.0.0.0`, changeable under Advanced) and answers nothing without the Workspace's token, but it runs agents with their permissions bypassed: choose "Always an SSH port-forward", or a firewall, when that port should not be open.

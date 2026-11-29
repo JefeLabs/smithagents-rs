@@ -1,6 +1,6 @@
 //! Private, atomic file writes for the app's own files under the home
 //! directory (`app-settings.json`, `app-layout.json`, `app-state.json`,
-//! `workspaces.json`).
+//! `app-workspaces.json`).
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write as _};

@@ -90,7 +90,7 @@ fn studio() -> WorkspaceId {
     WorkspaceId::parse(STUDIO).unwrap()
 }
 
-/// Writes `<home>/workspaces.json`: local, then Studio; `last_opened` as given.
+/// Writes `<home>/app-workspaces.json`: local, then Studio; `last_opened` as given.
 fn write_list(home: &Path, last_opened: Value) {
     let list = json!({"version": 1, "last_opened": last_opened,
         "workspaces": [{"id": "local", "name": "Local", "runtime": {"kind": "local"}},
@@ -505,7 +505,7 @@ fn the_app_opens_the_workspace_it_had_open_last(cx: &mut TestAppContext) {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(home
-        .join("workspaces")
+        .join("app-workspaces")
         .join(STUDIO)
         .join("run")
         .join("daemon.log")
@@ -1779,9 +1779,9 @@ fn open_form(cx: &mut TestAppContext, home: &Path) -> TwoOpened {
     opened
 }
 
-/// What `<home>/workspaces/` holds, by name.
+/// What `<home>/app-workspaces/` holds, by name.
 fn folder_names(home: &Path) -> Vec<String> {
-    fs::read_dir(home.join("workspaces"))
+    fs::read_dir(home.join("app-workspaces"))
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect()
@@ -1830,15 +1830,15 @@ fn creating_a_workspace_saves_it_first_then_opens_it(cx: &mut TestAppContext) {
 
     let id = open_id(cx, &root);
     assert!(!id.is_local());
-    let json = read_json(&home.join("workspaces.json"));
+    let json = read_json(&home.join(WORKSPACES_FILE));
     assert_eq!(
         json["workspaces"][1],
         json!({"id": id.as_str(), "name": "Studio", "runtime": {"kind": "local"}})
     );
     assert_eq!(json["last_opened"], id.as_str());
-    let folder = home.join("workspaces").join(id.as_str());
+    let folder = home.join("app-workspaces").join(id.as_str());
     assert_eq!(mode(&folder), 0o700);
-    assert_eq!(mode(&home.join("workspaces")), 0o700);
+    assert_eq!(mode(&home.join("app-workspaces")), 0o700);
     assert_eq!(folders.borrow().last(), Some(&folder));
     assert_eq!(workspace_name(cx, &root), "Studio");
     assert!(!page_shown(cx, &root));
@@ -1882,8 +1882,8 @@ fn a_blank_name_is_refused_under_the_field(cx: &mut TestAppContext) {
     click(cx, window, CREATE_ID);
 
     assert_eq!(label(cx, window, NAME_ERROR_ID), "Enter a name");
-    assert!(!home.join("workspaces.json").exists());
-    assert!(!home.join("workspaces").exists());
+    assert!(!home.join(WORKSPACES_FILE).exists());
+    assert!(!home.join("app-workspaces").exists());
     assert!(page_shown(cx, &root));
     assert_eq!(folders.borrow().len(), 1, "nothing opened");
     // The sentence goes once the name changes.
@@ -1905,7 +1905,7 @@ fn a_name_longer_than_60_characters_is_refused_under_the_field(cx: &mut TestAppC
         label(cx, window, NAME_ERROR_ID),
         "A name has at most 60 characters."
     );
-    assert!(!home.join("workspaces.json").exists());
+    assert!(!home.join(WORKSPACES_FILE).exists());
     assert_eq!(open_id(cx, &root), WorkspaceId::local());
     assert_eq!(name_field(cx, window), ("é".repeat(61), true), "kept");
 }
@@ -1998,7 +1998,7 @@ fn a_folder_that_cannot_be_made_creates_nothing(cx: &mut TestAppContext) {
         ..
     } = open_form(cx, &home);
     // A file where the Workspaces' folders go.
-    fs::write(home.join("workspaces"), "").unwrap();
+    fs::write(home.join("app-workspaces"), "").unwrap();
     type_text(cx, window, "Studio");
 
     click(cx, window, CREATE_ID);
@@ -2006,7 +2006,7 @@ fn a_folder_that_cannot_be_made_creates_nothing(cx: &mut TestAppContext) {
     let said = label(cx, window, FORM_ERROR_ID);
     let expected = format!(
         "Could not create the folder {}: something that is not a folder is there",
-        home.join("workspaces").display()
+        home.join("app-workspaces").display()
     );
     assert_eq!(said, expected);
     assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 1);
@@ -2027,7 +2027,7 @@ fn a_folder_that_cannot_be_made_creates_nothing(cx: &mut TestAppContext) {
 fn a_workspaces_folder_of_the_owners_keeps_its_mode(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_owned();
-    let workspaces = home.join("workspaces");
+    let workspaces = home.join("app-workspaces");
     fs::create_dir(&workspaces).unwrap();
     fs::set_permissions(&workspaces, fs::Permissions::from_mode(0o755)).unwrap();
     let TwoOpened { window, root, .. } = open_form(cx, &home);
@@ -2287,7 +2287,7 @@ fn a_create_in_a_second_app_process_is_refused_and_changes_nothing(cx: &mut Test
     assert_eq!(label(cx, window, FORM_ERROR_ID), LIST_READ_ONLY_TEXT);
     assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 2);
     assert_eq!(rows_drawn(cx, window), 2);
-    assert!(!home.join("workspaces").exists(), "no folder was made");
+    assert!(!home.join("app-workspaces").exists(), "no folder was made");
     assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
     assert_eq!(open_id(cx, &root), studio());
     assert_eq!(folders.borrow().len(), 1);
@@ -2474,7 +2474,7 @@ fn removing_a_workspace_deletes_nothing_on_disk(cx: &mut TestAppContext) {
     activate(cx, window);
     let before = every_file_with_its_bytes(&home);
     assert!(before.contains_key(
-        Path::new("workspaces")
+        Path::new("app-workspaces")
             .join(STUDIO)
             .join("marker")
             .as_path()
@@ -3498,7 +3498,7 @@ fn new_workspace_in_a_second_app_process_opens_the_form_and_the_create_is_refuse
 
     assert_eq!(label(cx, window, FORM_ERROR_ID), LIST_READ_ONLY_TEXT);
     assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 2);
-    assert!(!home.join("workspaces").exists(), "no folder was made");
+    assert!(!home.join("app-workspaces").exists(), "no folder was made");
     assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
     assert_eq!(open_id(cx, &root), studio());
 }
@@ -3589,4 +3589,106 @@ fn a_hand_edited_name_keeps_the_card_on_two_lines(cx: &mut TestAppContext) {
     assert_eq!(open_id(cx, &root), WorkspaceId::local());
     let short = bounds(cx, window, CARD_ID);
     assert_eq!(long.size.height, short.size.height, "two lines either way");
+}
+
+// ---- Another tool's files in the app home ---------------------------------
+
+/// What `home` holds of another tool that shares it: its `workspaces.json`
+/// and its `workspaces/` folder, by path from `home`, each with its bytes
+/// (`None` for a folder), the names it holds (a folder's) and when it was
+/// last modified.
+type Foreign = Vec<(PathBuf, Option<Vec<u8>>, Vec<String>, std::time::SystemTime)>;
+
+fn foreign_files(home: &Path) -> Foreign {
+    ["workspaces.json", "workspaces", "workspaces/notes.txt"]
+        .into_iter()
+        .map(|name| {
+            let path = home.join(name);
+            let meta = fs::metadata(&path).unwrap();
+            let (bytes, names) = if meta.is_dir() {
+                let mut names: Vec<String> = fs::read_dir(&path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect();
+                names.sort();
+                (None, names)
+            } else {
+                (Some(fs::read(&path).unwrap()), Vec::new())
+            };
+            (PathBuf::from(name), bytes, names, meta.modified().unwrap())
+        })
+        .collect()
+}
+
+/// Writes another tool's `workspaces.json` (one object mapping a name to a
+/// string, of no shape this app reads) and its `workspaces/` folder with a
+/// file in it, all last modified long ago.
+fn write_foreign_files(home: &Path) -> Foreign {
+    fs::write(
+        home.join("workspaces.json"),
+        r#"{"default": "/path/to/project", "scratch": "/path/to/scratch"}"#,
+    )
+    .unwrap();
+    fs::create_dir(home.join("workspaces")).unwrap();
+    fs::write(home.join("workspaces").join("notes.txt"), "kept").unwrap();
+    let long_ago = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    for name in ["workspaces/notes.txt", "workspaces.json", "workspaces"] {
+        fs::File::open(home.join(name))
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
+    }
+    foreign_files(home)
+}
+
+#[gpui_kit::test]
+fn another_tools_workspaces_file_and_folder_are_left_as_they_are(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let before = write_foreign_files(&home);
+
+    // A launch.
+    let TwoOpened { window, root, .. } = open_listed(cx, &home);
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    assert_eq!(listed_names(cx, &root), ["Local"]);
+    assert_eq!(foreign_files(&home), before, "after the launch");
+    assert!(!home.join("workspaces.json.unreadable").exists());
+
+    // A create, which opens the new Workspace.
+    let created = cx
+        .update_window(window.into(), |_, window, cx| {
+            root.update(cx, |root, cx| {
+                root.create_workspace("Studio".into(), window, cx)
+            })
+        })
+        .unwrap()
+        .expect("created");
+    cx.run_until_parked();
+    assert_eq!(open_id(cx, &root), created);
+    assert_eq!(foreign_files(&home), before, "after the create");
+
+    // A switch.
+    open_workspace(cx, window, &root, &WorkspaceId::local());
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    assert_eq!(foreign_files(&home), before, "after the switch");
+
+    // A rename and a remove.
+    root.update(cx, |root, cx| {
+        root.rename_workspace(&created, "Lab".into(), cx)
+    })
+    .unwrap();
+    assert_eq!(listed_names(cx, &root), ["Local", "Lab"]);
+    assert_eq!(foreign_files(&home), before, "after the rename");
+    root.update(cx, |root, cx| root.remove_workspace(&created, cx))
+        .unwrap();
+    assert_eq!(listed_names(cx, &root), ["Local"]);
+    assert_eq!(foreign_files(&home), before, "after the remove");
+
+    // The app's own list and folder, beside them.
+    assert_eq!(
+        names(&read_json(&home.join("app-workspaces.json"))),
+        ["Local"]
+    );
+    assert!(home.join("app-workspaces").join(created.as_str()).is_dir());
+    assert!(!home.join("workspaces.json.unreadable").exists());
 }

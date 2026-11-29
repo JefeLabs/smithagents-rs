@@ -4,7 +4,7 @@
 
 **Goal:** The app keeps a list of Workspaces on this computer, opens one at a time with its own daemon and its own app files, and switches between them from a card at the top of the left pane and a start page, without being restarted.
 
-**Architecture:** A new root view, `AppRoot`, sits above the shell. It owns the list (`workspaces.json`), the one web engine, the start page and the one `Shell`, which it builds for the open Workspace and drops on a switch. Each shell reaches the engine through `ShellTabs`, an adapter that numbers tabs from the engine's one counter and closes only its own tabs, so the shell and its `TabManager` keep their shape. A Workspace other than `local` keeps its daemon home and its app files in `<app home>/workspaces/<id>/`.
+**Architecture:** A new root view, `AppRoot`, sits above the shell. It owns the list (`app-workspaces.json`), the one web engine, the start page and the one `Shell`, which it builds for the open Workspace and drops on a switch. Each shell reaches the engine through `ShellTabs`, an adapter that numbers tabs from the engine's one counter and closes only its own tabs, so the shell and its `TabManager` keep their shape. A Workspace other than `local` keeps its daemon home and its app files in `<app home>/app-workspaces/<id>/`.
 
 **Tech Stack:** Rust stable, edition 2021; GPUI through `gpui-kit` (headless tests with `#[gpui_kit::test]`); serde, serde_json and uuid, already dependencies of `smithagents-app`.
 
@@ -18,7 +18,7 @@
 - The repository is public: no personal names, emails, tokens, home-directory paths or private repository names in code, tests, fixtures, comments or docs. Paths in docs are `/path/to/...`.
 - Work only in `.worktrees/remote-runtimes` on `feat/remote-runtimes`. Never push, open a pull request, run `gh`, merge, force, amend, `git reset --hard` or a bare `git stash`. Never install anything. Never stop or signal a process you did not start.
 - `unsafe` is forbidden. Plain English in comments, docs and messages, in the voice of the surrounding code.
-- The daemon's token is never logged and never put in a URL. The app stores no credential: `workspaces.json` holds no token, fingerprint, password or key, and nothing that holds one is serialized into it.
+- The daemon's token is never logged and never put in a URL. The app stores no credential: `app-workspaces.json` holds no token, fingerprint, password or key, and nothing that holds one is serialized into it.
 
 ### What this plan does not touch
 
@@ -31,7 +31,7 @@
 ### Workspaces: files, names, limits
 
 - **App home**: `SMITHAGENTS_HOME` or `~/.smithagents` (`smithagents_core::daemon::home_from_env`), made absolute as `host-desktop` does today.
-- **`<app home>/workspaces.json`**, written atomically with mode 0600 through `crate::atomic_file::write_private`:
+- **`<app home>/app-workspaces.json`**, written atomically with mode 0600 through `crate::atomic_file::write_private`:
   ```json
   { "version": 1,
     "last_opened": "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11",
@@ -40,11 +40,11 @@
       { "id": "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11", "name": "Studio", "runtime": { "kind": "local" } } ] }
   ```
 - The entry `local` always exists, cannot be removed, and is today's Workspace: its folder and daemon home is the app home. A file without it gets it back, first, named `Local`.
-- Every other entry has a UUID id (v4, lower-case, hyphenated) and the folder `<app home>/workspaces/<id>/` (mode 0700). For a local runtime that folder is the daemon home.
+- Every other entry has a UUID id (v4, lower-case, hyphenated) and the folder `<app home>/app-workspaces/<id>/` (mode 0700). For a local runtime that folder is the daemon home.
 - Per-Workspace app files, in the Workspace's folder: `app-state.json` and the feedback draft (`feedback/draft/`). Shared by all, in the app home: `app-layout.json`, `app-window.json`, `app-settings.json`.
 - A name is 1 to 60 characters (`char`s) after trimming, and is stored trimmed. Names need not be unique.
 - An entry whose `runtime.kind` this version does not know is kept in the file exactly as read, listed with `Needs a newer SmithAgents`, never opened and never edited; it may be removed.
-- A file that cannot be read is renamed to `workspaces.json.unreadable`, the list starts over with `local`, and the status bar says `The list of Workspaces could not be read. It was set aside as workspaces.json.unreadable.`
+- A file that cannot be read is renamed to `app-workspaces.json.unreadable`, the list starts over with `local`, and the status bar says `The list of Workspaces could not be read. It was set aside as app-workspaces.json.unreadable.`
 - At launch the app opens `last_opened` when it names a Workspace this version opens, else `local`. Launching writes nothing. `last_opened` is written when the owner opens or creates a Workspace.
 - **Removing a Workspace removes it from the list only. Nothing on disk is deleted.**
 
@@ -60,7 +60,7 @@
 | New | button `New Workspace`; fields `Name`, `Where it runs` with `This computer`; buttons `Create Workspace`, `Cancel`; refusal `Enter a name` |
 | Remove | title `Remove <name> from this app?`; text `Its folder, <folder>, stays on disk with its intents and chats.`; buttons `Remove`, `Cancel` (Cancel is the default) |
 | Card menu, app menu | the Workspaces, then `New Workspace…` and `Workspaces…`; the app menu's `Workspaces…` is ⇧⌘O (`cmd-shift-o`) |
-| Status bar | `The list of Workspaces could not be read. It was set aside as workspaces.json.unreadable.` |
+| Status bar | `The list of Workspaces could not be read. It was set aside as app-workspaces.json.unreadable.` |
 
 Sentences the design does not quote, written for this plan in the app's voice: `A name has at most 60 characters.`; `Could not save the list of Workspaces: <error>`; `Could not create the folder <folder>: <error>`; `The list of Workspaces could not be read or set aside (<error>). Changes to the list are not saved.`; for an entry of a newer kind, `Nothing on disk is deleted.`; the edit form's title `Edit <name>` and its button `Save`.
 
@@ -79,7 +79,7 @@ Sentences the design does not quote, written for this plan in the app's voice: `
 ## Review Focus
 
 1. **A switch that leaks the Workspace it leaves**: its link thread still running, a chat page still open on the engine, or an answer to one of its commands landing after the switch. Pinned in Task 4 (`switching_drops_the_first_shell_and_stops_its_link`, `switching_closes_the_first_workspaces_tabs_and_never_reuses_an_id`, `a_feedback_upload_cut_off_by_a_switch_leaves_its_draft`).
-2. **A damaged or hand-edited `workspaces.json`**: not JSON, another version, no `local`, an unknown kind, two entries with one id, an id such as `../x` that would be a path outside `<app home>/workspaces`. Pinned in Task 2 (`an_unreadable_file_is_set_aside_and_the_list_starts_over`, `a_workspace_folder_never_leaves_the_workspaces_folder`).
+2. **A damaged or hand-edited `app-workspaces.json`**: not JSON, another version, no `local`, an unknown kind, two entries with one id, an id such as `../x` that would be a path outside `<app home>/app-workspaces`. Pinned in Task 2 (`an_unreadable_file_is_set_aside_and_the_list_starts_over`, `a_workspace_folder_never_leaves_the_workspaces_folder`).
 3. **Removing deletes something**, or removes the open Workspace or `local`. Pinned in Task 7 (`removing_a_workspace_deletes_nothing_on_disk`, `the_open_workspace_cannot_be_edited_or_removed_and_local_is_never_removed`).
 4. **The engine's lifecycle**: attached once, shut down once at quit with nothing after it, chat pages hidden under the start page and shown again at the current rectangle, no tab id reused. Pinned in Tasks 1, 4 and 5.
 5. **A list that cannot be written or set aside is lost**: a failed set-aside must never be followed by a write over the unreadable file, and a failed save must open nothing. Pinned in Task 2 (`a_list_that_cannot_be_set_aside_is_never_written_over`) and Task 6 (`a_list_that_cannot_be_saved_opens_nothing`).
@@ -92,9 +92,9 @@ Sentences the design does not quote, written for this plan in the app's voice: `
 4. **`run` takes an `AppConfig`** (app home, daemon path, version) instead of a `LinkConfig`, and `lib.rs` gains `shell_options(app, folder)`, the one place a Workspace's paths are decided.
 5. **No first repository in this plan's form**, although the design's form has one: the design's split puts "the first repository of the form" in plan 3. "Where it runs" is a line reading `This computer`; plan 2 makes it the two-way choice.
 6. **`local` has no `Remove…`** in its row menu (rather than a disabled item). An entry of a newer kind has no `Open` and no `Edit…`, only `Remove…`, with `Nothing on disk is deleted.` as its text. The card's menu lists only Workspaces this version opens.
-7. **What else makes `workspaces.json` unreadable:** a `version` other than 1, an id that is neither `local` nor a canonical UUID, two entries with one id, `local` with a runtime other than local, and an entry of a known kind without a non-blank name. Ids are therefore always safe as folder names. A file of a later version is set aside rather than half-read. Cost if wrong: an owner going back to an older app finds the list set aside, not lost.
+7. **What else makes `app-workspaces.json` unreadable:** a `version` other than 1, an id that is neither `local` nor a canonical UUID, two entries with one id, `local` with a runtime other than local, and an entry of a known kind without a non-blank name. Ids are therefore always safe as folder names. A file of a later version is set aside rather than half-read. Cost if wrong: an owner going back to an older app finds the list set aside, not lost.
 8. **A set-aside that fails** (the rename is refused) leaves the file where it is, says so in the status bar, and the list is not saved for the rest of the run, so the unreadable file is never written over.
-9. **Create makes the folder** `<app home>/workspaces/<id>/` with mode 0700 (and `workspaces/` with 0700 if missing) before the shell opens, so the daemon's own `create_dir_all` never makes `workspaces/` with the default mode.
+9. **Create makes the folder** `<app home>/app-workspaces/<id>/` with mode 0700 (and `app-workspaces/` with 0700 if missing) before the shell opens, so the daemon's own `create_dir_all` never makes `app-workspaces/` with the default mode.
 10. **The card's dot fails only on an error banner** (another daemon version runs), the one failure that stops a local link from retrying; anything else is "connecting".
 11. **A status about the list outlasts the connection**: `ShellState::set_lasting_status` keeps it when the connection comes up, as the page-origin error already is.
 12. **The update check runs once per shell.** With `NoUpdater` nothing shows; when an updater lands it moves to `AppRoot`.
@@ -324,17 +324,17 @@ Tests: pure (`tests/workspaces.rs`). Nothing uses the list yet.
 
 **Files:**
 - Create: `crates/app/src/workspaces.rs`
-- Modify: `crates/app/src/lib.rs` (`pub mod workspaces;`), `crates/app/src/atomic_file.rs` (its doc lists `workspaces.json`)
+- Modify: `crates/app/src/lib.rs` (`pub mod workspaces;`), `crates/app/src/atomic_file.rs` (its doc lists `app-workspaces.json`)
 - Test: `crates/app/tests/workspaces.rs`
 
 **Interfaces:**
 - Produces:
   ```rust
   pub const LOCAL_NAME: &str = "Local";
-  pub const WORKSPACES_FILE: &str = "workspaces.json";
-  pub const SET_ASIDE_FILE: &str = "workspaces.json.unreadable";
+  pub const WORKSPACES_FILE: &str = "app-workspaces.json";
+  pub const SET_ASIDE_FILE: &str = "app-workspaces.json.unreadable";
   pub const LIST_SET_ASIDE_TEXT: &str =
-      "The list of Workspaces could not be read. It was set aside as workspaces.json.unreadable.";
+      "The list of Workspaces could not be read. It was set aside as app-workspaces.json.unreadable.";
   pub const MAX_NAME_CHARS: usize = 60;
 
   /// `local`, or a UUID in canonical form (lower-case, hyphenated): always safe as a folder name.
@@ -383,7 +383,7 @@ Tests: pure (`tests/workspaces.rs`). Nothing uses the list yet.
       pub fn remove(&mut self, id: &WorkspaceId) -> bool;
   }
 
-  /// The app home for `local`; `<app home>/workspaces/<id>` for any other.
+  /// The app home for `local`; `<app home>/app-workspaces/<id>` for any other.
   pub fn workspace_folder(app_home: &Path, id: &WorkspaceId) -> PathBuf;
 
   pub struct LoadedList { pub list: WorkspaceList, pub notice: Option<String> }
@@ -470,7 +470,7 @@ Tests: pure (`tests/workspaces.rs`). Nothing uses the list yet.
 
   #[test]
   fn a_list_that_cannot_be_set_aside_is_never_written_over() {
-      // workspaces.json is "{not json"; workspaces.json.unreadable is a folder holding a file,
+      // app-workspaces.json is "{not json"; app-workspaces.json.unreadable is a folder holding a file,
       // so the rename fails where a write would not
       let mut store = WorkspacesStore::new(home);
       let loaded = store.load();
@@ -483,7 +483,7 @@ Tests: pure (`tests/workspaces.rs`). Nothing uses the list yet.
   fn a_workspace_folder_never_leaves_the_workspaces_folder() {
       assert_eq!(workspace_folder(home, &WorkspaceId::local()), home);
       let id = WorkspaceId::random();
-      assert_eq!(workspace_folder(home, &id), home.join("workspaces").join(id.as_str()));
+      assert_eq!(workspace_folder(home, &id), home.join("app-workspaces").join(id.as_str()));
       for text in ["../x", "a/b", "", ".", "LOCAL", "7C0E6C1E-6F0B-4C53-9D0B-1F6F0F5E2A11"] {
           assert_eq!(WorkspaceId::parse(text), None, "{text:?}");
       }
@@ -599,11 +599,11 @@ Tests: pure (`tests/workspaces.rs`, `tests/view_models.rs`) and headless (`tests
   // crates/app/tests/app_root.rs
   #[gpui_kit::test]
   fn the_app_opens_the_workspace_it_had_open_last(cx: &mut TestAppContext) {
-      // workspaces.json: local and Studio (id S), last_opened S; the factory is shell_options
+      // app-workspaces.json: local and Studio (id S), last_opened S; the factory is shell_options
       // with a daemon that does not exist, backoff 3600 s, and a dark FakeAppearance
       assert_eq!(root.open_id(), &s);
       // once the link reports its error (wait as the_link_error_is_polled_only_while_disconnected):
-      assert!(home.join("workspaces").join(s.as_str()).join("run").join("daemon.log").is_file());
+      assert!(home.join("app-workspaces").join(s.as_str()).join("run").join("daemon.log").is_file());
       assert!(!home.join("run").exists(), "local's daemon was not started");
       assert!(banner_label.starts_with("Reconnecting to Studio…\ncould not start "));
   }
@@ -612,7 +612,7 @@ Tests: pure (`tests/workspaces.rs`, `tests/view_models.rs`) and headless (`tests
   fn a_first_launch_opens_local_and_writes_no_list(cx: &mut TestAppContext) {
       assert_eq!(root.open_id(), &WorkspaceId::local());
       assert_eq!(*folders.borrow(), vec![home.clone()]);
-      assert!(!home.join("workspaces.json").exists());
+      assert!(!home.join("app-workspaces.json").exists());
   }
 
   #[gpui_kit::test]
@@ -623,7 +623,7 @@ Tests: pure (`tests/workspaces.rs`, `tests/view_models.rs`) and headless (`tests
 
   #[gpui_kit::test]
   fn an_unreadable_list_is_said_in_the_status_bar_and_stays(cx: &mut TestAppContext) {
-      // workspaces.json is "{not json"; offline shells (connected)
+      // app-workspaces.json is "{not json"; offline shells (connected)
       assert_eq!(status_text(cx, &root), LIST_SET_ASIDE_TEXT);
       // dispatch ConnectionChanged(Reconnecting), then Connected:
       assert_eq!(status_text(cx, &root), LIST_SET_ASIDE_TEXT);
@@ -667,7 +667,7 @@ Tests: headless (`tests/app_root.rs`).
   }
   ```
 
-- [ ] **Step 1: Write the failing tests.** The list in each test: `local` (agent Mercury) and `Studio` (agent Venus), written to `workspaces.json` before the root opens.
+- [ ] **Step 1: Write the failing tests.** The list in each test: `local` (agent Mercury) and `Studio` (agent Venus), written to `app-workspaces.json` before the root opens.
 
   ```rust
   #[gpui_kit::test]
@@ -738,7 +738,7 @@ Tests: headless (`tests/app_root.rs`).
       assert_eq!(root.read_with(cx, |root, _| root.shell().clone()), shell);
       assert_eq!(folders.borrow().len(), 1);
       // open Studio
-      assert_eq!(read_json(&home.join("workspaces.json"))["last_opened"], studio.as_str());
+      assert_eq!(read_json(&home.join("app-workspaces.json"))["last_opened"], studio.as_str());
   }
   ```
 
@@ -969,7 +969,7 @@ Tests: pure (`tests/workspace_vm.rs`) and headless (`tests/app_root.rs`).
   impl AppRoot {
       /// The page, with the New form open (the card's "New Workspace…").
       pub fn show_page_with_form(&mut self, window: &mut Window, cx: &mut Context<Self>);
-      /// Adds a local Workspace, saves the list, makes its folder (0700, and `workspaces/`
+      /// Adds a local Workspace, saves the list, makes its folder (0700, and `app-workspaces/`
       /// 0700 when missing), then opens it and hides the page. A failed save adds nothing and
       /// answers save_failed_text; a folder that cannot be made leaves the Workspace in the
       /// list (it can be opened from its row) and answers folder_failed_text.
@@ -999,10 +999,10 @@ Tests: pure (`tests/workspace_vm.rs`) and headless (`tests/app_root.rs`).
       // type " Studio " in NAME_INPUT_ID; click CREATE_ID
       let id = open_id(cx, &root);
       assert!(!id.is_local());
-      let json = read_json(&home.join("workspaces.json"));
+      let json = read_json(&home.join("app-workspaces.json"));
       assert_eq!(json["workspaces"][1], json!({"id": id.as_str(), "name": "Studio", "runtime": {"kind": "local"}}));
       assert_eq!(json["last_opened"], id.as_str());
-      let folder = home.join("workspaces").join(id.as_str());
+      let folder = home.join("app-workspaces").join(id.as_str());
       assert_eq!(mode(&folder), 0o700);
       assert_eq!(folders.borrow().last(), Some(&folder));
       assert_eq!(workspace_name(cx, &root), "Studio");
@@ -1013,13 +1013,13 @@ Tests: pure (`tests/workspace_vm.rs`) and headless (`tests/app_root.rs`).
   fn a_blank_name_is_refused_under_the_field(cx: &mut TestAppContext) {
       // "   " then Create
       assert_eq!(label(cx, window, NAME_ERROR_ID), "Enter a name");
-      assert!(!home.join("workspaces.json").exists());
+      assert!(!home.join("app-workspaces.json").exists());
       assert!(page_shown(cx, &root));
   }
 
   #[gpui_kit::test]
   fn a_list_that_cannot_be_saved_opens_nothing(cx: &mut TestAppContext) {
-      // after the root opened: workspaces.json made a folder holding a file, so the rename fails
+      // after the root opened: app-workspaces.json made a folder holding a file, so the rename fails
       // "Studio", Create
       assert!(label(cx, window, FORM_ERROR_ID).starts_with("Could not save the list of Workspaces: "));
       assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 1);
@@ -1088,7 +1088,7 @@ Tests: pure (`tests/workspace_vm.rs`) and headless (`tests/app_root.rs`).
   }
 
   // app_root.rs: both refuse the open Workspace; remove also refuses local. Neither touches
-  // anything on disk but workspaces.json. A failed save leaves the list as it was.
+  // anything on disk but app-workspaces.json. A failed save leaves the list as it was.
   impl AppRoot {
       pub fn rename_workspace(&mut self, id: &WorkspaceId, name: String, cx: &mut Context<Self>) -> Result<(), String>;
       pub fn remove_workspace(&mut self, id: &WorkspaceId, cx: &mut Context<Self>) -> Result<(), String>;
@@ -1124,13 +1124,13 @@ Tests: pure (`tests/workspace_vm.rs`) and headless (`tests/app_root.rs`).
   fn removing_a_workspace_deletes_nothing_on_disk(cx: &mut TestAppContext) {
       // local open; Studio's folder holds app-state.json, feedback/draft/draft.json,
       // run/daemon.log and a file `marker`, written by the test
-      let before = every_file_with_its_bytes(&home);   // workspaces.json left out
+      let before = every_file_with_its_bytes(&home);   // app-workspaces.json left out
       // show the page; Studio's menu; Remove…
       assert_eq!(label(cx, window, REMOVE_TITLE_ID), "Remove Studio from this app?");
       assert_eq!(label(cx, window, REMOVE_DESCRIPTION_ID),
                  format!("Its folder, {}, stays on disk with its intents and chats.", studio_folder.display()));
       click(cx, window, REMOVE_CONFIRM_ID);
-      assert_eq!(names(&read_json(&home.join("workspaces.json"))), ["Local"]);
+      assert_eq!(names(&read_json(&home.join("app-workspaces.json"))), ["Local"]);
       assert_eq!(every_file_with_its_bytes(&home), before);
   }
 
@@ -1152,13 +1152,13 @@ Tests: pure (`tests/workspace_vm.rs`) and headless (`tests/app_root.rs`).
   fn editing_renames_and_saves(cx: &mut TestAppContext) {
       // local open; Studio's Edit…: the title reads "Edit Studio", the field "Studio"
       // a blank name and Save: "Enter a name", nothing saved
-      // "Lab" and Save: workspaces.json names it "Lab", the row reads "Lab", the form is gone
+      // "Lab" and Save: app-workspaces.json names it "Lab", the row reads "Lab", the form is gone
   }
 
   #[gpui_kit::test]
   fn an_entry_of_a_newer_kind_can_only_be_removed(cx: &mut TestAppContext) {
       // its row reads "Needs a newer SmithAgents" and has no open button; its menu: Remove… only;
-      // the question's text is "Nothing on disk is deleted."; Remove: gone from workspaces.json
+      // the question's text is "Nothing on disk is deleted."; Remove: gone from app-workspaces.json
   }
   ```
 
@@ -1294,6 +1294,6 @@ Tests: pure (`tests/workspace_vm.rs`) and headless (`tests/app_root.rs`).
 
 ## After the last task
 
-- The whole-branch review reads the diff against the design's "Worth a test" list (the items about switching, `workspaces.json` and removing) and the Review Focus above.
+- The whole-branch review reads the diff against the design's "Worth a test" list (the items about switching, `app-workspaces.json` and removing) and the Review Focus above.
 - Several local Workspaces, each with its own daemon, can be created, opened, switched, renamed and removed. Plan 2 (a remote daemon) follows on this branch.
 - Nothing is pushed and no pull request is opened.

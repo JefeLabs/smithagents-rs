@@ -1,4 +1,4 @@
-//! What reading an unreadable `workspaces.json` logs: an entry is named by
+//! What reading an unreadable `app-workspaces.json` logs: an entry is named by
 //! its place and its id only. Every test passes a scratch app home; none
 //! touches the real one.
 //!

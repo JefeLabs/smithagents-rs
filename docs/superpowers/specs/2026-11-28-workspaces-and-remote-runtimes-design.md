@@ -138,7 +138,7 @@ certificate. [decided]
 
 ### The Workspaces the app knows
 
-`<app home>/workspaces.json`, written atomically with mode 0600: [my call]
+`<app home>/app-workspaces.json`, written atomically with mode 0600: [my call]
 
 ```json
 {
@@ -168,10 +168,15 @@ certificate. [decided]
   Workspace: its daemon home is the app home, and every file stays where it
   is. A file without it gets it back, first, named "Local".
 - Every other Workspace has an id (a UUID) and a folder on this computer,
-  `<app home>/workspaces/<id>/`. The app's per-Workspace files live there
+  `<app home>/app-workspaces/<id>/`. The app's per-Workspace files live there
   (`app-state.json`, the feedback draft). For a `local` runtime that folder
   is also the daemon home. The layout, the window place and the appearance
   settings stay in the app home, shared by all.
+- The file and the folder are named `app-…`, as the app's other files in
+  the app home are (`app-layout.json`, `app-state.json`, `app.lock`). An
+  app home may be shared with another tool that keeps a `workspaces.json`
+  or a `workspaces/` folder there: the app never reads, renames, writes,
+  lists or creates either.
 - `data_path` is `auto` (HTTPS, else the port-forward) or `port_forward`
   (always the port-forward; the daemon opens no network port).
 - Limits: a name is 1 to 60 characters after trimming. A destination is 1 to
@@ -181,9 +186,9 @@ certificate. [decided]
   quote and no line break. Ports are 1 to 65535.
 - An entry of a `kind` this version does not know is kept in the file as it
   is and listed as "Needs a newer SmithAgents". A file that cannot be read
-  is set aside as `workspaces.json.unreadable`, the list starts over with
+  is set aside as `app-workspaces.json.unreadable`, the list starts over with
   `local`, and the status bar says: "The list of Workspaces could not be
-  read. It was set aside as workspaces.json.unreadable."
+  read. It was set aside as app-workspaces.json.unreadable."
 - Nothing in this file is a secret, and no code path can put one there: the
   types that hold the token and the fingerprint are not serializable into
   it.
@@ -425,7 +430,7 @@ What is kept, and what is read:
 
 | What | Where | For how long |
 |---|---|---|
-| name, destination, SSH port, folder, connection choice, HTTPS port and addresses | `workspaces.json` on this computer | until the Workspace is removed |
+| name, destination, SSH port, folder, connection choice, HTTPS port and addresses | `app-workspaces.json` on this computer | until the Workspace is removed |
 | pid, loopback port, token, HTTPS port, fingerprint | the daemon's lockfile on the remote, read over SSH at each connect | in the link's memory, until that connection ends |
 | SSH keys, agent, known hosts | the owner's SSH setup | never read by the app |
 
@@ -724,7 +729,7 @@ No test runs a real `ssh`, reaches a real machine, or leaves loopback.
 Worth a test, because easy to miss:
 
 - The token appears in no call recorded by `fake-ssh`, in no log line, and
-  nowhere in `workspaces.json`.
+  nowhere in `app-workspaces.json`.
 - A relay given the wrong fingerprint forwards no byte; the daemon's request
   count stays at zero.
 - A daemon restarted behind an open link: the link reads the new token and
@@ -744,7 +749,7 @@ Worth a test, because easy to miss:
 - A newer daemon on the remote: no install is offered and nothing is copied.
 - Switching Workspaces: no tab id is reused, the first Workspace's tabs are
   closed on the engine, and the engine is shut down exactly once at quit.
-- `workspaces.json` that is corrupt, lacks `local`, or has an unknown kind.
+- `app-workspaces.json` that is corrupt, lacks `local`, or has an unknown kind.
 - `smithagentsd --listen` on a busy port exits 4; without `--listen` the
   lockfile has no `tls` and an older client still reads it.
 - `--no-idle-exit`: the daemon is still there after the idle timeout with
@@ -758,13 +763,13 @@ Worth a test, because easy to miss:
 - **No database migration.** A Workspace's name and how to reach it are the
   app's; nothing about them is stored by the daemon.
 - An existing home is the Workspace `local` with nothing to move. Without
-  `workspaces.json` the app lists only `local`.
+  `app-workspaces.json` the app lists only `local`.
 - A daemon from before this part, on this computer, works with the new app:
   `host` is absent and `~` falls back to this computer's home, which is
   right for a local daemon. On a remote it has no `--version`, so it reads
   as "cannot be used by this app" and is replaced by an install.
-- An app from before this part ignores `workspaces.json` and the folders
-  under `workspaces/`.
+- An app from before this part ignores `app-workspaces.json` and the folders
+  under `app-workspaces/`.
 - The banner's sentences change from "the local daemon" to the Workspace's
   name; `LinkConfig` and `smithagents_app::run` change shape, with
   `host-desktop` updated in the same task.
@@ -821,9 +826,9 @@ Three plans, in this order. Each leaves working software.
    show no live status.
 2. `local` is built in, is today's home, cannot be removed, and opens at a
    first launch. Other local Workspaces live in
-   `<app home>/workspaces/<id>/`.
+   `<app home>/app-workspaces/<id>/`.
 3. A Workspace's name and how to reach it are kept by the app, in
-   `workspaces.json`, not by the daemon. No migration, no protocol change.
+   `app-workspaces.json`, not by the daemon. No migration, no protocol change.
 4. The data path is a loopback relay in the app that makes the pinned TLS
    connection, so the client and the chat pages are unchanged.
 5. The certificate is made at each start and never written; the fingerprint
