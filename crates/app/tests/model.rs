@@ -3,7 +3,9 @@ use smithagents_app::model::{Action, Connection, Effect, ShellModel};
 use smithagents_core::agent::{Agent, AgentState, Repo, SourceControl};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::{AgentId, RepoId};
-use smithagents_core::limits::{LimitsStatus, MachineStatus, PeriodUsage, UsageStatus};
+use smithagents_core::limits::{
+    Hold, LimitsStatus, MachineStatus, PeriodUsage, PlanStatus, PlanWindow, UsageStatus,
+};
 use smithagents_core::palette::AgentColor;
 
 fn t(min: u32) -> DateTime<Utc> {
@@ -647,4 +649,61 @@ fn the_limits_status_is_loaded_then_replaced_by_its_event() {
     assert_eq!(m.revision(), r0 + 2);
     m.apply(Action::ConnectionChanged(Connection::Reconnecting));
     assert_eq!(m.limits(), Some(&second), "kept across a reconnect");
+}
+
+#[test]
+fn a_status_read_again_unchanged_is_kept_without_a_redraw() {
+    // The daemon stamps every read with its time (`at`): a status that
+    // differs only there is stored, so `at` stays current, but nothing the
+    // shell draws changed.
+    let base = status(Some(42.0));
+    let mut m = ShellModel::new();
+    m.apply(Action::LimitsLoaded(base.clone()));
+    let r = m.revision();
+    let later = LimitsStatus {
+        at: t(45),
+        ..base.clone()
+    };
+    m.apply(Action::LimitsLoaded(later.clone()));
+    assert_eq!((m.limits(), m.revision()), (Some(&later), r));
+    let latest = LimitsStatus {
+        at: t(50),
+        ..base.clone()
+    };
+    m.apply(ev(1, EventKind::LimitsUpdated(latest.clone())));
+    assert_eq!((m.limits(), m.revision()), (Some(&latest), r));
+
+    // The usage, the plan and the holds each count, as the machine does.
+    let changed = [
+        LimitsStatus {
+            usage: UsageStatus {
+                day: PeriodUsage {
+                    runs: 1,
+                    ..base.usage.day.clone()
+                },
+                ..base.usage.clone()
+            },
+            ..base.clone()
+        },
+        LimitsStatus {
+            plan: vec![PlanWindow {
+                window: "five_hour".into(),
+                status: PlanStatus::Allowed,
+                utilization: Some(0.5),
+                resets_at: None,
+                seen_at: t(20),
+            }],
+            ..base.clone()
+        },
+        LimitsStatus {
+            holds: vec![Hold::Spacing { until: t(31) }],
+            ..base.clone()
+        },
+    ];
+    for status in changed {
+        m.apply(Action::LimitsLoaded(base.clone()));
+        let r = m.revision();
+        m.apply(Action::LimitsLoaded(status.clone()));
+        assert_eq!(m.revision(), r + 1, "{status:?}");
+    }
 }

@@ -175,8 +175,8 @@ impl ShellModel {
     /// the repositories, the selection, the tabs, the connection, the intents,
     /// the agent defaults and the limits status. An action that leaves it
     /// unchanged (a streamed chunk, a replayed event, an older copy of an
-    /// intent, an equal limits status, chat content the web tab shows) needs
-    /// no redraw.
+    /// intent, a limits status that differs only in its time, chat content
+    /// the web tab shows) needs no redraw.
     pub fn revision(&self) -> u64 {
         self.revision
     }
@@ -313,10 +313,25 @@ impl ShellModel {
         }
     }
 
-    /// Stores `status` in place of the one the model has; returns whether it
-    /// differs from it.
+    /// Stores `status` in place of the one the model has; returns whether
+    /// it says something else. Its time (`at`) does not count: the daemon
+    /// stamps every read with it, so a status read again every 15 seconds
+    /// would otherwise always be a change.
     fn replace_limits(&mut self, status: LimitsStatus) -> bool {
-        let changed = self.limits.as_ref() != Some(&status);
+        let changed = self.limits.as_ref().is_none_or(|old| {
+            // Every member is named: one added later must be decided here.
+            let LimitsStatus {
+                at: _,
+                machine,
+                usage,
+                plan,
+                holds,
+            } = old;
+            *machine != status.machine
+                || *usage != status.usage
+                || *plan != status.plan
+                || *holds != status.holds
+        });
         self.limits = Some(status);
         changed
     }

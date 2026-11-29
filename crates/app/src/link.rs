@@ -37,6 +37,12 @@ use crate::model::{Action, Connection};
 /// Actions buffered between the link and the UI.
 const CHANNEL_CAPACITY: usize = 256;
 
+/// How long a read of the limits status while connected may take before it
+/// counts as failed. The events wait while it runs, and the daemon closes a
+/// subscriber that falls too far behind, so a read that hangs must not hold
+/// them long. The read at connect has the whole `snapshot_timeout`.
+const LIMITS_READ_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// How to find or start the daemon.
 #[derive(Debug, Clone)]
 pub struct LinkConfig {
@@ -51,8 +57,7 @@ pub struct LinkConfig {
     /// Longest reconnect delay.
     pub backoff_max: Duration,
     /// How long health, the lists and the subscription may take together
-    /// before the daemon counts as unreachable; also how long a later read
-    /// of the limits status may take before it counts as failed.
+    /// before the daemon counts as unreachable.
     pub snapshot_timeout: Duration,
     /// How often the limits status is read again while connected: no event
     /// says that the machine's numbers moved, so this is how old they may be.
@@ -909,36 +914,23 @@ async fn connect_and_forward(
         let client = client.clone();
         async move { client.limits().await }
     };
-    let reads = LimitsReads {
-        every: config.limits_interval,
-        timeout: config.snapshot_timeout,
-    };
-    forward(events, reads, read_limits, tx).await
-}
-
-/// When [`forward`] reads the limits status again.
-#[derive(Debug, Clone, Copy)]
-struct LimitsReads {
-    /// The time between two reads (at least 1 ms).
-    every: Duration,
-    /// How long one read may take before it counts as failed.
-    timeout: Duration,
+    forward(events, config.limits_interval, read_limits, tx).await
 }
 
 /// Forwards `events` to the UI until the stream ends, and reads the limits
-/// status with `read` every `reads.every`, sending it as
+/// status with `read` every `every` (at least 1 ms), sending it as
 /// `Action::LimitsLoaded`: the daemon sends `limits_updated` only for a real
 /// change, never because the machine's numbers moved.
 ///
 /// The events wait while a read runs, so an event published after the
 /// status the read answers always reaches the UI after it (the model keeps
 /// the last status it is given), and there is never more than one read at a
-/// time. A read that fails or takes longer than `reads.timeout` is logged
-/// and sends nothing: the last status stays, and the link stays connected.
-/// The reads end with the stream.
+/// time. A read that fails or takes longer than [`LIMITS_READ_TIMEOUT`] is
+/// logged and sends nothing: the last status stays, and the link stays
+/// connected. The reads end with the stream.
 async fn forward<R, Fut>(
     mut events: impl Stream<Item = Event> + Unpin,
-    reads: LimitsReads,
+    every: Duration,
     mut read: R,
     tx: &mpsc::Sender<Action>,
 ) -> Result<(), Exit>
@@ -946,7 +938,7 @@ where
     R: FnMut() -> Fut,
     Fut: Future<Output = Result<LimitsStatus, ClientError>>,
 {
-    let every = reads.every.max(Duration::from_millis(1));
+    let every = every.max(Duration::from_millis(1));
     let mut ticks = tokio::time::interval_at(Instant::now() + every, every);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
@@ -955,12 +947,11 @@ where
                 Some(event) => send(tx, Action::Event(event)).await?,
                 None => return Ok(()),
             },
-            _ = ticks.tick() => match tokio::time::timeout(reads.timeout, read()).await {
+            _ = ticks.tick() => match tokio::time::timeout(LIMITS_READ_TIMEOUT, read()).await {
                 Ok(Ok(status)) => send(tx, Action::LimitsLoaded(status)).await?,
                 Ok(Err(e)) => tracing::debug!("cannot read the limits status: {e}"),
                 Err(_) => tracing::debug!(
-                    "the limits status did not come in {:?}",
-                    reads.timeout
+                    "the limits status did not come in {LIMITS_READ_TIMEOUT:?}"
                 ),
             },
         }
@@ -1076,22 +1067,27 @@ mod tests {
                             code: "internal".into(),
                             message: "the store failed".into(),
                         }),
+                        // Given up on after the read limit.
                         3 => std::future::pending().await,
                         n => Ok(status(n as f64)),
                     }
                 }
             }
         };
-        let reads = LimitsReads {
-            every: Duration::from_millis(10),
-            timeout: Duration::from_millis(50),
-        };
+        let every = Duration::from_millis(10);
+        let start = Instant::now();
         let mut publisher = Some(events_tx);
         let ui = async {
             let mut seen = Vec::new();
             while seen.len() < 3 {
                 seen.push(short(&rx.recv().await.expect("the link goes on")));
             }
+            // The fourth read waited for the third to be given up on.
+            assert!(
+                start.elapsed() >= LIMITS_READ_TIMEOUT,
+                "{:?}",
+                start.elapsed()
+            );
             // The link is still connected after the refused and the
             // unanswered read: an event still passes, then the stream ends.
             let publisher = publisher.take().unwrap();
@@ -1107,7 +1103,7 @@ mod tests {
         };
         // Bounded: should the forwarding end early, the UI would wait for
         // ever.
-        let both = async { tokio::join!(forward(events, reads, read, &tx), ui) };
+        let both = async { tokio::join!(forward(events, every, read, &tx), ui) };
         let (forwarded, seen) = tokio::time::timeout(Duration::from_secs(10), both)
             .await
             .expect("the UI saw the actions it waits for");
