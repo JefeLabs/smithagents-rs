@@ -1,25 +1,28 @@
 //! `smithagentsd`: the SmithAgents daemon.
 //!
-//! Startup: take the instance lock (exit 3 if another daemon holds it), open
-//! the store, bind 127.0.0.1 on a random port, generate the token, write the
-//! lockfile, then serve until idle, SIGTERM, SIGHUP or ctrl-c. On the way
-//! out the lockfile is removed and the process exits 0.
+//! Startup: take the instance lock (exit 3 if another daemon holds it), bind
+//! the `--listen` address if one was given (exit 4 if it cannot be bound,
+//! and the line says [`LISTEN_IN_USE`] when it is in use),
+//! open the store, bind 127.0.0.1 on a random port, generate the token (and,
+//! with `--listen`, the HTTPS certificate), write the lockfile, then serve
+//! on both until idle (never with `--no-idle-exit`), SIGTERM, SIGHUP or
+//! ctrl-c. On the way out the lockfile is removed and the process exits 0.
+//! `--version` prints the version line and exits 0 before any of that.
 
 use std::error::Error;
 use std::ffi::OsString;
-use std::future::Future;
+use std::future::{Future, IntoFuture as _};
 use std::io;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::Router;
-use smithagents_core::daemon::DaemonInfo;
+use smithagents_core::daemon::{DaemonInfo, DaemonVersion, TlsEndpoint, LISTEN_IN_USE};
 use smithagents_plugin_host::WasmEngine;
-use smithagents_server::api::{router, AppState};
+use smithagents_server::api::{https_router, router, AppState};
 use smithagents_server::events::EventBus;
 use smithagents_server::feedback::FeedbackService;
 use smithagents_server::git;
@@ -39,12 +42,18 @@ use smithagents_server::queue::Scheduler;
 use smithagents_server::secrets::SecretsService;
 use smithagents_server::service::AgentService;
 use smithagents_server::store::Store;
+use smithagents_server::tls::{
+    self, make_server_config, TlsLimits, TlsListener, HANDSHAKE_LIMIT, HEAD_LIMIT, MAX_PER_ADDRESS,
+    MAX_TLS_CONNECTIONS,
+};
 use tokio::net::TcpListener;
 
 const USAGE: &str = "usage: smithagentsd [--home <dir>] [--claude-bin <path>] [--git-bin <path>] \
-                     [--idle-timeout-secs <n>]";
+                     [--idle-timeout-secs <n>] [--no-idle-exit] [--listen <ip>:<port>] [--version]";
 const EXIT_USAGE: u8 = 2;
 const EXIT_ALREADY_RUNNING: u8 = 3;
+/// The `--listen` address could not be bound.
+const EXIT_CANNOT_LISTEN: u8 = 4;
 
 const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 /// A running turn with no harness output for this long is shown as quiet.
@@ -62,20 +71,36 @@ struct Options {
     /// The git program; repositories without source control need none.
     git_bin: PathBuf,
     idle_timeout: Duration,
+    /// False with `--no-idle-exit`: the daemon then never exits for being
+    /// idle, only for a signal.
+    idle_exit: bool,
+    /// `--listen`: also serve the API over HTTPS on this address.
+    listen: Option<SocketAddr>,
 }
 
 #[derive(Debug, PartialEq)]
 enum Invocation {
     Run(Options),
     Help,
+    /// `--version`: print [`DaemonVersion::line`] and exit.
+    Version,
 }
 
+/// `--version` anywhere among the arguments wins over everything else,
+/// an argument that is not valid included: whatever a wrapper puts before
+/// it, a client asking for the version gets the line or nothing.
 fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String> {
+    let args: Vec<OsString> = args.into_iter().collect();
+    if args.iter().any(|arg| arg == "--version") {
+        return Ok(Invocation::Version);
+    }
     let mut opts = Options {
         home: None,
         claude_bin: PathBuf::from("claude"),
         git_bin: PathBuf::from("git"),
         idle_timeout: DEFAULT_IDLE_TIMEOUT,
+        idle_exit: true,
+        listen: None,
     };
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -94,6 +119,15 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, St
                     .and_then(|s| s.parse::<u64>().ok())
                     .ok_or_else(|| format!("{flag} expects whole seconds, got {raw:?}"))?;
                 opts.idle_timeout = Duration::from_secs(secs);
+            }
+            "--no-idle-exit" => opts.idle_exit = false,
+            "--listen" => {
+                let raw = flag_value(&mut args, flag)?;
+                let address = raw
+                    .to_str()
+                    .and_then(|s| s.parse::<SocketAddr>().ok())
+                    .ok_or_else(|| format!("{flag} expects <ip>:<port>, got {raw:?}"))?;
+                opts.listen = Some(address);
             }
             other => return Err(format!("unknown argument '{other}'")),
         }
@@ -136,6 +170,11 @@ fn main() -> ExitCode {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
         }
+        // Before logging, the lock or the home: nothing is created or written.
+        Ok(Invocation::Version) => {
+            println!("{}", DaemonVersion::this_build().line());
+            return ExitCode::SUCCESS;
+        }
         Err(msg) => {
             eprintln!("smithagentsd: {msg}\n{USAGE}");
             return ExitCode::from(EXIT_USAGE);
@@ -169,6 +208,25 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // After the lock, so a second daemon for the home still exits 3; before
+    // anything starts, so a taken port leaves nothing behind.
+    let https = match opts.listen {
+        None => None,
+        Some(address) => match std::net::TcpListener::bind(address) {
+            Ok(listener) => Some(listener),
+            Err(e) => {
+                // "In use" has a word of its own, for a client to read: the
+                // system's sentence after it is not one to match.
+                let in_use = if e.kind() == io::ErrorKind::AddrInUse {
+                    format!("{LISTEN_IN_USE}: ")
+                } else {
+                    String::new()
+                };
+                eprintln!("smithagentsd: could not listen on {address}: {in_use}{e}");
+                return ExitCode::from(EXIT_CANNOT_LISTEN);
+            }
+        },
+    };
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(rt) => rt,
         Err(e) => {
@@ -176,7 +234,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let result = runtime.block_on(run(&paths, opts));
+    let result = runtime.block_on(run(&paths, opts, https));
     // Turns still in flight are dropped here, which kills their processes.
     runtime.shutdown_timeout(Duration::from_secs(1));
     match result {
@@ -193,7 +251,12 @@ fn polish_model_from(value: Option<String>) -> Option<String> {
     value.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
 }
 
-async fn run(paths: &Paths, opts: Options) -> Result<(), Box<dyn Error>> {
+/// `https` is the `--listen` address, bound.
+async fn run(
+    paths: &Paths,
+    opts: Options,
+    https: Option<std::net::TcpListener>,
+) -> Result<(), Box<dyn Error>> {
     // Registered before the lockfile exists, so a signal cannot leave it behind.
     let signal = shutdown_signal()?;
     paths.ensure_dirs()?;
@@ -208,6 +271,28 @@ async fn run(paths: &Paths, opts: Options) -> Result<(), Box<dyn Error>> {
     let port = listener.local_addr()?.port();
     let token = generate_token()?;
     let instance_id = generate_instance_id()?;
+    // The certificate is made here, at each start, and kept in memory only.
+    let (https, tls) = match https {
+        Some(listener) => {
+            listener.set_nonblocking(true)?;
+            let listener = TcpListener::from_std(listener)?;
+            let address = listener.local_addr()?;
+            let (config, fingerprint) = make_server_config()?;
+            let limits = TlsLimits {
+                handshake: HANDSHAKE_LIMIT,
+                head: HEAD_LIMIT,
+                max_open: MAX_TLS_CONNECTIONS,
+                max_per_address: MAX_PER_ADDRESS,
+            };
+            let endpoint = TlsEndpoint {
+                port: address.port(),
+                fingerprint,
+            };
+            let listener = TlsListener::new(listener, config, limits);
+            (Some((listener, address)), Some(endpoint))
+        }
+        None => (None, None),
+    };
 
     let bus = EventBus::new(EVENT_BUFFER);
     let harness = Arc::new(ClaudeCodeHarness {
@@ -286,6 +371,7 @@ async fn run(paths: &Paths, opts: Options) -> Result<(), Box<dyn Error>> {
         port,
         token: token.into(),
         version: smithagents_core::VERSION.to_owned(),
+        tls,
     };
     write_lockfile(paths, &info)?;
     tracing::info!(
@@ -295,22 +381,38 @@ async fn run(paths: &Paths, opts: Options) -> Result<(), Box<dyn Error>> {
         home = %paths.home.display(),
         "listening on 127.0.0.1"
     );
+    // The address, never the fingerprint.
+    if let Some((_, address)) = &https {
+        tracing::info!(%address, "listening for HTTPS");
+    }
 
     // A submission whose client went away still runs: the daemon stopping
     // under it would leave a commit without its record. An intent a limit
     // holds waits for the hold to end, often by the clock alone: a daemon
     // that went away would start it only when next started.
     let running_submissions = state.feedback.clone();
-    let idle = IdleMonitor::new(opts.idle_timeout, ws_clients, move || {
-        service.running_agent_count() + running_submissions.running_submissions() + limits.waiting()
+    let idle = opts.idle_exit.then(|| {
+        IdleMonitor::new(opts.idle_timeout, ws_clients, move || {
+            service.running_agent_count()
+                + running_submissions.running_submissions()
+                + limits.waiting()
+        })
     });
+    // With `--no-idle-exit` only a signal stops the daemon.
     let stop = async move {
-        tokio::select! {
-            () = idle.wait_idle_exit() => tracing::info!("idle, shutting down"),
-            name = signal => tracing::info!("received {name}, shutting down"),
+        match idle {
+            Some(idle) => tokio::select! {
+                () = idle.wait_idle_exit() => tracing::info!("idle, shutting down"),
+                name = signal => tracing::info!("received {name}, shutting down"),
+            },
+            None => {
+                let name = signal.await;
+                tracing::info!("received {name}, shutting down");
+            }
         }
     };
-    let served = serve(listener, router(state), stop).await;
+    let https = https.map(|(listener, _)| listener);
+    let served = serve(listener, https, state, stop).await;
     // No sample wakes the scheduler once it has stopped; a sample in
     // progress is cut short, a disk read that hangs left to its thread.
     sampler.shutdown().await;
@@ -400,27 +502,47 @@ fn start_wasm_engine(paths: &Paths) -> Option<Arc<WasmEngine>> {
     }
 }
 
-/// Serves until `stop` resolves, then lets open requests finish for at most
-/// [`SHUTDOWN_GRACE`].
+/// Serves the API on `listener` ([`router`]) and, with `--listen`, on
+/// `https` ([`https_router`], with the HTTPS listener's own limits, see
+/// [`tls::serve`]), until `stop` resolves; then lets open requests on both
+/// finish for at most [`SHUTDOWN_GRACE`].
 async fn serve(
     listener: TcpListener,
-    app: Router,
+    https: Option<TlsListener>,
+    state: AppState,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
-    let (stopping_tx, stopping_rx) = tokio::sync::oneshot::channel::<()>();
-    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
-        stop.await;
-        let _ = stopping_tx.send(());
+    // One stop for both: each server ends its graceful shutdown on the same
+    // channel, which closes when `stop` resolves.
+    let (stopping_tx, stopping_rx) = tokio::sync::watch::channel(());
+    let stopped = |mut stopping: tokio::sync::watch::Receiver<()>| async move {
+        let _ = stopping.changed().await;
+    };
+    let https = https.map(|listener| {
+        let token = Arc::clone(&state.token);
+        tls::serve(
+            listener,
+            https_router(state.clone()),
+            token,
+            stopped(stopping_rx.clone()),
+        )
     });
-    let grace_expired = async move {
-        match stopping_rx.await {
-            Ok(()) => tokio::time::sleep(SHUTDOWN_GRACE).await,
-            // The server ended on its own; it is the branch that completes.
-            Err(_) => std::future::pending().await,
+    let plain = axum::serve(listener, router(state))
+        .with_graceful_shutdown(stopped(stopping_rx))
+        .into_future();
+    let served = async move {
+        match https {
+            Some(https) => tokio::join!(plain, https).0,
+            None => plain.await,
         }
     };
+    let grace_expired = async move {
+        stop.await;
+        drop(stopping_tx);
+        tokio::time::sleep(SHUTDOWN_GRACE).await;
+    };
     tokio::select! {
-        served = server => served,
+        served = served => served,
         () = grace_expired => {
             tracing::warn!("requests still open {SHUTDOWN_GRACE:?} after shutdown began; closing them");
             Ok(())
@@ -513,6 +635,8 @@ mod tests {
                 claude_bin: PathBuf::from("claude"),
                 git_bin: PathBuf::from("git"),
                 idle_timeout: Duration::from_secs(600),
+                idle_exit: true,
+                listen: None,
             }))
         );
     }
@@ -535,9 +659,54 @@ mod tests {
                 claude_bin: PathBuf::from("/bin/fake"),
                 git_bin: PathBuf::from("/opt/git/bin/git"),
                 idle_timeout: Duration::from_secs(5),
+                idle_exit: true,
+                listen: None,
             }))
         );
         assert_eq!(parse(&["--help"]), Ok(Invocation::Help));
+    }
+
+    #[test]
+    fn version_and_no_idle_exit_are_flags() {
+        assert_eq!(parse(&["--version"]), Ok(Invocation::Version));
+        assert_eq!(
+            parse(&["--claude-bin", "/bin/fake", "--version"]),
+            Ok(Invocation::Version)
+        );
+        // Anywhere among the arguments, whatever else is there.
+        assert_eq!(
+            parse(&["--version", "--home", "/h", "--help"]),
+            Ok(Invocation::Version)
+        );
+        assert_eq!(parse(&["--bogus", "--version"]), Ok(Invocation::Version));
+        let Ok(Invocation::Run(opts)) = parse(&["--no-idle-exit"]) else {
+            panic!("--no-idle-exit is a flag of its own")
+        };
+        assert!(!opts.idle_exit);
+        let Ok(Invocation::Run(opts)) = parse(&["--idle-timeout-secs", "1", "--no-idle-exit"])
+        else {
+            panic!("--no-idle-exit goes with an idle timeout")
+        };
+        assert_eq!(
+            (opts.idle_timeout, opts.idle_exit),
+            (Duration::from_secs(1), false)
+        );
+        assert!(USAGE.contains("[--no-idle-exit]") && USAGE.contains("[--version]"));
+    }
+
+    #[test]
+    fn listen_takes_an_ip_and_a_port() {
+        for (value, expected) in [
+            ("127.0.0.1:7443", "127.0.0.1:7443"),
+            ("127.0.0.1:0", "127.0.0.1:0"),
+            ("[::1]:7443", "[::1]:7443"),
+        ] {
+            let Ok(Invocation::Run(opts)) = parse(&["--listen", value]) else {
+                panic!("{value} is an address")
+            };
+            assert_eq!(opts.listen, Some(expected.parse().unwrap()), "{value}");
+        }
+        assert!(USAGE.contains("[--listen <ip>:<port>]"));
     }
 
     #[test]
@@ -573,6 +742,20 @@ mod tests {
             (&["--git-bin"][..], "--git-bin needs a value"),
             (&["--idle-timeout-secs", "-1"][..], "expects whole seconds"),
             (&["--idle-timeout-secs", "10m"][..], "expects whole seconds"),
+            (&["--listen"][..], "--listen needs a value"),
+            (&["--listen", "7443"][..], "--listen expects <ip>:<port>"),
+            (
+                &["--listen", "127.0.0.1"][..],
+                "--listen expects <ip>:<port>",
+            ),
+            (
+                &["--listen", "localhost:7443"][..],
+                "--listen expects <ip>:<port>",
+            ),
+            (
+                &["--listen", "127.0.0.1:65536"][..],
+                "--listen expects <ip>:<port>",
+            ),
         ] {
             let err = parse(args).unwrap_err();
             assert!(err.contains(expected), "{args:?}: {err}");

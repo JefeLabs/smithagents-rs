@@ -48,6 +48,7 @@ where
         port,
         token: "test-token-not-a-real-one".into(),
         version: "test".into(),
+        tls: None,
     })
 }
 

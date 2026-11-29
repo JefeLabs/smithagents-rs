@@ -30,6 +30,9 @@ fn main() {
         app_home,
         daemon_bin,
         version: smithagents_core::VERSION.to_owned(),
+        // A Workspace on another machine is reached with the system's
+        // `ssh`, found on PATH: the only place it is named.
+        ssh_program: "ssh".into(),
     };
     // The chat tabs' web engine, built once the GPUI app exists: a
     // placeholder that draws nothing and logs (at debug) until the real

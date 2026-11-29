@@ -325,6 +325,10 @@ pub struct ShellOptions {
     /// The open Workspace's name, for the banner; `None` is
     /// [`LOCAL_NAME`](crate::workspaces::LOCAL_NAME).
     pub workspace_name: Option<String>,
+    /// The open Workspace runs on another machine: Settings reads a
+    /// repository's path as one on that machine
+    /// ([`ShellState::repo_path_home`]).
+    pub workspace_is_remote: bool,
 }
 
 /// The drag payload of the left pane's resize handle; draws nothing.
@@ -422,6 +426,7 @@ impl Shell {
             clock,
             feedback,
             workspace_name,
+            workspace_is_remote,
         } = options;
         let link = link.map(DaemonLink::start);
         let tab_host = match tab_host {
@@ -467,6 +472,7 @@ impl Shell {
             if let Some(name) = workspace_name {
                 state.set_workspace_name(name);
             }
+            state.set_workspace_is_remote(workspace_is_remote);
             if let Some(timeout) = command_timeout {
                 state.set_command_timeout(timeout);
             }
@@ -1550,7 +1556,6 @@ impl Render for Shell {
             .child(body)
             .child(status_bar(
                 self.state.read(cx).status_message(),
-                self.state.read(cx).limits_zone(),
                 native.as_deref(),
                 cx,
             ))

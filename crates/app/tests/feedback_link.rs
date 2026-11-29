@@ -81,7 +81,7 @@ fn config(home: &TestHome, commands: &Path) -> LinkConfig {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let mut dirs = vec![commands.to_owned()];
     dirs.extend(std::env::split_paths(&path));
-    config.spawn = SpawnOptions {
+    *config.spawn_mut().unwrap() = SpawnOptions {
         args: vec![
             "--claude-bin".into(),
             fake_claude().into(),

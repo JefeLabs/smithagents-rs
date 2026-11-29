@@ -105,7 +105,7 @@ fn config(home: &TestHome, polish: &Polish) -> LinkConfig {
         daemon_bin().to_owned(),
         env!("CARGO_PKG_VERSION").to_owned(),
     );
-    config.spawn = SpawnOptions {
+    *config.spawn_mut().unwrap() = SpawnOptions {
         args: vec![
             "--claude-bin".into(),
             fake_claude().into(),
@@ -213,6 +213,11 @@ async fn create_review_send_through_the_link() {
         shell.next("plugins").await,
         Action::PluginsLoaded { .. }
     ));
+    assert!(matches!(
+        shell.next("the daemon's host").await,
+        Action::DaemonHostLoaded(Some(_))
+    ));
+    assert_eq!(shell.next("the path").await, Action::DataPathChanged(None));
     assert_eq!(
         shell.next("connected").await,
         Action::ConnectionChanged(Connection::Connected)

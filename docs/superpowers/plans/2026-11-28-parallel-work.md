@@ -21,7 +21,7 @@ Last updated 2026-11-29.
 | Folder mode | source control optional per repository | merged and pushed, 2026-11-28 | (merged) | (removed) | `smithagents-rs-51` | nothing |
 | D1 | plugin typed data and tools in the daemon | merged into `main`, 2026-11-28 (`plans/2026-11-28-plugin-typed-data-and-tools.md`) | (merged) | (removed) | `smithagents-rs-51` | nothing |
 | C1 | resource and usage limits | merged into `main`, 2026-11-28 (`specs/2026-11-28-resource-and-usage-limits-design.md`; plans `2026-11-28-resource-limits-daemon.md` and `2026-11-28-resource-limits-app.md`; the guide is `docs/limits.md`) | (merged) | (removed) | `smithagents-rs-51` | nothing |
-| B1 | several Workspaces and remote runtimes | the first of its three plans, several Workspaces on this computer, is merged into `main`, 2026-11-29 (`plans/2026-11-28-several-workspaces.md`; the guide is `docs/workspaces.md`); the other two (`2026-11-28-a-remote-daemon.md`, `2026-11-28-install-over-ssh.md`; design `specs/2026-11-28-workspaces-and-remote-runtimes-design.md`) are built next, on the same branch | `feat/remote-runtimes` | `.worktrees/remote-runtimes` | `smithagents-rs-51` | nothing |
+| B1 | several Workspaces and remote runtimes | the first two of its three plans are merged into `main`, 2026-11-29: several Workspaces on this computer (`plans/2026-11-28-several-workspaces.md`) and a daemon on another machine, reached over SSH and put there by hand (`plans/2026-11-28-a-remote-daemon.md`); the guide is `docs/workspaces.md`. The third, install over SSH (`2026-11-28-install-over-ssh.md`; design `specs/2026-11-28-workspaces-and-remote-runtimes-design.md`), is built next, on the same branch | `feat/remote-runtimes` | `.worktrees/remote-runtimes` | `smithagents-rs-51` | nothing |
 | A1 | secrets service and the agent environment | the first two of its four plans are merged into `main`, 2026-11-29: the secrets service in the daemon (`plans/2026-11-28-secrets-service.md`) and secret providers (`2026-11-28-secret-providers.md`: a plugin, such as a vault's command-line program, resolves a reference; the daemon's log never holds text from `secrets.toml`); design `specs/2026-11-28-secrets-service-design.md`; the guide is the Secrets section of `docs/plugins.md`. The other two are written and are built next, on the same branch: the agent's environment (`2026-11-29-the-agents-environment.md`), secrets in the app (`2026-11-29-secrets-in-the-app.md`) | `feat/secrets-service` | `.worktrees/secrets-service` | `smithagents-rs-51` | nothing |
 | D2 | plugin tools in the app | the first of its two plans is merged into `main`, 2026-11-29 (`plans/2026-11-29-plugin-tools-in-the-app.md`; the guide is "In the app" in `docs/plugins.md`): a plugin's tools on the rail, each tool's records in a table that sorts, pages, expands rows and is filtered by chips, and a selected record's detail. The app draws a tool's icon from its catalog by name; an icon FILE a plugin ships is checked and served by the daemon and shown as the generic icon for now (drawing a third party's SVG safely is a later piece of chain D). Sorting needs the pointer in this version. The second plan (`2026-11-29-plugin-tools-host-actions.md`) is built next, on the same branch, with a task for sorting and rows by keyboard added | `feat/plugin-tools-app` | `.worktrees/plugin-tools-app` | `smithagents-rs-51` | nothing |
 | A2 | sign-in service and its Settings section | designed, for three agent programs (`specs/` on its branch); its plans are written when A1's plan for the agent's environment is built | `feat/sign-in-service` | `.worktrees/sign-in-service` | `smithagents-rs-51` | A1's later plans, to build |
@@ -35,9 +35,10 @@ starts, from `main` as it is then.
 
 ## What may run side by side
 
-- **Now:** B1's build (its second and third plans), A1's build (its second
-  to fourth plans) and D2's build. They touch different parts of the code
-  (below); D2 and B1 both edit the app's shell, each only where its task says.
+- **Now:** B1's build (its third plan), A1's build (its third and fourth
+  plans) and D2's build (its second plan). They touch different parts of the
+  code (below); D2 and B1 both edit the app's shell, each only where its task
+  says.
 - **D1 and C1 have merged.** A plugin manifest says `[[commands]]` and
   `from_command`; the limits are in `main` with their own Settings section.
   A branch cut before either rebases onto `main` before its next task.

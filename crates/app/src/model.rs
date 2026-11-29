@@ -1,12 +1,15 @@
 //! GPUI-free shell state: the agent list, open tabs, selection, the
-//! connection, the intents, the agent defaults, the limits status and the
-//! plugins and their tools ([`PluginsModel`]), driven by [`Action`]s.
+//! connection, the intents, the agent defaults, the limits status, the
+//! plugins and their tools ([`PluginsModel`]), and the daemon's machine and
+//! the path to it, driven by [`Action`]s.
 //! Applying one returns the [`Effect`]s the view layer must carry out. Chat
 //! content is not kept here; it belongs to the web tab.
 
 use std::cmp::Reverse;
 
+use smithagents_client::remote::PathInUse;
 use smithagents_core::agent::{Agent, Repo};
+use smithagents_core::daemon::HostInfo;
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::feedback::FeedbackSettings;
 use smithagents_core::ids::{AgentId, IntentId};
@@ -73,6 +76,13 @@ pub enum Action {
     /// until a read succeeds. A read that fails while connected sends
     /// nothing, and the last status stays.
     LimitsUnknown,
+    /// The machine the daemon runs on, as its health says at each connect;
+    /// `None` from a daemon built before it said so. Kept until replaced.
+    DaemonHostLoaded(Option<HostInfo>),
+    /// How the link reaches a daemon on another machine (pinned HTTPS, or an
+    /// SSH port-forward and why), as at each connect; `None` for a daemon
+    /// on this computer. Kept until replaced.
+    DataPathChanged(Option<PathInUse>),
     /// Every plugin's status and the tools, as the link reads them at
     /// connect, or after a plugin event while they are not known: replaces
     /// both.
@@ -114,6 +124,8 @@ pub struct ShellModel {
     agent_defaults: Option<AgentDefaults>,
     feedback_settings: Option<FeedbackSettings>,
     limits: Option<LimitsStatus>,
+    daemon_host: Option<HostInfo>,
+    data_path: Option<PathInUse>,
     plugins: PluginsModel,
     /// Counts the changes to what the shell draws from the model.
     revision: u64,
@@ -197,6 +209,19 @@ impl ShellModel {
         self.limits.as_ref()
     }
 
+    /// The machine the daemon runs on, as the last connect's health said;
+    /// kept across a reconnect.
+    pub fn daemon_host(&self) -> Option<&HostInfo> {
+        self.daemon_host.as_ref()
+    }
+
+    /// How the link reaches a daemon on another machine, as at the last
+    /// connect; `None` for a daemon on this computer. Kept across a
+    /// reconnect.
+    pub fn data_path(&self) -> Option<&PathInUse> {
+        self.data_path.as_ref()
+    }
+
     /// The daemon's plugins and their tools; kept across a reconnect until
     /// the next connect's load answers, and dropped when it fails
     /// ([`Action::PluginsUnknown`]).
@@ -206,11 +231,11 @@ impl ShellModel {
 
     /// Counts the changes to what the shell draws from the model: the agents,
     /// the repositories, the selection, the tabs, the connection, the intents,
-    /// the agent defaults, the limits status and the plugins, their tools and
-    /// their records' data revisions. An action that leaves it
-    /// unchanged (a streamed chunk, a replayed event, an older copy of an
-    /// intent, a limits status that differs only in its time, chat content
-    /// the web tab shows) needs no redraw.
+    /// the agent defaults, the limits status, the plugins, their tools and
+    /// their records' data revisions, the daemon's host and the path. An
+    /// action that leaves it unchanged (a streamed chunk, a replayed event,
+    /// an older copy of an intent, a limits status that differs only in its
+    /// time, chat content the web tab shows) needs no redraw.
     pub fn revision(&self) -> u64 {
         self.revision
     }
@@ -302,6 +327,12 @@ impl ShellModel {
             Action::PluginsLoaded { plugins, tools } => self.plugins.load(plugins, tools),
             Action::PluginsUnknown => self.plugins.forget(),
             Action::ToolsLoaded(tools) => self.plugins.load_tools(tools),
+            Action::DaemonHostLoaded(host) => {
+                std::mem::replace(&mut self.daemon_host, host) != self.daemon_host
+            }
+            Action::DataPathChanged(path) => {
+                std::mem::replace(&mut self.data_path, path) != self.data_path
+            }
         };
         if changed {
             self.revision += 1;

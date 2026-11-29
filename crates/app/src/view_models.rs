@@ -47,7 +47,9 @@ pub fn version_mismatch_text(running: &str, expected: &str) -> String {
 /// connected.
 ///
 /// A version mismatch reads as its own error sentence
-/// ([`version_mismatch_text`]), not as a reconnect. Otherwise the first line
+/// ([`version_mismatch_text`]), not as a reconnect, and a failure the link
+/// does not retry ([`LinkFailure::Stopped`]) as its own sentence, an error
+/// whose first line is the headline. Otherwise the first line
 /// says what the link is doing, naming the Workspace; a non-blank failure
 /// (the link's last connect error) follows, trimmed, on a second line, as a
 /// warning.
@@ -64,6 +66,12 @@ pub fn connection_banner(
     if let Some(LinkFailure::VersionMismatch { running, expected }) = failure {
         return Some(BannerVm {
             text: version_mismatch_text(running, expected),
+            severity: BannerSeverity::Error,
+        });
+    }
+    if let Some(LinkFailure::Stopped { message, .. }) = failure {
+        return Some(BannerVm {
+            text: message.clone(),
             severity: BannerSeverity::Error,
         });
     }
@@ -126,8 +134,8 @@ impl StatusMessage {
 /// What the status bar's center shows. While the connection is not
 /// `Connected` that is the connection's own status (the banner's wording on
 /// one line, the link's error after a colon; an error when the banner is
-/// one), which a transient message never replaces; otherwise the transient
-/// message, if any.
+/// one, its lines joined by a space), which a transient message never
+/// replaces; otherwise the transient message, if any.
 pub fn status_to_show(
     workspace: &str,
     connection: &Connection,
@@ -135,13 +143,11 @@ pub fn status_to_show(
     transient: Option<&StatusMessage>,
 ) -> Option<StatusMessage> {
     match connection_banner(workspace, connection, failure) {
-        Some(banner) => {
-            let line = banner.text.replacen('\n', ": ", 1);
-            Some(match banner.severity {
-                BannerSeverity::Warning => StatusMessage::info(line),
-                BannerSeverity::Error => StatusMessage::error(line),
-            })
-        }
+        Some(banner) => Some(match banner.severity {
+            BannerSeverity::Warning => StatusMessage::info(banner.text.replacen('\n', ": ", 1)),
+            // An error's lines are sentences: joined by one space.
+            BannerSeverity::Error => StatusMessage::error(&banner.text),
+        }),
         None => transient.cloned(),
     }
 }

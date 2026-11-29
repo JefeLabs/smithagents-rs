@@ -86,6 +86,7 @@ async fn unknown_kind_is_skipped_and_intent_kinds_decode() {
         port,
         token: "t".into(),
         version: "0".into(),
+        tls: None,
     });
     let mut events = client.events(None).await.unwrap();
     let mut seen = Vec::new();

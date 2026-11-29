@@ -28,6 +28,7 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::json;
 use smithagents_core::agent::{AddSourceControl, Agent, AgentState, ChatMessage, Repo};
+use smithagents_core::daemon::HostInfo;
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::feedback::{
     FeedbackOutcome, FeedbackSettings, FeedbackTargets, SubmissionId,
@@ -78,7 +79,30 @@ pub struct AppState {
     pub started_at: Instant,
 }
 
+/// The API as the loopback port serves it: every route behind the token
+/// check, with CORS outside it.
 pub fn router(state: AppState) -> Router {
+    // CORS is added after (so outside) auth: preflights carry no token and
+    // must be answered before `authenticate` runs, and 401s still get the
+    // CORS headers so a browser can read them. Origin `*` is fine because
+    // auth is a bearer token, not cookies (credentials stay disabled).
+    // TODO(Plan 1 follow-up): add a Host-header allow-list against DNS
+    // rebinding.
+    routes(&state).layer(cors_layer()).with_state(state)
+}
+
+/// The API as the HTTPS listener serves it: [`router`] itself, the same
+/// routes, token check and CORS. The app's pages are browsers behind the
+/// relay, and a browser's preflight carries no token, so it is answered
+/// here as on the loopback port; the listener then ends its connection, as
+/// it ends every connection whose request had no token (see `tls::serve`).
+pub fn https_router(state: AppState) -> Router {
+    router(state)
+}
+
+/// Every route, behind the token check (an unknown path and a method a
+/// route does not take included: the layer wraps the fallbacks too).
+fn routes(state: &AppState) -> Router<AppState> {
     Router::new()
         .route("/v1/health", get(health))
         .route("/v1/repos", post(add_repo).get(list_repos))
@@ -159,14 +183,6 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/events", get(events))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(state.clone(), authenticate))
-        // CORS is added after (so outside) auth: preflights carry no token and
-        // must be answered before `authenticate` runs, and 401s still get the
-        // CORS headers so a browser can read them. Origin `*` is fine because
-        // auth is a bearer token, not cookies (credentials stay disabled).
-        // TODO(Plan 1 follow-up): add a Host-header allow-list against DNS
-        // rebinding.
-        .layer(cors_layer())
-        .with_state(state)
 }
 
 fn cors_layer() -> CorsLayer {
@@ -453,7 +469,11 @@ fn token_matches(provided: &str, expected: &str) -> bool {
     provided.as_bytes().ct_eq(expected.as_bytes()).into()
 }
 
-async fn authenticate(State(state): State<AppState>, req: Request, next: Next) -> Response {
+/// Whether `req` carries the daemon's `token`: in its `Authorization:
+/// Bearer` header or, for `/v1/events` without that header, in its `token`
+/// query parameter. Compared in constant time. The one check every route
+/// sits behind, and the HTTPS listener's test of a request.
+pub fn carries_token<B>(req: &axum::http::Request<B>, token: &str) -> bool {
     let from_header = req
         .headers()
         .get(header::AUTHORIZATION)
@@ -466,9 +486,14 @@ async fn authenticate(State(state): State<AppState>, req: Request, next: Next) -
         }
         None => None,
     };
-    match provided {
-        Some(t) if token_matches(&t, &state.token) => next.run(req).await,
-        _ => ApiError::unauthorized().into_response(),
+    provided.is_some_and(|t| token_matches(&t, token))
+}
+
+async fn authenticate(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    if carries_token(&req, &state.token) {
+        next.run(req).await
+    } else {
+        ApiError::unauthorized().into_response()
     }
 }
 
@@ -883,7 +908,9 @@ fn agent_id(raw: &str) -> Result<AgentId, ApiError> {
 /// `latest_seq` and `instance_id` let a client tell whether its last seen
 /// event seq still means anything: seqs restart with every daemon. `git`
 /// says whether git could be run the last time something asked for it, or
-/// is `null` before that: nothing here runs git.
+/// is `null` before that: nothing here runs git. `host` is the machine the
+/// daemon runs on, read at each request; its `user_home` goes to a client
+/// that holds the token, as every answer does, and is never logged.
 async fn health(State(s): State<AppState>) -> Json<serde_json::Value> {
     Json(json!({
         "version": smithagents_core::VERSION,
@@ -894,6 +921,7 @@ async fn health(State(s): State<AppState>) -> Json<serde_json::Value> {
         "running_agents": s.service.running_agent_count(),
         "ws_clients": s.ws_clients.load(Ordering::SeqCst),
         "git": git::installed_as_last_found(),
+        "host": HostInfo::this_machine(),
     }))
 }
 
@@ -1555,7 +1583,29 @@ async fn events(
         ),
     })?;
     let clients = s.ws_clients;
-    Ok(ws.on_upgrade(move |socket| serve_socket(socket, sub, clients)))
+    Ok(ws.on_upgrade(move |socket| serve_socket(socket, sub, clients, Liveness::DAEMON)))
+}
+
+/// How often the daemon pings each events socket.
+pub const WS_PING_EVERY: Duration = Duration::from_secs(20);
+/// An events socket from which no frame of any kind (a pong, a ping, a
+/// message) has come for this long is closed: its peer is gone.
+pub const WS_SILENCE_LIMIT: Duration = Duration::from_secs(45);
+
+/// How an events socket finds out that its peer is gone: a ping every
+/// `ping_every`, and a close once nothing has come for `silence_limit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Liveness {
+    pub(crate) ping_every: Duration,
+    pub(crate) silence_limit: Duration,
+}
+
+impl Liveness {
+    /// [`WS_PING_EVERY`] and [`WS_SILENCE_LIMIT`].
+    pub(crate) const DAEMON: Self = Self {
+        ping_every: WS_PING_EVERY,
+        silence_limit: WS_SILENCE_LIMIT,
+    };
 }
 
 /// Decrements the connected-client count on every exit path.
@@ -1574,41 +1624,81 @@ impl Drop for ClientGuard {
     }
 }
 
-async fn serve_socket(mut socket: WebSocket, sub: Subscription, clients: Arc<AtomicUsize>) {
+/// Serves one events socket: the backlog, then live events, until the
+/// client leaves, lags or is gone.
+///
+/// The client is pinged every `liveness.ping_every`, and the socket is
+/// closed once no frame of any kind (a pong, a ping, a message) has come from
+/// it for `liveness.silence_limit`: a client that vanished without closing
+/// (a laptop asleep, a changed network) no longer counts as connected, so it
+/// holds neither the idle exit nor, on the HTTPS listener, a slot. Only what
+/// comes from the client moves that deadline, and every write is given up
+/// at it, so events written to a peer that is gone do not keep the socket.
+pub(crate) async fn serve_socket(
+    mut socket: WebSocket,
+    sub: Subscription,
+    clients: Arc<AtomicUsize>,
+    liveness: Liveness,
+) {
     let _guard = ClientGuard::new(clients);
     let Subscription { backlog, mut live } = sub;
+    let opened = tokio::time::Instant::now();
+    let mut heard_by = opened + liveness.silence_limit;
     for event in backlog {
-        if send_event(&mut socket, &event).await.is_err() {
+        if !written(tokio::time::timeout_at(heard_by, send_event(&mut socket, &event)).await) {
             return;
         }
     }
+    let mut pings = tokio::time::interval_at(opened + liveness.ping_every, liveness.ping_every);
+    pings.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
+            // In this order. A frame that has already arrived counts before
+            // the silence is judged, even after a stall that made both ready.
+            // Then the silence, then a ping (due once an interval), then the
+            // events. Neither the read nor the ping can stay ready for ever
+            // and keep the events waiting: each frame read is consumed, and
+            // a ping is due once an interval. A client that sends without
+            // pause delays only its own events.
+            biased;
+            incoming = socket.recv() => match incoming {
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
+                // Any frame says the client is there. Its pings are answered
+                // with pongs by the protocol layer.
+                Some(Ok(_)) => heard_by = tokio::time::Instant::now() + liveness.silence_limit,
+            },
+            () = tokio::time::sleep_until(heard_by) => return,
+            _ = pings.tick() => {
+                let ping = socket.send(Message::Ping(Bytes::new()));
+                if !written(tokio::time::timeout_at(heard_by, ping).await) {
+                    return;
+                }
+            }
             received = live.recv() => match received {
                 Ok(event) => {
-                    if send_event(&mut socket, &event).await.is_err() {
+                    let sent = send_event(&mut socket, &event);
+                    if !written(tokio::time::timeout_at(heard_by, sent).await) {
                         return;
                     }
                 }
                 Err(RecvError::Lagged(_)) => {
                     // The client resubscribes with its last seen seq.
-                    let _ = socket
-                        .send(Message::Close(Some(CloseFrame {
-                            code: close_code::AGAIN,
-                            reason: "lagged".into(),
-                        })))
-                        .await;
+                    let close = socket.send(Message::Close(Some(CloseFrame {
+                        code: close_code::AGAIN,
+                        reason: "lagged".into(),
+                    })));
+                    let _ = tokio::time::timeout_at(heard_by, close).await;
                     return;
                 }
                 Err(RecvError::Closed) => return,
             },
-            incoming = socket.recv() => match incoming {
-                // Pings are answered with pongs by the protocol layer.
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
-                Some(Ok(_)) => {}
-            },
         }
     }
+}
+
+/// Whether a write to an events socket went through before its deadline.
+fn written(write: Result<Result<(), axum::Error>, tokio::time::error::Elapsed>) -> bool {
+    matches!(write, Ok(Ok(())))
 }
 
 /// Sends `event` as a text frame.
@@ -2229,5 +2319,172 @@ mod tests {
         let out = collect(chat_stream(st)).await;
         assert!(out.contains(r#""delta":"ok""#), "{out}");
         assert!(!out.contains("stopped unexpectedly"), "{out}");
+    }
+
+    // ------------------------------------------- events sockets and their peers
+
+    mod liveness {
+        use std::time::Duration;
+
+        use futures::StreamExt as _;
+        use tokio::net::{TcpSocket, TcpStream};
+        use tokio::time::Instant;
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+        use tokio_tungstenite::WebSocketStream;
+
+        use super::super::*;
+
+        /// Pings every 500 ms; a socket silent for 2 s is closed. The limit
+        /// leaves room for a stall of about a second and a half on the one
+        /// test thread that runs both the server and the client: a test
+        /// that fails under load costs more than these seconds.
+        const QUICK: Liveness = Liveness {
+            ping_every: Duration::from_millis(500),
+            silence_limit: Duration::from_secs(2),
+        };
+        /// Far longer than anything here should take; only guards against a hang.
+        const PATIENCE: Duration = Duration::from_secs(15);
+
+        /// `/events` on 127.0.0.1, served by [`serve_socket`] over `bus` with
+        /// `liveness`, and its count of connected clients.
+        async fn events_server(bus: EventBus, liveness: Liveness) -> (u16, Arc<AtomicUsize>) {
+            let clients = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&clients);
+            let app = Router::new().route(
+                "/events",
+                get(move |ws: WebSocketUpgrade| {
+                    let (bus, clients) = (bus.clone(), Arc::clone(&counted));
+                    async move {
+                        let sub = bus.subscribe(None).unwrap();
+                        ws.on_upgrade(move |socket| serve_socket(socket, sub, clients, liveness))
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            (port, clients)
+        }
+
+        /// A client of `/events` at `port` with a small receive window, which
+        /// it never reads, so the daemon's writes soon wait.
+        async fn silent_client(port: u16) -> WebSocketStream<TcpStream> {
+            let socket = TcpSocket::new_v4().unwrap();
+            socket.set_recv_buffer_size(4096).unwrap();
+            let tcp = socket.connect(([127, 0, 0, 1], port).into()).await.unwrap();
+            let url = format!("ws://127.0.0.1:{port}/events");
+            tokio::time::timeout(PATIENCE, tokio_tungstenite::client_async(url, tcp))
+                .await
+                .expect("the WebSocket did not open")
+                .unwrap()
+                .0
+        }
+
+        /// Waits until `clients` counts `n`.
+        async fn counted(clients: &AtomicUsize, n: usize, what: &str) {
+            let deadline = Instant::now() + PATIENCE;
+            while clients.load(Ordering::SeqCst) != n {
+                assert!(Instant::now() < deadline, "{what}: never {n} clients");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        fn delta(size: usize) -> EventKind {
+            EventKind::TurnDelta {
+                agent_id: AgentId::new(),
+                text: "x".repeat(size),
+            }
+        }
+
+        #[tokio::test]
+        async fn a_socket_whose_client_answers_pings_stays_open() {
+            let bus = EventBus::new(16);
+            let (port, clients) = events_server(bus.clone(), QUICK).await;
+            let url = format!("ws://127.0.0.1:{port}/events");
+            let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+            // Reading is what answers a ping, as any client of the library does.
+            let (texts_tx, mut texts) = tokio::sync::mpsc::unbounded_channel();
+            let pings = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&pings);
+            tokio::spawn(async move {
+                while let Some(Ok(message)) = ws.next().await {
+                    match message {
+                        WsMessage::Ping(_) => {
+                            seen.fetch_add(1, Ordering::SeqCst);
+                        }
+                        WsMessage::Text(text) => {
+                            let _ = texts_tx.send(text.to_string());
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            // Past the silence limit, and six ping intervals.
+            tokio::time::sleep(QUICK.silence_limit + QUICK.ping_every * 2).await;
+            assert!(pings.load(Ordering::SeqCst) >= 3, "pinged {:?}", pings);
+            assert_eq!(clients.load(Ordering::SeqCst), 1, "closed");
+            bus.publish(EventKind::AgentClosed {
+                agent_id: AgentId::new(),
+            });
+            let text = tokio::time::timeout(PATIENCE, texts.recv())
+                .await
+                .expect("no event")
+                .expect("the socket ended");
+            assert!(text.contains("agent_closed"), "{text}");
+        }
+
+        #[tokio::test]
+        async fn a_silent_socket_is_closed_and_no_longer_counted() {
+            let bus = EventBus::new(16);
+            let (port, clients) = events_server(bus, QUICK).await;
+            let started = Instant::now();
+            let _silent = silent_client(port).await;
+            counted(&clients, 1, "connected").await;
+            counted(&clients, 0, "the silent socket").await;
+            assert!(
+                started.elapsed() >= QUICK.silence_limit,
+                "closed before the silence limit"
+            );
+        }
+
+        #[tokio::test]
+        async fn events_sent_to_a_silent_peer_do_not_postpone_its_close() {
+            // A trickle, every write of which goes through; and a flood, which
+            // fills the socket's buffers and the peer's window so that a
+            // write waits. Both go on until the socket closes (or for longer
+            // than the wait below): about 5 KB/s, and about 16 MB/s, more
+            // than any socket buffer holds within the silence limit. Paced,
+            // so the socket keeps up with the bus until a write waits, and no
+            // lag can close it in place of the silence.
+            for (what, size, pause) in [
+                ("a trickle", 100, Duration::from_millis(20)),
+                ("a flood", 16 * 1024, Duration::from_millis(1)),
+            ] {
+                let bus = EventBus::new(512);
+                let (port, clients) = events_server(bus.clone(), QUICK).await;
+                let _silent = silent_client(port).await;
+                let opened = Instant::now();
+                counted(&clients, 1, what).await;
+                let publisher = tokio::spawn(async move {
+                    loop {
+                        bus.publish(delta(size));
+                        tokio::time::sleep(pause).await;
+                    }
+                });
+                counted(&clients, 0, what).await;
+                publisher.abort();
+                // Not postponed: closed at the silence limit, with room for a
+                // stall. (A write left to wait is let through by the system
+                // only after seconds: about 5 s on macOS.)
+                assert!(
+                    opened.elapsed() < QUICK.silence_limit * 3,
+                    "{what}: closed {:?} after it opened",
+                    opened.elapsed()
+                );
+            }
+        }
     }
 }
