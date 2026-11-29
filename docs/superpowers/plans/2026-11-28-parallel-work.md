@@ -14,24 +14,24 @@ coordination: follow it, and record what you took.
 
 ## The board
 
-Last updated 2026-11-28.
+Last updated 2026-11-29.
 
 | Track | Part | State | Branch | Worktree | Taken by | Waits for |
 |---|---|---|---|---|---|---|
 | Folder mode | source control optional per repository | merged and pushed, 2026-11-28 | (merged) | (removed) | `smithagents-rs-51` | nothing |
 | D1 | plugin typed data and tools in the daemon | merged into `main`, 2026-11-28 (`plans/2026-11-28-plugin-typed-data-and-tools.md`) | (merged) | (removed) | `smithagents-rs-51` | nothing |
 | C1 | resource and usage limits | merged into `main`, 2026-11-28 (`specs/2026-11-28-resource-and-usage-limits-design.md`; plans `2026-11-28-resource-limits-daemon.md` and `2026-11-28-resource-limits-app.md`; the guide is `docs/limits.md`) | (merged) | (removed) | `smithagents-rs-51` | nothing |
-| B1 | several Workspaces and remote runtimes | designed and planned (`specs/2026-11-28-workspaces-and-remote-runtimes-design.md`; plans `2026-11-28-several-workspaces.md`, `2026-11-28-a-remote-daemon.md`, `2026-11-28-install-over-ssh.md`); the first plan is being built, task by task with a review after each; the other two follow on the same branch | `feat/remote-runtimes` | `.worktrees/remote-runtimes` | `smithagents-rs-51` | nothing |
-| A1 | secrets service and the agent environment | designed and planned (`specs/2026-11-28-secrets-service-design.md`; plans `2026-11-28-secrets-service.md` and `2026-11-28-secret-providers.md`, on its branch); two more plans (the agent's environment, the app) are written against `main` now that C1 is merged; the build takes the slot C1 left | `feat/secrets-service` | `.worktrees/secrets-service` | `smithagents-rs-51` | nothing |
-| D2 to D7, A2, A3, B2, B3 | see the roadmap | not started; D2's plan begins with one fix carried over from D1 (restart a child resource's listing when a parent's removal takes its records) | | | | the part before each |
+| B1 | several Workspaces and remote runtimes | the first of its three plans, several Workspaces on this computer, is merged into `main`, 2026-11-29 (`plans/2026-11-28-several-workspaces.md`; the guide is `docs/workspaces.md`); the other two (`2026-11-28-a-remote-daemon.md`, `2026-11-28-install-over-ssh.md`; design `specs/2026-11-28-workspaces-and-remote-runtimes-design.md`) are built next, on the same branch | `feat/remote-runtimes` | `.worktrees/remote-runtimes` | `smithagents-rs-51` | nothing |
+| A1 | secrets service and the agent environment | designed and planned (`specs/2026-11-28-secrets-service-design.md`; plans `2026-11-28-secrets-service.md` and `2026-11-28-secret-providers.md`, on its branch); the first plan is being built, task by task with a review after each; two more plans (the agent's environment, the app) are still to be written | `feat/secrets-service` | `.worktrees/secrets-service` | `smithagents-rs-51` | nothing |
+| D2 to D7, A2, A3, B2, B3 | see the roadmap | not started; D2 can be planned now that C1 and B1's first plan are on `main` (it is app work in the same files), and its plan begins with one fix carried over from D1 (restart a child resource's listing when a parent's removal takes its records) | | | | the part before each; a build slot |
 
 Branch and worktree names are reserved, not made: make them when the work
 starts, from `main` as it is then.
 
 ## What may run side by side
 
-- **Now:** B1's build and A1's build. They touch different parts of the code
-  (below).
+- **Now:** B1's build (its second and third plans) and A1's build. They touch
+  different parts of the code (below).
 - **D1 and C1 have merged.** A plugin manifest says `[[commands]]` and
   `from_command`; the limits are in `main` with their own Settings section.
   A branch cut before either rebases onto `main` before its next task.
@@ -99,6 +99,15 @@ Take a number here before you write the file that uses it.
   capture the screen, never open a native dialog, never launch the app.
 - The repository is public: no names, emails, tokens or home paths in
   anything committed.
+- In the app home, the desktop app's own files are named `app-…`
+  (`app-workspaces.json`, `app-workspaces/<id>/`, `app-layout.json`,
+  `app.lock`). The app never reads, writes or renames `workspaces.json` or
+  `workspaces/` there: they are an older tool's on the owner's machine, and
+  `workspaces/<org>/<workspace>/` is where the architecture design puts a
+  daemon host's Workspace settings.
+- The limits are owned by each instance of a daemon, and a daemon runs where
+  its agents run. An "agent runtime" is that machine or container, never a
+  word for a daemon.
 - The grouping is a Workspace, never a "Space". A plugin's command-line
   program is a "command" once D1 has merged.
 - Nothing is pushed, merged or installed unless the owner asks.
