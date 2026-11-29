@@ -79,7 +79,28 @@ pub struct AppState {
     pub started_at: Instant,
 }
 
+/// The API as the loopback port serves it: every route behind the token
+/// check, with CORS outside it.
 pub fn router(state: AppState) -> Router {
+    // CORS is added after (so outside) auth: preflights carry no token and
+    // must be answered before `authenticate` runs, and 401s still get the
+    // CORS headers so a browser can read them. Origin `*` is fine because
+    // auth is a bearer token, not cookies (credentials stay disabled).
+    // TODO(Plan 1 follow-up): add a Host-header allow-list against DNS
+    // rebinding.
+    routes(&state).layer(cors_layer()).with_state(state)
+}
+
+/// The API as the HTTPS listener serves it: [`router`] without CORS. Its
+/// clients pin the daemon's certificate and are not browsers, so a
+/// preflight there is a request without the token like any other.
+pub fn https_router(state: AppState) -> Router {
+    routes(&state).with_state(state)
+}
+
+/// Every route, behind the token check (an unknown path and a method a
+/// route does not take included: the layer wraps the fallbacks too).
+fn routes(state: &AppState) -> Router<AppState> {
     Router::new()
         .route("/v1/health", get(health))
         .route("/v1/repos", post(add_repo).get(list_repos))
@@ -160,14 +181,6 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/events", get(events))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn_with_state(state.clone(), authenticate))
-        // CORS is added after (so outside) auth: preflights carry no token and
-        // must be answered before `authenticate` runs, and 401s still get the
-        // CORS headers so a browser can read them. Origin `*` is fine because
-        // auth is a bearer token, not cookies (credentials stay disabled).
-        // TODO(Plan 1 follow-up): add a Host-header allow-list against DNS
-        // rebinding.
-        .layer(cors_layer())
-        .with_state(state)
 }
 
 fn cors_layer() -> CorsLayer {
@@ -444,7 +457,11 @@ fn token_matches(provided: &str, expected: &str) -> bool {
     provided.as_bytes().ct_eq(expected.as_bytes()).into()
 }
 
-async fn authenticate(State(state): State<AppState>, req: Request, next: Next) -> Response {
+/// Whether `req` carries the daemon's `token`: in its `Authorization:
+/// Bearer` header or, for `/v1/events` without that header, in its `token`
+/// query parameter. Compared in constant time. The one check every route
+/// sits behind, and the HTTPS listener's test of a request.
+pub fn carries_token<B>(req: &axum::http::Request<B>, token: &str) -> bool {
     let from_header = req
         .headers()
         .get(header::AUTHORIZATION)
@@ -457,9 +474,14 @@ async fn authenticate(State(state): State<AppState>, req: Request, next: Next) -
         }
         None => None,
     };
-    match provided {
-        Some(t) if token_matches(&t, &state.token) => next.run(req).await,
-        _ => ApiError::unauthorized().into_response(),
+    provided.is_some_and(|t| token_matches(&t, token))
+}
+
+async fn authenticate(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    if carries_token(&req, &state.token) {
+        next.run(req).await
+    } else {
+        ApiError::unauthorized().into_response()
     }
 }
 

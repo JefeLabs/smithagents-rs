@@ -338,21 +338,30 @@ and "Cancel"; Cancel is the default.
     10 seconds: the first after the handshake, and each later one on a
     connection kept alive. The events WebSocket, once open, is not cut by
     it;
-  - a request refused for lack of the token is answered with
-    `Connection: close`, and its connection is closed (the loopback port's
-    answers do not change);
-  - one peer address holds at most 64 of the 128 connections (an IPv4
-    address written as IPv6 counts as itself); when either limit refuses a
-    connection the daemon logs one warning, naming no peer, at most once a
-    minute;
+  - every request that does not carry the valid token is answered with
+    `Connection: close`, whatever the answer, and its connection is closed:
+    it is decided from the request, by the same check the routes use. A
+    request with the token keeps its connection;
+  - no CORS on that port: its clients pin a certificate and are not
+    browsers, so a preflight is refused as any request without the token
+    is. The loopback port keeps its CORS and its answers exactly;
+  - one peer holds at most 32 of the 128 connections, counted by its IPv4
+    address or by its IPv6 /64 (an IPv4 address written as IPv6 counts as
+    the IPv4 address), so it takes four of them to fill the listener; when
+    either limit refuses a connection the daemon logs one warning, naming
+    no peer, at most once a minute;
   - HTTP/1.1 only: no HTTP/2 is spoken on that port;
   - no session tickets and no resumption: every connection is a full
     handshake, so a client checks the certificate's fingerprint each time,
     and no stranger's session is kept.
   Without these a peer without the token could finish 128 handshakes and
-  then hold every connection for as long as it liked. The cost: an honest
-  but very slow client is cut when a request head takes more than
-  10 seconds.
+  then hold every connection for as long as it liked. With them a
+  connection without the token lives at most its handshake and one request
+  head, 20 seconds. A peer spread over many networks can still fill the
+  128 connections by reconnecting all the time; connections already open
+  survive that, and a link that cannot open a new one uses the SSH
+  port-forward. The cost: an honest but very slow client is cut when a
+  request head takes more than 10 seconds.
 - **The certificate** is made at every start and kept in memory only: an
   ECDSA P-256 key and a self-signed certificate. Nothing is written to disk,
   so "the daemon persists no credential" holds without an exception. Its

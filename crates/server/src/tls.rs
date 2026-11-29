@@ -7,21 +7,23 @@
 //!
 //! Anyone who can reach the port can open a connection, so one without the
 //! token is kept short: its handshake gets [`HANDSHAKE_LIMIT`], each request
-//! head [`HEAD_LIMIT`], a request refused for lack of the token ends it, and
-//! one address holds at most [`MAX_PER_ADDRESS`] of the
-//! [`MAX_TLS_CONNECTIONS`] slots.
+//! head [`HEAD_LIMIT`], any request without the token ends it after its
+//! answer, and one address (an IPv6 /64 counting as one) holds at most
+//! [`MAX_PER_ADDRESS`] of the [`MAX_TLS_CONNECTIONS`] slots.
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::extract::Request;
+use axum::http::{header, HeaderValue};
+use axum::middleware::Next;
 use axum::response::Response;
 use axum::Router;
 use hyper::server::conn::http1;
@@ -39,6 +41,8 @@ use tokio::time::Instant;
 use tokio_rustls::server::TlsStream;
 use tokio_rustls::TlsAcceptor;
 
+use crate::api::carries_token;
+
 /// How long a connection has to finish its TLS handshake.
 pub const HANDSHAKE_LIMIT: Duration = Duration::from_secs(10);
 /// How long a request's head (its request line and headers) has to arrive:
@@ -48,9 +52,10 @@ pub const HEAD_LIMIT: Duration = Duration::from_secs(10);
 /// TLS connections open at once, handshakes included; a further one is
 /// closed as soon as it is accepted.
 pub const MAX_TLS_CONNECTIONS: usize = 128;
-/// The connections one peer address may have open at once: half of
-/// [`MAX_TLS_CONNECTIONS`], so one stranger cannot take them all.
-pub const MAX_PER_ADDRESS: usize = MAX_TLS_CONNECTIONS / 2;
+/// The connections one peer may have open at once, counted by its IPv4
+/// address or its IPv6 /64: a quarter of [`MAX_TLS_CONNECTIONS`], so it
+/// takes four of them to fill the listener.
+pub const MAX_PER_ADDRESS: usize = MAX_TLS_CONNECTIONS / 4;
 /// The warning that the listener is full comes at most this often.
 const FULL_WARNING_EVERY: Duration = Duration::from_secs(60);
 
@@ -108,17 +113,25 @@ pub fn make_server_config() -> Result<(Arc<ServerConfig>, Fingerprint), TlsError
 /// lets each open connection finish what it is doing, as `axum::serve`
 /// does: the caller bounds how long that may take.
 ///
-/// Each request head must arrive within the listener's head limit, and a
-/// request refused for lack of the token gets `Connection: close` with its
-/// 401. A connection upgraded to a WebSocket is the WebSocket's from then
-/// on: no head limit applies to it and the stop does not wait for it, as on
-/// the loopback port. HTTP/2 is not spoken.
+/// Each request head must arrive within the listener's head limit. Every
+/// answer to a request that does not carry `token` (by the API's own check,
+/// [`carries_token`]) ends its connection, whatever the answer: a stranger
+/// gets one per handshake. A request with the token keeps its connection. A
+/// connection upgraded to a WebSocket is the WebSocket's from then on: no
+/// head limit applies to it and the stop does not wait for it, as on the
+/// loopback port. HTTP/2 is not spoken.
 pub async fn serve(
     mut listener: TlsListener,
     app: Router,
+    token: Arc<str>,
     stop: impl Future<Output = ()> + Send + 'static,
 ) {
-    let app = app.layer(axum::middleware::map_response(close_after_refusal));
+    let app = app.layer(axum::middleware::from_fn(
+        move |request: Request, next: Next| {
+            let with_token = carries_token(&request, &token);
+            close_unless(with_token, request, next)
+        },
+    ));
     let mut http = http1::Builder::new();
     http.timer(TokioTimer::new())
         .header_read_timeout(listener.head_limit);
@@ -163,10 +176,13 @@ pub async fn serve(
     open_tx.closed().await;
 }
 
-/// A request refused for lack of a valid token (the only 401 the API
-/// answers) ends its connection after the answer.
-async fn close_after_refusal(mut response: Response) -> Response {
-    if response.status() == StatusCode::UNAUTHORIZED {
+/// Answers `request`, and ends its connection after the answer unless it
+/// carried the token. It is decided from the request, so no answer, a CORS
+/// preflight or a 404 among them, can be one that keeps a stranger's
+/// connection.
+async fn close_unless(with_token: bool, request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    if !with_token {
         response
             .headers_mut()
             .insert(header::CONNECTION, HeaderValue::from_static("close"));
@@ -282,15 +298,34 @@ async fn accept_failed(e: io::Error) {
     tokio::time::sleep(Duration::from_secs(1)).await;
 }
 
-/// The connections open, in all and from each address.
+/// What a peer's connections are counted under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Counted {
+    /// An IPv4 address.
+    V4(Ipv4Addr),
+    /// An IPv6 network: the first 64 bits of the address, the rest zero.
+    V6Network(Ipv6Addr),
+}
+
+/// An IPv4 peer counts as its address, and so does one written as IPv6
+/// (`::ffff:a.b.c.d`); any other IPv6 peer counts as its /64, since one
+/// network holds 2^64 addresses.
+fn counted_as(peer: IpAddr) -> Counted {
+    match peer.to_canonical() {
+        IpAddr::V4(v4) => Counted::V4(v4),
+        IpAddr::V6(v6) => Counted::V6Network(Ipv6Addr::from(u128::from(v6) & (u128::MAX << 64))),
+    }
+}
+
+/// The connections open, in all and for each address or network.
 #[derive(Default)]
 struct Open {
     all: usize,
-    by_address: HashMap<IpAddr, usize>,
+    by_address: HashMap<Counted, usize>,
 }
 
 /// A listener's slots: at most `max_open` connections, and at most
-/// `max_per_address` from one address.
+/// `max_per_address` from one address or IPv6 network ([`counted_as`]).
 #[derive(Clone)]
 struct Slots {
     open: Arc<Mutex<Open>>,
@@ -308,10 +343,9 @@ impl Slots {
     }
 
     /// A slot for a connection from `peer`, or `None` when every slot is
-    /// taken or its address has its share. An IPv4 address written as IPv6
-    /// counts as itself.
+    /// taken or its address or network has its share.
     fn take(&self, peer: IpAddr) -> Option<Slot> {
-        let address = peer.to_canonical();
+        let address = counted_as(peer);
         let mut open = lock(&self.open);
         let from_address = open.by_address.get(&address).copied().unwrap_or(0);
         if open.all >= self.max_open || from_address >= self.max_per_address {
@@ -335,7 +369,7 @@ impl Slots {
 /// One connection's place in [`Slots`], given back when it is dropped.
 struct Slot {
     open: Arc<Mutex<Open>>,
-    address: IpAddr,
+    address: Counted,
 }
 
 impl Drop for Slot {
@@ -423,6 +457,7 @@ mod tests {
     use tokio_rustls::client;
     use tokio_rustls::TlsConnector;
     use tokio_tungstenite::tungstenite;
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 
     use super::*;
 
@@ -430,6 +465,8 @@ mod tests {
     const PATIENCE: Duration = Duration::from_secs(15);
     /// A head limit for the tests that wait it out.
     const SHORT_HEAD: Duration = Duration::from_millis(300);
+    /// The token [`serve_test_app`] serves with.
+    const TOKEN: &str = "test-token";
 
     /// The daemon's limits, with `max_open` slots, all of which one address
     /// may hold.
@@ -602,7 +639,12 @@ mod tests {
         let port = tcp.local_addr().unwrap().port();
         let listener = TlsListener::new(tcp, config, limits);
         let slots = listener.slots.clone();
-        tokio::spawn(serve(listener, test_app(), std::future::pending()));
+        tokio::spawn(serve(
+            listener,
+            test_app(),
+            Arc::from(TOKEN),
+            std::future::pending(),
+        ));
         (port, fingerprint, slots)
     }
 
@@ -640,8 +682,14 @@ mod tests {
             .expect("the connection stayed open")
     }
 
-    async fn send_get(stream: &mut (impl AsyncWrite + Unpin), path: &str) {
-        let request = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+    /// A GET of `path` that keeps its connection, with `token` as its
+    /// bearer token when one is given.
+    async fn send_get(stream: &mut (impl AsyncWrite + Unpin), path: &str, token: Option<&str>) {
+        let mut request = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+        if let Some(token) = token {
+            request.push_str(&format!("Authorization: Bearer {token}\r\n"));
+        }
+        request.push_str("\r\n");
         stream.write_all(request.as_bytes()).await.unwrap();
         stream.flush().await.unwrap();
     }
@@ -854,6 +902,77 @@ mod tests {
         assert!(slots.open.lock().unwrap().by_address.is_empty());
     }
 
+    fn v6(text: &str) -> IpAddr {
+        IpAddr::V6(text.parse().unwrap())
+    }
+
+    #[test]
+    fn an_ipv6_peer_counts_as_its_network() {
+        // One /64.
+        assert_eq!(
+            counted_as(v6("2001:db8::1")),
+            counted_as(v6("2001:db8::ffff:ffff:ffff:ffff"))
+        );
+        assert_eq!(
+            counted_as(v6("2001:db8:0:7:1:2:3:4")),
+            counted_as(v6("2001:db8:0:7::"))
+        );
+        // Different /64s, however close.
+        assert_ne!(
+            counted_as(v6("2001:db8::1")),
+            counted_as(v6("2001:db8:0:1::1"))
+        );
+        assert_ne!(counted_as(v6("2001:db8::1")), counted_as(v6("2001:db9::1")));
+        // An IPv4 address written as IPv6 counts with its IPv4 address.
+        let v4 = Ipv4Addr::new(192, 0, 2, 1);
+        assert_eq!(
+            counted_as(v6("::ffff:192.0.2.1")),
+            counted_as(IpAddr::V4(v4))
+        );
+        assert_eq!(counted_as(IpAddr::V4(v4)), Counted::V4(v4));
+        assert_ne!(
+            counted_as(IpAddr::V4(v4)),
+            counted_as(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)))
+        );
+        // The two loopbacks each count as themselves.
+        assert_eq!(
+            counted_as(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            Counted::V4(Ipv4Addr::LOCALHOST)
+        );
+        assert_ne!(
+            counted_as(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            counted_as(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        );
+        assert_eq!(
+            counted_as(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            counted_as(v6("::1"))
+        );
+    }
+
+    #[test]
+    fn one_ipv6_network_holds_at_most_its_share_of_the_slots() {
+        let slots = Slots::new(&TlsLimits {
+            max_per_address: 2,
+            ..limits(8)
+        });
+        let _a = slots.take(v6("2001:db8::1")).expect("a first slot");
+        let _b = slots.take(v6("2001:db8::2")).expect("a second slot");
+        assert!(
+            slots.take(v6("2001:db8::ffff:1")).is_none(),
+            "a third address of the same /64"
+        );
+        let _c = slots
+            .take(v6("2001:db8:0:1::1"))
+            .expect("a slot for another /64");
+        assert_eq!(slots.open(), 3);
+    }
+
+    #[test]
+    fn a_quarter_of_the_slots_is_the_most_one_address_holds() {
+        assert_eq!(MAX_PER_ADDRESS, 32);
+        assert_eq!(MAX_PER_ADDRESS * 4, MAX_TLS_CONNECTIONS);
+    }
+
     #[tokio::test]
     async fn a_slow_handshake_does_not_hold_the_next() {
         let limits = limits(2);
@@ -952,7 +1071,7 @@ mod tests {
         };
         let (port, fingerprint, slots) = serve_test_app(limits).await;
         let mut client = connect_13(port, &fingerprint).await;
-        send_get(&mut client, "/ok").await;
+        send_get(&mut client, "/ok", Some(TOKEN)).await;
         let (status, headers, body) = read_response(&mut client).await;
         assert_eq!((status, body.as_str()), (200, "ok"));
         assert!(
@@ -972,29 +1091,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refused_request_is_answered_then_closed() {
+    async fn a_request_without_the_token_ends_its_connection_whatever_its_answer() {
         let limits = limits(2);
         let (port, fingerprint, slots) = serve_test_app(limits).await;
-        let mut client = connect_13(port, &fingerprint).await;
-        send_get(&mut client, "/ok").await;
-        let (status, headers, _) = read_response(&mut client).await;
-        assert_eq!(status, 200);
-        assert!(
-            !headers.iter().any(|h| h == "connection: close"),
-            "{headers:?}"
-        );
-
-        // The same connection, kept alive, then refused.
-        send_get(&mut client, "/refused").await;
-        let (status, headers, _) = read_response(&mut client).await;
-        assert_eq!(status, 401);
-        assert!(
-            headers.iter().any(|h| h == "connection: close"),
-            "{headers:?}"
-        );
-        let rest = until_closed(&mut client, limits.head / 2).await;
-        assert!(rest.is_empty(), "{rest:?}");
+        // `/ok` answers anyone; `/refused` is refused; neither request
+        // carries the valid token.
+        for (path, token, answer) in [
+            ("/ok", None, 200),
+            ("/ok", Some("wrong-token"), 200),
+            ("/refused", None, 401),
+            ("/refused", Some("test-token-but-longer"), 401),
+        ] {
+            let mut client = connect_13(port, &fingerprint).await;
+            send_get(&mut client, path, token).await;
+            let (status, headers, _) = read_response(&mut client).await;
+            assert_eq!(status, answer, "{path} {token:?}");
+            assert!(
+                headers.iter().any(|h| h == "connection: close"),
+                "{path} {token:?}: {headers:?}"
+            );
+            // Closed well before the head limit could have closed it.
+            let rest = until_closed(&mut client, limits.head / 2).await;
+            assert!(rest.is_empty(), "{path} {token:?}: {rest:?}");
+        }
         all_free(&slots).await;
+    }
+
+    #[tokio::test]
+    async fn a_request_with_the_token_keeps_its_connection() {
+        let (port, fingerprint, slots) = serve_test_app(limits(2)).await;
+        let mut client = connect_13(port, &fingerprint).await;
+        for path in ["/ok", "/refused", "/ok"] {
+            send_get(&mut client, path, Some(TOKEN)).await;
+            let (status, headers, _) = read_response(&mut client).await;
+            assert_eq!(status, if path == "/ok" { 200 } else { 401 }, "{path}");
+            assert!(
+                !headers.iter().any(|h| h == "connection: close"),
+                "{path}: {headers:?}"
+            );
+        }
+        assert_eq!(slots.open(), 1);
     }
 
     #[tokio::test]
@@ -1005,13 +1141,15 @@ mod tests {
         };
         let (port, fingerprint, slots) = serve_test_app(limits).await;
         let client = connect_13(port, &fingerprint).await;
-        let (mut ws, _) = tokio::time::timeout(
-            PATIENCE,
-            tokio_tungstenite::client_async("ws://127.0.0.1/ws", client),
-        )
-        .await
-        .expect("the WebSocket did not open")
-        .unwrap();
+        let mut request = "ws://127.0.0.1/ws".into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert("authorization", format!("Bearer {TOKEN}").parse().unwrap());
+        let (mut ws, _) =
+            tokio::time::timeout(PATIENCE, tokio_tungstenite::client_async(request, client))
+                .await
+                .expect("the WebSocket did not open")
+                .unwrap();
 
         tokio::time::sleep(limits.head * 3).await;
         ws.send(tungstenite::Message::text("still here"))
@@ -1034,7 +1172,7 @@ mod tests {
         let mut first = connect(port, Arc::clone(&config)).await.unwrap();
         // Reading an answer takes in any session ticket sent after the
         // handshake.
-        send_get(&mut first, "/ok").await;
+        send_get(&mut first, "/ok", Some(TOKEN)).await;
         assert_eq!(read_response(&mut first).await.0, 200);
         drop(first);
 

@@ -316,6 +316,78 @@ async fn events_over_https(
     ws
 }
 
+/// Sends `head` (a request's whole head, its last empty line included) and
+/// keeps the connection.
+async fn send_head(stream: &mut (impl AsyncWrite + Unpin), head: &str) {
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+}
+
+/// One response read off a connection that stays open: its status, its
+/// header lines in lowercase, and its body.
+async fn read_response(stream: &mut (impl AsyncRead + Unpin)) -> (u16, Vec<String>, String) {
+    let read = async {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(stream.read_u8().await.unwrap());
+        }
+        let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+        let mut lines = head.split("\r\n").filter(|line| !line.is_empty());
+        let status = lines
+            .next()
+            .unwrap()
+            .split(' ')
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let headers: Vec<String> = lines.map(str::to_owned).collect();
+        let length = headers
+            .iter()
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .map_or(0, |n| n.parse().unwrap());
+        let mut body = vec![0u8; length];
+        stream.read_exact(&mut body).await.unwrap();
+        (status, headers, String::from_utf8(body).unwrap())
+    };
+    tokio::time::timeout(PATIENCE, read)
+        .await
+        .expect("no response")
+}
+
+/// Everything `stream` reads until it is closed, which must happen within
+/// [`PATIENCE`]. A close without TLS's close_notify counts.
+async fn until_closed(stream: &mut (impl AsyncRead + Unpin)) -> Vec<u8> {
+    let read_all = async {
+        let mut got = Vec::new();
+        let mut buf = [0u8; 256];
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => return got,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+            }
+        }
+    };
+    tokio::time::timeout(PATIENCE, read_all)
+        .await
+        .expect("the connection stayed open")
+}
+
+/// A CORS preflight for `GET /v1/health`, as a browser sends it.
+const PREFLIGHT: &str = "OPTIONS /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+    Origin: https://build.example\r\nAccess-Control-Request-Method: GET\r\n\
+    Access-Control-Request-Headers: authorization\r\n\r\n";
+
+/// A kept-alive `GET <path>` with `token` as its bearer token when given.
+fn get_head(path: &str, token: Option<&str>) -> String {
+    let mut head = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+    if let Some(token) = token {
+        head.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    head.push_str("\r\n");
+    head
+}
+
 /// The `tls` of a daemon started with `--listen`; never prints it.
 fn tls_of(info: &DaemonInfo) -> TlsEndpoint {
     info.tls.clone().expect("tls in the lockfile")
@@ -739,6 +811,112 @@ async fn listen_serves_the_same_api_over_https_behind_the_token() {
     assert_eq!(status, 200);
     let health: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(health["pid"], daemon.pid());
+    assert!(daemon.exited().is_none(), "log:\n{}", daemon.log_text());
+}
+
+/// On the HTTPS port a request without the valid token gets one answer and
+/// its connection ends, whatever it asked: a stranger cannot keep a
+/// connection. With the token, a connection carries request after request.
+#[tokio::test]
+async fn over_https_a_request_without_the_token_ends_its_connection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let mut daemon = Daemon::spawn(
+        tmp.path(),
+        "daemon",
+        &home,
+        &["--listen", "127.0.0.1:0"],
+        None,
+    );
+    let info = daemon.wait_for_lockfile(&home).await;
+    let tls = tls_of(&info);
+
+    let wrong = "0".repeat(64);
+    for (what, head) in [
+        ("a CORS preflight", PREFLIGHT.to_owned()),
+        ("an unknown path", get_head("/v1/no-such-path", None)),
+        ("a method the route does not take", {
+            "DELETE /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".to_owned()
+        }),
+        ("a wrong token", get_head("/v1/health", Some(&wrong))),
+    ] {
+        let (mut stream, _) = connect_pinned(tls.port, &tls.fingerprint).await;
+        send_head(&mut stream, &head).await;
+        let (status, headers, _) = read_response(&mut stream).await;
+        assert_eq!(status, 401, "{what}");
+        assert!(
+            headers.iter().any(|h| h == "connection: close"),
+            "{what}: {headers:?}"
+        );
+        assert!(
+            !headers.iter().any(|h| h.starts_with("access-control-")),
+            "{what}: CORS on the HTTPS port: {headers:?}"
+        );
+        let rest = until_closed(&mut stream).await;
+        assert!(rest.is_empty(), "{what}: more after the answer");
+    }
+
+    let (mut stream, _) = connect_pinned(tls.port, &tls.fingerprint).await;
+    for _ in 0..2 {
+        send_head(
+            &mut stream,
+            &get_head("/v1/health", Some(info.token.expose())),
+        )
+        .await;
+        let (status, headers, _) = read_response(&mut stream).await;
+        assert_eq!(status, 200);
+        assert!(
+            !headers.iter().any(|h| h == "connection: close"),
+            "{headers:?}"
+        );
+    }
+    assert!(daemon.exited().is_none(), "log:\n{}", daemon.log_text());
+}
+
+/// The loopback port is as it was: it answers a CORS preflight, and a
+/// request without the token keeps its connection.
+#[tokio::test]
+async fn the_loopback_port_keeps_its_cors_and_its_connections() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let mut daemon = Daemon::spawn(
+        tmp.path(),
+        "daemon",
+        &home,
+        &["--listen", "127.0.0.1:0"],
+        None,
+    );
+    let info = daemon.wait_for_lockfile(&home).await;
+    let mut stream = TcpStream::connect(("127.0.0.1", info.port)).await.unwrap();
+
+    send_head(&mut stream, PREFLIGHT).await;
+    let (status, headers, _) = read_response(&mut stream).await;
+    assert_eq!(status, 200, "{headers:?}");
+    assert!(
+        headers
+            .iter()
+            .any(|h| h == "access-control-allow-origin: *"),
+        "{headers:?}"
+    );
+    assert!(
+        !headers.iter().any(|h| h == "connection: close"),
+        "{headers:?}"
+    );
+
+    send_head(&mut stream, &get_head("/v1/health", None)).await;
+    let (status, headers, _) = read_response(&mut stream).await;
+    assert_eq!(status, 401);
+    assert!(
+        !headers.iter().any(|h| h == "connection: close"),
+        "{headers:?}"
+    );
+
+    send_head(
+        &mut stream,
+        &get_head("/v1/health", Some(info.token.expose())),
+    )
+    .await;
+    assert_eq!(read_response(&mut stream).await.0, 200);
     assert!(daemon.exited().is_none(), "log:\n{}", daemon.log_text());
 }
 

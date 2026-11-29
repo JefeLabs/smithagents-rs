@@ -19,10 +19,9 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::Router;
 use smithagents_core::daemon::{DaemonInfo, DaemonVersion, TlsEndpoint};
 use smithagents_plugin_host::WasmEngine;
-use smithagents_server::api::{router, AppState};
+use smithagents_server::api::{https_router, router, AppState};
 use smithagents_server::events::EventBus;
 use smithagents_server::feedback::FeedbackService;
 use smithagents_server::git;
@@ -405,7 +404,7 @@ async fn run(
         }
     };
     let https = https.map(|(listener, _)| listener);
-    let served = serve(listener, https, router(state), stop).await;
+    let served = serve(listener, https, state, stop).await;
     // No sample wakes the scheduler once it has stopped; a sample in
     // progress is cut short, a disk read that hangs left to its thread.
     sampler.shutdown().await;
@@ -494,13 +493,14 @@ fn start_wasm_engine(paths: &Paths) -> Option<Arc<WasmEngine>> {
     }
 }
 
-/// Serves `app` on `listener` and, with `--listen`, on `https` (with its
-/// own limits, see [`tls::serve`]), until `stop` resolves; then lets open
-/// requests on both finish for at most [`SHUTDOWN_GRACE`].
+/// Serves the API on `listener` ([`router`]) and, with `--listen`, on
+/// `https` ([`https_router`], with the HTTPS listener's own limits, see
+/// [`tls::serve`]), until `stop` resolves; then lets open requests on both
+/// finish for at most [`SHUTDOWN_GRACE`].
 async fn serve(
     listener: TcpListener,
     https: Option<TlsListener>,
-    app: Router,
+    state: AppState,
     stop: impl Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
     // One stop for both: each server ends its graceful shutdown on the same
@@ -509,10 +509,18 @@ async fn serve(
     let stopped = |mut stopping: tokio::sync::watch::Receiver<()>| async move {
         let _ = stopping.changed().await;
     };
-    let plain = axum::serve(listener, app.clone())
-        .with_graceful_shutdown(stopped(stopping_rx.clone()))
+    let https = https.map(|listener| {
+        let token = Arc::clone(&state.token);
+        tls::serve(
+            listener,
+            https_router(state.clone()),
+            token,
+            stopped(stopping_rx.clone()),
+        )
+    });
+    let plain = axum::serve(listener, router(state))
+        .with_graceful_shutdown(stopped(stopping_rx))
         .into_future();
-    let https = https.map(|listener| tls::serve(listener, app, stopped(stopping_rx)));
     let served = async move {
         match https {
             Some(https) => tokio::join!(plain, https).0,
