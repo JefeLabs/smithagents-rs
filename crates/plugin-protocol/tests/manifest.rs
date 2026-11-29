@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde_json::json;
 use smithagents_plugin_protocol::*;
 
@@ -819,5 +821,600 @@ fn a_rule_sentence_quotes_nothing_from_the_file() {
 fn a_setting_kind_is_named_as_a_manifest_writes_it() {
     for kind in [SettingKind::Text, SettingKind::List, SettingKind::Bool] {
         assert_eq!(serde_json::to_value(kind).unwrap(), json!(kind.name()));
+    }
+}
+
+// ------------------------------------------- command variables and providers
+
+/// The fake vault: a command given a secret as a variable, the secret it
+/// needs, and the secrets role with its command binding.
+const VAULT: &str = r#"
+id = "fake-vault"
+name = "Fake Vault"
+version = "0.1.0"
+contract = 1
+host = "in-process"
+
+[[commands]]
+name = "fake-vault"
+label = "Fake Vault CLI"
+env = { FAKE_VAULT_CONFIG = "config" }
+
+[[secrets]]
+key = "config"
+label = "Device configuration"
+help = "Set FAKE_VAULT_CONFIG where the daemon starts."
+
+[provides.secrets]
+reference_label = "Path"
+reference_example = "team/github-token"
+
+[provides.secrets.command]
+name = "fake-vault"
+args = ["get", "{reference}"]
+timeout_secs = 10
+not_found_exit = [3]
+signed_out_exit = [4]
+"#;
+
+/// `text` without its `[provides.secrets.command]` table, the last one.
+fn no_binding(text: &str) -> String {
+    let (head, _) = text.split_once("[provides.secrets.command]").unwrap();
+    head.to_owned()
+}
+
+/// `text` with a manifest `hosts` line, after its `host` line.
+fn with_hosts(text: &str, hosts: &str) -> String {
+    text.replace(
+        "host = \"in-process\"\n",
+        &format!("host = \"in-process\"\nhosts = {hosts}\n"),
+    )
+}
+
+/// `text` with `table` added before its `[provides.secrets]`.
+fn before_role(text: &str, table: &str) -> String {
+    text.replace(
+        "[provides.secrets]\n",
+        &format!("{table}\n[provides.secrets]\n"),
+    )
+}
+
+/// The binding of a manifest that declares the secrets role.
+fn binding(m: &Manifest) -> &SecretsCommand {
+    m.provides
+        .secrets
+        .as_ref()
+        .unwrap()
+        .command
+        .as_ref()
+        .unwrap()
+}
+
+#[test]
+fn the_fake_vault_manifest_parses() {
+    let m = Manifest::parse(VAULT).unwrap();
+    assert_eq!(
+        m.commands[0].env,
+        BTreeMap::from([("FAKE_VAULT_CONFIG".into(), "config".into())])
+    );
+    assert!(
+        m.secrets[0].hosts.is_empty(),
+        "named by a command's env: no hosts"
+    );
+    let role = m.provides.secrets.as_ref().unwrap();
+    assert_eq!(
+        (
+            role.reference_label.as_str(),
+            role.reference_example.as_deref()
+        ),
+        ("Path", Some("team/github-token"))
+    );
+    let cmd = role.command.as_ref().unwrap();
+    assert_eq!((cmd.name.as_str(), cmd.timeout_secs), ("fake-vault", 10));
+    assert_eq!(
+        (
+            cmd.not_found_exit.as_slice(),
+            cmd.signed_out_exit.as_slice()
+        ),
+        (&[3][..], &[4][..])
+    );
+    assert_eq!(cmd.args_for("team/x"), ["get", "team/x"]);
+    assert_eq!(cmd.args, ["get", REFERENCE_PLACEHOLDER], "args are kept");
+
+    let bare = VAULT
+        .replace("reference_label = \"Path\"", "")
+        .replace("reference_example = \"team/github-token\"", "")
+        .replace("timeout_secs = 10", "")
+        .replace("not_found_exit = [3]", "")
+        .replace("signed_out_exit = [4]", "");
+    let m = Manifest::parse(&bare).unwrap();
+    let role = m.provides.secrets.as_ref().unwrap();
+    assert_eq!(role.reference_label, "Reference");
+    assert_eq!(role.reference_example, None);
+    let cmd = binding(&m);
+    assert_eq!(cmd.timeout_secs, 10);
+    assert!(cmd.not_found_exit.is_empty() && cmd.signed_out_exit.is_empty());
+}
+
+#[test]
+fn a_manifest_without_the_new_declarations_has_none() {
+    let m = Manifest::parse(COMMANDS_SAMPLE).unwrap();
+    assert!(m.commands[0].env.is_empty());
+    assert_eq!(m.provides, Provides::default());
+    assert_eq!(m.provides.secrets, None);
+    // An empty `[provides]` declares no role.
+    let m = Manifest::parse(&format!("{COMMANDS_SAMPLE}\n[provides]\n")).unwrap();
+    assert_eq!(m.provides.secrets, None);
+    // And an empty `env` is no variable at all.
+    let empty =
+        COMMANDS_SAMPLE.replace("label = \"GitHub CLI\"", "label = \"GitHub CLI\"\nenv = {}");
+    assert!(Manifest::parse(&empty).unwrap().commands[0].env.is_empty());
+}
+
+#[test]
+fn a_secret_only_a_command_uses_may_leave_its_hosts_out() {
+    for hosts in [r#"["a.example", "b.example"]"#, r#"["a.example"]"#, "[]"] {
+        let m = Manifest::parse(&with_hosts(VAULT, hosts)).unwrap();
+        // Also with exactly one manifest host (Decision 1).
+        assert!(m.secrets[0].hosts.is_empty(), "{hosts}");
+    }
+
+    // A secret no command names keeps the rule it had.
+    let token = "[[secrets]]\nkey = \"token\"\nlabel = \"Token\"\n";
+    let two = before_role(&with_hosts(VAULT, r#"["a.example", "b.example"]"#), token);
+    assert_eq!(
+        err(&two),
+        ManifestError::SecretHostsRequired("token".into())
+    );
+    let one = before_role(&with_hosts(VAULT, r#"["a.example"]"#), token);
+    let m = Manifest::parse(&one).unwrap();
+    assert!(m.secrets[0].hosts.is_empty());
+    assert_eq!(m.secrets[1].hosts, ["a.example"]);
+
+    // A secret a command names may still list hosts, checked as any are.
+    let listed = |hosts: &str| {
+        with_hosts(VAULT, r#"["a.example", "b.example"]"#).replace(
+            "label = \"Device configuration\"",
+            &format!("label = \"Device configuration\"\nhosts = {hosts}"),
+        )
+    };
+    let m = Manifest::parse(&listed(r#"["B.example"]"#)).unwrap();
+    assert_eq!(m.secrets[0].hosts, ["b.example"]);
+    assert_eq!(
+        err(&listed(r#"["evil.example"]"#)),
+        ManifestError::SecretHostNotDeclared {
+            key: "config".into(),
+            host: "evil.example".into()
+        }
+    );
+}
+
+#[test]
+fn each_broken_rule_is_refused_with_its_sentence() {
+    for (text, want) in [
+        (
+            VAULT.replace("FAKE_VAULT_CONFIG = ", "\"1BAD\" = "),
+            ManifestError::BadCommandEnvName {
+                command: "fake-vault".into(),
+                name: "1BAD".into(),
+            },
+        ),
+        (
+            VAULT.replace("FAKE_VAULT_CONFIG", "SMITHAGENTS_X"),
+            ManifestError::ReservedCommandEnvName {
+                command: "fake-vault".into(),
+                name: "SMITHAGENTS_X".into(),
+            },
+        ),
+        (
+            VAULT.replace("FAKE_VAULT_CONFIG", "DYLD_INSERT_LIBRARIES"),
+            ManifestError::ReservedCommandEnvName {
+                command: "fake-vault".into(),
+                name: "DYLD_INSERT_LIBRARIES".into(),
+            },
+        ),
+        (
+            VAULT.replace("FAKE_VAULT_CONFIG", "PATH"),
+            ManifestError::ReservedCommandEnvName {
+                command: "fake-vault".into(),
+                name: "PATH".into(),
+            },
+        ),
+        (
+            VAULT.replace("= \"config\" }", "= \"nope\" }"),
+            ManifestError::UnknownCommandEnvSecret {
+                command: "fake-vault".into(),
+                key: "nope".into(),
+            },
+        ),
+        (
+            VAULT.replace("args = [\"get\", \"{reference}\"]", "args = [\"get\"]"),
+            ManifestError::ProviderReferenceArg,
+        ),
+        (
+            VAULT.replace("args = [\"get\", \"{reference}\"]\n", ""),
+            ManifestError::ProviderReferenceArg,
+        ),
+        (
+            VAULT.replace("\"{reference}\"]", "\"{reference}\", \"{reference}\"]"),
+            ManifestError::ProviderReferenceArg,
+        ),
+        (
+            VAULT.replace("\"{reference}\"]", "\"--ref={reference}\"]"),
+            ManifestError::ProviderReferenceArg,
+        ),
+        (
+            VAULT.replace("\"{reference}\"]", "\"{reference}{reference}\"]"),
+            ManifestError::ProviderReferenceArg,
+        ),
+        (
+            VAULT.replace("\"{reference}\"]", "\"{reference}\", \"x{reference}\"]"),
+            ManifestError::ProviderReferenceArg,
+        ),
+        (
+            VAULT.replace("timeout_secs = 10", "timeout_secs = 61"),
+            ManifestError::ProviderTimeout(61),
+        ),
+        (
+            VAULT.replace("timeout_secs = 10", "timeout_secs = 0"),
+            ManifestError::ProviderTimeout(0),
+        ),
+        (
+            VAULT.replace("signed_out_exit = [4]", "signed_out_exit = [3]"),
+            ManifestError::ProviderExitCodes,
+        ),
+        (
+            VAULT.replace("not_found_exit = [3]", "not_found_exit = [0]"),
+            ManifestError::ProviderExitCodes,
+        ),
+        (
+            VAULT.replace("not_found_exit = [3]", "not_found_exit = [256]"),
+            ManifestError::ProviderExitCodes,
+        ),
+        (
+            VAULT.replace(
+                "[provides.secrets.command]\nname = \"fake-vault\"",
+                "[provides.secrets.command]\nname = \"other\"",
+            ),
+            ManifestError::ProviderUnknownCommand("other".into()),
+        ),
+        (no_binding(VAULT), ManifestError::ProviderNeedsCommand),
+    ] {
+        let e = err(&text);
+        assert_eq!(e, want, "{text}");
+        let rule = e.rule();
+        assert!(!rule.contains('"'), "{rule}");
+        for quoted in [
+            "fake-vault",
+            "1BAD",
+            "SMITHAGENTS",
+            "DYLD",
+            "PATH",
+            "nope",
+            "other",
+        ] {
+            assert!(!rule.contains(quoted), "{rule}");
+        }
+    }
+
+    // 17 variables on one command; 16 is the most.
+    let variables = |n: usize| {
+        let names: Vec<String> = (0..n).map(|i| format!("V{i} = \"config\"")).collect();
+        VAULT.replace("FAKE_VAULT_CONFIG = \"config\"", &names.join(", "))
+    };
+    assert_eq!(
+        err(&variables(17)),
+        ManifestError::TooManyCommandEnv("fake-vault".into())
+    );
+    let m = Manifest::parse(&variables(MAX_COMMAND_ENV)).unwrap();
+    assert_eq!(m.commands[0].env.len(), 16);
+
+    // A secret printed by a command that needs secrets itself; a command
+    // whose `env` is empty needs none.
+    let printed = VAULT.replace(
+        "help = \"Set FAKE_VAULT_CONFIG where the daemon starts.\"",
+        "from_command = { command = \"fake-vault\", args = [\"config\"] }",
+    );
+    assert_eq!(
+        err(&printed),
+        ManifestError::CommandWithEnvAsSource {
+            key: "config".into(),
+            command: "fake-vault".into()
+        }
+    );
+    let second = "[[commands]]\nname = \"acme-cli\"\nlabel = \"Acme CLI\"\nenv = {}\n\n\
+                  [[secrets]]\nkey = \"token\"\nlabel = \"Token\"\n\
+                  from_command = { command = \"acme-cli\", args = [\"token\"] }\n";
+    let m = Manifest::parse(&before_role(&with_hosts(VAULT, r#"["a.example"]"#), second)).unwrap();
+    assert_eq!(
+        m.secrets[1].from_command.as_ref().unwrap().command,
+        "acme-cli"
+    );
+
+    // A role this build does not know, and a key no new table has.
+    let unknown_role = format!("{VAULT}\n[provides.hosts]\nlabel = \"Hosts\"\n");
+    assert!(matches!(err(&unknown_role), ManifestError::Toml { .. }));
+    for (from, to) in [
+        ("[provides.secrets]\n", "[provides.secrets]\nstore = true\n"),
+        ("timeout_secs = 10", "timeout_secs = 10\nshell = true"),
+    ] {
+        let text = VAULT.replace(from, to);
+        assert!(matches!(err(&text), ManifestError::Toml { .. }), "{to}");
+    }
+    let provides = VAULT.replace(
+        "[provides.secrets]\n",
+        "[provides]\nagent_env = true\n\n[provides.secrets]\n",
+    );
+    assert!(matches!(err(&provides), ManifestError::Toml { .. }));
+
+    // The two texts.
+    for (from, field, max) in [
+        (
+            "reference_label = \"Path\"",
+            "provides.secrets reference_label",
+            64,
+        ),
+        (
+            "reference_example = \"team/github-token\"",
+            "provides.secrets reference_example",
+            128,
+        ),
+    ] {
+        let name = from.split(" = ").next().unwrap();
+        let too_long = "x".repeat(max + 1);
+        for bad in ["", "   ", too_long.as_str(), "two\\nlines", "bidi \\u202e"] {
+            let text = VAULT.replace(from, &format!("{name} = \"{bad}\""));
+            assert_eq!(err(&text), bad_text(field, max), "{field}: {bad:?}");
+        }
+        let at_cap = VAULT.replace(from, &format!("{name} = \"{}\"", "é".repeat(max)));
+        Manifest::parse(&at_cap).unwrap();
+    }
+
+    assert_eq!(
+        err(&no_binding(VAULT)).rule(),
+        "a secrets provider fulfilled by code needs a newer contract"
+    );
+}
+
+#[test]
+fn a_provider_binding_is_bounded() {
+    // The timeout: 1 to 60, and a number that does not fit is not a manifest.
+    for secs in [1, 60] {
+        let text = VAULT.replace("timeout_secs = 10", &format!("timeout_secs = {secs}"));
+        assert_eq!(binding(&Manifest::parse(&text).unwrap()).timeout_secs, secs);
+    }
+    for secs in [0, 61, u32::MAX] {
+        let text = VAULT.replace("timeout_secs = 10", &format!("timeout_secs = {secs}"));
+        assert_eq!(err(&text), ManifestError::ProviderTimeout(secs), "{secs}");
+    }
+    for secs in ["4294967296", "-1", "1.5", "\"10\""] {
+        let text = VAULT.replace("timeout_secs = 10", &format!("timeout_secs = {secs}"));
+        assert!(matches!(err(&text), ManifestError::Toml { .. }), "{secs}");
+    }
+
+    // Exit codes: 1 to 255, each listed once, so 255 at most.
+    let codes = |not_found: &str, signed_out: &str| {
+        VAULT
+            .replace(
+                "not_found_exit = [3]",
+                &format!("not_found_exit = {not_found}"),
+            )
+            .replace(
+                "signed_out_exit = [4]",
+                &format!("signed_out_exit = {signed_out}"),
+            )
+    };
+    let list = |r: std::ops::RangeInclusive<i32>| {
+        let codes: Vec<String> = r.map(|c| c.to_string()).collect();
+        format!("[{}]", codes.join(", "))
+    };
+    let m = Manifest::parse(&codes(&list(1..=200), &list(201..=255))).unwrap();
+    assert_eq!(
+        binding(&m).not_found_exit.len() + binding(&m).signed_out_exit.len(),
+        255
+    );
+    Manifest::parse(&codes("[]", "[1, 255]")).unwrap();
+    for (not_found, signed_out) in [
+        ("[0]", "[]"),
+        ("[]", "[256]"),
+        ("[-1]", "[4]"),
+        ("[3, 3]", "[4]"),
+        ("[3]", "[4, 4]"),
+        ("[3, 4]", "[4]"),
+        ("[1]", "[255, 1]"),
+    ] {
+        assert_eq!(
+            err(&codes(not_found, signed_out)),
+            ManifestError::ProviderExitCodes,
+            "{not_found} {signed_out}"
+        );
+    }
+    for too_big in ["[2147483648]", "[\"3\"]"] {
+        assert!(matches!(
+            err(&codes(too_big, "[]")),
+            ManifestError::Toml { .. }
+        ));
+    }
+
+    // Arguments: at most 16, each 1 to 128 characters with no control
+    // character.
+    let args = |args: &[&str]| {
+        let quoted: Vec<String> = args.iter().map(|a| format!("\"{a}\"")).collect();
+        VAULT.replace(
+            "args = [\"get\", \"{reference}\"]",
+            &format!("args = [{}]", quoted.join(", ")),
+        )
+    };
+    let mut sixteen = vec!["x"; 15];
+    sixteen.push(REFERENCE_PLACEHOLDER);
+    assert_eq!(
+        binding(&Manifest::parse(&args(&sixteen)).unwrap())
+            .args
+            .len(),
+        16
+    );
+    let mut seventeen = sixteen.clone();
+    seventeen.insert(0, "x");
+    assert_eq!(err(&args(&seventeen)), ManifestError::ProviderTooManyArgs);
+    let longest = "é".repeat(128);
+    Manifest::parse(&args(&["get", &longest, REFERENCE_PLACEHOLDER])).unwrap();
+    let too_long = "x".repeat(129);
+    for bad in [
+        "",
+        " ",
+        too_long.as_str(),
+        "a\\u0000b",
+        "a\\nb",
+        "\\u001b[31m",
+    ] {
+        assert_eq!(
+            err(&args(&["get", bad, REFERENCE_PLACEHOLDER])),
+            bad_text("provides.secrets.command arg 2", 128),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn a_reference_is_one_whole_argument_whatever_it_holds() {
+    let plain = Manifest::parse(VAULT).unwrap();
+    let ended = Manifest::parse(&VAULT.replace(
+        "args = [\"get\", \"{reference}\"]",
+        "args = [\"get\", \"--\", \"{reference}\"]",
+    ))
+    .unwrap();
+    for reference in [
+        "{reference}",
+        "-x",
+        "--help",
+        "a b  c",
+        "\"double\" and 'single'",
+        "$(touch pwned)",
+        "`id`; rm -rf x",
+        "line\nbreak",
+        "",
+    ] {
+        // Never split, joined or read again: the very text, as one argument.
+        assert_eq!(binding(&plain).args_for(reference), ["get", reference]);
+        assert_eq!(
+            binding(&ended).args_for(reference),
+            ["get", "--", reference]
+        );
+    }
+
+    // Only an argument that IS the placeholder is replaced. `parse` refuses
+    // the others; a binding made without it keeps them as they are.
+    let unchecked: SecretsCommand = decl(json!({
+        "name": "fake-vault",
+        "args": ["--ref={reference}", "{reference}{reference}", "{reference}", "{REFERENCE}", "{reference} "],
+    }));
+    assert_eq!(unchecked.timeout_secs, 10);
+    assert_eq!(
+        unchecked.args_for("team/x"),
+        [
+            "--ref={reference}",
+            "{reference}{reference}",
+            "team/x",
+            "{REFERENCE}",
+            "{reference} "
+        ]
+    );
+    // An argument that merely looks like the placeholder is an argument.
+    let lookalike = VAULT.replace("\"{reference}\"]", "\"{REFERENCE}\", \"{reference}\"]");
+    let m = Manifest::parse(&lookalike).unwrap();
+    assert_eq!(binding(&m).args_for("r"), ["get", "{REFERENCE}", "r"]);
+}
+
+#[test]
+fn a_variable_name_is_a_letter_or_underscore_then_letters_digits_or_underscores() {
+    let long = "A".repeat(129);
+    for bad in [
+        "",
+        "1BAD",
+        "A-B",
+        "A B",
+        "A=B",
+        "A.B",
+        "É",
+        "A\u{0}",
+        long.as_str(),
+    ] {
+        assert!(!CommandDecl::is_valid_env_name(bad), "{bad:?}");
+    }
+    for bad in ["", "1BAD", "A-B", "A B", "A=B", "A.B", "É", long.as_str()] {
+        let text = VAULT.replace("FAKE_VAULT_CONFIG = ", &format!("{bad:?} = "));
+        assert_eq!(
+            err(&text),
+            ManifestError::BadCommandEnvName {
+                command: "fake-vault".into(),
+                name: bad.into()
+            },
+            "{bad:?}"
+        );
+    }
+    let longest = "A".repeat(128);
+    for good in [
+        "A",
+        "_",
+        "_a1",
+        "fake_vault_config",
+        "Ab9_",
+        longest.as_str(),
+    ] {
+        assert!(CommandDecl::is_valid_env_name(good), "{good:?}");
+        let text = VAULT.replace("FAKE_VAULT_CONFIG = ", &format!("{good} = "));
+        assert!(Manifest::parse(&text).unwrap().commands[0]
+            .env
+            .contains_key(good));
+    }
+}
+
+#[test]
+fn a_reserved_name_is_matched_on_its_exact_bytes() {
+    for name in [
+        "PATH",
+        "HOME",
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "LD_",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_",
+        "SMITHAGENTS_TOKEN",
+        "SMITHAGENTS_",
+    ] {
+        assert!(CommandDecl::is_reserved_env_name(name), "{name}");
+        let text = VAULT.replace("FAKE_VAULT_CONFIG = ", &format!("{name} = "));
+        assert_eq!(
+            err(&text),
+            ManifestError::ReservedCommandEnvName {
+                command: "fake-vault".into(),
+                name: name.into()
+            }
+        );
+    }
+    // Names are case-sensitive on macOS and Linux: `Path` is not the `PATH`
+    // a program is looked up in, and the loaders read only `LD_*` and
+    // `DYLD_*` as written.
+    for name in [
+        "Path",
+        "path",
+        "Home",
+        "ld_preload",
+        "Ld_PRELOAD",
+        "dyld_insert_libraries",
+        "smithagents_token",
+        "SMITHAGENTS",
+        "LD",
+        "PATHS",
+        "MY_PATH",
+        "HOMEBREW_PREFIX",
+        "XLD_PRELOAD",
+    ] {
+        assert!(!CommandDecl::is_reserved_env_name(name), "{name}");
+        let text = VAULT.replace("FAKE_VAULT_CONFIG = ", &format!("{name} = "));
+        assert_eq!(
+            Manifest::parse(&text).unwrap().commands[0].env[name],
+            "config"
+        );
     }
 }

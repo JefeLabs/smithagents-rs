@@ -3342,6 +3342,51 @@ async fn an_installed_plugin_declaring_a_command_is_never_run() {
     assert_eq!(gh_runs(dir.path()), Vec::<String>::new());
 }
 
+// Only a built-in plugin's commands run, so only a built-in plugin can be a
+// provider: a third party's plugin that declares the role (which needs one
+// of its commands) is held as any installed plugin with commands is.
+#[tokio::test]
+async fn an_installed_plugin_declaring_the_secrets_role_is_held_and_runs_nothing() {
+    let env = env().await;
+    let dir = tempfile::tempdir().unwrap();
+    // A command of that name is there: only the approval keeps it from running.
+    fake_gh(dir.path(), "gh version 2.41.0", SIGNED_IN);
+    let rt = Scripted::new(|req| ok(three_pages(req.cursor.as_deref())));
+    let role = "[provides.secrets]\nreference_label = \"Path\"\n\n\
+                [provides.secrets.command]\nname = \"gh\"\nargs = [\"get\", \"{reference}\"]\n";
+    let manifest = manifest(
+        "third-vault",
+        &[("items", 60)],
+        &format!("{GH_COMMAND}{role}"),
+    );
+    assert!(manifest.provides.secrets.is_some());
+    let m = env
+        .start_cfg(
+            vec![installed(manifest, rt.runtime())],
+            no_secrets(),
+            commands_cfg(dir.path()),
+        )
+        .await;
+
+    let s = m.set_enabled("third-vault", true).await.unwrap();
+    assert!(
+        matches!(
+            &s.state,
+            PluginState::NeedsSetup { message, .. }
+                if message == "command-line programs need approval, which is not built yet"
+        ),
+        "{:?}",
+        s.state
+    );
+    m.run_due().await;
+    env.advance(secs(3600)).await;
+    m.run_due().await;
+
+    assert_eq!(rt.calls(), 0);
+    // Its command was never run, not even to read its version.
+    assert_eq!(gh_runs(dir.path()), Vec::<String>::new());
+}
+
 #[tokio::test]
 async fn a_command_backed_secret_signs_a_builtin_plugin_in_after_the_configured_sources() {
     let mut env = env().await;
