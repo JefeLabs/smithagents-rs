@@ -56,6 +56,10 @@ pub const MAX_TLS_CONNECTIONS: usize = 128;
 /// address or its IPv6 /64: a quarter of [`MAX_TLS_CONNECTIONS`], so it
 /// takes four of them to fill the listener.
 pub const MAX_PER_ADDRESS: usize = MAX_TLS_CONNECTIONS / 4;
+/// The most a connection's read buffer holds (hyper's default is about
+/// 400 KB): a request head longer than this is refused with hyper's 431.
+/// A body streams through it.
+const READ_BUFFER: usize = 64 * 1024;
 /// The warning that the listener is full comes at most this often.
 const FULL_WARNING_EVERY: Duration = Duration::from_secs(60);
 
@@ -134,7 +138,8 @@ pub async fn serve(
     ));
     let mut http = http1::Builder::new();
     http.timer(TokioTimer::new())
-        .header_read_timeout(listener.head_limit);
+        .header_read_timeout(listener.head_limit)
+        .max_buf_size(READ_BUFFER);
     // Closed at the stop: each connection then shuts down gracefully.
     let (stopping_tx, stopping_rx) = watch::channel(());
     // Each connection's task holds a receiver; the sender sees them all go.
@@ -446,7 +451,7 @@ mod tests {
 
     use axum::extract::ws::{WebSocket, WebSocketUpgrade};
     use axum::http::StatusCode;
-    use axum::routing::get;
+    use axum::routing::{get, post};
     use futures::{SinkExt as _, StreamExt as _};
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
     use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider};
@@ -460,7 +465,14 @@ mod tests {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 
     use super::*;
+    use crate::api::{serve_socket, Liveness};
+    use crate::events::EventBus;
 
+    /// Pings every 50 ms; an events socket silent for 200 ms is closed.
+    const QUICK: Liveness = Liveness {
+        ping_every: Duration::from_millis(50),
+        silence_limit: Duration::from_millis(200),
+    };
     /// Far longer than anything here should take; only guards against a hang.
     const PATIENCE: Duration = Duration::from_secs(15);
     /// A head limit for the tests that wait it out.
@@ -613,8 +625,10 @@ mod tests {
         (port, fingerprint, slots, rx)
     }
 
-    /// `/ok` answers 200, `/refused` 401 as the token check does, and `/ws`
-    /// is a WebSocket that echoes text.
+    /// `/ok` answers 200, `/refused` 401 as the token check does, `/ws` is a
+    /// WebSocket that echoes text, `/upload` answers the length of the body
+    /// it read, and `/events` is the daemon's events socket over a bus of
+    /// its own, with [`QUICK`] liveness.
     fn test_app() -> Router {
         async fn echo(mut socket: WebSocket) {
             while let Some(Ok(message)) = socket.recv().await {
@@ -623,12 +637,28 @@ mod tests {
                 }
             }
         }
+        let bus = EventBus::new(16);
+        let clients = Arc::new(AtomicUsize::new(0));
         Router::new()
             .route("/ok", get(|| async { "ok" }))
             .route("/refused", get(|| async { StatusCode::UNAUTHORIZED }))
             .route(
                 "/ws",
                 get(|ws: WebSocketUpgrade| async { ws.on_upgrade(echo) }),
+            )
+            .route(
+                "/upload",
+                post(|body: axum::body::Bytes| async move { body.len().to_string() }),
+            )
+            .route(
+                "/events",
+                get(move |ws: WebSocketUpgrade| {
+                    let (bus, clients) = (bus.clone(), Arc::clone(&clients));
+                    async move {
+                        let sub = bus.subscribe(None).unwrap();
+                        ws.on_upgrade(move |socket| serve_socket(socket, sub, clients, QUICK))
+                    }
+                }),
             )
     }
 
@@ -1000,7 +1030,8 @@ mod tests {
         };
         let (port, _fingerprint, slots, _accepted) = listen(limits).await;
 
-        let silent = first_read(port, Duration::from_secs(2)).await;
+        // Room for a stall; it still ends as soon as the listener gives up.
+        let silent = first_read(port, Duration::from_secs(10)).await;
         assert!(matches!(silent, Ok(0)), "{silent:?}");
         all_free(&slots).await;
     }
@@ -1071,6 +1102,10 @@ mod tests {
         };
         let (port, fingerprint, slots) = serve_test_app(limits).await;
         let mut client = connect_13(port, &fingerprint).await;
+        // Taken before the request: the server arms the next head's deadline
+        // only after its answer, so the close cannot come sooner than this
+        // plus the limit.
+        let asked = Instant::now();
         send_get(&mut client, "/ok", Some(TOKEN)).await;
         let (status, headers, body) = read_response(&mut client).await;
         assert_eq!((status, body.as_str()), (200, "ok"));
@@ -1080,11 +1115,10 @@ mod tests {
         );
 
         // The next request's head never comes.
-        let answered = Instant::now();
         let rest = until_closed(&mut client, PATIENCE).await;
         assert!(rest.is_empty(), "{rest:?}");
         assert!(
-            answered.elapsed() >= SHORT_HEAD,
+            asked.elapsed() >= SHORT_HEAD,
             "closed before the head limit"
         );
         all_free(&slots).await;
@@ -1188,56 +1222,8 @@ mod tests {
         );
     }
 
-    /// A log writer that keeps everything written to it.
-    #[derive(Clone, Default)]
-    struct Captured(Arc<Mutex<Vec<u8>>>);
-
-    impl io::Write for Captured {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    #[tokio::test]
-    async fn a_full_listener_says_so_once_and_names_no_peer() {
-        let captured = Captured::default();
-        let writer = captured.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_writer(move || writer.clone())
-            .finish();
-        let _logging = tracing::subscriber::set_default(subscriber);
-
-        // Full for every address, then full for one address.
-        for limits in [
-            limits(1),
-            TlsLimits {
-                max_per_address: 1,
-                ..limits(3)
-            },
-        ] {
-            let (port, fingerprint, _slots, mut accepted) = listen(limits).await;
-            let _held = connect_13(port, &fingerprint).await;
-            let _held_server = next(&mut accepted).await;
-            for _ in 0..2 {
-                let refused = first_read(port, limits.handshake / 2).await;
-                assert!(matches!(refused, Ok(0)), "{refused:?}");
-            }
-        }
-
-        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
-        let warnings = log
-            .lines()
-            .filter(|line| line.contains("the HTTPS listener is full; closing new connections"))
-            .count();
-        assert_eq!(warnings, 2, "once per listener; log:\n{log}");
-        assert!(!log.contains("127.0.0.1"), "a peer is named; log:\n{log}");
-    }
+    // The warning itself, logged once and naming no peer, is tested in
+    // tests/tls_full_warning.rs, alone in its binary: see there why.
 
     #[test]
     fn the_full_warning_comes_at_most_once_a_minute() {
@@ -1252,5 +1238,65 @@ mod tests {
             Some(start),
             start + Duration::from_secs(60)
         ));
+    }
+
+    #[tokio::test]
+    async fn a_head_larger_than_the_read_buffer_is_refused_by_hyper() {
+        let (port, fingerprint, slots) = serve_test_app(limits(2)).await;
+        let mut client = connect_13(port, &fingerprint).await;
+        // Exactly the buffer's size and not yet ended, so the server has read
+        // every byte sent when it refuses.
+        let start = format!(
+            "GET /ok HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\nX-Pad: "
+        );
+        let mut head = start.into_bytes();
+        head.resize(READ_BUFFER, b'a');
+        client.write_all(&head).await.unwrap();
+        client.flush().await.unwrap();
+        let (status, _, _) = read_response(&mut client).await;
+        assert_eq!(status, 431);
+        let rest = until_closed(&mut client, PATIENCE).await;
+        assert!(rest.is_empty(), "{rest:?}");
+        all_free(&slots).await;
+    }
+
+    #[tokio::test]
+    async fn a_body_larger_than_the_read_buffer_streams_through() {
+        let (port, fingerprint, _slots) = serve_test_app(limits(2)).await;
+        let mut client = connect_13(port, &fingerprint).await;
+        let body = vec![b'b'; READ_BUFFER * 3];
+        let head = format!(
+            "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {TOKEN}\r\n\
+             Content-Length: {}\r\n\r\n",
+            body.len()
+        );
+        client.write_all(head.as_bytes()).await.unwrap();
+        client.write_all(&body).await.unwrap();
+        client.flush().await.unwrap();
+        let (status, _, answer) = read_response(&mut client).await;
+        assert_eq!((status, answer), (200, body.len().to_string()));
+    }
+
+    #[tokio::test]
+    async fn a_silent_events_socket_gives_back_its_slot() {
+        let (port, fingerprint, slots) = serve_test_app(limits(2)).await;
+        let started = Instant::now();
+        let client = connect_13(port, &fingerprint).await;
+        let mut request = "ws://127.0.0.1/events".into_client_request().unwrap();
+        request
+            .headers_mut()
+            .insert("authorization", format!("Bearer {TOKEN}").parse().unwrap());
+        // Opened, then never read: no pong ever comes back.
+        let _silent =
+            tokio::time::timeout(PATIENCE, tokio_tungstenite::client_async(request, client))
+                .await
+                .expect("the WebSocket did not open")
+                .unwrap();
+        assert_eq!(slots.open(), 1);
+        all_free(&slots).await;
+        assert!(
+            started.elapsed() >= QUICK.silence_limit,
+            "closed before the silence limit"
+        );
     }
 }

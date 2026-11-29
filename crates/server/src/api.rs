@@ -1570,7 +1570,29 @@ async fn events(
         ),
     })?;
     let clients = s.ws_clients;
-    Ok(ws.on_upgrade(move |socket| serve_socket(socket, sub, clients)))
+    Ok(ws.on_upgrade(move |socket| serve_socket(socket, sub, clients, Liveness::DAEMON)))
+}
+
+/// How often the daemon pings each events socket.
+pub const WS_PING_EVERY: Duration = Duration::from_secs(20);
+/// An events socket from which no frame of any kind (a pong, a ping, a
+/// message) has come for this long is closed: its peer is gone.
+pub const WS_SILENCE_LIMIT: Duration = Duration::from_secs(45);
+
+/// How an events socket finds out that its peer is gone: a ping every
+/// `ping_every`, and a close once nothing has come for `silence_limit`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Liveness {
+    pub(crate) ping_every: Duration,
+    pub(crate) silence_limit: Duration,
+}
+
+impl Liveness {
+    /// [`WS_PING_EVERY`] and [`WS_SILENCE_LIMIT`].
+    pub(crate) const DAEMON: Self = Self {
+        ping_every: WS_PING_EVERY,
+        silence_limit: WS_SILENCE_LIMIT,
+    };
 }
 
 /// Decrements the connected-client count on every exit path.
@@ -1589,41 +1611,73 @@ impl Drop for ClientGuard {
     }
 }
 
-async fn serve_socket(mut socket: WebSocket, sub: Subscription, clients: Arc<AtomicUsize>) {
+/// Serves one events socket: the backlog, then live events, until the
+/// client leaves, lags or is gone.
+///
+/// The client is pinged every `liveness.ping_every`, and the socket is
+/// closed once no frame of any kind (a pong, a ping, a message) has come from
+/// it for `liveness.silence_limit`: a client that vanished without closing
+/// (a laptop asleep, a changed network) no longer counts as connected, so it
+/// holds neither the idle exit nor, on the HTTPS listener, a slot. Only what
+/// comes from the client moves that deadline, and every write is given up
+/// at it, so events written to a peer that is gone do not keep the socket.
+pub(crate) async fn serve_socket(
+    mut socket: WebSocket,
+    sub: Subscription,
+    clients: Arc<AtomicUsize>,
+    liveness: Liveness,
+) {
     let _guard = ClientGuard::new(clients);
     let Subscription { backlog, mut live } = sub;
+    let opened = tokio::time::Instant::now();
+    let mut heard_by = opened + liveness.silence_limit;
     for event in backlog {
-        if send_event(&mut socket, &event).await.is_err() {
+        if !written(tokio::time::timeout_at(heard_by, send_event(&mut socket, &event)).await) {
             return;
         }
     }
+    let mut pings = tokio::time::interval_at(opened + liveness.ping_every, liveness.ping_every);
+    pings.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
+            () = tokio::time::sleep_until(heard_by) => return,
+            _ = pings.tick() => {
+                let ping = socket.send(Message::Ping(Bytes::new()));
+                if !written(tokio::time::timeout_at(heard_by, ping).await) {
+                    return;
+                }
+            }
             received = live.recv() => match received {
                 Ok(event) => {
-                    if send_event(&mut socket, &event).await.is_err() {
+                    let sent = send_event(&mut socket, &event);
+                    if !written(tokio::time::timeout_at(heard_by, sent).await) {
                         return;
                     }
                 }
                 Err(RecvError::Lagged(_)) => {
                     // The client resubscribes with its last seen seq.
-                    let _ = socket
-                        .send(Message::Close(Some(CloseFrame {
-                            code: close_code::AGAIN,
-                            reason: "lagged".into(),
-                        })))
-                        .await;
+                    let close = socket.send(Message::Close(Some(CloseFrame {
+                        code: close_code::AGAIN,
+                        reason: "lagged".into(),
+                    })));
+                    let _ = tokio::time::timeout_at(heard_by, close).await;
                     return;
                 }
                 Err(RecvError::Closed) => return,
             },
             incoming = socket.recv() => match incoming {
-                // Pings are answered with pongs by the protocol layer.
                 Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
-                Some(Ok(_)) => {}
+                // Any frame says the client is there. Its pings are answered
+                // with pongs by the protocol layer.
+                Some(Ok(_)) => heard_by = tokio::time::Instant::now() + liveness.silence_limit,
             },
         }
     }
+}
+
+/// Whether a write to an events socket went through before its deadline.
+fn written(write: Result<Result<(), axum::Error>, tokio::time::error::Elapsed>) -> bool {
+    matches!(write, Ok(Ok(())))
 }
 
 /// Sends `event` as a text frame.
@@ -2221,5 +2275,158 @@ mod tests {
         let out = collect(chat_stream(st)).await;
         assert!(out.contains(r#""delta":"ok""#), "{out}");
         assert!(!out.contains("stopped unexpectedly"), "{out}");
+    }
+
+    // ------------------------------------------- events sockets and their peers
+
+    mod liveness {
+        use std::time::Duration;
+
+        use futures::StreamExt as _;
+        use tokio::net::{TcpSocket, TcpStream};
+        use tokio::time::Instant;
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+        use tokio_tungstenite::WebSocketStream;
+
+        use super::super::*;
+
+        /// Pings every 50 ms; a socket silent for 200 ms is closed.
+        const QUICK: Liveness = Liveness {
+            ping_every: Duration::from_millis(50),
+            silence_limit: Duration::from_millis(200),
+        };
+        /// Far longer than anything here should take; only guards against a hang.
+        const PATIENCE: Duration = Duration::from_secs(15);
+
+        /// `/events` on 127.0.0.1, served by [`serve_socket`] over `bus` with
+        /// `liveness`, and its count of connected clients.
+        async fn events_server(bus: EventBus, liveness: Liveness) -> (u16, Arc<AtomicUsize>) {
+            let clients = Arc::new(AtomicUsize::new(0));
+            let counted = Arc::clone(&clients);
+            let app = Router::new().route(
+                "/events",
+                get(move |ws: WebSocketUpgrade| {
+                    let (bus, clients) = (bus.clone(), Arc::clone(&counted));
+                    async move {
+                        let sub = bus.subscribe(None).unwrap();
+                        ws.on_upgrade(move |socket| serve_socket(socket, sub, clients, liveness))
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            (port, clients)
+        }
+
+        /// A client of `/events` at `port` with a small receive window, which
+        /// it never reads, so the daemon's writes soon wait.
+        async fn silent_client(port: u16) -> WebSocketStream<TcpStream> {
+            let socket = TcpSocket::new_v4().unwrap();
+            socket.set_recv_buffer_size(4096).unwrap();
+            let tcp = socket.connect(([127, 0, 0, 1], port).into()).await.unwrap();
+            let url = format!("ws://127.0.0.1:{port}/events");
+            tokio::time::timeout(PATIENCE, tokio_tungstenite::client_async(url, tcp))
+                .await
+                .expect("the WebSocket did not open")
+                .unwrap()
+                .0
+        }
+
+        /// Waits until `clients` counts `n`.
+        async fn counted(clients: &AtomicUsize, n: usize, what: &str) {
+            let deadline = Instant::now() + PATIENCE;
+            while clients.load(Ordering::SeqCst) != n {
+                assert!(Instant::now() < deadline, "{what}: never {n} clients");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        fn delta(size: usize) -> EventKind {
+            EventKind::TurnDelta {
+                agent_id: AgentId::new(),
+                text: "x".repeat(size),
+            }
+        }
+
+        #[tokio::test]
+        async fn a_socket_whose_client_answers_pings_stays_open() {
+            let bus = EventBus::new(16);
+            let (port, clients) = events_server(bus.clone(), QUICK).await;
+            let url = format!("ws://127.0.0.1:{port}/events");
+            let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+            // Reading is what answers a ping, as any client of the library does.
+            let (texts_tx, mut texts) = tokio::sync::mpsc::unbounded_channel();
+            let pings = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&pings);
+            tokio::spawn(async move {
+                while let Some(Ok(message)) = ws.next().await {
+                    match message {
+                        WsMessage::Ping(_) => {
+                            seen.fetch_add(1, Ordering::SeqCst);
+                        }
+                        WsMessage::Text(text) => {
+                            let _ = texts_tx.send(text.to_string());
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            tokio::time::sleep(QUICK.silence_limit * 4).await;
+            assert!(pings.load(Ordering::SeqCst) >= 3, "pinged {:?}", pings);
+            assert_eq!(clients.load(Ordering::SeqCst), 1, "closed");
+            bus.publish(EventKind::AgentClosed {
+                agent_id: AgentId::new(),
+            });
+            let text = tokio::time::timeout(PATIENCE, texts.recv())
+                .await
+                .expect("no event")
+                .expect("the socket ended");
+            assert!(text.contains("agent_closed"), "{text}");
+        }
+
+        #[tokio::test]
+        async fn a_silent_socket_is_closed_and_no_longer_counted() {
+            let bus = EventBus::new(16);
+            let (port, clients) = events_server(bus, QUICK).await;
+            let started = Instant::now();
+            let _silent = silent_client(port).await;
+            counted(&clients, 1, "connected").await;
+            counted(&clients, 0, "the silent socket").await;
+            assert!(
+                started.elapsed() >= QUICK.silence_limit,
+                "closed before the silence limit"
+            );
+        }
+
+        #[tokio::test]
+        async fn events_sent_to_a_silent_peer_do_not_postpone_its_close() {
+            // A trickle, every write of which goes through; and a flood, which
+            // fills the peer's window so that a write waits.
+            for (what, size, pause, count) in [
+                ("a trickle", 100, Duration::from_millis(20), 1000),
+                ("a flood", 16 * 1024, Duration::ZERO, 400),
+            ] {
+                let bus = EventBus::new(512);
+                let (port, clients) = events_server(bus.clone(), QUICK).await;
+                let _silent = silent_client(port).await;
+                counted(&clients, 1, what).await;
+                let publisher = tokio::spawn(async move {
+                    for _ in 0..count {
+                        bus.publish(delta(size));
+                        if pause.is_zero() {
+                            tokio::task::yield_now().await;
+                        } else {
+                            tokio::time::sleep(pause).await;
+                        }
+                    }
+                });
+                counted(&clients, 0, what).await;
+                publisher.abort();
+            }
+        }
     }
 }

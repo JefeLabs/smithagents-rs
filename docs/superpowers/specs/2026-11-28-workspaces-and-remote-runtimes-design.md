@@ -351,17 +351,33 @@ and "Cancel"; Cancel is the default.
     either limit refuses a connection the daemon logs one warning, naming
     no peer, at most once a minute;
   - HTTP/1.1 only: no HTTP/2 is spoken on that port;
+  - a connection's read buffer holds at most 64 KiB (hyper's default is
+    about 400 KB): a request head longer than that is refused with 431 and
+    its connection closed; a body streams through it;
   - no session tickets and no resumption: every connection is a full
     handshake, so a client checks the certificate's fingerprint each time,
     and no stranger's session is kept.
   Without these a peer without the token could finish 128 handshakes and
   then hold every connection for as long as it liked. With them a
   connection without the token lives at most its handshake and one request
-  head, 20 seconds. A peer spread over many networks can still fill the
-  128 connections by reconnecting all the time; connections already open
-  survive that, and a link that cannot open a new one uses the SSH
-  port-forward. The cost: an honest but very slow client is cut when a
+  head, 20 seconds. Four IPv4 addresses, or four IPv6 /64 networks, can
+  still fill the 128 connections by reconnecting all the time, and one
+  IPv6 customer's /56 holds 256 /64s. What survives that is what is
+  already open: requests in flight and the events socket (a pooled
+  connection left idle is closed at 10 seconds anyway). The later tasks
+  must make two things true: a TLS connection closed at accept counts as
+  "HTTPS cannot be reached" when the path is chosen at connect, so the
+  link takes the SSH port-forward; and a link already on HTTPS whose new
+  connections are refused falls back to the SSH port-forward at its next
+  reconnect. The cost: an honest but very slow client is cut when a
   request head takes more than 10 seconds.
+- On both listeners, the daemon pings each events socket every 20 seconds
+  and closes one from which no frame of any kind (a pong, a ping, a
+  message) has come for 45 seconds [ruled at Task 2's review]: a client
+  that vanished without closing (a laptop asleep, a changed network) then
+  stops holding the idle exit, its address's share and, on the HTTPS
+  port, a slot. The app's client reads its events stream all the time, and
+  so answers the pings.
 - **The certificate** is made at every start and kept in memory only: an
   ECDSA P-256 key and a self-signed certificate. Nothing is written to disk,
   so "the daemon persists no credential" holds without an exception. Its

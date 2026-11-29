@@ -356,8 +356,8 @@ async fn read_response(stream: &mut (impl AsyncRead + Unpin)) -> (u16, Vec<Strin
 }
 
 /// Everything `stream` reads until it is closed, which must happen within
-/// [`PATIENCE`]. A close without TLS's close_notify counts.
-async fn until_closed(stream: &mut (impl AsyncRead + Unpin)) -> Vec<u8> {
+/// `within`. A close without TLS's close_notify counts.
+async fn until_closed(stream: &mut (impl AsyncRead + Unpin), within: Duration) -> Vec<u8> {
     let read_all = async {
         let mut got = Vec::new();
         let mut buf = [0u8; 256];
@@ -368,7 +368,7 @@ async fn until_closed(stream: &mut (impl AsyncRead + Unpin)) -> Vec<u8> {
             }
         }
     };
-    tokio::time::timeout(PATIENCE, read_all)
+    tokio::time::timeout(within, read_all)
         .await
         .expect("the connection stayed open")
 }
@@ -579,11 +579,13 @@ async fn daemon_exits_and_removes_lockfile_when_idle() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     let started = Instant::now();
+    // The test must see the lockfile before the idle exit removes it: 3 s
+    // leave room for a stall.
     let mut daemon = Daemon::spawn(
         tmp.path(),
         "daemon",
         &home,
-        &["--idle-timeout-secs", "1"],
+        &["--idle-timeout-secs", "3"],
         None,
     );
     daemon.wait_for_lockfile(&home).await;
@@ -593,7 +595,7 @@ async fn daemon_exits_and_removes_lockfile_when_idle() {
         .await
         .unwrap_or_else(|| panic!("idle daemon kept running; log:\n{}", daemon.log_text()));
     assert_eq!(status.code(), Some(0), "log:\n{}", daemon.log_text());
-    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert!(started.elapsed() >= Duration::from_secs(3));
     assert_eq!(read_lockfile(&home).unwrap(), None);
 }
 
@@ -605,7 +607,8 @@ async fn connected_websocket_client_keeps_idle_daemon_alive() {
         tmp.path(),
         "daemon",
         &home,
-        &["--idle-timeout-secs", "2"],
+        // The WebSocket must open before the idle exit: room for a stall.
+        &["--idle-timeout-secs", "3"],
         None,
     );
     let info = daemon.wait_for_lockfile(&home).await;
@@ -620,7 +623,7 @@ async fn connected_websocket_client_keeps_idle_daemon_alive() {
         .unwrap();
 
     // Well past the idle timeout.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
     assert!(
         daemon.exited().is_none(),
         "daemon exited with a client connected; log:\n{}",
@@ -839,6 +842,17 @@ async fn over_https_a_request_without_the_token_ends_its_connection() {
             "DELETE /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".to_owned()
         }),
         ("a wrong token", get_head("/v1/health", Some(&wrong))),
+        ("a WebSocket upgrade", {
+            "GET /v1/events HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\n\
+             Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+                .to_owned()
+        }),
+        ("a body that never comes", {
+            "POST /v1/repos HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+             Content-Type: application/json\r\nContent-Length: 100000\r\n\r\n"
+                .to_owned()
+        }),
     ] {
         let (mut stream, _) = connect_pinned(tls.port, &tls.fingerprint).await;
         send_head(&mut stream, &head).await;
@@ -852,7 +866,8 @@ async fn over_https_a_request_without_the_token_ends_its_connection() {
             !headers.iter().any(|h| h.starts_with("access-control-")),
             "{what}: CORS on the HTTPS port: {headers:?}"
         );
-        let rest = until_closed(&mut stream).await;
+        // Well before the daemon's 10 s head limit could close it.
+        let rest = until_closed(&mut stream, Duration::from_secs(5)).await;
         assert!(rest.is_empty(), "{what}: more after the answer");
     }
 
@@ -1032,7 +1047,9 @@ async fn the_token_and_the_fingerprint_are_not_in_the_daemons_log() {
 /// one: connections open on it, handshaken or not, do not hold the daemon.
 ///
 /// The events WebSocket, opened first, keeps the daemon up while the test
-/// opens the other connections; the idle clock starts when it closes.
+/// opens the other connections; the idle clock starts again when it closes.
+/// The idle clock also runs from the start, so the WebSocket must open
+/// within the idle timeout: 3 s leave room for a stall.
 #[tokio::test]
 async fn sigterm_and_the_idle_exit_stop_both_listeners() {
     for (name, extra) in [
@@ -1042,7 +1059,7 @@ async fn sigterm_and_the_idle_exit_stop_both_listeners() {
         ),
         (
             "idle",
-            &["--listen", "127.0.0.1:0", "--idle-timeout-secs", "1"],
+            &["--listen", "127.0.0.1:0", "--idle-timeout-secs", "3"],
         ),
     ] {
         let tmp = tempfile::tempdir().unwrap();
@@ -1158,7 +1175,9 @@ async fn a_running_submission_keeps_an_idle_daemon_up() {
         child: Command::new(DAEMON)
             .arg("--home")
             .arg(&home)
-            .args(["--claude-bin", FAKE_CLAUDE, "--idle-timeout-secs", "1"])
+            // The events stream below must open before the idle exit: 3 s
+            // leave room for a stall.
+            .args(["--claude-bin", FAKE_CLAUDE, "--idle-timeout-secs", "3"])
             .env("PATH", path)
             .env_remove("SMITHAGENTS_HOME")
             .stdin(Stdio::null())
@@ -1824,8 +1843,10 @@ async fn an_intent_held_until_the_plans_reset_starts_by_itself() {
         Some(refused),
     )
     .await;
+    // Only the exit is waited for: once the hold ends, a test that also
+    // waited for the lockfile would have to see it within the turn and the
+    // idle second.
     let mut daemon = spawn_idle_after_a_second(tmp.path(), &home);
-    daemon.wait_for_lockfile(&home).await;
     let status = daemon.wait_exit(PATIENCE).await.unwrap_or_else(|| {
         panic!(
             "no exit once the plan's hold ended; log:\n{}",
