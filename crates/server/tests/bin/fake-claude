@@ -9,6 +9,8 @@
 #   FAKE_CLAUDE_PID_FILE     receives this process's pid
 #   FAKE_CLAUDE_TERM_FILE    written when this process is asked to stop (SIGTERM),
 #                            after which it exits on its own
+#   FAKE_CLAUDE_IGNORE_TERM  with FAKE_CLAUDE_TERM_FILE: having written that file, it
+#                            runs on instead, so only a kill ends it before its sleep has
 #   FAKE_CLAUDE_GRANDCHILD_SECS  background grandchild holding stderr open this long
 #   FAKE_CLAUDE_GRANDCHILD_PID_FILE  receives that grandchild's pid
 #   FAKE_CLAUDE_GRANDCHILD_DONE_FILE  written by that grandchild just before it lets go
@@ -25,7 +27,11 @@
 #                            replaces FAKE_CLAUDE_STRUCTURED_FILE
 # Before the pid file says this process runs: a test may ask it to stop at once.
 if [ -n "$FAKE_CLAUDE_TERM_FILE" ]; then
-  trap 'echo stopped > "$FAKE_CLAUDE_TERM_FILE"; exit 0' TERM
+  if [ -n "$FAKE_CLAUDE_IGNORE_TERM" ]; then
+    trap 'echo stopped > "$FAKE_CLAUDE_TERM_FILE"' TERM
+  else
+    trap 'echo stopped > "$FAKE_CLAUDE_TERM_FILE"; exit 0' TERM
+  fi
 fi
 if [ -n "$FAKE_CLAUDE_PID_FILE" ]; then
   echo "$$" > "$FAKE_CLAUDE_PID_FILE"
@@ -88,7 +94,14 @@ if [ -n "$FAKE_CLAUDE_STDERR" ]; then
 fi
 if [ -n "$sleep_secs" ]; then
   # detach fds so an orphaned sleep cannot hold the daemon's pipes open
-  if [ -n "$FAKE_CLAUDE_TERM_FILE" ]; then
+  if [ -n "$FAKE_CLAUDE_TERM_FILE" ] && [ -n "$FAKE_CLAUDE_IGNORE_TERM" ]; then
+    # The SIGTERM reaches the sleep too (it is in this process group) and may
+    # end it: a sleep that did not run its course is started again.
+    until
+      sleep "$sleep_secs" >/dev/null 2>&1 </dev/null &
+      wait $!
+    do :; done
+  elif [ -n "$FAKE_CLAUDE_TERM_FILE" ]; then
     # Waited for with `wait`, which a trapped SIGTERM ends at once. Behind a
     # foreground sleep the trap waits for the sleep to end, and a SIGTERM that
     # arrives while the sleep is being started can miss it.

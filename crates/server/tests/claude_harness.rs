@@ -320,6 +320,15 @@ async fn assert_dies(pid: &str, what: &str) {
 
 /// Gives the harness's tasks a turn and the processes real time, without
 /// moving tokio's clock when it is paused.
+///
+/// While the clock is paused, wait only with this. A paused clock does not
+/// stand still by itself: whenever every task is waiting, tokio moves it on
+/// to the next timer. The tests that pause it work only because their loops
+/// await nothing but this yield and block the thread instead of sleeping on
+/// tokio. A `tokio::time::sleep`, [`pid_from`], [`assert_dies`] or any other
+/// await that leaves the runtime idle, added to one of those loops, would let
+/// the clock run past the harness's grace or the run's timeout before the
+/// fake answers, and bring the flakes back.
 async fn let_others_run() {
     tokio::task::yield_now().await;
     std::thread::sleep(Duration::from_millis(20));
@@ -410,6 +419,56 @@ async fn a_turn_given_up_on_asks_claude_to_stop_before_it_is_killed() {
     }
     tokio::time::resume();
     assert_dies(&claude, "claude").await;
+}
+
+#[tokio::test]
+async fn a_turn_given_up_on_kills_claude_if_it_does_not_stop() {
+    // claude is asked to stop, says so, and runs on: once the harness's grace
+    // has passed, it is killed.
+    let dir = tempfile::tempdir().unwrap();
+    let (claude_pid, asked) = (dir.path().join("pid"), dir.path().join("asked"));
+    let env = setup(&[
+        ("FAKE_CLAUDE_SLEEP", OUTLASTS_PATIENCE),
+        ("FAKE_CLAUDE_PID_FILE", claude_pid.to_str().unwrap()),
+        ("FAKE_CLAUDE_TERM_FILE", asked.to_str().unwrap()),
+        ("FAKE_CLAUDE_IGNORE_TERM", "1"),
+    ]);
+    let stream = env
+        .harness
+        .run_turn(req(env.dir.path(), None))
+        .await
+        .unwrap();
+    let claude = pid_from(&claude_pid).await;
+
+    // tokio's clock stands still from here until the test moves it: the
+    // grace can only pass when the test says so.
+    tokio::time::pause();
+    drop(stream);
+
+    let start = Instant::now();
+    while !asked.exists() {
+        assert!(
+            pid_alive(&claude),
+            "claude ended before it was asked to stop"
+        );
+        assert!(start.elapsed() < PATIENCE, "claude was never asked to stop");
+        let_others_run().await;
+    }
+    // It ignores the request, and the grace has not passed: it still runs,
+    // so whatever ends it now is the harness's kill.
+    assert!(pid_alive(&claude), "claude stopped although it runs on");
+
+    // Past the grace: `STOP_GRACE` in src/child_env.rs, two seconds, which a
+    // test cannot name.
+    tokio::time::advance(Duration::from_secs(3)).await;
+    while pid_alive(&claude) {
+        assert!(
+            start.elapsed() < PATIENCE,
+            "claude was not killed once the grace had passed"
+        );
+        let_others_run().await;
+    }
+    tokio::time::resume();
 }
 
 #[tokio::test]
@@ -541,8 +600,8 @@ async fn stdout_read_error_kills_claude_and_fails() {
         }
         other => panic!("expected Failed, got {other:?}"),
     }
-    // claude would sleep on: the turn ended because claude was stopped, and
-    // the harness reaps it before it reports the failure.
+    // claude would sleep on: that it has ended (reaped or not, which is not
+    // looked at) shows the turn ended because the harness stopped it.
     let pid = std::fs::read_to_string(&pid_file).unwrap();
     assert!(!pid_alive(pid.trim()), "claude was left running");
 }

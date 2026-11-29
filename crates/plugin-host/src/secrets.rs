@@ -359,6 +359,11 @@ pub(crate) enum RunError {
 /// daemon's taken here. It runs in a process group of its own; when `timeout`
 /// passes on tokio's clock, or its output is too long, the whole group is
 /// killed, so nothing it started is left behind.
+///
+/// The command then holds the program's whole environment, values included,
+/// so a command built here must never be formatted (`{:?}`) or logged. A
+/// caller's own `env_clear()` on `cmd` is not honoured: the program still gets
+/// the snapshot, with the variables the caller set laid over it.
 pub(crate) async fn run_command(
     mut cmd: tokio::process::Command,
     timeout: Duration,
