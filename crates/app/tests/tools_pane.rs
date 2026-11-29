@@ -4,7 +4,9 @@
 //! opens in the right dock in place of the built-in pane; a tool's pane says
 //! its plugin's state and its last failed sync; the bottom pane's height,
 //! whether it is open and its tool are remembered; a tool that went away
-//! opens nothing. The table in a tool's pane has its own tests
+//! opens nothing, one the daemon places elsewhere while it is shown opens
+//! there on its next click, and one that leaves and comes back shows again.
+//! The table in a tool's pane has its own tests
 //! (`tool_table`).
 //!
 //! Kit names are imported one by one: with `test-support` on, a glob import
@@ -25,7 +27,7 @@ use gpui_kit::base::Root;
 use gpui_kit::component::dock::DockPlacement;
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    point, px, AppContext as _, ElementId, Entity, MouseButton, Pixels, Point, Role,
+    point, px, AppContext as _, ElementId, Entity, EntityId, MouseButton, Pixels, Point, Role,
     TestAppContext, WindowHandle,
 };
 use smithagents_app::app_state::AppStateStore;
@@ -44,7 +46,7 @@ use smithagents_app::views::tool_view::{
     TOOL_CLOSE_ID, TOOL_STATE_ID, TOOL_SYNC_ERROR_ID, TOOL_TITLE_ID, TOOL_VIEW_ID,
 };
 use smithagents_core::event::{Event, EventKind};
-use smithagents_core::plugin::PluginStatus;
+use smithagents_core::plugin::{PluginStatus, ToolInfo};
 
 fn frame(cx: &mut TestAppContext, window: WindowHandle<Root>) {
     cx.run_until_parked();
@@ -671,6 +673,107 @@ fn a_tool_that_went_away_opens_nothing(cx: &mut TestAppContext) {
     assert!(with_window(cx, window, |window, _| window
         .try_find(SETTINGS_TITLE_ID)
         .is_some()));
+}
+
+/// The daemon lists `tools` again (after a plugin event).
+fn relist(cx: &mut TestAppContext, opened: &Opened, tools: Vec<ToolInfo>) {
+    opened.state.update(cx, |state, cx| {
+        state.dispatch(Action::ToolsLoaded(tools), cx)
+    });
+    frame(cx, opened.window);
+}
+
+fn kept_view(cx: &mut TestAppContext, shell: &Entity<Shell>, id: &str) -> Option<EntityId> {
+    shell.read_with(cx, |shell, cx| {
+        shell.tool_view(id, cx).map(|view| view.entity_id())
+    })
+}
+
+#[gpui_kit::test]
+fn a_tool_whose_placement_changes_while_shown_moves_on_its_next_click(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let (window, shell) = (opened.window, opened.shell.clone());
+    load(cx, &opened, vec![github_status()]);
+    click(cx, window, tool_button_id("github:issues"));
+    assert_eq!(shown_tools(cx, &shell), ["github:issues"]);
+    let at_the_bottom = kept_view(cx, &shell, "github:issues").expect("its view");
+
+    // The daemon places it on the right now: the bottom pane is no longer
+    // drawn and drops its view, and nothing opens on the right by itself.
+    let mut tools = github_status().tools;
+    tools[1].placement = "right".into();
+    relist(cx, &opened, tools);
+    assert!(!bottom_shown(cx, &shell));
+    assert!(with_window(cx, window, |window, _| window.try_find(BOTTOM_PANE_ID)).is_none());
+    assert!(shown_tools(cx, &shell).is_empty());
+    assert_eq!(kept_view(cx, &shell, "github:issues"), None);
+    assert_eq!(rail_active(cx, &shell), Some(RailEntry::Settings));
+
+    // Its button opens it on the right, in a view of its own.
+    click(cx, window, tool_button_id("github:issues"));
+    assert!(right_dock_open(cx, &shell));
+    assert_eq!(shown_tools(cx, &shell), ["github:issues"]);
+    assert_eq!(tool_title(cx, window).as_deref(), Some("Issues"));
+    let on_the_right = kept_view(cx, &shell, "github:issues").expect("its view");
+    assert_ne!(on_the_right, at_the_bottom);
+
+    // Back at the bottom: the right dock shows its entry again, and the
+    // bottom pane, still open on the tool, shows it.
+    relist(cx, &opened, github_status().tools);
+    assert_eq!(rail_active(cx, &shell), Some(RailEntry::Settings));
+    assert!(bottom_shown(cx, &shell));
+    assert_eq!(shown_tools(cx, &shell), ["github:issues"]);
+    assert_eq!(tool_title(cx, window).as_deref(), Some("Issues"));
+}
+
+#[gpui_kit::test]
+fn a_shown_bottom_tool_that_leaves_and_comes_back_shows_again(cx: &mut TestAppContext) {
+    let fake = Rc::new(FakeTools::default());
+    let (window, shell) = open_shell_options(
+        cx,
+        ShellOptions {
+            tool_commands: Some(fake.clone()),
+            ..Default::default()
+        },
+        (1200., 800.),
+    );
+    let state = shell.read_with(cx, |shell, _| shell.state().clone());
+    frame(cx, window);
+    let opened = Opened {
+        window,
+        shell: shell.clone(),
+        state: state.clone(),
+    };
+    load(cx, &opened, vec![github_status()]);
+    click(cx, window, tool_button_id("github:issues"));
+    let first = kept_view(cx, &shell, "github:issues").expect("its view");
+    assert_eq!(fake.items_params().len(), 1, "its first page");
+
+    // The daemon no longer lists it: no empty pane, no button, no view, and
+    // the bottom pane keeps its tool and stays open for it.
+    let mut tools = github_status().tools;
+    tools.remove(1);
+    relist(cx, &opened, tools);
+    assert!(!bottom_shown(cx, &shell));
+    assert!(with_window(cx, window, |window, _| window.try_find(BOTTOM_PANE_ID)).is_none());
+    assert!(with_window(cx, window, |window, _| window
+        .try_find(tool_button_id("github:issues"))
+        .is_none()));
+    assert_eq!(kept_view(cx, &shell, "github:issues"), None);
+    assert_eq!(
+        state.read_with(cx, |state, _| state.bottom_tool().map(str::to_owned)),
+        Some("github:issues".to_owned())
+    );
+    assert!(shell.read_with(cx, |shell, _| shell.bottom_layout().open));
+
+    // Listed again: it shows in a new view, which reads its first page.
+    relist(cx, &opened, github_status().tools);
+    assert!(bottom_shown(cx, &shell));
+    assert_eq!(shown_tools(cx, &shell), ["github:issues"]);
+    assert_eq!(tool_title(cx, window).as_deref(), Some("Issues"));
+    let again = kept_view(cx, &shell, "github:issues").expect("a new view");
+    assert_ne!(again, first);
+    assert_eq!(fake.items_params().len(), 2);
 }
 
 /// Tab until `id` has the keyboard focus.

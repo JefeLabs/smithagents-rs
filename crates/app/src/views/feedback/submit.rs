@@ -84,6 +84,7 @@ use crate::feedback::text::{
 };
 use crate::intent_vm::kind_label;
 use crate::link::LinkError;
+use crate::shell_state::RightView;
 use crate::view_models::{
     repo_title, RepoChoiceVm, SettingsSection, DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT,
 };
@@ -859,7 +860,8 @@ impl FeedbackPane {
                         // the same id once confirmed. Only while the pane
                         // is on screen: otherwise the sentence stays, and
                         // the next Create meets the same question.
-                        let showing = self.state.read(cx).right_entry() == RailEntry::Feedback
+                        let showing = self.state.read(cx).right_view()
+                            == RightView::Entry(RailEntry::Feedback)
                             && self.focus.is_rendered(window);
                         if !acknowledged
                             && attempt != Attempt::Retry
@@ -930,7 +932,7 @@ impl FeedbackPane {
         cx: &mut Context<Self>,
     ) {
         tracing::info!(submission_id = %outcome.submission_id, "feedback submitted");
-        let showing = self.state.read(cx).right_entry() == RailEntry::Feedback
+        let showing = self.state.read(cx).right_view() == RightView::Entry(RailEntry::Feedback)
             && self.focus.is_rendered(window);
         self.submit.answer = None;
         self.state
