@@ -38,7 +38,7 @@ Not in this plan: the host actions and the record origin of an intent (the secon
 **Numbers**
 - No migration and no change to `smithagents_core::PROTOCOL` in this plan: it changes no wire type and no route.
 - A table reads pages of **100** (`limit=100`) and holds at most **2,000** records; an expanded row reads one page of at most **200** children. A filter menu shows the daemon's values (at most 200); a condition takes at most **50** values; a `contains` text is 1 to 256 characters.
-- An icon file is at most **32 KiB** (the daemon's limit, checked again by the app).
+- An icon file is at most **32 KiB** (the daemon's limit). The app draws no icon file (decision 14).
 - The bottom pane: **280 px** high at first, **120** to **1000 px** as saved or dragged; the dock area above it keeps at least **160 px**.
 - A read after an event waits at most the link's existing 3 s (`LIMITS_READ_TIMEOUT`).
 
@@ -85,7 +85,7 @@ Not in this plan: the host actions and the record origin of an intent (the secon
 1. **A sort or filter change while a page is in flight.** The late page is dropped, never mixed into the new order, and its token is never sent with the new query (Task 5, `a_sort_change_while_a_page_is_in_flight_drops_that_page`; Task 6, `clicking_a_sortable_header_sorts_in_the_daemon`).
 2. **A parent removed and added again.** Its children all come back in the daemon (Task 1, `a_repository_removed_and_added_again_comes_back_with_its_issues_and_pull_requests`), and an open table of the children reads again although no `resource_synced` names them (Task 6, `a_cascade_refreshes_the_open_table`).
 3. **Switching Workspaces.** Nothing of one Workspace's tools, rows, icons, bottom pane or detail shows in another (Task 2 and Task 4, `a_switch_drops_the_tools_and_the_bottom_pane_of_the_workspace_it_leaves`; Task 8, `a_switch_drops_the_detail`).
-4. **What a plugin sends.** A catalog name with path characters, upper case or an unknown name draws the generic icon; an icon file is drawn as a one-colour mask from its bytes, never parsed into the app's views; a file over 32 KiB is not drawn (Task 3); a long text value reads as itself (Task 5, `a_long_text_is_shown_as_it_is`).
+4. **What a plugin sends.** A catalog name with path characters, upper case or an unknown name draws the generic icon; an icon file is not drawn and its bytes are never asked for, so the tool shows the generic icon (Task 3, decision 14); a long text value reads as itself (Task 5, `a_long_text_is_shown_as_it_is`).
 5. **Thousands of records.** The table reads pages as it is scrolled, holds at most 2,000 records and says so, and a refresh neither drops the place the user scrolled to nor shows half a refresh (Task 5, `pages_follow_their_token_and_stop_at_two_thousand_rows`, `a_refresh_reads_as_many_rows_as_are_held_and_swaps_them_in_at_the_end`).
 
 ## Decisions made while planning
@@ -96,13 +96,14 @@ Not in this plan: the host actions and the record origin of an intent (the secon
 4. **When a table reads again.** Each resource has a data revision in the model, raised by a `resource_synced` that names it, by a `resource_synced` with deletions for any resource it descends from (by its parent refs), by a `plugin_updated` that changes its `item_count`, and for every resource by each `PluginsLoaded`. An open table reads again when the revision of its resource (its rows) or of its children's resource (its expanded rows) moves.
 5. **What a table holds.** The records of the pages read for its current query, at most 2,000, read 100 at a time as the end comes into view; for each expanded row, one page of at most 200 children. A sort or filter change drops the rows and the token, and starts a new generation: an answer of an older generation is dropped when it arrives. A refresh reads the query again from its first page until it holds as many records as before (or the end), keeps showing the old rows meanwhile and swaps the new ones in at once; a second change during a refresh asks for one more refresh after it. A `bad_cursor` answer to a next page starts a refresh. A failed refresh keeps the rows shown.
 6. **Child rows are drawn in the parent's columns**, by position: the child's first column in the first slot (indented), each other child column as `<Label>: <value>` in the next slot, and any child columns past the parent's last slot joined into that slot with ` · `. The parent's header names only the parent's columns. Cost if wrong: how a child row looks.
-7. **Icons.** The app's asset source serves the whole Lucide catalog bundled by `gpui-kit-assets` 0.11 (`gpui_kit::assets::AllAssets`, about 1 MiB more in the binary; the hand-kept `AppIcons` list goes), so any catalog name draws. A name is drawn only when it matches `^[a-z][a-z0-9-]{0,63}$` and the catalog has `icons/<name>.svg`; `github` is in it (one of gpui-kit's retained icons). Anything else draws the generic plugin icon, Lucide's `puzzle`. An icon file is fetched once per tool and version from `GET /v1/plugins/{id}/tools/{tool}/icon` and drawn by GPUI's SVG renderer from its bytes (`Icon::data`) as a one-colour mask in the rail's foreground, the design's "one shape in the theme's icon colour"; it is never parsed into the app's own elements. A fetch that fails, or bytes over 32 KiB, draw the generic icon and are not asked for again until the next connect.
+7. **Icons.** The app's asset source serves the whole Lucide catalog bundled by `gpui-kit-assets` 0.11 (`gpui_kit::assets::AllAssets`, about 1 MiB more in the binary; the hand-kept `AppIcons` list goes), so any catalog name draws. A name is drawn only when it matches `^[a-z][a-z0-9-]{0,63}$` and the catalog has `icons/<name>.svg`; `github` is in it (one of gpui-kit's retained icons). Anything else draws the generic plugin icon, Lucide's `puzzle`, and so does an icon file, which the app does not draw (decision 14).
 8. **A plugin that is not ready keeps its tools on the rail, marked with a dot** (`status-warn` for `needs_auth`, `needs_settings`, `needs_setup`; `status-error` for `failed`, `load_failed`), and its view shows its state sentence above its table, which still lists the records stored. The fix is the daemon's message (it says what to run, such as `Run: gh auth login`); for missing settings the sentence adds that settings go through the daemon's API for now.
 9. **The rail's plugin group** sits below the built-in entries after a divider, in the daemon's order, and scrolls when it does not fit.
 10. **Filters.** The view's preset (`where`) is the table's starting filter: each of its conditions is a chip that can be changed or cleared, and `Reset filters` returns to it. A condition in effect on a field the view does not offer still has its chip. Enum, tags and ref fields take a menu of values (an enum's declared labels first, then the daemon's values for the field), bool a menu `Yes`/`No`/`Any`, datetimes a menu of spans, text and link fields a `contains` editor and numbers a `min`/`max` editor, each on one editor line under the chips.
 11. **The detail leaves out fields with no value**, and a declared field whose stored value does not fit its type (stored before a declaration changed) is shown under `Other fields` instead.
 12. **The texts under Global Constraints are this plan's**, in the app's voice: the design gives none for the rail, the panes, the plugin states, the table, the filters or the detail.
 13. **The daemon fix restarts at once.** A resource a cascade restarted is due at once, as `Store::restart_listing` makes a resource; `apply_page` and `delete_unseen` say which resources they restarted (`Applied`), and `delete_unseen` takes the time to stamp. The cascade's restart is in the transaction that removes the rows.
+14. **The app draws no icon file, for now** (a ruling made in Task 3's review). A tool's or a plugin's icon is drawn from the app's own catalog when it is a catalog name; when it is a file, the app shows the generic icon and never asks the daemon for the file's bytes (`ToolCommands::tool_icon` and `Client::icon`, with its 32 KiB cap and 10 s limit, stay, uncalled). The daemon still checks a file before it serves one (`smithagents_core::icon::check_svg`: plain shapes and attributes, numbers of at most 1,000,000, a picture within 4:1 given once in plain numbers, no nested `svg`, at most 512 elements 16 deep), but a check of the file cannot make it safe to hand to an SVG parser: the parser's work grows with multipliers that compose, and each review of a stricter rule found another (an arc's radius, units and `%`, the `viewBox`'s scale, composed transforms, nested viewports, and the stroker's tolerance, which follows the whole transform's scale at paint and already at parse), so a few elements with small numbers can still cost minutes of CPU and gigabytes on the UI thread. Drawing file icons safely (the daemon writing out a fresh SVG in one fixed form from the geometry it accepts, or another way) is a later part of the roadmap; `IconCache` stays, holding nothing, as the one place that decides a tool's icon, so that work comes back there.
 
 ---
 
@@ -288,7 +289,7 @@ D1 left this for this plan (its whole-branch review, finding 2): a repository re
           -> LocalBoxFuture<'static, Result<ItemsPage, LinkError>>;
       fn plugin_values(&self, plugin: &str, resource: &str, field: &str)
           -> LocalBoxFuture<'static, Result<ValuesPage, LinkError>>;
-      /// The bytes and version of the icon file the tool shows.
+      /// The bytes and version of the icon file the tool shows (the app does not call it yet: decision 14).
       fn tool_icon(&self, plugin: &str, tool: &str)
           -> LocalBoxFuture<'static, Result<(Vec<u8>, String), LinkError>>;
   }
@@ -415,13 +416,13 @@ D1 left this for this plan (its whole-branch review, finding 2): a repository re
 ### Task 3: Tool icons
 
 **Files:**
-- Modify: `crates/app/src/assets.rs` (the whole catalog; `catalog_icon_path`; `GENERIC_TOOL_ICON`), `crates/app/src/views/rail.rs` (its doc line that names `AppIcons`), `crates/app/src/shell_state.rs` (an `IconCache` field, its accessor and the fetch after the tools change)
+- Modify: `crates/app/src/assets.rs` (the whole catalog; `catalog_icon_path`; `GENERIC_TOOL_ICON`), `crates/app/src/views/rail.rs` (its doc line that names `AppIcons`), `crates/app/src/shell_state.rs` (an `IconCache` field and its accessor)
 - Create: `crates/app/src/tool_icons.rs`
 - Modify: `crates/app/src/lib.rs`
 - Test: `crates/app/tests/assets.rs`, `crates/app/tests/tool_icons.rs`
 
 **Interfaces:**
-- Consumes: Task 2's `ToolCommands::tool_icon`, `ShellModel::plugins`, `ShellState::tool_commands`.
+- Consumes: Task 2's `ShellModel::plugins`.
 - Produces:
   ```rust
   // smithagents_app::assets
@@ -433,30 +434,22 @@ D1 left this for this plan (its whole-branch review, finding 2): a repository re
   pub const GENERIC_TOOL_ICON: IconName = IconName::Puzzle;
 
   // smithagents_app::tool_icons
-  pub const MAX_ICON_BYTES: usize = 32 * 1024;
-  #[derive(Debug, Clone, PartialEq)]
-  pub enum ToolIcon { Catalog(SharedString), File(Arc<[u8]>), Generic }
   #[derive(Debug, Clone, PartialEq, Eq)]
-  pub struct IconWant { pub tool_id: String, pub plugin_id: String, pub tool: String, pub version: String }
+  pub enum ToolIcon { Catalog(SharedString), Generic }
+  /// Holds nothing (decision 14): the one place that decides a tool's icon.
   #[derive(Debug, Default)]
-  pub struct IconCache { /* by tool id: the version held and its bytes, in flight, failed */ }
+  pub struct IconCache { /* nothing; made with `default()` only */ }
   impl IconCache {
+      /// Its catalog icon when it names one the catalog has, else Generic (an icon file included).
       pub fn icon(&self, tool: &ToolInfo) -> ToolIcon;
-      /// File icons neither held at their version, in flight, nor failed at it.
-      pub fn wanted(&self, tools: &[ToolInfo]) -> Vec<IconWant>;
-      pub fn started(&mut self, want: &IconWant);
-      /// Bytes over MAX_ICON_BYTES count as a failure.
-      pub fn answered(&mut self, want: &IconWant, bytes: Result<Vec<u8>, ()>);
-      /// At each `PluginsLoaded`: failed icons are asked for again.
-      pub fn forget_failures(&mut self);
   }
-  /// `Icon::empty().path(..)`, `Icon::default().data(..)` or `Icon::new(GENERIC_TOOL_ICON)`, in `color`.
+  /// `Icon::empty().path(..)` or `Icon::new(GENERIC_TOOL_ICON)`, in `color`.
   pub fn icon_element(icon: &ToolIcon, color: Hsla) -> Icon;
 
   // smithagents_app::shell_state
   impl ShellState { pub fn tool_icons(&self) -> &IconCache; }
   ```
-- After applying `PluginsLoaded` (first `forget_failures`) or `ToolsLoaded`, `ShellState` asks `tool_commands()` for each `wanted` icon, marks it started, and stores the answer under the version the tool names. Offline, nothing is asked.
+- The shell never asks for an icon file's bytes: not at connect, nor after `PluginsLoaded`, `ToolsLoaded` or a reconnect (decision 14). A scan of `crates/app/src` keeps any code from handing bytes to GPUI's SVG parser (`Icon::data`, `Svg::data`, `.data(`, `.external_path(`, `ImageFormat::Svg`, `parse_svg`, the renderer).
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -485,47 +478,30 @@ D1 left this for this plan (its whole-branch review, finding 2): a repository re
 
   // crates/app/tests/tool_icons.rs
   #[test]
-  fn a_tool_shows_its_catalog_icon_its_file_or_the_generic_one() {
+  fn a_tool_shows_its_catalog_icon_or_the_generic_one() {
       let cache = IconCache::default();
       assert_eq!(cache.icon(&tool_with(name("circle-dot"))), ToolIcon::Catalog("icons/circle-dot.svg".into()));
       assert_eq!(cache.icon(&tool_with(name("no-such-icon"))), ToolIcon::Generic);
       assert_eq!(cache.icon(&tool_with(None)), ToolIcon::Generic);
-      assert_eq!(cache.icon(&tool_with(file("v1"))), ToolIcon::Generic, "until its bytes come");
-  }
-
-  #[test]
-  fn a_file_icon_is_fetched_once_per_version() {
-      let mut cache = IconCache::default();
-      let v1 = [file_tool("typed:issues", "v1")];
-      let want = cache.wanted(&v1).remove(0);
-      cache.started(&want);
-      assert!(cache.wanted(&v1).is_empty(), "in flight");
-      cache.answered(&want, Ok(SVG.to_vec()));
-      assert_eq!(cache.icon(&v1[0]), ToolIcon::File(Arc::from(SVG)));
-      assert!(cache.wanted(&v1).is_empty());
-      let v2 = [file_tool("typed:issues", "v2")];
-      assert_eq!(cache.wanted(&v2).len(), 1, "a new version is asked for");
-  }
-
-  #[test]
-  fn a_failed_or_oversized_icon_draws_the_generic_one_until_the_next_connect() {
-      // answered(Err(())) and answered(Ok(vec![b' '; MAX_ICON_BYTES + 1])): icon() is Generic,
-      // wanted() is empty; after forget_failures() each is wanted again
+      assert_eq!(cache.icon(&tool_with(file("v1"))), ToolIcon::Generic, "a file is not drawn");
   }
 
   #[gpui_kit::test]
-  fn the_shell_fetches_each_file_icon_once(cx: &mut TestAppContext) {
-      // FakeTools with set_icon("typed:issues", Ok((SVG, "v1"))); the shell is given
-      // PluginsLoaded with a typed tool whose icon is File { version: "v1" }, then the same
-      // ToolsLoaded twice: one Icon call in all, and state.tool_icons().icon(tool) is File(SVG)
+  fn a_file_icon_shows_the_generic_icon_and_its_bytes_are_never_asked_for(cx: &mut TestAppContext) {
+      // FakeTools with set_icon("typed:files", Ok((SVG, "v1"))); PluginsLoaded then Connected,
+      // PluginsLoaded, ToolsLoaded, a reconnect: no Icon call; the file tool is Generic, a
+      // catalog-named one Catalog
   }
+
+  #[test]
+  fn no_app_source_hands_bytes_to_the_svg_parser() { /* scans crates/app/src, comments allowed */ }
   ```
 
 - [ ] **Step 2: Run them and see them fail** — `cargo test -p smithagents-app --test tool_icons 2>&1 | tail -20`. Expected: unresolved import `smithagents_app::tool_icons`.
 
 - [ ] **Step 3: The asset source.** `AppAssets::load` answers a path `AllAssets` has with its bytes and any other with `Ok(None)` (the Kit's source answers an unknown path with an error); `list` lists `AllAssets`'s. Drop `AppIcons` and update the module's doc (the license file stays).
 
-- [ ] **Step 4: The cache, the element and the fetch** as under Interfaces.
+- [ ] **Step 4: The cache and the element** as under Interfaces.
 
 - [ ] **Step 5: Run the full check.** Expected: clean.
 
@@ -617,7 +593,7 @@ A tool's pane shows its heading and its plugin's state; its table comes in Task 
   pub struct ToolView;     // ToolView::new(state: Entity<ShellState>, tool_id: String, placement: Placement, window, cx)
   pub enum ToolViewEvent { Close }
   ```
-- `rail(…)` gains `tools: Vec<RailToolVm>` and `on_tool: impl Fn(&str, &mut Window, &mut App) + Clone + 'static`: after the built-in entries, a divider and one button per tool (`icon_element` in the rail's foreground, a 6 px dot in the mark's token at its top right), the group scrolling when it does not fit. A button draws selected when its tool is shown.
+- `rail(…)` gains `tools: Vec<RailToolVm>` and `on_tool: impl Fn(&str, &mut Window, &mut App) + Clone + 'static`: after the built-in entries, a divider and one button per tool (`icon_element(&state.tool_icons().icon(tool), ..)` in the rail's foreground, a catalog icon or the generic one, a 6 px dot in the mark's token at its top right), the group scrolling when it does not fit. A button draws selected when its tool is shown.
 - `Shell::select_tool`: a tool the model does not list does nothing. A bottom tool: shown in the bottom pane already → the pane closes; else it becomes the bottom tool (`set_bottom_tool`), the pane opens and its view takes the focus. A right tool: shown in the right dock already → the dock closes; else `set_right_view(Tool(id))`, the dock's `Tool` panel is selected and the dock opens and is fitted, as `show_rail_entry` does. Closing either gives the focus back to the shell. `ToolViewEvent::Close` closes the bottom pane.
 - The body is `h_flex(left pane, v_flex(dock area, bottom pane), rail)`; the bottom pane is drawn while `bottom_pane_shown`, at `bottom_pane_extent`, with a resize handle on its top edge (`HandleEdge::Leading`), dragged as the left pane's edge is (a move without the left button ends the drag). The bottom pane keeps one `ToolView` per tool id it has shown while the shell lives; the right dock's `Tool` panel keeps its own. `save_layout` adds `with_bottom_pane`; `Shell::new` reads `saved_bottom_pane`. The panes' `visible` compare `right_view()` with their entry; the `Tool` panel is visible while `right_view()` is a `Tool`.
 
@@ -1261,7 +1237,7 @@ What a table shows and asks for, as pure functions and one state machine.
   pub fn record_field_id(key: &str) -> ElementId;         // the row of one field
   ```
 - Selecting a record row (or a child row: its resource is the children's) calls `select_record`; the shell shows the `Record` panel (`set_right_view(Record)`, the panel selected, the dock opened and fitted). The pane draws `record_detail` of the selected record with the fields of its resource from the held status; `Other fields` starts collapsed. The selected record goes with its shell.
-- `docs/plugins.md`: a section "In the app" (the rail's plugin group and its marks; `bottom` and `right`; the bottom pane under the center and the right pane, remembered per Workspace; the table: header sorting, filter chips by type and the preset, pages of 100 up to 2,000 records, children one page of 200; the detail; what a plugin that is not ready shows; icons: the Lucide catalog bundled by `gpui-kit-assets` 0.11, the generic `puzzle`, files drawn as one shape in the theme's icon colour); the Tools, Views and Icons paragraphs say "the app shows" where they say "is to"; "Not built yet" keeps only the plugin settings and sign-in screens of its first bullet.
+- `docs/plugins.md`: a section "In the app" (the rail's plugin group and its marks; `bottom` and `right`; the bottom pane under the center and the right pane, remembered per Workspace; the table: header sorting, filter chips by type and the preset, pages of 100 up to 2,000 records, children one page of 200; the detail; what a plugin that is not ready shows; icons: the Lucide catalog bundled by `gpui-kit-assets` 0.11, the generic `puzzle`, which an icon file shows too, decision 14); the Tools, Views and Icons paragraphs say "the app shows" where they say "is to"; "Not built yet" keeps only the plugin settings and sign-in screens of its first bullet, and the drawing of icon files (decision 14).
 
 - [ ] **Step 1: Write the failing tests**
 

@@ -362,8 +362,7 @@ fn the_picture_is_not_a_strip() {
         r#"viewBox="0 0 1e6 25e4""#,
         r#"viewBox="-1e6-1e6 .4e6 1E5""#,
         r#"width="96" height="24""#,
-        r#"width="24px" height="2400px""#,
-        r#"width="100%""#,
+        r#"width=" 24 ""#,
     ] {
         assert_eq!(check_svg(with_root(attrs).as_bytes()), Ok(()), "{attrs}");
     }
@@ -376,6 +375,11 @@ fn the_picture_is_not_a_strip() {
         r#"viewBox="0 0 24""#,
         r#"width="100" height="24""#,
         r#"width="0" height="24""#,
+        // With a unit or a percentage the sides cannot be compared.
+        r#"width="24px" height="2400px""#,
+        r#"width="24px" height="24px""#,
+        r#"width="100%""#,
+        r#"height="1in""#,
     ] {
         assert_eq!(
             check_svg(with_root(attrs).as_bytes()),
@@ -488,4 +492,48 @@ fn what_the_parser_would_choke_on_is_refused() {
     ] {
         assert_eq!(check_svg(file.as_bytes()), Err(refusal), "{file}");
     }
+}
+
+#[test]
+fn the_size_is_read_as_a_parser_reads_it_and_given_once() {
+    let root = |attrs: &str| {
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:s="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" {attrs}><path d="M0 0h1"/></svg>"#
+        )
+    };
+    for attrs in [
+        // A decoy in another case before the real one.
+        r#"viewbox="0 0 24 24" viewBox="0 0 1 128""#,
+        r#"viewBox="0 0 24 24" VIEWBOX="0 0 24 24""#,
+        r#"width="24" Width="24" height="24""#,
+        r#"height="24" s:height="24""#,
+        // The real one under a prefix a parser reads.
+        r#"s:viewBox="0 0 1 128""#,
+        r#"xlink:viewBox="0 0 1 128""#,
+        r#"s:width="1" height="128""#,
+    ] {
+        assert_eq!(
+            check_svg(root(attrs).as_bytes()),
+            Err(IconError::Proportions),
+            "{attrs}"
+        );
+    }
+    // A name in another case alone is no size: a parser does not read it.
+    assert_eq!(check_svg(root(r#"viewbox="0 0 1 128""#).as_bytes()), Ok(()));
+    assert_eq!(
+        check_svg(root(r#"s:viewBox="0 0 24 24" width="24" height="24""#).as_bytes()),
+        Ok(())
+    );
+}
+
+#[test]
+fn the_root_is_the_only_svg() {
+    assert_eq!(
+        check_svg(svg(r#"<svg viewBox="0 0 24 24"><path d="M0 0h1"/></svg>"#).as_bytes()),
+        Err(IconError::Element("svg".into()))
+    );
+    assert_eq!(
+        check_svg(svg(r#"<g><svg width="24" height="24"/></g>"#).as_bytes()),
+        Err(IconError::Element("svg".into()))
+    );
 }

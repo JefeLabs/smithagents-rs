@@ -48,7 +48,9 @@ pub trait ToolCommands {
         resource: &str,
         field: &str,
     ) -> LocalBoxFuture<'static, Result<ValuesPage, LinkError>>;
-    /// The bytes and version of the icon file the tool shows.
+    /// The bytes and version of the icon file the tool shows. The app does
+    /// not call it yet: it draws no icon file (decision 14 of
+    /// `docs/superpowers/plans/2026-11-29-plugin-tools-in-the-app.md`).
     fn tool_icon(
         &self,
         plugin: &str,

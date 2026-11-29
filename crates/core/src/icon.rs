@@ -1,11 +1,12 @@
-//! Icon files a plugin ships. The app draws them and the daemon serves their
-//! bytes, so a file is checked to hold small line art only: plain shapes
-//! with plain attributes and small numbers, no script or event handler, no
-//! reference to anything outside the file, no style sheet, filter or layer.
-//! An SVG parser does work that grows with the numbers it is given (an arc
-//! is split into curves by its radius), so what passes is cheap to parse and
-//! to draw. The daemon checks a file as it loads it, and the app checks the
-//! bytes it is served again, before anything parses them as an SVG.
+//! Icon files a plugin ships. The daemon serves their bytes, so a file is
+//! checked, as the daemon loads it, to hold small line art only: plain
+//! shapes with plain attributes and small numbers, no script or event
+//! handler, no reference to anything outside the file, no style sheet,
+//! filter, layer or nested viewport. That bounds what the file itself can
+//! ask for, not what an SVG parser makes of it: the parser's work grows with
+//! multipliers that compose (an arc's radius, the `viewBox`'s scale,
+//! transforms, the stroker's tolerance), so passing this check does not make
+//! a file safe to parse or draw, and the app draws no icon file for now.
 
 use std::hash::{DefaultHasher, Hasher};
 
@@ -39,6 +40,9 @@ const MAX_SIDE_RATIO: f64 = 4.0;
 
 /// The namespace of the `xml:` attributes.
 const XML_NAMESPACE: &str = "http://www.w3.org/XML/1998/namespace";
+
+/// The namespace of the `xlink:` attributes.
+const XLINK_NAMESPACE: &str = "http://www.w3.org/1999/xlink";
 
 /// The namespace every element must be in.
 const SVG_NAMESPACE: &str = "http://www.w3.org/2000/svg";
@@ -123,10 +127,14 @@ pub enum IconError {
     /// two digits.
     #[error("it holds a number larger than 1,000,000")]
     Number,
-    /// The root's `viewBox`, or its `width` and `height` when both are plain
-    /// numbers, give a side that is not above 0 or is more than 4 times the
-    /// other.
-    #[error("its picture has no size, or one side more than 4 times the other")]
+    /// The root's `viewBox`, `width` or `height` is given twice (in any case
+    /// or namespace), a `width` or `height` is not a plain number, or the
+    /// `viewBox`, or the `width` and `height`, give a side that is not above
+    /// 0 or is more than 4 times the other.
+    #[error(
+        "its picture's size is given twice or with a unit, or one side is not above 0 or is \
+         more than 4 times the other"
+    )]
     Proportions,
     #[error("it puts opacity on a group, and only a shape may have it")]
     GroupOpacity,
@@ -155,10 +163,15 @@ pub enum IconError {
 /// No text, comment or processing instruction may hold `<`, which would be
 /// markup once the bytes are put into an HTML page (whose parser ends a
 /// comment or an instruction sooner than XML does), and no style sheet may
-/// be named before the document. Last, the picture is not a strip: the
-/// root's `viewBox`, if it has one, is four numbers whose width and height
-/// are above 0 and neither more than 4 times the other, and so are its
-/// `width` and `height` when both are plain numbers. Names are compared
+/// be named before the document. The root is the only `svg` element: a
+/// nested one is a viewport of its own. Last, the picture is not a strip:
+/// the root gives each of `viewBox`, `width` and `height` at most once (in
+/// any case or namespace), its `width` and `height` are plain numbers (no
+/// unit, no `%`), and its `viewBox`, if it has one, is four numbers whose
+/// width and height are above 0 and neither more than 4 times the other,
+/// as are its `width` and `height` when it has both. They are read as an
+/// SVG parser reads them: in that case exactly, in no namespace or the SVG,
+/// XLink or XML one. Names are compared
 /// without their namespace prefix, `on`, `href` and `url(` and the
 /// attributes in any case, as HTML and CSS read them.
 pub fn check_svg(bytes: &[u8]) -> Result<(), IconError> {
@@ -189,6 +202,10 @@ fn check_node(node: Node, depth: usize, elements: &mut usize) -> Result<(), Icon
         NodeType::Element => {
             if depth > MAX_DEPTH {
                 return Err(IconError::TooDeep);
+            }
+            // A nested `svg` is a viewport, and a layer, of its own.
+            if depth > 1 && node.tag_name().name() == "svg" {
+                return Err(IconError::Element("svg".into()));
             }
             *elements += 1;
             if *elements > MAX_ELEMENTS {
@@ -255,21 +272,24 @@ fn check_element(node: Node) -> Result<(), IconError> {
     Ok(())
 }
 
-/// The root's picture: its `viewBox`, if it has one, and its `width` and
-/// `height`, when both are plain numbers, are not a strip.
+/// The root's picture: each of its `viewBox`, `width` and `height` given at
+/// most once, the `width` and `height` plain numbers, and neither the
+/// `viewBox` nor the `width` and `height` a strip.
 fn check_proportions(root: Node) -> Result<(), IconError> {
-    let attribute = |name: &str| {
-        root.attributes()
-            .find(|attr| attr.namespace().is_none() && attr.name().eq_ignore_ascii_case(name))
-            .map(|attr| attr.value())
-    };
     let within = |width: f64, height: f64| {
         width > 0.0
             && height > 0.0
             && width <= height * MAX_SIDE_RATIO
             && height <= width * MAX_SIDE_RATIO
     };
-    if let Some(view_box) = attribute("viewBox") {
+    let view_box = size_attribute(root, "viewBox")?;
+    let plain = |value: Option<&str>| match value {
+        Some(value) => plain_number(value).map(Some).ok_or(IconError::Proportions),
+        None => Ok(None),
+    };
+    let width = plain(size_attribute(root, "width")?)?;
+    let height = plain(size_attribute(root, "height")?)?;
+    if let Some(view_box) = view_box {
         let numbers: Vec<_> = Numbers::new(view_box).take(5).collect();
         let fits = match numbers[..] {
             [Some(_), Some(_), Some(width), Some(height)] => within(width, height),
@@ -279,15 +299,36 @@ fn check_proportions(root: Node) -> Result<(), IconError> {
             return Err(IconError::Proportions);
         }
     }
-    if let (Some(width), Some(height)) = (
-        attribute("width").and_then(plain_number),
-        attribute("height").and_then(plain_number),
-    ) {
+    if let (Some(width), Some(height)) = (width, height) {
         if !within(width, height) {
             return Err(IconError::Proportions);
         }
     }
     Ok(())
+}
+
+/// The value of the root's `name` attribute as an SVG parser reads it: in
+/// that case exactly, in no namespace or the SVG, XLink or XML one; `None`
+/// when it has none. Refused when the root has more than one attribute whose
+/// local name is `name` in any case and namespace: which one counted would
+/// depend on the reader.
+fn size_attribute<'a>(root: Node<'a, '_>, name: &str) -> Result<Option<&'a str>, IconError> {
+    let mut named = root
+        .attributes()
+        .filter(|attr| attr.name().eq_ignore_ascii_case(name));
+    let first = named.next();
+    if named.next().is_some() {
+        return Err(IconError::Proportions);
+    }
+    let read = |namespace: Option<&str>| {
+        matches!(
+            namespace,
+            None | Some(SVG_NAMESPACE) | Some(XLINK_NAMESPACE) | Some(XML_NAMESPACE)
+        )
+    };
+    Ok(first
+        .filter(|attr| attr.name() == name && read(attr.namespace()))
+        .map(|attr| attr.value()))
 }
 
 /// `value` when it is one number and nothing else but spaces around it.

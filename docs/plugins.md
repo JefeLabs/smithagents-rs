@@ -489,21 +489,26 @@ A plugin may have an icon, and each tool one of its own, in two forms:
 - **A catalog name**: `icon = "git-pull-request"`, a name from the app's
   icon catalog in the catalog's own spelling (Lucide, kebab case),
   `^[a-z][a-z0-9-]{0,63}$`. The catalog lives in the app: the daemon does not
-  know it and checks only the name's form. For a name the catalog does not
-  have, the app is to draw its fallback.
+  know it and checks only the name's form. The app is to draw the name from
+  its catalog, and its generic plugin icon for a name the catalog does not
+  have.
 - **A file**: `icon = { file = "icons/github.svg" }`, an SVG file in the
   plugin's directory. Its path is relative: 1 to 3 parts of
   `[A-Za-z0-9._-]{1,64}`, none starting with `.`, ending in `.svg`, at most
   128 bytes in all. `cargo plugins pack` copies the files a manifest names
-  beside the entry file.
+  beside the entry file. The daemon checks the file and serves it (below),
+  but the app is not to draw it, for now: it shows its generic plugin icon
+  in its place and never asks for the file. Drawing a third party's SVG
+  safely needs more than a check of the file (see
+  [not built yet](#not-built-yet)), so give a catalog name where one fits.
 
 An icon file is read once, when the daemon discovers the plugin, through the
 plugin's directory only. It is meant to be drawn as one shape in the theme's
 icon colour, so colours in it do not count, and it must be small line art:
 plain shapes, with plain attributes and small numbers. An SVG parser does
 work that grows with what it is given (an arc is split into curves by its
-radius), so the app checks the file again, the same way, before it parses
-it. The daemon refuses a file when:
+radius), and a check of the file cannot bound every such multiplier, which
+is why the app does not draw files yet. The daemon refuses a file when:
 
 - the file, or a directory on its path, is a symbolic link; it is not a
   regular file; or the file or a directory it is read through is not owned
@@ -513,7 +518,8 @@ it. The daemon refuses a file when:
 - an element is not in the SVG namespace (`http://www.w3.org/2000/svg`) or
   is not one of `svg`, `g`, `path`, `circle`, `ellipse`, `rect`, `line`,
   `polyline`, `polygon`, `title` and `desc` (so no `script`, `style`,
-  `image`, `use`, `a` or `foreignObject`);
+  `image`, `use`, `a` or `foreignObject`), or an `svg` is anywhere but the
+  root (a nested one is a viewport of its own);
 - it holds more than 512 elements, or elements nest more than 16 deep;
 - an attribute is an event handler (its name starts with `on`, in any case);
 - an `href` attribute, with or without a prefix, does not start with `#`;
@@ -537,15 +543,21 @@ it. The daemon refuses a file when:
   applied, or has an exponent of more than two digits. A `#` colour such as
   `#9e9e9e` holds no number; but a number in any value counts, an `id` or an
   `aria-label` too;
-- the picture is a strip: the root's `viewBox` is not four numbers whose
+- the picture's size is unclear or a strip: the root gives `viewBox`,
+  `width` or `height` more than once (in any case or namespace, such as
+  `viewbox` beside `viewBox`); its `width` or `height` is not a plain number
+  (`24px` and `100%` are refused); or its `viewBox` is not four numbers whose
   width and height are above 0 and neither more than 4 times the other, or
-  the root's `width` and `height`, when both are plain numbers, are not;
+  its `width` and `height`, when it has both, are not. The size is read as
+  an SVG parser reads it: `viewBox`, `width` and `height` in that case, with
+  no prefix or one bound to the SVG, XLink or XML namespace;
 - a text, a comment or a processing instruction holds `<`, or an
   `xml-stylesheet` instruction names a style sheet.
 
 An icon of the app's own catalog (Lucide's, 24 by 24, a few paths and
 circles in `stroke="currentColor"`) passes all of this; so does one drawn
-in the same style.
+in the same style. A file that passes is served; the app still does not
+draw it.
 
 **A refused file never stops the plugin.** The plugin loads without that
 icon, and its status's `not_honoured` says whose icon it was and why:
@@ -556,7 +568,7 @@ every icon file its manifest names is refused.
 **Fallback.** A tool without an icon, or whose file was refused, shows the
 plugin's icon. A plugin without one, or whose file was refused, shows none
 (its `icon` is `null`), for which the app is to draw its generic plugin
-icon.
+icon, as it is for an icon file.
 
 **Serving.** The status and `GET /v1/tools` name an icon as
 `{"kind": "name", "name": "circle-dot"}` or
@@ -1872,7 +1884,7 @@ Do not paste it into a bug report; it is not in the daemon's log by design.
 | A `tags` value | 50 tags, each at most 128 characters |
 | A `ref` value | 1 to 4096 bytes |
 | An indexed `text`, `enum` or `link` value | 1024 bytes; a longer one is stored but reads as no value in sorts and filters |
-| Icon file | 32 KiB, elements nested at most 64 deep |
+| Icon file | 32 KiB, at most 512 elements nested at most 16 deep, numbers at most 1,000,000 |
 | Icon file path; catalog icon name | 128 bytes, 1 to 3 parts of at most 64 bytes; 64 bytes |
 | Conditions of a filter | 8 |
 | A view's `where`, as compact JSON | 4096 bytes |
@@ -1911,6 +1923,13 @@ Be aware before relying on these; they do not exist today.
   and serves tools, views, icons and records; the app shows none of them
   yet. Today a plugin is configured, and a built-in plugin's commands are
   installed, through the API (or `curl`) and `secrets.toml`.
+- Drawing icon files. The app is to draw a catalog name and to show its
+  generic plugin icon for a file, which it never asks for: an SVG parser's
+  work grows with multipliers that compose (an arc's radius, units, the
+  `viewBox`'s scale, transforms, nested viewports, the stroker's tolerance),
+  and no check of a third party's file bounds them all. Drawing them safely,
+  for example from a fresh SVG the daemon writes in one fixed form, comes
+  later.
 - Actions: a plugin's writes, with proposals, approval, conflict detection
   and audit, and the host's own actions on records of a shape. During a sync
   a plugin can only read, and `POST` and friends are refused.

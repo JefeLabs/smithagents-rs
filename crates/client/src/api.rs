@@ -671,7 +671,8 @@ impl Client {
     }
 
     /// The bytes at `url` and the version its `ETag` names; an empty version
-    /// if it names none.
+    /// if it names none. The app does not call it yet: it draws no icon file
+    /// (decision 14 of `docs/superpowers/plans/2026-11-29-plugin-tools-in-the-app.md`).
     ///
     /// An icon file is at most [`MAX_ICON_BYTES`], and its request, the body
     /// read, at most [`ICON_TIMEOUT`] (a timeout is `ClientError::Http`). An
