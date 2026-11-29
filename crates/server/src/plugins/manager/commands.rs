@@ -92,7 +92,7 @@ async fn check_now(inner: &Inner, plugin: &Managed) -> Vec<MissingCommand> {
 
 /// What the user is told about a command that cannot be used, with the
 /// manifest's install hints. A version the command printed is not repeated.
-fn missing_command(decl: &CommandDecl, state: &CommandState) -> Option<MissingCommand> {
+pub(crate) fn missing_command(decl: &CommandDecl, state: &CommandState) -> Option<MissingCommand> {
     let reason = match state {
         CommandState::Ready { .. } => return None,
         CommandState::Missing {
@@ -161,17 +161,25 @@ impl Drop for Installing<'_> {
     }
 }
 
+/// `NotAllowed` unless the plugin is built in: only a built-in plugin's
+/// commands are installed, checked on request or run. The one rule for it,
+/// for [`builtin_command`] and the secrets service's view alike.
+pub(super) fn builtin(plugin: &Managed) -> Result<(), ManagerError> {
+    match plugin.origin {
+        Origin::Builtin => Ok(()),
+        Origin::Installed => Err(ManagerError::NotAllowed),
+    }
+}
+
 /// The declaration of the command `name` of a built-in plugin: the only
 /// commands the daemon installs, checks on request or runs. `NotAllowed` for an
-/// installed plugin, then `UnknownCommand` for a name it does not declare.
+/// installed plugin ([`builtin`]), then `UnknownCommand` for a name it does not
+/// declare.
 pub(super) fn builtin_command<'a>(
     plugin: &'a Managed,
     name: &str,
 ) -> Result<&'a CommandDecl, ManagerError> {
-    match plugin.origin {
-        Origin::Builtin => {}
-        Origin::Installed => return Err(ManagerError::NotAllowed),
-    }
+    builtin(plugin)?;
     plugin
         .manifest
         .commands
@@ -202,6 +210,9 @@ pub(super) async fn install(
     }
     // A check that began before the install must not store its answer.
     plugin.live().command_checks.forget();
+    // Nor may a secrets provider's "not installed", remembered for its
+    // references: a provider has no resources, and returns just below.
+    inner.secrets.forget(&plugin.manifest.id);
     if plugin.manifest.resources.is_empty() {
         return Ok(());
     }

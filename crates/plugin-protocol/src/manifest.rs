@@ -165,8 +165,11 @@ pub struct SecretDecl {
     #[serde(default)]
     pub help: Option<String>,
     /// The hosts this secret may be sent to, each one of the manifest's
-    /// `hosts`. May be left out when the manifest declares exactly one host;
-    /// after [`Manifest::parse`] it is never empty.
+    /// `hosts`. May be left out when the manifest declares exactly one host,
+    /// which it is then bound to, or when a command's
+    /// [`env`](CommandDecl::env) names the secret: it then has none, whatever
+    /// the manifest's hosts, and the host puts it in no request. After
+    /// [`Manifest::parse`] it is empty only for such a secret.
     #[serde(default)]
     pub hosts: Vec<String>,
     /// A declared command that prints the value. It runs only when
@@ -174,7 +177,9 @@ pub struct SecretDecl {
     /// decides alone, also when it gives nothing) and the daemon's variable
     /// for the secret is not set or empty. Honoured only for built-in
     /// plugins; the daemon's secrets service runs the command, never the
-    /// plugin.
+    /// plugin. It may not name a command that has `env`: a command that
+    /// prints a secret from its own store needs none from the daemon, and
+    /// the two would wait on each other.
     #[serde(default)]
     pub from_command: Option<CommandSource>,
 }
@@ -218,13 +223,46 @@ pub struct CommandDecl {
     /// only `mise`, and only when asked to; the rest are hints for the user.
     #[serde(default)]
     pub install: BTreeMap<String, String>,
+    /// Variable name to one of the manifest's secret keys: set whenever the
+    /// daemon runs this command for this plugin, except to read its version or
+    /// to install it. A secret reaches a command this way only, never as an
+    /// argument. After [`Manifest::parse`], at most [`MAX_COMMAND_ENV`]
+    /// variables, each named as [`CommandDecl::is_valid_env_name`] says and
+    /// not reserved ([`CommandDecl::is_reserved_env_name`]).
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
 }
+
+/// The most variables a command's `env` sets.
+pub const MAX_COMMAND_ENV: usize = 16;
 
 impl CommandDecl {
     /// `^[a-z][a-z0-9_-]{0,31}$`: a bare executable name, which can never
     /// name a path.
     pub fn is_valid_name(name: &str) -> bool {
         name.len() <= 32 && is_plain_name(name)
+    }
+
+    /// `^[A-Za-z_][A-Za-z0-9_]{0,127}$`.
+    pub fn is_valid_env_name(name: &str) -> bool {
+        let b = name.as_bytes();
+        b.len() <= 128
+            && b.first()
+                .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+            && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+    }
+
+    /// Starts with `SMITHAGENTS_`, `LD_` or `DYLD_`, or is `PATH` or `HOME`:
+    /// the daemon's own variables, what the dynamic loaders read, and what
+    /// decides which program runs and where it looks for its files. Compared
+    /// byte for byte, as macOS and Linux compare variable names: `Path` and
+    /// `ld_preload` are other variables, which no loader or lookup reads.
+    pub fn is_reserved_env_name(name: &str) -> bool {
+        ["SMITHAGENTS_", "LD_", "DYLD_"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+            || name == "PATH"
+            || name == "HOME"
     }
 
     /// `^[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,127}$`: a package name, possibly with
@@ -257,6 +295,139 @@ fn install_url(raw: &str) -> Option<String> {
         && url.host_str().is_some_and(|h| !h.is_empty())
         && url.as_str().len() <= MAX_INSTALL_URL_BYTES;
     usable.then(|| url.as_str().to_string())
+}
+
+/// The roles a plugin fills, one table each under `[provides]`. A later
+/// build may know more roles: this type can gain fields.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct Provides {
+    /// `[provides.secrets]`: the plugin resolves a reference to a secret.
+    #[serde(default)]
+    pub secrets: Option<SecretsRole>,
+}
+
+/// The secrets role: the plugin resolves a reference (a path, an item's
+/// name) to a secret, for the secrets of other plugins. Only a built-in
+/// plugin's commands run, so only a built-in plugin is a provider: an
+/// installed plugin that declares the role is held, as any installed plugin
+/// with commands is.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct SecretsRole {
+    /// What the plugin calls a reference, such as `Path`: 1 to 64
+    /// characters, `Reference` when left out.
+    #[serde(default = "default_reference_label")]
+    pub reference_label: String,
+    /// A reference to show as an example, such as `team/github-token`: 1 to
+    /// 128 characters.
+    #[serde(default)]
+    pub reference_example: Option<String>,
+    /// The binding: how the role is fulfilled, by one of the plugin's
+    /// commands. After [`Manifest::parse`] it is always `Some`: a provider
+    /// fulfilled by the plugin's own code needs a newer contract.
+    #[serde(default)]
+    pub command: Option<SecretsCommand>,
+}
+
+fn default_reference_label() -> String {
+    "Reference".to_owned()
+}
+
+/// The argument of a provider's command that the reference replaces.
+pub const REFERENCE_PLACEHOLDER: &str = "{reference}";
+
+/// The most characters of a provider's `reference_label`, and of its
+/// `reference_example`.
+const MAX_REFERENCE_LABEL_CHARS: usize = 64;
+const MAX_REFERENCE_EXAMPLE_CHARS: usize = 128;
+/// The most arguments a provider's command is given, and the most
+/// characters of each, as for a label.
+const MAX_PROVIDER_ARGS: usize = 16;
+const MAX_PROVIDER_ARG_CHARS: usize = MAX_LABEL_CHARS;
+/// The most characters of a reference a provider's command is given.
+const MAX_REFERENCE_CHARS: usize = 1024;
+/// The seconds one run of a provider's command may take.
+const PROVIDER_TIMEOUT_SECS: std::ops::RangeInclusive<u32> = 1..=60;
+/// The exit codes a provider's command may give a meaning to: any but 0,
+/// which is success.
+const PROVIDER_EXIT_CODES: std::ops::RangeInclusive<i32> = 1..=255;
+
+/// `[provides.secrets.command]`: a provider's command and how to read its
+/// answer. The daemon runs it without a shell, and the value is the one line
+/// it prints.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct SecretsCommand {
+    /// The `name` of one of the manifest's `[[commands]]`.
+    pub name: String,
+    /// Its arguments. After [`Manifest::parse`], exactly one of them is
+    /// [`REFERENCE_PLACEHOLDER`], no other holds it, and there are at most 16,
+    /// each 1 to 128 characters with no control character. Nothing is added
+    /// to them: [`SecretsCommand::args_for`] refuses a reference that begins
+    /// with `-`, and an author whose command reads options after its other
+    /// arguments may write `--` before the placeholder. That is the only
+    /// prefix refused: check the command for any other it reads (`@file`
+    /// response files, `+opt`) before binding the role to it.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// The longest one run may take: 1 to 60 seconds, 10 when left out.
+    #[serde(default = "default_provider_timeout")]
+    pub timeout_secs: u32,
+    /// The exit codes that mean nothing is at the reference.
+    /// After [`Manifest::parse`], every code of this list and of
+    /// `signed_out_exit` is 1 to 255 and listed once, in one of the two.
+    #[serde(default)]
+    pub not_found_exit: Vec<i32>,
+    /// The exit codes that mean the command's user is not signed in.
+    #[serde(default)]
+    pub signed_out_exit: Vec<i32>,
+}
+
+fn default_provider_timeout() -> u32 {
+    10
+}
+
+impl SecretsCommand {
+    /// Whether `text` may be a reference: 1 to 1024 characters, no control
+    /// character, and not beginning with `-`, so a provider's command never
+    /// reads it as an option. The one rule for a reference: the daemon
+    /// checks it where a reference is read (`secrets.toml`, the `PUT`
+    /// route), and [`SecretsCommand::args_for`] again before one is given
+    /// to a command.
+    pub fn is_reference(text: &str) -> bool {
+        (1..=MAX_REFERENCE_CHARS).contains(&text.chars().count())
+            && !text.starts_with('-')
+            && !text.chars().any(char::is_control)
+    }
+
+    /// `args` with the whole argument `{reference}` replaced by `reference`,
+    /// or `None` when [`SecretsCommand::is_reference`] refuses it: a
+    /// reference that could be read as an option is never given. The
+    /// reference is put in as it is, never split, joined or read again, so
+    /// it reaches the command as one argument whatever else it holds. An
+    /// argument that only contains the placeholder is kept as it is (which
+    /// [`Manifest::parse`] refuses).
+    pub fn args_for(&self, reference: &str) -> Option<Vec<String>> {
+        if !SecretsCommand::is_reference(reference) {
+            return None;
+        }
+        let args = self
+            .args
+            .iter()
+            .map(|arg| {
+                if arg == REFERENCE_PLACEHOLDER {
+                    reference.to_owned()
+                } else {
+                    arg.clone()
+                }
+            })
+            .collect();
+        Some(args)
+    }
 }
 
 /// What a setting's value is. A later build may know more kinds.
@@ -381,6 +552,9 @@ pub struct Manifest {
     /// How its tools show its resources.
     #[serde(default)]
     pub views: Vec<ViewDecl>,
+    /// The roles the plugin fills.
+    #[serde(default)]
+    pub provides: Provides,
     /// What loaded but is not honoured, filled by [`Manifest::parse`]. Never
     /// read from the file.
     #[serde(skip)]
@@ -609,6 +783,32 @@ pub enum ManifestError {
     FilterTooLong { view: String },
     #[error("view {view:?}: children: resource {resource:?} has no parent field that refers to the view's resource")]
     NotChildren { view: String, resource: String },
+    #[error("command {command:?}: env name {name:?} is not a variable name (a letter or _, then up to 127 letters, digits or _)")]
+    BadCommandEnvName { command: String, name: String },
+    #[error("command {command:?}: env name {name:?} is reserved (SMITHAGENTS_*, LD_*, DYLD_*, PATH and HOME)")]
+    ReservedCommandEnvName { command: String, name: String },
+    #[error("command {0:?} sets more than {max} variables", max = MAX_COMMAND_ENV)]
+    TooManyCommandEnv(String),
+    #[error(
+        "command {command:?}: env names the secret {key:?}, which the manifest does not declare"
+    )]
+    UnknownCommandEnvSecret { command: String, key: String },
+    #[error("secret {key:?}: from_command names {command:?}, which needs secrets of its own")]
+    CommandWithEnvAsSource { key: String, command: String },
+    #[error("a secrets provider fulfilled by code needs a newer contract")]
+    ProviderNeedsCommand,
+    #[error("[provides.secrets.command] names {0:?}, which is not one of the manifest's commands")]
+    ProviderUnknownCommand(String),
+    #[error(
+        "[provides.secrets.command] args must hold {{reference}} exactly once, as a whole argument"
+    )]
+    ProviderReferenceArg,
+    #[error("[provides.secrets.command] timeout_secs {0} is outside 1 to 60")]
+    ProviderTimeout(u32),
+    #[error("[provides.secrets.command] an exit code must be 1 to 255 and listed once, in only one of not_found_exit and signed_out_exit")]
+    ProviderExitCodes,
+    #[error("[provides.secrets.command] args holds more than {max} arguments", max = MAX_PROVIDER_ARGS)]
+    ProviderTooManyArgs,
 }
 
 impl ManifestError {
@@ -721,6 +921,35 @@ impl ManifestError {
             ManifestError::NotChildren { .. } => {
                 "a view's children are not records whose parent is the view's resource"
             }
+            ManifestError::BadCommandEnvName { .. } => {
+                "a command's env names a variable that is not valid"
+            }
+            ManifestError::ReservedCommandEnvName { .. } => {
+                "a command's env names a reserved variable"
+            }
+            ManifestError::TooManyCommandEnv(_) => "a command's env sets more than 16 variables",
+            ManifestError::UnknownCommandEnvSecret { .. } => {
+                "a command's env names a secret the plugin does not declare"
+            }
+            ManifestError::CommandWithEnvAsSource { .. } => {
+                "a secret is printed by a command that needs secrets itself"
+            }
+            ManifestError::ProviderNeedsCommand => {
+                "a secrets provider fulfilled by code needs a newer contract"
+            }
+            ManifestError::ProviderUnknownCommand(_) => {
+                "a secrets provider's command is not one the plugin declares"
+            }
+            ManifestError::ProviderReferenceArg => {
+                "a secrets provider's arguments must hold the reference once, as a whole argument"
+            }
+            ManifestError::ProviderTimeout(_) => {
+                "a secrets provider's timeout is outside 1 to 60 seconds"
+            }
+            ManifestError::ProviderExitCodes => "a secrets provider's exit codes are not valid",
+            ManifestError::ProviderTooManyArgs => {
+                "a secrets provider's command has more than 16 arguments"
+            }
         }
     }
 }
@@ -780,8 +1009,10 @@ impl Manifest {
     /// build does not load, a missing or unsafe entry file name, a host,
     /// key, kind or command name that is not valid, a duplicate, an interval
     /// outside 60 to 86400 seconds, a default that does not match its kind,
-    /// each rule a resource's fields, roles and shape break, and each rule a
-    /// view, a tool or an icon breaks.
+    /// each rule a resource's fields, roles and shape break, each rule a
+    /// view, a tool or an icon breaks, each rule a command's `env` breaks, a
+    /// `from_command` naming a command that has `env`, and each rule
+    /// `[provides.secrets]` and its binding break.
     ///
     /// A role, shape or category this build does not know is not an error:
     /// the manifest loads, and [`Manifest::notes`] says what was ignored.
@@ -842,6 +1073,23 @@ impl Manifest {
                     install_url(raw).ok_or_else(|| ManifestError::BadInstallUrl(c.name.clone()))?;
                 c.install_url = Some(normal);
             }
+            check_command_env(c)?;
+        }
+
+        // Each variable a command is given is one of the manifest's secrets,
+        // and those are the secrets that may leave their hosts out.
+        let declared: HashSet<&str> = m.secrets.iter().map(|s| s.key.as_str()).collect();
+        let mut env_keys = HashSet::new();
+        for c in &m.commands {
+            for key in c.env.values() {
+                if !declared.contains(key.as_str()) {
+                    return Err(ManifestError::UnknownCommandEnvSecret {
+                        command: c.name.clone(),
+                        key: key.clone(),
+                    });
+                }
+                env_keys.insert(key.clone());
+            }
         }
 
         let mut seen = HashSet::new();
@@ -859,16 +1107,26 @@ impl Manifest {
                 check_text(help, MAX_HELP_CHARS, || format!("secret {:?} help", s.key))?;
             }
             if let Some(source) = &s.from_command {
-                if !m.commands.iter().any(|c| c.name == source.command) {
+                let Some(command) = m.commands.iter().find(|c| c.name == source.command) else {
                     return Err(ManifestError::UnknownCommand {
+                        key: s.key.clone(),
+                        command: source.command.clone(),
+                    });
+                };
+                // It would wait on the secrets it is asked to print.
+                if !command.env.is_empty() {
+                    return Err(ManifestError::CommandWithEnvAsSource {
                         key: s.key.clone(),
                         command: source.command.clone(),
                     });
                 }
             }
             if s.hosts.is_empty() {
-                // Bound to the only host, or the manifest must say where it may go.
+                // Bound to the only host, or the manifest must say where it
+                // may go; a secret only commands use goes nowhere, also when
+                // the manifest has exactly one host.
                 match m.hosts.as_slice() {
+                    _ if env_keys.contains(&s.key) => {}
                     [only] => s.hosts = vec![only.clone()],
                     _ => return Err(ManifestError::SecretHostsRequired(s.key.clone())),
                 }
@@ -922,6 +1180,9 @@ impl Manifest {
         check_fields(&mut m)?;
         views::check_views(&m)?;
         tools::check_tools(&m)?;
+        if let Some(role) = &m.provides.secrets {
+            check_secrets_role(role, &m.commands)?;
+        }
         Ok(m)
     }
 
@@ -964,6 +1225,84 @@ impl Manifest {
         }
         Ok(Value::Object(out))
     }
+}
+
+/// The variables command `c` is given: at most [`MAX_COMMAND_ENV`], each
+/// named as a variable is and not reserved. Which secrets they name is
+/// checked once the secrets are read.
+fn check_command_env(c: &CommandDecl) -> Result<(), ManifestError> {
+    if c.env.len() > MAX_COMMAND_ENV {
+        return Err(ManifestError::TooManyCommandEnv(c.name.clone()));
+    }
+    for name in c.env.keys() {
+        let at = || (c.name.clone(), name.clone());
+        if !CommandDecl::is_valid_env_name(name) {
+            let (command, name) = at();
+            return Err(ManifestError::BadCommandEnvName { command, name });
+        }
+        if CommandDecl::is_reserved_env_name(name) {
+            let (command, name) = at();
+            return Err(ManifestError::ReservedCommandEnvName { command, name });
+        }
+    }
+    Ok(())
+}
+
+/// The checks of `[provides.secrets]`, given the manifest's commands: a
+/// binding is there and names one of them, its arguments hold the reference
+/// once as a whole argument, its timeout and exit codes are in range, and
+/// its two texts may be shown.
+fn check_secrets_role(role: &SecretsRole, commands: &[CommandDecl]) -> Result<(), ManifestError> {
+    let Some(binding) = &role.command else {
+        return Err(ManifestError::ProviderNeedsCommand);
+    };
+    if !commands.iter().any(|c| c.name == binding.name) {
+        return Err(ManifestError::ProviderUnknownCommand(binding.name.clone()));
+    }
+    if binding.args.len() > MAX_PROVIDER_ARGS {
+        return Err(ManifestError::ProviderTooManyArgs);
+    }
+    for (n, arg) in binding.args.iter().enumerate() {
+        // Named by its place: the argument is file text.
+        check_text(arg, MAX_PROVIDER_ARG_CHARS, || {
+            format!("provides.secrets.command arg {}", n + 1)
+        })?;
+    }
+    let whole = binding
+        .args
+        .iter()
+        .filter(|arg| *arg == REFERENCE_PLACEHOLDER)
+        .count();
+    let inside = binding
+        .args
+        .iter()
+        .any(|arg| arg != REFERENCE_PLACEHOLDER && arg.contains(REFERENCE_PLACEHOLDER));
+    if whole != 1 || inside {
+        return Err(ManifestError::ProviderReferenceArg);
+    }
+    if !PROVIDER_TIMEOUT_SECS.contains(&binding.timeout_secs) {
+        return Err(ManifestError::ProviderTimeout(binding.timeout_secs));
+    }
+    // Stops at the first code out of range or seen before, so it reads at
+    // most 256 of them.
+    let mut seen = HashSet::new();
+    if !binding
+        .not_found_exit
+        .iter()
+        .chain(&binding.signed_out_exit)
+        .all(|code| PROVIDER_EXIT_CODES.contains(code) && seen.insert(*code))
+    {
+        return Err(ManifestError::ProviderExitCodes);
+    }
+    check_text(&role.reference_label, MAX_REFERENCE_LABEL_CHARS, || {
+        "provides.secrets reference_label".into()
+    })?;
+    if let Some(example) = &role.reference_example {
+        check_text(example, MAX_REFERENCE_EXAMPLE_CHARS, || {
+            "provides.secrets reference_example".into()
+        })?;
+    }
+    Ok(())
 }
 
 /// Checks every resource's fields and shape, makes filterable the fields a
@@ -1231,6 +1570,15 @@ mod tests {
                     field: field(),
                 },
                 MAX_ENUM_VALUES,
+            ),
+            (
+                ManifestError::TooManyCommandEnv(String::new()),
+                MAX_COMMAND_ENV,
+            ),
+            (ManifestError::ProviderTooManyArgs, MAX_PROVIDER_ARGS),
+            (
+                ManifestError::ProviderTimeout(0),
+                *PROVIDER_TIMEOUT_SECS.end() as usize,
             ),
         ] {
             let rule = e.rule();

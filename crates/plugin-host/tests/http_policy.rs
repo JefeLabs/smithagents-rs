@@ -666,6 +666,71 @@ async fn a_secret_that_is_not_a_valid_header_value_is_denied_without_echoing_it(
     server.assert_untouched();
 }
 
+/// A plugin whose `config` secret only its command uses: named by the
+/// command's `env`, it has no hosts, though the manifest declares one.
+const COMMAND_ONLY: &str = r#"
+id = "vault-plug"
+name = "Vault plugin"
+version = "0.1.0"
+contract = 1
+host = "in-process"
+hosts = ["fixture.invalid"]
+
+[[commands]]
+name = "acme-cli"
+label = "Acme CLI"
+env = { ACME_CONFIG = "config" }
+
+[[secrets]]
+key = "config"
+label = "Device configuration"
+"#;
+
+const CONFIG: &str = "cfg-5ecret-value-5";
+
+#[tokio::test]
+async fn a_secret_with_no_hosts_is_sent_nowhere_not_even_to_loopback() {
+    let server = TestServer::start().await;
+    let mut manifest = Manifest::parse(COMMAND_ONLY).unwrap();
+    assert!(manifest.secrets[0].hosts.is_empty());
+    // As in `manifest`: localhost reaches the policy's own checks.
+    manifest.hosts.push("localhost".into());
+    let secrets = Arc::new(StaticSecrets(HashMap::from([(
+        ("vault-plug".to_string(), "config".to_string()),
+        CONFIG.to_string(),
+    )])));
+
+    for (policy, url) in [
+        (loopback(), server.url("/echo")),
+        (HttpPolicy::default(), "https://localhost/".to_string()),
+    ] {
+        let services = HostServices::new(&manifest, secrets.clone(), policy).unwrap();
+        let call = Arc::new(services).begin_call(CallPurpose::Sync);
+        for auth in [
+            Auth::Bearer {
+                secret: "config".into(),
+            },
+            Auth::Basic {
+                user_secret: "config".into(),
+                password_secret: "config".into(),
+            },
+            Auth::Header {
+                name: "X-Api-Key".into(),
+                secret: "config".into(),
+            },
+        ] {
+            let result = call.http(with_auth(&url, auth)).await;
+            if let Err(e) = &result {
+                assert!(!format!("{e:?}").contains(CONFIG), "{e:?}");
+            }
+            let reason = denied(result, "is not allowed in any request");
+            assert_eq!(reason, "secret \"config\" is not allowed in any request");
+        }
+    }
+
+    server.assert_untouched();
+}
+
 // ---------------------------------------------------------------- construction
 
 #[test]

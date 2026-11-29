@@ -350,6 +350,14 @@ impl From<ManagerError> for ApiError {
                 "command_failed",
                 clean_message(&e.to_string()),
             ),
+            // The key and the secrets service's sentence, for the holder of
+            // the daemon's token. The sentence can name what secrets.toml
+            // points at: it is answered here and never logged.
+            ManagerError::CommandSecret { key, sentence } => Self::new(
+                S::CONFLICT,
+                "plugin_not_ready",
+                format!("{key}: {sentence}"),
+            ),
             e @ ManagerError::InvalidSort(_) => Self::new(
                 S::BAD_REQUEST,
                 "invalid_sort",
@@ -411,7 +419,9 @@ fn install_error(e: InstallError) -> ApiError {
 impl From<SecretsError> for ApiError {
     /// Each message is a fixed sentence or the file's own sentence (a table,
     /// a key or a line, never what a line holds), so it is answered as it
-    /// is. The service logged an `Io`'s kind already.
+    /// is, to the holder of the daemon's token, and never logged: the log
+    /// never holds text from `secrets.toml`, and a table or a key can be a
+    /// pasted token. The service logged an `Io`'s kind already.
     fn from(e: SecretsError) -> Self {
         use StatusCode as S;
         let (status, code) = match &e {
@@ -645,6 +655,7 @@ async fn sync_plugin_resource(
             | ManagerError::InstallInProgress
             | ManagerError::Install(_)
             | ManagerError::Command(_)
+            | ManagerError::CommandSecret { .. }
             | ManagerError::InvalidSort(_)
             | ManagerError::InvalidFilter(_)
             | ManagerError::Store(_)),
@@ -2019,6 +2030,29 @@ mod tests {
         assert_eq!(
             ApiError::from(ManagerError::Command(T::Failed { status: Some(1) })).message,
             "the command failed (exit status 1)"
+        );
+    }
+
+    // The holder of the daemon's token is told the key and the service's
+    // sentence; the error itself, as a log would show it, names the key only.
+    #[test]
+    fn a_command_whose_secret_does_not_resolve_is_not_ready_with_its_sentence() {
+        let pasted = "ghp_api5ecret000000000000000000000000000000";
+        let e = ManagerError::CommandSecret {
+            key: "token".into(),
+            sentence: format!("the variable {pasted} is not set"),
+        };
+        let logged = format!("{e} {e:?} {e:#?}");
+        assert!(logged.contains("token"), "{logged}");
+        assert!(!logged.contains(pasted), "{logged}");
+        let api = ApiError::from(e);
+        assert_eq!(
+            (api.status, api.code.as_ref()),
+            (StatusCode::CONFLICT, "plugin_not_ready")
+        );
+        assert_eq!(
+            api.message,
+            format!("token: the variable {pasted} is not set")
         );
     }
 

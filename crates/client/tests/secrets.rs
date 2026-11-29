@@ -1,6 +1,8 @@
 //! Secrets through the client, against the real `smithagentsd`: the four
-//! calls on the installed wasm fixture's `token`, and the process-level proof
-//! that no secret's value reaches the daemon's log, an answer or an event.
+//! calls on the installed wasm fixture's `token`, the process-level proof
+//! that no secret's value reaches the daemon's log, an answer or an event,
+//! and that a check alone brings back a plugin held for a missing secret
+//! (which needs the daemon to connect its secrets service to its manager).
 //!
 //! Every program the daemon runs here is a script the test wrote. A check is
 //! only ever asked for the fixture, never of everything (`{}`): a built-in
@@ -53,6 +55,9 @@ const PASTED_NAME: &str = "ghp_fake5ecret0000000000000000000000000000";
 /// A token-like text pasted where a provider's id belongs: a plugin id by the
 /// rule, and no plugin's.
 const PASTED_PROVIDER: &str = "fake-5ecret-vault";
+/// A token-like text pasted where a provider's reference belongs: a reference
+/// by the rule.
+const PASTED_REFERENCE: &str = "team/ref-5ecret0000000000000000000000000";
 
 const POINTER_BODY: &str = r#"the body must be {"kind": "env", "name": ...} or {"kind": "provider", "provider": ..., "reference": ...}"#;
 const CHECK_BODY: &str = r#"the body must be {} or {"plugin_id": "<id>"}"#;
@@ -300,10 +305,11 @@ impl Daemon {
     /// Stops the daemon, then looks for the daemon's token and a fake value in
     /// its whole log (which must hold each of `logged`, so the log is the one
     /// that was written), for a fake value in every answer and every event,
-    /// and for a run of a recorder. An answer may name the two pasted names
-    /// ([`PASTED_NAME`], [`PASTED_PROVIDER`]): the overview names what an
-    /// entry holds, as the owner wrote it, to the owner's app. The log, which
-    /// outlives the file's fix, is searched with nothing taken out.
+    /// and for a run of a recorder. An answer may name the pasted texts
+    /// ([`PASTED_NAME`], [`PASTED_PROVIDER`], [`PASTED_REFERENCE`]): the
+    /// overview names what an entry holds, as the owner wrote it, to the
+    /// owner's app. The log, which outlives the file's fix, is searched with
+    /// nothing taken out.
     fn holds_no_value(self, logged: &[&str]) {
         stop_daemon(self.home.path());
         let log = self.home.log();
@@ -324,7 +330,10 @@ impl Daemon {
         );
         assert!(self.seen.len() > 5, "{:?}", self.seen);
         for seen in &self.seen {
-            let seen = seen.replace(PASTED_NAME, "").replace(PASTED_PROVIDER, "");
+            let seen = seen
+                .replace(PASTED_NAME, "")
+                .replace(PASTED_PROVIDER, "")
+                .replace(PASTED_REFERENCE, "");
             assert!(!seen.contains(FAKE), "a value is in an answer: {seen}");
         }
         assert!(
@@ -448,9 +457,9 @@ async fn no_value_reaches_the_daemon_s_log_an_answer_or_an_event() {
     );
 
     // A token pasted where a variable's name belongs, then where a
-    // provider's id belongs: the overview names it to the owner's app, as
-    // written; the log says only that the entry gave nothing (see
-    // `holds_no_value`).
+    // provider's id and its reference belong: the overview names them to
+    // the owner's app, as written; the log says only that the entry gave
+    // nothing (see `holds_no_value`).
     d.write_file(&format!(
         "[fixture-wasm]\ntoken = {{ env = \"{PASTED_NAME}\" }}\n"
     ));
@@ -467,9 +476,16 @@ async fn no_value_reaches_the_daemon_s_log_an_answer_or_an_event() {
         (SecretState::Empty, Some(not_set.as_str()))
     );
     d.write_file(&format!(
-        "[fixture-wasm]\ntoken = {{ provider = \"{PASTED_PROVIDER}\", reference = \"team/x\" }}\n"
+        "[fixture-wasm]\ntoken = {{ provider = \"{PASTED_PROVIDER}\", reference = \"{PASTED_REFERENCE}\" }}\n"
     ));
     let o = d.check().await;
+    assert_eq!(
+        token(&o).origin,
+        SecretOrigin::Provider {
+            provider: PASTED_PROVIDER.into(),
+            reference: PASTED_REFERENCE.into()
+        }
+    );
     let no_provider = format!("no plugin named {PASTED_PROVIDER} provides secrets");
     assert_eq!(
         (token(&o).state, token(&o).message.as_deref()),
@@ -683,6 +699,31 @@ async fn no_value_reaches_the_daemon_s_log_an_answer_or_an_event() {
         d.keep(&err);
         assert_api(&err, 409, "secrets_file_unusable", shape);
     }
+    // A token pasted as a key, then as a table: the sentence names it, as
+    // the owner wrote it; the log gives the reason's class only (see
+    // `holds_no_value`).
+    for (text, reason) in [
+        (
+            format!("[fixture-wasm]\n{PASTED_NAME} = \"x\"\n"),
+            format!(
+                "fixture-wasm.{PASTED_NAME} must be {{ env = ... }}, {{ command = [...] }} \
+                 or {{ provider = ..., reference = ... }}"
+            ),
+        ),
+        (
+            format!("[{PASTED_NAME}]\ntoken = \"x\"\n"),
+            format!("[{PASTED_NAME}] is not a plugin id"),
+        ),
+    ] {
+        d.write_file(&text);
+        let sentence = format!("secrets.toml cannot be used: {reason}");
+        let o = d.check().await;
+        assert_eq!(o.file.message.as_deref(), Some(sentence.as_str()));
+        assert_eq!(
+            (token(&o).state, token(&o).message.as_deref()),
+            (SecretState::Failed, Some(sentence.as_str()))
+        );
+    }
     d.write_file("[fixture-wasm]\ntoken = pasted-5ecret\n");
     let not_toml = "secrets.toml cannot be used: it is not valid TOML (line 2)";
     let o = d.check().await;
@@ -700,7 +741,9 @@ async fn no_value_reaches_the_daemon_s_log_an_answer_or_an_event() {
         .await;
 
     // Fixed by hand, the file is used at once, and the app's edit keeps the
-    // owner's comment. A run that has the value goes on.
+    // owner's comment. The plugin, held since the file's sentence, comes
+    // back at a check alone: the daemon has connected its secrets service
+    // to its plugin manager, or a check would renew nothing.
     d.write_file(&format!("{HEADER}\n\n# The owner's note.\n"));
     let status = client
         .set_plugin_secret(FIXTURE, "token", &env("A1_CLIENT_LEAK_VAR"))
@@ -717,8 +760,12 @@ async fn no_value_reaches_the_daemon_s_log_an_answer_or_an_event() {
             "{HEADER}\n\n# The owner's note.\n\n[fixture-wasm]\ntoken = {{ env = \"A1_CLIENT_LEAK_VAR\" }}\n"
         )
     );
-    client.sync_plugin_resource(FIXTURE, "items").await.unwrap();
-    d.plugin_until("six items", |s| {
+    let o = d.check().await;
+    assert_eq!(
+        (token(&o).state, token(&o).message.as_deref()),
+        (SecretState::Ok, None)
+    );
+    d.plugin_until("six items after a check", |s| {
         s.state == PluginState::Ready && s.resources[0].item_count == 6
     })
     .await;
@@ -739,6 +786,8 @@ async fn no_value_reaches_the_daemon_s_log_an_answer_or_an_event() {
         "a secret did not resolve: its entry's variable is not set",
         "a secret did not resolve: its entry's provider does not provide secrets",
         "a secret did not resolve: its command failed (exit status 3)",
+        "a secret did not resolve: secrets.toml cannot be used: an entry has the wrong shape",
+        "a secret did not resolve: secrets.toml cannot be used: a table is not a plugin id",
         "a secret did not resolve: secrets.toml cannot be used: it is not valid TOML (line 2)",
     ]);
 }

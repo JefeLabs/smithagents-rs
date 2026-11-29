@@ -18,7 +18,7 @@ Not in this plan: a sign-in screen, a list of sign-ins, checking on a timer (the
 
 ## Global Constraints
 
-- **The anti-goal.** No field anywhere takes a value: the form asks for a variable's name or a provider's reference, never a secret. The app holds no value (the overview carries none) and logs no reference: a log line names a plugin, a key or a variable and a state, never an origin's reference. The app shows a variable's NAME, its pointer's origin and its state.
+- **The anti-goal.** No field anywhere takes a value: the form asks for a variable's name or a provider's reference, never a secret. The app holds no value (the overview carries none) and logs no reference and no text from `secrets.toml`: a log line names a plugin, a key its manifest declares and a state; never a variable of `[agent_env]` (a key of the file), an origin's variable, provider or reference, nor the file's message (`file.message`). The app shows a variable's NAME, its pointer's origin and its state.
 - **Words.** SmithAgents; a Workspace, never a "Space"; the made-up provider in tests and docs is `fake-vault` ("Fake Vault"); the owner's own command-line tools are never named.
 - **Public repository.** No personal names, emails, tokens, home-directory paths or private repository names anywhere committed.
 - **Tests** never launch the app, capture the screen, open a native dialog or use the network beyond loopback. GPUI tests are headless (`#[gpui_kit::test]`) with a fake `SecretCommands`; a link test runs the real daemon from `common::daemon_bin()` with `fake-claude`, never asks for a check of everything (a built-in GitHub plugin beside the daemon binary would run the machine's `gh`), and gives the daemon only variables named `A1_…` with fake values.

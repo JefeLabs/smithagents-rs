@@ -9,6 +9,7 @@
 //! and the runtime looks idle meanwhile. The manager's wall clock follows
 //! tokio's (`Env::clock`), so stored times are exact as well.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -25,8 +26,8 @@ use smithagents_core::plugin::{MissingCommand, PluginState, PluginStatus, Resour
 use smithagents_core::secrets::{SecretOrigin, SecretState, SecretStatus, SecretsOverview};
 use smithagents_plugin_fixture::Fixture;
 use smithagents_plugin_host::{
-    CallError, CallHandle, CommandFinder, InstallError, LinkedRuntime, PluginRuntime, Secret,
-    SecretError, SecretSource, StaticSecrets,
+    CallError, CallHandle, CommandFinder, CommandRun, CommandRunError, CommandState, InstallError,
+    LinkedRuntime, PluginRuntime, Secret, SecretError, SecretSource, StaticSecrets,
 };
 use smithagents_plugin_protocol::{
     FilterError, HostApi, HostMode, Item, Manifest, Plugin, PluginError, PluginId, SyncPage,
@@ -35,7 +36,8 @@ use smithagents_plugin_protocol::{
 use smithagents_server::events::EventBus;
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{
-    ItemsRequest, LoadedPlugin, ManagerConfig, ManagerError, Origin, PluginManager, WallClock,
+    embedded_plugins, ItemsRequest, LoadedPlugin, ManagerConfig, ManagerError, Origin,
+    PluginManager, WallClock,
 };
 use smithagents_server::secrets::{CheckScope, SecretsService};
 use smithagents_server::store::{PluginConfig, Store, StoreError};
@@ -3342,6 +3344,51 @@ async fn an_installed_plugin_declaring_a_command_is_never_run() {
     assert_eq!(gh_runs(dir.path()), Vec::<String>::new());
 }
 
+// Only a built-in plugin's commands run, so only a built-in plugin can be a
+// provider: a third party's plugin that declares the role (which needs one
+// of its commands) is held as any installed plugin with commands is.
+#[tokio::test]
+async fn an_installed_plugin_declaring_the_secrets_role_is_held_and_runs_nothing() {
+    let env = env().await;
+    let dir = tempfile::tempdir().unwrap();
+    // A command of that name is there: only the approval keeps it from running.
+    fake_gh(dir.path(), "gh version 2.41.0", SIGNED_IN);
+    let rt = Scripted::new(|req| ok(three_pages(req.cursor.as_deref())));
+    let role = "[provides.secrets]\nreference_label = \"Path\"\n\n\
+                [provides.secrets.command]\nname = \"gh\"\nargs = [\"get\", \"{reference}\"]\n";
+    let manifest = manifest(
+        "third-vault",
+        &[("items", 60)],
+        &format!("{GH_COMMAND}{role}"),
+    );
+    assert!(manifest.provides.secrets.is_some());
+    let m = env
+        .start_cfg(
+            vec![installed(manifest, rt.runtime())],
+            no_secrets(),
+            commands_cfg(dir.path()),
+        )
+        .await;
+
+    let s = m.set_enabled("third-vault", true).await.unwrap();
+    assert!(
+        matches!(
+            &s.state,
+            PluginState::NeedsSetup { message, .. }
+                if message == "command-line programs need approval, which is not built yet"
+        ),
+        "{:?}",
+        s.state
+    );
+    m.run_due().await;
+    env.advance(secs(3600)).await;
+    m.run_due().await;
+
+    assert_eq!(rt.calls(), 0);
+    // Its command was never run, not even to read its version.
+    assert_eq!(gh_runs(dir.path()), Vec::<String>::new());
+}
+
 #[tokio::test]
 async fn a_command_backed_secret_signs_a_builtin_plugin_in_after_the_configured_sources() {
     let mut env = env().await;
@@ -4051,4 +4098,891 @@ async fn a_check_that_ends_after_sync_now_does_not_overwrite_the_newer_one() {
     // then `a`, no longer held. Had the old result been kept, neither would.
     assert_eq!(rt.calls(), 2);
     assert_eq!(status(&m, "racing").await.state, PluginState::Ready);
+}
+
+// ---------------------------------------------------------------------------
+// A command's secrets, and the view the secrets service is lent
+//
+// A command's `env` names its secrets: the manager resolves them through its
+// source before it starts anything and gives them to the command as
+// variables. The scripts write what they were given into the test's own
+// directory; an assertion's message names variables, never what a file holds
+// (it is the test process's whole environment).
+
+/// `dump` is given two secrets, `plain` none. `dump` declares a version, so a
+/// check of it runs `dump --version`.
+const ENV_COMMANDS: &str = "[[commands]]\nname = \"dump\"\nlabel = \"Dump\"\n\
+    min_version = \"1.0.0\"\nenv = { DUMP_TOKEN = \"token\", DUMP_ZONE = \"zone\" }\n\
+    [[commands]]\nname = \"plain\"\nlabel = \"Plain\"\n\
+    [[secrets]]\nkey = \"token\"\nlabel = \"Token\"\n\
+    [[secrets]]\nkey = \"zone\"\nlabel = \"Zone\"\n";
+
+/// The fake `dump` and `plain` in `dir`. Each appends its arguments to
+/// `<name>.log` and writes its environment to `<name>.env` (`dump --version`
+/// to `version.env`), then prints one line: `plain`, `dump 1.2.0` for the
+/// version, else what `<dir>/answer` holds, or `done`.
+fn env_scripts(dir: &Path) {
+    let d = dir.display();
+    script(
+        dir,
+        "dump",
+        &format!(
+            "echo \"$*\" >> '{d}/dump.log'\n\
+             case \"$1\" in\n\
+             --version) env > '{d}/version.env'; echo 'dump 1.2.0' ;;\n\
+             *) env > '{d}/dump.env'; if [ -f '{d}/answer' ]; then cat '{d}/answer'; else echo done; fi ;;\n\
+             esac"
+        ),
+    );
+    script(
+        dir,
+        "plain",
+        &format!("echo \"$*\" >> '{d}/plain.log'\nenv > '{d}/plain.env'\necho plain"),
+    );
+}
+
+fn args(list: &[&str]) -> Vec<String> {
+    list.iter().map(|a| a.to_string()).collect()
+}
+
+/// A run of `args` in `cwd` with no variable of its own; the clock is frozen,
+/// so its 10 s cannot pass early.
+fn run_in<'a>(args: &'a [String], cwd: &'a Path) -> CommandRun<'a> {
+    CommandRun {
+        args,
+        cwd,
+        env: &[],
+        timeout: secs(10),
+    }
+}
+
+/// What `<dir>/<file>` holds; nothing when it was never written.
+fn read(dir: &Path, file: &str) -> String {
+    std::fs::read_to_string(dir.join(file)).unwrap_or_default()
+}
+
+/// The runs a fake command logged, as their arguments, without its version
+/// checks.
+fn runs_of(dir: &Path, log: &str) -> Vec<String> {
+    read(dir, log)
+        .lines()
+        .filter(|l| *l != "--version")
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The names of the variables an `env` dump holds, for a message: never their
+/// values.
+fn names(dump: &str) -> Vec<&str> {
+    dump.lines()
+        .filter_map(|l| l.split_once('=').map(|(name, _)| name))
+        .collect()
+}
+
+fn has(dump: &str, line: &str) -> bool {
+    dump.lines().any(|l| l == line)
+}
+
+/// Secrets the test sets and unsets, by plugin and key.
+#[derive(Default)]
+struct Switched(Mutex<HashMap<(String, String), String>>);
+
+impl Switched {
+    fn set(&self, plugin: &str, key: &str, value: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .insert((plugin.into(), key.into()), value.into());
+    }
+
+    fn unset(&self, plugin: &str, key: &str) {
+        self.0.lock().unwrap().remove(&(plugin.into(), key.into()));
+    }
+}
+
+#[async_trait]
+impl SecretSource for Switched {
+    async fn get(&self, plugin: &PluginId, key: &str) -> Result<Option<Secret>, SecretError> {
+        let values = self.0.lock().unwrap();
+        Ok(values
+            .get(&(plugin.to_string(), key.to_string()))
+            .map(Secret::new))
+    }
+}
+
+#[tokio::test]
+async fn a_command_is_given_the_secrets_its_env_names_and_not_run_without_them() {
+    let env = env().await;
+    let (dir, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    env_scripts(dir.path());
+    let source = Arc::new(Switched::default());
+    source.set("env-plug", "token", "dump-token-5ecret");
+    source.set("env-plug", "zone", "dump-zone-5ecret");
+    let rt = Scripted::new(|_| ok(page(vec![], None, true)));
+    let m = env
+        .start_cfg(
+            vec![builtin(
+                manifest("env-plug", &[], ENV_COMMANDS),
+                rt.runtime(),
+            )],
+            source.clone(),
+            commands_cfg(dir.path()),
+        )
+        .await;
+    let go = args(&["go"]);
+
+    let answer = m
+        .run_command("env-plug", "dump", run_in(&go, work.path()))
+        .await;
+    assert_eq!(answer.unwrap().as_deref(), Some("done"));
+    let dumped = read(dir.path(), "dump.env");
+    assert!(
+        has(&dumped, "DUMP_TOKEN=dump-token-5ecret"),
+        "{:?}",
+        names(&dumped)
+    );
+    assert!(
+        has(&dumped, "DUMP_ZONE=dump-zone-5ecret"),
+        "{:?}",
+        names(&dumped)
+    );
+    // As variables only: its arguments are the run's.
+    assert_eq!(runs_of(dir.path(), "dump.log"), ["go"]);
+
+    // Another command of the plugin, whose declaration names none, is given
+    // none of them.
+    let answer = m
+        .run_command("env-plug", "plain", run_in(&go, work.path()))
+        .await;
+    assert_eq!(answer.unwrap().as_deref(), Some("plain"));
+    let plain = read(dir.path(), "plain.env");
+    assert!(names(&plain).contains(&"PATH"), "{:?}", names(&plain));
+    assert!(
+        !names(&plain).iter().any(|n| n.starts_with("DUMP_")),
+        "{:?}",
+        names(&plain)
+    );
+    assert!(!plain.contains("dump-token-5ecret") && !plain.contains("dump-zone-5ecret"));
+
+    // Its version is read without them.
+    let state = m.command_state("env-plug", "dump").await.unwrap();
+    assert!(
+        matches!(
+            state,
+            CommandState::Ready {
+                version: Some(_),
+                ..
+            }
+        ),
+        "{state:?}"
+    );
+    let version = read(dir.path(), "version.env");
+    assert!(names(&version).contains(&"PATH"), "{:?}", names(&version));
+    assert!(
+        !names(&version).iter().any(|n| n.starts_with("DUMP_")),
+        "{:?}",
+        names(&version)
+    );
+    assert!(!version.contains("dump-token-5ecret") && !version.contains("dump-zone-5ecret"));
+
+    // The first secret that does not resolve, by variable name, is named,
+    // and nothing is started.
+    std::fs::remove_file(dir.path().join("dump.env")).unwrap();
+    source.unset("env-plug", "zone");
+    let err = m
+        .run_command("env-plug", "dump", run_in(&go, work.path()))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, ManagerError::CommandSecret { key, sentence }
+            if key == "zone" && sentence == "nothing is configured for it"),
+        "{err:?}"
+    );
+    source.unset("env-plug", "token");
+    let err = m
+        .run_command("env-plug", "dump", run_in(&go, work.path()))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, ManagerError::CommandSecret { key, sentence }
+            if key == "token" && sentence == "nothing is configured for it"),
+        "{err:?}"
+    );
+    assert!(!dir.path().join("dump.env").exists(), "the command ran");
+    assert_eq!(runs_of(dir.path(), "dump.log"), ["go"]);
+    // A command that names no secret needs none.
+    let answer = m
+        .run_command("env-plug", "plain", run_in(&go, work.path()))
+        .await;
+    assert_eq!(answer.unwrap().as_deref(), Some("plain"));
+}
+
+// The service's sentence can name what an entry of secrets.toml points at
+// (here a token pasted as a variable's name): the caller is given it, and no
+// log line is. Nor is anything the command printed, which the caller alone
+// is given.
+#[tokio::test]
+async fn neither_a_command_s_secret_nor_its_answer_is_in_a_log_line() {
+    const PASTED: &str = "ghp_dump5ecret00000000000000000000000000000";
+    const PRINTED: &str = "ghp_answer5ecret0000000000000000000000000";
+    let logs = logs();
+    let mut env = env().await;
+    let (dir, home, work) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    env_scripts(dir.path());
+    std::fs::write(dir.path().join("answer"), format!("{PRINTED}\n")).unwrap();
+    let _token = Unset::set("A1P2_T3_DUMP_TOKEN_V1", "log-token-5ecret");
+    let _zone = Unset::set("A1P2_T3_DUMP_ZONE_V1", "log-zone-5ecret");
+    let entries = |token: &str| {
+        format!("[env-plug]\ntoken = {{ env = \"{token}\" }}\nzone = {{ env = \"A1P2_T3_DUMP_ZONE_V1\" }}\n")
+    };
+    write_secrets(home.path(), &entries("A1P2_T3_DUMP_TOKEN_V1"), 0o600);
+    let rt = Scripted::new(|_| ok(page(vec![], None, true)));
+    let (m, _service) = env
+        .start_served(
+            vec![builtin(
+                manifest("env-plug", &[], ENV_COMMANDS),
+                rt.runtime(),
+            )],
+            home.path(),
+            commands_cfg(dir.path()),
+        )
+        .await;
+    let go = args(&["go"]);
+
+    let answer = m
+        .run_command("env-plug", "dump", run_in(&go, work.path()))
+        .await
+        .unwrap();
+    assert_eq!(answer.as_deref(), Some(PRINTED), "its caller is given it");
+    let dumped = read(dir.path(), "dump.env");
+    assert!(
+        has(&dumped, "DUMP_TOKEN=log-token-5ecret"),
+        "{:?}",
+        names(&dumped)
+    );
+
+    write_secrets(home.path(), &entries(PASTED), 0o600);
+    let err = m
+        .run_command("env-plug", "dump", run_in(&go, work.path()))
+        .await
+        .unwrap_err();
+    let wire = format!("the variable {PASTED} is not set");
+    assert!(
+        matches!(&err, ManagerError::CommandSecret { key, sentence }
+            if key == "token" && *sentence == wire),
+        "the caller is given the service's sentence"
+    );
+    // Safe to log as it is: its text and its `Debug` name the key only.
+    assert_eq!(
+        err.to_string(),
+        "the command's secret token did not resolve"
+    );
+    let debug = format!("{err:?} {err:#?}");
+    assert!(debug.contains("\"token\""), "the key is shown");
+    assert!(!debug.contains(PASTED), "the sentence is shown");
+    let log = logs.text();
+    let ours: Vec<&str> = log.lines().filter(|l| l.contains("env-plug")).collect();
+    assert!(
+        ours.iter().any(|line| line.contains("DEBUG")
+            && line.contains("plugin=env-plug")
+            && line.contains("command=dump")
+            && line.contains("key=token")
+            && !line.contains("is not set")),
+        "{ours:#?}"
+    );
+    let text = said(&m.list().await, &env.drain()) + &log;
+    for leak in [PASTED, PRINTED, "log-token-5ecret", "log-zone-5ecret"] {
+        assert!(!text.contains(leak), "{ours:#?}");
+    }
+}
+
+/// Answers once the test lets it, and counts the asks: every secret of
+/// `env-plug` resolves, and nothing is configured for `env-unset`'s.
+struct Gated {
+    asked: AtomicUsize,
+    gate: Semaphore,
+}
+
+#[async_trait]
+impl SecretSource for Gated {
+    async fn get(&self, plugin: &PluginId, _: &str) -> Result<Option<Secret>, SecretError> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        self.gate.acquire().await.unwrap().forget();
+        Ok((plugin.as_ref() == "env-plug").then(|| Secret::new("gated-5ecret")))
+    }
+}
+
+// A provider can take a while to answer (a vault unlocking): a plugin turned
+// off meanwhile runs nothing, as one turned off before.
+#[tokio::test]
+async fn a_plugin_turned_off_while_its_command_s_secrets_resolve_runs_nothing() {
+    let env = env().await;
+    let (dir, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    env_scripts(dir.path());
+    let source = Arc::new(Gated {
+        asked: AtomicUsize::new(0),
+        gate: Semaphore::new(0),
+    });
+    let rt = Scripted::new(|_| ok(page(vec![], None, true)));
+    let m = env
+        .start_cfg(
+            vec![
+                builtin(manifest("env-plug", &[], ENV_COMMANDS), rt.runtime()),
+                builtin(manifest("env-unset", &[], ENV_COMMANDS), rt.runtime()),
+            ],
+            source.clone(),
+            commands_cfg(dir.path()),
+        )
+        .await;
+    let run = |id: &'static str| {
+        let (m, work) = (m.clone(), work.path().to_path_buf());
+        tokio::spawn(async move {
+            let go = args(&["go"]);
+            m.run_command(id, "dump", run_in(&go, &work)).await
+        })
+    };
+
+    // Its secrets resolve after it was turned off.
+    let resolving = run("env-plug");
+    until("the first secret is asked for", || {
+        source.asked.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    m.set_enabled("env-plug", false).await.unwrap();
+    source.gate.add_permits(2);
+    let result = resolving.await.unwrap();
+    assert!(matches!(result, Err(ManagerError::Disabled)), "{result:?}");
+
+    // Its secret does not resolve after it was turned off: it is off, which
+    // is what the caller is told, not why a secret it no longer needs failed.
+    let failing = run("env-unset");
+    until("its first secret is asked for", || {
+        source.asked.load(Ordering::SeqCst) == 3
+    })
+    .await;
+    m.set_enabled("env-unset", false).await.unwrap();
+    source.gate.add_permits(1);
+    let result = failing.await.unwrap();
+    assert!(matches!(result, Err(ManagerError::Disabled)), "{result:?}");
+
+    assert!(!dir.path().join("dump.env").exists(), "the command ran");
+    assert_eq!(runs_of(dir.path(), "dump.log"), Vec::<String>::new());
+}
+
+/// `probe` is given one secret; it ends as its first argument says.
+const PROBE_COMMAND: &str = "[[commands]]\nname = \"probe\"\nlabel = \"Probe\"\n\
+    env = { PROBE_TOKEN = \"token\" }\n\
+    [[secrets]]\nkey = \"token\"\nlabel = \"Token\"\n";
+/// A made-up token a command prints.
+const PROBE_PRINTS: &str = "ghp_probe5ecret00000000000000000000000000";
+
+/// The fake `probe` in `dir`: it appends its arguments to `probe.log` and
+/// writes its environment to `probe.env`; `fail` exits 7; `loud` prints
+/// [`PROBE_PRINTS`] 2000 times on each stream (more than 64 KiB) and exits 0,
+/// `loud-fail` the same and exits 5; `hang` touches `started` and sleeps
+/// for 600 s as the same process.
+fn probe_script(dir: &Path) {
+    let d = dir.display();
+    let loud = format!(
+        "i=0; while [ $i -lt 2000 ]; do echo {PROBE_PRINTS}; echo {PROBE_PRINTS} >&2; i=$((i+1)); done"
+    );
+    script(
+        dir,
+        "probe",
+        &format!(
+            "echo \"$*\" >> '{d}/probe.log'\n\
+             env > '{d}/probe.env'\n\
+             case \"$1\" in\n\
+             fail) exit 7 ;;\n\
+             loud) {loud}; exit 0 ;;\n\
+             loud-fail) {loud}; exit 5 ;;\n\
+             hang) touch '{d}/started'; exec sleep 600 ;;\n\
+             esac"
+        ),
+    );
+}
+
+/// `probe <how>` through `run_command_status`, for at most `timeout`.
+async fn probe(
+    m: &PluginManager,
+    work: &Path,
+    how: &str,
+    timeout: Duration,
+) -> Result<(), ManagerError> {
+    let words = args(&[how]);
+    let run = CommandRun {
+        args: &words,
+        cwd: work,
+        env: &[],
+        timeout,
+    };
+    m.run_command_status("probing", "probe", run).await
+}
+
+#[tokio::test]
+async fn a_status_run_answers_only_how_the_command_ended() {
+    let logs = logs();
+    let env = env().await;
+    let (dir, work) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    probe_script(dir.path());
+    let source = Arc::new(Switched::default());
+    source.set("probing", "token", "probe-token-5ecret");
+    let rt = Scripted::new(|_| ok(page(vec![], None, true)));
+    let m = env
+        .start_cfg(
+            vec![builtin(
+                manifest("probing", &[], PROBE_COMMAND),
+                rt.runtime(),
+            )],
+            source.clone(),
+            commands_cfg(dir.path()),
+        )
+        .await;
+
+    let ok_run = probe(&m, work.path(), "ok", secs(10)).await;
+    assert!(matches!(ok_run, Ok(())), "{ok_run:?}");
+    let given = read(dir.path(), "probe.env");
+    assert!(
+        has(&given, "PROBE_TOKEN=probe-token-5ecret"),
+        "{:?}",
+        names(&given)
+    );
+    let failed = probe(&m, work.path(), "fail", secs(10)).await;
+    assert!(
+        matches!(
+            failed,
+            Err(ManagerError::Command(CommandRunError::Failed {
+                status: Some(7)
+            }))
+        ),
+        "{failed:?}"
+    );
+
+    // What it prints is never read: more than 64 KiB is no error, and none
+    // of it is in the answer, an error or a log line.
+    let loud = probe(&m, work.path(), "loud", secs(10)).await;
+    assert!(matches!(loud, Ok(())), "{loud:?}");
+    let loud_failed = probe(&m, work.path(), "loud-fail", secs(10))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            loud_failed,
+            ManagerError::Command(CommandRunError::Failed { status: Some(5) })
+        ),
+        "{loud_failed:?}"
+    );
+    for text in [
+        format!("{loud:?}"),
+        format!("{loud_failed:?} {loud_failed}"),
+        logs.text(),
+    ] {
+        assert!(
+            !text.contains("ghp_probe5ecret"),
+            "a printed token was kept"
+        );
+    }
+
+    // Past its time limit it is stopped.
+    let hang = {
+        let (m, work) = (m.clone(), work.path().to_path_buf());
+        tokio::spawn(async move { probe(&m, &work, "hang", secs(5)).await })
+    };
+    file_appears(dir.path().join("started")).await;
+    env.advance(secs(5) + TICK).await;
+    let hung = hang.await.unwrap();
+    assert!(
+        matches!(hung, Err(ManagerError::Command(CommandRunError::Timeout))),
+        "{hung:?}"
+    );
+
+    // `run_command`'s refusals, before anything starts.
+    let ran = runs_of(dir.path(), "probe.log").len();
+    source.unset("probing", "token");
+    let refused = probe(&m, work.path(), "ok", secs(10)).await;
+    assert!(
+        matches!(&refused, Err(ManagerError::CommandSecret { key, sentence })
+            if key == "token" && sentence == "nothing is configured for it"),
+        "{refused:?}"
+    );
+    source.set("probing", "token", "probe-token-5ecret");
+    let unknown = m
+        .run_command_status("probing", "dump", run_in(&[], work.path()))
+        .await;
+    assert!(
+        matches!(unknown, Err(ManagerError::UnknownCommand)),
+        "{unknown:?}"
+    );
+    m.set_enabled("probing", false).await.unwrap();
+    let off = probe(&m, work.path(), "ok", secs(10)).await;
+    assert!(matches!(off, Err(ManagerError::Disabled)), "{off:?}");
+    assert_eq!(runs_of(dir.path(), "probe.log").len(), ran, "it ran");
+    assert_eq!(
+        runs_of(dir.path(), "probe.log"),
+        ["ok", "fail", "loud", "loud-fail", "hang"]
+    );
+}
+
+#[tokio::test]
+async fn the_view_says_whether_a_plugin_s_commands_may_run_and_renews_a_held_plugin() {
+    let mut env = env().await;
+    let source = Arc::new(Switched::default());
+    let secret = "[[secrets]]\nkey = \"token\"\nlabel = \"Token\"\n";
+    // Its first call waits for the test, so nothing but the renewal writes
+    // its sync rows meanwhile.
+    let (gate, watch) = (Arc::new(Semaphore::new(0)), DropWatch::default());
+    let rt = {
+        let (gate, watch) = (gate.clone(), watch.clone());
+        Scripted::new(move |req| match req.cursor.as_deref() {
+            None => gated(&gate, &watch, three_pages(None)),
+            cursor => ok(three_pages(cursor)),
+        })
+    };
+    let other = Scripted::new(|req| ok(three_pages(req.cursor.as_deref())));
+    let m = env
+        .start_with(
+            vec![
+                builtin(manifest("signed", &[("items", 60)], secret), rt.runtime()),
+                builtin(manifest("other", &[("items", 60)], ""), other.runtime()),
+            ],
+            source.clone(),
+        )
+        .await;
+    m.run_due().await;
+    assert!(matches!(
+        status(&m, "signed").await.state,
+        PluginState::NeedsAuth { .. }
+    ));
+    assert_eq!(rt.calls(), 0);
+
+    let view = m.view();
+    assert!(view.commands_usable("signed"));
+    assert!(!view.commands_usable("no-such"));
+    assert!(!view.renew_held("no-such").await);
+    // Held: time passing does not run it, nor does the source alone.
+    source.set("signed", "token", "view-5ecret");
+    env.advance(secs(600)).await;
+    m.run_due().await;
+    assert_eq!(rt.calls(), 0);
+
+    env.drain();
+    assert!(view.renew_held("signed").await);
+    assert_eq!(status(&m, "signed").await.state, PluginState::Ready);
+    // As enabling does: its status published, its sync rows saved due now,
+    // and the scheduler woken, which runs it without being asked.
+    let events = env.drain();
+    assert_eq!(
+        updates(&events, "signed").first().map(|s| &s.state),
+        Some(&PluginState::Ready)
+    );
+    until("the woken scheduler starts it", || rt.calls() == 1).await;
+    let stored = env.store.sync_state("signed", "items").await.unwrap();
+    assert_eq!(stored.next_due_at, Some(env.now()));
+    gate.add_permits(1);
+    m.run_due().await;
+    assert_eq!(rt.calls(), 3, "its resources were due at once");
+    assert_eq!(status(&m, "signed").await.state, PluginState::Ready);
+    assert!(!view.renew_held("signed").await, "not held any more");
+
+    m.set_enabled("signed", false).await.unwrap();
+    assert!(!view.commands_usable("signed"));
+    assert!(view.commands_usable("other"));
+    // The only handle: the scheduler's own is weak, and nothing runs.
+    drop(m);
+    assert!(
+        !view.commands_usable("other"),
+        "the view keeps nothing alive"
+    );
+    assert!(!view.renew_held("other").await);
+    assert!(!watch.dropped(), "a call was cancelled");
+}
+
+/// The secrets role, bound to the manifest's `gh`.
+const GH_ROLE: &str = "[provides.secrets]\nreference_label = \"Path\"\n\n\
+                       [provides.secrets.command]\nname = \"gh\"\nargs = [\"get\", \"{reference}\"]\n";
+
+// What the secrets service renews after a check is a plugin held because a
+// secret did not resolve, and nothing else: not one whose own service
+// refused the credentials it was given (a check that finds its secrets
+// resolving says nothing new of it, and a service may lock an account after
+// repeated refusals). Whether its commands may run is another question,
+// answered by `run_command`'s rule.
+#[tokio::test]
+async fn only_a_plugin_held_for_its_secrets_is_renewed() {
+    let env = env().await;
+    // No `gh` in it: a plugin that needs one needs setup.
+    let dir = tempfile::tempdir().unwrap();
+    let source = Arc::new(Switched::default());
+    let secret = "[[secrets]]\nkey = \"token\"\nlabel = \"Token\"\n";
+    let calm = || Scripted::new(|req| ok(three_pages(req.cursor.as_deref())));
+    let (off, ready, unset_up, quiet) = (calm(), calm(), calm(), calm());
+    let stuck = Scripted::with_mode(HostMode::Dylib, |_| fail(CallError::Timeout));
+    let erring = Scripted::new(|_| fail(other("upstream is down")));
+    let picky = Scripted::new(|_| {
+        fail(CallError::Plugin(PluginError::Settings {
+            message: "pick a project".into(),
+        }))
+    });
+    let refused = Scripted::new(|_| {
+        fail(CallError::Plugin(PluginError::Auth {
+            message: "the token was refused".into(),
+        }))
+    });
+    let with_gh = format!("{GH_COMMAND}{secret}");
+    let plugins = vec![
+        builtin(manifest("off", &[("items", 60)], secret), off.runtime()),
+        builtin(manifest("ready", &[("items", 60)], secret), ready.runtime()),
+        builtin(manifest("stuck", &[("items", 60)], secret), stuck.runtime()),
+        builtin(
+            manifest("erring", &[("items", 60)], secret),
+            erring.runtime(),
+        ),
+        builtin(manifest("picky", &[("items", 60)], secret), picky.runtime()),
+        builtin(
+            manifest("refused", &[("items", 60)], secret),
+            refused.runtime(),
+        ),
+        builtin(
+            manifest("unset-up", &[("items", 60)], &with_gh),
+            unset_up.runtime(),
+        ),
+        LoadedPlugin {
+            runtime: Err("cannot load".into()),
+            ..builtin(
+                manifest("broken", &[("items", 60)], secret),
+                calm().runtime(),
+            )
+        },
+        installed(
+            manifest(
+                "third-vault",
+                &[("items", 60)],
+                &format!("{GH_COMMAND}{GH_ROLE}{secret}"),
+            ),
+            calm().runtime(),
+        ),
+        installed(
+            manifest("third-quiet", &[("items", 60)], secret),
+            quiet.runtime(),
+        ),
+    ];
+    for id in ["ready", "stuck", "erring", "picky", "refused"] {
+        source.set(id, "token", "renew-5ecret");
+    }
+    let m = env
+        .start_cfg(plugins, source.clone(), commands_cfg(dir.path()))
+        .await;
+    m.set_enabled("third-vault", true).await.unwrap();
+    m.set_enabled("third-quiet", true).await.unwrap();
+    m.run_due().await;
+    for id in ["off", "third-quiet"] {
+        assert!(
+            matches!(status(&m, id).await.state, PluginState::NeedsAuth { .. }),
+            "{id}"
+        );
+    }
+    // Held for its secrets, then turned off.
+    m.set_enabled("off", false).await.unwrap();
+    let states = [
+        ("off", "Disabled"),
+        ("ready", "Ready"),
+        ("stuck", "Failed"),
+        ("erring", "Ready"),
+        ("picky", "NeedsSettings"),
+        ("refused", "NeedsAuth { missing: [], "),
+        ("unset-up", "NeedsSetup"),
+        ("broken", "LoadFailed"),
+        ("third-vault", "NeedsSetup"),
+    ];
+    for (id, want) in states {
+        let state = status(&m, id).await.state;
+        assert!(format!("{state:?}").starts_with(want), "{id}: {state:?}");
+    }
+    let calls = || {
+        [&off, &ready, &stuck, &erring, &picky, &refused, &unset_up]
+            .map(|rt| rt.calls())
+            .to_vec()
+    };
+    let before = calls();
+    assert_eq!(before, [0, 3, 1, 1, 1, 1, 0]);
+
+    // Every secret resolves now: none of them is renewed, and none is made due.
+    for (id, _) in states {
+        source.set(id, "token", "renew-5ecret");
+    }
+    source.set("third-quiet", "token", "renew-5ecret");
+    let view = m.view();
+    for (id, _) in states {
+        let was = status(&m, id).await.state;
+        assert!(!view.renew_held(id).await, "{id}");
+        assert_eq!(status(&m, id).await.state, was, "{id}");
+    }
+    m.run_due().await;
+    assert_eq!(calls(), before);
+
+    // Whether its commands may run, by `run_command`'s rule: loaded, built
+    // in, allowed to run, on, and not stopped. Needing setup, settings or a
+    // secret does not count.
+    let usable = [
+        ("off", false),
+        ("ready", true),
+        ("stuck", false),
+        ("erring", true),
+        ("picky", true),
+        ("refused", true),
+        ("unset-up", true),
+        ("broken", false),
+        ("third-vault", false),
+        ("third-quiet", false),
+    ];
+    for (id, want) in usable {
+        assert_eq!(view.commands_usable(id), want, "{id}");
+    }
+
+    // An installed plugin held for its secrets is renewed all the same: a
+    // renewal is about its secrets, not its commands.
+    assert!(view.renew_held("third-quiet").await);
+    m.run_due().await;
+    assert_eq!(quiet.calls(), 3);
+    assert_eq!(status(&m, "third-quiet").await.state, PluginState::Ready);
+}
+
+#[tokio::test]
+async fn two_renewals_at_once_renew_once_and_none_once_shutdown_began() {
+    let env = env().await;
+    let source = Arc::new(Switched::default());
+    let secret = "[[secrets]]\nkey = \"token\"\nlabel = \"Token\"\n";
+    let (signed, late) = (
+        Scripted::new(|req| ok(three_pages(req.cursor.as_deref()))),
+        Scripted::new(|req| ok(three_pages(req.cursor.as_deref()))),
+    );
+    let (gate, watch) = (Arc::new(Semaphore::new(0)), DropWatch::default());
+    let busy = {
+        let (gate, watch) = (gate.clone(), watch.clone());
+        Scripted::new(move |_| gated(&gate, &watch, page(vec![], None, true)))
+    };
+    let m = env
+        .start_with(
+            vec![
+                builtin(
+                    manifest("signed", &[("items", 60)], secret),
+                    signed.runtime(),
+                ),
+                builtin(manifest("late", &[("items", 60)], secret), late.runtime()),
+                builtin(manifest("busy", &[("items", 60)], ""), busy.runtime()),
+            ],
+            source.clone(),
+        )
+        .await;
+    let runs = {
+        let m = m.clone();
+        tokio::spawn(async move { m.run_due().await })
+    };
+    until("busy's call has begun", || busy.calls() == 1).await;
+    for id in ["signed", "late"] {
+        until_status(&m, id, "it is held for its secret", |s| {
+            matches!(s.state, PluginState::NeedsAuth { .. })
+        })
+        .await;
+        source.set(id, "token", "twice-5ecret");
+    }
+    let view = m.view();
+
+    let (a, b) = tokio::join!(view.renew_held("signed"), view.renew_held("signed"));
+    assert!(a != b, "exactly one renews: {a} {b}");
+    assert_eq!(status(&m, "signed").await.state, PluginState::Ready);
+    until("signed runs", || signed.calls() == 3).await;
+
+    // Once shutdown began, a renewal does nothing, and no command may run.
+    let stopping = {
+        let m = m.clone();
+        tokio::spawn(async move { m.shutdown().await })
+    };
+    until("shutdown has begun", || !view.commands_usable("late")).await;
+    assert!(!view.renew_held("late").await);
+    assert!(matches!(
+        status(&m, "late").await.state,
+        PluginState::NeedsAuth { .. }
+    ));
+    gate.add_permits(1);
+    stopping.await.unwrap();
+    runs.await.unwrap();
+    assert!(!view.renew_held("late").await);
+    assert_eq!(late.calls(), 0);
+    assert!(!watch.dropped(), "a call was cancelled");
+}
+
+// A renewal while a forced run of the plugin is in its first call: the call
+// is not cancelled, the run stops before its next page, and the resource
+// runs again at once from the cursor that page left.
+#[tokio::test]
+async fn a_renewal_during_a_run_of_the_plugin_lets_its_call_end_and_runs_it_again() {
+    let env = env().await;
+    let source = Arc::new(Switched::default());
+    let secret = "[[secrets]]\nkey = \"token\"\nlabel = \"Token\"\n";
+    let (gate, watch) = (Arc::new(Semaphore::new(0)), DropWatch::default());
+    let rt = {
+        let (gate, watch) = (gate.clone(), watch.clone());
+        Scripted::new(move |req| match req.cursor.as_deref() {
+            None => gated(&gate, &watch, three_pages(None)),
+            cursor => ok(three_pages(cursor)),
+        })
+    };
+    let m = env
+        .start_with(
+            vec![builtin(
+                manifest("signed", &[("items", 60)], secret),
+                rt.runtime(),
+            )],
+            source.clone(),
+        )
+        .await;
+    m.run_due().await;
+    assert!(matches!(
+        status(&m, "signed").await.state,
+        PluginState::NeedsAuth { .. }
+    ));
+    source.set("signed", "token", "during-5ecret");
+    m.sync_now("signed", "items").await.unwrap();
+    let runs = {
+        let m = m.clone();
+        tokio::spawn(async move { m.run_due().await })
+    };
+    until("the first page is asked for", || rt.calls() == 1).await;
+
+    // Still held until the run ends: the check renews it.
+    assert!(m.view().renew_held("signed").await);
+    gate.add_permits(1);
+    runs.await.unwrap();
+    m.run_due().await;
+
+    assert_eq!(
+        rt.cursors(),
+        [None, Some("1".to_string()), Some("2".to_string())]
+    );
+    assert_eq!(status(&m, "signed").await.state, PluginState::Ready);
+    assert_eq!(watch.finished(), 1);
+    assert!(!watch.dropped(), "the call was cancelled");
+}
+
+// A second guard. The feedback module logs a `gh` run that failed with its
+// error's text (`run_failure`). `CommandSecret`'s text names only the key,
+// so that is safe whatever the command declares; and the daemon's own
+// commands are given no secret at all, so the feedback paths never meet one.
+#[test]
+fn the_daemon_s_own_plugins_give_their_commands_no_secret() {
+    for plugin in embedded_plugins() {
+        for command in &plugin.manifest.commands {
+            assert!(
+                command.env.is_empty(),
+                "{} {}",
+                plugin.manifest.id,
+                command.name
+            );
+        }
+    }
 }

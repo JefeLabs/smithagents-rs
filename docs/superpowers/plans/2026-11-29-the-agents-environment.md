@@ -4,7 +4,7 @@
 
 **Goal:** The owner names, per Workspace, the variables every agent's process is given, each as a pointer in `[agent_env]`; a turn, an intent's start and a polish pass get them resolved or are refused before anything is kept or made; what a turn prints is masked; and each Workspace's agents run under the sign-in assigned to that Workspace, with no sign-in variable inherited from the daemon overriding it.
 
-**Architecture:** `secrets.toml` gains the table `[agent_env]`, read and written by plan 1's file module and resolved by the secrets service, which keeps a state per variable beside the plugins' secrets and answers `agent_env()` as an `AgentEnv` (names and `Secret`s). The agent service takes a source of agent environments as a seam, as it takes the limits monitor; it resolves at a message before the message is kept, the intent service before an agent is made and before a polish pass, and the result travels in `TurnRequest` and `StructuredRequest` to the harness. The harness builds the agent's process environment in the server's own `child_env` from one snapshot: the daemon's variables without `SMITHAGENTS_SECRET_*`, without the agent CLI's sign-in variables when the Workspace assigns one, then the named variables. A masking adapter on the turn's stream, and a pass over a polish pass's answer, replace every given value of eight bytes or more by `[NAME]` before anything is stored, published or logged.
+**Architecture:** `secrets.toml` gains the table `[agent_env]`, read and written by plan 1's file module and resolved by the secrets service, which keeps a state per variable beside the plugins' secrets and answers `agent_env()` as an `AgentEnv` (names and `Secret`s). The agent service takes a source of agent environments as a seam, as it takes the limits monitor; it resolves at a message before the message is kept, the intent service before an agent is made and before a polish pass, and the result travels in `TurnRequest` and `StructuredRequest` to the harness. The harness builds the agent's process environment in the server's own `child_env` from one snapshot: the daemon's variables without `SMITHAGENTS_SECRET_*`, without the sign-in variables of the agent's program when the Workspace assigns that program a sign-in (Claude Code's are the only ones yet), then the named variables. A masking adapter on the turn's stream, and a pass over a polish pass's answer, replace every given value of eight bytes or more by `[NAME]` before anything is stored, published or logged.
 
 **Tech Stack:** Rust stable (edition 2021), tokio, axum 0.8, serde, `toml_edit` (plan 1's), futures; nothing new.
 
@@ -18,20 +18,21 @@ Not in this plan: the app's Secrets section (plan 4, `2026-11-29-secrets-in-the-
 
 ## Global Constraints
 
-- **The anti-goal.** No value is written to disk, logged, put in an event, a route's answer, an error message, a `Debug` output, the database or an agent's transcript as the daemon stores it. A value exists only as a `Secret`; its text is taken (`Secret::expose`) only in `crates/plugin-host/src/services.rs`, in the plugin host's `set_command_env`, in this plan's `child_env::agent_process_env` and in this plan's masking module. Logs and messages name a variable, a state and a fixed sentence; never a value, a reference, a command's arguments or anything a command or an agent printed. A sign-in variable's value (a subscription token, an API key) is a credential like any other secret. As plan 1 does after its review: a log line may name the variable an `[agent_env]` entry SETS (its key), never the variable or provider the entry POINTS to (`env = "…"`, `provider = "…"`), since a token pasted there by mistake would otherwise be written to the log; such a failure is logged with a fixed sentence (`resolve::logged`).
+- **The anti-goal.** No value is written to disk, logged, put in an event, a route's answer, an error message, a `Debug` output, the database or an agent's transcript as the daemon stores it. A value exists only as a `Secret`; its text is taken (`Secret::expose`) only in `crates/plugin-host/src/services.rs`, in the plugin host's `set_command_env`, in this plan's `child_env::agent_process_env` and in this plan's masking module. Messages name a variable, a state and a fixed sentence; never a value, a reference, a command's arguments or anything a command or an agent printed. A sign-in variable's value (a subscription token, an API key) is a credential like any other secret. **The log never holds text from `secrets.toml`** (plans 1 and 2 after plan 2's whole-branch review; the coordinator's ruling of 2026-11-29): not the variable or provider an `[agent_env]` entry POINTS to (`env = "…"`, `provider = "…"`), and not the variable it SETS either, which is a key of the file and could be a pasted token. A log line names a plugin or "the agent's environment", a state and a fixed sentence or a reason's class (`resolve::logged`, and the file module's `Reason::class`); the overview and the API's answers say which variable.
+- **The log lines that exist already.** The daemon logs a failed start, a failed polish pass and a failed turn with the error as it is (`crates/server/src/intents.rs`, `queue.rs`, `service.rs`: find every `tracing` call that formats an error on those three paths). This plan's failures carry `[agent_env]` names and the secrets service's sentences, so each of those lines logs this failure's CLASS only (`the agent's environment could not be put together` and how many variables did not resolve), never its sentence: the error type that carries the sentence gets a method for the log's text, as plans 1 and 2 did, and the task that makes the failure has a test that writes a token-like name as an `[agent_env]` key, fails a start, a polish pass and a turn, and searches the WHOLE log for it.
 - **The daemon's token** is never logged and never put in a URL.
 - **Words.** SmithAgents; a Workspace, never a "Space"; an **agent runtime** is the machine or container where agents run, never a word for a daemon; a plugin's program is a **command**. The owner's own command-line tools are never named (`acme-cli`); the reference provider is the made-up `fake-vault`.
 - **Public repository.** No personal names, emails, tokens, home-directory paths or private repository names anywhere committed; docs use `/path/to/...`.
 - **Tests** never run a real `claude`, `gh`, `git` host, `ssh`, `mise`, `agent-browser` or provider, never read a real token, never use the network beyond loopback, never capture the screen or launch the app. `claude` is `crates/server/tests/bin/fake-claude`; a test learns an agent's environment from the NAMES it records, and the values only of the variables the test names, which hold the test's own fake values. A variable a test sets in its own process has a name no other test uses (`A1_…`); a sign-in variable (`ANTHROPIC_API_KEY` and the rest) is set only in the environment of a daemon a test spawns, or in an injected snapshot, never in the test process. A test against a real daemon never asks for a check of everything (`{}`). A "no value in the log" assertion runs on a current-thread runtime, or says why every line of the code under test is logged on the test's thread: `crate::test_log` captures only that thread.
 - **`unsafe_code` is forbidden.** Rust stable, edition 2021. No system software is installed. No new crate dependency.
 - **`[agent_env]`.** The one table of `secrets.toml` that is not a plugin's (a plugin id has no `_`). Each key a variable's name, each value one of the three pointers. A name matches `^[A-Za-z_][A-Za-z0-9_]{0,127}$` and is not reserved: one starting with `SMITHAGENTS_`, `LD_` or `DYLD_`, `PATH` and `HOME` (`CommandDecl::is_reserved_env_name`, plan 2). At most 64. A variable has its entry and nothing else (no daemon variable, no plugin command). Every named variable is required. There is no literal form.
-- **What an agent's process is given**, in this order, the later winning: (1) one snapshot of the daemon's environment without any `SMITHAGENTS_SECRET_*` variable, and without any of `SIGN_IN_VARIABLES` when `[agent_env]` assigns a sign-in (Decision 1); (2) each variable of `[agent_env]`, set to its value, replacing an inherited one of the same name; (3) what the daemon sets itself (nothing). Built with `env_clear` and one `env` per variable. Both a turn and a polish pass get it; git and every command the daemon runs get none of it.
-- **The sign-in variables** (one constant, `smithagents_core::secrets::SIGN_IN_VARIABLES`, 19 names in three groups, from the agent CLI's documentation pages as fetched on 2026-11-29):
+- **What an agent's process is given**, in this order, the later winning: (1) one snapshot of the daemon's environment without any `SMITHAGENTS_SECRET_*` variable, and without any of the variables of the agent program's sign-in rule (`SignInRule::variables`; Claude Code's rule is `CLAUDE_CODE_SIGN_IN`, the only program yet) when `[agent_env]` assigns that program a sign-in (Decision 1); (2) each variable of `[agent_env]`, set to its value, replacing an inherited one of the same name; (3) what the daemon sets itself (nothing in this plan; the agent programs part, E1, later adds `AGY_CLI_DISABLE_AUTO_UPDATE=true` for agy's processes, and keeps a sign-in variable of one program named in `[agent_env]` from the agents of another). Built with `env_clear` and one `env` per variable. Both a turn and a polish pass get it; git and every command the daemon runs get none of it.
+- **The sign-in rule of an agent program** (`smithagents_core::secrets::SignInRule`: the variables that pick the program's account or where its requests go, and the variable that names its own folder). The rule is data: the code that applies it knows no program, so the agent programs part (E1) adds agy's and Codex's rules beside Claude Code's without changing that code. Claude Code's is the one constant `CLAUDE_CODE_SIGN_IN`: its `folder` is `CLAUDE_CONFIG_DIR`, and its `variables` are `CLAUDE_CODE_SIGN_IN_VARIABLES`, 19 names in three groups, from Claude Code's documentation pages as fetched on 2026-11-29:
   1. the provider switches: `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, `CLAUDE_CODE_USE_MANTLE`, `CLAUDE_CODE_USE_ANTHROPIC_AWS`, `CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD`;
   2. the credentials: `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_OAUTH_REFRESH_TOKEN`, `AWS_BEARER_TOKEN_BEDROCK`, `ANTHROPIC_AWS_API_KEY`, `ANTHROPIC_FOUNDRY_API_KEY`, `ANTHROPIC_FOUNDRY_AUTH_TOKEN`, `ANTHROPIC_IDENTITY_TOKEN_FILE`, `ANTHROPIC_PROFILE`, `ANTHROPIC_FEDERATION_RULE_ID`;
   3. where requests go: `ANTHROPIC_BASE_URL`, `ANTHROPIC_CUSTOM_HEADERS`.
 
-  `[agent_env]` assigns a sign-in when it names one of them or `CLAUDE_CONFIG_DIR` (`assigns_sign_in`); then none of the 19 is inherited from the daemon, and only what `[agent_env]` names is set. Left inherited on purpose: the provider-specific addresses, regions and skip-auth switches (inert once the provider switches are gone), and `GOOGLE_APPLICATION_CREDENTIALS` and the general `AWS_*` variables (an agent's own tools use them). The daemon promises only that the assigned variables are set and the others of the list are not inherited; an `apiKeyHelper` in the agent CLI's settings (the user's or a repository's) outranks an assigned subscription token, and the daemon cannot remove a settings key; nothing the agent CLI prints says which account ran a turn, and the daemon does not check it.
+  `[agent_env]` assigns Claude Code a sign-in when it names one of them or `CLAUDE_CONFIG_DIR` (`assigns_sign_in(&CLAUDE_CODE_SIGN_IN, name)`); then none of the 19 is inherited from the daemon, and only what `[agent_env]` names is set. Left inherited on purpose: the provider-specific addresses, regions and skip-auth switches (inert once the provider switches are gone), and `GOOGLE_APPLICATION_CREDENTIALS` and the general `AWS_*` variables (an agent's own tools use them). The daemon promises only that the assigned variables are set and the others of the list are not inherited; an `apiKeyHelper` in Claude Code's settings (the user's or a repository's) outranks an assigned subscription token, and the daemon cannot remove a settings key; nothing Claude Code prints says which account ran a turn, and the daemon does not check it.
 - **When.** For each turn, when its message arrives, before it is kept; when an intent's agent is started, before anything of the start (repository checks aside) is made; before a polish pass starts. Never at the daemon's start.
 - **Masking.** Every value given to a turn, of at least 8 bytes, is replaced by `[NAME]` wherever it appears exactly in the turn's assistant text (streamed and stored), tool lines, result text and failure messages, before any of it is stored, published or logged; the same in every string of a polish pass's answer and in its error messages. Streamed text is held back only while its end could be the start of a value.
 - **Sentences** (exact; `NAME`, `SENTENCE`, `REASON`, `N` filled in):
@@ -42,12 +43,12 @@ Not in this plan: the app's Secrets section (plan 4, `2026-11-29-secrets-in-the-
   | the file cannot be used | `the agent's environment could not be put together: secrets.toml cannot be used: REASON. See Settings, Secrets.` |
   | an intent's start | `last_start_error`: `could not start the agent: ` and the sentence above |
   | a polish pass | `polish pass N could not start: ` and the sentence above |
-  | the file, a name breaks the rule | REASON `agent_env.NAME: a variable's name is a letter or _, then up to 127 letters, digits or _` |
-  | the file, a reserved name | REASON `agent_env.NAME: the name is reserved (SMITHAGENTS_*, LD_*, DYLD_*, PATH and HOME)` |
-  | the file, a 65th variable | REASON `agent_env has more than 64 variables` |
+  | the file, a name breaks the rule | REASON `agent_env.NAME: a variable's name is a letter or _, then up to 127 letters, digits or _`; the log's class `an agent variable's name is not valid` |
+  | the file, a reserved name | REASON `agent_env.NAME: the name is reserved (SMITHAGENTS_*, LD_*, DYLD_*, PATH and HOME)`; the log's class `an agent variable's name is reserved` |
+  | the file, a 65th variable | REASON `agent_env has more than 64 variables`; the log's class the same (it names nothing the owner wrote) |
   | masking | `[NAME]` |
 
-  A name in a file's sentence is shown as plan 1's `shown` shows it (64 characters, then `…`; control and format characters escaped).
+  A name in a file's sentence is shown as plan 1's `shown` shows it (64 characters, then `…`; control and format characters escaped). Each of the three new reasons is a variant of the file module's `Reason`, with its class beside its sentence, so while the file cannot be used the log line says `secrets.toml cannot be used: CLASS`, never `NAME`. A variable's failure is logged as `a variable of the agent's environment did not resolve: ` followed by `resolve::logged`'s text (such as `its entry's variable is not set`), with no field that names the variable.
 - **Routes**, behind the token, errors `{"error", "message"}`:
 
   | Route | Answer |
@@ -71,12 +72,12 @@ Not in this plan: the app's Secrets section (plan 4, `2026-11-29-secrets-in-the-
 
 ## Decisions made while planning
 
-1. **A sign-in assigned in `[agent_env]` is the only one the agent's process has** (the coordinator's ruling of 2026-11-29, on the CLI's documentation pages themselves). The design says what the process inherits (everything but `SMITHAGENTS_SECRET_*`) and that a named variable replaces an inherited one of its name; it is silent on an inherited variable of another name that the agent CLI ranks higher. The CLI ranks, highest first, cloud-provider credentials when a provider switch is set, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`, an `apiKeyHelper`'s output, `CLAUDE_CODE_OAUTH_TOKEN`, profile and federation credentials, then the stored login, which `CLAUDE_CONFIG_DIR` picks. So when `[agent_env]` names any of the 19 `SIGN_IN_VARIABLES` or `CLAUDE_CONFIG_DIR`, none of the 19 is inherited from the daemon; only what `[agent_env]` names is set. When it names none, the process inherits as today. `CLAUDE_CONFIG_DIR` itself is inherited unless named (it also holds the CLI's settings, history and plugins).
+1. **A sign-in assigned in `[agent_env]` is the only one the agent's process has** (the coordinator's ruling of 2026-11-29, on Claude Code's documentation pages themselves). The design says what the process inherits (everything but `SMITHAGENTS_SECRET_*`) and that a named variable replaces an inherited one of its name; it is silent on an inherited variable of another name that the agent's program ranks higher. Claude Code ranks, highest first, cloud-provider credentials when a provider switch is set, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`, an `apiKeyHelper`'s output, `CLAUDE_CODE_OAUTH_TOKEN`, profile and federation credentials, then the stored login, which `CLAUDE_CONFIG_DIR` picks. So when `[agent_env]` names any of the 19 `CLAUDE_CODE_SIGN_IN_VARIABLES` or `CLAUDE_CONFIG_DIR`, none of the 19 is inherited from the daemon; only what `[agent_env]` names is set. When it names none, the process inherits as today. `CLAUDE_CONFIG_DIR` itself is inherited unless named (it also holds Claude Code's settings, history and plugins). The rule is applied as data, one `SignInRule` per agent program, passed by the program's harness; this plan builds Claude Code's only (the agent programs part, E1, adds agy's and Codex's).
    - **Why `ANTHROPIC_BASE_URL` and `ANTHROPIC_CUSTOM_HEADERS` are in the list:** an inherited gateway address or header would otherwise receive the Workspace's assigned credential. An owner who wants a gateway together with an assigned sign-in names `ANTHROPIC_BASE_URL` in `[agent_env]` too (a pointer to the daemon's own variable, `{ env = "ANTHROPIC_BASE_URL" }`), which sets it again.
    - **Left inherited on purpose:** the provider-specific addresses, regions and skip-auth switches (`ANTHROPIC_BEDROCK_BASE_URL`, `CLOUD_ML_REGION`, `CLAUDE_CODE_SKIP_BEDROCK_AUTH` and their kin), which are inert once the provider switches are gone; and `GOOGLE_APPLICATION_CREDENTIALS` and the general `AWS_*` variables, which an agent's own tools use.
-   - **What it cannot do:** an `apiKeyHelper` in the agent CLI's settings (the user's or a repository's) outranks an assigned subscription token, and the daemon cannot remove a settings key; and nothing in the CLI's output says which account ran a turn.
+   - **What it cannot do:** an `apiKeyHelper` in Claude Code's settings (the user's or a repository's) outranks an assigned subscription token, and the daemon cannot remove a settings key; and nothing in Claude Code's output says which account ran a turn.
 
-   Cost if wrong: an unlisted variable that selects another account or address passes through, or an owner relying on an inherited key beside an assigned token loses it; the list is one constant and the rule one function.
+   Cost if wrong: an unlisted variable that selects another account or address passes through, or an owner relying on an inherited key beside an assigned token loses it; the list is one constant (`CLAUDE_CODE_SIGN_IN_VARIABLES`) and the rule one function over a `SignInRule`.
 2. **A missing agent-environment secret is a start failure, not a hold**, as the design says: the intent keeps its state, `last_start_error` says why, Send answers 409, and a queued intent is tried again at later passes. It is no `Hold` of the limits (it is not a limit, and `LimitsStatus` says nothing of it); the app already shows a start error ("The agent could not start: …"). Since `[agent_env]` is the Workspace's, every intent fails alike, so no intent behind a failing one could start instead. `IntentService::startable` is not touched: the resolution is the first step of `launch_agent`.
 3. **Waking the queue:** the scheduler's pass runs on a `secrets_updated` event too, beside `agent_updated` and `agent_closed`. A check, a write or a changed file that changes a state publishes it, so an intent whose start failed for its environment starts after the check that finds it resolving, with no other step. A pass that fails again changes no state and publishes nothing, so it cannot loop.
 4. **One resolution per start.** `launch_agent` resolves once and hands the `AgentEnv` to the agent's first message (`send_message_with`), so the environment cannot resolve for the start and fail for the brief, leaving an agent behind.
@@ -91,7 +92,7 @@ Not in this plan: the app's Secrets section (plan 4, `2026-11-29-secrets-in-the-
 
 ## Review Focus
 
-1. **A sign-in the daemon inherited overriding the Workspace's.** A daemon started with a provider switch, a credential or a gateway address (`CLAUDE_CODE_USE_BEDROCK`, `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`) in its environment, and `[agent_env]` giving `CLAUDE_CODE_OAUTH_TOKEN`: the agent's process holds the token and none of the others; two Workspaces' agents each hold their own. (Tasks 4, 8) What no test can cover: an `apiKeyHelper` in the agent CLI's settings still outranks the assigned token, and nothing in the CLI's output says which account ran a turn; the guide says both.
+1. **A sign-in the daemon inherited overriding the Workspace's.** A daemon started with a provider switch, a credential or a gateway address (`CLAUDE_CODE_USE_BEDROCK`, `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL`) in its environment, and `[agent_env]` giving `CLAUDE_CODE_OAUTH_TOKEN`: the agent's process holds the token and none of the others; two Workspaces' agents each hold their own. (Tasks 4, 8) What no test can cover: an `apiKeyHelper` in Claude Code's settings still outranks the assigned token, and nothing in Claude Code's output says which account ran a turn; the guide says both.
 2. **A value in what the daemon keeps:** an agent that prints its token (in text, split across two streamed pieces, in a tool line, a result, a failure), a polish pass that returns it, a fake-claude stderr line that holds it; the transcript, the events, the log, the database, a `Debug` print of a request. (Tasks 5, 6, 7, 8)
 3. **A start that leaves something behind:** an intent whose variable does not resolve, on its first try and its tenth, leaves no agent, worktree or branch, and starts after a check passes with no other event. (Task 7)
 4. **A refused message that is kept anyway**, or a turn that starts without a named variable: the message is not in the transcript and the next one starts a turn. (Task 6)
@@ -102,7 +103,7 @@ Not in this plan: the app's Secrets section (plan 4, `2026-11-29-secrets-in-the-
 ### Task 1: `[agent_env]` in the file and on the wire
 
 **Files:**
-- Modify: `crates/core/src/lib.rs` (`PROTOCOL`: the number on `main` plus one, which the coordinator sets again after the rebase; see Global Constraints, the wire), `crates/core/src/secrets.rs` (`AgentVariable`, `SecretsOverview::agent_env`, `CheckRequest::agent_env`, `SIGN_IN_VARIABLES`, `assigns_sign_in`), `crates/server/src/secrets/file.rs` (`AGENT_ENV`, the table's checks), `crates/server/src/secrets/mod.rs` (`unused` leaves `[agent_env]` out; the overview's new member, empty until Task 2)
+- Modify: `crates/core/src/lib.rs` (`PROTOCOL`: the number on `main` plus one, which the coordinator sets again after the rebase; see Global Constraints, the wire), `crates/core/src/secrets.rs` (`AgentVariable`, `SecretsOverview::agent_env`, `CheckRequest::agent_env`, `SignInRule`, `CLAUDE_CODE_SIGN_IN_VARIABLES`, `CLAUDE_CODE_SIGN_IN`, `assigns_sign_in`), `crates/server/src/secrets/file.rs` (`AGENT_ENV`, the table's checks), `crates/server/src/secrets/mod.rs` (`unused` leaves `[agent_env]` out; the overview's new member, empty until Task 2)
 - Test: `crates/core/src/secrets.rs`, `crates/server/src/secrets/file.rs`
 
 **Interfaces:**
@@ -114,7 +115,15 @@ Not in this plan: the app's Secrets section (plan 4, `2026-11-29-secrets-in-the-
                              pub message: Option<String>, pub checked_at: Option<DateTime<Utc>> }
   // SecretsOverview gains, after `plugins`:  pub agent_env: Vec<AgentVariable>,
   // CheckRequest gains:  #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub agent_env: bool,
-  pub const SIGN_IN_VARIABLES: [&str; 19] = [
+  /// The sign-in rule of one agent program: the variables that pick its account
+  /// or where its requests go, and the variable that names its own folder. Data:
+  /// another program's rule is another constant, not new code.
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  pub struct SignInRule {
+      pub variables: &'static [&'static str],
+      pub folder: Option<&'static str>,
+  }
+  pub const CLAUDE_CODE_SIGN_IN_VARIABLES: [&str; 19] = [
       // Provider switches.
       "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
       "CLAUDE_CODE_USE_MANTLE", "CLAUDE_CODE_USE_ANTHROPIC_AWS", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
@@ -126,15 +135,21 @@ Not in this plan: the app's Secrets section (plan 4, `2026-11-29-secrets-in-the-
       // Where requests go: an inherited gateway would receive the assigned credential.
       "ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS",
   ];
-  /// Whether naming `name` in `[agent_env]` assigns the Workspace's agents a sign-in.
-  pub fn assigns_sign_in(name: &str) -> bool;    // SIGN_IN_VARIABLES, or CLAUDE_CONFIG_DIR
+  /// Claude Code's sign-in rule: the 19 above, and its folder variable.
+  pub const CLAUDE_CODE_SIGN_IN: SignInRule = SignInRule {
+      variables: &CLAUDE_CODE_SIGN_IN_VARIABLES,
+      folder: Some("CLAUDE_CONFIG_DIR"),
+  };
+  /// Whether naming `name` in `[agent_env]` assigns the program of `rule` a sign-in:
+  /// one of `rule.variables`, or `rule.folder`.
+  pub fn assigns_sign_in(rule: &SignInRule, name: &str) -> bool;
 
   // server::secrets::file
   pub(crate) const AGENT_ENV: &str = "agent_env";
   pub(crate) const MAX_AGENT_VARIABLES: usize = 64;
   // Entries keep `[agent_env]`'s variables as ("agent_env", NAME).
   ```
-- `SIGN_IN_VARIABLES`' doc says where the list comes from (the agent CLI's documentation pages on authentication, environment variables, Amazon Bedrock, Google Vertex AI and Microsoft Foundry, as fetched on 2026-11-29), names its three groups and why the two address variables are in it, says what is left inherited on purpose (the provider-specific addresses, regions and skip-auth switches, inert without a provider switch; `GOOGLE_APPLICATION_CREDENTIALS` and the general `AWS_*` variables, which an agent's own tools use), and that it is the one place to change.
+- `CLAUDE_CODE_SIGN_IN_VARIABLES`' doc says where the list comes from (Claude Code's documentation pages on authentication, environment variables, Amazon Bedrock, Google Vertex AI and Microsoft Foundry, as fetched on 2026-11-29), names its three groups and why the two address variables are in it, says what is left inherited on purpose (the provider-specific addresses, regions and skip-auth switches, inert without a provider switch; `GOOGLE_APPLICATION_CREDENTIALS` and the general `AWS_*` variables, which an agent's own tools use), and that it is the one place to change Claude Code's list. `SignInRule`'s doc says a rule is data, one per agent program, that the code applying it knows no program, and that this plan builds Claude Code's only.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -146,15 +161,17 @@ Not in this plan: the app's Secrets section (plan 4, `2026-11-29-secrets-in-the-
   fn the_check_body_names_the_agent_environment_and_the_sign_in_variables_are_known() {
       assert!(serde_json::from_str::<CheckRequest>(r#"{"agent_env":true}"#).unwrap().agent_env);
       assert_eq!(serde_json::to_string(&CheckRequest { plugin_id: None, agent_env: false }).unwrap(), "{}");
-      assert_eq!(SIGN_IN_VARIABLES.len(), 19);
+      assert_eq!(CLAUDE_CODE_SIGN_IN_VARIABLES.len(), 19);
+      assert_eq!(CLAUDE_CODE_SIGN_IN.variables, &CLAUDE_CODE_SIGN_IN_VARIABLES[..]);
+      assert_eq!(CLAUDE_CODE_SIGN_IN.folder, Some("CLAUDE_CONFIG_DIR"));
       for name in ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY",
                    "ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CONFIG_DIR"] {
-          assert!(assigns_sign_in(name), "{name}");
+          assert!(assigns_sign_in(&CLAUDE_CODE_SIGN_IN, name), "{name}");
       }
       // left inherited on purpose
       for name in ["GH_TOKEN", "NPM_TOKEN", "AWS_REGION", "AWS_ACCESS_KEY_ID", "GOOGLE_APPLICATION_CREDENTIALS",
                    "ANTHROPIC_BEDROCK_BASE_URL", "CLOUD_ML_REGION", "CLAUDE_CODE_SKIP_BEDROCK_AUTH"] {
-          assert!(!assigns_sign_in(name), "{name}");
+          assert!(!assigns_sign_in(&CLAUDE_CODE_SIGN_IN, name), "{name}");
       }
   }
 
@@ -246,7 +263,7 @@ Not in this plan: the app's Secrets section (plan 4, `2026-11-29-secrets-in-the-
       pub async fn remove_variable(&self, name: &str) -> Result<(), SecretsError>;
   }
   ```
-- States are kept per consumer, a plugin's secret or a variable; a variable's origin is its entry's. `set_variable` checks, in order: the name (`InvalidVariable` with the name sentence, then the reserved sentence), the pointer (`InvalidPointer`), a provider pointer names a provider (`UnknownProvider`), the count (a new name as the 65th: `InvalidVariable` with the count sentence); then writes under the service's one lock (`FileUnusable`, `Io`). A failure of a variable is logged with the fields `variable` and `state`.
+- States are kept per consumer, a plugin's secret or a variable; a variable's origin is its entry's. `set_variable` checks, in order: the name (`InvalidVariable` with the name sentence, then the reserved sentence), the pointer (`InvalidPointer`), a provider pointer names a provider (`UnknownProvider`), the count (a new name as the 65th: `InvalidVariable` with the count sentence); then writes under the service's one lock (`FileUnusable`, `Io`). A failure of a variable is logged with the field `state` and `resolve::logged`'s class, never with the variable's name (a key of the file): the overview names it.
 
 - [ ] **Step 1: Write the failing tests** (`crates/server/tests/secrets.rs`, its fixture)
 
@@ -297,8 +314,9 @@ Not in this plan: the app's Secrets section (plan 4, `2026-11-29-secrets-in-the-
   #[tokio::test]
   async fn a_repeated_failure_is_logged_at_warn_once() {
       // current-thread runtime; [agent_env] A_ONE = { env = "A1_AGENT_LOG_UNSET" }:
-      // agent_env() three times: test_log holds one warn line "a secret did not resolve" with
-      // variable=A_ONE state=empty, and the repeats at debug only; no "5ecret" anywhere in it
+      // agent_env() three times: test_log holds one warn line "a variable of the agent's environment
+      // did not resolve: its entry's variable is not set" with state=empty, and the repeats at debug
+      // only; neither A_ONE nor A1_AGENT_LOG_UNSET nor "5ecret" anywhere in it
   }
   ```
 
@@ -377,11 +395,11 @@ Not in this plan: the app's Secrets section (plan 4, `2026-11-29-secrets-in-the-
 ### Task 4: The agent's process is given its environment
 
 **Files:**
-- Modify: `crates/server/src/child_env.rs` (`agent_process_env`, `set_agent_env`), `crates/server/src/harness/mod.rs` (`TurnRequest::env`, `StructuredRequest::env`; `TurnRequest` loses `PartialEq, Eq`), `crates/server/src/harness/claude.rs` (`command` builds with `set_agent_env`), `crates/server/src/harness/fake.rs`, `crates/server/src/service.rs` and `crates/server/src/polish.rs` (`env: AgentEnv::default()` for now), `crates/server/tests/bin/fake-claude` (its environment's names and the values it is asked for)
+- Modify: `crates/server/src/child_env.rs` (`agent_process_env`, `set_agent_env`), `crates/server/src/harness/mod.rs` (`TurnRequest::env`, `StructuredRequest::env`; `TurnRequest` loses `PartialEq, Eq`), `crates/server/src/harness/claude.rs` (`command` builds with `set_agent_env` and Claude Code's rule, `&CLAUDE_CODE_SIGN_IN`), `crates/server/src/harness/fake.rs`, `crates/server/src/service.rs` and `crates/server/src/polish.rs` (`env: AgentEnv::default()` for now), `crates/server/tests/bin/fake-claude` (its environment's names and the values it is asked for)
 - Test: `crates/server/src/child_env.rs` (unit), `crates/server/tests/claude_harness.rs`
 
 **Interfaces:**
-- Consumes: Task 1's `SIGN_IN_VARIABLES`, `assigns_sign_in`; Task 2's `AgentEnv`.
+- Consumes: Task 1's `SignInRule`, `CLAUDE_CODE_SIGN_IN`, `assigns_sign_in`; Task 2's `AgentEnv`.
 - Produces:
   ```rust
   // harness
@@ -390,16 +408,17 @@ Not in this plan: the app's Secrets section (plan 4, `2026-11-29-secrets-in-the-
 
   // child_env
   /// What an agent's process is given, from `snapshot` (the daemon's environment,
-  /// read once): without `SMITHAGENTS_SECRET_*`; without any of SIGN_IN_VARIABLES
-  /// when `given` names one that `assigns_sign_in`; then each of `given`, replacing
-  /// an inherited variable of the same name.
+  /// read once): without `SMITHAGENTS_SECRET_*`; without any of `rule.variables`
+  /// when `given` names one that `assigns_sign_in(rule, _)`; then each of `given`,
+  /// replacing an inherited variable of the same name. It knows no program: the
+  /// harness of the agent's program passes that program's rule.
   pub(crate) fn agent_process_env(snapshot: impl IntoIterator<Item = (OsString, OsString)>,
-                                  given: &AgentEnv) -> Vec<(OsString, OsString)>;
-  /// `env_clear`, then `agent_process_env(std::env::vars_os(), given)`, one `env` per variable.
-  pub(crate) fn set_agent_env(cmd: &mut Command, given: &AgentEnv) -> &mut Command;
+                                  given: &AgentEnv, rule: &SignInRule) -> Vec<(OsString, OsString)>;
+  /// `env_clear`, then `agent_process_env(std::env::vars_os(), given, rule)`, one `env` per variable.
+  pub(crate) fn set_agent_env(cmd: &mut Command, given: &AgentEnv, rule: &SignInRule) -> &mut Command;
   ```
 - `fake-claude` gains: `FAKE_CLAUDE_ENV_NAMES_FILE` (overwritten each run with its environment's names, one per line, never a value); `FAKE_CLAUDE_ENV_VALUES` (names separated by spaces) and `FAKE_CLAUDE_ENV_VALUES_FILE` (overwritten with `NAME=value` for those names only). Its header documents both, and says a test names only variables that hold its own fake values.
-- `ClaudeCodeHarness::command` takes the request's `env` and calls `set_agent_env` instead of `remove_plugin_secrets`; a turn and a structured run alike.
+- `ClaudeCodeHarness::command` takes the request's `env` and calls `set_agent_env(&mut cmd, &env, &CLAUDE_CODE_SIGN_IN)` instead of `remove_plugin_secrets`; a turn and a structured run alike. Both functions stay in `child_env.rs`, callable by any harness, with no program named inside them.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -407,7 +426,7 @@ Not in this plan: the app's Secrets section (plan 4, `2026-11-29-secrets-in-the-
   // crates/server/src/child_env.rs: an injected snapshot, never the process's environment
   #[test]
   fn an_assigned_sign_in_is_the_only_one_the_agent_has() {
-      // One variable of each group of SIGN_IN_VARIABLES: a provider switch, a credential, the base address;
+      // One variable of each group of CLAUDE_CODE_SIGN_IN_VARIABLES: a provider switch, a credential, the base address;
       // and some that stay inherited on purpose.
       let snapshot = [("PATH", "/usr/bin"), ("HOME", "/path/to/home"), ("SMITHAGENTS_HOME", "/path/to/sa"),
                       ("SMITHAGENTS_SECRET_X__TOKEN", "plugin-5ecret"),
@@ -418,7 +437,7 @@ Not in this plan: the app's Secrets section (plan 4, `2026-11-29-secrets-in-the-
           .map(|(k, v)| (OsString::from(k), OsString::from(v)));
       let given = AgentEnv::new(vec![("CLAUDE_CODE_OAUTH_TOKEN".into(), Secret::new("assigned-5ecret")),
                                      ("GH_TOKEN".into(), Secret::new("new-5ecret"))]);
-      let env: HashMap<_, _> = agent_process_env(snapshot.clone(), &given).into_iter().collect();
+      let env: HashMap<_, _> = agent_process_env(snapshot.clone(), &given, &CLAUDE_CODE_SIGN_IN).into_iter().collect();
       assert_eq!(value(&env, "CLAUDE_CODE_OAUTH_TOKEN"), Some("assigned-5ecret"));
       assert_eq!(value(&env, "GH_TOKEN"), Some("new-5ecret"));
       for gone in ["CLAUDE_CODE_USE_BEDROCK", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN",
@@ -433,8 +452,13 @@ Not in this plan: the app's Secrets section (plan 4, `2026-11-29-secrets-in-the-
       // Present again when named: given CLAUDE_CODE_OAUTH_TOKEN, CLAUDE_CODE_USE_BEDROCK ("1"),
       //   ANTHROPIC_API_KEY ("named-api-5ecret") and ANTHROPIC_BASE_URL ("https://named.invalid"): each holds the
       //   given value, ANTHROPIC_AUTH_TOKEN is still gone
-      // given only CLAUDE_CONFIG_DIR: every SIGN_IN_VARIABLES name is gone and CLAUDE_CONFIG_DIR is the given one
+      // given only CLAUDE_CONFIG_DIR: every CLAUDE_CODE_SIGN_IN_VARIABLES name is gone and CLAUDE_CONFIG_DIR is the given one
       // given nothing at all: the snapshot minus SMITHAGENTS_SECRET_*, as remove_plugin_secrets left it
+      // another rule (a test's own, SignInRule { variables: &["A1_RULE_KEY"], folder: Some("A1_RULE_HOME") }),
+      //   with the snapshot above plus A1_RULE_KEY ("inherited") and A1_RULE_HOME ("/path/to/old"):
+      //   given A1_RULE_KEY ("given-5ecret"): A1_RULE_KEY is the given one, and CLAUDE_CODE_USE_BEDROCK,
+      //   ANTHROPIC_API_KEY, ANTHROPIC_BASE_URL and CLAUDE_CODE_OAUTH_TOKEN are kept (only that rule's list is
+      //   dropped); given only A1_RULE_HOME: A1_RULE_KEY is gone and A1_RULE_HOME is the given one
   }
 
   // crates/server/tests/claude_harness.rs (the test's own SMITHAGENTS_SECRET_A1_HARNESS__TOKEN set
@@ -676,7 +700,7 @@ Not in this plan: the app's Secrets section (plan 4, `2026-11-29-secrets-in-the-
       // Two homes, `one` and `two` (two Workspaces), each with secrets.toml (0600):
       //   [agent_env]\nCLAUDE_CODE_OAUTH_TOKEN = { env = "A1_WS_<ONE|TWO>_TOKEN" }
       // Every daemon below is spawned (spawn_with_env, --git-bin <scratch>/no-such-git) with the same environment,
-      // holding one variable of each group of SIGN_IN_VARIABLES:
+      // holding one variable of each group of CLAUDE_CODE_SIGN_IN_VARIABLES:
       //   A1_WS_ONE_TOKEN=fake-one-5ecret, A1_WS_TWO_TOKEN=fake-two-5ecret,
       //   CLAUDE_CODE_USE_BEDROCK=1 (a provider switch), ANTHROPIC_API_KEY=fake-api-5ecret (a credential),
       //   ANTHROPIC_BASE_URL=https://gateway.invalid (the address),
@@ -713,7 +737,7 @@ Not in this plan: the app's Secrets section (plan 4, `2026-11-29-secrets-in-the-
 
 - [ ] **Step 2: Run them** — `cargo test -p smithagents-server --test daemon_process sign_in --test secrets_api`. Expected: PASS (each task before built what they prove; a failure here is a bug in the task that owns it).
 
-- [ ] **Step 3: Write the guides.** In the Secrets section of `docs/plugins.md`, "The agent's environment": `[agent_env]` with the design's example (`GH_TOKEN` from the fake vault, `NPM_TOKEN` from a variable), the name rule and the reserved names, at most 64, every variable required, no literal form; what an agent's process is given, in order, and the sign-in rule with the 19 sign-in variables in their three groups and `CLAUDE_CONFIG_DIR`, why the gateway address and headers are among them, what is left inherited on purpose, and that an owner who wants a gateway with an assigned sign-in names `ANTHROPIC_BASE_URL` in `[agent_env]` too (`{ env = "ANTHROPIC_BASE_URL" }`); that turns and polish passes get them and git and commands do not; when they are resolved and what a refusal does (a message 409, an intent's start error, a failed polish pass, the queue tried again after a check); masking and its limits (exact values of 8 bytes or more; an agent that encodes or splits a value is not caught; what the agent CLI writes to its own session files is the CLI's); the two routes and `{"agent_env": true}`; and the known limits, stated plainly: an `apiKeyHelper` in the agent CLI's settings (the user's or a repository's) outranks an assigned subscription token, and the daemon cannot remove a settings key; and nothing in the CLI's output says which account ran a turn, so the daemon sets the assigned variables and does not check the account. In `docs/workspaces.md`, "A sign-in per Workspace": each Workspace's daemon reads its own `<home>/secrets.toml`; to run a Workspace's agents under their own subscription, give its `[agent_env]` a `CLAUDE_CODE_OAUTH_TOKEN` pointer (a token the agent CLI's `setup-token` makes, behind a variable, a command or a provider; never the token itself in the file), or a `CLAUDE_CONFIG_DIR` holding that Workspace's own login; the daemon's own sign-in variables then do not reach its agents; a link to the Secrets section. Every daemon the app starts gets the app's environment, so two Workspaces point at two different variables (or commands), never at one.
+- [ ] **Step 3: Write the guides.** In the Secrets section of `docs/plugins.md`, "The agent's environment": `[agent_env]` with the design's example (`GH_TOKEN` from the fake vault, `NPM_TOKEN` from a variable), the name rule and the reserved names, at most 64, every variable required, no literal form; what an agent's process is given, in order, and the sign-in rule (one rule per agent program, Claude Code's the only one yet) with Claude Code's 19 sign-in variables in their three groups and `CLAUDE_CONFIG_DIR`, why the gateway address and headers are among them, what is left inherited on purpose, and that an owner who wants a gateway with an assigned sign-in names `ANTHROPIC_BASE_URL` in `[agent_env]` too (`{ env = "ANTHROPIC_BASE_URL" }`); that turns and polish passes get them and git and commands do not; when they are resolved and what a refusal does (a message 409, an intent's start error, a failed polish pass, the queue tried again after a check); masking and its limits (exact values of 8 bytes or more; an agent that encodes or splits a value is not caught; what Claude Code writes to its own session files is Claude Code's); the two routes and `{"agent_env": true}`; and the known limits, stated plainly: an `apiKeyHelper` in Claude Code's settings (the user's or a repository's) outranks an assigned subscription token, and the daemon cannot remove a settings key; and nothing in Claude Code's output says which account ran a turn, so the daemon sets the assigned variables and does not check the account. In `docs/workspaces.md`, "A sign-in per Workspace": each Workspace's daemon reads its own `<home>/secrets.toml`; to run a Workspace's agents under their own subscription, give its `[agent_env]` a `CLAUDE_CODE_OAUTH_TOKEN` pointer (a token `claude setup-token` makes, behind a variable, a command or a provider; never the token itself in the file), or a `CLAUDE_CONFIG_DIR` holding that Workspace's own login; the daemon's own sign-in variables then do not reach its agents; a link to the Secrets section. Every daemon the app starts gets the app's environment, so two Workspaces point at two different variables (or commands), never at one.
 
 - [ ] **Step 4: Check the guides against the code** — `git grep -n -E 'agent_env_unresolved|invalid_variable|variable_not_found|CLAUDE_CODE_OAUTH_TOKEN' -- crates/server/src crates/core/src docs`. Expected: each code in both the code and `docs/plugins.md`.
 

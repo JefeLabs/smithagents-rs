@@ -11,8 +11,16 @@
 //! `SMITHAGENTS_SECRET_<PLUGIN>__<KEY>` when it is set and not empty; else,
 //! for a built-in plugin, the command its manifest names (`from_command`).
 //! While the file cannot be used, every resolution fails with the file's
-//! sentence and nothing else is tried. Each resolution reads the file again
+//! sentence and nothing else is tried; the log gives only its reason's
+//! class, never a table or a key. Each resolution reads the file again
 //! when it changed, which drops every memory of what commands answered.
+//!
+//! A provider pointer is resolved by its provider's command
+//! ([`provider`]): the provider is a built-in plugin that fills the secrets
+//! role, which the service asks the manager about through the
+//! [`PluginsView`] the daemon gives it with [`SecretsService::connect`]. A
+//! provider's own secrets never point at a provider. Through the same view,
+//! a check renews each plugin of its scope that it finds resolving again.
 //!
 //! What the last resolution of each secret found (its origin, state and
 //! sentence) is kept in memory for the overview, and a change of it is
@@ -20,6 +28,7 @@
 
 mod file;
 mod pointer;
+mod provider;
 mod resolve;
 
 use std::collections::{BTreeMap, HashMap};
@@ -39,16 +48,18 @@ use smithagents_plugin_host::{
     CommandFinder, Secret, SecretError, SecretSource, Unresolved, NOTHING_CONFIGURED,
 };
 use smithagents_plugin_protocol::{Manifest, PluginId, SecretDecl};
+use tokio::sync::watch;
 
-use self::file::{shown, write_entry, Edit, Entries, FileRead, SecretsFile, WriteError};
-use self::pointer::Pointer;
+use self::file::{shown, write_entry, Edit, Entries, FileRead, SecretsFile, Unusable, WriteError};
 /// The `PUT` route's `invalid_pointer` sentence for a command pointer, which
 /// the app never sets.
 pub(crate) use self::pointer::COMMAND_BY_HAND;
+use self::pointer::{Pointer, PROVIDER_OWN_SECRET};
+use self::provider::Provider;
 use self::resolve::{Memory, Outcome, Source};
 use crate::events::EventBus;
 use crate::paths::Paths;
-use crate::plugins::{LoadedPlugin, Origin};
+use crate::plugins::{LoadedPlugin, Origin, PluginsView};
 
 /// How many of a check's secrets are resolved at once.
 const CHECKED_AT_ONCE: usize = 4;
@@ -64,19 +75,23 @@ pub enum CheckScope {
 
 /// Why the service did not do what it was asked. Each message is a fixed
 /// sentence or the file's own sentence (which names a table, a key or a
-/// line, never what a line holds): never what the app sent.
+/// line, never what a line holds): never what the app sent. The file's
+/// sentence is for the holder of the daemon's token only, and is never
+/// logged: a table or a key can be a pasted token.
 #[derive(Debug, thiserror::Error)]
 pub enum SecretsError {
     #[error("no such plugin")]
     UnknownPlugin,
     #[error("the plugin declares no secret with that key")]
     NotDeclared,
-    /// The pointer breaks a rule: the route's sentence for it.
+    /// The pointer breaks a rule: the route's sentence for it (also a
+    /// provider pointer for a provider's own secret).
     #[error("{0}")]
     InvalidPointer(&'static str),
-    /// Fixed: the provider's id is the app's own text, which a refusal never
-    /// repeats. A provider pointer in the file resolves to a sentence that
-    /// names it, as the overview's origin does.
+    /// No loaded built-in plugin of that id provides secrets. Fixed: the
+    /// provider's id is the app's own text, which a refusal never repeats. A
+    /// provider pointer in the file resolves to a sentence that names it, as
+    /// the overview's origin does.
     #[error("no plugin by that name provides secrets")]
     UnknownProvider,
     /// The file cannot be used, and is not written over: its sentence.
@@ -98,8 +113,15 @@ pub struct SecretsService {
 
 struct Inner {
     path: PathBuf,
+    /// The daemon's home, where a provider's command runs.
+    home: PathBuf,
     /// The loaded plugins by id, the first of each id.
     plugins: BTreeMap<String, Plugin>,
+    /// Finds a provider's command, as `memory` finds a plugin's own.
+    finder: CommandFinder,
+    /// The manager's view, once the daemon has given it
+    /// ([`SecretsService::connect`]).
+    view: watch::Sender<Option<PluginsView>>,
     /// The file as it was last read. Its lock is held only to read the file
     /// again (which never blocks: see [`SecretsFile::refresh`]) and to look
     /// at what was read, never across an `.await`.
@@ -130,6 +152,8 @@ struct Plugin {
     name: String,
     /// In the manifest's order.
     secrets: Vec<Declared>,
+    /// A built-in plugin's secrets role: it is a provider.
+    provider: Option<Provider>,
 }
 
 /// One secret a plugin declares.
@@ -175,11 +199,12 @@ impl Found {
 
 /// How a plugin's secret is resolved under the file as it was read.
 enum Plan {
-    /// The file cannot be used: its sentence, and the source the secret is
-    /// shown as taken from, as if the file had no entries.
+    /// The file cannot be used: its sentence and what the log says of it,
+    /// and the source the secret is shown as taken from, as if the file had
+    /// no entries.
     Unusable {
         source: Option<Source>,
-        sentence: String,
+        unusable: Unusable,
     },
     Follow(Source),
     /// Nothing points anywhere.
@@ -208,7 +233,10 @@ impl SecretsService {
         SecretsService {
             inner: Arc::new(Inner {
                 path: paths.secrets_path(),
+                home: paths.home.clone(),
                 plugins: kept,
+                finder: finder.clone(),
+                view: watch::Sender::new(None),
                 file: Mutex::new(SecretsFile::new(paths.secrets_path())),
                 memory: Memory::new(finder),
                 found: Mutex::default(),
@@ -221,19 +249,35 @@ impl SecretsService {
         }
     }
 
+    /// Given once, right after the manager starts: the service asks the
+    /// manager through this view only, and never keeps it alive. Until then
+    /// a provider's resolution waits, for at most 10 s on tokio's clock,
+    /// and is then answered as its provider being turned off; the overview
+    /// shows every provider as turned off.
+    pub fn connect(&self, plugins: PluginsView) {
+        self.inner.view.send_replace(Some(plugins));
+    }
+
     /// Runs nothing (it reads the file when it has changed).
     pub async fn overview(&self) -> SecretsOverview {
         self.inner.overview()
     }
 
     /// Drops what is remembered for the scope, resolves it now, four at a time,
-    /// and answers the overview. One check at a time; a second waits.
+    /// renews the plugins it finds resolving again, and answers the overview.
+    /// One check at a time; a second waits.
     ///
     /// Checks of everything are merged: one that waited while a check of
     /// everything began after it was asked answers the overview that check
     /// left, without running again (that check did this one's work since it
     /// was asked), so any number asked together run at most two. A check of
     /// one plugin is merged with nothing.
+    ///
+    /// Once the scope is resolved, each plugin of it that declares secrets,
+    /// every one of which resolved, is renewed through the manager's view
+    /// ([`PluginsView::renew_held`]): one held in `needs_auth` because a
+    /// secret did not resolve runs again at once; any other is left as it is.
+    /// A merged check renews nothing: the check that did its work did.
     pub async fn check(&self, scope: CheckScope) -> Result<SecretsOverview, SecretsError> {
         let inner = &*self.inner;
         let plugins: Vec<&Plugin> = match &scope {
@@ -243,7 +287,7 @@ impl SecretsService {
             }
         };
         let asked = inner.checks_begun.load(Ordering::SeqCst);
-        let _turn = inner.checking.lock().await;
+        let turn = inner.checking.lock().await;
         match scope {
             CheckScope::All => {
                 if inner.checks_begun.load(Ordering::SeqCst) != asked {
@@ -255,23 +299,43 @@ impl SecretsService {
             CheckScope::Plugin(_) => plugins.iter().for_each(|plugin| inner.forget(&plugin.id)),
         }
         // Made here, run below: a future does nothing until it is polled.
+        // Each answers its plugin's place in `plugins` and whether the
+        // secret resolved; the value is dropped at once.
+        let shared = &self.inner;
         let resolutions: Vec<_> = plugins
             .iter()
-            .flat_map(|plugin| {
-                plugin
-                    .secrets
-                    .iter()
-                    .map(|decl| inner.resolve(plugin, decl))
+            .enumerate()
+            .flat_map(|(at, plugin)| {
+                plugin.secrets.iter().map(move |decl| async move {
+                    (at, shared.resolve(plugin, decl).await.1.is_ok())
+                })
             })
             .collect();
+        let mut resolved = vec![true; plugins.len()];
         stream::iter(resolutions)
             .buffer_unordered(CHECKED_AT_ONCE)
-            .for_each(|_| std::future::ready(()))
+            .for_each(|(at, ok)| {
+                resolved[at] &= ok;
+                std::future::ready(())
+            })
             .await;
+        // The view is asked holding none of the service's locks: the manager
+        // may call `forget` meanwhile (enabling a plugin), and the next check
+        // need not wait for the renewals.
+        drop(turn);
+        let resolving = plugins
+            .iter()
+            .zip(resolved)
+            .filter(|(plugin, all)| *all && !plugin.secrets.is_empty())
+            .map(|(plugin, _)| &plugin.id);
+        inner.renew(resolving).await;
         Ok(inner.overview())
     }
 
-    /// Writes the entry, resolves it once, answers its status.
+    /// Writes the entry, resolves it once, answers its status. A provider
+    /// pointer is refused for a provider's own secret (`InvalidPointer`) and
+    /// when it names no loaded built-in plugin with the secrets role
+    /// (`UnknownProvider`); its reference passed `is_reference` already.
     pub async fn set_pointer(
         &self,
         plugin: &str,
@@ -280,9 +344,13 @@ impl SecretsService {
     ) -> Result<SecretStatus, SecretsError> {
         let (known, decl) = self.inner.declared(plugin, key)?;
         let pointer = Pointer::from_input(input).map_err(SecretsError::InvalidPointer)?;
-        if let Pointer::Provider { .. } = &pointer {
-            // No plugin provides secrets yet: every provider is unknown.
-            return Err(SecretsError::UnknownProvider);
+        if let Pointer::Provider { provider, .. } = &pointer {
+            if known.provider.is_some() {
+                return Err(SecretsError::InvalidPointer(PROVIDER_OWN_SECRET));
+            }
+            if self.inner.provider(provider).is_none() {
+                return Err(SecretsError::UnknownProvider);
+            }
         }
         self.inner.write(plugin, key, Change::Set(pointer)).await?;
         Ok(self.inner.resolve(known, decl).await.0)
@@ -321,8 +389,9 @@ impl SecretSource for SecretsService {
 
     /// Drops what the plugin's sources answered: its own commands and its
     /// entries in the file as last read (a source another plugin shares is
-    /// dropped for both). A forget does not read the file: a change not yet
-    /// read drops everything when it is.
+    /// dropped for both); and, for a provider, what every reference of it
+    /// answered, so that enabling it counts at once. A forget does not read
+    /// the file: a change not yet read drops everything when it is.
     fn forget(&self, plugin: &PluginId) {
         self.inner.forget(plugin);
     }
@@ -348,6 +417,7 @@ impl Plugin {
                     command: built_in.then(|| own_command(manifest, decl)).flatten(),
                 })
                 .collect(),
+            provider: Provider::of(loaded),
         }
     }
 
@@ -404,6 +474,13 @@ impl Inner {
         Ok((plugin, decl))
     }
 
+    /// The provider of that id: a loaded built-in plugin that fills the
+    /// secrets role.
+    fn provider(&self, id: &PluginId) -> Option<(&Plugin, &Provider)> {
+        let plugin = self.plugins.get(id.as_ref())?;
+        Some((plugin, plugin.provider.as_ref()?))
+    }
+
     /// `f` of the file as it is now. A file that changed since the last read
     /// is read again, and every memory dropped before the lock is let go, so
     /// no entry of the new file is followed to an answer remembered under
@@ -441,10 +518,12 @@ impl Inner {
 
     /// Resolves a declared secret by the order, records what it found, and
     /// answers its status and its value or sentence. A failure is logged by
-    /// plugin, key, state and the sentence the log is given (see
-    /// [`resolve::logged`]).
+    /// plugin, key, state and what [`resolve::logged`] gives, which never
+    /// holds text from `secrets.toml` (while the file cannot be used, its
+    /// reason's class). Takes the service's own handle, which a provider's
+    /// resolution resolves the provider's own secrets with.
     async fn resolve(
-        &self,
+        self: &Arc<Self>,
         plugin: &Plugin,
         decl: &Declared,
     ) -> (SecretStatus, Result<Secret, Unresolved>) {
@@ -454,29 +533,27 @@ impl Inner {
         });
         let by_the_file = matches!(plan, Plan::Unusable { .. });
         let (source, outcome) = match plan {
-            Plan::Unusable { source, sentence } => (
+            Plan::Unusable { source, unusable } => (
                 source,
-                Outcome::Missing {
-                    state: SecretState::Failed,
-                    sentence,
-                },
+                Outcome::logged_as(SecretState::Failed, unusable.sentence, unusable.logged),
             ),
             Plan::Nothing => (
                 None,
-                Outcome::Missing {
-                    state: SecretState::NotSet,
-                    sentence: NOTHING_CONFIGURED.to_string(),
-                },
+                Outcome::missing(SecretState::NotSet, NOTHING_CONFIGURED),
             ),
             Plan::Follow(source) => {
-                let outcome = self.memory.follow(&source).await;
+                let outcome = self.follow(plugin, &source).await;
                 (Some(source), outcome)
             }
         };
         let (state, answer) = match outcome {
             Outcome::Value(secret) => (SecretState::Ok, Ok(secret)),
-            Outcome::Missing { state, sentence } => {
-                let logged = resolve::logged(source.as_ref(), state, &sentence);
+            Outcome::Missing {
+                state,
+                sentence,
+                log,
+            } => {
+                let logged = resolve::logged(source.as_ref(), state, &sentence, log.as_deref());
                 tracing::warn!(
                     plugin = %plugin.id,
                     key = %decl.key,
@@ -500,6 +577,54 @@ impl Inner {
         let status = decl.status(origin_of(found.source.as_ref()), Some(&found));
         self.record(plugin, decl, found);
         (status, answer)
+    }
+
+    /// The outcome of `source`, from which `plugin`'s secret is taken. A
+    /// variable or a command is the memory's to follow. A provider pointer
+    /// is followed here:
+    ///
+    /// - for a provider's own secret it is refused, so a chain of pointers
+    ///   has one provider in it at most and nothing waits on itself;
+    /// - one that names no provider is answered at once, and not
+    ///   remembered;
+    /// - while the manager says the provider's commands may not run (it is
+    ///   disabled, failed or did not load, the daemon is stopping, or the
+    ///   manager is gone), it is turned off, without reading or filling the
+    ///   memory: nothing it answered before is given;
+    /// - any other is resolved by its provider's command, which is
+    ///   remembered and run once for every asker of the same reference.
+    ///
+    /// A provider comes back on only by being enabled or given settings,
+    /// which forget what its references answered; so nothing it answered
+    /// before a turn-off outlives it.
+    async fn follow(self: &Arc<Self>, plugin: &Plugin, source: &Source) -> Outcome {
+        let Source::File(Pointer::Provider {
+            provider,
+            reference,
+        }) = source
+        else {
+            return self.memory.follow(source).await;
+        };
+        if plugin.provider.is_some() {
+            return provider::own_secret();
+        }
+        let Some((known, _)) = self.provider(provider) else {
+            return provider::unknown(provider);
+        };
+        // Before `connect`, the resolution below waits for it.
+        let view = self.view.borrow().clone();
+        if view.is_some_and(|view| !view.commands_usable(provider.as_ref())) {
+            return provider::turned_off(&known.name);
+        }
+        let svc = SecretsService {
+            inner: Arc::clone(self),
+        };
+        self.memory
+            .remember(
+                source,
+                provider::resolve_reference(&svc, provider, reference),
+            )
+            .await
     }
 
     /// Keeps `found` as the secret's last state, unless a resolution that
@@ -547,6 +672,25 @@ impl Inner {
         for source in &sources {
             self.memory.drop_source(source);
         }
+        // What the provider of that id answered for any plugin's reference.
+        if self.provider(plugin).is_some() {
+            self.memory.drop_provider(plugin);
+        }
+    }
+
+    /// Asks the manager to renew each of `plugins`, one after another, whose
+    /// declared secrets a check found all resolving. The manager renews only
+    /// a plugin it holds in `needs_auth` because a secret did not resolve,
+    /// under that plugin's own locks (`config_writes`, then `live`); it
+    /// leaves any other as it is. Nothing before `connect`. The caller holds
+    /// none of the service's locks.
+    async fn renew(&self, plugins: impl Iterator<Item = &PluginId>) {
+        let Some(view) = self.view.borrow().clone() else {
+            return;
+        };
+        for plugin in plugins {
+            view.renew_held(plugin.as_ref()).await;
+        }
     }
 
     fn overview(&self) -> SecretsOverview {
@@ -554,7 +698,7 @@ impl Inner {
             let read = file.current();
             // The file's sentence while it cannot be used.
             let unusable = match read {
-                FileRead::Unusable(sentence) => Some(sentence.clone()),
+                FileRead::Unusable(unusable) => Some(unusable.sentence.clone()),
                 FileRead::Missing | FileRead::Read(_) => None,
             };
             let sources: Vec<Vec<Option<Source>>> = self
@@ -570,6 +714,12 @@ impl Inner {
                 .collect();
             (file.status(), unusable, sources, self.unused(read))
         });
+        // Asks the manager, holding none of the service's locks.
+        let providers = self
+            .plugins
+            .values()
+            .filter_map(|plugin| Some(provider::info(self, plugin, plugin.provider.as_ref()?)))
+            .collect();
         let found = lock(&self.found);
         let plugins = self
             .plugins
@@ -595,7 +745,7 @@ impl Inner {
             .collect();
         SecretsOverview {
             file,
-            providers: Vec::new(),
+            providers,
             plugins,
             unused,
         }
@@ -670,10 +820,10 @@ impl Inner {
 /// How `decl` is resolved under the file as `read`.
 fn plan(read: &FileRead, plugin: &Plugin, decl: &Declared) -> Plan {
     let chosen = match read {
-        FileRead::Unusable(sentence) => {
+        FileRead::Unusable(unusable) => {
             return Plan::Unusable {
                 source: choose(None, plugin, decl),
-                sentence: sentence.clone(),
+                unusable: unusable.clone(),
             }
         }
         FileRead::Missing => choose(None, plugin, decl),

@@ -4,13 +4,16 @@
 //! calls, and the proof that no value reaches an answer, an event, a log,
 //! `secrets.toml` or the database.
 //!
-//! Every program a test runs is `sh`, a standard tool, or a script the test
-//! wrote into its own scratch folders: the service's and the manager's
+//! Every program a test runs is `sh`, a standard tool, a script the test
+//! wrote into its own scratch folders, or the made-up vault
+//! (`tests/bin/fake-vault`, copied there): the service's and the manager's
 //! `CommandFinder` look in the fixture's own `bin` only, and each fixture has
 //! a home of its own. A variable a test sets has a name no other test uses,
 //! and a guard removes it also when an assertion fails. A fake value always
 //! holds `5ecret`, which no answer, event, log line or file may hold.
 #![cfg(unix)]
+
+mod common;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -44,6 +47,8 @@ use tempfile::TempDir;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 use tower::ServiceExt;
+
+use common::vault::{vault_plugin, FakeVault};
 
 const TOKEN: &str = "test-token-123";
 /// The most a wait for a connection or a frame is given: an upper bound for
@@ -118,8 +123,9 @@ fn plugins() -> Vec<LoadedPlugin> {
     ]
 }
 
-/// [`plugins`], `leak-plug` (installed, declaring `token`) and `pasted-plug`
-/// (installed, declaring `token` and `vault`), for the leak test alone:
+/// [`plugins`], `leak-plug` (installed, declaring `token`), `pasted-plug`
+/// (installed, declaring `token` and `vault`) and the made-up vault
+/// `fake-vault` (built in, a provider), for the leak test alone:
 /// `leak-plug`'s daemon variable is set for the whole process while that test
 /// runs, so no other fixture has a plugin it names.
 fn plugins_with_leak_plug() -> Vec<LoadedPlugin> {
@@ -135,6 +141,7 @@ fn plugins_with_leak_plug() -> Vec<LoadedPlugin> {
         ),
         Origin::Installed,
     ));
+    plugins.push(vault_plugin());
     plugins
 }
 
@@ -144,12 +151,18 @@ const PASTED_NAME: &str = "ghp_fake5ecret0000000000000000000000000000";
 /// A token-like text pasted where a provider's id belongs: a plugin id by the
 /// rule, and no plugin's.
 const PASTED_PROVIDER: &str = "fake-5ecret-vault";
+/// A token-like text pasted where a reference belongs: a reference by the
+/// rule.
+const PASTED_REFERENCE: &str = "team/ref-5ecret0000000000000000000000000";
 
-/// `text` without the two pasted names, which an answer and the owner's
-/// file may hold: the overview names an entry's variable and provider, as
-/// the owner wrote them, to the owner's app. The log may hold neither.
+/// `text` without the pasted names and reference, which an answer and the
+/// owner's file may hold: the overview names an entry's variable, provider
+/// and reference, as the owner wrote them, to the owner's app. The log may
+/// hold none of them.
 fn without_pasted(text: &str) -> String {
-    text.replace(PASTED_NAME, "").replace(PASTED_PROVIDER, "")
+    text.replace(PASTED_NAME, "")
+        .replace(PASTED_PROVIDER, "")
+        .replace(PASTED_REFERENCE, "")
 }
 
 /// Writes an executable shell script at `path`.
@@ -283,6 +296,7 @@ async fn fixture_with(make: fn() -> Vec<LoadedPlugin>) -> Fx {
     )
     .await
     .unwrap();
+    secrets.connect(plugins.view());
     let feedback = FeedbackService::new(
         store.clone(),
         intents.clone(),
@@ -831,6 +845,68 @@ async fn a_plugin_pointer_is_set_and_removed_and_each_refusal_has_its_code() {
     assert_no_value(&logs.text());
 }
 
+/// [`plugins`] and the made-up vault `fake-vault` (built in, a provider),
+/// whose command this fixture's `bin` does not hold.
+fn plugins_with_vault() -> Vec<LoadedPlugin> {
+    let mut plugins = plugins();
+    plugins.push(vault_plugin());
+    plugins
+}
+
+// Review Focus 4: a provider's own secret pointed at a provider is refused
+// by the route, whatever the provider, and nothing is written. Another
+// plugin's secret may point at it.
+#[tokio::test]
+async fn a_provider_s_own_secret_pointed_at_a_provider_is_refused_by_the_route() {
+    let fx = fixture_with(plugins_with_vault).await;
+    let url = "/v1/secrets/plugins/fake-vault/config";
+    for provider in ["fake-vault", "no-vault"] {
+        let (status, body) = fx
+            .call(
+                Method::PUT,
+                url,
+                Some(json!({"kind": "provider", "provider": provider, "reference": "team/x"})),
+            )
+            .await;
+        assert_eq!(
+            (status, body),
+            (
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "error": "invalid_pointer",
+                    "message": "A provider's own secret cannot point at a provider."
+                })
+            ),
+            "{provider}"
+        );
+        assert!(!fx.file().exists(), "{provider}: nothing is written");
+    }
+    let (status, body) = fx
+        .call(
+            Method::PUT,
+            url,
+            Some(json!({"kind": "env", "name": "A1_API_OWN_UNSET_V1"})),
+        )
+        .await;
+    assert_eq!((status, &body["state"]), (StatusCode::OK, &json!("empty")));
+
+    let (status, body) = fx
+        .call(
+            Method::PUT,
+            "/v1/secrets/plugins/plain-plug/token",
+            Some(json!({"kind": "provider", "provider": "fake-vault", "reference": "team/x"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (&body["state"], &body["message"]),
+        (
+            &json!("unavailable"),
+            &json!("Fake Vault needs Fake Vault CLI (fake-vault): not installed")
+        )
+    );
+}
+
 #[tokio::test]
 async fn delete_is_among_the_cors_methods() {
     let fx = fixture().await;
@@ -1253,21 +1329,39 @@ async fn recording_server(seen: Arc<Mutex<Vec<String>>>) -> std::net::SocketAddr
 //                  DELETEd
 //   fail-5ecret    printed on both streams by a command pointer of fail-plug
 //                  that exits 2
-// and two tokens pasted where a name belongs, in pasted-plug's entries: one
-// as an `env` pointer's variable, one as a provider pointer's provider. The
-// overview names them to the owner's app; the log never does.
+//   cfg-5ecret     the fake vault's own secret, printed by a command pointer
+//                  written by hand for fake-vault.config, which reaches the
+//                  vault as FAKE_VAULT_CONFIG only
+//   vault-5ecret   printed by the fake vault for plain-plug.token = { provider
+//                  = "fake-vault", reference = "team/jira-token" } set
+//                  through PUT; then a round where the vault fails, printing
+//                  LEAK-vault-stdout and LEAK-vault-stderr
+// and three tokens pasted into pasted-plug's entries: one as an `env`
+// pointer's variable, one as a provider pointer's provider, one as its
+// reference; then the first as a key and as a table, either of which makes
+// the file unusable. The overview names them to the owner's app; the log
+// never does, nor the reference team/jira-token, nor anything the vault
+// printed.
 // The commands' scripts are files of their own, so the only fake values the
-// owner's file holds are the pasted argument and the pasted names.
+// owner's file holds are the pasted argument and the pasted texts.
 #[tokio::test]
 async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_database() {
     let logs = logs();
     let fx = fixture_with(plugins_with_leak_plug).await;
+    let vault = FakeVault::new(fx.tmp.path());
+    assert_eq!(vault.bin, fx.bin, "the finder's own directory");
     let _var = set_var("A1_API_LEAK_VAR", "var-5ecret");
     let _daemon = set_var("SMITHAGENTS_SECRET_LEAK_PLUG__TOKEN", "daemon-5ecret");
     fx.gh("echo gh-5ecret");
-    let (cmd, fail) = (fx.scratch.join("cmd.sh"), fx.scratch.join("fail.sh"));
+    let (cmd, fail, config) = (
+        fx.scratch.join("cmd.sh"),
+        fx.scratch.join("fail.sh"),
+        fx.scratch.join("config.sh"),
+    );
     script(&cmd, "echo cmd-5ecret");
     script(&fail, "echo fail-5ecret; echo fail-5ecret >&2; exit 2");
+    script(&config, "echo cfg-5ecret");
+    vault.set("value", "vault-5ecret\n");
     fx.write(
         &format!(
             "[fixture-gh]\n\
@@ -1276,9 +1370,12 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
              token = {{ command = [\"sh\", \"{}\"] }}\n\
              [pasted-plug]\n\
              token = {{ env = \"{PASTED_NAME}\" }}\n\
-             vault = {{ provider = \"{PASTED_PROVIDER}\", reference = \"team/x\" }}\n",
+             vault = {{ provider = \"{PASTED_PROVIDER}\", reference = \"{PASTED_REFERENCE}\" }}\n\
+             [fake-vault]\n\
+             config = {{ command = [\"sh\", \"{}\"] }}\n",
             cmd.display(),
-            fail.display()
+            fail.display(),
+            config.display()
         ),
         0o600,
     );
@@ -1305,9 +1402,9 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
         secret_in(&o, "pasted-plug", "token")["message"],
         format!("the variable {PASTED_NAME} is not set")
     );
-    let vault = secret_in(&o, "pasted-plug", "vault");
+    let pasted = secret_in(&o, "pasted-plug", "vault");
     assert_eq!(
-        (&vault["state"], &vault["message"]),
+        (&pasted["state"], &pasted["message"]),
         (
             &json!("unavailable"),
             &json!(format!(
@@ -1315,6 +1412,11 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
             ))
         )
     );
+    assert_eq!(
+        pasted["origin"],
+        json!({"kind": "provider", "provider": PASTED_PROVIDER, "reference": PASTED_REFERENCE})
+    );
+    assert_eq!(secret_in(&o, "fake-vault", "config")["state"], "ok");
     assert_eq!(
         secret_in(&o, "fixture-gh", "token")["origin"],
         json!({"kind": "command", "program": "sh", "args": 2})
@@ -1355,7 +1457,8 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
     statuses.push(removed);
     answers.push(body);
 
-    // A plugin's request, its secret resolved by the service.
+    // A plugin's request, its secret resolved by the service: from the
+    // variable, then from the vault once plain-plug's token points at it.
     let headers = Arc::new(Mutex::new(Vec::new()));
     let addr = recording_server(headers.clone()).await;
     let services = Arc::new(
@@ -1369,28 +1472,140 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
         )
         .unwrap(),
     );
-    let call = services.begin_call(CallPurpose::Sync);
-    let response = call
-        .http(HttpRequest {
-            method: HttpMethod::Get,
-            url: format!("http://127.0.0.1:{}/", addr.port()),
-            headers: Vec::new(),
-            body: None,
-            auth: Some(Auth::Bearer {
-                secret: "token".into(),
-            }),
-        })
-        .await
-        .unwrap();
-    assert_eq!(response.status, 200);
-    assert_eq!(headers.lock().unwrap()[..], ["Bearer var-5ecret"]);
+    let request = || async {
+        let call = services.begin_call(CallPurpose::Sync);
+        let response = call
+            .http(HttpRequest {
+                method: HttpMethod::Get,
+                url: format!("http://127.0.0.1:{}/", addr.port()),
+                headers: Vec::new(),
+                body: None,
+                auth: Some(Auth::Bearer {
+                    secret: "token".into(),
+                }),
+            })
+            .await
+            .unwrap();
+        assert_eq!(response.status, 200);
+    };
+    request().await;
+    let (status, body) = fx
+        .send(
+            Method::PUT,
+            "/v1/secrets/plugins/plain-plug/token",
+            &json!({"kind": "provider", "provider": "fake-vault", "reference": "team/jira-token"})
+                .to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let set: SecretStatus = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        (&set.origin, set.state),
+        (
+            &SecretOrigin::Provider {
+                provider: "fake-vault".into(),
+                reference: "team/jira-token".into()
+            },
+            SecretState::Ok
+        )
+    );
+    statuses.push(set);
+    answers.push(body);
+    request().await;
+    assert_eq!(
+        headers.lock().unwrap()[..],
+        ["Bearer var-5ecret", "Bearer vault-5ecret"]
+    );
+
+    // The vault fails, printing on both streams.
+    vault.set("fail", "");
+    let (status, body) = fx
+        .send(
+            Method::POST,
+            "/v1/secrets/check",
+            &json!({"plugin_id": "plain-plug"}).to_string(),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let o: Value = serde_json::from_str(&body).unwrap();
+    let failed = secret_in(&o, "plain-plug", "token");
+    assert_eq!(
+        (&failed["state"], &failed["message"]),
+        (
+            &json!("failed"),
+            &json!("Fake Vault failed (exit status 1)")
+        )
+    );
+    answers.push(body);
+    vault.clear("fail");
+
+    // The vault was run for the PUT and the check, the reference its one
+    // argument and its own secret a variable.
+    assert_eq!(
+        vault.calls(),
+        ["get team/jira-token", "get team/jira-token"]
+    );
+    assert_no_value(&vault.read("calls.log"));
+    let env = vault.env_log();
+    assert!(
+        env.lines()
+            .any(|line| line == "FAKE_VAULT_CONFIG=cfg-5ecret"),
+        "the vault was not given its own secret"
+    );
+    // SMITHAGENTS_SECRET_LEAK_PLUG__TOKEN is set while the vault runs: no
+    // variable of the daemon's own reaches it.
+    assert!(
+        !env.lines().any(|line| line.starts_with("SMITHAGENTS_")),
+        "the vault was given a SMITHAGENTS_ variable"
+    );
+    assert!(!env.contains("daemon-5ecret"));
+
+    // The pasted name written as a key, then as a table: the file cannot be
+    // used. Its sentence names what the owner wrote, on the wire; the log
+    // gives the reason's class only (below).
+    let kept = fx.read();
+    for (text, reason) in [
+        (
+            format!("[pasted-plug]\n{PASTED_NAME} = \"x\"\n"),
+            format!(
+                "pasted-plug.{PASTED_NAME} must be {{ env = ... }}, {{ command = [...] }} \
+                 or {{ provider = ..., reference = ... }}"
+            ),
+        ),
+        (
+            format!("[{PASTED_NAME}]\ntoken = \"x\"\n"),
+            format!("[{PASTED_NAME}] is not a plugin id"),
+        ),
+    ] {
+        fx.write(&text, 0o600);
+        let (status, body) = fx
+            .send(
+                Method::POST,
+                "/v1/secrets/check",
+                &json!({"plugin_id": "pasted-plug"}).to_string(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let o: Value = serde_json::from_str(&body).unwrap();
+        let sentence = format!("secrets.toml cannot be used: {reason}");
+        assert_eq!(o["file"]["message"], sentence);
+        let token = secret_in(&o, "pasted-plug", "token");
+        assert_eq!(
+            (&token["state"], &token["message"]),
+            (&json!("failed"), &json!(sentence))
+        );
+        answers.push(body);
+    }
+    fx.write(&kept, 0o600);
 
     let (_, body) = fx.send(Method::GET, "/v1/secrets", "").await;
     answers.push(body);
     for answer in &answers {
         assert_no_value(&without_pasted(answer));
+        assert!(!answer.contains("LEAK-"), "{answer}");
     }
     assert_no_value(&fx.events());
+    assert!(!fx.events().contains("LEAK-"));
     assert_no_value(&without_pasted(&fx.read()));
     assert!(fx.read().contains("[fail-plug]"), "{}", fx.read());
     let overview = fx.state.secrets.overview().await;
@@ -1406,9 +1621,13 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
             "{name}"
         );
     }
-    // The whole log, with nothing taken out: neither pasted name is in it.
+    // The whole log, with nothing taken out: none of the pasted texts is in
+    // it, nor the vault's reference, nor anything the vault printed.
     let log = logs.text();
     assert_no_value(&log);
+    for text in ["team/jira-token", "LEAK-", "Fake Vault failed"] {
+        assert!(!log.contains(text), "{text}: {log}");
+    }
     for (sentence, fields) in [
         (
             "its command failed (exit status 2)",
@@ -1421,6 +1640,18 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
         (
             "its entry's provider does not provide secrets",
             "plugin=pasted-plug key=vault state=unavailable",
+        ),
+        (
+            "its entry's provider failed",
+            "plugin=plain-plug key=token state=failed",
+        ),
+        (
+            "secrets.toml cannot be used: an entry has the wrong shape",
+            "plugin=pasted-plug key=token state=failed",
+        ),
+        (
+            "secrets.toml cannot be used: a table is not a plugin id",
+            "plugin=pasted-plug key=token state=failed",
         ),
     ] {
         assert!(

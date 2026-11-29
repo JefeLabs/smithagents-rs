@@ -90,14 +90,20 @@ impl HostServices {
     }
 
     /// The secret must be declared, and the request must go to one of its
-    /// hosts. `host` is `None` only under the loopback exemption (tests), where
-    /// any declared secret may be sent.
+    /// hosts. A secret with no hosts (one only the plugin's commands use) goes
+    /// in no request at all. `host` is `None` only under the loopback
+    /// exemption (tests), where any other declared secret may be sent.
     fn check_secret(&self, key: &str, host: Option<&str>) -> Result<(), HttpError> {
         let Some(allowed) = self.secret_hosts.get(key) else {
             return Err(denied(format!(
                 "secret {key:?} is not declared in the plugin manifest"
             )));
         };
+        if allowed.is_empty() {
+            return Err(denied(format!(
+                "secret {key:?} is not allowed in any request"
+            )));
+        }
         match host {
             Some(host) if !allowed.iter().any(|h| h.eq_ignore_ascii_case(host)) => Err(denied(
                 format!("secret {key:?} is not allowed for host {host:?}"),
