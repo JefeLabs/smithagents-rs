@@ -355,7 +355,8 @@ impl SettingsPane {
             cx.notify();
             return;
         };
-        tracing::debug!(path = %path.display(), ?choice, "adding a repository");
+        // No path: one can hold a user's home, here or on another machine.
+        tracing::debug!(?choice, "adding a repository");
         self.path_error = None;
         self.given_up = None;
         self.sent = Some(SentAdd {
@@ -393,7 +394,7 @@ impl SettingsPane {
             Some(Ok(repo)) => {
                 self.adding = None;
                 self.sent = None;
-                tracing::debug!(repo = %repo.id, path = %repo.path.display(), "repository added");
+                tracing::debug!(repo = %repo.id, "repository added");
                 self.path_error = None;
                 self.path_input
                     .update(cx, |input, cx| input.set_value("", window, cx));
@@ -439,7 +440,7 @@ impl SettingsPane {
         if !arrived {
             return;
         }
-        tracing::debug!(path = %given_up.path.display(), "a given-up add arrived after all");
+        tracing::debug!("a given-up add arrived after all");
         if self.path_error.as_deref() == Some(DAEMON_SILENT_TEXT) {
             self.path_error = None;
         }
@@ -497,7 +498,7 @@ impl SettingsPane {
     }
 
     fn fill_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        tracing::debug!(path = %path.display(), "folder chosen");
+        tracing::debug!("folder chosen");
         let text = path.display().to_string();
         self.path_error = None;
         self.path_input.update(cx, |input, cx| {
