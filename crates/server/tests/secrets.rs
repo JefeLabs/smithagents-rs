@@ -932,6 +932,47 @@ async fn a_second_check_waits_for_the_first() {
     assert_eq!(lines(&runs), ["start", "end"]);
 }
 
+// The overview shows what was found under the pointer as it is now, not
+// under its shape on the wire: an argument edited by hand, the count
+// unchanged, shows `unchecked` until it is found again.
+#[tokio::test]
+async fn an_argument_edited_by_hand_shows_unchecked_until_it_is_found_again() {
+    let fx = Fixture::new(&[]);
+    let entry = |word: &str| {
+        format!(
+            "[plain-plug]\ntoken = {{ command = [\"/bin/sh\", \"-c\", \"echo {word}-5ecret\"] }}\n"
+        )
+    };
+    fx.write(&entry("old"), 0o600);
+    assert_eq!(
+        value(&fx, "plain-plug", "token").await.as_deref(),
+        Some("old-5ecret")
+    );
+    let o = fx.svc.overview().await;
+    assert_eq!(secret(&o, "plain-plug", "token").state, SecretState::Ok);
+
+    fx.write(&entry("new"), 0o600);
+    let o = fx.svc.overview().await;
+    let token = secret(&o, "plain-plug", "token");
+    assert_eq!(
+        token.origin,
+        SecretOrigin::Command {
+            program: "/bin/sh".into(),
+            args: 2
+        }
+    );
+    assert_eq!(
+        (token.state, token.message.as_deref(), token.checked_at),
+        (SecretState::Unchecked, None, None)
+    );
+    assert_eq!(
+        value(&fx, "plain-plug", "token").await.as_deref(),
+        Some("new-5ecret")
+    );
+    let o = fx.svc.overview().await;
+    assert_eq!(secret(&o, "plain-plug", "token").state, SecretState::Ok);
+}
+
 // Review Focus 5.
 #[tokio::test]
 async fn two_plugins_with_one_pointer_asked_at_once_run_it_once() {

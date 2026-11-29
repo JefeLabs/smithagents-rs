@@ -144,31 +144,38 @@ struct Found {
     /// When the resolution began, in the order of [`Inner::tickets`]: a
     /// record is replaced only by one that began later.
     ticket: u64,
-    origin: SecretOrigin,
+    /// What the secret was taken from, whole (a command's every argument):
+    /// none when nothing pointed anywhere. Never logged or printed.
+    source: Option<Source>,
     state: SecretState,
     /// Why there is no value; `None` when there is one.
     sentence: Option<String>,
     /// The file could not be used, and `sentence` is the file's.
     by_the_file: bool,
+    /// When the resolution ended: for an answer a command gave earlier and
+    /// that is remembered, when it was asked for again, not when it ran.
     at: DateTime<Utc>,
 }
 
 impl Found {
-    /// Whether the overview shows this record for a secret whose origin is
-    /// `origin` now, while the file's sentence is `unusable` (`None` while
-    /// the file can be used): only what was found under that origin, and
-    /// what the file's sentence decided only while that sentence stands.
-    fn shown(&self, origin: &SecretOrigin, unusable: Option<&str>) -> bool {
-        self.origin == *origin && (!self.by_the_file || self.sentence.as_deref() == unusable)
+    /// Whether the overview shows this record for a secret whose source is
+    /// `source` now, while the file's sentence is `unusable` (`None` while
+    /// the file can be used): only what was found under that very source
+    /// (a command whose arguments changed is another, though the wire, which
+    /// counts them, shows the same origin), and what the file's sentence
+    /// decided only while that sentence stands.
+    fn shown(&self, source: Option<&Source>, unusable: Option<&str>) -> bool {
+        self.source.as_ref() == source
+            && (!self.by_the_file || self.sentence.as_deref() == unusable)
     }
 }
 
 /// How a plugin's secret is resolved under the file as it was read.
 enum Plan {
-    /// The file cannot be used: its sentence, and the origin shown as if the
-    /// file had no entries.
+    /// The file cannot be used: its sentence, and the source the secret is
+    /// shown as taken from, as if the file had no entries.
     Unusable {
-        origin: SecretOrigin,
+        source: Option<Source>,
         sentence: String,
     },
     Follow(Source),
@@ -428,22 +435,25 @@ impl Inner {
             (ticket, plan(file.current(), plugin, decl))
         });
         let by_the_file = matches!(plan, Plan::Unusable { .. });
-        let (origin, outcome) = match plan {
-            Plan::Unusable { origin, sentence } => (
-                origin,
+        let (source, outcome) = match plan {
+            Plan::Unusable { source, sentence } => (
+                source,
                 Outcome::Missing {
                     state: SecretState::Failed,
                     sentence,
                 },
             ),
             Plan::Nothing => (
-                SecretOrigin::None,
+                None,
                 Outcome::Missing {
                     state: SecretState::NotSet,
                     sentence: NOTHING_CONFIGURED.to_string(),
                 },
             ),
-            Plan::Follow(source) => (source.origin(), self.memory.follow(&source).await),
+            Plan::Follow(source) => {
+                let outcome = self.memory.follow(&source).await;
+                (Some(source), outcome)
+            }
         };
         let (state, answer) = match outcome {
             Outcome::Value(secret) => (SecretState::Ok, Ok(secret)),
@@ -459,7 +469,7 @@ impl Inner {
         };
         let found = Found {
             ticket,
-            origin,
+            source,
             state,
             sentence: answer
                 .as_ref()
@@ -468,7 +478,7 @@ impl Inner {
             by_the_file,
             at: Utc::now(),
         };
-        let status = decl.status(found.origin.clone(), Some(&found));
+        let status = decl.status(origin_of(found.source.as_ref()), Some(&found));
         self.record(plugin, decl, found);
         (status, answer)
     }
@@ -476,8 +486,8 @@ impl Inner {
     /// Keeps `found` as the secret's last state, unless a resolution that
     /// began later has recorded already (one that took a memory before a
     /// drop can end after a newer one), and publishes when the state or the
-    /// sentence the overview showed for its origin changed: what was found
-    /// under another origin showed as `unchecked`, which no resolution finds.
+    /// sentence the overview showed for its source changed: what was found
+    /// under another source showed as `unchecked`, which no resolution finds.
     fn record(&self, plugin: &Plugin, decl: &Declared, found: Found) {
         let changed = {
             let mut all = lock(&self.found);
@@ -487,7 +497,7 @@ impl Inner {
                 return;
             }
             let same = was.is_some_and(|was| {
-                was.origin == found.origin
+                was.source == found.source
                     && was.state == found.state
                     && was.sentence == found.sentence
                     && was.by_the_file == found.by_the_file
@@ -521,45 +531,45 @@ impl Inner {
     }
 
     fn overview(&self) -> SecretsOverview {
-        let (file, unusable, origins, unused) = self.with_file(|file| {
+        let (file, unusable, sources, unused) = self.with_file(|file| {
             let read = file.current();
             // The file's sentence while it cannot be used.
             let unusable = match read {
                 FileRead::Unusable(sentence) => Some(sentence.clone()),
                 FileRead::Missing | FileRead::Read(_) => None,
             };
-            let origins: Vec<Vec<SecretOrigin>> = self
+            let sources: Vec<Vec<Option<Source>>> = self
                 .plugins
                 .values()
                 .map(|plugin| {
                     plugin
                         .secrets
                         .iter()
-                        .map(|decl| origin_now(read, plugin, decl))
+                        .map(|decl| source_now(read, plugin, decl))
                         .collect()
                 })
                 .collect();
-            (file.status(), unusable, origins, self.unused(read))
+            (file.status(), unusable, sources, self.unused(read))
         });
         let found = lock(&self.found);
         let plugins = self
             .plugins
             .values()
-            .zip(origins)
+            .zip(sources)
             .filter(|(plugin, _)| !plugin.secrets.is_empty())
-            .map(|(plugin, origins)| PluginSecrets {
+            .map(|(plugin, sources)| PluginSecrets {
                 plugin_id: plugin.id.to_string(),
                 name: plugin.name.clone(),
                 secrets: plugin
                     .secrets
                     .iter()
-                    .zip(origins)
-                    .map(|(decl, origin)| {
+                    .zip(sources)
+                    .map(|(decl, source)| {
                         let key = (plugin.id.to_string(), decl.key.clone());
-                        let shown = found
-                            .get(&key)
-                            .filter(|found| found.shown(&origin, unusable.as_deref()));
-                        decl.status(origin, shown)
+                        let shown = found.get(&key).filter(|found| {
+                            found.shown(source.as_ref(), unusable.as_deref())
+                        });
+                        decl.status(origin_of(source.as_ref()), shown)
                     })
                     .collect(),
             })
@@ -643,7 +653,7 @@ fn plan(read: &FileRead, plugin: &Plugin, decl: &Declared) -> Plan {
     let chosen = match read {
         FileRead::Unusable(sentence) => {
             return Plan::Unusable {
-                origin: origin_of(choose(None, plugin, decl)),
+                source: choose(None, plugin, decl),
                 sentence: sentence.clone(),
             }
         }
@@ -655,16 +665,17 @@ fn plan(read: &FileRead, plugin: &Plugin, decl: &Declared) -> Plan {
 
 /// Where `decl` is taken from now, as the overview shows it: while the file
 /// cannot be used, as if it had no entries.
-fn origin_now(read: &FileRead, plugin: &Plugin, decl: &Declared) -> SecretOrigin {
+fn source_now(read: &FileRead, plugin: &Plugin, decl: &Declared) -> Option<Source> {
     let entries = match read {
         FileRead::Read(entries) => Some(entries),
         FileRead::Missing | FileRead::Unusable(_) => None,
     };
-    origin_of(choose(entries, plugin, decl))
+    choose(entries, plugin, decl)
 }
 
-fn origin_of(source: Option<Source>) -> SecretOrigin {
-    source.map_or(SecretOrigin::None, |source| source.origin())
+/// A source as the wire shows it.
+fn origin_of(source: Option<&Source>) -> SecretOrigin {
+    source.map_or(SecretOrigin::None, Source::origin)
 }
 
 /// The source of a plugin's secret, by the order: its entry in `entries`,
