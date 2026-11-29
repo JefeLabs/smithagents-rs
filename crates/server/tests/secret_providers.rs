@@ -636,6 +636,40 @@ async fn an_agent_variable_is_resolved_by_the_provider_s_command() {
     );
 }
 
+// Two variables pointing at one reference: the vault runs once for both, in
+// the agent's environment and in a check of it.
+#[tokio::test]
+async fn two_variables_with_one_reference_run_the_vault_once() {
+    let fx = Fx::new(&format!(
+        "{CONFIG}[agent_env]\nGH_TOKEN = {TEAM_JIRA}\nJIRA_TOKEN = {TEAM_JIRA}\n"
+    ))
+    .await;
+    fx.vault.set("value", "vault-5ecret\n");
+    let env = fx.svc.agent_env().await.unwrap();
+    let values: Vec<_> = env
+        .names()
+        .map(|name| (name, env.get(name).map(|value| value.expose())))
+        .collect();
+    assert_eq!(
+        values,
+        [
+            ("GH_TOKEN", Some("vault-5ecret")),
+            ("JIRA_TOKEN", Some("vault-5ecret"))
+        ]
+    );
+    assert_eq!(fx.vault.calls(), ["get team/jira-token"]);
+    let o = fx.svc.check(CheckScope::AgentEnv).await.unwrap();
+    assert!(
+        o.agent_env.iter().all(|v| v.state == SecretState::Ok),
+        "{:?}",
+        o.agent_env
+    );
+    assert_eq!(
+        fx.vault.calls(),
+        ["get team/jira-token", "get team/jira-token"]
+    );
+}
+
 #[tokio::test]
 async fn each_answer_of_the_provider_has_its_state_and_sentence() {
     let me = "answers-plug";

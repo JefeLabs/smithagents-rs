@@ -500,12 +500,27 @@ impl SecretsService {
     /// Removes the variable `name` of `[agent_env]`, and the table with its
     /// last variable. `VariableNotFound`, and nothing written, when the file
     /// has no such entry.
+    ///
+    /// What was found for the variable is forgotten, so that one of that
+    /// name added again (by hand, with the same pointer) is `unchecked`, and
+    /// its first failure is a warning. What a resolution that began after
+    /// the removal's turn came (a set of the same name) found is kept.
     pub async fn remove_variable(&self, name: &str) -> Result<(), SecretsError> {
-        if self.inner.write(AGENT_ENV, name, Change::Remove).await? {
+        // Taken under the write's lock, before the write.
+        let mut removed_at = 0;
+        let turn = |_: &FileRead| {
+            removed_at = self.inner.ticket();
             Ok(())
-        } else {
-            Err(SecretsError::VariableNotFound)
+        };
+        if !self
+            .inner
+            .write_if(AGENT_ENV, name, Change::Remove, turn)
+            .await?
+        {
+            return Err(SecretsError::VariableNotFound);
         }
+        self.inner.forget_variable(name, removed_at);
+        Ok(())
     }
 }
 
@@ -948,6 +963,19 @@ impl Inner {
             self.publish();
         }
         new
+    }
+
+    /// Forgets what was last found for the variable `name`, when the
+    /// resolution that found it began before `ticket`.
+    fn forget_variable(&self, name: &str, ticket: u64) {
+        let consumer = Consumer::Variable(name.to_owned());
+        let mut all = lock(&self.found);
+        if all
+            .get(&consumer)
+            .is_some_and(|found| found.ticket < ticket)
+        {
+            all.remove(&consumer);
+        }
     }
 
     fn forget(&self, plugin: &PluginId) {

@@ -1258,6 +1258,116 @@ async fn a_repeated_failure_is_logged_at_warn_once() {
     }
 }
 
+// A variable removed forgets what was found for it: added back by hand with
+// the same pointer, it is unchecked, and its next failure is a warning
+// again, not a repeat. Counted as `a_repeated_failure_is_logged_at_warn_once`
+// counts, in a span of its own on a current-thread runtime.
+#[tokio::test(flavor = "current_thread")]
+async fn a_removed_variable_forgets_what_was_found_for_it() {
+    let logs = logs();
+    let fx = Fixture::new(&[]);
+    let _unset = Unset("A1_AGENT_FORGET_V5");
+    const SPAN: &str = "a1_agent_env_forget";
+    let failed = "a variable of the agent's environment did not resolve: \
+                  its entry's variable is not set state=empty";
+    let mine = |level: &str| {
+        logs.text()
+            .lines()
+            .filter(|line| {
+                line.contains(SPAN) && line.contains(&format!("{level} ")) && line.contains(failed)
+            })
+            .count()
+    };
+    async {
+        let v = fx
+            .svc
+            .set_variable("GH_TOKEN", &env_in("A1_AGENT_FORGET_V5"))
+            .await
+            .unwrap();
+        assert_eq!(
+            (v.state, v.checked_at.is_some()),
+            (SecretState::Empty, true)
+        );
+        fx.svc.agent_env().await.unwrap_err();
+        assert_eq!((mine("WARN"), mine("DEBUG")), (1, 1));
+        let entry = fx.read();
+        fx.svc.remove_variable("GH_TOKEN").await.unwrap();
+
+        fx.write(&entry, 0o600);
+        assert_eq!(
+            fx.svc.overview().await.agent_env,
+            [unchecked("GH_TOKEN", env_origin("A1_AGENT_FORGET_V5"))]
+        );
+        fx.svc.agent_env().await.unwrap_err();
+        assert_eq!((mine("WARN"), mine("DEBUG")), (2, 1), "a warning again");
+        let o = fx.svc.overview().await;
+        assert_eq!(o.agent_env[0].state, SecretState::Empty);
+    }
+    .instrument(tracing::info_span!(SPAN))
+    .await;
+}
+
+// A file of the owner's whose `[agent_env]` breaks a rule of its own (a
+// 65th variable; a reserved name): the service neither sets nor removes a
+// variable in it, and each answers the file's sentence.
+#[tokio::test]
+async fn a_hand_made_agent_env_that_breaks_a_rule_is_never_written() {
+    let fx = Fixture::new(&[]);
+    let full: String = (0..65)
+        .map(|n| format!("V{n:02} = {{ env = \"X\" }}\n"))
+        .collect();
+    for (text, reason) in [
+        (
+            format!("[agent_env]\n{full}"),
+            "agent_env has more than 64 variables",
+        ),
+        (
+            "[agent_env]\nV00 = { env = \"X\" }\nLD_PRELOAD = { env = \"X\" }\n".to_owned(),
+            "agent_env.LD_PRELOAD: the name is reserved (SMITHAGENTS_*, LD_*, DYLD_*, PATH \
+             and HOME)",
+        ),
+    ] {
+        fx.write(&text, 0o600);
+        let sentence = format!("secrets.toml cannot be used: {reason}");
+        // A name the file holds and a new one alike.
+        for name in ["V00", "NEW_ONE"] {
+            match fx.svc.set_variable(name, &env_in("Y")).await {
+                Err(SecretsError::FileUnusable(s)) => assert_eq!(s, sentence, "{name}"),
+                other => panic!("{name}: {other:?}"),
+            }
+        }
+        match fx.svc.remove_variable("V00").await {
+            Err(SecretsError::FileUnusable(s)) => assert_eq!(s, sentence),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fx.read(), text, "nothing written");
+    }
+}
+
+// Its last variable removed, `[agent_env]` goes; the rest of the file stays
+// as the owner wrote it.
+#[tokio::test]
+async fn removing_the_last_variable_removes_the_table() {
+    let fx = Fixture::new(&[]);
+    let plugin = "# The owner's note.\n[plain-plug]\ntoken = { env = \"X\" }\n";
+    fx.write(
+        &format!(
+            "{plugin}\n[agent_env]\nGH_TOKEN = {{ env = \"X\" }}\nNPM_TOKEN = {{ env = \"Y\" }}\n"
+        ),
+        0o600,
+    );
+    fx.svc.remove_variable("NPM_TOKEN").await.unwrap();
+    assert_eq!(
+        fx.read(),
+        format!("{plugin}\n[agent_env]\nGH_TOKEN = {{ env = \"X\" }}\n"),
+        "a variable is left: the table stays"
+    );
+    fx.svc.remove_variable("GH_TOKEN").await.unwrap();
+    // The blank line the owner left before the table stays.
+    assert_eq!(fx.read(), format!("{plugin}\n"));
+    assert!(fx.svc.overview().await.agent_env.is_empty());
+}
+
 // The wire spellings of the overview: one plugin, one secret in each state
 // the service reaches in this plan, and the file's three states.
 #[tokio::test]
