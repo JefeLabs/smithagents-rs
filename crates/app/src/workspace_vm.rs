@@ -69,11 +69,13 @@ pub const HOME_HELP: &str = "SmithAgents keeps the daemon, its database and agen
 pub const CONNECTION_LABEL: &str = "Connection";
 pub const HTTPS_CHOICE: &str = "HTTPS, with an SSH port-forward when the port cannot be reached";
 pub const HTTPS_HELP: &str =
-    "The daemon listens on this port of that machine. It answers nothing without this \
-     Workspace's token.";
+    "The daemon listens on this port on every network address of that machine (0.0.0.0) \
+     unless you change Listen address. It answers nothing without this Workspace's token.";
 pub const FORWARD_CHOICE: &str = "Always an SSH port-forward";
-pub const FORWARD_HELP: &str =
-    "The daemon opens no network port. It depends on the SSH connection staying up.";
+/// A daemon there runs as it was started until it is stopped: the choice
+/// takes effect at its next start.
+pub const FORWARD_HELP: &str = "From its next start, the daemon opens no network port. It \
+     depends on the SSH connection staying up.";
 /// The HTTPS port field, with the HTTPS choice.
 pub const HTTPS_PORT_LABEL: &str = "HTTPS port";
 /// Over the two fields that only the HTTPS choice has after the port.
@@ -443,6 +445,10 @@ pub struct CardVm {
     /// ([`forward_reason_text`]): the runtime's popover and its line's
     /// description say it, and nothing else does.
     pub reason: Option<String>,
+    /// On the port-forward the Workspace always uses, while its daemon was
+    /// started with HTTPS and still listens there: [`still_listens_text`],
+    /// said under [`Self::reason`] by the same two.
+    pub still_listens: Option<String>,
     /// The runtime's queue is held: the card carries a mark, and its names
     /// say so.
     pub held: bool,
@@ -492,6 +498,7 @@ pub fn card_vm_with(
     let name = shown_name_or_id(&workspace.name, &workspace.id);
     let mut line = runtime_line(&workspace.runtime);
     let mut reason = None;
+    let mut still_listens = None;
     let path = path.filter(|_| status == CardStatus::Connected);
     if let (Runtime::Ssh(_), Some(path)) = (&workspace.runtime, path) {
         match path {
@@ -499,6 +506,12 @@ pub fn card_vm_with(
             PathInUse::PortForward(why) => {
                 line = format!("{line} · {FORWARD_PATH}");
                 reason = Some(forward_reason_text(&name, why));
+                if let ForwardReason::Always {
+                    still_listens: Some(port),
+                } = why
+                {
+                    still_listens = Some(still_listens_text(*port));
+                }
             }
         }
     }
@@ -513,6 +526,7 @@ pub fn card_vm_with(
         line,
         status,
         reason,
+        still_listens,
         held,
     }
 }
@@ -542,7 +556,9 @@ pub fn card_status_text(status: CardStatus) -> &'static str {
 /// character, at most 256 characters).
 pub fn forward_reason_text(workspace: &str, reason: &ForwardReason) -> String {
     match reason {
-        ForwardReason::Always => "This Workspace always uses an SSH port-forward.".to_owned(),
+        ForwardReason::Always { .. } => {
+            "This Workspace always uses an SSH port-forward.".to_owned()
+        }
         ForwardReason::NoHttps => format!(
             "The daemon on {workspace} was started without HTTPS. It uses HTTPS after its next \
              start."
@@ -558,6 +574,18 @@ pub fn forward_reason_text(workspace: &str, reason: &ForwardReason) -> String {
             "Port {port} on {host} is answered by something other than this Workspace's daemon."
         ),
     }
+}
+
+/// Under the reason of the port-forward a Workspace always uses, when its
+/// daemon was started with HTTPS: the Workspace's choice takes effect at the
+/// daemon's next start, and a daemon there never stops by itself. `port` is
+/// the number the app read over SSH from the daemon's lockfile; nothing else
+/// from the other machine is in the sentence.
+pub fn still_listens_text(port: u16) -> String {
+    format!(
+        "Its daemon still listens for HTTPS on port {port}, as it was started. Stop it on that \
+         machine to close the port."
+    )
 }
 
 /// The label and accessible name of the repository path in Settings:

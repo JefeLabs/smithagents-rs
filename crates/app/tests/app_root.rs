@@ -5361,7 +5361,9 @@ fn the_card_of_a_remote_workspace_follows_its_path(cx: &mut TestAppContext) {
     );
     dispatch(
         cx,
-        Action::DataPathChanged(Some(PathInUse::PortForward(ForwardReason::Always))),
+        Action::DataPathChanged(Some(PathInUse::PortForward(ForwardReason::Always {
+            still_listens: None,
+        }))),
     );
     dispatch(cx, Action::ConnectionChanged(Connection::Connected));
     assert_eq!(
@@ -5396,6 +5398,33 @@ fn the_card_of_a_remote_workspace_follows_its_path(cx: &mut TestAppContext) {
             NO_READINGS_TEXT
         ]
     );
+    // Its daemon was started with HTTPS and still listens there: the
+    // popover says so under the reason, and so does the line's description.
+    dispatch(
+        cx,
+        Action::DataPathChanged(Some(PathInUse::PortForward(ForwardReason::Always {
+            still_listens: Some(7443),
+        }))),
+    );
+    let listens = "Its daemon still listens for HTTPS on port 7443, as it was started. Stop it on \
+                   that machine to close the port.";
+    assert_eq!(
+        rested_popover(cx, window, CARD_RUNTIME_ID),
+        [
+            "dev@build.example · SSH port-forward",
+            "This Workspace always uses an SSH port-forward.",
+            listens,
+            NO_READINGS_TEXT
+        ]
+    );
+    assert_eq!(
+        node(cx, window, CARD_RUNTIME_ID).description(),
+        Some(
+            format!("This Workspace always uses an SSH port-forward. {listens} {NO_READINGS_TEXT}")
+                .as_str()
+        )
+    );
+    assert_eq!(runtime(cx), "Runtime: dev@build.example · SSH port-forward");
 
     // HTTPS comes back: the line follows at once, and says no reason.
     dispatch(
@@ -5544,7 +5573,9 @@ fn a_long_runtime_line_is_cut_to_the_card(cx: &mut TestAppContext) {
     assert_eq!(open_id(cx, &root), far());
     shell_state(cx, &root).update(cx, |state, cx| {
         state.dispatch(
-            Action::DataPathChanged(Some(PathInUse::PortForward(ForwardReason::Always))),
+            Action::DataPathChanged(Some(PathInUse::PortForward(ForwardReason::Always {
+                still_listens: None,
+            }))),
             cx,
         )
     });

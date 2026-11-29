@@ -18,7 +18,9 @@
 //! card observes the shell's state.
 //!
 //! **The runtime's popover** ([`RUNTIME_INFO_ID`]) says what the runtime
-//! reads, under the card: the line; on an SSH port-forward, why; then,
+//! reads, under the card: the line; on an SSH port-forward, why (and, on the
+//! port-forward the Workspace always uses, that its daemon still listens for
+//! HTTPS when it was started so); then,
 //! connected, a held queue's sentence in `status-warn` and the machine's
 //! readings ([`ShellState::runtime_info`]), or [`NO_READINGS_TEXT`] before
 //! the daemon's status is known; not connected, the connection's word. The
@@ -674,10 +676,17 @@ impl InfoLine {
 }
 
 /// What the popover says under the runtime's line: on an SSH port-forward,
-/// why; then, connected, the hold and the readings, or [`NO_READINGS_TEXT`]
+/// why, and under it that a daemon still listens for HTTPS when it does;
+/// then, connected, the hold and the readings, or [`NO_READINGS_TEXT`]
 /// when there are none yet; not connected, the connection's word.
 fn info_lines(vm: &CardVm, info: Option<&RuntimeInfoVm>) -> Vec<InfoLine> {
-    let mut lines: Vec<InfoLine> = vm.reason.iter().cloned().map(InfoLine::plain).collect();
+    let mut lines: Vec<InfoLine> = vm
+        .reason
+        .iter()
+        .chain(&vm.still_listens)
+        .cloned()
+        .map(InfoLine::plain)
+        .collect();
     if vm.status != CardStatus::Connected {
         lines.push(InfoLine::plain(card_status_text(vm.status).to_owned()));
         return lines;
@@ -695,7 +704,7 @@ fn info_lines(vm: &CardVm, info: Option<&RuntimeInfoVm>) -> Vec<InfoLine> {
 /// [`info_lines`] on one line for a screen reader: the line's (the compact
 /// card's) accessible description, and the popover's name.
 fn info_description(vm: &CardVm, info: Option<&RuntimeInfoVm>) -> String {
-    let mut parts: Vec<String> = vm.reason.iter().cloned().collect();
+    let mut parts: Vec<String> = vm.reason.iter().chain(&vm.still_listens).cloned().collect();
     parts.push(if vm.status != CardStatus::Connected {
         card_status_text(vm.status).to_owned()
     } else {

@@ -94,10 +94,13 @@ async fn the_token_is_in_no_ssh_argument_and_no_log_line() {
     .await
     .unwrap();
     let on_forward = connect_patiently(&mut forward, &fake).await;
-    assert_eq!(
+    // Started with HTTPS by the connect above, it still listens there.
+    assert!(matches!(
         on_forward.path,
-        PathInUse::PortForward(ForwardReason::Always)
-    );
+        PathInUse::PortForward(ForwardReason::Always {
+            still_listens: Some(_)
+        })
+    ));
     an_agent_answers(&on_forward.client, &fake.scratch().join("two"), &fake).await;
 
     // Both come back: over HTTPS without SSH, over the forward after one

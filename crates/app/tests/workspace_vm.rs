@@ -777,14 +777,15 @@ fn the_form_has_the_designs_labels_and_texts() {
     );
     assert_eq!(
         HTTPS_HELP,
-        "The daemon listens on this port of that machine. It answers nothing without this \
-         Workspace's token."
+        "The daemon listens on this port on every network address of that machine (0.0.0.0) \
+         unless you change Listen address. It answers nothing without this Workspace's token."
     );
     assert_eq!(HTTPS_PORT_LABEL, "HTTPS port");
     assert_eq!(FORWARD_CHOICE, "Always an SSH port-forward");
     assert_eq!(
         FORWARD_HELP,
-        "The daemon opens no network port. It depends on the SSH connection staying up."
+        "From its next start, the daemon opens no network port. It depends on the SSH \
+         connection staying up."
     );
     assert_eq!(ADVANCED_LABEL, "Advanced");
     assert_eq!(LISTEN_LABEL, "Listen address");
@@ -976,9 +977,50 @@ fn the_card_says_how_a_remote_workspace_is_reached() {
         "Port 7443 on build.example is answered by something other than this Workspace's daemon."
     );
     assert_eq!(
-        forward_reason_text("build box", &ForwardReason::Always),
+        forward_reason_text(
+            "build box",
+            &ForwardReason::Always {
+                still_listens: None
+            }
+        ),
         "This Workspace always uses an SSH port-forward."
     );
+    // The Workspace always uses the forward while its daemon, started with
+    // HTTPS, still listens there: said under the reason, with the port read
+    // over SSH and nothing else of that machine.
+    for (still_listens, said) in [
+        (
+            Some(7443),
+            Some(
+                "Its daemon still listens for HTTPS on port 7443, as it was started. Stop it on \
+                 that machine to close the port.",
+            ),
+        ),
+        (None, None),
+    ] {
+        let always = PathInUse::PortForward(ForwardReason::Always { still_listens });
+        let vm = card_vm(&ssh_ws, &Connection::Connected, None, Some(&always), false);
+        assert_eq!(
+            vm.reason.as_deref(),
+            Some("This Workspace always uses an SSH port-forward.")
+        );
+        assert_eq!(vm.still_listens.as_deref(), said);
+        assert_eq!(vm.line, "dev@build.example · SSH port-forward");
+        // Not connected: neither.
+        let vm = card_vm(
+            &ssh_ws,
+            &Connection::Reconnecting,
+            None,
+            Some(&always),
+            false,
+        );
+        assert_eq!((vm.reason, vm.still_listens), (None, None));
+    }
+    // No other path says it.
+    for path in [&https, &fwd] {
+        let vm = card_vm(&ssh_ws, &Connection::Connected, None, Some(path), false);
+        assert_eq!(vm.still_listens, None, "{path:?}");
+    }
     assert_eq!(
         forward_reason_text(
             "build box",

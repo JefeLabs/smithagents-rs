@@ -86,8 +86,12 @@ use crate::api::{Client, ClientError, Health};
 /// Why the relay carries to an SSH port-forward rather than to HTTPS.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForwardReason {
-    /// The Workspace always uses the forward.
-    Always,
+    /// The Workspace always uses the forward. `still_listens` is the HTTPS
+    /// port the running daemon's lockfile names, when it was started with
+    /// `--listen` (with HTTPS chosen then): the choice takes effect at its
+    /// next start, and until then it listens there. A number read over SSH,
+    /// nothing else of the lockfile.
+    Always { still_listens: Option<u16> },
     /// The running daemon was started without `--listen`.
     NoHttps,
     /// The machine is reached through another one (`ssh -G` names a
@@ -465,7 +469,12 @@ impl Connector {
         let remote = Arc::clone(&self.remote);
         let config = remote.config();
         let tls = match (config.https, &info.tls) {
-            (None, _) => return self.use_forward(info, ForwardReason::Always).await,
+            (None, tls) => {
+                let still_listens = tls.as_ref().map(|tls| tls.port);
+                return self
+                    .use_forward(info, ForwardReason::Always { still_listens })
+                    .await;
+            }
             (Some(_), None) => return self.use_forward(info, ForwardReason::NoHttps).await,
             (Some(_), Some(tls)) => tls,
         };

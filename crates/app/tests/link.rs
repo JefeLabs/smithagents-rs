@@ -1354,7 +1354,11 @@ async fn a_remote_events_stream_silent_for_its_limit_counts_as_dropped() {
                 host: "127.0.0.1".into(),
                 port: info.tls.as_ref().unwrap().port,
             },
-            None => PathInUse::PortForward(ForwardReason::Always),
+            // The same daemon, started with HTTPS by the first round: it
+            // still listens there.
+            None => PathInUse::PortForward(ForwardReason::Always {
+                still_listens: info.tls.as_ref().map(|tls| tls.port),
+            }),
         };
         loads_then_connected_on(&mut rx, Some(path)).await;
         let after = fake.ssh().calls();
@@ -1607,7 +1611,13 @@ async fn the_link_pauses_the_forward_the_moment_its_events_stream_ends() {
         matches!(a, Action::Snapshot { .. }).then_some(())
     })
     .await;
-    loads_then_connected_on(&mut rx, Some(PathInUse::PortForward(ForwardReason::Always))).await;
+    loads_then_connected_on(
+        &mut rx,
+        Some(PathInUse::PortForward(ForwardReason::Always {
+            still_listens: None,
+        })),
+    )
+    .await;
     let (relay, _) = link.connection_info().unwrap();
     assert_eq!(remote.asked(), [Asked::Check, Asked::Forward(switch.port)]);
 

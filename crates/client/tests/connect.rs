@@ -350,16 +350,31 @@ async fn always_the_forward_asks_no_route_and_makes_no_tls_connection() {
         ..info.clone()
     };
 
-    // The Workspace always uses the forward.
+    // The Workspace always uses the forward. Its daemon was started with
+    // HTTPS and still listens there: the reason says that port.
     let remote = forward_remote(&lockfile);
     let mut c = connector(&remote).await;
     let connected = connect(&mut c).await.unwrap();
     assert_eq!(
         connected.path,
-        PathInUse::PortForward(ForwardReason::Always)
+        PathInUse::PortForward(ForwardReason::Always {
+            still_listens: Some(decoy.port)
+        })
     );
     assert_eq!(remote.asked(), [Asked::Check, Asked::Forward(info.port)]);
     assert_eq!(connected.client.health().await.unwrap().pid, info.pid);
+    // Started without HTTPS: it listens nowhere else.
+    let remote = forward_remote(&DaemonInfo {
+        tls: None,
+        ..info.clone()
+    });
+    let mut c = connector(&remote).await;
+    assert_eq!(
+        connect(&mut c).await.unwrap().path,
+        PathInUse::PortForward(ForwardReason::Always {
+            still_listens: None
+        })
+    );
 
     // The machine is reached through another one.
     let remote = ScriptedRemote::new(scripted_config(https_on(0), None));
@@ -1293,7 +1308,9 @@ async fn a_remote_daemon_works_end_to_end_over_the_port_forward() {
     assert_eq!(info.tls, None, "the daemon was started without HTTPS");
     assert_eq!(
         connected.path,
-        PathInUse::PortForward(ForwardReason::Always)
+        PathInUse::PortForward(ForwardReason::Always {
+            still_listens: None
+        })
     );
     assert_eq!(connected.pid, info.pid);
     an_agent_answers(&connected.client, &fake.scratch().join("project"), &fake).await;
