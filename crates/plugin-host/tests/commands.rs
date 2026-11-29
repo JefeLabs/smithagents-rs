@@ -841,21 +841,49 @@ fn assert_clean(path: &Path, round: usize, given: bool) {
     );
 }
 
+/// A thread that sets and removes two `SMITHAGENTS_*` variables until it is
+/// dropped: then it is stopped and joined, also when an assertion fails
+/// first, so it never spins on the environment's lock for the rest of the
+/// test binary. Each pass removes both before it looks at `stop`.
+struct Setter {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Setter {
+    fn start() -> Setter {
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = std::thread::spawn({
+            let stop = Arc::clone(&stop);
+            move || {
+                while !stop.load(Ordering::Relaxed) {
+                    std::env::set_var("SMITHAGENTS_SECRET_RACE_A1__TOKEN", "race-5ecret");
+                    std::env::set_var("SMITHAGENTS_TEST_RACE_A1", "race-5ecret");
+                    std::env::remove_var("SMITHAGENTS_SECRET_RACE_A1__TOKEN");
+                    std::env::remove_var("SMITHAGENTS_TEST_RACE_A1");
+                }
+            }
+        });
+        Setter {
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for Setter {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 // Review Focus 2; the design's "while another thread sets one".
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_command_never_sees_a_smithagents_variable_while_another_thread_sets_one() {
-    let stop = Arc::new(AtomicBool::new(false));
-    let setter = {
-        let stop = Arc::clone(&stop);
-        std::thread::spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                std::env::set_var("SMITHAGENTS_SECRET_RACE_A1__TOKEN", "race-5ecret");
-                std::env::set_var("SMITHAGENTS_TEST_RACE_A1", "race-5ecret");
-                std::env::remove_var("SMITHAGENTS_SECRET_RACE_A1__TOKEN");
-                std::env::remove_var("SMITHAGENTS_TEST_RACE_A1");
-            }
-        })
-    };
+    let setter = Setter::start();
     let (commands, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let dump = work.path().join("env.txt");
     script(
@@ -868,13 +896,21 @@ async fn a_command_never_sees_a_smithagents_variable_while_another_thread_sets_o
         "-c".into(),
         format!("env > '{}'; echo dumped", dump.display()),
     ];
+    // Each step's dump is removed before it, so a check reads only the dump
+    // that step wrote.
+    let fresh = || match fs::remove_file(&dump) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => panic!("{e}"),
+        _ => {}
+    };
     for round in 0..30 {
         let given = [("GIVEN_A1", "yes"), ("SMITHAGENTS_GIVEN_A1", "race-5ecret")];
+        fresh();
         finder(&commands)
             .run("dump", run_in(&[], work.path(), &given))
             .await
             .unwrap();
         assert_clean(&dump, round, true);
+        fresh();
         assert_eq!(
             secret_from_argv(&argv)
                 .await
@@ -884,6 +920,7 @@ async fn a_command_never_sees_a_smithagents_variable_while_another_thread_sets_o
             Some("dumped")
         );
         assert_clean(&dump, round, false);
+        fresh();
         assert!(finder(&commands)
             .secret("dump", &[])
             .await
@@ -891,17 +928,42 @@ async fn a_command_never_sees_a_smithagents_variable_while_another_thread_sets_o
             .is_some());
         assert_clean(&dump, round, false);
     }
-    stop.store(true, Ordering::Relaxed);
-    setter.join().unwrap();
+    drop(setter);
+}
+
+/// Removes a variable the test set when dropped, also when an assertion
+/// fails first.
+struct Unset(&'static str);
+
+impl Drop for Unset {
+    fn drop(&mut self) {
+        std::env::remove_var(self.0);
+    }
 }
 
 #[tokio::test]
 async fn a_secret_command_gives_its_first_line_and_errors_carry_no_output() {
+    // Set for the whole test, by a name no other test uses: one
+    // `secret_from_argv` run's environment never holds it.
+    const SET_ALL_ALONG: &str = "SMITHAGENTS_TEST_ARGV_S4";
+    std::env::set_var(SET_ALL_ALONG, "argv-5ecret");
+    let _unset = Unset(SET_ALL_ALONG);
     let logs = logs();
     let dir = TempDir::new().unwrap();
     let sh = |body: &str| vec!["/bin/sh".to_string(), "-c".into(), body.to_string()];
     let line =
         |r: Result<Option<Secret>, CommandRunError>| r.map(|s| s.map(|s| s.expose().to_owned()));
+    // The names only: no value of the test's environment is written down.
+    let dump = dir.path().join("argv.names");
+    let names_only = format!("env | cut -d= -f1 > '{}'; echo dumped", dump.display());
+    assert_eq!(
+        line(secret_from_argv(&sh(&names_only)).await),
+        Ok(Some("dumped".into()))
+    );
+    let text = fs::read_to_string(&dump).unwrap();
+    let names: Vec<&str> = text.lines().collect();
+    assert!(names.contains(&"PATH"), "{names:?}");
+    assert!(!names.contains(&SET_ALL_ALONG), "{names:?}");
     assert_eq!(
         line(secret_from_argv(&sh("printf '  cmd-5ecret  \\nsecond\\n'")).await),
         Ok(Some("cmd-5ecret".into()))

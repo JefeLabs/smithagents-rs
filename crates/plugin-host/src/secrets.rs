@@ -287,7 +287,9 @@ mod tests {
         std::env::remove_var("SET_AFTER_THE_SNAPSHOT_K5");
 
         let out = out.unwrap();
-        assert!(out.status.success(), "{out:?}");
+        // The status only: the output is the test process's environment,
+        // values included.
+        assert!(out.status.success(), "{:?}", out.status);
         let text = String::from_utf8(out.stdout).unwrap();
         let names: Vec<&str> = text
             .lines()
