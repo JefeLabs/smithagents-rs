@@ -40,7 +40,8 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{
     px, size, App, AppContext as _, Bounds, ElementId, Entity, KeyDownEvent, KeyUpEvent, Keystroke,
-    MouseButton, Pixels, PlatformInput, RenderImage, Role, TestAppContext, WindowHandle,
+    MouseButton, Pixels, PlatformInput, RenderImage, Role, ScrollDelta, TestAppContext,
+    VisualTestContext, WindowHandle,
 };
 use serde_json::{json, Value};
 use smithagents_app::app_root::{AppRoot, AppRootOptions, ShellFactory, ShowWorkspaces};
@@ -4809,6 +4810,166 @@ fn at_the_apps_window_size_the_page_shows_the_focused_field_and_the_first_refusa
     // Enter in the name: the only refusal is under the address, below the
     // page's visible part. The page shows it, and the address has the focus.
     press(cx, window, "enter");
+    assert_eq!(label(cx, window, ADDRESS_ERROR_ID), ADDRESS_INVALID);
+    assert!(
+        focused_and_shown(cx, window, ADDRESS_ERROR_ID).1,
+        "the refusal is in view"
+    );
+    assert_eq!(
+        focused_and_shown(cx, window, ADDRESS_INPUT_ID),
+        (true, true)
+    );
+}
+
+/// At 1200x760: the page with the New form open and its SSH fields shown.
+fn open_ssh_form_at_the_apps_size(cx: &mut TestAppContext, home: &Path) -> WindowHandle<Root> {
+    let (shells, _, _) = offline_shells_asked(home, |_| vec![]);
+    let (tab_host, _, _) = recording_engine();
+    let (window, _root) = open_root_sized(
+        cx,
+        AppRootOptions {
+            app_home: home.to_owned(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+        (1200., 760.),
+    );
+    frame(cx, window);
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    click(cx, window, NEW_WORKSPACE_ID);
+    click(cx, window, WHERE_SSH_ID);
+    window
+}
+
+/// The bounds of the element `id`, on a fresh frame.
+fn bounds_of(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: &'static str,
+) -> Bounds<Pixels> {
+    let mut bounds = Bounds::default();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        bounds = window.find(id).bounds();
+    })
+    .unwrap();
+    bounds
+}
+
+/// The wheel over the page, `dy` as GPUI counts it (negative: toward the
+/// bottom of the page).
+fn wheel(cx: &mut TestAppContext, window: WindowHandle<Root>, dy: f32) {
+    cx.update_window(window.into(), |_, window, cx| {
+        window.scroll(
+            PAGE_ID,
+            ScrollDelta::Pixels(gpui_kit::point(px(0.), px(dy))),
+            cx,
+        )
+    })
+    .unwrap();
+    cx.run_until_parked();
+    frame(cx, window);
+}
+
+#[gpui_kit::test]
+fn a_click_on_a_choice_half_out_of_view_chooses_it_and_scrolls_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let window = open_ssh_form_at_the_apps_size(cx, dir.path());
+    // The port-forward choice: its middle in view, its text past the
+    // page's edge, so its part is partly out of view.
+    let page = bounds_of(cx, window, PAGE_ID);
+    let radio = bounds_of(cx, window, CONNECTION_FORWARD_ID);
+    if radio.center().y > page.bottom() - px(4.) {
+        let past = radio.center().y - (page.bottom() - px(4.));
+        wheel(cx, window, -f32::from(past));
+    }
+    let radio = bounds_of(cx, window, CONNECTION_FORWARD_ID);
+    let help = bounds_of(cx, window, FORWARD_HELP_ID);
+    assert!(
+        radio.center().y < page.bottom() && help.bottom() > page.bottom(),
+        "set-up: the choice at the page's edge: {radio:?} {help:?} {page:?}"
+    );
+    let home_top = top(cx, window, HOME_INPUT_ID);
+
+    click(cx, window, CONNECTION_FORWARD_ID);
+
+    assert_eq!(
+        chosen(cx, window, CONNECTION_ID),
+        FORWARD_CHOICE,
+        "the first click"
+    );
+    assert_eq!(
+        top(cx, window, HOME_INPUT_ID),
+        home_top,
+        "the mouse moved the focus: the page did not scroll"
+    );
+}
+
+#[gpui_kit::test]
+fn coming_back_to_the_window_leaves_the_page_where_it_was(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let window = open_ssh_form_at_the_apps_size(cx, dir.path());
+    fill(cx, window, NAME_INPUT_ID, "build box");
+    assert_eq!(focused_and_shown(cx, window, NAME_INPUT_ID), (true, true));
+    // Scrolled away with the wheel, then a key that moves no focus: the
+    // last input is the keyboard again.
+    wheel(cx, window, -400.);
+    assert_eq!(focused_and_shown(cx, window, NAME_INPUT_ID), (true, false));
+    press(cx, window, "right");
+    let where_the_person_put_it = top(cx, window, NAME_INPUT_ID);
+
+    VisualTestContext::from_window(window.into(), cx).deactivate_window();
+    frame(cx, window);
+    activate(cx, window);
+    // The test platform makes the window active when its tasks run.
+    cx.run_until_parked();
+    frame(cx, window);
+
+    assert_eq!(
+        top(cx, window, NAME_INPUT_ID),
+        where_the_person_put_it,
+        "the window coming back did not scroll the page"
+    );
+    assert_eq!(focused_and_shown(cx, window, NAME_INPUT_ID), (true, false));
+    // The keyboard still does.
+    press(cx, window, "tab");
+    assert_eq!(focused_and_shown(cx, window, WHERE_LOCAL_ID), (true, true));
+}
+
+#[gpui_kit::test]
+fn enter_in_the_field_refused_shows_its_refusal(cx: &mut TestAppContext) {
+    // The focus does not move: only the submit itself can show the refusal.
+    let dir = tempfile::tempdir().unwrap();
+    let window = open_ssh_form_at_the_apps_size(cx, dir.path());
+    fill(cx, window, NAME_INPUT_ID, "build box");
+    let to_the_address = [
+        WHERE_LOCAL_ID,
+        WHERE_SSH_ID,
+        DESTINATION_INPUT_ID,
+        SSH_PORT_INPUT_ID,
+        HOME_INPUT_ID,
+        CONNECTION_HTTPS_ID,
+        HTTPS_PORT_INPUT_ID,
+        CONNECTION_FORWARD_ID,
+        LISTEN_INPUT_ID,
+        ADDRESS_INPUT_ID,
+    ];
+    for id in to_the_address {
+        press(cx, window, "tab");
+        if id == DESTINATION_INPUT_ID {
+            type_text(cx, window, "dev@build.example");
+        }
+    }
+    assert_eq!(
+        focused_and_shown(cx, window, ADDRESS_INPUT_ID),
+        (true, true)
+    );
+    type_text(cx, window, "-x");
+
+    press(cx, window, "enter");
+
     assert_eq!(label(cx, window, ADDRESS_ERROR_ID), ADDRESS_INVALID);
     assert!(
         focused_and_shown(cx, window, ADDRESS_ERROR_ID).1,

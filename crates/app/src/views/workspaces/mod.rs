@@ -136,6 +136,10 @@ pub struct WorkspacesPage {
     /// The page's scroll position: the open form scrolls its parts into
     /// view with it ([`WorkspacesPage::reveal`]).
     scroll: ScrollHandle,
+    /// Whether the window was active in the frame before the last one drawn,
+    /// and in the last: a focus that "enters" a part as the window becomes
+    /// active again did not move ([`WorkspacesPage::focus_moved_in_window`]).
+    window_active: (bool, bool),
     /// The app home, for the folder the question before a remove names.
     app_home: PathBuf,
     rows: Vec<WorkspaceRowVm>,
@@ -155,6 +159,7 @@ impl WorkspacesPage {
         Self {
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
+            window_active: (false, false),
             app_home,
             rows: Vec::new(),
             open_name: String::new(),
@@ -274,6 +279,14 @@ impl WorkspacesPage {
         self.open_name = open_name;
         self.remove_error = None;
         cx.notify();
+    }
+
+    /// Whether a focus that entered a part of the form, as GPUI says at the
+    /// end of a frame, moved there from another element of this window: the
+    /// window was active already in the frame before. When the window
+    /// becomes active again, GPUI says the focus entered where it was.
+    fn focus_moved_in_window(&self) -> bool {
+        self.window_active.0
     }
 
     /// Scrolls the page the least that shows all of `target`, where a part
@@ -447,7 +460,10 @@ impl Focusable for WorkspacesPage {
 impl EventEmitter<PageEvent> for WorkspacesPage {}
 
 impl Render for WorkspacesPage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // What the frame being drawn records too: GPUI tells the focus
+        // listeners at its end.
+        self.window_active = (self.window_active.1, window.is_window_active());
         let theme = cx.theme();
         let (background, foreground, muted) =
             (theme.background, theme.foreground, theme.muted_foreground);

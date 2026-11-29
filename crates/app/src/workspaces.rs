@@ -841,13 +841,16 @@ fn parse_list(bytes: &[u8]) -> Result<WorkspaceList, String> {
         return Err("it has no list of workspaces".to_owned());
     };
     let mut entries: Vec<Entry> = Vec::with_capacity(items.len() + 1);
+    // Why each entry this version cannot read is kept, said once the list
+    // is known to be kept.
+    let mut kept = Vec::new();
     let mut unknown = Unknown {
         file: kept_layout(&file, &FILE_KEYS),
         entries: HashMap::new(),
     };
     for (index, item) in items.iter().enumerate() {
         let place = format!("workspaces[{index}]");
-        let entry = parse_entry(&place, item)?;
+        let entry = parse_entry(&place, item, &mut kept)?;
         if entries.iter().any(|seen| seen.id() == entry.id()) {
             return Err(format!(
                 "{place} has the id {} of an earlier entry",
@@ -872,6 +875,9 @@ fn parse_list(bytes: &[u8]) -> Result<WorkspaceList, String> {
             .find(|id| id.as_str() == text)
             .cloned()
     });
+    for why in kept {
+        tracing::warn!("{why}: it is kept as it is in the list of Workspaces and not opened");
+    }
     Ok(WorkspaceList {
         last_opened,
         entries,
@@ -882,10 +888,11 @@ fn parse_list(bytes: &[u8]) -> Result<WorkspaceList, String> {
 /// One entry, at `place` in the file: of kind `local` with a non-blank name;
 /// of kind `ssh` with a non-blank name and every value valid
 /// ([`parse_ssh`]), else with any string name kept whole as read
-/// ([`Entry::Unreadable`], logged by its place, its id and the key); or of a
+/// ([`Entry::Unreadable`], why pushed to `kept` by its place, its id and the
+/// key, for [`parse_list`] to log once the list is kept); or of a
 /// kind this version does not know with any string name (kept whole, as
 /// read). Like [`parse_list`]'s, the error holds only `place` and the id.
-fn parse_entry(place: &str, item: &Value) -> Result<Entry, String> {
+fn parse_entry(place: &str, item: &Value, kept: &mut Vec<String>) -> Result<Entry, String> {
     let Value::Object(fields) = item else {
         return Err(format!("{place} is not a JSON object"));
     };
@@ -932,10 +939,7 @@ fn parse_entry(place: &str, item: &Value) -> Result<Entry, String> {
                     Err(key) => format!("no valid runtime.{key}"),
                     Ok(_) => "a blank name".to_owned(),
                 };
-                tracing::warn!(
-                    "{place} ({id}) of the list of Workspaces has {why}: \
-                     it is kept as it is and not opened"
-                );
+                kept.push(format!("{place} ({id}) has {why}"));
                 Ok(Entry::Unreadable {
                     id,
                     name: any_name.to_owned(),

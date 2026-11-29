@@ -83,6 +83,15 @@ fn the_log_names_an_unreadable_entry_by_its_place_and_id_only() {
                 "workspaces": [local]}),
             "last_opened",
         ),
+        // An ssh entry this version cannot read, then one that sets the
+        // whole file aside: nothing is said to be kept.
+        (
+            file(
+                json!([local, {"id": A, "name": "build box", "runtime": ssh},
+                "dev@build.example"]),
+            ),
+            "workspaces[2]",
+        ),
     ] {
         let dir = tempfile::tempdir().unwrap();
         write_file(dir.path(), &text);
@@ -104,6 +113,8 @@ fn the_log_names_an_unreadable_entry_by_its_place_and_id_only() {
         assert!(log.contains(place), "{place} in {log}");
         assert!(!log.contains("dev@build.example"), "{log}");
         assert!(!log.contains("build box"), "{log}");
+        // The file was set aside, its entries with it.
+        assert!(!log.contains("kept"), "{log}");
     }
 
     // An entry of kind ssh this version cannot read, whose destination could
@@ -131,6 +142,7 @@ fn the_log_names_an_unreadable_entry_by_its_place_and_id_only() {
     assert!(log.contains("workspaces[1]"), "{log}");
     assert!(log.contains(A), "{log}");
     assert!(log.contains("runtime.destination"), "{log}");
+    assert!(log.contains("kept"), "{log}");
     assert!(!log.contains("dev@build.example"), "{log}");
     assert!(!log.contains("dev.build.example"), "{log}");
     assert!(!log.contains("build box"), "{log}");

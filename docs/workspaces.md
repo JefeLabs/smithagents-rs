@@ -87,21 +87,27 @@ Opening another Workspace closes the shell of the one you leave: its layout is s
 
 **A daemon on another machine never stops by itself.** The app starts it so that it does not stop when idle: it keeps running after a switch, a quit or a **Remove…**, until you stop it or that machine restarts. With HTTPS chosen it keeps listening on its port there (7443 on `0.0.0.0` unless you chose others) all that time; it answers nothing without its Workspace's token.
 
-To stop a daemon by hand, send it SIGTERM. It writes its process id to `<home>/run/daemon.json`:
+To stop a daemon by hand, send it SIGTERM. It writes its process id to `<home>/run/daemon.json`. Check that the process with that id is the daemon first: a daemon that crashed, was killed with SIGKILL or went down with the computer leaves the file behind, and another program may have that process id now. The commands below show the name of that process and send the signal only when it is `smithagentsd` (or a path that ends in `/smithagentsd`, as `ps` shows it on a Mac); otherwise no daemon runs there, the file is a leftover (the next daemon of that home writes its own) and nothing is signalled:
 
 ```sh
 home=~/.smithagents/app-workspaces/<id>   # ~/.smithagents for Local
-kill "$(jq -r .pid "$home/run/daemon.json")"
+p="$(jq -r .pid "$home/run/daemon.json")"
+c="$(ps -p "$p" -o comm=)"; echo "process $p: ${c:-none}"
+case "$c" in smithagentsd|*/smithagentsd) kill "$p" ;; *) echo "no daemon runs: nothing signalled" ;; esac
 ```
+
+Never stop it by name (`pkill`, `killall`): that would stop the daemons of every Workspace, and anything else of that name.
 
 It then stops as it does when idle: it stops answering, lets a pass of the queue in progress end, stops its plugins and removes `run/daemon.json`. No `run/daemon.json` means it is not running. Stop it only while none of its agents is working, unless you mean to cut that work off. The open Workspace's daemon is started again by the app, which reconnects to it.
 
-A daemon on another machine is stopped the same way, there: its process id is in `run/daemon.json` of the Workspace's folder on that machine. Log in with `ssh`, then run, in `sh` or `bash` (start `sh` first if your login shell is another; `jq` may not be there, so `sed` reads the id):
+A daemon on another machine is stopped the same way, there, with the same check: its process id is in `run/daemon.json` of the Workspace's folder on that machine. Log in with `ssh`, then run, in `sh` or `bash` (start `sh` first if your login shell is another). `jq` may not be there, so `sed` reads the id; the name is read from `/proc/<id>/comm` where there is one (Linux, and a BusyBox `ps` has no `-p`), else from `ps`, as the app's own check does:
 
 ```sh
 ssh dev@build.example
 # then, on that machine; the folder is ~/.smithagents unless you chose another
-kill "$(sed -n 's/.*"pid":\([0-9]*\).*/\1/p' ~/.smithagents/run/daemon.json)"
+p="$(sed -n 's/.*"pid":\([0-9]*\).*/\1/p' ~/.smithagents/run/daemon.json)"
+c="$(cat "/proc/$p/comm" 2>/dev/null || ps -p "$p" -o comm=)"; echo "process $p: ${c:-none}"
+case "$c" in smithagentsd|*/smithagentsd) kill "$p" ;; *) echo "no daemon runs: nothing signalled" ;; esac
 ```
 
 ## Removing a Workspace

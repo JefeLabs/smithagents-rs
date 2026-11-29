@@ -33,9 +33,10 @@
 //! The form can be taller than the page, which scrolls: each part of it
 //! that holds a place the focus can be (a field with its caption, its text
 //! and its refusal; a choice with its text; the buttons) is scrolled into
-//! view when the focus enters it, by Tab or Shift-Tab too, and a refused
-//! submit gives the focus to the first field refused and scrolls it, its
-//! refusal with it, into view ([`WorkspacesPage::reveal`]).
+//! view when the keyboard moves the focus into it (Tab, Shift-Tab), and a
+//! refused submit gives the focus to the first field refused and scrolls
+//! it, its refusal with it, into view ([`WorkspacesPage::reveal`]). A focus
+//! the mouse moves, or the window becoming active again, scrolls nothing.
 //!
 //! The two choices are radio groups drawn on gpui-base's `Radio`, as the
 //! Settings pane's are: each says its place in the group, and the group
@@ -180,7 +181,11 @@ const REFUSAL_ROOM: Pixels = px(24.);
 struct Drawn(Rc<Cell<Option<Bounds<Pixels>>>>);
 
 /// A part of the form that holds one place the focus can be: the page
-/// scrolls it into view when the focus enters it.
+/// scrolls it into view when the keyboard moves the focus into it from
+/// another element of this window. Not for a mouse focus, which would move
+/// a half-hidden choice or button from under the pointer before the click
+/// ends (GPUI then drops the click), and not when the window becomes active
+/// again, which would undo where the person scrolled the page.
 struct Part {
     /// Tracked on the part (never a Tab stop itself): the focus of the
     /// control inside is in it.
@@ -194,8 +199,10 @@ impl Part {
         let focus = cx.focus_handle();
         let drawn = Drawn::default();
         let at = drawn.clone();
-        let focus_in = cx.on_focus_in(&focus, window, move |page, _, cx| {
-            page.reveal(at.0.get(), px(0.), cx)
+        let focus_in = cx.on_focus_in(&focus, window, move |page, window, cx| {
+            if window.last_input_was_keyboard() && page.focus_moved_in_window() {
+                page.reveal(at.0.get(), px(0.), cx)
+            }
         });
         Self {
             focus,
