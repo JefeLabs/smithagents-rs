@@ -2880,13 +2880,13 @@ async fn a_cascade_restarts_the_childrens_listing_in_the_manager_too() {
 
 /// Resolves every secret while `on` is set, and none otherwise; counts how
 /// often it is asked (each run that gets past its commands asks).
-struct Switched {
+struct OnOrOff {
     on: Arc<AtomicBool>,
     asked: Arc<AtomicUsize>,
 }
 
 #[async_trait]
-impl SecretSource for Switched {
+impl SecretSource for OnOrOff {
     async fn get(&self, _: &PluginId, _: &str) -> Result<Option<Secret>, SecretError> {
         self.asked.fetch_add(1, Ordering::SeqCst);
         Ok(self
@@ -2935,7 +2935,7 @@ async fn a_plugin_held_for_a_secret_does_not_run_a_restarted_listing_until_it_re
     let m = env
         .start_cfg(
             vec![builtin(typed, rt.runtime())],
-            Arc::new(Switched {
+            Arc::new(OnOrOff {
                 on: signed_in.clone(),
                 asked: asked.clone(),
             }),
