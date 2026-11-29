@@ -188,7 +188,8 @@ pub enum Route {
         host: String,
     },
     /// Through another machine (`proxyjump` or `proxycommand`): `host` may
-    /// not be reachable from this computer.
+    /// not be reachable from this computer, and is only named (it is not
+    /// checked as an address).
     Proxied {
         host: String,
     },
@@ -270,8 +271,9 @@ impl Ssh {
 
     /// `ssh -G [-p <port>] -- <destination>` (no connection, 10 s):
     /// `hostname`, and Proxied when `proxyjump` or `proxycommand` is set to
-    /// something other than `none`. A hostname that is not an address
-    /// ([`parse_address`]), or none: BadAnswer.
+    /// something other than `none`. No hostname: BadAnswer. A direct route's
+    /// hostname must be an address ([`parse_address`]), else BadAnswer; a
+    /// proxied one's is only named, cleaned as `ssh`'s last line is.
     pub async fn route(&self) -> Result<Route, RemoteError> {
         let mut args = vec![OsString::from("-G")];
         self.push_port(&mut args);
@@ -624,16 +626,17 @@ fn read_route(text: &str) -> Result<Route, RemoteError> {
         }
     }
     let host = host.ok_or_else(|| RemoteError::BadAnswer("ssh -G printed no hostname".into()))?;
+    // Behind another machine, the host is only named (HTTPS is skipped), so
+    // it need not be an address this computer could connect to.
+    if proxied {
+        return Ok(Route::Proxied { host: clean(host) });
+    }
     let host = parse_address(host).map_err(|e| {
         RemoteError::BadAnswer(format!(
             "the hostname ssh -G printed is not an address: {e}"
         ))
     })?;
-    Ok(if proxied {
-        Route::Proxied { host }
-    } else {
-        Route::Direct { host }
-    })
+    Ok(Route::Direct { host })
 }
 
 /// The port-forward: `ssh -N -L <socket>:127.0.0.1:<port>`, its socket in a
@@ -1001,6 +1004,44 @@ mod tests {
         );
         assert!(read_route("user dev\n").is_err());
         assert!(read_route("hostname a b\n").is_err());
+    }
+
+    /// A machine behind another one is reached by the forward: its
+    /// hostname is never an address this computer connects to, so one that
+    /// is not an address (a name outside ASCII) does not fail the connect.
+    /// Whichever line comes first.
+    #[test]
+    fn a_proxied_route_is_decided_before_its_hostname_is_read_as_an_address() {
+        for text in [
+            "hostname b\u{fc}ro.example\nproxyjump dev@bastion.example\n",
+            "proxyjump dev@bastion.example\nhostname b\u{fc}ro.example\n",
+            "proxycommand ssh -W %h:%p bastion\nhostname b\u{fc}ro.example\n",
+        ] {
+            assert_eq!(
+                read_route(text),
+                Ok(Route::Proxied {
+                    host: "b\u{fc}ro.example".into()
+                }),
+                "{text}"
+            );
+        }
+        // Shown in a sentence, it is cleaned as ssh's own lines are.
+        assert_eq!(
+            read_route("proxyjump bastion\nhostname b\u{202e}x\u{7}y\n"),
+            Ok(Route::Proxied { host: "bxy".into() })
+        );
+        // Reached directly, it must be an address, whichever line comes first.
+        for text in [
+            "hostname b\u{fc}ro.example\nproxyjump none\n",
+            "proxycommand none\nhostname b\u{fc}ro.example\n",
+        ] {
+            assert!(
+                matches!(read_route(text), Err(RemoteError::BadAnswer(_))),
+                "{text}"
+            );
+        }
+        // A proxied route with no hostname at all is still not an answer.
+        assert!(read_route("proxyjump bastion\n").is_err());
     }
 
     #[cfg(unix)]
