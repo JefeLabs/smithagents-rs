@@ -749,21 +749,22 @@ transitions, plugin install/update UX, test strategy.
 From a design conversation about using SmithAgents without git. Each line is
 [decided] unless it says otherwise.
 
-- **Workspace.** A Workspace is the logical grouping of spaces (a local
+- **Workspace.** A Workspace is the logical grouping of runtimes (a local
   runtime and/or remote runtimes) and their agents [owner, 2026-11-29]. With
   them go its dashboards, repositories, agent queue and routines.
-  - A **space** is a runtime: the machine or container where a daemon runs
-    agents. It is this computer or a remote machine (a Coder space, a RunPod
-    pod, a Thunder Compute instance, any SSH host). The app and these
-    documents say "runtime" **[my call]**; "space" is the same thing.
+  - A **runtime** is the machine or container where a daemon runs agents:
+    this computer, or a remote machine (a Coder space, a RunPod pod, a
+    Thunder Compute instance, any SSH host). The word is "runtime" [owner,
+    2026-11-29]; "space", used for it while this entry was being settled,
+    is not used.
   - The grouping itself is never called a "Space": that use in earlier
     revisions came from Coder, where a machine is a "Coder space".
   - **Where each lives** [owner, 2026-11-29]: a Workspace's definition (its
-    name and its spaces) lives in the client, in the app's own list
-    (`app-workspaces.json` in the app home); a daemon lives on each space
+    name and its runtimes) lives in the client, in the app's own list
+    (`app-workspaces.json` in the app home); a daemon lives on each runtime
     and knows nothing of the grouping. So the client is the only place that
     sees a whole Workspace, and another client has its own list.
-  - A Workspace has one or more spaces. Each has its own daemon, with its
+  - A Workspace has one or more runtimes. Each has its own daemon, with its
     own home and its own limits. Until one Workspace can span several
     (roadmap part B3) a Workspace has exactly one, so one daemon home is
     one Workspace, and the client may connect to several (item 7 already
