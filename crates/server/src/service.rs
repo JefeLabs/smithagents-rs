@@ -96,10 +96,13 @@ pub enum ServiceError {
 impl ServiceError {
     /// The error as the daemon's log gives it: its message, but for
     /// `AgentEnvUnresolved` only its class, `the agent's environment could
-    /// not be put together`, which names no variable.
+    /// not be put together`, which names no variable; and for a git error
+    /// `git failed: ` and its code, since git's words quote a branch or a
+    /// folder named after an intent's slug, which a model's title made.
     pub(crate) fn logged(&self) -> Cow<'_, str> {
         match self {
             Self::AgentEnvUnresolved(_) => Cow::Borrowed(AGENT_ENV_CLASS),
+            Self::Git(_) => Cow::Owned(format!("git failed: {}", self.status_and_code().1)),
             other => Cow::Owned(other.to_string()),
         }
     }
@@ -148,7 +151,8 @@ async fn discard_unsaved(repo_root: &Path, agent: &Agent, base: &str) {
     };
     if let Err(e) = git::remove_worktree(repo_root, &agent.worktree_path).await {
         // The branch is still checked out there, so it stays too.
-        tracing::warn!(agent_id = %id, "could not remove worktree of unsaved agent: {e}");
+        let logged = ServiceError::Git(e).logged().into_owned();
+        tracing::warn!(agent_id = %id, "could not remove worktree of unsaved agent: {logged}");
         return;
     }
     match git::delete_branch_made_from(repo_root, branch, base).await {
@@ -157,7 +161,8 @@ async fn discard_unsaved(repo_root: &Path, agent: &Agent, base: &str) {
             tracing::warn!(agent_id = %id, "the branch of an unsaved agent holds a commit of its own, and was kept");
         }
         Err(e) => {
-            tracing::warn!(agent_id = %id, "could not delete the branch of an unsaved agent: {e}");
+            let logged = ServiceError::Git(e).logged().into_owned();
+            tracing::warn!(agent_id = %id, "could not delete the branch of an unsaved agent: {logged}");
         }
     }
 }
@@ -3857,5 +3862,39 @@ mod tests {
                 assert!(!line.contains(held), "{held:?} is in the log: {line}");
             }
         }
+    }
+
+    // A branch or a folder of an intent's agent is named after text a model
+    // wrote, and git's own words quote it: the log gives a git error by its
+    // code. What a person reads is the error's message, as before.
+    #[test]
+    fn a_git_error_is_logged_by_its_code() {
+        let named = "intent/a1-model-named-slug";
+        let errors = [
+            (GitError::BranchExists(named.into()), "branch_exists"),
+            (
+                GitError::WorktreeExists(PathBuf::from(format!("/path/to/{named}"))),
+                "worktree_exists",
+            ),
+            (
+                GitError::Command {
+                    stderr: format!("fatal: a branch named '{named}' already exists"),
+                },
+                "git_error",
+            ),
+            (GitError::NotInstalled, "git_not_installed"),
+        ];
+        for (error, code) in errors {
+            let e = ServiceError::Git(error);
+            assert_eq!(e.logged(), format!("git failed: {code}"));
+            assert_eq!(e.status_and_code().1, code);
+        }
+        let e = ServiceError::Git(GitError::BranchExists(named.into()));
+        assert!(e.to_string().contains(named), "the message is as before");
+        // Another error is logged as its message.
+        assert_eq!(
+            ServiceError::TurnInProgress.logged(),
+            "a turn is already in progress for this agent"
+        );
     }
 }

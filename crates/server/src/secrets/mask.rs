@@ -77,6 +77,7 @@
 //! lines and ends with the tail. Nothing here logs, and no error carries
 //! text.
 
+use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
@@ -154,16 +155,19 @@ impl Masker {
     /// A mark `[NAME]` that [`Masker::mask`] puts in for one of these values
     /// becomes `[secret]` too, so a text made from one masked already (an
     /// error that quotes a polish pass's masked answer) names none either.
+    /// The marks go first: a name can hold another variable's value, which
+    /// masked first would leave the rest of the name unmatched. A text with
+    /// no mark is logged as the values alone mask it.
     pub(crate) fn mask_for_log(&self, text: &str) -> String {
-        let mut logged = self.masked(text, false, Mask::Log);
+        let mut unmarked = Cow::Borrowed(text);
         for (name, _) in &self.values {
             let mut mark = String::new();
             Mask::Name.put(&mut mark, name);
-            if logged.contains(&mark) {
-                logged = logged.replace(&mark, LOGGED_MASK);
+            if unmarked.contains(&mark) {
+                unmarked = Cow::Owned(unmarked.replace(&mark, LOGGED_MASK));
             }
         }
-        logged
+        self.masked(&unmarked, false, Mask::Log)
     }
 
     /// `text` masked as `mask` says. A tool's summary (`summary`) that ends
@@ -1716,6 +1720,41 @@ mod tests {
             m.mask_for_log("[SHORT] [OTHER] [GH_TOKEN"),
             "[SHORT] [OTHER] [GH_TOKEN"
         );
+    }
+
+    #[test]
+    fn a_name_that_holds_another_variables_value_is_logged_without_any_of_it() {
+        // A token pasted as a key holds what another variable gives.
+        let m = Masker::new(&env_of(&[
+            ("TOKEN_ab12cd34ef", "zz-5ecret-token"),
+            ("OTHER", "ab12cd34ef"),
+        ]));
+        let printed = "printed zz-5ecret-token and ab12cd34ef";
+        let masked = m.mask(printed);
+        assert_eq!(masked, "printed [TOKEN_ab12cd34ef] and [OTHER]");
+        // Masked already or not, nothing of the name is left.
+        assert_eq!(m.mask_for_log(&masked), "printed [secret] and [secret]");
+        assert_eq!(m.mask_for_log(printed), "printed [secret] and [secret]");
+    }
+
+    #[test]
+    fn a_text_with_no_mark_is_logged_as_its_values_alone_mask_it() {
+        let m = masker();
+        let texts = [
+            "a ghx-12345-5ecret b npm-5ecret-longer 7-bytes".to_owned(),
+            format!("failed{STDERR_TAIL}…5ecret tail"),
+            format!("failed{STDERR_TAIL}ghx-12345-5ecret\nnext line"),
+            "ghx-12345-5ecretghx-12345-5ecret".to_owned(),
+            "half ghx-123 and [GH_TOKEN".to_owned(),
+            String::new(),
+        ];
+        for text in &texts {
+            assert_eq!(
+                m.mask_for_log(text),
+                m.masked(text, false, Mask::Log),
+                "{text:?}"
+            );
+        }
     }
 
     /// Drops `value` one level at a time.

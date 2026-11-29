@@ -1280,10 +1280,12 @@ impl IntentService {
     /// has an origin is `NeedsSourceControl`, before anything is made.
     /// An agent whose first message is refused is closed again.
     ///
-    /// The agent's environment is resolved once, first, once the repository
-    /// is read: while it does not resolve the start fails with
-    /// `AgentEnvUnresolved` before git runs or anything is made, and the
-    /// environment resolved is the one the first message's turn is given.
+    /// The agent's environment is resolved once, after the plain-folder
+    /// check (which runs no git and makes nothing, so a lasting setup error
+    /// is not hidden behind the environment's) and before git runs or
+    /// anything is made: while it does not resolve the start fails with
+    /// `AgentEnvUnresolved`, and the environment resolved is the one the
+    /// first message's turn is given.
     async fn launch_agent(&self, intent: &Intent) -> Result<AgentId, IntentError> {
         let repo = self
             .inner
@@ -1291,11 +1293,11 @@ impl IntentService {
             .get_repo(intent.repo_id)
             .await?
             .ok_or(IntentError::RepoNotFound)?;
-        let env = self.inner.agents.agent_env().await?;
         let in_place = repo.is_plain();
         if in_place && (intent.base_branch.is_some() || intent.origin.is_some()) {
             return Err(IntentError::NeedsSourceControl);
         }
+        let env = self.inner.agents.agent_env().await?;
         let base = if in_place {
             None
         } else {
@@ -1602,9 +1604,9 @@ impl IntentService {
     async fn pass_env(&self) -> Result<AgentEnv, PassFailure> {
         self.inner.agents.agent_env().await.map_err(|e| match e {
             ServiceError::AgentEnvUnresolved(sentence) => PassFailure::AgentEnv(sentence),
-            // `agent_env` fails for the environment only; any other error
-            // still keeps the pass from starting.
-            other => PassFailure::AgentEnv(other.to_string()),
+            // `agent_env` answers no other error today; one would keep the
+            // pass from starting and be logged as itself.
+            other => PassFailure::Service(other),
         })
     }
 
@@ -1625,6 +1627,11 @@ impl IntentService {
         // The program's output: masked before anything reads it.
         let mut raw = result.value;
         masker.mask_json(&mut raw);
+        // The title makes the slug, which names the agent's branch and
+        // folder: it holds no variable's name, as the log does not.
+        if let Some(serde_json::Value::String(title)) = raw.get_mut("title") {
+            *title = masker.mask_for_log(title);
+        }
         let mut polished = intent.content.clone();
         apply_pass1(&mut polished, &raw)?;
 
@@ -2097,14 +2104,20 @@ enum PassFailure {
     /// the source's sentence, which names variables of `secrets.toml`.
     #[error("{0}")]
     AgentEnv(String),
+    /// The agent service could not answer for the environment, for another
+    /// reason than the environment's (none today), so the pass did not start.
+    #[error(transparent)]
+    Service(ServiceError),
 }
 
 impl PassFailure {
     /// The failure as the daemon's log gives it: its message, but for
-    /// `AgentEnv` only its class, which names no variable.
+    /// `AgentEnv` only its class, which names no variable, and for `Service`
+    /// what [`ServiceError::logged`] gives.
     fn logged(&self) -> Cow<'_, str> {
         match self {
             PassFailure::AgentEnv(_) => Cow::Borrowed(AGENT_ENV_CLASS),
+            PassFailure::Service(e) => e.logged(),
             other => Cow::Owned(other.to_string()),
         }
     }
@@ -2139,6 +2152,7 @@ impl PassFailure {
             PassFailure::AgentEnv(sentence) => {
                 format!("polish pass {pass} could not start: {sentence}")
             }
+            PassFailure::Service(_) => format!("polish pass {pass} could not start; retry"),
         }
     }
 }
@@ -2184,5 +2198,28 @@ impl Drop for PolishGuard {
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             rt.spawn(async move { svc.fail_polish(id, pass, stopped_message(pass)).await });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pass_failure_is_logged_as_its_own_error() {
+        let env = PassFailure::AgentEnv(
+            "the agent's environment could not be put together: GH_TOKEN (its command printed \
+             nothing). See Settings, Secrets."
+                .into(),
+        );
+        assert_eq!(env.logged(), AGENT_ENV_CLASS);
+        // Another error of the agent service is logged as what it is, never
+        // by the environment's class.
+        let other = PassFailure::Service(ServiceError::Git(GitError::NotInstalled));
+        assert_eq!(other.logged(), "git failed: git_not_installed");
+        assert_eq!(
+            other.user_message(1),
+            "polish pass 1 could not start; retry"
+        );
     }
 }

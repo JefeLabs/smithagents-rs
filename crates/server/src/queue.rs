@@ -22,16 +22,15 @@
 //! resolving. A start that fails again for it finds the variables as they
 //! were found before, so the secrets service publishes nothing and no pass
 //! is woken: a queued intent whose environment does not resolve is tried
-//! once a pass, never in a loop. A
-//! pass tells the limits monitor how many intents a limit kept waiting (a
-//! pass that fails, that it failed); while any do, the monitor kicks the
-//! scheduler after each sample, so an intent starts within a sample of its
-//! hold's end with no other call. Triggers that arrive while a pass runs
-//! coalesce into one more pass after it, so none is lost and passes never
-//! overlap. Each pass also
-//! holds the intent service's start lock, which `IntentService::send` takes
-//! too, so the limit is checked and used atomically by both. A pass that
-//! panics is logged, as a fixed text, and the scheduler keeps running.
+//! once a pass, never in a loop. A pass tells the limits monitor how many
+//! intents a limit kept waiting (a pass that fails, that it failed); while
+//! any do, the monitor kicks the scheduler after each sample, so an intent
+//! starts within a sample of its hold's end with no other call. Triggers
+//! that arrive while a pass runs coalesce into one more pass after it, so
+//! none is lost and passes never overlap. Each pass also holds the intent
+//! service's start lock, which `IntentService::send` takes too, so the
+//! limit is checked and used atomically by both. A pass that panics is
+//! logged, as a fixed text, and the scheduler keeps running.
 //!
 //! The slot rule (spec: "Agents working at once"): `running` counts every
 //! agent with a turn in flight (`Working` or `Quiet`), whatever started it:

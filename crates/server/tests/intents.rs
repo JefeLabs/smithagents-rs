@@ -3515,6 +3515,7 @@ mod agent_env {
     struct EnvFx {
         tmp: TempDir,
         store: Store,
+        bus: EventBus,
         paths: Paths,
         agents: AgentService,
         intents: IntentService,
@@ -3571,10 +3572,11 @@ mod agent_env {
             agents.clone(),
             paths.clone(),
         );
-        let sched = Scheduler::start(intents.clone(), agents.clone(), store.clone(), bus);
+        let sched = Scheduler::start(intents.clone(), agents.clone(), store.clone(), bus.clone());
         EnvFx {
             tmp,
             store,
+            bus,
             paths,
             agents,
             intents,
@@ -3584,6 +3586,15 @@ mod agent_env {
             sched,
             value,
         }
+    }
+
+    /// Whether `text` holds `GH_TOKEN`'s value or its name, in any letter
+    /// case, with `-` or `_`.
+    fn names_gh_token(text: &str) -> bool {
+        let lower = text.to_lowercase();
+        ["gh_token", "gh-token", "5ecret"]
+            .iter()
+            .any(|held| lower.contains(held))
     }
 
     /// The message of a failed pass, if the intent is in one.
@@ -3920,11 +3931,41 @@ mod agent_env {
                 "polish pass 2 failed in the claude CLI; retry".to_owned()
             )
         );
-        assert_eq!(failed.content.title, "Fix [GH_TOKEN]");
+        // The title names the slug, so the branch and the folder of the
+        // intent's agent: it names no variable. Every other part of the
+        // answer says which variable it printed.
+        assert_eq!(failed.content.title, "Fix [secret]");
+        assert_eq!(failed.slug, "fix-secret");
+        assert_eq!(
+            smithagents_server::git::branch_name_for_intent(&failed.slug),
+            "intent/fix-secret"
+        );
         assert_eq!(
             failed.content.current_behavior,
             "It prints [GH_TOKEN] at start"
         );
+        let published: Vec<Intent> = fx
+            .bus
+            .subscribe(Some(0))
+            .unwrap()
+            .backlog
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                EventKind::IntentCreated(i) | EventKind::IntentUpdated(i) if i.id == created.id => {
+                    Some(i)
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(published.iter().any(|i| i.content.title == "Fix [secret]"));
+        for i in &published {
+            assert!(
+                !names_gh_token(&i.content.title) && !names_gh_token(&i.slug),
+                "{:?} {:?}",
+                i.content.title,
+                i.slug
+            );
+        }
         assert_eq!(fx.asked(), asked + 2, "each pass asks again");
         let calls = fx.h.fake.structured_calls();
         assert_eq!(calls.len(), 2);
@@ -3934,6 +3975,7 @@ mod agent_env {
         for version in fx.intents.versions(created.id).await.unwrap() {
             let saved = serde_json::to_string(&version.content).unwrap();
             assert!(!saved.contains("5ecret"), "{saved}");
+            assert!(!names_gh_token(&version.content.title), "{saved}");
         }
         // The log gives the class for the first failure and the harness's
         // failure masked, naming no variable.
@@ -4076,7 +4118,19 @@ mod agent_env {
         ]);
         fx.intents.retry_polish(p.id).await.unwrap();
         let reviewed = fx.wait_intent(p.id, |i| i.phase == Phase::Review).await;
-        assert_eq!(reviewed.content.title, format!("Fix [{pasted}]"));
+        assert_eq!(reviewed.content.title, "Fix [secret]");
+        assert!(
+            !reviewed.slug.to_lowercase().contains("a1intentsenvfake"),
+            "{}",
+            reviewed.slug
+        );
+        assert!(
+            reviewed.content.criteria[0]
+                .text
+                .contains(&format!("[{pasted}]")),
+            "{:?}",
+            reviewed.content.criteria
+        );
 
         let text = logs.text();
         for held in [pasted, "a1IntentsEnvFake", value, "a1-intents-env"] {
@@ -4118,5 +4172,64 @@ mod agent_env {
                 "no line with {field} holds {line:?}"
             );
         }
+    }
+
+    // A start that fails in git: the branch is named after the intent's
+    // slug, which a model's title made, and git's words quote it. The log
+    // gives the error by its code; what a person reads is as before.
+    #[tokio::test]
+    async fn a_start_that_fails_in_git_is_logged_by_its_code() {
+        let logs = logs();
+        let fx = env_fx("GH_TOKEN").await;
+        fx.write_value(&format!("{VALUE}\n"));
+        fx.check().await;
+        let (repo, dir) = fx.git_repo("r1").await;
+        let slug = "a1-model-named-slug";
+        let x = fx.complete(&repo, slug, &[]).await;
+        // Both names a start tries are taken.
+        let hex = x.id.0.simple().to_string();
+        common::git(&dir, &["branch", &format!("intent/{slug}")]);
+        common::git(&dir, &["branch", &format!("intent/{slug}-{}", &hex[..6])]);
+
+        let err = fx.intents.send(x.id).await.unwrap_err();
+
+        assert_eq!(err.status_and_code().1, "branch_exists");
+        let start_error = fx.get(x.id).await.last_start_error.unwrap();
+        assert!(start_error.contains(slug), "{start_error}");
+        let id = format!("intent_id={}", x.id);
+        assert_eq!(
+            logs.lines_with(&[
+                &id,
+                "could not start the intent's agent: git failed: branch_exists"
+            ])
+            .len(),
+            1
+        );
+        assert!(
+            !logs.text().contains("a1-model-named"),
+            "the slug is in the log"
+        );
+    }
+
+    // A lasting setup error is not hidden behind a variable that does not
+    // resolve: a plain folder refuses a base branch before the environment
+    // is asked for.
+    #[tokio::test]
+    async fn a_plain_folder_refuses_a_base_branch_before_the_environment_is_asked_for() {
+        let fx = env_fx("GH_TOKEN").await;
+        let folder = fx.plain_repo("folder").await;
+        let mut x = fx.complete(&folder, "x", &[]).await;
+        x.base_branch = Some("feedback/x".into());
+        fx.store.save_intent(&x).await.unwrap();
+
+        let asked = fx.asked();
+        let err = fx.intents.send(x.id).await.unwrap_err();
+
+        assert!(matches!(err, IntentError::NeedsSourceControl), "{err:?}");
+        assert_eq!(fx.asked(), asked, "the environment was not asked for");
+        assert_eq!(
+            fx.get(x.id).await.last_start_error.as_deref(),
+            Some("could not start the agent: This intent needs a repository with source control.")
+        );
     }
 }
