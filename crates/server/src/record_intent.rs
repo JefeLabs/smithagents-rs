@@ -31,14 +31,18 @@
 //! - Making the intent starts the polish passes, as making any intent does.
 //!   They run the agent program on the ticket's text, fenced as untrusted
 //!   content, with its read-only tools (Read, Grep and Glob) and no others:
-//!   no command, no write, no web, no MCP server. In this version those
-//!   tools can read any file the daemon's user can read, not only the
-//!   repository's.
+//!   no command, no write, no web, no MCP server. Those tools read only
+//!   inside the intent's repository folder, as every intent's polish passes
+//!   do: a read anywhere else is refused
+//!   ([`Harness::run_structured`](crate::harness::Harness::run_structured)).
+//!   Outside the fences, the prompt says that the request is a ticket an
+//!   outside author wrote ([`RECORD_SEED_NOTE`](crate::polish::RECORD_SEED_NOTE)).
 //! - Their answer (a title, a description of the current behaviour,
 //!   questions, then criteria and other items) is stored and shown for the
 //!   owner to review and edit. It is what an agent started on the intent is
-//!   later given; the ticket's own text is not given to that agent. A
-//!   person starts it.
+//!   later given, under a note that it was derived from an outside author's
+//!   ticket ([`OUTSIDE_TICKET_NOTE`](crate::brief::OUTSIDE_TICKET_NOTE)); the
+//!   ticket's own text is not given to that agent. A person starts it.
 
 use smithagents_core::intent::{
     CreateIntentRequest, Intent, IntentOrigin, RecordIntentRequest, SeedInput,

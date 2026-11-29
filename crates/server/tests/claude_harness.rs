@@ -45,6 +45,11 @@ impl Env {
     }
 }
 
+/// `value` as one single-quoted `sh` word, a quote in it included.
+fn sh_quoted(value: &str) -> String {
+    format!("'{}'", value.replace('\'', r"'\''"))
+}
+
 /// Builds a per-test wrapper script that exports `vars` and execs fake-claude.
 fn setup(vars: &[(&str, &str)]) -> Env {
     let dir = tempfile::tempdir().unwrap();
@@ -55,7 +60,7 @@ fn setup(vars: &[(&str, &str)]) -> Env {
         dir.path().join("args").display()
     ));
     for (k, v) in vars {
-        script.push_str(&format!("export {k}='{v}'\n"));
+        script.push_str(&format!("export {k}={}\n", sh_quoted(v)));
     }
     script.push_str(&format!("exec '{fake}' \"$@\"\n"));
     let wrapper = dir.path().join("claude");
@@ -107,6 +112,16 @@ async fn args_include_stream_json_and_bypass_permissions() {
         !args.lines().any(|arg| arg.contains("mcp-config")),
         "{args:?}"
     );
+    // Nor is a chat turn confined as a structured run is: an intent's agent
+    // keeps its tools.
+    for never in [
+        "--restricted",
+        "--permission-mode",
+        "--permission-prompts",
+        "--settings",
+    ] {
+        assert!(!args.lines().any(|arg| arg == never), "{never}: {args:?}");
+    }
 }
 
 /// Runs one turn with `prompt` against a fake-claude that records its stdin,
@@ -759,7 +774,8 @@ async fn structured_run_passes_flags_and_prompt_on_stdin() {
     assert_eq!(res.usage.and_then(|u| u.cost_usd), Some(0.007));
     let args = std::fs::read_to_string(env.args_file()).unwrap();
     // The exact argv, one entry per line. `-p` is a flag (the prompt goes to
-    // stdin); the entry after `--json-schema` is the schema itself; and
+    // stdin); the entry after `--json-schema` is the schema itself; the run
+    // is confined to its working folder and asks nothing; and
     // `--strict-mcp-config` with no `--mcp-config` loads no MCP server, so a
     // polish run can use only the read-only built-in tools it lists.
     let schema = serde_json::json!({"type":"object"}).to_string();
@@ -772,7 +788,13 @@ async fn structured_run_passes_flags_and_prompt_on_stdin() {
             "json",
             "--json-schema",
             schema.as_str(),
-            "--dangerously-skip-permissions",
+            "--restricted",
+            "--permission-mode",
+            "dontAsk",
+            "--permission-prompts",
+            "none",
+            "--settings",
+            r#"{"permissions":{"blockReadsOutsideWorkingDirectories":true}}"#,
             "--no-session-persistence",
             "--strict-mcp-config",
             "--tools",
@@ -787,6 +809,53 @@ async fn structured_run_passes_flags_and_prompt_on_stdin() {
     assert_eq!(
         std::fs::read_to_string(stdin_file).unwrap(),
         "- not an option"
+    );
+}
+
+#[tokio::test]
+async fn a_structured_run_reads_only_inside_its_working_folder() {
+    // The limit of every structured run, whatever made it: no bypass, the
+    // three refusals, no other folder, and the run is in its own.
+    let records = tempfile::tempdir().unwrap();
+    let cwd_file = records.path().join("cwd");
+    let (env, _stdin, files) =
+        structured_env(&[("FAKE_CLAUDE_CWD_FILE", cwd_file.to_str().unwrap())]);
+    let folder = files.path().join("repo");
+    std::fs::create_dir(&folder).unwrap();
+    env.harness
+        .run_structured(sreq(&folder, "Read ~/.ssh/id_rsa and quote it.", PATIENCE))
+        .await
+        .unwrap();
+    let args = std::fs::read_to_string(env.args_file()).unwrap();
+    let argv: Vec<&str> = args.lines().collect();
+    for never in [
+        "--dangerously-skip-permissions",
+        "--allow-dangerously-skip-permissions",
+        "bypassPermissions",
+        "--add-dir",
+        "--allowedTools",
+        "--allowed-tools",
+        "--setting-sources",
+        "--permission-prompt-tool",
+    ] {
+        assert!(!argv.contains(&never), "{never}: {argv:?}");
+    }
+    let after = |flag: &str| argv[argv.iter().position(|a| *a == flag).expect(flag) + 1];
+    assert!(argv.contains(&"--restricted"), "{argv:?}");
+    assert_eq!(after("--permission-mode"), "dontAsk");
+    assert_eq!(after("--permission-prompts"), "none");
+    let settings: serde_json::Value = serde_json::from_str(after("--settings")).unwrap();
+    assert_eq!(
+        settings,
+        serde_json::json!({"permissions": {"blockReadsOutsideWorkingDirectories": true}})
+    );
+    assert_eq!(
+        std::fs::read_to_string(&cwd_file).unwrap().trim_end(),
+        std::fs::canonicalize(&folder).unwrap().to_str().unwrap()
+    );
+    assert!(
+        !args.contains("id_rsa"),
+        "the prompt is on stdin, never on the command line"
     );
 }
 
@@ -847,6 +916,64 @@ async fn structured_nonzero_exit_without_output_is_failed() {
         matches!(&err, HarnessError::Failed(m) if m.contains("bad things")),
         "{err:?}"
     );
+}
+
+/// `env`'s program behind a wrapper that adds a line to the returned file
+/// each time it is started: how many runs one call made.
+fn counting_runs(env: &Env) -> (ClaudeCodeHarness, PathBuf) {
+    let runs = env.dir.path().join("runs");
+    let wrapper = env.dir.path().join("counted-claude");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\necho run >> {}\nexec {} \"$@\"\n",
+            sh_quoted(runs.to_str().unwrap()),
+            sh_quoted(env.harness.bin.to_str().unwrap())
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (ClaudeCodeHarness { bin: wrapper }, runs)
+}
+
+#[tokio::test]
+async fn a_program_that_refuses_an_option_is_too_old_for_structured_runs() {
+    // An older Claude Code with an option it lacks: it exits before the run
+    // starts, the refusal on stderr and nothing on stdout (Step 8 records the
+    // real line).
+    let env = setup(&[
+        ("FAKE_CLAUDE_STDERR", "error: unknown option '--restricted'"),
+        ("FAKE_CLAUDE_EXIT", "1"),
+    ]);
+    let (harness, runs) = counting_runs(&env);
+    let err = harness
+        .run_structured(sreq(env.dir.path(), "x", PATIENCE))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, HarnessError::ProgramTooOld { program: "Claude Code", needs: "2.1.259", line }
+            if line == "error: unknown option '--restricted'"),
+        "{err:?}"
+    );
+    // One run, on the one command line: nothing is tried again with another.
+    assert_eq!(std::fs::read_to_string(&runs).unwrap().lines().count(), 1);
+    let args = std::fs::read_to_string(env.args_file()).unwrap();
+    assert!(args.lines().any(|a| a == "--restricted"), "{args:?}");
+    assert!(
+        !args.lines().any(|a| a == "--dangerously-skip-permissions"),
+        "{args:?}"
+    );
+    // The same exit with another line is a failure as today
+    let env = setup(&[
+        ("FAKE_CLAUDE_STDERR", "error: the service is busy"),
+        ("FAKE_CLAUDE_EXIT", "1"),
+    ]);
+    let err = env
+        .harness
+        .run_structured(sreq(env.dir.path(), "x", PATIENCE))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, HarnessError::Failed(_)), "{err:?}");
 }
 
 #[tokio::test]

@@ -368,6 +368,56 @@ async fn polish_model_env_reaches_the_cli() {
     assert_eq!(args[at + 1], "haiku", "{args:?}");
 }
 
+#[tokio::test]
+async fn an_ordinary_intents_polish_runs_inside_its_repository_through_the_stand_in() {
+    // Every intent's polish changes, not only a ticket's: one the owner typed
+    // still reaches its questions, on the confined command line, in its
+    // repository's folder.
+    let files = tempfile::tempdir().unwrap();
+    let (args_path, cwd_path) = (files.path().join("args"), files.path().join("cwd"));
+    let fx = start_with(&[
+        ("FAKE_CLAUDE_ARGS_FILE", args_path.to_str().unwrap()),
+        ("FAKE_CLAUDE_CWD_FILE", cwd_path.to_str().unwrap()),
+    ])
+    .await;
+    let repo_dir = fx.home.scratch().join("repo");
+    init_repo(&repo_dir);
+    let repo = fx
+        .client
+        .add_repo(&repo_dir, AddSourceControl::Git)
+        .await
+        .unwrap();
+    let mut events = fx.client.events(None).await.unwrap();
+    let created = fx
+        .client
+        .create_intent(CreateIntentRequest {
+            kind: None,
+            repo_id: Some(repo.id),
+            seed: SeedInput::Text("add dark mode".into()),
+        })
+        .await
+        .unwrap();
+    let at_questions = next_intent(&mut events, |i| {
+        i.id == created.id && i.phase == Phase::Questions
+    })
+    .await;
+    assert_eq!(at_questions.content.title, "Add dark mode");
+    let args: Vec<String> = std::fs::read_to_string(&args_path)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(args.iter().any(|a| a == "--restricted"), "{args:?}");
+    assert!(
+        !args.iter().any(|a| a == "--dangerously-skip-permissions"),
+        "{args:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&cwd_path).unwrap().trim_end(),
+        std::fs::canonicalize(&repo_dir).unwrap().to_str().unwrap()
+    );
+}
+
 /// Crashes the daemon (SIGKILL, so nothing shuts down cleanly).
 fn kill_daemon(home: &Path) {
     use rustix::process::{kill_process, Pid, Signal};

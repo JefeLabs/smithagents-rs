@@ -44,6 +44,7 @@ use smithagents_server::harness::fake::FakeHarness;
 use smithagents_server::intents::IntentService;
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{LoadedPlugin, ManagerConfig, Origin, PluginManager};
+use smithagents_server::polish::RECORD_SEED_NOTE;
 use smithagents_server::queue::{Scheduler, SchedulerHandle};
 use smithagents_server::secrets::SecretsService;
 use smithagents_server::service::AgentService;
@@ -567,6 +568,9 @@ fn captured_log() -> Arc<Mutex<Vec<u8>>> {
 struct Github {
     _tmp: TempDir,
     fake: FakeGitHub,
+    /// The agent program the daemon runs, polish included: it answers
+    /// nothing unless a test scripts it, and records each structured run.
+    harness: FakeHarness,
     state: AppState,
     events: Mutex<broadcast::Receiver<Event>>,
     /// Every API answer, as text.
@@ -603,7 +607,7 @@ async fn github_on(store: Store) -> Github {
     let intents = IntentService::new(
         store.clone(),
         bus.clone(),
-        Arc::new(harness),
+        Arc::new(harness.clone()),
         service.clone(),
         paths.clone(),
     );
@@ -671,6 +675,7 @@ async fn github_on(store: Store) -> Github {
     Github {
         _tmp: tmp,
         fake,
+        harness,
         state,
         events: Mutex::new(events),
         seen: Mutex::new(vec![]),
@@ -1447,6 +1452,26 @@ async fn a_ticket_becomes_an_intent_in_its_own_source_repository() {
     assert_eq!(intent["origin"], origin);
     assert_eq!(intent["state"], "draft");
     assert_eq!(intent["agent_id"], Value::Null);
+    // Its pass 1, the daemon's first structured run, is given the ticket
+    // fenced, then the daemon's note that an outside author wrote it, and
+    // runs in the intent's repository's folder. (It then fails for want of
+    // a scripted answer.)
+    let deadline = Instant::now() + PATIENCE;
+    while gh.harness.structured_calls().is_empty() {
+        assert!(Instant::now() < deadline, "pass 1 never ran");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let pass1 = &gh.harness.structured_calls()[0];
+    assert!(pass1.prompt.contains("pass 1 of 2"), "{}", pass1.prompt);
+    assert!(pass1.prompt.ends_with(RECORD_SEED_NOTE), "{}", pass1.prompt);
+    assert!(pass1.prompt.contains(&format!(
+        "===== BEGIN UNTRUSTED USER CONTENT =====\n{ISSUE_1_SEED}\n===== END UNTRUSTED USER CONTENT ====="
+    )));
+    assert_eq!(
+        pass1.cwd,
+        Path::new(other["path"].as_str().unwrap()),
+        "the intent's repository's folder"
+    );
     // It is stored as it was answered.
     let (status, stored) = gh
         .call(

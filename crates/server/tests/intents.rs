@@ -1477,6 +1477,105 @@ async fn a_pass_that_could_not_start_says_what_is_missing() {
 }
 
 #[tokio::test]
+async fn a_program_too_old_for_polish_says_to_update_it() {
+    let f = real_fx().await;
+    let repo = f.repo("r1").await;
+    f.h.script(vec![Err(HarnessError::ProgramTooOld {
+        program: "Claude Code",
+        needs: "2.1.259",
+        line: "error: unknown option '--restricted'".into(),
+    })]);
+    let i = f.text_intent(&repo).await;
+    let failed = f.wait(i.id, is_failed).await;
+    let sentence = "polish pass 1 could not run: Claude Code is older than this version of SmithAgents needs (2.1.259 or later) and must be updated";
+    assert_eq!(failure(&failed), (1, sentence.to_owned()));
+    assert_user_readable(sentence);
+    assert!(!sentence.contains("retry") && !sentence.contains("unknown option"));
+    // The pass was not tried again in any other way.
+    assert_eq!(f.h.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn every_intents_polish_runs_in_its_repositorys_folder() {
+    // Whatever made the intent, both passes and a retried one run in the
+    // folder its repository was added with, with source control or without:
+    // never an agent's worktree, not even the one a chat seed comes from.
+    let f = real_fx().await;
+    let repo = f.repo("r1").await;
+    let plain = f.plain_repo("folder").await;
+    let agent = f.agent(&repo).await;
+    assert_ne!(agent.worktree_path, repo.path);
+    f.store
+        .append_message(agent.id, Role::User, "add a cache")
+        .await
+        .unwrap();
+    let chat = CreateIntentRequest {
+        kind: None,
+        repo_id: None,
+        seed: SeedInput::Chat {
+            agent_id: agent.id,
+            from_seq: None,
+            to_seq: None,
+        },
+    };
+    let feedback = FeedbackOrigin {
+        folder: "docs/issues/x".into(),
+        branch: "feedback/x".into(),
+        commit: "0".repeat(40),
+        idea: None,
+    };
+    let idea = FeedbackOrigin {
+        branch: "idea/x".into(),
+        idea: Some(IdeaPackage {
+            explainer: true,
+            diagrams: false,
+            demo_video: false,
+            pr_url: None,
+            not_done: None,
+            implementation_intent_id: None,
+            pr_commit: None,
+            pr_pushed: false,
+        }),
+        ..feedback.clone()
+    };
+    let cases = [
+        ("typed", &repo, text_request(&repo), None),
+        ("typed, plain folder", &plain, text_request(&plain), None),
+        ("chat", &repo, chat, None),
+        (
+            "feedback",
+            &repo,
+            text_request(&repo),
+            Some(feedback.into()),
+        ),
+        ("idea", &repo, text_request(&repo), Some(idea.into())),
+        ("ticket", &repo, text_request(&repo), Some(record_origin())),
+    ];
+    for (what, repo, request, origin) in cases {
+        let before = f.h.calls().len();
+        f.h.script(vec![
+            pass1("T", 0),
+            Err(HarnessError::Timeout),
+            Err(HarnessError::Timeout),
+        ]);
+        let extras = CreateExtras {
+            origin,
+            ..CreateExtras::default()
+        };
+        let i = f.svc.create_with(request, extras).await.unwrap();
+        assert_eq!(i.repo_id, repo.id, "{what}");
+        assert_eq!(failure(&f.wait(i.id, is_failed).await).0, 2, "{what}");
+        f.svc.retry_polish(i.id).await.unwrap();
+        assert_eq!(failure(&f.wait(i.id, is_failed).await).0, 2, "{what}");
+        let calls = f.h.calls();
+        assert_eq!(calls.len(), before + 3, "{what}");
+        for call in &calls[before..] {
+            assert_eq!(call.cwd, repo.path, "{what}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn panic_inside_the_harness_fails_and_retry_succeeds() {
     let f = real_fx().await;
     let repo = f.repo("r1").await;

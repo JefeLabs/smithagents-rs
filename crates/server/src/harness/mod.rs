@@ -71,9 +71,24 @@ pub enum HarnessError {
     Failed(String),
     #[error("invalid harness output: {0}")]
     InvalidOutput(String),
+    /// The program refused an option of the command line as unknown: it is
+    /// older than the daemon needs, and retrying cannot help. `line` is the
+    /// refusal as the program wrote it, for the log only.
+    #[error("{program} is older than this daemon needs ({needs} or later): {line}")]
+    ProgramTooOld {
+        program: &'static str,
+        needs: &'static str,
+        line: String,
+    },
 }
 
 /// A single non-streaming run whose answer must match a JSON schema.
+///
+/// A structured run reads only inside `cwd`: the program's tools refuse a
+/// path outside that folder at once, without asking, whatever the prompt or
+/// a file it read says; it has no tool but `allowed_tools` and no folder but
+/// `cwd`. Every harness meets this, whatever its program; a program that
+/// cannot be held to it is given no structured run.
 #[derive(Debug, Clone)]
 pub struct StructuredRequest {
     pub prompt: String,
@@ -99,6 +114,7 @@ pub trait Harness: Send + Sync {
         req: TurnRequest,
     ) -> Result<BoxStream<'static, HarnessEvent>, HarnessError>;
 
+    /// One structured run, within [`StructuredRequest`]'s limit.
     async fn run_structured(
         &self,
         req: StructuredRequest,

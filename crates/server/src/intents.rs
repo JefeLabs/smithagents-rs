@@ -2037,6 +2037,10 @@ impl PassFailure {
             PassFailure::Harness(HarnessError::InvalidOutput(_)) => {
                 format!("polish pass {pass} got unreadable output from the model; retry")
             }
+            PassFailure::Harness(HarnessError::ProgramTooOld { program, needs, .. }) => format!(
+                "polish pass {pass} could not run: {program} is older than this version of \
+                 SmithAgents needs ({needs} or later) and must be updated"
+            ),
             PassFailure::Output(_) => {
                 format!("polish pass {pass} got output from the model that could not be used; retry")
             }

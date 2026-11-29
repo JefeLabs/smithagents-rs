@@ -132,12 +132,43 @@ fn spawn_stderr_tail(mut stderr: tokio::process::ChildStderr) -> (AbortOnDrop<()
     (task, tail)
 }
 
-/// The command line of a structured run (prompt on stdin, as for turns).
+/// What a structured run is given for that run alone (`--settings`): the
+/// program's file tools refuse a read outside the working folder, in every
+/// permission mode.
+const STRUCTURED_SETTINGS: &str = r#"{"permissions":{"blockReadsOutsideWorkingDirectories":true}}"#;
+
+/// The oldest Claude Code that has every option of the structured command
+/// line (`--permission-prompts`, 2.1.259). Another roadmap part's
+/// minimum-version check for Claude Code is at least this.
+pub const MIN_STRUCTURED_VERSION: &str = "2.1.259";
+
+/// The command line of a structured run (prompt on stdin, as for turns). It
+/// holds the run to [`StructuredRequest`]'s limit: the run reads only inside
+/// its working folder, `req.cwd`, the one folder it is given (no
+/// `--add-dir`). Three things refuse a read outside it, each on its own, and
+/// none of them asks:
+///
+/// - `--restricted` confines the built-in file tools to the working
+///   directories and loads no user, project or local settings file, so
+///   neither the owner's settings nor the repository's can add a directory,
+///   an allow rule, a hook or a plugin to the run. It refuses the
+///   permission bypass, which the run is not given.
+/// - `--settings` gives the run [`STRUCTURED_SETTINGS`]: the file tools
+///   refuse a read outside the working folder in every permission mode.
+/// - `--permission-mode dontAsk` and `--permission-prompts none` deny at
+///   once every call that would otherwise ask, and a read outside the
+///   working folder is one that asks.
 ///
 /// `--tools` limits only the built-in tools. MCP servers from the user's
-/// config or plugins would still load and, with permissions bypassed, run
-/// unprompted, so `--strict-mcp-config` (with no `--mcp-config`) loads none:
-/// a structured run can only use the tools it lists. Chat turns keep them.
+/// config or plugins would still load, so `--strict-mcp-config` (with no
+/// `--mcp-config`) loads none: a structured run can only use the tools it
+/// lists. Chat turns keep them, and their command line ([`build_args`]).
+///
+/// This is the only command line a structured run is given. A program that
+/// refuses one of its options fails the run
+/// ([`HarnessError::ProgramTooOld`]); nothing is tried in its place, with
+/// fewer options, the bypass or another folder. It needs Claude Code
+/// [`MIN_STRUCTURED_VERSION`] or later.
 fn build_structured_args(req: &StructuredRequest) -> Vec<String> {
     let mut args: Vec<String> = ["-p", "--output-format", "json", "--json-schema"]
         .iter()
@@ -146,7 +177,13 @@ fn build_structured_args(req: &StructuredRequest) -> Vec<String> {
     args.push(req.schema.to_string());
     args.extend(
         [
-            "--dangerously-skip-permissions",
+            "--restricted",
+            "--permission-mode",
+            "dontAsk",
+            "--permission-prompts",
+            "none",
+            "--settings",
+            STRUCTURED_SETTINGS,
             "--no-session-persistence",
             "--strict-mcp-config",
             "--tools",
@@ -161,6 +198,15 @@ fn build_structured_args(req: &StructuredRequest) -> Vec<String> {
         args.extend(["--append-system-prompt".into(), s.clone()]);
     }
     args
+}
+
+/// The first line of `stderr_tail` that holds "unknown option", case
+/// ignored: the program refused an option it does not know. Asked only of a
+/// run that failed with nothing usable on stdout.
+fn refused_unknown_option(stderr_tail: &str) -> Option<&str> {
+    stderr_tail
+        .lines()
+        .find(|line| line.to_ascii_lowercase().contains("unknown option"))
 }
 
 /// A turn is given up on while claude may still run: claude is asked to stop
@@ -415,8 +461,18 @@ impl Harness for ClaudeCodeHarness {
         // Non-zero exit and nothing usable on stdout.
         let _ =
             tokio::time::timeout_at(Instant::now() + DRAIN_AFTER_EXIT, &mut stderr_task.0).await;
-        let mut message = format!("claude exited with {status}");
         let tail = tail_of(&lock_tail(&tail));
+        if let Some(line) = refused_unknown_option(&tail) {
+            // It refused the command line before the run started: older
+            // than this daemon needs. Its line, which the program wrote, is
+            // kept for the log as one cleaned line of at most 256 characters.
+            return Err(HarnessError::ProgramTooOld {
+                program: "Claude Code",
+                needs: MIN_STRUCTURED_VERSION,
+                line: smithagents_core::text::line(line, 256),
+            });
+        }
+        let mut message = format!("claude exited with {status}");
         if !tail.is_empty() {
             message.push_str(&format!("; stderr: {tail}"));
         }
@@ -450,6 +506,29 @@ mod tests {
             std::io::ErrorKind::PermissionDenied
         )));
         assert!(!folder_is_missing(&kind(std::io::ErrorKind::Other)));
+    }
+
+    #[test]
+    fn an_unknown_option_is_told_from_other_failures() {
+        for (tail, line) in [
+            (
+                "error: unknown option '--restricted'",
+                "error: unknown option '--restricted'",
+            ),
+            (
+                "a warning\nError: Unknown option: --permission-prompts",
+                "Error: Unknown option: --permission-prompts",
+            ),
+        ] {
+            assert_eq!(refused_unknown_option(tail), Some(line), "{tail}");
+        }
+        for tail in [
+            "",
+            "error: the service is busy",
+            "error: option '--model <model>' argument missing",
+        ] {
+            assert_eq!(refused_unknown_option(tail), None, "{tail}");
+        }
     }
 
     #[test]

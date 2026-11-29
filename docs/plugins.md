@@ -1671,8 +1671,24 @@ passes work on:
 - Making the intent starts the polish passes, as making any intent does.
   They run the agent program on the ticket's text, fenced as untrusted
   content, with its read-only tools (Read, Grep and Glob) and no others: no
-  command, no write, no web, no MCP server. In this version those tools can
-  read any file the daemon's user can read, not only the repository's.
+  command, no write, no web, no MCP server. Every polish pass, whatever made
+  its intent, reads only inside the intent's repository folder: the agent
+  program refuses a read of any other path at once, without asking,
+  whatever the text says. The pass loads no settings file of yours or of
+  the repository: a sign-in that depends on an `apiKeyHelper` or an `env`
+  block of your settings file does not reach a polish pass, and a `model`
+  set there does not apply to it (`SMITHAGENTS_POLISH_MODEL` sets the
+  polish model). With Claude Code this needs version 2.1.259 or later; with
+  an older one the pass fails and says so (`polish pass 1 could not run:
+  Claude Code is older than this version of SmithAgents needs (2.1.259 or
+  later) and must be updated`).
+- A ticket's title and body are an outside author's text: whoever opened
+  the ticket on the service wrote them, not you, and they may try to give
+  instructions. The daemon says so in its own words wherever that text, or
+  what polish made of it, is given to the agent program: after the fenced
+  request in each polish pass's prompt, and in a `Source` section at the
+  head of the brief an agent started on the intent is given, as a feedback
+  intent's brief says its files are the user's report.
 - Their answer (a title, a description of the current behaviour,
   questions, then criteria and other items) is stored and shown for the
   owner to review and edit. It is what an agent started on the intent is
