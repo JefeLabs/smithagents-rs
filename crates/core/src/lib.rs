@@ -22,3 +22,4 @@ pub mod intent;
 pub mod limits;
 pub mod palette;
 pub mod plugin;
+pub mod secrets;

@@ -52,13 +52,17 @@ pub enum EventKind {
     /// when an intent starts; never for the machine's numbers moving alone,
     /// so a client that shows those reads `GET /v1/limits`.
     LimitsUpdated(LimitsStatus),
+    /// Something about the secrets service changed: its file was written or
+    /// read again after a change, or a secret's state or sentence changed.
+    /// It carries nothing; a client reads `GET /v1/secrets`.
+    SecretsUpdated {},
 }
 
 impl EventKind {
     /// The `type` of every kind this version knows. A client meeting another
     /// one (sent by a newer daemon) can skip that event. Tests check that it
     /// matches [`EventKind::type_name`] of every kind.
-    pub const TYPES: [&'static str; 10] = [
+    pub const TYPES: [&'static str; 11] = [
         "agent_created",
         "agent_updated",
         "agent_closed",
@@ -69,6 +73,7 @@ impl EventKind {
         "plugin_updated",
         "resource_synced",
         "limits_updated",
+        "secrets_updated",
     ];
 
     /// The `type` this kind is sent with.
@@ -84,6 +89,7 @@ impl EventKind {
             EventKind::PluginUpdated(_) => "plugin_updated",
             EventKind::ResourceSynced { .. } => "resource_synced",
             EventKind::LimitsUpdated(_) => "limits_updated",
+            EventKind::SecretsUpdated {} => "secrets_updated",
         }
     }
 }
@@ -333,6 +339,10 @@ mod tests {
             (
                 EventKind::LimitsUpdated(limits_status()),
                 format!(r#"{{"type":"limits_updated","data":{LIMITS_JSON}}}"#),
+            ),
+            (
+                EventKind::SecretsUpdated {},
+                r#"{"type":"secrets_updated","data":{}}"#.into(),
             ),
         ]
     }
