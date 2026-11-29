@@ -13,7 +13,7 @@ use async_trait::async_trait;
 use smithagents_plugin_protocol::{CommandSource, PluginId, SecretDecl};
 use tokio::io::AsyncReadExt;
 
-use crate::commands::{command_at, CommandFinder};
+use crate::commands::{command_at, run_error, CommandFinder, CommandRunError};
 
 /// How long a command that prints a secret, or its own version, may run.
 pub(crate) const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
@@ -61,11 +61,36 @@ pub enum SecretError {
     Command { status: ExitStatus },
 }
 
+/// Why a secret has no value: one sentence for a person, naming no value and
+/// quoting nothing a command printed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unresolved(pub String);
+
+/// [`SecretSource::resolve`]'s sentence when nothing provides the secret.
+pub const NOTHING_CONFIGURED: &str = "nothing is configured for it";
+/// [`SecretSource::resolve`]'s sentence when its source failed: the error
+/// itself is logged.
+pub const NOT_RESOLVED: &str = "it could not be resolved";
+
 /// Resolves a plugin's secret by key.
 #[async_trait]
 pub trait SecretSource: Send + Sync {
     /// `Ok(None)` when nothing provides the secret.
     async fn get(&self, plugin: &PluginId, key: &str) -> Result<Option<Secret>, SecretError>;
+
+    /// The value, or why there is none. By default from [`Self::get`]: no
+    /// value is [`NOTHING_CONFIGURED`]; an error is logged (plugin, key and
+    /// the error) and is [`NOT_RESOLVED`].
+    async fn resolve(&self, plugin: &PluginId, key: &str) -> Result<Secret, Unresolved> {
+        match self.get(plugin, key).await {
+            Ok(Some(secret)) => Ok(secret),
+            Ok(None) => Err(Unresolved(NOTHING_CONFIGURED.to_string())),
+            Err(e) => {
+                tracing::warn!(plugin = %plugin, key = %key, error = %e, "cannot resolve a plugin secret");
+                Err(Unresolved(NOT_RESOLVED.to_string()))
+            }
+        }
+    }
 
     /// Whether this source has an explicit entry for the secret, which then
     /// decides alone: when it resolves to nothing the secret is missing, and
@@ -302,13 +327,33 @@ async fn from_command(argv: &[String]) -> Result<Option<Secret>, SecretError> {
     command_secret(cmd, &argv[0]).await
 }
 
+/// A `secrets.toml` command pointer: `argv[0]` (a path, or a name the system
+/// looks up) with the rest as its arguments, run as every command is, for at
+/// most 10 s, from the daemon's working directory as today. The first line it
+/// printed, trimmed, as a secret; `None` when it printed nothing. An empty
+/// `argv` is `NotStarted`.
+///
+/// Nothing here logs the program or its arguments: they are the file's text,
+/// and an argument may be a pasted token.
+pub async fn secret_from_argv(argv: &[String]) -> Result<Option<Secret>, CommandRunError> {
+    let Some((program, args)) = argv.split_first() else {
+        return Err(CommandRunError::NotStarted);
+    };
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args);
+    match run_command(cmd, &[], COMMAND_TIMEOUT, Stdout::FirstLine).await {
+        Ok(line) => Ok(line.map(Secret)),
+        Err(e) => Err(run_error(e, None)),
+    }
+}
+
 /// The first line `cmd` prints, as a secret; empty output counts as unset.
 /// `program` names the command in errors, which never carry its output.
 async fn command_secret(
     cmd: tokio::process::Command,
     program: &str,
 ) -> Result<Option<Secret>, SecretError> {
-    match run_command(cmd, COMMAND_TIMEOUT, Stdout::FirstLine).await {
+    match run_command(cmd, &[], COMMAND_TIMEOUT, Stdout::FirstLine).await {
         Ok(line) => Ok(line.map(Secret)),
         // Either way there is no secret to use.
         Err(RunError::Spawn(e) | RunError::Lost(e)) => Err(SecretError::Spawn {
@@ -354,22 +399,24 @@ pub(crate) enum RunError {
 
 /// The one way the host runs a program: `cmd` as given (a program and its
 /// arguments, never through a shell), stdin closed, stderr discarded, and
-/// without any `SMITHAGENTS_*` variable (plugin secrets among them) in its
-/// environment, which [`set_child_env`] builds from one snapshot of the
-/// daemon's taken here. It runs in a process group of its own; when `timeout`
-/// passes on tokio's clock, or its output is too long, the whole group is
-/// killed, so nothing it started is left behind.
+/// with the environment [`set_command_env`] builds: one snapshot of the
+/// daemon's, then `own`, without any `SMITHAGENTS_*` variable (plugin secrets
+/// among them). It runs in a process group of its own; when `timeout` passes
+/// on tokio's clock, or its output is too long, the whole group is killed, so
+/// nothing it started is left behind.
 ///
 /// The command then holds the program's whole environment, values included,
-/// so a command built here must never be formatted (`{:?}`) or logged. A
-/// caller's own `env_clear()` on `cmd` is not honoured: the program still gets
-/// the snapshot, with the variables the caller set laid over it.
+/// so a command built here must never be formatted (`{:?}`) or logged. What a
+/// caller set on `cmd`'s environment itself (`env`, `env_remove`,
+/// `env_clear`) is not honoured: a variable the program needs is given in
+/// `own`.
 pub(crate) async fn run_command(
     mut cmd: tokio::process::Command,
+    own: &[(&str, &str)],
     timeout: Duration,
     stdout: Stdout,
 ) -> Result<Option<String>, RunError> {
-    set_child_env(&mut cmd, std::env::vars_os());
+    set_command_env(&mut cmd, own);
     cmd.stdin(Stdio::null())
         .stdout(match stdout {
             Stdout::FirstLine => Stdio::piped(),
@@ -421,22 +468,21 @@ pub(crate) async fn run_command(
     })
 }
 
-/// Gives `cmd` exactly this environment: `inherited` (a snapshot of the
-/// daemon's), with the variables set on `cmd` itself laid over it, less every
-/// `SMITHAGENTS_*` one. What the child would otherwise inherit when it is
-/// spawned is cleared, so a variable the daemon sets after the snapshot,
-/// a plugin secret say, cannot reach it.
-fn set_child_env(
-    cmd: &mut tokio::process::Command,
-    inherited: impl IntoIterator<Item = (OsString, OsString)>,
-) {
-    let mut env: BTreeMap<OsString, OsString> = inherited.into_iter().collect();
-    for (name, value) in cmd.as_std().get_envs() {
-        match value {
-            Some(value) => env.insert(name.to_owned(), value.to_owned()),
-            None => env.remove(name),
-        };
-    }
+/// Clears `cmd`'s environment, then sets every variable of one snapshot of the
+/// daemon's environment (`std::env::vars_os()`, read once) whose name does not
+/// start with `SMITHAGENTS_`, then each of `own` (what the daemon's code sets for
+/// this command, which wins; a `SMITHAGENTS_*` name in it is left out).
+///
+/// The child is spawned with exactly that: nothing it would otherwise
+/// inherit, so a variable the daemon sets after the snapshot, a plugin secret
+/// say, cannot reach it. What was set on `cmd`'s environment before is
+/// dropped with the rest.
+pub(crate) fn set_command_env(cmd: &mut tokio::process::Command, own: &[(&str, &str)]) {
+    let mut env: BTreeMap<OsString, OsString> = std::env::vars_os().collect();
+    env.extend(
+        own.iter()
+            .map(|&(name, value)| (OsString::from(name), OsString::from(value))),
+    );
     env.retain(|name, _| !name.as_encoded_bytes().starts_with(b"SMITHAGENTS_"));
     cmd.env_clear().envs(env);
 }
@@ -572,9 +618,17 @@ mod tests {
     #[tokio::test]
     async fn a_variable_set_after_the_snapshot_does_not_reach_the_command() {
         let mut cmd = tokio::process::Command::new("/usr/bin/env");
-        cmd.env("GIVEN_TO_THE_COMMAND_K5", "given")
-            .env("SMITHAGENTS_GIVEN_K5", "given-5ecret");
-        set_child_env(&mut cmd, std::env::vars_os());
+        // Set on the command itself, not given in `own`: dropped.
+        cmd.env("SET_ON_THE_COMMAND_K5", "dropped");
+        set_command_env(
+            &mut cmd,
+            &[
+                ("GIVEN_TO_THE_COMMAND_K5", "given"),
+                ("SMITHAGENTS_GIVEN_K5", "given-5ecret"),
+                // Given only to this command, so no other test sees it.
+                ("HOME", "/k5-given-home"),
+            ],
+        );
         // Names no other test uses, set only for this test's length.
         std::env::set_var("SMITHAGENTS_SECRET_LATE_PLUG__TOKEN", "late-5ecret");
         std::env::set_var("SET_AFTER_THE_SNAPSHOT_K5", "late");
@@ -599,6 +653,10 @@ mod tests {
             assert!(!names.contains(&late), "{late} reached the command");
         }
         assert!(!names.contains(&"SMITHAGENTS_GIVEN_K5"), "{names:?}");
+        assert!(!names.contains(&"SET_ON_THE_COMMAND_K5"), "{names:?}");
+        // What `own` gives wins over the snapshot.
+        let homes: Vec<&str> = text.lines().filter(|l| l.starts_with("HOME=")).collect();
+        assert_eq!(homes, ["HOME=/k5-given-home"]);
     }
 
     #[test]

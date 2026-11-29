@@ -10,14 +10,15 @@ use std::collections::HashMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use smithagents_plugin_host::{
-    CommandFinder, CommandRun, CommandRunError, CommandSecrets, CommandState, ConfiguredSecrets,
-    InstallError, MissingReason, Secret, SecretError, SecretSource, StaticSecrets,
-    MISE_INSTALL_URL,
+    secret_from_argv, CommandFinder, CommandRun, CommandRunError, CommandSecrets, CommandState,
+    ConfiguredSecrets, InstallError, MissingReason, Secret, SecretError, SecretSource,
+    StaticSecrets, MISE_INSTALL_URL,
 };
 use smithagents_plugin_protocol::{CommandDecl, CommandSource, PluginId};
 use tempfile::TempDir;
@@ -1005,4 +1006,146 @@ async fn run_errors_carry_no_output() {
         "{:?}",
         started.elapsed()
     );
+}
+
+// ---------------------------------------------------------------- a secret's command
+
+/// What an `env` dump at `path`, written in `round`, must hold: `PATH` and
+/// `HOME`, no name that starts with `SMITHAGENTS_` and no `race-5ecret`, and
+/// `GIVEN_A1=yes` exactly when the command was `given` it.
+fn assert_clean(path: &Path, round: usize, given: bool) {
+    let text = fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let names: Vec<&str> = text
+        .lines()
+        .filter_map(|l| l.split_once('=').map(|(k, _)| k))
+        .collect();
+    assert!(
+        names.contains(&"PATH") && names.contains(&"HOME"),
+        "round {round}: {names:?}"
+    );
+    let leaked: Vec<_> = names
+        .iter()
+        .filter(|n| n.starts_with("SMITHAGENTS_"))
+        .collect();
+    assert!(leaked.is_empty(), "round {round}: {leaked:?}");
+    assert!(
+        !text.contains("race-5ecret"),
+        "round {round}: a value reached the command"
+    );
+    assert_eq!(
+        text.lines().any(|l| l == "GIVEN_A1=yes"),
+        given,
+        "round {round}: GIVEN_A1"
+    );
+}
+
+// Review Focus 2; the design's "while another thread sets one".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_command_never_sees_a_smithagents_variable_while_another_thread_sets_one() {
+    let stop = Arc::new(AtomicBool::new(false));
+    let setter = {
+        let stop = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                std::env::set_var("SMITHAGENTS_SECRET_RACE_A1__TOKEN", "race-5ecret");
+                std::env::set_var("SMITHAGENTS_TEST_RACE_A1", "race-5ecret");
+                std::env::remove_var("SMITHAGENTS_SECRET_RACE_A1__TOKEN");
+                std::env::remove_var("SMITHAGENTS_TEST_RACE_A1");
+            }
+        })
+    };
+    let (commands, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let dump = work.path().join("env.txt");
+    script(
+        commands.path(),
+        "dump",
+        &format!("env > '{}'; echo dumped", dump.display()),
+    );
+    let argv = vec![
+        "/bin/sh".to_string(),
+        "-c".into(),
+        format!("env > '{}'; echo dumped", dump.display()),
+    ];
+    for round in 0..30 {
+        let given = [("GIVEN_A1", "yes"), ("SMITHAGENTS_GIVEN_A1", "race-5ecret")];
+        finder(&commands)
+            .run("dump", run_in(&[], work.path(), &given))
+            .await
+            .unwrap();
+        assert_clean(&dump, round, true);
+        assert_eq!(
+            secret_from_argv(&argv)
+                .await
+                .unwrap()
+                .map(|s| s.expose().to_owned())
+                .as_deref(),
+            Some("dumped")
+        );
+        assert_clean(&dump, round, false);
+        assert!(finder(&commands)
+            .secret("dump", &[])
+            .await
+            .unwrap()
+            .is_some());
+        assert_clean(&dump, round, false);
+    }
+    stop.store(true, Ordering::Relaxed);
+    setter.join().unwrap();
+}
+
+#[tokio::test]
+async fn a_secret_command_gives_its_first_line_and_errors_carry_no_output() {
+    let logs = logs();
+    let dir = TempDir::new().unwrap();
+    let sh = |body: &str| vec!["/bin/sh".to_string(), "-c".into(), body.to_string()];
+    let line =
+        |r: Result<Option<Secret>, CommandRunError>| r.map(|s| s.map(|s| s.expose().to_owned()));
+    assert_eq!(
+        line(secret_from_argv(&sh("printf '  cmd-5ecret  \\nsecond\\n'")).await),
+        Ok(Some("cmd-5ecret".into()))
+    );
+    assert_eq!(line(secret_from_argv(&sh("exit 0")).await), Ok(None));
+    assert_eq!(
+        line(secret_from_argv(&sh("echo out-5ecret; echo err-5ecret >&2; exit 3")).await),
+        Err(CommandRunError::Failed { status: Some(3) })
+    );
+    assert_eq!(
+        line(secret_from_argv(&sh("head -c 70000 /dev/zero | tr '\\0' x")).await),
+        Err(CommandRunError::TooMuchOutput)
+    );
+    assert_eq!(
+        line(secret_from_argv(&["/nonexistent/smithagents-no-such-program".into()]).await),
+        Err(CommandRunError::NotStarted)
+    );
+    // Logged with the error's kind only: the program is the file's text.
+    let text = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+    assert!(
+        text.lines()
+            .any(|l| l.contains("a command could not be started")
+                && l.contains("kind=NotFound")
+                && !l.contains("command=")),
+        "{text}"
+    );
+    assert!(!text.contains("smithagents-no-such-program"), "{text}");
+    assert_eq!(
+        line(secret_from_argv(&[]).await),
+        Err(CommandRunError::NotStarted)
+    );
+    // Without a shell, `$HOME;` reaches the program as it is.
+    assert_eq!(
+        line(secret_from_argv(&["echo".into(), "$HOME;".into(), "x".into()]).await),
+        Ok(Some("$HOME; x".into()))
+    );
+    script(dir.path(), "gh", "echo gh-5ecret");
+    assert!(finder(&dir)
+        .secret("gh", &["auth".into(), "token".into()])
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        finder(&dir).secret("absent", &[]).await.unwrap_err(),
+        CommandRunError::NotFound
+    );
+    let secret = finder(&dir).secret("gh", &[]).await.unwrap().unwrap();
+    assert_eq!(format!("{secret:?}"), "Secret(..)");
 }

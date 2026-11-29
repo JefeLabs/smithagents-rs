@@ -25,7 +25,8 @@ pub use icon::{check_svg, icon_version, IconError, MAX_ICON_BYTES};
 pub use linked::LinkedRuntime;
 pub use runtime::{CallError, LoadError, PluginRuntime};
 pub use secrets::{
-    CommandSecrets, ConfiguredSecrets, Secret, SecretError, SecretSource, StaticSecrets,
+    secret_from_argv, CommandSecrets, ConfiguredSecrets, Secret, SecretError, SecretSource,
+    StaticSecrets, Unresolved, NOTHING_CONFIGURED, NOT_RESOLVED,
 };
 pub use services::{CallHandle, CallPurpose, HostServices, ServicesError};
 pub use wasm::{WasmEngine, WasmLimits, WasmRuntime};

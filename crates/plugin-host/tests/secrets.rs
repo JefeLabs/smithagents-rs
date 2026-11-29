@@ -3,8 +3,13 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
 
-use smithagents_plugin_host::{ConfiguredSecrets, SecretError, SecretSource, StaticSecrets};
+use async_trait::async_trait;
+use smithagents_plugin_host::{
+    ConfiguredSecrets, Secret, SecretError, SecretSource, StaticSecrets, Unresolved,
+    NOTHING_CONFIGURED, NOT_RESOLVED,
+};
 use smithagents_plugin_protocol::PluginId;
 use tokio::sync::MutexGuard;
 
@@ -418,4 +423,78 @@ async fn a_command_sees_no_smithagents_variable() {
         .filter(|n| n.starts_with("SMITHAGENTS_"))
         .collect();
     assert!(leaked.is_empty(), "{leaked:?}");
+}
+
+/// A source that cannot resolve anything.
+struct Broken;
+
+#[async_trait]
+impl SecretSource for Broken {
+    async fn get(&self, _: &PluginId, _: &str) -> Result<Option<Secret>, SecretError> {
+        Err(SecretError::NotUnicode {
+            name: "SOMETHING".into(),
+        })
+    }
+}
+
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logs {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Everything this test binary logs, from the first call on.
+fn logs() -> &'static Logs {
+    static LOGS: OnceLock<Logs> = OnceLock::new();
+    LOGS.get_or_init(|| {
+        let logs = Logs::default();
+        let sink = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || sink.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .finish();
+        tracing::subscriber::set_global_default(subscriber).expect("the only global subscriber");
+        logs
+    })
+}
+
+#[tokio::test]
+async fn a_source_s_resolve_says_why_there_is_no_value() {
+    let logs = logs();
+    let fixed = StaticSecrets(HashMap::from([(
+        ("p-plug".into(), "token".into()),
+        "v".into(),
+    )]));
+    assert_eq!(
+        fixed
+            .resolve(&id("p-plug"), "token")
+            .await
+            .unwrap()
+            .expose(),
+        "v"
+    );
+    assert_eq!(
+        fixed.resolve(&id("p-plug"), "other").await.unwrap_err(),
+        Unresolved(NOTHING_CONFIGURED.into())
+    );
+    // A source whose `get` fails: its error is logged, never the sentence.
+    let err = Broken.resolve(&id("p-plug"), "token").await.unwrap_err();
+    assert_eq!(err, Unresolved(NOT_RESOLVED.into()));
+    assert!(!err.0.contains("SOMETHING"));
+    let text = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+    assert!(
+        text.lines().any(|l| l.contains("plugin=p-plug")
+            && l.contains("key=token")
+            && l.contains("environment variable SOMETHING is not valid UTF-8")),
+        "{text}"
+    );
 }

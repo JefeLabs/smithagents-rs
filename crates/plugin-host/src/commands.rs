@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use smithagents_plugin_protocol::CommandDecl;
 
-use crate::secrets::{run_command, RunError, Stdout, COMMAND_TIMEOUT};
+use crate::secrets::{run_command, RunError, Secret, Stdout, COMMAND_TIMEOUT};
 
 /// Where mise's own installation is explained. The daemon never installs
 /// mise itself.
@@ -217,10 +217,15 @@ impl CommandFinder {
             };
         };
         let args = ["--version".to_string()];
-        let line = run_command(command_at(&path, &args), COMMAND_TIMEOUT, Stdout::FirstLine)
-            .await
-            .ok()
-            .flatten();
+        let line = run_command(
+            command_at(&path, &args),
+            &[],
+            COMMAND_TIMEOUT,
+            Stdout::FirstLine,
+        )
+        .await
+        .ok()
+        .flatten();
         match line.as_deref().and_then(first_version) {
             None => CommandState::Missing {
                 reason: MissingReason::UnreadableVersion,
@@ -248,7 +253,14 @@ impl CommandFinder {
             install_url: MISE_INSTALL_URL.to_string(),
         })?;
         let args = ["use".to_string(), "--global".to_string(), spec.clone()];
-        match run_command(command_at(&mise, &args), INSTALL_TIMEOUT, Stdout::Discard).await {
+        match run_command(
+            command_at(&mise, &args),
+            &[],
+            INSTALL_TIMEOUT,
+            Stdout::Discard,
+        )
+        .await
+        {
             Ok(_) => Ok(self.check(decl).await),
             Err(RunError::Status(status)) => Err(InstallError::Failed {
                 status: status.code(),
@@ -283,31 +295,59 @@ impl CommandFinder {
         }
         let mut cmd = tokio::process::Command::new(&path);
         cmd.args(run.args).current_dir(run.cwd);
-        for (key, value) in run.env {
-            // `run_command` drops every `SMITHAGENTS_*` variable, the
-            // daemon's own and any set on the command; leaving out a
-            // caller's here as well keeps that from resting on it alone.
-            if !key.starts_with("SMITHAGENTS_") {
-                cmd.env(key, value);
-            }
+        // `run.env` is the command's own layer: `set_command_env` leaves out
+        // any `SMITHAGENTS_*` name in it, as it does the daemon's.
+        run_command(cmd, run.env, run.timeout, Stdout::FirstLine)
+            .await
+            .map_err(|e| run_error(e, Some(name)))
+    }
+
+    /// `<name> <args>` found as [`CommandFinder::find`] finds it (`NotFound`
+    /// otherwise) and run from `/` for at most 10 s, as [`run_command`] runs
+    /// every command: its first line, trimmed, as a secret (`None` when it
+    /// printed nothing).
+    pub async fn secret(
+        &self,
+        name: &str,
+        args: &[String],
+    ) -> Result<Option<Secret>, CommandRunError> {
+        let path = self.find(name).ok_or(CommandRunError::NotFound)?;
+        match run_command(
+            command_at(&path, args),
+            &[],
+            COMMAND_TIMEOUT,
+            Stdout::FirstLine,
+        )
+        .await
+        {
+            Ok(line) => Ok(line.map(Secret::new)),
+            Err(e) => Err(run_error(e, Some(name))),
         }
-        match run_command(cmd, run.timeout, Stdout::FirstLine).await {
-            Ok(line) => Ok(line),
-            Err(RunError::Status(status)) => Err(CommandRunError::Failed {
-                status: status.code(),
-            }),
-            Err(RunError::Spawn(e)) => {
-                // The kind only: the system's message may name paths.
-                tracing::warn!(command = %name, kind = ?e.kind(), "a command could not be started");
-                Err(CommandRunError::NotStarted)
-            }
-            Err(RunError::Lost(e)) => {
-                tracing::warn!(command = %name, kind = ?e.kind(), "a command's answer was lost after it started");
-                Err(CommandRunError::OutputLost)
-            }
-            Err(RunError::Timeout) => Err(CommandRunError::Timeout),
-            Err(RunError::TooMuchOutput) => Err(CommandRunError::TooMuchOutput),
+    }
+}
+
+/// What a failed run is to the caller of [`CommandFinder::run`],
+/// [`CommandFinder::secret`] and [`secret_from_argv`](crate::secret_from_argv).
+/// A start that failed and an answer that was lost are logged with the
+/// error's kind only (the system's message may name paths), and with
+/// `command` when it is a bare command name: a `secrets.toml` command is the
+/// file's text, which is never logged.
+pub(crate) fn run_error(err: RunError, command: Option<&str>) -> CommandRunError {
+    let command = command.map(tracing::field::display);
+    match err {
+        RunError::Status(status) => CommandRunError::Failed {
+            status: status.code(),
+        },
+        RunError::Spawn(e) => {
+            tracing::warn!(command, kind = ?e.kind(), "a command could not be started");
+            CommandRunError::NotStarted
         }
+        RunError::Lost(e) => {
+            tracing::warn!(command, kind = ?e.kind(), "a command's answer was lost after it started");
+            CommandRunError::OutputLost
+        }
+        RunError::Timeout => CommandRunError::Timeout,
+        RunError::TooMuchOutput => CommandRunError::TooMuchOutput,
     }
 }
 
