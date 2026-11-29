@@ -1,7 +1,8 @@
 //! The start page's texts and rows ([`workspace_rows`]): one row per
 //! Workspace, the open one saying "Back to it", one of a newer kind with no
 //! way to open it; each row's menu ([`row_menu`]); how a name is checked
-//! ([`validate_name`]) and shown ([`shown_name`]). Pure: no GPUI. Every list
+//! ([`validate_name`]) and shown ([`shown_name`]); the Workspace card
+//! ([`card_vm`]) and its menu ([`card_choices`]). Pure: no GPUI. Every list
 //! is read from a scratch app home.
 
 use std::fs;
@@ -9,16 +10,19 @@ use std::io;
 use std::path::Path;
 
 use serde_json::{json, Value};
+use smithagents_app::link::{LinkErrorKind, LinkFailure};
+use smithagents_app::model::Connection;
 use smithagents_app::workspace_vm::{
-    back_label, edit_title, folder_failed_text, remove_local_text, remove_title, row_menu,
-    runtime_line, save_failed_text, shown_name, shown_name_or_id, validate_name, workspace_rows,
-    RowMenuVm, WorkspaceRowVm, BACK_TO_IT_LABEL, CANCEL_LABEL, CREATE_LABEL, EDIT_LABEL,
-    NAME_LABEL, NAME_REQUIRED, NAME_TOO_LONG, NEWER_KIND_TEXT, NEWER_REMOVE_TEXT,
+    back_label, card_choices, card_dot, card_status, card_vm, edit_title, folder_failed_text,
+    remove_local_text, remove_title, row_menu, runtime_line, save_failed_text, shown_name,
+    shown_name_or_id, validate_name, workspace_rows, CardChoiceVm, CardStatus, RowMenuVm,
+    WorkspaceRowVm, BACK_TO_IT_LABEL, CANCEL_LABEL, CREATE_LABEL, EDIT_LABEL, NAME_LABEL,
+    NAME_REQUIRED, NAME_TOO_LONG, NEWER_KIND_TEXT, NEWER_REMOVE_TEXT, NEW_WORKSPACE_ITEM,
     NEW_WORKSPACE_LABEL, OPEN_ANOTHER_FIRST, OPEN_LABEL, PAGE_INTRO, PAGE_TITLE, REMOVE_BUTTON,
-    REMOVE_LABEL, SAVE_LABEL, THIS_COMPUTER, WHERE_LABEL,
+    REMOVE_LABEL, SAVE_LABEL, THIS_COMPUTER, WHERE_LABEL, WORKSPACES_ITEM,
 };
 use smithagents_app::workspaces::{
-    Runtime, WorkspaceId, WorkspaceList, WorkspacesStore, WORKSPACES_FILE,
+    Runtime, Workspace, WorkspaceId, WorkspaceList, WorkspacesStore, WORKSPACES_FILE,
 };
 
 const STUDIO: &str = "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11";
@@ -269,4 +273,142 @@ fn the_remove_question_names_what_stays() {
         ("Edit…", "Remove…", "Open another Workspace first.")
     );
     assert_eq!((SAVE_LABEL, REMOVE_BUTTON), ("Save", "Remove"));
+}
+
+// ---- The Workspace card ------------------------------------------------------
+
+/// A link failure other than a version mismatch.
+fn failed(message: &str) -> LinkFailure {
+    LinkFailure::Other {
+        message: message.into(),
+        kind: LinkErrorKind::Unreachable,
+    }
+}
+
+#[test]
+fn the_card_says_where_the_workspace_runs_and_how_it_is() {
+    let vm = card_vm(&Workspace::local(), &Connection::Connected, None);
+    assert_eq!(
+        (vm.name.as_str(), vm.line.as_str(), vm.initial.as_str()),
+        ("Local", "This computer", "L")
+    );
+    assert_eq!(vm.tooltip, "Local\nThis computer");
+    assert_eq!(vm.a11y_label, "Workspace Local, This computer, connected");
+    assert_eq!(vm.status, CardStatus::Connected);
+    assert_eq!(
+        card_status(&Connection::Reconnecting, Some(&failed("refused"))),
+        CardStatus::Connecting
+    );
+    assert_eq!(
+        card_status(
+            &Connection::Connecting,
+            Some(&LinkFailure::VersionMismatch {
+                running: "0.0.9".into(),
+                expected: "0.1.0".into()
+            })
+        ),
+        CardStatus::Failed
+    );
+    assert_eq!(
+        [
+            card_dot(CardStatus::Connected).token,
+            card_dot(CardStatus::Connecting).token,
+            card_dot(CardStatus::Failed).token
+        ],
+        ["status-ok", "status-warn", "status-error"]
+    );
+}
+
+#[test]
+fn the_card_says_each_state_of_the_connection() {
+    let mismatch = LinkFailure::VersionMismatch {
+        running: "0.0.9".into(),
+        expected: "0.1.0".into(),
+    };
+    let label = |connection: Connection, failure: Option<&LinkFailure>| {
+        card_vm(&Workspace::local(), &connection, failure).a11y_label
+    };
+    assert_eq!(
+        label(Connection::Connecting, None),
+        "Workspace Local, This computer, connecting"
+    );
+    assert_eq!(
+        label(Connection::Reconnecting, Some(&failed("refused"))),
+        "Workspace Local, This computer, connecting"
+    );
+    assert_eq!(
+        label(Connection::Reconnecting, Some(&mismatch)),
+        "Workspace Local, This computer, not connected"
+    );
+    // Connected, a failure left over from before says nothing.
+    assert_eq!(
+        card_status(&Connection::Connected, Some(&mismatch)),
+        CardStatus::Connected
+    );
+    for status in [
+        CardStatus::Connected,
+        CardStatus::Connecting,
+        CardStatus::Failed,
+    ] {
+        let dot = card_dot(status);
+        assert!(dot.filled && !dot.dimmed, "{status:?}: {dot:?}");
+    }
+}
+
+#[test]
+fn the_card_shows_a_hand_edited_name_on_one_line() {
+    let studio = Workspace {
+        id: id(STUDIO),
+        name: format!("  Studio\nnorth {}  ", "é".repeat(300)),
+        runtime: Runtime::Local,
+    };
+    let vm = card_vm(&studio, &Connection::Connected, None);
+    let shown = format!("Studio north {}", "é".repeat(47));
+    assert_eq!(vm.name, shown);
+    assert_eq!(vm.initial, "S");
+    assert_eq!(vm.tooltip, format!("{shown}\nThis computer"));
+    assert_eq!(
+        vm.a11y_label,
+        format!("Workspace {shown}, This computer, connected")
+    );
+    // Nothing of the name left: the id, as everywhere else.
+    let blank = Workspace {
+        name: "\u{7}".into(),
+        ..studio
+    };
+    let vm = card_vm(&blank, &Connection::Connected, None);
+    assert_eq!((vm.name.as_str(), vm.initial.as_str()), (STUDIO, "7"));
+}
+
+#[test]
+fn the_card_menu_lists_the_workspaces_this_version_opens() {
+    let list = list_of(json!([
+        {"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": " Studio\nnorth ", "runtime": {"kind": "local"}},
+        {"id": NEWER, "name": "build box", "runtime": {"kind": "orbital"}},
+    ]));
+    let choice = |id: &WorkspaceId, name: &str, checked: bool| CardChoiceVm {
+        id: id.clone(),
+        name: name.to_owned(),
+        checked,
+    };
+    let (local, studio) = (WorkspaceId::local(), id(STUDIO));
+    assert_eq!(
+        card_choices(&list, &local),
+        [
+            choice(&local, "Local", true),
+            choice(&studio, "Studio north", false)
+        ]
+    );
+    assert_eq!(
+        card_choices(&list, &studio),
+        [
+            choice(&local, "Local", false),
+            choice(&studio, "Studio north", true)
+        ]
+    );
+    assert_eq!(
+        (NEW_WORKSPACE_ITEM, WORKSPACES_ITEM),
+        ("New Workspace…", "Workspaces…")
+    );
 }

@@ -50,10 +50,10 @@ use gpui_kit::component::dock::{
 use gpui_kit::component::{h_flex, resize_handle, v_flex, ActiveTheme as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, App, AppContext as _, Axis, Context, DragMoveEvent, Empty, Entity, FocusHandle,
-    Focusable as _, InteractiveElement as _, IntoElement, KeyBinding, Menu, MenuItem, MouseButton,
-    ParentElement as _, Pixels, Render, Styled as _, Subscription, Task, TestSupportExt as _,
-    WeakFocusHandle, Window,
+    div, px, AnyView, App, AppContext as _, Axis, Context, DragMoveEvent, Empty, Entity,
+    FocusHandle, Focusable as _, InteractiveElement as _, IntoElement, KeyBinding, Menu, MenuItem,
+    MouseButton, ParentElement as _, Pixels, Render, Styled as _, Subscription, Task,
+    TestSupportExt as _, WeakFocusHandle, Window,
 };
 use smithagents_center_host::CenterTabHost;
 use smithagents_theme::tokens::ThemeSet;
@@ -315,6 +315,9 @@ pub struct Shell {
     right_panels: Vec<(RailEntry, PanelId)>,
     /// The left pane's content: the agents pane, in either mode.
     left_pane: Entity<AgentsPane>,
+    /// Drawn above the agents pane: the Workspace card the root gives the
+    /// shell ([`Shell::set_workspace_card`]).
+    workspace_card: Option<AnyView>,
     /// The Intents pane, which [`ShellEvent::OpenIntent`] opens on a detail.
     intents: Entity<IntentsPane>,
     feedback: Entity<Feedback>,
@@ -637,6 +640,7 @@ impl Shell {
             dock,
             right_panels,
             left_pane,
+            workspace_card: None,
             intents,
             feedback,
             hold_button,
@@ -656,6 +660,12 @@ impl Shell {
 
     pub fn state(&self) -> &Entity<ShellState> {
         &self.state
+    }
+
+    /// Draws `card` at the top of the left pane, above the agents, in both modes.
+    pub fn set_workspace_card(&mut self, card: AnyView, cx: &mut Context<Self>) {
+        self.workspace_card = Some(card);
+        cx.notify();
     }
 
     /// Gives the shell the focus, as it takes it when built: its keys act
@@ -1120,7 +1130,19 @@ impl Render for Shell {
             .bg(left_surface)
             .border_r_1()
             .border_color(theme.border)
-            .child(self.left_pane.clone())
+            // The card, when set, then the agents pane in the rest.
+            .child(
+                v_flex()
+                    .size_full()
+                    .children(self.workspace_card.clone())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(self.left_pane.clone()),
+                    ),
+            )
             // Only an expanded pane resizes; a compact one is a fixed strip.
             .when(expanded, |this| {
                 this.child(

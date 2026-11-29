@@ -3,6 +3,8 @@
 //! shell and then the engine down when the window closes or the app quits.
 //! It switches Workspaces, shows the start page (the list of Workspaces)
 //! over the open one, and creates, renames and removes Workspaces from it.
+//! Each shell has the Workspace card at the top of its left pane, whose
+//! menu opens a Workspace or the page.
 //! Headless (`#[gpui_kit::test]`): no real window, no
 //! daemon.
 //!
@@ -25,37 +27,45 @@ use common::feedback::{act, capture_now, FeedbackSetup};
 use common::feedback_submit::{outcome_with_issue, targets, FakeFeedback};
 use common::intents::{intent, model_with, FakeIntents};
 use common::root::{engine_on, offline_shells, open_root, recording_engine, NoWindowHost};
-use common::ui::{agent, allow_link_threads, open_shell_options, theme_state, FakeAppearance};
-use gpui_kit::base::Root;
+use common::ui::{
+    agent, allow_link_threads, dark_native, open_shell_options, painted_at, theme_state,
+    token_background, FakeAppearance,
+};
+use gpui_kit::base::{test_support, Root};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{
-    px, size, App, AppContext as _, ElementId, Entity, KeyDownEvent, KeyUpEvent, Keystroke,
-    MouseButton, PlatformInput, RenderImage, Role, TestAppContext, WindowHandle,
+    px, size, App, AppContext as _, Bounds, ElementId, Entity, KeyDownEvent, KeyUpEvent, Keystroke,
+    MouseButton, Pixels, PlatformInput, RenderImage, Role, TestAppContext, WindowHandle,
 };
 use serde_json::{json, Value};
 use smithagents_app::app_root::{AppRoot, AppRootOptions, ShellFactory, ShowWorkspaces};
 use smithagents_app::app_state::AppStateStore;
 use smithagents_app::feedback::draft::DraftStore;
 use smithagents_app::layout_store::{saved_left_pane, LayoutStore};
-use smithagents_app::link::LinkConfig;
+use smithagents_app::link::{LinkConfig, LinkFailure};
 use smithagents_app::model::{Action, Connection, ShellModel};
-use smithagents_app::shell::{Quit, Shell, ShellOptions, ToggleAgentsPane};
+use smithagents_app::shell::{Quit, Shell, ShellOptions, ToggleAgentsPane, LEFT_PANE_ID};
 use smithagents_app::shell_state::ShellState;
 use smithagents_app::tabs::SharedHost;
 use smithagents_app::view_models::LeftPaneMode;
+use smithagents_app::views::agents::{
+    EXPANDED_TITLE_ID, NEW_AGENT_ID, NOTICE_ID as AGENTS_NOTICE_ID,
+};
 use smithagents_app::views::banner::BANNER_ID;
+use smithagents_app::views::center::CHAT_NOTICE_ID;
 use smithagents_app::views::feedback::{FEEDBACK_SUBMIT_ID, SUBMIT_CONFIRM_ID, SUBMIT_IDEA_ID};
 use smithagents_app::views::intents::{CREATE_INPUT_ID, INTENTS_NEW_ID};
 use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::status_bar::{STATUS_BAR_ID, STATUS_MESSAGE_ID};
 use smithagents_app::views::title_bar::{TITLE_BAR_ID, TITLE_TEXT_ID};
 use smithagents_app::views::workspaces::{
-    workspace_menu_id, workspace_open_id, workspace_row_id, BACK_ID, CANCEL_FORM_ID, CREATE_ID,
-    FORM_ERROR_ID, FORM_ID, FORM_TITLE_ID, HEADING_ID, INTRO_ID, NAME_ERROR_ID, NAME_INPUT_ID,
-    NEW_WORKSPACE_ID, NOTICE_ID, PAGE_ID, REMOVE_CANCEL_ID, REMOVE_CONFIRM_ID,
-    REMOVE_DESCRIPTION_ID, REMOVE_ERROR_ID, REMOVE_TITLE_ID, ROW_LINE_ID, ROW_NAME_ID, SAVE_ID,
-    WHERE_ID,
+    workspace_choice_id, workspace_menu_id, workspace_open_id, workspace_row_id, BACK_ID,
+    CANCEL_FORM_ID, CARD_DOT_ID, CARD_ID, CREATE_ID, FORM_ERROR_ID, FORM_ID, FORM_TITLE_ID,
+    HEADING_ID, INTRO_ID, NAME_ERROR_ID, NAME_INPUT_ID, NEW_WORKSPACE_ID, NEW_WORKSPACE_ITEM_ID,
+    NOTICE_ID, PAGE_ID, REMOVE_CANCEL_ID, REMOVE_CONFIRM_ID, REMOVE_DESCRIPTION_ID,
+    REMOVE_ERROR_ID, REMOVE_TITLE_ID, ROW_LINE_ID, ROW_NAME_ID, SAVE_ID, WHERE_ID,
+    WORKSPACES_ITEM_ID,
 };
 use smithagents_app::workspace_vm::{EDIT_LABEL, OPEN_ANOTHER_FIRST, PAGE_INTRO, REMOVE_LABEL};
 use smithagents_app::workspaces::{
@@ -2936,4 +2946,647 @@ fn a_remove_in_a_second_app_process_is_refused_and_changes_nothing(cx: &mut Test
         .update(cx, |root, cx| root.remove_workspace(&studio(), cx))
         .is_err());
     assert_eq!(listed_names(cx, &root), ["Local", "Studio"]);
+}
+
+// ---- The Workspace card ---------------------------------------------------
+
+/// The element `id`'s bounds on a fresh frame.
+fn bounds(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: impl Into<ElementId>,
+) -> Bounds<Pixels> {
+    let id = id.into();
+    let mut found = Bounds::default();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        found = window.find(id).bounds();
+    })
+    .unwrap();
+    found
+}
+
+/// The texts painted inside the element `id`, in paint order, on a fresh
+/// frame.
+fn texts_in(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: impl Into<ElementId>,
+) -> Vec<String> {
+    let id = id.into();
+    let mut found = Vec::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let within = window.find(id).path().to_vec();
+        found = test_support::texts(window)
+            .iter()
+            .filter(|text| text.path().starts_with(&within))
+            .map(|text| text.text().to_owned())
+            .collect();
+    })
+    .unwrap();
+    found
+}
+
+/// What the open menu reads, top to bottom: each item's text, a checked one
+/// with "✓ " before it, and "---" for the separator, which has none.
+fn card_menu(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Vec<String> {
+    let mut lines = Vec::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let texts = test_support::texts(window);
+        lines = window
+            .within("popup-menu")
+            .find_all_by_role(Role::MenuItem)
+            .into_iter()
+            .map(|item| {
+                let text: Vec<&str> = texts
+                    .iter()
+                    .filter(|text| text.path().starts_with(item.path()))
+                    .map(|text| text.text())
+                    .collect();
+                match (text.join(" "), item.checked()) {
+                    (text, _) if text.is_empty() => "---".to_owned(),
+                    (text, Some(true)) => format!("✓ {text}"),
+                    (text, _) => text,
+                }
+            })
+            .collect();
+    })
+    .unwrap();
+    lines
+}
+
+/// Opens the card's menu by a click on the card.
+fn open_card_menu(cx: &mut TestAppContext, window: WindowHandle<Root>) {
+    click(cx, window, CARD_ID);
+    assert!(menu_open(cx, window), "the card's menu is open");
+}
+
+/// The card's label, which ends with the connection's state.
+fn card_label(cx: &mut TestAppContext, window: WindowHandle<Root>) -> String {
+    label(cx, window, CARD_ID)
+}
+
+#[gpui_kit::test]
+fn the_card_sits_above_the_agents(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let Opened { window, .. } = open(cx, home.path(), vec![agent("Mercury")]);
+
+    assert_eq!(
+        card_label(cx, window),
+        "Workspace Local, This computer, connected"
+    );
+    assert_eq!(texts_in(cx, window, CARD_ID), ["Local", "This computer"]);
+    let card = bounds(cx, window, CARD_ID);
+    let left = bounds(cx, window, LEFT_PANE_ID);
+    assert!(card.bottom() <= bounds(cx, window, EXPANDED_TITLE_ID).top());
+    assert!(
+        card.top() >= left.top() && card.left() >= left.left() && card.right() <= left.right(),
+        "in the left pane: {card:?} in {left:?}"
+    );
+    // The dot, inside the card.
+    let dot = bounds(cx, window, CARD_DOT_ID);
+    assert!(card.contains(&dot.center()), "{dot:?} in {card:?}");
+}
+
+#[gpui_kit::test]
+fn the_card_menu_lists_the_workspaces_and_opens_the_one_chosen(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list(&home, Value::Null);
+    let mut list = read_json(&home.join(WORKSPACES_FILE));
+    list["workspaces"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": NEWER, "name": "build box", "runtime": {"kind": "orbital"}}));
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+    let TwoOpened {
+        window,
+        root,
+        folders,
+        ..
+    } = open_listed(cx, &home);
+    activate(cx, window);
+    let first = shell_state(cx, &root).downgrade();
+
+    open_card_menu(cx, window);
+    assert_eq!(
+        card_menu(cx, window),
+        ["✓ Local", "Studio", "---", "New Workspace…", "Workspaces…"],
+        "no build box"
+    );
+    assert_eq!(label(cx, window, workspace_choice_id(&studio())), "Studio");
+    assert_eq!(label(cx, window, NEW_WORKSPACE_ITEM_ID), "New Workspace…");
+    assert_eq!(label(cx, window, WORKSPACES_ITEM_ID), "Workspaces…");
+
+    click(cx, window, workspace_choice_id(&studio()));
+
+    assert_eq!(open_id(cx, &root), studio());
+    assert_eq!(
+        card_label(cx, window),
+        "Workspace Studio, This computer, connected"
+    );
+    assert!(!menu_open(cx, window));
+    assert!(!page_shown(cx, &root));
+    assert!(shell_has_focus(cx, window), "the new Workspace's shell");
+    assert!(
+        first.upgrade().is_none(),
+        "the old shell's state is gone: its card does not keep it"
+    );
+    assert_eq!(
+        *folders.borrow(),
+        vec![home.clone(), workspace_folder(&home, &studio())]
+    );
+    assert_eq!(
+        read_json(&home.join(WORKSPACES_FILE))["last_opened"],
+        STUDIO
+    );
+    // The new card's menu checks the new one.
+    open_card_menu(cx, window);
+    assert_eq!(
+        card_menu(cx, window),
+        ["Local", "✓ Studio", "---", "New Workspace…", "Workspaces…"]
+    );
+}
+
+#[gpui_kit::test]
+fn choosing_the_open_workspace_in_the_card_menu_does_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let TwoOpened {
+        window,
+        root,
+        folders,
+        ..
+    } = open_two(cx, &home);
+    activate(cx, window);
+    let written = fs::read(home.join(WORKSPACES_FILE)).unwrap();
+    let shell = current_shell(cx, &root);
+
+    open_card_menu(cx, window);
+    click(cx, window, workspace_choice_id(&WorkspaceId::local()));
+
+    assert_eq!(current_shell(cx, &root), shell, "nothing was torn down");
+    assert_eq!(folders.borrow().len(), 1, "no shell was built");
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+    assert!(!menu_open(cx, window));
+    assert!(!page_shown(cx, &root));
+}
+
+#[gpui_kit::test]
+fn new_workspace_and_workspaces_open_the_page(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened { window, root, .. } = open_two(cx, dir.path());
+    activate(cx, window);
+
+    open_card_menu(cx, window);
+    click(cx, window, NEW_WORKSPACE_ITEM_ID);
+    assert!(page_shown(cx, &root));
+    assert!(drawn(cx, window, FORM_ID));
+    assert_eq!(name_field(cx, window), (String::new(), true));
+    assert!(!menu_open(cx, window));
+
+    press(cx, window, "escape");
+    assert!(page_shown(cx, &root), "the first Escape closes the form");
+    press(cx, window, "escape");
+    assert!(!page_shown(cx, &root));
+    assert!(shell_has_focus(cx, window));
+
+    open_card_menu(cx, window);
+    click(cx, window, WORKSPACES_ITEM_ID);
+    assert!(page_shown(cx, &root));
+    assert!(!drawn(cx, window, FORM_ID));
+    assert!(!shell_has_focus(cx, window), "the page has the keys");
+    press(cx, window, "escape");
+    assert!(!page_shown(cx, &root));
+    assert!(shell_has_focus(cx, window));
+}
+
+#[gpui_kit::test]
+fn a_compact_card_is_the_initial_with_its_dot(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let Opened { window, root, .. } = open(cx, home.path(), vec![agent("Mercury")]);
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.set_left_pane_mode(LeftPaneMode::Compact, cx)
+    });
+    frame(cx, window);
+
+    assert_eq!(texts_in(cx, window, CARD_ID), ["L"]);
+    assert_eq!(
+        card_label(cx, window),
+        "Workspace Local, This computer, connected"
+    );
+    let card = bounds(cx, window, CARD_ID);
+    assert!(card.contains(&bounds(cx, window, CARD_DOT_ID).center()));
+    let left = bounds(cx, window, LEFT_PANE_ID);
+    assert!(card.left() >= left.left() && card.right() <= left.right());
+
+    let tooltip = "Local\nThis computer";
+    let shown = |cx: &mut TestAppContext| {
+        let mut shown = false;
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            shown = test_support::texts(window)
+                .iter()
+                .any(|text| text.text() == tooltip);
+        })
+        .unwrap();
+        shown
+    };
+    assert!(!shown(cx), "no tooltip before hovering");
+    cx.update_window(window.into(), |_, window, cx| window.hover(CARD_ID, cx))
+        .unwrap();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(shown(cx), "the tooltip says {tooltip:?}");
+
+    // Its menu is the same.
+    open_card_menu(cx, window);
+    assert_eq!(
+        card_menu(cx, window),
+        ["✓ Local", "---", "New Workspace…", "Workspaces…"]
+    );
+}
+
+/// The color the card's dot is painted with, on a fresh frame.
+fn dot_paint(cx: &mut TestAppContext, window: WindowHandle<Root>) -> gpui_kit::Background {
+    let at = bounds(cx, window, CARD_DOT_ID).center();
+    let mut paint = None;
+    cx.update_window(window.into(), |_, window, _| {
+        paint = Some(painted_at(window, at));
+    })
+    .unwrap();
+    paint.unwrap()
+}
+
+#[gpui_kit::test]
+fn the_dot_follows_the_connection(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // The link's last failure, as the shell reads it.
+    let mismatch = Rc::new(Cell::new(false));
+    let (mut offline, _) = offline_shells(&home, |_| vec![]);
+    let failing = mismatch.clone();
+    let shells: ShellFactory = Box::new(move |folder: &Path| {
+        let failing = failing.clone();
+        ShellOptions {
+            link_failure: Some(Rc::new(move || {
+                failing.get().then(|| LinkFailure::VersionMismatch {
+                    running: "0.0.9".into(),
+                    expected: "0.1.0".into(),
+                })
+            })),
+            ..offline(folder)
+        }
+    });
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+    );
+    let native = dark_native();
+    let connection = |cx: &mut TestAppContext, connection: Connection| {
+        shell_state(cx, &root).update(cx, |state, cx| {
+            state.dispatch(Action::ConnectionChanged(connection), cx)
+        });
+        frame(cx, window);
+    };
+    assert!(card_label(cx, window).ends_with(", connected"));
+    assert_eq!(
+        dot_paint(cx, window),
+        token_background(&native, "status-ok")
+    );
+
+    connection(cx, Connection::Reconnecting);
+    assert!(card_label(cx, window).ends_with(", connecting"));
+    assert_eq!(
+        dot_paint(cx, window),
+        token_background(&native, "status-warn")
+    );
+
+    // Another daemon version runs: the one failure a local link does not
+    // get over by itself.
+    mismatch.set(true);
+    connection(cx, Connection::Reconnecting);
+    assert!(card_label(cx, window).ends_with(", not connected"));
+    assert_eq!(
+        dot_paint(cx, window),
+        token_background(&native, "status-error")
+    );
+
+    mismatch.set(false);
+    connection(cx, Connection::Connected);
+    assert!(card_label(cx, window).ends_with(", connected"));
+    assert_eq!(
+        dot_paint(cx, window),
+        token_background(&native, "status-ok")
+    );
+}
+
+/// Whether either kind of notification the shell pushes is on screen: a
+/// chat that did not open, or one of the agents pane's.
+fn notices_drawn(cx: &mut TestAppContext, window: WindowHandle<Root>) -> [bool; 2] {
+    [
+        drawn(cx, window, CHAT_NOTICE_ID),
+        drawn(cx, window, AGENTS_NOTICE_ID),
+    ]
+}
+
+/// The open shell pushes both notifications: `agent`'s chat does not open
+/// (the shell has no daemon to open it on), and New agent, with no
+/// repository, says to add one.
+fn push_both_notices(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    root: &Entity<AppRoot>,
+    agent: &Agent,
+) {
+    shell_state(cx, root).update(cx, |state, cx| {
+        state.dispatch(Action::OpenTab(agent.id), cx)
+    });
+    cx.run_until_parked();
+    click(cx, window, NEW_AGENT_ID);
+    assert_eq!(notices_drawn(cx, window), [true, true]);
+}
+
+#[gpui_kit::test]
+fn a_switch_takes_the_old_shells_notifications_away(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list(&home, Value::Null);
+    let (mercury, venus) = (agent("Mercury"), agent("Venus"));
+    let (in_local, in_studio, local) = (mercury.clone(), venus.clone(), home.clone());
+    let (mut offline, _) = offline_shells(&home, move |folder| {
+        if folder == local {
+            vec![in_local.clone()]
+        } else {
+            vec![in_studio.clone()]
+        }
+    });
+    // No daemon to open a chat on.
+    let shells: ShellFactory = Box::new(move |folder: &Path| ShellOptions {
+        connection_info: Some(Rc::new(|| None)),
+        ..offline(folder)
+    });
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+    );
+    activate(cx, window);
+    // Past the exit of a notification taken away, well short of the five
+    // seconds after which one goes by itself.
+    let settle = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+        frame(cx, window);
+    };
+
+    // From the card's menu.
+    push_both_notices(cx, window, &root, &mercury);
+    open_card_menu(cx, window);
+    click(cx, window, workspace_choice_id(&studio()));
+    settle(cx);
+    assert_eq!(open_id(cx, &root), studio());
+    assert_eq!(notices_drawn(cx, window), [false, false], "from the card");
+
+    // From the page's Open.
+    push_both_notices(cx, window, &root, &venus);
+    press(cx, window, "cmd-shift-o");
+    click(cx, window, workspace_open_id(&WorkspaceId::local()));
+    settle(cx);
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    assert_eq!(notices_drawn(cx, window), [false, false], "from the page");
+}
+
+#[gpui_kit::test]
+fn the_card_menu_cannot_be_opened_under_the_page(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened { window, root, .. } = open_two(cx, dir.path());
+    activate(cx, window);
+    let shell = current_shell(cx, &root);
+    press(cx, window, "cmd-shift-o");
+
+    // Where the card is drawn, the page takes the click (what the page has
+    // there, its way back, may act on it).
+    click(cx, window, CARD_ID);
+
+    assert!(!menu_open(cx, window));
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    assert_eq!(current_shell(cx, &root), shell);
+}
+
+#[gpui_kit::test]
+fn the_card_menu_reads_the_list_when_it_opens(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened { window, root, .. } = open_two(cx, dir.path());
+    activate(cx, window);
+    open_card_menu(cx, window);
+    assert_eq!(
+        card_menu(cx, window),
+        ["✓ Local", "Studio", "---", "New Workspace…", "Workspaces…"]
+    );
+    press(cx, window, "escape");
+    assert!(!menu_open(cx, window));
+
+    // Renamed on the page.
+    press(cx, window, "cmd-shift-o");
+    edit(cx, window, &studio());
+    press(cx, window, "cmd-a");
+    type_text(cx, window, "Lab");
+    click(cx, window, SAVE_ID);
+    press(cx, window, "escape");
+    assert!(!page_shown(cx, &root));
+    open_card_menu(cx, window);
+    assert_eq!(
+        card_menu(cx, window),
+        ["✓ Local", "Lab", "---", "New Workspace…", "Workspaces…"]
+    );
+    press(cx, window, "escape");
+
+    // Removed on the page.
+    press(cx, window, "cmd-shift-o");
+    ask_to_remove(cx, window, &studio());
+    click(cx, window, REMOVE_CONFIRM_ID);
+    press(cx, window, "escape");
+    assert!(!page_shown(cx, &root));
+    open_card_menu(cx, window);
+    assert_eq!(
+        card_menu(cx, window),
+        ["✓ Local", "---", "New Workspace…", "Workspaces…"]
+    );
+}
+
+#[gpui_kit::test]
+fn new_workspace_keeps_a_new_form_already_open(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened { window, root, .. } = open_two(cx, dir.path());
+    activate(cx, window);
+    // The card's menu stays drawn when ⇧⌘O shows the page from it.
+    open_card_menu(cx, window);
+    press(cx, window, "cmd-shift-o");
+    assert!(page_shown(cx, &root));
+    assert!(menu_open(cx, window));
+    cx.update_window(window.into(), |_, window, cx| {
+        root.update(cx, |root, cx| root.show_page_with_form(window, cx))
+    })
+    .unwrap();
+    type_text(cx, window, "Stu");
+    assert!(menu_open(cx, window));
+
+    click(cx, window, NEW_WORKSPACE_ITEM_ID);
+
+    assert!(page_shown(cx, &root));
+    assert_eq!(name_field(cx, window), ("Stu".to_owned(), true));
+    type_text(cx, window, "dio");
+    assert_eq!(name_field(cx, window), ("Studio".to_owned(), true));
+}
+
+#[gpui_kit::test]
+fn a_workspace_chosen_in_a_menu_left_over_the_page_opens_and_closes_the_page(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened { window, root, .. } = open_two(cx, dir.path());
+    activate(cx, window);
+    open_card_menu(cx, window);
+    press(cx, window, "cmd-shift-o");
+    assert!(page_shown(cx, &root));
+
+    click(cx, window, workspace_choice_id(&studio()));
+
+    assert_eq!(open_id(cx, &root), studio());
+    assert!(!page_shown(cx, &root), "as the page's own Open does");
+    assert!(!root.read_with(cx, |root, _| root.engine().is_hidden()));
+    assert!(shell_has_focus(cx, window));
+    press(cx, window, "cmd-shift-o");
+    assert_eq!(label(cx, window, BACK_ID), "Back to Studio");
+}
+
+#[gpui_kit::test]
+fn new_workspace_in_a_second_app_process_opens_the_form_and_the_create_is_refused(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let written = write_studio_last(&home);
+    let TwoOpened { window, root, .. } = open_listed_with(cx, &home, true);
+    activate(cx, window);
+    open_card_menu(cx, window);
+    assert_eq!(
+        card_menu(cx, window),
+        ["Local", "✓ Studio", "---", "New Workspace…", "Workspaces…"]
+    );
+
+    // As the page's own New Workspace does there.
+    click(cx, window, NEW_WORKSPACE_ITEM_ID);
+    assert!(page_shown(cx, &root));
+    assert_eq!(name_field(cx, window), (String::new(), true));
+    type_text(cx, window, "Annex");
+    click(cx, window, CREATE_ID);
+
+    assert_eq!(label(cx, window, FORM_ERROR_ID), LIST_READ_ONLY_TEXT);
+    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 2);
+    assert!(!home.join("workspaces").exists(), "no folder was made");
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+    assert_eq!(open_id(cx, &root), studio());
+}
+
+#[gpui_kit::test]
+fn a_held_list_lists_local_in_the_card_menu_and_new_workspace_creates_nothing(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    fs::write(home.join(WORKSPACES_FILE), "{not json").unwrap();
+    // Something at the set-aside name: the file cannot be set aside.
+    fs::create_dir(home.join(SET_ASIDE_FILE)).unwrap();
+    let TwoOpened {
+        window,
+        root,
+        folders,
+        ..
+    } = open_listed(cx, &home);
+    activate(cx, window);
+    open_card_menu(cx, window);
+    assert_eq!(
+        card_menu(cx, window),
+        ["✓ Local", "---", "New Workspace…", "Workspaces…"]
+    );
+
+    // As the page's own New Workspace does there.
+    click(cx, window, NEW_WORKSPACE_ITEM_ID);
+    assert!(page_shown(cx, &root));
+    assert_eq!(name_field(cx, window), (String::new(), true));
+    type_text(cx, window, "Studio");
+    click(cx, window, CREATE_ID);
+
+    let said = label(cx, window, FORM_ERROR_ID);
+    assert!(
+        said.starts_with("Could not save the list of Workspaces: "),
+        "{said}"
+    );
+    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 1);
+    assert_eq!(folders.borrow().len(), 1, "nothing opened");
+    assert_eq!(
+        fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap(),
+        "{not json",
+        "the owner's file is never written over"
+    );
+}
+
+#[gpui_kit::test]
+fn a_hand_edited_name_keeps_the_card_on_two_lines(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let edited = format!("  Studio\nnorth {}  ", "é".repeat(300));
+    let list = json!({"version": 1, "last_opened": STUDIO,
+        "workspaces": [{"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+                       {"id": STUDIO, "name": edited, "runtime": {"kind": "local"}}]});
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+    let TwoOpened { window, root, .. } = open_listed(cx, &home);
+    activate(cx, window);
+    let shown = format!("Studio north {}", "é".repeat(47));
+
+    assert_eq!(
+        card_label(cx, window),
+        format!("Workspace {shown}, This computer, connected")
+    );
+    assert_eq!(
+        texts_in(cx, window, CARD_ID),
+        [shown.as_str(), "This computer"]
+    );
+    let long = bounds(cx, window, CARD_ID);
+    let left = bounds(cx, window, LEFT_PANE_ID);
+    assert!(long.right() <= left.right(), "{long:?} in {left:?}");
+    // The name is cut to the card's width, not drawn past it.
+    let mut name = Bounds::default();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        name = test_support::texts(window)
+            .iter()
+            .find(|text| text.text() == shown)
+            .expect("the name is drawn")
+            .bounds();
+    })
+    .unwrap();
+    assert!(name.right() <= long.right(), "{name:?} in {long:?}");
+    open_card_menu(cx, window);
+    assert_eq!(label(cx, window, workspace_choice_id(&studio())), shown);
+    click(cx, window, workspace_choice_id(&WorkspaceId::local()));
+
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    let short = bounds(cx, window, CARD_ID);
+    assert_eq!(long.size.height, short.size.height, "two lines either way");
 }

@@ -2,12 +2,16 @@
 //! ([`crate::views::workspaces`]): its rows and each row's menu
 //! ([`row_menu`]), the texts of its New and Edit forms and of the question
 //! before a remove, and how a name is checked ([`validate_name`]) and shown
-//! ([`shown_name`]). Pure: no GPUI.
+//! ([`shown_name`]). Also the Workspace card at the top of the left pane
+//! ([`card_vm`]) and its menu ([`card_choices`]). Pure: no GPUI.
 
 use std::io;
 use std::path::Path;
 
-use crate::workspaces::{Entry, Runtime, WorkspaceId, WorkspaceList, MAX_NAME_CHARS};
+use crate::link::LinkFailure;
+use crate::model::Connection;
+use crate::view_models::{agent_initial, connection_banner, BannerSeverity, BannerVm, DotStyle};
+use crate::workspaces::{Entry, Runtime, Workspace, WorkspaceId, WorkspaceList, MAX_NAME_CHARS};
 
 /// The page's heading.
 pub const PAGE_TITLE: &str = "Workspaces";
@@ -223,6 +227,125 @@ pub fn workspace_rows(list: &WorkspaceList, open: &WorkspaceId) -> Vec<Workspace
                     menu,
                 },
             }
+        })
+        .collect()
+}
+
+// ---- The Workspace card ------------------------------------------------------
+
+/// The card menu's item that shows the page with its New form.
+pub const NEW_WORKSPACE_ITEM: &str = "New Workspace…";
+/// The card menu's item that shows the page.
+pub const WORKSPACES_ITEM: &str = "Workspaces…";
+
+/// How the open Workspace's connection is, as the card's dot shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardStatus {
+    Connected,
+    Connecting,
+    Failed,
+}
+
+/// Failed when the banner is an error (another daemon version runs); Connecting while
+/// connecting or reconnecting otherwise.
+pub fn card_status(connection: &Connection, failure: Option<&LinkFailure>) -> CardStatus {
+    // Only the banner's severity is read: the name in its text does not matter.
+    card_status_of(connection_banner("", connection, failure).as_ref())
+}
+
+/// [`card_status`] from the banner the shell shows (`None` while connected),
+/// which is where the card reads it.
+pub fn card_status_of(banner: Option<&BannerVm>) -> CardStatus {
+    match banner.map(|banner| banner.severity) {
+        None => CardStatus::Connected,
+        Some(BannerSeverity::Warning) => CardStatus::Connecting,
+        Some(BannerSeverity::Error) => CardStatus::Failed,
+    }
+}
+
+/// Filled, not dimmed: "status-ok", "status-warn", "status-error".
+pub fn card_dot(status: CardStatus) -> DotStyle {
+    let token = match status {
+        CardStatus::Connected => "status-ok",
+        CardStatus::Connecting => "status-warn",
+        CardStatus::Failed => "status-error",
+    };
+    DotStyle {
+        token,
+        filled: true,
+        dimmed: false,
+    }
+}
+
+/// What the card shows for the open Workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardVm {
+    /// Its name as shown ([`shown_name_or_id`]): one line, at most
+    /// [`MAX_NAME_CHARS`] characters.
+    pub name: String,
+    /// Where it runs ([`runtime_line`]).
+    pub line: String,
+    /// What the compact card shows: [`agent_initial`] of the name.
+    pub initial: String,
+    pub status: CardStatus,
+    /// "{name}\n{line}"
+    pub tooltip: String,
+    /// "Workspace {name}, {line}, {connected | connecting | not connected}"
+    pub a11y_label: String,
+}
+
+/// The card of `workspace`, its connection being `connection` and the link's
+/// last failure `failure`.
+pub fn card_vm(
+    workspace: &Workspace,
+    connection: &Connection,
+    failure: Option<&LinkFailure>,
+) -> CardVm {
+    card_vm_with(workspace, card_status(connection, failure))
+}
+
+/// [`card_vm`] for a status already known ([`card_status_of`]).
+pub fn card_vm_with(workspace: &Workspace, status: CardStatus) -> CardVm {
+    let name = shown_name_or_id(&workspace.name, &workspace.id);
+    let line = runtime_line(&workspace.runtime).to_owned();
+    let state = match status {
+        CardStatus::Connected => "connected",
+        CardStatus::Connecting => "connecting",
+        CardStatus::Failed => "not connected",
+    };
+    CardVm {
+        initial: agent_initial(&name),
+        tooltip: format!("{name}\n{line}"),
+        a11y_label: format!("Workspace {name}, {line}, {state}"),
+        name,
+        line,
+        status,
+    }
+}
+
+/// One Workspace in the card's menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CardChoiceVm {
+    pub id: WorkspaceId,
+    /// Its name as shown ([`shown_name_or_id`]).
+    pub name: String,
+    /// The open one.
+    pub checked: bool,
+}
+
+/// The Workspaces the card's menu lists, before [`NEW_WORKSPACE_ITEM`] and
+/// [`WORKSPACES_ITEM`]: every one this version opens, in the list's order,
+/// `open` checked. An entry of a newer kind is not listed.
+pub fn card_choices(list: &WorkspaceList, open: &WorkspaceId) -> Vec<CardChoiceVm> {
+    list.entries()
+        .iter()
+        .filter_map(|entry| match entry {
+            Entry::Known(workspace) => Some(CardChoiceVm {
+                id: workspace.id.clone(),
+                name: shown_name_or_id(&workspace.name, &workspace.id),
+                checked: &workspace.id == open,
+            }),
+            Entry::Newer { .. } => None,
         })
         .collect()
 }

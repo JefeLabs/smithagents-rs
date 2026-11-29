@@ -16,10 +16,19 @@
 //! newer kind), and its menu ([`row_menu`](crate::workspace_vm::row_menu)):
 //! `Edit…`, which opens the Edit form, and `Remove…`, which asks first
 //! ([`remove`]).
+//!
+//! Every shell has a Workspace card at the top of its left pane
+//! ([`WorkspaceCard`]), under the page while it shows; its menu opens a
+//! Workspace, the page with its New form, or the page.
 
+mod card;
 mod form;
 mod remove;
 
+pub use card::{
+    workspace_choice_id, WorkspaceCard, CARD_DOT_ID, CARD_ID, NEW_WORKSPACE_ITEM_ID,
+    WORKSPACES_ITEM_ID,
+};
 pub use form::{
     CloseForm, CANCEL_FORM_ID, CREATE_ID, FORM_ERROR_ID, FORM_ID, FORM_KEY_CONTEXT, FORM_TITLE_ID,
     NAME_ERROR_ID, NAME_INPUT_ID, SAVE_ID, WHERE_ID,
@@ -136,9 +145,15 @@ impl WorkspacesPage {
         }
     }
 
-    /// The New form: an empty name, focused. It takes the place of a form
-    /// already open.
+    /// The New form: an empty name, focused. It takes the place of an Edit
+    /// form; a New form already open stays, with what was typed in it, and
+    /// takes the focus (the card's "New Workspace…" while it is open).
     pub fn open_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(form) = self.form.as_ref().filter(|form| form.edits().is_none()) {
+            tracing::debug!("the New Workspace form is already open");
+            form.focus(window, cx);
+            return;
+        }
         tracing::debug!("opening the New Workspace form");
         let form = WorkspaceForm::new(window, cx);
         self.show_form(form, window, cx);

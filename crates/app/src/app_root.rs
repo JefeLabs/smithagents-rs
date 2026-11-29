@@ -45,10 +45,20 @@
 //! ([`AppRootOptions::list_read_only`]) the list is read and shown as
 //! always and Workspaces open, but nothing is saved to the list, a create,
 //! a rename and a remove are refused, and the shells and the page say so.
+//!
+//! Every shell the root builds gets a Workspace card ([`WorkspaceCard`]) at
+//! the top of its left pane. Its menu's choices reach the root after the
+//! menu's click, outside any update of the shell: a Workspace
+//! ([`AppRoot::open_from_card`], the same switch as the page's), the page
+//! with its New form ([`AppRoot::show_page_with_form`]), or the page
+//! ([`AppRoot::show_page`]). The menu lists what the root's list holds as
+//! it opens. A switch takes the notifications of the shell it drops off
+//! the window.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, rems, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _,
@@ -62,7 +72,7 @@ use crate::layout_store::TITLE_BAR_HEIGHT_REMS;
 use crate::shell::{Shell, ShellOptions, TabHostFactory};
 use crate::tabs::PlaceholderHost;
 use crate::view_models::StatusMessage;
-use crate::views::workspaces::{CloseForm, PageEvent, WorkspacesPage};
+use crate::views::workspaces::{CloseForm, PageEvent, WorkspaceCard, WorkspacesPage};
 use crate::workspace_vm::{
     folder_failed_text, save_failed_text, shown_name_or_id, validate_name, workspace_rows,
     NEWER_KIND_TEXT, OPEN_ANOTHER_FIRST,
@@ -327,10 +337,32 @@ impl AppRoot {
         cx.notify();
     }
 
-    /// The page, with the New form open (the card's "New Workspace…").
+    /// The page, with the New form open (the card's "New Workspace…"). A New
+    /// form already open stays, with what was typed in it, as ⇧⌘O keeps it;
+    /// an Edit form gives way to it. It is the page's own New Workspace:
+    /// what a create then does where the list is held or read-only is the
+    /// root's, as for the page's button.
     pub fn show_page_with_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_page(window, cx);
         self.page.update(cx, |page, cx| page.open_form(window, cx));
+    }
+
+    /// A Workspace chosen in the card's menu: [`AppRoot::open_workspace`],
+    /// which does nothing for the open one. The card is under the start
+    /// page, but its menu, opened before ⇧⌘O showed the page, stays drawn
+    /// over it: a choice made there is the page's own `Open`, which closes
+    /// the page as well.
+    pub(crate) fn open_from_card(
+        &mut self,
+        id: &WorkspaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.page_shown {
+            self.on_page_event(&PageEvent::Open(id.clone()), window, cx);
+        } else {
+            self.open_workspace(id, window, cx);
+        }
     }
 
     /// Gives the page the rows of the list as it is now: they are a
@@ -601,7 +633,10 @@ impl AppRoot {
     /// engine and stops its daemon link, waiting for the link's thread,
     /// which ends at its next await: what the switch waits on is local
     /// files and, at most, a daemon being spawned, never the network.
-    /// Nothing keeps the old shell alive once it is replaced.
+    /// Then the notifications it pushed (a chat that did not open, the
+    /// agents pane's) are taken off the window: they are about a Workspace
+    /// no longer shown. Nothing keeps the old shell alive once it is
+    /// replaced, nor its card, which goes with it.
     pub fn open_workspace(
         &mut self,
         id: &WorkspaceId,
@@ -622,6 +657,8 @@ impl AppRoot {
 
         self.shell
             .update(cx, |shell, cx| shell.shut_down(Some(window), cx));
+        // Only the shells push notifications.
+        window.clear_notifications(cx);
         // Replacing the shell drops the root's handle, the only one: the old
         // shell is released when this update ends.
         self.shell = build_shell(
@@ -648,7 +685,8 @@ impl AppRoot {
 }
 
 /// The shell of `workspace`: its options from `shells` for its folder, on
-/// its own host on `engine`, with its name as shown. It takes the focus.
+/// its own host on `engine`, with its name as shown, and its Workspace card,
+/// which only the shell holds. It takes the focus.
 fn build_shell(
     shells: &mut ShellFactory,
     engine: &Engine,
@@ -663,7 +701,12 @@ fn build_shell(
     options.tab_host = Some(Box::new(move |_: &mut App| {
         Box::new(shell_host) as Box<dyn CenterTabHost>
     }));
-    cx.new(|cx| Shell::new(options, window, cx))
+    let shell = cx.new(|cx| Shell::new(options, window, cx));
+    let state = shell.read(cx).state().clone();
+    let root = cx.weak_entity();
+    let card = cx.new(|cx| WorkspaceCard::new(root, state, workspace.clone(), cx));
+    shell.update(cx, |shell, cx| shell.set_workspace_card(card.into(), cx));
+    shell
 }
 
 /// Says `text` in `shell`'s status bar as an error the connection coming up
