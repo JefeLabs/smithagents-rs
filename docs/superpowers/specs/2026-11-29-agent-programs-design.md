@@ -17,6 +17,10 @@ glossary's Workspace, the logical grouping of runtimes and their agents,
 whose definition lives in the client while a daemon lives on each runtime
 and knows nothing of the grouping ("Words"). So an agent program's sign-in,
 install and state are a daemon's, so one runtime's, never a Workspace's.
+Then, the same day, the coordinator's rulings on the ten questions that
+amendment raised, marked [decided] where they apply (the lookup and its
+condition, the states, Node.js, agy, `[sign_in]`, the default program, root,
+a program turned off, the runtime's check, mise's constants).
 
 Legend: **[owner]** = the owner's words. **[decided]** = already in the
 architecture design or a recorded decision. **[my call]** = the designer's;
@@ -197,8 +201,9 @@ runtime where its agents run, and mise first when it is not there [owner:
 - A plugin that starts an agent's process, sees its environment, or puts
   code into the runner.
 - A script from the network piped into a shell; a mise that did not match
-  its published SHA-256 made executable; anything installed as root, or
-  installed on one runtime by another runtime's daemon.
+  its published SHA-256 made executable; an install that asks for more rights
+  than the daemon's user has (`sudo`, a system folder), or one made on one
+  runtime by another runtime's daemon.
 
 ## Constraints (from what is built)
 
@@ -240,8 +245,8 @@ runtime where its agents run, and mise first when it is not there [owner:
   keeps only a regular executable owned by root or the user and written by
   no one else, reads the first version of the first line `--version`
   prints (with a `min_version`, a version it cannot read is
-  `Missing { UnreadableVersion }`), and is built from folders a test gives
-  it; `POST /v1/plugins/{id}/commands/{name}/install` runs `mise use
+  `Missing { UnreadableVersion }`, which makes the plugin `needs_setup`),
+  and is built from folders a test gives it; `POST /v1/plugins/{id}/commands/{name}/install` runs `mise use
   --global <spec>`, one install at a time, at most 10 minutes, and answers
   `mise_missing` with `https://mise.jdx.dev` when no mise is found: "mise is
   never installed by the daemon". The feedback plugin is the model of a
@@ -456,7 +461,7 @@ permitted for commercial or hosted services". Not this part.
 | Agent provider | A plugin of that category: it declares `[provides.agent]`. Each agent program is one, built in. |
 | Adapter | The daemon's own code that runs one agent program (its command lines, its parser, its stand-in), named by the agent provider's binding: `claude_code`, `agy` or `codex`. In the code it is the program's harness. |
 | Harness | The code seam of that name, `crate::harness`. |
-| The default program | The program New agent and Send use unless another is chosen: one per runtime, kept by its daemon in its agent defaults, as its limits are [my call]. |
+| The default program | The program New agent and Send use unless another is chosen: one per runtime, kept by its daemon in its agent defaults, as its limits are [decided]. |
 | Program status | What the daemon found of a program on its runtime: its state (derived from its plugin's, "Where a program must be"), its version, its hold. |
 
 ### Agent providers: a category of plugin
@@ -708,9 +713,14 @@ pub struct Agent {
   `claude_code` when absent, so an existing runtime changes nothing until
   its owner chooses.
 - **Per agent, with a default** — the architecture's sketch said "a default
-  per Workspace"; it is a default per runtime [my call], since each daemon
-  keeps its agent defaults (as it keeps its limits) and knows nothing of its
-  Workspace; until B3 a Workspace has one runtime, so the two are the same.
+  per Workspace"; it is a default per runtime [decided: the coordinator, on
+  this design's question 6], since each daemon keeps its agent defaults (as
+  it keeps its limits) and knows nothing of its Workspace; until B3 a
+  Workspace has one runtime, so the two are the same. The program's model
+  and effort are the runtime's too. A Workspace-wide default, if there is
+  ever one, is the client's, kept with the Workspace's definition, and is
+  applied to each of its runtimes (for the design of several runtimes in
+  one Workspace).
   It is confirmed with one addition [my call]: an intent may name a program
   (`Intent.program`, `null` for the default program of the daemon that
   starts it, read when its agent is made). Without it, sending one intent to
@@ -930,7 +940,20 @@ file's path (notes on the table).
   start script; a program mise installed is found through mise's shims
   where `PATH` lacks them. The harness runs the file the check found. No
   setting in the app [my call]. (Today `claude` is found on `PATH` alone;
-  "Compatibility" says what this changes.)
+  "Compatibility" says exactly what this changes.)
+- **The one lookup is kept, on one condition: nothing that runs today may
+  stop running** [decided: the coordinator, on this design's question 1].
+  So plan 3, which moves Claude Code behind the seam, has as a requirement
+  a test, with fakes, for each place Claude Code's own installers put
+  `claude`: its native installer's `~/.local/bin/claude` (a link into its
+  versions folder), an npm global bin folder on `PATH` (a link to the
+  package's script, as npm makes it), and Homebrew's (`/opt/homebrew/bin` and
+  `/usr/local/bin`, a link into the Caskroom), each with the modes those
+  installers give their files and folders. Each must be found and run. If
+  the trust rule would refuse one of them (a folder or file its group can
+  write, as an npm under a `umask` of 002 can leave), the rule gains that
+  case in that task, so that no place Claude Code installs itself to is
+  refused.
 - **The flags stay, as the override of a command's path** [decided: ruling
   5]: `--claude-bin <path>` (on `main`), `--agy-bin <path>` and `--codex-bin
   <path>` (new). With one, the daemon runs that file for that program, as
@@ -980,23 +1003,38 @@ file's path (notes on the table).
 
   | State | Derived from | Usable |
   | --- | --- | --- |
-  | `turned_off` | its plugin is disabled [my call: the plugin routes can disable any plugin] | no |
+  | `turned_off` | its plugin is disabled (below) | no |
   | `unsupported` | no loaded plugin provides it; this build has no adapter for it; or (agy) its plan run showed it refusing `--gemini_dir` | no |
-  | `missing` | the command is `Missing`: no file where the daemon looks (`NotFound`), or a file that did not say its version (`UnreadableVersion`) | no |
+  | `missing` | the command is `Missing`: no file where the daemon looks (`NotFound`) | no |
   | `too_old` | the command is `TooOld`: older than `min_version`, compared as three numbers | no |
   | `signed_out` | its sign-in: the program is held for a sign-in reason (this part's `refused`; with A2, its agents row of the program `refused`, `signed_out` or `other_sign_in`, each of which A2 makes a hold) | no: refused as the hold refuses (409 `program_held`), one way to refuse |
-  | `unchecked` | its command not checked since the daemon started [my call] | yes |
+  | `unknown_version` | the command is `UnknownVersion`: found, but its version line could not be read | **yes, with a warning** |
+  | `unchecked` | its command not checked since the daemon started | yes |
   | `ok` | the command is `Ready`: found, and at least `min_version` | yes |
 
   The first that applies, in the table's order, is the state. So the
   plugin's `needs_setup` and the program's `missing` or `too_old` are one
-  check's answer read twice. Two states of the earlier text are gone:
-  `ready` is `ok`, and `unknown_version` (found, version not read: it ran)
-  is withdrawn, since the plugin host's rule is that a version it cannot
-  read is not known to be new enough [decided: ruling 5; the earlier call
-  8 is changed]. The ruling's list names `ok`, `missing`, `too_old`,
-  `unsupported` and signed out; `turned_off` and `unchecked` are mine, for
-  a disabled plugin and for the time before the first check.
+  check's answer read twice. `ready` of the earlier text is `ok`. The
+  ruling's list names `ok`, `missing`, `too_old`, `unsupported` and signed
+  out; `turned_off` (a disabled plugin) and `unchecked` (before the first
+  check) are kept beside them [decided: the coordinator, on this design's
+  question 2].
+- **A version line that cannot be read never stops the agents** [decided:
+  the coordinator; call 8 stands]: a program's version line can change
+  without notice, and that must never stop every agent. Such a program is
+  `unknown_version`: it runs, and its block in Agent defaults, its line in
+  the runtime's info area and the agent rows' tooltips carry the warning
+  (`PROGRAM did not say its version; SmithAgents runs it anyway.`); its
+  first finding is logged once at `warn` with the program's name. The
+  plugin host has no such case today (with a `min_version`, an unreadable
+  version is `Missing { UnreadableVersion }`, and the plugin
+  `needs_setup`), so plan 1 adds one: `CommandState::UnknownVersion { path
+  }`, which `check` gives in place of `Missing { reason: UnreadableVersion
+  }` (that reason goes). A plugin whose command is in that state is read as
+  before for every plugin that is not an agent provider (`needs_setup`,
+  with the built sentence `could not read its version`, so `gh` and the
+  secrets providers change nothing), and as `ready` for an agent provider,
+  whose program is `unknown_version`.
 - **A program that is not usable**: a message to one of its agents is refused
   before it is kept (409 `program_unavailable`, the sentence, or for
   `signed_out` the hold's 409 `program_held`); New agent with
@@ -1005,6 +1043,29 @@ file's path (notes on the table).
   tried again at later passes and on `programs_updated`; a polish pass fails
   to start (`polish pass N could not start: <sentence>`). A turn whose spawn
   finds no file marks the program `missing` and publishes `programs_updated`.
+- **A program turned off** [decided: the coordinator, on question 8].
+  Disabling an agent provider's plugin (`POST /v1/plugins/{id}/disable`,
+  built) is allowed and never refused, also for the last program turned on
+  and for the default program. Its program is `turned_off`: its agents keep
+  their program, and cannot run until its plugin is turned on again; nothing
+  of them is changed or lost.
+  - A message to one is refused before it is kept (409
+    `program_unavailable`): `PROGRAM is turned off on this runtime (its
+    plugin, PLUGIN_ID, is disabled), so this agent cannot run until it is
+    turned on again. Turn the plugin on, then send again.`
+  - An intent's start under it fails before anything is made
+    (`last_start_error`): `could not start the agent: PROGRAM is turned off
+    on this runtime (its plugin, PLUGIN_ID, is disabled). The intent starts
+    once the plugin is turned on.`, and it is tried again on
+    `programs_updated`, which turning the plugin on publishes. A polish pass
+    under it does not start, with the same sentence.
+  - A new agent cannot be given it: New agent with it (named, or as the
+    default program) is 409 `program_unavailable`, `PROGRAM is turned off on
+    this runtime, so a new agent cannot be given it. Turn its plugin on, or
+    choose another program.`; the app's menus show it disabled. An intent
+    may still name it, and waits as above.
+  - A turn already running when its plugin is disabled is not stopped
+    [my call].
 - **agy's auto-updater** runs in the background whenever agy starts and holds
   a lock; several agents starting at once can wait on it [documented in agy's
   troubleshooting]. Every agy process the daemon starts gets
@@ -1033,9 +1094,15 @@ file's path (notes on the table).
   first line its `--version` prints: `git=`, `git_version=`, `mise=`,
   `mise_version=`, `claude=`, `claude_version=`, `agy=`, `agy_version=`,
   `codex=`, `codex_version=` [my call: B1's key names kept, the rest made
-  alike]. It runs nothing but `--version` (agy's with
-  `AGY_CLI_DISABLE_AUTO_UPDATE=true`), each for at most 5 seconds; whether
-  a version is new enough is the daemon's to say once it runs. Its step
+  alike]. The check of a runtime runs `--version` for git, mise and each
+  program, none of which spends anything [decided: the coordinator, on
+  question 9; the earlier text, that it runs none of them, is withdrawn]:
+  each with its own time limit of 5 seconds, agy's with
+  `AGY_CLI_DISABLE_AUTO_UPDATE=true`, its output read as one line, cleaned
+  and bounded (the first line only, at most 4 KiB read, each hidden or
+  control character a space, white space joined, cut to 200 characters [my
+  call on the bounds]); whether a version is new enough is the daemon's to
+  say once it runs. It runs nothing else. Its step
   "Check the machine" says what it found: `Linux x86_64 · git 2.43.0 · mise
   2026.10.19 · Claude Code 2.1.332`. The app says after a check that finds
   a program missing: `Not found on build.example: agy, Codex. Agents there
@@ -1078,14 +1145,57 @@ install mise"; the coordinator's rulings 7 to 9 and 11]
 
   | Program | `install.mise` | From |
   | --- | --- | --- |
-  | Claude Code | `npm:@anthropic-ai/claude-code` | Claude Code's setup page names this npm package, beside its native installer (a script piped into a shell, so not used) and Homebrew. Claude Code's npm install needs Node.js 18 or newer to run [documented by Claude Code], and mise's npm backend does not install Node.js with what it installs [documented by mise]: on a runtime without Node.js, the install succeeds and the check that follows finds a `claude` that does not say its version (`missing`, with its sentence) [unconfirmed: not run]. |
-  | Codex | `npm:@openai/codex` | Codex's repository names `npm install -g @openai/codex`, and the same need of Node.js [unconfirmed]. It also names binaries on its GitHub Releases, which mise's registry reaches as `aqua:openai/codex` without Node.js; that spec is mise's, not Codex's documentation, so it is not used [unconfirmed]. |
-  | agy | none [unconfirmed] | Antigravity's install page names an install script (which puts `agy` in `~/.local/bin`, a folder the lookup searches), Homebrew and winget, and no mise package; none was found elsewhere. So agy has no Install: the route answers its built `no_installer`, and agy's block says `Install agy by hand on this runtime: https://antigravity.google/docs/cli/install`. |
+  | Claude Code | `npm:@anthropic-ai/claude-code` | Claude Code's setup page names this npm package, beside its native installer (a script piped into a shell, so not used) and Homebrew. Claude Code's npm install needs Node.js 18 or newer to run [documented by Claude Code], and mise's npm backend does not install Node.js with what it installs [documented by mise]: so Install installs Node.js first when it is missing (below). |
+  | Codex | `npm:@openai/codex` | Codex's repository names `npm install -g @openai/codex`; the same need of Node.js [unconfirmed], met the same way. |
+  | agy | none [unconfirmed] | Antigravity's install page names an install script (which puts `agy` in `~/.local/bin`, a folder the lookup searches), Homebrew and winget, and no mise package; none was found elsewhere. So agy has no Install [decided: the coordinator, on question 4]: the route answers its built `no_installer`, and agy's block links to its install page, `Install agy by hand on this runtime: https://antigravity.google/docs/cli/install`. |
+
+  For later, a note only [unconfirmed]: specs that need no Node.js, taken
+  from mise's registry rather than the programs' documentation (Codex's
+  GitHub Releases binaries as `aqua:openai/codex`; for Claude Code, whatever
+  mise's registry maps `claude` to). Not used.
+
+**Node.js, for an `npm:` spec** [decided: the coordinator, on question 3].
+Before `mise use --global <spec>` for a spec that begins with `npm:`
+(Claude Code's, Codex's, and the feedback plugin's `npm:agent-browser`),
+the install makes sure Node.js is there, through mise: when the lookup
+finds no `node` whose `--version` (read as a command's version is) is 18
+or newer [my call: Claude Code's documented minimum], it runs `mise use
+--global node@lts` first (Node.js's long-term release, added to the user's
+global mise configuration, so on the user's `PATH` through mise's shims),
+for at most its own 10 minutes, then the program's spec. A `node` that is
+there and new enough is left as it is. When Node.js's install fails, the
+program's is not tried: 502 `install_failed`, `mise could not install
+Node.js (exit status N), so LABEL was not installed` (or `… did not finish
+within 10 minutes …`); mise stays installed if this install installed it.
+
+**What an install will install, named before and after** [decided: the
+coordinator, on question 3]:
+
+- `GET /v1/plugins/{plugin_id}/commands/{command}/install` (new, in the
+  plugin part) answers what a `POST` would install now, in order, and
+  installs nothing: it runs only the lookups and `node --version`. Its
+  refusals are the `POST`'s (`no_installer`, `not_allowed`,
+  `command_overridden`, `mise_missing`). It answers
+  `{"will_install": [{"name": "mise", "version": "VERSION", "place":
+  "~/.local/bin/mise"}, {"name": "Node.js", "spec": "node@lts"}, {"name":
+  "Claude Code", "spec": "npm:@anthropic-ai/claude-code"}]}`, each item
+  there only when it would be installed (the command's own always is).
+- The app asks before it installs (a question with **Install** and
+  **Cancel**, Cancel the default), its text made from that answer: `Install
+  on this runtime, with mise: mise VERSION (in ~/.local/bin), Node.js
+  (node@lts), Claude Code (npm:@anthropic-ai/claude-code)? It can take a few
+  minutes.`, naming only what is in `will_install`.
+- The `POST`'s answer, today the plugin's status, becomes `{"plugin":
+  <the plugin's status>, "installed": [...]}`, `installed` in the same shape,
+  naming what this install installed, in order (a change of the built
+  answer, in plan 2; the client's `install_plugin_command` returns it). A
+  failure names, in its sentence, what was installed before it failed.
 
 **mise, when it is missing** [decided: ruling 8]. When the install finds no
 mise (the same lookup: `PATH`, mise's shims, `/opt/homebrew/bin`,
 `/usr/local/bin`, `~/.local/bin`), the same Install installs mise first,
-then runs `mise use --global <spec>` with it.
+then Node.js when the spec needs it, then runs `mise use --global <spec>`
+with it. The order of one install is always mise, Node.js, the program.
 
 1. **Which mise.** One fixed version, and per supported target one release
    file and its SHA-256, as constants in the plugin host, in a new module
@@ -1110,10 +1220,13 @@ then runs `mise use --global <spec>` with it.
        linux-aarch64: …-linux-arm64-musl */];
    ```
 
-   The plan that builds it sets `MISE_VERSION` to a mise release at least
-   two weeks old when the plan is written, and copies each file's SHA-256
-   from that release's `SHASUMS256.txt` by hand, once, for its reviewer to
-   read again. The target is the daemon's own build (a daemon is built for
+   The version and the four SHA-256s are constants copied by the plan's
+   writer from mise's published release page [decided: the coordinator, on
+   question 10]: the writer picks a mise release at least two weeks old when
+   the plan is written, copies its version and each file's SHA-256 from that
+   release's page and its `SHASUMS256.txt`, and writes the page's address in
+   the plan, so its reviewer checks the constants against it. Nothing but the
+   release file itself is fetched at run time. The target is the daemon's own build (a daemon is built for
    the machine it runs on), so a daemon on a remote machine fetches that
    machine's file. The Linux files are mise's static builds (`-musl`), which
    need no particular C library [my call]. The files' exact names
@@ -1131,15 +1244,18 @@ then runs `mise use --global <spec>` with it.
    executable. A file that differs is deleted.
 4. **Place** it: mode 0755, renamed to `~/.local/bin/mise`, where mise's own
    installer puts it for a user (`$HOME/.local/bin`, made with mode 0755
-   when it is missing). Never as root: a daemon whose effective user is root
-   does not install mise (`mise_missing`, below); no `sudo`, no script from
-   the network, no shell. A file already at `~/.local/bin/mise` that the
+   when it is missing). **Never more rights than the daemon's user has**
+   [decided: the coordinator, on question 7]: no `sudo`, no system folder,
+   no script from the network, no shell; mise is installed for the user the
+   daemon runs as, in that user's own home. When that user is root (a
+   container's normal case), it is installed for root, in root's own home
+   (its `~/.local/bin`); that is not a case of `mise_missing`. A file already at `~/.local/bin/mise` that the
    lookup refused (written by others, or not a regular executable) is never
    replaced: the install fails.
 5. **Prove** it: `~/.local/bin/mise --version`, read as a command's version
    is, must give `MISE_VERSION`; else the file is removed and the install
-   fails. Then `mise use --global <spec>` runs, as built, for at most its
-   10 minutes.
+   fails. Then Node.js when the spec needs it, then `mise use --global
+   <spec>`, as built, each for at most its 10 minutes.
 
 Every failure of these steps answers 502 `mise_install_failed` (new), each
 message a fixed sentence holding nothing mise or the network printed; the
@@ -1156,14 +1272,12 @@ log gives the step and an I/O error's kind, and names no path but
 | the write | `mise could not be written to ~/.local/bin (REASON); nothing was installed`, REASON one of `permission denied`, `no space left`, `the daemon has no home folder`, `a file named mise is there that the daemon does not run`, `a file system error` |
 | the proof | `mise VERSION was written to ~/.local/bin but does not run on this runtime, so it was removed; nothing was installed` |
 
-`mise_missing` (409, built) stays for the two cases where there is no mise
+`mise_missing` (409, built) stays for the one case where there is no mise
 to install: a target with no file in the table (`mise is not installed,
 and SmithAgents has no mise for this kind of machine (OS ARCH); install it
-from https://mise.jdx.dev, then try again`), and a daemon that runs as root
-(`mise is not installed, and SmithAgents does not install it as root;
-install it from https://mise.jdx.dev, then try again`). Once mise is
-installed, a `mise use` that fails answers as built (`install_failed`), and
-mise stays installed.
+from https://mise.jdx.dev, then try again`). Once mise is installed, a
+`mise use` that fails answers as built (`install_failed`), and mise stays
+installed.
 
 ### Sign-in per program
 
@@ -1173,8 +1287,9 @@ shows them per runtime [decided: the coordinator's ruling on words]. Its
 sign-in rule (the first two rows below) is its manifest's
 `sign_in_variables` and `sign_in_folder`, and its check (the row "A check
 that spends nothing") is declared through A2's `[sign_in]`, which A2's
-first plan adds to the three manifests [decided: ruling 2; who adds it, my
-call]. Each check runs as its adapter runs the program: with the agent's
+first plan adds to the three manifests, with its parser; the agent
+programs plans leave them without it [decided: ruling 2, and the
+coordinator on question 5]. Each check runs as its adapter runs the program: with the agent's
 environment for that program, the adapter's own flags (agy's `--gemini_dir`
 and `--log-file`, Codex's `-c cli_auth_credentials_store="file"` with an own
 folder), and the adapter reading what the row says. agy's check is its plan
@@ -1524,7 +1639,8 @@ repeats what the client sent.
 | `GET /v1/programs` | | 200, the three programs' status and git's; runs nothing |
 | `POST /v1/programs/check` | `{}` | 200, the status after checking all three and git (at most 10 s each, at once) |
 | `POST /v1/programs/{program}/try-again` | `{}` | 200, the status: the program's hold ended and it is probing; the same answer when it was not held; 400 `unknown_program` |
-| `POST /v1/plugins/{plugin_id}/commands/{command}/install` (built) | none | as built ("Installing a program, and mise"); also 502 `mise_install_failed`, 409 `command_overridden` |
+| `GET /v1/plugins/{plugin_id}/commands/{command}/install` (new, in the plugin part) | | 200, `{"will_install": [...]}`: what a `POST` would install now; installs nothing; the `POST`'s refusals |
+| `POST /v1/plugins/{plugin_id}/commands/{command}/install` (built) | none | 200, `{"plugin": <its status>, "installed": [...]}` (was the status alone; "Installing a program, and mise"); also 502 `mise_install_failed`, 409 `command_overridden` |
 | `POST /v1/agents` | `{"repo_id": "…", "program": "codex"}` (`program` optional: the default program) | as today; 409 `program_unavailable` |
 | `PUT /v1/intents/{id}/program` | `{"program": "codex"}` or `{"program": null}` | 200, the intent; 409 `invalid_state` once it is Sent or Resolved |
 | `GET`, `PUT /v1/agent-defaults` | the record above | as today; 400 `invalid_model` |
@@ -1615,13 +1731,19 @@ defaults, as its limits are), and gains, above "Agents working at once":
 - A group `Agent programs`, one block per program, its name as the title:
   - its status line (texts below);
   - when the state is `missing` or `too_old` and the program is
-    `installable`: **Install** (the plugin's install route), with under it
+    `installable`: **Install…** (the plugin's install route), with under it
     `Installs PROGRAM on this runtime with mise, and mise itself (in
-    ~/.local/bin) when it is not there.`; while it runs, `Installing…`
-    (it can take minutes); a refusal shows the route's message under the
-    block. When it is not installable (agy): `Install agy by hand on this
-    runtime: https://antigravity.google/docs/cli/install`. [my call: no
-    question before Install; the button is the request]
+    ~/.local/bin) and Node.js when they are not there.`. It asks first
+    [decided: the coordinator, on question 3]: the route's `GET` says what
+    will be installed, and the question names all of it (`Install on this
+    runtime, with mise: mise VERSION (in ~/.local/bin), Node.js (node@lts),
+    Claude Code (npm:@anthropic-ai/claude-code)? It can take a few
+    minutes.`, with **Install** and **Cancel**, Cancel the default); then
+    the `POST`; while it runs, `Installing…`; when it ends, `Installed:
+    mise VERSION, Node.js, Claude Code.` from the answer's `installed`; a
+    refusal shows the route's message under the block. When it is not
+    installable (agy): `Install agy by hand on this runtime:
+    https://antigravity.google/docs/cli/install`, a link.
   - `Model`, a text field, placeholder `The program's default` (agy's:
     `gemini-3.8-flash-medium`, its manifest's `default_model`, used when the
     field is empty);
@@ -1640,7 +1762,8 @@ defaults, as its limits are), and gains, above "Agents working at once":
 | State | Status line |
 | --- | --- |
 | `ok` | `Version 2.1.332 · /path/to/claude` |
-| `missing` | `Not installed on this computer.` (on another machine: `Not installed on build.example.`); a file that did not say its version: `Installed at /path/to/agy, but it did not say its version.` |
+| `missing` | `Not installed on this computer.` (on another machine: `Not installed on build.example.`) |
+| `unknown_version` | `Installed at /path/to/agy. Its version could not be read; it runs anyway.`, with the warning mark |
 | `too_old` | `Version 0.140.0 is older than 0.151.0, the oldest SmithAgents works with. Update it, then Check again.` |
 | `unsupported` | `This version of SmithAgents cannot run agy yet.` (an agy that refuses `--gemini_dir`: `This agy does not take --gemini_dir, so SmithAgents does not run it.`) |
 | `turned_off` | `Turned off on this runtime (its plugin is disabled).` |
@@ -1717,11 +1840,13 @@ words].
 | missing, found by name, installable | `PROGRAM is not installed on this runtime: no COMMAND where the daemon looks for it. Install it in Settings, Agent defaults, then Check again there.` |
 | missing, found by name, no mise package (agy) | `PROGRAM is not installed on this runtime: no COMMAND where the daemon looks for it. Install it there by hand (INSTALL_URL), then Check again in Settings, Agent defaults.` |
 | missing, a path given | `PROGRAM is not installed on this runtime: nothing can run at PATH, which the daemon was given with FLAG. Install it there, then Check again in Settings, Agent defaults.` |
-| missing: version unreadable | `PROGRAM did not say its version, so SmithAgents cannot tell that it is MINIMUM or newer. Update it on this runtime, then Check again in Settings, Agent defaults.` |
+| version unreadable (`unknown_version`: it runs, a warning) | `PROGRAM did not say its version; SmithAgents runs it anyway.` |
 | too old | `PROGRAM VERSION is older than MINIMUM, the oldest version SmithAgents works with. Update it on this runtime, then Check again in Settings, Agent defaults.` |
 | unsupported | `This daemon cannot run PROGRAM yet.` |
 | unsupported: agy refuses `--gemini_dir` | `This agy does not take --gemini_dir, which SmithAgents needs to run agy in a folder of its own rather than in yours. Use a version of agy that takes it on this runtime, then Check again in Settings, Agent defaults.` |
-| turned off | `PROGRAM is turned off on this runtime: its plugin, PLUGIN_ID, is disabled. Enable it, then try again.` |
+| turned off: a message | `PROGRAM is turned off on this runtime (its plugin, PLUGIN_ID, is disabled), so this agent cannot run until it is turned on again. Turn the plugin on, then send again.` |
+| turned off: an intent's start (after `could not start the agent: `), a polish pass (after `polish pass N could not start: `) | `PROGRAM is turned off on this runtime (its plugin, PLUGIN_ID, is disabled). The intent starts once the plugin is turned on.` (a polish pass: without the last sentence) |
+| turned off: New agent | `PROGRAM is turned off on this runtime, so a new agent cannot be given it. Turn its plugin on, or choose another program.` |
 | git missing (reported, refuses nothing) | `git is not installed on this runtime: no git on the daemon's PATH. Agents need it for every repository that is not a plain folder. Install it there with the system's own installer, then Check again in Settings, Agent defaults.` |
 | an install, and mise | the sentences of "Installing a program, and mise" |
 | a polish pass cannot start it | `polish pass N could not start PROGRAM; check that it is installed, then retry` |
@@ -1809,15 +1934,23 @@ nothing downloaded or installed [decided: ruling 11].
   stand-in appears and 10 s pass (a paused clock); a queued intent on a
   missing program leaves nothing and starts on `programs_updated`; New agent
   with `program` absent uses the default; the version check reads `2.1.332
-  (Claude Code)`, `codex-cli 0.151.0`, nothing (`missing`, its sentence:
-  not usable), and an older version;
+  (Claude Code)`, `codex-cli 0.151.0`, nothing (`unknown_version`: a
+  message is accepted and the turn runs, the warning is in the status and
+  logged once), and an older version (`too_old`, refused);
   `AGY_CLI_DISABLE_AUTO_UPDATE` is set for agy only, its version check
   included; agy's check runs
   `/usage` with `--gemini_dir`, and `FAKE_AGY_REFUSE_GEMINI_DIR` makes agy
   `unsupported` with its sentence and starts no agy run. The states: each
-  row of the table from its plugin's and command's state (a disabled
-  `codex` plugin is `turned_off` and refuses with its sentence; a `refused`
-  hold is `signed_out` and refuses with 409 `program_held`); the plugin's
+  row of the table from its plugin's and command's state (a `refused`
+  hold is `signed_out` and refuses with 409 `program_held`). Turned off:
+  disabling the `claude-code` plugin is accepted, also when the other two
+  are already disabled; a message to a Claude Code agent is 409 with the
+  message's sentence and is not kept; a queued Claude Code intent gets the
+  start's sentence, nothing is made, and it starts once the plugin is
+  enabled again (on `programs_updated`); New agent with Claude Code, or with
+  it as the default, is 409 with its sentence; the agents keep `program`
+  `claude_code` throughout; a turn running when it is disabled ends as it
+  would have. The plugin's
   `needs_setup` and the program's `missing` come from one check (one
   `--version` run, counted by the stand-in's `ARGS_FILE`). The flags:
   `--claude-bin`, `--agy-bin`, `--codex-bin` with a path run that file with
@@ -1857,12 +1990,22 @@ nothing downloaded or installed [decided: ruling 11].
   answer their sentence; a read-only `~/.local/bin`, and a file already
   there that the lookup refuses (mode 0777), answer the write's sentences
   and leave the file as it was; a served mise whose `--version` prints
-  another version is removed; a target with no release in the table, and
-  the root case (the decision function given user id 0), answer
-  `mise_missing` with their sentences and download nothing; two installs at
+  another version is removed; a target with no release in the table
+  answers `mise_missing` with its sentence and downloads nothing; the
+  folder the installer writes to is the given home's `.local/bin` whoever
+  the user is (no root case of its own); two installs at
   once: the second is `install_in_progress`; a daemon's start and every
   check with no mise make no request to the stand-in and write nothing;
   every message holds nothing the stand-in or the fake mise printed.
+  **Node.js**: for an `npm:` spec with no `node` found (or one printing
+  `v16.20.0`), the fake mise is run with `use --global node@lts`, then with
+  the spec; with a stand-in `node` printing `v22.11.0`, only with the spec;
+  a fake mise that fails `node@lts` answers its `install_failed` sentence
+  and is never run with the spec; for a spec without `npm:` (`gh`), no
+  `node` is looked for. **Named before and after**: the `GET` of the
+  install route answers `will_install` with mise, Node.js and the program,
+  or fewer, as the folders hold them, and runs nothing but `node
+  --version`; the `POST`'s `installed` names what it installed, in order.
 - **The environment**: an agent of each program gets its own program's
   assigned variables and none of another's; `[agent_env]` naming both
   `CLAUDE_CODE_OAUTH_TOKEN` and `CODEX_API_KEY` gives each to its program
@@ -1971,14 +2114,33 @@ that hold none of the above.
   new. Without them the programs are looked up, so a start script that
   passes none is unchanged, and every test that passes `--claude-bin` runs
   as before.
-- **How Claude Code is found changes** [my call; a consequence of ruling 5]:
-  today `claude` is found on the daemon's `PATH` alone; with no flag, it is
-  now found as every plugin command is, so a `claude` in mise's shims or in
-  `~/.local/bin` that `PATH` lacks is found, and one that its group or others
-  can write is not (it is `missing`, with its sentence). The harness runs
-  the file found; its command line, output and events do not change.
-- **A version that cannot be read** no longer runs: `unknown_version` is
-  withdrawn for the plugin host's rule.
+- **How Claude Code is found changes** [decided: the coordinator, on this
+  design's question 1], exactly this, and the harness's command line,
+  output and events do not:
+  - **Found in more places.** Today `claude` is the first `claude` on the
+    daemon's `PATH`, whatever it is. With no flag it is now the first that
+    passes the trust rule in `PATH`, then mise's shims folder,
+    `/opt/homebrew/bin`, `/usr/local/bin` and `~/.local/bin`. So a daemon
+    whose `PATH` lacks `claude` (one the app started without the login
+    shell's `PATH`) now finds one in those folders where today it finds
+    none.
+  - **What the trust rule can refuse**, where today the file would run: a
+    folder of `PATH` that others can write, or that its group can write
+    and neither root nor the daemon's user owns (skipped, and the next
+    folder searched); a `claude`, after its links are followed, that is not
+    a regular file, not executable, owned by a user other than root or the
+    daemon's, or writable by its group or by others. Such a `claude` is
+    passed over for a later one, or, with none, the program is `missing`
+    with its sentence.
+  - **Nothing that runs today stops running** where Claude Code's own
+    installers put it: plan 3's tests for each of those places ("Where a
+    program must be") hold the rule to that, widening it where they must.
+    What the rule refuses is then only a file placed otherwise with the
+    modes above, which the guide names, and `--claude-bin` still runs any
+    file as given, so such a daemon can be started as before.
+- **A version line that cannot be read** still runs, as before, now as the
+  state `unknown_version` with its warning; the plugin host gains
+  `CommandState::UnknownVersion` for it.
 - **Plugin contract**: unchanged (1): `[provides.agent]`, its binding and
   the categories are declarations the host reads. A daemon built before
   them refuses a manifest that has `[provides.agent]` (its `Provides` is
@@ -1991,8 +2153,11 @@ that hold none of the above.
   built-in plugin has this id").
 - **The install route** answers two new codes, `mise_install_failed` and
   `command_overridden`; `mise_missing` now only for a kind of machine with no
-  mise in the table, or a daemon that runs as root; and, where it answered
-  `mise_missing` before, it now downloads and installs mise.
+  mise in the table; where it answered `mise_missing` before, it now
+  downloads and installs mise; for an `npm:` spec it installs Node.js first
+  when none new enough is found; its `POST` answers `{"plugin", "installed"}`
+  where it answered the plugin's status; and a `GET` of it (new) says what a
+  `POST` would install.
 - **Error codes**: new `program_unavailable`, `program_held`,
   `unknown_program`, `invalid_model`, `mise_install_failed`,
   `command_overridden`; `invalid_state` reused with its meaning. Look again
@@ -2029,7 +2194,10 @@ can hold [decided: the coordinator's brief; the cut is my call]:
    (`[[commands]]` with their `install` hints and minimums, the sign-in
    rules, the default model, the plan windows, the adapters' names);
    `CommandFinder`'s overrides and a version check given the binding's
-   `fixed_env`; `--agy-bin` and `--codex-bin` beside `--claude-bin`, which
+   `fixed_env`; `CommandState::UnknownVersion` in place of `Missing {
+   UnreadableVersion }`, read as `needs_setup` for every plugin that is not
+   an agent provider (nothing built changes) and as `ready` for one;
+   `--agy-bin` and `--codex-bin` beside `--claude-bin`, which
    become the overrides, and the install route's `command_overridden`. No
    agent runs through it yet: the harness still
    runs `--claude-bin` as today, and every test that passes it runs
@@ -2038,12 +2206,15 @@ can hold [decided: the coordinator's brief; the cut is my call]:
    them.)
 2. **mise when it is missing** (the plugin host's install, the install
    route, the guide's change set items 8 to 11). `crates/plugin-host/src/mise.rs`
-   (`MISE_VERSION`, `MISE_RELEASES`, `MISE_DOWNLOAD_BASE`, set and
-   reviewed in the plan), the download, the checksum, the write to
-   `~/.local/bin/mise`, the proof, `mise_install_failed` and its sentences,
-   `mise_missing`'s two cases, the installer given to the plugin manager as
-   its finder is; the tests with a fake mise and a loopback stand-in. It
-   installs only what the route already
+   (`MISE_VERSION`, `MISE_RELEASES`, `MISE_DOWNLOAD_BASE`, copied by the
+   plan's writer from mise's published release page, whose address the plan
+   gives for its reviewer), the download, the checksum, the write to the
+   daemon's user's `~/.local/bin/mise` (root's own home for root), the
+   proof, `mise_install_failed` and its sentences, `mise_missing`'s one
+   case, the installer given to the plugin manager as its finder is;
+   Node.js first for an `npm:` spec; the route's `GET` (what a `POST` would
+   install) and the `POST`'s `{"plugin", "installed"}`; the tests with a
+   fake mise and a loopback stand-in. It installs only what the route already
    installs (`gh`, `agent-browser`, and the programs once plan 1 has merged).
    Plans 1 and 2 touch different code and may go in either order.
 3. **The seam: the program as a thing an agent has** (old plan 1's first
@@ -2051,7 +2222,14 @@ can hold [decided: the coordinator's brief; the cut is my call]:
    `Agent.program`, `Intent.program`; plan 3's migration; the shared runner
    out of `claude.rs`; `Programs`; **Claude Code's harness moves behind the
    seam here, with no change of its command line, its parser or its events**,
-   running the file its program status found; the sign-in rules read from
+   running the file its program status found; **a requirement of this plan:
+   a test, with fakes, for each place Claude Code's own installers put
+   `claude` (its native installer's `~/.local/bin`, an npm global bin folder
+   on `PATH`, Homebrew's), each found and run; where the trust rule would
+   refuse one, the rule gains that case in the same task, so nothing that
+   runs today stops running** ("Where a program must be"); the states with
+   `unknown_version` (it runs, with its warning) and `turned_off` (its
+   sentences); the sign-in rules read from
    the manifests (`SignInRule`'s owned lists, `SignInRules`) in `child_env`,
    with `fixed_env`; the program status derived from the plugin's (states,
    `GET /v1/programs`, `POST /v1/programs/check`, the event, the refusals,
@@ -2072,7 +2250,9 @@ can hold [decided: the coordinator's brief; the cut is my call]:
    time limit; the plan run (the check's proof of `--gemini_dir`, the plan
    readings and agy's plan hold, the answer A2's check reads); its part of
    the guide, with its install by hand.
-6. **The app**: Agent defaults' rows with Install and git's line, New
+6. **The app**: Agent defaults' rows with Install (its question, from the
+   route's `GET`, naming all it will install, and its answer's
+   `installed`) and git's line, New
    agent's menu, rows, tooltips, the chat page's header, the intent editor's
    menu, the Now block, the status lines and Check again, the hold's lines
    and Try again, agy's shared sign-in sentence; the remote check's keys
@@ -2089,8 +2269,11 @@ exist.
 **Earlier plans that must change first.** The agent's environment plan
 (A1's third, built next) must not hard-code Claude Code's list inside the
 builder of an agent's process: see its changes below. A2's plans are written
-after plan 3 here, against `AgentProgram`, and A2's first plan adds
-`[sign_in]` to the three manifests of plan 1. B1's check script gains its
+after plan 3 here, against `AgentProgram`. **`[sign_in]`**: the sign-in
+part's first plan adds it to the three manifests of plan 1 (its parser and
+its tables); the agent programs plans leave the manifests without it
+[decided: the coordinator, on question 5], and the sign-in part's list of
+what it needs says the same ("Changes other documents need"). B1's check script gains its
 keys in plan 6, after B1 merges.
 
 ## What this changes in the plugin part (built)
@@ -2142,19 +2325,25 @@ change set for the plan that builds it (the plan's number in brackets).
    if it is missing the answer is `mise_missing` with the page to install it
    from." is false. It becomes: when mise is missing, the same install
    installs mise first (the fixed version, the file for the daemon's kind
-   of machine, its SHA-256, `~/.local/bin/mise`, never as root, never a
-   script), and `mise_missing` is only for a kind of machine with no mise in
-   the table or a daemon that runs as root. "One install runs at a time, for
-   at most 10 minutes" gains the download's 5 minutes before mise's 10.
+   of machine, its SHA-256, the daemon's user's `~/.local/bin/mise`, never
+   with more rights than that user has, never a script), then Node.js for
+   an `npm:` spec when none new enough is found, and `mise_missing` is only
+   for a kind of machine with no mise in the table. "One install runs at a
+   time, for at most 10 minutes" gains the download's 5 minutes before
+   mise's 10, and Node.js's own 10. A new paragraph says what an install
+   will install, named by the route's `GET` and by the `POST`'s
+   `installed`.
 9. [2] "The API", the route table: "`POST
    /v1/plugins/{id}/commands/{name}/install` | Installs a built-in plugin's
-   command with mise (see above)." gains "and mise first, when it is
-   missing".
+   command with mise (see above)." gains "and mise first, and Node.js for
+   an `npm:` spec, when they are missing; its answer is `{"plugin",
+   "installed"}`", and the table gains `GET
+   /v1/plugins/{id}/commands/{name}/install`, what a `POST` would install.
 10. [2] "The API", the error codes: "`install_in_progress` (409),
     `mise_missing` (409); `install_failed` (502, mise failed or timed out)"
     gains `mise_install_failed` (502, mise could not be downloaded, did not
-    match its SHA-256, could not be written or does not run), and
-    `mise_missing`'s two cases. (Plan 1 adds `command_overridden`, 409, a
+    match its SHA-256, could not be written or does not run), Node.js's
+    `install_failed` sentence, and `mise_missing`'s one case. (Plan 1 adds `command_overridden`, 409, a
     flag gives the command's path, to the same list.)
 11. [2] The GitHub and feedback sections' "installs it with mise" stay
     true, and now hold where mise is missing too; nothing else changes
@@ -2179,12 +2368,23 @@ change set for the plan that builds it (the plan's number in brackets).
   installs mise itself.", is false.
 - [2] `InstallError` gains a variant for mise's own install (its step and
   reason, never what was printed), answered `mise_install_failed`;
-  `MiseMissing` gains its reason (no file for this kind of machine; root),
-  and `install_error`'s `mise_missing` message names it.
+  `MiseMissing` now means no file for this kind of machine, and
+  `install_error`'s `mise_missing` message says so.
+- [2] `CommandFinder::install`, for an `npm:` spec, makes sure of Node.js
+  first (`mise use --global node@lts` when no `node` of 18 or newer is
+  found), and returns what it installed; a new `CommandFinder::install_plan`
+  answers the route's `GET` with lookups and `node --version` only. The
+  route's `POST` answer becomes `{"plugin", "installed"}` (the client's
+  `install_plugin_command` returns it). The feedback plugin's
+  `npm:agent-browser` gains Node.js the same way.
+- [1] `CommandState` gains `UnknownVersion { path }` in place of
+  `Missing { reason: UnreadableVersion }` (which goes); the plugin manager
+  reads it as `needs_setup` for every plugin that is not an agent provider,
+  so nothing built changes, and as `ready` for an agent provider.
 - [2] Tests that are false as written: `crates/plugin-host/tests/commands.rs`
   `without_mise_the_error_names_its_install_page` (no mise is no longer an
   error: it becomes a download from the test's loopback stand-in, and the
-  `mise_missing` cases move to an empty release table and the root case);
+  `mise_missing` case moves to an empty release table);
   `crates/server/tests/plugin_api.rs` `install_refusals_say_why` and
   `crates/server/tests/plugin_manager.rs`'s `MiseMissing` case (their
   managers get an installer with an empty release table, so they still
@@ -2239,7 +2439,11 @@ coordinator's to hand on):
   `check = ["login", "status"]`; agy's `command = "agy"` with no `sign_in`
   or `sign_out` (it has none) and a `help`, its check its plan run. Its
   rules then need: `secrets = []` with no `check` allowed for an agent
-  provider whose plan run is its check; empty `sign_in` with a `help`.
+  provider whose plan run is its check; empty `sign_in` with a `help`. Its
+  "What this part needs from plans not built yet" says so: its first plan
+  adds `[sign_in]` (the parser and these tables) to the manifests the agent
+  programs part's plan 1 made, which that part leaves without it [decided:
+  the coordinator].
 - **An agent provider's check is run by its adapter**, not as
   `PluginManager::run_command` runs a plugin's: with the program's
   environment from the assignment, the adapter's flags (Codex's `-c
@@ -2272,7 +2476,8 @@ Its machine check should show git, mise and the programs (not made here):
   `git=`, `git_version=`, `mise=`, `mise_version=`, `agy=`,
   `agy_version=` (run with `AGY_CLI_DISABLE_AUTO_UPDATE=true`), `codex=`,
   `codex_version=`; each a `command -v` path under the login shell's `PATH`
-  or empty, and the first line of `--version`, at most 5 seconds each.
+  or empty, and the first line of `--version`, each with its own time
+  limit of 5 seconds, read as one cleaned line of at most 200 characters.
 - **"Check the machine" says**: `<OS> <arch> · git <v> · mise <v> ·
   Claude Code <v> · agy <v> · Codex <v>`, the found ones only (`Linux
   x86_64 · git 2.43.0 · Claude Code 2.1.332`).
@@ -2336,12 +2541,11 @@ Its machine check should show git, mise and the programs (not made here):
   plugin manager) touched by plans 1, 3 and 4 beside A1's third plan and
   A2; the old first plan is cut in three to keep each reviewable.
 - **Claude Code's and Codex's npm packages need Node.js** on the runtime,
-  which mise does not install with them and SmithAgents does not install:
-  on a fresh runtime, Install succeeds and the check then finds a program
-  that does not run (`missing`, its sentence). The guide says to install
-  Node.js there (`mise use --global node@lts`, by hand). A spec that needs
-  no Node.js (Codex's binaries through `aqua:openai/codex`) is mise's, not
-  the program's documentation [unconfirmed].
+  which mise does not install with them: Install installs Node.js first
+  (`node@lts`, with mise) when the runtime has none new enough, and names
+  it before and after. A Node.js that is found, new enough, but broken is
+  not repaired: the program is then `unknown_version` or its turns fail
+  with their own message.
 - **agy has no Install**: its documentation names no mise package; it is
   installed by hand.
 - **A program found through mise's shims runs the version a repository's
@@ -2398,9 +2602,10 @@ Its machine check should show git, mise and the programs (not made here):
 7. No sandbox for any program's turns (each would stop pushes or commits);
    Codex's read-only sandbox for its polish passes.
 8. Minimum versions are the recorded ones; an older program is refused with a
-   sentence, a newer one runs. (Changed on 2026-11-29 by ruling 5: a version
-   that cannot be read no longer runs; it is `missing`, the plugin host's
-   rule.)
+   sentence, a newer one runs; a version that cannot be read runs, with a
+   warning (`unknown_version`). (Kept by the coordinator on 2026-11-29: a
+   version line can change without notice, and that must never stop every
+   agent.)
 9. Programs found as every plugin command is found, or at the path
    `--claude-bin`, `--agy-bin` or `--codex-bin` gives, with no setting in
    the app; checked at start, on request, when the plugin's status is read,
@@ -2421,10 +2626,11 @@ Its machine check should show git, mise and the programs (not made here):
     longer a call: agy's check is its `/usage` run, exit 0 with a line it
     can read signed in, anything else "cannot tell".) Codex's check reads
     only `codex login status`'s exit status.
-15. The remote check reports where git, mise and each program are
-    (`command -v`) and the first line of their `--version`, and runs nothing
-    else. (Amended on 2026-11-29: it runs `--version`, as B1's plan already
-    does for Claude Code, so git's and mise's versions show.)
+15. (Decided by the coordinator on 2026-11-29, no longer a call: the
+    check of a runtime reports where git, mise and each program are
+    (`command -v`) and runs `--version` for each, with its own short time
+    limit, its output one cleaned and bounded line.) The bounds (5 seconds,
+    the first line of at most 4 KiB, 200 characters) are mine.
 16. The names: `claude_code`, `agy`, `codex`; "Claude Code", "agy", "Codex";
     `/v1/programs`, `programs_updated`, `program_unavailable`,
     `program_held`, `unknown_program`, `invalid_model`, `program_holds`,
@@ -2433,7 +2639,9 @@ Its machine check should show git, mise and the programs (not made here):
     `runtime`; `[provides.agent]`'s `sign_in_variables`, `sign_in_folder`,
     `default_model`, `plan_windows` (`in_turn`, `own_run`, `none`) and its
     binding's `adapter`, `command`, `plan_windows_args`, `fixed_env`; the
-    states `turned_off` and `unchecked`; `command_overridden`,
+    states `turned_off`, `unchecked` and `unknown_version`;
+    `CommandState::UnknownVersion`; `will_install`, `installed`;
+    `command_overridden`,
     `mise_install_failed`, `MISE_VERSION`, `MISE_RELEASES`.
 17. **The program hold**, always on (not a limit): one refusal or limit
     reading holds; two runs in a row that fail before they begin hold;
@@ -2478,26 +2686,35 @@ not listed here, only the gaps they left:
 28. An unknown `plan_windows` word reads as `none`; an adapter or a sign-in
     variable another loaded plugin already provides is reported and not
     honoured (the embedded plugin wins).
-29. Two states beside the ruling's list: `turned_off` (its plugin is
-    disabled) and `unchecked`; the order of precedence of the table.
+29. The order of precedence of the states' table, and the name
+    `unknown_version` for a program whose version line cannot be read (it
+    runs, with a warning). (`turned_off` and `unchecked` beside the ruling's
+    list, and that `unknown_version` runs: decided by the coordinator.)
 30. A flag's path is used as given, with no trust check (as today); a flag
     with no `/` is a name to look up; Install is refused while a flag
     overrides (`command_overridden`).
-31. The specs: Claude Code's and Codex's documented npm packages, though
-    they need Node.js; agy none.
+31. The specs: Claude Code's and Codex's documented npm packages; agy none.
+    Node.js "there" means a `node` of 18 or newer found by the lookup
+    (Claude Code's documented minimum). (Node.js installed first through
+    mise for an `npm:` spec, and agy without Install: decided by the
+    coordinator.)
 32. mise: GitHub's release files, Linux's static builds, a download of at
     most 5 minutes and 100 MB into a `.part` file in `~/.local/bin` (mode
     0600, then 0755 and renamed), its `--version` proved before it is used;
     a file already at `~/.local/bin/mise` that the lookup refused is never
-    replaced; a root daemon answers `mise_missing`.
+    replaced. (A root daemon installs it in root's own home: decided by the
+    coordinator.)
 33. git: found as the daemon runs it today (`--git-bin` or `PATH`), no
     minimum, refuses nothing; shown in the runtime's info area and in Agent
     defaults.
 34. The remote check's keys follow B1's `claude=` and `claude_version=`.
-35. No question before Install; the help under the button says that mise is
-    installed too when it is missing.
+35. (Withdrawn: Install now asks first, its question naming everything it
+    will install, decided by the coordinator.) What tells the app what will
+    be installed is a `GET` of the install route; the `POST` answers
+    `{"plugin", "installed"}`.
 36. Two migrations (plans 3 and 4), not one.
-37. A2's first plan, not E1's, adds `[sign_in]` to the three manifests.
-38. The default program, its model and its effort are the runtime's (each
-    daemon's agent defaults), so the intent editor's menu reads `Default
-    (Claude Code)`.
+37. (Decided by the coordinator, no longer a call: the sign-in part's
+    first plan adds `[sign_in]` to the three manifests.)
+38. The intent editor's menu reads `Default (Claude Code)`. (The default
+    program, its model and its effort are the runtime's: decided by the
+    coordinator.)
