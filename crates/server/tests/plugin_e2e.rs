@@ -49,7 +49,7 @@ use smithagents_server::store::{PluginConfig, Store};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Semaphore};
 use tower::ServiceExt;
 
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -323,6 +323,9 @@ struct Reply {
     status: u16,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+    /// When set, the reply is sent only once the gate has a permit, which
+    /// it gives back: one permit opens the gate for good.
+    gate: Option<Arc<Semaphore>>,
 }
 
 impl Reply {
@@ -331,6 +334,7 @@ impl Reply {
             status: 200,
             headers: vec![],
             body,
+            gate: None,
         }
     }
 
@@ -344,7 +348,14 @@ impl Reply {
             status,
             headers: vec![],
             body: body.as_bytes().to_vec(),
+            gate: None,
         }
+    }
+
+    /// This reply, held until `gate` opens.
+    fn held_by(mut self, gate: &Arc<Semaphore>) -> Reply {
+        self.gate = Some(Arc::clone(gate));
+        self
     }
 }
 
@@ -459,6 +470,10 @@ async fn serve(mut stream: tokio::net::TcpStream, routes: Arc<Mutex<Routes>>) {
             .cloned()
             .unwrap_or_else(|| Reply::status(404, "{\"message\":\"Not Found\"}"))
     };
+    if let Some(gate) = &reply.gate {
+        // The permit goes back at once.
+        drop(gate.acquire().await);
+    }
     let mut out = format!(
         "HTTP/1.1 {} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
         reply.status,
@@ -689,16 +704,21 @@ impl Github {
 
     /// Configures the repository, then enables the plugin.
     async fn start_syncing(&self) {
+        self.set_repositories(&[REPO]).await;
+        let (status, body) = self
+            .call(Method::POST, "/v1/plugins/github/enable", None)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    /// Gives the plugin the setting `repositories`.
+    async fn set_repositories(&self, repositories: &[&str]) {
         let (status, body) = self
             .call(
                 Method::PUT,
                 "/v1/plugins/github/settings",
-                Some(json!({ "repositories": [REPO] })),
+                Some(json!({ "repositories": repositories })),
             )
-            .await;
-        assert_eq!(status, StatusCode::OK, "{body}");
-        let (status, body) = self
-            .call(Method::POST, "/v1/plugins/github/enable", None)
             .await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
@@ -1159,6 +1179,91 @@ async fn records_under_the_old_ids_go_with_the_old_repository_after_the_upgrade(
         let state = gh.state.store.sync_state("github", resource).await.unwrap();
         assert!(state.schema.is_some(), "{resource}");
     }
+    gh.assert_token_nowhere();
+}
+
+/// A second repository.
+const GADGETS: &str = "octo-org/gadgets";
+const GADGETS_BRANCHES: &str = "/repos/octo-org/gadgets/branches?per_page=100";
+
+#[tokio::test]
+async fn a_repository_removed_and_added_again_comes_back_with_its_issues_and_pull_requests() {
+    let gh = github().await;
+    gh.fake.serve_fixtures();
+    // octo-org/gadgets answers as widgets does with every "widgets" made
+    // "gadgets", and has no issue and no pull request. Its branches answer,
+    // with none, only once the gate opens.
+    let gadgets = String::from_utf8(fixture_file("repo_widgets.json"))
+        .unwrap()
+        .replace("widgets", "gadgets");
+    gh.fake
+        .route("/repos/octo-org/gadgets", Reply::ok(gadgets.into_bytes()));
+    for listing in [ISSUES, PULLS] {
+        gh.fake.route(
+            &listing.replace("widgets", "gadgets"),
+            Reply::ok(b"[]".to_vec()),
+        );
+    }
+    let gate = Arc::new(Semaphore::new(0));
+    gh.fake
+        .route(GADGETS_BRANCHES, Reply::ok(b"[]".to_vec()).held_by(&gate));
+
+    // Widgets alone, listed whole: the issue and pull-request cursors now
+    // hold its marks. The built-in plugin is enabled already, so only its
+    // settings are given: enabling it too can leave a second repository
+    // listing to run under these settings after the next ones are given.
+    gh.set_repositories(&[REPO]).await;
+    gh.until("widgets synced", |p| {
+        item_counts(p)
+            == [
+                ("repository".to_string(), 1),
+                ("branch".to_string(), 2),
+                ("issue".to_string(), 2),
+                ("pull_request".to_string(), 3),
+            ]
+    })
+    .await;
+
+    // Gadgets in place of widgets. The complete repository listing removes
+    // widgets and everything under it; the plugin's one run is then held on
+    // gadgets' branches, so no issue or pull-request run can start.
+    gh.set_repositories(&[GADGETS]).await;
+    gh.until("widgets went and the branch listing is held", |p| {
+        item_counts(p)
+            == [
+                ("repository".to_string(), 1),
+                ("branch".to_string(), 0),
+                ("issue".to_string(), 0),
+                ("pull_request".to_string(), 0),
+            ]
+            && gh.fake.seen().iter().any(|s| s.target == GADGETS_BRANCHES)
+    })
+    .await;
+    assert_eq!(
+        gh.item_ids("repository").await,
+        ["github.com/octo-org/gadgets"]
+    );
+
+    // Widgets added back inside that window. There the issue and
+    // pull-request cursors would still hold widgets' marks; restarted, they
+    // do not.
+    gh.set_repositories(&[GADGETS, REPO]).await;
+    gate.add_permits(1);
+    gh.until("widgets is back whole", |p| {
+        item_counts(p)
+            == [
+                ("repository".to_string(), 2),
+                ("branch".to_string(), 2),
+                ("issue".to_string(), 2),
+                ("pull_request".to_string(), 3),
+            ]
+    })
+    .await;
+    assert_eq!(
+        gh.item_ids("issue").await,
+        [format!("{REPO_ID}#1"), format!("{REPO_ID}#3")]
+    );
+    assert_eq!(gh.item_ids("pull_request").await.len(), 3);
     gh.assert_token_nowhere();
 }
 

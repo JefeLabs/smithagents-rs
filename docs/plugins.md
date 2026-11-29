@@ -372,12 +372,12 @@ following parents never leads back to where it started.
   value does not fit (a number, an empty string, or a string over 4096
   bytes) has none, so it is not removed with its parent, only by its own
   resource's next complete listing.
-- A known limit: when a complete listing removes a parent, its children go
-  at once, but the cursor of the children's resource is not reset. A
-  plugin that keeps a mark in that cursor and lists only what changed since
-  it will not list those children again until they change, should the
-  parent come back while the old mark holds, and nothing reports it. The
-  [GitHub plugin](#the-github-plugin) says when that can happen to it.
+- When a cascade removes records of a resource, that resource's listing
+  starts again from the beginning: its cursor and its listing are dropped in
+  the same transaction, and it is due at once. So a plugin that keeps a mark
+  in its cursor lists a returning parent's children in full. It lists every
+  parent's children again, not only that one's; a record it lists again
+  replaces the stored one, so nothing is doubled.
 - A view can show a record's children, and the items route lists them with
   `parent=<id>` (see [views and filters](#views-and-filters)).
 
@@ -1484,12 +1484,9 @@ Details that matter when something looks off:
   record is deleted, and with it, by the
   [parent rule](#typed-fields-roles-and-shapes), its branches, issues and
   pull requests. (Issues and pull requests are listed by update time, never
-  as a complete snapshot, so nothing else deletes them.) A known limit:
-  their resources' cursors keep each repository's mark, and removing the
-  records does not reset them. So if a repository is removed and added
-  again before the issue and the pull-request listings have each stored a
-  page under the shorter list, its old marks still hold, only its issues
-  and pull requests updated since then come back, and nothing reports it.
+  as a complete snapshot, so nothing else deletes them.) The issue,
+  pull-request and branch listings then start again from the beginning, so
+  a repository added back lists all its issues and pull requests.
 - **Upgrading from a build before typed fields.** That build stored
   records under other ids (`octo/alpha`, `octo/alpha#7`). At the first start
   of the new build every resource's declaration has changed, so each is

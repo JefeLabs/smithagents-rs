@@ -1,6 +1,7 @@
 //! SQLite persistence for repos, agents, chat messages, intents, settings, plugin data, the
 //! usage runs reported and the plan's windows.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
@@ -869,6 +870,18 @@ pub struct SyncState {
     pub schema: Option<String>,
 }
 
+/// What a page, or the sweep after a complete listing, changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Applied {
+    /// Rows of the resource itself that changed.
+    pub upserted: u32,
+    /// Rows of the resource itself that were removed.
+    pub deleted: u32,
+    /// The other resources a cascade removed rows of, sorted and each once:
+    /// each one's listing was restarted.
+    pub restarted: Vec<String>,
+}
+
 const MAX_ITEMS_LIMIT: u32 = 200;
 
 /// Items [`Store::rebuild_values`] rewrites per transaction.
@@ -1380,6 +1393,15 @@ fn children_of<'m>(manifest: &'m Manifest, kind: &str) -> Vec<(&'m str, &'m str)
         .collect()
 }
 
+/// What [`delete_with_children`] removed.
+struct Removed {
+    /// Items of the resource itself.
+    own: u32,
+    /// The other resources it removed at least one item of, sorted and each
+    /// once.
+    others: Vec<String>,
+}
+
 /// Deletes the items `item_ids` of `resource` with their value rows, then
 /// the items of `manifest`'s resources whose parent is one of them, and
 /// theirs in turn. It works a resource at a time, each statement taking all
@@ -1388,15 +1410,17 @@ fn children_of<'m>(manifest: &'m Manifest, kind: &str) -> Vec<(&'m str, &'m str)
 /// found by the value row of its parent field: one whose parent value does
 /// not fit the `ref` type has no such row, so it is not found, and stays
 /// until a complete listing of its own resource removes it. Returns how
-/// many items of `resource` itself were removed.
+/// many items of `resource` itself were removed, and which other resources
+/// lost items.
 async fn delete_with_children(
     conn: &mut SqliteConnection,
     id: &str,
     resource: &str,
     item_ids: Vec<String>,
     manifest: &Manifest,
-) -> Result<u32, StoreError> {
+) -> Result<Removed, StoreError> {
     let mut removed = 0u64;
+    let mut others = BTreeSet::new();
     // `Manifest::parse` refuses a parent cycle, so the walk goes down each
     // chain of resources once, whatever the stored values hold, and never
     // comes back to `resource`.
@@ -1420,6 +1444,8 @@ async fn delete_with_children(
         .rows_affected();
         if kind == resource {
             removed += n;
+        } else if n > 0 {
+            others.insert(kind.to_string());
         }
         sqlx::query(
             "DELETE FROM resource_item_values WHERE plugin_id = ? AND resource = ? \
@@ -1445,7 +1471,34 @@ async fn delete_with_children(
             pending.push((child, children));
         }
     }
-    u32::try_from(removed).map_err(corrupt)
+    Ok(Removed {
+        own: u32::try_from(removed).map_err(corrupt)?,
+        others: others.into_iter().collect(),
+    })
+}
+
+/// Starts the listing of each of `kinds` again from the beginning, due at
+/// `at`: its cursor and its listing are dropped, as [`Store::restart_listing`]
+/// drops them, and the rest of its row stays. A resource with no row has no
+/// cursor to drop, so nothing is written for it.
+async fn restart_listings(
+    conn: &mut SqliteConnection,
+    id: &str,
+    kinds: &[String],
+    at: DateTime<Utc>,
+) -> Result<(), StoreError> {
+    for kind in kinds {
+        sqlx::query(
+            "UPDATE resource_sync SET cursor = NULL, listing_id = NULL, listing_from_start = 1, \
+             next_due_at = ? WHERE plugin_id = ? AND resource = ?",
+        )
+        .bind(ts(at))
+        .bind(id)
+        .bind(kind)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
 }
 
 fn like_pattern(q: &str) -> String {
@@ -1573,13 +1626,18 @@ impl Store {
 
     /// One transaction: upserts, deletes, the new cursor and the listing
     /// state that goes with it (`listing_id`, `listing_from_start`, stored as
-    /// given). Returns `(upserted, deleted)`, counting only rows that changed.
-    /// An unchanged row still takes the new `run_id` (so `delete_unseen` keeps
-    /// it) but keeps its `synced_at` and its value rows. A changed one gets
-    /// the value rows `manifest` indexes for it in place of its old ones. A
-    /// deleted one takes its value rows with it, and its children in
-    /// `manifest`'s other resources, and theirs; the counts are of this
-    /// resource's rows only. The page is assumed validated by the runtime.
+    /// given). The counts it returns are of rows that changed. An unchanged
+    /// row still takes the new `run_id` (so `delete_unseen` keeps it) but
+    /// keeps its `synced_at` and its value rows. A changed one gets the value
+    /// rows `manifest` indexes for it in place of its old ones, and `at` as
+    /// its `synced_at`. A deleted one takes its value rows with it, and its
+    /// children in `manifest`'s other resources, and theirs; the counts are
+    /// of this resource's rows only. Each other resource that loses a row
+    /// that way has its listing restarted in the same transaction: its cursor
+    /// and its listing are dropped and it is due at `at`, so that a plugin
+    /// which lists only what changed since a mark in its cursor lists a
+    /// returning parent's children in full. The page is assumed validated by
+    /// the runtime.
     #[allow(clippy::too_many_arguments)]
     pub async fn apply_page(
         &self,
@@ -1591,7 +1649,7 @@ impl Store {
         listing_id: Option<&str>,
         listing_from_start: bool,
         manifest: &Manifest,
-    ) -> Result<(u32, u32), StoreError> {
+    ) -> Result<Applied, StoreError> {
         let decl = manifest.resource(resource);
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let mut upserted = 0u32;
@@ -1659,8 +1717,9 @@ impl Store {
                 upserted += 1;
             }
         }
-        let deleted =
+        let removed =
             delete_with_children(&mut tx, id, resource, page.deletes.clone(), manifest).await?;
+        restart_listings(&mut tx, id, &removed.others, at).await?;
         sqlx::query(
             "INSERT INTO resource_sync (plugin_id, resource, cursor, listing_id, \
              listing_from_start) VALUES (?, ?, ?, ?, ?) \
@@ -1675,20 +1734,26 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok((upserted, deleted))
+        Ok(Applied {
+            upserted,
+            deleted: removed.own,
+            restarted: removed.others,
+        })
     }
 
     /// One transaction: removes the resource's rows that the listing
     /// `listing_id` did not touch, each as a delete of [`Store::apply_page`]
-    /// removes it, with its value rows and its children. Returns how many of
-    /// this resource's rows it removed.
+    /// removes it, with its value rows and its children, and restarts the
+    /// listing of each other resource that lost a row, due at `at`, as
+    /// `apply_page` does. Nothing is upserted.
     pub async fn delete_unseen(
         &self,
         id: &str,
         resource: &str,
         listing_id: &str,
+        at: DateTime<Utc>,
         manifest: &Manifest,
-    ) -> Result<u32, StoreError> {
+    ) -> Result<Applied, StoreError> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let unseen: Vec<String> = sqlx::query_scalar(
             "SELECT item_id FROM resource_items WHERE plugin_id = ? AND resource = ? AND run_id <> ?",
@@ -1698,9 +1763,14 @@ impl Store {
         .bind(listing_id)
         .fetch_all(&mut *tx)
         .await?;
-        let n = delete_with_children(&mut tx, id, resource, unseen, manifest).await?;
+        let removed = delete_with_children(&mut tx, id, resource, unseen, manifest).await?;
+        restart_listings(&mut tx, id, &removed.others, at).await?;
         tx.commit().await?;
-        Ok(n)
+        Ok(Applied {
+            upserted: 0,
+            deleted: removed.own,
+            restarted: removed.others,
+        })
     }
 
     /// Rewrites every value row of the resource from its stored items, in

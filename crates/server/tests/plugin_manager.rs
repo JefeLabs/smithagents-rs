@@ -2804,6 +2804,80 @@ async fn a_failed_rebuild_keeps_the_stored_fingerprint_and_the_next_start_tries_
     assert_eq!(issue_cursors(&again), [None, Some("1".into())]);
 }
 
+/// Repositories with the ids `ids`, which declare no fields.
+fn repositories(ids: &[&str]) -> Vec<Item> {
+    ids.iter()
+        .map(|id| Item {
+            id: (*id).into(),
+            title: format!("Repository {id}"),
+            url: None,
+            updated_at: None,
+            version: None,
+            fields: json!({}),
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_cascade_restarts_the_childrens_listing_in_the_manager_too() {
+    let mut env = env().await;
+    // `repository` lists r1 and r2 the first time and r2 only after that,
+    // each a complete listing; `issue` answers `typed_pages`, whose a and d
+    // are r1's.
+    let listings = AtomicUsize::new(0);
+    let rt = Scripted::new(move |req| {
+        ok(match req.resource.as_str() {
+            "repository" => {
+                let ids: &[&str] = match listings.fetch_add(1, Ordering::SeqCst) {
+                    0 => &["r1", "r2"],
+                    _ => &["r2"],
+                };
+                page(repositories(ids), None, true)
+            }
+            _ => typed_pages(&req),
+        })
+    });
+    let m = env
+        .start_cfg(
+            vec![builtin(typed_manifest(), rt.runtime())],
+            no_secrets(),
+            two_pages_a_run(),
+        )
+        .await;
+    m.run_due().await;
+    assert_eq!(
+        issue_cursors(&rt),
+        [None, Some("1".into())],
+        "stopped at \"2\""
+    );
+    env.drain();
+
+    m.sync_now("typed", "repository").await.unwrap();
+    m.run_due().await;
+    // r1's issues a and d went with r1 (no event names them), and the issue
+    // listing, due at once, started again from the beginning, not from the
+    // "2" it had stopped at (the script lists a and d again: what this pins
+    // is where the listing starts).
+    assert_eq!(
+        synced(&env.drain()),
+        [ev("typed", "repository", 0, 1), ev("typed", "issue", 2, 0)]
+    );
+    assert_eq!(
+        issue_cursors(&rt),
+        [None, Some("1".into()), None, Some("1".into())]
+    );
+    assert_eq!(
+        env.store
+            .sync_state("typed", "issue")
+            .await
+            .unwrap()
+            .cursor
+            .as_deref(),
+        Some("2")
+    );
+    assert_eq!(issue_ids(&m, sorted("title")).await, ["a", "b", "c", "d"]);
+}
+
 #[tokio::test]
 async fn items_sorts_filters_and_lists_children_as_declared() {
     let env = env().await;

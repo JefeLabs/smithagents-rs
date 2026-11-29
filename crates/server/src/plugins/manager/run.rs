@@ -15,9 +15,10 @@ use smithagents_plugin_host::{CallError, CallPurpose, Unresolved};
 use smithagents_plugin_protocol::{FieldError, HostMode, PluginError, SyncPage, SyncRequest};
 use tokio::time::Instant;
 
-use super::{clean_message, commands, later, wall_after, Inner, Loaded, Managed, Problem};
+use super::{clean_message, commands, later, wall_after, Inner, Live, Loaded, Managed, Problem};
 use crate::intents::panic_text;
 use crate::plugins::settings;
+use crate::store::StoreError;
 
 const NO_PROGRESS: &str = "the plugin did not advance its cursor";
 
@@ -270,11 +271,7 @@ async fn fetch(
         }
         if page.done {
             if page.snapshot_complete && whole {
-                match inner
-                    .store
-                    .delete_unseen(&plugin.id, kind, &listing_id, &plugin.manifest)
-                    .await
-                {
+                match sweep(inner, plugin, kind, &listing_id).await {
                     Ok(n) => progress.deleted = progress.deleted.saturating_add(n),
                     Err(e) => return End::Store(format!("cannot remove unseen items: {e}")),
                 }
@@ -292,8 +289,9 @@ fn new_id() -> String {
 
 /// Stores the page's items, its cursor and the listing state together, and
 /// moves the in-memory state along under the same lock, so the two never
-/// disagree. After a done page the listing is over and the next one starts
-/// at the beginning.
+/// disagree: the resource's own, and that of each resource whose listing the
+/// page's deletes restarted. After a done page the listing is over and the
+/// next one starts at the beginning.
 async fn store_page(
     inner: &Inner,
     plugin: &Managed,
@@ -309,29 +307,74 @@ async fn store_page(
         (Some(listing_id), whole)
     };
     let _writes = plugin.sync_writes.lock().await;
-    let (upserted, deleted) = inner
+    let at = inner.now();
+    let applied = inner
         .store
         .apply_page(
             &plugin.id,
             kind,
             listing_id,
             page,
-            inner.now(),
+            at,
             next_id,
             next_from_start,
             &plugin.manifest,
         )
         .await
         .map_err(|e| format!("cannot store the page: {e}"))?;
-    progress.upserted = progress.upserted.saturating_add(upserted);
-    progress.deleted = progress.deleted.saturating_add(deleted);
+    progress.upserted = progress.upserted.saturating_add(applied.upserted);
+    progress.deleted = progress.deleted.saturating_add(applied.deleted);
     let mut live = plugin.live();
     if let Some(r) = live.resource_mut(kind) {
         r.sync.cursor = page.next_cursor.clone();
         r.sync.listing_id = next_id.map(str::to_string);
         r.sync.listing_from_start = next_from_start;
     }
+    restart(inner, &mut live, &applied.restarted, at);
     Ok(())
+}
+
+/// Removes what the complete listing `listing_id` did not return, and moves
+/// the in-memory state of each resource whose listing that restarted under
+/// the same lock, as [`store_page`] does. Returns how many of the resource's
+/// own items went.
+async fn sweep(
+    inner: &Inner,
+    plugin: &Managed,
+    kind: &str,
+    listing_id: &str,
+) -> Result<u32, StoreError> {
+    let _writes = plugin.sync_writes.lock().await;
+    let at = inner.now();
+    let applied = inner
+        .store
+        .delete_unseen(&plugin.id, kind, listing_id, at, &plugin.manifest)
+        .await?;
+    restart(inner, &mut plugin.live(), &applied.restarted, at);
+    Ok(applied.deleted)
+}
+
+/// Moves the in-memory state of each resource the store just restarted as
+/// the store moved its row, with the same `at`: its listing starts again
+/// from the beginning, and it is due at once. The caller holds the plugin's
+/// `sync_writes`, so no save of an older state comes between.
+fn restart(inner: &Inner, live: &mut Live, restarted: &[String], at: DateTime<Utc>) {
+    if restarted.is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    for r in live
+        .resources
+        .iter_mut()
+        .filter(|r| restarted.contains(&r.kind))
+    {
+        r.sync.cursor = None;
+        r.sync.listing_id = None;
+        r.sync.listing_from_start = true;
+        r.sync.next_due_at = Some(at);
+        r.due = now;
+    }
+    inner.wake.notify_one();
 }
 
 /// When the resource is next due after an ending.
