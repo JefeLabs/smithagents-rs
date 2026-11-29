@@ -78,9 +78,10 @@ impl FakeVault {
         self.read("calls.log").lines().map(str::to_owned).collect()
     }
 
-    /// The environment of every run, one after the other. It holds the
-    /// vault's own made-up secret: it stays in the test's scratch folder and
-    /// is never printed whole.
+    /// Of every run, one after the other, the variables it was given whose
+    /// names begin with `FAKE_VAULT_` or `SMITHAGENTS_`. It holds the vault's
+    /// own made-up secret: it stays in the test's scratch folder and is never
+    /// printed whole.
     pub fn env_log(&self) -> String {
         self.read("env.log")
     }
@@ -90,8 +91,9 @@ impl FakeVault {
         self.read("cwd.log")
     }
 
-    /// Writes the control file `file` (`value`, `delay`, `hang`, `fail`,
-    /// `signed-out`, `not-found`, `two-lines`, `not-text`).
+    /// Writes the control file `file` (`value`, `delay`, `version`, `hang`,
+    /// `fail`, `killed`, `signed-out`, `not-found`, `two-lines`, `too-much`,
+    /// `not-text`).
     pub fn set(&self, file: &str, text: &str) {
         fs::write(self.dir.join(file), text).unwrap();
     }

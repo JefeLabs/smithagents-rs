@@ -7,24 +7,37 @@
 # is `<directory of this script>/../vault`: the layout `tests/common/vault.rs`
 # (`FakeVault`) makes, so a test needs no process-wide variable.
 #
-# Every run appends "$*" as one line to `calls.log`, its environment to
-# `env.log` and its working directory (physical) to `cwd.log`. Then, in this
-# order, the first control file that exists decides:
-#   - `hang`: writes its process id to `hang.pid` and sleeps 600 s (as the
-#     same process);
-#   - `fail`: prints LEAK-vault-stdout to stdout and LEAK-vault-stderr to
-#     stderr, and exits 1;
-#   - `signed-out`: exits 4;
-#   - `not-found`: exits 3;
-#   - `two-lines`: prints `first` and `second`;
-#   - `not-text`: prints a line holding a byte that is not UTF-8;
+# Every run appends "$*" as one line to `calls.log`, the lines of its
+# environment that begin with FAKE_VAULT_ or SMITHAGENTS_ to `env.log` (the
+# rest is the test process's, and is not copied), and its working directory
+# (physical) to `cwd.log`. Then:
+#   - `--version`: prints the file `version` (nothing when it is absent);
+#   - else, in this order, the first control file that exists decides:
+#     - `hang`: writes its process id to `hang.pid` and sleeps 600 s (as
+#       the same process);
+#     - `fail`: prints LEAK-vault-stdout to stdout and LEAK-vault-stderr to
+#       stderr, and exits 1;
+#     - `killed`: ends itself with SIGKILL (no exit status);
+#     - `signed-out`: exits 4;
+#     - `not-found`: exits 3;
+#     - `two-lines`: prints `first` and `second`;
+#     - `too-much`: prints one line of more than 64 KiB;
+#     - `not-text`: prints a line holding a byte that is not UTF-8;
 #   - else it prints the file `value` (nothing when it is absent) and exits 0,
-#     after sleeping the seconds the file `delay` holds, when it exists.
+#     after sleeping the seconds the file `delay` holds, when it exists. A
+#     delay such as 0.3 needs a `sleep` that takes fractions of a second:
+#     macOS's and GNU's do, POSIX does not promise it.
 dir="${FAKE_VAULT_DIR:-$(dirname "$0")/../vault}"
 printf '%s\n' "$*" >> "$dir/calls.log"
-env >> "$dir/env.log"
+env | grep -E '^(FAKE_VAULT_|SMITHAGENTS_)' >> "$dir/env.log"
 pwd -P >> "$dir/cwd.log"
 
+if [ "$1" = "--version" ]; then
+  if [ -f "$dir/version" ]; then
+    cat "$dir/version"
+  fi
+  exit 0
+fi
 if [ -f "$dir/hang" ]; then
   printf '%s\n' "$$" > "$dir/hang.pid"
   exec sleep 600
@@ -33,6 +46,9 @@ if [ -f "$dir/fail" ]; then
   echo LEAK-vault-stdout
   echo LEAK-vault-stderr >&2
   exit 1
+fi
+if [ -f "$dir/killed" ]; then
+  kill -9 $$
 fi
 if [ -f "$dir/signed-out" ]; then
   exit 4
@@ -43,6 +59,22 @@ fi
 if [ -f "$dir/two-lines" ]; then
   echo first
   echo second
+  exit 0
+fi
+if [ -f "$dir/too-much" ]; then
+  # 1280 characters, printed 60 times on one line: 76,800 bytes.
+  chunk=0123456789
+  i=0
+  while [ "$i" -lt 7 ]; do
+    chunk="$chunk$chunk"
+    i=$((i + 1))
+  done
+  i=0
+  while [ "$i" -lt 60 ]; do
+    printf '%s' "$chunk"
+    i=$((i + 1))
+  done
+  echo
   exit 0
 fi
 if [ -f "$dir/not-text" ]; then

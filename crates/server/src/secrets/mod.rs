@@ -551,11 +551,22 @@ impl Inner {
 
     /// The outcome of `source`, from which `plugin`'s secret is taken. A
     /// variable or a command is the memory's to follow. A provider pointer
-    /// is followed here: for a provider's own secret it is refused, so a
-    /// chain of pointers has one provider in it at most and nothing waits on
-    /// itself; one that names no provider is answered at once, and not
-    /// remembered; any other is resolved by its provider's command, which
-    /// is remembered and run once for every asker of the same reference.
+    /// is followed here:
+    ///
+    /// - for a provider's own secret it is refused, so a chain of pointers
+    ///   has one provider in it at most and nothing waits on itself;
+    /// - one that names no provider is answered at once, and not
+    ///   remembered;
+    /// - while the manager says the provider's commands may not run (it is
+    ///   disabled, failed or did not load, the daemon is stopping, or the
+    ///   manager is gone), it is turned off, without reading or filling the
+    ///   memory: nothing it answered before is given;
+    /// - any other is resolved by its provider's command, which is
+    ///   remembered and run once for every asker of the same reference.
+    ///
+    /// A provider comes back on only by being enabled or given settings,
+    /// which forget what its references answered; so nothing it answered
+    /// before a turn-off outlives it.
     async fn follow(self: &Arc<Self>, plugin: &Plugin, source: &Source) -> Outcome {
         let Source::File(Pointer::Provider {
             provider,
@@ -567,8 +578,13 @@ impl Inner {
         if plugin.provider.is_some() {
             return provider::own_secret();
         }
-        if self.provider(provider).is_none() {
+        let Some((known, _)) = self.provider(provider) else {
             return provider::unknown(provider);
+        };
+        // Before `connect`, the resolution below waits for it.
+        let view = self.view.borrow().clone();
+        if view.is_some_and(|view| !view.commands_usable(provider.as_ref())) {
+            return provider::turned_off(&known.name);
         }
         let svc = SecretsService {
             inner: Arc::clone(self),

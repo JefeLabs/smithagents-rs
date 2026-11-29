@@ -216,7 +216,8 @@ fn turned_off_sentence(name: &str) -> String {
     format!("{name} is turned off")
 }
 
-fn turned_off(name: &str) -> Outcome {
+/// The provider named `name` cannot run its commands now.
+pub(super) fn turned_off(name: &str) -> Outcome {
     Outcome::logged_as(
         SecretState::Unavailable,
         turned_off_sentence(name),

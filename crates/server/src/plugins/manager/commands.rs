@@ -210,6 +210,9 @@ pub(super) async fn install(
     }
     // A check that began before the install must not store its answer.
     plugin.live().command_checks.forget();
+    // Nor may a secrets provider's "not installed", remembered for its
+    // references: a provider has no resources, and returns just below.
+    inner.secrets.forget(&plugin.manifest.id);
     if plugin.manifest.resources.is_empty() {
         return Ok(());
     }

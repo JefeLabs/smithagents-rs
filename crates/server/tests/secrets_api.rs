@@ -845,6 +845,68 @@ async fn a_plugin_pointer_is_set_and_removed_and_each_refusal_has_its_code() {
     assert_no_value(&logs.text());
 }
 
+/// [`plugins`] and the made-up vault `fake-vault` (built in, a provider),
+/// whose command this fixture's `bin` does not hold.
+fn plugins_with_vault() -> Vec<LoadedPlugin> {
+    let mut plugins = plugins();
+    plugins.push(vault_plugin());
+    plugins
+}
+
+// Review Focus 4: a provider's own secret pointed at a provider is refused
+// by the route, whatever the provider, and nothing is written. Another
+// plugin's secret may point at it.
+#[tokio::test]
+async fn a_provider_s_own_secret_pointed_at_a_provider_is_refused_by_the_route() {
+    let fx = fixture_with(plugins_with_vault).await;
+    let url = "/v1/secrets/plugins/fake-vault/config";
+    for provider in ["fake-vault", "no-vault"] {
+        let (status, body) = fx
+            .call(
+                Method::PUT,
+                url,
+                Some(json!({"kind": "provider", "provider": provider, "reference": "team/x"})),
+            )
+            .await;
+        assert_eq!(
+            (status, body),
+            (
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "error": "invalid_pointer",
+                    "message": "A provider's own secret cannot point at a provider."
+                })
+            ),
+            "{provider}"
+        );
+        assert!(!fx.file().exists(), "{provider}: nothing is written");
+    }
+    let (status, body) = fx
+        .call(
+            Method::PUT,
+            url,
+            Some(json!({"kind": "env", "name": "A1_API_OWN_UNSET_V1"})),
+        )
+        .await;
+    assert_eq!((status, &body["state"]), (StatusCode::OK, &json!("empty")));
+
+    let (status, body) = fx
+        .call(
+            Method::PUT,
+            "/v1/secrets/plugins/plain-plug/token",
+            Some(json!({"kind": "provider", "provider": "fake-vault", "reference": "team/x"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (&body["state"], &body["message"]),
+        (
+            &json!("unavailable"),
+            &json!("Fake Vault needs Fake Vault CLI (fake-vault): not installed")
+        )
+    );
+}
+
 #[tokio::test]
 async fn delete_is_among_the_cors_methods() {
     let fx = fixture().await;
@@ -1482,13 +1544,19 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
         ["get team/jira-token", "get team/jira-token"]
     );
     assert_no_value(&vault.read("calls.log"));
+    let env = vault.env_log();
     assert!(
-        vault
-            .env_log()
-            .lines()
+        env.lines()
             .any(|line| line == "FAKE_VAULT_CONFIG=cfg-5ecret"),
         "the vault was not given its own secret"
     );
+    // SMITHAGENTS_SECRET_LEAK_PLUG__TOKEN is set while the vault runs: no
+    // variable of the daemon's own reaches it.
+    assert!(
+        !env.lines().any(|line| line.starts_with("SMITHAGENTS_")),
+        "the vault was given a SMITHAGENTS_ variable"
+    );
+    assert!(!env.contains("daemon-5ecret"));
 
     let (_, body) = fx.send(Method::GET, "/v1/secrets", "").await;
     answers.push(body);

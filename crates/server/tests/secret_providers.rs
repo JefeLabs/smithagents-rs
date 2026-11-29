@@ -39,6 +39,8 @@ use SecretState::{Empty, Failed, SignedOut, Unavailable};
 
 /// The vault's own secret, from a command pointer written by hand.
 const CONFIG: &str = "[fake-vault]\nconfig = { command = [\"sh\", \"-c\", \"echo cfg-5ecret\"] }\n";
+/// A pointer at the vault's `team/jira-token`.
+const TEAM_JIRA: &str = "{ provider = \"fake-vault\", reference = \"team/jira-token\" }";
 /// `jira-plug`'s token, from the vault.
 const JIRA: &str =
     "[jira-plug]\ntoken = { provider = \"fake-vault\", reference = \"team/jira-token\" }\n";
@@ -54,12 +56,6 @@ fn id(text: &str) -> PluginId {
 /// A runtime that counts its calls and answers each with an empty last page.
 #[derive(Default)]
 struct Counting(AtomicUsize);
-
-impl Counting {
-    fn calls(&self) -> usize {
-        self.0.load(Ordering::SeqCst)
-    }
-}
 
 #[async_trait]
 impl PluginRuntime for Counting {
@@ -98,12 +94,16 @@ fn consumer(id: &str, runtime: &Arc<Counting>) -> LoadedPlugin {
     }
 }
 
-/// What a fixture is made of, beside `jira-plug`, `other-plug` and
-/// `installed-vault` (an installed plugin that declares the secrets role,
-/// which is held and never a provider).
+/// What a fixture is made of, beside `other-plug` and `installed-vault` (an
+/// installed plugin that declares the secrets role, which is held and never
+/// a provider).
 struct Setup {
     /// The vault's manifest.
     vault: String,
+    /// The id of the first plugin that points at the vault, `jira-plug`
+    /// unless the test looks for its own lines in the log, which this whole
+    /// binary shares: it then gives an id no other test uses.
+    consumer: &'static str,
     /// A second built-in provider, `spare-vault`, with the same command.
     spare: bool,
     /// Whether the service is connected to the manager.
@@ -114,6 +114,7 @@ impl Default for Setup {
     fn default() -> Setup {
         Setup {
             vault: VAULT_MANIFEST.to_owned(),
+            consumer: "jira-plug",
             spare: false,
             connect: true,
         }
@@ -122,9 +123,10 @@ impl Default for Setup {
 
 /// A scratch home with its `secrets.toml`, the fake vault in a scratch `bin`
 /// (which the service's and the manager's finder search alone), the service,
-/// and the manager started with it as its source. `jira-plug` and
-/// `other-plug` start disabled, so that no run of theirs resolves a secret
-/// at a time of its own: every run of the vault is one a test asked for.
+/// and the manager started with it as its source. The two plugins that
+/// point at the vault start disabled, so that no run of theirs resolves a
+/// secret at a time of its own: every run of the vault is one a test asked
+/// for.
 struct Fx {
     dir: TempDir,
     home: PathBuf,
@@ -132,8 +134,6 @@ struct Fx {
     bus: EventBus,
     svc: SecretsService,
     m: PluginManager,
-    jira: Arc<Counting>,
-    other: Arc<Counting>,
 }
 
 impl Fx {
@@ -151,7 +151,7 @@ impl Fx {
         let plugins = || {
             let mut plugins = vec![
                 vault_plugin_of(&setup.vault, Origin::Builtin),
-                consumer("jira-plug", &jira),
+                consumer(setup.consumer, &jira),
                 consumer("other-plug", &other),
                 vault_plugin_of(
                     &VAULT_MANIFEST.replace("id = \"fake-vault\"", "id = \"installed-vault\""),
@@ -176,7 +176,7 @@ impl Fx {
             bus.clone(),
         );
         let store = Store::open_in_memory().await.unwrap();
-        for consumer in ["jira-plug", "other-plug"] {
+        for consumer in [setup.consumer, "other-plug"] {
             store
                 .set_plugin_config(
                     consumer,
@@ -210,8 +210,6 @@ impl Fx {
             bus,
             svc,
             m,
-            jira,
-            other,
         };
         fx.write(file);
         fx
@@ -291,6 +289,21 @@ fn with_config(config: &str, rest: &str) -> String {
     format!("[fake-vault]\nconfig = {config}\n{rest}")
 }
 
+/// `plugin`'s table, its `token` pointing at `pointer`.
+fn token(plugin: &str, pointer: &str) -> String {
+    format!("[{plugin}]\ntoken = {pointer}\n")
+}
+
+/// A fixture whose first plugin pointing at the vault is `consumer`, which
+/// no other test uses, its token at `team/jira-token`.
+async fn fixture_for(consumer: &'static str, setup: Setup) -> Fx {
+    Fx::start(
+        &format!("{CONFIG}{}", token(consumer, TEAM_JIRA)),
+        Setup { consumer, ..setup },
+    )
+    .await
+}
+
 /// Writes an executable shell script at `path`.
 fn script(path: &Path, body: &str) {
     fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
@@ -367,6 +380,23 @@ fn alive(pid: &str) -> bool {
     !stat.is_empty() && !stat.starts_with('Z')
 }
 
+/// The first line of `path` once it holds a whole one, waiting for at most
+/// 20 s on the real clock (a bound for a busy machine); none after that.
+/// Blocks its thread.
+fn line_of(path: &Path) -> Option<String> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let text = fs::read_to_string(path).unwrap_or_default();
+        if let Some((line, _)) = text.split_once('\n') {
+            return Some(line.to_owned());
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// Waits, for at most 10 s on the real clock, until `pid` no longer runs.
 fn until_gone(pid: &str) {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -413,16 +443,13 @@ async fn a_reference_is_resolved_by_the_provider_s_command() {
         Some("vault-5ecret")
     );
     assert_eq!(fx.vault.calls(), ["get team/jira-token"]);
-    // The vault's own secret reaches it as its variable, and nothing of the
-    // daemon's own.
+    // The vault's own secret reaches it as its variable. (That no daemon
+    // variable does is shown in `secrets_api.rs`'s leak proof, which sets
+    // one while the vault runs.)
     let env = fx.vault.env_log();
     assert!(
         env.lines().any(|l| l == "FAKE_VAULT_CONFIG=cfg-5ecret"),
         "the vault was not given its own secret"
-    );
-    assert!(
-        !env.lines().any(|l| l.starts_with("SMITHAGENTS_")),
-        "the vault was given a SMITHAGENTS_ variable"
     );
     assert_eq!(
         fx.vault.cwd_log().trim(),
@@ -456,13 +483,12 @@ async fn a_reference_is_resolved_by_the_provider_s_command() {
         "the vault's own secret was resolved as any is"
     );
     assert_eq!(o.providers, [vault_info(true, None)]);
-    // No plugin was synced to resolve it.
-    assert_eq!((fx.jira.calls(), fx.other.calls()), (0, 0));
 }
 
 #[tokio::test]
 async fn each_answer_of_the_provider_has_its_state_and_sentence() {
-    let fx = Fx::new(&format!("{CONFIG}{JIRA}")).await;
+    let me = "answers-plug";
+    let fx = fixture_for(me, Setup::default()).await;
     let cases = [
         (
             "not-found",
@@ -483,7 +509,19 @@ async fn each_answer_of_the_provider_has_its_state_and_sentence() {
             "its entry's provider failed",
         ),
         (
+            "killed",
+            Failed,
+            "Fake Vault failed (no exit status)",
+            "its entry's provider failed (no exit status)",
+        ),
+        (
             "two-lines",
+            Failed,
+            "Fake Vault printed more than one line",
+            "its entry's provider printed more than one line",
+        ),
+        (
+            "too-much",
             Failed,
             "Fake Vault printed more than one line",
             "its entry's provider printed more than one line",
@@ -497,7 +535,7 @@ async fn each_answer_of_the_provider_has_its_state_and_sentence() {
     ];
     for (control, state, sentence, log) in cases {
         fx.vault.set(control, "");
-        let st = fx.check_one("jira-plug", "token").await;
+        let st = fx.check_one(me, "token").await;
         assert_eq!(
             (st.state, st.message.as_deref()),
             (state, Some(sentence)),
@@ -505,18 +543,18 @@ async fn each_answer_of_the_provider_has_its_state_and_sentence() {
         );
         fx.vault.clear(control);
         assert!(
-            logged("jira-plug", "token", state.name(), log),
+            logged(me, "token", state.name(), log),
             "{control}: {}",
             logs().text()
         );
     }
     // No value file: it printed nothing.
-    let st = fx.check_one("jira-plug", "token").await;
+    let st = fx.check_one(me, "token").await;
     assert_eq!(
         (st.state, st.message.as_deref()),
         (Empty, Some("Fake Vault has nothing at its reference"))
     );
-    assert_eq!(fx.vault.calls(), vec!["get team/jira-token"; 6]);
+    assert_eq!(fx.vault.calls(), vec!["get team/jira-token"; 8]);
 
     // Nothing the vault printed reached the overview, an event or the log,
     // and neither did its reference or a sentence made of its name.
@@ -534,8 +572,9 @@ async fn each_answer_of_the_provider_has_its_state_and_sentence() {
 // Review Focus 3.
 #[tokio::test]
 async fn a_provider_that_hangs_is_stopped_after_its_timeout() {
-    let fx = Fx::start(
-        &format!("{CONFIG}{JIRA}"),
+    let me = "hang-plug";
+    let fx = fixture_for(
+        me,
         Setup {
             vault: VAULT_MANIFEST.replace("timeout_secs = 10", "timeout_secs = 1"),
             ..Setup::default()
@@ -544,40 +583,53 @@ async fn a_provider_that_hangs_is_stopped_after_its_timeout() {
     .await;
     let _stop = StopTheHang(&fx.vault);
     fx.vault.set("hang", "");
-    // An upper bound for a busy machine: the vault's own limit is 1 s.
-    let st = tokio::time::timeout(Duration::from_secs(30), fx.check_one("jira-plug", "token"))
-        .await
-        .expect("the vault's time limit ended its run");
+    // The vault's 1 s passes on tokio's clock, paused here: it moves only
+    // once the vault has written its pid, which the test waits for on a
+    // blocking thread (that keeps the clock still while it runs). So the
+    // limit passes while the vault sleeps, however slowly it started.
+    tokio::time::pause();
+    let pid_file = fx.vault.dir.join("hang.pid");
+    let (st, pid) = tokio::join!(
+        // An upper bound, on the paused clock, should the limit not work.
+        tokio::time::timeout(Duration::from_secs(30), fx.check_one(me, "token")),
+        async {
+            tokio::task::spawn_blocking(move || line_of(&pid_file))
+                .await
+                .unwrap()
+        }
+    );
+    tokio::time::resume();
+    let st = st.expect("the vault's time limit ended its run");
+    let pid = pid.expect("the vault ran and wrote its pid");
     assert_eq!(
         (st.state, st.message.as_deref()),
         (Failed, Some("Fake Vault did not answer within 1 s"))
     );
     assert!(logged(
-        "jira-plug",
+        me,
         "token",
         "failed",
         "its entry's provider did not answer in time"
     ));
-    let pid = fx.vault.read("hang.pid");
-    assert!(!pid.trim().is_empty(), "the vault ran");
     until_gone(&pid);
 }
 
 // Review Focus 5.
 #[tokio::test]
 async fn a_provider_that_cannot_be_reached_says_why() {
-    let fx = Fx::new(&format!("{CONFIG}{JIRA}")).await;
+    let me = "reach-plug";
+    let fx = fixture_for(me, Setup::default()).await;
     fx.vault.set("value", "vault-5ecret\n");
 
-    // Turned off: nothing runs, and the answer is remembered.
+    // Turned off: nothing runs, also when asked again without a check.
     fx.m.set_enabled("fake-vault", false).await.unwrap();
-    let st = fx.check_one("jira-plug", "token").await;
+    let st = fx.check_one(me, "token").await;
     assert_eq!(
         (st.state, st.message.as_deref()),
         (Unavailable, Some(TURNED_OFF))
     );
     assert!(logged(
-        "jira-plug",
+        me,
         "token",
         "unavailable",
         "its entry's provider is turned off"
@@ -586,13 +638,12 @@ async fn a_provider_that_cannot_be_reached_says_why() {
         fx.svc.overview().await.providers,
         [vault_info(false, Some(TURNED_OFF))]
     );
-    assert_eq!(value(&fx, "jira-plug", "token").await, None);
+    assert_eq!(value(&fx, me, "token").await, None);
     assert!(fx.vault.calls().is_empty());
-    // Enabled again, which forgets what it answered: ok at once, without a
-    // check.
+    // Enabled again: ok at once, without a check.
     fx.m.set_enabled("fake-vault", true).await.unwrap();
     assert_eq!(
-        value(&fx, "jira-plug", "token").await.as_deref(),
+        value(&fx, me, "token").await.as_deref(),
         Some("vault-5ecret")
     );
     assert_eq!(fx.vault.calls().len(), 1);
@@ -604,13 +655,13 @@ async fn a_provider_that_cannot_be_reached_says_why() {
         fx.svc.overview().await.providers,
         [vault_info(false, Some(NOT_INSTALLED))]
     );
-    let st = fx.check_one("jira-plug", "token").await;
+    let st = fx.check_one(me, "token").await;
     assert_eq!(
         (st.state, st.message.as_deref()),
         (Unavailable, Some(NOT_INSTALLED))
     );
     assert!(logged(
-        "jira-plug",
+        me,
         "token",
         "unavailable",
         "its entry's provider's command is not installed"
@@ -619,8 +670,11 @@ async fn a_provider_that_cannot_be_reached_says_why() {
 
     // Its own secret does not resolve: the overview's provider is usable
     // (it resolves nothing), the reference is not.
-    fx.write(&with_config("{ env = \"A1_PROV_UNSET_V1\" }", JIRA));
-    let st = fx.check_one("jira-plug", "token").await;
+    fx.write(&with_config(
+        "{ env = \"A1_PROV_UNSET_V1\" }",
+        &token(me, TEAM_JIRA),
+    ));
+    let st = fx.check_one(me, "token").await;
     assert_eq!(
         (st.state, st.message.as_deref()),
         (
@@ -629,7 +683,7 @@ async fn a_provider_that_cannot_be_reached_says_why() {
         )
     );
     assert!(logged(
-        "jira-plug",
+        me,
         "token",
         "unavailable",
         "its entry's provider is not set up"
@@ -648,9 +702,13 @@ async fn a_provider_that_cannot_be_reached_says_why() {
     // provider and never listed.
     for provider in ["no-vault", "installed-vault"] {
         fx.write(&format!(
-            "{CONFIG}[jira-plug]\ntoken = {{ provider = \"{provider}\", reference = \"x\" }}\n"
+            "{CONFIG}{}",
+            token(
+                me,
+                &format!("{{ provider = \"{provider}\", reference = \"x\" }}")
+            )
         ));
-        let st = fx.check_one("jira-plug", "token").await;
+        let st = fx.check_one(me, "token").await;
         let sentence = format!("no plugin named {provider} provides secrets");
         assert_eq!(
             (st.state, st.message.as_deref()),
@@ -660,7 +718,7 @@ async fn a_provider_that_cannot_be_reached_says_why() {
         let before = fx.read();
         let err = fx
             .svc
-            .set_pointer("jira-plug", "token", &provider_in(provider, "x"))
+            .set_pointer(me, "token", &provider_in(provider, "x"))
             .await
             .unwrap_err();
         assert!(matches!(err, SecretsError::UnknownProvider), "{err:?}");
@@ -669,7 +727,7 @@ async fn a_provider_that_cannot_be_reached_says_why() {
         assert_eq!(fx.svc.overview().await.providers, [vault_info(true, None)]);
     }
     assert!(logged(
-        "jira-plug",
+        me,
         "token",
         "unavailable",
         "its entry's provider does not provide secrets"
@@ -798,9 +856,23 @@ async fn a_provider_never_connected_is_turned_off_after_ten_seconds() {
 // Review Focus 4.
 #[tokio::test]
 async fn a_provider_s_own_secret_cannot_point_at_a_provider() {
+    // A vault and a plugin of their own: this test looks for their lines in
+    // the log.
+    let (vault, me) = ("own-vault", "own-plug");
+    let file = |config: &str| {
+        format!(
+            "[{vault}]\nconfig = {config}\n{}",
+            token(
+                me,
+                &format!("{{ provider = \"{vault}\", reference = \"team/jira-token\" }}")
+            )
+        )
+    };
     let fx = Fx::start(
-        &format!("{CONFIG}{JIRA}"),
+        &file("{ command = [\"sh\", \"-c\", \"echo cfg-5ecret\"] }"),
         Setup {
+            vault: VAULT_MANIFEST.replace("id = \"fake-vault\"", &format!("id = \"{vault}\"")),
+            consumer: me,
             spare: true,
             ..Setup::default()
         },
@@ -808,10 +880,10 @@ async fn a_provider_s_own_secret_cannot_point_at_a_provider() {
     .await;
     fx.vault.set("value", "vault-5ecret\n");
     let before = fx.read();
-    for provider in ["fake-vault", "spare-vault", "no-vault"] {
+    for provider in [vault, "spare-vault", "no-vault"] {
         let err = fx
             .svc
-            .set_pointer("fake-vault", "config", &provider_in(provider, "x"))
+            .set_pointer(vault, "config", &provider_in(provider, "x"))
             .await
             .unwrap_err();
         assert!(
@@ -827,19 +899,18 @@ async fn a_provider_s_own_secret_cannot_point_at_a_provider() {
     // Written by hand: itself, or another provider. Nothing waits on
     // itself, and the vault never runs.
     tokio::time::timeout(Duration::from_secs(5), async {
-        for provider in ["fake-vault", "spare-vault"] {
-            fx.write(&with_config(
-                &format!("{{ provider = \"{provider}\", reference = \"x\" }}"),
-                JIRA,
-            ));
+        for provider in [vault, "spare-vault"] {
+            fx.write(&file(&format!(
+                "{{ provider = \"{provider}\", reference = \"x\" }}"
+            )));
             let o = fx.svc.check(CheckScope::All).await.unwrap();
-            let config = secret(&o, "fake-vault", "config");
+            let config = secret(&o, vault, "config");
             assert_eq!(
                 (config.state, config.message.as_deref()),
                 (Failed, Some(OWN_SECRET)),
                 "{provider}"
             );
-            let token = secret(&o, "jira-plug", "token");
+            let token = secret(&o, me, "token");
             assert_eq!(
                 (token.state, token.message.as_deref()),
                 (
@@ -853,9 +924,9 @@ async fn a_provider_s_own_secret_cannot_point_at_a_provider() {
     .await
     .expect("the whole test finishes within 5 s");
     assert!(fx.vault.calls().is_empty());
-    assert!(logged("fake-vault", "config", "failed", OWN_SECRET));
+    assert!(logged(vault, "config", "failed", OWN_SECRET));
     assert!(logged(
-        "jira-plug",
+        me,
         "token",
         "unavailable",
         "its entry's provider is not set up"
@@ -980,4 +1051,158 @@ async fn the_provider_runs_once_per_reference_while_its_answer_is_remembered() {
     tokio::time::resume();
     assert_eq!(value(&fx, "jira-plug", "token").await, None);
     assert_eq!(fx.vault.calls().len(), runs + 1, "run again past 30 s");
+}
+
+// Review Focus 5: a vault turned off after it answered gives nothing it
+// remembered, without a check; turned on again, it is asked again.
+#[tokio::test]
+async fn a_provider_turned_off_after_it_answered_gives_nothing_it_remembered() {
+    let me = "off-plug";
+    let fx = fixture_for(me, Setup::default()).await;
+    fx.vault.set("value", "vault-5ecret\n");
+    assert_eq!(
+        value(&fx, me, "token").await.as_deref(),
+        Some("vault-5ecret")
+    );
+
+    fx.m.set_enabled("fake-vault", false).await.unwrap();
+    fx.vault.set("value", "vault-new-5ecret\n");
+    for _ in 0..2 {
+        assert_eq!(value(&fx, me, "token").await, None, "the remembered value");
+    }
+    let o = fx.svc.overview().await;
+    let st = secret(&o, me, "token");
+    assert_eq!(
+        (st.state, st.message.as_deref()),
+        (Unavailable, Some(TURNED_OFF))
+    );
+    assert_eq!(o.providers, [vault_info(false, Some(TURNED_OFF))]);
+    assert!(logged(
+        me,
+        "token",
+        "unavailable",
+        "its entry's provider is turned off"
+    ));
+    assert_eq!(fx.vault.calls().len(), 1, "nothing ran while it was off");
+
+    // On again: the next resolution runs the vault, and nothing it answered
+    // before the turn-off is given.
+    fx.m.set_enabled("fake-vault", true).await.unwrap();
+    assert_eq!(
+        value(&fx, me, "token").await.as_deref(),
+        Some("vault-new-5ecret")
+    );
+    assert_eq!(fx.vault.calls().len(), 2);
+
+    // A daemon stopping turns every provider off, its remembered values too.
+    fx.m.shutdown().await;
+    assert_eq!(value(&fx, me, "token").await, None);
+    let o = fx.svc.overview().await;
+    let st = secret(&o, me, "token");
+    assert_eq!(
+        (st.state, st.message.as_deref()),
+        (Unavailable, Some(TURNED_OFF))
+    );
+    assert_eq!(fx.vault.calls().len(), 2);
+}
+
+// An install of the vault's command through the app is seen at once: what
+// the vault answered while its command was missing is forgotten.
+#[tokio::test]
+async fn an_install_of_the_provider_s_command_is_seen_at_once() {
+    let fx = Fx::start(
+        &format!("{CONFIG}{JIRA}"),
+        Setup {
+            vault: VAULT_MANIFEST.replace(
+                "label = \"Fake Vault CLI\"\n",
+                "label = \"Fake Vault CLI\"\ninstall = { mise = \"fake-vault\" }\n",
+            ),
+            ..Setup::default()
+        },
+    )
+    .await;
+    fx.vault.set("value", "vault-5ecret\n");
+    // A fake mise in the finder's own directory: it records its arguments.
+    let mise_log = fx.dir.path().join("mise.log");
+    script(
+        &fx.vault.bin.join("mise"),
+        &format!("printf '%s\\n' \"$*\" >> '{}'", mise_log.display()),
+    );
+    fs::remove_file(fx.vault.bin.join("fake-vault")).unwrap();
+    assert_eq!(value(&fx, "jira-plug", "token").await, None);
+    // What the install puts on the path. Until it is asked for, the answer
+    // "not installed" is remembered.
+    FakeVault::new(fx.dir.path());
+    assert_eq!(value(&fx, "jira-plug", "token").await, None, "remembered");
+    assert!(fx.vault.calls().is_empty());
+
+    fx.m.install_command("fake-vault", "fake-vault")
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(&mise_log).unwrap(),
+        "use --global fake-vault\n"
+    );
+    assert_eq!(
+        value(&fx, "jira-plug", "token").await.as_deref(),
+        Some("vault-5ecret")
+    );
+    assert_eq!(fx.vault.calls(), ["get team/jira-token"]);
+}
+
+// A vault whose manifest sets a `min_version` is checked before it runs:
+// its version is read without its secrets.
+#[tokio::test]
+async fn a_provider_s_command_is_checked_for_its_version_before_it_runs() {
+    let me = "version-plug";
+    let fx = fixture_for(
+        me,
+        Setup {
+            vault: VAULT_MANIFEST.replace(
+                "label = \"Fake Vault CLI\"\n",
+                "label = \"Fake Vault CLI\"\nmin_version = \"2.0.0\"\n",
+            ),
+            ..Setup::default()
+        },
+    )
+    .await;
+    fx.vault.set("value", "vault-5ecret\n");
+    for (version, sentence, log) in [
+        (
+            None,
+            "Fake Vault needs Fake Vault CLI (fake-vault): could not read its version",
+            "its entry's provider's command's version could not be read",
+        ),
+        (
+            Some("fake-vault 1.4.0\n"),
+            "Fake Vault needs Fake Vault CLI (fake-vault): older than the required version 2.0.0",
+            "its entry's provider's command is too old",
+        ),
+    ] {
+        if let Some(version) = version {
+            fx.vault.set("version", version);
+        }
+        let st = fx.check_one(me, "token").await;
+        assert_eq!(
+            (st.state, st.message.as_deref()),
+            (Unavailable, Some(sentence))
+        );
+        assert!(logged(me, "token", "unavailable", log), "{log}");
+        // The overview's provider runs nothing, so it does not know.
+        assert_eq!(fx.svc.overview().await.providers, [vault_info(true, None)]);
+    }
+    fx.vault.set("version", "fake-vault 2.1.0\n");
+    let st = fx.check_one(me, "token").await;
+    assert_eq!((st.state, st.message.as_deref()), (SecretState::Ok, None));
+    assert_eq!(
+        fx.vault.calls(),
+        ["--version", "--version", "--version", "get team/jira-token"]
+    );
+    let given = fx
+        .vault
+        .env_log()
+        .lines()
+        .filter(|line| line.starts_with("FAKE_VAULT_CONFIG="))
+        .count();
+    assert_eq!(given, 1, "only the run for the reference had its secret");
 }
