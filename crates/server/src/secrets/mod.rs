@@ -11,7 +11,8 @@
 //! `SMITHAGENTS_SECRET_<PLUGIN>__<KEY>` when it is set and not empty; else,
 //! for a built-in plugin, the command its manifest names (`from_command`).
 //! While the file cannot be used, every resolution fails with the file's
-//! sentence and nothing else is tried. Each resolution reads the file again
+//! sentence and nothing else is tried; the log gives only its reason's
+//! class, never a table or a key. Each resolution reads the file again
 //! when it changed, which drops every memory of what commands answered.
 //!
 //! A provider pointer is resolved by its provider's command
@@ -49,7 +50,7 @@ use smithagents_plugin_host::{
 use smithagents_plugin_protocol::{Manifest, PluginId, SecretDecl};
 use tokio::sync::watch;
 
-use self::file::{shown, write_entry, Edit, Entries, FileRead, SecretsFile, WriteError};
+use self::file::{shown, write_entry, Edit, Entries, FileRead, SecretsFile, Unusable, WriteError};
 /// The `PUT` route's `invalid_pointer` sentence for a command pointer, which
 /// the app never sets.
 pub(crate) use self::pointer::COMMAND_BY_HAND;
@@ -74,7 +75,9 @@ pub enum CheckScope {
 
 /// Why the service did not do what it was asked. Each message is a fixed
 /// sentence or the file's own sentence (which names a table, a key or a
-/// line, never what a line holds): never what the app sent.
+/// line, never what a line holds): never what the app sent. The file's
+/// sentence is for the holder of the daemon's token only, and is never
+/// logged: a table or a key can be a pasted token.
 #[derive(Debug, thiserror::Error)]
 pub enum SecretsError {
     #[error("no such plugin")]
@@ -196,11 +199,12 @@ impl Found {
 
 /// How a plugin's secret is resolved under the file as it was read.
 enum Plan {
-    /// The file cannot be used: its sentence, and the source the secret is
-    /// shown as taken from, as if the file had no entries.
+    /// The file cannot be used: its sentence and what the log says of it,
+    /// and the source the secret is shown as taken from, as if the file had
+    /// no entries.
     Unusable {
         source: Option<Source>,
-        sentence: String,
+        unusable: Unusable,
     },
     Follow(Source),
     /// Nothing points anywhere.
@@ -514,9 +518,10 @@ impl Inner {
 
     /// Resolves a declared secret by the order, records what it found, and
     /// answers its status and its value or sentence. A failure is logged by
-    /// plugin, key, state and the sentence the log is given (see
-    /// [`resolve::logged`]). Takes the service's own handle, which a
-    /// provider's resolution resolves the provider's own secrets with.
+    /// plugin, key, state and what [`resolve::logged`] gives, which never
+    /// holds text from `secrets.toml` (while the file cannot be used, its
+    /// reason's class). Takes the service's own handle, which a provider's
+    /// resolution resolves the provider's own secrets with.
     async fn resolve(
         self: &Arc<Self>,
         plugin: &Plugin,
@@ -528,9 +533,10 @@ impl Inner {
         });
         let by_the_file = matches!(plan, Plan::Unusable { .. });
         let (source, outcome) = match plan {
-            Plan::Unusable { source, sentence } => {
-                (source, Outcome::missing(SecretState::Failed, sentence))
-            }
+            Plan::Unusable { source, unusable } => (
+                source,
+                Outcome::logged_as(SecretState::Failed, unusable.sentence, unusable.logged),
+            ),
             Plan::Nothing => (
                 None,
                 Outcome::missing(SecretState::NotSet, NOTHING_CONFIGURED),
@@ -547,7 +553,7 @@ impl Inner {
                 sentence,
                 log,
             } => {
-                let logged = resolve::logged(source.as_ref(), state, &sentence, log);
+                let logged = resolve::logged(source.as_ref(), state, &sentence, log.as_deref());
                 tracing::warn!(
                     plugin = %plugin.id,
                     key = %decl.key,
@@ -692,7 +698,7 @@ impl Inner {
             let read = file.current();
             // The file's sentence while it cannot be used.
             let unusable = match read {
-                FileRead::Unusable(sentence) => Some(sentence.clone()),
+                FileRead::Unusable(unusable) => Some(unusable.sentence.clone()),
                 FileRead::Missing | FileRead::Read(_) => None,
             };
             let sources: Vec<Vec<Option<Source>>> = self
@@ -814,10 +820,10 @@ impl Inner {
 /// How `decl` is resolved under the file as `read`.
 fn plan(read: &FileRead, plugin: &Plugin, decl: &Declared) -> Plan {
     let chosen = match read {
-        FileRead::Unusable(sentence) => {
+        FileRead::Unusable(unusable) => {
             return Plan::Unusable {
                 source: choose(None, plugin, decl),
-                sentence: sentence.clone(),
+                unusable: unusable.clone(),
             }
         }
         FileRead::Missing => choose(None, plugin, decl),

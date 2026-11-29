@@ -7,9 +7,13 @@
 //! others can write cannot be used, and neither can one with a mistake. The
 //! file may hold a pasted token (a command's argument, or a value typed where
 //! a pointer belongs), so a sentence about it names a table, a key or a line
-//! and never quotes its text.
+//! and never quotes its text. A token can also be pasted AS a table or a key,
+//! so the daemon's log is given only the class of a reason ([`Unusable`]),
+//! which names neither: the log never holds text from the file.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 use std::fs::{File, Metadata};
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
@@ -48,8 +52,93 @@ pub(crate) enum FileRead {
     /// There is no file: no entries.
     Missing,
     Read(Entries),
-    /// The whole sentence: `secrets.toml cannot be used: REASON`.
-    Unusable(String),
+    /// The file cannot be used: its sentence, and what the log says.
+    Unusable(Unusable),
+}
+
+/// Why the file cannot be used, in its two texts, both made from one
+/// [`Reason`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Unusable {
+    /// `secrets.toml cannot be used: REASON`, for the overview and the
+    /// API's answers, which reach the holder of the daemon's token only. It
+    /// can name a table or a key as the owner wrote it.
+    pub(crate) sentence: String,
+    /// `secrets.toml cannot be used: CLASS`, for the daemon's log: it names
+    /// no table and no key, and holds nothing of the file but a line number.
+    pub(crate) logged: String,
+}
+
+impl From<Reason> for Unusable {
+    fn from(reason: Reason) -> Unusable {
+        Unusable {
+            sentence: format!("secrets.toml cannot be used: {}", reason.text()),
+            logged: format!("secrets.toml cannot be used: {}", reason.class()),
+        }
+    }
+}
+
+/// Why the file cannot be used. Each reason has its two texts here, side by
+/// side, so a new one cannot lack the log's: [`Reason::text`] names the
+/// table, the key or the line it is about; [`Reason::class`], which the log
+/// gives, names no table and no key (a token pasted as one would otherwise
+/// be logged, and stay in the log after the file is fixed). Its `Debug`
+/// prints the class only: a reason holds the owner's names.
+enum Reason {
+    OthersCanWrite,
+    /// Also not a file, larger than 1 MiB, or a failed read.
+    CannotBeRead,
+    /// Not TOML, or not UTF-8: the line it stopped at, when it is known.
+    NotToml(Option<usize>),
+    /// A table whose name is not a plugin id.
+    NotPluginId(String),
+    /// A plugin's table that is not a table.
+    NotTable(String),
+    /// An entry that breaks a pointer's rule.
+    Entry {
+        table: String,
+        key: String,
+        mistake: Mistake,
+    },
+}
+
+impl Reason {
+    /// The reason as the overview and the API's answers give it: a table's
+    /// or a key's name as [`shown`] shows it, never what a line holds.
+    fn text(&self) -> String {
+        match self {
+            Reason::OthersCanWrite => OTHERS_CAN_WRITE.to_string(),
+            Reason::CannotBeRead => CANNOT_BE_READ.to_string(),
+            Reason::NotToml(line) => not_toml_text(*line),
+            Reason::NotPluginId(table) => format!("[{}] is not a plugin id", shown(table)),
+            Reason::NotTable(table) => format!("{} must be a table of secrets", shown(table)),
+            Reason::Entry {
+                table,
+                key,
+                mistake,
+            } => mistake.reason(table, key),
+        }
+    }
+
+    /// The reason as the daemon's log gives it: fixed text, or a line
+    /// number, and never a table's or a key's name.
+    fn class(&self) -> Cow<'static, str> {
+        match self {
+            Reason::OthersCanWrite => Cow::Borrowed(OTHERS_CAN_WRITE),
+            Reason::CannotBeRead => Cow::Borrowed(CANNOT_BE_READ),
+            Reason::NotToml(line) => Cow::Owned(not_toml_text(*line)),
+            Reason::NotPluginId(_) => Cow::Borrowed("a table is not a plugin id"),
+            Reason::NotTable(_) => Cow::Borrowed("a table does not hold secrets"),
+            Reason::Entry { mistake, .. } => Cow::Borrowed(mistake.class()),
+        }
+    }
+}
+
+/// `Reason("an entry has the wrong shape")`: the class, never a name.
+impl fmt::Debug for Reason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Reason").field(&self.class()).finish()
+    }
 }
 
 /// `secrets.toml` as it was last read.
@@ -113,7 +202,7 @@ impl SecretsFile {
         let (state, message) = match &self.current {
             FileRead::Missing => (FileState::Missing, None),
             FileRead::Read(_) => (FileState::Ok, None),
-            FileRead::Unusable(sentence) => (FileState::Unusable, Some(sentence.clone())),
+            FileRead::Unusable(unusable) => (FileState::Unusable, Some(unusable.sentence.clone())),
         };
         FileStatus { state, message }
     }
@@ -127,7 +216,7 @@ fn read(opened: Opened) -> FileRead {
     {
         Ok(None) => FileRead::Missing,
         Ok(Some(entries)) => FileRead::Read(entries),
-        Err(reason) => FileRead::Unusable(unusable(&reason)),
+        Err(reason) => FileRead::Unusable(reason.into()),
     }
 }
 
@@ -234,36 +323,36 @@ impl Opened {
         }
     }
 
-    /// The text, `None` when there is no file, or the REASON it cannot be used:
-    /// not a file (a directory, a FIFO), writable by group or others, larger
-    /// than 1 MiB, or not UTF-8.
-    fn text(self) -> Result<Option<String>, String> {
+    /// The text, `None` when there is no file, or the reason it cannot be
+    /// used: not a file (a directory, a FIFO), writable by group or others,
+    /// larger than 1 MiB, or not UTF-8.
+    fn text(self) -> Result<Option<String>, Reason> {
         let (file, meta) = match self {
             Opened::Missing => return Ok(None),
-            Opened::Unopened => return Err(CANNOT_BE_READ.into()),
+            Opened::Unopened => return Err(Reason::CannotBeRead),
             Opened::File(file, meta) => (file, meta),
         };
         if !meta.is_file() {
-            return Err(CANNOT_BE_READ.into());
+            return Err(Reason::CannotBeRead);
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             if meta.permissions().mode() & 0o022 != 0 {
-                return Err(OTHERS_CAN_WRITE.into());
+                return Err(Reason::OthersCanWrite);
             }
         }
         // The length on the handle is checked, and the read bounded too, in
         // case the length was not the whole story.
         if meta.len() > MAX_BYTES {
-            return Err(CANNOT_BE_READ.into());
+            return Err(Reason::CannotBeRead);
         }
         let mut bytes = Vec::new();
         file.take(MAX_BYTES + 1)
             .read_to_end(&mut bytes)
-            .map_err(|_| CANNOT_BE_READ.to_string())?;
+            .map_err(|_| Reason::CannotBeRead)?;
         if bytes.len() as u64 > MAX_BYTES {
-            return Err(CANNOT_BE_READ.into());
+            return Err(Reason::CannotBeRead);
         }
         String::from_utf8(bytes)
             .map(Some)
@@ -271,18 +360,13 @@ impl Opened {
     }
 }
 
-/// The file's sentence for `reason`.
-fn unusable(reason: &str) -> String {
-    format!("secrets.toml cannot be used: {reason}")
-}
-
-/// The entries, or the file's REASON (without "secrets.toml cannot be used: ").
-pub(crate) fn parse(text: &str) -> Result<Entries, String> {
+/// The entries, or why the file cannot be used.
+fn parse(text: &str) -> Result<Entries, Reason> {
     document(text).map(|(_, entries)| entries)
 }
 
 /// The document, which keeps the file's layout for an edit, and its entries.
-fn document(text: &str) -> Result<(DocumentMut, Entries), String> {
+fn document(text: &str) -> Result<(DocumentMut, Entries), Reason> {
     // The parser's own message quotes what it did not expect: only the line
     // it points at is kept.
     let doc: DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| {
@@ -291,13 +375,17 @@ fn document(text: &str) -> Result<(DocumentMut, Entries), String> {
     let mut entries = Entries::new();
     for (table, item) in doc.iter() {
         if table.parse::<PluginId>().is_err() {
-            return Err(format!("[{}] is not a plugin id", shown(table)));
+            return Err(Reason::NotPluginId(table.to_string()));
         }
         let keys = item
             .as_table_like()
-            .ok_or_else(|| format!("{} must be a table of secrets", shown(table)))?;
+            .ok_or_else(|| Reason::NotTable(table.to_string()))?;
         for (key, value) in keys.iter() {
-            let pointer = pointer(value).map_err(|mistake| mistake.reason(table, key))?;
+            let pointer = pointer(value).map_err(|mistake| Reason::Entry {
+                table: table.to_string(),
+                key: key.to_string(),
+                mistake,
+            })?;
             entries.insert((table.to_string(), key.to_string()), pointer);
         }
     }
@@ -305,6 +393,7 @@ fn document(text: &str) -> Result<(DocumentMut, Entries), String> {
 }
 
 /// What is wrong with one entry.
+#[derive(Clone, Copy)]
 enum Mistake {
     Shape,
     VariableName,
@@ -313,6 +402,7 @@ enum Mistake {
 }
 
 impl Mistake {
+    /// The reason, naming the entry `table.key`.
     fn reason(self, table: &str, key: &str) -> String {
         let at = format!("{}.{}", shown(table), shown(key));
         match self {
@@ -326,6 +416,16 @@ impl Mistake {
                 "{at}: a reference is 1 to 1024 characters, holds no control character and does not begin with -"
             ),
             Mistake::Provider => format!("{at}: a provider is named by its plugin id"),
+        }
+    }
+
+    /// The reason's class, for the log: it names no entry.
+    fn class(self) -> &'static str {
+        match self {
+            Mistake::Shape => "an entry has the wrong shape",
+            Mistake::VariableName => "an entry's variable name is not valid",
+            Mistake::Reference => "an entry's reference is not valid",
+            Mistake::Provider => "an entry's provider is not a plugin id",
         }
     }
 }
@@ -380,15 +480,19 @@ fn pointer(item: &Item) -> Result<Pointer, Mistake> {
     }
 }
 
-/// `it is not valid TOML`, with the line `at` (a byte offset) is on.
-fn not_toml(text: &[u8], at: Option<usize>) -> String {
-    match at {
-        Some(at) => {
-            // As the parser counts it: an error at the very end is on the last line.
-            let at = at.min(text.len().saturating_sub(1));
-            let line = text[..at].iter().filter(|&&b| b == b'\n').count() + 1;
-            format!("it is not valid TOML (line {line})")
-        }
+/// Not valid TOML, with the line `at` (a byte offset) is on.
+fn not_toml(text: &[u8], at: Option<usize>) -> Reason {
+    Reason::NotToml(at.map(|at| {
+        // As the parser counts it: an error at the very end is on the last line.
+        let at = at.min(text.len().saturating_sub(1));
+        text[..at].iter().filter(|&&b| b == b'\n').count() + 1
+    }))
+}
+
+/// `it is not valid TOML (line N)`, or without the line when it is not known.
+fn not_toml_text(line: Option<usize>) -> String {
+    match line {
+        Some(line) => format!("it is not valid TOML (line {line})"),
         None => "it is not valid TOML".to_string(),
     }
 }
@@ -459,7 +563,8 @@ pub(crate) enum Edit<'a> {
 /// Why [`write_entry`] wrote nothing. The file is as it was.
 #[derive(Debug)]
 pub(crate) enum WriteError {
-    /// The file cannot be used: its whole sentence.
+    /// The file cannot be used: its whole sentence ([`Unusable::sentence`]),
+    /// which the route answers with and nothing logs.
     Unusable(String),
     Io(io::Error),
 }
@@ -495,7 +600,7 @@ pub(crate) enum WriteError {
 /// read, and one of them would be lost. The service holds one lock around
 /// every write.
 pub(crate) fn write_entry(path: &Path, edit: Edit<'_>) -> Result<bool, WriteError> {
-    let refused = |reason: String| WriteError::Unusable(unusable(&reason));
+    let refused = |reason: Reason| WriteError::Unusable(Unusable::from(reason).sentence);
     for _ in 0..2 {
         let opened = Opened::open(path);
         let stamp = opened.stamp();
@@ -1270,13 +1375,145 @@ mod tests {
                 "lit-plug.token: a provider is named by its plugin id",
             ),
         ] {
-            let err = parse(text).unwrap_err();
+            let err = parse(text).unwrap_err().text();
             assert_eq!(err, reason, "{text:?}");
             assert!(
                 !err.contains("literal-5ecret") && !err.contains("Literal-5ecret"),
                 "{err}"
             );
         }
+    }
+
+    /// Tokens pasted as a table (a plugin id by the rule) and as a key.
+    const PASTED_TABLE: &str = "fake-5ecret-0000000000000000000";
+    const PASTED_KEY: &str = "ghp_fake5ecret0000000000000000000000000000";
+
+    // The log never holds text from the file: of each of the nine reasons,
+    // what the log says names no table and no key, while the sentence of the
+    // overview, the check and the 409 names them as the owner wrote them.
+    #[cfg(unix)]
+    #[test]
+    fn the_log_gives_each_reason_s_class_and_never_a_table_or_a_key() {
+        let (table, key) = (PASTED_TABLE, PASTED_KEY);
+        let at = format!("{table}.{key}");
+        // (the file's text, the sentence's reason, the log's, what the
+        // sentence names)
+        let parsed = [
+            (
+                format!("[{table}]\n{key} = \n"),
+                "it is not valid TOML (line 2)".to_string(),
+                "it is not valid TOML (line 2)",
+                None,
+            ),
+            (
+                format!("[{key}]\ntoken = {{ env = \"X\" }}\n"),
+                format!("[{key}] is not a plugin id"),
+                "a table is not a plugin id",
+                Some(key),
+            ),
+            (
+                format!("{table} = \"x\"\n"),
+                format!("{table} must be a table of secrets"),
+                "a table does not hold secrets",
+                Some(table),
+            ),
+            (
+                format!("[{table}]\n{key} = \"x\"\n"),
+                format!(
+                    "{at} must be {{ env = ... }}, {{ command = [...] }} or {{ provider = ..., reference = ... }}"
+                ),
+                "an entry has the wrong shape",
+                Some(key),
+            ),
+            (
+                format!("[{table}]\n{key} = {{ env = \"-\" }}\n"),
+                format!(
+                    "{at}: a variable's name is a letter or _, then up to 127 letters, digits or _"
+                ),
+                "an entry's variable name is not valid",
+                Some(key),
+            ),
+            (
+                format!("[{table}]\n{key} = {{ provider = \"fake-vault\", reference = \"-x\" }}\n"),
+                format!(
+                    "{at}: a reference is 1 to 1024 characters, holds no control character and does not begin with -"
+                ),
+                "an entry's reference is not valid",
+                Some(key),
+            ),
+            (
+                format!("[{table}]\n{key} = {{ provider = \"Fake_Vault\", reference = \"x\" }}\n"),
+                format!("{at}: a provider is named by its plugin id"),
+                "an entry's provider is not a plugin id",
+                Some(key),
+            ),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets.toml");
+        for (text, reason, class, names) in &parsed {
+            let found = parse(text).unwrap_err();
+            assert_eq!(format!("{found:?}"), format!("Reason({class:?})"));
+            let unusable = Unusable::from(found);
+            let sentence = format!("secrets.toml cannot be used: {reason}");
+            assert_eq!(unusable.sentence, sentence, "{text:?}");
+            assert_eq!(
+                unusable.logged,
+                format!("secrets.toml cannot be used: {class}"),
+                "{text:?}"
+            );
+            assert!(!unusable.logged.contains("5ecret"), "{}", unusable.logged);
+            if let Some(name) = names {
+                assert!(unusable.sentence.contains(name), "{}", unusable.sentence);
+            }
+            // The overview's file and the route's refusal keep the sentence.
+            write_private(&path, text);
+            let mut file = SecretsFile::new(path.clone());
+            file.refresh();
+            assert_eq!(file.current(), &FileRead::Unusable(unusable));
+            assert_eq!(file.status().message.as_deref(), Some(sentence.as_str()));
+            let set = Edit::Set {
+                table: "gh",
+                key: "token",
+                pointer: &Pointer::Env("GH".into()),
+            };
+            match write_entry(&path, set) {
+                Err(WriteError::Unusable(message)) => assert_eq!(message, sentence),
+                other => panic!("{text:?}: {other:?}"),
+            }
+        }
+
+        // The parser that names no place, and the two the file system gives.
+        let unknown = Unusable::from(Reason::NotToml(None));
+        assert_eq!(
+            (unknown.sentence.as_str(), unknown.logged.as_str()),
+            (
+                "secrets.toml cannot be used: it is not valid TOML",
+                "secrets.toml cannot be used: it is not valid TOML"
+            )
+        );
+        write_private(&path, format!("[{table}]\n{key} = {{ env = \"X\" }}\n"));
+        chmod(&path, 0o666);
+        let mut file = SecretsFile::new(path.clone());
+        file.refresh();
+        assert_eq!(
+            file.current(),
+            &FileRead::Unusable(Unusable {
+                sentence: GROUP_OR_OTHERS.into(),
+                logged: GROUP_OR_OTHERS.into(),
+            })
+        );
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        let mut file = SecretsFile::new(path.clone());
+        file.refresh();
+        let cannot = "secrets.toml cannot be used: it cannot be read";
+        assert_eq!(
+            file.current(),
+            &FileRead::Unusable(Unusable {
+                sentence: cannot.into(),
+                logged: cannot.into(),
+            })
+        );
     }
 
     #[cfg(unix)]
@@ -1330,9 +1567,7 @@ mod tests {
         file.refresh();
         assert_eq!(
             file.current(),
-            &FileRead::Unusable(
-                "secrets.toml cannot be used: it is not valid TOML (line 2)".into()
-            )
+            &FileRead::Unusable(Reason::NotToml(Some(2)).into())
         );
 
         // Something that is not a file cannot be read.
@@ -1342,7 +1577,7 @@ mod tests {
         file.refresh();
         assert_eq!(
             file.current(),
-            &FileRead::Unusable("secrets.toml cannot be used: it cannot be read".into())
+            &FileRead::Unusable(Reason::CannotBeRead.into())
         );
     }
 
@@ -1416,7 +1651,10 @@ mod tests {
         // The mode counts at once, both ways.
         chmod(&path, 0o666);
         assert!(file.refresh());
-        assert_eq!(file.current(), &FileRead::Unusable(GROUP_OR_OTHERS.into()));
+        assert_eq!(
+            file.current(),
+            &FileRead::Unusable(Reason::OthersCanWrite.into())
+        );
         chmod(&path, 0o600);
         assert!(file.refresh());
         assert_eq!(
@@ -2008,7 +2246,7 @@ mod tests {
             let (read, written) = answer.expect("opening a FIFO waited for a writer");
             assert_eq!(
                 read,
-                FileRead::Unusable("secrets.toml cannot be used: it cannot be read".into()),
+                FileRead::Unusable(Reason::CannotBeRead.into()),
                 "{path:?}"
             );
             assert_eq!(
@@ -2049,7 +2287,7 @@ mod tests {
             let sentence = "secrets.toml cannot be used: it cannot be read";
             assert_eq!(
                 file.current(),
-                &FileRead::Unusable(sentence.into()),
+                &FileRead::Unusable(Reason::CannotBeRead.into()),
                 "{len}"
             );
             let set = Edit::Set {
@@ -2068,7 +2306,9 @@ mod tests {
     #[test]
     fn a_name_in_a_sentence_is_short_and_escaped() {
         let long = "k".repeat(5000);
-        let err = parse(&format!("[lit-plug]\n\"{long}\" = \"literal-5ecret\"\n")).unwrap_err();
+        let err = parse(&format!("[lit-plug]\n\"{long}\" = \"literal-5ecret\"\n"))
+            .unwrap_err()
+            .text();
         assert_eq!(
             err,
             format!(
@@ -2078,20 +2318,25 @@ mod tests {
         );
         assert!(err.chars().count() < 200, "{}", err.len());
         let exactly = "k".repeat(64);
-        let err = parse(&format!("[lit-plug]\n{exactly} = 1\n")).unwrap_err();
+        let err = parse(&format!("[lit-plug]\n{exactly} = 1\n"))
+            .unwrap_err()
+            .text();
         assert!(
             err.starts_with(&format!("lit-plug.{exactly} must be")),
             "{err}"
         );
 
         // Controls, format characters (a bidi override) and separators.
-        let err =
-            parse("[\"a\\u202Eb\\u2028c\\u2029d\\u0007é\"]\nt = { env = \"X\" }\n").unwrap_err();
+        let err = parse("[\"a\\u202Eb\\u2028c\\u2029d\\u0007é\"]\nt = { env = \"X\" }\n")
+            .unwrap_err()
+            .text();
         assert_eq!(
             err,
             "[a\\u{202e}b\\u{2028}c\\u{2029}d\\u{7}é] is not a plugin id"
         );
-        let err = parse("[lit-plug]\n\"zero\\u200Bwidth\\uFEFF\" = 1\n").unwrap_err();
+        let err = parse("[lit-plug]\n\"zero\\u200Bwidth\\uFEFF\" = 1\n")
+            .unwrap_err()
+            .text();
         assert!(
             err.starts_with("lit-plug.zero\\u{200b}width\\u{feff} must be"),
             "{err}"

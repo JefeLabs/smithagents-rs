@@ -1338,8 +1338,10 @@ async fn recording_server(seen: Arc<Mutex<Vec<String>>>) -> std::net::SocketAddr
 //                  LEAK-vault-stdout and LEAK-vault-stderr
 // and three tokens pasted into pasted-plug's entries: one as an `env`
 // pointer's variable, one as a provider pointer's provider, one as its
-// reference. The overview names them to the owner's app; the log never
-// does, nor the reference team/jira-token, nor anything the vault printed.
+// reference; then the first as a key and as a table, either of which makes
+// the file unusable. The overview names them to the owner's app; the log
+// never does, nor the reference team/jira-token, nor anything the vault
+// printed.
 // The commands' scripts are files of their own, so the only fake values the
 // owner's file holds are the pasted argument and the pasted texts.
 #[tokio::test]
@@ -1558,6 +1560,44 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
     );
     assert!(!env.contains("daemon-5ecret"));
 
+    // The pasted name written as a key, then as a table: the file cannot be
+    // used. Its sentence names what the owner wrote, on the wire; the log
+    // gives the reason's class only (below).
+    let kept = fx.read();
+    for (text, reason) in [
+        (
+            format!("[pasted-plug]\n{PASTED_NAME} = \"x\"\n"),
+            format!(
+                "pasted-plug.{PASTED_NAME} must be {{ env = ... }}, {{ command = [...] }} \
+                 or {{ provider = ..., reference = ... }}"
+            ),
+        ),
+        (
+            format!("[{PASTED_NAME}]\ntoken = \"x\"\n"),
+            format!("[{PASTED_NAME}] is not a plugin id"),
+        ),
+    ] {
+        fx.write(&text, 0o600);
+        let (status, body) = fx
+            .send(
+                Method::POST,
+                "/v1/secrets/check",
+                &json!({"plugin_id": "pasted-plug"}).to_string(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let o: Value = serde_json::from_str(&body).unwrap();
+        let sentence = format!("secrets.toml cannot be used: {reason}");
+        assert_eq!(o["file"]["message"], sentence);
+        let token = secret_in(&o, "pasted-plug", "token");
+        assert_eq!(
+            (&token["state"], &token["message"]),
+            (&json!("failed"), &json!(sentence))
+        );
+        answers.push(body);
+    }
+    fx.write(&kept, 0o600);
+
     let (_, body) = fx.send(Method::GET, "/v1/secrets", "").await;
     answers.push(body);
     for answer in &answers {
@@ -1604,6 +1644,14 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
         (
             "its entry's provider failed",
             "plugin=plain-plug key=token state=failed",
+        ),
+        (
+            "secrets.toml cannot be used: an entry has the wrong shape",
+            "plugin=pasted-plug key=token state=failed",
+        ),
+        (
+            "secrets.toml cannot be used: a table is not a plugin id",
+            "plugin=pasted-plug key=token state=failed",
         ),
     ] {
         assert!(

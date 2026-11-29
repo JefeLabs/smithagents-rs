@@ -419,7 +419,9 @@ fn install_error(e: InstallError) -> ApiError {
 impl From<SecretsError> for ApiError {
     /// Each message is a fixed sentence or the file's own sentence (a table,
     /// a key or a line, never what a line holds), so it is answered as it
-    /// is. The service logged an `Io`'s kind already.
+    /// is, to the holder of the daemon's token, and never logged: the log
+    /// never holds text from `secrets.toml`, and a table or a key can be a
+    /// pasted token. The service logged an `Io`'s kind already.
     fn from(e: SecretsError) -> Self {
         use StatusCode as S;
         let (status, code) = match &e {

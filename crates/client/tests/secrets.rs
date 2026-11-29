@@ -697,6 +697,31 @@ async fn no_value_reaches_the_daemon_s_log_an_answer_or_an_event() {
         d.keep(&err);
         assert_api(&err, 409, "secrets_file_unusable", shape);
     }
+    // A token pasted as a key, then as a table: the sentence names it, as
+    // the owner wrote it; the log gives the reason's class only (see
+    // `holds_no_value`).
+    for (text, reason) in [
+        (
+            format!("[fixture-wasm]\n{PASTED_NAME} = \"x\"\n"),
+            format!(
+                "fixture-wasm.{PASTED_NAME} must be {{ env = ... }}, {{ command = [...] }} \
+                 or {{ provider = ..., reference = ... }}"
+            ),
+        ),
+        (
+            format!("[{PASTED_NAME}]\ntoken = \"x\"\n"),
+            format!("[{PASTED_NAME}] is not a plugin id"),
+        ),
+    ] {
+        d.write_file(&text);
+        let sentence = format!("secrets.toml cannot be used: {reason}");
+        let o = d.check().await;
+        assert_eq!(o.file.message.as_deref(), Some(sentence.as_str()));
+        assert_eq!(
+            (token(&o).state, token(&o).message.as_deref()),
+            (SecretState::Failed, Some(sentence.as_str()))
+        );
+    }
     d.write_file("[fixture-wasm]\ntoken = pasted-5ecret\n");
     let not_toml = "secrets.toml cannot be used: it is not valid TOML (line 2)";
     let o = d.check().await;
@@ -753,6 +778,8 @@ async fn no_value_reaches_the_daemon_s_log_an_answer_or_an_event() {
         "a secret did not resolve: its entry's variable is not set",
         "a secret did not resolve: its entry's provider does not provide secrets",
         "a secret did not resolve: its command failed (exit status 3)",
+        "a secret did not resolve: secrets.toml cannot be used: an entry has the wrong shape",
+        "a secret did not resolve: secrets.toml cannot be used: a table is not a plugin id",
         "a secret did not resolve: secrets.toml cannot be used: it is not valid TOML (line 2)",
     ]);
 }

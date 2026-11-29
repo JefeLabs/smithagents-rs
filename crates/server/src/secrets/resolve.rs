@@ -9,9 +9,11 @@
 //! plugin id, and a plugin's name and command name, label and help (its
 //! manifest's, which the manifest's checks bound): never a value, a
 //! command's arguments, a reference or anything a command printed. The
-//! daemon's log is given the same sentences, except that it never names
-//! what an entry points at (see [`logged`]).
+//! daemon's log is given the same sentences, except that it never holds
+//! text from `secrets.toml`: not what an entry points at, nor a table or a
+//! key (see [`logged`]).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::env::VarError;
 use std::fmt;
@@ -46,29 +48,47 @@ pub(super) const ENTRY_NO_PROVIDER: &str = "its entry's provider does not provid
 /// What the daemon's log says of a resolution of `source` (none: nothing
 /// points anywhere) that ended in `state` with `sentence`.
 ///
-/// `log`, when the outcome's maker gave one, is fixed text, and is what the
-/// log says: a provider's resolution gives one for each way it can end
-/// ([`provider`](super::provider)). Else the log says `sentence`, unless it
-/// names what a `secrets.toml` entry holds. An entry's variable, provider
-/// and reference are the owner's own text, and a token pasted where a name
-/// belongs passes the rules; the log keeps it after the file is fixed. So
-/// the log says only what became of the entry's variable or provider; the
-/// overview, which reaches only the owner's app, names it. The daemon's own
-/// variable is made of a plugin id and a key, and is named.
+/// The rule: **the log never holds text from `secrets.toml`.** The owner
+/// writes that file by hand, and a token pasted into it, where a name
+/// belongs or as a table or a key, passes or breaks its rules with its text
+/// intact; the log keeps it after the file is fixed. The wire's sentence,
+/// which reaches the holder of the daemon's token only, names what the
+/// owner wrote; the log says only what became of it.
+///
+/// - `log`, when the outcome's maker gave one, is what the log says: the
+///   class of the file's reason while the file cannot be used
+///   ([`Unusable::logged`](super::file::Unusable::logged)), or a provider's
+///   fixed sentence for each way its resolution can end
+///   ([`provider`](super::provider)).
+/// - Else an entry's variable or provider is not named: the log says what
+///   became of it.
+/// - Else the sentence is logged as it is, for the sources whose sentences
+///   hold nothing of the file: none (nothing points anywhere), the daemon's
+///   own variable (made of a plugin id and a key), a plugin's own command
+///   (its manifest's label and help) and an entry's command (an exit status
+///   at most, never its arguments). Every source is named here, so a new
+///   one does not compile until someone decides what its log says.
 pub(crate) fn logged<'a>(
     source: Option<&Source>,
     state: SecretState,
     sentence: &'a str,
-    log: Option<&'static str>,
+    log: Option<&'a str>,
 ) -> &'a str {
-    match (source, log) {
-        (_, Some(log)) => log,
-        (Some(Source::File(Pointer::Env(_))), None) if state == SecretState::Failed => {
+    if let Some(log) = log {
+        return log;
+    }
+    match source {
+        Some(Source::File(Pointer::Env(_))) if state == SecretState::Failed => {
             ENTRY_VARIABLE_NOT_UTF8
         }
-        (Some(Source::File(Pointer::Env(_))), None) => ENTRY_VARIABLE_NOT_SET,
-        (Some(Source::File(Pointer::Provider { .. })), None) => ENTRY_NO_PROVIDER,
-        _ => sentence,
+        Some(Source::File(Pointer::Env(_))) => ENTRY_VARIABLE_NOT_SET,
+        Some(Source::File(Pointer::Provider { .. })) => ENTRY_NO_PROVIDER,
+        None
+        | Some(
+            Source::DaemonVariable(_)
+            | Source::PluginCommand { .. }
+            | Source::File(Pointer::Command(_)),
+        ) => sentence,
     }
 }
 
@@ -183,10 +203,11 @@ pub(crate) enum Outcome {
         state: SecretState,
         sentence: String,
         /// What the daemon's log says in place of `sentence` (see
-        /// [`logged`]): fixed text, given by a provider's resolution, whose
-        /// sentence names the provider and can repeat what its own secret's
-        /// entry points at.
-        log: Option<&'static str>,
+        /// [`logged`]), which holds no text from `secrets.toml`: a
+        /// provider's fixed sentence (its wire sentence names the provider
+        /// and can repeat what its own secret's entry points at), or the
+        /// class of the file's reason while the file cannot be used.
+        log: Option<Cow<'static, str>>,
     },
 }
 
@@ -203,12 +224,12 @@ impl Outcome {
     pub(crate) fn logged_as(
         state: SecretState,
         sentence: impl Into<String>,
-        log: &'static str,
+        log: impl Into<Cow<'static, str>>,
     ) -> Outcome {
         Outcome::Missing {
             state,
             sentence: sentence.into(),
-            log: Some(log),
+            log: Some(log.into()),
         }
     }
 
@@ -443,6 +464,7 @@ mod tests {
     use tokio::task::JoinHandle;
 
     use super::*;
+    use crate::secrets::file::{FileRead, SecretsFile};
     use crate::secrets::pointer::Pointer;
     use crate::test_log::Log;
     use SecretState::{Empty, Failed, SignedOut, Unavailable};
@@ -603,7 +625,7 @@ mod tests {
         };
         assert_eq!(sentence, "no plugin named fake-5ecret provides secrets");
         assert_eq!(
-            logged(Some(&provider), state, &sentence, log),
+            logged(Some(&provider), state, &sentence, log.as_deref()),
             "its entry's provider does not provide secrets"
         );
         assert_eq!(
@@ -630,6 +652,38 @@ mod tests {
             (None, SecretState::NotSet, "nothing is configured for it"),
         ] {
             assert_eq!(logged(source, state, sentence, None), sentence);
+        }
+
+        // While the file cannot be used, every resolution fails with its
+        // sentence, under whichever of these sources the secret is shown
+        // as taken from; the sentence names a table pasted as written, and
+        // the log says the reason's class.
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("secrets.toml");
+        fs::write(&path, "[ghp_fake5ecret0]\ntoken = { env = \"X\" }\n").unwrap();
+        let mut file = SecretsFile::new(path);
+        file.refresh();
+        let FileRead::Unusable(unusable) = file.current().clone() else {
+            panic!("a table that is not a plugin id: {:?}", file.status());
+        };
+        assert_eq!(
+            unusable.sentence,
+            "secrets.toml cannot be used: [ghp_fake5ecret0] is not a plugin id"
+        );
+        let Outcome::Missing {
+            state,
+            sentence,
+            log,
+        } = Outcome::logged_as(Failed, unusable.sentence, unusable.logged)
+        else {
+            panic!("the file's outcome gives no value");
+        };
+        for source in [None, Some(&daemon), Some(&gh)] {
+            assert_eq!(
+                logged(source, state, &sentence, log.as_deref()),
+                "secrets.toml cannot be used: a table is not a plugin id",
+                "{source:?}"
+            );
         }
     }
 
