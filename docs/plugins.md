@@ -564,10 +564,12 @@ is why the app does not draw files yet. The daemon refuses a file when:
 - a text, a comment or a processing instruction holds `<`, or an
   `xml-stylesheet` instruction names a style sheet.
 
-An icon of the app's own catalog (Lucide's, 24 by 24, a few paths and
-circles in `stroke="currentColor"`) passes all of this; so does one drawn
-in the same style. A file that passes is served; the app still does not
-draw it.
+Each of the 1,818 Lucide icons in the app's catalog (24 by 24, a few paths
+and circles in `stroke="currentColor"`) passes all of this; so does one
+drawn in the same style. The catalog's few icons of the kit's own are not
+all drawn that way: five of them (`resize-corner` and the four `window-`
+icons) give their size with a unit (`width="24px"`), so a copy of one would
+be refused. A file that passes is served; the app still does not draw it.
 
 **A refused file never stops the plugin.** The plugin loads without that
 icon, and its status's `not_honoured` says whose icon it was and why:
