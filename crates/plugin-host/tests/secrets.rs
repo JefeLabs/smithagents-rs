@@ -179,7 +179,10 @@ async fn command_env_names_the_first_secret_that_does_not_resolve() {
             .command_env(&plugin, &decl)
             .await
             .unwrap_err(),
-        Unresolved("two: nothing is configured for it".into())
+        (
+            "two".to_string(),
+            Unresolved("nothing is configured for it".into())
+        )
     );
     let vars = env_plug(&[("one", "one-5ecret"), ("two", "two-5ecret")])
         .command_env(&plugin, &decl)
@@ -201,13 +204,13 @@ async fn command_env_names_the_first_secret_that_does_not_resolve() {
     };
     assert_eq!(
         counting.command_env(&plugin, &decl).await.unwrap_err(),
-        Unresolved(format!("two: {NOTHING_CONFIGURED}"))
+        ("two".to_string(), Unresolved(NOTHING_CONFIGURED.into()))
     );
     assert_eq!(counting.gets.load(Ordering::Relaxed), 1);
     // A source whose `get` fails: the key and the sentence, none of the error.
     assert_eq!(
         Broken.command_env(&plugin, &decl).await.unwrap_err(),
-        Unresolved(format!("two: {NOT_RESOLVED}"))
+        ("two".to_string(), Unresolved(NOT_RESOLVED.into()))
     );
     // Two variables may name one secret: each is given it.
     let decl = command_with_env(serde_json::json!({ "A_VAR": "one", "B_VAR": "one" }));

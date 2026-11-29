@@ -4294,7 +4294,8 @@ async fn a_command_is_given_the_secrets_its_env_names_and_not_run_without_them()
         .await
         .unwrap_err();
     assert!(
-        matches!(&err, ManagerError::CommandSecret(s) if s == "zone: nothing is configured for it"),
+        matches!(&err, ManagerError::CommandSecret { key, sentence }
+            if key == "zone" && sentence == "nothing is configured for it"),
         "{err:?}"
     );
     source.unset("env-plug", "token");
@@ -4303,10 +4304,10 @@ async fn a_command_is_given_the_secrets_its_env_names_and_not_run_without_them()
         .await
         .unwrap_err();
     assert!(
-        matches!(&err, ManagerError::CommandSecret(s) if s == "token: nothing is configured for it"),
+        matches!(&err, ManagerError::CommandSecret { key, sentence }
+            if key == "token" && sentence == "nothing is configured for it"),
         "{err:?}"
     );
-    assert_eq!(err.to_string(), "token: nothing is configured for it");
     assert!(!dir.path().join("dump.env").exists(), "the command ran");
     assert_eq!(runs_of(dir.path(), "dump.log"), ["go"]);
     // A command that names no secret needs none.
@@ -4369,11 +4370,20 @@ async fn neither_a_command_s_secret_nor_its_answer_is_in_a_log_line() {
         .run_command("env-plug", "dump", run_in(&go, work.path()))
         .await
         .unwrap_err();
-    let wire = format!("token: the variable {PASTED} is not set");
+    let wire = format!("the variable {PASTED} is not set");
     assert!(
-        matches!(&err, ManagerError::CommandSecret(s) if *s == wire),
+        matches!(&err, ManagerError::CommandSecret { key, sentence }
+            if key == "token" && *sentence == wire),
         "the caller is given the service's sentence"
     );
+    // Safe to log as it is: its text and its `Debug` name the key only.
+    assert_eq!(
+        err.to_string(),
+        "the command's secret token did not resolve"
+    );
+    let debug = format!("{err:?} {err:#?}");
+    assert!(debug.contains("\"token\""), "the key is shown");
+    assert!(!debug.contains(PASTED), "the sentence is shown");
     let log = logs.text();
     let ours: Vec<&str> = log.lines().filter(|l| l.contains("env-plug")).collect();
     assert!(
@@ -4390,7 +4400,8 @@ async fn neither_a_command_s_secret_nor_its_answer_is_in_a_log_line() {
     }
 }
 
-/// Resolves every secret once the test lets it, and counts the asks.
+/// Answers once the test lets it, and counts the asks: every secret of
+/// `env-plug` resolves, and nothing is configured for `env-unset`'s.
 struct Gated {
     asked: AtomicUsize,
     gate: Semaphore,
@@ -4398,10 +4409,10 @@ struct Gated {
 
 #[async_trait]
 impl SecretSource for Gated {
-    async fn get(&self, _: &PluginId, _: &str) -> Result<Option<Secret>, SecretError> {
+    async fn get(&self, plugin: &PluginId, _: &str) -> Result<Option<Secret>, SecretError> {
         self.asked.fetch_add(1, Ordering::SeqCst);
         self.gate.acquire().await.unwrap().forget();
-        Ok(Some(Secret::new("gated-5ecret")))
+        Ok((plugin.as_ref() == "env-plug").then(|| Secret::new("gated-5ecret")))
     }
 }
 
@@ -4419,30 +4430,45 @@ async fn a_plugin_turned_off_while_its_command_s_secrets_resolve_runs_nothing() 
     let rt = Scripted::new(|_| ok(page(vec![], None, true)));
     let m = env
         .start_cfg(
-            vec![builtin(
-                manifest("env-plug", &[], ENV_COMMANDS),
-                rt.runtime(),
-            )],
+            vec![
+                builtin(manifest("env-plug", &[], ENV_COMMANDS), rt.runtime()),
+                builtin(manifest("env-unset", &[], ENV_COMMANDS), rt.runtime()),
+            ],
             source.clone(),
             commands_cfg(dir.path()),
         )
         .await;
-    let run = {
+    let run = |id: &'static str| {
         let (m, work) = (m.clone(), work.path().to_path_buf());
         tokio::spawn(async move {
             let go = args(&["go"]);
-            m.run_command("env-plug", "dump", run_in(&go, &work)).await
+            m.run_command(id, "dump", run_in(&go, &work)).await
         })
     };
+
+    // Its secrets resolve after it was turned off.
+    let resolving = run("env-plug");
     until("the first secret is asked for", || {
         source.asked.load(Ordering::SeqCst) == 1
     })
     .await;
     m.set_enabled("env-plug", false).await.unwrap();
     source.gate.add_permits(2);
-
-    let result = run.await.unwrap();
+    let result = resolving.await.unwrap();
     assert!(matches!(result, Err(ManagerError::Disabled)), "{result:?}");
+
+    // Its secret does not resolve after it was turned off: it is off, which
+    // is what the caller is told, not why a secret it no longer needs failed.
+    let failing = run("env-unset");
+    until("its first secret is asked for", || {
+        source.asked.load(Ordering::SeqCst) == 3
+    })
+    .await;
+    m.set_enabled("env-unset", false).await.unwrap();
+    source.gate.add_permits(1);
+    let result = failing.await.unwrap();
+    assert!(matches!(result, Err(ManagerError::Disabled)), "{result:?}");
+
     assert!(!dir.path().join("dump.env").exists(), "the command ran");
     assert_eq!(runs_of(dir.path(), "dump.log"), Vec::<String>::new());
 }
@@ -4579,7 +4605,8 @@ async fn a_status_run_answers_only_how_the_command_ended() {
     source.unset("probing", "token");
     let refused = probe(&m, work.path(), "ok", secs(10)).await;
     assert!(
-        matches!(&refused, Err(ManagerError::CommandSecret(s)) if s == "token: nothing is configured for it"),
+        matches!(&refused, Err(ManagerError::CommandSecret { key, sentence })
+            if key == "token" && sentence == "nothing is configured for it"),
         "{refused:?}"
     );
     source.set("probing", "token", "probe-token-5ecret");
@@ -4678,9 +4705,12 @@ async fn the_view_says_whether_a_plugin_s_commands_may_run_and_renews_a_held_plu
 const GH_ROLE: &str = "[provides.secrets]\nreference_label = \"Path\"\n\n\
                        [provides.secrets.command]\nname = \"gh\"\nargs = [\"get\", \"{reference}\"]\n";
 
-// What the secrets service renews after a check is a plugin held for its
-// secrets, and nothing else. Whether its commands may run is another
-// question, answered by `run_command`'s rule.
+// What the secrets service renews after a check is a plugin held because a
+// secret did not resolve, and nothing else: not one whose own service
+// refused the credentials it was given (a check that finds its secrets
+// resolving says nothing new of it, and a service may lock an account after
+// repeated refusals). Whether its commands may run is another question,
+// answered by `run_command`'s rule.
 #[tokio::test]
 async fn only_a_plugin_held_for_its_secrets_is_renewed() {
     let env = env().await;
@@ -4697,6 +4727,11 @@ async fn only_a_plugin_held_for_its_secrets_is_renewed() {
             message: "pick a project".into(),
         }))
     });
+    let refused = Scripted::new(|_| {
+        fail(CallError::Plugin(PluginError::Auth {
+            message: "the token was refused".into(),
+        }))
+    });
     let with_gh = format!("{GH_COMMAND}{secret}");
     let plugins = vec![
         builtin(manifest("off", &[("items", 60)], secret), off.runtime()),
@@ -4707,6 +4742,10 @@ async fn only_a_plugin_held_for_its_secrets_is_renewed() {
             erring.runtime(),
         ),
         builtin(manifest("picky", &[("items", 60)], secret), picky.runtime()),
+        builtin(
+            manifest("refused", &[("items", 60)], secret),
+            refused.runtime(),
+        ),
         builtin(
             manifest("unset-up", &[("items", 60)], &with_gh),
             unset_up.runtime(),
@@ -4731,7 +4770,7 @@ async fn only_a_plugin_held_for_its_secrets_is_renewed() {
             quiet.runtime(),
         ),
     ];
-    for id in ["ready", "stuck", "erring", "picky"] {
+    for id in ["ready", "stuck", "erring", "picky", "refused"] {
         source.set(id, "token", "renew-5ecret");
     }
     let m = env
@@ -4754,6 +4793,7 @@ async fn only_a_plugin_held_for_its_secrets_is_renewed() {
         ("stuck", "Failed"),
         ("erring", "Ready"),
         ("picky", "NeedsSettings"),
+        ("refused", "NeedsAuth { missing: [], "),
         ("unset-up", "NeedsSetup"),
         ("broken", "LoadFailed"),
         ("third-vault", "NeedsSetup"),
@@ -4763,12 +4803,12 @@ async fn only_a_plugin_held_for_its_secrets_is_renewed() {
         assert!(format!("{state:?}").starts_with(want), "{id}: {state:?}");
     }
     let calls = || {
-        [&off, &ready, &stuck, &erring, &picky, &unset_up]
+        [&off, &ready, &stuck, &erring, &picky, &refused, &unset_up]
             .map(|rt| rt.calls())
             .to_vec()
     };
     let before = calls();
-    assert_eq!(before, [0, 3, 1, 1, 1, 0]);
+    assert_eq!(before, [0, 3, 1, 1, 1, 1, 0]);
 
     // Every secret resolves now: none of them is renewed, and none is made due.
     for (id, _) in states {
@@ -4793,6 +4833,7 @@ async fn only_a_plugin_held_for_its_secrets_is_renewed() {
         ("stuck", false),
         ("erring", true),
         ("picky", true),
+        ("refused", true),
         ("unset-up", true),
         ("broken", false),
         ("third-vault", false),
@@ -4928,10 +4969,10 @@ async fn a_renewal_during_a_run_of_the_plugin_lets_its_call_end_and_runs_it_agai
     assert!(!watch.dropped(), "the call was cancelled");
 }
 
-// The feedback module logs a `gh` run that failed with its error's text
-// (`run_failure`), which is safe only while none of the daemon's own
-// commands is given a secret: `CommandSecret`'s sentence may name what an
-// entry of secrets.toml points at.
+// A second guard. The feedback module logs a `gh` run that failed with its
+// error's text (`run_failure`). `CommandSecret`'s text names only the key,
+// so that is safe whatever the command declares; and the daemon's own
+// commands are given no secret at all, so the feedback paths never meet one.
 #[test]
 fn the_daemon_s_own_plugins_give_their_commands_no_secret() {
     for plugin in embedded_plugins() {

@@ -161,17 +161,25 @@ impl Drop for Installing<'_> {
     }
 }
 
+/// `NotAllowed` unless the plugin is built in: only a built-in plugin's
+/// commands are installed, checked on request or run. The one rule for it,
+/// for [`builtin_command`] and the secrets service's view alike.
+pub(super) fn builtin(plugin: &Managed) -> Result<(), ManagerError> {
+    match plugin.origin {
+        Origin::Builtin => Ok(()),
+        Origin::Installed => Err(ManagerError::NotAllowed),
+    }
+}
+
 /// The declaration of the command `name` of a built-in plugin: the only
 /// commands the daemon installs, checks on request or runs. `NotAllowed` for an
-/// installed plugin, then `UnknownCommand` for a name it does not declare.
+/// installed plugin ([`builtin`]), then `UnknownCommand` for a name it does not
+/// declare.
 pub(super) fn builtin_command<'a>(
     plugin: &'a Managed,
     name: &str,
 ) -> Result<&'a CommandDecl, ManagerError> {
-    match plugin.origin {
-        Origin::Builtin => {}
-        Origin::Installed => return Err(ManagerError::NotAllowed),
-    }
+    builtin(plugin)?;
     plugin
         .manifest
         .commands

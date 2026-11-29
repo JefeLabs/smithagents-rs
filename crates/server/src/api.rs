@@ -350,12 +350,14 @@ impl From<ManagerError> for ApiError {
                 "command_failed",
                 clean_message(&e.to_string()),
             ),
-            // The secrets service's sentence, for the holder of the daemon's
-            // token; it can name what secrets.toml points at, so it is
-            // answered and never logged.
-            ManagerError::CommandSecret(message) => {
-                Self::new(S::CONFLICT, "plugin_not_ready", message)
-            }
+            // The key and the secrets service's sentence, for the holder of
+            // the daemon's token. The sentence can name what secrets.toml
+            // points at: it is answered here and never logged.
+            ManagerError::CommandSecret { key, sentence } => Self::new(
+                S::CONFLICT,
+                "plugin_not_ready",
+                format!("{key}: {sentence}"),
+            ),
             e @ ManagerError::InvalidSort(_) => Self::new(
                 S::BAD_REQUEST,
                 "invalid_sort",
@@ -651,7 +653,7 @@ async fn sync_plugin_resource(
             | ManagerError::InstallInProgress
             | ManagerError::Install(_)
             | ManagerError::Command(_)
-            | ManagerError::CommandSecret(_)
+            | ManagerError::CommandSecret { .. }
             | ManagerError::InvalidSort(_)
             | ManagerError::InvalidFilter(_)
             | ManagerError::Store(_)),
@@ -2029,15 +2031,27 @@ mod tests {
         );
     }
 
+    // The holder of the daemon's token is told the key and the service's
+    // sentence; the error itself, as a log would show it, names the key only.
     #[test]
     fn a_command_whose_secret_does_not_resolve_is_not_ready_with_its_sentence() {
-        let sentence = "token: the variable ACME_TOKEN is not set";
-        let api = ApiError::from(ManagerError::CommandSecret(sentence.into()));
+        let pasted = "ghp_api5ecret000000000000000000000000000000";
+        let e = ManagerError::CommandSecret {
+            key: "token".into(),
+            sentence: format!("the variable {pasted} is not set"),
+        };
+        let logged = format!("{e} {e:?} {e:#?}");
+        assert!(logged.contains("token"), "{logged}");
+        assert!(!logged.contains(pasted), "{logged}");
+        let api = ApiError::from(e);
         assert_eq!(
             (api.status, api.code.as_ref()),
             (StatusCode::CONFLICT, "plugin_not_ready")
         );
-        assert_eq!(api.message, sentence);
+        assert_eq!(
+            api.message,
+            format!("token: the variable {pasted} is not set")
+        );
     }
 
     fn updated(agent: AgentId, state: AgentState) -> Event {

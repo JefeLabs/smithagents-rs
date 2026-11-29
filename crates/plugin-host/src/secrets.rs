@@ -84,21 +84,23 @@ pub trait SecretSource: Send + Sync {
 
     /// The variables `decl` (a command of `plugin`) names in its `env`, each
     /// with its secret, in the map's order (by variable name); or, for the
-    /// first that does not resolve, `KEY: SENTENCE` (the secret's key and
-    /// [`Self::resolve`]'s sentence). Each is resolved through
-    /// [`Self::resolve`], one after the other, and none after the first that
-    /// does not resolve: a provider behind a later one is not run for
-    /// nothing. A command without `env` asks for nothing.
+    /// first that does not resolve, its key (the manifest's own `[[secrets]]`
+    /// key, as `env` names it) and [`Self::resolve`]'s sentence, apart: a
+    /// caller can then say which secret failed without repeating the
+    /// sentence, which may name what the secret points at. Each is resolved
+    /// through [`Self::resolve`], one after the other, and none after the
+    /// first that does not resolve: a provider behind a later one is not run
+    /// for nothing. A command without `env` asks for nothing.
     async fn command_env(
         &self,
         plugin: &PluginId,
         decl: &CommandDecl,
-    ) -> Result<Vec<(String, Secret)>, Unresolved> {
+    ) -> Result<Vec<(String, Secret)>, (String, Unresolved)> {
         let mut vars = Vec::with_capacity(decl.env.len());
         for (name, key) in &decl.env {
             match self.resolve(plugin, key).await {
                 Ok(secret) => vars.push((name.clone(), secret)),
-                Err(Unresolved(sentence)) => return Err(Unresolved(format!("{key}: {sentence}"))),
+                Err(unresolved) => return Err((key.clone(), unresolved)),
             }
         }
         Ok(vars)
