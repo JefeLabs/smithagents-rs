@@ -20,9 +20,9 @@ Last updated 2026-11-28.
 |---|---|---|---|---|---|---|
 | Folder mode | source control optional per repository | merged and pushed, 2026-11-28 | (merged) | (removed) | `smithagents-rs-51` | nothing |
 | D1 | plugin typed data and tools in the daemon | merged into `main`, 2026-11-28 (`plans/2026-11-28-plugin-typed-data-and-tools.md`) | (merged) | (removed) | `smithagents-rs-51` | nothing |
-| C1 | resource and usage limits | designed and planned (`specs/2026-11-28-resource-and-usage-limits-design.md`; plans `2026-11-28-resource-limits-daemon.md`, then `2026-11-28-resource-limits-app.md`); the daemon's plan is being built, task by task with a review after each | `feat/resource-limits` | `.worktrees/resource-limits` | `smithagents-rs-51` | nothing |
-| B1 | several Workspaces and remote runtimes | designed and planned (`specs/2026-11-28-workspaces-and-remote-runtimes-design.md`; plans `2026-11-28-several-workspaces.md`, `2026-11-28-a-remote-daemon.md`, `2026-11-28-install-over-ssh.md`); not built | `feat/remote-runtimes` | `.worktrees/remote-runtimes` | `smithagents-rs-51` | a build slot |
-| A1 | secrets service and the agent environment | designed (`specs/2026-11-28-secrets-service-design.md`); no plan yet | `feat/secrets-service` | `.worktrees/secrets-service` | `smithagents-rs-51` | its plans, written against `main` now that D1 is merged |
+| C1 | resource and usage limits | merged into `main`, 2026-11-28 (`specs/2026-11-28-resource-and-usage-limits-design.md`; plans `2026-11-28-resource-limits-daemon.md` and `2026-11-28-resource-limits-app.md`; the guide is `docs/limits.md`) | (merged) | (removed) | `smithagents-rs-51` | nothing |
+| B1 | several Workspaces and remote runtimes | designed and planned (`specs/2026-11-28-workspaces-and-remote-runtimes-design.md`; plans `2026-11-28-several-workspaces.md`, `2026-11-28-a-remote-daemon.md`, `2026-11-28-install-over-ssh.md`); the first plan is being built, task by task with a review after each; the other two follow on the same branch | `feat/remote-runtimes` | `.worktrees/remote-runtimes` | `smithagents-rs-51` | nothing |
+| A1 | secrets service and the agent environment | designed and planned (`specs/2026-11-28-secrets-service-design.md`; plans `2026-11-28-secrets-service.md` and `2026-11-28-secret-providers.md`, on its branch); two more plans (the agent's environment, the app) are written against `main` now that C1 is merged; the build takes the slot C1 left | `feat/secrets-service` | `.worktrees/secrets-service` | `smithagents-rs-51` | nothing |
 | D2 to D7, A2, A3, B2, B3 | see the roadmap | not started; D2's plan begins with one fix carried over from D1 (restart a child resource's listing when a parent's removal takes its records) | | | | the part before each |
 
 Branch and worktree names are reserved, not made: make them when the work
@@ -30,16 +30,14 @@ starts, from `main` as it is then.
 
 ## What may run side by side
 
-- **Now:** D1's build, C1's design and build, B1's design. They touch
-  different parts of the code (below).
-- **Not with D1:** anything in chain A, and anything else that edits plugin
-  manifests, the plugin host or `docs/plugins.md`. D1's first task renames
-  `[[tools]]` to `[[commands]]` and `from_tool` to `from_command` across all
-  of them.
+- **Now:** B1's build and A1's build. They touch different parts of the code
+  (below).
+- **D1 and C1 have merged.** A plugin manifest says `[[commands]]` and
+  `from_command`; the limits are in `main` with their own Settings section.
+  A branch cut before either rebases onto `main` before its next task.
 - **At most two builds at once on one machine.** The full check uses every
-  core for about six minutes, and timing-sensitive tests and the known
-  `plugin-protocol` crash show up more often under load. Designs cost nothing
-  and can always run.
+  core for about six minutes, and two of them at once make tests that start
+  real processes time out. Designs and plans cost nothing and can always run.
 
 ## Who touches what
 
@@ -52,7 +50,7 @@ starts, from `main` as it is then.
 | `crates/server/src/harness/claude.rs` | the working-folder check | | reading usage and the rate-limit line | | the agent's environment |
 | `crates/plugin-protocol`, `crates/plugin-host`, `plugins/` | | all of D1 | | | secret sources (after D1's rename) |
 | `crates/client` | repository calls | plugin calls | usage calls | connecting to a remote daemon | |
-| `crates/app` Settings pane | "Source repositories" | rename only | "Agent defaults" | a Workspace switcher, start page | a secrets section |
+| `crates/app` Settings pane | "Source repositories" | rename only | its own section, "Limits" | a Workspace switcher, start page | a secrets section |
 | `crates/app` elsewhere | intent and agent texts | | status bar, intent card reason | shell, link | |
 | `docs/plugins.md` | the feedback API reference | most of it | | | the secrets part |
 
@@ -65,8 +63,8 @@ Take a number here before you write the file that uses it.
 
 | Thing | In use | Reserved | Rule |
 |---|---|---|---|
-| Database migrations (`crates/server/migrations`) | `0001` to `0006` on `main` (`0006_plugin_fields` is D1's) | `0007` for C1 | A migration's number is final once it is on `main`. An unmerged branch renames its file if another branch merged first; a development database made from the unmerged branch is then thrown away. A file that was only added is not noticed by an incremental build: rebuild `crates/server` from clean before the last full check of a merge. |
-| `smithagents_core::PROTOCOL` | `3` on `main` (D1: a renamed route and error codes) | none | It goes up by one, at merge time, in every branch that changes what goes over the wire incompatibly: rebase, then take `main`'s number plus one. C1 and A1 each will. |
+| Database migrations (`crates/server/migrations`) | `0001` to `0007` on `main` (`0006_plugin_fields` is D1's, `0007_limits` is C1's) | none | A migration's number is final once it is on `main`. An unmerged branch renames its file if another branch merged first; a development database made from the unmerged branch is then thrown away. A file that was only added is not noticed by an incremental build: rebuild `crates/server` from clean before the last full check of a merge. |
+| `smithagents_core::PROTOCOL` | `4` on `main` (D1 took 3: a renamed route and error codes; C1 took 4: the limits in the agent defaults, their route and event) | none | It goes up by one, at merge time, in every branch that changes what goes over the wire incompatibly: rebase, then take `main`'s number plus one. A1 will. |
 | Plugin contract version | `1` | `2` for D3 (actions) | D1 keeps it at 1 on purpose. |
 | Error codes | the nine of folder mode (see its plan) | | A code is never reused with another meaning. Search `status_and_code` before adding one. |
 
@@ -87,14 +85,16 @@ Take a number here before you write the file that uses it.
   pass counts: `cargo test --workspace --no-fail-fast`,
   `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo fmt --all --check`, `cargo themegen check`, and no test
-  `smithagentsd` left running. Before starting one, look for another
-  (`pgrep -fl 'cargo test --workspace'`) and wait for it.
+  `smithagentsd` left running.
 - Only one full check runs on this machine at a time; the check script takes
   its turn by itself. Never wait for another check with `pgrep` on its
   command line: two waiters see each other and wait for ever.
-- Known flakes, not yours to fix in passing: the `smithagents-plugin-protocol`
-  lib tests rarely abort inside `stabby` under load; wall-clock tests in
-  `crates/server/tests/claude_harness.rs`.
+- No test is known to fail by chance: the three that did under load (a
+  crash inside `stabby` in the `smithagents-plugin-protocol` tests, wall-clock
+  tests in `crates/server/tests/claude_harness.rs`, a race on the environment
+  in the plugin host's tests) were fixed at their causes on 2026-11-28. A test
+  that fails only sometimes is a defect to report, not to run again until it
+  passes. Never load the machine on purpose to make one show.
 - Tests never run a real `gh`, `claude`, `mise` or `agent-browser`, never
   capture the screen, never open a native dialog, never launch the app.
 - The repository is public: no names, emails, tokens or home paths in
@@ -107,10 +107,10 @@ Take a number here before you write the file that uses it.
 
 ## Open with the owner
 
-- The plugin design names the owner's own command-line tools. Whether those
-  names may appear in this public repository is the owner's to say, and
-  nothing is pushed until they have. Documents written since 2026-11-28 do
-  not name them.
+- Answered on 2026-11-28: the names of the owner's own command-line tools,
+  which the plugin design uses, may appear in this public repository. Nothing
+  else of the owner's may (names of people, emails, tokens, home paths,
+  private repository names). Each push is still asked for.
 - On 2026-11-28 the owner asked for the whole roadmap to be built and its
   decisions made for them. Every decision made in their place is listed for
   them to verify, at the end of each design ("Calls made for the owner") and
