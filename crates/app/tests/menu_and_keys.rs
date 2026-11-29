@@ -297,7 +297,7 @@ fn quit_leaves_the_daemon_running(cx: &mut TestAppContext) {
         common::daemon_bin().to_owned(),
         env!("CARGO_PKG_VERSION").to_owned(),
     );
-    link.spawn = SpawnOptions {
+    *link.spawn_mut().unwrap() = SpawnOptions {
         args: vec!["--claude-bin".into(), common::fake_claude().into()],
         ..SpawnOptions::default()
     };

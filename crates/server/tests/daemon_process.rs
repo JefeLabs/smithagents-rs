@@ -4,13 +4,20 @@ use std::ffi::OsStr;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::{TimeDelta, Utc};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use serde_json::{json, Value};
 use smithagents_client::ClientError;
 use smithagents_core::agent::{AddSourceControl, Agent, AgentState, Repo, SourceControl};
-use smithagents_core::daemon::{read_lockfile, DaemonInfo};
+use smithagents_core::daemon::{
+    lockfile_path, read_lockfile, DaemonInfo, Fingerprint, TlsEndpoint, LISTEN_IN_USE,
+};
 use smithagents_core::ids::{AgentId, IntentId, ItemId, RepoId};
 use smithagents_core::intent::{
     AgentDefaults, Content, Intent, IntentKind, IntentState, IntentVersion, Item, ItemStatus,
@@ -20,8 +27,10 @@ use smithagents_core::limits::{PlanStatus, PlanWindow};
 use smithagents_core::palette::palette;
 use smithagents_server::paths::Paths;
 use smithagents_server::store::{RunKind, Store};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 const DAEMON: &str = env!("CARGO_BIN_EXE_smithagentsd");
 const FAKE_CLAUDE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/bin/fake-claude");
@@ -145,8 +154,33 @@ impl Drop for Daemon {
 
 /// Minimal HTTP/1.1 GET against the daemon; returns status and body.
 async fn http_get(port: u16, path: &str, token: Option<&str>) -> (u16, String) {
+    let stream = tokio::time::timeout(PATIENCE, TcpStream::connect(("127.0.0.1", port)))
+        .await
+        .expect("daemon did not answer")
+        .unwrap();
+    get_over(stream, port, path, token).await
+}
+
+/// [`http_get`] over HTTPS to `port`, trusting only the certificate whose
+/// fingerprint is `pinned`.
+async fn https_get(
+    port: u16,
+    pinned: &Fingerprint,
+    path: &str,
+    token: Option<&str>,
+) -> (u16, String) {
+    let (stream, _) = connect_pinned(port, pinned).await;
+    get_over(stream, port, path, token).await
+}
+
+/// One GET over `stream` with `Connection: close`; returns status and body.
+async fn get_over(
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    port: u16,
+    path: &str,
+    token: Option<&str>,
+) -> (u16, String) {
     let exchange = async {
-        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let mut req =
             format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
         if let Some(t) = token {
@@ -154,6 +188,7 @@ async fn http_get(port: u16, path: &str, token: Option<&str>) -> (u16, String) {
         }
         req.push_str("\r\n");
         stream.write_all(req.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
         let mut raw = String::new();
         stream.read_to_string(&mut raw).await.unwrap();
         raw
@@ -168,6 +203,203 @@ async fn http_get(port: u16, path: &str, token: Option<&str>) -> (u16, String) {
         .and_then(|s| s.parse().ok())
         .expect("malformed status line");
     (status, body.to_owned())
+}
+
+/// Trusts only the certificate whose fingerprint is `pinned` (the one in
+/// the lockfile) and keeps the certificate it was shown. Names, dates and
+/// the system's roots play no part.
+#[derive(Debug)]
+struct Pinned {
+    pinned: Fingerprint,
+    shown: Mutex<Option<Vec<u8>>>,
+    provider: Arc<CryptoProvider>,
+}
+
+impl ServerCertVerifier for Pinned {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        *self.shown.lock().unwrap() = Some(end_entity.to_vec());
+        if Fingerprint::of_der(end_entity) == self.pinned {
+            Ok(ServerCertVerified::assertion())
+        } else {
+            Err(rustls::Error::General("not the pinned certificate".into()))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("TLS 1.2 is not spoken".into()))
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// A TLS 1.3 connection to 127.0.0.1:`port` (ALPN `http/1.1`) that trusts
+/// only `pinned`, and the certificate it was shown.
+async fn connect_pinned(
+    port: u16,
+    pinned: &Fingerprint,
+) -> (tokio_rustls::client::TlsStream<TcpStream>, Vec<u8>) {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let verifier = Arc::new(Pinned {
+        pinned: pinned.clone(),
+        shown: Mutex::new(None),
+        provider: Arc::clone(&provider),
+    });
+    let mut config = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(verifier.clone())
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let handshake = async {
+        let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let name = ServerName::try_from("127.0.0.1").unwrap();
+        TlsConnector::from(Arc::new(config))
+            .connect(name, tcp)
+            .await
+            .expect("the pinned handshake failed")
+    };
+    let stream = tokio::time::timeout(PATIENCE, handshake)
+        .await
+        .expect("the handshake did not end");
+    let shown = verifier.shown.lock().unwrap().take().unwrap();
+    (stream, shown)
+}
+
+/// The events WebSocket over pinned HTTPS, the token in its header (never
+/// in the URL).
+async fn events_over_https(
+    tls: &TlsEndpoint,
+    token: &str,
+) -> tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>> {
+    let (stream, _) = connect_pinned(tls.port, &tls.fingerprint).await;
+    let mut request = format!("ws://127.0.0.1:{}/v1/events", tls.port)
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    let (ws, _) = tokio::time::timeout(PATIENCE, tokio_tungstenite::client_async(request, stream))
+        .await
+        .expect("the WebSocket did not open")
+        .unwrap();
+    ws
+}
+
+/// Sends `head` (a request's whole head, its last empty line included) and
+/// keeps the connection.
+async fn send_head(stream: &mut (impl AsyncWrite + Unpin), head: &str) {
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+}
+
+/// One response read off a connection that stays open: its status, its
+/// header lines in lowercase, and its body.
+async fn read_response(stream: &mut (impl AsyncRead + Unpin)) -> (u16, Vec<String>, String) {
+    let read = async {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(stream.read_u8().await.unwrap());
+        }
+        let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+        let mut lines = head.split("\r\n").filter(|line| !line.is_empty());
+        let status = lines
+            .next()
+            .unwrap()
+            .split(' ')
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        let headers: Vec<String> = lines.map(str::to_owned).collect();
+        let length = headers
+            .iter()
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .map_or(0, |n| n.parse().unwrap());
+        let mut body = vec![0u8; length];
+        stream.read_exact(&mut body).await.unwrap();
+        (status, headers, String::from_utf8(body).unwrap())
+    };
+    tokio::time::timeout(PATIENCE, read)
+        .await
+        .expect("no response")
+}
+
+/// Everything `stream` reads until it is closed, which must happen within
+/// `within`. A close without TLS's close_notify counts.
+async fn until_closed(stream: &mut (impl AsyncRead + Unpin), within: Duration) -> Vec<u8> {
+    let read_all = async {
+        let mut got = Vec::new();
+        let mut buf = [0u8; 256];
+        loop {
+            match stream.read(&mut buf).await {
+                Ok(0) | Err(_) => return got,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+            }
+        }
+    };
+    tokio::time::timeout(within, read_all)
+        .await
+        .expect("the connection stayed open")
+}
+
+/// A CORS preflight for `GET /v1/health`, as a browser sends it.
+const PREFLIGHT: &str = "OPTIONS /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+    Origin: https://build.example\r\nAccess-Control-Request-Method: GET\r\n\
+    Access-Control-Request-Headers: authorization\r\n\r\n";
+
+/// A kept-alive `GET <path>` with `token` as its bearer token when given.
+fn get_head(path: &str, token: Option<&str>) -> String {
+    let mut head = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+    if let Some(token) = token {
+        head.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    head.push_str("\r\n");
+    head
+}
+
+/// The `tls` of a daemon started with `--listen`; never prints it.
+fn tls_of(info: &DaemonInfo) -> TlsEndpoint {
+    info.tls.clone().expect("tls in the lockfile")
+}
+
+/// Sends SIGTERM to `daemon`, a process this test started.
+fn terminate(daemon: &Daemon) {
+    let sent = Command::new("kill")
+        .args(["-TERM", &daemon.pid().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
 }
 
 #[tokio::test]
@@ -210,7 +442,8 @@ async fn daemon_writes_lockfile_and_serves_health() {
     assert_eq!(health["running_agents"], 0);
     assert_eq!(health["latest_seq"], 0);
     let instance_id = health["instance_id"].as_str().unwrap();
-    assert_eq!(instance_id.len(), 16, "{health}");
+    // Not the whole answer: it holds the home of the user running the test.
+    assert_eq!(instance_id.len(), 16, "{instance_id:?}");
     assert!(instance_id.chars().all(|c| c.is_ascii_hexdigit()));
     assert!(
         !info.token.expose().contains(instance_id),
@@ -346,11 +579,13 @@ async fn daemon_exits_and_removes_lockfile_when_idle() {
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     let started = Instant::now();
+    // The test must see the lockfile before the idle exit removes it: 3 s
+    // leave room for a stall.
     let mut daemon = Daemon::spawn(
         tmp.path(),
         "daemon",
         &home,
-        &["--idle-timeout-secs", "1"],
+        &["--idle-timeout-secs", "3"],
         None,
     );
     daemon.wait_for_lockfile(&home).await;
@@ -360,7 +595,7 @@ async fn daemon_exits_and_removes_lockfile_when_idle() {
         .await
         .unwrap_or_else(|| panic!("idle daemon kept running; log:\n{}", daemon.log_text()));
     assert_eq!(status.code(), Some(0), "log:\n{}", daemon.log_text());
-    assert!(started.elapsed() >= Duration::from_secs(1));
+    assert!(started.elapsed() >= Duration::from_secs(3));
     assert_eq!(read_lockfile(&home).unwrap(), None);
 }
 
@@ -372,7 +607,8 @@ async fn connected_websocket_client_keeps_idle_daemon_alive() {
         tmp.path(),
         "daemon",
         &home,
-        &["--idle-timeout-secs", "2"],
+        // The WebSocket must open before the idle exit: room for a stall.
+        &["--idle-timeout-secs", "3"],
         None,
     );
     let info = daemon.wait_for_lockfile(&home).await;
@@ -387,7 +623,7 @@ async fn connected_websocket_client_keeps_idle_daemon_alive() {
         .unwrap();
 
     // Well past the idle timeout.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
     assert!(
         daemon.exited().is_none(),
         "daemon exited with a client connected; log:\n{}",
@@ -426,6 +662,550 @@ async fn daemon_exits_and_removes_lockfile_on_sigterm() {
         .unwrap_or_else(|| panic!("daemon ignored SIGTERM; log:\n{}", daemon.log_text()));
     assert_eq!(status.code(), Some(0), "log:\n{}", daemon.log_text());
     assert_eq!(read_lockfile(&home).unwrap(), None);
+}
+
+#[tokio::test]
+async fn version_prints_the_version_line_and_starts_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let mut cmd = tokio::process::Command::new(DAEMON);
+    cmd.arg("--home")
+        .arg(&home)
+        .arg("--version")
+        .env_remove("SMITHAGENTS_HOME")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(PATIENCE, cmd.output())
+        .await
+        .expect("--version did not exit")
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        stdout,
+        format!(
+            "smithagentsd {} protocol {}\n",
+            smithagents_core::VERSION,
+            smithagents_core::PROTOCOL
+        ),
+        "stderr:\n{stderr}"
+    );
+    assert!(out.status.success(), "{}; stderr:\n{stderr}", out.status);
+    assert_eq!(stderr, "", "nothing is logged");
+    assert!(!home.exists(), "no home, no lock, no lockfile");
+}
+
+#[tokio::test]
+async fn no_idle_exit_keeps_an_idle_daemon_up() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let mut daemon = Daemon::spawn(
+        tmp.path(),
+        "daemon",
+        &home,
+        &["--idle-timeout-secs", "1", "--no-idle-exit"],
+        None,
+    );
+    daemon.wait_for_lockfile(&home).await;
+
+    // Well past the idle timeout, with no client.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        daemon.exited().is_none(),
+        "the daemon exited for being idle; log:\n{}",
+        daemon.log_text()
+    );
+    assert_eq!(
+        read_lockfile(&home).unwrap().map(|i| i.pid),
+        Some(daemon.pid())
+    );
+
+    let sent = Command::new("kill")
+        .args(["-TERM", &daemon.pid().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let status = daemon
+        .wait_exit(PATIENCE)
+        .await
+        .unwrap_or_else(|| panic!("daemon ignored SIGTERM; log:\n{}", daemon.log_text()));
+    assert_eq!(status.code(), Some(0), "log:\n{}", daemon.log_text());
+    assert_eq!(read_lockfile(&home).unwrap(), None);
+    assert!(
+        !daemon.log_text().contains("idle, shutting down"),
+        "log:\n{}",
+        daemon.log_text()
+    );
+}
+
+#[tokio::test]
+async fn health_says_the_host() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let mut daemon = Daemon::spawn(tmp.path(), "daemon", &home, &[], None);
+    let info = daemon.wait_for_lockfile(&home).await;
+
+    let (status, body) = http_get(info.port, "/v1/health", Some(info.token.expose())).await;
+    assert_eq!(status, 200);
+    let health: Value = serde_json::from_str(&body).unwrap();
+    let host = &health["host"];
+    assert_eq!(host["os"], std::env::consts::OS);
+    assert_eq!(host["arch"], std::env::consts::ARCH);
+    // The daemon is this test's child and sees the same user. The home is
+    // compared, never printed.
+    let user_home = std::env::home_dir().map(|dir| dir.to_str().unwrap().to_owned());
+    assert!(
+        *host
+            == json!({
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+                "user_home": user_home,
+            }),
+        "the host is not this machine's, or its home is not this user's (keys: {:?})",
+        host.as_object().map(|o| o.keys().collect::<Vec<_>>())
+    );
+}
+
+#[tokio::test]
+async fn listen_serves_the_same_api_over_https_behind_the_token() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let mut daemon = Daemon::spawn(
+        tmp.path(),
+        "daemon",
+        &home,
+        &["--listen", "127.0.0.1:0"],
+        None,
+    );
+    let info = daemon.wait_for_lockfile(&home).await;
+    let tls = tls_of(&info);
+    assert_ne!(tls.port, 0);
+    assert_ne!(tls.port, info.port);
+    let token = info.token.expose();
+
+    let (status, body) = https_get(tls.port, &tls.fingerprint, "/v1/health", Some(token)).await;
+    assert_eq!(status, 200);
+    let health: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(health["pid"], daemon.pid());
+    let (status, _) = https_get(tls.port, &tls.fingerprint, "/v1/health", None).await;
+    assert_eq!(status, 401);
+    let wrong = "0".repeat(64);
+    let (status, _) = https_get(tls.port, &tls.fingerprint, "/v1/health", Some(&wrong)).await;
+    assert_eq!(status, 401);
+
+    let (stream, shown) = connect_pinned(tls.port, &tls.fingerprint).await;
+    assert!(
+        Fingerprint::of_der(&shown) == tls.fingerprint,
+        "the certificate shown is not the lockfile's"
+    );
+    assert_eq!(stream.get_ref().1.alpn_protocol(), Some(&b"http/1.1"[..]));
+    drop(stream);
+
+    // The same router: the events WebSocket opens over HTTPS and counts as
+    // a client.
+    let ws = events_over_https(&tls, token).await;
+    let (_, body) = https_get(tls.port, &tls.fingerprint, "/v1/health", Some(token)).await;
+    let health: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(health["ws_clients"], 1);
+    drop(ws);
+
+    // The plain loopback port answers as before.
+    let (status, body) = http_get(info.port, "/v1/health", Some(token)).await;
+    assert_eq!(status, 200);
+    let health: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(health["pid"], daemon.pid());
+    assert!(daemon.exited().is_none(), "log:\n{}", daemon.log_text());
+}
+
+/// On the HTTPS port a request without the valid token gets one answer and
+/// its connection ends, whatever it asked: a stranger cannot keep a
+/// connection. With the token, a connection carries request after request.
+#[tokio::test]
+async fn over_https_a_request_without_the_token_ends_its_connection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let mut daemon = Daemon::spawn(
+        tmp.path(),
+        "daemon",
+        &home,
+        &["--listen", "127.0.0.1:0"],
+        None,
+    );
+    let info = daemon.wait_for_lockfile(&home).await;
+    let tls = tls_of(&info);
+
+    let wrong = "0".repeat(64);
+    for (what, head) in [
+        ("an unknown path", get_head("/v1/no-such-path", None)),
+        ("a method the route does not take", {
+            "DELETE /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".to_owned()
+        }),
+        ("a wrong token", get_head("/v1/health", Some(&wrong))),
+        ("a WebSocket upgrade", {
+            "GET /v1/events HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: Upgrade\r\n\
+             Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+                .to_owned()
+        }),
+        ("a body that never comes", {
+            "POST /v1/repos HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+             Content-Type: application/json\r\nContent-Length: 100000\r\n\r\n"
+                .to_owned()
+        }),
+    ] {
+        let (mut stream, _) = connect_pinned(tls.port, &tls.fingerprint).await;
+        send_head(&mut stream, &head).await;
+        let (status, headers, _) = read_response(&mut stream).await;
+        assert_eq!(status, 401, "{what}");
+        assert!(
+            headers.iter().any(|h| h == "connection: close"),
+            "{what}: {headers:?}"
+        );
+        // Well before the daemon's 10 s head limit could close it.
+        let rest = until_closed(&mut stream, Duration::from_secs(5)).await;
+        assert!(rest.is_empty(), "{what}: more after the answer");
+    }
+
+    let (mut stream, _) = connect_pinned(tls.port, &tls.fingerprint).await;
+    for _ in 0..2 {
+        send_head(
+            &mut stream,
+            &get_head("/v1/health", Some(info.token.expose())),
+        )
+        .await;
+        let (status, headers, _) = read_response(&mut stream).await;
+        assert_eq!(status, 200);
+        assert!(
+            !headers.iter().any(|h| h == "connection: close"),
+            "{headers:?}"
+        );
+    }
+    assert!(daemon.exited().is_none(), "log:\n{}", daemon.log_text());
+}
+
+/// The secrets routes are among the routes both listeners serve: a remote
+/// Workspace's app reaches its daemon's secrets over the pinned HTTPS
+/// connection. With the token the overview is the very one the loopback
+/// port answers; without it the answer is a 401 and the connection ends, as
+/// for every route there. The home's `secrets.toml` names a plugin no
+/// daemon has, so the overview read from it is not an empty one.
+#[cfg(unix)]
+#[tokio::test]
+async fn over_https_the_secrets_overview_is_the_loopback_one_behind_the_token() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let file = home.join("secrets.toml");
+    std::fs::write(
+        &file,
+        "[no-such-plug]\ntoken = { env = \"B1_HTTPS_FILE_V1\" }\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut daemon = Daemon::spawn(
+        tmp.path(),
+        "daemon",
+        &home,
+        &["--listen", "127.0.0.1:0"],
+        None,
+    );
+    let info = daemon.wait_for_lockfile(&home).await;
+    let tls = tls_of(&info);
+    let token = info.token.expose();
+
+    let (status, on_loopback) = http_get(info.port, "/v1/secrets", Some(token)).await;
+    assert_eq!(status, 200, "{on_loopback}");
+    let overview: Value = serde_json::from_str(&on_loopback).unwrap();
+    assert_eq!(
+        overview["unused"],
+        json!([{"table": "no-such-plug", "key": "token"}])
+    );
+    let (status, over_https) =
+        https_get(tls.port, &tls.fingerprint, "/v1/secrets", Some(token)).await;
+    assert_eq!(status, 200, "{over_https}");
+    assert_eq!(over_https, on_loopback);
+
+    let wrong = "0".repeat(64);
+    for (what, token) in [("no token", None), ("a wrong token", Some(wrong.as_str()))] {
+        let (mut stream, _) = connect_pinned(tls.port, &tls.fingerprint).await;
+        send_head(&mut stream, &get_head("/v1/secrets", token)).await;
+        let (status, headers, _) = read_response(&mut stream).await;
+        assert_eq!(status, 401, "{what}");
+        assert!(
+            headers.iter().any(|h| h == "connection: close"),
+            "{what}: {headers:?}"
+        );
+        // Well before the daemon's 10 s head limit could close it.
+        let rest = until_closed(&mut stream, Duration::from_secs(5)).await;
+        assert!(rest.is_empty(), "{what}: more after the answer");
+    }
+    assert!(daemon.exited().is_none(), "log:\n{}", daemon.log_text());
+}
+
+/// The app's pages are browsers behind the relay, and a browser's preflight
+/// carries no token: over HTTPS it gets the very CORS answer the loopback
+/// port gives, and then its connection ends, as every connection whose
+/// request has no token does.
+#[tokio::test]
+async fn over_https_a_preflight_is_answered_as_on_loopback_and_then_closed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let mut daemon = Daemon::spawn(
+        tmp.path(),
+        "daemon",
+        &home,
+        &["--listen", "127.0.0.1:0"],
+        None,
+    );
+    let info = daemon.wait_for_lockfile(&home).await;
+    let tls = tls_of(&info);
+    // The CORS part of an answer, in a fixed order.
+    let cors = |headers: &[String]| {
+        let mut cors: Vec<String> = headers
+            .iter()
+            .filter(|h| h.starts_with("access-control-") || h.starts_with("vary: "))
+            .cloned()
+            .collect();
+        cors.sort();
+        cors
+    };
+
+    let mut plain = TcpStream::connect(("127.0.0.1", info.port)).await.unwrap();
+    send_head(&mut plain, PREFLIGHT).await;
+    let (status, headers, _) = read_response(&mut plain).await;
+    assert_eq!(status, 200, "{headers:?}");
+    let on_loopback = cors(&headers);
+    assert!(
+        on_loopback.contains(&"access-control-allow-origin: *".to_owned()),
+        "{headers:?}"
+    );
+
+    let (mut stream, _) = connect_pinned(tls.port, &tls.fingerprint).await;
+    send_head(&mut stream, PREFLIGHT).await;
+    let (status, headers, _) = read_response(&mut stream).await;
+    assert_eq!(status, 200, "{headers:?}");
+    assert_eq!(cors(&headers), on_loopback);
+    assert!(
+        headers.iter().any(|h| h == "connection: close"),
+        "{headers:?}"
+    );
+    let rest = until_closed(&mut stream, PATIENCE).await;
+    assert!(rest.is_empty(), "more after the answer");
+    assert!(daemon.exited().is_none(), "log:\n{}", daemon.log_text());
+}
+
+/// The loopback port is as it was: it answers a CORS preflight, and a
+/// request without the token keeps its connection.
+#[tokio::test]
+async fn the_loopback_port_keeps_its_cors_and_its_connections() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let mut daemon = Daemon::spawn(
+        tmp.path(),
+        "daemon",
+        &home,
+        &["--listen", "127.0.0.1:0"],
+        None,
+    );
+    let info = daemon.wait_for_lockfile(&home).await;
+    let mut stream = TcpStream::connect(("127.0.0.1", info.port)).await.unwrap();
+
+    send_head(&mut stream, PREFLIGHT).await;
+    let (status, headers, _) = read_response(&mut stream).await;
+    assert_eq!(status, 200, "{headers:?}");
+    assert!(
+        headers
+            .iter()
+            .any(|h| h == "access-control-allow-origin: *"),
+        "{headers:?}"
+    );
+    assert!(
+        !headers.iter().any(|h| h == "connection: close"),
+        "{headers:?}"
+    );
+
+    send_head(&mut stream, &get_head("/v1/health", None)).await;
+    let (status, headers, _) = read_response(&mut stream).await;
+    assert_eq!(status, 401);
+    assert!(
+        !headers.iter().any(|h| h == "connection: close"),
+        "{headers:?}"
+    );
+
+    send_head(
+        &mut stream,
+        &get_head("/v1/health", Some(info.token.expose())),
+    )
+    .await;
+    assert_eq!(read_response(&mut stream).await.0, 200);
+    assert!(daemon.exited().is_none(), "log:\n{}", daemon.log_text());
+}
+
+#[tokio::test]
+async fn a_busy_listen_address_exits_4() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = busy.local_addr().unwrap().port();
+    let address = format!("127.0.0.1:{port}");
+    let mut daemon = Daemon::spawn(tmp.path(), "busy", &home, &["--listen", &address], None);
+    let status = daemon
+        .wait_exit(PATIENCE)
+        .await
+        .unwrap_or_else(|| panic!("started on a busy port; log:\n{}", daemon.log_text()));
+    let log = daemon.log_text();
+    assert_eq!(status.code(), Some(4), "log:\n{log}");
+    // A client tells a port in use from any other failure to listen by the
+    // daemon's own word, not by the system's sentence after it.
+    assert!(
+        log.starts_with(&format!(
+            "smithagentsd: could not listen on {address}: {LISTEN_IN_USE}: "
+        )),
+        "log:\n{log}"
+    );
+    assert!(read_lockfile(&home).unwrap().is_none());
+    drop(busy);
+
+    // A second daemon for a home whose daemon holds the port is refused for
+    // the home, as before: the instance lock is taken first.
+    let mut first = Daemon::spawn(
+        tmp.path(),
+        "first",
+        &home,
+        &["--listen", "127.0.0.1:0"],
+        None,
+    );
+    let info = first.wait_for_lockfile(&home).await;
+    let address = format!("127.0.0.1:{}", tls_of(&info).port);
+    let mut second = Daemon::spawn(tmp.path(), "second", &home, &["--listen", &address], None);
+    let status = second
+        .wait_exit(PATIENCE)
+        .await
+        .unwrap_or_else(|| panic!("a second daemon started; log:\n{}", second.log_text()));
+    assert_eq!(status.code(), Some(3), "log:\n{}", second.log_text());
+    assert!(first.exited().is_none(), "log:\n{}", first.log_text());
+    assert_eq!(read_lockfile(&home).unwrap(), Some(info));
+}
+
+#[tokio::test]
+async fn without_listen_the_lockfile_has_no_tls() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let mut daemon = Daemon::spawn(tmp.path(), "daemon", &home, &[], None);
+    let info = daemon.wait_for_lockfile(&home).await;
+    assert!(info.tls.is_none());
+    // The raw file holds the token: only its keys are shown.
+    let raw = std::fs::read_to_string(lockfile_path(&home)).unwrap();
+    let raw: Value = serde_json::from_str(&raw).unwrap();
+    let mut keys: Vec<&str> = raw
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["pid", "port", "token", "version"]);
+}
+
+#[tokio::test]
+async fn the_token_and_the_fingerprint_are_not_in_the_daemons_log() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let mut daemon = Daemon::spawn(
+        tmp.path(),
+        "daemon",
+        &home,
+        &["--listen", "127.0.0.1:0"],
+        None,
+    );
+    let info = daemon.wait_for_lockfile(&home).await;
+    let tls = tls_of(&info);
+    let token = info.token.expose();
+    let (status, _) = https_get(tls.port, &tls.fingerprint, "/v1/health", Some(token)).await;
+    assert_eq!(status, 200);
+
+    // No message here may show the log: it would show what it holds.
+    let digits = tls.fingerprint.as_str().trim_start_matches("sha256:");
+    assert_eq!(digits.len(), 64);
+    let log = daemon.log_text();
+    assert!(!log.contains(token), "the token is in the daemon's log");
+    assert!(
+        !log.contains(digits),
+        "the fingerprint is in the daemon's log"
+    );
+    assert!(
+        log.contains(&format!("127.0.0.1:{}", tls.port)),
+        "the log does not name the HTTPS port"
+    );
+    let args = Command::new("ps")
+        .args(["-o", "args=", "-p", &daemon.pid().to_string()])
+        .output()
+        .unwrap();
+    let args = String::from_utf8_lossy(&args.stdout);
+    assert!(args.contains("--listen"), "not the daemon's arguments");
+    assert!(
+        !args.contains(token),
+        "the token is in the daemon's arguments"
+    );
+    assert!(
+        !args.contains(digits),
+        "the fingerprint is in the daemon's arguments"
+    );
+}
+
+/// SIGTERM, and the idle exit, end the HTTPS listener with the loopback
+/// one: connections open on it, handshaken or not, do not hold the daemon.
+///
+/// The events WebSocket, opened first, keeps the daemon up while the test
+/// opens the other connections; the idle clock starts again when it closes.
+/// The idle clock also runs from the start, so the WebSocket must open
+/// within the idle timeout: 3 s leave room for a stall.
+#[tokio::test]
+async fn sigterm_and_the_idle_exit_stop_both_listeners() {
+    for (name, extra) in [
+        (
+            "sigterm",
+            &["--listen", "127.0.0.1:0", "--no-idle-exit"][..],
+        ),
+        (
+            "idle",
+            &["--listen", "127.0.0.1:0", "--idle-timeout-secs", "3"],
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let mut daemon = Daemon::spawn(tmp.path(), name, &home, extra, None);
+        let info = daemon.wait_for_lockfile(&home).await;
+        let tls = tls_of(&info);
+        let events = events_over_https(&tls, info.token.expose()).await;
+        let (mut handshaken, _) = connect_pinned(tls.port, &tls.fingerprint).await;
+        let mut silent = TcpStream::connect(("127.0.0.1", tls.port)).await.unwrap();
+        drop(events);
+        if name == "sigterm" {
+            terminate(&daemon);
+        }
+
+        let status = daemon.wait_exit(PATIENCE).await.unwrap_or_else(|| {
+            panic!(
+                "{name}: the daemon kept running; log:\n{}",
+                daemon.log_text()
+            )
+        });
+        let log = daemon.log_text();
+        assert_eq!(status.code(), Some(0), "{name}: log:\n{log}");
+        assert!(
+            !log.contains("requests still open"),
+            "{name}: a connection held the stop; log:\n{log}"
+        );
+        assert_eq!(read_lockfile(&home).unwrap(), None, "{name}");
+        let mut buf = [0u8; 16];
+        let closed = tokio::time::timeout(PATIENCE, handshaken.read(&mut buf)).await;
+        assert!(matches!(closed, Ok(Ok(0) | Err(_))), "{name}: {closed:?}");
+        let closed = tokio::time::timeout(PATIENCE, silent.read(&mut buf)).await;
+        assert!(matches!(closed, Ok(Ok(0) | Err(_))), "{name}: {closed:?}");
+    }
 }
 
 #[tokio::test]
@@ -507,7 +1287,9 @@ async fn a_running_submission_keeps_an_idle_daemon_up() {
         child: Command::new(DAEMON)
             .arg("--home")
             .arg(&home)
-            .args(["--claude-bin", FAKE_CLAUDE, "--idle-timeout-secs", "1"])
+            // The events stream below must open before the idle exit: 3 s
+            // leave room for a stall.
+            .args(["--claude-bin", FAKE_CLAUDE, "--idle-timeout-secs", "3"])
             .env("PATH", path)
             .env_remove("SMITHAGENTS_HOME")
             .stdin(Stdio::null())
@@ -1263,8 +2045,10 @@ async fn an_intent_held_until_the_plans_reset_starts_by_itself() {
         Some(refused),
     )
     .await;
+    // Only the exit is waited for: once the hold ends, a test that also
+    // waited for the lockfile would have to see it within the turn and the
+    // idle second.
     let mut daemon = spawn_idle_after_a_second(tmp.path(), &home);
-    daemon.wait_for_lockfile(&home).await;
     let status = daemon.wait_exit(PATIENCE).await.unwrap_or_else(|| {
         panic!(
             "no exit once the plan's hold ended; log:\n{}",

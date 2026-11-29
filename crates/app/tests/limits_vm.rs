@@ -1,6 +1,6 @@
-//! The texts of the limits: every number and sentence Settings, the status
-//! bar and a queued intent show about them, as pure functions of the status,
-//! the limits and a fixed time.
+//! The texts of the limits: every number and sentence Settings, a
+//! runtime's popover and a queued intent show about them, as pure functions
+//! of the status, the limits and a fixed time.
 
 mod common;
 
@@ -416,7 +416,8 @@ fn a_time_across_a_clock_change_reads_its_own_hour() {
         at_text(t("2026-03-09T04:00:00Z"), saturday, &hours(-5)),
         "on Mar 8 at 11:00 PM"
     );
-    // The plan's reset in the `Now` block and the status bar the same way.
+    // The plan's reset in the `Now` block and a runtime's popover the same
+    // way.
     let mut status = example();
     status.plan[0].resets_at = Some(t("2026-03-09T04:00:00Z"));
     status.plan[0].seen_at = saturday;
@@ -433,11 +434,8 @@ fn a_time_across_a_clock_change_reads_its_own_hour() {
         true,
     );
     assert_eq!(
-        limits_zone(&model, saturday, &forward),
-        zone_vm(
-            "Queue held: the plan's limit is reached until Mar 9 at 12:00 AM",
-            true
-        )
+        runtime_info(&model, saturday, &forward).and_then(|info| info.held),
+        Some("Queue held: the plan's limit is reached until Mar 9 at 12:00 AM".to_owned())
     );
 }
 
@@ -760,23 +758,33 @@ fn connected_with(status: Option<LimitsStatus>, queued: bool) -> ShellModel {
     model
 }
 
-fn zone_vm(text: &str, held: bool) -> Option<LimitsZoneVm> {
-    Some(LimitsZoneVm {
-        text: text.to_owned(),
-        held,
+/// What a runtime's popover says, `held` and `readings` as given.
+fn info(held: Option<&str>, readings: &[&str]) -> Option<RuntimeInfoVm> {
+    Some(RuntimeInfoVm {
+        held: held.map(str::to_owned),
+        readings: readings.iter().map(|&reading| reading.to_owned()).collect(),
     })
 }
 
+/// The example's machine, as a runtime's popover reads it (the least free
+/// disk).
+const READINGS: [&str; 3] = ["CPU 91%", "Memory 6.1 GB free", "Disk 80 GB free"];
+
 #[test]
-fn the_left_zone_shows_numbers_or_the_first_hold_on_every_intent() {
-    const NUMBERS: &str = "CPU 91% · Memory 6.1 GB free · Disk 80 GB free";
+fn a_runtimes_info_holds_the_hold_first_and_then_what_the_machine_reads() {
+    // Nothing queued: the machine alone.
+    let free = runtime_info(&connected_with(Some(example()), false), now(), &zone());
+    assert_eq!(free, info(None, &READINGS));
     assert_eq!(
-        limits_zone(&connected_with(Some(example()), true), now(), &zone()),
-        zone_vm("Queue held: CPU use is at 91%", true)
+        free.unwrap().text(),
+        "CPU 91%, Memory 6.1 GB free, Disk 80 GB free"
     );
+    // Queued under a hold on every intent: the hold, and the machine still.
+    let held = runtime_info(&connected_with(Some(example()), true), now(), &zone());
+    assert_eq!(held, info(Some("Queue held: CPU use is at 91%"), &READINGS));
     assert_eq!(
-        limits_zone(&connected_with(Some(example()), false), now(), &zone()),
-        zone_vm(NUMBERS, false)
+        held.unwrap().text(),
+        "Queue held: CPU use is at 91%, CPU 91%, Memory 6.1 GB free, Disk 80 GB free"
     );
 
     for (hold, text) in [
@@ -796,14 +804,14 @@ fn the_left_zone_shows_numbers_or_the_first_hold_on_every_intent() {
     ] {
         let model = connected_with(Some(holding(vec![hold, cpu_hold()])), true);
         assert_eq!(
-            limits_zone(&model, now(), &zone()),
-            zone_vm(text, true),
+            runtime_info(&model, now(), &zone()),
+            info(Some(text), &READINGS),
             "{text}"
         );
     }
 
     // Spacing and a repository's disk are passed over for the first hold
-    // after them, and alone show the numbers.
+    // after them, and alone hold nothing the popover says.
     let model = connected_with(
         Some(holding(vec![
             spacing_hold(),
@@ -813,8 +821,8 @@ fn the_left_zone_shows_numbers_or_the_first_hold_on_every_intent() {
         true,
     );
     assert_eq!(
-        limits_zone(&model, now(), &zone()),
-        zone_vm("Queue held: 3.1 GB of memory is free", true)
+        runtime_info(&model, now(), &zone()),
+        info(Some("Queue held: 3.1 GB of memory is free"), &READINGS)
     );
     for holds in [
         vec![spacing_hold()],
@@ -822,33 +830,48 @@ fn the_left_zone_shows_numbers_or_the_first_hold_on_every_intent() {
         vec![spacing_hold(), disk_hold(Some(repo()))],
     ] {
         let model = connected_with(Some(holding(holds)), true);
-        assert_eq!(limits_zone(&model, now(), &zone()), zone_vm(NUMBERS, false));
+        assert_eq!(runtime_info(&model, now(), &zone()), info(None, &READINGS));
     }
+    // A hold on every intent with nothing queued holds nothing yet.
+    assert_eq!(
+        runtime_info(
+            &connected_with(Some(holding(vec![memory_hold()])), false),
+            now(),
+            &zone()
+        ),
+        info(None, &READINGS)
+    );
 
-    // A number that is not known is left out; with none, nothing to say.
+    // A number that is not available is left out; with none, no reading,
+    // and the hold alone.
     let mut status = holding(vec![]);
     status.machine.memory = None;
     assert_eq!(
-        limits_zone(&connected_with(Some(status.clone()), true), now(), &zone()),
-        zone_vm("CPU 91% · Disk 80 GB free", false)
+        runtime_info(&connected_with(Some(status.clone()), true), now(), &zone()),
+        info(None, &["CPU 91%", "Disk 80 GB free"])
     );
     status.machine.cpu_percent = None;
     for disk in &mut status.machine.disks {
         disk.available_bytes = None;
     }
     assert_eq!(
-        limits_zone(&connected_with(Some(status), true), now(), &zone()),
-        None
+        runtime_info(&connected_with(Some(status.clone()), true), now(), &zone()),
+        info(None, &[])
     );
+    status.holds = vec![cpu_hold()];
+    let unread = runtime_info(&connected_with(Some(status), true), now(), &zone());
+    assert_eq!(unread, info(Some("Queue held: CPU use is at 91%"), &[]));
+    assert_eq!(unread.unwrap().text(), "Queue held: CPU use is at 91%");
 
     // Not connected, or no status yet: nothing.
     let mut model = connected_with(Some(example()), true);
     model.apply(Action::ConnectionChanged(Connection::Reconnecting));
-    assert_eq!(limits_zone(&model, now(), &zone()), None);
+    assert_eq!(runtime_info(&model, now(), &zone()), None);
     assert_eq!(
-        limits_zone(&connected_with(None, true), now(), &zone()),
+        runtime_info(&connected_with(None, true), now(), &zone()),
         None
     );
+    assert_eq!(NO_READINGS_TEXT, "No readings yet.");
 }
 
 #[test]
@@ -1044,7 +1067,10 @@ fn a_crossed_limit_never_reads_as_met() {
     ] {
         assert_eq!(hold_reason(hold, now(), &zone()), sentence);
         let model = connected_with(Some(holding(vec![hold.clone()])), true);
-        assert_eq!(limits_zone(&model, now(), &zone()), zone_vm(held, true));
+        assert_eq!(
+            runtime_info(&model, now(), &zone()).and_then(|info| info.held),
+            Some(held.to_owned())
+        );
     }
     // A byte under the limit is under it.
     let memory = Hold::Memory {
@@ -1079,15 +1105,15 @@ fn a_crossed_limit_never_reads_as_met() {
     let block = |status: &LimitsStatus, limits: &Limits| {
         texts(now_lines(status, limits, now(), &zone()))[..4].to_vec()
     };
-    // The status bar reads the numbers as Settings does, against the limits
-    // the model has.
+    // A runtime's popover reads the numbers as Settings does, against the
+    // limits the model has.
     let bar = |status: &LimitsStatus, limits: &Limits| {
         let mut model = connected_with(Some(status.clone()), false);
         model.apply(Action::AgentDefaultsLoaded(AgentDefaults {
             queue_limit: None,
             limits: limits.clone(),
         }));
-        limits_zone(&model, now(), &zone()).map(|zone| zone.text)
+        runtime_info(&model, now(), &zone()).map(|info| info.text())
     };
     let under = reading(85.3, 4_262_755_041, 10_694_468_567, 4_960_000);
     assert_eq!(
@@ -1101,7 +1127,7 @@ fn a_crossed_limit_never_reads_as_met() {
     );
     assert_eq!(
         bar(&under, &limits).as_deref(),
-        Some("CPU 86% · Memory 3.9 GB free · Disk 9.9 GB free")
+        Some("CPU 86%, Memory 3.9 GB free, Disk 9.9 GB free")
     );
     let on = reading(85.0, 4 * GIB, 10 * GIB, 5_000_000);
     assert_eq!(
@@ -1115,15 +1141,15 @@ fn a_crossed_limit_never_reads_as_met() {
     );
     assert_eq!(
         bar(&on, &limits).as_deref(),
-        Some("CPU 85% · Memory 4 GB free · Disk 10 GB free")
+        Some("CPU 85%, Memory 4 GB free, Disk 10 GB free")
     );
     // CPU well over its limit reads the nearest percent, in Settings and in
-    // the status bar alike.
+    // a runtime's popover alike.
     let over = reading(91.3, 4 * GIB, 10 * GIB, 5_000_000);
     assert_eq!(block(&over, &limits)[0], "CPU 91% over the last minute");
     assert_eq!(
         bar(&over, &limits).as_deref(),
-        Some("CPU 91% · Memory 4 GB free · Disk 10 GB free")
+        Some("CPU 91%, Memory 4 GB free, Disk 10 GB free")
     );
     // CPU just under its limit never reads above it; with no limit, the
     // nearest percent.

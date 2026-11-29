@@ -61,7 +61,7 @@ use smithagents_core::ids::RepoId;
 
 use crate::model::Connection;
 use crate::shell::SETTINGS_PANEL;
-use crate::shell_state::{ShellEvent, ShellState};
+use crate::shell_state::{RightView, ShellEvent, ShellState};
 use crate::theme_adapter::{region_paint, token_paint, Region};
 use crate::view_models::{SettingsSection, ADD_CHOICES};
 use crate::views::pane_heading;
@@ -85,8 +85,8 @@ pub use repositories::{
     repo_meta_tag_id, repo_row_id, repo_source_control_id, repo_switch_error_id, repo_switch_id,
     repo_use_meta_id, ADD_CHOICES_ID, ADD_CHOICES_LABEL, ADD_REPO_ID, BROWSE_REPO_ID, META_TAG,
     REPOS_EMPTY_ID, REPO_LIST_ID, REPO_META_ERROR_ID, REPO_PATH_ERROR_ID, REPO_PATH_INPUT_ID,
-    REPO_PATH_LABEL, TURN_OFF_CANCEL_ID, TURN_OFF_CONFIRM_ID, TURN_OFF_DESCRIPTION_ID,
-    TURN_OFF_TITLE_ID,
+    REPO_PATH_LABEL, REPO_PATH_LABEL_ID, TURN_OFF_CANCEL_ID, TURN_OFF_CONFIRM_ID,
+    TURN_OFF_DESCRIPTION_ID, TURN_OFF_TITLE_ID,
 };
 
 /// Element id of the pane's heading.
@@ -228,7 +228,7 @@ impl SettingsPane {
         // arrives with the next snapshot.
         if dropped && self.adding.is_some() {
             tracing::warn!("the connection dropped while an add waited");
-            self.give_up_add();
+            self.give_up_add(cx);
         }
         if dropped && self.defaults_command.is_some() {
             self.give_up_defaults();
@@ -327,7 +327,7 @@ impl BasePanel for SettingsPane {
     /// Drawn only while the rail has Settings selected, so the dock's group
     /// has one visible panel and draws no tab bar.
     fn visible(&self, cx: &App) -> bool {
-        self.state.read(cx).right_entry() == RailEntry::Settings
+        self.state.read(cx).right_view() == RightView::Entry(RailEntry::Settings)
     }
 
     /// The dock is locked to the shell's layout; its panels never close.

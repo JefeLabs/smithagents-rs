@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
-use smithagents_core::daemon::{lockfile_path, read_lockfile, DaemonInfo};
+use smithagents_core::daemon::{lockfile_path, read_lockfile, DaemonInfo, DaemonVersion};
 use tokio::process::{Child, Command};
 use tokio::time::Instant;
 
@@ -32,11 +32,18 @@ const HEALTH_TIMEOUT: Duration = Duration::from_secs(1);
 const LOSER_SETTLE: Duration = Duration::from_secs(1);
 /// `smithagentsd` exit code when another daemon holds the instance lock.
 const EXIT_ALREADY_RUNNING: i32 = 3;
+/// What [`EnsureError::VersionMismatch`] names as the running version when
+/// the daemon's health says a version that is not one
+/// ([`DaemonVersion::is_version`]): it has a space, so no daemon's version
+/// reads the same.
+pub const UNKNOWN_VERSION: &str = "unknown version";
 
 #[derive(Debug, thiserror::Error)]
 pub enum EnsureError {
     /// A daemon of another version is running. It is left alone: the caller
-    /// asks the user before restarting it.
+    /// asks the user before restarting it. A daemon whose health says a
+    /// version that is not one ([`DaemonVersion::is_version`]) is one of
+    /// [`UNKNOWN_VERSION`]: nothing of its text is kept.
     #[error("smithagentsd {running} is running, but {expected} is expected")]
     VersionMismatch { running: String, expected: String },
     /// A daemon of the expected version is running, built from code that
@@ -203,6 +210,13 @@ async fn connect(info: &DaemonInfo, expected: &str) -> Result<Option<Client>, En
                 "the lockfile's port is answered by another process; not trusting it"
             );
             Ok(None)
+        }
+        // Nothing of a version that is not one is shown or logged.
+        Ok(health) if !DaemonVersion::is_version(&health.version) => {
+            Err(EnsureError::VersionMismatch {
+                running: UNKNOWN_VERSION.to_owned(),
+                expected: expected.to_owned(),
+            })
         }
         Ok(health) if health.version != expected => Err(EnsureError::VersionMismatch {
             running: health.version,

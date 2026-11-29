@@ -35,6 +35,11 @@ toml_edit.workspace = true
 # The machine's CPU use and memory, for the limits. 0.31.4 is the copy GPUI
 # already brings into `Cargo.lock`, so the lock keeps one.
 sysinfo = { version = "0.31.4", default-features = false, features = ["system"] }
+rustls.workspace = true
+tokio-rustls.workspace = true
+rcgen.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 
 [features]
 test-util = []
@@ -72,6 +77,8 @@ tokio = { workspace = true, features = ["test-util"] }
 tokio-tungstenite.workspace = true
 tower = { workspace = true, features = ["util"] }
 http-body-util.workspace = true
+# A client limited to TLS 1.2, to see the HTTPS listener refuse it.
+rustls = { workspace = true, features = ["tls12"] }
 
 [[test]]
 name = "intents"

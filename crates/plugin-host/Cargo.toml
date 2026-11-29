@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+smithagents-core = { path = "../core" }
 smithagents-plugin-protocol = { path = "../plugin-protocol", features = ["dylib"] }
 smithagents-plugin-loader = { path = "../plugin-loader" }
 async-trait.workspace = true
@@ -17,7 +18,6 @@ chrono.workspace = true
 # Plugins reach public HTTPS APIs, so this crate adds a rustls backend; the
 # workspace entry stays TLS-free for the loopback-only client.
 reqwest = { workspace = true, features = ["rustls"] }
-roxmltree.workspace = true
 semver.workspace = true
 serde_json.workspace = true
 stabby.workspace = true

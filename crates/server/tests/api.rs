@@ -578,7 +578,7 @@ async fn a_repository_is_added_plain_unless_the_request_says_git() {
 
     let (status, health) = fx.call(Method::GET, "/v1/health", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(health["git"], true, "{health}");
+    assert_eq!(health["git"], true);
 }
 
 #[tokio::test]

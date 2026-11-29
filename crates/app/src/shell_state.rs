@@ -17,6 +17,7 @@
 //! listener or subscription is needed for them.
 
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -26,6 +27,7 @@ use raw_window_handle::HasWindowHandle;
 use smithagents_center_host::{validated_origin, CenterTabHost, PixelRect, TabId};
 use smithagents_core::daemon::DaemonToken;
 use smithagents_core::ids::{AgentId, IntentId, RepoId};
+use smithagents_core::plugin::{PluginState, ResourceItem};
 use smithagents_theme::native::NativeTheme;
 use smithagents_theme::state::{AppearanceSettings, ThemeState};
 use smithagents_theme::tokens::{Appearance, ThemeSet};
@@ -34,11 +36,15 @@ use tokio::sync::mpsc;
 use crate::app_state::{AppState, AppStateStore};
 use crate::appearance::AppearanceRuntime;
 use crate::layout_store::{LeftPaneLayout, MAX_LEFT_PANE_WIDTH, MIN_LEFT_PANE_WIDTH};
-use crate::limits_vm::{limits_zone, LimitsZoneVm, LocalZone};
-use crate::link::{AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkFailure};
+use crate::limits_vm::{runtime_info, LocalZone, RuntimeInfoVm};
+use crate::link::{
+    AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkFailure, ToolCommands,
+};
 use crate::model::{Action, Connection, Effect, ShellModel};
 use crate::tabs::{PlaceholderHost, TabError, TabManager, DEFAULT_PAGE_ORIGIN};
 use crate::theme_adapter::apply_framework_theme;
+use crate::tool_icons::IconCache;
+use crate::tools_vm::{placement, Placement};
 use crate::update::{NoUpdater, UpdateState, Updater};
 use crate::view_models::{
     connection_banner, repository_added_text, status_to_show, tab_error_text, BannerVm,
@@ -98,6 +104,28 @@ struct PendingOpen {
     selected: Option<AgentId>,
 }
 
+/// What the right dock shows: one of the rail's built-in entries, a
+/// plugin's tool placed on the right, by its full id, or the selected
+/// record's detail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RightView {
+    Entry(RailEntry),
+    Tool(String),
+    Record,
+}
+
+/// The record a tool's table had selected last: a copy of it as the table
+/// held it, of the tool `tool_id` (its full id), the plugin `plugin_id` and
+/// the resource `resource` (the children's, for a child row). The right
+/// dock's Record panel shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SelectedRecord {
+    pub tool_id: String,
+    pub plugin_id: String,
+    pub resource: String,
+    pub item: ResourceItem,
+}
+
 /// What `ShellState` tells the shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShellEvent {
@@ -124,12 +152,18 @@ pub enum ShellEvent {
     /// Show the Intents view on this intent's detail. See
     /// [`ShellState::open_intent`].
     OpenIntent(IntentId),
+    /// A record was selected ([`ShellState::select_record`]): show its
+    /// detail in the right dock, which opens if it is closed. The focus
+    /// stays in the table it was selected in.
+    ShowRecord,
 }
 
 pub struct ShellState {
     model: ShellModel,
     /// The open Workspace's name, which the banner and the status bar say.
     workspace_name: String,
+    /// The open Workspace runs on another machine.
+    workspace_is_remote: bool,
     /// The left pane is never hidden: expanded or compact.
     left_pane: LeftPaneLayout,
     /// Effects not yet carried out, oldest first; drained through `tabs`
@@ -147,6 +181,19 @@ pub struct ShellState {
     intent_commands: Option<Rc<dyn IntentCommands>>,
     /// Replaces the link for feedback commands (headless tests).
     feedback_commands: Option<Rc<dyn FeedbackCommands>>,
+    /// Replaces the link for tool commands (headless tests).
+    tool_commands: Option<Rc<dyn ToolCommands>>,
+    /// What this Workspace's tools draw (see [`IconCache`]).
+    tool_icons: IconCache,
+    /// The right-placed tool the right dock shows in place of its entry,
+    /// since one was shown; never saved.
+    right_tool: Option<String>,
+    /// The record a table selected last, while its tool is listed and its
+    /// plugin not turned off; never saved.
+    selected_record: Option<SelectedRecord>,
+    /// The right dock shows the selected record in place of its entry,
+    /// since one was selected; never saved.
+    right_record: bool,
     /// Replaces the local clock (headless tests).
     clock: Option<Clock>,
     command_timeout: Duration,
@@ -216,6 +263,7 @@ impl ShellState {
         let mut state = Self {
             model,
             workspace_name: LOCAL_NAME.to_owned(),
+            workspace_is_remote: false,
             left_pane,
             effects: VecDeque::new(),
             tabs,
@@ -224,6 +272,11 @@ impl ShellState {
             commands,
             intent_commands: None,
             feedback_commands: None,
+            tool_commands: None,
+            tool_icons: IconCache::default(),
+            right_tool: None,
+            selected_record: None,
+            right_record: false,
             clock: None,
             command_timeout: DEFAULT_COMMAND_TIMEOUT,
             app_state_store,
@@ -263,6 +316,33 @@ impl ShellState {
     /// Names the open Workspace (while the shell is built).
     pub(crate) fn set_workspace_name(&mut self, name: String) {
         self.workspace_name = name;
+    }
+
+    /// Whether the open Workspace runs on another machine (false unless
+    /// set): a repository's path is then a path on that machine.
+    pub fn workspace_is_remote(&self) -> bool {
+        self.workspace_is_remote
+    }
+
+    /// Says where the open Workspace runs (while the shell is built).
+    pub(crate) fn set_workspace_is_remote(&mut self, remote: bool) {
+        self.workspace_is_remote = remote;
+    }
+
+    /// What `~` means in the repository path: the daemon's `host.user_home`
+    /// when the health answer had one; else this computer's home for a local
+    /// Workspace, and None for a remote one (`~` is then refused: this
+    /// computer's home is no path on that machine).
+    pub fn repo_path_home(&self) -> Option<PathBuf> {
+        let said = self
+            .model
+            .daemon_host()
+            .and_then(|host| host.user_home.as_ref());
+        match said {
+            Some(home) => Some(PathBuf::from(home)),
+            None if self.workspace_is_remote => None,
+            None => std::env::home_dir(),
+        }
     }
 
     /// The left pane's mode and remembered expanded width.
@@ -354,6 +434,25 @@ impl ShellState {
         self.intent_commands = Some(commands);
     }
 
+    /// Where a tool's commands go: the injected commands if any, else the
+    /// link; `None` when the shell runs offline.
+    pub fn tool_commands(&self) -> Option<&dyn ToolCommands> {
+        match &self.tool_commands {
+            Some(commands) => Some(commands.as_ref()),
+            None => self.link.as_ref().map(|link| link as &dyn ToolCommands),
+        }
+    }
+
+    /// Replaces the link for tool commands.
+    pub(crate) fn set_tool_commands(&mut self, commands: Rc<dyn ToolCommands>) {
+        self.tool_commands = Some(commands);
+    }
+
+    /// What decides the tools' icons.
+    pub fn tool_icons(&self) -> &IconCache {
+        &self.tool_icons
+    }
+
     /// The current time as the views show it: the injected clock's, else the
     /// local clock's, in the local offset.
     pub fn now(&self) -> DateTime<FixedOffset> {
@@ -373,10 +472,10 @@ impl ShellState {
         }
     }
 
-    /// The status bar's left zone: the limits as [`limits_zone`] reads them
-    /// at [`Self::now`] in [`Self::zone`].
-    pub fn limits_zone(&self) -> Option<LimitsZoneVm> {
-        limits_zone(&self.model, self.now().with_timezone(&Utc), &*self.zone())
+    /// What the runtime's popover on the Workspace card says: the limits as
+    /// [`runtime_info`] reads them at [`Self::now`] in [`Self::zone`].
+    pub fn runtime_info(&self) -> Option<RuntimeInfoVm> {
+        runtime_info(&self.model, self.now().with_timezone(&Utc), &*self.zone())
     }
 
     /// Replaces the local clock.
@@ -475,6 +574,144 @@ impl ShellState {
         cx.notify();
     }
 
+    /// What the right dock shows (while it is open): `Entry(right_entry())`
+    /// unless a right tool was shown since, and that tool is listed as one
+    /// still, or a record was selected since, and its tool is listed and its
+    /// plugin not turned off. A tool the daemon no longer lists gives the
+    /// dock back to its entry, so it never shows an empty pane, nor a record
+    /// of a tool that is gone.
+    pub fn right_view(&self) -> RightView {
+        if self.right_record
+            && self
+                .selected_record
+                .as_ref()
+                .is_some_and(|record| self.record_tool_listed(record))
+        {
+            return RightView::Record;
+        }
+        match &self.right_tool {
+            Some(id)
+                if self
+                    .model
+                    .plugins()
+                    .tool(id)
+                    .is_some_and(|tool| placement(tool) == Placement::Right) =>
+            {
+                RightView::Tool(id.clone())
+            }
+            _ => RightView::Entry(self.right_entry()),
+        }
+    }
+
+    /// Makes `view` the right dock's view. An Entry is saved as
+    /// [`ShellState::set_right_entry`] saves it; a Tool and the Record are
+    /// not saved. Only the shell calls this, as it switches the dock.
+    pub fn set_right_view(&mut self, view: RightView, cx: &mut Context<Self>) {
+        match view {
+            RightView::Entry(entry) => {
+                let record = std::mem::take(&mut self.right_record);
+                if self.right_tool.take().is_some() || record {
+                    cx.notify();
+                }
+                self.set_right_entry(entry, cx);
+            }
+            RightView::Tool(id) => {
+                let record = std::mem::take(&mut self.right_record);
+                if self.right_tool.as_deref() != Some(id.as_str()) || record {
+                    tracing::debug!(tool = %id, "right pane");
+                    self.right_tool = Some(id);
+                    cx.notify();
+                }
+            }
+            RightView::Record => {
+                if self.right_tool.take().is_some() || !self.right_record {
+                    tracing::debug!("right pane: the selected record");
+                    self.right_record = true;
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    /// The record a tool's table selected last, while its tool is listed
+    /// and its plugin not turned off.
+    pub fn selected_record(&self) -> Option<&SelectedRecord> {
+        self.selected_record.as_ref()
+    }
+
+    /// Selects it and emits ShowRecord.
+    ///
+    /// A record of a tool the model does not list, or whose plugin is
+    /// turned off, is not selected.
+    pub fn select_record(&mut self, record: SelectedRecord, cx: &mut Context<Self>) {
+        if !self.record_tool_listed(&record) {
+            tracing::debug!(tool = %record.tool_id, "a record of a tool not listed is not selected");
+            return;
+        }
+        // The tool only: a record's id is the plugin's text.
+        tracing::debug!(tool = %record.tool_id, "record selected");
+        self.selected_record = Some(record);
+        cx.emit(ShellEvent::ShowRecord);
+        cx.notify();
+    }
+
+    /// A newer copy of the selected record (same plugin, resource and id); no event.
+    ///
+    /// `item` is a record of `resource` of the plugin `plugin_id`, as a
+    /// table read it. It replaces the copy held only when it is the same
+    /// record and was stored no earlier (its `synced_at`, which the daemon
+    /// moves each time it stores a change): a record of another plugin or
+    /// resource with the same id, or a copy another table read earlier,
+    /// never does.
+    pub fn refresh_selected(
+        &mut self,
+        plugin_id: &str,
+        resource: &str,
+        item: &ResourceItem,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(held) = self.selected_record.as_mut() else {
+            return;
+        };
+        let same =
+            held.plugin_id == plugin_id && held.resource == resource && held.item.id == item.id;
+        if !same || item.synced_at < held.item.synced_at || held.item == *item {
+            return;
+        }
+        tracing::trace!(tool = %held.tool_id, "a newer copy of the selected record");
+        held.item = item.clone();
+        cx.notify();
+    }
+
+    /// Whether `record`'s tool is listed, of its plugin, and that plugin is
+    /// not turned off.
+    fn record_tool_listed(&self, record: &SelectedRecord) -> bool {
+        self.model
+            .plugins()
+            .tool(&record.tool_id)
+            .is_some_and(|tool| {
+                tool.plugin_id == record.plugin_id && !matches!(tool.state, PluginState::Disabled)
+            })
+    }
+
+    /// The tool the bottom pane shows (while it is open and the tool is
+    /// listed), by its full id; remembered in `app-state.json`.
+    pub fn bottom_tool(&self) -> Option<&str> {
+        self.app_state.bottom_tool.as_deref()
+    }
+
+    /// Makes `id` the bottom pane's tool. Saved in app-state.json (a failed
+    /// write is logged; it still holds this run).
+    pub fn set_bottom_tool(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.app_state.bottom_tool.as_deref() == Some(id.as_str()) {
+            return;
+        }
+        tracing::debug!(tool = %id, "bottom pane");
+        self.app_state.bottom_tool = Some(id);
+        self.save_app_state();
+        cx.notify();
+    }
+
     /// Asks the shell to show `entry`'s view ([`ShellEvent::Reveal`]).
     pub fn reveal(&mut self, entry: RailEntry, cx: &mut Context<Self>) {
         tracing::debug!(?entry, "reveal requested");
@@ -510,6 +747,18 @@ impl ShellState {
             if let Some(text) = added {
                 self.set_status(StatusMessage::info(text), cx);
             }
+        }
+        // The selected record goes with its tool: the daemon no longer lists
+        // it, or its plugin was turned off.
+        if self
+            .selected_record
+            .as_ref()
+            .is_some_and(|record| !self.record_tool_listed(record))
+        {
+            tracing::debug!("the selected record's tool is gone; its detail closes");
+            self.selected_record = None;
+            self.right_record = false;
+            cx.notify();
         }
         // An error that happened while the connection was down is stale once
         // it is back.

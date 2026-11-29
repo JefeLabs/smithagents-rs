@@ -1,17 +1,34 @@
-//! `DaemonLink` against the real `smithagentsd`.
+//! `DaemonLink` against the real `smithagentsd`: on this computer, and on
+//! another machine through a scripted `Remote` (for its failures, and with a
+//! daemon the test starts on this computer behind a scripted forward) or
+//! through `fake-ssh` with the daemon put by hand on a fake remote. The real
+//! `ssh` is never run, and nothing reads this machine's SSH configuration,
+//! keys or agent.
 
 mod common;
 
 use std::future::Future;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use common::remote::{
+    check_report, https_on, local_daemon, not_running, pid_alive, running, scripted_config, Asked,
+    FakeRemote, Forwards, ScriptedRemote, Switch, READY_PATIENCE,
+};
 use common::{daemon_bin, fake_claude, init_repo, TestHome};
-use smithagents_app::link::{DaemonLink, IntentCommands, LinkConfig, LinkError, LinkErrorKind};
+use smithagents_app::link::{
+    DaemonLink, DaemonPlace, IntentCommands, LinkConfig, LinkError, LinkErrorKind, LinkFailure,
+};
 use smithagents_app::model::{Action, Connection};
-use smithagents_app::view_models::repo_error_text;
+use smithagents_app::view_models::{banner_text, repo_error_text};
+use smithagents_client::remote::{
+    DaemonFound, ForwardReason, PathInUse, Remote, RemoteError, SshRemote,
+};
 use smithagents_client::{Client, ClientError, SpawnOptions};
 use smithagents_core::agent::{AddSourceControl, AgentState, Repo};
-use smithagents_core::daemon::{lockfile_path, read_lockfile};
+use smithagents_core::daemon::{
+    lockfile_path, read_lockfile, DaemonInfo, DaemonVersion, HostInfo, TlsEndpoint,
+};
 use smithagents_core::event::EventKind;
 use smithagents_core::feedback::FeedbackSettings;
 use smithagents_core::ids::IntentId;
@@ -19,17 +36,24 @@ use smithagents_core::intent::{
     AgentDefaults, CreateIntentRequest, Intent, IntentKind, IntentState, SeedInput,
 };
 use smithagents_core::limits::{Limits, LimitsStatus};
+use smithagents_core::plugin::{PluginState, PluginStatus, ToolInfo};
+use smithagents_core::{PROTOCOL, VERSION};
 use tokio::sync::mpsc::Receiver;
 
 const WAIT: Duration = Duration::from_secs(20);
 
 fn config(home: &TestHome) -> LinkConfig {
+    config_with_bin(home, daemon_bin())
+}
+
+/// [`config`] with the daemon's executable at `bin`.
+fn config_with_bin(home: &TestHome, bin: &std::path::Path) -> LinkConfig {
     let mut config = LinkConfig::new(
         home.path().to_owned(),
-        daemon_bin().to_owned(),
+        bin.to_owned(),
         env!("CARGO_PKG_VERSION").to_owned(),
     );
-    config.spawn = SpawnOptions {
+    *config.spawn_mut().unwrap() = SpawnOptions {
         args: vec![
             "--claude-bin".into(),
             fake_claude().into(),
@@ -76,11 +100,21 @@ fn client_for(home: &TestHome) -> Client {
     Client::new(&read_lockfile(home.path()).unwrap().expect("lockfile"))
 }
 
+/// What the link loads at connect, as [`loads_then_connected`] returns it.
+type Loads = (
+    Vec<Intent>,
+    AgentDefaults,
+    FeedbackSettings,
+    LimitsStatus,
+    Vec<PluginStatus>,
+    Vec<ToolInfo>,
+);
+
 /// What follows a snapshot: the intent list, the agent defaults, the feedback
-/// settings, the limits status, then `Connected`. Returns the four loads.
-async fn loads_then_connected(
-    rx: &mut Receiver<Action>,
-) -> (Vec<Intent>, AgentDefaults, FeedbackSettings, LimitsStatus) {
+/// settings, the limits status, the plugins and their tools, the daemon's
+/// host (this computer's), no path (the daemon is on this computer), then
+/// `Connected`. Returns the six loads.
+async fn loads_then_connected(rx: &mut Receiver<Action>) -> Loads {
     let intents = match next(rx, "intents").await {
         Action::IntentsLoaded(intents) => intents,
         other => panic!("expected the intents, got {other:?}"),
@@ -97,11 +131,20 @@ async fn loads_then_connected(
         Action::LimitsLoaded(status) => status,
         other => panic!("expected the limits status, got {other:?}"),
     };
+    let (plugins, tools) = match next(rx, "plugins").await {
+        Action::PluginsLoaded { plugins, tools } => (plugins, tools),
+        other => panic!("expected the plugins and their tools, got {other:?}"),
+    };
+    assert_eq!(
+        next(rx, "the daemon's host").await,
+        Action::DaemonHostLoaded(Some(HostInfo::this_machine()))
+    );
+    assert_eq!(next(rx, "the path").await, Action::DataPathChanged(None));
     assert_eq!(
         next(rx, "connected").await,
         Action::ConnectionChanged(Connection::Connected)
     );
-    (intents, defaults, feedback, limits)
+    (intents, defaults, feedback, limits, plugins, tools)
 }
 
 async fn connected(home: &TestHome) -> (DaemonLink, Receiver<Action>) {
@@ -124,7 +167,7 @@ async fn snapshot_then_connected() {
         }
         other => panic!("expected a snapshot, got {other:?}"),
     }
-    let (intents, defaults, feedback, limits) = loads_then_connected(&mut rx).await;
+    let (intents, defaults, feedback, limits, plugins, tools) = loads_then_connected(&mut rx).await;
     assert!(intents.is_empty());
     assert_eq!(defaults, AgentDefaults::default());
     assert_eq!(feedback, FeedbackSettings::default());
@@ -132,6 +175,20 @@ async fn snapshot_then_connected() {
     // nothing holds, and nothing has run yet.
     assert!(limits.holds.is_empty() && limits.plan.is_empty());
     assert_eq!(limits.usage.day.runs, 0);
+    // The built-in Feedback plugin is always there; every tool is a listed
+    // plugin's.
+    let ids: Vec<&str> = plugins.iter().map(|p| p.id.as_str()).collect();
+    assert!(
+        plugins.iter().any(|p| p.id == "feedback" && p.builtin),
+        "{ids:?}"
+    );
+    for tool in &tools {
+        assert!(
+            plugins.iter().any(|p| p.id == tool.plugin_id),
+            "{} is no listed plugin's",
+            tool.id
+        );
+    }
     let info = link.connection_info().expect("connection info");
     let lock = read_lockfile(home.path()).unwrap().unwrap();
     assert_eq!(info, (lock.port, lock.token));
@@ -242,7 +299,7 @@ async fn intents_and_defaults_arrive_before_connected() {
         next(&mut rx, "snapshot").await,
         Action::Snapshot { .. }
     ));
-    let (intents, loaded, feedback, _) = loads_then_connected(&mut rx).await;
+    let (intents, loaded, feedback, ..) = loads_then_connected(&mut rx).await;
     let ids: Vec<IntentId> = intents.iter().map(|i| i.id).collect();
     assert_eq!(ids, [created.id]);
     assert_eq!(loaded, defaults);
@@ -311,6 +368,35 @@ async fn changing_a_limit_brings_a_limits_event() {
 }
 
 #[tokio::test]
+async fn a_plugin_event_is_followed_by_the_tools_the_daemon_lists() {
+    // The test daemon has the built-in Feedback plugin: turning it off
+    // through its route publishes `plugin_updated`.
+    let home = TestHome::new();
+    let (_link, mut rx) = connected(&home).await;
+    let other = client_for(&home);
+    let off = other.set_plugin_enabled("feedback", false).await.unwrap();
+    assert_eq!(off.state, PluginState::Disabled);
+    until(&mut rx, "feedback turned off", |a| match a {
+        Action::Event(e) => match &e.kind {
+            EventKind::PluginUpdated(status)
+                if status.id == "feedback" && status.state == PluginState::Disabled =>
+            {
+                Some(())
+            }
+            _ => None,
+        },
+        _ => None,
+    })
+    .await;
+    // The plugins are known, so the link reads the tools again, at once.
+    let tools = match next(&mut rx, "the tools").await {
+        Action::ToolsLoaded(tools) => tools,
+        other => panic!("expected the tools, got {other:?}"),
+    };
+    assert_eq!(tools, other.tools().await.unwrap());
+}
+
+#[tokio::test]
 async fn the_limits_status_is_read_again_while_connected() {
     // No event says that the machine's numbers moved: the link reads the
     // status again on its own, here 100 ms after connecting and then every
@@ -337,8 +423,7 @@ async fn the_limits_status_is_read_again_while_connected() {
 #[tokio::test]
 async fn intent_commands_need_a_connection() {
     let home = TestHome::new();
-    let mut cfg = config(&home);
-    cfg.daemon_bin = home.scratch().join("no-such-daemon");
+    let cfg = config_with_bin(&home, &home.scratch().join("no-such-daemon"));
     let (link, _rx) = DaemonLink::start(cfg);
     assert!(matches!(
         IntentCommands::send_intent(&link, IntentId::new()).await,
@@ -512,8 +597,7 @@ async fn close_agent_emits_an_event() {
 #[tokio::test]
 async fn an_unstartable_daemon_stays_reconnecting_with_an_error_and_drop_is_prompt() {
     let home = TestHome::new();
-    let mut cfg = config(&home);
-    cfg.daemon_bin = home.scratch().join("no-such-daemon");
+    let cfg = config_with_bin(&home, &home.scratch().join("no-such-daemon"));
     let (link, mut rx) = DaemonLink::start(cfg);
     assert_eq!(
         next(&mut rx, "reconnecting").await,
@@ -548,7 +632,7 @@ async fn a_start_failure_names_what_failed_and_not_the_daemon_binary() {
     let lockfile = lockfile_path(home.path());
     std::fs::create_dir_all(&lockfile).unwrap();
     let cfg = config(&home);
-    let daemon = cfg.daemon_bin.display().to_string();
+    let daemon = daemon_bin().display().to_string();
     let (link, mut rx) = DaemonLink::start(cfg);
     assert_eq!(
         next(&mut rx, "reconnecting").await,
@@ -608,7 +692,7 @@ async fn a_working_agent_is_dead_in_the_snapshot_after_the_daemon_is_killed() {
     let pid_file = home.scratch().join("claude.pid");
     let _cleanup = KillPidFile(pid_file.clone());
     let mut cfg = config(&home);
-    cfg.spawn.env = vec![
+    cfg.spawn_mut().unwrap().env = vec![
         ("FAKE_CLAUDE_SLEEP".into(), "30".into()),
         ("FAKE_CLAUDE_PID_FILE".into(), pid_file.clone().into()),
     ];
@@ -683,8 +767,7 @@ async fn a_version_mismatch_is_reported_and_no_second_daemon_starts() {
 #[tokio::test]
 async fn dropping_the_receiver_stops_the_link() {
     let home = TestHome::new();
-    let mut cfg = config(&home);
-    cfg.daemon_bin = home.scratch().join("no-such-daemon");
+    let cfg = config_with_bin(&home, &home.scratch().join("no-such-daemon"));
     let (link, mut rx) = DaemonLink::start(cfg);
     next(&mut rx, "reconnecting").await;
     drop(rx);
@@ -713,8 +796,7 @@ async fn dropping_the_link_while_the_daemon_never_becomes_ready_is_prompt() {
     )
     .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let mut cfg = config(&home);
-    cfg.daemon_bin = script;
+    let cfg = config_with_bin(&home, &script);
     let (link, _rx) = DaemonLink::start(cfg);
     within("the sleeper to start", async {
         while std::fs::read_to_string(&pid_file).map_or(true, |t| t.trim().is_empty()) {
@@ -723,4 +805,1078 @@ async fn dropping_the_link_while_the_daemon_never_becomes_ready_is_prompt() {
     })
     .await;
     drop_promptly(link).await;
+}
+
+/// Receives what is already queued, and none of it may be one of a new
+/// session's actions.
+fn no_new_session(rx: &mut Receiver<Action>) {
+    while let Ok(action) = rx.try_recv() {
+        assert!(
+            !matches!(
+                action,
+                Action::ConnectionChanged(Connection::Reconnecting) | Action::Snapshot { .. }
+            ),
+            "a new session: {action:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_local_events_stream_has_no_silence_limit() {
+    // As on main: a daemon on this computer may send nothing on its events
+    // socket for as long as it likes (one built before the pings sends
+    // none). Here the limit is 300 ms, and the daemon pings every 20 s.
+    let home = TestHome::new();
+    let mut cfg = config(&home);
+    cfg.events_silence = Duration::from_millis(300);
+    let (link, mut rx) = DaemonLink::start(cfg);
+    until(&mut rx, "connected", |a| {
+        (*a == Action::ConnectionChanged(Connection::Connected)).then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    no_new_session(&mut rx);
+    assert!(link.feedback_targets().await.is_ok(), "still connected");
+    no_new_session(&mut rx);
+}
+
+/// A local link that reaches a daemon this test started in another home
+/// through a [`Switch`]: its own home's lockfile names that daemon, at the
+/// Switch's port. Returns both homes (each stops its own daemon on drop, and
+/// only its own), the switch, and the link's configuration.
+async fn local_behind_a_switch() -> (TestHome, TestHome, Switch, LinkConfig) {
+    let runs = TestHome::new();
+    let info = local_daemon(&runs).await;
+    let switch = Switch::start(info.port).await;
+    let home = TestHome::new();
+    let lockfile = lockfile_path(home.path());
+    std::fs::create_dir_all(lockfile.parent().unwrap()).unwrap();
+    let through = DaemonInfo {
+        port: switch.port,
+        ..info
+    };
+    std::fs::write(&lockfile, serde_json::to_string(&through).unwrap()).unwrap();
+    let cfg = config(&home);
+    (runs, home, switch, cfg)
+}
+
+#[tokio::test]
+async fn a_local_command_that_loses_its_connection_fails_and_the_session_goes_on() {
+    // As on main: the command's failure is its own, and the link stays
+    // connected (its events stream goes on).
+    let (_runs, _home, switch, cfg) = local_behind_a_switch().await;
+    let (link, mut rx) = DaemonLink::start(cfg);
+    until(&mut rx, "connected", |a| {
+        (*a == Action::ConnectionChanged(Connection::Connected)).then_some(())
+    })
+    .await;
+    switch.close_new();
+    let failed = link.feedback_targets().await;
+    assert!(
+        matches!(failed, Err(LinkError::Client(ClientError::Http(_)))),
+        "{failed:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    no_new_session(&mut rx);
+    assert!(link.connection_info().is_some(), "still connected");
+    switch.carry();
+    assert!(link.feedback_targets().await.is_ok());
+    no_new_session(&mut rx);
+}
+
+// ---- A Workspace on another machine -----------------------------------------
+
+/// The link of a Workspace named build box on `remote`, with a backoff of
+/// 50 to 200 ms.
+fn remote_config(remote: Arc<dyn Remote>) -> LinkConfig {
+    let mut config = LinkConfig::remote(remote, "build box".into(), VERSION.into());
+    config.backoff_min = Duration::from_millis(50);
+    config.backoff_max = Duration::from_millis(200);
+    config
+}
+
+/// A remote whose every check fails with one error, and which notes when
+/// each check was asked.
+struct FailingChecks {
+    config: smithagents_client::remote::RemoteConfig,
+    error: RemoteError,
+    asked: std::sync::Mutex<Vec<Instant>>,
+}
+
+impl FailingChecks {
+    fn new(error: RemoteError) -> Arc<Self> {
+        Arc::new(Self {
+            config: scripted_config(None),
+            error,
+            asked: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+
+    /// The waits between the checks so far.
+    fn gaps(&self) -> Vec<Duration> {
+        let asked = self.asked.lock().unwrap();
+        asked.windows(2).map(|w| w[1] - w[0]).collect()
+    }
+}
+
+impl Remote for FailingChecks {
+    fn config(&self) -> &smithagents_client::remote::RemoteConfig {
+        &self.config
+    }
+
+    fn check(
+        &self,
+    ) -> futures::future::BoxFuture<'_, Result<smithagents_client::remote::CheckReport, RemoteError>>
+    {
+        self.asked.lock().unwrap().push(Instant::now());
+        let error = self.error.clone();
+        Box::pin(async move { Err(error) })
+    }
+
+    fn start(&self) -> futures::future::BoxFuture<'_, Result<DaemonInfo, RemoteError>> {
+        unreachable!("no check passes")
+    }
+
+    fn route(
+        &self,
+    ) -> futures::future::BoxFuture<'_, Result<smithagents_client::remote::Route, RemoteError>>
+    {
+        unreachable!("no check passes")
+    }
+
+    fn forward(
+        &self,
+        _remote_port: u16,
+    ) -> futures::future::BoxFuture<'_, Result<smithagents_client::remote::Forward, RemoteError>>
+    {
+        unreachable!("no check passes")
+    }
+}
+
+/// A key refused or a host key not known needs the owner, and asking again
+/// often can make that machine ban this computer: the link waits from
+/// `refused_backoff_min`, doubling up to `refused_backoff_max` (30 s and 10
+/// minutes by default), and says the same sentence and hint as before. Any
+/// other retried failure keeps the backoff it had. The limits are passed in
+/// short; only how long the link waited at least is asserted.
+#[tokio::test]
+async fn a_refused_key_or_an_unknown_host_key_is_asked_again_slowly() {
+    let remote = ScriptedRemote::new(scripted_config(None));
+    let defaults = remote_config(remote);
+    assert_eq!(
+        (defaults.refused_backoff_min, defaults.refused_backoff_max),
+        (Duration::from_secs(30), Duration::from_secs(600))
+    );
+    let ms = Duration::from_millis;
+    for (line, hint) in [
+        (
+            "dev@build.example: Permission denied (publickey).",
+            "never asks for a password",
+        ),
+        (
+            "Host key verification failed.",
+            "to accept that machine's host key",
+        ),
+    ] {
+        let remote = FailingChecks::new(RemoteError::SshFailed {
+            last_line: line.into(),
+        });
+        let mut cfg = remote_config(Arc::clone(&remote) as Arc<dyn Remote>);
+        (cfg.backoff_min, cfg.backoff_max) = (ms(10), ms(20));
+        (cfg.refused_backoff_min, cfg.refused_backoff_max) = (ms(150), ms(300));
+        let (link, _rx) = DaemonLink::start(cfg);
+        until_true("four checks", || remote.gaps().len() >= 3).await;
+        let gaps = remote.gaps();
+        assert!(gaps[0] >= ms(150), "{line}: {gaps:?}");
+        assert!(gaps[1] >= ms(300), "{line}: {gaps:?}");
+        assert!(gaps[2] >= ms(300), "{line}: {gaps:?}");
+        let message = link.last_error().unwrap();
+        assert!(
+            message.starts_with(&format!("SSH to dev@build.example failed: {line} "))
+                && message.contains(hint),
+            "{message}"
+        );
+        assert_eq!(link.last_error_kind(), Some(LinkErrorKind::Unreachable));
+    }
+
+    // Any other retried failure: the backoff it had, whatever the slow one.
+    for error in [
+        RemoteError::SshTimedOut,
+        RemoteError::SshFailed {
+            last_line: "ssh: connect to host build.example port 22: Connection refused".into(),
+        },
+    ] {
+        let remote = FailingChecks::new(error);
+        let mut cfg = remote_config(Arc::clone(&remote) as Arc<dyn Remote>);
+        (cfg.backoff_min, cfg.backoff_max) = (ms(10), ms(20));
+        (cfg.refused_backoff_min, cfg.refused_backoff_max) =
+            (Duration::from_secs(3600), Duration::from_secs(3600));
+        let (_link, _rx) = DaemonLink::start(cfg);
+        until_true("four checks", || remote.gaps().len() >= 3).await;
+    }
+}
+
+/// [`remote_config`] on a scripted remote.
+fn scripted_link(remote: &Arc<ScriptedRemote>) -> LinkConfig {
+    remote_config(Arc::clone(remote) as Arc<dyn Remote>)
+}
+
+/// What follows a snapshot, as [`loads_then_connected`], with `path` the
+/// path the link says it uses.
+async fn loads_then_connected_on(rx: &mut Receiver<Action>, path: Option<PathInUse>) {
+    for what in [
+        "intents",
+        "agent defaults",
+        "feedback settings",
+        "limits status",
+        "plugins",
+    ] {
+        next(rx, what).await;
+    }
+    assert!(matches!(
+        next(rx, "the daemon's host").await,
+        Action::DaemonHostLoaded(Some(_))
+    ));
+    assert_eq!(next(rx, "the path").await, Action::DataPathChanged(path));
+    assert_eq!(
+        next(rx, "connected").await,
+        Action::ConnectionChanged(Connection::Connected)
+    );
+}
+
+/// Until `ready` holds, a minute at most.
+async fn until_true(what: &str, ready: impl Fn() -> bool) {
+    let deadline = Instant::now() + READY_PATIENCE;
+    while !ready() {
+        assert!(
+            Instant::now() < deadline,
+            "{what} did not come within {READY_PATIENCE:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[test]
+fn a_link_config_shows_where_the_daemon_is_and_no_more() {
+    let remote = ScriptedRemote::new(scripted_config(https_on(7443)));
+    let mut cfg = LinkConfig::remote(remote, "build box".into(), VERSION.into());
+    assert_eq!(
+        (cfg.backoff_min, cfg.backoff_max),
+        (Duration::from_millis(500), Duration::from_secs(30))
+    );
+    assert_eq!(cfg.events_silence, Duration::from_secs(45));
+    assert_eq!(cfg.home(), None);
+    assert!(cfg.spawn_mut().is_none());
+    for shown in [format!("{cfg:?}"), format!("{:?}", cfg.daemon)] {
+        // A remote prints as its destination, with the Workspace's name.
+        assert!(
+            shown.contains("dev@build.example") && shown.contains("build box"),
+            "{shown}"
+        );
+        assert!(
+            !shown.contains("no-ssh") && !shown.contains(".smithagents"),
+            "{shown}"
+        );
+    }
+
+    let mut local = LinkConfig::new(
+        "/path/to/home".into(),
+        "/path/to/smithagentsd".into(),
+        VERSION.into(),
+    );
+    assert_eq!(
+        (local.backoff_min, local.backoff_max),
+        (Duration::from_millis(500), Duration::from_secs(10))
+    );
+    assert_eq!(local.home(), Some(std::path::Path::new("/path/to/home")));
+    assert!(local.spawn_mut().is_some());
+    let DaemonPlace::Local { daemon_bin, .. } = &local.daemon else {
+        panic!("not a local daemon: {:?}", local.daemon);
+    };
+    assert_eq!(daemon_bin, std::path::Path::new("/path/to/smithagentsd"));
+}
+
+#[tokio::test]
+async fn final_failures_stop_the_link_and_transient_ones_retry() {
+    let this = DaemonVersion::this_build();
+    let older = DaemonVersion {
+        protocol: PROTOCOL - 1,
+        ..this.clone()
+    };
+    // What the check answers, what the start answers, the sentence, its
+    // kind, and all that is ever asked.
+    type Case = (
+        Result<smithagents_client::remote::CheckReport, RemoteError>,
+        Option<Result<DaemonInfo, RemoteError>>,
+        String,
+        LinkErrorKind,
+        Vec<Asked>,
+    );
+    let finals: Vec<Case> = vec![
+        (
+            Ok(check_report(DaemonFound::Missing, None)),
+            None,
+            "SmithAgents is not installed on build box.".into(),
+            LinkErrorKind::NotInstalled,
+            vec![Asked::Check],
+        ),
+        (
+            Ok(check_report(DaemonFound::Unusable, None)),
+            None,
+            "The SmithAgents daemon on build box cannot be used by this app.".into(),
+            LinkErrorKind::NotInstalled,
+            vec![Asked::Check],
+        ),
+        (
+            Ok(check_report(DaemonFound::Found(older.clone()), None)),
+            None,
+            format!(
+                "build box runs an older SmithAgents daemon ({VERSION}, protocol {}; this app \
+                 needs {VERSION}, protocol {PROTOCOL}).",
+                PROTOCOL - 1
+            ),
+            LinkErrorKind::Older,
+            vec![Asked::Check],
+        ),
+        (
+            Err(RemoteError::SshMissing),
+            None,
+            "The ssh program was not found on this computer.".into(),
+            LinkErrorKind::StartFailed,
+            vec![Asked::Check],
+        ),
+        (
+            Err(RemoteError::NoCheck),
+            None,
+            "dev@build.example answered, but SmithAgents could not run its check there. It \
+             needs a POSIX sh on that machine."
+                .into(),
+            LinkErrorKind::StartFailed,
+            vec![Asked::Check],
+        ),
+        (
+            not_running(),
+            Some(Err(RemoteError::DidNotStart {
+                exit: Some(1),
+                log: vec!["starting".into(), "boom: no database".into()],
+            })),
+            "The daemon did not start on build box.\nboom: no database".into(),
+            LinkErrorKind::StartFailed,
+            vec![Asked::Check, Asked::Start],
+        ),
+        (
+            not_running(),
+            Some(Err(RemoteError::PortInUse { port: 7443 })),
+            "Port 7443 is already in use on build box. Choose another HTTPS port for this \
+             Workspace."
+                .into(),
+            LinkErrorKind::StartFailed,
+            vec![Asked::Check, Asked::Start],
+        ),
+    ];
+    let mut stopped = Vec::new();
+    for (check, start, sentence, kind, asked) in finals {
+        let remote = ScriptedRemote::new(scripted_config(None));
+        remote.answer_checks(vec![check]);
+        if let Some(start) = start {
+            remote.answer_starts(vec![start]);
+        }
+        let (link, rx) = DaemonLink::start(scripted_link(&remote));
+        stopped.push((link, rx, remote, sentence, kind, asked));
+    }
+    for (link, rx, _, sentence, kind, _) in &mut stopped {
+        // The failure is recorded before `Reconnecting` is sent.
+        assert_eq!(
+            next(rx, "reconnecting").await,
+            Action::ConnectionChanged(Connection::Reconnecting)
+        );
+        let failure = link.last_failure();
+        assert_eq!(
+            failure,
+            Some(LinkFailure::Stopped {
+                message: sentence.clone(),
+                kind: *kind
+            })
+        );
+        // An error banner, whatever the connection's state.
+        assert_eq!(
+            banner_text("build box", &Connection::Reconnecting, failure.as_ref()).as_deref(),
+            Some(sentence.as_str())
+        );
+    }
+    // A second, where the backoff is 50 to 200 ms: none asks again.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    for (link, _, remote, sentence, _, asked) in stopped {
+        assert_eq!(remote.asked(), asked, "{sentence}");
+        assert!(link.connection_info().is_none());
+        drop_promptly(link).await;
+    }
+
+    // Each transient failure: its sentence, and the link asks again.
+    let lockfile = DaemonInfo {
+        pid: 4242,
+        port: 50123,
+        token: "a-token-for-the-test".into(),
+        version: VERSION.into(),
+        tls: None,
+    };
+    let transients = [
+        (
+            Err(RemoteError::SshFailed {
+                last_line: "Connection timed out".into(),
+            }),
+            Forwards::AsAsked,
+            "SSH to dev@build.example failed: Connection timed out",
+        ),
+        (
+            Err(RemoteError::SshFailed {
+                last_line: "ssh could not be started: Too many open files (os error 24)".into(),
+            }),
+            Forwards::AsAsked,
+            "SSH to dev@build.example failed: ssh could not be started: Too many open files \
+             (os error 24)",
+        ),
+        (
+            Err(RemoteError::SshTimedOut),
+            Forwards::AsAsked,
+            "SSH to dev@build.example did not answer in time.",
+        ),
+        (
+            running(&lockfile),
+            Forwards::Fails(RemoteError::ForwardFailed {
+                last_line: "channel 0: open failed".into(),
+            }),
+            "The SSH port-forward to dev@build.example failed: channel 0: open failed",
+        ),
+    ];
+    for (check, forwards, sentence) in transients {
+        let remote = ScriptedRemote::new(scripted_config(None));
+        remote.answer_checks(vec![check]);
+        remote.forward_as(forwards);
+        let (link, mut rx) = DaemonLink::start(scripted_link(&remote));
+        assert_eq!(
+            next(&mut rx, "reconnecting").await,
+            Action::ConnectionChanged(Connection::Reconnecting)
+        );
+        assert_eq!(
+            link.last_failure(),
+            Some(LinkFailure::Other {
+                message: sentence.into(),
+                kind: LinkErrorKind::Unreachable
+            })
+        );
+        until_true("the check asked again", || remote.times(Asked::Check) >= 2).await;
+        drop_promptly(link).await;
+    }
+
+    // A daemon that does not answer: nothing but the headline for the first
+    // two in a row, then its sentence; asked again all the while.
+    let remote = ScriptedRemote::new(scripted_config(None));
+    let nothing_there = DaemonInfo {
+        port: free_port(),
+        ..lockfile
+    };
+    remote.answer_checks(vec![running(&nothing_there)]);
+    let (link, _rx) = DaemonLink::start(scripted_link(&remote));
+    let not_answering = Some(LinkFailure::Other {
+        message: "The daemon on build box is not answering.".into(),
+        kind: LinkErrorKind::Unreachable,
+    });
+    until_true("the third in a row", || {
+        link.last_failure() == not_answering
+    })
+    .await;
+    let checks = remote.times(Asked::Check);
+    until_true("the check asked again", || {
+        remote.times(Asked::Check) > checks
+    })
+    .await;
+    drop_promptly(link).await;
+}
+
+#[tokio::test]
+async fn a_daemon_still_starting_is_asked_again_then_the_link_stops() {
+    let still = Err(RemoteError::DidNotStart {
+        exit: None,
+        log: vec!["migrating the store".into()],
+    });
+    // Within its patience: asked again and again, with nothing shown but
+    // the headline.
+    let remote = ScriptedRemote::new(scripted_config(None));
+    remote.answer_checks(vec![not_running()]);
+    remote.answer_starts(vec![still.clone()]);
+    let mut cfg = scripted_link(&remote);
+    cfg.still_starting = Duration::from_secs(3600);
+    let (link, _rx) = DaemonLink::start(cfg);
+    until_true("three starts", || remote.times(Asked::Start) >= 3).await;
+    assert_eq!(
+        link.last_failure(),
+        Some(LinkFailure::Other {
+            message: String::new(),
+            kind: LinkErrorKind::StartFailed
+        })
+    );
+    assert_eq!(
+        banner_text(
+            "build box",
+            &Connection::Reconnecting,
+            link.last_failure().as_ref()
+        )
+        .as_deref(),
+        Some("Reconnecting to build box…")
+    );
+    drop_promptly(link).await;
+
+    // Its patience spent: the sentence with the log's last line, and the
+    // link asks nothing more.
+    let remote = ScriptedRemote::new(scripted_config(None));
+    remote.answer_checks(vec![not_running()]);
+    remote.answer_starts(vec![still]);
+    let mut cfg = scripted_link(&remote);
+    cfg.still_starting = Duration::ZERO;
+    let (link, mut rx) = DaemonLink::start(cfg);
+    assert_eq!(
+        next(&mut rx, "reconnecting").await,
+        Action::ConnectionChanged(Connection::Reconnecting)
+    );
+    assert_eq!(
+        link.last_failure(),
+        Some(LinkFailure::Stopped {
+            message: "The daemon did not start on build box.\nmigrating the store".into(),
+            kind: LinkErrorKind::StartFailed
+        })
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(remote.asked(), [Asked::Check, Asked::Start]);
+    drop_promptly(link).await;
+}
+
+#[tokio::test]
+async fn an_ssh_link_connects_through_the_relay_and_says_the_path() {
+    let fake = FakeRemote::new();
+    let remote = Arc::new(SshRemote::new(fake.config(https_on(0))));
+    let cfg = remote_config(remote);
+    let shown_config = format!("{cfg:?}");
+    let (link, mut rx) = DaemonLink::start(cfg);
+    // A daemon still starting after the start's 10 s is asked again.
+    let mut actions = Vec::new();
+    within_patience("connected", async {
+        loop {
+            let action = rx.recv().await.expect("link closed");
+            let connected = action == Action::ConnectionChanged(Connection::Connected);
+            actions.push(action);
+            if connected {
+                break;
+            }
+        }
+    })
+    .await;
+    let info = read_lockfile(&fake.daemon_home()).unwrap().unwrap();
+    let tls = info.tls.clone().expect("the daemon serves HTTPS");
+
+    // The connect that succeeded, in order.
+    let from = actions
+        .iter()
+        .rposition(|a| matches!(a, Action::Snapshot { .. }))
+        .expect("a snapshot");
+    let kinds: Vec<&str> = actions[from..].iter().map(kind_of).collect();
+    assert_eq!(
+        kinds,
+        [
+            "Snapshot",
+            "IntentsLoaded",
+            "AgentDefaultsLoaded",
+            "FeedbackSettingsLoaded",
+            "LimitsLoaded",
+            "PluginsLoaded",
+            "DaemonHostLoaded",
+            "DataPathChanged",
+            "Connected"
+        ],
+        "{:?}",
+        actions.iter().map(kind_of).collect::<Vec<_>>()
+    );
+    let Action::DaemonHostLoaded(Some(host)) = &actions[from + 6] else {
+        panic!("no host: {:?}", actions[from + 6]);
+    };
+    assert_eq!(
+        (host.os.as_str(), host.arch.as_str()),
+        (std::env::consts::OS, std::env::consts::ARCH)
+    );
+    assert_eq!(
+        actions[from + 7],
+        Action::DataPathChanged(Some(PathInUse::Https {
+            host: "127.0.0.1".into(),
+            port: tls.port
+        }))
+    );
+
+    // The chat tabs get the relay's port, not the daemon's own, and the
+    // daemon's token: they reach the daemon through it.
+    let (port, token) = link.connection_info().unwrap();
+    assert!(
+        port != info.port && port != tls.port,
+        "the daemon's own port"
+    );
+    assert_eq!(token, info.token);
+    let page = Client::new(&DaemonInfo {
+        port,
+        ..info.clone()
+    });
+    assert_eq!(page.health().await.unwrap().pid, info.pid);
+
+    // Commands go through the link.
+    let folder = fake.scratch().join("project");
+    std::fs::create_dir_all(&folder).unwrap();
+    let repo = link
+        .add_repo(&folder, AddSourceControl::None)
+        .await
+        .unwrap();
+    let agent = link.create_agent(repo.id).await.unwrap();
+    assert_eq!(agent.repo_id, repo.id);
+
+    // No token in what the link shows.
+    for shown in actions
+        .iter()
+        .map(|a| format!("{a:?}"))
+        .chain([shown_config, format!("{:?}", link.last_failure())])
+    {
+        assert!(!shown.contains(info.token.expose()), "the token is shown");
+    }
+    drop_promptly(link).await;
+}
+
+#[tokio::test]
+async fn a_remote_events_stream_silent_for_its_limit_counts_as_dropped() {
+    // The daemon pings its events sockets every 20 s: with a limit of
+    // 300 ms, a quiet daemon's stream is silent for longer than that, and
+    // the link connects again as for a dropped connection. Over pinned
+    // HTTPS that reconnect makes no SSH call; over the forward, a check.
+    let fake = FakeRemote::new();
+    for https in [https_on(0), None] {
+        let mut cfg = remote_config(Arc::new(SshRemote::new(fake.config(https))));
+        cfg.events_silence = Duration::from_millis(300);
+        let (link, mut rx) = DaemonLink::start(cfg);
+        within_patience(
+            "connected",
+            until_on(&mut rx, Action::ConnectionChanged(Connection::Connected)),
+        )
+        .await;
+        let calls = fake.ssh().calls().len();
+        until(&mut rx, "Reconnecting", |a| {
+            (*a == Action::ConnectionChanged(Connection::Reconnecting)).then_some(())
+        })
+        .await;
+        until(&mut rx, "a fresh snapshot", |a| {
+            matches!(a, Action::Snapshot { .. }).then_some(())
+        })
+        .await;
+        let info = read_lockfile(&fake.daemon_home()).unwrap().unwrap();
+        let path = match https {
+            Some(_) => PathInUse::Https {
+                host: "127.0.0.1".into(),
+                port: info.tls.as_ref().unwrap().port,
+            },
+            // The same daemon, started with HTTPS by the first round: it
+            // still listens there.
+            None => PathInUse::PortForward(ForwardReason::Always {
+                still_listens: info.tls.as_ref().map(|tls| tls.port),
+            }),
+        };
+        loads_then_connected_on(&mut rx, Some(path)).await;
+        let after = fake.ssh().calls();
+        match https {
+            Some(_) => assert_eq!(after.len(), calls, "an SSH call over HTTPS"),
+            None => {
+                assert!(after.len() > calls, "no check over the forward");
+                assert!(
+                    after[calls..]
+                        .iter()
+                        .all(|call| !call.iter().any(|a| a == "-N")),
+                    "a new forward was opened"
+                );
+            }
+        }
+        drop_promptly(link).await;
+    }
+}
+
+/// Receives until `action`.
+async fn until_on(rx: &mut Receiver<Action>, action: Action) {
+    while rx.recv().await.expect("link closed") != action {}
+}
+
+#[tokio::test]
+async fn a_limits_read_that_finds_the_connection_closed_makes_the_link_connect_again() {
+    // As a command's: through a relay the events socket can go on while new
+    // connections fail. The limits status is read every 100 ms.
+    let (_home, switch, remote, _) = behind_a_switch().await;
+    let mut cfg = scripted_link(&remote);
+    cfg.limits_first = Duration::from_millis(100);
+    cfg.limits_interval = Duration::from_millis(100);
+    let (link, mut rx) = DaemonLink::start(cfg);
+    until(&mut rx, "connected", |a| {
+        (*a == Action::ConnectionChanged(Connection::Connected)).then_some(())
+    })
+    .await;
+    switch.close_new();
+    until(&mut rx, "Reconnecting", |a| {
+        (*a == Action::ConnectionChanged(Connection::Reconnecting)).then_some(())
+    })
+    .await;
+    switch.carry();
+    until(&mut rx, "connected again", |a| {
+        (*a == Action::ConnectionChanged(Connection::Connected)).then_some(())
+    })
+    .await;
+    drop_promptly(link).await;
+}
+
+#[tokio::test]
+async fn a_daemon_still_starting_shows_the_first_answers_log_line() {
+    // Each start while the daemon is still starting launches another, which
+    // exits and adds its own line to the log: the line shown is the one of
+    // the first answer of the streak, the starting daemon's.
+    let remote = ScriptedRemote::new(scripted_config(None));
+    remote.answer_checks(vec![not_running()]);
+    let still = |log: &[&str]| {
+        Err(RemoteError::DidNotStart {
+            exit: None,
+            log: log.iter().map(|line| line.to_string()).collect(),
+        })
+    };
+    remote.answer_starts(vec![
+        still(&["migrating the store"]),
+        still(&[
+            "migrating the store",
+            "smithagentsd: another daemon is already running for /path/to/home/.smithagents",
+        ]),
+    ]);
+    let mut cfg = scripted_link(&remote);
+    cfg.still_starting = Duration::from_millis(300);
+    let (link, _rx) = DaemonLink::start(cfg);
+    let stopped = Some(LinkFailure::Stopped {
+        message: "The daemon did not start on build box.\nmigrating the store".into(),
+        kind: LinkErrorKind::StartFailed,
+    });
+    until_true("the link to stop", || {
+        matches!(link.last_failure(), Some(LinkFailure::Stopped { .. }))
+    })
+    .await;
+    assert_eq!(link.last_failure(), stopped);
+    assert!(remote.times(Asked::Start) >= 2, "asked once");
+    drop_promptly(link).await;
+}
+
+#[tokio::test]
+async fn a_stopped_link_keeps_its_relay_port_and_holds_nothing_else() {
+    // Connected, then the daemon goes and its program with it: the next
+    // check finds none, and the link stops. The chat pages still send the
+    // token to the relay's port, so it stays this process's, and carries
+    // nothing, until the link is dropped.
+    for https in [https_on(0), None] {
+        let fake = FakeRemote::new();
+        let config = fake.config(https);
+        // The daemon is started there first, and its port (HTTPS, or the
+        // loopback one the forward reaches) is put behind a Switch, which
+        // counts every connection that comes to it.
+        let started = start_patiently(&SshRemote::new(config.clone())).await;
+        let (switch, through) = match &started.tls {
+            Some(tls) => {
+                let switch = Switch::start(tls.port).await;
+                let tls = TlsEndpoint {
+                    port: switch.port,
+                    ..tls.clone()
+                };
+                let through = DaemonInfo {
+                    tls: Some(tls),
+                    ..started.clone()
+                };
+                (switch, through)
+            }
+            None => {
+                let switch = Switch::start(started.port).await;
+                let through = DaemonInfo {
+                    port: switch.port,
+                    ..started.clone()
+                };
+                (switch, through)
+            }
+        };
+        std::fs::write(
+            lockfile_path(&fake.daemon_home()),
+            serde_json::to_string(&through).unwrap(),
+        )
+        .unwrap();
+        let cfg = remote_config(Arc::new(SshRemote::new(config)));
+        let (link, mut rx) = DaemonLink::start(cfg);
+        within_patience(
+            "connected",
+            until_on(&mut rx, Action::ConnectionChanged(Connection::Connected)),
+        )
+        .await;
+        assert!(
+            switch.accepted() > 0,
+            "the link did not go through the Switch"
+        );
+        let (relay, _) = link.connection_info().unwrap();
+        fake.remove_daemon();
+        let home = fake.daemon_home();
+        tokio::task::spawn_blocking(move || common::stop_daemon(&home))
+            .await
+            .unwrap();
+        until_true("the link to stop", || {
+            matches!(link.last_failure(), Some(LinkFailure::Stopped { .. }))
+        })
+        .await;
+        assert_eq!(
+            link.last_failure(),
+            Some(LinkFailure::Stopped {
+                message: "SmithAgents is not installed on build box.".into(),
+                kind: LinkErrorKind::NotInstalled
+            })
+        );
+
+        // The relay's port is still bound here.
+        assert!(
+            std::net::TcpListener::bind(("127.0.0.1", relay)).is_err(),
+            "the relay's port was let go of"
+        );
+        // A page's request through it reaches nothing that stood for the
+        // daemon's port.
+        let before = switch.accepted();
+        let page = Client::new(&DaemonInfo {
+            port: relay,
+            ..through.clone()
+        });
+        let answer = tokio::time::timeout(WAIT, page.health()).await;
+        assert!(matches!(answer, Ok(Err(_))), "{answer:?}");
+        assert_eq!(
+            switch.accepted(),
+            before,
+            "the daemon's old port was reached"
+        );
+
+        // No ssh is left running, and no forward's folder.
+        let calls = fake.ssh().calls();
+        for n in 0..calls.len() {
+            if let Some(pid) = fake.ssh().pid(n) {
+                until_true("an ssh to end", || !pid_alive(pid)).await;
+            }
+        }
+        for call in &calls {
+            if let Some(at) = call.iter().position(|a| a == "-L") {
+                let spec = &call[at + 1];
+                let socket = spec.rsplitn(3, ':').nth(2).expect("<socket>:<host>:<port>");
+                let folder = std::path::Path::new(socket).parent().unwrap();
+                assert!(!folder.exists(), "a forward's folder is left");
+            }
+        }
+        assert_eq!(
+            calls.iter().any(|call| call.iter().any(|a| a == "-N")),
+            https.is_none(),
+            "a forward only on the forward path"
+        );
+
+        drop_promptly(link).await;
+        drop(
+            std::net::TcpListener::bind(("127.0.0.1", relay))
+                .expect("the relay's port is free once the link is dropped"),
+        );
+    }
+}
+
+/// The lockfile of the daemon `remote` starts, asked again while it is
+/// still starting, a minute at most.
+async fn start_patiently(remote: &SshRemote) -> DaemonInfo {
+    let deadline = Instant::now() + READY_PATIENCE;
+    loop {
+        match within_patience("the start", remote.start()).await {
+            Ok(info) => return info,
+            Err(RemoteError::DidNotStart { exit: None, .. }) if Instant::now() < deadline => {}
+            Err(e) => panic!("the daemon did not start: {e:?}"),
+        }
+    }
+}
+
+/// The name of an action's variant (or `Connected`).
+fn kind_of(action: &Action) -> &'static str {
+    match action {
+        Action::Snapshot { .. } => "Snapshot",
+        Action::IntentsLoaded(_) => "IntentsLoaded",
+        Action::AgentDefaultsLoaded(_) => "AgentDefaultsLoaded",
+        Action::FeedbackSettingsLoaded(_) => "FeedbackSettingsLoaded",
+        Action::LimitsLoaded(_) => "LimitsLoaded",
+        Action::LimitsUnknown => "LimitsUnknown",
+        Action::PluginsLoaded { .. } => "PluginsLoaded",
+        Action::PluginsUnknown => "PluginsUnknown",
+        Action::DaemonHostLoaded(_) => "DaemonHostLoaded",
+        Action::DataPathChanged(_) => "DataPathChanged",
+        Action::ConnectionChanged(Connection::Connected) => "Connected",
+        Action::ConnectionChanged(_) => "ConnectionChanged",
+        _ => "other",
+    }
+}
+
+async fn within_patience<T>(what: &str, fut: impl Future<Output = T>) -> T {
+    tokio::time::timeout(READY_PATIENCE, fut)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+}
+
+/// A port on 127.0.0.1 that nothing listens on: bound by the system's
+/// choice, then closed.
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// A link on the forward to a daemon this test started on this computer,
+/// with a [`Switch`] standing for what answers the remote's port, between
+/// the forward and the daemon. Returns the home (it stops the daemon on
+/// drop), the switch, the scripted remote, and the lockfile it names.
+async fn behind_a_switch() -> (TestHome, Switch, Arc<ScriptedRemote>, DaemonInfo) {
+    let home = TestHome::new();
+    let info = local_daemon(&home).await;
+    let switch = Switch::start(info.port).await;
+    let lockfile = DaemonInfo {
+        port: switch.port,
+        ..info
+    };
+    let remote = ScriptedRemote::new(scripted_config(None));
+    remote.answer_checks(vec![running(&lockfile)]);
+    (home, switch, remote, lockfile)
+}
+
+#[tokio::test]
+async fn the_link_pauses_the_forward_the_moment_its_events_stream_ends() {
+    let (_home, switch, remote, lockfile) = behind_a_switch().await;
+    let mut cfg = scripted_link(&remote);
+    // After the loss, a wait that outlasts the test: nothing connects again.
+    cfg.backoff_min = Duration::from_secs(3600);
+    cfg.backoff_max = Duration::from_secs(3600);
+    let (link, mut rx) = DaemonLink::start(cfg);
+    until(&mut rx, "a snapshot", |a| {
+        matches!(a, Action::Snapshot { .. }).then_some(())
+    })
+    .await;
+    loads_then_connected_on(
+        &mut rx,
+        Some(PathInUse::PortForward(ForwardReason::Always {
+            still_listens: None,
+        })),
+    )
+    .await;
+    let (relay, _) = link.connection_info().unwrap();
+    assert_eq!(remote.asked(), [Asked::Check, Asked::Forward(switch.port)]);
+
+    // The daemon is gone and another process took its port: the events
+    // stream ends.
+    switch.take_over();
+    until(&mut rx, "Reconnecting", |a| {
+        (*a == Action::ConnectionChanged(Connection::Reconnecting)).then_some(())
+    })
+    .await;
+    // A page that holds the token asks through the relay: it reaches
+    // nothing until the next connect has finished.
+    let page = Client::new(&DaemonInfo {
+        port: relay,
+        ..lockfile
+    });
+    let answer = tokio::time::timeout(WAIT, page.health()).await;
+    assert_eq!(switch.refused(), 0, "what took the port was sent a request");
+    assert!(
+        matches!(answer, Ok(Err(_))),
+        "the relay did not close it: {answer:?}"
+    );
+    assert_eq!(remote.open_forwards(), 1, "the forward is kept");
+    assert_eq!(
+        remote.asked(),
+        [Asked::Check, Asked::Forward(switch.port)],
+        "asked again during the wait"
+    );
+    drop_promptly(link).await;
+    assert_eq!(remote.open_forwards(), 0, "the forward went with the link");
+}
+
+#[tokio::test]
+async fn a_request_that_finds_the_connection_closed_makes_the_link_connect_again() {
+    let (_home, switch, remote, _) = behind_a_switch().await;
+    let mut cfg = scripted_link(&remote);
+    // Only the command's request is made while the switch closes.
+    cfg.limits_first = Duration::from_secs(3600);
+    cfg.limits_interval = Duration::from_secs(3600);
+    let (link, mut rx) = DaemonLink::start(cfg);
+    until(&mut rx, "connected", |a| {
+        (*a == Action::ConnectionChanged(Connection::Connected)).then_some(())
+    })
+    .await;
+
+    // New connections to the daemon's port are closed, as a full HTTPS
+    // listener closes them; the events socket goes on.
+    switch.close_new();
+    let failed = link.feedback_targets().await;
+    assert!(
+        matches!(failed, Err(LinkError::Client(ClientError::Http(_)))),
+        "{failed:?}"
+    );
+    until(&mut rx, "Reconnecting", |a| {
+        (*a == Action::ConnectionChanged(Connection::Reconnecting)).then_some(())
+    })
+    .await;
+
+    switch.carry();
+    until(&mut rx, "connected again", |a| {
+        (*a == Action::ConnectionChanged(Connection::Connected)).then_some(())
+    })
+    .await;
+    assert!(link.feedback_targets().await.is_ok());
+    drop_promptly(link).await;
+}
+
+#[tokio::test]
+async fn a_link_dropped_during_a_connect_leaves_nothing_behind() {
+    // Its forward takes the health's connection and answers nothing: each
+    // connect waits there for the health's 5 s, with a backoff of 50 to
+    // 200 ms between, so the link is dropped while a connect waits on it.
+    let remote = ScriptedRemote::new(scripted_config(None));
+    remote.answer_checks(vec![running(&DaemonInfo {
+        pid: 4242,
+        port: free_port(),
+        token: "a-token-for-the-test".into(),
+        version: VERSION.into(),
+        tls: None,
+    })]);
+    remote.silence_forwards(true);
+    let (link, _rx) = DaemonLink::start(scripted_link(&remote));
+    until_true("the forward", || remote.open_forwards() == 1).await;
+    drop_promptly(link).await;
+    assert_eq!(remote.open_forwards(), 0, "a forward is left");
+
+    // An ssh call in flight (the check hangs) is killed, not waited for.
+    let fake = FakeRemote::without_daemon();
+    fake.ssh().hang();
+    let remote = Arc::new(SshRemote::new(fake.config(None)));
+    let (link, _rx) = DaemonLink::start(remote_config(remote));
+    until_true("the check", || fake.ssh().hang_pid().is_some()).await;
+    let hanging = fake.ssh().hang_pid().unwrap();
+    assert_eq!(fake.ssh().calls().len(), 1, "the check alone");
+    drop_promptly(link).await;
+    let deadline = Instant::now() + READY_PATIENCE;
+    while pid_alive(hanging) {
+        if Instant::now() >= deadline {
+            // This test's own fake-ssh.
+            if let Some(pid) = i32::try_from(hanging)
+                .ok()
+                .and_then(rustix::process::Pid::from_raw)
+            {
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+            }
+            panic!("the check's ssh was not stopped");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }

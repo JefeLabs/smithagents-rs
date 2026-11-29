@@ -194,6 +194,7 @@ mod tests {
             port: 4242,
             token: token.into(),
             version: smithagents_core::VERSION.into(),
+            tls: None,
         }
     }
 

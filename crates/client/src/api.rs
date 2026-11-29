@@ -17,11 +17,12 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use smithagents_core::agent::{AddSourceControl, Agent, ChatMessage, Repo};
-use smithagents_core::daemon::{DaemonInfo, DaemonToken};
+use smithagents_core::daemon::{DaemonInfo, DaemonToken, HostInfo};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::feedback::{
     FeedbackOutcome, FeedbackRequest, FeedbackSettings, FeedbackTargets, SubmissionId,
 };
+use smithagents_core::icon::MAX_ICON_BYTES;
 use smithagents_core::ids::{AgentId, IntentId, ItemId, QuestionId, RepoId};
 use smithagents_core::intent::{
     AgentDefaults, AnswerInput, CreateIntentRequest, Intent, IntentFilter, IntentVersion, Patch,
@@ -38,10 +39,28 @@ use tokio_tungstenite::tungstenite::{self, Message};
 
 /// Bounds connecting, so a port nobody answers on cannot stall a call.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// A kept-alive connection idle this long is closed, not reused. A
+/// daemon's HTTPS listener closes a connection whose next request has not
+/// begun within 10 s, so a connection the relay carries there is let go of
+/// by the client first and is never cut between two requests. (One that is
+/// found closed before its request was written is retried on a fresh one
+/// by the HTTP library itself.)
+const POOL_IDLE: Duration = Duration::from_secs(5);
 /// Bounds the events WebSocket handshake.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Messages fetched per request: the daemon's maximum page size.
 const MESSAGE_PAGE: usize = 1000;
+/// Bounds an icon file's request, its body read.
+const ICON_TIMEOUT: Duration = Duration::from_secs(10);
+/// The code of the error an icon file over [`MAX_ICON_BYTES`] gives.
+const ICON_TOO_LARGE: &str = "icon_too_large";
+/// The most a JSON answer of the daemon may hold, an error's answer too: a
+/// daemon on another machine is not trusted to keep its answers small.
+const MAX_ANSWER_BYTES: usize = 32 * 1024 * 1024;
+/// The code of the error an answer over [`MAX_ANSWER_BYTES`] gives.
+const ANSWER_TOO_LARGE: &str = "answer_too_large";
+/// Its message: a fixed sentence, never what the answer held.
+const ANSWER_TOO_LARGE_TEXT: &str = "the daemon's answer is larger than 32 MiB";
 
 /// `GET /v1/health`.
 ///
@@ -70,6 +89,10 @@ pub struct Health {
     /// daemon runs no git before it is asked to.
     #[serde(default)]
     pub git: Option<bool>,
+    /// The machine the daemon runs on; `None` from a daemon built before it
+    /// said so. Its `user_home` is a path on that machine.
+    #[serde(default)]
+    pub host: Option<HostInfo>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -93,6 +116,14 @@ pub enum ClientError {
     /// sent.
     #[error("could not open {} to upload: {source}", path.display())]
     File { path: PathBuf, source: io::Error },
+}
+
+impl ClientError {
+    /// The client refused an answer of the daemon for its size: more than
+    /// 32 MiB. Its status is the answer's, not a refusal of the daemon's.
+    pub fn is_too_large(&self) -> bool {
+        matches!(self, ClientError::Api { code, .. } if code == ANSWER_TOO_LARGE)
+    }
 }
 
 /// A file of a feedback upload: the local file at `path`, sent as the part
@@ -144,10 +175,17 @@ impl fmt::Debug for Client {
 
 impl Client {
     pub fn new(info: &DaemonInfo) -> Client {
+        Self::with_pool_idle(info, POOL_IDLE)
+    }
+
+    /// [`Client::new`] with another idle time for its kept-alive connections
+    /// than its 5 s (a test passes a short one).
+    pub fn with_pool_idle(info: &DaemonInfo, idle: Duration) -> Client {
         let http = reqwest::Client::builder()
             // Loopback only: an HTTP(S)_PROXY from the environment must not apply.
             .no_proxy()
             .connect_timeout(CONNECT_TIMEOUT)
+            .pool_idle_timeout(idle)
             .build()
             // Without TLS backends or a custom resolver there is nothing to fail.
             .expect("plain HTTP client builds");
@@ -679,16 +717,48 @@ impl Client {
     }
 
     /// The bytes at `url` and the version its `ETag` names; an empty version
-    /// if it names none.
+    /// if it names none. The app does not call it yet: it draws no icon file
+    /// (decision 14 of `docs/superpowers/plans/2026-11-29-plugin-tools-in-the-app.md`).
+    ///
+    /// An icon file is at most [`MAX_ICON_BYTES`], and its request, the body
+    /// read, at most [`ICON_TIMEOUT`] (a timeout is `ClientError::Http`). An
+    /// answer whose length says more, or whose body (an error's too) grows
+    /// past the limit, is refused after reading no more than the limit and
+    /// one chunk, as `ClientError::Api` with the answer's status and the code
+    /// `icon_too_large`: it comes from the client, not from the daemon's body.
     async fn icon(&self, url: reqwest::Url) -> Result<(Vec<u8>, String), ClientError> {
-        let response = self.send(self.http.get(url)).await?;
+        let response = self
+            .http
+            .get(url)
+            .timeout(ICON_TIMEOUT)
+            .bearer_auth(self.token.expose())
+            .send()
+            .await?;
+        let status = response.status();
+        let too_large = || ClientError::Api {
+            status: status.as_u16(),
+            code: ICON_TOO_LARGE.to_owned(),
+            message: format!("the answer is larger than {} KiB", MAX_ICON_BYTES / 1024),
+        };
+        if response
+            .content_length()
+            .is_some_and(|length| length > MAX_ICON_BYTES as u64)
+        {
+            return Err(too_large());
+        }
         let version = response
             .headers()
             .get(reqwest::header::ETAG)
             .and_then(|tag| tag.to_str().ok())
             .map(|tag| tag.trim_matches('"').to_owned())
             .unwrap_or_default();
-        Ok((response.bytes().await?.to_vec(), version))
+        let body = at_most(MAX_ICON_BYTES, response.bytes_stream())
+            .await?
+            .ok_or_else(too_large)?;
+        if !status.is_success() {
+            return Err(api_error(status.as_u16(), &String::from_utf8_lossy(&body)));
+        }
+        Ok((body, version))
     }
 
     // ------------------------------------------------------------ secrets
@@ -805,6 +875,34 @@ impl Client {
         &self,
         since: Option<u64>,
     ) -> Result<impl Stream<Item = Event> + Send + Unpin + 'static, ClientError> {
+        Ok(events_of(self.open_events(since).await?))
+    }
+
+    /// [`Client::events`], whose stream also ends when no frame of any kind
+    /// (an event, or the daemon's ping) has come for `silence`. The daemon
+    /// pings each events socket every 20 s; through a relay, a daemon whose
+    /// machine vanished leaves the socket open with nothing coming, and
+    /// nothing else would end it. The stream is read for as long as it
+    /// lasts, which is also what answers the pings.
+    pub async fn events_until_silent(
+        &self,
+        since: Option<u64>,
+        silence: Duration,
+    ) -> Result<impl Stream<Item = Event> + Send + Unpin + 'static, ClientError> {
+        Ok(events_of(until_silent(
+            self.open_events(since).await?,
+            silence,
+        )))
+    }
+
+    /// The events WebSocket, its handshake done: the frames as they come.
+    async fn open_events(
+        &self,
+        since: Option<u64>,
+    ) -> Result<
+        impl Stream<Item = Result<Message, tungstenite::Error>> + Send + Unpin + 'static,
+        ClientError,
+    > {
         let mut url = format!("ws://127.0.0.1:{}/v1/events", self.port);
         if let Some(since) = since {
             url.push_str(&format!("?since={since}"));
@@ -835,32 +933,96 @@ impl Client {
                 return Err(tungstenite::Error::Io(timed_out).into());
             }
         };
-        Ok(ws
-            .map(read_step)
-            .take_while(|step| ready(!matches!(step, Step::End)))
-            .filter_map(|step| {
-                ready(match step {
-                    Step::Event(event) => Some(*event),
-                    Step::Skip | Step::End => None,
-                })
-            }))
+        Ok(ws)
     }
 
-    /// Sends `request` with the token and returns the decoded 2xx body.
+    /// Sends `request` with the token and returns the decoded 2xx body, read
+    /// through [`MAX_ANSWER_BYTES`] ([`answer_body`]).
     async fn fetch<T: DeserializeOwned>(&self, request: RequestBuilder) -> Result<T, ClientError> {
-        Ok(self.send(request).await?.json().await?)
+        let response = self.send(request).await?;
+        let url = response.url().clone();
+        let body = answer_body(response).await?;
+        // Decoded as the HTTP library decodes a whole answer (the `http` types
+        // are the ones it uses), so one that is not a `T` is the same
+        // `ClientError::Http` as before, naming the same address.
+        let whole = reqwest::Response::from(tungstenite::http::Response::new(body));
+        Ok(whole.json().await.map_err(|e| e.with_url(url))?)
     }
 
-    /// Sends `request` with the token; a non-2xx answer becomes `ClientError::Api`.
+    /// Sends `request` with the token; a non-2xx answer becomes
+    /// `ClientError::Api`, its body read through [`MAX_ANSWER_BYTES`].
     async fn send(&self, request: RequestBuilder) -> Result<reqwest::Response, ClientError> {
         let response = request.bearer_auth(self.token.expose()).send().await?;
         let status = response.status();
         if status.is_success() {
             return Ok(response);
         }
-        let body = response.text().await?;
-        Err(api_error(status.as_u16(), &body))
+        // As the HTTP library reads a text without a charset: lossy UTF-8.
+        let body = answer_body(response).await?;
+        Err(api_error(status.as_u16(), &String::from_utf8_lossy(&body)))
     }
+}
+
+/// The body of `response`, at most [`MAX_ANSWER_BYTES`]. An answer whose
+/// length says more is refused before a byte of its body is read, and one
+/// that grows past the limit once no more than the limit and one chunk are
+/// held. Either is `ClientError::Api` with the answer's status, the code
+/// [`ANSWER_TOO_LARGE`] and [`ANSWER_TOO_LARGE_TEXT`]: it comes from the
+/// client, never from the body. A body that breaks off is the
+/// `ClientError::Http` reading it whole gave (a decode error naming the
+/// address).
+async fn answer_body(response: reqwest::Response) -> Result<Vec<u8>, ClientError> {
+    let status = response.status().as_u16();
+    let length = response.content_length();
+    let url = response.url().clone();
+    let chunks = response
+        .bytes_stream()
+        .map(move |chunk| chunk.map_err(|e| e.with_url(url.clone())));
+    capped(status, length, chunks).await
+}
+
+/// [`answer_body`]'s rule, for an answer of `status` whose head says
+/// `length`, its body in `chunks`.
+async fn capped<C: AsRef<[u8]>, E>(
+    status: u16,
+    length: Option<u64>,
+    chunks: impl Stream<Item = Result<C, E>>,
+) -> Result<Vec<u8>, ClientError>
+where
+    ClientError: From<E>,
+{
+    let too_large = || ClientError::Api {
+        status,
+        code: ANSWER_TOO_LARGE.to_owned(),
+        message: ANSWER_TOO_LARGE_TEXT.to_owned(),
+    };
+    if length.is_some_and(|length| length > MAX_ANSWER_BYTES as u64) {
+        return Err(too_large());
+    }
+    at_most(MAX_ANSWER_BYTES, chunks)
+        .await?
+        .ok_or_else(too_large)
+}
+
+/// The body `chunks` give, or `None` once they hold more than `limit`
+/// bytes: no more than `limit + 1` are kept, and no chunk is read after
+/// that.
+async fn at_most<C: AsRef<[u8]>, E>(
+    limit: usize,
+    chunks: impl Stream<Item = Result<C, E>>,
+) -> Result<Option<Vec<u8>>, E> {
+    let mut chunks = std::pin::pin!(chunks);
+    let mut body = Vec::new();
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk?;
+        let chunk = chunk.as_ref();
+        let room = limit + 1 - body.len();
+        body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        if body.len() > limit {
+            return Ok(None);
+        }
+    }
+    Ok(Some(body))
 }
 
 /// `ClientError::Api` from an error answer, falling back to `http_<status>`
@@ -893,6 +1055,47 @@ fn unknown_kind(text: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(text).ok()?;
     let kind = value.get("kind")?.get("type")?.as_str()?;
     (!EventKind::TYPES.contains(&kind)).then(|| kind.to_owned())
+}
+
+/// The events in `frames`, until a frame ends the stream (see
+/// [`Client::events`]).
+fn events_of(
+    frames: impl Stream<Item = Result<Message, tungstenite::Error>> + Send + Unpin + 'static,
+) -> impl Stream<Item = Event> + Send + Unpin + 'static {
+    frames
+        .map(read_step)
+        .take_while(|step| ready(!matches!(step, Step::End)))
+        .filter_map(|step| {
+            ready(match step {
+                Step::Event(event) => Some(*event),
+                Step::Skip | Step::End => None,
+            })
+        })
+}
+
+/// `frames`, ended when none has come for `silence`. Once ended it yields
+/// nothing more.
+fn until_silent<S>(
+    frames: S,
+    silence: Duration,
+) -> impl Stream<Item = S::Item> + Send + Unpin + 'static
+where
+    S: Stream + Send + Unpin + 'static,
+    S::Item: Send + 'static,
+{
+    let frames = futures::stream::unfold(frames, move |mut frames| async move {
+        match tokio::time::timeout(silence, frames.next()).await {
+            Ok(Some(frame)) => Some((frame, frames)),
+            Ok(None) => None,
+            Err(_) => {
+                tracing::debug!(
+                    "no frame on the event stream for {silence:?}: its connection counts as dropped"
+                );
+                None
+            }
+        }
+    });
+    Box::pin(frames.fuse())
 }
 
 /// What one WebSocket read means for the event stream.
@@ -936,5 +1139,101 @@ fn read_step(read: Result<Message, tungstenite::Error>) -> Step {
             tracing::warn!("event stream failed: {e}");
             Step::End
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use tokio::time::Instant;
+
+    use super::*;
+
+    /// On a paused clock: frames that keep coming within the limit keep the
+    /// stream open, however long it lasts; then nothing for the limit ends
+    /// it, and not before.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_with_no_frame_for_the_limit_ends() {
+        let limit = Duration::from_secs(45);
+        let (frames, rx) = futures::channel::mpsc::unbounded::<u32>();
+        let mut stream = until_silent(rx, limit);
+        let start = Instant::now();
+        // A ping every 20 s, as the daemon sends them, then one just before
+        // the limit.
+        for (n, gap) in [20, 20, 20, 44].into_iter().enumerate() {
+            tokio::time::sleep(Duration::from_secs(gap)).await;
+            frames.unbounded_send(n as u32).unwrap();
+            assert_eq!(stream.next().await, Some(n as u32));
+        }
+        assert_eq!(start.elapsed(), Duration::from_secs(104));
+        let quiet = Instant::now();
+        assert_eq!(stream.next().await, None, "no frame for 45 s");
+        assert_eq!(quiet.elapsed(), limit);
+        // Ended: it let go of what it read from, and yields nothing more.
+        assert!(
+            frames.unbounded_send(9).is_err(),
+            "the frames are still held"
+        );
+        assert_eq!(stream.next().await, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_that_ends_ends_at_once() {
+        let (frames, rx) = futures::channel::mpsc::unbounded::<u32>();
+        let mut stream = until_silent(rx, Duration::from_secs(45));
+        frames.unbounded_send(1).unwrap();
+        drop(frames);
+        let start = Instant::now();
+        assert_eq!(stream.next().await, Some(1));
+        assert_eq!(stream.next().await, None);
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn a_body_is_read_no_further_than_the_limit_and_one_chunk() {
+        let read = Cell::new(0);
+        let chunks = futures::stream::iter((0..1024).map(|_| Ok::<_, ()>(vec![b' '; 1024])))
+            .inspect(|_| read.set(read.get() + 1));
+        assert_eq!(at_most(32 * 1024, chunks).await, Ok(None));
+        assert_eq!(read.get(), 33, "32 KiB and one byte, in 1 KiB chunks");
+
+        let fits = futures::stream::iter([Ok::<_, ()>(b"ab".to_vec()), Ok(b"c".to_vec())]);
+        assert_eq!(at_most(3, fits).await, Ok(Some(b"abc".to_vec())));
+        let over = futures::stream::iter([Ok::<_, ()>(b"abcd".to_vec())]);
+        assert_eq!(at_most(3, over).await, Ok(None));
+        let broken = futures::stream::iter([Ok(b"a".to_vec()), Err("broken")]);
+        assert_eq!(at_most(3, broken).await, Err("broken"));
+    }
+
+    fn is_too_large(answer: &Result<Vec<u8>, ClientError>, status: u16) -> bool {
+        matches!(answer, Err(ClientError::Api { status: s, code, message })
+            if *s == status && code == ANSWER_TOO_LARGE && message == ANSWER_TOO_LARGE_TEXT)
+    }
+
+    /// 40 MiB in 1 MiB chunks: refused once the limit and one chunk are read,
+    /// the rest never read; with a length that says more than the limit,
+    /// refused before a chunk is read. The limit itself is read whole.
+    #[tokio::test]
+    async fn an_answer_over_the_limit_is_read_no_further_than_the_limit_and_one_chunk() {
+        const MIB: usize = 1024 * 1024;
+        let read = Cell::new(0);
+        let chunks = |count: usize| {
+            futures::stream::iter((0..count).map(|_| Ok::<_, ClientError>(vec![b' '; MIB])))
+                .inspect(|_| read.set(read.get() + 1))
+        };
+
+        assert!(is_too_large(&capped(200, None, chunks(40)).await, 200));
+        assert_eq!(read.get(), 33, "32 MiB and one chunk of 40");
+
+        read.set(0);
+        let length = Some(MAX_ANSWER_BYTES as u64 + 1);
+        assert!(is_too_large(&capped(500, length, chunks(40)).await, 500));
+        assert_eq!(read.get(), 0, "refused by its length alone");
+
+        read.set(0);
+        let exact = capped(200, Some(MAX_ANSWER_BYTES as u64), chunks(32)).await;
+        assert_eq!(exact.map(|body| body.len()).ok(), Some(MAX_ANSWER_BYTES));
+        assert_eq!(read.get(), 32);
     }
 }

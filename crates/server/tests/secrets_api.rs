@@ -1286,6 +1286,7 @@ async fn the_client_s_agent_variable_calls_keep_the_name_one_segment() {
         port: addr.port(),
         token: DaemonToken::new(TOKEN),
         version: smithagents_core::VERSION.to_owned(),
+        tls: None,
     });
     let api = |result: Result<(), ClientError>| match result {
         Err(ClientError::Api {
@@ -1604,6 +1605,7 @@ async fn the_client_s_calls_reach_each_route_and_keep_the_daemon_s_refusals() {
         port: addr.port(),
         token: DaemonToken::new(TOKEN),
         version: smithagents_core::VERSION.to_owned(),
+        tls: None,
     });
     let ours = |o: &smithagents_core::secrets::SecretsOverview, plugin: &str| -> SecretStatus {
         o.plugins

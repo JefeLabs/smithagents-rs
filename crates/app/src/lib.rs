@@ -14,18 +14,24 @@ pub mod app_state;
 pub mod appearance;
 pub mod assets;
 mod atomic_file;
+pub mod detail_vm;
 pub mod engine;
 pub mod feedback;
+pub mod filters_vm;
 pub mod intent_vm;
 pub mod layout_store;
 pub mod limits_vm;
 pub mod link;
 pub mod model;
+pub mod plugins_model;
 pub mod settings;
 pub mod shell;
 pub mod shell_state;
+pub mod table_vm;
 pub mod tabs;
 pub mod theme_adapter;
+pub mod tool_icons;
+pub mod tools_vm;
 pub mod update;
 pub mod view_models;
 pub mod views;
@@ -42,6 +48,7 @@ use gpui_kit::{
 };
 use smithagents_capture::XcapCapturer;
 use smithagents_center_host::CenterTabHost;
+use smithagents_client::remote::SshRemote;
 
 use crate::app_lock::AppLock;
 use crate::app_root::{AppRoot, AppRootOptions, ShellFactory};
@@ -54,6 +61,8 @@ use crate::link::LinkConfig;
 use crate::settings::AppSettingsStore;
 use crate::shell::{ShellOptions, TabHostFactory};
 use crate::tabs::{page_origin_from, PAGE_ORIGIN_ENV};
+use crate::workspace_vm::shown_name_or_id;
+use crate::workspaces::{Runtime, Workspace};
 
 /// The main window's title.
 pub const WINDOW_TITLE: &str = "SmithAgents";
@@ -73,24 +82,42 @@ pub struct AppConfig {
     pub daemon_bin: PathBuf,
     /// The daemon version this app expects.
     pub version: String,
+    /// The `ssh` program a Workspace on another machine is reached with.
+    /// `host-desktop` names the system's `ssh`; tests name `fake-ssh`.
+    pub ssh_program: PathBuf,
 }
 
-/// The shell of the Workspace whose folder is `folder`: its link
-/// (`LinkConfig::new(folder, daemon_bin, version)`), `app-state.json` and
-/// the feedback draft in `folder`, the layout and the appearance settings in
-/// the app home. No page origin, capturer or file picker: `run`'s factory
-/// adds those to what this returns.
+/// The shell of `workspace`, whose folder on this computer is `folder`: its
+/// link, `app-state.json` and the feedback draft in `folder`, the layout and
+/// the appearance settings in the app home. No page origin, capturer or file
+/// picker: `run`'s factory adds those to what this returns.
+///
+/// The link of a Workspace on this computer is
+/// `LinkConfig::new(folder, daemon_bin, version)`: `folder` is its daemon's
+/// home. That of a Workspace on another machine is
+/// `LinkConfig::remote(SshRemote::new(runtime.remote_config(ssh_program)),
+/// <its name as shown>, version)`: its daemon's home is on that machine,
+/// and its app files are in `folder` all the same. Building it runs
+/// nothing: the link's thread does, once the shell starts it.
 ///
 /// The one place a Workspace's paths are decided. For `local`, whose folder
 /// is the app home, every path is the one the app used before there were
 /// several Workspaces.
-pub fn shell_options(app: &AppConfig, folder: &Path) -> ShellOptions {
-    ShellOptions {
-        link: Some(LinkConfig::new(
+pub fn shell_options(app: &AppConfig, workspace: &Workspace, folder: &Path) -> ShellOptions {
+    let link = match &workspace.runtime {
+        Runtime::Local => LinkConfig::new(
             folder.to_owned(),
             app.daemon_bin.clone(),
             app.version.clone(),
-        )),
+        ),
+        Runtime::Ssh(ssh) => LinkConfig::remote(
+            Arc::new(SshRemote::new(ssh.remote_config(&app.ssh_program))),
+            shown_name_or_id(&workspace.name, &workspace.id),
+            app.version.clone(),
+        ),
+    };
+    ShellOptions {
+        link: Some(link),
         layout: Some(LayoutStore::new(&app.app_home)),
         settings: Some(AppSettingsStore::new(&app.app_home)),
         app_state: Some(AppStateStore::new(folder)),
@@ -135,7 +162,7 @@ pub fn run(
     let app_lock = AppLock::take(&app.app_home);
     let list_read_only = app_lock.list_read_only();
     gpui_kit::application()
-        // The app's icons, then the Kit's; an icon neither has draws blank.
+        // The whole icon catalog; an icon it does not have draws blank.
         .with_assets(AppAssets)
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
@@ -190,8 +217,8 @@ fn open_main_window(
         ),
     };
     let options = main_window_options(Some(window_bounds), display_id);
-    let shells: ShellFactory = Box::new(move |folder| {
-        let mut options = shell_options(&app, folder);
+    let shells: ShellFactory = Box::new(move |workspace, folder| {
+        let mut options = shell_options(&app, workspace, folder);
         options.page_origin = Some(page_origin.clone());
         // The only place the real capturer and the system's file dialog are
         // made: tests bring fakes.

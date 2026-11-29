@@ -6,6 +6,7 @@ use smithagents_core::plugin::{
     ChildrenInfo, EnumValueInfo, FieldInfo, IconRef, MissingCommand, PluginState, PluginStatus,
     ResourceStatus, RoleInfo, ShapeInfo, SortInfo, ToolInfo, ViewInfo, Vocabulary,
 };
+use smithagents_plugin_protocol::text::{line, ELLIPSIS};
 use smithagents_plugin_protocol::{
     Category, EnumValue, FieldDecl, ResourceDecl, Role, Shape, SortDecl, Tone, ViewDecl,
 };
@@ -15,53 +16,30 @@ use crate::plugins::{settings, Origin};
 
 /// Messages shown to users are at most this long.
 const MAX_MESSAGE_BYTES: usize = 1024;
-const ELLIPSIS: char = '…';
 
 /// Text from a plugin, a guest or an error, made fit for an API response, an
-/// event or a log: control characters, line and paragraph separators and
-/// bidi marks become spaces, and the text is cut to 1 KiB on a character
-/// boundary, ending in an ellipsis when cut. Reads no more than it keeps.
+/// event or a log: one [`line`], each hidden character
+/// ([`smithagents_plugin_protocol::text::hidden`]) a space and each run of
+/// white space one space, trimmed, and cut to 1 KiB on a character boundary,
+/// ending in an ellipsis when cut. Reads no further than it keeps.
 pub(crate) fn clean_message(text: &str) -> String {
-    let mut out = String::new();
-    for c in text.chars() {
-        let c = if c.is_control() || is_separator_or_bidi(c) {
-            ' '
-        } else {
-            c
-        };
-        if out.len() + c.len_utf8() > MAX_MESSAGE_BYTES {
-            while out.len() + ELLIPSIS.len_utf8() > MAX_MESSAGE_BYTES {
-                out.pop();
-            }
-            out.push(ELLIPSIS);
-            return out;
-        }
-        out.push(c);
+    let shown = line(text, MAX_MESSAGE_BYTES);
+    if shown.len() <= MAX_MESSAGE_BYTES {
+        return shown;
     }
+    let mut end = MAX_MESSAGE_BYTES - ELLIPSIS.len_utf8();
+    while !shown.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = shown[..end].trim_end().to_owned();
+    out.push(ELLIPSIS);
     out
 }
 
 /// [`clean_message`]'s cleaning without its byte cap, for user text the
-/// caller bounds by characters itself: every control character, line or
-/// paragraph separator and bidirectional override or isolate as a space.
+/// caller bounds by characters itself: one [`line`], not cut.
 pub(crate) fn clean_text(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            if c.is_control() || is_separator_or_bidi(c) {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect()
-}
-
-/// U+2028 and U+2029, U+202A to U+202E and U+2066 to U+2069.
-fn is_separator_or_bidi(c: char) -> bool {
-    matches!(
-        c,
-        '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-    )
+    line(text, usize::MAX)
 }
 
 /// `state` with every message through [`clean_message`], here as well as
@@ -375,13 +353,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn short_text_only_loses_control_characters_and_bidi_marks() {
+    fn short_text_is_one_line_without_hidden_characters() {
         assert_eq!(clean_message("plain text é"), "plain text é");
-        assert_eq!(
-            clean_message("a\nb\r\tc\u{1b}[0m\u{7f}\u{85}"),
-            "a b  c [0m  "
-        );
-        assert_eq!(clean_message("x\u{2028}y\u{202e}z\u{2066}"), "x y z ");
+        assert_eq!(clean_message("a\nb\r\tc\u{1b}[0m\u{7f}\u{85}"), "a b c [0m");
+        assert_eq!(clean_message("x\u{2028}y\u{202e}z\u{2066}"), "x y z");
+        assert_eq!(clean_message("zero\u{200b}width\u{3164}"), "zero width");
     }
 
     #[test]

@@ -4,11 +4,13 @@ use std::os::unix::fs::PermissionsExt as _;
 use gpui_kit::component::dock::{DockAreaState, DockPlacement, DockState, PanelInfo, PanelState};
 use gpui_kit::{point, px, size, Bounds, Pixels, WindowBounds};
 use smithagents_app::layout_store::{
-    fitted_right_width, left_pane_extent, restored_window_bounds, saved_dock, saved_left_pane,
-    saved_window, with_left_pane, LayoutStore, LeftPaneLayout, SavedDock, COMPACT_LEFT_PANE_WIDTH,
-    DEFAULT_LEFT_PANE_WIDTH, DEFAULT_RIGHT_DOCK_SIZE, LAYOUT_FILE_NAME, LAYOUT_VERSION,
-    MAX_DOCK_SIZE, MAX_LEFT_PANE_WIDTH, MIN_CENTER_WIDTH, MIN_DOCK_SIZE, MIN_LEFT_PANE_WIDTH,
-    WINDOW_FILE_NAME,
+    bottom_pane_extent, fitted_right_width, left_pane_extent, restored_window_bounds,
+    saved_bottom_pane, saved_dock, saved_left_pane, saved_window, with_bottom_pane, with_left_pane,
+    BottomPaneLayout, LayoutStore, LeftPaneLayout, SavedDock, BOTTOM_PANE_PANEL,
+    COMPACT_LEFT_PANE_WIDTH, DEFAULT_BOTTOM_PANE_HEIGHT, DEFAULT_LEFT_PANE_WIDTH,
+    DEFAULT_RIGHT_DOCK_SIZE, LAYOUT_FILE_NAME, LAYOUT_VERSION, MAX_BOTTOM_PANE_HEIGHT,
+    MAX_DOCK_SIZE, MAX_LEFT_PANE_WIDTH, MIN_BOTTOM_PANE_HEIGHT, MIN_CENTER_HEIGHT,
+    MIN_CENTER_WIDTH, MIN_DOCK_SIZE, MIN_LEFT_PANE_WIDTH, WINDOW_FILE_NAME,
 };
 use smithagents_app::view_models::LeftPaneMode;
 use smithagents_app::views::rail::RAIL_WIDTH;
@@ -569,4 +571,149 @@ fn the_left_pane_is_never_zero_wide() {
             );
         }
     }
+}
+
+#[test]
+fn the_bottom_pane_round_trips_and_is_clamped() {
+    let open = BottomPaneLayout {
+        open: true,
+        height: px(320.),
+    };
+    assert_eq!(
+        saved_bottom_pane(&with_bottom_pane(DockAreaState::default(), open)),
+        Some(open)
+    );
+    assert_eq!(
+        saved_bottom_pane(&with_bottom_pane(
+            DockAreaState::default(),
+            BottomPaneLayout {
+                open: false,
+                height: px(5000.)
+            }
+        ))
+        .unwrap()
+        .height,
+        MAX_BOTTOM_PANE_HEIGHT
+    );
+    assert_eq!(saved_bottom_pane(&DockAreaState::default()), None);
+    assert_eq!(
+        bottom_pane_extent(px(600.), px(700.)),
+        px(540.),
+        "the center keeps 160"
+    );
+    assert_eq!(bottom_pane_extent(px(280.), px(700.)), px(280.));
+}
+
+#[test]
+fn the_bottom_pane_has_its_own_named_limits_and_starts_closed() {
+    assert_eq!(DEFAULT_BOTTOM_PANE_HEIGHT, px(280.));
+    assert_eq!(MIN_BOTTOM_PANE_HEIGHT, px(120.));
+    assert_eq!(MAX_BOTTOM_PANE_HEIGHT, px(1000.));
+    assert_eq!(MIN_CENTER_HEIGHT, px(160.));
+    assert_eq!(BOTTOM_PANE_PANEL, "Tools");
+    assert_eq!(
+        BottomPaneLayout::default(),
+        BottomPaneLayout {
+            open: false,
+            height: DEFAULT_BOTTOM_PANE_HEIGHT
+        }
+    );
+    // Below the minimum and not finite.
+    assert_eq!(
+        saved_bottom_pane(&with_bottom_pane(
+            DockAreaState::default(),
+            BottomPaneLayout {
+                open: true,
+                height: px(3.)
+            }
+        ))
+        .map(|bottom| bottom.height),
+        Some(MIN_BOTTOM_PANE_HEIGHT)
+    );
+    for nonsense in [f32::NAN, f32::INFINITY] {
+        let written = with_bottom_pane(
+            DockAreaState::default(),
+            BottomPaneLayout {
+                open: true,
+                height: px(nonsense),
+            },
+        );
+        assert_eq!(saved_bottom_pane(&written), None, "{nonsense}");
+    }
+    // A drawn height is never more than is left above the center's share,
+    // never below nothing, and a height that is not finite draws the default.
+    assert_eq!(
+        bottom_pane_extent(px(5000.), px(2000.)),
+        MAX_BOTTOM_PANE_HEIGHT
+    );
+    assert_eq!(bottom_pane_extent(px(280.), px(100.)), px(0.));
+    assert_eq!(
+        bottom_pane_extent(px(f32::NAN), px(700.)),
+        DEFAULT_BOTTOM_PANE_HEIGHT
+    );
+}
+
+#[test]
+fn a_bottom_entry_of_another_shape_restores_nothing() {
+    let open = BottomPaneLayout {
+        open: true,
+        height: px(320.),
+    };
+    let written = with_bottom_pane(DockAreaState::default(), open);
+    let dock = written.bottom_dock.clone().unwrap();
+    // Filed under another side.
+    let mut wrong_side = written.clone();
+    wrong_side.bottom_dock = Some(DockState::new(
+        dock.panel().clone(),
+        DockPlacement::Left,
+        dock.size(),
+        dock.open(),
+    ));
+    assert_eq!(saved_bottom_pane(&wrong_side), None);
+    // Not this build's panel.
+    let mut other_panel = written.clone();
+    other_panel.bottom_dock = Some(DockState::new(
+        panel("Console"),
+        DockPlacement::Bottom,
+        dock.size(),
+        dock.open(),
+    ));
+    assert_eq!(saved_bottom_pane(&other_panel), None);
+}
+
+#[test]
+fn a_layout_with_the_bottom_pane_still_loads_as_this_version_and_keeps_the_rest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = LayoutStore::new(tmp.path());
+    let open = BottomPaneLayout {
+        open: true,
+        height: px(320.),
+    };
+    let written = with_bottom_pane(
+        with_left_pane(
+            state(None, Some((300.0, true))),
+            left(LeftPaneMode::Compact, 260.0),
+        ),
+        open,
+    );
+    store.save(&written).unwrap();
+    let loaded = store.load().expect("the file loads");
+    assert_eq!(loaded.version, Some(LAYOUT_VERSION), "no version change");
+    assert_eq!(saved_bottom_pane(&loaded), Some(open));
+    assert_eq!(
+        saved_left_pane(&loaded),
+        Some(left(LeftPaneMode::Compact, 260.0))
+    );
+    assert_eq!(
+        saved_dock(&loaded, DockPlacement::Right),
+        Some(SavedDock {
+            size: px(300.0),
+            open: true
+        })
+    );
+    // What an older build reads of it: the bottom side is no dock it knows.
+    assert_eq!(saved_dock(&loaded, DockPlacement::Bottom), None);
+    let text = fs::read_to_string(store.path()).unwrap();
+    assert!(text.contains("\"bottom_dock\""), "{text}");
+    assert!(text.contains("\"Tools\""), "{text}");
 }

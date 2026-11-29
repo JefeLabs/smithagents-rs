@@ -36,19 +36,23 @@
 
 ### Names, values and texts from the design
 
-- Daemon flags: `--version` prints `smithagentsd <version> protocol <n>` and exits 0; `--no-idle-exit`; `--listen <ip>:<port>`. When the address cannot be bound: exit code 4 and `smithagentsd: could not listen on <ip>:<port>: <reason>`. Exit 3 (another daemon for the home) is unchanged.
-- TLS: TLS 1.3 only, ALPN `http/1.1`, the same router and token check; a handshake gets 10 s; at most 128 TLS connections open at once, further ones closed. Certificate: ECDSA P-256, self-signed, made at each start, kept in memory only. Fingerprint: `sha256:` and 64 lowercase hex digits of the SHA-256 of the certificate's DER.
+- Daemon flags: `--version` prints `smithagentsd <version> protocol <n>` and exits 0; `--no-idle-exit`; `--listen <ip>:<port>`. When the address cannot be bound: exit code 4 and `smithagentsd: could not listen on <ip>:<port>: <reason>`; when it is in use, `<reason>` starts with `address in use: ` (`smithagents_core::daemon::LISTEN_IN_USE`, added in Task 5): only that is `PortInUse`, any other exit 4 is `DidNotStart`. Exit 3 (another daemon for the home) is unchanged.
+- TLS: TLS 1.3 only, ALPN `http/1.1` and HTTP/1.1 only (no HTTP/2), no session tickets and no session resumption, the same router and token check; a handshake gets 10 s, and each request head 10 s (the first after the handshake and each later one on a kept-alive connection; a connection upgraded to the events WebSocket is not cut by it); every request without the valid token (decided from the request, by the routes' own check) is answered with `Connection: close` and its connection closed, whatever the answer; the same CORS layer on both listeners, so a preflight over HTTPS (it carries no token) is answered as on loopback and then its connection closed; at most 128 TLS connections open at once and at most 32 from one peer, counted by its IPv4 address or its IPv6 /64 (an IPv4 address written as IPv6 counts as the IPv4 address), further ones closed, with one warning that names no peer at most once a minute; a read buffer of at most 64 KiB per HTTPS connection (a longer head is refused with hyper's 431, a body streams through). On both listeners each events socket is pinged every 20 s (`WS_PING_EVERY`) and closed after 45 s without any frame from its client (`WS_SILENCE_LIMIT`). Certificate: ECDSA P-256, self-signed, made at each start, kept in memory only. Fingerprint: `sha256:` and 64 lowercase hex digits of the SHA-256 of the certificate's DER.
+- What the HTTPS listener's limits ask of the link (Tasks 3, 6 and 7): a TLS connection closed at accept, or whose handshake is closed, counts as "HTTPS cannot be reached" when the path is chosen at connect, so the link takes the SSH port-forward.
+- A link already on HTTPS whose new connections are refused (the listener full) falls back to the SSH port-forward at its next reconnect.
 - Lockfile with `--listen`: `{"pid":..,"port":..,"token":"..","version":"..","tls":{"port":7443,"fingerprint":"sha256:<64 hex>"}}`; without it, no `tls` key.
 - `GET /v1/health` gains `"host": {"os": .., "arch": .., "user_home": ..}`: Rust's `std::env::consts::OS` and `ARCH`, `user_home` `null` when unknown. No new route, no new error code.
-- Every SSH call: `ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 [-p <port>] -- <destination> <command>`. A remote command is `sh -c '<script>' smithagents <quoted arguments>`. Limits: check 20 s, start 20 s, `ssh -G` 10 s.
-- Destination: 1 to 255 characters of `A-Z a-z 0-9 . _ @ : % [ ] -`, not starting with `-`. Remote home: absolute or starting with `~/`, at most 1024 characters, no single quote, no line break. Ports 1 to 65535 in the Workspace file and the form.
-- Relay: `127.0.0.1`, a port the system picks, kept for as long as the Workspace is open. HTTPS upstream: TCP connect 5 s, handshake 10 s; health through the relay 5 s.
+- Every SSH call: `ssh -T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 [-p <port>] -- <destination> <command>`; a command (the check, the start) adds `-o ClearAllForwardings=yes` before `-p` (the wave's I6). A remote command is `sh -c '<script>' smithagents <quoted arguments>`: the script a `Script`, each argument a `ShellWord` (Task 4). Limits: check 20 s, start 20 s, `ssh -G` 10 s. The forward adds `-N -o ExitOnForwardFailure=yes -o StreamLocalBindMask=0177 -o ControlMaster=no -o ControlPath=none -L <socket>:127.0.0.1:<port>` before `--` (Task 4's review: its local end is a Unix-domain socket in a private folder, and it never rides the owner's shared connection, so it signs in on a connection of its own).
+- The SSH paths (the runner, the forward, the relay's port-forward upstream) are Unix only, as the process-group kill is.
+- Destination: 1 to 255 characters of `A-Z a-z 0-9 . _ @ : % [ ] -`, not starting with `-`; with an `@`, the user (before the last one) and the host (after it) are not empty and the host does not start with `-`. Remote home: absolute or starting with `~/`, at most 1024 characters, no single quote, no backslash (a `fish` login shell reads it as an escape inside single quotes), no `!` (a `csh` or `tcsh` login shell reads it as a history event inside single quotes; ruled at Task 5's review), no line break. Ports 1 to 65535 in the Workspace file and the form.
+- Relay: `127.0.0.1`, a port the system picks, kept for as long as the Workspace is open. HTTPS upstream: TCP connect 5 s, handshake 10 s, TCP keepalive (idle 30 s, a probe every 10 s, three probes); health through the relay 5 s. At most 16 connections carried at once to an HTTPS upstream (each `set_upstream` with a count of its own), at most 64 waiting for a turn (one more closed at accept), a turn within 10 s or closed. A port-forward takes no turn. At most 128 connections are held in all, a port-forward's and the waiting ones included; one more is closed at accept (added at the whole-branch review). A carried connection ends when either side ends.
 - Backoff of an SSH runtime's link: 0.5 s doubling to 30 s. A local link keeps 0.5 s to 10 s.
-- `PROTOCOL` stays 4, `main`'s (health's `host` and the lockfile's `tls` are fields an older peer ignores). No database migration.
+- `PROTOCOL` stays `main`'s: 4 when this plan was written, 5 since `main` was merged into the branch; this plan does not change it (health's `host` and the lockfile's `tls` are fields an older peer ignores). No database migration.
 
 | When | Sentence | The link |
 |---|---|---|
-| `ssh` cannot be started | `The ssh program was not found on this computer.` | stops |
+| `ssh` is not found | `The ssh program was not found on this computer.` | stops |
+| `ssh` is there but cannot be started (not executable, too many open files) | `SSH to <destination> failed: ssh could not be started: <the system's reason>` | retries |
 | `ssh` exits 255 | `SSH to <destination> failed: <the last line ssh printed>` | retries |
 | …a host-key failure | adds ` Run "ssh <destination>" once in a terminal to accept that machine's host key.` | |
 | …a permission failure | adds ` SmithAgents uses your SSH keys and agent and never asks for a password. Check that "ssh <destination>" works in a terminal without asking anything.` | |
@@ -104,8 +108,9 @@
 7. **The daemon's host and the path in use reach the views as model actions** (`Action::DaemonHostLoaded`, `Action::DataPathChanged`), sent by the link before `Connected`, as the other loads are.
 8. **The relay is the client crate's** and lives as long as the link; dropping the link drops the relay and kills the forward's `ssh`, a process the link started.
 9. **`https_port` 0 is allowed in the client crate** (the system picks the port, for tests); the Workspace file and the form keep 1 to 65535.
-10. **A forward's local port** is found by binding `127.0.0.1:0` and closing it before `ssh` takes it; `ExitOnForwardFailure` turns the rare race into a retried "port-forward failed".
+10. **A forward's local end is a Unix-domain socket** (replaced at Task 4's review; it was a loopback port found by binding `127.0.0.1:0` and closing it, and another local program could take that port while `ssh` signed in, then receive the daemon's token): `<a fresh folder, mode 0700, in the system's temporary folder or /tmp>/forward`, at most 100 bytes and none of `: \ % $`; ready once it accepts; the guard kills `ssh`'s group, then removes the socket and the folder. Not done yet: sweeping folders a killed app left behind, and ending the forward's `ssh` when the app is killed.
 11. **Edit cannot move a Workspace between runtimes** (a non-goal of the design): in the edit form "Where it runs" is a line, not a choice.
+12. **A connection without the token is kept short** (ruled at Task 2's review and its second round): each request head gets 10 s; every request without the valid token closes its connection after its answer, decided from the request by the routes' own check, so no answer (a CORS preflight, a 404) keeps a stranger's connection; the HTTPS port has the loopback port's CORS (`api::https_router` is `api::router`), so a page's preflight is answered and then its connection closed (reversed at Task 3's review: Task 2's second round had taken CORS off the HTTPS port, but the app's pages are browsers behind the relay and their preflights carry no token); one peer holds at most 32 of the 128 slots, counted by its IPv4 address or its IPv6 /64; and the HTTPS listener is served by hyper's HTTP/1 builder (not `axum::serve`, which sets no timer) with no session tickets. Why: the handshake limit and the cap alone covered only the time before the handshake, so a peer without the token could finish 128 handshakes and then hold every slot for as long as it liked, closing the HTTPS port to everyone else; a request answered without the token, or one IPv6 network with its 2^64 addresses, would have done the same. Not done: setting slots aside for connections that have shown the token. Cost if wrong: an honest but very slow client is cut when a request head takes more than 10 s, and must reconnect; a peer spread over many networks can still fill the slots by reconnecting, and a link then uses the SSH port-forward.
 
 ---
 
@@ -239,19 +244,27 @@ Tests: unit tests in `crates/server/src/tls.rs` (in-process, loopback), process 
 
   // server::tls
   pub const HANDSHAKE_LIMIT: Duration = Duration::from_secs(10);
+  pub const HEAD_LIMIT: Duration = Duration::from_secs(10);       // decision 12
   pub const MAX_TLS_CONNECTIONS: usize = 128;
-  pub struct TlsLimits { pub handshake: Duration, pub max_open: usize }
+  pub const MAX_PER_ADDRESS: usize = MAX_TLS_CONNECTIONS / 4;      // decision 12: per IPv4 address or IPv6 /64
+  pub struct TlsLimits { pub handshake: Duration, pub head: Duration, pub max_open: usize, pub max_per_address: usize }
   /// A new ECDSA P-256 key and self-signed certificate, in memory only: the server
-  /// configuration (TLS 1.3 only, ALPN http/1.1, the aws-lc-rs provider) and the fingerprint.
+  /// configuration (TLS 1.3 only, ALPN http/1.1, the aws-lc-rs provider, no session
+  /// tickets or resumption) and the fingerprint.
   pub fn make_server_config() -> Result<(Arc<rustls::ServerConfig>, Fingerprint), TlsError>;
-  /// An `axum::serve::Listener` over `listener`: handshakes run in their own tasks under
-  /// `limits.handshake`; a connection beyond `limits.max_open` open ones is closed at once;
-  /// a connection's slot is freed when it closes.
+  /// Hands out connections whose handshake is done: handshakes run in their own tasks under
+  /// `limits.handshake`; a connection beyond `limits.max_open` open ones, or beyond
+  /// `limits.max_per_address` from its address, is closed at once; a connection's slot is
+  /// freed when it closes. (Decision 12: not an `axum::serve::Listener` any more.)
   pub struct TlsListener { /* .. */ }
   impl TlsListener {
       pub fn new(listener: tokio::net::TcpListener, config: Arc<rustls::ServerConfig>, limits: TlsLimits) -> Self;
   }
-  impl axum::serve::Listener for TlsListener { type Io = TlsConnection; type Addr = SocketAddr; /* .. */ }
+  /// Serves the router (`api::https_router`: the loopback router, CORS included) over HTTP/1.1 with hyper's builder
+  /// (a timer, `header_read_timeout` = `limits.head`, upgrades) until `stop`, then shuts each
+  /// connection down gracefully; every answer to a request without `token`
+  /// (`api::carries_token`) gets `Connection: close`.
+  pub async fn serve(listener: TlsListener, app: Router, token: Arc<str>, stop: impl Future<Output = ()> + Send + 'static);
   #[derive(Debug, thiserror::Error)] pub enum TlsError { /* rcgen and rustls failures */ }
   ```
 - `smithagentsd`: `Options` gains `listen: Option<SocketAddr>` (`--listen <ip>:<port>`, a usage error when it does not parse). `main` binds it with `std::net::TcpListener` right after the instance lock; on failure it prints `smithagentsd: could not listen on <ip>:<port>: <reason>` to stderr and exits 4. `run` makes the certificate, serves the router on both listeners with one stop (signal or idle) for both, and writes `tls: Some(TlsEndpoint { port: <bound port>, fingerprint })` in the lockfile. The log line at start names the HTTPS port, never the fingerprint.
@@ -368,8 +381,9 @@ Tests: tokio tests in `crates/client/tests/relay.rs` (loopback only; test certif
   #[derive(Debug, thiserror::Error)]
   pub enum PinError {
       #[error("could not connect: {0}")] Unreachable(io::Error),   // TCP refused, unreachable, or 5 s
-      #[error("the certificate does not match")] Mismatch,
-      #[error("the TLS handshake failed: {0}")] Handshake(io::Error),
+      #[error("the certificate does not match")] Mismatch,   // or the pinned one from a peer that cannot sign for it
+      #[error("the connection was closed")] Closed,         // ended or reset before the handshake finished (a full listener)
+      #[error("the TLS handshake failed: {0}")] Handshake(io::Error),   // something that is not this TLS 1.3 server, or 10 s
   }
   /// TCP to host:port (5 s), then a TLS 1.3 handshake (10 s, ALPN http/1.1) accepted only
   /// when the certificate's SHA-256 is `fingerprint` and the handshake's signature verifies
@@ -381,21 +395,26 @@ Tests: tokio tests in `crates/client/tests/relay.rs` (loopback only; test certif
   #[derive(Clone, PartialEq, Eq)]
   pub enum Upstream {
       Tls { host: String, port: u16, fingerprint: Fingerprint },
-      /// The local end of a port-forward.
-      Plain { port: u16 },
+      /// The local end of a port-forward: a Unix-domain socket (Task 4's review).
+      Plain { socket: PathBuf },
   }
   /// A listener on 127.0.0.1 (a port the system picks) that carries each connection it
   /// accepts to the upstream set when it was accepted; with none, it is closed. Bytes are
   /// copied only after the upstream connection (and, for TLS, the pinned handshake) is up.
   /// Dropping it closes the listener and every connection it carries.
-  pub struct Relay { /* .. */ }
+  pub struct Relay { /* .. */ }   // Debug: its port only
+  /// Default: 16 carried to one `Upstream::Tls`, 64 waiting, a turn within 10 s.
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  pub struct RelayLimits { pub tls_carried: usize, pub waiting: usize, pub turn: Duration }
   impl Relay {
-      pub async fn start() -> io::Result<Relay>;
+      pub async fn start() -> io::Result<Relay>;   // start_with(RelayLimits::default())
+      pub async fn start_with(limits: RelayLimits) -> io::Result<Relay>;
       pub fn port(&self) -> u16;
       pub fn set_upstream(&self, upstream: Option<Upstream>);
   }
   ```
-- `remote/mod.rs` re-exports `connect_pinned`, `PinError`, `Relay`, `Upstream`. The verifier is a `rustls::client::danger::ServerCertVerifier` built on `rustls::crypto::aws_lc_rs::default_provider()`: `verify_server_cert` compares `Fingerprint::of_der(end_entity)`; `verify_tls13_signature` uses `rustls::crypto::verify_tls13_signature` with the provider's algorithms; `verify_tls12_signature` refuses. Nothing here logs a byte it copies.
+- The relay's turns (ruled at Task 3's review): a connection carried to an `Upstream::Tls` takes one of `tls_carried` turns, its handshake included; each `set_upstream` starts a count of its own, so connections still carried to the old upstream do not count against the new one; a port-forward takes no turn; it is counted in the relay-wide limit of 128 held connections, which the whole-branch review added (before it, only the app's file descriptors and the forward's `ssh` bounded it). Without a free turn a connection waits, unread, at most `turn`, and at most `waiting` connections wait (one more is closed at accept). A carried connection ends when either side ends: when the upstream ends or fails, what it sent is flushed and the local side shut down without waiting for the local peer; when the local side ends, the upstream is shut down. `connect_pinned` sets TCP keepalive (idle 30 s, a probe every 10 s, three probes; `socket2`). `Client::with_pool_idle` passes another pool idle time than 5 s (for a test).
+- `remote/mod.rs` re-exports `connect_pinned`, `PinError`, `Relay`, `RelayLimits`, `Upstream`. The verifier is a `rustls::client::danger::ServerCertVerifier` built on `rustls::crypto::aws_lc_rs::default_provider()`: `verify_server_cert` compares `Fingerprint::of_der(end_entity)`; `verify_tls13_signature` uses `rustls::crypto::verify_tls13_signature` with the provider's algorithms; `verify_tls12_signature` refuses. Nothing here logs a byte it copies.
 - Test helper in `tests/common/mod.rs`: `tls_server(handler) -> (port, Fingerprint, Arc<AtomicUsize> /* application bytes received */)`, a server on `127.0.0.1:0` with an `rcgen` certificate made in memory.
 
 - [ ] **Step 1: Write the failing tests**
@@ -436,7 +455,7 @@ Tests: tokio tests in `crates/client/tests/relay.rs` (loopback only; test certif
 
   #[tokio::test]
   async fn the_relay_keeps_its_port_and_follows_its_upstream() {
-      // Plain { port: <daemon's loopback port> }: health answers; then None: a new connection is
+      // Plain { socket: <a socket carried to the daemon's loopback port> }: health answers; then None: a new connection is
       // closed at once; then Tls again: answers; relay.port() never changed
   }
   ```
@@ -464,11 +483,13 @@ Tests: unit tests in `tools/fake-ssh`; tokio tests in `crates/client/tests/ssh.r
 - Produces:
   ```rust
   // client::remote::config
-  /// 1..=255 of `A-Z a-z 0-9 . _ @ : % [ ] -`, not starting with '-'.
+  /// 1..=255 of `A-Z a-z 0-9 . _ @ : % [ ] -`, not starting with '-'; with an '@', neither
+  /// part empty and the host (after the last '@') not starting with '-'.
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(try_from = "String", into = "String")]
   pub struct Destination(String);
   impl Destination { pub fn parse(text: &str) -> Result<Self, InvalidRemote>; pub fn as_str(&self) -> &str; }
-  /// Absolute or starting with "~/", at most 1024 characters, no single quote, no line break.
+  /// Absolute or starting with "~/", at most 1024 characters, no single quote, no backslash,
+  /// no `!`, no line break (nor a NUL).
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(try_from = "String", into = "String")]
   pub struct RemoteHome(String);
   impl RemoteHome { pub fn parse(text: &str) -> Result<Self, InvalidRemote>; pub fn as_str(&self) -> &str; }
@@ -516,8 +537,18 @@ Tests: unit tests in `tools/fake-ssh`; tokio tests in `crates/client/tests/ssh.r
   }
 
   // client::remote::ssh
-  /// One argument in single quotes for a POSIX sh; refuses a single quote and a line break.
+  /// One argument in single quotes; refuses a single quote, a backslash, a `!`, a line break
+  /// and a NUL, so POSIX shells, csh, tcsh and fish read the same word.
   pub fn quote(arg: &str) -> Result<String, InvalidRemote>;
+  /// One word `quote` carries as it is (Task 4's review: `run` takes checked values).
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub struct ShellWord(String);
+  impl ShellWord { pub fn new(text: &str) -> Result<Self, InvalidRemote>; pub fn as_str(&self) -> &str; }
+  impl From<&RemoteHome> for ShellWord;
+  /// A script of this crate, checked once for the same characters: one line, no ', no \ and no !.
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  pub struct Script(&'static str);
+  impl Script { pub const fn new(text: &'static str) -> Result<Self, InvalidRemote>; pub const fn as_str(&self) -> &'static str; }
   pub struct Ssh { /* program, destination, port */ }
   pub struct SshOutput { pub status: i32, pub stdout: String, pub stderr_last_line: String }
   #[derive(Debug, Clone, PartialEq, Eq)]
@@ -528,25 +559,29 @@ Tests: unit tests in `tools/fake-ssh`; tokio tests in `crates/client/tests/ssh.r
       /// Global Constraints, then `--`, the destination and `command`.
       pub fn args(&self, command: &str) -> Vec<OsString>;
       /// Runs `sh -c '<script>' smithagents <args quoted>` there, giving up after `limit`
-      /// (the process is killed). Exit 255: SshFailed with stderr's last line; a program that
-      /// cannot be started: SshMissing. Standard output is never logged.
-      pub async fn run(&self, script: &str, args: &[&str], limit: Duration) -> Result<SshOutput, RemoteError>;
+      /// (the process group is killed; also when the call is dropped). Exit 255: SshFailed
+      /// with stderr's last line; a program that is not found: SshMissing; any other failure
+      /// to start it: SshFailed "ssh could not be started: <the system's reason>" (Task 4's
+      /// review). Standard output is never logged.
+      pub async fn run(&self, script: &Script, args: &[ShellWord], limit: Duration) -> Result<SshOutput, RemoteError>;
       /// `ssh -G [-p <port>] -- <destination>` (no connection, 10 s): `hostname`, and Proxied
       /// when `proxyjump` or `proxycommand` is set to something other than `none`.
       pub async fn route(&self) -> Result<Route, RemoteError>;
       /// `ssh` with the call's options plus `-N -o ExitOnForwardFailure=yes
-      /// -L 127.0.0.1:<F>:127.0.0.1:<remote_port>`, held open; ready once 127.0.0.1:<F>
-      /// accepts (15 s), else ForwardFailed with the last line it printed.
+      /// -o StreamLocalBindMask=0177 -o ControlMaster=no -o ControlPath=none
+      /// -L <socket>:127.0.0.1:<remote_port>`, held open; ready once the socket accepts
+      /// (15 s), else ForwardFailed with the last line it printed. Unix only.
       pub async fn forward(&self, remote_port: u16) -> Result<Forward, RemoteError>;
   }
-  /// A port-forward held open; dropping it ends it (the `ssh` it started is killed).
-  pub struct Forward { /* local port, a guard */ }
+  /// A port-forward held open; dropping it ends it (the `ssh` it started is killed, then its
+  /// socket and folder are removed).
+  pub struct Forward { /* socket, a guard */ }
   impl Forward {
-      pub fn new(local_port: u16, guard: impl Send + Sync + 'static) -> Self;
-      pub fn local_port(&self) -> u16;
+      pub fn new(socket: PathBuf, guard: impl Send + Sync + 'static) -> Self;
+      pub fn socket(&self) -> &Path;
   }
   ```
-- `fake-ssh` (std only): `FAKE_SSH_DIR` names its control folder (missing: exit 255 with `fake-ssh: FAKE_SSH_DIR is not set`). Each call writes its arguments, NUL-separated, to `calls/<6-digit sequence>`. It skips `-T`, `-N`, `-G`, `-o <v>`, `-p <n>`, `-L <spec>` and `--`; the next word is the destination; the rest, joined with spaces, is the command. Control files: `fail` (`<code>` and a line: that line to stderr, exit with the code, nothing run), `hang` (write the pid to `hang.pid`, then sleep until killed), `G` (printed for `-G`), `home` (the fake remote's `HOME`), `shell` (its `SHELL`, default `/bin/sh`). A command runs as `/bin/sh -c <command>` in `home` with the environment cleared, then `HOME`, `SHELL`, `PATH=/usr/bin:/bin` and `LC_ALL=C`; stdin, stdout and stderr pass through; the exit code is the command's. `-N -L 127.0.0.1:F:127.0.0.1:P` listens on `127.0.0.1:F` and copies each connection to `127.0.0.1:P` until killed; any other address is refused (exit 255); a busy `F` prints `bind [127.0.0.1]:F: Address already in use` and exits 255.
+- `fake-ssh` (std only): `FAKE_SSH_DIR` names its control folder (missing: exit 255 with `fake-ssh: FAKE_SSH_DIR is not set`). Each call writes its arguments, each followed by a NUL, to `calls/<6-digit sequence>`, and its pid to `pids/<the same sequence>`. It reads `-T`, `-N`, `-G`, `-o <v>`, `-p <n>`, `-L <spec>` and `--`; the word after `--` is the destination; the rest, joined with spaces, is the command. It checks every call before `fail` or `hang` apply (Task 4's review): `--` always, `-o BatchMode=yes` on all but `-G`, only the `-o` values the runner passes, and the forward's four options on a forward and on nothing else. Control files: `fail` (`<code>` and a line: that line to stderr, exit with the code, nothing run), `hang` (write the pid to `hang.pid`, then sleep until killed), `G` (printed for `-G`), `home` (the fake remote's `HOME`), `shell` (its `SHELL`, default `/bin/sh`). A command runs as `/bin/sh -c <command>` in `home` with the environment cleared, then `HOME`, `SHELL`, `PATH=/usr/bin:/bin` and `LC_ALL=C`; stdin, stdout and stderr pass through; the exit code is the command's. `-N -L <socket>:127.0.0.1:P` listens on that Unix-domain socket (in a private folder inside a temporary folder) and copies each connection to `127.0.0.1:P` until killed; any other `-L`, the TCP form too, is refused (exit 255); a socket path that is taken prints `unix_listener: cannot bind to path <socket>: Address already in use` and `Could not request local forwarding.`, and exits 255.
 - `tests/common/mod.rs`: `fake_ssh_bin()` builds it once (`cargo build --quiet -p fake-ssh --bin fake-ssh`, as `daemon_bin` does); `FakeSsh::new(scratch)` makes the control folder, a remote home `<scratch>/remote` (its `home` file), a login shell script that reads no profile (`<scratch>/login-sh`, its `shell` file), and `<scratch>/ssh`, a wrapper script that sets `FAKE_SSH_DIR` to this test's control folder and execs the built `fake-ssh` with its arguments. `FakeSsh::program()` is that wrapper: it is what `RemoteConfig::ssh_program` names, so no test changes its own process's environment. Also `FakeSsh::calls() -> Vec<Vec<String>>`, `fail(code, line)`, `hang()`, `answer_g(text)`, `config(destination, home) -> RemoteConfig`.
 
 - [ ] **Step 1: Write the failing tests**
@@ -616,10 +651,11 @@ Tests: unit tests in `tools/fake-ssh`; tokio tests in `crates/client/tests/ssh.r
   async fn a_forward_carries_a_loopback_port_and_ends_with_its_handle() {
       // a TCP echo server on 127.0.0.1:0 stands for the remote port
       let forward = ssh.forward(echo_port).await.unwrap();
-      // 127.0.0.1:<forward.local_port()> echoes; the recorded call has -N, ExitOnForwardFailure=yes
-      // and -L 127.0.0.1:<local>:127.0.0.1:<echo_port>
+      // forward.socket() echoes; the recorded call has -N, ExitOnForwardFailure=yes and the
+      // forward's other options, and -L <socket>:127.0.0.1:<echo_port> (Task 4's review: a
+      // Unix-domain socket in a fresh folder of this user's)
       drop(forward);
-      // within 5 s the local port refuses connections
+      // its ssh is killed, then its socket and its folder are removed
   }
 
   #[tokio::test]
@@ -694,9 +730,9 @@ Tests: unit tests in `crates/client/src/remote/check.rs`; tokio tests in `crates
       the home and the listen address (empty for none), 20 s; exit 4 from the daemon:
       PortInUse { port }; any other end: DidNotStart */ }
   ```
-- The scripts are POSIX `sh` and contain no single quote (they travel inside one; a unit test runs `quote` on each). Both expand a home that starts with `~/` against `$HOME` and use it only inside double quotes.
-  - **Check** prints, after any noise: `smithagents_check=1`, `os=`, `arch=`, `user_home=`, `home=`, `daemon=` (`<home>/bin/smithagentsd --version`'s line; empty when missing; `unusable` when it fails or prints anything else), `running=` (1 only when the lockfile's pid is alive, `kill -0`, and `ps -p <pid> -o comm=` ends in `smithagentsd`), and `lock=` with the lockfile's one line, only with `running=1`.
-  - **Start** takes the home and the listen address. It makes `<home>/run` (0700), moves `run/daemon.log` to `daemon.log.1` when it is over 10 MB, takes `PATH` from `"$SHELL" -lc` (keeping its own when that fails), and runs `<home>/bin/smithagentsd --home <home> --no-idle-exit [--listen <listen>]` with `nohup`, stdin from `/dev/null`, output appended to `run/daemon.log`, in the background. It waits up to 10 s for a lockfile whose pid is alive and named `smithagentsd`, then prints `started=1` and `lock=<line>`. When the daemon ends first: exit code 3 means another daemon holds the home, so it waits for that one's lockfile the same way; any other code prints `started=0`, `exit=<code>`, `log_begin=1` and the log's last 20 lines.
+- The scripts are POSIX `sh`, one line each, with no single quote, no backslash and no `!` (they travel inside single quotes; a `fish` login shell reads `\` there as an escape, and a `csh` or `tcsh` one reads `!` as a history event, so `$!`, `!=`, `[!…]` and `if !` are all out): they are `Script` constants, and a unit test builds each one (Task 4's review). Print a line without `\n`: `printf "%s" "$v"; echo`. Both expand a home that starts with `~/` against `$HOME` and use it only inside double quotes.
+  - **Check** prints, after any noise: `smithagents_check=1`, `os=`, `arch=`, `user_home=`, `home=`, `daemon=` (`<home>/bin/smithagentsd --version`'s line, of the first 4 KiB it printed; empty when missing; `unusable` when it fails, prints nothing or more than one line; a line whose version is not 1 to 64 of `0-9 A-Z a-z . + -` is read as unusable too, the wave's I1), `running=` (1 only when the lockfile's pid is digits alone (read one character at a time by a `case`, never as arithmetic: ksh93 would run a command in `a[$(…)]`), alive (`kill -0`), and named `smithagentsd`: the line of `/proc/<pid>/comm` where it can be read (Linux, busybox's, whose `ps` has no `-p`), else what `ps -p <pid> -o comm=` prints (macOS); Task 6's fix round), and `lock=` with the lockfile's one line, only with `running=1`.
+  - **Start** takes the home and the listen address. A daemon of the home that runs already is answered at once with `started=1` and its `lock=`: nothing is started and no log moved (Task 5's review). Otherwise it makes `<home>/run` (0700; a failure prints `started=0`, `exit=<that command's status>`, `log_begin=1` and its message, so an empty `exit=` means only "still starting after 10 s"), moves `run/daemon.log` to `daemon.log.1` when it is over 10 MB, takes `PATH` from a marker line `"$SHELL" -lc` prints on a line of its own (keeping its own when that fails), and runs `<home>/bin/smithagentsd --home <home> --no-idle-exit [--listen <listen>]` with `nohup` (which does not protect it: the daemon handles SIGHUP itself, and it gets none because `ssh -T` gives the session no terminal), stdin from `/dev/null`, output appended to `run/daemon.log`, in the background. It waits up to 10 s for a lockfile whose pid is alive and named `smithagentsd`, then prints `started=1` and `lock=<line>`. When the daemon ends first: exit code 3 means another daemon holds the home, so it waits for that one's lockfile the same way; any other code prints `started=0`, `exit=<code>`, `log_begin=1` and the log's last 20 lines. Its end is watched only when `jobs -p` printed its pid as digits alone (zsh as `/bin/sh` prints a job line; Task 6's fix round): otherwise it waits for the lockfile only, and a daemon that ended is "still starting" after the 10 s, never a false "did not start".
 - `FakeRemote` (tests): a `FakeSsh` whose remote home holds `.smithagents/bin/smithagentsd`, a wrapper script that exports the fake-claude variables and execs the built daemon with `--claude-bin <fake-claude> "$@"`; `FakeRemote::config(https: Option<HttpsListen>)` with destination `dev@build.example`, home `~/.smithagents`, `https_address: Some("127.0.0.1")`; `FakeRemote::daemon_home()`; its `Drop` stops the daemon named by that home's lockfile.
 
 - [ ] **Step 1: Write the failing tests**
@@ -728,7 +764,8 @@ Tests: unit tests in `crates/client/src/remote/check.rs`; tokio tests in `crates
 
   #[test]
   fn the_scripts_travel_in_single_quotes() {
-      for script in [CHECK_SCRIPT, START_SCRIPT] { assert!(quote(script).is_ok()); }
+      // Task 4's review: the scripts are `Script`s; building each one checks it.
+      for script in [CHECK_SCRIPT, START_SCRIPT] { assert!(Script::new(script.as_str()).is_ok()); }
   }
 
   // crates/client/tests/remote.rs (FakeRemote; the real daemon)
@@ -824,20 +861,25 @@ Tests: tokio tests in `crates/client/tests/connect.rs`: with a scripted `Remote`
       pub host: Option<HostInfo>,
   }
   pub struct Connector { /* remote, expected version, relay, last known daemon, forward, failures in a row */ }
+  /// Default: health through the relay within 5 s (a test passes it short).
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  pub struct ConnectLimits { pub health: Duration }
   impl Connector {
       /// Starts the relay; it keeps its port for the Connector's life.
       pub async fn start(remote: Arc<dyn Remote>, expected: DaemonVersion) -> io::Result<Self>;
+      pub async fn start_with(remote: Arc<dyn Remote>, expected: DaemonVersion, limits: ConnectLimits) -> io::Result<Self>;
       pub fn relay_port(&self) -> u16;
       /// The design's six steps; see below.
       pub async fn connect(&mut self) -> Result<Connected, RemoteError>;
   }
   ```
 - `connect`:
-  1. When this Connector was connected before: health through the relay as it stands (5 s). The same pid answering: done, with no SSH.
+  1. When this Connector was connected before **over pinned HTTPS**: health through the relay as it stands (5 s). The same pid answering: done, with no SSH. When it was connected over a **port-forward** (ruled at Task 6's review: when the daemon is gone, any process on that machine can take its loopback port and answer health with its pid, version and protocol, and the forward would carry the person's requests to it): the relay carries nothing while `check` runs (one SSH call); when the check's lockfile names the same pid AND the same port as the daemon this Connector last connected to, the forward is kept and health through it (5 s) finishes the connect; otherwise the steps go on from step 4 with that lockfile.
   2. `check`. 3. Missing: `NotInstalled`; Unusable: `Unusable`; another version: `Older` or `Newer` (`version_order`); found and not running: `start`; running: its lockfile.
   4. With `https` set and a `tls` entry in the lockfile: the address is `https_address`, else `route()`'s host; `Proxied` skips HTTPS (`ForwardReason::Proxied`).
-  5. One `connect_pinned` probe: success sets the relay to `Upstream::Tls`; `Unreachable` and `Mismatch` start a forward (reasons `Unreachable`, `Impostor`). No `https`: `Always`; no `tls`: `NoHttps`. A forward is opened afresh (the previous one dropped) whenever this step picks it; the relay is set to `Upstream::Plain`.
+  5. One `connect_pinned` probe: success sets the relay to `Upstream::Tls`; `Unreachable` and `Mismatch` start a forward (reasons `Unreachable`, `Impostor`). No `https`: `Always`; no `tls`: `NoHttps`. A forward is opened afresh (the previous one dropped) whenever this step picks it; the relay is set to `Upstream::Plain { socket: forward.socket() }`.
   6. Health through the relay (5 s): the pid must be the lockfile's and the version and protocol this app's. On HTTPS, a failure tries the forward before giving up. A failure on both paths is `NotAnswering { in_a_row }`, counted across calls and reset by a success.
+  - As built (Task 6): the lockfile's pid answering with another version or protocol is `Older` or `Newer`, at once. When the last path fails with an answer (a 401, another pid) or a closed connection, not a timeout, the lockfile is read again once, from step 2: a daemon that restarted after the check has a new token and new ports. Every `connect` hands back a new `Client` (`Connected`'s doc says so). The relay is switched to a new forward before the one before is dropped, so it never carries to a socket that was removed; a `connect` that fails, or whose future is dropped before it ends (Task 6's review), leaves the relay with no upstream, holds no forward and knows no daemon; dropping the Connector stops the relay, then the forward. `the_token_is_in_no_ssh_argument_and_no_log_line` is in `crates/client/tests/connect_secrets.rs`, alone in its binary.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -855,7 +897,7 @@ Tests: tokio tests in `crates/client/tests/connect.rs`: with a scripted `Remote`
 
   #[tokio::test]
   async fn a_closed_https_port_uses_the_forward_and_says_why() {
-      // the lockfile given by check names tls.port = a free port; forward() answers the daemon's loopback port
+      // the lockfile given by check names tls.port = a free port; forward() gives a socket carried to the daemon's loopback port
       assert_eq!(c.connect().await.unwrap().path,
                  PathInUse::PortForward(ForwardReason::Unreachable { host: "127.0.0.1".into(), port: free }));
   }
@@ -989,6 +1031,7 @@ Tests: pure (`tests/workspace_vm.rs`, `tests/view_models.rs`, `tests/model.rs`),
   ```
 - The link, for `DaemonPlace::Remote`: makes one `Connector` before its loop (a relay that cannot start is `Stopped` with `SmithAgents could not open its local relay: <error>`), and in each session calls `connect`: a retried error is `LinkFailure::Other { message: remote_failure_text(..), kind: Unreachable }` and the loop backs off; any other is `LinkFailure::Stopped` (kind `NotInstalled` for `NotInstalled` and `Unusable`, `Older`, `Newer`, else `StartFailed`) and the loop stops retrying and waits until the link is dropped. On success it fetches the snapshot through `connected.client` as for a local daemon, sends `DaemonHostLoaded(health.host)` and `DataPathChanged(Some(path))` before `ConnectionChanged(Connected)`, and the endpoint for the chat tabs is the relay's port and the token. A local link sends `DaemonHostLoaded(health.host)` and `DataPathChanged(None)`.
 - `connection_banner`: `Stopped` is an Error banner whose text is the message (its first line the headline), whatever the connection state, as `VersionMismatch` is.
+- As built (Task 7, with the rulings of the reviews of Tasks 2 to 6): `LinkConfig` keeps main's limits fields and gains `events_silence` (45 s) and `still_starting` (60 s). The connect's actions are `Snapshot`, `IntentsLoaded`, `AgentDefaultsLoaded`, `FeedbackSettingsLoaded`, `LimitsLoaded` (or `LimitsUnknown`), `PluginsLoaded` (or `PluginsUnknown`, `main`'s, since the merge), `DaemonHostLoaded`, `DataPathChanged`, `ConnectionChanged(Connected)`: the two new ones come after main's limits status and plugins. A remote link's events stream is `Client::events_until_silent`: no frame of any kind (a ping counts) for `events_silence` ends it, and the link connects again. A local link's has no such limit, as on `main` (a daemon built before the pings sends none; fix round 1). `DidNotStart { exit: None }` (still starting) shows only the headline and is asked again after the backoff, until `still_starting` has passed since the first such answer in a row; then it is `Stopped` with the "did not start" sentence and the last log line of the FIRST such answer (each later start launched another daemon, which logged that one runs; fix round 1). A `DidNotStart { exit: Some(4) }` whose last log line is the daemon's `could not listen on <ip>:<port>` names that port in `The daemon on <name> could not listen on port <port>. Choose another HTTPS port for this Workspace.`; a `BadAnswer` (retried) is `<destination> answered, but SmithAgents could not read the answer: <what>`. `Connector::pause()` (client) clears the relay's upstream when it is a forward and keeps the forward and the daemon known; the link calls it the moment a session ends (its events stream ended, a request or a limits read found its connection lost, or the snapshot failed), before any wait. On a remote link, a command or a limits read whose connection could not be made or ended before its answer ends the session as the stream's end does, so a link on HTTPS whose new connections are closed at accept connects again and takes the forward; a local link reports it as the command's failure alone, as on `main`. A `Stopped` link calls `Connector::disconnect()`: the relay keeps its port with no upstream (a connection to it is closed at accept, nothing read), the forward and its `ssh` go, and no daemon is known (a connection the relay already carries over HTTPS goes on until either side ends it: it reaches the pinned daemon, so no token is exposed); the relay goes when the link is dropped (fix round 1: the chat pages still send the token to that port). The link's runtime is shut down without waiting for a blocking task (a host name being looked up), so a stop never waits on the network.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -1122,8 +1165,9 @@ Tests: pure (`tests/workspaces.rs`, `tests/workspace_vm.rs`) and headless (`test
   pub fn runtime_line(runtime: &Runtime) -> String;   // "This computer", or the destination
   pub fn remove_ssh_text(ssh: &SshRuntime) -> String; // "The daemon and everything in <home> on <destination> stay as they are."
   ```
-- The file's `ssh` entry is exactly the design's shape (`"kind": "ssh", "destination", "port", "home", "data_path", "https_port", "https_listen", "https_address"`); an `ssh` entry that does not validate makes the file unreadable, as plan 1's known kinds do. An `ssh` entry is no longer `Newer`.
+- The file's `ssh` entry is exactly the design's shape (`"kind": "ssh", "destination", "port", "home", "data_path", "https_port", "https_listen", "https_address"`); an `ssh` entry that does not validate is kept whole and never opened (`Entry::Unreadable`, listed as `This version of SmithAgents cannot read this Workspace.`, written back as read; ruled at Task 8's review), as an entry of an unknown kind is, so the file is not set aside for it. A valid `ssh` entry is no longer `Newer`.
 - The form, New: "Where it runs" is a radio group, `This computer` (selected) and `Another machine, over SSH`; the SSH fields appear for the second, with the design table's labels, defaults, placeholders and help texts, in its order; `HTTPS port` and the two Advanced fields only with the HTTPS choice. Edit: "Where it runs" is a line naming the runtime, and for SSH the same fields, filled. Each field's refusal shows under it; nothing is sent while one shows. The page's rows read `runtime_line`; the Remove question of an SSH Workspace reads `remove_ssh_text`. Element ids follow plan 1's pattern (`workspace-where`, `workspace-destination`, `workspace-ssh-port`, `workspace-home`, `workspace-connection`, `workspace-https-port`, `workspace-listen`, `workspace-address`, and `-error` for each line under a field).
+- As built (Task 8, with the rulings of Tasks 4, 5 and 7): the home's field maps each of `RemoteHome::parse`'s refusals to its sentence: `Empty` and `NotAbsolute` are `HOME_INVALID`, `Characters` is `HOME_CHARACTERS_INVALID` (`Enter a path without a single quote, a backslash, an exclamation mark or a line break.`), `TooLong` is `HOME_TOO_LONG`; so `~/it's` and `it's` answer the characters' sentence, not `HOME_INVALID` as Step 1's sketch has it. The destination's `TooLong` is `DESTINATION_TOO_LONG` (`An SSH destination has at most 255 characters.`). The fields are trimmed before they are checked. Radio ids: `workspace-where-local`, `workspace-where-ssh`, `workspace-connection-https`, `workspace-connection-forward`; the design's texts under fields have ids ending `-help`. With the port-forward chosen, the HTTPS port and the Advanced fields are hidden and not checked, and give what the form started with when they hold what is refused. `AppRoot::create_workspace` and `edit_workspace` check a runtime's ports (not 0) and address again (`PORT_INVALID`, `ADDRESS_INVALID`), as they check the name, so nothing the file would not read back is saved; an edit to the other kind of runtime answers `Where a Workspace runs cannot be changed.` `shell_options` names a remote link with the Workspace's name as shown (`shown_name_or_id`). `PageEvent::Rename` became `PageEvent::Edit { id, name, runtime }`, and `Create` gained `runtime`. An `ssh` entry's `port` and `https_address` may be `null` or left out; an entry's error names only its place, its id and the key (`has no valid runtime.<key>`). `SshRuntime`'s `Debug` shows the destination and the SSH port only. The old link goes in `AppRoot::open_workspace`: `Shell::shut_down` drops it (its thread joined, its relay and `ssh` with it) before `build_shell` asks the factory for the next shell. Fix round 1: an `ssh` entry with a value this version refuses, or a blank name, no longer sets the file aside: it is `Entry::Unreadable { id, name, raw }`, listed as `This version of SmithAgents cannot read this Workspace.` (`UNREADABLE_TEXT`) with only Remove…, written back as read, never opened or edited (one with the id `local`, or a name that is not text, still sets the file aside). `remove_ssh_text` adds `The daemon keeps running there until you stop it.` (the remote daemon runs with `--no-idle-exit`). The page scrolls (`WorkspacesPage::reveal`, a `ScrollHandle` on the page): each part of the form that holds a focus stop scrolls into view when the keyboard moves the focus into it (fix round 2: not a focus the pointer moves, nor the window becoming active again), a refused submit focuses the first field refused and scrolls it into view with its refusal, and a form just shown is scrolled to its name field once (the wave: an Edit chosen with the pointer from a row far down). The choices are gpui-base `Radio`s with their place in the set, in groups that say they are vertical; the arrow keys move to the other choice and choose it, with the Settings pane's actions (the wave).
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -1247,6 +1291,7 @@ Tests: pure (`tests/workspace_vm.rs`) and headless (`tests/app_root.rs`, `tests/
   }
   ```
 - The Source repositories section validates with `validate_repo_path_input_in(raw, state.repo_path_home().as_deref())`; its field's accessible name and label are `repo_path_label(..)`; `Browse…` is not drawn for a remote Workspace. A URL still answers `Cloning from a URL is not supported yet. Enter a local path.`
+- As built (Task 9): `card_vm_with(workspace, status, path)` takes the path too, and the card reads it from its shell's model (`ShellModel::data_path`). The path is said only while the card's status is connected; a local Workspace ignores one. The other two port-forward reasons: `<host> is reached through another machine, so this Workspace uses an SSH port-forward.` (`Proxied`) and `The daemon on <name> was started without HTTPS. It uses HTTPS after its next start.` (`NoHttps`, the Workspace's name as shown). `CardVm` gains `runtime_a11y_label` (`Runtime: <line>`). The runtime's line is `CARD_RUNTIME_ID` (`workspace-card-runtime`, in `views/workspaces/card.rs` with the card's other ids), a `Role::Group` around the line's `Label` inside the expanded card's button, under the name; the compact card has none. The expanded card now has the tooltip the compact one had (on a frame around its button), so the reason for a port-forward shows in both modes. The path field has a visible label over it in both kinds of Workspace (`REPO_PATH_LABEL_ID`, `repo-path-label`), reading what its accessible name reads. For a Workspace on another machine, a late add given up is matched by its path alone (the path is not resolved on this computer's disk), `~` in the typed text is read with the same `repo_path_home` when it is compared, and the pane's `browse` does nothing.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -1297,6 +1342,108 @@ Tests: pure (`tests/workspace_vm.rs`) and headless (`tests/app_root.rs`, `tests/
 - [ ] **Step 4: Run the gate.** Expected: clean.
 
 - [ ] **Step 5: Commit** — `feat(app): the card says how a remote Workspace is reached; repositories on its machine`.
+
+---
+
+### Task 10: A runtime's readings leave the status bar for a popover on its line
+
+Added on 2026-11-29, at the owner's request: "the resource display on footer should be listed in runtime info area not on app shell", and "we can display info about each runtime as a onHover pop over". The machine's numbers and the queue's hold are one runtime's, so they go with the runtime, under the Workspace's name. A Workspace has one runtime in this plan; a later part (one Workspace on several runtimes) turns the runtime's line into a selector whose rows each carry the same popover.
+
+Tests: pure (`tests/limits_vm.rs`, `tests/workspace_vm.rs`) and headless (`tests/status_bar.rs`, `tests/app_root.rs`, and the card's own test file).
+
+**Files:**
+- Modify: `crates/app/src/limits_vm.rs` (`LimitsZoneVm` and `limits_zone` become `RuntimeInfoVm` and `runtime_info`), `crates/app/src/shell_state.rs` (`limits_zone` becomes `runtime_info`), `crates/app/src/workspace_vm.rs` (`CardVm` gains `held`), `crates/app/src/views/workspaces/card.rs` (the runtime's line, its mark and its popover), `crates/app/src/views/status_bar.rs` (the left zone and `STATUS_LIMITS_ID` go), `crates/app/src/shell.rs` (what it passes to each), `docs/limits.md`, `docs/workspaces.md`
+- Test: `crates/app/tests/limits_vm.rs`, `crates/app/tests/workspace_vm.rs`, `crates/app/tests/status_bar.rs`, `crates/app/tests/app_root.rs`, the card's tests
+
+**Interfaces:**
+- Consumes: Task 9's `card_vm` and the card's runtime line as its own element; the limits' `limits_zone` and its texts (on `main`).
+- Produces:
+  ```rust
+  // limits_vm.rs
+  /// What a runtime's popover says. `None` unless connected with a status.
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub struct RuntimeInfoVm {
+      /// While an intent is Queued and a hold on every intent other than `spacing` exists: the
+      /// first such hold, as `limits_zone` wrote it ("Queue held: CPU use is at 91%").
+      pub held: Option<String>,
+      /// The machine's numbers that are known, in this order, each as `limits_zone` wrote it:
+      /// "CPU 91%", "Memory 6.1 GB free", "Disk 80 GB free". A number that is not available is left out.
+      pub readings: Vec<String>,
+  }
+  impl RuntimeInfoVm {
+      /// One line for a screen reader: the hold, then the readings joined with ", ".
+      pub fn text(&self) -> String;
+  }
+  pub fn runtime_info(model: &ShellModel, now: DateTime<Utc>, zone: &dyn LocalZone) -> Option<RuntimeInfoVm>;
+  pub const NO_READINGS_TEXT: &str = "No readings yet.";
+
+  // views/workspaces/card.rs
+  pub const CARD_RUNTIME_ID: &str = "workspace-card-runtime";        // the runtime's line
+  pub const CARD_RUNTIME_MARK_ID: &str = "workspace-card-runtime-mark";
+  pub const RUNTIME_INFO_ID: &str = "runtime-info";                  // the popover
+  ```
+- **The runtime's line** is the card's second line (`CardVm::line`), its own element under the Workspace's name. Its accessible name is `Runtime: <line>`, with `, queue held` after it while `held` is some. While held it carries a 6 px dot in `status-warn` at its end (`CARD_RUNTIME_MARK_ID`), as a rail tool's mark is drawn, so a hold is seen without the pointer. A click on the line opens the card's menu as a click anywhere on the card does.
+- **The popover** (`RUNTIME_INFO_ID`) shows while the pointer rests on the runtime's line and while that line has the keyboard's focus (the line is a tab stop); it never takes the focus, and leaving the line or Escape closes it. It holds, top to bottom: the line's own text; the hold's sentence in `status-warn`, when there is one; the readings, one per line. Not connected: the line's text and the connection's own word as the card says it. Connected with no status yet: `No readings yet.`. In the compact card (the left pane collapsed) the popover is on the card itself.
+- The card's own tooltip (`CardVm::tooltip`) stays on the Workspace's name and no longer covers the runtime's line: two tooltips never show at once.
+- **The status bar** loses its left zone: `STATUS_LIMITS_ID` is removed, and `status_bar(message, native, cx)` has no `limits` parameter. Its message, error dot, version and right zone are as they were.
+- No wording changes except the two new texts (`Runtime: ` and `No readings yet.`): the hold's sentence and each reading are exactly what `limits_zone` wrote.
+- After a switch of Workspace the popover shows the NEW Workspace's daemon's readings (each Workspace has its own daemon and model); nothing of the Workspace that was left is shown.
+- `docs/limits.md`: "The status bar's left zone" becomes the runtime's popover (where it is, what it holds, the mark), and "How fresh" and "While the app is not connected" name the popover. `docs/workspaces.md`: the card's second line is the runtime, with its popover and its mark.
+- As built (Task 10, with the rulings of Task 9's review): the kit has no popover that opens on focus (its hover card's open state is private), so the popover is the kit's `Popup` host with the hover card's delays (600 ms to open, 300 ms to close after the pointer has left the line and the popover) and the kit's popover surface; it hangs under the whole card, is at most 400 px wide and as high as the room under the card (it scrolls beyond), and Escape closes it while it shows, wherever the focus is (a keystroke interceptor), and goes no further. On an SSH port-forward the popover says why on its own line under the runtime's line, and `CardVm::reason` holds it: the tooltip (`CardVm::tooltip`, `"{name}\n{line}"`) is on the name (`CARD_NAME_ID`, `workspace-card-name`) and no longer says it. The popover's text after the line is the line's accessible description and the popover's name (a `Tooltip`). `card_vm(.., held)` and `card_vm_with(.., held)` take the hold; `card_status_text` gives the connection's word. In the compact card the popover is on the card and names the Workspace first; the kit's button there is presentational and out of the Tab order, and the square inside it (`CARD_MARKER_ID`, `workspace-marker`) is the card's one keyboard stop, a `Button` named as the card and described by the popover's text (the kit's button takes a description only with a tooltip of its own). Connected with a status that holds no hold and no number, the popover says `No readings yet.` too. The status bar keeps its empty left half, so its message stays centered.
+
+- [ ] **Step 1: Write the failing tests**
+
+  ```rust
+  // crates/app/tests/limits_vm.rs: the cases of limits_zone's tests, as runtime_info
+  #[test]
+  fn a_runtimes_info_holds_the_hold_first_and_then_what_the_machine_reads() {
+      // connected, CPU 91 %, 6.1 GB free, 80 GB free, nothing queued:
+      //   held None; readings ["CPU 91%", "Memory 6.1 GB free", "Disk 80 GB free"]
+      // an intent Queued and a hold on every intent: held Some("Queue held: CPU use is at 91%"),
+      //   the readings still listed; text() == "Queue held: CPU use is at 91%, CPU 91%, Memory 6.1 GB free, Disk 80 GB free"
+      // a `spacing` hold alone: held None; a number that is not available is left out; not connected: None
+  }
+
+  // the card's tests (headless)
+  #[gpui_kit::test]
+  fn a_runtimes_readings_show_in_a_popover_on_its_line(cx: &mut TestAppContext) {
+      // connected with a status: no RUNTIME_INFO_ID element; hover CARD_RUNTIME_ID: the popover is drawn with
+      // "This computer", "CPU 42%", "Memory 6.1 GB free", "Disk 120 GB free", in that order; the pointer leaves: gone
+      // Tab to the runtime's line: the popover is drawn, the focus stays on the line; Escape: gone
+      // the line's accessible name is "Runtime: This computer"
+  }
+
+  #[gpui_kit::test]
+  fn a_held_queue_marks_the_runtimes_line(cx: &mut TestAppContext) {
+      // an intent Queued and a hold: CARD_RUNTIME_MARK_ID is drawn in status-warn without any hover;
+      // the accessible name ends ", queue held"; the popover's second line is the hold's sentence in status-warn;
+      // the hold ends: no mark
+  }
+
+  // crates/app/tests/status_bar.rs
+  #[gpui_kit::test]
+  fn the_status_bar_shows_no_readings(cx: &mut TestAppContext) {
+      // connected with a status and a hold: no element STATUS_LIMITS_ID; the message, the version and the right zone are drawn as before
+  }
+
+  // crates/app/tests/app_root.rs
+  #[gpui_kit::test]
+  fn a_switch_shows_the_other_workspaces_readings(cx: &mut TestAppContext) {
+      // local reads CPU 42 %, studio CPU 7 %: open studio, hover its runtime's line: "CPU 7%", and no "CPU 42%" anywhere
+  }
+  ```
+
+- [ ] **Step 2: Run them and see them fail** — `cargo test -p smithagents-app --test limits_vm a_runtimes_info 2>&1 | tail -20`. Expected: unresolved import `runtime_info`.
+
+- [ ] **Step 3: `RuntimeInfoVm` and `runtime_info`**, from `limits_zone` (the same reading of the model's limits; nothing new is computed). The old name and type are removed, not kept beside the new ones.
+
+- [ ] **Step 4: The card and the status bar** as under Interfaces. Use the kit's own hover and focus popover (a tooltip that takes an element, or its hover card): say in the report which, and what delay it has.
+
+- [ ] **Step 5: The two guides.**
+
+- [ ] **Step 6: Run the gate.** Expected: clean.
+
+- [ ] **Step 7: Commit** — `feat(app): a runtime's readings show in a popover on its line, not in the status bar`.
 
 ---
 
