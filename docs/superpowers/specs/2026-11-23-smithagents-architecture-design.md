@@ -757,6 +757,15 @@ From a design conversation about using SmithAgents without git. Each line is
     Thunder Compute instance, any SSH host). The word is "runtime" [owner,
     2026-11-29]; "space", used for it while this entry was being settled,
     is not used.
+  - **Docker, in two ways, both planned** [owner, 2026-11-29]. A runtime is
+    wherever its DAEMON lives. (1) A container that holds a daemon and its
+    agents is a runtime of its own, "a container on this computer": the same
+    hardware, but its own home, tools, sign-ins and limits, reached over a
+    port as a remote machine is (roadmap part B2). "This computer" means the
+    daemon the app starts natively, not the hardware **[my call]**. (2) A
+    daemon that runs each agent in a container of its own is still ONE
+    runtime: the containers are how it isolates agents (roadmap part B4;
+    a worktree is the default).
   - The grouping itself is never called a "Space": that use in earlier
     revisions came from Coder, where a machine is a "Coder space".
   - **Where each lives** [owner, 2026-11-29]: a Workspace's definition (its
@@ -824,10 +833,14 @@ Chain A  credentials and hosts
 Chain B  where a Workspace runs
   B1 several Workspaces and remote runtimes (SSH to install and recover,
      HTTPS and WebSockets for data)
-  B2 runtime providers that create Coder spaces, RunPod pods and Thunder
-     Compute instances
+  B2 runtime providers that create Coder spaces, RunPod pods, Thunder
+     Compute instances, and a container on this computer (the daemon runs
+     inside it: a runtime of its own)
                                                    needs B1 and A2
   B3 one Workspace across several runtimes (open question below)
+                                                   needs B1
+  B4 agent isolation: a runtime's daemon runs each agent in a worktree
+     (the default) or in a container of its own (the daemon stays outside)
                                                    needs B1
 
 Chain C  resource and usage limits (stands alone)
