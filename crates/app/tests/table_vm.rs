@@ -11,10 +11,11 @@ use chrono::{DateTime, Utc};
 use common::tools::{github_status, item, page};
 use serde_json::{json, Map, Value};
 use smithagents_app::table_vm::{
-    cell, cell_link, child_cells, columns, figure_text, tone_token, web_address, Cell, CellKind,
-    ColumnVm, Fetch, FetchFailure, FetchTarget, RowRef, TableModel, CAP_TEXT, CHILDREN_CAP_TEXT,
-    CHILDREN_LIMIT, CHILDREN_NONE_TEXT, LOADING_TEXT, MAX_CELL_CHARS, MAX_CHIPS, MAX_EXPANDED,
-    MAX_ROWS, NOTHING_YET_TEXT, NO_MATCH_TEXT, NO_RECORDS_TEXT, PAGE_SIZE, TRY_AGAIN_LABEL,
+    cell, cell_link, child_cell, child_cells, columns, figure_text, tone_token, web_address, Cell,
+    CellKind, ColumnVm, Fetch, FetchFailure, FetchTarget, RowRef, TableModel, CAP_TEXT,
+    CHILDREN_CAP_TEXT, CHILDREN_LIMIT, CHILDREN_NONE_TEXT, LOADING_TEXT, MAX_CELL_CHARS, MAX_CHIPS,
+    MAX_EXPANDED, MAX_ROWS, NOTHING_YET_TEXT, NO_MATCH_TEXT, NO_RECORDS_TEXT, PAGE_SIZE,
+    TRY_AGAIN_LABEL,
 };
 use smithagents_client::PluginItemsParams;
 use smithagents_core::plugin::{FieldInfo, ResourceItem, ViewInfo};
@@ -1295,6 +1296,54 @@ fn a_child_row_fills_exactly_its_slots() {
     assert_eq!(cells[1], Cell::Empty);
     let cells = child_cells(&bare, &branch_columns(), &branch_fields(), 2, now());
     assert_eq!(cells[1].text(), "Commit: abc1234");
+}
+
+#[test]
+fn a_child_rows_slot_is_built_alone_as_the_row_builds_it() {
+    for child in [
+        branch_item("main", true, "abc1234"),
+        item("b", "main", json!({ "commit": "abc1234" })),
+    ] {
+        for slots in 0..5 {
+            let row = child_cells(&child, &branch_columns(), &branch_fields(), slots, now());
+            for (slot, whole) in row.iter().enumerate() {
+                let alone = child_cell(
+                    &child,
+                    &branch_columns(),
+                    &branch_fields(),
+                    slots,
+                    slot,
+                    now(),
+                );
+                assert_eq!(&alone, whole, "slot {slot} of {slots}");
+            }
+            assert_eq!(
+                child_cell(
+                    &child,
+                    &branch_columns(),
+                    &branch_fields(),
+                    slots,
+                    slots,
+                    now()
+                ),
+                Cell::Empty,
+                "past the last slot"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_tags_left_out_are_counted_as_the_shown_ones_are() {
+    // Past the fiftieth chip: ten tags with something to show, and ten
+    // blank or hidden ones, which are not counted.
+    let mut tags: Vec<String> = (0..MAX_CHIPS + 10).map(|i| format!("t{i}")).collect();
+    tags.extend((0..5).map(|_| "  ".to_owned()));
+    tags.extend((0..5).map(|_| "\u{200b}\u{3164}".to_owned()));
+    let Cell::Chips(chips) = c(&item("i", "T", json!({ "labels": tags })), "labels", now()) else {
+        panic!("tags are chips");
+    };
+    assert_eq!(chips.last().map(String::as_str), Some("and 10 more"));
 }
 
 // ---- After a failure, and the bounds on what a person's clicks start ----------

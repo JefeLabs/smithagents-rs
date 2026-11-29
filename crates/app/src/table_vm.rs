@@ -26,6 +26,7 @@ use smithagents_client::PluginItemsParams;
 use smithagents_core::plugin::{
     ChildrenInfo, FieldInfo, ItemsPage, ResourceItem, SortInfo, ViewInfo,
 };
+use smithagents_core::text::hidden;
 
 use crate::intent_vm::age_text;
 use crate::tools_vm::{shown_text, MAX_SHOWN_LABEL_CHARS, MAX_SHOWN_MESSAGE_CHARS};
@@ -312,15 +313,20 @@ fn enum_cell(value: &str, field: Option<&FieldInfo>) -> Cell {
 
 /// The strings of `tags` with something to show, each at most
 /// [`MAX_CHIP_CHARS`]: the first [`MAX_CHIPS`], then `and <n> more` when
-/// there are others. Anything but a string is left out.
+/// there are others. Anything but a string is left out. The others are
+/// counted without being cleaned: a tag counts when it holds a character
+/// that is neither hidden nor white space.
 fn tags_cell(tags: &[Value]) -> Cell {
-    let mut shown = tags
-        .iter()
-        .filter_map(Value::as_str)
+    let mut strings = tags.iter().filter_map(Value::as_str);
+    let mut chips: Vec<String> = strings
+        .by_ref()
         .map(|tag| shown_text(tag, MAX_CHIP_CHARS))
-        .filter(|tag| !tag.is_empty());
-    let mut chips: Vec<String> = shown.by_ref().take(MAX_CHIPS).collect();
-    let left = shown.count();
+        .filter(|tag| !tag.is_empty())
+        .take(MAX_CHIPS)
+        .collect();
+    let left = strings
+        .filter(|tag| tag.chars().any(|c| !hidden(c) && !c.is_whitespace()))
+        .count();
     if left > 0 {
         chips.push(format!("and {} more", grouped(&left.to_string())));
     }
@@ -337,7 +343,7 @@ fn tags_cell(tags: &[Value]) -> Cell {
 /// first slot as it is, each other as `<Label>: <value>` in the next slot, and
 /// the columns past the last slot are joined into it with ` · ` (a column with
 /// no value is left out of the join and leaves its own slot empty). Always
-/// exactly `slots` cells.
+/// exactly `slots` cells, each as [`child_cell`] builds it.
 pub fn child_cells(
     child: &ResourceItem,
     columns: &[ColumnVm],
@@ -345,10 +351,23 @@ pub fn child_cells(
     slots: usize,
     now: DateTime<Utc>,
 ) -> Vec<Cell> {
-    if slots == 0 {
-        return Vec::new();
-    }
-    let mut parts = columns.iter().enumerate().map(|(i, column)| {
+    (0..slots)
+        .map(|slot| child_cell(child, columns, fields, slots, slot, now))
+        .collect()
+}
+
+/// The cell in slot `slot` of a child row of `slots` slots, built from the
+/// child's columns that slot holds and no other ([`child_cells`]); `Empty`
+/// past the last slot.
+pub fn child_cell(
+    child: &ResourceItem,
+    columns: &[ColumnVm],
+    fields: &[FieldInfo],
+    slots: usize,
+    slot: usize,
+    now: DateTime<Utc>,
+) -> Cell {
+    let part = |i: usize, column: &ColumnVm| {
         let value = cell(child, column, fields, now);
         if i == 0 || value == Cell::Empty {
             value
@@ -358,18 +377,28 @@ pub fn child_cells(
                 value: Box::new(value),
             }
         }
-    });
-    let mut cells: Vec<Cell> = parts.by_ref().take(slots - 1).collect();
-    let mut rest: Vec<Cell> = parts.filter(|part| *part != Cell::Empty).collect();
-    let last = if rest.len() > 1 {
+    };
+    if slot >= slots {
+        return Cell::Empty;
+    }
+    if slot + 1 < slots {
+        return columns
+            .get(slot)
+            .map_or(Cell::Empty, |column| part(slot, column));
+    }
+    let mut rest: Vec<Cell> = columns
+        .iter()
+        .enumerate()
+        .skip(slot)
+        .map(|(i, column)| part(i, column))
+        .filter(|part| *part != Cell::Empty)
+        .collect();
+    if rest.len() > 1 {
         let joined = rest.iter().map(Cell::text).collect::<Vec<_>>().join(" · ");
         Cell::Text(shown_text(&joined, MAX_CELL_CHARS))
     } else {
         rest.pop().unwrap_or(Cell::Empty)
-    };
-    cells.push(last);
-    cells.resize(slots, Cell::Empty);
-    cells
+    }
 }
 
 /// `ok` → `status-ok`, `warn` → `status-warn`, `error` → `status-error`,

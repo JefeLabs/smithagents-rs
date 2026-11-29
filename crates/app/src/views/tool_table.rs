@@ -45,7 +45,7 @@ use crate::link::LinkError;
 use crate::plugins_model::PluginsModel;
 use crate::shell_state::ShellState;
 use crate::table_vm::{
-    cell, child_cells, columns, Cell, ColumnVm, Fetch, FetchFailure, FetchTarget, RowRef,
+    cell, child_cell, columns, Cell, ColumnVm, Fetch, FetchFailure, FetchTarget, RowRef,
     TableModel, LOADING_TEXT, TRY_AGAIN_LABEL,
 };
 use crate::theme_adapter::{region_paint, token_paint, Region};
@@ -564,17 +564,21 @@ impl ToolTable {
                 let item = self.model.records().get(record)?;
                 Some(cell(item, self.columns.get(col)?, &self.fields, now))
             }
+            // Only the asked slot is built: a child row's cells are asked
+            // for one at a time.
             RowRef::Child { parent, index } => {
                 let child = self.model.child(parent, index)?;
-                child_cells(
-                    child,
-                    &self.child_columns,
-                    &self.child_fields,
-                    self.columns.len(),
-                    now,
-                )
-                .into_iter()
-                .nth(col)
+                let slots = self.columns.len();
+                (col < slots).then(|| {
+                    child_cell(
+                        child,
+                        &self.child_columns,
+                        &self.child_fields,
+                        slots,
+                        col,
+                        now,
+                    )
+                })
             }
             RowRef::ChildNote { parent } => (col == 0)
                 .then(|| self.model.child_note(parent))
