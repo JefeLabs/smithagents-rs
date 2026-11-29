@@ -1268,13 +1268,17 @@ impl From<crate::record_intent::FromRecordError> for ApiError {
     }
 }
 
-/// An intent from a plugin's ticket: see [`crate::record_intent`], which says
-/// what the daemon does with a record's text, which strangers may have
-/// written. The address is checked (400 `invalid`), the record read from the
+/// An intent from a plugin's ticket: see [`crate::record_intent`] for what
+/// the daemon does with a ticket's title and body, which whoever opened it
+/// wrote. The address is checked (400 `invalid`), the record read from the
 /// store (404 `plugin_not_found`, `resource_not_found`, `record_not_found`;
-/// 409 `not_a_ticket`), its repository found, and the intent made: 201 and
-/// the intent, a draft that polish works on and a person starts. Detached,
-/// as every route that changes something.
+/// 409 `not_a_ticket`), its repository found by reading remotes with `git`,
+/// and the intent made: 201 and the intent, a draft. Making it starts the
+/// polish passes, which run the agent program on the ticket's text with
+/// read-only tools that can read any file the daemon's user can read; their
+/// answer is shown for review and is what an agent started on the intent is
+/// later given. No agent is started and no plugin command is run here.
+/// Detached, as every route that changes something.
 async fn create_intent_from_record(
     State(s): State<AppState>,
     body: Bytes,

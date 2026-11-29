@@ -15,7 +15,8 @@
 //!   every other hidden character (the one rule of
 //!   [`smithagents_core::text::hidden`]) becomes a space, as the rail's
 //!   cleaning makes them, so none can reorder or hide the app's words around
-//!   it. The texts of one record together are at most
+//!   it ([`smithagents_core::text::keep_lines`], which the daemon's seed of
+//!   a ticket uses too). The texts of one record together are at most
 //!   [`MAX_DETAIL_TEXT_CHARS`] characters and [`MAX_DETAIL_LINES`] lines; a
 //!   text past what is left of either is cut, and the line `… (N more
 //!   characters)` follows it. The address is at most [`MAX_CELL_CHARS`], the most a link
@@ -45,7 +46,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, FixedOffset, Utc};
 use serde_json::{Map, Value};
 use smithagents_core::plugin::{FieldInfo, ResourceItem};
-use smithagents_core::text::hidden;
+use smithagents_core::text::{hidden, keep_lines};
 
 use crate::intent_vm::created_text;
 use crate::table_vm::{cell, cell_link, columns, Cell, CellKind, ColumnVm, MAX_CELL_CHARS};
@@ -317,19 +318,7 @@ struct Budget {
 /// whichever ends first; it takes what it keeps from `budget`, and all of
 /// it once cut. `None` when nothing of it is left to show.
 fn shown_lines(text: &str, budget: &mut Budget) -> Option<String> {
-    let mut cleaned = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\r' => {
-                chars.next_if_eq(&'\n');
-                cleaned.push('\n');
-            }
-            '\n' | '\u{2028}' | '\u{2029}' => cleaned.push('\n'),
-            c if hidden(c) => cleaned.push(' '),
-            c => cleaned.push(c),
-        }
-    }
+    let cleaned = keep_lines(text);
     let cleaned = cleaned.trim();
     if cleaned.is_empty() {
         return None;

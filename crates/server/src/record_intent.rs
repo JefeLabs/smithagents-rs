@@ -1,9 +1,11 @@
 //! An intent made from a plugin's ticket record (`POST
 //! /v1/intents/from-record`).
 //!
-//! What a plugin stores is untrusted: for the GitHub plugin, strangers write
-//! it (anyone can open an issue). Here it becomes an intent's seed, the text
-//! the polish passes and then an agent are given as their task, so:
+//! What a plugin stores is untrusted. A ticket's title and body are written
+//! by whoever opened it (for the GitHub plugin, anyone can open an issue);
+//! its repository, its reference and its address come from the plugin and
+//! the service, not from the author. Here the ticket becomes an intent's
+//! seed, the text the polish passes are given, so:
 //!
 //! - The request carries only the record's address ([`RecordRef`]). Each of
 //!   its three members is bounded and checked by the plugin protocol's own
@@ -15,24 +17,34 @@
 //!   record's title, `reference`, `body` and `url`, and nothing else of it
 //!   or of any other record: no other field, no text the app holds.
 //! - It is at most [`MAX_SEED_BYTES`], cut on a character boundary.
-//! - The seed is an agent's input, not a line on screen, so it keeps line
-//!   breaks. Every other control character, direction override and
-//!   zero-width character (the shared rule, [`hidden`]) is replaced: the
-//!   title, the reference and the address are each one [`line`], and the body
-//!   keeps its line breaks and has every other hidden character a space, as
-//!   the app's record detail shows it.
-//! - Nothing here treats the record's text as an instruction: making the
-//!   intent is all this does. It starts no agent, runs no command of the
-//!   plugin and opens no address (the address in the seed is text). The
-//!   intent is a draft that goes through polish, as every new intent does
-//!   (whose passes read the seed fenced as untrusted, with read-only tools),
-//!   and a person reviews it and starts it.
+//! - The seed is the agent program's input, not a line on screen, so it
+//!   keeps line breaks. Every other control character, direction override
+//!   and zero-width character (the shared rule,
+//!   [`hidden`](smithagents_core::text::hidden)) is replaced:
+//!   the title, the reference and the address are each one [`line`], and
+//!   the body goes through [`keep_lines`], the rule the app's record detail
+//!   shows a text by.
+//! - Nothing here treats the record's text as an instruction. The route
+//!   starts no agent, runs no plugin command and opens no address (the
+//!   address in the seed is text); it runs `git` to read each source
+//!   repository's remote ([`repo_identity`]).
+//! - Making the intent starts the polish passes, as making any intent does.
+//!   They run the agent program on the ticket's text, fenced as untrusted
+//!   content, with its read-only tools (Read, Grep and Glob) and no others:
+//!   no command, no write, no web, no MCP server. In this version those
+//!   tools can read any file the daemon's user can read, not only the
+//!   repository's.
+//! - Their answer (a title, a description of the current behaviour,
+//!   questions, then criteria and other items) is stored and shown for the
+//!   owner to review and edit. It is what an agent started on the intent is
+//!   later given; the ticket's own text is not given to that agent. A
+//!   person starts it.
 
 use smithagents_core::intent::{
     CreateIntentRequest, Intent, IntentOrigin, RecordIntentRequest, SeedInput,
 };
 use smithagents_core::plugin::RecordRef;
-use smithagents_core::text::{hidden, line, ELLIPSIS};
+use smithagents_core::text::{keep_lines, line, ELLIPSIS};
 use smithagents_plugin_protocol::{PluginId, ResourceDecl};
 
 use crate::intents::{CreateExtras, IntentError, IntentService};
@@ -184,25 +196,11 @@ pub fn ticket_seed(ticket: &Ticket) -> String {
     seed
 }
 
-/// A body as the seed holds it: its line breaks kept (`\r\n`, `\r`, U+2028
-/// and U+2029 each become one `\n`), every other [`hidden`] character a
-/// space, and trimmed. The app's record detail shows a body by the same
-/// rule.
+/// A body as the seed holds it: [`keep_lines`] (its line breaks kept, every
+/// other hidden character a space), the rule the app's record detail shows
+/// a body by, and trimmed.
 fn body_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\r' => {
-                chars.next_if_eq(&'\n');
-                out.push('\n');
-            }
-            '\n' | '\u{2028}' | '\u{2029}' => out.push('\n'),
-            c if hidden(c) => out.push(' '),
-            c => out.push(c),
-        }
-    }
-    out.trim().to_owned()
+    keep_lines(text).trim().to_owned()
 }
 
 /// `text` in at most `room` bytes: whole when it fits, else cut on a
@@ -230,6 +228,8 @@ fn floor_boundary(text: &str, at: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use smithagents_core::text::hidden;
+
     use super::*;
 
     const URL: &str = "https://github.com/octo-org/widgets/issues/1";
@@ -298,6 +298,16 @@ mod tests {
             ..issue()
         };
         assert_eq!(ticket_seed(&elsewhere), ticket_seed(&issue()));
+        // A ticket with nothing left to show is an empty seed, which the
+        // intent service refuses (`seed text is empty`).
+        let nothing = Ticket {
+            title: " \u{200b}\n".into(),
+            reference: Some("\t".into()),
+            body: Some("\u{202e}\r\n".into()),
+            url: None,
+            repository: None,
+        };
+        assert_eq!(ticket_seed(&nothing), "");
     }
 
     #[test]

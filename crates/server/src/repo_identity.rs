@@ -2,7 +2,8 @@
 //!
 //! A record names its repository by its identity (the `repository` role,
 //! `<host>/<owner>/<name>` in lower case); a source repository is known by
-//! its `origin` remote, read with git. A remote's URL can hold a user name
+//! its `origin` remote, read with git: its push URL when one is set, else
+//! its URL ([`git::origin_url`]). A remote's URL can hold a user name
 //! and a password (`https://user:token@host/…`): an identity never holds
 //! them, and nothing of a remote's URL is logged, returned or kept.
 //!
@@ -10,15 +11,18 @@
 //! repository: only repositories with source control are read (a plain
 //! folder runs no git), at most [`READS_AT_ONCE`] at a time, oldest first;
 //! each read ([`git::origin_url`], three short `git` commands) gets
-//! [`REMOTE_READ_TIMEOUT`] in all, after which it is dropped, which kills
-//! git with whatever it started, and the repository is skipped. With `n`
-//! repositories that all hang, an answer takes at most
-//! `ceil(n / READS_AT_ONCE)` times that.
+//! [`REMOTE_READ_TIMEOUT`] in all, and the reads of one request
+//! [`ALL_REMOTES_TIMEOUT`] together. A read past either is dropped, which
+//! kills git with whatever it started, and the repository is skipped, as is
+//! every one not read by the overall limit: the request goes on with what
+//! it has, so a record whose own repository was passed over lands in the
+//! request's `repo_id`.
 
 use std::time::Duration;
 
 use futures::StreamExt;
 use smithagents_core::agent::Repo;
+use tokio::time::Instant;
 
 use crate::git;
 use crate::store::{Store, StoreError};
@@ -29,6 +33,10 @@ pub const READS_AT_ONCE: usize = 8;
 /// few milliseconds; only a repository whose configuration git cannot get
 /// through (an include on a stalled network folder) takes this long.
 pub const REMOTE_READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// The longest the remote reads of one request take together: three times
+/// one read's, so one wave of repositories that do not answer still leaves
+/// room for the rest.
+pub const ALL_REMOTES_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The repository a remote's URL names, as records name it: its host and
 /// path in lower case, without the scheme, a user or password, a port,
@@ -104,18 +112,20 @@ fn without_port(host: &str) -> Option<&str> {
 
 /// The oldest repository with source control whose `origin` names
 /// `identity`, compared whole; `None` when none does. A repository whose
-/// remote cannot be read, or not in [`REMOTE_READ_TIMEOUT`], is skipped,
-/// with a debug line naming its id only: never its path, its URL or what
-/// git said.
+/// remote cannot be read, or not in [`REMOTE_READ_TIMEOUT`], or not before
+/// the request's reads reach [`ALL_REMOTES_TIMEOUT`], is skipped, with a
+/// debug line naming its id only: never its path, its URL or what git said.
 pub async fn source_repo_for(store: &Store, identity: &str) -> Result<Option<Repo>, StoreError> {
-    source_repo_within(store, identity, REMOTE_READ_TIMEOUT).await
+    source_repo_within(store, identity, REMOTE_READ_TIMEOUT, ALL_REMOTES_TIMEOUT).await
 }
 
-/// [`source_repo_for`], each remote read for at most `limit`.
+/// [`source_repo_for`], each remote read for at most `limit`, and all of
+/// them ending `overall` after the first starts.
 async fn source_repo_within(
     store: &Store,
     identity: &str,
     limit: Duration,
+    overall: Duration,
 ) -> Result<Option<Repo>, StoreError> {
     // Oldest first, as the store lists them.
     let repos = store
@@ -123,9 +133,12 @@ async fn source_repo_within(
         .await?
         .into_iter()
         .filter(|r| !r.is_plain());
+    let end = Instant::now() + overall;
     let mut reads = futures::stream::iter(repos)
         .map(|repo| async move {
-            let names = names(&repo, identity, limit).await;
+            // Run when a place is free, so its own limit starts then.
+            let until = (Instant::now() + limit).min(end);
+            let names = names(&repo, identity, until).await;
             (repo, names)
         })
         // In the order they were started, so the first match is the oldest.
@@ -139,18 +152,26 @@ async fn source_repo_within(
     Ok(None)
 }
 
-/// Whether `repo`'s `origin` names `identity`.
-async fn names(repo: &Repo, identity: &str, limit: Duration) -> bool {
-    match tokio::time::timeout(limit, git::origin_url(&repo.path)).await {
-        Ok(Ok(url)) => url
+/// Whether `repo`'s `origin` names `identity`, read until `until`; git is
+/// not started at all once that has passed.
+async fn names(repo: &Repo, identity: &str, until: Instant) -> bool {
+    let read = if Instant::now() < until {
+        tokio::time::timeout_at(until, git::origin_url(&repo.path))
+            .await
+            .ok()
+    } else {
+        None
+    };
+    match read {
+        Some(Ok(url)) => url
             .as_deref()
             .and_then(remote_identity)
             .is_some_and(|named| named == identity),
-        Ok(Err(_)) => {
+        Some(Err(_)) => {
             tracing::debug!(repo_id = %repo.id, "the remote of a repository could not be read, so it is skipped");
             false
         }
-        Err(_) => {
+        None => {
             tracing::debug!(repo_id = %repo.id, "the remote of a repository was not read in time, so it is skipped");
             false
         }
@@ -479,7 +500,13 @@ mod tests {
         let started = Instant::now();
         let found = {
             let _capturing = log.on_this_thread();
-            source_repo_within(&store, "github.com/octo/alpha", Duration::from_secs(3)).await
+            source_repo_within(
+                &store,
+                "github.com/octo/alpha",
+                Duration::from_secs(3),
+                ALL_REMOTES_TIMEOUT,
+            )
+            .await
         };
         let took = started.elapsed();
 
@@ -495,5 +522,74 @@ mod tests {
         assert!(skipped[0].contains("DEBUG"), "{text}");
         assert!(skipped[0].contains("was not read in time"), "{text}");
         assert!(!text.contains("never-written"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn the_reads_of_one_request_end_together_at_their_overall_limit() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open_in_memory().await.unwrap();
+        let fifo = tmp.path().join("never-written");
+        let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(made.success());
+        // As many repositories that do not answer as are read at once, then
+        // the record's own: it is not read before the overall limit.
+        let mut stuck = Vec::new();
+        for n in 0..READS_AT_ONCE {
+            let dir = repo_dir(&tmp, &format!("stuck-{n}"), None);
+            append_config(&dir, &format!("[include]\n\tpath = {}\n", fifo.display()));
+            stuck.push(add(&store, dir, n as i64, true).await);
+        }
+        let alpha = repo_dir(&tmp, "alpha", Some("https://github.com/octo/alpha"));
+        let alpha = add(&store, alpha, 100, true).await;
+
+        let log = Captured::default();
+        let started = Instant::now();
+        let found = {
+            let _capturing = log.on_this_thread();
+            // Each read may take a minute; all of them two seconds.
+            source_repo_within(
+                &store,
+                "github.com/octo/alpha",
+                Duration::from_secs(60),
+                Duration::from_secs(2),
+            )
+            .await
+        };
+        let took = started.elapsed();
+
+        assert_eq!(found.unwrap(), None, "the record's own was passed over");
+        assert!(took < Duration::from_secs(20), "{took:?}");
+        // Each is skipped as one whose remote was not read in time, named
+        // by its id only.
+        let text = log.text();
+        for repo in stuck.iter().chain([&alpha]) {
+            let lines: Vec<&str> = text
+                .lines()
+                .filter(|line| line.contains(&repo.id.to_string()))
+                .collect();
+            assert_eq!(lines.len(), 1, "{}: {text}", repo.id);
+            assert!(lines[0].contains("DEBUG"), "{text}");
+            assert!(lines[0].contains("was not read in time"), "{text}");
+        }
+        assert!(
+            !text.contains("stuck-") && !text.contains("never-written"),
+            "{text}"
+        );
+        // With its own limit only, the record's own is found after the
+        // repositories that do not answer are skipped.
+        let found = source_repo_within(
+            &store,
+            "github.com/octo/alpha",
+            Duration::from_secs(2),
+            Duration::from_secs(60),
+        )
+        .await;
+        assert_eq!(found.unwrap().map(|r| r.id), Some(alpha.id));
+    }
+
+    #[test]
+    fn the_overall_limit_is_longer_than_one_read() {
+        assert!(ALL_REMOTES_TIMEOUT > REMOTE_READ_TIMEOUT);
+        assert_eq!(ALL_REMOTES_TIMEOUT, Duration::from_secs(15));
     }
 }

@@ -1630,42 +1630,61 @@ one, and never of the request).
 
 **An intent from a ticket.** `POST /v1/intents/from-record` names a record
 by its address only; the daemon reads the record it stored, so the intent is
-made of what the plugin gave, never of text the client holds. A record's
-text is untrusted (anyone can open an issue), and here it becomes the text
-an agent is later given as its task:
+made of what the plugin gave, never of text the client holds. A ticket's
+title and body are written by whoever opened it (anyone can open an issue);
+its repository, its reference and its address come from the plugin and the
+service, not from the author. Here the ticket becomes the seed the polish
+passes work on:
 
 - The address is checked first, with the rules above: `plugin_id` a plugin
   id, `resource` a resource kind, `id` 1 to 4096 bytes (the bound on an
   item's id). The record is then found by exact match among what that
   plugin stored for that resource, so an address names one stored record or
-  nothing, whatever its id holds (`..`, `%2F`, a NUL).
+  nothing, whatever its id holds (`..`, `%2F`, a NUL). A disabled plugin's
+  stored tickets can still become intents, as its stored items can still be
+  listed.
 - The seed is plain text in one layout, each part only when the record has
   it, parts separated by one blank line: `<reference>: <title>` (or the
   title alone), then the `body`, then the record's `url`. Nothing else of
-  the record is in it. The title, the reference and the URL are each one
-  line, by the rule for messages above; the body keeps its line breaks and
-  has every other hidden character a space. The seed is at most 200 KiB:
-  the body is cut first, on a character boundary, ending in `…`.
-- The intent goes to the source repository whose `origin` names the
+  the record is in it. The title (at most 512 characters), the reference
+  (at most 128) and the URL (at most 4096) are each one line: each
+  [hidden character](#the-manifest) a space, each run of white space one
+  space, and cut with `…`. The body keeps its line breaks and has every
+  other hidden character a space. The seed is at most 200 KiB: the body is
+  cut first, on a character boundary, ending in `…`.
+- The intent goes to the source repository whose `origin` remote names the
   record's `repository` (the oldest, when several do), else to `repo_id`,
-  else the request is refused. A remote is read as the
+  else the request is refused. The remote read is `origin`'s push URL when
+  one is set, else its URL. It is read as the
   [GitHub plugin](#the-github-plugin)'s ids name a repository:
   `git@github.com:Octo/Alpha.git`, `ssh://git@github.com:22/octo/alpha` and
   `https://user:token@github.com/octo/alpha/` all name
   `github.com/octo/alpha`. No user name or password of a remote is kept,
   logged or answered. Each repository's remote is read for at most 5
-  seconds, eight at a time; one that cannot be read in that time is
-  skipped, with a debug line naming its id.
-- Making the intent is all the route does: it starts no agent, runs no
-  command and opens no address. The intent is a draft, polished like any
-  other, that a person reviews and starts. Its `origin` is
-  `{"record": {"plugin_id", "resource", "id"}}`.
+  seconds, eight at a time, and all of them for at most 15 seconds
+  together. A repository whose remote cannot be read in time is passed
+  over, with a debug line naming its id, so the intent can land in the
+  request's `repo_id` instead.
+- The route starts no agent, runs no plugin command and opens no address:
+  it runs `git` to read each repository's remote, and makes the intent, a
+  draft whose `origin` is `{"record": {"plugin_id", "resource", "id"}}`.
+- Making the intent starts the polish passes, as making any intent does.
+  They run the agent program on the ticket's text, fenced as untrusted
+  content, with its read-only tools (Read, Grep and Glob) and no others: no
+  command, no write, no web, no MCP server. In this version those tools can
+  read any file the daemon's user can read, not only the repository's.
+- Their answer (a title, a description of the current behaviour,
+  questions, then criteria and other items) is stored and shown for the
+  owner to review and edit. It is what an agent started on the intent is
+  later given; the ticket's own text is not given to that agent. A person
+  starts it.
 
 Its refusals: `bad_request` (400, a body that is not the request, with one
 fixed sentence); `invalid` (400, an address member that breaks its rule,
 `record.plugin_id is not a plugin id`, `record.resource is not a resource
-kind` or `record.id must be 1 to 4096 bytes`; or `a repository is required:
-the record's repository is not a source repository of this Workspace`);
+kind` or `record.id must be 1 to 4096 bytes`; `a repository is required:
+the record's repository is not a source repository of this Workspace`; or
+`seed text is empty`, a ticket with nothing left to show once cleaned);
 `plugin_not_found`, `resource_not_found`, `record_not_found` (`the plugin
 has no stored record with that id`) and `repo_not_found` (404);
 `not_a_ticket` (409, `only a ticket's record can become an intent`); and a

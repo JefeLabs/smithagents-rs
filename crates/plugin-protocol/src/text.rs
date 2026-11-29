@@ -6,8 +6,9 @@
 //! could start a line of its own, reorder the words around it, or draw
 //! nothing at all, so that a label reads as blank or as another one. The
 //! daemon refuses a manifest's text that holds one, and every text the daemon
-//! and the app show takes [`line`]'s form (the app's record detail keeps line
-//! breaks, by the same rule).
+//! and the app show takes [`line`]'s form, or [`keep_lines`]'s where a text
+//! keeps its line breaks (the app's record detail, the seed of an intent made
+//! from a record).
 
 /// Whether `c` is hidden: a control character (tabs and line breaks among
 /// them), or one that draws nothing, or nothing but a blank, or reorders or
@@ -49,6 +50,28 @@ pub fn hidden(c: char) -> bool {
                 | '\u{1d173}'..='\u{1d17a}'
                 | '\u{e0000}'..='\u{e0fff}'
         )
+}
+
+/// `text` with its line breaks kept and nothing else [`hidden`]: `\n`,
+/// `\r\n`, a lone `\r`, U+2028 and U+2029 each become one `\n`, and every
+/// other hidden character becomes a space, as in a [`line`]. Nothing is
+/// trimmed, collapsed or cut, and the whole text is read: a caller bounds
+/// it.
+pub fn keep_lines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                chars.next_if_eq(&'\n');
+                out.push('\n');
+            }
+            '\n' | '\u{2028}' | '\u{2029}' => out.push('\n'),
+            c if hidden(c) => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// What a cut [`line`] ends with.
@@ -180,6 +203,42 @@ mod tests {
         assert_eq!(line("zero\u{200b}width\u{feff}", 100), "zero width");
         assert_eq!(line("\u{3164}\u{200b} \u{2800}", 100), "");
         assert_eq!(line("a\u{3000}\u{a0}b", 100), "a b", "any white space");
+    }
+
+    #[test]
+    fn a_text_keeps_its_line_breaks_and_nothing_else_hidden() {
+        // Each kind of line break is one `\n`; a lone `\r` too.
+        assert_eq!(
+            keep_lines("a\r\nb\rc\nd\u{2028}e\u{2029}f"),
+            "a\nb\nc\nd\ne\nf"
+        );
+        assert_eq!(keep_lines("\r\r\n\n"), "\n\n\n");
+        // Every other hidden character is a space: nothing is trimmed,
+        // collapsed or cut.
+        assert_eq!(
+            keep_lines("\t x\u{0}\u{1b}[0m\u{202e}y\u{200b}z\u{feff}\u{85}"),
+            "  x  [0m y z  "
+        );
+        assert_eq!(keep_lines("  a  \n\n  "), "  a  \n\n  ");
+        assert_eq!(keep_lines(""), "");
+        assert_eq!(keep_lines("plain é 😀"), "plain é 😀");
+        for &(first, last) in RANGES {
+            for c in [first, last] {
+                let expected = if matches!(c, '\u{2028}' | '\u{2029}') {
+                    "\n"
+                } else {
+                    " "
+                };
+                assert_eq!(keep_lines(&c.to_string()), expected, "{c:?}");
+            }
+        }
+        for c in ('\u{0}'..='\u{1f}').chain('\u{7f}'..='\u{9f}') {
+            let expected = if matches!(c, '\n' | '\r') { "\n" } else { " " };
+            assert_eq!(keep_lines(&c.to_string()), expected, "{c:?}");
+        }
+        // A joined emoji loses its joiner and its variation selector, as a
+        // line does.
+        assert_eq!(keep_lines("👩\u{200d}💻 ❤\u{fe0f}"), "👩 💻 ❤ ");
     }
 
     #[test]
