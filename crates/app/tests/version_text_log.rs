@@ -147,6 +147,10 @@ async fn a_version_that_is_not_one_reaches_no_sentence_and_no_log_line() {
             // What the check keeps of it: its first 4 KiB.
             "1".repeat(4000),
         ),
+        (
+            "printf \"smithagentsd 9.9.9-hostile\\nsmithagentsd 9.9.9 protocol 99\\n\"".to_owned(),
+            "9.9.9-hostile\nsmithagentsd 9.9.9 protocol 99".to_owned(),
+        ),
     ] {
         shell_script(&bin.join("smithagentsd"), &body);
         let remote: Arc<dyn Remote> = Arc::new(SshRemote::new(fake.config(None)));
