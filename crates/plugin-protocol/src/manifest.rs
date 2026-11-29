@@ -169,10 +169,12 @@ pub struct SecretDecl {
     /// after [`Manifest::parse`] it is never empty.
     #[serde(default)]
     pub hosts: Vec<String>,
-    /// A declared command that prints the value, used when neither
-    /// `secrets.toml` nor the daemon's variable for the secret provides one.
-    /// Honoured only for built-in plugins; the daemon's secrets service runs
-    /// the command, never the plugin.
+    /// A declared command that prints the value. It runs only when
+    /// `secrets.toml` can be used and has no entry for the secret (an entry
+    /// decides alone, also when it gives nothing) and the daemon's variable
+    /// for the secret is not set or empty. Honoured only for built-in
+    /// plugins; the daemon's secrets service runs the command, never the
+    /// plugin.
     #[serde(default)]
     pub from_command: Option<CommandSource>,
 }

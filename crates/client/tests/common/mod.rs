@@ -1,13 +1,17 @@
 //! Helpers shared by the client integration tests: the daemon binary, a
-//! temporary home that stops its daemon on drop, and git fixtures.
+//! temporary home that stops its daemon on drop, the installed wasm fixture
+//! plugin, and git fixtures.
 #![allow(dead_code)]
 
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use smithagents_core::daemon::read_lockfile;
+use smithagents_plugins_tool::pack_fixtures_once;
 
 /// How long a stopped daemon gets to remove its lockfile before SIGKILL. Covers
 /// the daemon's 5 s shutdown grace.
@@ -75,11 +79,69 @@ pub fn claude_tool_fixture() -> PathBuf {
 
 /// Writes an executable `sh` script, `body` after the shebang line.
 pub fn shell_script(path: &Path, body: &str) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-
     std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     path.to_owned()
+}
+
+/// Sets the permission bits of `path` to `mode`.
+pub fn chmod(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// The packed wasm fixture's entry file.
+const FIXTURE_ENTRY: &str = "smithagents_plugin_fixture_wasm.wasm";
+/// The icon files [`install_plugin`] gives the fixture and its tool: plain
+/// shapes, which pass the daemon's check.
+pub const PLUGIN_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 4h16v16H4z"/></svg>"#;
+pub const TOOL_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></svg>"#;
+
+/// Installs the packed wasm fixture as `fixture-wasm` in `home`'s `plugins/`
+/// directory, with a manifest of its own: the packed one declares hostile
+/// test resources the scheduler would run once enabled. Its own manifest
+/// declares one secret, `token`, an icon file, a tool with an icon file of
+/// its own, and a resource, `items`, with a filterable field the fixture's
+/// items leave out. An installed plugin starts disabled.
+pub fn install_plugin(home: &Path) {
+    let dir = home.join("plugins").join("fixture-wasm");
+    fs::create_dir_all(&dir).unwrap();
+    chmod(home, 0o700);
+    chmod(&home.join("plugins"), 0o755);
+    let wasm = dir.join(FIXTURE_ENTRY);
+    fs::copy(
+        pack_fixtures_once()
+            .dir
+            .join("fixture-wasm")
+            .join(FIXTURE_ENTRY),
+        &wasm,
+    )
+    .unwrap();
+    chmod(&wasm, 0o644);
+    let manifest = dir.join("plugin.toml");
+    fs::write(
+        &manifest,
+        format!(
+            "id = \"fixture-wasm\"\nname = \"Fixture\"\nversion = \"0.1.0\"\ncontract = 1\n\
+             host = \"wasm\"\nentry = \"{FIXTURE_ENTRY}\"\nhosts = [\"fixture.invalid\"]\n\
+             icon = {{ file = \"icons/plugin.svg\" }}\n\
+             [[secrets]]\nkey = \"token\"\nlabel = \"Token\"\nhosts = [\"fixture.invalid\"]\n\
+             [[settings]]\nkey = \"note\"\nlabel = \"Note\"\nkind = \"text\"\n\
+             [[resources]]\nkind = \"items\"\nlabel = \"Items\"\ninterval_secs = 3600\n\
+             [[resources.fields]]\nkey = \"note\"\nlabel = \"Note\"\ntype = \"text\"\nfilterable = true\n\
+             [[tools]]\nid = \"items\"\nlabel = \"Items\"\nresource = \"items\"\n\
+             icon = {{ file = \"icons/items.svg\" }}\n"
+        ),
+    )
+    .unwrap();
+    chmod(&manifest, 0o644);
+    let icons = dir.join("icons");
+    fs::create_dir_all(&icons).unwrap();
+    for (name, svg) in [("plugin.svg", PLUGIN_SVG), ("items.svg", TOOL_SVG)] {
+        fs::write(icons.join(name), svg).unwrap();
+        chmod(&icons.join(name), 0o644);
+    }
+    chmod(&icons, 0o755);
+    chmod(&dir, 0o755);
 }
 
 /// A unique temporary SmithAgents home. Dropping it stops the daemon its
@@ -211,8 +273,6 @@ pub const GITHUB_REMOTE: &str = "https://github.com/smithagents-test-invalid/wid
 /// 0755), and the fake `gh`'s control directory `<scratch>/gh` (what
 /// `FAKE_GH_DIR` names: its logs and control files). Returns both.
 pub fn fake_commands(scratch: &Path) -> (PathBuf, PathBuf) {
-    use std::os::unix::fs::PermissionsExt;
-
     let (bin, dir) = (scratch.join("bin"), scratch.join("gh"));
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();

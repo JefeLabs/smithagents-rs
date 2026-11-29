@@ -7,7 +7,6 @@ mod common;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -15,64 +14,11 @@ use smithagents_client::{ensure_daemon_with, ClientError, PluginItemsParams, Spa
 use smithagents_core::daemon::read_lockfile;
 use smithagents_core::plugin::{IconRef, PluginState, ValuesPage};
 use smithagents_core::VERSION;
-use smithagents_plugins_tool::pack_fixtures_once;
 
-use common::{daemon_bin, TestHome};
+use common::{daemon_bin, install_plugin, TestHome, PLUGIN_SVG, TOOL_SVG};
 
 const PATIENCE: Duration = Duration::from_secs(60);
 const SECRET: &str = "s3cr3t-value-for-the-client-test";
-const ENTRY: &str = "smithagents_plugin_fixture_wasm.wasm";
-/// The plugin's own icon file and its tool's: plain shapes, which pass the
-/// daemon's check.
-const PLUGIN_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 4h16v16H4z"/></svg>"#;
-const TOOL_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></svg>"#;
-
-fn chmod(path: &Path, mode: u32) {
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
-}
-
-/// Installs the packed wasm fixture with a manifest of its own: the packed one
-/// declares hostile test resources the scheduler would run once enabled. Its
-/// own manifest declares an icon file, a tool with an icon file of its own,
-/// and a filterable field the fixture's items leave out.
-fn install_plugin(home: &Path) {
-    let dir = home.join("plugins").join("fixture-wasm");
-    fs::create_dir_all(&dir).unwrap();
-    chmod(home, 0o700);
-    chmod(&home.join("plugins"), 0o755);
-    let wasm = dir.join(ENTRY);
-    fs::copy(
-        pack_fixtures_once().dir.join("fixture-wasm").join(ENTRY),
-        &wasm,
-    )
-    .unwrap();
-    chmod(&wasm, 0o644);
-    let manifest = dir.join("plugin.toml");
-    fs::write(
-        &manifest,
-        format!(
-            "id = \"fixture-wasm\"\nname = \"Fixture\"\nversion = \"0.1.0\"\ncontract = 1\n\
-             host = \"wasm\"\nentry = \"{ENTRY}\"\nhosts = [\"fixture.invalid\"]\n\
-             icon = {{ file = \"icons/plugin.svg\" }}\n\
-             [[secrets]]\nkey = \"token\"\nlabel = \"Token\"\nhosts = [\"fixture.invalid\"]\n\
-             [[settings]]\nkey = \"note\"\nlabel = \"Note\"\nkind = \"text\"\n\
-             [[resources]]\nkind = \"items\"\nlabel = \"Items\"\ninterval_secs = 3600\n\
-             [[resources.fields]]\nkey = \"note\"\nlabel = \"Note\"\ntype = \"text\"\nfilterable = true\n\
-             [[tools]]\nid = \"items\"\nlabel = \"Items\"\nresource = \"items\"\n\
-             icon = {{ file = \"icons/items.svg\" }}\n"
-        ),
-    )
-    .unwrap();
-    chmod(&manifest, 0o644);
-    let icons = dir.join("icons");
-    fs::create_dir_all(&icons).unwrap();
-    for (name, svg) in [("plugin.svg", PLUGIN_SVG), ("items.svg", TOOL_SVG)] {
-        fs::write(icons.join(name), svg).unwrap();
-        chmod(&icons.join(name), 0o644);
-    }
-    chmod(&icons, 0o755);
-    chmod(&dir, 0o755);
-}
 
 async fn within<T>(what: &str, fut: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(PATIENCE, fut)
