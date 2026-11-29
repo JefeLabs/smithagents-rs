@@ -2,11 +2,21 @@
 
 Status: draft for the coordinator's approval, written 2026-11-29.
 Part E1 of the roadmap (added by the owner on 2026-11-29; decisions 61 and 62
-of the coordinator's record). Plans (later): four, listed under "Suggested
-split into plans".
+of the coordinator's record). Plans (later): seven, one parked, listed under
+"Suggested split into plans".
 Amended on 2026-11-29 with what agy's recording runs showed ("Real runs
 needed") and the coordinator's rulings on them, made in the owner's place
 and marked [decided].
+Amended again on 2026-11-29 with three decisions of the owner and the
+coordinator's twelve rulings on them, all marked [decided]: an agent program
+is a built-in plugin of the category "agent provider" ("Agent providers: a
+category of plugin"); the agent programs a runtime needs are installed with
+mise, and mise itself when it is missing, while git is checked and reported
+("Installing a program, and mise"); and the
+glossary's Workspace, the logical grouping of runtimes and their agents,
+whose definition lives in the client while a daemon lives on each runtime
+and knows nothing of the grouping ("Words"). So an agent program's sign-in,
+install and state are a daemon's, so one runtime's, never a Workspace's.
 
 Legend: **[owner]** = the owner's words. **[decided]** = already in the
 architecture design or a recorded decision. **[my call]** = the designer's;
@@ -25,14 +35,15 @@ daemons, so two runtimes.
 
 **Where that rule holds, program by program.** For Claude Code and Codex it
 holds wherever a daemon runs: each daemon gives its agents a sign-in folder
-of its own (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`), so two Workspaces on one
-computer and one OS user keep two accounts apart. **For agy it holds on one
+of its own (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`), so two daemons on one
+computer and one OS user (the local runtimes of two Workspaces) keep two
+accounts apart. **For agy it holds on one
 computer and one OS user only with a Gemini API key per daemon.** agy keeps
 its login in the operating system's keyring, one per OS user, shared by every
 daemon of that user and by Antigravity's own app and editor extensions, and no
 flag moves it: a run with a configuration folder of its own (`--gemini_dir`,
 which SmithAgents always gives agy) still signs in from the keyring (seen in
-the recordings). Two Workspaces of one user that both use agy's
+the recordings). Two daemons of one user on one computer that both use agy's
 stored login use one Google account; to give each its own, give each its own
 `GEMINI_API_KEY`, or run it as another OS user, on another machine or in a
 container. The app says so on agy's row (the sentence is under "agy's
@@ -78,6 +89,26 @@ opened.
 - Later the same day the coordinator made agy's recording runs with agy 1.5.18
   ("Real runs needed"). agy's rows below say what they showed; the contract
   table says so once.
+- For the second amendment, reading only: on `main`, the plugin guide
+  (`docs/plugins.md`: the manifest, `[[commands]]`, `[provides.secrets]` and
+  its binding, the install route, the host modes, the feedback plugin),
+  `crates/plugin-host/src/commands.rs` (`CommandFinder`: the lookup, the
+  version check, `install`, `MISE_INSTALL_URL`), its tests
+  (`crates/plugin-host/tests/commands.rs`: a fake mise in a folder the
+  finder is given), `crates/plugin-protocol/src/manifest.rs` (`Provides`,
+  `SecretsRole`, `CommandDecl`, `is_valid_spec`), `crates/server/src/api.rs`
+  (`install_error`), `bin/smithagentsd.rs` and the tests that pass
+  `--claude-bin`; the sign-in design's `[sign_in]` and its agents rows; the
+  install-over-SSH plan's machine check (`feat/remote-runtimes`). On the web,
+  through a search engine's summaries only (no page was read whole, nothing
+  was installed or run): mise's "Installing mise" page (its releases, its
+  `SHASUMS256.txt`, its platforms, `~/.local/bin`) and its npm backend page
+  (Node.js is needed to run what it installs, and is not installed with
+  it); Claude Code's setup page (its npm package `@anthropic-ai/claude-code`
+  beside the native installer); Codex's repository `openai/codex` (`npm
+  install -g @openai/codex`, and binaries on its GitHub Releases);
+  Antigravity's CLI install page (an install script that puts `agy` in
+  `~/.local/bin`, Homebrew, winget; no mise package).
 
 ## Intent
 
@@ -86,18 +117,34 @@ implementation, and Claude Code's name, flags, output and sign-in are written
 into the daemon, the limits, the polish passes, the app's texts and two
 designs not yet built. The owner wants "to support claude, agy and codex"
 [owner]. This part makes the agent program something each agent has: chosen
-when the agent is made, defaulted per Workspace, run through its own
+when the agent is made, defaulted on each runtime, run through its own
 non-interactive mode, its output mapped to the same events, its tokens to the
 same usage, its sign-in kept apart per program, and its absence or age said in
 a sentence. Where a program cannot do what SmithAgents relies on, the design
 says what happens instead.
 
+Each program comes to the daemon as a built-in plugin of the category
+"agent provider" [owner: "we can have categories for like context providers
+and agent providers"]: its manifest says, as data, which command it is, how
+it is installed, its minimum version, its sign-in rule, its default model
+and how its plan windows are read, and names the daemon's own code that runs
+it. A program that is missing is installed from the app with mise, on the
+runtime where its agents run, and mise first when it is not there [owner:
+"yes install with mise; if install is missing - install mise"].
+
 ## Goals
 
 - An agent runs under Claude Code, agy or Codex; it keeps its program for its
   whole life.
-- A Workspace has a default program; New agent and Send use it unless the
-  owner chooses another for that agent or intent.
+- Each runtime has a default program, kept by its daemon; New agent and Send
+  use it unless the owner chooses another for that agent or intent.
+- Each program is a built-in plugin of the category "agent provider", told
+  apart from the other categories by what its manifest declares; the
+  daemon's plugin listing says each plugin's categories.
+- A program that is not installed on a runtime is installed there, when a
+  person asks, with mise; mise is installed first when it is missing, from
+  a fixed release checked against its published SHA-256. `git` is checked
+  and reported.
 - Every ability SmithAgents relies on is supplied by each program, or the
   design says what replaces it: resume (a hard requirement [decided]), the
   turn's events, unattended running, the structured answer of the polish
@@ -116,10 +163,17 @@ says what happens instead.
 
 - A custom SDK, GitHub Copilot (later parts).
 - Choosing a program automatically per task.
-- Installing a program, or running one the owner has not installed.
+- Installing anything on its own: at a daemon's start, by a check, or by
+  anything but a person's Install. Installing a program with anything but
+  mise, or one that has no mise package (agy, "Installing a program, and
+  mise"). Installing `git`, Node.js or any system package. Signing in, ever.
+- An agent provider from a third party (an installed plugin), and approving
+  a third party's commands; the app's screens for plugins; runtime
+  providers (Coder, RunPod, Thunder Compute: another roadmap part names the
+  category; nothing of it is designed here).
 - Changing an agent's program after it was made.
 - A model or effort per message (the architecture's composer sketch); this
-  part has one model and effort per program per Workspace.
+  part has one model and effort per program per runtime.
 - Reading a program's plan windows where its non-interactive output carries
   none (Codex); the room left is named. agy's are read from a run of their
   own ("Limits per program").
@@ -140,6 +194,11 @@ says what happens instead.
 - An agent's turn run by agy in the owner's own agy folder (`~/.gemini`),
   with the owner's MCP servers, hooks and permission rules, and added to the
   owner's history.
+- A plugin that starts an agent's process, sees its environment, or puts
+  code into the runner.
+- A script from the network piped into a shell; a mise that did not match
+  its published SHA-256 made executable; anything installed as root, or
+  installed on one runtime by another runtime's daemon.
 
 ## Constraints (from what is built)
 
@@ -165,7 +224,34 @@ says what happens instead.
   `allowed_tools` holds those names.
 - `brief.rs`: the brief is composed by the daemon (no run): a system-prompt
   append and a first message. Only the two polish passes are structured runs.
-- `bin/smithagentsd.rs`: `--claude-bin` (default `claude`, found on `PATH`).
+- `bin/smithagentsd.rs`: `--claude-bin` (default `claude`, found on `PATH`),
+  which a dozen tests in `crates/app`, `crates/client` and `crates/server`
+  pass with the path of `fake-claude`; `--git-bin` (default `git`).
+- The plugin part (`docs/plugins.md`, `crates/plugin-protocol`,
+  `crates/plugin-host`): a manifest's tables are strict (`deny_unknown_fields`,
+  `Provides` among them, so a table this build does not know refuses the
+  manifest); `[provides.secrets]` is a declaration with one binding,
+  `[provides.secrets.command]`, and without the binding the manifest is
+  refused (`a secrets provider fulfilled by code needs a newer contract`);
+  `[[commands]]` has `name`, `label`, `min_version`, `install_url`,
+  `install` (only `mise` is ever run) and `env`, and is honoured for built-in
+  plugins only; `CommandFinder` finds a command by its bare name in `PATH`,
+  mise's shims, `/opt/homebrew/bin`, `/usr/local/bin` and `~/.local/bin`,
+  keeps only a regular executable owned by root or the user and written by
+  no one else, reads the first version of the first line `--version`
+  prints (with a `min_version`, a version it cannot read is
+  `Missing { UnreadableVersion }`), and is built from folders a test gives
+  it; `POST /v1/plugins/{id}/commands/{name}/install` runs `mise use
+  --global <spec>`, one install at a time, at most 10 minutes, and answers
+  `mise_missing` with `https://mise.jdx.dev` when no mise is found: "mise is
+  never installed by the daemon". The feedback plugin is the model of a
+  plugin that is daemon code: embedded in the binary (`host = "in-process"`),
+  `builtin: true`, enabled, commands only; a plugin without resources has
+  its commands checked when its status is read (trusted 60 seconds), and a
+  missing one makes it `needs_setup`.
+- The sign-in design (A2, not built) defines `[sign_in]` and its binding
+  `[sign_in.command]` (`command`, `sign_in`, `sign_out`, `check`,
+  `signed_out_exit`), and an agents row per program (`agents:<program>`).
 - `child_env.rs`: `remove_plugin_secrets`; the agent's environment plan adds
   `agent_process_env` and `set_agent_env` there.
 - Limits (`limits/`, `docs/limits.md`, migration `0007_limits.sql`): `run_usage`
@@ -261,7 +347,7 @@ Notes on the table:
   folder). So an agy turn or polish pass with no `step_update` 120 s after
   the run started is ended as a stop is (TERM to its group, KILL after 2 s)
   and fails: a turn with `agy did not start the turn within 2 minutes. Its
-  log is LOG on the machine where this Workspace's agents run.`, a polish
+  log is LOG on this runtime.`, a polish
   pass with `polish pass N failed in agy; retry`. The program hold counts it
   as a run that failed before it began ("cannot tell": two in a row). agy's
   own `--print-timeout` is not
@@ -320,12 +406,13 @@ Notes on the table:
   records less than it spent. Whether
   Codex's `turn.completed.usage` is the turn's or the thread's running total
   on a resumed thread is [unconfirmed] (real run C2). If it is a running
-  total, plan 2 keeps each agent's last total in memory and in a column of its
-  own (`agents.program_usage_total`, added by plan 2's own migration only
+  total, Codex's plan (plan 7) keeps each agent's last total in memory and in a column of its
+  own (`agents.program_usage_total`, added by plan 7's own migration only
   then), records the difference, and records a total smaller than the last one
   whole (a new thread).
 - **Minimum versions** are the versions whose output a committed recording
-  proves. The programs update themselves (no maximum is set); a newer version
+  proves, written as the `min_version` of the program's command in its
+  plugin's manifest. The programs update themselves (no maximum is set); a newer version
   that changes its output fails a turn with the parser's sentence, and the
   owner's report brings a new recording.
 
@@ -363,10 +450,222 @@ permitted for commercial or hosted services". Not this part.
 
 | Word | Meaning here |
 | --- | --- |
+| Workspace | The logical grouping of runtimes and their agents [owner, 2026-11-29]. Its definition (its name and its runtimes) lives in the client, in the app's own list; never called a "Space". |
+| Runtime | Where a daemon runs agents: this computer or a remote machine. The glossary's "space" is the same thing. A daemon lives on each runtime and knows nothing of the Workspace it is grouped in, so everything a daemon keeps (its programs' sign-ins, installs, states, holds, limits and agent defaults) is one runtime's. Until roadmap part B3, a Workspace has exactly one runtime. |
 | Agent program | The command-line program that runs an agent's turns: Claude Code, agy or Codex. |
+| Agent provider | A plugin of that category: it declares `[provides.agent]`. Each agent program is one, built in. |
+| Adapter | The daemon's own code that runs one agent program (its command lines, its parser, its stand-in), named by the agent provider's binding: `claude_code`, `agy` or `codex`. In the code it is the program's harness. |
 | Harness | The code seam of that name, `crate::harness`. |
-| The Workspace's default program | The program New agent and Send use unless another is chosen. |
-| Program status | What the daemon found of a program where it runs: installed or not, its version. |
+| The default program | The program New agent and Send use unless another is chosen: one per runtime, kept by its daemon in its agent defaults, as its limits are [my call]. |
+| Program status | What the daemon found of a program on its runtime: its state (derived from its plugin's, "Where a program must be"), its version, its hold. |
+
+### Agent providers: a category of plugin
+
+[decided: the owner's "should Agent providers be a type of plugin?" and "we
+can have categories for like context providers and agent providers"; the
+coordinator's rulings 1 to 6]
+
+**Categories.** A plugin's categories are read from what its manifest
+declares; no key names them.
+
+| Category | Its word | A plugin is in it when its manifest declares | Example |
+| --- | --- | --- | --- |
+| Context provider | `context` | `[[resources]]` or `[[tools]]`: records, and the tools that show them | GitHub |
+| Agent provider | `agent` | `[provides.agent]` (this part) | Claude Code, agy, Codex |
+| Secrets provider | `secrets` | `[provides.secrets]` (built) | the tests' Fake Vault |
+| Runtime provider | `runtime` | planned in another roadmap part, for Coder, RunPod and Thunder Compute; nothing of it is designed here, and today a manifest with `[provides.runtime]` is refused as any table this build does not know is | |
+
+- A plugin may be in more than one, or in none: the feedback plugin, whose
+  behaviour is the daemon's own code, declares commands only.
+- **The plugin listing says it in one member**, `provides`, in a plugin's
+  status (`GET /v1/plugins`, `GET /v1/plugins/{id}`): its categories' words
+  in the table's order, `[]` for none. Claude Code's plugin has
+  `"provides": ["agent"]`, GitHub's `["context"]`, the Fake Vault's
+  `["secrets"]`. [my call: not `categories`, since "category" is already
+  the word of an enum value's category in the plugin guide and in
+  `GET /v1/catalog`'s `vocabulary`.] It cannot change while the daemon
+  runs, so `plugin_updated` leaves it out, as it leaves out `tools`. An older
+  client ignores it.
+- The contract stays 1: a category is a declaration the host reads.
+
+**The declaration and its binding.** `[provides.agent]` says what is
+provided: an agent program, its sign-in rule, its default model, and how its
+plan windows are read. `[provides.agent.command]` says how it is fulfilled:
+by one of the plugin's `[[commands]]`, run in its own non-interactive mode
+by one of the daemon's compiled-in adapters. This is the form of
+`[provides.secrets]` and its `[provides.secrets.command]`, and of A2's
+`[sign_in]` and its `[sign_in.command]`; a command is the only binding
+built. Claude Code's manifest, embedded in the daemon:
+
+```toml
+id = "claude-code"
+name = "Claude Code"
+version = "0.1.0"
+contract = 1
+host = "in-process"
+
+[[commands]]
+name = "claude"
+label = "Claude Code"
+min_version = "2.1.331"                  # the version of the committed recordings
+install_url = "https://code.claude.com/docs/en/setup"
+install = { mise = "npm:@anthropic-ai/claude-code" }
+
+[provides.agent]                         # the declaration: what is provided
+sign_in_variables = [                    # A1 plan 3's 19, in its order
+  "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+  "CLAUDE_CODE_USE_MANTLE", "CLAUDE_CODE_USE_ANTHROPIC_AWS", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+  "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+  "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_AWS_API_KEY", "ANTHROPIC_FOUNDRY_API_KEY",
+  "ANTHROPIC_FOUNDRY_AUTH_TOKEN", "ANTHROPIC_IDENTITY_TOKEN_FILE", "ANTHROPIC_PROFILE",
+  "ANTHROPIC_FEDERATION_RULE_ID",
+  "ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS",
+]
+sign_in_folder = "CLAUDE_CONFIG_DIR"
+plan_windows = "in_turn"                 # read from each turn's own output
+                                         # no default_model: the program's own
+
+[provides.agent.command]                 # the binding: how it is fulfilled
+adapter = "claude_code"                  # one of the daemon's adapters
+command = "claude"                       # one of the manifest's [[commands]]
+```
+
+agy's and Codex's, past the same first five lines (`id`, `name`, `version`,
+`contract`, `host`):
+
+```toml
+# id = "agy", name = "agy"
+[[commands]]
+name = "agy"
+label = "agy"
+min_version = "1.5.18"
+install_url = "https://antigravity.google/docs/cli/install"
+                                         # no install.mise: none is documented [unconfirmed]
+
+[provides.agent]
+sign_in_variables = ["AGY_ADC_AUTH", "GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL"]
+                                         # no sign_in_folder: agy keeps its login in the keyring
+default_model = "gemini-3.8-flash-medium"
+plan_windows = "own_run"
+
+[provides.agent.command]
+adapter = "agy"
+command = "agy"
+plan_windows_args = ["-p", "/usage"]     # the adapter adds --gemini_dir and --log-file
+fixed_env = { AGY_CLI_DISABLE_AUTO_UPDATE = "true" }
+
+# id = "codex", name = "Codex"
+[[commands]]
+name = "codex"
+label = "Codex"
+min_version = "0.151.0"                  # expected: the version of the recordings, once made
+install_url = "https://github.com/openai/codex"
+install = { mise = "npm:@openai/codex" }
+
+[provides.agent]
+sign_in_variables = ["CODEX_API_KEY", "OPENAI_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_BASE_URL"]
+sign_in_folder = "CODEX_HOME"
+plan_windows = "none"
+
+[provides.agent.command]
+adapter = "codex"
+command = "codex"
+```
+
+A2's first plan adds each one's `[sign_in]` (its sign-in check), once it
+parses that table ("Sign-in per program"); until then a manifest holding it
+would be refused, since the tables are strict.
+
+The rules, each with a `ManifestError` and its `rule()` sentence; a
+manifest that breaks one is refused, as `[provides.secrets]`'s are:
+
+| Rule | `rule()` |
+| --- | --- |
+| `[provides.agent]` without `[provides.agent.command]` | `an agent provider fulfilled by code needs a newer contract` |
+| `sign_in_variables`: at most 32, each a variable name (`^[A-Za-z_][A-Za-z0-9_]{0,127}$`) that is not reserved (`SMITHAGENTS_*`, `LD_*`, `DYLD_*`, `PATH`, `HOME`, as for a command's `env`), each once; `sign_in_folder` optional, by the same rule and not in the list | `an agent provider's sign-in variable is not a valid, unreserved name, or is named twice` |
+| `default_model`: optional; a model by this part's rule (1 to 100 letters, digits and `. _ : / @ [ ] -`, not starting with `-`) | `an agent provider's default_model is not a model name` |
+| `command`: one of the manifest's `[[commands]]`, and not one that has `env` (an agent's environment is the daemon's, built from `[agent_env]`, and never holds a plugin's secrets) | `[provides.agent.command] names a command the manifest does not declare, or one with env` |
+| `plan_windows_args`: present exactly when `plan_windows` is `own_run`; 1 to 16 arguments, each 1 to 128 characters with no control character | `[provides.agent.command] plan_windows_args must be given with plan_windows = "own_run" only, as 1 to 16 plain arguments` |
+| `fixed_env`: at most 8; each name valid, not reserved, and not a sign-in or folder variable of this provider; each value 1 to 256 characters with no control character | `[provides.agent.command] fixed_env holds a name or a value that is not allowed` |
+
+What depends on the daemon rather than on the file is loaded and reported in
+`not_honoured`, one sentence each, as an unknown role is:
+
+- an `adapter` this daemon does not have (below);
+- a `plan_windows` word it does not know (read as `none`): `[provides.agent]
+  plan_windows is "WORD", which this build does not know, so no plan
+  windows are read`;
+- an adapter another loaded plugin already provides (the embedded one wins):
+  `[provides.agent.command] names the adapter "NAME", which another plugin
+  provides, so this one provides no agent program`;
+- a sign-in or folder variable that is already another loaded agent
+  provider's: `[provides.agent] names NAME, which is already another agent
+  provider's sign-in variable, so this one provides no agent program`. So
+  no variable is in two programs' rules.
+
+**Tested against another binding, in the head.** An agent program reached
+over an API would add a binding beside the command (say
+`[provides.agent.http]`, naming an adapter of its own and its hosts) and
+change nothing in `[provides.agent]`: its `sign_in_variables` would still
+be its credentials, kept from the other programs' agents and given to its
+requests rather than to a process; it would leave `sign_in_folder` out; its
+`default_model` would mean the same; `plan_windows = "in_turn"` would be read
+from its responses. Nothing in the declaration names a process, a flag or an
+argument: those are the binding's (`command`, `plan_windows_args`,
+`fixed_env`).
+
+**What stays in the daemon, and why** [decided]. The plugin is data. The
+daemon starts and stops the agent's process (the shared runner, its process
+group, the stop), builds its environment (`child_env`, the sign-in rules),
+masks what it prints, applies the time limits (the drain, agy's first step,
+a structured run's), keeps the holds (the program hold, the plan holds) and,
+for now, each program's parser of its own output. Why: a plugin that
+started the process would hold every credential an agent is given and reach
+every repository its agents work in; masking, the limits and the holds must
+be the same for every program and cannot be left to a plugin to apply; and
+a parser is code, for which contract 1 has no function. So the binding
+names one of the daemon's compiled-in adapters, a fixed list: `claude_code`,
+`agy`, `codex` (the wire names of `AgentProgram`). A plugin never starts an
+agent's process, never sees its environment, and supplies no code to the
+runner.
+
+**An adapter the daemon does not have.** The plugin loads: the adapter is a
+word of the daemon's vocabulary, so the file alone cannot be judged, as for
+a role. Its `not_honoured` says `[provides.agent.command] names the adapter
+"NAME", which this daemon does not have, so it is unsupported here and
+provides no agent program`, and `GET /v1/programs`, which lists the
+daemon's own adapters, has no row for it. A program of the list that this
+build cannot run yet (plan 3's build has Claude Code's adapter only, until
+agy's plan 5 and Codex's plan 7), or that
+no loaded plugin provides, is `unsupported`: `This daemon cannot run PROGRAM
+yet.`
+
+**Only built in** [decided]. An installed plugin (one under
+`<home>/plugins/`) that declares `[provides.agent]` is refused at load,
+until approving a third party's commands is built: it does not load, no
+route lists it, and the daemon's log says, in the fixed form of every
+refused folder, `plugin.toml is not valid here: an installed plugin cannot
+provide agent programs until approving a third party's commands is built`.
+A built-in plugin (embedded, or in the `plugins/` folder beside the daemon)
+may.
+
+**The three built-in agent providers** [my call: embedded] are compiled into
+the daemon as the feedback plugin is: host mode `in-process`, their
+manifests in the binary, `builtin: true`, enabled at the start, their ids
+`claude-code`, `agy` and `codex` reserved from every plugin folder. They have
+no code of their own, and no resources, hosts, secrets or settings: a
+manifest, and through it an adapter. Their plugin state is `ready`, or
+`needs_setup` when the command is missing or too old (advice, as for every
+plugin without resources: what refuses an agent's message is the program
+status), or `disabled`.
+
+| `AgentProgram` and adapter | Plugin id | `name` | Command | `min_version` | `install.mise` |
+| --- | --- | --- | --- | --- | --- |
+| `claude_code` | `claude-code` | Claude Code | `claude` | `2.1.331` | `npm:@anthropic-ai/claude-code` |
+| `agy` | `agy` | agy | `agy` | `1.5.18` | none [unconfirmed] |
+| `codex` | `codex` | Codex | `codex` | `0.151.0` (expected) | `npm:@openai/codex` |
+
+Where each hint comes from is under "Installing a program, and mise".
 
 ### The program of an agent
 
@@ -383,10 +682,13 @@ pub enum AgentProgram {
 
 impl AgentProgram {
     pub const ALL: [AgentProgram; 3] = [Self::ClaudeCode, Self::Agy, Self::Codex];
-    /// "Claude Code", "agy", "Codex": every text the owner reads.
+    /// "Claude Code", "agy", "Codex": every text the owner reads; equal to
+    /// its built-in plugin's `name` (a test holds them equal).
     pub fn name(self) -> &'static str;
-    /// "claude", "agy", "codex": the command found on the daemon's PATH.
-    pub fn command(self) -> &'static str;
+    /// "claude_code", "agy", "codex": the adapter an agent provider's
+    /// binding names, and the program's name on the wire. Its command is
+    /// its plugin's (`[provides.agent.command] command`), not the program's.
+    pub fn adapter(self) -> &'static str;
 }
 
 pub struct Agent {
@@ -402,14 +704,18 @@ pub struct Agent {
 - **An agent keeps its program** [my call], as it keeps its way of working
   (folder mode): its session id means nothing to another program.
 - **Existing agents become Claude Code agents**, by the migration's default.
-- **The Workspace's default** is `AgentDefaults.program`, `claude_code` when
-  absent, so an existing Workspace changes nothing until its owner chooses.
-- **Per agent, with a default per Workspace** — the architecture's sketch —
-  is confirmed, with one addition [my call]: an intent may name a program
-  (`Intent.program`, `null` for the Workspace's default when its agent is
-  made). Without it, sending one intent to Codex would mean changing the
-  Workspace's default and back.
-- **The polish passes run under the Workspace's default program** when a pass
+- **The default program** is the daemon's `AgentDefaults.program`,
+  `claude_code` when absent, so an existing runtime changes nothing until
+  its owner chooses.
+- **Per agent, with a default** — the architecture's sketch said "a default
+  per Workspace"; it is a default per runtime [my call], since each daemon
+  keeps its agent defaults (as it keeps its limits) and knows nothing of its
+  Workspace; until B3 a Workspace has one runtime, so the two are the same.
+  It is confirmed with one addition [my call]: an intent may name a program
+  (`Intent.program`, `null` for the default program of the daemon that
+  starts it, read when its agent is made). Without it, sending one intent to
+  Codex would mean changing the default and back.
+- **The polish passes run under the default program** when a pass
   starts [my call]: they are the daemon's own runs, not an agent's.
 
 `AgentDefaults` gains:
@@ -434,7 +740,8 @@ pub struct ProgramSettings {
 
 #[derive(Default)]
 pub struct ProgramDefaults {
-    /// `None`: the program's own default (agy: this design's default slug).
+    /// `None`: the provider's `default_model` when its manifest has one
+    /// (agy's), else the program's own default.
     pub model: Option<String>,
     pub effort: Option<Effort>,
 }
@@ -465,9 +772,11 @@ pub enum Effort { Low, Medium, High, Xhigh, Max }
   so `programs.agy.effort` is not passed, and agy's block in Agent defaults
   has no Effort menu.
 - **agy is always given `--model`** [decided]: `programs.agy.model`, else
-  this design's default slug for agy, `gemini-3.8-flash-medium`. So the
+  its manifest's `default_model`, `gemini-3.8-flash-medium`. So the
   model, and its group of plan windows ("Limits per program"), is always
-  known to the daemon.
+  known to the daemon. The rule is the data's [decided: ruling 2]: a program
+  whose manifest has a `default_model` is always given a model; one without
+  (Claude Code, Codex) is given one only when the runtime's setting names it.
 - `SMITHAGENTS_POLISH_MODEL`, when set, still wins for a polish pass under
   Claude Code, and only there (it holds a Claude model's name).
 
@@ -506,8 +815,13 @@ pub struct StructuredRequest {
 - **`Programs`**, a harness of its own (`harness/programs.rs`), holds one
   harness per program and passes each request to the one its `program` names.
   `AgentService` and `IntentService` keep their one `Arc<dyn Harness>`; the
-  daemon gives them a `Programs`. A program without a harness in this build is
-  `program_unavailable` (state `unsupported`, below).
+  daemon gives them a `Programs`. Each harness is an adapter: it runs the
+  file its program's status found (its plugin's command, "Where a program
+  must be"), with its binding's `fixed_env`, and takes nothing else from the
+  plugin. A program without a harness in this build is
+  `program_unavailable` (state `unsupported`, below). Claude Code's harness
+  moves behind `Programs` with no change of its command line, its parser or
+  its events [decided].
 - **The shared runner** (`harness/run.rs`): spawn (the agent's environment
   set by `child_env`), the prompt written on stdin by its own task (agy's as
   one stream-json line), stderr's tail (20 lines, 4 KiB), the drain after exit
@@ -605,24 +919,51 @@ file's path (notes on the table).
 
 ### Where a program must be
 
-- **On the daemon's machine** [decided: "the daemon should run on same
-  [place] that the agents run"], found as `claude` is today: the daemon's
-  flags `--claude-bin <path>`, `--agy-bin <path>`, `--codex-bin <path>`, each
-  defaulting to the command's name looked up on the daemon's `PATH`. The
-  local daemon gets the app's `PATH`; a remote daemon gets its owner's
-  login-shell `PATH` from the start script. No setting in the app [my call]:
-  a program the login shell cannot find is fixed in the login shell.
-- **The daemon checks each program**: at its start (in the background, never
-  delaying readiness), on `POST /v1/programs/check`, and again before it
-  refuses anything for a program whose last check is more than 10 seconds
-  old (so installing a program and retrying works without Check again). A
-  check finds the file (a path given, or the first executable of that name on
-  `PATH`), runs `<bin> --version` with stdin closed, at most 5 seconds, at
-  most 4 KiB read, with the daemon's environment less `SMITHAGENTS_SECRET_*`
-  (and `AGY_CLI_DISABLE_AUTO_UPDATE=true` for agy), and reads the first
-  `N.N.N` in what it printed. The rest of the output is dropped.
-- **agy's check then makes its `/usage` run** [decided]: `agy --gemini_dir
-  <home>/agy-home --log-file <file> -p /usage`, with the same environment,
+- **On the daemon's runtime** [decided: "the daemon should run on same
+  [place] that the agents run"]. A program is its plugin's command, found as
+  every plugin's command is found [decided: ruling 5]: by its bare name
+  (`claude`, `agy`, `codex`) in `PATH`, then mise's shims folder,
+  `/opt/homebrew/bin`, `/usr/local/bin` and `~/.local/bin`, keeping only a
+  regular executable owned by root or the daemon's user and written by no
+  one else (the plugin host's `CommandFinder`). The local daemon gets the
+  app's `PATH`; a remote daemon gets its owner's login-shell `PATH` from the
+  start script; a program mise installed is found through mise's shims
+  where `PATH` lacks them. The harness runs the file the check found. No
+  setting in the app [my call]. (Today `claude` is found on `PATH` alone;
+  "Compatibility" says what this changes.)
+- **The flags stay, as the override of a command's path** [decided: ruling
+  5]: `--claude-bin <path>` (on `main`), `--agy-bin <path>` and `--codex-bin
+  <path>` (new). With one, the daemon runs that file for that program, as
+  given, with no lookup and no check of who owns it (the person who started
+  the daemon chose it, as today), and checks its version as a found file's;
+  a value with no `/` is a command name, looked up as above. `CommandFinder`
+  gains overrides, a command's name to a path, which `find` answers before
+  its folders, and the daemon builds its finder with the three flags. So
+  every test that starts a daemon with `--claude-bin <fake-claude>` runs
+  unchanged, `--agy-bin` and `--codex-bin` point the daemon's tests at
+  `fake-agy` and `fake-codex`, and a test of the plugin host gives a finder
+  folders of its own holding a stand-in of that name, as its install tests
+  do for `mise`. While a flag overrides a program's path, its Install is
+  refused [my call]: 409 `command_overridden`, `this daemon was started with
+  FLAG, so it runs that file; an install would not change what runs`.
+- **The daemon checks each program as the plugin host checks a command**,
+  and the program's state is derived from that one check (below)
+  [decided: ruling 5]: at its start (in the background, never delaying
+  readiness), on `POST /v1/programs/check`, when its plugin's status is
+  read (the plugin host's rule for a plugin without resources, trusted 60
+  seconds), after an install, and again before it refuses anything for a
+  program whose last check is more than 10 seconds old (so installing a
+  program by hand and retrying works without Check again). A check finds the
+  file, runs `<file> --version` as the plugin host runs every command (no
+  shell, from `/`, stdin closed, stderr discarded, every `SMITHAGENTS_*`
+  variable left out, at most 10 seconds), with its binding's `fixed_env`
+  (`AGY_CLI_DISABLE_AUTO_UPDATE=true` for agy), and compares the first
+  version in the first line it printed with the command's `min_version`.
+  The plugin host's check takes those variables from its caller ("What this
+  changes in the plugin part").
+- **agy's check then makes its plan run** [decided]: its binding's
+  `plan_windows_args`, `agy --gemini_dir <home>/agy-home --log-file <file>
+  -p /usage` (the adapter puts its two flags first), with the same environment,
   stdin closed, at most 15 seconds [my call], at most 4 KiB read; it spends
   nothing (no model turn). Exit 0 with at least one line it can read ("Limits per
   program") proves that agy takes `--gemini_dir`, which `agy --help` does not
@@ -632,13 +973,33 @@ file's path (notes on the table).
   sentence, and no agy run starts (never in the owner's own folder instead).
   Anything else (signed out, offline, nothing it can read) leaves the state
   as `--version` made it.
-- **States**: `unchecked`, `ready`, `unknown_version` (found, version not
-  read: it runs), `missing`, `too_old` (older than its minimum, compared as
-  three numbers), `unsupported` (this build has no harness for it, or an agy
-  that refuses `--gemini_dir`). A program is **usable** in `unchecked`,
-  `ready` and `unknown_version`.
+- **States: one list, derived** [decided: ruling 5]. A program's state is
+  read from its plugin's state, its command's state (the plugin host's
+  `CommandState`, the same check that makes the plugin `needs_setup`) and
+  its sign-in; there is no list of the program's own beside the plugin's.
+
+  | State | Derived from | Usable |
+  | --- | --- | --- |
+  | `turned_off` | its plugin is disabled [my call: the plugin routes can disable any plugin] | no |
+  | `unsupported` | no loaded plugin provides it; this build has no adapter for it; or (agy) its plan run showed it refusing `--gemini_dir` | no |
+  | `missing` | the command is `Missing`: no file where the daemon looks (`NotFound`), or a file that did not say its version (`UnreadableVersion`) | no |
+  | `too_old` | the command is `TooOld`: older than `min_version`, compared as three numbers | no |
+  | `signed_out` | its sign-in: the program is held for a sign-in reason (this part's `refused`; with A2, its agents row of the program `refused`, `signed_out` or `other_sign_in`, each of which A2 makes a hold) | no: refused as the hold refuses (409 `program_held`), one way to refuse |
+  | `unchecked` | its command not checked since the daemon started [my call] | yes |
+  | `ok` | the command is `Ready`: found, and at least `min_version` | yes |
+
+  The first that applies, in the table's order, is the state. So the
+  plugin's `needs_setup` and the program's `missing` or `too_old` are one
+  check's answer read twice. Two states of the earlier text are gone:
+  `ready` is `ok`, and `unknown_version` (found, version not read: it ran)
+  is withdrawn, since the plugin host's rule is that a version it cannot
+  read is not known to be new enough [decided: ruling 5; the earlier call
+  8 is changed]. The ruling's list names `ok`, `missing`, `too_old`,
+  `unsupported` and signed out; `turned_off` and `unchecked` are mine, for
+  a disabled plugin and for the time before the first check.
 - **A program that is not usable**: a message to one of its agents is refused
-  before it is kept (409 `program_unavailable`, the sentence); New agent with
+  before it is kept (409 `program_unavailable`, the sentence, or for
+  `signed_out` the hold's 409 `program_held`); New agent with
   it is refused the same way; an intent's start fails before anything is
   made (`last_start_error`: `could not start the agent: <sentence>`) and is
   tried again at later passes and on `programs_updated`; a polish pass fails
@@ -647,22 +1008,181 @@ file's path (notes on the table).
 - **agy's auto-updater** runs in the background whenever agy starts and holds
   a lock; several agents starting at once can wait on it [documented in agy's
   troubleshooting]. Every agy process the daemon starts gets
-  `AGY_CLI_DISABLE_AUTO_UPDATE=true` [my call]; agy updates when its owner
-  runs it.
+  `AGY_CLI_DISABLE_AUTO_UPDATE=true` [my call], now from its manifest's
+  `fixed_env`; agy updates when its owner runs it.
+- **`git` is checked and reported, never installed** [decided: ruling 10].
+  The same check (at the start, on `POST /v1/programs/check`) finds git as
+  the daemon runs it today (`--git-bin`, else `git` on the daemon's `PATH`:
+  how git is found does not change), runs `git --version` under the rules
+  of every command, and reads its version (`git version 2.47.1` gives
+  2.47.1; no minimum). `GET /v1/programs` answers it as `git`, beside the
+  programs: `ok` with its path and version, `missing`, or `unchecked`. The
+  sentence when it is missing: `git is not installed on this runtime: no git
+  on the daemon's PATH. Agents need it for every repository that is not a
+  plain folder. Install it there with the system's own installer, then Check
+  again in Settings, Agent defaults.` It refuses nothing that is not refused
+  today: adding or working in a git repository already fails with its own
+  sentence, and folder mode needs no git [my call]. It is shown in the
+  runtime's info area (decision 60: a line `git 2.47.1`, or the sentence
+  with the warning mark) and at the foot of Settings, Agent defaults' Agent
+  programs group.
 - **A remote daemon's check** (the app's check over SSH, before a daemon
-  runs) reports, per program, `program_claude=`, `program_agy=`,
-  `program_codex=` with the path `command -v` finds under the owner's
-  login-shell `PATH`, or empty. It runs no program. The version is the
-  daemon's to find once it runs. The app says after a check that finds none:
-  `Not found on build.example: agy, Codex. Agents there can use Claude Code
-  only, until they are installed.` (only the missing ones named; nothing when
-  all three are found).
+  runs; B1's install-over-SSH plan already reports `claude=` and
+  `claude_version=`) reports, for git, mise and each program, the path
+  `command -v` finds under the owner's login-shell `PATH`, or empty, and the
+  first line its `--version` prints: `git=`, `git_version=`, `mise=`,
+  `mise_version=`, `claude=`, `claude_version=`, `agy=`, `agy_version=`,
+  `codex=`, `codex_version=` [my call: B1's key names kept, the rest made
+  alike]. It runs nothing but `--version` (agy's with
+  `AGY_CLI_DISABLE_AUTO_UPDATE=true`), each for at most 5 seconds; whether
+  a version is new enough is the daemon's to say once it runs. Its step
+  "Check the machine" says what it found: `Linux x86_64 · git 2.43.0 · mise
+  2026.10.19 · Claude Code 2.1.332`. The app says after a check that finds
+  a program missing: `Not found on build.example: agy, Codex. Agents there
+  can use Claude Code only until they are installed. Once the daemon runs
+  there, Settings, Agent defaults, can install Codex with mise; agy is
+  installed by hand.` (only the missing ones named; the third sentence
+  names the missing ones that have a mise package, and its last clause is
+  there only when agy is missing; nothing when all three are found), and, when git is
+  missing: `git is not installed on build.example, so agents there can work
+  only in plain folders until it is installed.` A missing mise is not
+  reported: an Install installs it.
+
+### Installing a program, and mise
+
+[decided: the owner's "yes install with mise; if install is missing -
+install mise"; the coordinator's rulings 7 to 9 and 11]
+
+- **The route is the plugin's.** Each program is a built-in plugin's
+  command, so the built route `POST
+  /v1/plugins/{plugin_id}/commands/{command}/install` installs it
+  (`claude-code`/`claude`, `agy`/`agy`, `codex`/`codex`); this part adds no
+  install route of its own. It runs `mise use --global <spec>` for the
+  command's `install.mise` (installing the program and adding it to the
+  user's global mise configuration, so it is on the user's `PATH` through
+  mise's shims too), one install at a time per daemon
+  (`install_in_progress`), mise's own install within it. Afterwards the
+  command is checked again, and `programs_updated` is published when the
+  program's state changed.
+- **Only when a person asks.** Nothing is installed except in answer to that
+  route: never at a daemon's start, never by a check, a turn, an intent or a
+  scheduled run [decided: ruling 8]. In the app it is the Install of a
+  program's block in Settings, Agent defaults.
+- **On its own runtime.** The app asks the daemon of the runtime it shows,
+  and a daemon on a remote machine installs there, as the user it runs as
+  [decided: ruling 9]. No daemon installs on another runtime.
+- **Signing in is never done by SmithAgents** [decided: ruling 9]. An
+  install installs the program only; the owner signs it in on that runtime
+  (A2's Sign-ins say how).
+- **The hints, and where each comes from** [decided: ruling 7]:
+
+  | Program | `install.mise` | From |
+  | --- | --- | --- |
+  | Claude Code | `npm:@anthropic-ai/claude-code` | Claude Code's setup page names this npm package, beside its native installer (a script piped into a shell, so not used) and Homebrew. Claude Code's npm install needs Node.js 18 or newer to run [documented by Claude Code], and mise's npm backend does not install Node.js with what it installs [documented by mise]: on a runtime without Node.js, the install succeeds and the check that follows finds a `claude` that does not say its version (`missing`, with its sentence) [unconfirmed: not run]. |
+  | Codex | `npm:@openai/codex` | Codex's repository names `npm install -g @openai/codex`, and the same need of Node.js [unconfirmed]. It also names binaries on its GitHub Releases, which mise's registry reaches as `aqua:openai/codex` without Node.js; that spec is mise's, not Codex's documentation, so it is not used [unconfirmed]. |
+  | agy | none [unconfirmed] | Antigravity's install page names an install script (which puts `agy` in `~/.local/bin`, a folder the lookup searches), Homebrew and winget, and no mise package; none was found elsewhere. So agy has no Install: the route answers its built `no_installer`, and agy's block says `Install agy by hand on this runtime: https://antigravity.google/docs/cli/install`. |
+
+**mise, when it is missing** [decided: ruling 8]. When the install finds no
+mise (the same lookup: `PATH`, mise's shims, `/opt/homebrew/bin`,
+`/usr/local/bin`, `~/.local/bin`), the same Install installs mise first,
+then runs `mise use --global <spec>` with it.
+
+1. **Which mise.** One fixed version, and per supported target one release
+   file and its SHA-256, as constants in the plugin host, in a new module
+   `crates/plugin-host/src/mise.rs` beside `commands.rs`:
+
+   ```rust
+   /// The mise this daemon installs when none is found. Changing it is a
+   /// change of these constants, reviewed: nothing is fetched at run time to
+   /// decide what is trusted.
+   pub const MISE_VERSION: &str = "…";
+   pub const MISE_DOWNLOAD_BASE: &str = "https://github.com/jdx/mise/releases/download";
+   pub struct MiseRelease {
+       /// The daemon's own build target, `cfg(target_os, target_arch)`.
+       pub target: &'static str,
+       /// The release's file for that target, `mise-v<version>-<platform>`.
+       pub file: &'static str,
+       /// Its SHA-256 in hex, copied from the release's `SHASUMS256.txt`.
+       pub sha256: &'static str,
+   }
+   pub const MISE_RELEASES: [MiseRelease; 4] = [/* macos-aarch64: …-macos-arm64,
+       macos-x86_64: …-macos-x64, linux-x86_64: …-linux-x64-musl,
+       linux-aarch64: …-linux-arm64-musl */];
+   ```
+
+   The plan that builds it sets `MISE_VERSION` to a mise release at least
+   two weeks old when the plan is written, and copies each file's SHA-256
+   from that release's `SHASUMS256.txt` by hand, once, for its reviewer to
+   read again. The target is the daemon's own build (a daemon is built for
+   the machine it runs on), so a daemon on a remote machine fetches that
+   machine's file. The Linux files are mise's static builds (`-musl`), which
+   need no particular C library [my call]. The files' exact names
+   [unconfirmed: from mise's naming of its release files; the plan reads
+   them on the release page].
+2. **Download** `<base>/v<version>/<file>` over HTTPS, following redirects to
+   `https` addresses only (GitHub serves release files from another host),
+   at most 5 minutes and 100 MB [my call], streamed into a new file in
+   `~/.local/bin` named `.mise-<16 hex digits>.part`, mode 0600, its SHA-256
+   computed as it is written; the `.part` file is removed however the
+   install ends, unless it was renamed into place. The base is the constant; only a test gives
+   another (a loopback stand-in), through the installer's constructor; no
+   flag or variable changes where mise comes from.
+3. **Check** that SHA-256 against the constant before the file is made
+   executable. A file that differs is deleted.
+4. **Place** it: mode 0755, renamed to `~/.local/bin/mise`, where mise's own
+   installer puts it for a user (`$HOME/.local/bin`, made with mode 0755
+   when it is missing). Never as root: a daemon whose effective user is root
+   does not install mise (`mise_missing`, below); no `sudo`, no script from
+   the network, no shell. A file already at `~/.local/bin/mise` that the
+   lookup refused (written by others, or not a regular executable) is never
+   replaced: the install fails.
+5. **Prove** it: `~/.local/bin/mise --version`, read as a command's version
+   is, must give `MISE_VERSION`; else the file is removed and the install
+   fails. Then `mise use --global <spec>` runs, as built, for at most its
+   10 minutes.
+
+Every failure of these steps answers 502 `mise_install_failed` (new), each
+message a fixed sentence holding nothing mise or the network printed; the
+log gives the step and an I/O error's kind, and names no path but
+`~/.local/bin`:
+
+| Step | Message |
+| --- | --- |
+| the download: an HTTP status | `mise VERSION could not be downloaded (HTTP status N); nothing was installed` |
+| the download: the connection | `mise VERSION could not be downloaded (the connection failed); nothing was installed` |
+| the download: 5 minutes passed | `mise VERSION could not be downloaded within 5 minutes; nothing was installed` |
+| the download: over 100 MB | `mise VERSION could not be downloaded: it was larger than 100 MB; nothing was installed` |
+| the checksum | `the mise VERSION that was downloaded is not the file mise published (its SHA-256 differs), so it was deleted; nothing was installed` |
+| the write | `mise could not be written to ~/.local/bin (REASON); nothing was installed`, REASON one of `permission denied`, `no space left`, `the daemon has no home folder`, `a file named mise is there that the daemon does not run`, `a file system error` |
+| the proof | `mise VERSION was written to ~/.local/bin but does not run on this runtime, so it was removed; nothing was installed` |
+
+`mise_missing` (409, built) stays for the two cases where there is no mise
+to install: a target with no file in the table (`mise is not installed,
+and SmithAgents has no mise for this kind of machine (OS ARCH); install it
+from https://mise.jdx.dev, then try again`), and a daemon that runs as root
+(`mise is not installed, and SmithAgents does not install it as root;
+install it from https://mise.jdx.dev, then try again`). Once mise is
+installed, a `mise use` that fails answers as built (`install_failed`), and
+mise stays installed.
 
 ### Sign-in per program
 
+A program's sign-in belongs to a daemon, so to one runtime: each daemon
+checks, assigns and holds the sign-ins of its own programs, and the app
+shows them per runtime [decided: the coordinator's ruling on words]. Its
+sign-in rule (the first two rows below) is its manifest's
+`sign_in_variables` and `sign_in_folder`, and its check (the row "A check
+that spends nothing") is declared through A2's `[sign_in]`, which A2's
+first plan adds to the three manifests [decided: ruling 2; who adds it, my
+call]. Each check runs as its adapter runs the program: with the agent's
+environment for that program, the adapter's own flags (agy's `--gemini_dir`
+and `--log-file`, Codex's `-c cli_auth_credentials_store="file"` with an own
+folder), and the adapter reading what the row says. agy's check is its plan
+run: one run, at most once a minute, is both.
+
 | | Claude Code | agy | Codex |
 | --- | --- | --- | --- |
-| **Variables it reads for its sign-in** | the 19 of the agent's environment plan (6 provider switches, 11 credentials, `ANTHROPIC_BASE_URL`, `ANTHROPIC_CUSTOM_HEADERS`) | the switch `AGY_ADC_AUTH`; the credential `GEMINI_API_KEY` (used only with `modelProvider: "gemini"`); where requests go, `GOOGLE_GEMINI_BASE_URL` | the credentials `CODEX_API_KEY`, `OPENAI_API_KEY`, `CODEX_ACCESS_TOKEN`; where requests go, `OPENAI_BASE_URL` |
+| **Variables it reads for its sign-in** | the 19 of its manifest, A1 plan 3's list (6 provider switches, 11 credentials, `ANTHROPIC_BASE_URL`, `ANTHROPIC_CUSTOM_HEADERS`) | the switch `AGY_ADC_AUTH`; the credential `GEMINI_API_KEY` (used only with `modelProvider: "gemini"`); where requests go, `GOOGLE_GEMINI_BASE_URL` | the credentials `CODEX_API_KEY`, `OPENAI_API_KEY`, `CODEX_ACCESS_TOKEN`; where requests go, `OPENAI_BASE_URL` |
 | **Its folder variable** | `CLAUDE_CONFIG_DIR` | none: its configuration folder is a flag, `--gemini_dir`, always `<home>/agy-home` [decided], and it holds no login | `CODEX_HOME` |
 | **Precedence, highest first** | as the agent's environment plan says | an API key (`modelProvider` gemini with `GEMINI_API_KEY`; seen: an invented key was refused, not passed over for the stored login); Application Default Credentials (`AGY_ADC_AUTH=true`); the stored login | `CODEX_API_KEY` (documented for `exec`); the stored login in `CODEX_HOME` (ChatGPT, or an API key given to `codex login --with-api-key`). Whether `exec` reads `OPENAI_API_KEY`, `CODEX_ACCESS_TOKEN` or `OPENAI_BASE_URL` itself is [unconfirmed]; they are listed because inheriting them could only send a credential elsewhere |
 | **Left inherited on purpose** | as the agent's environment plan says | `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`, `GOOGLE_CLOUD_QUOTA_PROJECT`, `GOOGLE_APPLICATION_CREDENTIALS` (inert without the switch; an agent's tools use them) | `CODEX_CA_CERTIFICATE`, `SSL_CERT_FILE` |
@@ -698,32 +1218,37 @@ computer and one OS user only with a Gemini API key per daemon (top of this
 document). agy's stored login is one per OS user, shared by every daemon of
 that user and by Antigravity's app and editor extensions.
 
-**What the app can know.** Whether this Workspace's agy uses its stored login
-or an API key: it uses the stored login unless `[agent_env]` names
-`GEMINI_API_KEY` (the secrets overview lists the names; A2's agy row says
-which). Where the Workspace runs: this computer, or another machine and the
-OS user it signs in as over SSH. How many other Workspaces the app knows on
-that same computer (its list of Workspaces).
+**What the app can know.** Whether this runtime's agy uses its stored login
+or an API key: it uses the stored login unless its daemon's `[agent_env]`
+names `GEMINI_API_KEY` (the secrets overview lists the names; A2's agy row
+says which). Where the runtime is: this computer, or another machine and the
+OS user it signs in as over SSH. How many other runtimes the app knows on
+that same computer (its list of Workspaces, which lives in the client, and
+their runtimes).
 
-**What it cannot know.** Whether another Workspace uses agy at all, or with
-its stored login: another Workspace's `[agent_env]` is read only by its own
-daemon, which may not be running, and the app never reads a `secrets.toml`.
-Which Google account the stored login is: agy has no status command and
-prints no account in its output (its log names it, and SmithAgents never
-reads a log). Whether Antigravity's own app is signed in
+**What it cannot know.** Whether another runtime's daemon uses agy at all,
+or with its stored login: another daemon's `[agent_env]` is read only by
+that daemon, which may not be running, and the app never reads a
+`secrets.toml`. Which Google account the stored login is: agy has no status
+command and prints no account in its output (its log names it, and
+SmithAgents never reads a log). Whether Antigravity's own app is signed in
 with it.
 
-So the app does not wait for "two Workspaces both use it" (it cannot see
-that); it says what is shared whenever this Workspace's agy uses the stored
+So the app does not wait for "two runtimes both use it" (it cannot see
+that); it says what is shared whenever this runtime's agy uses the stored
 login. On agy's row (A2's Sign-ins popover and Settings, and agy's block in
 Agent defaults), under its state:
 
 | Where | Sentence |
 | --- | --- |
-| this computer, other Workspaces known on it | `Uses the Google sign-in stored for your user on this computer, the same as every Workspace of yours here that uses agy without an API key, and Antigravity's own app. To give this Workspace a sign-in of its own, give it a Gemini API key (GEMINI_API_KEY in Secrets).` |
-| this computer, no other Workspace known on it | `Uses the Google sign-in stored for your user on this computer, shared with Antigravity's own app and any Workspace you add here later. To give this Workspace a sign-in of its own, give it a Gemini API key (GEMINI_API_KEY in Secrets).` |
-| another machine | `Uses the Google sign-in stored for dev on build.example, the same as every Workspace that runs agy there as dev without an API key. To give this Workspace a sign-in of its own, give it a Gemini API key (GEMINI_API_KEY in Secrets).` (`dev` and `build.example` from the SSH destination; without a user in it: `for the user it signs in as on build.example`) |
+| this computer, other runtimes known on it | `Uses the Google sign-in stored for your user on this computer, the same as every runtime of yours here that uses agy without an API key, and Antigravity's own app. To give this runtime a sign-in of its own, give it a Gemini API key (GEMINI_API_KEY in Secrets).` |
+| this computer, no other runtime known on it | `Uses the Google sign-in stored for your user on this computer, shared with Antigravity's own app and any runtime you add here later. To give this runtime a sign-in of its own, give it a Gemini API key (GEMINI_API_KEY in Secrets).` |
+| another machine | `Uses the Google sign-in stored for dev on build.example, the same as every runtime that runs agy there as dev without an API key. To give this runtime a sign-in of its own, give it a Gemini API key (GEMINI_API_KEY in Secrets).` (`dev` and `build.example` from the SSH destination; without a user in it: `for the user it signs in as on build.example`) |
 | an API key is named | nothing |
+
+"Runtime" is the word the app uses for a Workspace's machine (the
+glossary); each Workspace's local runtime on this computer has a daemon and
+a home of its own, so two of them are two runtimes here.
 
 The guide (`docs/agent-programs.md`) says the same, and why the app cannot
 tell which account it is.
@@ -740,38 +1265,54 @@ program P, what its process is given, in order, the later winning:
    another program**: `CLAUDE_CODE_OAUTH_TOKEN` named in `[agent_env]` reaches
    Claude Code's agents only, `CODEX_API_KEY` Codex's only. Every other
    variable (`GH_TOKEN`, `NPM_TOKEN`) reaches every agent.
-3. What the daemon sets itself: `AGY_CLI_DISABLE_AUTO_UPDATE=true` for agy's
-   processes; nothing for the others.
+3. What P's binding sets, its manifest's `fixed_env`:
+   `AGY_CLI_DISABLE_AUTO_UPDATE=true` for agy's processes; nothing for the
+   others.
 
 Polish passes get the same as an agent of the program they run under. A
 variable inherited from the daemon of another program's list is left as it is
 (an agent may run another program as a tool); only what `[agent_env]` names
 is kept to its program.
 
+The rules are data from the manifests [decided: ruling 2]: A1 plan 3's
+`SignInRule` gains owned lists, made from each loaded agent provider's
+`[provides.agent]` when the plugins load, and the code that applies them
+knows no program, as A1 plan 3 already says of it.
+
 ```rust
 // smithagents_core::secrets
 pub struct SignInRule {
     pub program: AgentProgram,
-    pub variables: &'static [&'static str],
-    pub folder: Option<&'static str>,
+    /// Its manifest's `sign_in_variables`.
+    pub variables: Vec<String>,
+    /// Its manifest's `sign_in_folder`.
+    pub folder: Option<String>,
 }
-pub const CLAUDE_CODE_SIGN_IN: SignInRule;   // the 19, CLAUDE_CONFIG_DIR
-pub const AGY_SIGN_IN: SignInRule;           // AGY_ADC_AUTH, GEMINI_API_KEY, GOOGLE_GEMINI_BASE_URL; none
-pub const CODEX_SIGN_IN: SignInRule;         // CODEX_API_KEY, OPENAI_API_KEY, CODEX_ACCESS_TOKEN, OPENAI_BASE_URL; CODEX_HOME
-pub fn sign_in_rule(program: AgentProgram) -> &'static SignInRule;
+/// One rule per program a loaded agent provider provides; no name in two.
+pub struct SignInRules { /* … */ }
+impl SignInRules {
+    pub fn rule(&self, program: AgentProgram) -> Option<&SignInRule>;
+    /// The program whose sign-in or folder variable `name` is, if any.
+    pub fn program_of(&self, name: &str) -> Option<AgentProgram>;
+}
 /// Whether `name` is a sign-in or folder variable of `rule`'s program.
 pub fn assigns_sign_in(rule: &SignInRule, name: &str) -> bool;
-/// The program whose sign-in or folder variable `name` is, if any.
-pub fn sign_in_program(name: &str) -> Option<AgentProgram>;
 
 // crate::child_env
 pub(crate) fn agent_process_env(snapshot: impl IntoIterator<Item = (OsString, OsString)>,
-                                given: &AgentEnv, rule: &SignInRule) -> Vec<(OsString, OsString)>;
-pub(crate) fn set_agent_env(cmd: &mut Command, given: &AgentEnv, rule: &SignInRule) -> &mut Command;
+                                given: &AgentEnv, program: AgentProgram, rules: &SignInRules,
+                                fixed: &[(String, String)]) -> Vec<(OsString, OsString)>;
+pub(crate) fn set_agent_env(cmd: &mut Command, given: &AgentEnv, program: AgentProgram,
+                            rules: &SignInRules, fixed: &[(String, String)]) -> &mut Command;
 ```
 
-No name is in two lists (a test says so). Masking is unchanged: the values a
-turn is given are masked in what it prints.
+A1 plan 3's constant `CLAUDE_CODE_SIGN_IN` (and its
+`CLAUDE_CODE_SIGN_IN_VARIABLES`) becomes the list in Claude Code's manifest;
+a test holds the manifest's 19 equal to A1 plan 3's, in its order. No name
+is in two rules: the plugin load says so ("Agent providers"), and a test
+does too. A program with no loaded provider has no rule, and no agent of it
+runs (`unsupported`). Masking is unchanged: the values a turn is given are
+masked in what it prints.
 
 ### Limits per program
 
@@ -787,7 +1328,7 @@ turn is given are masked in what it prints.
   Codex's account, and holding a Codex intent for it would be wrong. A
   reading is kept per (program, window). The `plan` hold names its program
   and holds the queued intents that would start under that program (the
-  intent's `program`, else the Workspace's default); the others start.
+  intent's `program`, else the default program); the others start.
   Claude Code reports its windows in its stream and agy's are read from a
   run of their own (below); Codex reports none, so for Codex "the plan's
   limit is reached" holds nothing: its windows are "not known". What keeps
@@ -824,13 +1365,13 @@ turn is given are masked in what it prints.
   - **Which group a model belongs to**, by its slug, as `agy models` lists
     them: `gemini-…` to `gemini_models`; `claude-…` and `gpt-…` to
     `claude_and_gpt_models`. The daemon always passes `--model` for agy (the
-    Workspace's agy model, else the default slug), so a run with no model
+    runtime's agy model, else the manifest's `default_model`), so a run with no model
     cannot arise [decided]. A slug whose group the daemon cannot tell holds
     nothing: its windows' reading is "unknown"; the program hold still
     applies.
   - **What is held, and until when**: with C1's "The plan's limit is
     reached" On, the queued intents that would start under agy, while a
-    window of the group of the Workspace's agy model reads `rejected` in its
+    window of the group of the runtime's agy model reads `rejected` in its
     newest reading; until the latest believed reset time of those windows
     (C1's `believed_reset`), or `PLAN_RETRY_AFTER` after the reading when
     none is believed. As C1's plan hold, it holds no message.
@@ -906,7 +1447,7 @@ daemon stops do not, because it is agy that did not start, not a person who
 stopped it.
 
 **What is held**, on this daemon and for P only. Queued intents that would
-start under P (the intent's `program`, else the Workspace's default) stay
+start under P (the intent's `program`, else the default program) stay
 Queued: the queue does not try them, so they get no start error and nothing is
 made. Send on a Complete intent of P queues it. A message or chat to an agent
 of P is refused before it is kept (409 `program_held`). A polish pass under P
@@ -958,8 +1499,9 @@ program, one way to refuse.
 On the wire, each program's status gains `hold`:
 
 ```json
-{"program": "codex", "name": "Codex", "command": "codex", "state": "ready",
- "path": "/path/to/codex", "version": "0.151.0", "minimum": "0.151.0", "message": null,
+{"program": "codex", "plugin_id": "codex", "name": "Codex", "command": "codex", "state": "ok",
+ "path": "/path/to/codex", "version": "0.151.0", "minimum": "0.151.0",
+ "installable": true, "install_url": "https://github.com/openai/codex", "message": null,
  "checked_at": "2026-11-29T10:00:00Z",
  "hold": {"reason": "failing", "since": "2026-11-29T14:10:00Z",
           "until": "2026-11-29T14:25:00Z", "probing": false}}
@@ -967,7 +1509,10 @@ On the wire, each program's status gains `hold`:
 
 `hold` is `null` when P is not held; `reason` is `limit`, `refused` or
 `failing` (A2 adds its own); `until` is `null` for a hold a person must
-clear; `probing` is true from `until` on, until the probe's run ends.
+clear; `probing` is true from `until` on, until the probe's run ends. While
+the reason is a sign-in's (`refused`, and A2's), the program's `state` is
+`signed_out` ("Where a program must be"): the state says what the person
+reads, the hold what is refused.
 
 ### Routes, events and errors
 
@@ -976,10 +1521,11 @@ repeats what the client sent.
 
 | Route | Body | Answer |
 | --- | --- | --- |
-| `GET /v1/programs` | | 200, the three programs' status; runs nothing |
-| `POST /v1/programs/check` | `{}` | 200, the status after checking all three (at most 5 s each, at once) |
+| `GET /v1/programs` | | 200, the three programs' status and git's; runs nothing |
+| `POST /v1/programs/check` | `{}` | 200, the status after checking all three and git (at most 10 s each, at once) |
 | `POST /v1/programs/{program}/try-again` | `{}` | 200, the status: the program's hold ended and it is probing; the same answer when it was not held; 400 `unknown_program` |
-| `POST /v1/agents` | `{"repo_id": "…", "program": "codex"}` (`program` optional: the Workspace's default) | as today; 409 `program_unavailable` |
+| `POST /v1/plugins/{plugin_id}/commands/{command}/install` (built) | none | as built ("Installing a program, and mise"); also 502 `mise_install_failed`, 409 `command_overridden` |
+| `POST /v1/agents` | `{"repo_id": "…", "program": "codex"}` (`program` optional: the default program) | as today; 409 `program_unavailable` |
 | `PUT /v1/intents/{id}/program` | `{"program": "codex"}` or `{"program": null}` | 200, the intent; 409 `invalid_state` once it is Sent or Resolved |
 | `GET`, `PUT /v1/agent-defaults` | the record above | as today; 400 `invalid_model` |
 | `POST /v1/agents/{id}/messages`, `.../chat` | as today | also 409 `program_unavailable`, 409 `program_held` |
@@ -987,23 +1533,32 @@ repeats what the client sent.
 
 ```json
 {"programs": [
-  {"program": "claude_code", "name": "Claude Code", "command": "claude", "state": "ready",
-   "path": "/path/to/claude", "version": "2.1.332", "minimum": "2.1.331",
-   "message": null, "checked_at": "2026-11-29T10:00:00Z"},
-  {"program": "agy", "name": "agy", "command": "agy", "state": "unknown_version",
-   "path": "/path/to/agy", "version": null, "minimum": "1.5.18",
-   "message": "agy did not say its version; SmithAgents runs it anyway.", "checked_at": "2026-11-29T10:00:00Z"},
-  {"program": "codex", "name": "Codex", "command": "codex", "state": "missing",
-   "path": null, "version": null, "minimum": "0.151.0",
-   "message": "Codex is not installed where this Workspace's agents run: no codex on the daemon's PATH. Install it there, then Check again in Settings, Agent defaults.",
-   "checked_at": "2026-11-29T10:00:00Z"}]}
+  {"program": "claude_code", "plugin_id": "claude-code", "name": "Claude Code", "command": "claude",
+   "state": "ok", "path": "/path/to/claude", "version": "2.1.332", "minimum": "2.1.331",
+   "installable": true, "install_url": "https://code.claude.com/docs/en/setup",
+   "message": null, "checked_at": "2026-11-29T10:00:00Z", "hold": null},
+  {"program": "agy", "plugin_id": "agy", "name": "agy", "command": "agy",
+   "state": "unsupported", "path": "/path/to/agy", "version": "1.5.18", "minimum": "1.5.18",
+   "installable": false, "install_url": "https://antigravity.google/docs/cli/install",
+   "message": "This daemon cannot run agy yet.", "checked_at": "2026-11-29T10:00:00Z", "hold": null},
+  {"program": "codex", "plugin_id": "codex", "name": "Codex", "command": "codex",
+   "state": "missing", "path": null, "version": null, "minimum": "0.151.0",
+   "installable": true, "install_url": "https://github.com/openai/codex",
+   "message": "Codex is not installed on this runtime: no codex where the daemon looks for it. Install it in Settings, Agent defaults, then Check again there.",
+   "checked_at": "2026-11-29T10:00:00Z", "hold": null}],
+ "git": {"state": "ok", "path": "/usr/bin/git", "version": "2.47.1", "message": null,
+         "checked_at": "2026-11-29T10:00:00Z"}}
 ```
 
 `path` is on the daemon's machine and is shown to the owner; it is never
-logged. Each entry also has `hold` (see the program hold). Event:
+logged. `plugin_id` is the agent provider that provides the program (`null`
+with no provider), `command` its command's name, `minimum` its
+`min_version`. `installable` is true when the command has an `install.mise`
+and no flag overrides its path, so the app offers Install; `install_url` is
+the command's. Each entry has `hold` (see the program hold). Event:
 `{"type": "programs_updated", "data": {}}`, when any state, version, path or
-hold changes, including a hold's `until` passing (the daemon keeps one timer
-for the earliest); it also wakes the scheduler.
+hold changes, git's included, and including a hold's `until` passing (the
+daemon keeps one timer for the earliest); it also wakes the scheduler.
 
 | Status | Code | Message |
 | --- | --- | --- |
@@ -1011,15 +1566,21 @@ for the earliest); it also wakes the scheduler.
 | 409 | `program_held` | the hold's sentence (below) |
 | 400 | `unknown_program` | `The program is claude_code, agy or codex.` |
 | 400 | `invalid_model` | `A model is 1 to 100 letters, digits and . _ : / @ [ ] -, and does not start with -.` |
+| 409 | `command_overridden` | `this daemon was started with FLAG, so it runs that file; an install would not change what runs` (on the plugin's install route) |
+| 502 | `mise_install_failed` | the step's sentence ("Installing a program, and mise"; on the plugin's install route) |
 
 ### What is stored
 
-The next free migration number when this part merges (`0008` unless D2's
-second plan merged first and took it; then `0009`), `NNNN_agent_programs.sql`:
+Two migrations, one per plan that needs it [my call: plans 3 and 4 below],
+each the next free number when its plan merges (`0008` and `0009` unless
+D2's second plan took `0008` first). Plan 3's `NNNN_agent_programs.sql`:
 
 - `agents` gains `program TEXT NOT NULL DEFAULT 'claude_code'`: every
   existing agent is a Claude Code agent.
-- `intents` gains `program TEXT` (null: the Workspace's default).
+- `intents` gains `program TEXT` (null: the default program).
+
+Plan 4's `NNNN_program_holds.sql`:
+
 - `run_usage` gains `program TEXT NOT NULL DEFAULT 'claude_code'`.
 - `plan_windows` is rebuilt with `program TEXT NOT NULL` and the primary key
   `(program, window)`; its rows move with `program = 'claude_code'`.
@@ -1031,14 +1592,20 @@ second plan merged first and took it; then `0009`), `NNNN_agent_programs.sql`:
 - The agent defaults' new members live in the `settings` row as JSON; a row
   without them reads as Claude Code with every model and effort the
   program's own.
-- Program status is in memory only, but for its hold.
+- Program status is in memory only, but for its hold; git's status is in
+  memory only. The agent providers' manifests are in the binary; a disabled
+  one is kept as every plugin's enabled state is (the plugin store, built).
 - On disk, in the daemon's home: `agy-home/` (agy's own folder, filled by
   agy: its configuration and conversations; never read or written by
   SmithAgents) and `logs/agy/` (the 50 newest agy logs).
+- Outside the home, only in answer to an Install: `~/.local/bin/mise` (and
+  that folder when it is missing), and what `mise use --global` writes
+  (mise's data folder and the user's global mise configuration).
 
 ### The app
 
-**Settings, Agent defaults** gains, above "Agents working at once":
+**Settings, Agent defaults** is the shown runtime's (its daemon's agent
+defaults, as its limits are), and gains, above "Agents working at once":
 
 - `Program`, a menu button: `Claude Code`, `agy`, `Codex`, the current one
   checked; a program that is not usable is in the menu, disabled, with its
@@ -1047,8 +1614,17 @@ second plan merged first and took it; then `0009`), `NNNN_agent_programs.sql`:
   with.`
 - A group `Agent programs`, one block per program, its name as the title:
   - its status line (texts below);
+  - when the state is `missing` or `too_old` and the program is
+    `installable`: **Install** (the plugin's install route), with under it
+    `Installs PROGRAM on this runtime with mise, and mise itself (in
+    ~/.local/bin) when it is not there.`; while it runs, `Installing…`
+    (it can take minutes); a refusal shows the route's message under the
+    block. When it is not installable (agy): `Install agy by hand on this
+    runtime: https://antigravity.google/docs/cli/install`. [my call: no
+    question before Install; the button is the request]
   - `Model`, a text field, placeholder `The program's default` (agy's:
-    `gemini-3.8-flash-medium`, the slug used when the field is empty);
+    `gemini-3.8-flash-medium`, its manifest's `default_model`, used when the
+    field is empty);
   - `Effort`, a menu: `The program's default`, `Low`, `Medium`, `High`,
     `Extra high`, `Max` (not in agy's block: under its `Model` field,
     `agy's model names carry their effort, as gemini-3.8-flash-medium does.`);
@@ -1057,20 +1633,22 @@ second plan merged first and took it; then `0009`), `NNNN_agent_programs.sql`:
     and always `SmithAgents runs agy in a folder of its own, so agents run by
     agy do not use your MCP servers, plugins or hooks.`;
   - while the program is held: its hold line (below) and **Try again**.
-  - At the group's foot: **Check again** (`POST /v1/programs/check`); while
-    it runs, `Checking…`.
+  - At the group's foot: git's line (`git 2.47.1 · /usr/bin/git`, or the
+    daemon's sentence when it is missing), then **Check again** (`POST
+    /v1/programs/check`); while it runs, `Checking…`.
 
 | State | Status line |
 | --- | --- |
-| `ready` | `Version 2.1.332 · /path/to/claude` |
-| `unknown_version` | `Installed at /path/to/agy. Its version could not be read; it runs anyway.` |
-| `missing` | `Not installed on this computer.` (on another machine: `Not installed on build.example.`) |
+| `ok` | `Version 2.1.332 · /path/to/claude` |
+| `missing` | `Not installed on this computer.` (on another machine: `Not installed on build.example.`); a file that did not say its version: `Installed at /path/to/agy, but it did not say its version.` |
 | `too_old` | `Version 0.140.0 is older than 0.151.0, the oldest SmithAgents works with. Update it, then Check again.` |
 | `unsupported` | `This version of SmithAgents cannot run agy yet.` (an agy that refuses `--gemini_dir`: `This agy does not take --gemini_dir, so SmithAgents does not run it.`) |
+| `turned_off` | `Turned off on this runtime (its plugin is disabled).` |
+| `signed_out` | the hold's line (below) |
 | `unchecked` | `Not checked yet.` |
 | no status (an older daemon, or not read yet) | nothing |
 
-**New agent** keeps its click: an agent of the Workspace's default program.
+**New agent** keeps its click: an agent of the shown runtime's default program.
 Beside it a small menu button (accessible label `Choose the program for a new
 agent`) lists `New agent with Claude Code`, `New agent with agy`, `New agent
 with Codex`, the default's item ending ` (default)`, an unusable one disabled
@@ -1078,7 +1656,7 @@ with its status line as its tooltip. Choosing one then picks the repository
 as New agent does today.
 
 **An agent's row** shows, after its name, the program's name in the muted
-tone when it is not the Workspace's default (`Mercury  Codex`); the
+tone when it is not its runtime's default (`Mercury  Codex`); the
 accessible label and the compact marker's tooltip always name it: `Mercury,
 Codex, Working`. When the program is not usable, the row's status mark gains
 the warning tone and its tooltip ends with the status line.
@@ -1087,7 +1665,8 @@ the warning tone and its tooltip ends with the status line.
 agent gains `program`; its name comes from the same three names).
 
 **The intent editor**, beside Send while the intent is not Sent: `Program:`
-and a menu, `Workspace default (Claude Code)`, `Claude Code`, `agy`, `Codex`
+and a menu, `Default (Claude Code)` [my call: was `Workspace default (…)`;
+the default is the runtime's], `Claude Code`, `agy`, `Codex`
 (`PUT /v1/intents/{id}/program`). A queued intent's card names the program
 when it is not the default. A Sent intent's card shows its agent's.
 
@@ -1113,9 +1692,11 @@ daemon's sentence in the chat's notice.
 
 **What a person reads**:
 
-- A program missing or too old: the menus above; a message to its agent is
+- A program missing or too old: the menus above and its block's Install; a
+  message to its agent is
   refused with the daemon's sentence in the chat's notice; a queued intent
   reads `The agent could not start: <sentence>`.
+- git missing: its line in the runtime's info area and in Agent defaults.
 - A program signed out or refused: the program hold's texts above; with A2,
   A2's sentences, made per program (A2's design says them).
 - A program at its usage limit, or whose runs keep failing before they
@@ -1125,24 +1706,32 @@ daemon's sentence in the chat's notice.
 
 ### Every sentence the daemon writes
 
-`PROGRAM` is the program's name; `WHERE` is `where this Workspace's agents run`.
+`PROGRAM` is the program's name (its plugin's `name`), `COMMAND` its
+command's name, `FLAG` the flag that gave a path. Every sentence that said
+`where this Workspace's agents run` now says `on this runtime`: a program's
+install and state are its daemon's [decided: the coordinator's ruling on
+words].
 
 | Case | Sentence |
 | --- | --- |
-| missing, found by name | `PROGRAM is not installed WHERE: no COMMAND on the daemon's PATH. Install it there, then Check again in Settings, Agent defaults.` |
-| missing, a path given | `PROGRAM is not installed WHERE: nothing can run at PATH. Install it there, then Check again in Settings, Agent defaults.` |
-| too old | `PROGRAM VERSION is older than MINIMUM, the oldest version SmithAgents works with. Update it WHERE, then Check again in Settings, Agent defaults.` |
+| missing, found by name, installable | `PROGRAM is not installed on this runtime: no COMMAND where the daemon looks for it. Install it in Settings, Agent defaults, then Check again there.` |
+| missing, found by name, no mise package (agy) | `PROGRAM is not installed on this runtime: no COMMAND where the daemon looks for it. Install it there by hand (INSTALL_URL), then Check again in Settings, Agent defaults.` |
+| missing, a path given | `PROGRAM is not installed on this runtime: nothing can run at PATH, which the daemon was given with FLAG. Install it there, then Check again in Settings, Agent defaults.` |
+| missing: version unreadable | `PROGRAM did not say its version, so SmithAgents cannot tell that it is MINIMUM or newer. Update it on this runtime, then Check again in Settings, Agent defaults.` |
+| too old | `PROGRAM VERSION is older than MINIMUM, the oldest version SmithAgents works with. Update it on this runtime, then Check again in Settings, Agent defaults.` |
 | unsupported | `This daemon cannot run PROGRAM yet.` |
-| unsupported: agy refuses `--gemini_dir` | `This agy does not take --gemini_dir, which SmithAgents needs to run agy in a folder of its own rather than in yours. Use a version of agy that takes it WHERE, then Check again in Settings, Agent defaults.` |
-| version unreadable (usable) | `PROGRAM did not say its version; SmithAgents runs it anyway.` |
+| unsupported: agy refuses `--gemini_dir` | `This agy does not take --gemini_dir, which SmithAgents needs to run agy in a folder of its own rather than in yours. Use a version of agy that takes it on this runtime, then Check again in Settings, Agent defaults.` |
+| turned off | `PROGRAM is turned off on this runtime: its plugin, PLUGIN_ID, is disabled. Enable it, then try again.` |
+| git missing (reported, refuses nothing) | `git is not installed on this runtime: no git on the daemon's PATH. Agents need it for every repository that is not a plain folder. Install it there with the system's own installer, then Check again in Settings, Agent defaults.` |
+| an install, and mise | the sentences of "Installing a program, and mise" |
 | a polish pass cannot start it | `polish pass N could not start PROGRAM; check that it is installed, then retry` |
 | a polish pass failed in it | `polish pass N failed in PROGRAM; retry` |
 | agy's run ended interrupted (a stop, not counted by the program hold; the agent `Dead`, as a stopped Claude Code turn) | `the turn was interrupted` |
-| agy started no step within 120 s | `agy did not start the turn within 2 minutes. Its log is LOG on the machine where this Workspace's agents run.` (LOG the run's `--log-file`) |
+| agy started no step within 120 s | `agy did not start the turn within 2 minutes. Its log is LOG on this runtime.` (LOG the run's `--log-file`) |
 | agy refused a turn | `result.error`'s first line, cut to 300 characters, after `Agent process failed: ` |
 | a Codex answer that is not JSON | `PROGRAM's answer was not the JSON that was asked for` (log and `InvalidOutput`) |
 | held, `limit` | `PROGRAM's usage limit is reached, so its agents wait. Settings, Agent defaults, says when PROGRAM is tried again, and has Try again.` |
-| held, `refused` | `PROGRAM refused its sign-in, so its agents wait. Sign it in again where this Workspace runs, then press Try again in Settings, Agent defaults.` |
+| held, `refused` | `PROGRAM refused its sign-in, so its agents wait. Sign it in again on this runtime, then press Try again in Settings, Agent defaults.` |
 | held, `failing` | `PROGRAM's last two runs failed before they began, so its agents wait. Settings, Agent defaults, says when PROGRAM is tried again, and has Try again.` |
 
 The two polish sentences replace today's "the claude CLI" ones. The
@@ -1153,7 +1742,8 @@ end at `info`; nothing a program printed is logged.
 
 ## How it is tested
 
-No real `claude`, `agy` or `codex`; no network beyond loopback.
+No real `claude`, `agy`, `codex` or `mise`; no network beyond loopback;
+nothing downloaded or installed [decided: ruling 11].
 
 - **Stand-ins** beside `fake-claude`, in `crates/server/tests/bin/`:
   `fake-agy` and `fake-codex`, POSIX `sh` like it. Each is driven by its own
@@ -1175,7 +1765,7 @@ No real `claude`, `agy` or `codex`; no network beyond loopback.
   exits 1 with `gemini_dir` on its standard error, as an agy without the
   flag might.
 - **Fixtures**, each made from a real recording (below) with only what must
-  go removed. agy's are made by hand by plan 3's first task [decided]:
+  go removed. agy's are made by hand by agy's plan's first task (plan 5) [decided]:
   `agy_stream_hello.jsonl` (A1), `agy_stream_resumed.jsonl` (A2),
   `agy_stream_tool_use.jsonl` (A3), `agy_stream_structured.jsonl` (A4),
   `agy_stream_structured_denied.jsonl` (A4b), `agy_usage.txt` (A5's
@@ -1219,14 +1809,65 @@ No real `claude`, `agy` or `codex`; no network beyond loopback.
   stand-in appears and 10 s pass (a paused clock); a queued intent on a
   missing program leaves nothing and starts on `programs_updated`; New agent
   with `program` absent uses the default; the version check reads `2.1.332
-  (Claude Code)`, `codex-cli 0.151.0`, nothing, and an older version;
-  `AGY_CLI_DISABLE_AUTO_UPDATE` is set for agy only; agy's check runs
+  (Claude Code)`, `codex-cli 0.151.0`, nothing (`missing`, its sentence:
+  not usable), and an older version;
+  `AGY_CLI_DISABLE_AUTO_UPDATE` is set for agy only, its version check
+  included; agy's check runs
   `/usage` with `--gemini_dir`, and `FAKE_AGY_REFUSE_GEMINI_DIR` makes agy
-  `unsupported` with its sentence and starts no agy run.
+  `unsupported` with its sentence and starts no agy run. The states: each
+  row of the table from its plugin's and command's state (a disabled
+  `codex` plugin is `turned_off` and refuses with its sentence; a `refused`
+  hold is `signed_out` and refuses with 409 `program_held`); the plugin's
+  `needs_setup` and the program's `missing` come from one check (one
+  `--version` run, counted by the stand-in's `ARGS_FILE`). The flags:
+  `--claude-bin`, `--agy-bin`, `--codex-bin` with a path run that file with
+  no lookup; with a bare name, it is looked up; with none, a stand-in named
+  `claude` in a folder of the test's finder is found; Install with a flag is
+  409 `command_overridden`. git: `--git-bin` pointed at a stand-in that
+  prints `git version 2.47.1` is `ok` with that version, at a missing path
+  `missing` with its sentence, and nothing is refused for it.
+- **Agent providers** (in `crates/plugin-protocol` and the plugin manager,
+  with manifests written in the tests): each rule of `[provides.agent]` and
+  its binding refuses a manifest with its `rule()` sentence; `provides` is
+  `["agent"]` for the three built-in ones, `["context"]` for GitHub's,
+  `["secrets"]` for the Fake Vault, `[]` for feedback, and a plugin with
+  resources and `[provides.secrets]` has both, in order; an unknown adapter,
+  an unknown `plan_windows`, a second plugin binding one adapter and a
+  sign-in variable already another's each load, are reported in
+  `not_honoured` with their sentences, and provide no program; an installed
+  plugin that declares `[provides.agent]` does not load, and the log has the
+  sentence; the three embedded manifests parse, their ids are refused to a
+  plugin folder, and `AgentProgram::name` equals each plugin's `name`;
+  Claude Code's `sign_in_variables` equal A1 plan 3's 19, in order; no name
+  is in two manifests' rules.
+- **Installing, and mise** (in `crates/plugin-host`, as its install tests
+  are: a fake mise in a folder the finder is given; no real mise, no
+  download beyond loopback, nothing installed outside the test's folders;
+  the test's `HOME` a temporary folder): with mise found, Install runs the
+  built `mise use --global <spec>` and nothing is downloaded (the stand-in
+  sees no request); with none, the installer, given a loopback stand-in as
+  its base and a release table of the test's (a fake-mise script's bytes and
+  their SHA-256), downloads `<base>/v<version>/<file>`, writes
+  `~/.local/bin/mise` mode 0755, proves it with `--version`, and then runs
+  `use --global <spec>` with it; **the checksum rule against a wrong file**:
+  the stand-in serves other bytes, the answer is `mise_install_failed` with
+  the checksum's sentence, nothing is at `~/.local/bin/mise` and no `.part`
+  file is left, and nothing was run; an HTTP 404, a dropped connection, a
+  body over the limit and a download past its time (a paused clock) each
+  answer their sentence; a read-only `~/.local/bin`, and a file already
+  there that the lookup refuses (mode 0777), answer the write's sentences
+  and leave the file as it was; a served mise whose `--version` prints
+  another version is removed; a target with no release in the table, and
+  the root case (the decision function given user id 0), answer
+  `mise_missing` with their sentences and download nothing; two installs at
+  once: the second is `install_in_progress`; a daemon's start and every
+  check with no mise make no request to the stand-in and write nothing;
+  every message holds nothing the stand-in or the fake mise printed.
 - **The environment**: an agent of each program gets its own program's
   assigned variables and none of another's; `[agent_env]` naming both
   `CLAUDE_CODE_OAUTH_TOKEN` and `CODEX_API_KEY` gives each to its program
-  only; `GH_TOKEN` reaches all three; the three lists share no name.
+  only; `GH_TOKEN` reaches all three; the three rules, read from the
+  manifests, share no name; agy's `fixed_env` is set over `[agent_env]`.
 - **Limits**: a migrated database's plan readings are Claude Code's; a
   `rejected` Claude Code reading holds a queued Claude Code intent and not a
   Codex one; budgets add up all three programs. agy's `/usage` lines become
@@ -1235,8 +1876,8 @@ No real `claude`, `agy` or `codex`; no network beyond loopback.
   that fails records nothing; two checks within a minute make one run, and a
   turn's end makes one when the last is older; with the plan hold On and
   `gemini_models.five_hour` at 0%, a queued agy intent waits until that
-  reset while the Workspace's agy model is `gemini-3.8-flash-medium` (or
-  none is set: the default slug), and starts once it is a `claude-` slug or
+  reset while the runtime's agy model is `gemini-3.8-flash-medium` (or
+  none is set: the manifest's `default_model`), and starts once it is a `claude-` slug or
   a slug of no known group, and a Claude Code intent starts meanwhile.
 - **The program hold** (a paused clock; fixtures made from the recordings,
   and A2's hand-made `claude_stream_auth_failed.jsonl`): five queued Codex
@@ -1298,7 +1939,7 @@ changes a stored login (C5 uses an empty folder of its own; A6 an invented
 key).
 
 **Removed from a recording before it is committed**, by hand, then read
-again (agy's by plan 3's first task [decided]): session, conversation and
+again (agy's by plan 5's first task [decided]): session, conversation and
 thread ids (replaced by made-up UUIDs, the same one throughout a file, and a
 resume's the same as its first run's); every absolute path (agy's
 `init.cwd`, a tool's `Path`, a denied tool's error message, Codex's
@@ -1318,70 +1959,246 @@ that hold none of the above.
   (decision 11): new routes and an event the app relies on, a field New agent
   sends that an older daemon would ignore (making a Claude Code agent where
   Codex was asked for), and a hold that names its program. An older app and a
-  newer daemon, or the reverse, meet the version banner.
-- **Migration** as above. A daemon built before it refuses the newer
+  newer daemon, or the reverse, meet the version banner. The plugin status's
+  `provides` is a member an older client ignores.
+- **Migrations** as above. A daemon built before them refuses the newer
   database, as after `0006` and `0007`; copy the database first if going back
   matters.
 - **What an older peer sees** is only the banner; within one protocol nothing
   is older. Every record written before reads as Claude Code.
-- **The daemon's flags**: `--claude-bin` stays; `--agy-bin` and `--codex-bin`
-  are new, with defaults, so a start script that passes none is unchanged.
-- **Plugin contract**: unchanged (1).
+- **The daemon's flags**: `--claude-bin` stays, now the override of the
+  `claude-code` plugin's command's path; `--agy-bin` and `--codex-bin` are
+  new. Without them the programs are looked up, so a start script that
+  passes none is unchanged, and every test that passes `--claude-bin` runs
+  as before.
+- **How Claude Code is found changes** [my call; a consequence of ruling 5]:
+  today `claude` is found on the daemon's `PATH` alone; with no flag, it is
+  now found as every plugin command is, so a `claude` in mise's shims or in
+  `~/.local/bin` that `PATH` lacks is found, and one that its group or others
+  can write is not (it is `missing`, with its sentence). The harness runs
+  the file found; its command line, output and events do not change.
+- **A version that cannot be read** no longer runs: `unknown_version` is
+  withdrawn for the plugin host's rule.
+- **Plugin contract**: unchanged (1): `[provides.agent]`, its binding and
+  the categories are declarations the host reads. A daemon built before
+  them refuses a manifest that has `[provides.agent]` (its `Provides` is
+  strict); only a built-in plugin folder could carry one, and those ship with
+  their daemon.
+- **The plugin listing** gains three built-in plugins, `claude-code`, `agy`
+  and `codex`, each `provides: ["agent"]`, and their ids are reserved: a
+  client or test that expects `GET /v1/plugins` to hold GitHub and feedback
+  only sees them, and a plugin folder of one of those ids is skipped ("a
+  built-in plugin has this id").
+- **The install route** answers two new codes, `mise_install_failed` and
+  `command_overridden`; `mise_missing` now only for a kind of machine with no
+  mise in the table, or a daemon that runs as root; and, where it answered
+  `mise_missing` before, it now downloads and installs mise.
 - **Error codes**: new `program_unavailable`, `program_held`,
-  `unknown_program`, `invalid_model`; `invalid_state` reused with its
-  meaning. Look again after the rebase.
+  `unknown_program`, `invalid_model`, `mise_install_failed`,
+  `command_overridden`; `invalid_state` reused with its meaning. Look again
+  after the rebase.
 - **The hold at the upgrade**: no program is held; a hold begins only from a
   run after it. Every limit off still consults nothing of the limits
   (decision 21): the program hold is the program status's, not a limit.
 - **The guides**: `docs/limits.md` (per-program plan windows; agy's read
-  from its `/usage` run, Codex reporting none), a new `docs/agent-programs.md`
+  from its `/usage` run, Codex reporting none), `docs/plugins.md` (the change
+  set under "What this changes in the plugin part"), a new
+  `docs/agent-programs.md`
   (choosing a program, each program's command lines, sign-ins, the agy FAQ
-  sentence, versions, `--agy-bin` and `--codex-bin`; agy's own folder and
+  sentence, versions, `--claude-bin`, `--agy-bin` and `--codex-bin`; each
+  program as an agent provider and its manifest; Install with mise, mise
+  installed in `~/.local/bin` when it is missing, that Claude Code's and
+  Codex's npm packages need Node.js on the runtime, and agy installed by
+  hand; git reported; agy's own folder and
   that agents run by agy have none of the owner's MCP servers, plugins or
   hooks; agy's logs, and leaving `logs/agy/` out of a copy of the home that
   leaves the machine).
 
 ## Suggested split into plans
 
-Four, in this order, one implementer in the worktree at a time:
+Seven, one implementer in the worktree at a time, each a size one reviewer
+can hold [decided: the coordinator's brief; the cut is my call]:
 
-1. **The program as a thing an agent has.** `AgentProgram`, `Effort`,
-   `AgentDefaults`' members, `Agent.program`, `Intent.program`; the
-   migration; the shared runner out of `claude.rs`; `Programs`; the
-   per-program sign-in rules in `child_env`; the program status (discovery,
-   version, states, route, event, the refusals and the start errors); the
-   program hold (its readings for Claude Code, the "cannot tell" count, the
-   back-off, probing, Try again, `program_holds`); the polish passes under
-   the default program, their sentences and the prompt's
-   opening; model and effort through to Claude Code; the per-program plan
-   readings and hold; `PROTOCOL`; the client's calls; the guides' first
-   part. Claude Code alone is behind it; agy and Codex are `unsupported`.
-2. **Codex**: its harness, parser and structured run, `fake-codex`, the
-   fixtures from C1 to C6, its tests, its part of the guide.
-3. **agy**: the same, from its recordings (A1 to A7, A1-print, A4b, A7b): a
-   first task that makes the fixtures from them by hand, cleaned as "Real
+1. **Agent providers, a category of plugin** (the plugin part only:
+   `crates/plugin-protocol`, `crates/plugin-host`, the plugin manager,
+   `docs/plugins.md`). Defines `[provides.agent]` and
+   `[provides.agent.command]`, their rules, errors and `not_honoured`
+   sentences; the categories and the status's `provides`; the refusal at
+   load of an installed plugin that declares the role; the three built-in
+   plugins `claude-code`, `agy` and `codex`, embedded with their manifests
+   (`[[commands]]` with their `install` hints and minimums, the sign-in
+   rules, the default model, the plan windows, the adapters' names);
+   `CommandFinder`'s overrides and a version check given the binding's
+   `fixed_env`; `--agy-bin` and `--codex-bin` beside `--claude-bin`, which
+   become the overrides, and the install route's `command_overridden`. No
+   agent runs through it yet: the harness still
+   runs `--claude-bin` as today, and every test that passes it runs
+   unchanged. The guide's change set items 1 to 7 below.
+   (`installable` and the programs' states come in plan 3, which reads
+   them.)
+2. **mise when it is missing** (the plugin host's install, the install
+   route, the guide's change set items 8 to 11). `crates/plugin-host/src/mise.rs`
+   (`MISE_VERSION`, `MISE_RELEASES`, `MISE_DOWNLOAD_BASE`, set and
+   reviewed in the plan), the download, the checksum, the write to
+   `~/.local/bin/mise`, the proof, `mise_install_failed` and its sentences,
+   `mise_missing`'s two cases, the installer given to the plugin manager as
+   its finder is; the tests with a fake mise and a loopback stand-in. It
+   installs only what the route already
+   installs (`gh`, `agent-browser`, and the programs once plan 1 has merged).
+   Plans 1 and 2 touch different code and may go in either order.
+3. **The seam: the program as a thing an agent has** (old plan 1's first
+   half). `AgentProgram`, `Effort`, `AgentDefaults`' members,
+   `Agent.program`, `Intent.program`; plan 3's migration; the shared runner
+   out of `claude.rs`; `Programs`; **Claude Code's harness moves behind the
+   seam here, with no change of its command line, its parser or its events**,
+   running the file its program status found; the sign-in rules read from
+   the manifests (`SignInRule`'s owned lists, `SignInRules`) in `child_env`,
+   with `fixed_env`; the program status derived from the plugin's (states,
+   `GET /v1/programs`, `POST /v1/programs/check`, the event, the refusals,
+   the start errors, `installable`), and git in it; the polish passes under
+   the default program, their sentences and the prompt's opening; model and
+   effort through to Claude Code; `PROTOCOL`; the client's calls; the
+   guide's first part. Claude Code alone is behind it; agy and Codex are
+   `unsupported`.
+4. **The program hold and the plans per program** (old plan 1's second
+   half). The program hold (its readings for Claude Code, the "cannot
+   tell" count, the back-off, probing, Try again, `program_holds`, the
+   `signed_out` state from a `refused` hold); the per-program plan readings
+   and plan hold; `run_usage.program`; plan 4's migration; `docs/limits.md`.
+5. **agy** (its recordings were made on 2026-11-29): its adapter, parser and
+   structured run, `fake-agy`, a first task that makes the fixtures from
+   the recordings (A1 to A7, A1-print, A4b, A7b) by hand, cleaned as "Real
    runs needed" says; agy's own folder and `--log-file`; the first step's
-   time limit; the `/usage` run (the check's proof of `--gemini_dir`, the
-   plan readings and agy's plan hold, the answer A2's check reads).
-4. **The app**: Agent defaults' rows, New agent's menu, rows, tooltips, the
-   chat page's header, the intent editor's menu, the Now block, the status
-   lines and Check again, the hold's lines and Try again, agy's shared
-   sign-in sentence; the remote check's three keys (after B1's plans
-   2 and 3 merge).
+   time limit; the plan run (the check's proof of `--gemini_dir`, the plan
+   readings and agy's plan hold, the answer A2's check reads); its part of
+   the guide, with its install by hand.
+6. **The app**: Agent defaults' rows with Install and git's line, New
+   agent's menu, rows, tooltips, the chat page's header, the intent editor's
+   menu, the Now block, the status lines and Check again, the hold's lines
+   and Try again, agy's shared sign-in sentence; the remote check's keys
+   and its sentences (after B1's plans 2 and 3 merge).
+7. **Codex**, parked: the owner has no Codex subscription yet (decision
+   65), so its recordings (C1 to C6) are not made. Then: its adapter,
+   parser and structured run, `fake-codex`, the fixtures, its tests, its part
+   of the guide.
 
-Plans 2 and 3 wait for their recordings; whichever arrives first goes first.
-agy's arrived on 2026-11-29 and Codex's are not made (decision 65), so plan 3
-goes first.
-Plan 4 needs plan 1 only and may go before 2 and 3 (agy and Codex then show
-`unsupported`).
+Order: 1 and 2 first (either first), then 3, then 4; then 5 and 6 in either
+order (6 shows agy `unsupported` until 5 merges); 7 when its recordings
+exist.
 
 **Earlier plans that must change first.** The agent's environment plan
 (A1's third, built next) must not hard-code Claude Code's list inside the
 builder of an agent's process: see its changes below. A2's plans are written
-after plan 1 here, against `AgentProgram`. B1's check script gains its keys
-in plan 4, after B1 merges.
+after plan 3 here, against `AgentProgram`, and A2's first plan adds
+`[sign_in]` to the three manifests of plan 1. B1's check script gains its
+keys in plan 6, after B1 merges.
 
-## Changes the two other documents need
+## What this changes in the plugin part (built)
+
+[decided: ruling 12] Every sentence of `docs/plugins.md` on `main` and every
+behaviour of the install route that becomes false or incomplete, as a
+change set for the plan that builds it (the plan's number in brackets).
+
+**`docs/plugins.md`:**
+
+1. [1] The opening, "A plugin lets SmithAgents show records from another
+   service, such as the repositories, issues and pull requests of GitHub.",
+   is incomplete: a plugin also provides agent programs, or secrets. It
+   gains the categories (context, agent, secrets, and runtime as planned),
+   how each is read from a manifest, and the status's `provides`; "Words"
+   gains **agent provider** and **adapter**.
+2. [1] "The manifest": its example and its table of names have no
+   `[provides.agent]`; they gain the table, its binding and their rules.
+   "What refuses a manifest, and what is only reported": "Loaded, and
+   reported" gains an adapter this build does not have, a `plan_windows`
+   word it does not know, an adapter or a sign-in variable another plugin
+   already provides.
+3. [1] "Commands", **Lookup**: "A command is found by its bare name in a
+   fixed list of absolute directories" is no longer the whole rule: an agent
+   provider's command whose path a flag gives (`--claude-bin`, `--agy-bin`,
+   `--codex-bin`) is that file, with no lookup.
+4. [1] "Commands", **Version**: "the daemon runs `<command> --version`" with
+   no variables of its own becomes: with the agent binding's `fixed_env`
+   for an agent provider's command.
+5. [1] "Commands", **Installed plugins**: "`[[commands]]` and
+   `from_command` are honoured for built-in plugins only. An installed
+   plugin that declares a command shows `needs_setup`" gains: an installed
+   plugin that declares `[provides.agent]` does not load at all, with its
+   sentence. "Host modes and discovery", **Discovery's trust rules**, gains
+   the same line beside "an installed plugin may not be `dylib`".
+6. [1] "Where plugins live": "Embedded: compiled into the daemon (today only
+   `feedback`)" becomes false: `feedback`, `claude-code`, `agy`, `codex`.
+   "no directory … may use the id of a plugin compiled into the daemon
+   (`feedback`)" names the four.
+7. [1] "The API": "A plugin's status carries `id`, `name`, `version`,
+   `host`, `builtin`, …" gains `provides`; "The status inside
+   `plugin_updated` leaves out … `tools`, `views` and `not_honoured`" gains
+   `provides`. "Not built yet": "Approval of a third-party plugin's
+   command-line programs: an installed plugin that declares `[[commands]]`
+   stays in `needs_setup`" gains "and one that declares `[provides.agent]`
+   does not load"; the list gains runtime providers (Coder, RunPod, Thunder
+   Compute) and an agent provider fulfilled by a plugin's own code.
+8. [2] "Commands", **Installing**: "mise is never installed by the daemon;
+   if it is missing the answer is `mise_missing` with the page to install it
+   from." is false. It becomes: when mise is missing, the same install
+   installs mise first (the fixed version, the file for the daemon's kind
+   of machine, its SHA-256, `~/.local/bin/mise`, never as root, never a
+   script), and `mise_missing` is only for a kind of machine with no mise in
+   the table or a daemon that runs as root. "One install runs at a time, for
+   at most 10 minutes" gains the download's 5 minutes before mise's 10.
+9. [2] "The API", the route table: "`POST
+   /v1/plugins/{id}/commands/{name}/install` | Installs a built-in plugin's
+   command with mise (see above)." gains "and mise first, when it is
+   missing".
+10. [2] "The API", the error codes: "`install_in_progress` (409),
+    `mise_missing` (409); `install_failed` (502, mise failed or timed out)"
+    gains `mise_install_failed` (502, mise could not be downloaded, did not
+    match its SHA-256, could not be written or does not run), and
+    `mise_missing`'s two cases. (Plan 1 adds `command_overridden`, 409, a
+    flag gives the command's path, to the same list.)
+11. [2] The GitHub and feedback sections' "installs it with mise" stay
+    true, and now hold where mise is missing too; nothing else changes
+    there.
+12. [3] "Secrets": "The daemon's own environment reaches agents and `git`,
+    except every `SMITHAGENTS_SECRET_*` variable" (as A1 plan 3 leaves it)
+    gains: a program's sign-in variables named in `[agent_env]` reach that
+    program's agents only.
+13. [6] "Not built yet": "The app's screens for a plugin's settings and
+    sign-in. Today … a built-in plugin's commands are installed, through the
+    API (or `curl`)" stays true but for the agent programs, which Settings,
+    Agent defaults installs.
+
+**The install route's behaviours** (`crates/plugin-host/src/commands.rs`,
+`crates/server/src/api.rs`, the plugin manager):
+
+- [2] `CommandFinder::install`: "no mise found" is no longer
+  `InstallError::MiseMissing { install_url }`; it calls the mise installer,
+  which the plugin manager is given as it is given its `CommandFinder` (the
+  daemon builds the default one; every test builds its own, so no test can
+  reach the default base). `MISE_INSTALL_URL`'s doc, "The daemon never
+  installs mise itself.", is false.
+- [2] `InstallError` gains a variant for mise's own install (its step and
+  reason, never what was printed), answered `mise_install_failed`;
+  `MiseMissing` gains its reason (no file for this kind of machine; root),
+  and `install_error`'s `mise_missing` message names it.
+- [2] Tests that are false as written: `crates/plugin-host/tests/commands.rs`
+  `without_mise_the_error_names_its_install_page` (no mise is no longer an
+  error: it becomes a download from the test's loopback stand-in, and the
+  `mise_missing` cases move to an empty release table and the root case);
+  `crates/server/tests/plugin_api.rs` `install_refusals_say_why` and
+  `crates/server/tests/plugin_manager.rs`'s `MiseMissing` case (their
+  managers get an installer with an empty release table, so they still
+  answer `mise_missing`, now with its reason, and nothing is downloaded).
+- [1] `CommandFinder::find` answers an override before its folders;
+  `CommandFinder::check` takes the caller's variables (`fixed_env`).
+- [1] An install of a command that a flag overrides is refused
+  (`command_overridden`) before mise is looked for.
+- Unchanged: one install at a time (`install_in_progress`), `no_installer`
+  for a command with no `install.mise` (agy's), `not_allowed` for an
+  installed plugin's command, `install_failed` for `mise use`, its 10
+  minutes, its output never read.
+
+## Changes other documents need
 
 ### The agent's environment plan (`docs/superpowers/plans/2026-11-29-the-agents-environment.md`)
 
@@ -1390,9 +2207,10 @@ files (`e1-patch-agents-environment-plan.md`). In short: the 19 become Claude
 Code's rule as data (`SignInRule`, `CLAUDE_CODE_SIGN_IN`), `assigns_sign_in`,
 `agent_process_env` and `set_agent_env` take the rule, the Claude Code
 harness passes it, and "the agent CLI" becomes "Claude Code" where the plan
-means it. Nothing the plan proves changes; E1's plan 1 adds the other two
-rules and the rule that another program's sign-in variable never reaches an
-agent.
+means it. Nothing the plan proves changes; E1's plan 3 reads the rules from
+the agent providers' manifests (Claude Code's 19 move into its manifest, and
+`SignInRule` gains owned lists), adds the other two rules and the rule that
+another program's sign-in variable never reaches an agent.
 
 ### The sign-in design (`docs/superpowers/specs/2026-11-29-sign-in-service-design.md` on `feat/sign-in-service`)
 
@@ -1403,6 +2221,77 @@ hold made the program hold above, with A2's reasons added; its routes, stored
 record, texts, sentences and stand-ins per program; every fact that waits for
 a real run marked [unconfirmed]. Amended again after agy's recordings: agy's
 check is its `/usage` run, and its refusal readings are as recorded.
+
+Needed now, for agent providers and runtimes (not made here; the
+coordinator's to hand on):
+
+- **Each agents row is its agent provider's.** `agents:<program>` gains
+  `plugin_id` (`claude-code`, `agy`, `codex`) where it has `null`; the
+  `plugin` kind ("an enabled plugin that is not a provider declares
+  `[sign_in]`") leaves out agent providers, whose `[sign_in]` is their
+  agents row, so no program has two rows. A disabled agent provider's
+  program has no row, as a disabled plugin has none.
+- **`[sign_in]` in the three manifests**, added by A2's first plan with its
+  parser: Claude Code's `[sign_in.command]` `command = "claude"`,
+  `sign_in = ["auth", "login"]`, `sign_out = ["auth", "logout"]`,
+  `check = ["auth", "status", "--json"]`, `signed_out_exit = [1]`; Codex's
+  `command = "codex"`, `sign_in = ["login"]`, `sign_out = ["logout"]`,
+  `check = ["login", "status"]`; agy's `command = "agy"` with no `sign_in`
+  or `sign_out` (it has none) and a `help`, its check its plan run. Its
+  rules then need: `secrets = []` with no `check` allowed for an agent
+  provider whose plan run is its check; empty `sign_in` with a `help`.
+- **An agent provider's check is run by its adapter**, not as
+  `PluginManager::run_command` runs a plugin's: with the program's
+  environment from the assignment, the adapter's flags (Codex's `-c
+  cli_auth_credentials_store="file"` with an own folder; agy's
+  `--gemini_dir` and `--log-file`), the file the program status found, and
+  the adapter reading more than the exit status where its design says
+  (Claude Code's JSON fields, agy's lines). "Only its exit status is used"
+  stays the rule for plugins and providers.
+- **Its references to flags and constants**: "the daemon's `--claude-bin`"
+  and `--codex-bin` become "the file the program status found (a flag's,
+  when one is given)"; `&CLAUDE_CODE_SIGN_IN`, `&CODEX_SIGN_IN`,
+  `&AGY_SIGN_IN` become the rules read from the manifests (`SignInRules`).
+- **The program's state shows the sign-in**: E1's `signed_out` state is
+  derived from the agents row (`refused`, `signed_out`, `other_sign_in`,
+  each already a hold of A2's), so the program blocks and A2's rows say the
+  same thing; nothing else in A2's holds changes.
+- **Runtime, not Workspace**: "Assignment: which account one agent program
+  uses for a Workspace's agents", "the Workspace's own sign-in folder",
+  the interval "in Workspace scope", and the agy sentences ("To give this
+  Workspace a sign-in of its own") put a daemon's sign-in on a Workspace;
+  they become the runtime's (this design's agy sentences show the words).
+- **Signing in is never done by SmithAgents** stays as it is written there
+  (ruling 9 agrees); an Install never signs in.
+
+### The install-over-SSH plan (`docs/superpowers/plans/2026-11-28-install-over-ssh.md` on `feat/remote-runtimes`)
+
+Its machine check should show git, mise and the programs (not made here):
+
+- **The check script** gains, beside its `claude=` and `claude_version=`:
+  `git=`, `git_version=`, `mise=`, `mise_version=`, `agy=`,
+  `agy_version=` (run with `AGY_CLI_DISABLE_AUTO_UPDATE=true`), `codex=`,
+  `codex_version=`; each a `command -v` path under the login shell's `PATH`
+  or empty, and the first line of `--version`, at most 5 seconds each.
+- **"Check the machine" says**: `<OS> <arch> · git <v> · mise <v> ·
+  Claude Code <v> · agy <v> · Codex <v>`, the found ones only (`Linux
+  x86_64 · git 2.43.0 · Claude Code 2.1.332`).
+- **Its warning "Claude Code not found"** (`Claude Code is not installed on
+  <name>, so agents cannot run there yet. Install it on that machine and
+  sign in there. SmithAgents never signs in for you.`) becomes one for
+  "none of the three found": `No agent program is installed on <name>, so
+  agents cannot run there yet. Once the daemon runs, install Claude Code or
+  Codex from Settings, Agent defaults (with mise), or install one by hand
+  there, and sign in there. SmithAgents never signs in for you.`; with one
+  or two found, E1's `Not found on <name>: …` sentence. A missing git gets
+  `git is not installed on <name>, so agents there can work only in plain
+  folders until it is installed.`; a missing mise gets nothing.
+- **Its first-install note** ("SmithAgents does not check that Claude Code
+  is signed in. To sign in: ssh <destination>, then run claude.") stays
+  until A2 builds the checks.
+- **Its tests**: the fake remote's `remote-bin` gains stand-in `git` and
+  `mise` scripts that print a version for `--version`, so no test runs a
+  real one (its rule already forbids a real `mise`).
 
 ## Risks
 
@@ -1419,7 +2308,7 @@ check is its `/usage` run, and its refusal readings are as recorded.
   themselves. A change fails turns with a parser's sentence, not silently,
   and needs a new recording.
 - **Codex's usage may be a running total** on a resumed thread (C2 settles
-  it; the design says what plan 2 does then).
+  it; the design says what plan 7 does then).
 - **No plan windows for Codex, and agy's only between runs**: the program
   hold stops a queue after the first refused run or the second that fails
   before it begins, but with no queue limit every intent queued at that
@@ -1443,8 +2332,30 @@ check is its `/usage` run, and its refusal readings are as recorded.
   program loads MCP servers and settings its own way. The blast radius stays
   the runtime's machine [decided], now through three programs.
 - **Codex's text arrives whole**: its agents read "quiet" while working.
-- **A big first plan** touching shared files (the harness, the store, the
-  limits, the defaults) beside A1's third plan and A2.
+- **Shared files** (the harness, the store, the limits, the defaults, the
+  plugin manager) touched by plans 1, 3 and 4 beside A1's third plan and
+  A2; the old first plan is cut in three to keep each reviewable.
+- **Claude Code's and Codex's npm packages need Node.js** on the runtime,
+  which mise does not install with them and SmithAgents does not install:
+  on a fresh runtime, Install succeeds and the check then finds a program
+  that does not run (`missing`, its sentence). The guide says to install
+  Node.js there (`mise use --global node@lts`, by hand). A spec that needs
+  no Node.js (Codex's binaries through `aqua:openai/codex`) is mise's, not
+  the program's documentation [unconfirmed].
+- **agy has no Install**: its documentation names no mise package; it is
+  installed by hand.
+- **A program found through mise's shims runs the version a repository's
+  own mise configuration names**, when it names one: the check runs from
+  `/` and may read another version than a turn runs in that repository.
+- **The pinned mise ages**: it is replaced only by a reviewed change of the
+  constants. The checksum keeps a changed file out, not an outage of
+  GitHub's releases or a network that blocks them (the install then fails
+  with the download's sentence).
+- **How Claude Code is found changes** (the plugin host's lookup and its
+  trust rule): a `claude` that its group can write, found today, is
+  `missing` after plan 3.
+- **Three more plugins** in every plugin listing, which a client or test
+  that counts plugins sees.
 
 ## Left to the builder
 
@@ -1458,6 +2369,12 @@ check is its `/usage` run, and its refusal readings are as recorded.
 - How the per-program plan hold is split in `StartGate` (a set of held
   programs beside the held repositories).
 - The test names, with the cases under "How it is tested".
+- Where the table of agent providers (program to plugin, rule and binding)
+  is kept, and how the program status reads the plugin manager's command
+  state without a second check.
+- The names of the new `ManifestError` variants (their `rule()` sentences
+  are above), and the HTTP client of mise's download (one the workspace
+  already builds, with its redirects limited to `https`).
 
 ## Calls made for the owner (to verify)
 
@@ -1466,10 +2383,11 @@ check is its `/usage` run, and its refusal readings are as recorded.
 2. One adapter per program's own non-interactive mode, over one shared
    process runner; not ACP, not Codex's app server.
 3. An agent keeps its program; existing agents become Claude Code agents; the
-   Workspace's default is Claude Code until changed.
+   default program is Claude Code until changed. (Amended on 2026-11-29:
+   the default is the runtime's, kept by its daemon, not the Workspace's.)
 4. An intent may name its program (`null`: the default when its agent is
-   made); the polish passes run under the Workspace's default.
-5. One model and one effort per program per Workspace, read at each turn;
+   made); the polish passes run under the default program.
+5. One model and one effort per program per runtime, read at each turn;
    models typed, not listed; `SMITHAGENTS_POLISH_MODEL` stays Claude Code's.
    (Decided on 2026-11-29: agy's effort is in its model's slug, and agy is
    never given `--effort`.)
@@ -1480,12 +2398,16 @@ check is its `/usage` run, and its refusal readings are as recorded.
 7. No sandbox for any program's turns (each would stop pushes or commits);
    Codex's read-only sandbox for its polish passes.
 8. Minimum versions are the recorded ones; an older program is refused with a
-   sentence, a newer one runs; a version that cannot be read runs.
-9. Programs found by `--claude-bin`, `--agy-bin`, `--codex-bin` or `PATH`,
-   with no setting in the app; checked at start, on request, and before a
-   refusal older than 10 s.
+   sentence, a newer one runs. (Changed on 2026-11-29 by ruling 5: a version
+   that cannot be read no longer runs; it is `missing`, the plugin host's
+   rule.)
+9. Programs found as every plugin command is found, or at the path
+   `--claude-bin`, `--agy-bin` or `--codex-bin` gives, with no setting in
+   the app; checked at start, on request, when the plugin's status is read,
+   after an install, and before a refusal older than 10 s. (Amended on
+   2026-11-29: the lookup is the plugin host's, not `PATH` alone.)
 10. `AGY_CLI_DISABLE_AUTO_UPDATE=true` for every agy process the daemon
-    starts.
+    starts, now as its manifest's `fixed_env`.
 11. A program's sign-in variables named in `[agent_env]` reach that
     program's agents only; each program has its own list; agy has no sign-in
     folder (its own configuration folder, decided on 2026-11-29, holds no
@@ -1499,12 +2421,20 @@ check is its `/usage` run, and its refusal readings are as recorded.
     longer a call: agy's check is its `/usage` run, exit 0 with a line it
     can read signed in, anything else "cannot tell".) Codex's check reads
     only `codex login status`'s exit status.
-15. The remote check reports where each program is (`command -v`) and runs
-    none of them.
+15. The remote check reports where git, mise and each program are
+    (`command -v`) and the first line of their `--version`, and runs nothing
+    else. (Amended on 2026-11-29: it runs `--version`, as B1's plan already
+    does for Claude Code, so git's and mise's versions show.)
 16. The names: `claude_code`, `agy`, `codex`; "Claude Code", "agy", "Codex";
     `/v1/programs`, `programs_updated`, `program_unavailable`,
     `program_held`, `unknown_program`, `invalid_model`, `program_holds`,
-    `<home>/codex-home`.
+    `<home>/codex-home`; the plugins `claude-code`, `agy`, `codex`; the
+    status member `provides` and its words `context`, `agent`, `secrets`,
+    `runtime`; `[provides.agent]`'s `sign_in_variables`, `sign_in_folder`,
+    `default_model`, `plan_windows` (`in_turn`, `own_run`, `none`) and its
+    binding's `adapter`, `command`, `plan_windows_args`, `fixed_env`; the
+    states `turned_off` and `unchecked`; `command_overridden`,
+    `mise_install_failed`, `MISE_VERSION`, `MISE_RELEASES`.
 17. **The program hold**, always on (not a limit): one refusal or limit
     reading holds; two runs in a row that fail before they begin hold;
     a run that printed text or used a tool is P's own work and resets the
@@ -1516,8 +2446,9 @@ check is its `/usage` run, and its refusal readings are as recorded.
 19. The program hold lives with the program status, not the limits' `Hold`
     (which is not consulted with every limit off and never holds messages);
     A2's sign-in hold becomes it, with A2's reasons.
-20. agy's shared sign-in is said whenever this Workspace's agy uses its
-    stored login, since the app cannot see whether another Workspace does.
+20. agy's shared sign-in is said whenever this runtime's agy uses its
+    stored login, since the app cannot see whether another runtime's daemon
+    does.
 21. agy's logs: `<home>/logs/agy/`, one file per run, the 50 newest kept.
 22. The refusal a person reads from agy (`result.error`) is cut to its first
     line and 300 characters.
@@ -1530,3 +2461,43 @@ check is its `/usage` run, and its refusal readings are as recorded.
     `Dead`, as a stopped Claude Code turn does today, `service.rs:809`,
     `:900`, `:757`. A run that the first step's time limit ended, turn or
     polish pass, counts toward the program hold as "cannot tell".)
+
+Added with the second amendment (2026-11-29); what the rulings decided is
+not listed here, only the gaps they left:
+
+25. The status member is `provides`, not `categories` ("category" is
+    already an enum value's word in the plugin guide and the catalog).
+26. The three agent providers are embedded (`in-process`), as the feedback
+    plugin is.
+27. `[provides.agent]` holds the sign-in rule (`sign_in_variables`,
+    `sign_in_folder`), `default_model` and `plan_windows`; the binding holds
+    `adapter`, `command`, `plan_windows_args` and `fixed_env` (agy's
+    `AGY_CLI_DISABLE_AUTO_UPDATE` is data there, set on its version check
+    too). Limits: 32 sign-in variables, 8 fixed variables of at most 256
+    characters, 16 plan-run arguments.
+28. An unknown `plan_windows` word reads as `none`; an adapter or a sign-in
+    variable another loaded plugin already provides is reported and not
+    honoured (the embedded plugin wins).
+29. Two states beside the ruling's list: `turned_off` (its plugin is
+    disabled) and `unchecked`; the order of precedence of the table.
+30. A flag's path is used as given, with no trust check (as today); a flag
+    with no `/` is a name to look up; Install is refused while a flag
+    overrides (`command_overridden`).
+31. The specs: Claude Code's and Codex's documented npm packages, though
+    they need Node.js; agy none.
+32. mise: GitHub's release files, Linux's static builds, a download of at
+    most 5 minutes and 100 MB into a `.part` file in `~/.local/bin` (mode
+    0600, then 0755 and renamed), its `--version` proved before it is used;
+    a file already at `~/.local/bin/mise` that the lookup refused is never
+    replaced; a root daemon answers `mise_missing`.
+33. git: found as the daemon runs it today (`--git-bin` or `PATH`), no
+    minimum, refuses nothing; shown in the runtime's info area and in Agent
+    defaults.
+34. The remote check's keys follow B1's `claude=` and `claude_version=`.
+35. No question before Install; the help under the button says that mise is
+    installed too when it is missing.
+36. Two migrations (plans 3 and 4), not one.
+37. A2's first plan, not E1's, adds `[sign_in]` to the three manifests.
+38. The default program, its model and its effort are the runtime's (each
+    daemon's agent defaults), so the intent editor's menu reads `Default
+    (Claude Code)`.
