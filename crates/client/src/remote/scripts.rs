@@ -12,17 +12,20 @@
 //! name. A line is printed with `printf "key=%s" "$v"; echo`, so no value is
 //! ever read as a format.
 //!
-//! Both read the same in this machine's `/bin/sh` (bash in its POSIX mode)
-//! and in a Linux `dash` (the tests run both): no `local`, `[[`, arrays,
-//! `echo -n`, `$'…'`, `source` or `pipefail`. What a reader might take for a
-//! difference:
+//! Both read the same in this machine's `/bin/sh` (bash in its POSIX mode),
+//! in a Linux `dash`, in ksh93 and in `zsh --emulate sh` (the tests run all
+//! four), and in busybox's `sh` (run by hand on a Linux machine): no
+//! `local`, `[[`, arrays, `echo -n`, `$'…'`, `source` or `pipefail`. What a
+//! reader might take for a difference:
 //! - `${h#??}` drops the `~/` a `case` pattern matched: `~` written in the
 //!   word of `${h#~/}` would be expanded by the shell itself.
 //! - `${l#*pid?:}` and `${p%%,*}` (patterns in a parameter expansion, inside
 //!   double quotes) take what follows the lockfile's first `"pid":` up to
-//!   its comma, the key the daemon writes first; `[ "$p" -gt 1 ]` then
-//!   refuses anything that is not a whole number above 1 (a sign, a letter,
-//!   an overflow) with an error both shells keep to the test.
+//!   its comma, the key the daemon writes first. It must be digits alone,
+//!   read one character at a time by a `case` (`digits!`), before `[ "$p"
+//!   -gt 1 ]` reads it as a number: ksh93 reads that operand as arithmetic,
+//!   where `a[$(…)]` would run a command. The test then refuses 0, 1 and an
+//!   overflow, with an error the shells keep to it.
 //! - `[ "$(wc -c < f)" -gt N ]`: both shells read a number with blanks
 //!   around it, as macOS's `wc` prints it.
 //! - A line break for a `case` pattern is made as `$(printf x; echo; printf
@@ -31,14 +34,24 @@
 //!   to a file (`$!` holds a `!`); a builtin sent to a file runs in the
 //!   script's own shell, so it lists that shell's job. `wait <pid>` then
 //!   gives the exit code of a job that ended before it was asked: bash keeps
-//!   it for its background jobs, dash for its jobs.
+//!   it for its background jobs, dash and ksh93 for their jobs. zsh prints a
+//!   job line (`[1]  + 4242 running    nohup …`) there, not a pid: what
+//!   `jobs -p` prints is taken only when it is digits alone, else the start
+//!   does not watch for the daemon's end and waits for its lockfile (one
+//!   that ended is then "still starting" after 10 s, never a false "did not
+//!   start").
 //! - `dd ibs=1 count=4096` reads at most 4 KiB, one byte at a time, so a
 //!   pipe's short reads cannot cut it early (POSIX `head` has no `-c`).
 //! - `sleep 0.2` is not POSIX: when that `sleep` refuses it, `sleep 1`
 //!   stands for five of them, so the wait is 10 s either way.
-//! - `ps -p <pid> -o comm=` prints the path a process was started by on
-//!   macOS and the name of the file it runs, cut to 15 characters, on
-//!   Linux: a daemon is `smithagentsd` or ends in `/smithagentsd`.
+//! - A process's name is the line of `/proc/<pid>/comm` (Linux: the name
+//!   of the file it runs, cut to 15 characters), read with `read -r` where
+//!   that file can be read: busybox's `ps` has no `-p`. Elsewhere `ps -p
+//!   <pid> -o comm=` prints the path a process was started by (macOS). A
+//!   daemon is `smithagentsd` or ends in `/smithagentsd`. A `read` whose
+//!   file went away keeps its complaint inside `{ …; } 2>/dev/null`, which
+//!   zsh needs: it prints a failed redirection's error past a `2>` of the
+//!   same command.
 
 use super::ssh::Script;
 
@@ -61,19 +74,40 @@ macro_rules! home {
     };
 }
 
+/// `t=1` when `q` is one or more digits and nothing else, else `t` empty;
+/// `q` is used up. It reads `q` one character at a time with `case`, so
+/// nothing in it is ever evaluated: ksh93 reads an operand of `[ … -gt 1 ]`
+/// as arithmetic, where a subscript such as `a[$(…)]` runs a command.
+macro_rules! digits {
+    () => {
+        "t=; while [ -n \"$q\" ]; do case \"$q\" in \
+         [0123456789]*) q=\"${q#?}\"; t=1;; *) q=; t=;; esac; done; "
+    };
+}
+
 /// `r=1`, and the lockfile's one line in `l`, when the lockfile in `h` names
 /// a process that is alive (`kill -0`, which sends it nothing) and named
 /// `smithagentsd`; else `r=0`. A pid another program has now is never taken
 /// for the daemon. At most 4 KiB of the file are read, and a file longer
-/// than that is no daemon's lockfile.
+/// than that is no daemon's lockfile. The pid must be digits alone (see
+/// `digits!`) before anything reads it as a number. The name is the one
+/// line of `/proc/<pid>/comm` where that can be read (Linux, busybox's
+/// included, whose `ps` has no `-p`), else what `ps -p <pid> -o comm=`
+/// prints (macOS).
 macro_rules! running {
     () => {
-        "r=0; l=; f=\"$h/run/daemon.json\"; \
-         if [ -f \"$f\" ]; then l=\"$(dd if=\"$f\" bs=4097 count=1 2>/dev/null)\"; \
-         p=\"${l#*pid?:}\"; p=\"${p%%,*}\"; \
-         if [ \"${#l}\" -le 4096 ] && [ \"$p\" -gt 1 ] 2>/dev/null && kill -0 \"$p\" 2>/dev/null; then \
-         c=\"$(ps -p \"$p\" -o comm= 2>/dev/null)\"; \
-         case \"$c\" in smithagentsd|*/smithagentsd) r=1;; esac; fi; fi; "
+        concat!(
+            "r=0; l=; f=\"$h/run/daemon.json\"; \
+             if [ -f \"$f\" ]; then l=\"$(dd if=\"$f\" bs=4097 count=1 2>/dev/null)\"; \
+             p=\"${l#*pid?:}\"; p=\"${p%%,*}\"; t=; \
+             if [ \"${#l}\" -le 4096 ]; then q=\"$p\"; ",
+            digits!(),
+            "fi; \
+             if [ -n \"$t\" ] && [ \"$p\" -gt 1 ] 2>/dev/null && kill -0 \"$p\" 2>/dev/null; then \
+             c=; if [ -r \"/proc/$p/comm\" ]; then { read -r c < \"/proc/$p/comm\"; } 2>/dev/null; \
+             else c=\"$(ps -p \"$p\" -o comm= 2>/dev/null)\"; fi; \
+             case \"$c\" in smithagentsd|*/smithagentsd) r=1;; esac; fi; fi; "
+        )
     };
 }
 
@@ -127,8 +161,9 @@ pub const CHECK_SCRIPT: Script = checked(concat!(
 /// with code 3, another holds the home: it waits for that one's lockfile the
 /// same way. Any other end prints `started=0`, `exit=<code>`, `log_begin=1`
 /// and the log's last 20 lines (of its last 8 KiB). No lockfile in time
-/// prints the same with `exit=` empty: that, and only that, is a daemon
-/// still starting. The lockfile's line is printed on its standard output
+/// prints the same with `exit=` empty: a daemon still starting, or one whose
+/// end could not be watched (its shell's `jobs -p` gave no pid alone), and
+/// nothing else. The lockfile's line is printed on its standard output
 /// only, never into the log.
 pub const START_SCRIPT: Script = checked(concat!(
     home!(),
@@ -146,6 +181,9 @@ pub const START_SCRIPT: Script = checked(concat!(
     "PATH=\"$p\" nohup \"$h/bin/smithagentsd\" --home \"$h\" --no-idle-exit \"$@\" ",
     "</dev/null >>\"$g\" 2>&1 & ",
     "j=\"$d/start.$$\"; jobs -p > \"$j\"; k=\"$(cat \"$j\")\"; rm -f \"$j\"; ",
+    "q=\"$k\"; ",
+    digits!(),
+    "[ -n \"$t\" ] || k=; ",
     "w=0; while [ \"$w\" -lt 50 ]; do ",
     running!(),
     "if [ \"$r\" = 1 ]; then echo started=1; printf \"lock=%s\" \"$l\"; echo; exit 0; fi; ",
@@ -165,10 +203,13 @@ mod tests {
     //! with the environment cleared, then `HOME`, `SHELL` (a login shell that
     //! reads no profile), `PATH=<fake bin>:/usr/bin:/bin` and `LC_ALL=C`, as
     //! `fake-ssh` runs one. The `sh` on that `PATH` is the shell under test:
-    //! this machine's `/bin/sh` (bash in its POSIX mode) and, where it is
-    //! installed, `/bin/dash`, Linux's. A fake `ps` there answers as macOS's
-    //! or as Linux's does, so what is tested is the script, not this
-    //! machine's `ps`.
+    //! this machine's `/bin/sh` (bash in its POSIX mode) and, where they are
+    //! installed, `/bin/dash` (Linux's), `/bin/ksh` (ksh93) and `/bin/zsh
+    //! --emulate sh`. A fake `ps` there answers as macOS's, as Linux's or as
+    //! busybox's does, so what is tested is the script, not this machine's
+    //! `ps`. This machine has no `/proc`: the branch that reads a name from
+    //! `/proc/<pid>/comm` is run with the script's `/proc` replaced by a
+    //! folder of the fake machine.
     //!
     //! This test process stands for a running daemon where one is needed:
     //! it is alive, and `kill -0` sends it nothing. A stand-in daemon lives
@@ -184,16 +225,33 @@ mod tests {
     use super::*;
     use crate::remote::check::{parse_check, DaemonFound};
     use crate::remote::ops::parse_start;
-    use crate::remote::ssh::{remote_command, ShellWord};
+    use crate::remote::ssh::{quote, remote_command, ShellWord};
     use crate::remote::RemoteError;
 
-    /// What `sh` is on the fake machine: this machine's `/bin/sh`, and
-    /// `/bin/dash` where it is installed.
+    /// What `sh` is on the fake machine, as the command its stand-in execs:
+    /// this machine's `/bin/sh`, and each of `/bin/dash`, `/bin/ksh` and
+    /// `/bin/zsh --emulate sh` that is installed.
     fn shells() -> Vec<&'static str> {
-        ["/bin/sh", "/bin/dash"]
+        ["/bin/sh", "/bin/dash", "/bin/ksh", "/bin/zsh --emulate sh"]
             .into_iter()
-            .filter(|shell| Path::new(shell).exists())
+            .filter(|shell| Path::new(shell.split(' ').next().unwrap()).exists())
             .collect()
+    }
+
+    /// Whether `jobs -p` in `shell` prints the background job's pid alone.
+    /// zsh prints a job line (`[1]  + 4242 running    nohup …`): the start
+    /// then does not watch for the daemon's end, and a daemon that ends
+    /// before its lockfile is "still starting" after the wait, never a
+    /// false "did not start".
+    fn watches_its_job(shell: &str) -> bool {
+        !shell.contains("zsh")
+    }
+
+    /// Whether the fake machine's `sleep` is the one `shell` runs. ksh93's
+    /// is a builtin: with it, the start's wait is a real 10 s, which no test
+    /// waits.
+    fn sleeps_with_the_fake(shell: &str) -> bool {
+        !shell.contains("ksh")
     }
 
     /// How the fake `ps -p <pid> -o comm=` answers.
@@ -269,6 +327,40 @@ mod tests {
         fn this_process_is_the_daemon_of(&self, home: &Path) {
             let started_as = home.join("bin").join("smithagentsd");
             self.ps_says(std::process::id(), started_as.to_str().unwrap(), Ps::MacOs);
+        }
+
+        /// `ps` refuses `-p`, as busybox's does (Alpine's `ps`).
+        fn ps_refuses_p(&self) {
+            script(
+                &self.path("bin").join("ps"),
+                "for a in \"$@\"; do case \"$a\" in -p*) \
+                 echo \"ps: invalid option -- 'p'\" >&2; exit 1;; esac; done\n\
+                 echo \"fake ps: $*\" >&2; exit 2",
+            );
+        }
+
+        /// `jobs` in the fake machine's `sh` prints `text`, whatever it is
+        /// asked: a function the stand-in `sh` defines before the script,
+        /// which a function's name takes over a builtin's.
+        fn jobs_prints(&self, text: &str) {
+            let answer = self.path("jobs-answer");
+            std::fs::write(&answer, text).unwrap();
+            script(
+                &self.path("bin").join("sh"),
+                &format!(
+                    "[ \"$1\" = -c ] || {{ echo \"stand-in sh: $*\" >&2; exit 2; }}\n\
+                     s=\"$2\"; shift 2\n\
+                     exec {} -c \"jobs() {{ cat {}; }}; $s\" \"$@\"",
+                    self.shell,
+                    quoted(&answer)
+                ),
+            );
+        }
+
+        /// `sleep` on the fake machine takes no time: a wait of 50 ticks
+        /// passes at once.
+        fn instant_sleep(&self) {
+            self.fake_sleep("exit 0");
         }
 
         /// `<home>/bin/smithagentsd` is a script of `body`.
@@ -348,10 +440,27 @@ mod tests {
         /// shell `login` (a program and its options) with `-c`.
         fn run_in(&self, login: &[&str], script: Script, args: &[&str]) -> String {
             let words: Vec<ShellWord> = args.iter().map(|a| ShellWord::new(a).unwrap()).collect();
+            self.run_command(login, &remote_command(&script, &words))
+        }
+
+        /// A script's `text` changed by a test, with `args`, as
+        /// [`Machine::run`] runs a script.
+        fn run_text(&self, text: &str, args: &[&str]) -> String {
+            let mut command = format!("sh -c {} smithagents", quote(text).unwrap());
+            for arg in args {
+                command.push(' ');
+                command.push_str(&quote(arg).unwrap());
+            }
+            self.run_command(&["/bin/sh"], &command)
+        }
+
+        /// `command` run by the login shell `login` with `-c`, as `sshd`
+        /// runs one: its standard output.
+        fn run_command(&self, login: &[&str], command: &str) -> String {
             let out = Command::new(login[0])
                 .args(&login[1..])
                 .arg("-c")
-                .arg(remote_command(&script, &words))
+                .arg(command)
                 .current_dir(self.home())
                 .env_clear()
                 .env("HOME", self.home())
@@ -367,7 +476,10 @@ mod tests {
             let stderr = String::from_utf8_lossy(&out.stderr);
             let what = format!("{login:?} with sh as {}", self.shell);
             assert!(out.status.success(), "{what}: {:?}: {stderr}", out.status);
-            assert!(!stderr.contains("fake ps"), "{what}: {stderr}");
+            assert!(
+                !stderr.contains("fake ps") && !stderr.contains("stand-in sh"),
+                "{what}: {stderr}"
+            );
             String::from_utf8(out.stdout).unwrap()
         }
 
@@ -492,6 +604,11 @@ mod tests {
                 format!("{{\"pid\":{pid}}}"),
                 format!("{{\"pid\":{pid}x,\"port\":1}}"),
                 format!("{{\"pid\":99999999999999999999999{pid},\"port\":1}}"),
+                // ksh93 reads an operand of `-gt` as arithmetic, where a
+                // subscript runs a command substitution: never evaluated.
+                format!("{{\"pid\":a[$(touch pwned)]{pid},\"port\":1}}"),
+                format!("{{\"pid\":{pid}+a[$(touch pwned2)],\"port\":1}}"),
+                format!("{{\"pid\": {pid},\"port\":1}}"),
                 "{\"port\":1}".to_owned(),
                 "not json".to_owned(),
                 String::new(),
@@ -503,6 +620,11 @@ mod tests {
                 assert_eq!(parse_check(&out).unwrap().running, None, "{what}");
                 assert!(out.len() < 1024, "{what}: {} bytes", out.len());
             }
+            assert_eq!(
+                pwned_files(m.scratch.path()),
+                Vec::<String>::new(),
+                "{shell}"
+            );
             // The same lockfile, not too long, is the daemon's.
             m.lockfile(&m.daemon_home(), &lockfile_of(pid));
             let out = m.check("~/.smithagents");
@@ -681,6 +803,14 @@ mod tests {
                 Err(RemoteError::DidNotStart { exit, log }) => (exit, log),
                 other => panic!("{shell}: not DidNotStart: {other:?}"),
             };
+            if !watches_its_job(shell) {
+                // Its end is not watched: still starting once the wait
+                // (made to take no time) has passed, never a "did not start".
+                m.instant_sleep();
+                m.program(&home, "exit 7");
+                assert_eq!(ended(&m).0, None, "{shell}");
+                continue;
+            }
             m.program(&home, "echo first; echo boom >&2; exit 7");
             let (exit, log) = ended(&m);
             assert_eq!(exit, Some(7), "{shell}");
@@ -731,7 +861,7 @@ mod tests {
 
     #[test]
     fn a_daemon_that_writes_no_lockfile_in_ten_seconds_is_still_starting() {
-        for shell in shells() {
+        for shell in shells().into_iter().filter(|s| sleeps_with_the_fake(s)) {
             for (sleep, ticks) in [
                 // A `sleep` that takes a fraction: 50 of 0.2 s.
                 ("echo \"$1\" >> {slept}; exit 0", vec!["0.2"; 50]),
@@ -756,7 +886,8 @@ mod tests {
                     ),
                     "{shell}: {out}"
                 );
-                let slept = std::fs::read_to_string(&slept).unwrap();
+                let slept = std::fs::read_to_string(&slept)
+                    .unwrap_or_else(|e| panic!("{shell}: its sleep was not the fake one: {e}"));
                 assert_eq!(slept.lines().collect::<Vec<_>>(), ticks, "{shell}");
             }
         }
@@ -767,8 +898,19 @@ mod tests {
         for shell in shells() {
             let m = Machine::new(shell);
             let home = m.daemon_home();
-            m.program(&home, "echo boom\nexit 7");
+            m.this_process_is_the_daemon_of(&home);
             let run = home.join("run");
+            let lock_path = run.join("daemon.json");
+            // It writes to its log, then a lockfile naming this test's
+            // process: the start answers once it has written to its log.
+            m.program(
+                &home,
+                &format!(
+                    "echo boom\nprintf \"%s\" {} > {}",
+                    quoted(lockfile_of(std::process::id())),
+                    quoted(&lock_path)
+                ),
+            );
             std::fs::create_dir_all(&run).unwrap();
             let (log, moved) = (run.join("daemon.log"), run.join("daemon.log.1"));
             let len = |path: &Path| std::fs::metadata(path).unwrap().len();
@@ -777,18 +919,21 @@ mod tests {
                 .unwrap()
                 .set_len(10 * 1024 * 1024)
                 .unwrap();
-            assert!(matches!(
+            assert_eq!(
                 parse_start(&m.start("~/.smithagents", ""), None),
-                Err(RemoteError::DidNotStart { exit: Some(7), .. })
-            ));
+                Ok(this_lockfile()),
+                "{shell}"
+            );
             assert!(!moved.exists(), "{shell}");
             let grown = len(&log);
             assert!(grown > 10 * 1024 * 1024, "{shell}");
             // Over it, it is moved aside before the daemon starts.
-            assert!(matches!(
+            std::fs::remove_file(&lock_path).unwrap();
+            assert_eq!(
                 parse_start(&m.start("~/.smithagents", ""), None),
-                Err(RemoteError::DidNotStart { exit: Some(7), .. })
-            ));
+                Ok(this_lockfile()),
+                "{shell}"
+            );
             assert_eq!(len(&moved), grown, "{shell}");
             assert!(len(&log) < 1024, "{shell}: {}", len(&log));
             let mode = std::fs::metadata(&run).unwrap().permissions().mode();
@@ -886,6 +1031,132 @@ mod tests {
                 Vec::<String>::new(),
                 "{shell}"
             );
+        }
+    }
+
+    /// zsh as `/bin/sh` prints a job line for `jobs -p`, another shell
+    /// might print nothing: neither is taken for the daemon's pid. A daemon
+    /// that starts is found by its lockfile; one that ends at once is still
+    /// starting after the wait, never a false "did not start".
+    #[test]
+    fn a_shell_whose_jobs_gives_no_plain_pid_still_starts_the_daemon() {
+        for jobs in ["[1]  + 4242 running    nohup /path/to/smithagentsd\n", ""] {
+            let m = Machine::new("/bin/sh");
+            m.jobs_prints(jobs);
+            let home = m.daemon_home();
+            m.stand_in(&home);
+            m.this_process_is_the_daemon_of(&home);
+            let out = m.start("~/.smithagents", "");
+            assert_eq!(
+                parse_start(&out, None),
+                Ok(this_lockfile()),
+                "{jobs:?}: {out}"
+            );
+            assert_eq!(m.launches(&home), 1, "{jobs:?}");
+
+            // A daemon that ends at once, with the wait made to take no time.
+            let m = Machine::new("/bin/sh");
+            m.jobs_prints(jobs);
+            m.instant_sleep();
+            m.program(&m.daemon_home(), "exit 7");
+            let out = m.start("~/.smithagents", "");
+            assert!(
+                matches!(
+                    parse_start(&out, None),
+                    Err(RemoteError::DidNotStart { exit: None, .. })
+                ),
+                "{jobs:?}: {out}"
+            );
+        }
+    }
+
+    /// busybox's `ps` refuses `-p`. Where `/proc` cannot be read either
+    /// (only this machine's case: a busybox machine has `/proc`), a running
+    /// daemon is not recognised, and the answers stay the safe ones: the
+    /// check says it is not running, and the start launches the daemon (a
+    /// real one exits 3 while another holds its home) and says it is still
+    /// starting. No lockfile is taken.
+    #[test]
+    fn where_ps_refuses_its_pid_option_and_there_is_no_proc_nothing_is_taken_for_the_daemon() {
+        for shell in shells() {
+            let m = Machine::new(shell);
+            let home = m.daemon_home();
+            m.stand_in(&home);
+            m.ps_refuses_p();
+            m.lockfile(&home, &lockfile_of(std::process::id()));
+            let out = m.check("~/.smithagents");
+            assert_eq!(parse_check(&out).unwrap().running, None, "{shell}");
+            assert!(!out.contains("lock="), "{shell}: {out}");
+            if !sleeps_with_the_fake(shell) {
+                continue;
+            }
+            m.instant_sleep();
+            let out = m.start("~/.smithagents", "");
+            assert!(
+                matches!(
+                    parse_start(&out, None),
+                    Err(RemoteError::DidNotStart { exit: None, .. })
+                ),
+                "{shell}: {out}"
+            );
+            assert!(!out.contains("lock="), "{shell}: {out}");
+        }
+    }
+
+    /// Where `/proc/<pid>/comm` can be read (Linux, busybox's included), the
+    /// name comes from it, with no `ps`. This machine has no `/proc`: the
+    /// scripts are run with theirs replaced by a folder of the fake machine,
+    /// and `ps` refuses `-p` as busybox's does.
+    #[test]
+    fn a_name_is_read_from_proc_where_there_is_one() {
+        let pid = std::process::id();
+        for shell in shells() {
+            let m = Machine::new(shell);
+            let home = m.daemon_home();
+            m.ps_refuses_p();
+            let proc = m.path("proc");
+            let at = |text: &str, uses: usize| {
+                let from = "\"/proc/";
+                assert_eq!(
+                    text.matches(from).count(),
+                    uses,
+                    "the scripts read /proc so"
+                );
+                text.replace(from, &format!("\"{}/", proc.display()))
+            };
+            let check = at(CHECK_SCRIPT.as_str(), 2);
+            let start = at(START_SCRIPT.as_str(), 4);
+            let comm = proc.join(pid.to_string()).join("comm");
+            std::fs::create_dir_all(comm.parent().unwrap()).unwrap();
+            m.lockfile(&home, &lockfile_of(pid));
+            for (name, running) in [
+                ("smithagentsd\n", true),
+                // Linux keeps 15 characters of a name.
+                ("smithagentsdaem\n", false),
+                ("sleep\n", false),
+                ("", false),
+            ] {
+                std::fs::write(&comm, name).unwrap();
+                let out = m.run_text(&check, &["~/.smithagents"]);
+                let found = parse_check(&out).unwrap().running;
+                assert_eq!(found.is_some(), running, "{shell} {name:?}: {out}");
+            }
+            // No comm file for that pid: ps is asked, and refuses.
+            std::fs::remove_file(&comm).unwrap();
+            let out = m.run_text(&check, &["~/.smithagents"]);
+            assert_eq!(parse_check(&out).unwrap().running, None, "{shell}");
+
+            // The start finds the daemon it started the same way.
+            std::fs::write(&comm, "smithagentsd\n").unwrap();
+            std::fs::remove_file(home.join("run").join("daemon.json")).unwrap();
+            m.stand_in(&home);
+            let out = m.run_text(&start, &["~/.smithagents", ""]);
+            assert_eq!(
+                parse_start(&out, None),
+                Ok(this_lockfile()),
+                "{shell}: {out}"
+            );
+            assert_eq!(m.launches(&home), 1, "{shell}");
         }
     }
 }
