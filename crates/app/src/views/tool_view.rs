@@ -25,7 +25,7 @@ use std::collections::HashMap;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{BasePanel, Panel, PanelControl, PanelEvent};
-use gpui_kit::component::table::{DataTable, TableState};
+use gpui_kit::component::table::{DataTable, TableEvent, TableState};
 use gpui_kit::component::{h_flex, v_flex, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -81,6 +81,7 @@ pub struct ToolView {
     connected: bool,
     _observe: Subscription,
     _observe_table: Subscription,
+    _selection: Subscription,
 }
 
 impl ToolView {
@@ -115,6 +116,15 @@ impl ToolView {
             cx.notify();
         });
         let observe_table = cx.observe(&table, |_, _, cx| cx.notify());
+        // The table keeps its selection on the record it shows.
+        let selection = cx.subscribe(&table, |_, table, event: &TableEvent, cx| {
+            let row = match event {
+                TableEvent::SelectRow(row) => Some(*row),
+                TableEvent::ClearSelection => None,
+                _ => return,
+            };
+            table.update(cx, |table, _| table.delegate_mut().select(row));
+        });
         Self {
             state,
             tool_id,
@@ -125,6 +135,7 @@ impl ToolView {
             connected,
             _observe: observe,
             _observe_table: observe_table,
+            _selection: selection,
         }
     }
 
@@ -141,7 +152,9 @@ impl ToolView {
     }
 
     /// Gives up the table's reads when the connection drops, and has it read
-    /// again when its records may have changed.
+    /// again when its records may have changed, or when the link becomes
+    /// usable while the table is failed (it may have been made, and failed,
+    /// between the reconnect's load and the link being usable).
     fn follow_state(&mut self, cx: &mut Context<Self>) {
         let (connected, revisions) = {
             let model = self.state.read(cx).model();
@@ -151,6 +164,7 @@ impl ToolView {
             )
         };
         let dropped = self.connected && !connected;
+        let reconnected = !self.connected && connected;
         self.connected = connected;
         if dropped {
             self.table
@@ -159,8 +173,9 @@ impl ToolView {
         if !connected {
             return;
         }
-        let rows = revisions.0 != self.seen.0;
-        let children = revisions.1 != self.seen.1;
+        let failed = reconnected && self.table.read(cx).delegate().failed();
+        let rows = revisions.0 != self.seen.0 || failed;
+        let children = revisions.1 != self.seen.1 || failed;
         self.seen = revisions;
         if rows || children {
             self.table.update(cx, |table, cx| {

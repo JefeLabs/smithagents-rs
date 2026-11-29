@@ -17,10 +17,13 @@
 //! in a cell opens anything yet. The kit's table asks only for the cells of
 //! the rows in view, and the rows are read from the model's
 //! [`rows`](TableModel::rows) again after each change of it, so a row the
-//! model collapsed is never drawn open.
+//! model collapsed is never drawn open. A table whose model starts over (a
+//! sort, a retry with no rows) goes back to its first row with nothing
+//! selected; any other change keeps its place, and its selection on the
+//! record (or child row) it showed.
 
 use chrono::{DateTime, Utc};
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
 use gpui_kit::component::{h_flex, v_flex, Icon, IconName, Sizable as _, Size};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -53,7 +56,12 @@ pub const TOOL_NOTE_ID: &str = "tool-note";
 /// Element id of the `Try again` button, drawn beside the note after a
 /// failed read.
 pub const TOOL_TRY_AGAIN_ID: &str = "tool-try-again";
+/// Element id of a number in its cell, drawn on the cell's right.
+pub const TOOL_FIGURE_ID: &str = "tool-figure";
 const DISCLOSURE_ID: &str = "tool-disclosure";
+/// The first word of a disclosure's name, by what its click does.
+const EXPAND_LABEL: &str = "Expand";
+const COLLAPSE_LABEL: &str = "Collapse";
 
 /// The disclosure of record row `row`: the record at that index of the
 /// model's records, whatever rows of children are drawn above it.
@@ -91,9 +99,13 @@ pub struct ToolTable {
     child_fields: Vec<FieldInfo>,
     columns: Vec<ColumnVm>,
     child_columns: Vec<ColumnVm>,
-    /// The accessible name of a disclosure: the children's resource label.
-    children_label: SharedString,
     model: TableModel,
+    /// The generation of the model's query as of its last change: a read of
+    /// another one means the model started over.
+    generation: u64,
+    /// What the kit's selected row shows, so that the selection stays on it
+    /// while rows come and go above it.
+    selected: Option<RowKey>,
     /// The model was given an answer to a read of its rows: from then on a
     /// read of the first page (after a sort, say) says `Loading…` under the
     /// headers, so their sort buttons stay, and not in the table's place.
@@ -104,6 +116,14 @@ pub struct ToolTable {
     widths: Vec<Option<Pixels>>,
     in_flight: Vec<InFlight>,
     reads: u64,
+}
+
+/// A drawn row by what it shows, which a change of the rows does not move.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RowKey {
+    Record(String),
+    Child { parent: String, child: String },
+    ChildNote(String),
 }
 
 /// The fields of `kind` as the model holds them; none while not known.
@@ -153,18 +173,13 @@ impl ToolTable {
         let plugin = tool.map_or_else(String::new, |tool| tool.plugin_id.clone());
         let view = tool.map_or_else(unlisted_view, |tool| tool.view.clone());
         let fields = resource_fields(plugins, &plugin, &view.resource).to_vec();
-        let (child_fields, child_columns, children_label) = match &view.children {
+        let (child_fields, child_columns) = match &view.children {
             Some(children) => {
                 let fields = resource_fields(plugins, &plugin, &children.resource).to_vec();
-                let label = plugins
-                    .resource(&plugin, &children.resource)
-                    .map(|resource| shown_text(&resource.label, MAX_SHOWN_LABEL_CHARS))
-                    .filter(|label| !label.is_empty())
-                    .unwrap_or_else(|| shown_text(&children.resource, MAX_SHOWN_LABEL_CHARS));
                 let child_columns = columns(&children.columns, &fields);
-                (fields, child_columns, label)
+                (fields, child_columns)
             }
-            None => (Vec::new(), Vec::new(), String::new()),
+            None => (Vec::new(), Vec::new()),
         };
         let (model, first) = TableModel::new(&view);
         let table = ToolTable {
@@ -177,7 +192,8 @@ impl ToolTable {
             fields,
             child_fields,
             child_columns,
-            children_label: children_label.into(),
+            generation: first.generation,
+            selected: None,
             model,
             rows_answered: false,
             in_flight: Vec::new(),
@@ -328,11 +344,75 @@ impl ToolTable {
     }
 
     /// After every change of the model: its rows read again, `fetches` sent,
-    /// and the table drawn again.
+    /// and the table drawn again. When the model started over (a sort, a
+    /// `Try again` with no rows, later a filter), the table goes back to its
+    /// first row and nothing is selected; otherwise the selection stays on
+    /// what it shows. Both are done once the kit's table is free
+    /// ([`follow_rows`]).
     fn changed_model(&mut self, fetches: Vec<Fetch>, cx: &mut Context<TableState<Self>>) {
+        let started_over = match fetches.iter().find(|f| f.generation != self.generation) {
+            Some(fetch) => {
+                self.generation = fetch.generation;
+                self.selected = None;
+                true
+            }
+            None => false,
+        };
         self.rows = self.model.rows();
         self.send(fetches, cx);
+        if started_over || self.selected.is_some() {
+            let table = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = table.update(cx, |table, cx| follow_rows(table, started_over, cx));
+            });
+        }
         cx.notify();
+    }
+
+    /// The kit selected drawn row `row`, or nothing: remembers what it shows.
+    pub(crate) fn select(&mut self, row: Option<usize>) {
+        self.selected = row.and_then(|row| self.key_of(*self.rows.get(row)?));
+    }
+
+    /// The drawn row that shows what was selected, if one still does.
+    fn selected_row(&self) -> Option<usize> {
+        let key = self.selected.as_ref()?;
+        self.rows.iter().position(|row| self.row_is(*row, key))
+    }
+
+    fn record_id(&self, record: usize) -> Option<&str> {
+        self.model
+            .records()
+            .get(record)
+            .map(|item| item.id.as_str())
+    }
+
+    fn key_of(&self, row: RowRef) -> Option<RowKey> {
+        Some(match row {
+            RowRef::Record(record) => RowKey::Record(self.record_id(record)?.to_owned()),
+            RowRef::Child { parent, index } => RowKey::Child {
+                parent: self.record_id(parent)?.to_owned(),
+                child: self.model.child(parent, index)?.id.clone(),
+            },
+            RowRef::ChildNote { parent } => RowKey::ChildNote(self.record_id(parent)?.to_owned()),
+        })
+    }
+
+    fn row_is(&self, row: RowRef, key: &RowKey) -> bool {
+        match (row, key) {
+            (RowRef::Record(record), RowKey::Record(id)) => self.record_id(record) == Some(id),
+            (RowRef::Child { parent, index }, RowKey::Child { parent: p, child }) => {
+                self.record_id(parent) == Some(p)
+                    && self
+                        .model
+                        .child(parent, index)
+                        .is_some_and(|item| item.id == *child)
+            }
+            (RowRef::ChildNote { parent }, RowKey::ChildNote(p)) => {
+                self.record_id(parent) == Some(p)
+            }
+            _ => false,
+        }
     }
 
     /// What the table says, as the model words it: loading, empty, failed
@@ -399,8 +479,10 @@ impl ToolTable {
         Some(self.cell_at(row, col, now)?.text())
     }
 
-    /// The disclosure of record `record`: its click expands or collapses it
-    /// and does not select the row.
+    /// The disclosure of record `record`, a button as the rail's are (a tab
+    /// stop; a click, Enter or Space expands or collapses the record, and
+    /// does not select the row), named `Expand <title>` or `Collapse
+    /// <title>`.
     fn disclosure(
         &self,
         record: usize,
@@ -408,27 +490,36 @@ impl ToolTable {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let expanded = self.model.expanded(record);
-        div()
-            .id(disclosure_id(record))
-            .role(Role::Button)
-            .test_support()
-            .aria_label(self.children_label.clone())
-            .aria_expanded(expanded)
+        let title = self
+            .model
+            .records()
+            .get(record)
+            .map(|item| shown_text(&item.title, MAX_SHOWN_LABEL_CHARS))
+            .unwrap_or_default();
+        let verb = if expanded {
+            COLLAPSE_LABEL
+        } else {
+            EXPAND_LABEL
+        };
+        let name = format!("{verb} {title}").trim_end().to_owned();
+        Button::new(disclosure_id(record))
+            .ghost()
+            .xsmall()
             .flex_none()
-            .cursor_pointer()
-            .on_click(cx.listener(move |table, _, _, cx| {
-                cx.stop_propagation();
-                table.delegate_mut().toggle(record, cx);
-            }))
-            .child(
+            .icon(
                 Icon::new(if expanded {
                     IconName::ChevronDown
                 } else {
                     IconName::ChevronRight
                 })
-                .size_4()
                 .text_color(color),
             )
+            .accessibility_label(name)
+            .aria_expanded(expanded)
+            .on_click(cx.listener(move |table, _, _, cx| {
+                cx.stop_propagation();
+                table.delegate_mut().toggle(record, cx);
+            }))
     }
 }
 
@@ -478,7 +569,21 @@ fn cell_element(
 ) -> AnyElement {
     match cell {
         Cell::Empty => div().into_any_element(),
-        Cell::Text(text) | Cell::Figure(text) => one_line(text).into_any_element(),
+        Cell::Text(text) => one_line(text).into_any_element(),
+        // On the right of its cell, as wide as it is, cut when it is wider.
+        Cell::Figure(text) => h_flex()
+            .w_full()
+            .min_w_0()
+            .justify_end()
+            .child(
+                div()
+                    .id(TOOL_FIGURE_ID)
+                    .test_support()
+                    .min_w_0()
+                    .truncate()
+                    .child(SharedString::from(text)),
+            )
+            .into_any_element(),
         labeled @ Cell::Labeled { .. } => one_line(labeled.text()).into_any_element(),
         Cell::Chip { label, token } => h_flex()
             .w_full()
@@ -532,6 +637,31 @@ pub(crate) fn note_line(text: String, color: Hsla, retry: Option<Retry>) -> impl
                     .on_click(retry),
             )
         })
+}
+
+/// After a change of the model, once the kit's table is free: a table that
+/// started over shows its first row with nothing selected (its old place is
+/// past the end of the new rows, and would read the next page unasked); any
+/// other keeps its place, and its selection on what it showed, or none when
+/// that is gone.
+fn follow_rows(
+    table: &mut TableState<ToolTable>,
+    started_over: bool,
+    cx: &mut Context<TableState<ToolTable>>,
+) {
+    if started_over {
+        table.clear_selection(cx);
+        table.scroll_to_row(0, cx);
+        return;
+    }
+    let wanted = table.delegate().selected_row();
+    if table.selected_row() == wanted {
+        return;
+    }
+    match wanted {
+        Some(row) => table.set_selected_row(row, cx),
+        None => table.clear_selection(cx),
+    }
 }
 
 /// Reads the columns again (the sort each shows), keeping their widths.

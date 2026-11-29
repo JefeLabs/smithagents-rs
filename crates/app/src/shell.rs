@@ -991,7 +991,8 @@ impl Shell {
     }
 
     /// The view the bottom pane or the right dock keeps for the tool `id`
-    /// (its full id), while one is alive.
+    /// (its full id), while one is alive; for tests, as
+    /// [`ToolView::table`] is.
     pub fn tool_view(&self, id: &str, cx: &App) -> Option<Entity<ToolView>> {
         self.bottom_pane
             .read(cx)

@@ -1,8 +1,10 @@
 //! Headless checks of a plugin tool's table: its first page and its cells,
 //! a sort the daemon applies, the next page as it is scrolled, a refresh
-//! when the records may have changed, a row that expands to its children,
-//! what it says when it is empty, failed or full, and what becomes of a read
-//! whose answer never comes or comes after its view is gone.
+//! when the records may have changed, a row that expands to its children
+//! (from the keyboard too), where the table stands and what it has selected
+//! after its rows change, what it says when it is empty, failed or full, and
+//! what becomes of a read whose answer never comes or comes after its view
+//! is gone.
 //!
 //! Every shell here is offline, its tool commands a [`FakeTools`] and its
 //! clock fixed at [`NOW`]; the GitHub plugin's records were changed at
@@ -20,19 +22,19 @@ use chrono::{DateTime, Utc};
 use common::tools::{
     github_status, item, page, right_tool_status, with_state, FakeTools, ToolCall,
 };
-use common::ui::open_shell_options;
+use common::ui::{dark_native, open_shell_options, painted_at, token_background};
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{px, AppContext as _, ElementId, Entity, TestAppContext, WindowHandle};
+use gpui_kit::{point, px, AppContext as _, ElementId, Entity, TestAppContext, WindowHandle};
 use serde_json::json;
 use smithagents_app::link::LinkError;
 use smithagents_app::model::{Action, Connection};
 use smithagents_app::shell::{Shell, ShellOptions};
-use smithagents_app::shell_state::ShellState;
+use smithagents_app::shell_state::{Clock, ShellState};
 use smithagents_app::table_vm::{cell, columns, Cell};
 use smithagents_app::tools_vm::{plugin_state_text, tool_button_id};
 use smithagents_app::views::tool_table::{
-    disclosure_id, TOOL_NOTE_ID, TOOL_TABLE_ID, TOOL_TRY_AGAIN_ID,
+    disclosure_id, TOOL_FIGURE_ID, TOOL_NOTE_ID, TOOL_TABLE_ID, TOOL_TRY_AGAIN_ID,
 };
 use smithagents_app::views::tool_view::{ToolView, TOOL_STATE_ID};
 use smithagents_client::PluginItemsParams;
@@ -104,10 +106,15 @@ struct Opened {
     tools: Rc<FakeTools>,
 }
 
+/// A clock that stands at [`NOW`].
+fn fixed_clock() -> Clock {
+    Rc::new(|| DateTime::parse_from_rfc3339(NOW).unwrap())
+}
+
 fn open_with(cx: &mut TestAppContext, mut options: ShellOptions) -> Opened {
     let tools = Rc::new(FakeTools::default());
     options.tool_commands = Some(tools.clone());
-    options.clock = Some(Rc::new(|| DateTime::parse_from_rfc3339(NOW).unwrap()));
+    options.clock = Some(fixed_clock());
     options
         .model
         .apply(Action::ConnectionChanged(Connection::Connected));
@@ -445,7 +452,7 @@ fn a_repositorys_row_expands_to_its_branches(cx: &mut TestAppContext) {
     );
     with_window(cx, window, |window, _| {
         let disclosure = window.find(disclosure_id(0));
-        assert_eq!(disclosure.label(), Some("Branches"));
+        assert_eq!(disclosure.label(), Some("Expand octo/alpha"));
         assert_eq!(disclosure.expanded(), Some(false));
     });
 
@@ -477,12 +484,11 @@ fn a_repositorys_row_expands_to_its_branches(cx: &mut TestAppContext) {
     let (_, rows) = dump(cx, &view);
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[1], ["main", "Protected: Yes", "Commit: abc1234"]);
-    assert_eq!(
-        with_window(cx, window, |window, _| window
-            .find(disclosure_id(0))
-            .expanded()),
-        Some(true)
-    );
+    with_window(cx, window, |window, _| {
+        let disclosure = window.find(disclosure_id(0));
+        assert_eq!(disclosure.expanded(), Some(true));
+        assert_eq!(disclosure.label(), Some("Collapse octo/alpha"));
+    });
 
     click(cx, window, disclosure_id(0));
     assert_eq!(dump(cx, &view).1.len(), 1, "collapsed again");
@@ -763,23 +769,41 @@ fn a_long_state_line_is_clamped_and_leaves_the_table_its_room(cx: &mut TestAppCo
         )],
     );
     open_tool(cx, &opened, "github:issues");
-    let one_line = with_window(cx, window, |window, _| {
-        window.find(TOOL_STATE_ID).bounds().size.height
-    });
+    let state_height = |cx: &mut TestAppContext, message: &str| {
+        load(
+            cx,
+            &opened,
+            vec![with_state(github_status(), settings(message))],
+        );
+        with_window(cx, window, |window, _| {
+            window.find(TOOL_STATE_ID).bounds().size.height
+        })
+    };
+
+    // The heights of one, two and three lines, measured: a word at a time
+    // until the line has wrapped twice.
+    let mut heights = vec![state_height(cx, "Set")];
+    let mut words = 1;
+    while heights.len() < 3 {
+        words += 1;
+        assert!(
+            words < 400,
+            "the state line never wrapped twice: {heights:?}"
+        );
+        let height = state_height(cx, &vec!["Set"; words].join(" "));
+        if height != *heights.last().unwrap() {
+            heights.push(height);
+        }
+    }
+    let three_lines = heights[2];
 
     let long = "Set the repositories to follow. ".repeat(32);
-    load(
-        cx,
-        &opened,
-        vec![with_state(github_status(), settings(&long))],
-    );
+    let height = state_height(cx, &long);
     let said = plugin_state_text("GitHub", &settings(&long)).unwrap();
     with_window(cx, window, |window, _| {
         let state = window.find(TOOL_STATE_ID);
         assert_eq!(state.label(), Some(said.as_str()), "named in full");
-        let height = state.bounds().size.height;
-        assert!(height > one_line, "{height:?} wraps");
-        assert!(height <= one_line * 3.0, "{height:?} is clamped");
+        assert_eq!(height, three_lines, "clamped at three lines: {heights:?}");
         let table = window.find(TOOL_TABLE_ID).bounds();
         assert!(table.top() >= state.bounds().bottom());
         assert!(table.size.height > px(100.), "{table:?}");
@@ -824,7 +848,11 @@ fn a_long_cell_stays_on_one_line_in_its_column(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn offline_a_table_asks_nothing_and_says_it_is_loading(cx: &mut TestAppContext) {
     // No link and no injected commands.
-    let (window, shell) = open_shell_options(cx, ShellOptions::default(), (1200., 800.));
+    let options = ShellOptions {
+        clock: Some(fixed_clock()),
+        ..Default::default()
+    };
+    let (window, shell) = open_shell_options(cx, options, (1200., 800.));
     let state = shell.read_with(cx, |shell, _| shell.state().clone());
     state.update(cx, |state, cx| {
         state.dispatch(
@@ -844,4 +872,285 @@ fn offline_a_table_asks_nothing_and_says_it_is_loading(cx: &mut TestAppContext) 
     assert!(shell
         .read_with(cx, |shell, cx| shell.tool_view("github:issues", cx))
         .is_some());
+}
+
+fn press(cx: &mut TestAppContext, window: WindowHandle<Root>, key: &str) {
+    with_window(cx, window, |window, cx| window.press(key, cx));
+    frame(cx, window);
+}
+
+/// Tab until `id` has the keyboard focus.
+fn tab_to(cx: &mut TestAppContext, window: WindowHandle<Root>, id: ElementId) {
+    for _ in 0..80 {
+        let focused = with_window(cx, window, |window, _| {
+            window.try_find(id.clone()).and_then(|e| e.focused())
+        });
+        if focused == Some(true) {
+            return;
+        }
+        press(cx, window, "tab");
+    }
+    panic!("Tab never reached {id:?}");
+}
+
+fn titles(cx: &mut TestAppContext, view: &Entity<ToolView>, column: usize) -> Vec<String> {
+    dump(cx, view)
+        .1
+        .into_iter()
+        .map(|row| row[column].clone())
+        .collect()
+}
+
+#[gpui_kit::test]
+fn a_new_order_shows_its_first_rows_and_a_refresh_keeps_the_place(cx: &mut TestAppContext) {
+    let (opened, view) = github_tool(cx, "github:issues");
+    let (window, tools) = (opened.window, &opened.tools);
+    tools.answer_items(Ok(page(issues(0, 200), Some("t1"))));
+    frame(cx, window);
+    scroll_to_row(cx, &opened, &view, 150);
+    assert_eq!(tools.items_params().len(), 1, "the end is not in view");
+
+    // A refresh that keeps the rows keeps the place.
+    load(cx, &opened, vec![github_status()]);
+    assert_eq!(tools.items_params().len(), 2);
+    tools.answer_items(Ok(page(issues(0, 200), Some("t1"))));
+    frame(cx, window);
+    assert!(drawn(cx, window, "table-cell-150:1"));
+    assert!(!drawn(cx, window, "table-cell-0:1"));
+
+    // A new order starts at its first row, and reads no page unasked.
+    click(cx, window, ("icon-sort", 5usize));
+    assert_eq!(tools.items_params().len(), 3);
+    tools.answer_items(Ok(page(issues(200, 300), Some("t2"))));
+    frame(cx, window);
+    assert!(
+        drawn(cx, window, "table-cell-0:1"),
+        "the top of the new order"
+    );
+    assert_eq!(titles(cx, &view, 1)[0], "Issue 200");
+    assert_eq!(tools.items_params().len(), 3, "no next page was read");
+}
+
+#[gpui_kit::test]
+fn the_selection_stays_on_its_record_and_a_new_order_clears_it(cx: &mut TestAppContext) {
+    let (opened, view) = github_tool(cx, "github:issues");
+    let (window, tools) = (opened.window, &opened.tools);
+    tools.answer_items(Ok(page(issues(7, 10), None)));
+    frame(cx, window);
+    click(cx, window, "table-cell-1:1");
+    assert_eq!(selected_row(cx, &view), Some(1), "Issue 8");
+
+    // A refresh puts another record above it: the selection moves with it.
+    load(cx, &opened, vec![github_status()]);
+    let mut again = issues(10, 11);
+    again.extend(issues(7, 10));
+    tools.answer_items(Ok(page(again, None)));
+    frame(cx, window);
+    assert_eq!(titles(cx, &view, 1)[2], "Issue 8");
+    assert_eq!(selected_row(cx, &view), Some(2));
+
+    // A refresh without it: nothing is selected.
+    load(cx, &opened, vec![github_status()]);
+    tools.answer_items(Ok(page(vec![issue(7, "Issue 7", &[], 7)], None)));
+    frame(cx, window);
+    assert_eq!(selected_row(cx, &view), None);
+
+    // A new order clears it.
+    click(cx, window, "table-cell-0:1");
+    assert_eq!(selected_row(cx, &view), Some(0));
+    click(cx, window, ("icon-sort", 5usize));
+    assert_eq!(selected_row(cx, &view), None);
+    tools.answer_items(Ok(page(issues(7, 10), None)));
+    frame(cx, window);
+    assert_eq!(selected_row(cx, &view), None);
+}
+
+#[gpui_kit::test]
+fn an_expansion_above_the_selection_keeps_it_on_its_record(cx: &mut TestAppContext) {
+    let (opened, view) = github_tool(cx, "github:repos");
+    let (window, tools) = (opened.window, &opened.tools);
+    tools.answer_items(Ok(page(
+        vec![repository("alpha"), repository("beta")],
+        None,
+    )));
+    frame(cx, window);
+    click(cx, window, "table-cell-1:1");
+    assert_eq!(selected_row(cx, &view), Some(1), "beta");
+
+    click(cx, window, disclosure_id(0));
+    assert_eq!(titles(cx, &view, 0)[2], "octo/beta");
+    assert_eq!(selected_row(cx, &view), Some(2), "below alpha's Loading…");
+    let branch = |name: &str| item(&format!("github.com/octo/alpha@{name}"), name, json!({}));
+    tools.answer_items(Ok(page(vec![branch("main"), branch("next")], None)));
+    frame(cx, window);
+    assert_eq!(selected_row(cx, &view), Some(3), "below alpha's branches");
+    click(cx, window, disclosure_id(0));
+    assert_eq!(selected_row(cx, &view), Some(1));
+}
+
+#[gpui_kit::test]
+fn a_table_that_failed_before_the_link_was_usable_reads_again_once_connected(
+    cx: &mut TestAppContext,
+) {
+    let opened = open(cx);
+    let (window, tools) = (opened.window, &opened.tools);
+    load(cx, &opened, vec![github_status()]);
+    // The link reconnects: it lists the plugins, and the view is made
+    // before the link can send anything.
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Reconnecting),
+    );
+    load(cx, &opened, vec![github_status()]);
+    open_tool(cx, &opened, "github:issues");
+    tools.answer_items(Err(LinkError::NotConnected));
+    frame(cx, window);
+    assert!(drawn(cx, window, TOOL_TRY_AGAIN_ID));
+
+    // No revision moves at Connected, but the failed table reads again.
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Connected),
+    );
+    let asked = tools.items_params();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[1], ("issue".to_owned(), issues_first_page()));
+    tools.answer_items(Ok(page(vec![issue7()], None)));
+    frame(cx, window);
+    let view = opened_view(cx, &opened);
+    assert_eq!(titles(cx, &view, 1), ["Crash on save"]);
+    assert!(!drawn(cx, window, TOOL_TRY_AGAIN_ID));
+}
+
+fn opened_view(cx: &mut TestAppContext, opened: &Opened) -> Entity<ToolView> {
+    tool_view(cx, opened, "github:issues").expect("the Issues view")
+}
+
+#[gpui_kit::test]
+fn a_page_token_the_daemon_refuses_reads_the_listing_again_once(cx: &mut TestAppContext) {
+    let (opened, view) = github_tool(cx, "github:issues");
+    let (window, tools) = (opened.window, &opened.tools);
+    let refused = || {
+        FakeTools::api_error(
+            400,
+            "bad_cursor",
+            "this page token is not one of this query",
+        )
+    };
+    tools.answer_items(Ok(page(vec![issue7(), issue8()], Some("t1"))));
+    frame(cx, window);
+    assert_eq!(tools.items_params()[1].1.after.as_deref(), Some("t1"));
+
+    // The first refusal reads the listing again from its first page,
+    // keeping the rows, and says nothing.
+    tools.answer_items(Err(refused()));
+    frame(cx, window);
+    let asked = tools.items_params();
+    assert_eq!(asked.len(), 3);
+    assert_eq!(asked[2], ("issue".to_owned(), issues_first_page()));
+    assert_eq!(dump(cx, &view).1.len(), 2);
+    assert!(!drawn(cx, window, TOOL_NOTE_ID));
+
+    // A second in the same query is a failure.
+    tools.answer_items(Ok(page(vec![issue7(), issue8()], Some("t3"))));
+    frame(cx, window);
+    assert_eq!(tools.items_params()[3].1.after.as_deref(), Some("t3"));
+    tools.answer_items(Err(refused()));
+    frame(cx, window);
+    assert_eq!(
+        label_of(cx, window, TOOL_NOTE_ID).as_deref(),
+        Some("Could not load the records: The daemon could not continue the listing")
+    );
+    assert!(drawn(cx, window, TOOL_TRY_AGAIN_ID));
+    assert_eq!(dump(cx, &view).1.len(), 2, "the rows are kept");
+}
+
+#[gpui_kit::test]
+fn fifty_one_chips_stay_in_their_cell(cx: &mut TestAppContext) {
+    let (opened, view) = github_tool(cx, "github:issues");
+    let window = opened.window;
+    let labels: Vec<String> = (0..60).map(|n| format!("label-{n}")).collect();
+    let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+    opened.tools.answer_items(Ok(page(
+        vec![issue(1, "Many labels", &labels, 1), issue8()],
+        None,
+    )));
+    frame(cx, window);
+    let chips = dump(cx, &view).1[0][4].clone();
+    assert!(chips.ends_with(", label-49, and 10 more"), "{chips}");
+    with_window(cx, window, |window, _| {
+        let many = window.find("table-cell-0:4");
+        let none = window.find("table-cell-1:4");
+        assert_eq!(many.label(), Some(chips.as_str()));
+        assert_eq!(many.bounds().size, none.bounds().size);
+        let next = window.find("table-cell-0:5").bounds();
+        assert_eq!(next.left(), many.bounds().right(), "the next column stays");
+        // A chip is drawn in the cell, and none past it.
+        let chip = point(many.bounds().left() + px(12.), many.bounds().center().y);
+        assert_eq!(
+            painted_at(window, chip),
+            token_background(&dark_native(), "muted")
+        );
+        let past = |cell: &'static str| {
+            let bounds = window.find(cell).bounds();
+            painted_at(window, point(bounds.left() + px(4.), bounds.center().y))
+        };
+        assert_eq!(past("table-cell-0:5"), past("table-cell-1:5"));
+    });
+}
+
+#[gpui_kit::test]
+fn numbers_are_drawn_on_the_right_of_their_column(cx: &mut TestAppContext) {
+    let (opened, _view) = github_tool(cx, "github:issues");
+    let window = opened.window;
+    opened.tools.answer_items(Ok(page(vec![issue7()], None)));
+    frame(cx, window);
+    with_window(cx, window, |window, _| {
+        let cell = window.find("table-cell-0:5").bounds();
+        let figure = window
+            .within("table-cell-0:5")
+            .find(TOOL_FIGURE_ID)
+            .bounds();
+        assert!(
+            figure.size.width < cell.size.width / 2.,
+            "{figure:?} in {cell:?}"
+        );
+        let right_gap = cell.right() - figure.right();
+        let left_gap = figure.left() - cell.left();
+        assert!(right_gap < left_gap, "{figure:?} sits right in {cell:?}");
+        assert!(
+            right_gap <= px(16.),
+            "only the cell's padding: {right_gap:?}"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn a_rows_disclosure_works_from_the_keyboard(cx: &mut TestAppContext) {
+    let (opened, view) = github_tool(cx, "github:repos");
+    let (window, tools) = (opened.window, &opened.tools);
+    tools.answer_items(Ok(page(vec![repository("alpha")], None)));
+    frame(cx, window);
+    with_window(cx, window, |window, _| window.activate_window());
+    frame(cx, window);
+
+    tab_to(cx, window, disclosure_id(0));
+    press(cx, window, "enter");
+    assert_eq!(tools.items_params().len(), 2, "Enter expands it");
+    assert_eq!(dump(cx, &view).1.len(), 2);
+    assert_eq!(
+        label_of(cx, window, disclosure_id(0)).as_deref(),
+        Some("Collapse octo/alpha")
+    );
+    press(cx, window, "space");
+    assert_eq!(dump(cx, &view).1.len(), 1, "Space collapses it");
+    assert_eq!(selected_row(cx, &view), None, "the keys do not select");
+    assert_eq!(
+        with_window(cx, window, |window, _| window
+            .find(disclosure_id(0))
+            .focused()),
+        Some(true)
+    );
 }
