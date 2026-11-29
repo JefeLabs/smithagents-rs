@@ -7,6 +7,12 @@
 //! opens nothing); the detail goes when its tool goes; a megabyte of text
 //! never widens the pane; and the panel's name is in the saved layout.
 //!
+//! A ticket's detail offers "Create an intent from this…", which asks first:
+//! nothing is sent until the question's "Create intent" is chosen, and then
+//! one request for the record the question named; the answer opens the
+//! intent while its record is still shown, and a refusal or no answer is a
+//! notification. All of it from the keyboard too.
+//!
 //! Every shell here is offline, its tool commands a [`FakeTools`] and its
 //! clock fixed at noon UTC; the GitHub plugin's records changed at
 //! `ITEM_TIME`, 9:00 AM.
@@ -17,32 +23,44 @@
 mod common;
 
 use std::rc::Rc;
+use std::time::Duration;
 
-use chrono::{DateTime, TimeDelta};
-use common::tools::{github_status, item, page, right_tool_status, with_state, FakeTools};
+use chrono::{DateTime, TimeDelta, Utc};
+use common::intents::{intent, model_with};
+use common::tools::{
+    github_status, item, page, right_tool_status, with_state, FakeTools, ToolCall,
+};
 use common::ui::open_shell_options;
 use gpui_kit::base::Root;
 use gpui_kit::component::dock::DockPlacement;
-use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
     AppContext as _, ElementId, Entity, Focusable as _, Role, TestAppContext, WindowHandle,
 };
 use serde_json::{json, Value};
 use smithagents_app::layout_store::{saved_dock, LayoutStore};
 use smithagents_app::model::{Action, Connection};
+use smithagents_app::record_actions_vm::{host_action_id, HostAction, CREATE_INTENT_LABEL};
 use smithagents_app::shell::{Shell, ShellOptions, RECORD_PANEL};
 use smithagents_app::shell_state::{Clock, RightView, SelectedRecord, ShellState};
 use smithagents_app::tools_vm::tool_button_id;
+use smithagents_app::view_models::DAEMON_SILENT_TEXT;
+use smithagents_app::views::intents::DETAIL_TITLE_ID;
 use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::record_pane::{
-    record_field_id, record_link_id, RECORD_OTHER_ID, RECORD_OTHER_TEXT_ID, RECORD_PANE_ID,
-    RECORD_TITLE_ID,
+    record_field_id, record_link_id, CREATE_INTENT_CANCEL_ID, CREATE_INTENT_CONFIRM_ID,
+    CREATE_INTENT_DESCRIPTION_ID, CREATE_INTENT_TITLE_ID, RECORD_ACTIONS_ID, RECORD_NOTICE_ID,
+    RECORD_OTHER_ID, RECORD_OTHER_TEXT_ID, RECORD_PANE_ID, RECORD_TITLE_ID,
 };
 use smithagents_app::views::settings::SETTINGS_TITLE_ID;
 use smithagents_app::views::tool_table::disclosure_id;
 use smithagents_app::views::tool_view::{ToolView, TOOL_TITLE_ID};
+use smithagents_core::agent::{Repo, SourceControl};
 use smithagents_core::event::{Event, EventKind};
-use smithagents_core::plugin::{FieldInfo, PluginState, PluginStatus, ResourceItem};
+use smithagents_core::ids::RepoId;
+use smithagents_core::intent::{Intent, IntentOrigin, IntentState, Phase, RecordIntentRequest};
+use smithagents_core::plugin::{FieldInfo, PluginState, PluginStatus, RecordRef, ResourceItem};
 
 const NOW: &str = "2026-11-29T12:00:00Z";
 
@@ -78,6 +96,8 @@ fn press(cx: &mut TestAppContext, window: WindowHandle<Root>, key: &str) {
     frame(cx, window);
 }
 
+/// What the element `id` reads to assistive technology: a `Label`'s text
+/// (its value), else its name; `None` when it is not drawn.
 fn label_of(
     cx: &mut TestAppContext,
     window: WindowHandle<Root>,
@@ -87,7 +107,7 @@ fn label_of(
     with_window(cx, window, |window, _| {
         window
             .try_find(id)
-            .and_then(|element| element.label().map(str::to_owned))
+            .and_then(|element| element.value().or(element.label()).map(str::to_owned))
     })
 }
 
@@ -831,4 +851,705 @@ fn drop_panel(value: &mut Value, name: &str) -> bool {
         }
         _ => false,
     }
+}
+
+// ---- Create an intent from this… --------------------------------------------
+
+/// What the question says for issue #7 of the GitHub plugin.
+const QUESTION_7: &str = "Ticket #7 was written by its author on GitHub, not by you. Creating \
+     the intent starts polishing: a model reads the ticket's title and body, and the repository, \
+     to draft it. Nothing else starts: no agent runs until you start one.";
+
+/// "Create an intent from this…".
+fn create_button() -> ElementId {
+    host_action_id(&HostAction::CreateIntent)
+}
+
+fn dialog_open(cx: &mut TestAppContext, window: WindowHandle<Root>) -> bool {
+    with_window(cx, window, |window, cx| window.has_active_dialog(cx))
+}
+
+fn is_focused(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: impl Into<ElementId>,
+) -> bool {
+    let id = id.into();
+    with_window(cx, window, |window, _| {
+        window.try_find(id).and_then(|element| element.focused()) == Some(true)
+    })
+}
+
+/// Whether the button `id` is disabled; `None` when it is not drawn.
+fn disabled(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: impl Into<ElementId>,
+) -> Option<bool> {
+    let id = id.into();
+    with_window(cx, window, |window, _| {
+        window
+            .try_find(id)
+            .map(|element| element.disabled() == Some(true))
+    })
+}
+
+/// The text of the pane's notification, while one shows.
+fn notice(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Option<String> {
+    label_of(cx, window, RECORD_NOTICE_ID)
+}
+
+/// Lets a question that Enter closed finish leaving: the kit gives the
+/// focus back once its exit animation (a quarter of a second) is over.
+fn settle(cx: &mut TestAppContext, window: WindowHandle<Root>) {
+    cx.executor().advance_clock(Duration::from_millis(300));
+    frame(cx, window);
+}
+
+fn clear_notices(cx: &mut TestAppContext, window: WindowHandle<Root>) {
+    with_window(cx, window, |window, cx| window.clear_notifications(cx));
+    frame(cx, window);
+}
+
+/// Holds `key` down: a press, three repeats, then the release.
+fn hold(cx: &mut TestAppContext, window: WindowHandle<Root>, key: &str) {
+    with_window(cx, window, |window, cx| window.key_down(key, false, cx));
+    frame(cx, window);
+    for _ in 0..3 {
+        with_window(cx, window, |window, cx| window.key_down(key, true, cx));
+        frame(cx, window);
+    }
+    with_window(cx, window, |window, cx| window.key_up(key, cx));
+    frame(cx, window);
+}
+
+/// The source repository `alpha`, the only one the model holds.
+fn alpha() -> Repo {
+    Repo {
+        id: RepoId::new(),
+        path: "/path/to/alpha".into(),
+        source_control: Some(SourceControl::Git {
+            default_branch: "main".into(),
+        }),
+        created_at: "2026-11-28T09:00:00Z".parse::<DateTime<Utc>>().unwrap(),
+    }
+}
+
+/// A shell with the repository `alpha` and the GitHub plugin's issues open,
+/// #7 and #8 listed, and #7's detail on screen.
+fn ticket_shown(cx: &mut TestAppContext) -> (Opened, Repo) {
+    ticket_shown_with(cx, None)
+}
+
+/// [`ticket_shown`] with this command timeout.
+fn ticket_shown_with(cx: &mut TestAppContext, command_timeout: Option<Duration>) -> (Opened, Repo) {
+    let alpha = alpha();
+    let opened = open_with(
+        cx,
+        ShellOptions {
+            model: model_with(vec![], vec![], vec![alpha.clone()]),
+            command_timeout,
+            ..Default::default()
+        },
+    );
+    load(cx, &opened, vec![github_status()]);
+    open_tool(cx, &opened, "github:issues");
+    opened.tools.answer_items(Ok(page(
+        vec![issue(7, "Crash on save"), issue(8, "Slow start")],
+        None,
+    )));
+    frame(cx, opened.window);
+    click(cx, opened.window, "table-cell-0:1");
+    assert_eq!(title(cx, &opened).as_deref(), Some("Crash on save"));
+    (opened, alpha)
+}
+
+/// What "Create intent" sends for issue #`n`, `repo` the default.
+fn request_for(n: u64, repo: &Repo) -> RecordIntentRequest {
+    RecordIntentRequest {
+        record: RecordRef {
+            plugin_id: "github".into(),
+            resource: "issue".into(),
+            id: format!("github.com/octo/alpha#{n}"),
+        },
+        repo_id: Some(repo.id),
+    }
+}
+
+/// The intent the daemon makes from issue #`n` in `repo`, polishing, its
+/// title "Ticket <n>".
+fn intent_from(n: u64, repo: &Repo) -> Intent {
+    let mut made = intent(
+        &format!("ticket-{n}"),
+        IntentState::Draft,
+        Phase::Polishing { pass: 1 },
+    );
+    made.repo_id = repo.id;
+    made.origin = Some(IntentOrigin::Record(request_for(n, repo).record));
+    made
+}
+
+/// Whether the Intents pane is on `intent`'s detail.
+fn intent_shown(cx: &mut TestAppContext, window: WindowHandle<Root>, intent: &Intent) -> bool {
+    label_of(cx, window, DETAIL_TITLE_ID)
+        .is_some_and(|title| title.ends_with(&intent.content.title))
+}
+
+/// Presses "Create an intent from this…", then the question's "Create
+/// intent".
+fn create_intent(cx: &mut TestAppContext, window: WindowHandle<Root>) {
+    click(cx, window, create_button());
+    assert!(dialog_open(cx, window));
+    click(cx, window, CREATE_INTENT_CONFIRM_ID);
+    assert!(!dialog_open(cx, window));
+}
+
+#[gpui_kit::test]
+fn creating_an_intent_from_a_ticket_asks_first(cx: &mut TestAppContext) {
+    let (opened, alpha) = ticket_shown(cx);
+    let (window, tools) = (opened.window, opened.tools.clone());
+    with_window(cx, window, |window, _| window.activate_window());
+
+    // "Create an intent from this…" pressed: the question, and nothing sent.
+    click(cx, window, create_button());
+    assert!(dialog_open(cx, window));
+    assert_eq!(
+        label_of(cx, window, CREATE_INTENT_TITLE_ID).as_deref(),
+        Some("Create an intent from this ticket?")
+    );
+    assert_eq!(
+        label_of(cx, window, CREATE_INTENT_DESCRIPTION_ID).as_deref(),
+        Some(
+            "Ticket #7 was written by its author on GitHub, not by you. Creating the intent \
+             starts polishing: a model reads the ticket's title and body, and the repository, \
+             to draft it. Nothing else starts: no agent runs until you start one."
+        )
+    );
+    assert_eq!(
+        label_of(cx, window, CREATE_INTENT_CANCEL_ID).as_deref(),
+        Some("Cancel")
+    );
+    assert_eq!(
+        label_of(cx, window, CREATE_INTENT_CONFIRM_ID).as_deref(),
+        Some("Create intent")
+    );
+    assert!(
+        is_focused(cx, window, CREATE_INTENT_CANCEL_ID),
+        "Cancel is the default"
+    );
+    // Each part has its role and its name, as the Intents pane's questions.
+    with_window(cx, window, |window, _| {
+        assert_eq!(window.find_all_by_role(Role::AlertDialog).len(), 1);
+        for id in [CREATE_INTENT_TITLE_ID, CREATE_INTENT_DESCRIPTION_ID] {
+            assert_eq!(window.find(id).role(), Some(Role::Label), "{id}");
+        }
+        for id in [CREATE_INTENT_CANCEL_ID, CREATE_INTENT_CONFIRM_ID] {
+            assert_eq!(window.find(id).role(), Some(Role::Button), "{id}");
+        }
+    });
+    assert!(
+        tools.record_intents().is_empty(),
+        "nothing sent on the press"
+    );
+
+    // Enter closes it, even with the focus moved to Create intent by Tab.
+    press(cx, window, "enter");
+    assert!(!dialog_open(cx, window), "Enter is Cancel");
+    click(cx, window, create_button());
+    press(cx, window, "tab");
+    assert!(is_focused(cx, window, CREATE_INTENT_CONFIRM_ID));
+    press(cx, window, "enter");
+    assert!(
+        !dialog_open(cx, window),
+        "Enter is Cancel on Create intent too"
+    );
+    // Cancel closes it, and Escape.
+    click(cx, window, create_button());
+    click(cx, window, CREATE_INTENT_CANCEL_ID);
+    assert!(!dialog_open(cx, window));
+    click(cx, window, create_button());
+    press(cx, window, "escape");
+    assert!(!dialog_open(cx, window));
+    // A press beside it does not close it (an alert dialog keeps its
+    // backdrop); the window closing its dialogs does, one or all.
+    click(cx, window, create_button());
+    with_window(cx, window, |window, cx| {
+        let at = gpui_kit::point(gpui_kit::px(8.), gpui_kit::px(400.));
+        window.pointer_down(at, gpui_kit::MouseButton::Left, cx);
+        window.pointer_up(at, gpui_kit::MouseButton::Left, cx);
+    });
+    frame(cx, window);
+    assert!(dialog_open(cx, window), "a press beside it changes nothing");
+    with_window(cx, window, |window, cx| window.close_dialog(cx));
+    frame(cx, window);
+    assert!(!dialog_open(cx, window));
+    click(cx, window, create_button());
+    with_window(cx, window, |window, cx| window.close_all_dialogs(cx));
+    frame(cx, window);
+    assert!(!dialog_open(cx, window));
+    assert!(
+        tools
+            .calls
+            .borrow()
+            .iter()
+            .all(|call| !matches!(call, ToolCall::RecordIntent(_))),
+        "each time, nothing sent"
+    );
+
+    // Pressed again, it asks again: Create intent closes it and sends exactly
+    // one request, for #7; the button is disabled until the answer.
+    click(cx, window, create_button());
+    assert!(dialog_open(cx, window), "it asks at each press");
+    click(cx, window, CREATE_INTENT_CONFIRM_ID);
+    assert!(!dialog_open(cx, window));
+    assert_eq!(tools.record_intents(), [request_for(7, &alpha)]);
+    assert_eq!(disabled(cx, window, create_button()), Some(true));
+}
+
+#[gpui_kit::test]
+fn a_ticket_becomes_an_intent_and_its_detail_opens(cx: &mut TestAppContext) {
+    let (opened, alpha) = ticket_shown(cx);
+    let (window, tools) = (opened.window, opened.tools.clone());
+
+    // One button in the actions row, under the fields and Other fields.
+    with_window(cx, window, |window, _| {
+        let buttons = window
+            .within(RECORD_ACTIONS_ID)
+            .find_all_by_role(Role::Button);
+        assert_eq!(buttons.len(), 1);
+        assert_eq!(buttons[0].label(), Some(CREATE_INTENT_LABEL));
+        let row = window.find(RECORD_ACTIONS_ID).bounds();
+        for above in [
+            ElementId::from(RECORD_OTHER_ID),
+            record_field_id("updated_at"),
+        ] {
+            let bounds = window.find(above.clone()).bounds();
+            assert!(bounds.bottom() <= row.top(), "{above:?} is above the row");
+        }
+    });
+
+    create_intent(cx, window);
+    assert_eq!(
+        tools.calls.borrow().last(),
+        Some(&ToolCall::RecordIntent(RecordIntentRequest {
+            record: RecordRef {
+                plugin_id: "github".into(),
+                resource: "issue".into(),
+                id: "github.com/octo/alpha#7".into(),
+            },
+            repo_id: Some(alpha.id),
+        }))
+    );
+    assert_eq!(disabled(cx, window, create_button()), Some(true));
+    assert_eq!(right_view(cx, &opened), RightView::Record);
+
+    // Answered, and the model told as the link tells it: the right dock
+    // shows Intents on the new intent's detail.
+    let made = intent_from(7, &alpha);
+    tools.answer_intent(Ok(made.clone()));
+    dispatch(cx, &opened, Action::IntentUpserted(made.clone()));
+    assert_eq!(
+        right_view(cx, &opened),
+        RightView::Entry(RailEntry::Intents)
+    );
+    assert!(intent_shown(cx, window, &made));
+    assert!(!drawn(cx, window, RECORD_TITLE_ID));
+    assert_eq!(notice(cx, window), None);
+
+    // A refusal: a notification, and the detail stays.
+    click(cx, window, "table-cell-0:1");
+    assert_eq!(right_view(cx, &opened), RightView::Record);
+    assert_eq!(disabled(cx, window, create_button()), Some(false));
+    create_intent(cx, window);
+    tools.answer_intent(Err(FakeTools::api_error(
+        409,
+        "not_a_ticket",
+        "only a ticket's record can become an intent",
+    )));
+    frame(cx, window);
+    assert_eq!(
+        notice(cx, window).as_deref(),
+        Some("Only a ticket's record can become an intent")
+    );
+    assert_eq!(right_view(cx, &opened), RightView::Record);
+    assert_eq!(title(cx, &opened).as_deref(), Some("Crash on save"));
+    assert_eq!(disabled(cx, window, create_button()), Some(false));
+
+    // A daemon's message, which can quote a plugin's text: one line, every
+    // hidden character a space, bounded.
+    clear_notices(cx, window);
+    create_intent(cx, window);
+    let message = format!(
+        "a repository is required:\nthe record\u{202e}'s repository {}",
+        "x".repeat(5000)
+    );
+    tools.answer_intent(Err(FakeTools::api_error(400, "invalid", &message)));
+    frame(cx, window);
+    let shown = notice(cx, window).unwrap();
+    assert!(
+        shown.starts_with("A repository is required: the record 's repository xxx"),
+        "{shown}"
+    );
+    assert!(
+        shown.chars().count() <= 1024 && shown.ends_with('…'),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains('\n') && !shown.contains('\u{202e}'),
+        "{shown}"
+    );
+
+    // A repository's record offers no action.
+    open_tool(cx, &opened, "github:repos");
+    tools.answer_items(Ok(page(
+        vec![item(
+            "github.com/octo/alpha",
+            "octo/alpha",
+            json!({"repository": "github.com/octo/alpha", "default_branch": "main", "stars": 5}),
+        )],
+        None,
+    )));
+    frame(cx, window);
+    click(cx, window, "table-cell-0:1");
+    assert_eq!(title(cx, &opened).as_deref(), Some("octo/alpha"));
+    assert!(!drawn(cx, window, RECORD_ACTIONS_ID));
+    assert!(!drawn(cx, window, create_button()));
+    assert_eq!(tools.record_intents().len(), 3);
+}
+
+#[gpui_kit::test]
+fn the_question_sends_the_record_it_named(cx: &mut TestAppContext) {
+    let (opened, alpha) = ticket_shown(cx);
+    let (window, tools) = (opened.window, opened.tools.clone());
+
+    // The selection changes while the question is open: Create intent sends
+    // #7, the record the question named.
+    click(cx, window, create_button());
+    let eight = SelectedRecord {
+        tool_id: "github:issues".into(),
+        plugin_id: "github".into(),
+        resource: "issue".into(),
+        item: issue(8, "Slow start"),
+    };
+    opened
+        .state
+        .update(cx, |state, cx| state.select_record(eight, cx));
+    frame(cx, window);
+    assert!(dialog_open(cx, window));
+    assert_eq!(title(cx, &opened).as_deref(), Some("Slow start"));
+    assert_eq!(
+        label_of(cx, window, CREATE_INTENT_DESCRIPTION_ID).as_deref(),
+        Some(QUESTION_7)
+    );
+    click(cx, window, CREATE_INTENT_CONFIRM_ID);
+    assert_eq!(tools.record_intents(), [request_for(7, &alpha)]);
+    // #8's detail is on screen now: #7's intent does not open over it.
+    let made = intent_from(7, &alpha);
+    tools.answer_intent(Ok(made.clone()));
+    dispatch(cx, &opened, Action::IntentUpserted(made.clone()));
+    assert_eq!(right_view(cx, &opened), RightView::Record);
+    assert_eq!(title(cx, &opened).as_deref(), Some("Slow start"));
+    assert!(!intent_shown(cx, window, &made));
+    assert_eq!(disabled(cx, window, create_button()), Some(false));
+
+    // A sync replaces the record while the question is open: the question
+    // keeps what it asked, the same record is sent (the daemon reads its own
+    // stored copy), and, its detail still on screen, the intent opens.
+    click(cx, window, "table-cell-0:1");
+    click(cx, window, create_button());
+    let mut newer = issue(7, "Crash on save, again");
+    newer.fields["reference"] = json!("#77");
+    newer.synced_at += TimeDelta::minutes(5);
+    opened.state.update(cx, |state, cx| {
+        state.refresh_selected("github", "issue", &newer, cx)
+    });
+    frame(cx, window);
+    assert_eq!(title(cx, &opened).as_deref(), Some("Crash on save, again"));
+    assert_eq!(
+        label_of(cx, window, CREATE_INTENT_DESCRIPTION_ID).as_deref(),
+        Some(QUESTION_7),
+        "the question keeps what it asked"
+    );
+    click(cx, window, CREATE_INTENT_CONFIRM_ID);
+    assert_eq!(tools.record_intents()[1], request_for(7, &alpha));
+    let again = intent_from(7, &alpha);
+    tools.answer_intent(Ok(again.clone()));
+    dispatch(cx, &opened, Action::IntentUpserted(again.clone()));
+    assert_eq!(
+        right_view(cx, &opened),
+        RightView::Entry(RailEntry::Intents)
+    );
+    assert!(intent_shown(cx, window, &again));
+
+    // A sync leaves the record out of its table while the question is open:
+    // the detail keeps its last copy (as it always does), Create intent
+    // sends that record, and the daemon's refusal is said.
+    click(cx, window, "table-cell-0:1");
+    assert_eq!(title(cx, &opened).as_deref(), Some("Crash on save"));
+    click(cx, window, create_button());
+    load(cx, &opened, vec![github_status()]);
+    tools.answer_items(Ok(page(vec![issue(8, "Slow start")], None)));
+    frame(cx, window);
+    assert!(dialog_open(cx, window));
+    assert_eq!(title(cx, &opened).as_deref(), Some("Crash on save"));
+    click(cx, window, CREATE_INTENT_CONFIRM_ID);
+    assert_eq!(tools.record_intents()[2], request_for(7, &alpha));
+    tools.answer_intent(Err(FakeTools::api_error(
+        404,
+        "record_not_found",
+        "the plugin has no stored record with that id",
+    )));
+    frame(cx, window);
+    assert_eq!(
+        notice(cx, window).as_deref(),
+        Some("The plugin has no stored record with that id")
+    );
+    assert_eq!(right_view(cx, &opened), RightView::Record);
+    assert_eq!(tools.record_intents().len(), 3);
+
+    // The record's tool leaves the rail while the question is open: the
+    // detail goes, the question stays, Create intent sends the record it
+    // named, and the answer opens nothing.
+    click(cx, window, "table-cell-0:1");
+    assert_eq!(title(cx, &opened).as_deref(), Some("Slow start"));
+    click(cx, window, create_button());
+    github_tools_leave(cx, &opened);
+    assert!(dialog_open(cx, window));
+    assert_eq!(
+        label_of(cx, window, CREATE_INTENT_DESCRIPTION_ID).as_deref(),
+        Some(QUESTION_7.replace("#7", "#8").as_str())
+    );
+    click(cx, window, CREATE_INTENT_CONFIRM_ID);
+    assert_eq!(tools.record_intents()[3], request_for(8, &alpha));
+    // The dock fell back to its entry, the Intents pane last shown.
+    let before = right_view(cx, &opened);
+    assert_eq!(before, RightView::Entry(RailEntry::Intents));
+    let eight = intent_from(8, &alpha);
+    tools.answer_intent(Ok(eight.clone()));
+    dispatch(cx, &opened, Action::IntentUpserted(eight.clone()));
+    assert_eq!(right_view(cx, &opened), before);
+    assert!(!intent_shown(cx, window, &eight));
+    assert_eq!(tools.record_intents().len(), 4);
+}
+
+#[gpui_kit::test]
+fn a_second_press_a_double_click_or_a_held_enter_sends_one_request(cx: &mut TestAppContext) {
+    let (opened, alpha) = ticket_shown(cx);
+    let (window, tools) = (opened.window, opened.tools.clone());
+    with_window(cx, window, |window, _| window.activate_window());
+
+    // A double click on Create intent: one request.
+    click(cx, window, create_button());
+    with_window(cx, window, |window, cx| {
+        window.double_click(CREATE_INTENT_CONFIRM_ID, cx)
+    });
+    frame(cx, window);
+    assert!(!dialog_open(cx, window));
+    assert_eq!(tools.record_intents(), [request_for(7, &alpha)]);
+    // A second press while it waits asks nothing and sends nothing.
+    click(cx, window, create_button());
+    assert!(!dialog_open(cx, window), "disabled while it waits");
+    assert_eq!(tools.record_intents().len(), 1);
+    let refused = || {
+        FakeTools::api_error(
+            409,
+            "not_a_ticket",
+            "only a ticket's record can become an intent",
+        )
+    };
+    tools.answer_intent(Err(refused()));
+    frame(cx, window);
+    assert_eq!(disabled(cx, window, create_button()), Some(false));
+
+    // Enter held down on the button, where the focus went back once Create
+    // intent was chosen: nothing more while it waits.
+    create_intent(cx, window);
+    assert_eq!(tools.record_intents().len(), 2);
+    assert!(is_focused(cx, window, create_button()));
+    hold(cx, window, "enter");
+    assert!(!dialog_open(cx, window));
+    assert_eq!(tools.record_intents().len(), 2);
+    tools.answer_intent(Err(refused()));
+    frame(cx, window);
+    assert_eq!(disabled(cx, window, create_button()), Some(false));
+
+    // Enter held down in the question, on Create intent: it closes the
+    // question, as Cancel, and sends nothing.
+    click(cx, window, create_button());
+    press(cx, window, "tab");
+    assert!(is_focused(cx, window, CREATE_INTENT_CONFIRM_ID));
+    hold(cx, window, "enter");
+    settle(cx, window);
+    assert!(!dialog_open(cx, window));
+    assert_eq!(tools.record_intents().len(), 2);
+}
+
+#[gpui_kit::test]
+fn an_answer_opens_nothing_the_owner_left(cx: &mut TestAppContext) {
+    let (opened, alpha) = ticket_shown(cx);
+    let (window, tools) = (opened.window, opened.tools.clone());
+    let made = intent_from(7, &alpha);
+
+    // Settings shown in the right dock while it waits: the answer opens
+    // nothing.
+    create_intent(cx, window);
+    click(cx, window, RailEntry::Settings.element_id());
+    assert_eq!(
+        right_view(cx, &opened),
+        RightView::Entry(RailEntry::Settings)
+    );
+    tools.answer_intent(Ok(made.clone()));
+    dispatch(cx, &opened, Action::IntentUpserted(made.clone()));
+    assert_eq!(
+        right_view(cx, &opened),
+        RightView::Entry(RailEntry::Settings)
+    );
+    assert!(drawn(cx, window, SETTINGS_TITLE_ID));
+    assert!(!intent_shown(cx, window, &made));
+    // #7 shown again: nothing spins.
+    click(cx, window, "table-cell-0:1");
+    assert_eq!(right_view(cx, &opened), RightView::Record);
+    assert_eq!(disabled(cx, window, create_button()), Some(false));
+
+    // The tool leaves the rail while it waits: the detail goes, the answer
+    // opens nothing, and a refusal is still said.
+    create_intent(cx, window);
+    github_tools_leave(cx, &opened);
+    tools.answer_intent(Ok(made.clone()));
+    frame(cx, window);
+    assert_eq!(
+        right_view(cx, &opened),
+        RightView::Entry(RailEntry::Settings)
+    );
+    assert!(!intent_shown(cx, window, &made));
+
+    // Listed again, the tool is back in the bottom pane, and #7's detail
+    // with an enabled button: nothing spins.
+    load(cx, &opened, vec![github_status()]);
+    tools.answer_items(Ok(page(vec![issue(7, "Crash on save")], None)));
+    frame(cx, window);
+    click(cx, window, "table-cell-0:1");
+    assert_eq!(title(cx, &opened).as_deref(), Some("Crash on save"));
+    assert_eq!(disabled(cx, window, create_button()), Some(false));
+    create_intent(cx, window);
+    github_tools_leave(cx, &opened);
+    tools.answer_intent(Err(FakeTools::api_error(
+        404,
+        "record_not_found",
+        "the plugin has no stored record with that id",
+    )));
+    frame(cx, window);
+    assert_eq!(
+        notice(cx, window).as_deref(),
+        Some("The plugin has no stored record with that id")
+    );
+    assert_eq!(tools.record_intents().len(), 3);
+}
+
+/// The GitHub plugin's tools leave the rail: only the Notes plugin's are
+/// listed, and the detail goes with them.
+fn github_tools_leave(cx: &mut TestAppContext, opened: &Opened) {
+    load(cx, opened, vec![right_tool_status()]);
+    assert_eq!(selected(cx, opened), None);
+    assert!(!drawn(cx, opened.window, RECORD_TITLE_ID));
+}
+
+#[gpui_kit::test]
+fn a_create_the_daemon_does_not_answer_is_given_up(cx: &mut TestAppContext) {
+    let (opened, alpha) = ticket_shown_with(cx, Some(Duration::from_secs(5)));
+    let (window, tools) = (opened.window, opened.tools.clone());
+
+    // No answer within the command timeout.
+    create_intent(cx, window);
+    cx.executor().advance_clock(Duration::from_secs(4));
+    frame(cx, window);
+    assert_eq!(
+        disabled(cx, window, create_button()),
+        Some(true),
+        "still waiting before the timeout"
+    );
+    assert_eq!(notice(cx, window), None);
+    cx.executor().advance_clock(Duration::from_secs(2));
+    frame(cx, window);
+    assert_eq!(
+        disabled(cx, window, create_button()),
+        Some(false),
+        "given up after the timeout"
+    );
+    assert_eq!(notice(cx, window).as_deref(), Some(DAEMON_SILENT_TEXT));
+
+    // The link is lost while it waits: given up at once, and said the same
+    // way.
+    clear_notices(cx, window);
+    create_intent(cx, window);
+    assert_eq!(tools.record_intents().len(), 2);
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Reconnecting),
+    );
+    assert_eq!(disabled(cx, window, create_button()), Some(false));
+    assert_eq!(notice(cx, window).as_deref(), Some(DAEMON_SILENT_TEXT));
+
+    // A late answer to either opens nothing.
+    let made = intent_from(7, &alpha);
+    tools.answer_intent(Ok(made.clone()));
+    tools.answer_intent(Ok(made.clone()));
+    dispatch(cx, &opened, Action::IntentUpserted(made.clone()));
+    assert_eq!(right_view(cx, &opened), RightView::Record);
+    assert!(!intent_shown(cx, window, &made));
+}
+
+#[gpui_kit::test]
+fn the_button_and_its_question_work_from_the_keyboard(cx: &mut TestAppContext) {
+    let (opened, alpha) = ticket_shown(cx);
+    let (window, tools) = (opened.window, opened.tools.clone());
+    with_window(cx, window, |window, _| window.activate_window());
+    with_window(cx, window, |window, _| {
+        let button = window.find(create_button());
+        assert_eq!(button.role(), Some(Role::Button));
+        assert_eq!(button.label(), Some(CREATE_INTENT_LABEL));
+    });
+
+    // Tab reaches the button; Enter asks, with the focus on Cancel.
+    tab_to(cx, window, create_button());
+    press(cx, window, "enter");
+    assert!(dialog_open(cx, window));
+    assert!(is_focused(cx, window, CREATE_INTENT_CANCEL_ID));
+    // Escape is Cancel, and the focus goes back to the button.
+    press(cx, window, "escape");
+    assert!(!dialog_open(cx, window));
+    assert!(is_focused(cx, window, create_button()));
+    // Space asks too; Enter is Cancel; the focus goes back.
+    press(cx, window, "space");
+    assert!(dialog_open(cx, window));
+    press(cx, window, "enter");
+    assert!(!dialog_open(cx, window));
+    settle(cx, window);
+    assert!(is_focused(cx, window, create_button()));
+    assert!(tools.record_intents().is_empty());
+
+    // Tab to Create intent and Space: sent, closed, and the focus back on
+    // the button.
+    press(cx, window, "enter");
+    press(cx, window, "tab");
+    assert!(is_focused(cx, window, CREATE_INTENT_CONFIRM_ID));
+    press(cx, window, "space");
+    assert!(!dialog_open(cx, window));
+    assert_eq!(tools.record_intents(), [request_for(7, &alpha)]);
+    assert!(is_focused(cx, window, create_button()));
+
+    // Asked with the mouse, the question gives the focus to the button when
+    // it closes too.
+    tools.answer_intent(Err(FakeTools::api_error(
+        409,
+        "not_a_ticket",
+        "only a ticket's record can become an intent",
+    )));
+    frame(cx, window);
+    click(cx, window, "table-cell-0:1");
+    assert!(!is_focused(cx, window, create_button()));
+    click(cx, window, create_button());
+    click(cx, window, CREATE_INTENT_CANCEL_ID);
+    assert!(is_focused(cx, window, create_button()));
 }

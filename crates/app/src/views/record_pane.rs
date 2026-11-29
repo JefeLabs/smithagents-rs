@@ -20,34 +20,69 @@
 //! Anything else of a record, links that are not web addresses among them,
 //! is drawn as text and opens nothing.
 //!
+//! **What it offers.** Under the fields and `Other fields`, a row of what
+//! the pane can do with the record ([`host_actions`]): for a ticket,
+//! "Create an intent from this…". A ticket is its author's text, and the
+//! intent has a model read it, so the button asks first, in an alert dialog
+//! in the app's own words ([`create_intent_question`]): Cancel has the focus
+//! and is what Enter does, Escape cancels too, and only "Create intent"
+//! sends the request, for the record the question named when the button was
+//! pressed, whatever is selected by then. However the question closes, the
+//! focus goes back to the button. While the request waits (at most the
+//! shell's command timeout) the button is disabled: one at a time. The
+//! answer opens the Intents pane on the new intent while the pane still
+//! shows that record (an owner who went elsewhere is not pulled away; the
+//! intent is in the Intents list all the same); a refusal, no answer, or a
+//! connection that drops while it waits is a notification.
+//!
 //! The pane reads the record at every render, so a newer copy
 //! ([`ShellState::refresh_selected`]) shows at once; the detail is worked
 //! out again only when the record, its fields or the time offset change.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use chrono::FixedOffset;
+use futures::channel::oneshot;
+use futures::future::{select, Either};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::dock::{BasePanel, Panel, PanelControl, PanelEvent};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, IconName, Sizable as _};
+use gpui_kit::component::label::Label;
+use gpui_kit::component::notification::{Notification, NotificationType};
+use gpui_kit::component::{
+    h_flex, v_flex, ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
+    WindowExt as _,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, point, px, AnyElement, App, ClickEvent, Context, ElementId, Entity, EventEmitter,
     FocusHandle, Focusable, Hsla, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, TestSupportExt as _, Window,
+    Styled as _, Subscription, Task, TestSupportExt as _, WeakEntity, Window,
 };
-use smithagents_core::plugin::FieldInfo;
+use smithagents_client::ClientError;
+use smithagents_core::intent::{Intent, RecordIntentRequest};
+use smithagents_core::plugin::{FieldInfo, RecordRef};
 use smithagents_theme::native::NativeTheme;
 
 use crate::detail_vm::{
     detail_link, record_detail, DetailFieldVm, DetailValue, DetailVm, OTHER_LABEL,
 };
+use crate::intent_vm::{default_repo, intent_error_text};
+use crate::link::LinkError;
+use crate::model::Connection;
+use crate::record_actions_vm::{
+    create_intent_question, host_action_id, host_actions, HostAction, CREATE_INTENT_CONFIRM_LABEL,
+    CREATE_INTENT_LABEL, CREATE_INTENT_TITLE,
+};
 use crate::shell::RECORD_PANEL;
 use crate::shell_state::{RightView, SelectedRecord, ShellState};
 use crate::theme_adapter::{region_paint, token_paint, Region};
-use crate::views::pane_heading;
+use crate::tools_vm::{plugin_name, shown_text, MAX_SHOWN_MESSAGE_CHARS};
+use crate::view_models::DAEMON_SILENT_TEXT;
+use crate::views::{answered, pane_heading};
 
 /// Element id of the panel's frame, which holds its focus.
 pub const RECORD_PANE_ID: &str = "record-pane";
@@ -57,7 +92,22 @@ pub const RECORD_TITLE_ID: &str = "record-title";
 pub const RECORD_OTHER_ID: &str = "record-other";
 /// Element id of the other fields' JSON, while shown.
 pub const RECORD_OTHER_TEXT_ID: &str = "record-other-text";
+/// Element id of the row of the record's host actions, under the fields
+/// and `Other fields`.
+pub const RECORD_ACTIONS_ID: &str = "record-actions";
+/// The text of the pane's notification (a `Label`), as the agents pane's
+/// `NOTICE_ID`.
+pub const RECORD_NOTICE_ID: &str = "record-notice";
+/// The question's title, text and buttons.
+pub const CREATE_INTENT_TITLE_ID: &str = "record-create-intent-title";
+pub const CREATE_INTENT_DESCRIPTION_ID: &str = "record-create-intent-description";
+pub const CREATE_INTENT_CANCEL_ID: &str = "record-create-intent-cancel";
+pub const CREATE_INTENT_CONFIRM_ID: &str = "record-create-intent-confirm";
 const RECORD_SCROLL_ID: &str = "record-scroll";
+
+const CANCEL_LABEL: &str = "Cancel";
+/// The title of the notification of a create that failed.
+const CREATE_FAILED_TITLE: &str = "Could not create the intent";
 
 /// The row of one field: its label and its value, named `<Label>: <value>`.
 pub fn record_field_id(key: &str) -> ElementId {
@@ -114,6 +164,18 @@ struct Drawn {
     detail: Rc<DetailVm>,
 }
 
+/// An intent asked of the daemon, waiting for its answer.
+struct Creating {
+    /// The record it was asked for: only while the pane still shows it does
+    /// the answer open the intent.
+    record: RecordKey,
+    /// Ends the wait at once, as when no answer comes: the connection
+    /// dropped.
+    give_up: Option<oneshot::Sender<()>>,
+    /// The wait; dropping it gives the create up.
+    _wait: Task<()>,
+}
+
 /// The right dock's Record panel.
 pub(crate) struct RecordPanel {
     state: Entity<ShellState>,
@@ -127,13 +189,21 @@ pub(crate) struct RecordPanel {
     /// The focus of each field's link, by the field's key: a tab stop of
     /// its own, so the focus a person moves to it can be seen.
     link_focus: HashMap<String, FocusHandle>,
+    /// The focus of "Create an intent from this…", which its question gives
+    /// back when it closes.
+    create_focus: FocusHandle,
+    /// The create in flight, if any.
+    creating: Option<Creating>,
+    /// The connection as last seen, to notice it dropping.
+    connection: Connection,
     _observe: Subscription,
 }
 
 impl RecordPanel {
     pub(crate) fn new(state: Entity<ShellState>, cx: &mut Context<Self>) -> Self {
-        let observe = cx.observe(&state, |_, _, cx| cx.notify());
+        let observe = cx.observe(&state, |this, _, cx| this.on_state_changed(cx));
         Self {
+            connection: state.read(cx).model().connection(),
             state,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
@@ -141,8 +211,220 @@ impl RecordPanel {
             other_open: false,
             drawn: None,
             link_focus: HashMap::new(),
+            create_focus: cx.focus_handle(),
+            creating: None,
             _observe: observe,
         }
+    }
+
+    /// Redraws; when the connection drops while a create waits, gives the
+    /// wait up: its answer may never come.
+    fn on_state_changed(&mut self, cx: &mut Context<Self>) {
+        let connection = self.state.read(cx).model().connection();
+        let dropped =
+            self.connection == Connection::Connected && connection != Connection::Connected;
+        self.connection = connection;
+        if dropped {
+            if let Some(give_up) = self
+                .creating
+                .as_mut()
+                .and_then(|creating| creating.give_up.take())
+            {
+                tracing::warn!("the connection dropped while a create waited");
+                let _ = give_up.send(());
+            }
+        }
+        cx.notify();
+    }
+
+    /// "Create an intent from this…": asks first, about the record shown
+    /// now, which is the one "Create intent" then sends. Nothing while a
+    /// create waits.
+    fn ask_to_create_intent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.creating.is_some() {
+            return;
+        }
+        let asked = {
+            let state = self.state.read(cx);
+            let plugins = state.model().plugins();
+            state.selected_record().map(|record| {
+                let fields = plugins
+                    .resource(&record.plugin_id, &record.resource)
+                    .map_or(&[][..], |resource| resource.fields.as_slice());
+                let plugin = plugin_name(plugins, &record.plugin_id);
+                let named = RecordRef {
+                    plugin_id: record.plugin_id.clone(),
+                    resource: record.resource.clone(),
+                    id: record.item.id.clone(),
+                };
+                let question = create_intent_question(&record.item, fields, &plugin);
+                (record.tool_id.clone(), named, question)
+            })
+        };
+        let Some((tool, named, question)) = asked else {
+            return;
+        };
+        // The tool only: a record's id is the plugin's text.
+        tracing::debug!(%tool, "create an intent from a record asked");
+        // The kit gives the focus back to what had it when the question
+        // opened; a press of the mouse does not move it to the button.
+        self.create_focus.focus(window, cx);
+        confirm_create_intent(cx.entity().downgrade(), question.into(), named, window, cx);
+    }
+
+    /// Sends the request for `record`, the record the question named, with
+    /// the repository the create screen would preselect, and waits for the
+    /// answer at most the shell's command timeout. Nothing while another
+    /// create waits.
+    fn create_intent(&mut self, record: RecordRef, window: &mut Window, cx: &mut Context<Self>) {
+        if self.creating.is_some() {
+            tracing::debug!("a create is already in flight");
+            return;
+        }
+        let key = RecordKey {
+            plugin: record.plugin_id.clone(),
+            resource: record.resource.clone(),
+            id: record.id.clone(),
+        };
+        let (command, timeout) = {
+            let state = self.state.read(cx);
+            let request = RecordIntentRequest {
+                record,
+                repo_id: default_repo(state.model().repos(), state.last_repo_id()),
+            };
+            (
+                state
+                    .tool_commands()
+                    .map(|commands| commands.record_intent(request)),
+                state.command_timeout(),
+            )
+        };
+        let Some(command) = command else {
+            notify_failure(intent_error_text(&LinkError::NotConnected), window, cx);
+            return;
+        };
+        tracing::debug!("creating an intent from a record");
+        let timer = cx.background_executor().timer(timeout);
+        let (give_up, given_up) = oneshot::channel();
+        let wait = cx.spawn_in(window, async move |this, cx| {
+            let answer = match select(Box::pin(answered(command, timer)), given_up).await {
+                Either::Left((answer, _)) => answer,
+                Either::Right(_) => None,
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.finish_create(answer, window, cx)
+            });
+        });
+        self.creating = Some(Creating {
+            record: key,
+            give_up: Some(give_up),
+            _wait: wait,
+        });
+        cx.notify();
+    }
+
+    /// `answer` is `None` when the daemon did not answer in time or the
+    /// connection dropped. The intent opens only while the pane still shows
+    /// the record it was asked for.
+    fn finish_create(
+        &mut self,
+        answer: Option<Result<Intent, LinkError>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(creating) = self.creating.take() else {
+            return;
+        };
+        match answer {
+            None => {
+                tracing::warn!("the daemon did not answer a create in time");
+                notify_failure(DAEMON_SILENT_TEXT, window, cx);
+            }
+            Some(Ok(intent)) => {
+                let shown = self.shows(&creating.record, cx) && self.focus.is_rendered(window);
+                tracing::debug!(intent = %intent.id, shown, "intent created from a record");
+                if shown {
+                    self.state
+                        .update(cx, |state, cx| state.open_intent(intent.id, cx));
+                }
+            }
+            Some(Err(e)) => {
+                match &e {
+                    // The code only: the daemon's message can quote the
+                    // record's text.
+                    LinkError::Client(ClientError::Api { status, code, .. }) => {
+                        tracing::warn!(status, %code, "the daemon refused an intent from a record")
+                    }
+                    other => tracing::warn!("cannot create an intent from a record: {other}"),
+                }
+                let text = shown_text(&intent_error_text(&e), MAX_SHOWN_MESSAGE_CHARS);
+                notify_failure(text, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Whether the right dock's view is the detail of `record`.
+    fn shows(&self, record: &RecordKey, cx: &App) -> bool {
+        let state = self.state.read(cx);
+        state.right_view() == RightView::Record
+            && state
+                .selected_record()
+                .is_some_and(|selected| RecordKey::of(selected) == *record)
+    }
+
+    /// The row of the record's host actions ([`host_actions`]); `None` when
+    /// none applies.
+    fn actions_row(
+        &self,
+        record: &SelectedRecord,
+        fields: &[FieldInfo],
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let actions = {
+            let state = self.state.read(cx);
+            let shape = state
+                .model()
+                .plugins()
+                .resource(&record.plugin_id, &record.resource)
+                .and_then(|resource| resource.shape.as_deref());
+            host_actions(&record.item, shape, fields)
+        };
+        if actions.is_empty() {
+            return None;
+        }
+        let key = RecordKey::of(record);
+        let buttons = actions.iter().map(|action| match action {
+            HostAction::CreateIntent => self.create_intent_button(&key, cx),
+        });
+        Some(
+            h_flex()
+                .id(RECORD_ACTIONS_ID)
+                .test_support()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .children(buttons)
+                .into_any_element(),
+        )
+    }
+
+    /// "Create an intent from this…" on `record`'s detail: disabled while a
+    /// create waits (one at a time), and loading while it is this record's.
+    fn create_intent_button(&self, record: &RecordKey, cx: &Context<Self>) -> AnyElement {
+        let waiting = self.creating.as_ref().map(|creating| &creating.record);
+        Button::new(host_action_id(&HostAction::CreateIntent))
+            .label(CREATE_INTENT_LABEL)
+            .outline()
+            .small()
+            .track_focus(&self.create_focus)
+            .disabled(waiting.is_some())
+            .loading(waiting == Some(record))
+            .on_click(cx.listener(|this, _, window, cx| this.ask_to_create_intent(window, cx)))
+            .into_any_element()
     }
 
     /// The selected record's detail, worked out again only when the
@@ -428,6 +710,7 @@ impl Render for RecordPanel {
                     )
                 })
         });
+        let actions = self.actions_row(&drawn.record, &drawn.fields, cx);
         frame.child(
             v_flex()
                 .id(RECORD_SCROLL_ID)
@@ -445,7 +728,92 @@ impl Render for RecordPanel {
                         .pb_2(),
                 )
                 .children(rows)
-                .children(other),
+                .children(other)
+                .children(actions),
         )
     }
+}
+
+/// Asks first, in the form of the Intents pane's confirmations: the title,
+/// `question`, then Cancel (focused, and what Enter does) and "Create
+/// intent", the only way to send the request, for `record`, the record the
+/// question names, whatever is selected by then. However it closes, the kit
+/// gives the focus back to what had it when it opened.
+fn confirm_create_intent(
+    pane: WeakEntity<RecordPanel>,
+    question: SharedString,
+    record: RecordRef,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let cancel_focus = cx.focus_handle();
+    // The builder runs again whenever the dialog layer rebuilds; focus only
+    // on the first run, so a rebuild never steals the focus back.
+    let first_build = Rc::new(Cell::new(true));
+    window.open_alert_dialog(cx, move |alert, window, cx| {
+        if first_build.replace(false) {
+            cancel_focus.focus(window, cx);
+        }
+        let pane = pane.clone();
+        let record = record.clone();
+        alert
+            .title(
+                Label::new(CREATE_INTENT_TITLE)
+                    .id(CREATE_INTENT_TITLE_ID)
+                    .text_color(cx.theme().popover_foreground),
+            )
+            .description(
+                Label::new(question.clone())
+                    .id(CREATE_INTENT_DESCRIPTION_ID)
+                    .text_color(cx.theme().muted_foreground),
+            )
+            // Enter dispatches the dialog's `Confirm`, which runs this: here it
+            // dismisses, like Cancel. Returning `true` closes the dialog.
+            .on_ok(|_, _, _| true)
+            .footer(
+                DialogFooter::new()
+                    .child(
+                        Button::new(CREATE_INTENT_CANCEL_ID)
+                            .label(CANCEL_LABEL)
+                            .outline()
+                            .track_focus(&cancel_focus)
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new(CREATE_INTENT_CONFIRM_ID)
+                            .label(CREATE_INTENT_CONFIRM_LABEL)
+                            .primary()
+                            .on_click(move |_, window, cx| {
+                                let record = record.clone();
+                                let _ = pane
+                                    .update(cx, |pane, cx| pane.create_intent(record, window, cx));
+                                window.close_dialog(cx);
+                            }),
+                    ),
+            )
+    });
+}
+
+/// The pane's notifications replace each other rather than stack.
+struct RecordNotice;
+
+/// A create that failed: a transient notification, "Could not create the
+/// intent" over `text`, a [`Label`] with id [`RECORD_NOTICE_ID`] (readable
+/// by assistive technology and by tests), as the agents pane shows one.
+fn notify_failure(text: impl Into<SharedString>, window: &mut Window, cx: &mut App) {
+    let text: SharedString = text.into();
+    window.push_notification(
+        Notification::new()
+            .id::<RecordNotice>()
+            .with_type(NotificationType::Error)
+            .title(CREATE_FAILED_TITLE)
+            .content(move |_, _, cx| {
+                Label::new(text.clone())
+                    .id(RECORD_NOTICE_ID)
+                    .text_sm()
+                    .text_color(cx.theme().popover_foreground)
+                    .into_any_element()
+            }),
+        cx,
+    );
 }
