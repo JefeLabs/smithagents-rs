@@ -1192,6 +1192,60 @@ fn feedback_shells(
     })
 }
 
+/// The runtime's popover never shows over the feedback annotator, which
+/// covers the window: one the pointer opened is hidden while a screenshot
+/// is annotated (and Escape, the card's while its popover shows, is the
+/// annotator's).
+#[gpui_kit::test]
+fn the_runtimes_popover_is_hidden_while_a_screenshot_is_annotated(cx: &mut TestAppContext) {
+    let setup = Rc::new(FeedbackSetup::new());
+    let home = setup.home.path().to_owned();
+    write_list(&home, Value::Null);
+    let shells = feedback_shells(
+        &home,
+        &setup,
+        &Rc::new(FakeFeedback::default()),
+        &git_repo("/work/alpha"),
+    );
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+    );
+    frame(cx, window);
+    point_at(cx, window, CARD_RUNTIME_ID);
+    wait(cx, window, OPEN_DELAY);
+    assert!(popover(cx, window).is_some(), "the popover shows");
+
+    let feedback = root.read_with(cx, |root, cx| root.shell().read(cx).feedback().clone());
+    capture_now(cx, window, &feedback, &setup);
+    frame(cx, window);
+    let annotating = |cx: &mut TestAppContext| {
+        root.read_with(cx, |root, cx| root.shell().read(cx).annotator().is_some())
+    };
+    assert!(annotating(cx), "the annotator is open");
+    assert_eq!(
+        popover(cx, window),
+        None,
+        "the popover shows over the annotator"
+    );
+    // Once it is done, the popover is the pointer's again.
+    act(cx, window, &feedback, |feedback, _, cx| {
+        feedback.finish_annotating(cx)
+    });
+    frame(cx, window);
+    assert!(!annotating(cx));
+    assert!(
+        popover(cx, window).is_some(),
+        "the popover did not come back"
+    );
+}
+
 /// Whether `image` is in the window's atlas.
 fn in_atlas(cx: &mut TestAppContext, window: WindowHandle<Root>, image: &Arc<RenderImage>) -> bool {
     cx.update_window(window.into(), |_, window, _| {
@@ -6093,14 +6147,16 @@ fn the_compact_card_carries_the_popover_and_the_mark(cx: &mut TestAppContext) {
     press(cx, window, "escape");
     assert_eq!(popover(cx, window), None);
     assert!(has_focus(cx, window, CARD_MARKER_ID));
-    // Enter opens the card's menu; nothing shows over it; Escape closes it
-    // and the focus is back.
-    press(cx, window, "enter");
-    assert!(menu_open(cx, window));
-    assert_eq!(popover(cx, window), None);
-    press(cx, window, "escape");
-    assert!(!menu_open(cx, window));
-    assert!(has_focus(cx, window, CARD_MARKER_ID));
+    // Enter and Space open the card's menu; nothing shows over it; Escape
+    // closes it and the focus is back.
+    for key in ["enter", "space"] {
+        press(cx, window, key);
+        assert!(menu_open(cx, window), "{key} opens the card's menu");
+        assert_eq!(popover(cx, window), None, "{key}: nothing over the menu");
+        press(cx, window, "escape");
+        assert!(!menu_open(cx, window), "{key}");
+        assert!(has_focus(cx, window, CARD_MARKER_ID), "{key}: back on it");
+    }
     // The next Tab leaves the card.
     press(cx, window, "tab");
     assert!(!has_focus(cx, window, CARD_ID));

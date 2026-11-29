@@ -31,8 +31,8 @@
 //! after the pointer has left the line and the popover; and while the line
 //! (the compact card) has the keyboard's focus. It takes no focus and holds
 //! nothing that does. Escape closes it while it shows, wherever the focus
-//! is, and does nothing else. It never shows over the card's menu or the
-//! start page. Its text is also the line's (the compact card's) accessible
+//! is, and does nothing else. It never shows over the card's menu, the
+//! start page or the feedback annotator. Its text is also the line's (the compact card's) accessible
 //! description, so a screen reader hears it with the line.
 //!
 //! The runtime's line is a keyboard stop of its own inside the card's
@@ -272,11 +272,13 @@ impl WorkspaceCard {
         }));
     }
 
-    /// Escape: the popover closes and stays closed for now.
+    /// Escape: the popover closes and stays closed for now. It is not
+    /// shown from here on, until a frame draws it again.
     fn dismiss_info(&mut self, cx: &mut Context<Self>) {
         self.info.dismissed = true;
         self.info.hovered = false;
         self.info.timer = None;
+        self.info.shown_in = None;
         cx.notify();
     }
 
@@ -318,6 +320,8 @@ struct Paint {
 impl Render for WorkspaceCard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(state) = self.state.upgrade() else {
+            // Nothing is drawn: Escape is no longer the popover's.
+            self.info.shown_in = None;
             return Empty.into_any_element();
         };
         let (vm, info, mode, native) = {
@@ -353,14 +357,18 @@ impl Render for WorkspaceCard {
             self.info.dismissed = false;
         }
         self.info.focused = focused;
-        let page_shown = self
-            .root
-            .upgrade()
-            .is_some_and(|root| root.read(cx).page_shown());
+        // Nothing shows over the start page, nor over the feedback
+        // annotator, which covers the window.
+        let (page_shown, annotating) = self.root.upgrade().map_or((false, false), |root| {
+            let root = root.read(cx);
+            let annotating = root.shell().read(cx).annotator().is_some();
+            (root.page_shown(), annotating)
+        });
         let open = (self.info.hovered || focused)
             && !self.info.dismissed
             && !self.info.menu_open
-            && !page_shown;
+            && !page_shown
+            && !annotating;
         self.info.shown_in = open.then(|| window.window_handle());
 
         let is_compact = mode == LeftPaneMode::Compact;
