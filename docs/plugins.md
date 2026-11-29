@@ -678,9 +678,10 @@ one line. Sorting and filtering are the daemon's:
 child row too), shows its record in the right pane, in place of the pane
 there, opening it if it is closed; the focus stays in the table, so the
 arrow keys go on moving the selection, unless the table was itself in the
-right pane. The detail's
-heading is the record's title; under it is each declared field with a value,
-as its label over its value, in the resource's order, then `URL` and
+right pane: then the detail takes the tool's place and the focus, and the
+way back to the tool is its button on the rail. The detail's heading is the
+record's title; under it is each declared field with a value, as its
+label over its value, in the resource's order, then `URL` and
 `Updated` (the time it changed, in full); then `Other fields`, collapsed,
 which shows the record's other members of `fields` as JSON: the undeclared
 ones, and a declared one whose value does not fit its type (stored before a

@@ -471,6 +471,81 @@ fn a_link_opens_only_the_web_address_it_shows(cx: &mut TestAppContext) {
     assert_eq!(cx.opened_url().as_deref(), Some(web));
 }
 
+/// Tab until `id` has the keyboard focus.
+fn tab_to(cx: &mut TestAppContext, window: WindowHandle<Root>, id: ElementId) {
+    for _ in 0..200 {
+        let focused = with_window(cx, window, |window, _| {
+            window.try_find(id.clone()).and_then(|e| e.focused())
+        });
+        if focused == Some(true) {
+            return;
+        }
+        press(cx, window, "tab");
+    }
+    panic!("Tab never reached {id:?}");
+}
+
+#[gpui_kit::test]
+fn a_link_and_other_fields_work_from_the_keyboard(cx: &mut TestAppContext) {
+    let (opened, _view) = tool_of(cx, github_with_a_link(), "github:issues");
+    let (window, tools) = (opened.window, opened.tools.clone());
+    with_window(cx, window, |window, _| window.activate_window());
+    let web = "https://github.com/octo/alpha/issues/9";
+    let mut it = linked(9, web);
+    it.fields["node_id"] = json!("MDU69");
+    tools.answer_items(Ok(page(vec![it], None)));
+    frame(cx, window);
+    click(cx, window, "table-cell-0:1");
+    assert_eq!(title(cx, &opened).as_deref(), Some("Issue 9"));
+
+    // Tab reaches the link, and Enter opens what it shows.
+    tab_to(cx, window, record_link_id("url"));
+    assert_eq!(cx.opened_url(), None);
+    press(cx, window, "enter");
+    assert_eq!(cx.opened_url().as_deref(), Some(web));
+
+    // Tab reaches Other fields, and Enter opens it, and closes it again.
+    tab_to(cx, window, RECORD_OTHER_ID.into());
+    assert!(!drawn(cx, window, RECORD_OTHER_TEXT_ID));
+    press(cx, window, "enter");
+    assert!(drawn(cx, window, RECORD_OTHER_TEXT_ID));
+    assert_eq!(
+        with_window(cx, window, |window, _| window
+            .find(RECORD_OTHER_ID)
+            .expanded()),
+        Some(true)
+    );
+    press(cx, window, "enter");
+    assert!(!drawn(cx, window, RECORD_OTHER_TEXT_ID));
+}
+
+#[gpui_kit::test]
+fn a_click_on_the_selected_row_keeps_it_and_shows_its_detail_again(cx: &mut TestAppContext) {
+    let (opened, view) = tool_of(cx, github_status(), "github:issues");
+    let (window, tools) = (opened.window, opened.tools.clone());
+    tools.answer_items(Ok(page(vec![issue(1, "One"), issue(2, "Two")], None)));
+    frame(cx, window);
+    click(cx, window, "table-cell-1:1");
+    assert_eq!(title(cx, &opened).as_deref(), Some("Two"));
+
+    click(cx, window, "table-cell-1:1");
+    assert_eq!(selected_row(cx, &view), Some(1), "still selected");
+    assert_eq!(title(cx, &opened).as_deref(), Some("Two"));
+    assert_eq!(right_view(cx, &opened), RightView::Record);
+
+    // With Settings back in the right pane, the selected row's click shows
+    // its detail there again.
+    click(cx, window, RailEntry::Settings.element_id());
+    assert_eq!(
+        right_view(cx, &opened),
+        RightView::Entry(RailEntry::Settings)
+    );
+    click(cx, window, "table-cell-1:1");
+    assert_eq!(selected_row(cx, &view), Some(1));
+    assert_eq!(right_view(cx, &opened), RightView::Record);
+    assert_eq!(title(cx, &opened).as_deref(), Some("Two"));
+}
+
 #[gpui_kit::test]
 fn the_keys_move_the_selection_and_the_detail_follows_with_the_focus_in_the_table(
     cx: &mut TestAppContext,

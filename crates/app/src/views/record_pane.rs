@@ -24,6 +24,7 @@
 //! ([`ShellState::refresh_selected`]) shows at once; the detail is worked
 //! out again only when the record, its fields or the time offset change.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use chrono::FixedOffset;
@@ -123,6 +124,9 @@ pub(crate) struct RecordPanel {
     shown: Option<RecordKey>,
     other_open: bool,
     drawn: Option<Drawn>,
+    /// The focus of each field's link, by the field's key: a tab stop of
+    /// its own, so the focus a person moves to it can be seen.
+    link_focus: HashMap<String, FocusHandle>,
     _observe: Subscription,
 }
 
@@ -136,6 +140,7 @@ impl RecordPanel {
             shown: None,
             other_open: false,
             drawn: None,
+            link_focus: HashMap::new(),
             _observe: observe,
         }
     }
@@ -186,10 +191,11 @@ struct Paint {
     muted: Hsla,
 }
 
-/// One field's row: its label over its value.
+/// One field's row: its label over its value; `link`, the address it opens
+/// and the link's focus, when it is a link.
 fn field_row(
     field: &DetailFieldVm,
-    link: Option<String>,
+    link: Option<(String, FocusHandle)>,
     paint: &Paint,
     cx: &App,
 ) -> impl IntoElement {
@@ -218,19 +224,19 @@ fn field_row(
 
 fn value_element(
     field: &DetailFieldVm,
-    link: Option<String>,
+    link: Option<(String, FocusHandle)>,
     paint: &Paint,
     cx: &App,
 ) -> AnyElement {
     match (&field.value, link) {
-        (DetailValue::Text(_), Some(address)) => {
+        (DetailValue::Text(_), Some((address, focus))) => {
             let shown = SharedString::from(address.clone());
             div()
                 .id(record_link_id(&field.key))
                 .role(Role::Link)
                 .test_support()
                 .aria_label(shown.clone())
-                .tab_index(0)
+                .track_focus(&focus)
                 .w_full()
                 .min_w_0()
                 .text_sm()
@@ -362,14 +368,22 @@ impl Render for RecordPanel {
         let (Some(detail), Some(drawn)) = (detail, self.drawn.as_ref()) else {
             return frame;
         };
-        let rows: Vec<AnyElement> = detail
-            .fields
-            .iter()
-            .map(|field| {
-                let link = detail_link(&drawn.record.item, field, &drawn.fields);
-                field_row(field, link, &paint, cx).into_any_element()
-            })
-            .collect();
+        let mut rows: Vec<AnyElement> = Vec::with_capacity(detail.fields.len());
+        let mut linked: Vec<&str> = Vec::new();
+        for field in &detail.fields {
+            let link = detail_link(&drawn.record.item, field, &drawn.fields).map(|address| {
+                linked.push(&field.key);
+                let focus = self
+                    .link_focus
+                    .entry(field.key.clone())
+                    .or_insert_with(|| cx.focus_handle().tab_stop(true))
+                    .clone();
+                (address, focus)
+            });
+            rows.push(field_row(field, link, &paint, cx).into_any_element());
+        }
+        self.link_focus
+            .retain(|key, _| linked.contains(&key.as_str()));
         let open = self.other_open;
         let other = detail.other.clone().map(|json| {
             let json = SharedString::from(json);
