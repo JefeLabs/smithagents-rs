@@ -2116,6 +2116,83 @@ async fn a_turn_the_first_pass_starts_records_its_usage() {
     );
 }
 
+/// The agents' environment is connected before the queue's first pass, as
+/// the limits monitor is: a queued intent that pass starts runs under the
+/// sign-in `[agent_env]` assigns, and never on the daemon's own credential.
+/// Every other test sends its first message once the daemon is up, so only
+/// this one fails when the scheduler starts before the secrets service is
+/// connected.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_first_pass_starts_a_queued_intent_under_the_assigned_sign_in() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let (home, id) = home_with_a_queued_intent(dir, json!({"queue_limit": null}), None).await;
+    let file = home.join("secrets.toml");
+    std::fs::write(
+        &file,
+        "[agent_env]\nCLAUDE_CODE_OAUTH_TOKEN = { env = \"A1_WS_ONE_TOKEN\" }\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let env = sign_in_env(dir, "first-pass");
+    assert!(
+        env.iter()
+            .any(|(name, value)| *name == "ANTHROPIC_API_KEY" && !value.is_empty()),
+        "the daemon is started with a credential of its own"
+    );
+    let no_git = dir.join("no-such-git");
+    let mut daemon = Daemon::spawn_in_env(
+        dir,
+        "first-pass",
+        &home,
+        &[
+            "--idle-timeout-secs",
+            "1",
+            "--git-bin",
+            no_git.to_str().unwrap(),
+        ],
+        &env,
+    );
+    let status = daemon.wait_exit(PATIENCE).await.unwrap_or_else(|| {
+        panic!(
+            "no exit once the intent's turn ended; log:\n{}",
+            daemon.log_text()
+        )
+    });
+    assert_eq!(status.code(), Some(0), "log:\n{}", daemon.log_text());
+
+    // One turn ran, the queued intent's: the files are its process's.
+    let store = Store::open(&Paths { home: home.clone() }.db_path())
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_intent(id).await.unwrap().unwrap().state,
+        IntentState::Sent
+    );
+    let rows = store.run_usage_rows().await.unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.kind, r.intent_id))
+            .collect::<Vec<_>>(),
+        [(RunKind::Turn, Some(id))],
+        "log:\n{}",
+        daemon.log_text()
+    );
+    let values = std::fs::read_to_string(dir.join("first-pass-values")).unwrap();
+    assert_eq!(
+        values.trim(),
+        "CLAUDE_CODE_OAUTH_TOKEN=fake-one-5ecret",
+        "the first pass's agent did not get the assigned sign-in"
+    );
+    let names = recorded_names(&dir.join("first-pass-names"));
+    assert!(
+        !names.iter().any(|n| n == "ANTHROPIC_API_KEY"),
+        "the daemon's own credential reached the first pass's agent"
+    );
+}
+
 // ------------------------------------------------- a sign-in per Workspace
 //
 // Each daemon below runs in an environment the test builds whole: nothing
