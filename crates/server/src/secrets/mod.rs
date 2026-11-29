@@ -6,8 +6,11 @@
 //! [`Secret`](smithagents_plugin_host::Secret), and nothing here logs, prints
 //! or quotes the file's text, a command's arguments or a value.
 
-// Task 4's service is the first caller of the pointer and the file.
+// Task 5's service is the first caller of the pointer, the file and the
+// resolution.
 #[allow(dead_code)]
 mod file;
 #[allow(dead_code)]
 mod pointer;
+#[allow(dead_code)]
+mod resolve;
