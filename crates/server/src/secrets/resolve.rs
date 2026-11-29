@@ -1,24 +1,27 @@
 //! Following one source of a secret to a value or a sentence, and the two
 //! memories of what commands answered.
 //!
-//! Every sentence a source can give is written here, and only here. A
-//! sentence is fixed text with at most a variable's name (the file's, which
+//! Every sentence a source can give is written here, and a provider's in
+//! [`provider`](super::provider). A sentence is fixed text with at most a
+//! variable's name (the file's, which
 //! [`is_variable_name`](super::pointer::is_variable_name) bounds, or the
 //! daemon's, made of a plugin id and a key), an exit status, a provider's
-//! plugin id, and a plugin's command name, label and help (its manifest's,
-//! which the manifest's checks bound): never a value, a command's arguments
-//! or anything a command printed. The daemon's log is given the same
-//! sentences, except that it never names an entry's variable or provider
-//! (see [`logged`]).
+//! plugin id, and a plugin's name and command name, label and help (its
+//! manifest's, which the manifest's checks bound): never a value, a
+//! command's arguments, a reference or anything a command printed. The
+//! daemon's log is given the same sentences, except that it never names
+//! what an entry points at (see [`logged`]).
 
 use std::collections::HashMap;
 use std::env::VarError;
 use std::fmt;
+use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use smithagents_core::secrets::{SecretOrigin, SecretState};
 use smithagents_plugin_host::{secret_from_argv, CommandFinder, CommandRunError, Secret};
+use smithagents_plugin_protocol::PluginId;
 use tokio::time::Instant;
 
 use super::pointer::Pointer;
@@ -38,27 +41,33 @@ const ANSWER_LOST: &str = "its command's answer was lost";
 /// The log's sentences for a `secrets.toml` entry's variable and provider.
 const ENTRY_VARIABLE_NOT_SET: &str = "its entry's variable is not set";
 const ENTRY_VARIABLE_NOT_UTF8: &str = "its entry's variable is not valid UTF-8";
-const ENTRY_NO_PROVIDER: &str = "its entry's provider does not provide secrets";
+pub(super) const ENTRY_NO_PROVIDER: &str = "its entry's provider does not provide secrets";
 
 /// What the daemon's log says of a resolution of `source` (none: nothing
-/// points anywhere) that ended in `state` with `sentence`: the sentence,
-/// unless it names what a `secrets.toml` entry holds. An entry's variable and
-/// provider are the owner's own text, and a token pasted where a name belongs
-/// passes the rules; the log keeps it after the file is fixed. So the log
-/// says only that the entry's variable or provider gave nothing; the
+/// points anywhere) that ended in `state` with `sentence`.
+///
+/// `log`, when the outcome's maker gave one, is fixed text, and is what the
+/// log says: a provider's resolution gives one for each way it can end
+/// ([`provider`](super::provider)). Else the log says `sentence`, unless it
+/// names what a `secrets.toml` entry holds. An entry's variable, provider
+/// and reference are the owner's own text, and a token pasted where a name
+/// belongs passes the rules; the log keeps it after the file is fixed. So
+/// the log says only what became of the entry's variable or provider; the
 /// overview, which reaches only the owner's app, names it. The daemon's own
 /// variable is made of a plugin id and a key, and is named.
 pub(crate) fn logged<'a>(
     source: Option<&Source>,
     state: SecretState,
     sentence: &'a str,
+    log: Option<&'static str>,
 ) -> &'a str {
-    match source {
-        Some(Source::File(Pointer::Env(_))) if state == SecretState::Failed => {
+    match (source, log) {
+        (_, Some(log)) => log,
+        (Some(Source::File(Pointer::Env(_))), None) if state == SecretState::Failed => {
             ENTRY_VARIABLE_NOT_UTF8
         }
-        Some(Source::File(Pointer::Env(_))) => ENTRY_VARIABLE_NOT_SET,
-        Some(Source::File(Pointer::Provider { .. })) => ENTRY_NO_PROVIDER,
+        (Some(Source::File(Pointer::Env(_))), None) => ENTRY_VARIABLE_NOT_SET,
+        (Some(Source::File(Pointer::Provider { .. })), None) => ENTRY_NO_PROVIDER,
         _ => sentence,
     }
 }
@@ -76,10 +85,6 @@ fn command_failed(status: Option<i32>) -> String {
         Some(code) => format!("its command failed (exit status {code})"),
         None => "its command failed (no exit status)".to_string(),
     }
-}
-
-fn no_provider(provider: &str) -> String {
-    format!("no plugin named {provider} provides secrets")
 }
 
 /// `needs LABEL (NAME): not installed`, in the voice of a plugin's
@@ -177,14 +182,33 @@ pub(crate) enum Outcome {
     Missing {
         state: SecretState,
         sentence: String,
+        /// What the daemon's log says in place of `sentence` (see
+        /// [`logged`]): fixed text, given by a provider's resolution, whose
+        /// sentence names the provider and can repeat what its own secret's
+        /// entry points at.
+        log: Option<&'static str>,
     },
 }
 
 impl Outcome {
-    fn missing(state: SecretState, sentence: impl Into<String>) -> Outcome {
+    pub(crate) fn missing(state: SecretState, sentence: impl Into<String>) -> Outcome {
         Outcome::Missing {
             state,
             sentence: sentence.into(),
+            log: None,
+        }
+    }
+
+    /// [`Outcome::missing`], logged as `log`.
+    pub(crate) fn logged_as(
+        state: SecretState,
+        sentence: impl Into<String>,
+        log: &'static str,
+    ) -> Outcome {
+        Outcome::Missing {
+            state,
+            sentence: sentence.into(),
+            log: Some(log),
         }
     }
 
@@ -207,10 +231,12 @@ type Slot = Arc<tokio::sync::Mutex<Kept>>;
 /// What commands answered, per source, and the running of them.
 ///
 /// Only a command's answer is remembered (a `secrets.toml` command pointer,
-/// or a plugin's own command): a value for [`VALUE_TTL`], a failure or
+/// a plugin's own command, or a provider's command for a provider pointer,
+/// through [`Memory::remember`]): a value for [`VALUE_TTL`], a failure or
 /// nothing printed for [`FAILURE_TTL`], on tokio's clock. A variable is read
-/// at each use, a provider pointer is unavailable, and a plugin's command
-/// that is not installed ran nothing: none of these is remembered.
+/// at each use, and a plugin's command that is not installed ran nothing:
+/// neither is remembered. A provider pointer is followed by the service,
+/// which gives [`Memory::remember`] its resolution.
 ///
 /// The map's lock is held only to find or drop a slot, never across an
 /// `.await`. A slot's lock is held while its command runs, so every other
@@ -219,13 +245,13 @@ type Slot = Arc<tokio::sync::Mutex<Kept>>;
 /// keeps its answer to the askers already waiting there, and the next asker
 /// gets a new slot and runs the command again.
 ///
-/// The map has at most one slot per command source followed since it was
-/// last emptied: the file's command entries and the plugins' declarations,
-/// which the service drops all at once when it reads a changed file, writes
-/// it, or checks everything. A slot whose answer passed its time is not
-/// removed from the map, but the next asker that finds it so takes the
-/// answer out before running the command, so no value is held past its time
-/// by a run that is cancelled.
+/// The map has at most one slot per command source and provider reference
+/// followed since it was last emptied: the file's command and provider
+/// entries and the plugins' declarations, which the service drops all at
+/// once when it reads a changed file, writes it, or checks everything. A
+/// slot whose answer passed its time is not removed from the map, but the
+/// next asker that finds it so takes the answer out before running the
+/// command, so no value is held past its time by a run that is cancelled.
 pub(crate) struct Memory {
     finder: CommandFinder,
     slots: Mutex<HashMap<Source, Slot>>,
@@ -240,15 +266,16 @@ impl Memory {
         }
     }
 
-    /// The outcome of `source`: a variable is read now; a command's answer is
-    /// taken from memory while fresh (a value 5 min, a failure 30 s, on tokio's
-    /// clock), else run once while every other asker of the same source waits.
+    /// The outcome of `source`, a variable or a command: a variable is read
+    /// now; a command's answer is taken from memory while fresh (a value
+    /// 5 min, a failure 30 s, on tokio's clock), else run once while every
+    /// other asker of the same source waits.
     pub(crate) async fn follow(&self, source: &Source) -> Outcome {
         match source {
             Source::File(Pointer::Env(name)) | Source::DaemonVariable(name) => read_variable(name),
-            Source::File(Pointer::Provider { provider, .. }) => {
-                Outcome::missing(SecretState::Unavailable, no_provider(provider.as_ref()))
-            }
+            // The service follows a provider pointer itself, and never gives
+            // one here; were one given, it would run nothing.
+            Source::File(Pointer::Provider { provider, .. }) => super::provider::unknown(provider),
             Source::File(Pointer::Command(argv)) => {
                 self.remembered(source, async {
                     (file_command(secret_from_argv(argv).await), true)
@@ -276,9 +303,33 @@ impl Memory {
         }
     }
 
+    /// The memory and single flight of [`Memory::follow`], around any
+    /// resolution of `source`: the answer `source`'s slot holds while it is
+    /// fresh; else `run`'s, started only once the slot is held (every other
+    /// asker of `source` waits for it) and kept as a command's answer is, a
+    /// value 5 min and anything else 30 s. A provider's run is remembered so.
+    pub(crate) async fn remember(
+        &self,
+        source: &Source,
+        run: impl Future<Output = Outcome>,
+    ) -> Outcome {
+        self.remembered(source, async { (run.await, true) }).await
+    }
+
     /// Forgets what `source` answered: its next [`Memory::follow`] runs it.
     pub(crate) fn drop_source(&self, source: &Source) {
         self.slots().remove(source);
+    }
+
+    /// Forgets what every reference of the provider `provider` answered,
+    /// and nothing else.
+    pub(crate) fn drop_provider(&self, provider: &PluginId) {
+        self.slots().retain(|source, _| {
+            !matches!(
+                source,
+                Source::File(Pointer::Provider { provider: of, .. }) if of == provider
+            )
+        });
     }
 
     /// Forgets every answer.
@@ -307,7 +358,7 @@ impl Memory {
     async fn remembered(
         &self,
         source: &Source,
-        run: impl std::future::Future<Output = (Outcome, bool)>,
+        run: impl Future<Output = (Outcome, bool)>,
     ) -> Outcome {
         let slot = self.slot(source);
         let mut kept = slot.lock().await;
@@ -485,7 +536,9 @@ mod tests {
     fn assert_value(out: Outcome, want: &str) {
         match out {
             Outcome::Value(secret) => assert_eq!(secret.expose(), want),
-            Outcome::Missing { state, sentence } => {
+            Outcome::Missing {
+                state, sentence, ..
+            } => {
                 panic!("no value: {state:?}, {sentence:?}")
             }
         }
@@ -497,6 +550,7 @@ mod tests {
             Outcome::Missing {
                 state: found,
                 sentence: said,
+                ..
             } => assert_eq!((found, said.as_str()), (state, sentence)),
             Outcome::Value(_) => panic!("a value, where {sentence:?} was expected"),
         }
@@ -506,28 +560,60 @@ mod tests {
     fn the_log_names_no_entry_s_variable_or_provider() {
         let env = Source::File(Pointer::Env("ghp_fake5ecret0".into()));
         assert_eq!(
-            logged(Some(&env), Empty, "the variable ghp_fake5ecret0 is not set"),
+            logged(
+                Some(&env),
+                Empty,
+                "the variable ghp_fake5ecret0 is not set",
+                None
+            ),
             "its entry's variable is not set"
         );
         assert_eq!(
             logged(
                 Some(&env),
                 Failed,
-                "the variable ghp_fake5ecret0 is not valid UTF-8"
+                "the variable ghp_fake5ecret0 is not valid UTF-8",
+                None
             ),
             "its entry's variable is not valid UTF-8"
         );
         let provider = Source::File(Pointer::Provider {
             provider: "fake-5ecret".parse().unwrap(),
-            reference: "team/x".into(),
+            reference: "team/ref-5ecret".into(),
         });
+        // A provider's resolution gives the log's sentence; one without is
+        // said not to provide secrets.
         assert_eq!(
             logged(
                 Some(&provider),
                 Unavailable,
-                "no plugin named fake-5ecret provides secrets"
+                "no plugin named fake-5ecret provides secrets",
+                None
             ),
             "its entry's provider does not provide secrets"
+        );
+        let unknown = super::super::provider::unknown(&"fake-5ecret".parse().unwrap());
+        let Outcome::Missing {
+            state,
+            sentence,
+            log,
+        } = unknown
+        else {
+            panic!("an unknown provider gives no value");
+        };
+        assert_eq!(sentence, "no plugin named fake-5ecret provides secrets");
+        assert_eq!(
+            logged(Some(&provider), state, &sentence, log),
+            "its entry's provider does not provide secrets"
+        );
+        assert_eq!(
+            logged(
+                Some(&provider),
+                Unavailable,
+                "Fake Vault is not set up: the variable ghp_fake5ecret0 is not set",
+                Some("its entry's provider is not set up")
+            ),
+            "its entry's provider is not set up"
         );
         // Every other sentence holds nothing of the file's: the daemon's own
         // variable, a command's status, a plugin's own command's label.
@@ -543,7 +629,7 @@ mod tests {
             (Some(&gh), SignedOut, "GitHub CLI is not signed in"),
             (None, SecretState::NotSet, "nothing is configured for it"),
         ] {
-            assert_eq!(logged(source, state, sentence), sentence);
+            assert_eq!(logged(source, state, sentence, None), sentence);
         }
     }
 

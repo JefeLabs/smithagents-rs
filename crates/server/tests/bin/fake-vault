@@ -1,0 +1,58 @@
+#!/bin/sh
+# Test double for a secrets provider's command (`fake-vault`), the made-up
+# vault of the secrets tests. It reaches no network and reads nothing but its
+# control directory.
+#
+# FAKE_VAULT_DIR names its control directory. When it is unset, the directory
+# is `<directory of this script>/../vault`: the layout `tests/common/vault.rs`
+# (`FakeVault`) makes, so a test needs no process-wide variable.
+#
+# Every run appends "$*" as one line to `calls.log`, its environment to
+# `env.log` and its working directory (physical) to `cwd.log`. Then, in this
+# order, the first control file that exists decides:
+#   - `hang`: writes its process id to `hang.pid` and sleeps 600 s (as the
+#     same process);
+#   - `fail`: prints LEAK-vault-stdout to stdout and LEAK-vault-stderr to
+#     stderr, and exits 1;
+#   - `signed-out`: exits 4;
+#   - `not-found`: exits 3;
+#   - `two-lines`: prints `first` and `second`;
+#   - `not-text`: prints a line holding a byte that is not UTF-8;
+#   - else it prints the file `value` (nothing when it is absent) and exits 0,
+#     after sleeping the seconds the file `delay` holds, when it exists.
+dir="${FAKE_VAULT_DIR:-$(dirname "$0")/../vault}"
+printf '%s\n' "$*" >> "$dir/calls.log"
+env >> "$dir/env.log"
+pwd -P >> "$dir/cwd.log"
+
+if [ -f "$dir/hang" ]; then
+  printf '%s\n' "$$" > "$dir/hang.pid"
+  exec sleep 600
+fi
+if [ -f "$dir/fail" ]; then
+  echo LEAK-vault-stdout
+  echo LEAK-vault-stderr >&2
+  exit 1
+fi
+if [ -f "$dir/signed-out" ]; then
+  exit 4
+fi
+if [ -f "$dir/not-found" ]; then
+  exit 3
+fi
+if [ -f "$dir/two-lines" ]; then
+  echo first
+  echo second
+  exit 0
+fi
+if [ -f "$dir/not-text" ]; then
+  printf 'vault-\377-text\n'
+  exit 0
+fi
+if [ -f "$dir/delay" ]; then
+  sleep "$(cat "$dir/delay")"
+fi
+if [ -f "$dir/value" ]; then
+  cat "$dir/value"
+fi
+exit 0

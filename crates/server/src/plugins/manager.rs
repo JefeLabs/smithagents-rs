@@ -28,6 +28,7 @@ mod run;
 mod schedule;
 mod status;
 
+pub(crate) use commands::missing_command;
 pub(crate) use status::{clean_message, clean_text};
 
 use std::collections::{BTreeMap, HashSet};

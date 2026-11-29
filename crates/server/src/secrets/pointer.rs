@@ -16,6 +16,9 @@ pub(crate) const BAD_REFERENCE: &str =
     "A reference is 1 to 1024 characters, holds no control character and does not begin with -.";
 /// The route's sentence for a provider that is not named by a plugin id.
 pub(crate) const BAD_PROVIDER: &str = "A provider is named by its plugin id.";
+/// The route's sentence for a provider pointer asked for a provider's own
+/// secret: a provider's first credential comes from the machine.
+pub(crate) const PROVIDER_OWN_SECRET: &str = "A provider's own secret cannot point at a provider.";
 
 /// Where a secret's value is found: one entry of `secrets.toml`, or what the
 /// app asked for. A command's arguments may hold a pasted token, so they are

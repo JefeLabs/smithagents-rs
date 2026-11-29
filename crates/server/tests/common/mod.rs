@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 pub mod feedback;
+pub mod vault;
 
 use std::path::Path;
 use std::process::Command;
