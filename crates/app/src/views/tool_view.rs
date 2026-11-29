@@ -1,6 +1,6 @@
 //! A plugin tool's view ([`ToolView`]): its heading, its plugin's state
-//! while that is not ready (the daemon's message says the fix), the last
-//! failed sync of the tool's resource, the filter chips ([`FilterBar`]),
+//! while that is not ready (the daemon's message says the fix), else the
+//! last failed sync of the tool's resource, the filter chips ([`FilterBar`]),
 //! and the table of its records ([`ToolTable`]) with what the table says
 //! under it while it shows rows. A filter the chips change goes to the
 //! table, which reads its first page again under it. A row the person
@@ -235,7 +235,9 @@ struct Said {
 
 impl ToolView {
     /// What the view says of its tool; `None` while the model does not list
-    /// it (the panes then do not draw the view).
+    /// it (the panes then do not draw the view). The resource's last error
+    /// is said only while its plugin's state is not: the failure that put a
+    /// plugin in a state is most often its last error too, and is said once.
     fn said(&self, cx: &App) -> Option<Said> {
         let plugins = self.state.read(cx).model().plugins();
         let tool = plugins.tool(&self.tool_id)?;
@@ -244,12 +246,17 @@ impl ToolView {
             .map(|plugin| plugin.name.as_str())
             .filter(|name| !shown_text(name, MAX_SHOWN_LABEL_CHARS).is_empty())
             .unwrap_or(&tool.plugin_id);
-        Some(Said {
-            title: tool_label(tool),
-            state: plugin_state_text(name, &tool.state),
-            sync_error: plugins
+        let state = plugin_state_text(name, &tool.state);
+        let sync_error = match state {
+            Some(_) => None,
+            None => plugins
                 .resource(&tool.plugin_id, &tool.view.resource)
                 .and_then(sync_error_text),
+        };
+        Some(Said {
+            title: tool_label(tool),
+            state,
+            sync_error,
         })
     }
 }

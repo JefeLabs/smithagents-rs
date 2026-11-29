@@ -119,14 +119,25 @@ pub fn state_mark(state: &PluginState) -> Option<&'static str> {
 /// What a tool's pane says of its plugin while it is not ready, with the
 /// daemon's message (which says what to run) on one line; `None` while it is
 /// ready. `plugin_name` is the plugin's name, else its id.
+///
+/// The daemon needs auth for one of two reasons: a secret did not resolve
+/// (`missing` names it, and the message is the secrets service's, one
+/// `<key>: <why>` for each), or the plugin's own call was refused (`missing`
+/// is empty, and the message is the plugin's).
 pub fn plugin_state_text(plugin_name: &str, state: &PluginState) -> Option<String> {
     let name = shown_text(plugin_name, MAX_SHOWN_LABEL_CHARS);
     let message = |message: &str| shown_text(message, MAX_SHOWN_MESSAGE_CHARS);
     let text = match state {
         PluginState::Ready => return None,
         PluginState::Disabled => format!("{name} is turned off."),
+        PluginState::NeedsAuth {
+            missing,
+            message: m,
+        } if !missing.is_empty() => {
+            format!("{name} is waiting for a secret. {}", message(m))
+        }
         PluginState::NeedsAuth { message: m, .. } => {
-            format!("{name} cannot sign in: {}", message(m))
+            format!("{name} could not sign in: {}", message(m))
         }
         PluginState::NeedsSettings { message: m } => format!(
             "{name} needs settings: {} Plugins are configured through the daemon's API until \

@@ -342,14 +342,28 @@ pub fn with_state(mut status: PluginStatus, state: PluginState) -> PluginStatus 
     status
 }
 
-/// What the daemon says of the GitHub plugin when the GitHub CLI is not
-/// signed in.
+/// What the daemon says of the GitHub plugin when its secret `token` does
+/// not resolve because the GitHub CLI is not signed in: the secrets
+/// service's sentence after the key, as the daemon writes it.
 pub fn needs_auth() -> PluginState {
     PluginState::NeedsAuth {
-        missing: Vec::new(),
-        message: "GitHub CLI is not signed in. Run: gh auth login".into(),
+        missing: vec!["token".into()],
+        message: "token: GitHub CLI is not signed in. Run: gh auth login".into(),
     }
 }
+
+/// What the daemon says of the GitHub plugin when GitHub refused its token:
+/// the plugin's own call said so, and no secret is missing.
+pub fn auth_rejected() -> PluginState {
+    PluginState::NeedsAuth {
+        missing: Vec::new(),
+        message: "GitHub rejected the token".into(),
+    }
+}
+
+/// The resource's last error after the run [`auth_rejected`] describes, as
+/// the daemon writes the plugin's error.
+pub const AUTH_REJECTED_ERROR: &str = "auth: GitHub rejected the token";
 
 /// A plugin `notes` named `Notes`, ready, with no icon: one resource `note`
 /// (no field but its title) and one tool `notes:recent`, `Recent notes`, in

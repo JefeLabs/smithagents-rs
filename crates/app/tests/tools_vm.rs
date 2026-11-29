@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::tools::{github_status, needs_auth, right_tool_status, with_state};
+use common::tools::{auth_rejected, github_status, needs_auth, right_tool_status, with_state};
 use gpui_kit::ElementId;
 use smithagents_app::model::{Action, ShellModel};
 use smithagents_app::tool_icons::{IconCache, ToolIcon};
@@ -103,11 +103,24 @@ fn each_state_has_its_mark() {
 }
 
 #[test]
-fn a_plugin_that_is_not_ready_says_its_state_and_the_fix() {
+fn needs_auth_says_whether_a_secret_is_missing_or_the_sign_in_was_refused() {
+    // The secrets service could not resolve a secret: it says which, and why.
     assert_eq!(
         plugin_state_text("GitHub", &needs_auth()).as_deref(),
-        Some("GitHub cannot sign in: GitHub CLI is not signed in. Run: gh auth login")
+        Some(
+            "GitHub is waiting for a secret. token: GitHub CLI is not signed in. Run: gh auth \
+             login"
+        )
     );
+    // The plugin's own call was refused: no secret is missing.
+    assert_eq!(
+        plugin_state_text("GitHub", &auth_rejected()).as_deref(),
+        Some("GitHub could not sign in: GitHub rejected the token")
+    );
+}
+
+#[test]
+fn a_plugin_that_is_not_ready_says_its_state_and_the_fix() {
     assert_eq!(
         plugin_state_text(
             "GitHub",

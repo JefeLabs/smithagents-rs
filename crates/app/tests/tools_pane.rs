@@ -17,7 +17,8 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use common::tools::{
-    github_status, needs_auth, right_tool_status, with_state, FakeTools, ToolCall,
+    auth_rejected, github_status, needs_auth, right_tool_status, with_state, FakeTools, ToolCall,
+    AUTH_REJECTED_ERROR,
 };
 use common::ui::{dark_native, open_shell_options, painted_at, token_background};
 use gpui_kit::base::Root;
@@ -280,9 +281,10 @@ fn a_tool_whose_plugin_is_not_ready_is_marked_and_says_why(cx: &mut TestAppConte
         let state = window.find(TOOL_STATE_ID);
         assert_eq!(state.label(), Some(said.as_str()));
         assert_eq!(state.role(), Some(Role::Status));
-        let error = window.find(TOOL_SYNC_ERROR_ID);
-        assert_eq!(error.label(), Some("The last sync failed: timed out"));
-        assert_eq!(error.role(), Some(Role::Status));
+        assert!(
+            window.try_find(TOOL_SYNC_ERROR_ID).is_none(),
+            "with a state line, the last error is not said too"
+        );
         assert!(
             state.bounds().top() >= window.find(TOOL_TITLE_ID).bounds().bottom(),
             "under the heading"
@@ -309,6 +311,50 @@ fn a_tool_whose_plugin_is_not_ready_is_marked_and_says_why(cx: &mut TestAppConte
         label_of(cx, window, tool_button_id("github:issues")).as_deref(),
         Some("Issues")
     );
+}
+
+#[gpui_kit::test]
+fn a_failure_is_said_once(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let window = opened.window;
+    // GitHub refused the token: the plugin needs auth, and the same failure
+    // is the resource's last error.
+    let mut status = with_state(github_status(), auth_rejected());
+    status.resources[2].last_error = Some(AUTH_REJECTED_ERROR.into());
+    load(cx, &opened, vec![status]);
+    click(cx, window, tool_button_id("github:issues"));
+    assert_eq!(
+        label_of(cx, window, TOOL_STATE_ID).as_deref(),
+        Some("GitHub could not sign in: GitHub rejected the token")
+    );
+    assert_eq!(
+        label_of(cx, window, TOOL_SYNC_ERROR_ID),
+        None,
+        "the state line says it; the error line does not say it again"
+    );
+
+    // Ready again, with a sync that failed since: no state line, so the
+    // error line says it.
+    let at: DateTime<Utc> = "2026-11-29T10:00:00Z".parse().unwrap();
+    let mut ready = github_status().for_event();
+    ready.resources[2].last_error = Some("timed out".into());
+    opened.state.update(cx, |state, cx| {
+        state.dispatch(
+            Action::Event(Event {
+                seq: 2,
+                at,
+                kind: EventKind::PluginUpdated(ready),
+            }),
+            cx,
+        )
+    });
+    frame(cx, window);
+    assert_eq!(label_of(cx, window, TOOL_STATE_ID), None);
+    with_window(cx, window, |window, _| {
+        let error = window.find(TOOL_SYNC_ERROR_ID);
+        assert_eq!(error.label(), Some("The last sync failed: timed out"));
+        assert_eq!(error.role(), Some(Role::Status));
+    });
 }
 
 #[gpui_kit::test]
