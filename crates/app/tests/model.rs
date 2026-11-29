@@ -652,6 +652,25 @@ fn the_limits_status_is_loaded_then_replaced_by_its_event() {
 }
 
 #[test]
+fn a_read_that_fails_at_connect_leaves_no_status() {
+    // The status of an earlier connection may be from a daemon that has
+    // restarted since: a reconnect whose read fails drops it.
+    let mut m = ShellModel::new();
+    let first = status(Some(42.0));
+    m.apply(Action::LimitsLoaded(first.clone()));
+    m.apply(Action::ConnectionChanged(Connection::Reconnecting));
+    let r = m.revision();
+    m.apply(Action::LimitsUnknown);
+    assert_eq!((m.limits(), m.revision()), (None, r + 1));
+    m.apply(Action::LimitsUnknown);
+    assert_eq!(m.revision(), r + 1, "with no status, nothing changes");
+
+    // The next read that succeeds brings it back.
+    m.apply(Action::LimitsLoaded(first.clone()));
+    assert_eq!((m.limits(), m.revision()), (Some(&first), r + 2));
+}
+
+#[test]
 fn a_status_read_again_unchanged_is_kept_without_a_redraw() {
     // The daemon stamps every read with its time (`at`): a status that
     // differs only there is stored, so `at` stays current, but nothing the

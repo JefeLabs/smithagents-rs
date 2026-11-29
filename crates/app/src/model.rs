@@ -64,6 +64,12 @@ pub enum Action {
     /// seconds later and then every 15 seconds while connected: replaces the
     /// status, as a `limits_updated` event does.
     LimitsLoaded(LimitsStatus),
+    /// The limits status could not be read at connect, and is sent in the
+    /// place of `LimitsLoaded`: drops the status the model has, which may be
+    /// from a daemon that has restarted since, so nothing is drawn from it
+    /// until a read succeeds. A read that fails while connected sends
+    /// nothing, and the last status stays.
+    LimitsUnknown,
 }
 
 /// Work for the view layer after an action.
@@ -166,7 +172,9 @@ impl ShellModel {
         self.feedback_settings.as_ref()
     }
 
-    /// The daemon's limits status, once loaded; kept across a reconnect.
+    /// The daemon's limits status, once loaded; kept across a reconnect
+    /// until the read at the next connect answers, and gone when that read
+    /// fails ([`Action::LimitsUnknown`]).
     pub fn limits(&self) -> Option<&LimitsStatus> {
         self.limits.as_ref()
     }
@@ -264,6 +272,7 @@ impl ShellModel {
                 changed
             }
             Action::LimitsLoaded(status) => self.replace_limits(status),
+            Action::LimitsUnknown => self.limits.take().is_some(),
         };
         if changed {
             self.revision += 1;

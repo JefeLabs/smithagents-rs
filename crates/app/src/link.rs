@@ -204,7 +204,7 @@ pub struct DaemonLink {
 impl DaemonLink {
     /// Starts the link thread. The receiver yields what the UI must apply:
     /// `Snapshot`, `IntentsLoaded`, `AgentDefaultsLoaded`, `FeedbackSettingsLoaded`,
-    /// `LimitsLoaded` (when the limits status could be read),
+    /// `LimitsLoaded` (`LimitsUnknown` when the limits status cannot be read),
     /// `ConnectionChanged(Connected)`, then daemon events, with `LimitsLoaded`
     /// again [`LinkConfig::limits_first`] after connecting and then every
     /// [`LinkConfig::limits_interval`]; after a loss
@@ -941,8 +941,10 @@ async fn connect_and_forward(
 
 /// Sends the limits status read at connect as `Action::LimitsLoaded`. The
 /// connect does not depend on it: a read that failed is logged and sends
-/// nothing, the link connects without a status, and the reads while
-/// connected keep trying. Fails only when the UI is gone.
+/// `Action::LimitsUnknown` instead, so the UI drops the status it kept from
+/// an earlier connection (a daemon that restarted since may have another),
+/// the link connects without a status, and the reads while connected keep
+/// trying. Fails only when the UI is gone.
 async fn send_limits_at_connect(
     tx: &mpsc::Sender<Action>,
     read: Result<LimitsStatus, ClientError>,
@@ -951,7 +953,7 @@ async fn send_limits_at_connect(
         Ok(status) => send(tx, Action::LimitsLoaded(status)).await,
         Err(e) => {
             tracing::warn!("cannot read the limits status at connect, connecting without it: {e}");
-            Ok(())
+            send(tx, Action::LimitsUnknown).await
         }
     }
 }
@@ -1074,6 +1076,7 @@ mod tests {
             Action::LimitsLoaded(status) => {
                 format!("status {}", status.machine.cpu_percent.unwrap_or(-1.0))
             }
+            Action::LimitsUnknown => "no status".to_owned(),
             Action::Event(event) => format!("event {}", event.seq),
             other => panic!("forward sent {other:?}"),
         }
@@ -1123,23 +1126,29 @@ mod tests {
         let start = Instant::now();
         let mut publisher = Some(events_tx);
         let ui = async {
-            let mut seen = Vec::new();
-            while seen.len() < 3 {
-                seen.push(short(&rx.recv().await.expect("the link goes on")));
-                if seen.len() == 1 {
+            // Until the event and the fourth read's status have both come.
+            // Their order is not fixed: once a read has run long, a tick and
+            // the event can be ready together, and either goes first.
+            let mut seen: Vec<String> = Vec::new();
+            while !(seen.iter().any(|s| s == "event 1") && seen.iter().any(|s| s == "status 4")) {
+                let action = short(&rx.recv().await.expect("the link goes on"));
+                if seen.is_empty() {
                     assert!(
                         start.elapsed() >= first,
                         "the first read came after {:?}",
                         start.elapsed()
                     );
                 }
+                if action == "status 4" {
+                    // The fourth read waited for the third to be given up on.
+                    assert!(
+                        start.elapsed() >= LIMITS_READ_TIMEOUT,
+                        "{:?}",
+                        start.elapsed()
+                    );
+                }
+                seen.push(action);
             }
-            // The fourth read waited for the third to be given up on.
-            assert!(
-                start.elapsed() >= LIMITS_READ_TIMEOUT,
-                "{:?}",
-                start.elapsed()
-            );
             // The link is still connected after the refused and the
             // unanswered read: an event still passes, then the stream ends.
             let publisher = publisher.take().unwrap();
@@ -1159,9 +1168,16 @@ mod tests {
         let (forwarded, seen) = tokio::time::timeout(Duration::from_secs(10), both)
             .await
             .expect("the UI saw the actions it waits for");
+        // The event published during the first read came after its status.
+        assert_eq!(seen[0], "status 1", "{seen:?}");
         // The refused read (2) and the one that never answered (3) sent
         // nothing: the status of the first stays until the fourth.
-        assert_eq!(seen, ["status 1", "event 1", "status 4"]);
+        let statuses: Vec<&str> = seen
+            .iter()
+            .map(String::as_str)
+            .filter(|s| s.starts_with("status"))
+            .collect();
+        assert_eq!(statuses[..2], ["status 1", "status 4"], "{seen:?}");
         assert!(
             matches!(forwarded, Ok(())),
             "the forwarding, and its reads, end with the stream"
@@ -1169,7 +1185,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_read_that_fails_at_connect_sends_no_status_and_the_link_still_connects() {
+    async fn a_read_that_fails_at_connect_clears_the_status_and_the_link_still_connects() {
+        // Each part has a channel of its own, so none reads what another
+        // sent.
         let (tx, mut rx) = mpsc::channel(16);
         let refused = Err(ClientError::Api {
             status: 500,
@@ -1181,10 +1199,13 @@ mod tests {
             panic!("the connect failed: {}", failure.message());
         }
         assert!(connect.is_ok(), "the connect goes on");
-        assert!(rx.try_recv().is_err(), "no status is sent");
+        assert_eq!(short(&rx.try_recv().unwrap()), "no status");
+        assert!(rx.try_recv().is_err(), "nothing else is sent");
 
         // The reads while connected keep trying: the first that succeeds
-        // sends the status.
+        // sends the status. The next would come an hour later, so the
+        // forwarding ends with one read however long anything takes.
+        let (tx, mut rx) = mpsc::channel(16);
         let (events_tx, events) = futures::channel::mpsc::unbounded::<Event>();
         let read = || async { Ok(status(7.0)) };
         let ui = async {
@@ -1192,17 +1213,20 @@ mod tests {
             drop(events_tx);
             first
         };
-        let every = Duration::from_millis(10);
-        let both = async { tokio::join!(forward(events, every, every, read, &tx), ui) };
+        let (soon, hour) = (Duration::from_millis(10), Duration::from_secs(3600));
+        let both = async { tokio::join!(forward(events, soon, hour, read, &tx), ui) };
         let (forwarded, first) = tokio::time::timeout(Duration::from_secs(10), both)
             .await
             .expect("a read while connected sent the status");
         assert_eq!(first, "status 7");
         assert!(matches!(forwarded, Ok(())));
+        assert!(rx.try_recv().is_err(), "one read");
 
         // A read that succeeds at connect sends its status.
+        let (tx, mut rx) = mpsc::channel(16);
         let connect = send_limits_at_connect(&tx, Ok(status(1.0))).await;
         assert!(connect.is_ok());
         assert_eq!(short(&rx.try_recv().unwrap()), "status 1");
+        assert!(rx.try_recv().is_err(), "nothing else is sent");
     }
 }
