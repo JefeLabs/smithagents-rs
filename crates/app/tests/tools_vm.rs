@@ -102,6 +102,59 @@ fn each_state_has_its_mark() {
     assert_eq!(state_mark(&PluginState::Disabled), None);
 }
 
+fn needs_settings() -> PluginState {
+    PluginState::NeedsSettings {
+        message: "missing required setting \"repositories\"".into(),
+    }
+}
+
+#[test]
+fn a_plugin_never_set_up_puts_no_mark_on_its_tools() {
+    // The GitHub plugin ships enabled; on a home without its settings it
+    // needs them, and none of its resources has ever synced.
+    let mut status = with_state(github_status(), needs_settings());
+    for resource in &mut status.resources {
+        resource.last_run_at = None;
+        resource.last_ok_at = None;
+    }
+    let model = loaded_with(status);
+    let rail = rail_tools(&model, &IconCache::default(), &[]);
+    assert_eq!(rail.len(), 3);
+    for tool in &rail {
+        assert_eq!(tool.mark, None, "{}", tool.id);
+        assert!(!tool.accessible_label().contains("needs attention"));
+    }
+
+    // Nor when the model does not hold the plugin of a listed tool.
+    let mut model = ShellModel::new();
+    model.apply(Action::PluginsLoaded {
+        plugins: Vec::new(),
+        tools: with_state(github_status(), needs_settings()).tools,
+    });
+    let rail = rail_tools(&model, &IconCache::default(), &[]);
+    assert!(rail.iter().all(|tool| tool.mark.is_none()));
+}
+
+#[test]
+fn a_plugin_that_worked_and_lost_its_settings_keeps_its_mark() {
+    // One resource synced once; the others never did.
+    let mut status = with_state(github_status(), needs_settings());
+    for resource in &mut status.resources[1..] {
+        resource.last_ok_at = None;
+    }
+    let model = loaded_with(status);
+    let rail = rail_tools(&model, &IconCache::default(), &[]);
+    assert!(rail.iter().all(|tool| tool.mark == Some("status-warn")));
+
+    // The other states mark the tools whether or not anything ever synced.
+    let mut status = with_state(github_status(), needs_auth());
+    for resource in &mut status.resources {
+        resource.last_ok_at = None;
+    }
+    let rail = rail_tools(&loaded_with(status), &IconCache::default(), &[]);
+    assert!(rail.iter().all(|tool| tool.mark == Some("status-warn")));
+}
+
 #[test]
 fn needs_auth_says_whether_a_secret_is_missing_or_the_sign_in_was_refused() {
     // The secrets service could not resolve a secret: it says which, and why.

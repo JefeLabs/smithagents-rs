@@ -18,6 +18,7 @@ use gpui_kit::ElementId;
 use smithagents_core::plugin::{PluginState, ResourceStatus, ToolInfo};
 
 use crate::model::ShellModel;
+use crate::plugins_model::PluginsModel;
 use crate::tool_icons::{IconCache, ToolIcon};
 
 /// The most characters of a tool's label or a plugin's name shown: the
@@ -57,7 +58,8 @@ pub struct RailToolVm {
     /// The label as shown: one line, at most [`MAX_SHOWN_LABEL_CHARS`].
     pub label: String,
     pub icon: ToolIcon,
-    /// The token of the dot its plugin's state puts on it ([`state_mark`]).
+    /// The token of the dot its plugin's state puts on it ([`state_mark`]),
+    /// none for a plugin never set up.
     pub mark: Option<&'static str>,
     /// Its pane is on screen.
     pub selected: bool,
@@ -77,9 +79,9 @@ impl RailToolVm {
 /// The model's tools in its order (the daemon's); `shown` the ids whose
 /// pane is on screen. A tool listed twice gets one button, the first.
 pub fn rail_tools(model: &ShellModel, icons: &IconCache, shown: &[String]) -> Vec<RailToolVm> {
+    let plugins = model.plugins();
     let mut seen = std::collections::HashSet::new();
-    model
-        .plugins()
+    plugins
         .tools()
         .iter()
         .filter(|tool| seen.insert(tool.id.as_str()))
@@ -87,10 +89,31 @@ pub fn rail_tools(model: &ShellModel, icons: &IconCache, shown: &[String]) -> Ve
             id: tool.id.clone(),
             label: tool_label(tool),
             icon: icons.icon(tool),
-            mark: state_mark(&tool.state),
+            mark: tool_mark(tool, plugins),
             selected: shown.contains(&tool.id),
         })
         .collect()
+}
+
+/// The mark on a tool's button: its plugin's state's ([`state_mark`]),
+/// except for a plugin that needs settings while none of its resources has
+/// ever synced (or the model does not hold the plugin). That one was never
+/// set up, as the GitHub plugin that ships enabled is on a new home: nothing
+/// went wrong, so its tools carry no mark, and the pane still says what it
+/// needs. One that worked and then lost its settings keeps the mark.
+fn tool_mark(tool: &ToolInfo, plugins: &PluginsModel) -> Option<&'static str> {
+    let never_set_up = matches!(tool.state, PluginState::NeedsSettings { .. })
+        && plugins.plugin(&tool.plugin_id).is_none_or(|plugin| {
+            plugin
+                .resources
+                .iter()
+                .all(|resource| resource.last_ok_at.is_none())
+        });
+    if never_set_up {
+        None
+    } else {
+        state_mark(&tool.state)
+    }
 }
 
 /// The tool's label as shown (one line, cut); its id when nothing of the
