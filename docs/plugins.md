@@ -640,14 +640,15 @@ config = { env = "FAKE_VAULT_CONFIG" }
 token = { provider = "fake-vault", reference = "team/jira-token" }
 ```
 
-The first line is the one the daemon writes at the top of a file it makes. A
-command entry runs without a shell, from the daemon's working directory,
+The first line is the one the daemon writes at the top of a file it makes.
+A command entry runs without a shell, in the daemon's working directory,
 under the rules of every command the daemon runs (see
 [commands](#commands)): stdin closed, stderr discarded, no `SMITHAGENTS_*`
-variable, for at most 10 seconds and 64 KiB of output. Use an absolute path for its program, such as
-`/path/to/acme-cli`: a daemon started from the app may not have your shell's
-`PATH`. No plugin provides secrets yet, so a provider entry resolves to
-`unavailable`, `no plugin named fake-vault provides secrets`.
+variable, for at most 10 seconds and 64 KiB of output. Use an absolute path
+for its program, such as `/path/to/acme-cli`: a daemon started from the app
+may not have your shell's `PATH`. No plugin provides secrets yet, so a
+provider entry resolves to `unavailable`,
+`no plugin named fake-vault provides secrets`.
 
 **The file is yours.** The daemon reads it, and writes it only for an edit
 asked for through the routes below.
@@ -656,18 +657,23 @@ asked for through the routes below.
   `chmod 600 ~/.smithagents/secrets.toml`. It must be a file, in UTF-8, and
   never larger than 1 MiB. A missing file is no entries.
 - It is read again whenever it has changed (its modification time, size,
-  inode or permission bits differ from the last read), at the next use of a
-  secret, check or overview, with no restart. A file replaced by rename, or
-  a `chmod 600` that makes it usable, counts at once; an edit in place that
-  keeps the size within the clock's resolution is not seen.
+  device, inode or permission bits differ from the last read), at the next
+  use of a secret, check or overview, with no restart. A file replaced by
+  rename, or a `chmod 600` that makes it usable, counts at once; an edit in
+  place that keeps the size within the clock's resolution is not seen. Save
+  it by replacing it, as editors do: a file written in place can be read
+  half-written.
 - **A file with a mistake stops every resolution until it is fixed.** A
   mistake is not skipped: that would send a secret to the daemon's variable
   or to the plugin's own command (another account's `gh`, say) without a
-  word. The sentence is `secrets.toml cannot be used: REASON`, the reason one
-  of:
+  word. A plugin already held in `needs_auth` starts again only when it is
+  synced by hand, enabled again or given settings, or when the daemon next
+  starts; a check does not restart it yet (see **Not here yet**). The
+  sentence is `secrets.toml cannot be used: REASON`, the reason one of:
   - `it is writable by group or others`
   - `it cannot be read` (also a folder, or a file larger than 1 MiB)
-  - `it is not valid TOML (line N)` (also text that is not UTF-8)
+  - `it is not valid TOML (line N)` (also text that is not UTF-8), or
+    `it is not valid TOML` when the parser names no place
   - `[TABLE] is not a plugin id`
   - `TABLE must be a table of secrets`
   - `TABLE.KEY must be { env = ... }, { command = [...] } or { provider = ..., reference = ... }`
@@ -690,8 +696,13 @@ asked for through the routes below.
   and its comments, a removed one takes the comment lines directly above it,
   and a table goes with its last key. A file that did not exist starts with
   the comment line above and a blank line. A file that cannot be used is
-  never written over, and an edit that would make one the daemon cannot use
-  is not written.
+  never written over, and an edit that would make one the daemon cannot use,
+  or one whose text does not read as exactly the entries read with the one
+  change made, is not written (`io_error`). When you save the file between
+  the edit's read and its write, it is read and the edit made once more, so
+  your save is kept; a second save in that moment fails the edit, and
+  nothing is written. The edit's temporary file beside the target has a name
+  of its own: a `secrets.toml.tmp` of yours is left alone.
 
 **States**, kept in memory only (after a restart every secret is
 `unchecked`):
@@ -748,7 +759,8 @@ run begins, the plugin is not called. Its state is `needs_auth`, naming the
 missing keys, with one `KEY: SENTENCE` per missing secret, joined by `; `,
 such as `token: GitHub CLI is not signed in. Run: gh auth login` or
 `token: the variable WORK_NPM_TOKEN is not set`. Its scheduled runs stop
-until its settings change, it is enabled again or it is synced by hand.
+until its settings change, it is enabled again, it is synced by hand or the
+daemon starts again; a check of its secrets does not restart it.
 
 The daemon's own environment reaches agents and `git`, except every
 `SMITHAGENTS_SECRET_*` variable, which the daemon removes from the processes
@@ -762,16 +774,23 @@ be left out. A request that carries a secret to any other host is refused.
 
 No secret value appears in a log line, an error message, an event, an API
 response or a `Debug` output, and a plugin never receives one. The daemon's
-own API token is held to the same rule.
+own API token is held to the same rule. Nor does the log name what an entry
+of `secrets.toml` holds, since a token pasted where a name belongs would stay
+in it after the file is fixed: where the overview says
+`the variable NAME is not set` (or `... is not valid UTF-8`) or
+`no plugin named ID provides secrets` for an entry, the log says
+`its entry's variable is not set` (`... is not valid UTF-8`) or
+`its entry's provider does not provide secrets`. The daemon's own variable
+is named.
 
-**The routes**, on the daemon's loopback port behind its token, as every
-route of [the API](#the-api). A plugin id and a key are each one
-percent-encoded path segment.
+**The routes** are the daemon's, behind its token, as every route of
+[the API](#the-api). A plugin id and a key are each one percent-encoded path
+segment.
 
 | Route | Body | Answer |
 | --- | --- | --- |
 | `GET /v1/secrets` | none | 200, the overview below. It runs nothing. |
-| `POST /v1/secrets/check` | `{}` (every plugin's secrets) or `{"plugin_id": "<id>"}` | 200, the overview, after dropping what is remembered for that scope and resolving it now, four secrets at a time. One check runs at a time; another waits for it. |
+| `POST /v1/secrets/check` | `{}` (every plugin's secrets) or `{"plugin_id": "<id>"}`; `{"plugin_id": null}` is refused | 200, the overview, after dropping what is remembered for that scope and resolving it now, four secrets at a time. One check runs at a time; another waits for it. Checks of everything are merged: one that waited while a check of everything began after it was asked answers the overview that check left, without running again, so any number sent together run at most two. A check of one plugin is never merged. |
 | `PUT /v1/secrets/plugins/{plugin_id}/{key}` | a pointer: `{"kind": "env", "name": "WORK_NPM_TOKEN"}`, or `{"kind": "provider", "provider": "fake-vault", "reference": "team/jira-token"}` | 200, the secret's status after one resolution. The entry is written even when it does not resolve: the state says so. |
 | `DELETE /v1/secrets/plugins/{plugin_id}/{key}` | none | 200, the secret's status after one resolution, by whatever applies now: the daemon's variable, the plugin's own command or nothing. Nothing is written when there is no entry. |
 
@@ -810,14 +829,16 @@ The overview:
   token into one. While the file cannot be used, the origin is shown as if
   the file had no entries.
 - `message` is the state's sentence, `null` for `ok` and `unchecked`;
-  `checked_at` is when the state was found, `null` while `unchecked`.
+  `checked_at` is when the state was found (for a command's answer taken
+  from memory, when it was asked for again, not when the command ran),
+  `null` while `unchecked`.
 - `unused` lists the file's entries that no loaded plugin declares, most often
   a misspelt plugin id, named as a sentence names them; it is empty while the
   file cannot be used.
 
 | Status | Code | Message |
 | --- | --- | --- |
-| 400 | `bad_request` | `PUT`: `the body must be {"kind": "env", "name": ...} or {"kind": "provider", "provider": ..., "reference": ...}`; a check: `the body must be {} or {"plugin_id": "<id>"}`. Fixed: a parser's own message could quote a value pasted into the wrong field. |
+| 400 | `bad_request` | `PUT`: `the body must be {"kind": "env", "name": ...} or {"kind": "provider", "provider": ..., "reference": ...}`; a check: `the body must be {} or {"plugin_id": "<id>"}`, also for `{"plugin_id": null}`. Fixed: a parser's own message could quote a value pasted into the wrong field. |
 | 400 | `invalid_pointer` | `A command pointer is written in secrets.toml on the daemon's machine.`, `A variable's name is a letter or _, then up to 127 letters, digits or _.`, `A reference is 1 to 1024 characters, holds no control character and does not begin with -.` or `A provider is named by its plugin id.` |
 | 400 | `unknown_provider` | `no plugin by that name provides secrets`: no plugin provides secrets yet. |
 | 401 | `unauthorized` | `missing or invalid bearer token` |
@@ -826,13 +847,23 @@ The overview:
 | 409 | `secrets_file_unusable` | The file's sentence. The file cannot be used, and nothing is written. |
 | 500 | `io_error` | `secrets.toml could not be written.` |
 
-A `PUT` checks its body first, then the plugin and the key, then the
-pointer's rules, then the file. A refusal never quotes the request.
+A `PUT` checks its body first (a `command` body is refused there, before the
+plugin is looked at), then the plugin and the key, then the pointer's rules,
+then whether a plugin provides the named provider (`unknown_provider`), then
+the file. A refusal never quotes the request.
 
 **The event.** `{"type": "secrets_updated", "data": {}}` on `/v1/events`,
 sent when the daemon writes the file, when it reads a file that has changed
 (not its first read), and when a secret's state or sentence changes. It
 carries nothing: a client reads `GET /v1/secrets` again.
+
+**Changed from earlier versions.** A `secrets.toml` with a mistake no longer
+runs on fallbacks: an earlier daemon logged the mistake and went on with the
+daemon's variable or the plugin's own command; now nothing resolves until
+the file is fixed. An `env` entry's name must now match the variable-name
+rule above (`{ env = "my-var" }` was read before, and makes the file
+unusable now). After upgrading, read `GET /v1/secrets` and look at
+`file.state`: `unusable` comes with the sentence that says what to fix.
 
 **Not here yet**, in the order they come:
 

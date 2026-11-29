@@ -100,10 +100,13 @@ impl SecretSource for StaticSecrets {
 }
 
 /// A `secrets.toml` command pointer: `argv[0]` (a path, or a name the system
-/// looks up) with the rest as its arguments, run as every command is, for at
-/// most 10 s, from the daemon's working directory as today. The first line it
-/// printed, trimmed, as a secret; `None` when it printed nothing. An empty
-/// `argv` is `NotStarted`.
+/// looks up in the daemon's `PATH`) with the rest as its arguments, run as
+/// every command the host runs is (no shell, stdin closed, stderr discarded,
+/// no `SMITHAGENTS_*` variable), for at most 10 s. No directory is
+/// set for it: it runs in the daemon's own working directory, the one the
+/// daemon was started in (a plugin's own command runs from `/`). The first
+/// line it printed, trimmed, as a secret; `None` when it printed nothing. An
+/// empty `argv` is `NotStarted`.
 ///
 /// Nothing here logs the program or its arguments: they are the file's text,
 /// and an argument may be a pasted token.

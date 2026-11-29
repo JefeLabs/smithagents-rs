@@ -114,6 +114,10 @@ pub struct SecretStatus {
     pub origin: SecretOrigin,
     pub state: SecretState,
     pub message: Option<String>,
+    /// When the resolution that found `state` ended. A command's answer is
+    /// remembered (a value for five minutes, a failure for 30 seconds), so
+    /// for an answer taken from memory this is when it was asked for again,
+    /// not when the command ran. `None` while `unchecked`.
     pub checked_at: Option<DateTime<Utc>>,
 }
 

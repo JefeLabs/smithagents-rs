@@ -3723,10 +3723,12 @@ async fn a_token_pasted_as_a_variable_s_name_is_in_no_log_line() {
 }
 
 // Review Focus 1: while secrets.toml cannot be used, a built-in plugin whose
-// own command is signed in does not fall back to it; fixing the file is
-// enough, with no restart.
+// own command is signed in does not fall back to it. Fixing the file is not
+// enough for a plugin already held: it starts again when it is synced by
+// hand (or enabled again, given settings, or at the daemon's next start), and
+// the daemon is not restarted.
 #[tokio::test]
-async fn a_secrets_toml_that_cannot_be_used_holds_every_plugin_with_its_sentence() {
+async fn a_secrets_toml_that_cannot_be_used_holds_every_plugin_until_fixed_and_synced_by_hand() {
     let env = env().await;
     let (dir, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     fake_gh(dir.path(), "gh version 2.41.0", SIGNED_IN);

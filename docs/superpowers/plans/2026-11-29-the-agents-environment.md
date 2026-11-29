@@ -64,7 +64,7 @@ Not in this plan: the app's Secrets section (plan 4, `2026-11-29-secrets-in-the-
   | 400 | `bad_request` | check: `the body must be {}, {"plugin_id": "<id>"} or {"agent_env": true}` |
 
   `invalid_pointer`, `unknown_provider`, `secrets_file_unusable` and `io_error` as plan 1 and 2 give them.
-- **The wire:** `GET /v1/secrets` gains `"agent_env": [{"name", "origin", "state", "message", "checked_at"}]`, sorted by name. `smithagents_core::PROTOCOL` does not change: plan 1 raised it for this part (plan 1's decision 2).
+- **The wire:** `GET /v1/secrets` gains `"agent_env": [{"name", "origin", "state", "message", "checked_at"}]`, sorted by name. `agent_env` is a required member of the overview and of the check request, a change a peer relies on, and plan 1 merges into `main` on its own with protocol 5 (plan 1's decision 2): so Task 1 sets `smithagents_core::PROTOCOL` to the number on `main` plus one, which the coordinator sets again after the rebase.
 - **Rulings made while plan 1 was built** (`.superpowers/sdd/2026-11-28-secrets-service/progress.md`): the plugin host's `set_command_env` stays the one builder of every command the plugin host runs; the service overrides `resolve` and never reaches the default; every write of `secrets.toml` runs under the service's one lock; a provider pointer's `Debug` shows its reference's length only; a plugin's own command that is not installed is not remembered.
 - **The full check**, the last step before each task's commit, from the worktree's root: run only `bash ../../.superpowers/roadmap/gate.sh "$PWD"`, in the foreground with the longest timeout. `GATE BUSY` means: run the same command again at once. Judge it by `cargo test`'s exit and the three other exits, never by pass counts. A failing test is a real failure until shown otherwise; never load the machine on purpose.
 - **Commits:** one per task, in the style of `git log`, with a body that says what changed and why, ending with the session's co-author trailer. Never push, merge, amend, force, `git reset --hard` or bare `git stash`.
@@ -102,7 +102,7 @@ Not in this plan: the app's Secrets section (plan 4, `2026-11-29-secrets-in-the-
 ### Task 1: `[agent_env]` in the file and on the wire
 
 **Files:**
-- Modify: `crates/core/src/secrets.rs` (`AgentVariable`, `SecretsOverview::agent_env`, `CheckRequest::agent_env`, `SIGN_IN_VARIABLES`, `assigns_sign_in`), `crates/server/src/secrets/file.rs` (`AGENT_ENV`, the table's checks), `crates/server/src/secrets/mod.rs` (`unused` leaves `[agent_env]` out; the overview's new member, empty until Task 2)
+- Modify: `crates/core/src/lib.rs` (`PROTOCOL`: the number on `main` plus one, which the coordinator sets again after the rebase; see Global Constraints, the wire), `crates/core/src/secrets.rs` (`AgentVariable`, `SecretsOverview::agent_env`, `CheckRequest::agent_env`, `SIGN_IN_VARIABLES`, `assigns_sign_in`), `crates/server/src/secrets/file.rs` (`AGENT_ENV`, the table's checks), `crates/server/src/secrets/mod.rs` (`unused` leaves `[agent_env]` out; the overview's new member, empty until Task 2)
 - Test: `crates/core/src/secrets.rs`, `crates/server/src/secrets/file.rs`
 
 **Interfaces:**
@@ -193,7 +193,7 @@ Not in this plan: the app's Secrets section (plan 4, `2026-11-29-secrets-in-the-
 
 - [ ] **Step 2: Run them and see them fail** — `cargo test -p smithagents-core secrets` and `cargo test -p smithagents-server --lib secrets::file 2>&1 | head -30`.
 
-- [ ] **Step 3: Write the types and the table's checks** as under Interfaces: in `document`, the table `agent_env` is read before the plugin-id check; each key is checked with `is_variable_name`, then `CommandDecl::is_reserved_env_name`, then the count, then its pointer as any entry's.
+- [ ] **Step 3: Write the types and the table's checks** as under Interfaces: in `document`, the table `agent_env` is read before the plugin-id check; each key is checked with `is_variable_name`, then `CommandDecl::is_reserved_env_name`, then the count, then its pointer as any entry's. `PROTOCOL` goes up as under Files.
 
 - [ ] **Step 4: Run them** — `cargo test -p smithagents-core` and `cargo test -p smithagents-server --lib secrets::`. Expected: PASS.
 

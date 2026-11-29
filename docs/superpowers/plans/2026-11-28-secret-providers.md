@@ -22,7 +22,7 @@ Not in this plan: `[agent_env]` and everything an agent is given (plan 3, which 
 - **The anti-goal.** No value is written to disk, logged, put in an event, a route's answer, an error message or a `Debug` output. A secret reaches a command only as a variable, never as an argument (arguments show in the process list). `Secret::expose` is called only in `crates/plugin-host/src/services.rs` and in `set_command_env`. Logs never hold a value, a reference, a command's arguments, or anything a command printed.
 - **Tests** run no real provider, `gh`, `mise` or other installed program: the provider is `crates/server/tests/bin/fake-vault`, copied into the test's own scratch `bin`, the only place its `CommandFinder` looks. No test depends on a variable being set on this machine; a variable a test sets has a name no other test uses. The made-up provider is `fake-vault` ("Fake Vault", command label "Fake Vault CLI").
 - **The contract stays 1.** `CONTRACT_VERSION`, the WIT and the dylib ABI do not change: the role and its binding are declarations read by the host only. Every new manifest table is `#[serde(deny_unknown_fields)]` and `#[non_exhaustive]`; every new `ManifestError` variant has a sentence in `rule()` that quotes nothing from the file.
-- **`smithagents_core::PROTOCOL` does not change here**: plan 1 raised it for this part.
+- **`smithagents_core::PROTOCOL` does not change here.** Plan 1 merges into `main` on its own with protocol 5, and this plan changes nothing a peer relies on (plan 1's decision 2), so it keeps the number on `main`.
 - **The manifest, exactly:**
 
   ```toml

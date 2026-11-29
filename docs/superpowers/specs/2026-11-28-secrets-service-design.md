@@ -786,12 +786,19 @@ Worth a test, because the design implies it and it is easy to miss:
   `status_and_code` today. Look again after the rebase onto D1.
 - **Events:** `secrets_updated` is new; an older client skips a type it
   does not know.
-- **`secrets.toml`:** a file written for today's daemon means the same
-  tomorrow. A file with `[agent_env]` or a provider pointer is refused by
-  today's daemon, which then runs without it.
+- **`secrets.toml`:** a file today's daemon reads without a mistake means
+  the same tomorrow, except an `env` entry whose name breaks the
+  variable-name rule (`{ env = "my-var" }`), which makes the whole file
+  unusable after this part. A file with `[agent_env]` or a provider pointer
+  is refused by today's daemon, which then runs without it.
 - **A stricter start.** A daemon whose `secrets.toml` has a mistake runs
   on its fallbacks today. After this part nothing resolves until the file
-  is fixed, and the app says which line.
+  is fixed; the overview's `file.message` (`GET /v1/secrets`) and the
+  daemon's log name the table, the key or the line, and the app shows it
+  once plan 4 gives it a Secrets section. A plugin already held in
+  `needs_auth` starts again only when it is synced by hand, enabled again,
+  given settings, or at the daemon's next start; a check does not restart
+  it until plan 2.
 - `PluginStatus` and `PluginState` do not change shape; the text of
   `needs_auth.message` does.
 
