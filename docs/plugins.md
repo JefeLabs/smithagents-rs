@@ -1103,15 +1103,17 @@ the same is found again: a check, or a plugin's run at every interval, would
 otherwise write the same warning each time.
 
 **The routes** are the daemon's, behind its token, as every route of
-[the API](#the-api). A plugin id and a key are each one percent-encoded path
-segment.
+[the API](#the-api). A plugin id, a key and a variable's name are each one
+percent-encoded path segment.
 
 | Route | Body | Answer |
 | --- | --- | --- |
 | `GET /v1/secrets` | none | 200, the overview below. It runs nothing. |
-| `POST /v1/secrets/check` | `{}` (every plugin's secrets and every variable of `[agent_env]`) or `{"plugin_id": "<id>"}`; `{"plugin_id": null}` is refused | 200, the overview, after dropping what is remembered for that scope, resolving it now, four at a time, and renewing each plugin of the scope that waited in `needs_auth` for a secret and whose secrets all resolved (see **A check renews**). One check runs at a time; another waits for it. Checks of everything are merged: one that waited while a check of everything began after it was asked answers the overview that check left, without running again, so any number sent together run at most two. A check of one plugin is never merged. |
+| `POST /v1/secrets/check` | `{}` (every plugin's secrets and every variable of `[agent_env]`), `{"plugin_id": "<id>"}` or `{"agent_env": true}` (the variables of `[agent_env]` alone). `"agent_env": false` is the same as no `agent_env`. `{"plugin_id": null}`, `{"agent_env": null}` and a body with both `plugin_id` and `"agent_env": true` are refused | 200, the overview, after dropping what is remembered for that scope, resolving it now, four at a time, and renewing each plugin of the scope that waited in `needs_auth` for a secret and whose secrets all resolved (see **A check renews**). One check runs at a time; another waits for it. Checks of everything are merged: one that waited while a check of everything began after it was asked answers the overview that check left, without running again, so any number sent together run at most two. A check of one plugin, or of the agent's environment, is never merged. |
 | `PUT /v1/secrets/plugins/{plugin_id}/{key}` | a pointer: `{"kind": "env", "name": "WORK_NPM_TOKEN"}`, or `{"kind": "provider", "provider": "fake-vault", "reference": "team/jira-token"}` | 200, the secret's status after one resolution. The entry is written even when it does not resolve: the state says so. A provider pointer must name a loaded built-in plugin that provides secrets, and is refused for a provider's own secret. |
 | `DELETE /v1/secrets/plugins/{plugin_id}/{key}` | none | 200, the secret's status after one resolution, by whatever applies now: the daemon's variable, the plugin's own command or nothing. Nothing is written when there is no entry. |
+| `PUT /v1/secrets/agent-env/{name}` | a pointer, as for a plugin's secret | 200, the variable's status after one resolution, as `agent_env` in the overview lists it: `{"name", "origin", "state", "message", "checked_at"}`. The entry of `[agent_env]` is added, or pointed elsewhere, even when it does not resolve: the state says so. The answer is for the pointer the route wrote, also should the owner edit that entry by hand in the same instant. A provider pointer must name a loaded built-in plugin that provides secrets. |
+| `DELETE /v1/secrets/agent-env/{name}` | none | 204, with nothing. The table goes with its last variable. |
 
 The overview:
 
@@ -1164,12 +1166,14 @@ The overview:
 
 | Status | Code | Message |
 | --- | --- | --- |
-| 400 | `bad_request` | `PUT`: `the body must be {"kind": "env", "name": ...} or {"kind": "provider", "provider": ..., "reference": ...}`; a check: `the body must be {} or {"plugin_id": "<id>"}`, also for `{"plugin_id": null}`. Fixed: a parser's own message could quote a value pasted into the wrong field. |
+| 400 | `bad_request` | `PUT`: `the body must be {"kind": "env", "name": ...} or {"kind": "provider", "provider": ..., "reference": ...}`; a check: `the body must be {}, {"plugin_id": "<id>"} or {"agent_env": true}`, also for a `null` member and for a body that names two scopes. Fixed: a parser's own message could quote a value pasted into the wrong field. |
+| 400 | `invalid_variable` | A variable's `PUT`: `A variable's name is a letter or _, then up to 127 letters, digits or _.`, `The names SMITHAGENTS_*, LD_*, DYLD_*, PATH and HOME are the daemon's: an agent's variable cannot have one.` or `A Workspace's agents are given at most 64 variables.` (a new name, with 64 already there). The name is not repeated. |
 | 400 | `invalid_pointer` | `A command pointer is written in secrets.toml on the daemon's machine.`, `A variable's name is a letter or _, then up to 127 letters, digits or _.`, `A reference is 1 to 1024 characters, holds no control character and does not begin with -.`, `A provider is named by its plugin id.` or `A provider's own secret cannot point at a provider.` |
 | 400 | `unknown_provider` | `no plugin by that name provides secrets`: no loaded built-in plugin of that id provides secrets. The id is not repeated. |
 | 401 | `unauthorized` | `missing or invalid bearer token` |
 | 404 | `plugin_not_found` | `no such plugin`, also for a check of an id no plugin has. |
 | 404 | `secret_not_declared` | `the plugin declares no secret with that key` |
+| 404 | `variable_not_found` | `no variable of that name`: a variable's `DELETE`, when `[agent_env]` has none of that name (also for a name no variable can have). |
 | 409 | `secrets_file_unusable` | The file's sentence. The file cannot be used, and nothing is written. |
 | 500 | `io_error` | `secrets.toml could not be written.` |
 
@@ -1177,7 +1181,10 @@ A `PUT` checks its body first (a `command` body is refused there, before the
 plugin is looked at), then the plugin and the key, then the pointer's rules,
 then, for a provider pointer, that the secret is not a provider's own
 (`invalid_pointer`) and that a plugin provides the named provider
-(`unknown_provider`), then the file. A refusal never quotes the request.
+(`unknown_provider`), then the file. A variable's `PUT` checks its body first too, then the name
+(`invalid_variable`), then the pointer's rules, then the provider, then, for
+a new name, that `[agent_env]` has room for it (`invalid_variable`), then
+the file. A refusal never quotes the request, and writes nothing.
 
 **The event.** `{"type": "secrets_updated", "data": {}}` on `/v1/events`,
 sent when the daemon writes the file, when it reads a file that has changed
@@ -1198,8 +1205,9 @@ unusable now). After upgrading, read `GET /v1/secrets` and look at
    (`[agent_env]`). The daemon reads the table already (each key a
    variable's name, none of `SMITHAGENTS_*`, `LD_*`, `DYLD_*`, `PATH` and
    `HOME`, at most 64; a key that breaks this makes the file unusable),
-   lists its variables in the overview and resolves them in a check of
-   everything, and gives an agent none of it yet.
+   lists its variables in the overview, resolves them in a check of
+   everything or of the agent's environment, sets and removes them through
+   the routes above, and gives an agent none of it yet.
 2. The app's Secrets section, setting a provider pointer among the rest.
    Until then the file and the routes above (or `curl`) are the way.
 

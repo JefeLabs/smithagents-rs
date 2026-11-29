@@ -1,7 +1,8 @@
 //! The secrets routes through the daemon's router: the overview and a check,
-//! setting and removing a plugin's pointer and each refusal's code, the CORS
-//! method, the `secrets_updated` event a connected client gets, the client's
-//! calls, and the proof that no value reaches an answer, an event, a log,
+//! setting and removing a plugin's pointer and a variable of the agent's
+//! environment and each refusal's code, the CORS method, the
+//! `secrets_updated` event a connected client gets, the client's calls, and
+//! the proof that no value reaches an answer, an event, a log,
 //! `secrets.toml` or the database.
 //!
 //! Every program a test runs is `sh`, a standard tool, a script the test
@@ -58,11 +59,19 @@ const PATIENCE: Duration = Duration::from_secs(60);
 /// The PUT route's refusal of a body that is not a pointer the app may set.
 const POINTER_BODY: &str = r#"the body must be {"kind": "env", "name": ...} or {"kind": "provider", "provider": ..., "reference": ...}"#;
 /// The check route's refusal of a body that is not a check request.
-const CHECK_BODY: &str = r#"the body must be {} or {"plugin_id": "<id>"}"#;
+const CHECK_BODY: &str = r#"the body must be {}, {"plugin_id": "<id>"} or {"agent_env": true}"#;
 const COMMAND_BY_HAND: &str =
     "A command pointer is written in secrets.toml on the daemon's machine.";
 const BAD_VARIABLE_NAME: &str =
     "A variable's name is a letter or _, then up to 127 letters, digits or _.";
+/// The agent variable routes' `invalid_variable` sentences after
+/// [`BAD_VARIABLE_NAME`]: a reserved name, and a 65th variable.
+const RESERVED_VARIABLE: &str = "The names SMITHAGENTS_*, LD_*, DYLD_*, PATH and HOME are the \
+                                 daemon's: an agent's variable cannot have one.";
+const TOO_MANY_VARIABLES: &str = "A Workspace's agents are given at most 64 variables.";
+const NO_VARIABLE: &str = "no variable of that name";
+/// The first line of a `secrets.toml` the daemon makes.
+const HEADER: &str = "# Where SmithAgents finds secrets. Pointers only: never put a value here.";
 const BAD_REFERENCE: &str =
     "A reference is 1 to 1024 characters, holds no control character and does not begin with -.";
 const BAD_PROVIDER: &str = "A provider is named by its plugin id.";
@@ -526,8 +535,12 @@ async fn the_overview_and_a_check() {
         json!({"plugin_id": null}).to_string(),
         json!({"plugin_id": "fixture-gh", "token": "check-5ecret"}).to_string(),
         json!({"agent_env": "check-5ecret"}).to_string(),
-        // Read, and not yet checked: never taken for a check of everything.
-        json!({"agent_env": true}).to_string(),
+        // `null` is no `false`: neither is it taken for a check of
+        // everything.
+        json!({"agent_env": null}).to_string(),
+        // Two scopes at once is neither form.
+        json!({"plugin_id": "fixture-gh", "agent_env": true}).to_string(),
+        json!({"plugin_id": null, "agent_env": true}).to_string(),
         json!({"plugin_id": ["check-5ecret"]}).to_string(),
         json!("check-5ecret").to_string(),
         // serde reads a struct from a list of its fields too: not here.
@@ -845,6 +858,529 @@ async fn a_plugin_pointer_is_set_and_removed_and_each_refusal_has_its_code() {
     let mode = fs::metadata(&fx.home).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o700);
     assert_no_value(&logs.text());
+}
+
+/// The route of the agent's variable `name`, as it is put in the path.
+fn variable_url(name: &str) -> String {
+    format!("/v1/secrets/agent-env/{name}")
+}
+
+/// The variables an overview's JSON lists, each as its name and state.
+fn variables_in(overview: &Value) -> Vec<String> {
+    overview["agent_env"]
+        .as_array()
+        .unwrap_or_else(|| panic!("agent_env is a list: {overview}"))
+        .iter()
+        .map(|v| {
+            format!(
+                "{} {}",
+                v["name"].as_str().unwrap(),
+                v["state"].as_str().unwrap()
+            )
+        })
+        .collect()
+}
+
+/// `POST /v1/secrets/check` of `body`, which must be answered 200; the
+/// overview.
+async fn checked(fx: &Fx, body: Value) -> Value {
+    let (status, o) = fx
+        .call(Method::POST, "/v1/secrets/check", Some(body.clone()))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}: {o}");
+    assert_no_value(&o.to_string());
+    o
+}
+
+// The agent's environment through its routes: variables set, each scope of
+// a check, the variables removed, and each refusal with its code and
+// sentence, which writes nothing.
+#[tokio::test]
+async fn an_agent_variable_is_set_checked_and_removed_through_the_routes() {
+    let logs = logs();
+    let fx = fixture().await;
+    fx.gh("echo gh-5ecret");
+    let _ok = set_var("A1_API_AGENT_OK_V1", "agent-5ecret");
+    let url = variable_url("GH_TOKEN");
+    let (status, body) = fx
+        .call(
+            Method::PUT,
+            &url,
+            Some(json!({"kind": "env", "name": "A1_API_AGENT_V1"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        timeless(body),
+        json!({
+            "name": "GH_TOKEN",
+            "origin": {"kind": "env", "name": "A1_API_AGENT_V1"},
+            "state": "empty",
+            "message": "the variable A1_API_AGENT_V1 is not set",
+            "checked_at": null
+        })
+    );
+    assert_eq!(
+        fx.read(),
+        format!("{HEADER}\n\n[agent_env]\nGH_TOKEN = {{ env = \"A1_API_AGENT_V1\" }}\n")
+    );
+    let (status, body) = fx
+        .call(
+            Method::PUT,
+            &variable_url("NPM_TOKEN"),
+            Some(json!({"kind": "env", "name": "A1_API_AGENT_OK_V1"})),
+        )
+        .await;
+    assert_eq!(
+        (status, &body["state"], &body["message"]),
+        (StatusCode::OK, &json!("ok"), &json!(null))
+    );
+    assert_no_value(&body.to_string());
+    assert_eq!(
+        fx.gh_runs(),
+        Vec::<String>::new(),
+        "no plugin secret was resolved"
+    );
+
+    // A variable whose command, written by hand, counts its runs: each
+    // scope of a check runs what it covers. `{}` and `{"agent_env": false}`
+    // are each a check of everything, the variables with the plugins'
+    // secrets.
+    let runs = fx.scratch.join("runs.log");
+    let counts = fx.scratch.join("counts.sh");
+    script(
+        &counts,
+        &format!("echo run >> '{}'\necho run-5ecret", runs.display()),
+    );
+    fx.write(
+        &format!(
+            "{}RUNS = {{ command = [\"sh\", \"{}\"] }}\n",
+            fx.read(),
+            counts.display()
+        ),
+        0o600,
+    );
+    let (status, o) = fx.call(Method::GET, "/v1/secrets", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        variables_in(&o),
+        ["GH_TOKEN empty", "NPM_TOKEN ok", "RUNS unchecked"]
+    );
+    let all_found = ["GH_TOKEN empty", "NPM_TOKEN ok", "RUNS ok"];
+    let o = checked(&fx, json!({"agent_env": true})).await;
+    assert_eq!(variables_in(&o), all_found);
+    assert_eq!(
+        timeless(o["agent_env"][2].clone()),
+        json!({
+            "name": "RUNS",
+            "origin": {"kind": "command", "program": "sh", "args": 1},
+            "state": "ok",
+            "message": null,
+            "checked_at": null
+        })
+    );
+    assert_eq!(secret_in(&o, "fixture-gh", "token")["state"], "unchecked");
+    let counted = || (lines(&runs).len(), fx.gh_runs().len());
+    assert_eq!(counted(), (1, 0), "the variables only");
+    checked(&fx, json!({"plugin_id": "fixture-gh"})).await;
+    assert_eq!(counted(), (1, 1), "the plugin only");
+    checked(&fx, json!({"plugin_id": "fixture-gh", "agent_env": false})).await;
+    assert_eq!(counted(), (1, 2), "`false` is as absent");
+    for (body, want) in [(json!({}), (2, 3)), (json!({"agent_env": false}), (3, 4))] {
+        let o = checked(&fx, body.clone()).await;
+        assert_eq!(counted(), want, "{body}: everything");
+        assert_eq!(variables_in(&o), all_found);
+        assert_eq!(secret_in(&o, "fixture-gh", "token")["state"], "ok");
+    }
+
+    // A removal answers nothing; its last variable gone, the table goes.
+    for name in ["RUNS", "NPM_TOKEN", "GH_TOKEN"] {
+        let (status, text) = fx.send(Method::DELETE, &variable_url(name), "").await;
+        assert_eq!(
+            (status, text.as_str()),
+            (StatusCode::NO_CONTENT, ""),
+            "{name}"
+        );
+    }
+    assert_eq!(fx.read(), format!("{HEADER}\n\n"));
+    let (_, o) = fx.call(Method::GET, "/v1/secrets", None).await;
+    assert_eq!(o["agent_env"], json!([]));
+
+    // Each refusal: its status, code and sentence, and the file as it was,
+    // byte for byte. A name or a value the request holds is never repeated.
+    let (status, _) = fx
+        .call(
+            Method::PUT,
+            &url,
+            Some(json!({"kind": "env", "name": "A1_API_AGENT_V1"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let before = fx.read();
+    let env_x = json!({"kind": "env", "name": "X"}).to_string();
+    let command = json!({"kind": "command", "program": "sh", "args": 1}).to_string();
+    let none = String::new();
+    for (method, path, body, want, code, message) in [
+        (
+            Method::DELETE,
+            variable_url("NPM_TOKEN"),
+            none.clone(),
+            404,
+            "variable_not_found",
+            NO_VARIABLE,
+        ),
+        // A name no variable can have is no variable's either.
+        (
+            Method::DELETE,
+            variable_url("PATH"),
+            none.clone(),
+            404,
+            "variable_not_found",
+            NO_VARIABLE,
+        ),
+        (
+            Method::PUT,
+            variable_url("1X"),
+            env_x.clone(),
+            400,
+            "invalid_variable",
+            BAD_VARIABLE_NAME,
+        ),
+        (
+            Method::PUT,
+            variable_url("GH-TOKEN-5ecret"),
+            env_x.clone(),
+            400,
+            "invalid_variable",
+            BAD_VARIABLE_NAME,
+        ),
+        (
+            Method::PUT,
+            variable_url(&"A".repeat(129)),
+            env_x.clone(),
+            400,
+            "invalid_variable",
+            BAD_VARIABLE_NAME,
+        ),
+        // One segment, with its `/`: this route's still.
+        (
+            Method::PUT,
+            variable_url("GH%2FTOKEN"),
+            env_x.clone(),
+            400,
+            "invalid_variable",
+            BAD_VARIABLE_NAME,
+        ),
+        (
+            Method::PUT,
+            variable_url("PATH"),
+            env_x.clone(),
+            400,
+            "invalid_variable",
+            RESERVED_VARIABLE,
+        ),
+        (
+            Method::PUT,
+            variable_url("HOME"),
+            env_x.clone(),
+            400,
+            "invalid_variable",
+            RESERVED_VARIABLE,
+        ),
+        (
+            Method::PUT,
+            variable_url("LD_PRELOAD"),
+            env_x.clone(),
+            400,
+            "invalid_variable",
+            RESERVED_VARIABLE,
+        ),
+        (
+            Method::PUT,
+            variable_url("DYLD_INSERT_LIBRARIES"),
+            env_x.clone(),
+            400,
+            "invalid_variable",
+            RESERVED_VARIABLE,
+        ),
+        (
+            Method::PUT,
+            variable_url("SMITHAGENTS_HOME"),
+            env_x.clone(),
+            400,
+            "invalid_variable",
+            RESERVED_VARIABLE,
+        ),
+        // The body's form first, then the name, then the pointer's rules.
+        (
+            Method::PUT,
+            variable_url("PATH"),
+            "not JSON body-5ecret".into(),
+            400,
+            "bad_request",
+            POINTER_BODY,
+        ),
+        (
+            Method::PUT,
+            variable_url("PATH"),
+            command.clone(),
+            400,
+            "invalid_pointer",
+            COMMAND_BY_HAND,
+        ),
+        (
+            Method::PUT,
+            variable_url("PATH"),
+            json!({"kind": "env", "name": "1X"}).to_string(),
+            400,
+            "invalid_variable",
+            RESERVED_VARIABLE,
+        ),
+        (
+            Method::PUT,
+            url.clone(),
+            command,
+            400,
+            "invalid_pointer",
+            COMMAND_BY_HAND,
+        ),
+        (
+            Method::PUT,
+            url.clone(),
+            json!({"kind": "command", "command": ["sh", "-c", "echo cmd-5ecret"]}).to_string(),
+            400,
+            "invalid_pointer",
+            COMMAND_BY_HAND,
+        ),
+        (
+            Method::PUT,
+            url.clone(),
+            json!({"kind": "env", "name": "1X-5ecret"}).to_string(),
+            400,
+            "invalid_pointer",
+            BAD_VARIABLE_NAME,
+        ),
+        (
+            Method::PUT,
+            url.clone(),
+            json!({"kind": "provider", "provider": "Fake_5ecret", "reference": "team/x"})
+                .to_string(),
+            400,
+            "invalid_pointer",
+            BAD_PROVIDER,
+        ),
+        (
+            Method::PUT,
+            url.clone(),
+            json!({"kind": "provider", "provider": "fake-vault", "reference": "-x-5ecret"})
+                .to_string(),
+            400,
+            "invalid_pointer",
+            BAD_REFERENCE,
+        ),
+        (
+            Method::PUT,
+            url.clone(),
+            json!({"kind": "provider", "provider": "no-vault", "reference": "x-5ecret"})
+                .to_string(),
+            400,
+            "unknown_provider",
+            UNKNOWN_PROVIDER,
+        ),
+        (
+            Method::PUT,
+            url.clone(),
+            json!({"kind": "env", "name": "X", "value": "body-5ecret"}).to_string(),
+            400,
+            "bad_request",
+            POINTER_BODY,
+        ),
+        (
+            Method::PUT,
+            url.clone(),
+            json!(["env", "body-5ecret"]).to_string(),
+            400,
+            "bad_request",
+            POINTER_BODY,
+        ),
+        (
+            Method::PUT,
+            url.clone(),
+            none,
+            400,
+            "bad_request",
+            POINTER_BODY,
+        ),
+    ] {
+        let (status, text) = fx.send(method.clone(), &path, &body).await;
+        assert_eq!(status.as_u16(), want, "{method} {path} {body}: {text}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap(),
+            json!({"error": code, "message": message}),
+            "{method} {path} {body}"
+        );
+        assert_eq!(fx.read(), before, "{method} {path} {body}: nothing written");
+    }
+
+    // 64 variables, written by hand: a 65th is refused, and one of the 64
+    // is replaced.
+    let full: String = (0..64)
+        .map(|n| format!("V{n:02} = {{ env = \"X\" }}\n"))
+        .collect();
+    let full = format!("{HEADER}\n\n[agent_env]\n{full}");
+    fx.write(&full, 0o600);
+    let (status, body) = fx
+        .call(
+            Method::PUT,
+            &variable_url("V64"),
+            Some(json!({"kind": "env", "name": "X"})),
+        )
+        .await;
+    assert_eq!(
+        (status, body),
+        (
+            StatusCode::BAD_REQUEST,
+            json!({"error": "invalid_variable", "message": TOO_MANY_VARIABLES})
+        )
+    );
+    assert_eq!(fx.read(), full);
+    let (status, body) = fx
+        .call(
+            Method::PUT,
+            &variable_url("V00"),
+            Some(json!({"kind": "env", "name": "A1_API_AGENT_OK_V1"})),
+        )
+        .await;
+    assert_eq!((status, &body["state"]), (StatusCode::OK, &json!("ok")));
+    assert!(fx.read().contains("V00 = { env = \"A1_API_AGENT_OK_V1\" }"));
+
+    // A file that cannot be used is not written over.
+    let text = format!("{HEADER}\n\n[agent_env]\nGH_TOKEN = {{ env = \"X\" }}\n");
+    fx.write(&text, 0o666);
+    for (method, body) in [(Method::PUT, env_x), (Method::DELETE, String::new())] {
+        let (status, answer) = fx.send(method.clone(), &url, &body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{method}: {answer}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&answer).unwrap(),
+            json!({"error": "secrets_file_unusable", "message": OTHERS_CAN_WRITE})
+        );
+    }
+    assert_eq!(fx.read(), text);
+    assert_no_value(&logs.text());
+}
+
+// The client's agent variable calls against the router: each request as the
+// router received it, and the name one percent-encoded segment whatever it
+// holds, so that each odd name gets this route's own refusal.
+#[tokio::test]
+async fn the_client_s_agent_variable_calls_keep_the_name_one_segment() {
+    let fx = fixture().await;
+    fx.gh("echo gh-5ecret");
+    let (addr, seen_by_router) = fx.serve().await;
+    let client = Client::new(&DaemonInfo {
+        pid: 0,
+        port: addr.port(),
+        token: DaemonToken::new(TOKEN),
+        version: smithagents_core::VERSION.to_owned(),
+    });
+    let api = |result: Result<(), ClientError>| match result {
+        Err(ClientError::Api {
+            status,
+            code,
+            message,
+        }) => (status, code, message),
+        other => panic!("not a refusal: {other:?}"),
+    };
+    let pointer = PointerInput::Env {
+        name: "A1_API_AGENT_CLIENT_V2".into(),
+    };
+    let v = client
+        .set_agent_variable("GH_TOKEN", &pointer)
+        .await
+        .unwrap();
+    assert_eq!(
+        (v.name.as_str(), &v.origin, v.state, v.message.as_deref()),
+        (
+            "GH_TOKEN",
+            &SecretOrigin::Env {
+                name: "A1_API_AGENT_CLIENT_V2".into()
+            },
+            SecretState::Empty,
+            Some("the variable A1_API_AGENT_CLIENT_V2 is not set")
+        )
+    );
+    assert!(v.checked_at.is_some(), "{v:?}");
+    let o = client.check_agent_env().await.unwrap();
+    let found: Vec<_> = o
+        .agent_env
+        .iter()
+        .map(|v| (v.name.as_str(), v.state))
+        .collect();
+    assert_eq!(found, [("GH_TOKEN", SecretState::Empty)]);
+    assert_eq!(fx.gh_runs(), Vec::<String>::new(), "the variables only");
+    client.remove_agent_variable("GH_TOKEN").await.unwrap();
+    assert_eq!(
+        api(client.remove_agent_variable("GH_TOKEN").await),
+        (404, "variable_not_found".into(), NO_VARIABLE.into())
+    );
+    let url = "/v1/secrets/agent-env/GH_TOKEN";
+    assert_eq!(
+        seen_by_router.lock().unwrap()[..],
+        [
+            seen(
+                "PUT",
+                url,
+                r#"{"kind":"env","name":"A1_API_AGENT_CLIENT_V2"}"#
+            ),
+            seen("POST", "/v1/secrets/check", r#"{"agent_env":true}"#),
+            seen("DELETE", url, ""),
+            seen("DELETE", url, ""),
+        ]
+    );
+
+    // A name with `/`, `%`, `?` or `#` is one segment, which reaches this
+    // route and no other: the route's own refusal comes back.
+    for (odd, sent) in [
+        ("a/b", "a%2Fb"),
+        ("a%b", "a%25b"),
+        ("a?b", "a%3Fb"),
+        ("a#b", "a%23b"),
+        (
+            "../plugins/plain-plug/token",
+            "..%2Fplugins%2Fplain-plug%2Ftoken",
+        ),
+    ] {
+        assert_eq!(
+            api(client.set_agent_variable(odd, &pointer).await.map(drop)),
+            (400, "invalid_variable".into(), BAD_VARIABLE_NAME.into()),
+            "{odd:?}"
+        );
+        assert_eq!(
+            api(client.remove_agent_variable(odd).await),
+            (404, "variable_not_found".into(), NO_VARIABLE.into()),
+            "{odd:?}"
+        );
+        let path = variable_url(sent);
+        let seen_by_router = seen_by_router.lock().unwrap();
+        for method in ["PUT", "DELETE"] {
+            assert!(
+                seen_by_router
+                    .iter()
+                    .any(|s| s.method == method && s.path == path),
+                "{method} {path}: {seen_by_router:?}"
+            );
+        }
+    }
+    // A name a URL cannot carry is not found here, and nothing is sent.
+    let sent = seen_by_router.lock().unwrap().len();
+    for odd in ["", ".", ".."] {
+        let (status, code, _) = api(client.remove_agent_variable(odd).await);
+        assert_eq!((status, code.as_str()), (404, "not_found"), "{odd:?}");
+        let (status, code, _) = api(client.set_agent_variable(odd, &pointer).await.map(drop));
+        assert_eq!((status, code.as_str()), (404, "not_found"), "{odd:?}");
+    }
+    assert_eq!(seen_by_router.lock().unwrap().len(), sent);
+    assert_eq!(fx.read(), format!("{HEADER}\n\n"));
 }
 
 /// [`plugins`] and the made-up vault `fake-vault` (built in, a provider),
@@ -1342,9 +1878,11 @@ async fn recording_server(seen: Arc<Mutex<Vec<String>>>) -> std::net::SocketAddr
 // pointer's variable, one as a provider pointer's provider, one as its
 // reference; then the first as a key and as a table, and two of them as keys
 // of `[agent_env]`, each of which makes the file unusable (one with the wrong
-// shape, one that is no variable's name, one reserved by its prefix). The
-// overview names them to the owner's app; the log
-// never does, nor the reference team/jira-token, nor anything the vault
+// shape, one that is no variable's name, one reserved by its prefix); then
+// the first as the name in the agent variable routes' path, set, checked and
+// removed, and with what makes the routes refuse it. The overview and the
+// routes name them to the owner's app; the log never does, nor the path of a
+// request, nor the reference team/jira-token, nor anything the vault
 // printed.
 // The commands' scripts are files of their own, so the only fake values the
 // owner's file holds are the pasted argument and the pasted texts.
@@ -1624,6 +2162,76 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
     }
     fx.write(&kept, 0o600);
 
+    // The pasted name through the agent variable routes: a variable's name
+    // by the rule, set (to a variable that is set, then to one that is not,
+    // whose failure is logged), checked and removed; then in names the
+    // routes refuse. An answer names it, to the owner's app; neither it nor
+    // the path of any of these requests is in the log (below).
+    let pasted = variable_url(PASTED_NAME);
+    for (pointer, state) in [("A1_API_LEAK_VAR", "ok"), (PASTED_NAME, "empty")] {
+        let (status, body) = fx
+            .send(
+                Method::PUT,
+                &pasted,
+                &json!({"kind": "env", "name": pointer}).to_string(),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            (&v["name"], &v["state"]),
+            (&json!(PASTED_NAME), &json!(state))
+        );
+        answers.push(body);
+    }
+    let (status, body) = fx
+        .send(Method::POST, "/v1/secrets/check", r#"{"agent_env": true}"#)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let o: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        o["agent_env"][0]["message"],
+        format!("the variable {PASTED_NAME} is not set")
+    );
+    answers.push(body);
+    let (status, body) = fx.send(Method::DELETE, &pasted, "").await;
+    assert_eq!((status, body.as_str()), (StatusCode::NO_CONTENT, ""));
+    let set = json!({"kind": "env", "name": "A1_API_LEAK_VAR"}).to_string();
+    for (method, path, want) in [
+        (Method::DELETE, pasted.clone(), 404),
+        (Method::PUT, variable_url(&format!("LD_{PASTED_NAME}")), 400),
+        (
+            Method::DELETE,
+            variable_url(&format!("LD_{PASTED_NAME}")),
+            404,
+        ),
+        (Method::PUT, variable_url(PASTED_PROVIDER), 400),
+        (Method::DELETE, variable_url(PASTED_PROVIDER), 404),
+        (
+            Method::PUT,
+            variable_url(&format!("{PASTED_NAME}%2F{PASTED_PROVIDER}")),
+            400,
+        ),
+        (
+            Method::DELETE,
+            variable_url(&format!("{PASTED_NAME}%2F{PASTED_PROVIDER}")),
+            404,
+        ),
+        // Not UTF-8: refused before the route, naming the segment only.
+        (Method::PUT, variable_url(&format!("{PASTED_NAME}%FF")), 400),
+        (
+            Method::DELETE,
+            variable_url(&format!("{PASTED_NAME}%FF")),
+            400,
+        ),
+    ] {
+        let (status, body) = fx.send(method.clone(), &path, &set).await;
+        assert_eq!(status.as_u16(), want, "{method} {path}: {body}");
+        assert_no_value(&body);
+        answers.push(body);
+    }
+    assert!(!fx.read().contains("agent_env"), "{}", fx.read());
+
     let (_, body) = fx.send(Method::GET, "/v1/secrets", "").await;
     answers.push(body);
     for answer in &answers {
@@ -1696,4 +2304,12 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
             "{sentence}: {log}"
         );
     }
+    // The pasted name's own failure is logged, naming no variable.
+    assert!(
+        log.lines().any(|line| line.contains(
+            "a variable of the agent's environment did not resolve: \
+             its entry's variable is not set state=empty"
+        )),
+        "{log}"
+    );
 }

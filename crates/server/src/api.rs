@@ -41,7 +41,9 @@ use smithagents_core::limits::LimitsStatus;
 use smithagents_core::plugin::{
     Catalog, ItemsPage, PluginState, PluginStatus, ToolInfo, ValuesPage,
 };
-use smithagents_core::secrets::{CheckRequest, PointerInput, SecretStatus, SecretsOverview};
+use smithagents_core::secrets::{
+    AgentVariable, CheckRequest, PointerInput, SecretStatus, SecretsOverview,
+};
 use smithagents_plugin_host::InstallError;
 use smithagents_plugin_protocol::MAX_FILTER_BYTES;
 use subtle::ConstantTimeEq;
@@ -155,6 +157,10 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/v1/secrets/plugins/{plugin_id}/{key}",
             put(put_plugin_secret).delete(delete_plugin_secret),
+        )
+        .route(
+            "/v1/secrets/agent-env/{name}",
+            put(put_agent_variable).delete(delete_agent_variable),
         )
         .route("/v1/events", get(events))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
@@ -781,7 +787,7 @@ async fn plugin_values(
 /// and a person may paste a token into the wrong field.
 const POINTER_BODY: &str = r#"the body must be {"kind": "env", "name": ...} or {"kind": "provider", "provider": ..., "reference": ...}"#;
 /// The refusal of a check's body that is not a [`CheckRequest`].
-const CHECK_BODY: &str = r#"the body must be {} or {"plugin_id": "<id>"}"#;
+const CHECK_BODY: &str = r#"the body must be {}, {"plugin_id": "<id>"} or {"agent_env": true}"#;
 
 /// Runs nothing: the service reads `secrets.toml` when it changed.
 async fn get_secrets(State(s): State<AppState>) -> Json<SecretsOverview> {
@@ -790,6 +796,13 @@ async fn get_secrets(State(s): State<AppState>) -> Json<SecretsOverview> {
 
 /// Detached, as every route that changes something: a check runs the
 /// commands secrets point to, and records what it found.
+///
+/// The body names one scope: `{}` is everything (every plugin's secrets and
+/// every variable of `[agent_env]`), `{"plugin_id": "<id>"}` that plugin's
+/// secrets, `{"agent_env": true}` the variables of `[agent_env]` alone.
+/// `"agent_env": false` is the same as no `agent_env`. Any other body, a
+/// `null` for either member and a body that names two scopes among them,
+/// is refused with [`CHECK_BODY`].
 async fn check_secrets(
     State(s): State<AppState>,
     body: Bytes,
@@ -797,7 +810,8 @@ async fn check_secrets(
     let refused = || ApiError::bad_request(CHECK_BODY);
     let value: serde_json::Value = json_object(&body).ok_or_else(refused)?;
     // serde reads `null` as an absent `plugin_id`, a check of everything:
-    // neither of the two forms.
+    // none of the three forms. (A `null` `agent_env` is no `bool`, and is
+    // refused below.)
     if value
         .get("plugin_id")
         .is_some_and(serde_json::Value::is_null)
@@ -808,12 +822,12 @@ async fn check_secrets(
         plugin_id,
         agent_env,
     } = serde_json::from_value(value).map_err(|_| refused())?;
-    // No route asks the service for a check of the agent's environment yet:
-    // a body that asks for it is neither of the two forms.
-    if agent_env {
-        return Err(refused());
-    }
-    let scope = plugin_id.map_or(CheckScope::All, CheckScope::Plugin);
+    let scope = match (plugin_id, agent_env) {
+        (None, false) => CheckScope::All,
+        (Some(id), false) => CheckScope::Plugin(id),
+        (None, true) => CheckScope::AgentEnv,
+        (Some(_), true) => return Err(refused()),
+    };
     let secrets = s.secrets;
     detached(async move { secrets.check(scope).await })
         .await
@@ -840,6 +854,43 @@ async fn delete_plugin_secret(
     detached(async move { secrets.remove_pointer(&plugin_id, &key).await })
         .await
         .map(Json)
+}
+
+/// Adds the variable `name` of `[agent_env]`, or points it elsewhere, and
+/// answers its status after one resolution. The body is read as a plugin
+/// secret's `PUT` reads it, first; then the service checks the name, the
+/// pointer's rules, the provider and the room for a new name, and writes
+/// nothing when one fails (see [`SecretsService::set_variable`]).
+///
+/// The answer is for the pointer this route wrote: should the owner edit
+/// that entry by hand in the same instant, the answer still describes what
+/// the route wrote, and the overview shows the owner's entry as
+/// `unchecked`. A refusal says the rule the name breaks, never the name.
+/// Neither route of a variable logs its name, refused or not: it is a key of
+/// `secrets.toml`, or the caller's own text, either of which could be a
+/// pasted token.
+async fn put_agent_variable(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+    body: Bytes,
+) -> Result<Json<AgentVariable>, ApiError> {
+    let pointer = pointer_body(&body)?;
+    let secrets = s.secrets;
+    detached(async move { secrets.set_variable(&name, &pointer).await })
+        .await
+        .map(Json)
+}
+
+/// Removes the variable `name` of `[agent_env]`, and answers 204 with
+/// nothing; `variable_not_found` when there is none of that name, which
+/// is also the answer for a name no variable can have.
+async fn delete_agent_variable(
+    State(s): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let secrets = s.secrets;
+    detached(async move { secrets.remove_variable(&name).await }).await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// The pointer a `PUT` body names. A command pointer, which is written in the

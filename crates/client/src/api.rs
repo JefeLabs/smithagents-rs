@@ -28,7 +28,9 @@ use smithagents_core::intent::{
 };
 use smithagents_core::limits::LimitsStatus;
 use smithagents_core::plugin::{Catalog, ItemsPage, PluginStatus, ToolInfo, ValuesPage};
-use smithagents_core::secrets::{CheckRequest, PointerInput, SecretStatus, SecretsOverview};
+use smithagents_core::secrets::{
+    AgentVariable, CheckRequest, PointerInput, SecretStatus, SecretsOverview,
+};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -503,6 +505,17 @@ impl Client {
         )
     }
 
+    /// `/v1/secrets/agent-env/<name>`, the name one segment, built as
+    /// [`Self::plugin_url`] builds its paths.
+    fn agent_variable_url(&self, name: &str) -> Result<reqwest::Url, ClientError> {
+        self.segments_url(
+            "/v1/secrets/agent-env",
+            &[name],
+            &[],
+            "no variable of that name",
+        )
+    }
+
     /// `<base>/<segments>?<params>`, each segment percent-encoded; an empty,
     /// `.` or `..` segment is answered here as not found, with `not_found`.
     fn segments_url(
@@ -731,6 +744,46 @@ impl Client {
     ) -> Result<SecretStatus, ClientError> {
         let url = self.plugin_secret_url(plugin_id, key)?;
         self.fetch(self.http.delete(url)).await
+    }
+
+    /// Resolves every variable of the daemon's `[agent_env]` now, the
+    /// variables every agent's process is given, and answers the overview.
+    /// Runs no plugin's secret.
+    pub async fn check_agent_env(&self) -> Result<SecretsOverview, ClientError> {
+        let body = CheckRequest {
+            plugin_id: None,
+            agent_env: true,
+        };
+        self.fetch(self.http.post(self.url("/v1/secrets/check")).json(&body))
+            .await
+    }
+
+    /// Adds the variable `name` to the daemon's `[agent_env]`, or points it
+    /// elsewhere, at a variable of the daemon or a provider's reference,
+    /// and answers its status after one resolution. Fails with
+    /// `invalid_variable` (a name that is no variable's, one of the
+    /// daemon's, or a 65th variable), `invalid_pointer`, `unknown_provider`,
+    /// `secrets_file_unusable` (the message is the file's sentence) or
+    /// `io_error`. The name is one path segment, whatever it holds; an
+    /// empty, `.` or `..` name, which a URL cannot carry, is answered here,
+    /// 404 `not_found`.
+    pub async fn set_agent_variable(
+        &self,
+        name: &str,
+        pointer: &PointerInput,
+    ) -> Result<AgentVariable, ClientError> {
+        let url = self.agent_variable_url(name)?;
+        self.fetch(self.http.put(url).json(pointer)).await
+    }
+
+    /// Removes the variable `name` from the daemon's `[agent_env]`. Fails
+    /// with `variable_not_found` when there is none of that name,
+    /// `secrets_file_unusable` (the message is the file's sentence) or
+    /// `io_error`. The name is one path segment, as for
+    /// [`Self::set_agent_variable`].
+    pub async fn remove_agent_variable(&self, name: &str) -> Result<(), ClientError> {
+        let url = self.agent_variable_url(name)?;
+        self.send(self.http.delete(url)).await.map(drop)
     }
 
     /// Subscribes to the daemon's events: with `since`, the retained events
