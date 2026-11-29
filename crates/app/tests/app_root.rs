@@ -2058,7 +2058,7 @@ fn the_form_going_away_leaves_the_keys_with_the_page(cx: &mut TestAppContext) {
     assert!(!shell_has_keys_now(cx, window), "after Escape");
     assert!(page_shown(cx, &root));
 
-    // Cancel, which takes the focus as it is pressed.
+    // Cancel: pressing it leaves the focus in the field, which goes away.
     click(cx, window, NEW_WORKSPACE_ID);
     cx.update_window(window.into(), |_, window, cx| {
         window.click(CANCEL_FORM_ID, cx)
