@@ -1,6 +1,7 @@
 //! The command-line programs a built-in plugin depends on: the check before a
-//! run (or, for a plugin without resources, when its status is read), the
-//! install the user asks for, and the secrets a command prints.
+//! run (or, for a plugin without resources, when its status is read) and the
+//! install the user asks for. A secret a plugin's own command prints is the
+//! secrets service's to run ([`crate::secrets`]).
 //!
 //! Only built-in plugins' commands are honoured. An installed plugin that
 //! declares commands never runs: running a program a third-party manifest names
@@ -9,17 +10,14 @@
 //! a command printed.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
 use smithagents_core::plugin::MissingCommand;
-use smithagents_plugin_host::{
-    CommandFinder, CommandSecrets, CommandState, MissingReason, SecretSource,
-};
-use smithagents_plugin_protocol::{CommandDecl, Manifest, SecretDecl};
+use smithagents_plugin_host::{CommandState, MissingReason};
+use smithagents_plugin_protocol::{CommandDecl, Manifest};
 use tokio::time::Instant;
 
-use super::{clean_message, Inner, LoadedPlugin, Managed, ManagerError, Problem};
+use super::{clean_message, Inner, Managed, ManagerError, Problem};
 use crate::plugins::Origin;
 
 /// How long a check of a plugin's commands is trusted before a run (or a status
@@ -53,28 +51,6 @@ impl CommandChecks {
         self.epoch += 1;
         self.last = None;
     }
-}
-
-/// `secrets`, then, for each built-in plugin's `from_command` secret, the
-/// command it names. An installed plugin's `from_command` is never registered.
-pub(super) fn with_command_secrets(
-    secrets: Arc<dyn SecretSource>,
-    plugins: &[LoadedPlugin],
-    finder: &CommandFinder,
-) -> Arc<dyn SecretSource> {
-    let mut wrapped = CommandSecrets::new(secrets, finder.clone());
-    for plugin in plugins {
-        match plugin.origin {
-            Origin::Builtin => {}
-            Origin::Installed => continue,
-        }
-        for decl in &plugin.manifest.secrets {
-            if let Some(source) = &decl.from_command {
-                wrapped.register(&plugin.manifest.id, &decl.key, source.clone());
-            }
-        }
-    }
-    Arc::new(wrapped)
 }
 
 /// The plugin's commands that cannot be used, from a check at most 60 s old.
@@ -162,57 +138,6 @@ pub(super) fn unapproved(manifest: &Manifest) -> Vec<MissingCommand> {
             install: Default::default(),
         })
         .collect()
-}
-
-/// Why the plugin needs auth: for each missing secret that `secrets.toml`
-/// lists, that its entry has no value (the entry alone decides, so no command
-/// was asked); for each one of a built-in plugin that a command provides,
-/// `<command label> is not signed in` and the secret's help; for the others,
-/// that no value is configured.
-pub(super) fn auth_message(
-    secrets: &dyn SecretSource,
-    plugin: &Managed,
-    missing: &[String],
-) -> String {
-    let mut parts = Vec::new();
-    let mut unconfigured = Vec::new();
-    for key in missing {
-        if secrets.is_explicit(&plugin.manifest.id, key) {
-            parts.push(format!("the secrets.toml entry for {key} has no value"));
-            continue;
-        }
-        let decl = plugin.manifest.secrets.iter().find(|s| &s.key == key);
-        match decl.and_then(|decl| Some((decl, secret_command(plugin, decl)?))) {
-            Some((decl, command)) => parts.push(match &decl.help {
-                Some(help) => format!("{} is not signed in. {help}", command.label),
-                None => format!("{} is not signed in", command.label),
-            }),
-            None => unconfigured.push(key.as_str()),
-        }
-    }
-    match unconfigured.as_slice() {
-        [] => {}
-        [key] => parts.push(format!("no value is configured for the secret {key}")),
-        keys => parts.push(format!(
-            "no value is configured for the secrets {}",
-            keys.join(", ")
-        )),
-    }
-    parts.join("; ")
-}
-
-/// The command a built-in plugin's secret comes from, if any.
-fn secret_command<'a>(plugin: &'a Managed, decl: &SecretDecl) -> Option<&'a CommandDecl> {
-    match plugin.origin {
-        Origin::Builtin => {}
-        Origin::Installed => return None,
-    }
-    let source = decl.from_command.as_ref()?;
-    plugin
-        .manifest
-        .commands
-        .iter()
-        .find(|c| c.name == source.command)
 }
 
 /// Held while a command installs, and released however the install ends:

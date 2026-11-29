@@ -170,8 +170,9 @@ pub struct SecretDecl {
     #[serde(default)]
     pub hosts: Vec<String>,
     /// A declared command that prints the value, used when neither
-    /// `secrets.toml` nor the environment provides one. Honoured only for
-    /// built-in plugins; the daemon runs the command, never the plugin.
+    /// `secrets.toml` nor the daemon's variable for the secret provides one.
+    /// Honoured only for built-in plugins; the daemon's secrets service runs
+    /// the command, never the plugin.
     #[serde(default)]
     pub from_command: Option<CommandSource>,
 }

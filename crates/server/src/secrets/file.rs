@@ -1132,6 +1132,7 @@ mod tests {
                 "[lit-plug]\ntoken = { env = \"literal-5ecret\", command = [\"x\"] }\n",
                 SHAPE_LIT_TOKEN,
             ),
+            ("[lit-plug]\ntoken = {}\n", SHAPE_LIT_TOKEN),
             ("[lit-plug]\ntoken = { command = [] }\n", SHAPE_LIT_TOKEN),
             ("[lit-plug]\ntoken = { command = [\"\"] }\n", SHAPE_LIT_TOKEN),
             (
@@ -1148,6 +1149,10 @@ mod tests {
             ),
             (
                 "[lit-plug]\ntoken = { env = \"literal-5ecret\" }\n",
+                "lit-plug.token: a variable's name is a letter or _, then up to 127 letters, digits or _",
+            ),
+            (
+                "[lit-plug]\ntoken = { env = \"\" }\n",
                 "lit-plug.token: a variable's name is a letter or _, then up to 127 letters, digits or _",
             ),
             (

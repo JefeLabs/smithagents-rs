@@ -14,13 +14,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use smithagents_plugin_host::{
-    secret_from_argv, CommandFinder, CommandRun, CommandRunError, CommandSecrets, CommandState,
-    ConfiguredSecrets, InstallError, MissingReason, Secret, SecretError, SecretSource,
-    StaticSecrets, MISE_INSTALL_URL,
+    secret_from_argv, CommandFinder, CommandRun, CommandRunError, CommandState, InstallError,
+    MissingReason, Secret, MISE_INSTALL_URL,
 };
-use smithagents_plugin_protocol::{CommandDecl, CommandSource, PluginId};
+use smithagents_plugin_protocol::CommandDecl;
 use tempfile::TempDir;
 
 fn set_mode(path: &Path, mode: u32) {
@@ -384,178 +382,6 @@ async fn an_install_that_runs_for_ten_minutes_is_stopped() {
     );
 }
 
-// ---------------------------------------------------------------- secrets
-
-fn id(s: &str) -> PluginId {
-    s.parse().unwrap()
-}
-
-fn gh_token() -> CommandSource {
-    serde_json::from_value(serde_json::json!({ "command": "gh", "args": ["auth", "token"] }))
-        .unwrap()
-}
-
-fn command_secrets(dir: &TempDir, inner: Arc<dyn SecretSource>, plugin: &str) -> CommandSecrets {
-    let mut secrets = CommandSecrets::new(inner, finder(dir));
-    secrets.register(&id(plugin), "token", gh_token());
-    secrets
-}
-
-fn nothing() -> Arc<dyn SecretSource> {
-    Arc::new(StaticSecrets(HashMap::new()))
-}
-
-async fn value(source: &dyn SecretSource, plugin: &str, key: &str) -> Option<String> {
-    source
-        .get(&id(plugin), key)
-        .await
-        .unwrap()
-        .map(|s| s.expose().to_string())
-}
-
-#[tokio::test]
-async fn a_registered_command_supplies_the_secret_from_its_first_line() {
-    let dir = TempDir::new().unwrap();
-    fake_gh(dir.path(), "  command-5ecret  \\nsecond line\\n");
-    let secrets = command_secrets(&dir, nothing(), "command-plug");
-
-    assert_eq!(
-        value(&secrets, "command-plug", "token").await.as_deref(),
-        Some("command-5ecret")
-    );
-    assert_eq!(gh_runs(dir.path()), ["auth token"]);
-}
-
-#[tokio::test]
-async fn the_command_value_is_cached() {
-    let dir = TempDir::new().unwrap();
-    fake_gh(dir.path(), "command-5ecret\\n");
-    let secrets = command_secrets(&dir, nothing(), "cache-command");
-    for _ in 0..3 {
-        assert_eq!(
-            value(&secrets, "cache-command", "token").await.as_deref(),
-            Some("command-5ecret")
-        );
-    }
-    assert_eq!(gh_runs(dir.path()).len(), 1);
-}
-
-#[tokio::test]
-async fn configured_sources_win_over_the_command() {
-    let dir = TempDir::new().unwrap();
-    fake_gh(dir.path(), "command-5ecret\\n");
-
-    // Any inner source: here fixed values.
-    let fixed: Arc<dyn SecretSource> = Arc::new(StaticSecrets(
-        [(
-            ("fixed-command".into(), "token".into()),
-            "fixed-5ecret".into(),
-        )]
-        .into_iter()
-        .collect(),
-    ));
-    let secrets = command_secrets(&dir, fixed, "fixed-command");
-    assert_eq!(
-        value(&secrets, "fixed-command", "token").await.as_deref(),
-        Some("fixed-5ecret")
-    );
-
-    // secrets.toml.
-    std::env::set_var("SMITHAGENTS_TEST_COMMAND_FILE_ENTRY_9W2", "file-5ecret");
-    let home = TempDir::new().unwrap();
-    let path = home.path().join("secrets.toml");
-    fs::write(
-        &path,
-        "[file-command]\ntoken = { env = \"SMITHAGENTS_TEST_COMMAND_FILE_ENTRY_9W2\" }\n",
-    )
-    .unwrap();
-    set_mode(&path, 0o600);
-    let configured: Arc<dyn SecretSource> = Arc::new(ConfiguredSecrets::load(home.path()).unwrap());
-    let secrets = command_secrets(&dir, configured, "file-command");
-    assert_eq!(
-        value(&secrets, "file-command", "token").await.as_deref(),
-        Some("file-5ecret")
-    );
-
-    // The environment fallback.
-    std::env::set_var("SMITHAGENTS_SECRET_ENV_COMMAND__TOKEN", "env-5ecret");
-    let secrets = command_secrets(&dir, Arc::new(ConfiguredSecrets::default()), "env-command");
-    assert_eq!(
-        value(&secrets, "env-command", "token").await.as_deref(),
-        Some("env-5ecret")
-    );
-
-    assert_eq!(gh_runs(dir.path()), Vec::<String>::new(), "the command ran");
-}
-
-#[tokio::test]
-async fn only_a_registered_plugin_and_key_run_the_command() {
-    let dir = TempDir::new().unwrap();
-    fake_gh(dir.path(), "command-5ecret\\n");
-    let secrets = command_secrets(&dir, nothing(), "reg-command");
-
-    assert_eq!(value(&secrets, "other-command", "token").await, None);
-    assert_eq!(value(&secrets, "reg-command", "other").await, None);
-    assert_eq!(gh_runs(dir.path()), Vec::<String>::new());
-}
-
-#[tokio::test]
-async fn a_command_that_is_not_found_provides_nothing() {
-    let dir = TempDir::new().unwrap();
-    let secrets = command_secrets(&dir, nothing(), "gone-command");
-    assert_eq!(value(&secrets, "gone-command", "token").await, None);
-}
-
-#[tokio::test]
-async fn a_failing_command_is_an_error_that_carries_none_of_its_output() {
-    let dir = TempDir::new().unwrap();
-    script(
-        dir.path(),
-        "gh",
-        "echo out-5ecret; echo err-5ecret >&2; exit 4",
-    );
-    let secrets = command_secrets(&dir, nothing(), "fail-command");
-
-    let err = secrets.get(&id("fail-command"), "token").await.unwrap_err();
-
-    assert!(matches!(err, SecretError::Command { .. }), "{err:?}");
-    for text in [format!("{err:?}"), err.to_string()] {
-        assert!(!text.contains("5ecret"), "{text}");
-    }
-
-    // Printing nothing is no secret either.
-    script(dir.path(), "gh", "exit 0");
-    let secrets = command_secrets(&dir, nothing(), "empty-command");
-    assert_eq!(value(&secrets, "empty-command", "token").await, None);
-}
-
-/// A source that cannot resolve anything.
-struct Broken;
-
-#[async_trait]
-impl SecretSource for Broken {
-    async fn get(&self, _: &PluginId, _: &str) -> Result<Option<Secret>, SecretError> {
-        Err(SecretError::NotUnicode {
-            name: "SOMETHING".into(),
-        })
-    }
-}
-
-#[tokio::test]
-async fn an_error_of_the_configured_sources_is_not_papered_over_by_the_command() {
-    let dir = TempDir::new().unwrap();
-    fake_gh(dir.path(), "command-5ecret\\n");
-    let secrets = command_secrets(&dir, Arc::new(Broken), "broken-command");
-
-    let err = secrets
-        .get(&id("broken-command"), "token")
-        .await
-        .unwrap_err();
-
-    assert!(matches!(err, SecretError::NotUnicode { .. }), "{err:?}");
-    assert_eq!(gh_runs(dir.path()), Vec::<String>::new());
-}
-
 // ---------------------------------------------------------------- fix round 1
 
 /// Whether `pid` is still a live process (a zombie counts as gone).
@@ -616,11 +442,12 @@ async fn no_smithagents_variable_reaches_a_command_or_mise() {
     let f = finder(&dir);
 
     f.check(&decl("gh", Some("2.40.0"), &[])).await;
-    let secrets = command_secrets(&dir, nothing(), "env-leak");
-    assert_eq!(
-        value(&secrets, "env-leak", "token").await.as_deref(),
-        Some("command-token")
-    );
+    let token = f
+        .secret("gh", &["auth".into(), "token".into()])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(token.expose(), "command-token");
     f.install(&decl("gh", None, &[("mise", "gh")]))
         .await
         .unwrap();
@@ -724,9 +551,11 @@ async fn more_than_64_kib_of_output_is_refused() {
             reason: MissingReason::UnreadableVersion
         }
     );
-    let secrets = command_secrets(&dir, nothing(), "big-command");
-    let err = secrets.get(&id("big-command"), "token").await.unwrap_err();
-    assert!(matches!(err, SecretError::TooMuchOutput { .. }), "{err:?}");
+    let err = finder(&dir)
+        .secret("gh", &["auth".into(), "token".into()])
+        .await
+        .unwrap_err();
+    assert_eq!(err, CommandRunError::TooMuchOutput);
     assert!(!format!("{err:?} {err}").contains("xxxx"), "{err}");
 
     // Exactly 64 KiB is fine.
@@ -739,33 +568,6 @@ async fn more_than_64_kib_of_output_is_refused() {
         finder(&dir).check(&decl("gh", Some("2.40.0"), &[])).await,
         CommandState::Ready { .. }
     ));
-}
-
-// J6: an explicit secrets.toml entry decides alone.
-#[tokio::test]
-async fn an_explicit_entry_that_resolves_to_nothing_is_missing_without_env_or_command() {
-    std::env::set_var("SMITHAGENTS_SECRET_EXPLICIT_COMMAND__TOKEN", "env-5ecret");
-    let dir = TempDir::new().unwrap();
-    fake_gh(dir.path(), "command-5ecret\\n");
-    let home = TempDir::new().unwrap();
-    let path = home.path().join("secrets.toml");
-    fs::write(
-        &path,
-        "[explicit-command]\ntoken = { env = \"SMITHAGENTS_TEST_NEVER_SET_J6\" }\n\
-         [empty-command]\ntoken = { command = [\"true\"] }\n",
-    )
-    .unwrap();
-    set_mode(&path, 0o600);
-    let configured: Arc<dyn SecretSource> = Arc::new(ConfiguredSecrets::load(home.path()).unwrap());
-    let mut secrets = CommandSecrets::new(Arc::clone(&configured), finder(&dir));
-    secrets.register(&id("explicit-command"), "token", gh_token());
-    secrets.register(&id("empty-command"), "token", gh_token());
-
-    assert_eq!(value(&secrets, "explicit-command", "token").await, None);
-    assert_eq!(value(&secrets, "empty-command", "token").await, None);
-    assert_eq!(gh_runs(dir.path()), Vec::<String>::new(), "the command ran");
-    assert!(configured.is_explicit(&id("explicit-command"), "token"));
-    assert!(!configured.is_explicit(&id("explicit-command"), "other"));
 }
 
 // J7: a mise that cannot start is logged with the OS error kind.

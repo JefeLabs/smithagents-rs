@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use futures::FutureExt;
 use serde_json::Value;
 use smithagents_core::event::EventKind;
-use smithagents_plugin_host::{CallError, CallPurpose};
+use smithagents_plugin_host::{CallError, CallPurpose, Unresolved};
 use smithagents_plugin_protocol::{FieldError, HostMode, PluginError, SyncPage, SyncRequest};
 use tokio::time::Instant;
 
@@ -159,15 +159,14 @@ async fn ready<'a>(
     }
     let missing = missing_secrets(inner, plugin).await;
     if !missing.is_empty() {
-        let message = clean_message(&commands::auth_message(
-            inner.secrets.as_ref(),
-            plugin,
-            &missing,
-        ));
+        let message = clean_message(&auth_message(&missing));
         tracing::warn!(plugin = %plugin.id, "{message}");
         let mut live = plugin.live();
         if live.generation == generation {
-            live.problem = Some(Problem::NeedsAuth { missing, message });
+            live.problem = Some(Problem::NeedsAuth {
+                missing: missing.into_iter().map(|(key, _)| key).collect(),
+                message,
+            });
         }
         return None;
     }
@@ -181,21 +180,28 @@ async fn ready<'a>(
     })
 }
 
-/// The declared secrets nothing provides. A source error counts as missing;
-/// it is logged, never shown.
-async fn missing_secrets(inner: &Inner, plugin: &Managed) -> Vec<String> {
+/// The declared secrets that have no value, in the manifest's order, each
+/// with the source's sentence that says why (which names no value).
+async fn missing_secrets(inner: &Inner, plugin: &Managed) -> Vec<(String, String)> {
     let mut missing = Vec::new();
     for decl in &plugin.manifest.secrets {
-        match inner.secrets.get(&plugin.manifest.id, &decl.key).await {
-            Ok(Some(_)) => {}
-            Ok(None) => missing.push(decl.key.clone()),
-            Err(e) => {
-                tracing::warn!(plugin = %plugin.id, key = %decl.key, error = %e, "cannot resolve a plugin secret");
-                missing.push(decl.key.clone());
-            }
+        if let Err(Unresolved(sentence)) =
+            inner.secrets.resolve(&plugin.manifest.id, &decl.key).await
+        {
+            missing.push((decl.key.clone(), sentence));
         }
     }
     missing
+}
+
+/// Why the plugin needs auth: `KEY: SENTENCE` for each missing secret,
+/// joined by `; `.
+fn auth_message(missing: &[(String, String)]) -> String {
+    missing
+        .iter()
+        .map(|(key, sentence)| format!("{key}: {sentence}"))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// Whether the run must stop before its next call. Checked before the first
