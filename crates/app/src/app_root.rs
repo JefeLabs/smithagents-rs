@@ -361,12 +361,21 @@ impl AppRoot {
     /// page, but its menu, opened before ⇧⌘O showed the page, stays drawn
     /// over it: a choice made there is the page's own `Open`, which closes
     /// the page as well.
+    ///
+    /// That menu lists the Workspaces as they were when it opened: one
+    /// removed on the page since is no longer a Workspace this version
+    /// opens, and choosing it does nothing at all, so the page and a form
+    /// open on it, with what was typed, stay.
     pub(crate) fn open_from_card(
         &mut self,
         id: &WorkspaceId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.list.workspace(id).is_none() {
+            tracing::debug!(workspace = %id, "chosen in the card's menu, but no longer listed");
+            return;
+        }
         if self.page_shown {
             self.on_page_event(&PageEvent::Open(id.clone()), window, cx);
         } else {

@@ -53,6 +53,7 @@ fn row(
     WorkspaceRowVm {
         id: id.clone(),
         name: name.to_owned(),
+        edit_name: name.to_owned(),
         line: line.to_owned(),
         runtime,
         is_open,
@@ -138,6 +139,30 @@ fn a_row_whose_name_is_blank_shows_its_id() {
         .map(|row| row.name)
         .collect();
     assert_eq!(names, ["Local", BLANK, NEWER]);
+}
+
+#[test]
+fn the_edit_form_of_a_name_shown_as_its_id_starts_empty() {
+    // A hand-edited name of control characters only: not blank to the
+    // file's check, empty once shown.
+    let list = list_of(json!([
+        {"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "\u{7}\u{1b}", "runtime": {"kind": "local"}},
+        {"id": NEWER, "name": "  Studio\nnorth ", "runtime": {"kind": "local"}},
+    ]));
+    let rows = workspace_rows(&list, &WorkspaceId::local());
+    let shown: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|row| (row.name.as_str(), row.edit_name.as_str()))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("Local", "Local"),
+            (STUDIO, ""),
+            ("Studio north", "Studio north")
+        ]
+    );
 }
 
 #[test]

@@ -160,19 +160,28 @@ impl WorkspacesPage {
         self.show_form(form, window, cx);
     }
 
-    /// The Edit form of Workspace `id`: the title "Edit <name>", the name
-    /// filled in and focused, "Save" and "Cancel". `name` is the
-    /// Workspace's name as its row shows it. It takes the place of a form
-    /// already open.
+    /// The Edit form of Workspace `id`: the title "Edit <title_name>", the
+    /// field filled in with `value` and focused, "Save" and "Cancel".
+    /// `title_name` is the Workspace's name as its row shows it (its id
+    /// when nothing of the name is left); `value` is the name as shown,
+    /// empty then. It takes the place of another form already open; the
+    /// Edit form of `id` already open stays, with what was typed in it, and
+    /// takes the focus.
     pub fn open_edit(
         &mut self,
         id: &WorkspaceId,
-        name: &str,
+        title_name: &str,
+        value: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(form) = self.form.as_ref().filter(|form| form.edits() == Some(id)) {
+            tracing::debug!(workspace = %id, "the Edit form is already open");
+            form.focus(window, cx);
+            return;
+        }
         tracing::debug!(workspace = %id, "opening the Edit form");
-        let form = WorkspaceForm::edit(id.clone(), name, window, cx);
+        let form = WorkspaceForm::edit(id.clone(), title_name, value, window, cx);
         self.show_form(form, window, cx);
     }
 
@@ -343,12 +352,16 @@ fn row_menu_items(
         menu = menu.label(reason);
     }
     if let Some(enabled) = row.menu.edit {
-        let (page, id, name) = (page.clone(), row.id.clone(), row.name.clone());
+        let (page, id) = (page.clone(), row.id.clone());
+        let (name, value) = (row.name.clone(), row.edit_name.clone());
         menu = menu.item(PopupMenuItem::new(EDIT_LABEL).disabled(!enabled).on_click(
             move |_, window, cx| {
-                let (page, id, name) = (page.clone(), id.clone(), name.clone());
+                let (page, id) = (page.clone(), id.clone());
+                let (name, value) = (name.clone(), value.clone());
                 window.defer(cx, move |window, cx| {
-                    let _ = page.update(cx, |page, cx| page.open_edit(&id, &name, window, cx));
+                    let _ = page.update(cx, |page, cx| {
+                        page.open_edit(&id, &name, &value, window, cx)
+                    });
                 });
             },
         ));

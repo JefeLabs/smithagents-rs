@@ -2748,6 +2748,107 @@ fn escape_closes_the_edit_form_then_the_page(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_edit_form_of_a_name_shown_as_its_id_starts_empty(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // Not blank to the file's check, empty once shown: the row shows the id.
+    let list = json!({"version": 1, "last_opened": null,
+        "workspaces": [{"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+                       {"id": STUDIO, "name": "\u{7}\u{1b}", "runtime": {"kind": "local"}}]});
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+    let written = fs::read(home.join(WORKSPACES_FILE)).unwrap();
+    let TwoOpened { window, .. } = open_listed(cx, &home);
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    assert_eq!(row_texts(cx, window, &studio())[0], STUDIO);
+
+    edit(cx, window, &studio());
+
+    assert_eq!(label(cx, window, FORM_TITLE_ID), format!("Edit {STUDIO}"));
+    assert_eq!(
+        name_field(cx, window),
+        (String::new(), true),
+        "the id is not a name"
+    );
+    // Save cannot store the id as the name.
+    click(cx, window, SAVE_ID);
+    assert_eq!(label(cx, window, NAME_ERROR_ID), "Enter a name");
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+}
+
+#[gpui_kit::test]
+fn edit_on_the_row_being_edited_keeps_its_form_and_what_was_typed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened { window, root, .. } = open_two(cx, dir.path());
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    edit(cx, window, &studio());
+    press(cx, window, "cmd-a");
+    type_text(cx, window, "Lab");
+
+    edit(cx, window, &studio());
+
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit Studio");
+    assert_eq!(name_field(cx, window), ("Lab".to_owned(), true));
+    type_text(cx, window, "s");
+    assert_eq!(name_field(cx, window), ("Labs".to_owned(), true));
+    assert_eq!(
+        listed_names(cx, &root),
+        ["Local", "Studio"],
+        "nothing saved"
+    );
+}
+
+#[gpui_kit::test]
+fn edit_over_the_new_form_takes_its_place(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    write_list(dir.path(), Value::Null);
+    let TwoOpened { window, root, .. } = open_form(cx, dir.path());
+    type_text(cx, window, "Annex");
+
+    edit(cx, window, &studio());
+
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit Studio");
+    assert_eq!(name_field(cx, window), ("Studio".to_owned(), true));
+    assert!(!drawn(cx, window, WHERE_ID), "not the New form");
+    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 2);
+    // What was typed in the New form is gone with it.
+    click(cx, window, CANCEL_FORM_ID);
+    click(cx, window, NEW_WORKSPACE_ID);
+    assert_eq!(name_field(cx, window), (String::new(), true));
+}
+
+#[gpui_kit::test]
+fn new_workspace_over_an_edit_form_takes_its_place(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let TwoOpened { window, root, .. } = open_two(cx, &home);
+    let written = fs::read(home.join(WORKSPACES_FILE)).unwrap();
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    edit(cx, window, &studio());
+    press(cx, window, "cmd-a");
+    type_text(cx, window, "Lab");
+
+    // As the card's "New Workspace…" opens it.
+    cx.update_window(window.into(), |_, window, cx| {
+        root.update(cx, |root, cx| root.show_page_with_form(window, cx))
+    })
+    .unwrap();
+    frame(cx, window);
+
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "New Workspace");
+    assert_eq!(label(cx, window, WHERE_ID), "This computer");
+    assert_eq!(name_field(cx, window), (String::new(), true));
+    assert_eq!(
+        listed_names(cx, &root),
+        ["Local", "Studio"],
+        "nothing saved"
+    );
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+}
+
+#[gpui_kit::test]
 fn the_edit_form_and_the_question_name_a_workspace_as_its_row_does(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_owned();
@@ -3512,6 +3613,58 @@ fn a_workspace_chosen_in_a_menu_left_over_the_page_opens_and_closes_the_page(
     assert!(shell_has_focus(cx, window));
     press(cx, window, "cmd-shift-o");
     assert_eq!(label(cx, window, BACK_ID), "Back to Studio");
+}
+
+#[gpui_kit::test]
+fn a_workspace_removed_on_the_page_is_not_opened_from_a_menu_left_over_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened {
+        window,
+        root,
+        folders,
+        ..
+    } = open_two(cx, dir.path());
+    activate(cx, window);
+    open_card_menu(cx, window);
+    press(cx, window, "cmd-shift-o");
+    cx.update_window(window.into(), |_, window, cx| {
+        root.update(cx, |root, cx| root.show_page_with_form(window, cx))
+    })
+    .unwrap();
+    type_text(cx, window, "Stu");
+    // Removed on the page while the menu, built before, still lists it.
+    root.update(cx, |root, cx| root.remove_workspace(&studio(), cx))
+        .unwrap();
+    assert!(menu_open(cx, window));
+
+    click(cx, window, workspace_choice_id(&studio()));
+
+    assert!(page_shown(cx, &root), "the page stays");
+    assert!(drawn(cx, window, FORM_ID), "and its form");
+    assert_eq!(name_field(cx, window).0, "Stu", "with what was typed");
+    assert!(!shell_has_focus(cx, window));
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    assert_eq!(folders.borrow().len(), 1, "nothing opened");
+}
+
+#[gpui_kit::test]
+fn back_to_the_open_workspace_from_a_menu_left_over_the_page_gives_the_shell_the_keys(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened { window, root, .. } = open_two(cx, dir.path());
+    activate(cx, window);
+    let shell = current_shell(cx, &root);
+    open_card_menu(cx, window);
+    press(cx, window, "cmd-shift-o");
+    assert!(page_shown(cx, &root));
+
+    click(cx, window, workspace_choice_id(&WorkspaceId::local()));
+
+    assert!(!page_shown(cx, &root), "as the page's own Back to it does");
+    assert_eq!(current_shell(cx, &root), shell, "nothing was rebuilt");
+    assert!(!menu_open(cx, window));
+    assert!(shell_has_focus(cx, window), "the shell has the keys");
 }
 
 #[gpui_kit::test]

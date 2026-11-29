@@ -98,21 +98,23 @@ impl WorkspaceForm {
         Self::with_kind(FormKind::New, window, cx)
     }
 
-    /// The Edit form of Workspace `id`, its name as shown, `name`, filled in.
+    /// The Edit form of Workspace `id`: its title names it `title_name`, as
+    /// its row does, and its field is filled in with `value`.
     pub(super) fn edit(
         id: WorkspaceId,
-        name: &str,
+        title_name: &str,
+        value: &str,
         window: &mut Window,
         cx: &mut Context<WorkspacesPage>,
     ) -> Self {
         let kind = FormKind::Edit {
             id,
-            title: edit_title(name),
+            title: edit_title(title_name),
         };
         let form = Self::with_kind(kind, window, cx);
-        let name = name.to_owned();
+        let value = value.to_owned();
         form.name
-            .update(cx, |field, cx| field.set_value(name, window, cx));
+            .update(cx, |field, cx| field.set_value(value, window, cx));
         form
     }
 

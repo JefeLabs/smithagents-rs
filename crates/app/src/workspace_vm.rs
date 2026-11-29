@@ -181,6 +181,10 @@ pub struct WorkspaceRowVm {
     /// Its name as shown, or its id when nothing of the name is left
     /// ([`shown_name_or_id`]), so the row always shows something.
     pub name: String,
+    /// What the Edit form's name field starts with: the name as shown
+    /// ([`shown_name`]), empty when nothing of it is left, so that Save
+    /// never stores the id as a name.
+    pub edit_name: String,
     /// Where it runs, or [`NEWER_KIND_TEXT`].
     pub line: String,
     /// Where it runs; `None` for an entry of a newer kind.
@@ -199,6 +203,7 @@ pub fn workspace_rows(list: &WorkspaceList, open: &WorkspaceId) -> Vec<Workspace
         .map(|entry| {
             let id = entry.id().clone();
             let name = shown_name_or_id(entry.name(), &id);
+            let edit_name = shown_name(entry.name());
             let menu = row_menu(entry, open);
             match entry {
                 Entry::Known(workspace) => {
@@ -206,6 +211,7 @@ pub fn workspace_rows(list: &WorkspaceList, open: &WorkspaceId) -> Vec<Workspace
                     WorkspaceRowVm {
                         id,
                         name,
+                        edit_name,
                         line: runtime_line(&workspace.runtime).to_owned(),
                         runtime: Some(workspace.runtime.clone()),
                         is_open,
@@ -220,6 +226,7 @@ pub fn workspace_rows(list: &WorkspaceList, open: &WorkspaceId) -> Vec<Workspace
                 Entry::Newer { .. } => WorkspaceRowVm {
                     id,
                     name,
+                    edit_name,
                     line: NEWER_KIND_TEXT.to_owned(),
                     runtime: None,
                     is_open: false,

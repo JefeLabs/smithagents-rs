@@ -283,8 +283,7 @@ fn compact(
 
 /// The card's menu: `choices`, the open one checked, then
 /// [`NEW_WORKSPACE_ITEM`] and [`WORKSPACES_ITEM`]. Each item's text is a
-/// `Label` with the item's id, which is also what assistive technology reads
-/// for it.
+/// `Label` with the item's id.
 fn card_menu(menu: PopupMenu, choices: Vec<CardChoiceVm>, root: &WeakEntity<AppRoot>) -> PopupMenu {
     let menu = choices.into_iter().fold(menu, |menu, choice| {
         let id = workspace_choice_id(&choice.id);
