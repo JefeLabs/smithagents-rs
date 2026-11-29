@@ -19,6 +19,10 @@ const WINDOW_MAX_CHARS: usize = 40;
 /// A reset time of this many or more is in milliseconds, not seconds (in
 /// seconds it would be past the year 5000).
 const RESET_MILLIS_FROM: f64 = 1e11;
+/// The first moment past the year 9999, in milliseconds since 1970. The
+/// store keeps a time with four digits of year, so a reset time from here on
+/// (a reset given in microseconds is one) is not read.
+const RESET_MILLIS_BEFORE: f64 = 253_402_300_800_000.0;
 
 /// Parse one stream-json line into at most one event.
 ///
@@ -30,6 +34,11 @@ const RESET_MILLIS_FROM: f64 = 1e11;
 /// If one
 /// `assistant` message holds several `tool_use` blocks only the first is
 /// returned here; use [`parse_events`] to get all of them.
+///
+/// The event is the first that [`parse_events`] yields, so a `result` line
+/// that reports its usage gives its [`HarnessEvent::Usage`] and its
+/// `TurnCompleted` is dropped. Only tests call this; the harness reads every
+/// line with [`parse_events`].
 pub fn parse_line(line: &str) -> Result<Option<HarnessEvent>, ParseError> {
     Ok(parse_events(line)?.into_iter().next())
 }
@@ -106,10 +115,13 @@ pub fn parse_events(line: &str) -> Result<Vec<HarnessEvent>, ParseError> {
         Some("rate_limit_event") => match rate_limit_of(&v) {
             Some(reading) => vec![HarnessEvent::RateLimit(reading)],
             None => {
-                tracing::debug!(
-                    info = ?v.get("rate_limit_info"),
-                    "skipping a rate-limit line that cannot be read"
-                );
+                // Only the status is logged, cut to a window name's length:
+                // the rest of the line can be of any size.
+                let status: Option<String> = v
+                    .pointer("/rate_limit_info/status")
+                    .and_then(Value::as_str)
+                    .map(|status| status.chars().take(WINDOW_MAX_CHARS).collect());
+                tracing::debug!(?status, "skipping a rate-limit line that cannot be read");
                 Vec::new()
             }
         },
@@ -191,7 +203,8 @@ fn window_name(v: &Value) -> Option<String> {
 }
 
 /// A reset time: a finite number of at least 0, of seconds since 1970 to the
-/// millisecond, or of milliseconds from [`RESET_MILLIS_FROM`] on.
+/// millisecond, or of milliseconds from [`RESET_MILLIS_FROM`] on; `None` for
+/// a time past the year 9999 ([`RESET_MILLIS_BEFORE`]).
 fn reset_time(v: &Value) -> Option<DateTime<Utc>> {
     let n = v.as_f64().filter(|n| n.is_finite() && *n >= 0.0)?;
     let millis = if n >= RESET_MILLIS_FROM {
@@ -199,8 +212,12 @@ fn reset_time(v: &Value) -> Option<DateTime<Utc>> {
     } else {
         n * 1000.0
     };
-    // A number too large for a time saturates, and is then refused.
-    DateTime::from_timestamp_millis(millis.round() as i64)
+    // Rounded first, so a fraction below the bound cannot round up past it.
+    let millis = millis.round();
+    if millis >= RESET_MILLIS_BEFORE {
+        return None;
+    }
+    DateTime::from_timestamp_millis(millis as i64)
 }
 
 /// The `type` field of an optional JSON object.
@@ -470,6 +487,15 @@ mod tests {
         assert_eq!(reset(r#","resetsAt":null"#), None);
         assert_eq!(reset(r#","resetsAt":1e300"#), None);
         assert_eq!(reset(""), None);
+        // A time past the year 9999, which the store could not read back:
+        // a reset in microseconds is one.
+        assert_eq!(reset(r#","resetsAt":1795887600000000"#), None);
+        assert_eq!(reset(r#","resetsAt":253402300800000"#), None);
+        assert_eq!(reset(r#","resetsAt":253402300799999.6"#), None);
+        assert_eq!(
+            reset(r#","resetsAt":253402300799999"#),
+            Some(t("9999-12-31T23:59:59.999Z"))
+        );
 
         // The share used.
         let used = |fields: &str| rejected_with(fields).utilization;

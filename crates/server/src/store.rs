@@ -3123,6 +3123,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_plan_window_the_parser_reads_always_reads_back() {
+        let store = Store::open_in_memory().await.unwrap();
+        // The latest reset time the parser gives, and one in microseconds,
+        // which is past the year 9999.
+        for resets_at in [253_402_300_799_999_u64, 1_795_887_600_000_000] {
+            let line = serde_json::json!({
+                "type": "rate_limit_event",
+                "rate_limit_info": {"status": "rejected", "resetsAt": resets_at},
+            });
+            let reading = crate::harness::claude_parser::rate_limit_of(&line).unwrap();
+            let window = PlanWindow {
+                window: reading.window,
+                status: reading.status,
+                utilization: reading.utilization,
+                resets_at: reading.resets_at,
+                seen_at: t("2026-11-28T15:00:00Z"),
+            };
+            store.save_plan_window(&window).await.unwrap();
+            assert_eq!(
+                store.plan_windows().await.unwrap(),
+                [window],
+                "resetsAt {resets_at}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_database_from_before_0007_gains_empty_usage_and_keeps_its_defaults() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("old.db");

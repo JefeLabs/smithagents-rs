@@ -48,7 +48,8 @@ pub enum HarnessEvent {
         message: String,
     },
     /// The tokens and cost the run reported, from its `result` line; it
-    /// comes just before that line's `TurnCompleted`.
+    /// comes just before that line's `TurnCompleted`, or alone when the line
+    /// has no session id and so completes no turn.
     Usage(TurnUsage),
     /// What the CLI said about one of the plan's windows.
     RateLimit(RateLimitReading),
