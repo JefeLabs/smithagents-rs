@@ -5063,6 +5063,122 @@ fn focused_and_shown(
     seen
 }
 
+/// The Edit form opened with the pointer from a row the page was scrolled
+/// down to: the form is drawn above the rows, out of view, so it is
+/// scrolled into view once, its name field shown with the focus.
+#[gpui_kit::test]
+fn the_edit_form_opened_with_the_pointer_is_scrolled_into_view(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list(&home, Value::Null);
+    let mut list = read_json(&home.join(WORKSPACES_FILE));
+    let ids: Vec<String> = (0..30)
+        .map(|n| format!("7c0e6c1e-6f0b-4c53-9d0b-{n:012x}"))
+        .collect();
+    list["workspaces"]
+        .as_array_mut()
+        .unwrap()
+        .extend(ids.iter().map(
+            |id| json!({"id": id, "name": format!("box {id}"), "runtime": {"kind": "local"}}),
+        ));
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+    let (shells, _, _) = offline_shells_asked(&home, |_| vec![]);
+    let (tab_host, _, _) = recording_engine();
+    let (window, _root) = open_root_sized(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+        (1200., 560.),
+    );
+    frame(cx, window);
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    wheel(cx, window, -100_000.);
+    let last = WorkspaceId::parse(ids.last().unwrap()).unwrap();
+    let page = bounds_of(cx, window, PAGE_ID);
+    let row = bounds(cx, window, workspace_menu_id(&last));
+    assert!(
+        row.bottom() <= page.bottom() && row.top() >= page.top(),
+        "set-up: the last row's menu in view"
+    );
+
+    edit(cx, window, &last);
+
+    assert_eq!(
+        focused_and_shown(cx, window, NAME_INPUT_ID),
+        (true, true),
+        "the form's name field, focused and in view"
+    );
+}
+
+/// The form's two choices take the arrow keys, as the Settings pane's radio
+/// groups do: up or left, down or right move the focus to the other choice
+/// and choose it. Each choice is still a Tab stop.
+#[gpui_kit::test]
+fn the_forms_choices_take_the_arrow_keys(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let (shells, _, _) = offline_shells_asked(&home, |_| vec![]);
+    let (tab_host, _, _) = recording_engine();
+    let (window, _root) = open_root_sized(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+        (1200., 760.),
+    );
+    frame(cx, window);
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    click(cx, window, NEW_WORKSPACE_ID);
+    fill(cx, window, NAME_INPUT_ID, "build box");
+    press(cx, window, "tab");
+    assert!(has_focus(cx, window, WHERE_LOCAL_ID));
+    assert!(!drawn(cx, window, DESTINATION_INPUT_ID));
+
+    // Where it runs: each key moves to the other choice and chooses it.
+    for (key, on, ssh) in [
+        ("down", WHERE_SSH_ID, true),
+        ("up", WHERE_LOCAL_ID, false),
+        ("right", WHERE_SSH_ID, true),
+        ("left", WHERE_LOCAL_ID, false),
+        ("left", WHERE_SSH_ID, true),
+    ] {
+        press(cx, window, key);
+        assert!(has_focus(cx, window, on), "{key}: the focus on {on}");
+        assert_eq!(
+            drawn(cx, window, DESTINATION_INPUT_ID),
+            ssh,
+            "{key}: chosen"
+        );
+    }
+
+    // The connection, the same.
+    tab_to(cx, window, CONNECTION_HTTPS_ID);
+    assert!(drawn(cx, window, HTTPS_PORT_INPUT_ID));
+    for (key, on, https) in [
+        ("down", CONNECTION_FORWARD_ID, false),
+        ("up", CONNECTION_HTTPS_ID, true),
+        ("right", CONNECTION_FORWARD_ID, false),
+        ("left", CONNECTION_HTTPS_ID, true),
+    ] {
+        press(cx, window, key);
+        assert!(has_focus(cx, window, on), "{key}: the focus on {on}");
+        assert_eq!(
+            drawn(cx, window, HTTPS_PORT_INPUT_ID),
+            https,
+            "{key}: chosen"
+        );
+    }
+}
+
 #[gpui_kit::test]
 fn at_the_apps_window_size_the_page_shows_the_focused_field_and_the_first_refusal(
     cx: &mut TestAppContext,

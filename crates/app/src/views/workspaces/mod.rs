@@ -150,6 +150,10 @@ pub struct WorkspacesPage {
     notice: Option<String>,
     /// The New or the Edit form, while one is open.
     form: Option<WorkspaceForm>,
+    /// A form was just shown: the first part the focus enters is scrolled
+    /// into view once, whatever moved the focus there (an Edit chosen with
+    /// the pointer from a row far down opens the form out of view).
+    reveal_shown_form: bool,
     /// Why the last remove failed, until the rows are given again.
     remove_error: Option<String>,
 }
@@ -166,6 +170,7 @@ impl WorkspacesPage {
             open_name: String::new(),
             notice: None,
             form: None,
+            reveal_shown_form: false,
             remove_error: None,
         }
     }
@@ -214,6 +219,7 @@ impl WorkspacesPage {
     fn show_form(&mut self, form: WorkspaceForm, window: &mut Window, cx: &mut Context<Self>) {
         form.focus(window, cx);
         self.form = Some(form);
+        self.reveal_shown_form = true;
         cx.notify();
     }
 

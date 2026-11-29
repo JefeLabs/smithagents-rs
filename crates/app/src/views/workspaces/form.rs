@@ -35,13 +35,18 @@
 //! and its refusal; a choice with its text; the buttons) is scrolled into
 //! view when the keyboard moves the focus into it (Tab, Shift-Tab), and a
 //! refused submit gives the focus to the first field refused and scrolls
-//! it, its refusal with it, into view ([`WorkspacesPage::reveal`]). A focus
-//! the mouse moves, or the window becoming active again, scrolls nothing.
+//! it, its refusal with it, into view ([`WorkspacesPage::reveal`]). A form
+//! just shown is scrolled to its name field once, however it was opened
+//! (Edit chosen with the pointer from a row far down opens it out of view).
+//! Otherwise a focus the mouse moves, or the window becoming active again,
+//! scrolls nothing.
 //!
 //! The two choices are radio groups drawn on gpui-base's `Radio`, as the
 //! Settings pane's are: each says its place in the group, and the group
 //! says it runs top to bottom. Each choice is a Tab stop; Enter or Space
-//! chooses the focused one (no arrow keys yet: the kit has none).
+//! chooses the focused one, and the arrow keys move the focus to the other
+//! one and choose it, with the Settings pane's actions and key context
+//! ([`SelectPreviousOption`], [`SelectNextOption`], [`RADIO_KEY_CONTEXT`]).
 //!
 //! Escape in the form closes it ([`CloseForm`]). The text box handles
 //! Escape and passes it on, so the form binds it in [`FORM_KEY_CONTEXT`],
@@ -60,13 +65,14 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     canvas, div, px, rems, transparent_black, App, AppContext as _, Bounds, Context, ElementId,
-    Entity, FocusHandle, FontWeight, Hsla, InteractiveElement as _, IntoElement, Orientation,
+    Entity, FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement, Orientation,
     ParentElement, Pixels, Role, SharedString, StatefulInteractiveElement as _, Styled,
     Subscription, TestSupportExt as _, Window,
 };
 
 use super::{PageEvent, WorkspacesPage};
 use crate::views::pane_heading;
+use crate::views::settings::{SelectNextOption, SelectPreviousOption, RADIO_KEY_CONTEXT};
 use crate::workspace_vm::{
     edit_title, validate_address, validate_destination, validate_listen, validate_name,
     validate_port, validate_remote_home, ADDRESS_LABEL, ADDRESS_PLACEHOLDER, ADVANCED_LABEL,
@@ -200,7 +206,8 @@ impl Part {
         let drawn = Drawn::default();
         let at = drawn.clone();
         let focus_in = cx.on_focus_in(&focus, window, move |page, window, cx| {
-            if window.last_input_was_keyboard() && page.focus_moved_in_window() {
+            let shown = std::mem::take(&mut page.reveal_shown_form);
+            if shown || (window.last_input_was_keyboard() && page.focus_moved_in_window()) {
                 page.reveal(at.0.get(), px(0.), cx)
             }
         });
@@ -337,6 +344,18 @@ pub(super) struct WorkspaceForm {
     https_choice: Part,
     forward_choice: Part,
     buttons: Part,
+    /// Each choice's own focus, in its group's order: this computer, then
+    /// another machine; HTTPS, then the port-forward. The arrow keys move
+    /// between them.
+    where_radios: [FocusHandle; 2],
+    connection_radios: [FocusHandle; 2],
+}
+
+/// One of the form's two choices, for its arrow keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Group {
+    Where,
+    Connection,
 }
 
 impl WorkspaceForm {
@@ -429,6 +448,8 @@ impl WorkspaceForm {
             https_choice: Part::new(window, cx),
             forward_choice: Part::new(window, cx),
             buttons: Part::new(window, cx),
+            where_radios: [cx.focus_handle(), cx.focus_handle()],
+            connection_radios: [cx.focus_handle(), cx.focus_handle()],
         }
     }
 
@@ -623,22 +644,26 @@ impl WorkspaceForm {
     /// The New form's choice of where the Workspace runs.
     fn where_choice(&self, paint: &Paint, cx: &Context<WorkspacesPage>) -> impl IntoElement {
         let (here, there) = (cx.entity().downgrade(), cx.entity().downgrade());
-        radio_group(WHERE_ID, WHERE_LABEL)
+        arrow_keys(radio_group(WHERE_ID, WHERE_LABEL), Group::Where, cx)
             .gap_1()
-            .child(self.where_local.wrap(
-                choice(WHERE_LOCAL_ID, THIS_COMPUTER, !self.ssh, (1, 2), paint).on_change(
-                    move |_, _, _, cx| {
-                        let _ = here.update(cx, |page, cx| page.choose_where(false, cx));
-                    },
+            .child(
+                self.where_local.wrap(
+                    choice(WHERE_LOCAL_ID, THIS_COMPUTER, !self.ssh, (1, 2), paint)
+                        .track_focus(&self.where_radios[0])
+                        .on_change(move |_, _, _, cx| {
+                            let _ = here.update(cx, |page, cx| page.choose_where(false, cx));
+                        }),
                 ),
-            ))
-            .child(self.where_ssh.wrap(
-                choice(WHERE_SSH_ID, ANOTHER_MACHINE, self.ssh, (2, 2), paint).on_change(
-                    move |_, _, _, cx| {
-                        let _ = there.update(cx, |page, cx| page.choose_where(true, cx));
-                    },
+            )
+            .child(
+                self.where_ssh.wrap(
+                    choice(WHERE_SSH_ID, ANOTHER_MACHINE, self.ssh, (2, 2), paint)
+                        .track_focus(&self.where_radios[1])
+                        .on_change(move |_, _, _, cx| {
+                            let _ = there.update(cx, |page, cx| page.choose_where(true, cx));
+                        }),
                 ),
-            ))
+            )
     }
 
     /// The fields of a Workspace on another machine, in the design's order.
@@ -697,49 +722,55 @@ impl WorkspaceForm {
     /// each choice with its text under it.
     fn connection_choice(&self, paint: &Paint, cx: &Context<WorkspacesPage>) -> impl IntoElement {
         let (https, forward) = (cx.entity().downgrade(), cx.entity().downgrade());
-        radio_group(CONNECTION_ID, CONNECTION_LABEL)
-            .gap_1p5()
-            .child(
-                self.https_choice.wrap(
-                    v_flex()
-                        .gap_1()
-                        .child(
-                            choice(CONNECTION_HTTPS_ID, HTTPS_CHOICE, self.https, (1, 2), paint)
-                                .on_change(move |_, _, _, cx| {
-                                    let _ = https
-                                        .update(cx, |page, cx| page.choose_connection(true, cx));
-                                }),
-                        )
-                        .child(help(HTTPS_HELP_ID, HTTPS_HELP, paint.muted)),
-                ),
-            )
-            .when(self.https, |this| {
-                this.child(div().pl_6().child(port_field(
-                    &self.https_port,
-                    (HTTPS_PORT_LABEL, HTTPS_PORT_INPUT_ID, HTTPS_PORT_ERROR_ID),
-                    paint,
-                )))
-            })
-            .child(
-                self.forward_choice.wrap(
-                    v_flex()
-                        .gap_1()
-                        .child(
-                            choice(
-                                CONNECTION_FORWARD_ID,
-                                FORWARD_CHOICE,
-                                !self.https,
-                                (2, 2),
-                                paint,
-                            )
+        arrow_keys(
+            radio_group(CONNECTION_ID, CONNECTION_LABEL),
+            Group::Connection,
+            cx,
+        )
+        .gap_1p5()
+        .child(
+            self.https_choice.wrap(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        choice(CONNECTION_HTTPS_ID, HTTPS_CHOICE, self.https, (1, 2), paint)
+                            .track_focus(&self.connection_radios[0])
                             .on_change(move |_, _, _, cx| {
-                                let _ = forward
-                                    .update(cx, |page, cx| page.choose_connection(false, cx));
+                                let _ =
+                                    https.update(cx, |page, cx| page.choose_connection(true, cx));
                             }),
+                    )
+                    .child(help(HTTPS_HELP_ID, HTTPS_HELP, paint.muted)),
+            ),
+        )
+        .when(self.https, |this| {
+            this.child(div().pl_6().child(port_field(
+                &self.https_port,
+                (HTTPS_PORT_LABEL, HTTPS_PORT_INPUT_ID, HTTPS_PORT_ERROR_ID),
+                paint,
+            )))
+        })
+        .child(
+            self.forward_choice.wrap(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        choice(
+                            CONNECTION_FORWARD_ID,
+                            FORWARD_CHOICE,
+                            !self.https,
+                            (2, 2),
+                            paint,
                         )
-                        .child(help(FORWARD_HELP_ID, FORWARD_HELP, paint.muted)),
-                ),
-            )
+                        .track_focus(&self.connection_radios[1])
+                        .on_change(move |_, _, _, cx| {
+                            let _ =
+                                forward.update(cx, |page, cx| page.choose_connection(false, cx));
+                        }),
+                    )
+                    .child(help(FORWARD_HELP_ID, FORWARD_HELP, paint.muted)),
+            ),
+        )
     }
 }
 
@@ -814,6 +845,45 @@ impl WorkspacesPage {
             cx.notify();
         }
     }
+
+    /// An arrow key in `group`: the focus moves to its other choice, which
+    /// is chosen, as in the Settings pane's radio groups (with two choices,
+    /// either way is the other one).
+    fn step_choice(&mut self, group: Group, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = self.form.as_ref() else {
+            return;
+        };
+        let radios = match group {
+            Group::Where => &form.where_radios,
+            Group::Connection => &form.connection_radios,
+        };
+        let Some(current) = radios.iter().position(|radio| radio.is_focused(window)) else {
+            return;
+        };
+        let next = 1 - current;
+        let to = radios[next].clone();
+        tracing::debug!(?group, next, "a choice's arrow key");
+        to.focus(window, cx);
+        match group {
+            Group::Where => self.choose_where(next == 1, cx),
+            Group::Connection => self.choose_connection(next == 0, cx),
+        }
+    }
+}
+
+/// `group`'s element, taking the Settings pane's arrow keys for a radio
+/// group.
+fn arrow_keys<E: InteractiveElement>(element: E, group: Group, cx: &Context<WorkspacesPage>) -> E {
+    element
+        .key_context(RADIO_KEY_CONTEXT)
+        .on_action(
+            cx.listener(move |page, _: &SelectPreviousOption, window, cx| {
+                page.step_choice(group, window, cx)
+            }),
+        )
+        .on_action(cx.listener(move |page, _: &SelectNextOption, window, cx| {
+            page.step_choice(group, window, cx)
+        }))
 }
 
 /// The colours the form's lines and choices are drawn in.
@@ -832,7 +902,10 @@ struct Paint {
 
 /// A radio group, `label` its accessible name, whose choices run top to
 /// bottom, as the kit's own group says.
-fn radio_group(id: &'static str, label: &'static str) -> impl IntoElement + ParentElement + Styled {
+fn radio_group(
+    id: &'static str,
+    label: &'static str,
+) -> impl IntoElement + ParentElement + Styled + InteractiveElement {
     v_flex()
         .id(id)
         .role(Role::RadioGroup)
