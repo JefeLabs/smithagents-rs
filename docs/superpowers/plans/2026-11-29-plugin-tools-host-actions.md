@@ -2,17 +2,17 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** A record's detail offers the product's own actions on it: open its address in the browser; create an intent from a ticket, whose origin records the plugin, resource and record; start an agent on a new branch cut from a record's local branch.
+**Goal:** A record's detail offers the product's own actions on it: open its address in the browser (built by the first plan: the detail's `URL` is a link); create an intent from a ticket, whose origin records the plugin, resource and record; start an agent on a new branch cut from a record's local branch. And a tool's table can be sorted, and its rows expanded, from the keyboard.
 
-**Architecture:** The detail's actions are a pure function of the record, its resource's shape and its fields' roles (`record_actions_vm.rs`). An intent's origin becomes one of two kinds (`IntentOrigin::Feedback` or `IntentOrigin::Record`), stored in the same column, which a migration rewrites. The daemon does the rest from what it stores: it reads the ticket by its id and composes the seed from the fields' roles, finds the source repository whose `origin` remote names the record's repository, and cuts an agent's branch from a local branch without fetching.
+**Architecture:** The detail's actions are a pure function of the record, its resource's shape and its fields' roles (`record_actions_vm.rs`); opening the record's address stays the first plan's link (`detail_link`, `open_link`). An intent's origin becomes one of two kinds (`IntentOrigin::Feedback` or `IntentOrigin::Record`), stored in the same column, which a migration rewrites. The daemon does the rest from what it stores: it reads the ticket by its id and composes the seed from the fields' roles, finds the source repository whose `origin` remote names the record's repository, and cuts an agent's branch from a local branch without fetching. The Sort menu and the row keys go through the table's own paths: a header click's `perform_sort` and a disclosure's `toggle`.
 
 **Tech Stack:** Rust stable, edition 2021; tokio, axum, sqlx/SQLite (bundled, with JSON functions), serde; real `git` in the daemon's tests as today; GPUI and gpui-component through `gpui-kit` 0.11 in the app.
 
-**Spec:** `docs/superpowers/specs/2026-11-27-plugin-tools-views-actions-design.md`, sections 4.5 (what the vocabulary is for) and 4.6 ("Host actions"), plan 2 of section 7 (second half). It builds on `docs/superpowers/plans/2026-11-29-plugin-tools-in-the-app.md`, whose eight tasks are done first on the same branch: its record detail (Task 8), `ToolCommands`, `FakeTools` and fixture (Task 2) are used here.
+**Spec:** `docs/superpowers/specs/2026-11-27-plugin-tools-views-actions-design.md`, sections 4.5 (what the vocabulary is for) and 4.6 ("Host actions"), plan 2 of section 7 (second half). It builds on `docs/superpowers/plans/2026-11-29-plugin-tools-in-the-app.md`, whose eight tasks are built, reviewed, fixed and merged into `main` (`7f19bda`); this branch starts at `main` (`04429fa`). Its record detail (Task 8), `ToolCommands`, `FakeTools` and fixture (Task 2), table (Tasks 5 and 6) and filter bar (Task 7) are used here under the names they were built with (below). Task 7 here is the keyboard work that plan's whole-branch review (its finding 6) left to this one.
 
 ## Scope
 
-In this plan: the three host actions of the design's plan 2 (open a record's `url`; create an intent from a `ticket`; start an agent from a record with `repository` and `branch`) and the new kind of intent origin.
+In this plan: the two host actions of the design's plan 2 that are not built yet (create an intent from a `ticket`; start an agent from a record with `repository` and `branch`) and the new kind of intent origin. The third, opening a record's `url`, is the first plan's detail: Task 1 says what is built and what remains. Then sorting a table and expanding its rows from the keyboard (Task 7).
 
 Not in this plan: "Open agent" and "Open intent" on a linked record, and links from records to agents and intents (design plan 6); "attach to an intent" and "add as a source repository" (the design defers both); prompt-based operations (plan 7); plugin actions (plan 3).
 
@@ -20,6 +20,7 @@ Not in this plan: "Open agent" and "Open intent" on a linked record, and links f
 
 **Words and the repository**
 - The product is SmithAgents. The grouping is a **Workspace**, never a "Space". A plugin's command-line program is a **command**; a **tool** is an entry on the icon rail.
+- An **agent program** is the command-line agent an agent runs on: Claude Code, agy or Codex. Nothing new may assume Claude Code alone. The daemon runs agents through one seam (`Harness`, `crates/server/src/harness/mod.rs`); an agent this plan creates is created as "New agent" creates one (`AgentService::create_agent_with`), so it runs on the program a new agent gets: today the daemon's one harness, and the Workspace's default program once a Workspace can choose. Nothing in this plan names a program.
 - The repository is public: no personal names, emails, tokens, home-directory paths or private repository names in code, tests, fixtures, comments, docs or commit messages. Test repositories are `octo/alpha`-style placeholders; paths in docs are `/path/to/...`.
 - `unsafe` stays forbidden. Plain English in comments and docs, in the voice of the code around them.
 
@@ -28,26 +29,31 @@ Not in this plan: "Open agent" and "Open intent" on a linked record, and links f
 - Files several parts edit (`crates/app/src/shell.rs`, `shell_state.rs`, `model.rs`, `link.rs`, `view_models.rs`): this plan leaves `shell.rs`, `model.rs`, `link.rs` and `view_models.rs` alone; the app's new commands go in `crates/app/src/link/tools.rs`.
 
 **Tests**
-- App view tests are pure, or headless with `#[gpui_kit::test]`, `open_shell_options` and `crates/app/tests/common/tools.rs` (`FakeTools` and the fixture of the first plan). The daemon's tests use the API fixture of `crates/server/tests/api.rs`, the loopback `FakeGitHub` of `crates/server/tests/plugin_e2e.rs`, and real `git` on repositories the test makes (`common::init_repo`, `common::git`), as the existing tests do; a remote URL a test sets is never fetched from.
-- No test runs a real `claude` (the daemon's tests use `FakeHarness`; starting an agent sends it nothing), `gh`, `mise` or `agent-browser`, uses the network beyond loopback, captures the screen, opens a native dialog or a real browser (the GPUI test platform records the URL `open_url` is given: `TestAppContext::opened_url`), or launches the app.
+- App view tests are pure, or headless with `#[gpui_kit::test]`, `open_shell_options` and `crates/app/tests/common/tools.rs` (`FakeTools` and the fixture of the first plan). The daemon's tests use the API fixture of `crates/server/tests/api.rs`, the loopback `FakeGitHub` of `crates/server/tests/plugin_e2e.rs`, and real `git` on repositories the test makes (`common::init_repo`, `common::git`), as the existing tests do; a remote URL a test sets is never fetched from. The client's tests run the real daemon the crate's tests start (`crates/client/tests/common`, `ensure_ready`), whose agent program is the fake `claude` script there.
+- No test runs a real `claude`, `agy` or `codex` (the daemon's tests use `FakeHarness`; starting an agent sends it nothing), `gh`, `mise`, `ssh` or `agent-browser`, uses the network beyond loopback, captures the screen, opens a native dialog or a real browser (the GPUI test platform records the URL `open_url` is given: `TestAppContext::opened_url`), or launches the app.
 
 **The full check**
 - From the worktree's root, last before each task's commit, in the foreground with the longest timeout available: `bash ../../.superpowers/roadmap/gate.sh "$PWD"`. It takes its turn by itself: `GATE BUSY` (exit 75) means run the very same command again at once. Judge it by `cargo test` exit 0 and the clippy, fmt and themegen exits, never by pass counts. There are no known flaky tests: a failing test is a real failure until shown otherwise.
 - One commit per task, in the style of `git log` (`feat(core): …`, `feat(server): …`, `feat(app): …`), with a body saying what changed and why, ending with the co-author trailer your session gives.
 
 **Numbers**
-- Migration: `crates/server/migrations/0008_intent_origin_kind.sql`. `0008` is the next free number on `main` today; the coordinator confirms it at the rebase (another branch may have taken it first, and then this file is renamed).
-- `smithagents_core::PROTOCOL`: the number on `main` plus one, which the coordinator sets again after the rebase (Task 2 raises it).
+- Migration: `crates/server/migrations/0008_intent_origin_kind.sql`. `0008` is the next free number on `main` today (`0007_limits.sql` is the last); another branch may take it first, so the coordinator confirms it at the rebase, and this file is then renamed.
+- `smithagents_core::PROTOCOL` (`crates/core/src/lib.rs:14`): the number on `main` plus one, which the coordinator sets again after the rebase (Task 2 raises it). `main` is at 5 today. The secrets part's third plan has already taken 6 on its own branch, not merged yet: by this plan's rebase `main` may be at 6, and this plan's number then 7.
 - A seed is at most `polish::MAX_SEED_BYTES` (200 KiB). A `repository` query value is at most 4096 bytes, a `branch` 1024.
 
-**What the first plan gives**
-- `ShellState::selected_record() -> Option<&SelectedRecord { tool_id, plugin_id, resource, item }>`; the record pane (`views/record_pane.rs`) draws `record_detail`; `ShellModel::plugins()` (`resource(plugin, kind)` gives `shape` and `fields`); `ToolCommands` and its `DaemonLink` implementation in `crates/app/src/link/tools.rs`; `FakeTools`, `github_status()` (an `issue` of shape `ticket` with roles `reference`, `body` and a parent `repository` ref; a `pull_request` of shape `change` with roles `branch` and `repository`; a `branch` of shape `branch` with roles `branch` and `repository`), `item(..)`.
+**What the first plan gives** (as built; every name checked at `04429fa`)
+- The selected record: `ShellState::selected_record() -> Option<&SelectedRecord>`, `SelectedRecord { tool_id, plugin_id, resource, item }` (`tool_id` the tool's full id `<plugin>:<tool>`; `resource` the children's for a child row); `ShellState::right_view() -> RightView`, `RightView::{Entry(RailEntry), Tool(String), Record}`. State is kept per tool's full id, and a record by its plugin, resource and id (`SelectedRecord`, the record pane's `RecordKey`); what this plan keeps of a record is keyed the same way.
+- The record pane (`crates/app/src/views/record_pane.rs`, `RecordPanel`) draws `detail_vm::record_detail`: the heading `RECORD_TITLE_ID`, each field a row `record_field_id(key)`, `URL` and `Updated` last, then `Other fields` (`RECORD_OTHER_ID`). A value is a link (`record_link_id(key)`, a tab stop that a click, Enter or Space opens) only when `detail_vm::detail_link` returns its address: the record's `url` or a `link` field's value, through `table_vm::cell_link` and `table_vm::web_address`, shown exactly as it opens. The one call that opens anything of a plugin's data is `open_link` in that file (`cx.open_url(address)`, `record_pane.rs:74-77`). `crates/app/tests/tool_icons.rs` holds it: `what_plugins_supply_opens_one_link_and_draws_no_image` finds `open_url(` exactly once in the files of `PLAN_FILES`, inside `open_link`, and none of `img(`, `ImageSource`, `Image::` or `Command::new` in them.
+- The model: `ShellModel::plugins()` (`PluginsModel::resource(plugin, kind)` gives a `ResourceStatus` with `shape` and `fields`; `tool(id)`), `ShellModel::repos()`, `ShellModel::agents()`.
+- The commands: `ToolCommands` and its `DaemonLink` implementation in `crates/app/src/link/tools.rs` (`plugin_items`, `plugin_values`, `tool_icon`), reached with `ShellState::tool_commands() -> Option<&dyn ToolCommands>`. Its doc says the commands only read; Task 4, which adds the first that changes something, changes that doc. `DaemonLink::intent_command` (`link.rs:537`, private to `link` and so reachable from its child `link::tools`) hands an intent command's answer to the model as `Action::IntentUpserted`.
+- The fakes (`crates/app/tests/common/tools.rs`): `FakeTools` records each call in `calls: RefCell<Vec<ToolCall>>` (there is no `last_call`: a test reads `tools.calls.borrow().last()`), holds each items or values call until `answer_items` or `answer_values` answers the oldest, and builds a refusal with `FakeTools::api_error(status, code, message)`. `github_status()`: an `issue` of shape `ticket` with roles `reference`, `status`, `body` and a parent `repository` ref; a `pull_request` of shape `change` with `reference`, `status`, `branch`, `base_branch` and a parent `repository` ref; a `branch` of shape `branch` with `branch` and a parent `repository` ref; a `repository` of shape `repository`; the bottom tools `github:pulls`, `github:issues` and `github:repos` (the last with the branches as children). Also `item(id, title, fields)` and `page(items, next)`. `crates/app/tests/detail_vm.rs` reads a resource's fields with a local `fields_of(kind)` over `github_status()`, and the new view-model tests do the same.
+- Plugin text on screen: every text a plugin supplies is shown through `smithagents_core::text::line` (each `text::hidden` character a space, each run of white space one space, trimmed, cut with `…`), which the app calls `tools_vm::shown_text`, at a bound: `MAX_SHOWN_LABEL_CHARS` (128) for a label or a name, `MAX_SHOWN_MESSAGE_CHARS` (1,024) for a message. Every new button, menu, notification or sentence of this plan that carries a plugin's text (a label, a record's value, or a daemon's message that may quote one) goes through it and is bounded. A tool is named `<label> (<plugin name>)` (`RailToolVm::accessible_label`) wherever the app names it.
 - The design's roles: `repository` is a repository's identity, `<host>/<owner>/<name>` in lower case with no scheme and no `.git` (the GitHub plugin's repository ids and parent refs are in that form: `github.com/octo/alpha`); `branch` a branch name; `reference` what people call the record (`#7`); `body` the long description.
 
 **Texts a person reads** (the design names the actions; the labels are this plan's)
-- Buttons, in this order: `Open in browser`, `Create an intent from this`, `Start an agent from this branch`.
-- A failed create: a notification `Could not create the intent` with `intent_error_text` of the error, or `Could not create the agent` with `command_error_text`; a command that is not answered in the shell's command timeout says `The daemon did not answer` (`DAEMON_SILENT_TEXT`).
-- An agent created: the status `Agent <name> created`, as "New agent" says it.
+- Buttons, in this order, in a row under the fields and `Other fields`: `Create an intent from this`, `Start an agent from this branch`. Opening the record's address is the `URL` link the detail already draws: there is no button for it.
+- A failed create: a notification `Could not create the intent` with `intent_error_text` of the error, or `Could not create the agent` with `command_error_text`, each through `shown_text(.., MAX_SHOWN_MESSAGE_CHARS)` (a daemon's message can quote a record's id or branch); a command that is not answered in the shell's command timeout says `The daemon did not answer` (`view_models::DAEMON_SILENT_TEXT`).
+- An agent created: the status `Agent <name> created`, as "New agent" says it (`views/agents/new_agent.rs:116`).
 - The daemon's refusals (code, status, message):
 
   | Code | Status | Message |
@@ -68,13 +74,16 @@ Not in this plan: "Open agent" and "Open intent" on a linked record, and links f
   https://github.com/octo-org/widgets/issues/1
   ```
 
+- The Sort menu (Task 7): the button `Sort`, whose tooltip and accessible name are `Sort: <label>, descending` or `Sort: <label>, ascending`, then ` (the view's sort)` while the table lists in the view's own sort; one entry per sortable column, its label, the one the table sorts by now with `, descending` or `, ascending` after it and checked. `<label>` is a column's label as `table_vm::columns` reads it (cleaned, at most 128 characters).
+
 ## Review Focus
 
 1. **A feedback intent after the migration.** Every feedback flow (the brief's feedback paragraph, the idea actions, the refusal to move a feedback intent to another repository or to start it on a plain folder, the hold on turning source control off) still treats it as feedback, and an intent made from a record is never taken for one (Task 2, `a_database_from_0007_keeps_its_feedback_origins`, `an_intent_from_a_record_is_not_a_feedback_intent`).
-2. **An address from outside.** Only an absolute `http` or `https` address with a host opens; `javascript:`, `file:`, the app's own scheme, `mailto:`, a relative path or nothing are never handed to the system (Task 1, `only_a_web_address_opens`, `open_in_browser_hands_the_address_to_the_system`).
+2. **An address from outside.** Only what `table_vm::web_address` accepts opens: an absolute `http` or `https` address read exactly as written. `javascript:`, `file:`, the app's own scheme, `mailto:`, a relative path or nothing are never handed to the system. The first plan built and holds this (`table_vm.rs` `only_an_absolute_web_address_opens`, `record_pane.rs` `a_link_opens_only_the_web_address_it_shows`); this plan adds no way to open anything, and the source scan still finds one opener (Task 1, Task 4).
 3. **A remote of any spelling.** `git@host:owner/name.git`, `ssh://user@host:22/…`, `https://user:token@host/…`, upper case, a trailing slash or `.git` all name the same repository as the record's id, and a password in a remote never reaches an answer or a log (Task 3, `a_remote_names_its_repository_the_way_records_do`).
 4. **A branch that is not here.** A record whose repository is not a source repository of this Workspace, or whose branch is not local, offers no agent, and the daemon fetches nothing and refuses a start from it (Task 5, `an_agent_starts_on_a_new_branch_cut_from_a_local_one`; Task 6, `a_branch_record_offers_an_agent_only_where_the_branch_is_local`).
 5. **A stranger's ticket.** The seed is cut to its limit on a character boundary, the record's text is read by the daemon from what the plugin stored, and the intent goes through polish and the user's review: nothing starts an agent (Task 3, `a_long_ticket_is_cut_on_a_character_boundary`).
+6. **Sorting and rows by the keyboard.** A Sort menu choice and a header click are one path (the same read, the same headers after), the disclosures still expand on a click and keep their names, and no key reads the daemon unless it expands a row (Task 7).
 
 ## Decisions made while planning
 
@@ -82,83 +91,67 @@ Not in this plan: "Open agent" and "Open intent" on a linked record, and links f
 2. **The daemon composes a ticket's seed from the record it stores**, by the fields' roles (`reference`, `body`) and the item's `title` and `url`; the app sends only the record's address (`RecordRef`), so what becomes the seed is what the plugin stored, never text the app holds. A resource whose shape is not `ticket` (or not known) is refused.
 3. **The repository of an intent from a ticket**: the source repository whose `origin` names the record's `repository` value, when one does; else the one the app sends (the create screen's default: the last used, else the oldest, `intent_vm::default_repo`); else the request is refused. The intent can be moved to another repository in its detail while it is a draft, as any intent that is not a feedback intent.
 4. **A repository's identity is read from its `origin` remote** (`git config`, as Feedback reads it): the host and the path, in lower case, without the scheme, the user and password, the port, `.git` and a trailing slash; every path part is kept (`gitlab.example.com/group/sub/name`), at least two. A local path or `file:` remote has none. The oldest repository with source control that matches is used. Cost if wrong: which repository a record maps to when two share a remote.
-5. **"Start an agent from this branch" is offered after a check, and asks nothing more.** When a record with `repository` and `branch` is shown, the app asks `GET /v1/repos/match`; the button shows only when a source repository matches and has that local branch. Pressing it creates an idle agent on a new branch (`agent/<name>-<id>`, as "New agent" names it) cut from `refs/heads/<branch>`, never the branch itself, and opens its chat; nothing is fetched and no message is sent, so no paid run starts. The design asks no approval beyond the click for host actions, so there is no confirmation.
-6. **"Open in browser" opens only the record's `url`**, and only an absolute `http` or `https` address with a host, the rule an intent's body links have (`intent_vm::body_link_opens`), though the daemon already checks `url` when it stores it: the app does not rely on that. `link` fields are not offered (the design names only the record's `url`).
+5. **"Start an agent from this branch" is offered after a check, and asks nothing more.** When a record with `repository` and `branch` is shown, the app asks `GET /v1/repos/match`; the button shows only when a source repository matches and has that local branch. Pressing it creates an idle agent on a new branch (`agent/<name>-<id>`, as "New agent" names it) cut from `refs/heads/<branch>`, never the branch itself, and opens its chat; nothing is fetched and no message is sent, so no paid run starts. The agent is created as "New agent" creates one, so it runs on the agent program a new agent gets (Global Constraints): this action names none. The design asks no approval beyond the click for host actions, so there is no confirmation.
+6. **Opening a record's address is the first plan's link, not a button.** The detail's `URL` (and a `link` field) opens through `detail_link`, `web_address` and `open_link`, the rule the first plan built, which is stricter than an intent body's `body_link_opens`: it also refuses a host the URL parser would rewrite, a user or a password, and anything not shown exactly as it opens. This plan adds no second rule and no second way to open an address. (This plan was written before the first was built, with an `Open in browser` button under its own rule; Task 1 records that it is not built and why.)
 7. **The create buttons are disabled while their command is in flight**, one command per detail at a time; a refusal or a timeout is a notification, and the detail stays.
-8. **The texts under Global Constraints are this plan's.** The button labels follow the design's own phrases ("open its `url`", "Create an intent from it", "Start an agent from this branch"); the design gives no refusal sentences and no seed layout.
+8. **The texts under Global Constraints are this plan's.** The button labels follow the design's own phrases ("Create an intent from it", "Start an agent from this branch"); the design gives no refusal sentences, no seed layout and no Sort menu.
 
 ---
 
-### Task 1: Open a record's address
+### Task 1: Open a record's address — done by the first plan
+
+**Built.** All this task was to do is built by the first plan's Task 8 and its fix wave, under a stricter rule than this task planned (Decision 6):
+- The record's `url`, and a `link` field's value, is a link in the detail (`record_link_id("url")`), opened by a click, Enter or Space through `detail_vm::detail_link`, `table_vm::cell_link`, `table_vm::web_address` and the one opener `open_link` (`views/record_pane.rs:74-77`).
+- The tests this task planned are there under other names: `only_a_web_address_opens` is `crates/app/tests/table_vm.rs` `only_an_absolute_web_address_opens` (every address this task listed, and more); `a_record_with_a_web_address_offers_to_open_it` is `crates/app/tests/detail_vm.rs` `only_the_url_and_a_link_field_open_and_only_as_shown`; `open_in_browser_hands_the_address_to_the_system` is `crates/app/tests/record_pane.rs` `a_link_opens_only_the_web_address_it_shows` and `a_link_and_other_fields_work_from_the_keyboard`.
+- The source scan that keeps it the one opener is `crates/app/tests/tool_icons.rs` `what_plugins_supply_opens_one_link_and_draws_no_image`.
+
+Not built, and not to be built: `OPEN_IN_BROWSER_LABEL`, `HostAction::OpenUrl`, `opens_in_browser` (a second rule, the looser `body_link_opens`) and a button that opens the address (a second way). `record_actions_vm.rs` with `HostAction`, `host_actions` and `host_action_id`, and the actions row `RECORD_ACTIONS_ID`, are made by Task 4, the first task that offers an action.
+
+**What remains: the first plan's last Minors.** `[planner's call]` The first plan's ledger records the Minors of its fix wave's re-review (`task-wave-rereview-1.md`, "New Breakage in the Fix Diff") "for the second plan's first task". They are this task now, one small step each, in one commit. One is left as it is: plugin names are not unique, so a plugin that takes another's name still gets the name `<label> (<other plugin>)` for its tools; that is the ruled form.
 
 **Files:**
-- Create: `crates/app/src/record_actions_vm.rs`
-- Modify: `crates/app/src/views/record_pane.rs` (an actions row under the fields), `crates/app/src/lib.rs`
-- Test: `crates/app/tests/record_actions_vm.rs`, `crates/app/tests/record_pane.rs`
+- Modify: `crates/app/tests/tool_icons.rs` (`PLAN_FILES`; a test of the catalog), `crates/server/src/plugins/manager/status.rs` (a doc comment), `crates/plugin-host/src/services.rs` (`log_text`), `crates/plugin-protocol/src/manifest.rs` (three refusals), `crates/server/tests/plugin_discovery.rs` (one expected sentence), `crates/app/src/views/filter_bar.rs` (reopening a text filter), `crates/app/src/detail_vm.rs` (`Other fields`' lines), `docs/plugins.md` (the icon sentence, `Other fields`' bound)
+- Test: `crates/app/tests/tool_icons.rs`, `crates/plugin-host/src/services.rs` (unit tests), `crates/app/tests/filter_bar.rs`, `crates/app/tests/detail_vm.rs`
 
 **Interfaces:**
-- Consumes: the first plan's `SelectedRecord` and record pane; `intent_vm::body_link_opens`.
-- Produces:
-  ```rust
-  // smithagents_app::record_actions_vm
-  pub const OPEN_IN_BROWSER_LABEL: &str = "Open in browser";
-  #[derive(Debug, Clone, PartialEq, Eq)]
-  pub enum HostAction { OpenUrl(String) }
-  /// The rule of `body_link_opens`: an absolute http or https URL, in any case, with a host.
-  pub fn opens_in_browser(url: &str) -> bool;
-  /// The host actions that apply to `item`, in the order the pane draws them.
-  pub fn host_actions(item: &ResourceItem, shape: Option<&str>, fields: &[FieldInfo]) -> Vec<HostAction>;
-  /// "record-open-url" (later: "record-create-intent", "record-start-agent").
-  pub fn host_action_id(action: &HostAction) -> ElementId;
+- Consumes: `smithagents_plugin_protocol::text::{hidden, line}` (the plugin host depends on that crate already); `smithagents_app::assets::AppAssets` (`list`, `load`); `smithagents_core::icon::check_svg`; `detail_vm::{MAX_DETAIL_LINES, MAX_OTHER_CHARS, more_text}`.
+- Produces: no new name.
 
-  // smithagents_app::views::record_pane
-  pub const RECORD_ACTIONS_ID: &str = "record-actions";
+- [ ] **Step 1: The scan covers every file of the first plan that draws plugin data.** `PLAN_FILES` (`tool_icons.rs:213`) gains `views/rail.rs` and `shell.rs` (neither holds a scanned name today, so neither is edited), and its doc says "the files this plan added or changed". The test is the scan itself.
+- [ ] **Step 2: Two sentences that became false.** `clean_message`'s doc (`status.rs:24`) says "Reads no further than it keeps", which is false for a long run of white space or hidden characters, which `text::line` reads to its end (`text.rs:62-64` says so): it says what `line`'s doc says. The manifest's refusals (`manifest.rs:679`, `:849`, `:910`) say "control characters", false since a zero-width character is refused too: each says "hidden characters" (`…with no hidden characters`, `…or holds hidden characters`, `…holds blank text or hidden characters`), and `plugin_discovery.rs:571` follows.
+- [ ] **Step 3: The plugin host's log escaper takes the one rule.** `log_text` (`services.rs:277`) escapes `c` when `hidden(c)` (which holds for every control character), in the form it has (`escape_default`); `is_separator_or_bidi` goes. Its test `log_text_escapes_controls_and_bidi_marks` gains a zero-width space, U+061C and a tag character, each escaped; its last case changes, since U+2065 is hidden now:
+
+  ```rust
+  assert_eq!(log_text("é \u{2065}", 100), "é \\u{2065}");
   ```
-- The actions row is drawn under the fields and `Other fields` only when `host_actions` gives something; `Open in browser` calls `cx.open_url(url)`.
 
-- [ ] **Step 1: Write the failing tests**
+- [ ] **Step 4: Reopening a text filter changes nothing by itself.** The editor opens on a cleaned copy of the condition in effect (`filter_bar.rs:552-555`, whose comment says "a preset's" but means any), so Enter on it unchanged turns a run of spaces into one and reads the table again. Enter or `Apply` on an editor whose text is still the text it opened with changes nothing and reads nothing. Test in `crates/app/tests/filter_bar.rs`:
 
   ```rust
-  // crates/app/tests/record_actions_vm.rs
-  #[test]
-  fn only_a_web_address_opens() {
-      for url in ["https://github.com/octo/alpha/issues/7", "HTTP://example.com/x", "https://example.com"] {
-          assert!(opens_in_browser(url), "{url}");
-      }
-      for url in ["javascript:alert(1)", "file:///path/to/file", "smithagents://open", "mailto:someone@example.com",
-                  "/relative/path", "https://", "", "ftp://example.com/x", "data:text/html,x"] {
-          assert!(!opens_in_browser(url), "{url}");
-      }
-  }
-
-  #[test]
-  fn a_record_with_a_web_address_offers_to_open_it() {
-      // no shape, so this stays true when Tasks 4 and 6 add the other actions
-      let fields = issue_fields();
-      let url = "https://github.com/octo/alpha/issues/7";
-      assert_eq!(host_actions(&with_url(issue7(), url), None, &fields), [HostAction::OpenUrl(url.into())]);
-      assert_eq!(host_actions(&issue7(), None, &fields), []);          // no url
-      assert_eq!(host_actions(&with_url(issue7(), "javascript:alert(1)"), None, &fields), []);
-  }
-
-  // crates/app/tests/record_pane.rs
   #[gpui_kit::test]
-  fn open_in_browser_hands_the_address_to_the_system(cx: &mut TestAppContext) {
-      // github:issues answered with #7 (url https://github.com/octo/alpha/issues/7); row 0 clicked
-      // RECORD_ACTIONS_ID holds a button labelled "Open in browser"; clicking it:
-      assert_eq!(cx.opened_url().as_deref(), Some("https://github.com/octo/alpha/issues/7"));
-      // a record stored with url "javascript:alert(1)": no RECORD_ACTIONS_ID, and opened_url
-      // is still the first one
+  fn reopening_a_text_filter_and_pressing_enter_changes_nothing(cx: &mut TestAppContext) {
+      // github:issues with the preset {"author": {"contains": "a  b"}}: its chip opened, Enter
+      assert_eq!(tools.items_params().len(), sent, "no read");
+      assert_eq!(last_items(tools).filter, Some(json!({"author": {"contains": "a  b"}})));
   }
   ```
 
-- [ ] **Step 2: Run them and see them fail** — `cargo test -p smithagents-app --test record_actions_vm 2>&1 | tail -20`. Expected: unresolved import `smithagents_app::record_actions_vm`.
+- [ ] **Step 5: `Other fields` is bounded in lines too.** Its JSON is cut at `MAX_OTHER_CHARS` characters but not in lines, and one array element per line lays out tens of thousands of lines in a pane that is not virtualized. It also stops at `MAX_DETAIL_LINES` lines, whichever comes first, and the `… (N more characters)` line counts what is not written, as today. Test in `crates/app/tests/detail_vm.rs`: an undeclared array of 10,000 numbers gives at most `MAX_DETAIL_LINES` lines and then that line. The guide's sentence on `Other fields` (`docs/plugins.md:695-697`) gives the bound.
+- [ ] **Step 6: A test holds the guide's icon sentence** (`docs/plugins.md:569-574`), which rests on a run nobody committed:
 
-- [ ] **Step 3: Write the view model and the actions row** as under Interfaces.
+  ```rust
+  // crates/app/tests/tool_icons.rs
+  #[test]
+  fn every_catalog_icon_passes_the_daemons_check_but_the_kits_five() {
+      // every "icons/*.svg" AppAssets lists, loaded, through check_svg (an XML reader in core,
+      // never GPUI's SVG parser): the refused ones are exactly
+      // resize-corner, window-close, window-maximize, window-minimize, window-restore
+  }
+  ```
 
-- [ ] **Step 4: Run the full check.** Expected: clean.
-
-- [ ] **Step 5: Commit** — `feat(app): open a record's address in the browser`.
+  If the five are not those names, the test says which are, and the guide's sentence follows the test.
+- [ ] **Step 7: Run the full check.** Expected: clean.
+- [ ] **Step 8: Commit** — `fix: what the first plan's last review left for this plan`, the body naming the six steps.
 
 ---
 
@@ -169,8 +162,8 @@ The types change shape, every user keeps compiling, and no behaviour changes for
 **Files:**
 - Modify: `crates/core/src/plugin.rs` (`RecordRef`), `crates/core/src/intent.rs` (`IntentOrigin`, `Intent::origin`, its three readers), `crates/core/src/lib.rs` (`PROTOCOL`)
 - Create: `crates/server/migrations/0008_intent_origin_kind.sql`
-- Modify, each place that reads an origin as a feedback origin, to `feedback_origin()` / `feedback_origin_mut()`: `crates/server/src/intents.rs` (`CreateExtras::origin` becomes `Option<IntentOrigin>`; the refusal to move a feedback intent to another repository, about line 684; the refusal to start one on a plain folder, about line 1264; the idea package's update, about line 1425), `crates/server/src/brief.rs` (about lines 91, 166, 173), `crates/server/src/polish.rs` (about line 140), `crates/server/src/service.rs` (the hold on turning source control off, about line 476), `crates/server/src/feedback/mod.rs` (about lines 1197 and 1241), `crates/server/src/feedback/idea.rs` (about lines 153, 419, 576, 722, 740, 762), `crates/app/src/intent_vm.rs` (`idea_actions_shown`, about line 700)
-- Modify, to keep compiling: the tests and test helpers that build or read an origin: `crates/core/src/event.rs`, `crates/server/src/{service,queue,store}.rs` (unit tests), `crates/server/tests/{brief,polish,intents,feedback_store,feedback_idea,queue,daemon_process}.rs`, `crates/client/tests/{feedback_form,feedback,event_stream}.rs`, `crates/app/tests/common/{feedback_submit,intents}.rs` and the app tests that read `origin` (`Some(origin)` becomes `Some(origin.into())` where an origin is built; a reader asks `feedback_origin()`)
+- Modify, each place that reads an origin as a feedback origin, to `feedback_origin()` / `feedback_origin_mut()`: `crates/server/src/intents.rs` (`CreateExtras::origin` becomes `Option<IntentOrigin>`; the refusal to move a feedback intent to another repository, about line 684; the refusal to start one on a plain folder, about line 1264; the idea package's update, about line 1425), `crates/server/src/brief.rs` (about lines 91, 166, 173), `crates/server/src/polish.rs` (about line 140), `crates/server/src/service.rs` (the hold on turning source control off, about line 476), `crates/server/src/feedback/mod.rs` (about lines 1197 and 1241), `crates/server/src/feedback/idea.rs` (about lines 154, 419, 576, 722, 740, 762), `crates/app/src/intent_vm.rs` (`idea_actions_shown`, about line 700)
+- Modify, to keep compiling and passing: the tests and test helpers that build or read an origin: `crates/server/src/service.rs` (unit tests, about line 1760), `crates/server/tests/{brief,polish,intents,feedback_store,feedback_idea}.rs`, `crates/client/tests/{feedback_form,feedback}.rs`, `crates/app/tests/common/feedback_submit.rs` and `crates/app/tests/idea_actions.rs` (about lines 224 and 504) (`Some(origin)` becomes `Some(origin.into())` where an origin is built; a reader asks `feedback_origin()`); and the tests that read the wire's `origin`, which gains its kind: `crates/server/tests/feedback_api.rs` (about lines 734 and 1808) and `crates/server/tests/feedback_idea.rs` (`body["origin"]["idea"]…`, about lines 1351, 1381, 1438, 1605, 1828 and 1871) read `["origin"]["feedback"]…`. A place that writes only `origin: None` (`crates/core/src/event.rs`, `crates/server/src/{queue,store}.rs`, `crates/server/tests/{queue,daemon_process}.rs`, `crates/client/tests/event_stream.rs`, `crates/app/tests/common/intents.rs`) compiles as it is.
 - Test: `crates/core/src/intent.rs`, `crates/server/tests/feedback_store.rs`, `crates/server/tests/intents.rs`, `crates/server/tests/brief.rs`, `crates/server/src/service.rs`
 
 **Interfaces:**
@@ -260,7 +253,7 @@ The types change shape, every user keeps compiling, and no behaviour changes for
 
 - [ ] **Step 2: Run them and see them fail** — `cargo test -p smithagents-core intent 2>&1 | tail -20`. Expected: cannot find type `IntentOrigin`.
 
-- [ ] **Step 3: The types, the migration and the readers** as under Interfaces and Files. Every listed place that read `intent.origin` as feedback reads `feedback_origin()`; nothing else about it changes. `PROTOCOL` goes from `main`'s number to that number plus one.
+- [ ] **Step 3: The types, the migration and the readers** as under Interfaces and Files. Every listed place that read `intent.origin` as feedback reads `feedback_origin()`; nothing else about it changes. `PROTOCOL` goes from `main`'s number to that number plus one (5 to 6 at `04429fa`; see Numbers for the rebase).
 
 - [ ] **Step 4: Run the full check.** Expected: clean.
 
@@ -276,7 +269,7 @@ The types change shape, every user keeps compiling, and no behaviour changes for
 - Test: `crates/server/src/repo_identity.rs` and `crates/server/src/record_intent.rs` (unit tests), `crates/server/tests/plugin_e2e.rs` (it gains `mod common;` for `common::init_repo` and `common::git`), `crates/server/tests/api.rs` (`intent_routes_require_a_token` lists the route), the client's tests
 
 **Interfaces:**
-- Consumes: Task 2's `RecordRef`, `IntentOrigin::Record`, `CreateExtras::origin`; `git::origin_url`; `IntentService::create_with`; `polish::MAX_SEED_BYTES`.
+- Consumes: Task 2's `RecordRef`, `IntentOrigin::Record`, `CreateExtras::origin`; `git::origin_url`; `IntentService::create_with`; `polish::MAX_SEED_BYTES`; the manifest's `ResourceDecl::{shape, role_field}` and `smithagents_plugin_protocol::vocabulary::{Role, Shape}` (`Shape::Ticket`, `Role::{Reference, Body, Repository}`).
 - Produces:
   ```rust
   // core::intent
@@ -376,7 +369,7 @@ The types change shape, every user keeps compiling, and no behaviour changes for
   }
   ```
 
-  The client's tests: one call of `create_intent_from_record` against the crate's test server.
+  The client's tests (`crates/client/tests/intents.rs`, against the daemon the crate's tests start): `create_intent_from_record` for a plugin the daemon does not have answers `ClientError::Api { status: 404, code: "plugin_not_found", .. }`, which shows the route and its body; `plugin_e2e.rs` makes a real one.
 
 - [ ] **Step 2: Run them and see them fail** — `cargo test -p smithagents-server --lib repo_identity 2>&1 | tail -20`. Expected: unresolved module `repo_identity`.
 
@@ -392,36 +385,55 @@ The types change shape, every user keeps compiling, and no behaviour changes for
 
 ### Task 4: "Create an intent from this"
 
+The first action of the record's detail: this task makes `record_actions_vm.rs` and the actions row (planned for Task 1, which the first plan made otherwise), and the first tool command that changes something.
+
 **Files:**
-- Modify: `crates/app/src/record_actions_vm.rs` (`HostAction::CreateIntent`), `crates/app/src/views/record_pane.rs` (the button; the command; opening the intent), `crates/app/src/link/tools.rs` (`ToolCommands::record_intent` and the link's), `crates/app/tests/common/tools.rs` (`FakeTools` records and answers it)
+- Create: `crates/app/src/record_actions_vm.rs`
+- Modify: `crates/app/src/lib.rs` (`pub mod record_actions_vm`), `crates/app/src/views/record_pane.rs` (the actions row under the fields and `Other fields`; the button; the command; opening the intent; its notification), `crates/app/src/link/tools.rs` (`ToolCommands::record_intent` and the link's; the trait's and the module's doc: its commands no longer only read), `crates/app/tests/common/tools.rs` (`FakeTools` records and answers it), `crates/app/tests/tool_icons.rs` (`PLAN_FILES` gains `record_actions_vm.rs`, so the one-opener and no-image rules hold for it)
 - Test: `crates/app/tests/record_actions_vm.rs`, `crates/app/tests/record_pane.rs`
 
 **Interfaces:**
-- Consumes: Task 3's `RecordIntentRequest` and `Client::create_intent_from_record`; `intent_vm::{default_repo, intent_error_text}`; `ShellState::{open_intent, last_repo_id, command_timeout}`; `views::answered`.
+- Consumes: the first plan's `SelectedRecord`, `RecordPanel` and record pane ids; `ShellModel::plugins()` (`resource(plugin, kind)`'s `shape` and `fields`); Task 3's `RecordIntentRequest` and `Client::create_intent_from_record`; `DaemonLink::intent_command`; `intent_vm::{default_repo, intent_error_text}`; `tools_vm::{shown_text, MAX_SHOWN_MESSAGE_CHARS}`; `ShellState::{open_intent, last_repo_id, command_timeout, tool_commands}`; `views::answered`.
 - Produces:
   ```rust
-  // record_actions_vm
+  // smithagents_app::record_actions_vm
   pub const CREATE_INTENT_LABEL: &str = "Create an intent from this";
-  pub enum HostAction { OpenUrl(String), CreateIntent }   // CreateIntent after OpenUrl, for shape "ticket"
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub enum HostAction { CreateIntent }   // for shape "ticket"
+  /// The host actions that apply to `item`, in the order the pane draws them. Opening the
+  /// record's address is not one: it is the detail's `URL` link.
+  pub fn host_actions(item: &ResourceItem, shape: Option<&str>, fields: &[FieldInfo]) -> Vec<HostAction>;
+  /// "record-create-intent" (Task 6: "record-start-agent").
+  pub fn host_action_id(action: &HostAction) -> ElementId;
 
-  // link::tools
+  // smithagents_app::views::record_pane
+  pub const RECORD_ACTIONS_ID: &str = "record-actions";
+  /// The text of the pane's notification (a `Label`), as the agents pane's `NOTICE_ID`.
+  pub const RECORD_NOTICE_ID: &str = "record-notice";
+
+  // smithagents_app::link::tools
   pub trait ToolCommands { /* … */
-      /// The link upserts the answer into the model, as for every intent command.
+      /// The link upserts the answer into the model, as for every intent command
+      /// (`DaemonLink::intent_command`).
       fn record_intent(&self, request: RecordIntentRequest) -> IntentAnswer;
   }
-  // FakeTools: ToolCall::RecordIntent(RecordIntentRequest); answer_intent(Result<Intent, LinkError>)
+  // FakeTools: ToolCall::RecordIntent(RecordIntentRequest); answer_intent(Result<Intent, LinkError>),
+  // which answers the oldest waiting, as answer_items does
   ```
-- Pressing sends `RecordIntentRequest { record: RecordRef { plugin_id, resource, id }, repo_id: default_repo(model.repos(), state.last_repo_id()) }` and waits at most the command timeout, the button disabled meanwhile. An answer opens the Intents pane on its detail (`ShellState::open_intent`); a refusal or no answer is a notification (Global Constraints).
+- The actions row is drawn under the fields and `Other fields` only when `host_actions` gives something. Pressing sends `RecordIntentRequest { record: RecordRef { plugin_id, resource, id: item.id }, repo_id: default_repo(model.repos(), state.last_repo_id()) }` from the `SelectedRecord` and waits at most the command timeout, the button disabled (and loading, as New agent's) meanwhile. An answer opens the Intents pane on its detail (`ShellState::open_intent`); a refusal or no answer is a notification (Global Constraints), pushed as the agents pane pushes one (`views/agents/mod.rs:777`), its text through `shown_text(.., MAX_SHOWN_MESSAGE_CHARS)`.
+- `ToolCommands`' doc (`link/tools.rs:28-32`) no longer says the commands only read: the reads tell the model nothing, and a command that changes something says how the model learns of it. The module's doc (`:1-4`) names the new command.
 
 - [ ] **Step 1: Write the failing tests**
 
   ```rust
-  // crates/app/tests/record_actions_vm.rs
+  // crates/app/tests/record_actions_vm.rs (fields_of(kind) over github_status(), as tests/detail_vm.rs)
   #[test]
   fn a_ticket_offers_an_intent() {
       let url = "https://github.com/octo/alpha/issues/7";
+      // with or without its address: opening it is the detail's link, not an action
       assert_eq!(host_actions(&with_url(issue7(), url), Some("ticket"), &issue_fields()),
-                 [HostAction::OpenUrl(url.into()), HostAction::CreateIntent]);
+                 [HostAction::CreateIntent]);
+      assert_eq!(host_actions(&issue7(), Some("ticket"), &issue_fields()), [HostAction::CreateIntent]);
       assert!(!host_actions(&pull7(), Some("change"), &pull_fields()).contains(&HostAction::CreateIntent));
       assert_eq!(host_actions(&issue7(), None, &issue_fields()), [], "a shape the daemon does not know");
   }
@@ -429,24 +441,25 @@ The types change shape, every user keeps compiling, and no behaviour changes for
   // crates/app/tests/record_pane.rs (a model with one repository `alpha`)
   #[gpui_kit::test]
   fn a_ticket_becomes_an_intent_and_its_detail_opens(cx: &mut TestAppContext) {
-      // #7 selected; press host_action_id(&CreateIntent):
-      assert_eq!(tools.last_call(), ToolCall::RecordIntent(RecordIntentRequest {
+      // #7 selected; RECORD_ACTIONS_ID holds one button, "Create an intent from this"; pressed:
+      assert_eq!(tools.calls.borrow().last(), Some(&ToolCall::RecordIntent(RecordIntentRequest {
           record: RecordRef { plugin_id: "github".into(), resource: "issue".into(),
                               id: "github.com/octo/alpha#7".into() },
-          repo_id: Some(alpha.id) }));
+          repo_id: Some(alpha.id) })));
       // the button is disabled until the answer; answered Ok(intent) (the test dispatches
       // IntentUpserted, as the link would): the right dock shows Intents on its detail
-      // (INTENTS detail heading present)
-      // a refusal FakeIntents::api_error(409, "not_a_ticket", "only a ticket's record can become an intent"):
-      // a notification "Could not create the intent", and the detail stays
+      // (views::intents::DETAIL_TITLE_ID present)
+      // a refusal FakeTools::api_error(409, "not_a_ticket", "only a ticket's record can become an intent"):
+      // a notification "Could not create the intent" (RECORD_NOTICE_ID), and the detail stays
+      // a repository's record (shape "repository"): no RECORD_ACTIONS_ID
   }
   ```
 
-- [ ] **Step 2: Run them and see them fail** — `cargo test -p smithagents-app --test record_actions_vm ticket 2>&1 | tail -20`. Expected: no variant `CreateIntent`.
+- [ ] **Step 2: Run them and see them fail** — `cargo test -p smithagents-app --test record_actions_vm ticket 2>&1 | tail -20`. Expected: unresolved import `smithagents_app::record_actions_vm`.
 
-- [ ] **Step 3: The action, the command and the button** as under Interfaces.
+- [ ] **Step 3: The view model, the command, the actions row and the button** as under Interfaces.
 
-- [ ] **Step 4: Run the full check.** Expected: clean.
+- [ ] **Step 4: Run the full check.** Expected: clean (the source scan among it: `record_actions_vm.rs` opens nothing).
 
 - [ ] **Step 5: Commit** — `feat(app): create an intent from a ticket`.
 
@@ -459,7 +472,7 @@ The types change shape, every user keeps compiling, and no behaviour changes for
 - Test: `crates/server/tests/api.rs`, the client's tests
 
 **Interfaces:**
-- Consumes: Task 3's `source_repo_for`; `git::{is_valid_branch_name, branch_exists}`; `AgentService::create_agent_with` and `CreateAgentOptions::base`.
+- Consumes: Task 3's `source_repo_for`; `git::{is_valid_branch_name, branch_exists}`; `AgentService::create_agent_with` and `CreateAgentOptions::base` (both built: `service.rs:141-149, 545`; a base on a plain repository is already `NeedsSourceControl`).
 - Produces:
   ```rust
   // core::agent
@@ -475,7 +488,8 @@ The types change shape, every user keeps compiling, and no behaviour changes for
   ServiceError::InvalidBranch    // 400 invalid_branch
   ServiceError::BranchNotFound   // 409 branch_not_found
   impl AgentService {
-      /// An idle agent on a new branch cut from the local `refs/heads/<base>`; nothing is
+      /// An idle agent on a new branch cut from the local `refs/heads/<base>`, made by
+      /// `create_agent_with` as every agent is (so on the program a new agent gets); nothing is
       /// fetched. RepoNotFound, NeedsSourceControl (a plain folder), InvalidBranch, BranchNotFound.
       pub async fn create_agent_from_branch(&self, repo_id: RepoId, base: &str) -> Result<Agent, ServiceError>;
   }
@@ -521,7 +535,7 @@ The types change shape, every user keeps compiling, and no behaviour changes for
   }
   ```
 
-  The client's tests: one call of each new method against the crate's test server.
+  The client's tests (against the daemon the crate's tests start, its agent program the fake `claude` script): `repo_match` for an identity no repository names answers `RepoMatch { repo_id: None, branch_exists: false }`; `create_agent_from_branch` on a repository the test adds with git, from a branch it made with `git branch`, answers an agent on another branch.
 
 - [ ] **Step 2: Run them and see them fail** — `cargo test -p smithagents-server --test api matched_by_its_origin 2>&1 | tail -20`. Expected: 404 for `/v1/repos/match`.
 
@@ -540,25 +554,28 @@ The types change shape, every user keeps compiling, and no behaviour changes for
 - Test: `crates/app/tests/record_actions_vm.rs`, `crates/app/tests/record_pane.rs`
 
 **Interfaces:**
-- Consumes: Task 5's `RepoMatch` and client methods; `view_models::command_error_text`; `ShellState::set_status`; `Action::OpenTab`.
+- Consumes: Task 4's `record_actions_vm`, actions row and notification; Task 5's `RepoMatch` and client methods; `view_models::command_error_text`; `ShellState::set_status` (with `StatusMessage::info`); `Action::OpenTab`; `ShellModel::agents()`.
 - Produces:
   ```rust
   // record_actions_vm
   pub const START_AGENT_LABEL: &str = "Start an agent from this branch";
-  pub enum HostAction { OpenUrl(String), CreateIntent,
-                        /// From the fields with the roles `repository` and `branch`, both non-empty strings.
+  pub enum HostAction { CreateIntent,
+                        /// From the fields with the roles `repository` and `branch`, both non-empty
+                        /// strings within the match route's bounds (4096 and 1024 bytes).
                         StartAgent { repository: String, branch: String } }   // last
 
   // link::tools
   pub trait ToolCommands { /* … */
+      /// Reads only.
       fn repo_match(&self, repository: &str, branch: &str) -> LocalBoxFuture<'static, Result<RepoMatch, LinkError>>;
+      /// The model learns of the agent from its `agent_created` event, as for New agent.
       fn create_agent_from_branch(&self, repo_id: RepoId, base: &str) -> LocalBoxFuture<'static, Result<Agent, LinkError>>;
   }
   // FakeTools: ToolCall::RepoMatch { repository, branch }, ToolCall::AgentFromBranch { repo_id, base };
   // answer_match(Result<RepoMatch, LinkError>), answer_agent(Result<Agent, LinkError>)
   ```
-- When the pane shows a record whose actions hold `StartAgent`, it asks `repo_match` once for that record; the button is drawn only after an answer with a `repo_id` and `branch_exists`. Pressing creates the agent (the button disabled meanwhile); an answer sets the status `Agent <name> created` and, as soon as the model has the agent (its event may come before or after the answer), dispatches `Action::OpenTab(agent.id)`; a refusal or no answer is a notification.
-- `docs/plugins.md`: a section "Host actions" (what each of the three does and when it is offered; the seed, the repository rule and the record origin `{"record": …}`; that starting an agent sends it nothing), the API table's `GET /v1/repos/match` and `POST /v1/agents`'s `base`, and "Not built yet" without the host actions on records of a shape (links to agents and intents stay there).
+- When the pane shows a record whose actions hold `StartAgent`, it asks `repo_match` once for that record (by plugin, resource and id; again only when a newer copy changes the repository or the branch); the button is drawn only after an answer with a `repo_id` and `branch_exists`. Pressing creates the agent (the button disabled meanwhile); an answer sets the status `Agent <name> created` and, as soon as the model has the agent (its event may come before or after the answer), dispatches `Action::OpenTab(agent.id)`; a refusal or no answer is a notification (Global Constraints).
+- `docs/plugins.md`: a section "Host actions" under "In the app" (what each does and when it is offered: opening the record's address is the detail's link of **What opens**; the seed, the repository rule and the record origin `{"record": …}`; that starting an agent sends it nothing and the agent runs on the program a new agent gets), the API table's `GET /v1/repos/match` and `POST /v1/agents`'s `base`, and "Not built yet" without the host's own actions on records of a shape (links to agents and intents stay there).
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -570,6 +587,7 @@ The types change shape, every user keeps compiling, and no behaviour changes for
       assert_eq!(host_actions(&branch_item("github.com/octo/alpha", "feat/x"), Some("branch"), &branch_fields()), [start.clone()]);
       assert_eq!(host_actions(&pull_on("feat/x"), Some("change"), &pull_fields()), [start]);
       assert_eq!(host_actions(&branch_item("github.com/octo/alpha", ""), Some("branch"), &branch_fields()), []);
+      assert_eq!(host_actions(&branch_item("github.com/octo/alpha", &"b".repeat(1025)), Some("branch"), &branch_fields()), []);
       assert_eq!(host_actions(&issue7(), Some("ticket"), &issue_fields()), [HostAction::CreateIntent]);
   }
 
@@ -585,9 +603,10 @@ The types change shape, every user keeps compiling, and no behaviour changes for
 
   #[gpui_kit::test]
   fn starting_an_agent_creates_it_on_the_branch_and_opens_its_chat(cx: &mut TestAppContext) {
+      // ShellOptions::connection_info is common::ui::fake_connection(), as agents_pane.rs opens a chat
       // pressed: ToolCall::AgentFromBranch { repo_id: r, base: "feat/x" }; disabled until answered
       // answered Ok(Mercury): the status reads "Agent Mercury created"; the test dispatches
-      // AgentCreated(Mercury): its chat tab opens (the recording host saw its open) and it is selected
+      // AgentCreated(Mercury): its chat tab opens (the model's tabs hold it, active) and it is selected
       // a refusal (409 branch_not_found): a notification "Could not create the agent"
   }
   ```
@@ -602,8 +621,150 @@ The types change shape, every user keeps compiling, and no behaviour changes for
 
 ---
 
+### Task 7: Sorting and rows by the keyboard
+
+The first plan's whole-branch review (finding 6) found that sorting a table needs the pointer: the kit's sort control is a `div` with a click listener and no focus (`gpui-component` 0.11 `table/state.rs`, `render_sort_icon`), and column selection is off (`views/tool_view.rs:117`). And each visible row's disclosure is a tab stop (`views/tool_table.rs:601-638`), about thirty stops to cross a tall pane. The guide says so today (`docs/plugins.md:647-649`). This task gives both a keyboard way, through the paths the pointer takes.
+
+It touches the first plan's files only: `crates/app/src/views/filter_bar.rs`, `crates/app/src/views/tool_table.rs`, `crates/app/src/views/tool_view.rs` and the table's view model `crates/app/src/table_vm.rs` (the filter bar's own `filters_vm.rs` is not changed), with their tests and the guide.
+
+**Files:**
+- Modify: `crates/app/src/table_vm.rs` (the Sort menu's entries and name, the header's cycle), `crates/app/src/views/filter_bar.rs` (the `Sort` button and its menu at the end of the bar; the bar is drawn when a column is sortable), `crates/app/src/views/tool_table.rs` (one sort path for a header click and the menu; the disclosures leave the tab order; expanding and collapsing a drawn row), `crates/app/src/views/tool_view.rs` (Right and Left on the table), `docs/plugins.md` (the sentence on sorting)
+- Test: `crates/app/tests/table_vm.rs`, `crates/app/tests/filter_bar.rs`, `crates/app/tests/tool_table.rs`
+
+**Interfaces:**
+- Consumes: `table_vm::{columns, ColumnVm, TableModel::{query, expanded, toggle}}`; `ToolTable`'s `perform_sort` (`tool_table.rs:834`, the delegate's method a header click ends in), `refresh_columns` (`:787`, which reads every column's sort from `column()` again, keeping widths) and `toggle` (`:431`, the disclosure's); the kit's `TableState::selected_row`; `gpui_kit::base::actions::{SelectNextColumn, SelectPrevColumn}`, which the kit's table binds to `right` and `left` in its `DataTable` key context, and which do nothing while column selection is off; the kit's `Button::tab_stop`; the filter menus' `dropdown_menu` and `entry_item` (`filter_bar.rs:672`).
+- Produces:
+  ```rust
+  // smithagents_app::table_vm
+  pub const SORT_LABEL: &str = "Sort";
+  /// One entry of the Sort menu: a sortable column of the view, by its index in `columns`.
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub struct SortEntryVm { pub col: usize, pub text: String, pub checked: bool }
+  /// One entry per sortable column, in the view's order: its label; the column `sort` sorts by
+  /// adds ", descending" or ", ascending" and is checked. A sort by a key that is no column of
+  /// the view (the repositories view's own `updated_at`) checks none.
+  pub fn sort_entries(columns: &[ColumnVm], sort: &SortInfo) -> Vec<SortEntryVm>;
+  /// The Sort button's tooltip and accessible name: "Sort: <label>, descending" (or "ascending"),
+  /// then " (the view's sort)" while `sort` is `view_sort`; <label> is the key's label as
+  /// `columns` reads it.
+  pub fn sort_name(sort: &SortInfo, view_sort: &SortInfo, fields: &[FieldInfo]) -> String;
+  /// What a click on `key`'s header asks next, the kit's cycle: "desc" for a column the table
+  /// does not sort by, "asc" after "desc", None (the view's own sort) after "asc".
+  pub fn next_sort(key: &str, sort: &SortInfo) -> Option<&'static str>;
+
+  // smithagents_app::views::filter_bar
+  /// Not `filter-…`, which names a chip.
+  pub const SORT_BUTTON_ID: &str = "filters-sort";
+  /// The `ix`th entry of the open Sort menu.
+  pub fn sort_item_id(ix: usize) -> ElementId;   // ("filters-sort-item", ix)
+
+  // smithagents_app::views::tool_table
+  impl ToolTable {
+      pub(crate) fn columns(&self) -> &[ColumnVm];
+      /// The sort the table lists in now.
+      pub(crate) fn query_sort(&self) -> &SortInfo;
+      /// The Sort menu's choice of column `col`: what a click on its header does, the sort of
+      /// `next_sort`, through `perform_sort`, then `refresh_columns`, since only the kit's own
+      /// header click updates the kit's record of each column's sort.
+      pub(crate) fn sort_column(&mut self, col: usize, window: &mut Window, cx: &mut Context<TableState<Self>>);
+      /// Right on drawn row `row`: expands it, through `toggle`, when it is a record row of a
+      /// view with children and is not expanded; true when it did.
+      pub(crate) fn expand_row(&mut self, row: usize, cx: &mut Context<TableState<Self>>) -> bool;
+      /// Left on drawn row `row`: collapses it, through `toggle`, when it is an expanded record
+      /// row; true when it did.
+      pub(crate) fn collapse_row(&mut self, row: usize, cx: &mut Context<TableState<Self>>) -> bool;
+  }
+  ```
+- **The button.** `Sort` sits at the end of the filter bar's line, after the chips and `Reset filters` (`filter_bar.rs:950-960`), `flex_none`, so the bar stays one line. It is drawn while `sort_entries` gives an entry, and the bar is drawn when there is a chip, `Reset filters` or that button (today it draws nothing without the first two, `filter_bar.rs:884`). It opens its menu as a chip of values does (`dropdown_menu`), so it is used from the keyboard as the filter menus are: Enter or Space opens it, the arrows move, Enter chooses, Escape closes it and changes nothing, and the focus comes back to the button. Choosing an entry calls `sort_column` for its column; the table starts over from its first page, as after a header click. Its texts are under Global Constraints.
+- **The row keys.** The frame around the table (`TOOL_TABLE_ID`, `tool_view.rs:383`) takes `SelectNextColumn` (Right) and `SelectPrevColumn` (Left) before the kit's table does (a capture listener, since the kit's own listener is on the table inside the frame), and hands the kit's selected row to `expand_row` or `collapse_row`. Neither key moves or changes the selection, so the detail stays.
+  - Right on a collapsed record row of a view with `children` expands it. Right on a row with no children to show (a record row of a view without `children`, a child row, a children note, or a record row already expanded, whose children or `None.` are drawn) does nothing and reads nothing.
+  - Left on an expanded record row collapses it; anywhere else it does nothing. `[planner's call]` On a child row Left does not move the selection to its parent, as a tree's Left would: Up does that here, and the brief asks only that Left collapse.
+  - The 20-row limit holds as it is: Right expands through the disclosure's own `toggle`, so expanding a 21st row collapses the one expanded longest ago (`MAX_EXPANDED`), and the selection stays on its record (`the_twenty_first_expansion_collapsing_a_row_above_the_selection_keeps_it`).
+- **The disclosures leave the tab order** (`Button::tab_stop(false)`), and keep their click (which still does not select the row), their `Expand <title>` and `Collapse <title>` names and `aria_expanded`. The table is then one tab stop: the kit's table holds one focus handle, and its header's sort icons have none.
+- **The guide** (`docs/plugins.md:647-649`): the sentence "In this version sorting needs the pointer, and each visible row's disclosure is a tab stop of its own." becomes what is then true: the `Sort` menu at the end of the filter bar does what a header click does, one entry per sortable column, the one sorted by now checked and with its way, its button's name saying the sort; the table is one tab stop, and on its selected row Right expands a row with children and Left collapses it.
+
+- [ ] **Step 1: Write the failing tests**
+
+  ```rust
+  // crates/app/tests/table_vm.rs
+  #[test]
+  fn the_sort_menu_lists_the_sortable_columns_and_marks_the_sort() {
+      // the issues view's columns: entries for title, comments and updated_at (cols 1, 5, 6)
+      let view_sort = SortInfo { by: "updated_at".into(), dir: "desc".into() };
+      let texts = |sort: &SortInfo| sort_entries(&cols, sort).into_iter()
+          .map(|e| (e.col, e.text, e.checked)).collect::<Vec<_>>();
+      assert_eq!(texts(&view_sort), [(1, "Title".into(), false), (5, "Comments".into(), false),
+                                     (6, "Updated, descending".into(), true)]);
+      let by_comments = SortInfo { by: "comments".into(), dir: "asc".into() };
+      assert_eq!(texts(&by_comments)[1], (5, "Comments, ascending".into(), true));
+      assert_eq!(sort_name(&view_sort, &view_sort, &fields), "Sort: Updated, descending (the view's sort)");
+      assert_eq!(sort_name(&by_comments, &view_sort, &fields), "Sort: Comments, ascending");
+      // the kit's cycle
+      assert_eq!(next_sort("comments", &view_sort), Some("desc"));
+      assert_eq!(next_sort("updated_at", &view_sort), Some("asc"));
+      assert_eq!(next_sort("comments", &by_comments), None);
+      // a sortable field whose label is 300 characters with a zero-width space in it: its entry
+      // and the name hold it cut to 128 characters, the space plain (columns' own rule)
+  }
+
+  // crates/app/tests/filter_bar.rs
+  #[gpui_kit::test]
+  fn the_sort_menu_sorts_from_the_keyboard_as_a_header_click_does(cx: &mut TestAppContext) {
+      // github:issues, its first page answered; by the keyboard alone:
+      // Tab reaches SORT_BUTTON_ID after the chips; its name is
+      // "Sort: Updated, descending (the view's sort)"
+      // Enter opens the menu: "Title", "Comments", "Updated, descending" (checked)
+      // Down, Down, Enter: the daemon is asked for the first page sorted by "comments:desc";
+      assert_eq!(last_items(tools), PluginItemsParams { sort: Some("comments:desc".into()),
+                                                        ..first_page(Some(json!({"status": ["open"]}))) });
+      // the menu is closed, the focus is on Sort, its name "Sort: Comments, descending"
+      // a click on the Comments header ("icon-sort", 5) now asks "comments:asc": the kit's
+      // headers took the menu's sort
+      // Space, then Escape: the menu closes and nothing more is asked
+  }
+
+  #[gpui_kit::test]
+  fn a_view_without_filters_draws_only_its_sort(cx: &mut TestAppContext) {
+      // replaces a_view_without_filters_draws_no_bar: github:repos with no filters draws the
+      // bar with SORT_BUTTON_ID alone (Title and Stars are sortable), no RESET_FILTERS_ID;
+      // with no sortable column either, no FILTER_BAR_ID
+  }
+
+  // crates/app/tests/tool_table.rs
+  #[gpui_kit::test]
+  fn the_selected_row_expands_on_right_and_collapses_on_left(cx: &mut TestAppContext) {
+      // replaces a_rows_disclosure_works_from_the_keyboard (a disclosure is no tab stop now):
+      // github:repos with alpha and beta; Tab to the table, Down selects alpha
+      // Right: alpha's branches are asked (parent "github.com/octo/alpha"), disclosure_id(0) is
+      // expanded and named "Collapse octo/alpha", the selection is still alpha; Right again asks nothing
+      // Left: collapsed, nothing asked; Left again: nothing
+      // github:issues (no children): Right and Left ask nothing and change nothing
+      // a click on disclosure_id(1) still expands beta, and does not select it
+  }
+
+  #[gpui_kit::test]
+  fn tab_crosses_the_table_in_one_stop(cx: &mut TestAppContext) {
+      // github:repos with 30 repositories, their disclosures drawn: from SORT_BUTTON_ID one Tab
+      // focuses the table and the next leaves it; no disclosure is ever focused
+  }
+  ```
+
+  `clicking_a_sortable_header_sorts_in_the_daemon`, `a_repositorys_row_expands_to_its_branches`, `the_twenty_first_expansion_collapses_the_oldest_in_the_view`, `chips_menus_and_the_editor_line_work_from_the_keyboard` and `thirty_offered_filters_take_one_line_that_scrolls_in_the_smallest_bottom_pane` keep passing unchanged.
+
+- [ ] **Step 2: Run them and see them fail** — `cargo test -p smithagents-app --test table_vm sort_menu 2>&1 | tail -20`. Expected: unresolved imports `sort_entries`, `sort_name`, `next_sort`.
+
+- [ ] **Step 3: The view model, the one sort path, the button and its menu** as under Interfaces. `perform_sort` stays the delegate's own and the menu reaches it through `sort_column`; no second way to change the sort is written.
+
+- [ ] **Step 4: The row keys, the disclosures out of the tab order, and the guide's sentence** as under Interfaces.
+
+- [ ] **Step 5: Run the full check.** Expected: clean.
+
+- [ ] **Step 6: Commit** — `feat(app): sort a tool's table and open its rows from the keyboard`.
+
+---
+
 ## After the last task
 
 - The whole-branch review reads the diff of both plans against the design's sections 4.2, 4.4, 4.5, 4.6 ("Host actions") and 4.11, D1's carried-over findings, and both plans' Review Focus.
-- At the rebase onto `main`, the coordinator confirms the migration's number (`0008`) and sets `PROTOCOL` to `main`'s number plus one.
+- At the rebase onto `main`, the coordinator confirms the migration's number (`0008`, renamed if another branch took it) and sets `PROTOCOL` to `main`'s number plus one (7 if the secrets part's 6 is on `main` by then).
 - Nothing is pushed and no pull request is opened until the owner asks.
