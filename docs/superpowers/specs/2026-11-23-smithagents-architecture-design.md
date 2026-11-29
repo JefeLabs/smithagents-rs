@@ -749,11 +749,20 @@ transitions, plugin install/update UX, test strategy.
 From a design conversation about using SmithAgents without git. Each line is
 [decided] unless it says otherwise.
 
-- **Workspace.** The logical grouping of a runtime, dashboards, repositories,
-  agents, the agent queue and routines is a Workspace. The word "Space" in
-  earlier revisions came from Coder; a machine on Coder is a "Coder space".
-  One daemon home is one Workspace, and the client may connect to several
-  (item 7 already said so).
+- **Workspace.** A Workspace is the logical grouping of spaces (a local
+  runtime and/or remote runtimes) and their agents [owner, 2026-11-29]. With
+  them go its dashboards, repositories, agent queue and routines.
+  - A **space** is a runtime: the machine or container where a daemon runs
+    agents. It is this computer or a remote machine (a Coder space, a RunPod
+    pod, a Thunder Compute instance, any SSH host). The app and these
+    documents say "runtime" **[my call]**; "space" is the same thing.
+  - The grouping itself is never called a "Space": that use in earlier
+    revisions came from Coder, where a machine is a "Coder space".
+  - A Workspace has one or more spaces. Each has its own daemon, with its
+    own home and its own limits. Until one Workspace can span several
+    (roadmap part B3) a Workspace has exactly one, so one daemon home is
+    one Workspace, and the client may connect to several (item 7 already
+    said so).
 - **Repositories and META.** A Workspace has one or more repositories, and
   exactly one is the META repository, which holds its intents and feedback.
 - **Creating a Workspace** chooses, in this order: the runtime (local, or
