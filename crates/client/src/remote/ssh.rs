@@ -377,8 +377,12 @@ impl Ssh {
     }
 
     /// Starts `ssh` with `args`: stdin null, stderr piped, in a process group
-    /// of its own, killed when its handle is dropped.
-    fn spawn(&self, args: &[OsString], stdout: Stdio) -> Result<Child, RemoteError> {
+    /// of its own, which is killed when the handle is dropped before `ssh`
+    /// was reaped. A program that is not there is SshMissing; one that could
+    /// not be started otherwise (not executable, too many open files, no
+    /// process left) is SshFailed with the system's reason, which names no
+    /// path, so the link tries again.
+    fn spawn(&self, args: &[OsString], stdout: Stdio) -> Result<Running, RemoteError> {
         let mut cmd = Command::new(&self.program);
         cmd.args(args)
             .stdin(Stdio::null())
@@ -387,9 +391,15 @@ impl Ssh {
             .kill_on_drop(true);
         #[cfg(unix)]
         cmd.process_group(0);
-        cmd.spawn().map_err(|e| {
+        cmd.spawn().map(Running).map_err(|e| {
             tracing::debug!("the ssh program could not be started: {e}");
-            RemoteError::SshMissing
+            if e.kind() == io::ErrorKind::NotFound {
+                RemoteError::SshMissing
+            } else {
+                RemoteError::SshFailed {
+                    last_line: clean(&format!("ssh could not be started: {e}")),
+                }
+            }
         })
     }
 
@@ -470,6 +480,31 @@ async fn until_ended(
             }
             Ok(status)
         }
+    }
+}
+
+/// A started `ssh`. Dropped before it was reaped (a call given up, or its
+/// future dropped in the middle), it is killed with its whole process
+/// group, so nothing it started is left running.
+struct Running(Child);
+
+impl std::ops::Deref for Running {
+    type Target = Child;
+
+    fn deref(&self) -> &Child {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Running {
+    fn deref_mut(&mut self) -> &mut Child {
+        &mut self.0
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        kill(&mut self.0);
     }
 }
 
@@ -586,8 +621,9 @@ impl Tail {
         self.0.drain(..over);
     }
 
-    /// The last line that is not blank: control characters removed (a tab
-    /// becomes a space), trimmed, at most [`LAST_LINE_CHARS`] characters.
+    /// The last line that is not blank: control characters, bidirectional
+    /// controls and zero-width characters removed (a tab becomes a space),
+    /// trimmed, at most [`LAST_LINE_CHARS`] characters.
     fn last_line(&self) -> String {
         String::from_utf8_lossy(&self.0)
             .lines()
@@ -603,11 +639,26 @@ fn clean(line: &str) -> String {
         .chars()
         .filter_map(|c| match c {
             '\t' => Some(' '),
-            c if c.is_control() => None,
+            c if c.is_control() || unseen(c) => None,
             c => Some(c),
         })
         .collect();
     line.trim().chars().take(LAST_LINE_CHARS).collect()
+}
+
+/// The bidirectional controls and the zero-width characters: with them a
+/// remote could reorder or hide the app's own words in the sentence that
+/// quotes its line.
+fn unseen(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
 }
 
 fn lock(tail: &Mutex<Tail>) -> MutexGuard<'_, Tail> {
@@ -618,7 +669,7 @@ fn lock(tail: &Mutex<Tail>) -> MutexGuard<'_, Tail> {
 /// The `ssh` of a forward. Dropping it kills it with its process group and
 /// stops reading its stderr.
 struct SshProcess {
-    child: Child,
+    child: Running,
     drain: JoinHandle<()>,
 }
 
@@ -638,7 +689,7 @@ impl SshProcess {
 
 impl Drop for SshProcess {
     fn drop(&mut self) {
-        kill(&mut self.child);
+        // `child` is killed when it is dropped, right after.
         self.drain.abort();
     }
 }
@@ -724,6 +775,18 @@ mod tests {
         tail.push(format!("{}\n", "x".repeat(1000)).as_bytes());
         assert_eq!(tail.last_line(), "x".repeat(LAST_LINE_CHARS));
         assert_eq!(Tail::default().last_line(), "");
+        // Format characters cannot reorder or hide the app's own words.
+        let mut tail = Tail::default();
+        tail.push(
+            "a\u{202E}b\u{200B}c\u{FEFF}d\u{2066}e\u{061C}f\u{2060}g\u{200F}h\u{2064}i\u{2069}j\n"
+                .as_bytes(),
+        );
+        assert_eq!(tail.last_line(), "abcdefghij");
+        for kept in ["d\u{e9}j\u{e0} vu", "\u{4e2d}\u{6587}", "\u{1F600}"] {
+            let mut tail = Tail::default();
+            tail.push(format!("{kept}\n").as_bytes());
+            assert_eq!(tail.last_line(), kept);
+        }
     }
 
     #[test]

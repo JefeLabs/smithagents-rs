@@ -452,7 +452,13 @@ async fn ssh_failures_say_what_ssh_said() {
         }
     );
     assert!(!err.permission_failure() && !err.host_key_failure());
+}
 
+#[tokio::test]
+async fn only_a_missing_ssh_stops_the_link() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let s = setup();
     let missing = Ssh::new(&RemoteConfig {
         ssh_program: s.scratch.path().join("no-such-ssh"),
         ..s.config.clone()
@@ -462,6 +468,29 @@ async fn ssh_failures_say_what_ssh_said() {
         .unwrap_err();
     assert_eq!(err, RemoteError::SshMissing);
     assert!(!err.retried());
+
+    // A program that is there but cannot be started (here: not executable;
+    // in use, too many open files, say) may start the next time.
+    let not_a_program = s.scratch.path().join("not-a-program");
+    std::fs::write(&not_a_program, "not a program\n").unwrap();
+    std::fs::set_permissions(&not_a_program, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let unusable = Ssh::new(&RemoteConfig {
+        ssh_program: not_a_program.clone(),
+        ..s.config.clone()
+    });
+    let err = within("the call", unusable.run(&script("true"), &[], secs(20)))
+        .await
+        .unwrap_err();
+    let RemoteError::SshFailed { last_line } = &err else {
+        panic!("not an SSH failure: {err:?}");
+    };
+    assert!(
+        last_line.starts_with("ssh could not be started: Permission denied"),
+        "{last_line}"
+    );
+    // The system's reason names no path.
+    assert!(!last_line.contains("not-a-program"), "{last_line}");
+    assert!(err.retried());
 }
 
 /// Waits until `pid` is gone. At the deadline it is still the process this
@@ -500,6 +529,37 @@ async fn a_call_that_does_not_answer_is_given_up_and_killed() {
         .hang_pid()
         .expect("fake-ssh did not write its pid within the 2 s limit");
     assert_gone(pid, "the hanging ssh").await;
+}
+
+/// The pid a remote command wrote to `file`, once it is there whole.
+async fn pid_in(file: &Path) -> u32 {
+    within("the pid file", async {
+        loop {
+            if let Some(pid) = std::fs::read_to_string(file)
+                .ok()
+                .and_then(|text| text.trim().parse().ok())
+            {
+                return pid;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_call_dropped_before_it_ends_leaves_nothing_behind() {
+    let s = setup();
+    // As a Workspace closed in the middle of a connect drops its call.
+    let waits = script("sleep 60 & echo $! > child.pid; wait");
+    let pid_file = s.fake.remote_home().join("child.pid");
+    let mut call = Box::pin(s.ssh.run(&waits, &[], secs(20)));
+    let pid = tokio::select! {
+        ended = &mut call => panic!("the call ended before it was dropped: {ended:?}"),
+        pid = pid_in(&pid_file) => pid,
+    };
+    drop(call);
+    assert_gone(pid, "the remote command's own process").await;
 }
 
 #[tokio::test]
