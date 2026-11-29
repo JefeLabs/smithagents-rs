@@ -388,8 +388,8 @@ following parents never leads back to where it started.
   mark in its cursor lists a returning parent's children in full. It lists
   every parent's children again, not only that one's; a record it lists
   again replaces the stored one, so nothing is doubled. A plugin whose
-  complete listing of the parents drops one at every run therefore lists all
-  their children again at every such run.
+  complete listing of the parents drops one with children at every run
+  therefore lists all the children again at every such run.
 - A view can show a record's children, and the items route lists them with
   `parent=<id>` (see [views and filters](#views-and-filters)).
 
@@ -437,9 +437,8 @@ children = { resource = "branch", columns = ["title", "protected"] }
   resource, or `updated_at`.
 - **`where`** is a preset filter, in the grammar below. Its texts are
   screened like a label (not blank, no [hidden character](#the-manifest)),
-  since the app may show them as written. As
-  compact JSON it is at most 4096 bytes, the most the items route takes as
-  its `filter`.
+  since the app may show them as written. As compact JSON it is at most
+  4096 bytes, the most the items route takes as its `filter`.
 - **`children`** names a resource whose parent `ref` points at the view's
   resource, with its own `columns` and an optional `sort`, under the same
   rules. The app shows a row that expands to its children. One level
@@ -618,11 +617,12 @@ label and icon, read apart. A tool whose plugin is not ready carries a dot
 at its top right, `status-warn` while the plugin needs a sign-in, settings
 or a command (`needs_auth`, `needs_settings`, `needs_setup`) and
 `status-error` once it has stopped or did not load (`failed`,
-`load_failed`), and its name is then `<label> (<plugin>, needs attention)`. A plugin that needs settings while none of its
-resources has ever synced was never set up (the GitHub plugin ships enabled),
-so its tools carry no dot and no `(needs attention)`; their pane still says
-what it needs. A plugin that is turned off is not in `GET /v1/tools`, so its
-tools leave the rail.
+`load_failed`), and its name is then `<label> (<plugin>, needs
+attention)`. A plugin that needs settings while none of its resources has
+ever synced was never set up (the GitHub plugin ships enabled), so its tools
+carry no dot and no `(needs attention)`; their pane still says what it
+needs. A plugin that is turned off is not in `GET /v1/tools`, so its tools
+leave the rail.
 
 **Where a tool opens.** A `bottom` tool opens in the bottom pane, which
 runs under the center and the right pane, between the left pane and the
@@ -709,9 +709,9 @@ chip, a filter's text and a title are drawn on one line, with each
 [hidden character](#the-manifest) made a space and each run of white space
 one space, so none can reorder or hide the app's own words around it or make
 one label look like another, and cut with an ellipsis at their bounds. A
-text in the detail keeps its line breaks and is cleaned of the rest the same
-way; in `Other fields` each hidden character, and each white-space character
-but a plain space, is written as `\uXXXX`.
+text in the detail keeps its line breaks and its spaces, and each other
+hidden character is made a space; in `Other fields` each hidden character,
+and each white-space character but a plain space, is written as `\uXXXX`.
 
 **A plugin that is not ready.** Its tools stay on the rail, marked, and a
 tool's pane says, above the table, which still lists the records stored

@@ -262,9 +262,10 @@ impl ToolView {
 /// never hides the table under it.
 const STATUS_LINES: usize = 3;
 
-/// One line of what the view says, a status named by its own text, cut at
-/// `lines` lines (its name keeps the whole text). In the bottom pane, which
-/// can be 120 px high, it is one line, and its tooltip says all of it.
+/// One line of what the view says, a status named by its own text (its
+/// name keeps the whole text), cut at [`STATUS_LINES`] lines in the right
+/// pane. In the bottom pane, which can be 120 px high, it is cut at one
+/// line, and its tooltip says all of it.
 fn status_line(
     id: &'static str,
     text: String,
