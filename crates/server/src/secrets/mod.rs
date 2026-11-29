@@ -36,14 +36,6 @@
 
 mod agent_env;
 mod file;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "a turn's events and a polish pass's answer are masked by the tasks that wire \
-                  the agent's environment into them"
-    )
-)]
 mod mask;
 mod pointer;
 mod provider;
@@ -69,11 +61,15 @@ use smithagents_plugin_host::{
 use smithagents_plugin_protocol::{CommandDecl, Manifest, PluginId, SecretDecl};
 use tokio::sync::watch;
 
+/// What the daemon's log gives for an agent environment that could not be
+/// put together: a class that names no variable.
+pub(crate) use self::agent_env::COULD_NOT as AGENT_ENV_CLASS;
 pub use self::agent_env::{AgentEnv, AgentEnvSource};
 use self::file::{
     shown, write_entry, Edit, Entries, FileRead, SecretsFile, Unusable, WriteError, AGENT_ENV,
     MAX_AGENT_VARIABLES,
 };
+pub(crate) use self::mask::{masked_events, Masker};
 /// The `PUT` route's `invalid_pointer` sentence for a command pointer, which
 /// the app never sets.
 pub(crate) use self::pointer::COMMAND_BY_HAND;

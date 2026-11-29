@@ -79,6 +79,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
+use std::sync::Arc;
 
 use futures::stream::{self, BoxStream, StreamExt};
 use serde_json::{Map, Value};
@@ -328,6 +329,14 @@ impl Masker {
     /// key with no value in it keeps itself; a masked key that comes out as
     /// a key already there takes the first of `KEY (2)`, `KEY (3)`, … that
     /// is not, so no entry is lost and the entries masked alike say so.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "a polish pass's answer is masked by the task that wires the agent's \
+                      environment into the polish passes"
+        )
+    )]
     pub(crate) fn mask_json(&self, value: &mut Value) {
         if self.is_empty() {
             return;
@@ -524,12 +533,16 @@ impl Mask {
 /// stderr tail begins with it, have the part of a value at the cut masked
 /// too (the module's doc says how).
 ///
+/// `masker` is given whole, or shared (an `Arc`): a turn's one `Masker` also
+/// masks the failures of the turn that do not come through its stream.
+///
 /// With an empty `masker`, `events` is given back as it is. The stream is
 /// fused: after its end it answers its end again.
 pub(crate) fn masked_events(
     events: BoxStream<'static, HarnessEvent>,
-    masker: Masker,
+    masker: impl Into<Arc<Masker>>,
 ) -> BoxStream<'static, HarnessEvent> {
+    let masker = masker.into();
     if masker.is_empty() {
         return events;
     }
@@ -554,7 +567,7 @@ pub(crate) fn masked_events(
 
 /// A turn's events on their way through a [`Masker`].
 struct TurnMasking {
-    masker: Masker,
+    masker: Arc<Masker>,
     /// The assistant text not given out yet: from the first place where a
     /// value may start once more text comes. A proper start of a value, so
     /// shorter than the longest one.
@@ -567,7 +580,7 @@ struct TurnMasking {
 }
 
 impl TurnMasking {
-    fn new(masker: Masker) -> TurnMasking {
+    fn new(masker: Arc<Masker>) -> TurnMasking {
         TurnMasking {
             masker,
             held: String::new(),

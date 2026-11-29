@@ -7,12 +7,20 @@
 //! the agent unable to take another message. A turn of an agent that works in
 //! place in a plain folder claims that folder in the same map, and the same
 //! guard frees it: one such turn runs in a folder at a time.
+//!
+//! A message is kept only once the agent environment resolves: the source
+//! connected with [`AgentService::set_agent_env`] is asked again at each
+//! message. The turn's process is given those variables, and each value is
+//! masked ([`Masker`]) in everything the turn prints before it is kept,
+//! published or logged.
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -35,7 +43,7 @@ use crate::git::{self, GitError};
 use crate::harness::{Harness, HarnessEvent, TurnRequest};
 use crate::limits::LimitsMonitor;
 use crate::paths::Paths;
-use crate::secrets::AgentEnv;
+use crate::secrets::{masked_events, AgentEnv, AgentEnvSource, Masker, AGENT_ENV_CLASS};
 use crate::store::{Store, StoreError};
 
 /// Prefix of the assistant message recorded when a turn fails.
@@ -77,9 +85,25 @@ pub enum ServiceError {
     Git(#[from] GitError),
     #[error("store: {0}")]
     Store(#[from] StoreError),
+    /// A variable of the agent environment does not resolve: the message is
+    /// not kept. The source's sentence, unchanged: it names the variables of
+    /// `[agent_env]`, keys of `secrets.toml`, so it is never logged
+    /// ([`ServiceError::logged`]).
+    #[error("{0}")]
+    AgentEnvUnresolved(String),
 }
 
 impl ServiceError {
+    /// The error as the daemon's log gives it: its message, but for
+    /// `AgentEnvUnresolved` only its class, `the agent's environment could
+    /// not be put together`, which names no variable.
+    pub(crate) fn logged(&self) -> Cow<'_, str> {
+        match self {
+            Self::AgentEnvUnresolved(_) => Cow::Borrowed(AGENT_ENV_CLASS),
+            other => Cow::Owned(other.to_string()),
+        }
+    }
+
     /// The HTTP status and the stable code this error is answered with.
     pub fn status_and_code(&self) -> (StatusCode, &'static str) {
         use StatusCode as S;
@@ -93,6 +117,7 @@ impl ServiceError {
             Self::RepoInUse => (S::CONFLICT, "repo_in_use"),
             Self::RepoOverlaps => (S::CONFLICT, "repo_overlaps"),
             Self::FeedbackIntentsOpen => (S::CONFLICT, "repo_has_feedback_intents"),
+            Self::AgentEnvUnresolved(_) => (S::CONFLICT, "agent_env_unresolved"),
             Self::Git(GitError::NotInstalled) => (S::BAD_REQUEST, "git_not_installed"),
             Self::Git(GitError::IdentityMissing) => (S::BAD_REQUEST, "git_identity_missing"),
             Self::Git(GitError::FolderNotEmpty(_)) => (S::CONFLICT, "folder_not_empty"),
@@ -173,6 +198,12 @@ struct Inner {
     reserved: Mutex<Reserved>,
     /// The limits monitor; `None` until one is connected.
     limits: Mutex<Option<LimitsMonitor>>,
+    /// The source of agent environments; `None` until one is connected.
+    agent_env: Mutex<Option<Arc<dyn AgentEnvSource>>>,
+    /// A message refused for its environment was logged at `warn`, and no
+    /// environment has resolved since: the next refusal is a `debug` line.
+    /// One for the service, not one for each agent.
+    refusal_warned: AtomicBool,
 }
 
 impl Inner {
@@ -184,6 +215,11 @@ impl Inner {
     fn limits(&self) -> MutexGuard<'_, Option<LimitsMonitor>> {
         // Only ever replaced whole.
         self.limits.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn agent_env(&self) -> MutexGuard<'_, Option<Arc<dyn AgentEnvSource>>> {
+        // Only ever replaced whole.
+        self.agent_env.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -358,6 +394,8 @@ impl AgentService {
                 repos_lock: tokio::sync::Mutex::new(()),
                 reserved: Mutex::default(),
                 limits: Mutex::default(),
+                agent_env: Mutex::default(),
+                refusal_warned: AtomicBool::new(false),
             }),
         }
     }
@@ -371,6 +409,30 @@ impl AgentService {
     /// The limits monitor, once one is connected.
     pub fn limits(&self) -> Option<LimitsMonitor> {
         self.inner.limits().clone()
+    }
+
+    /// Connects the source of agent environments (the daemon does this before
+    /// the scheduler starts). Without one, every turn is given no variables.
+    pub fn set_agent_env(&self, source: Arc<dyn AgentEnvSource>) {
+        *self.inner.agent_env() = Some(source);
+    }
+
+    /// The agent environment now, or `AgentEnvUnresolved` with its sentence.
+    ///
+    /// The source is asked each time: nothing of an environment is kept from
+    /// one call to the next. Without a source, no variables.
+    pub(crate) async fn agent_env(&self) -> Result<AgentEnv, ServiceError> {
+        let source = self.inner.agent_env().clone();
+        let Some(source) = source else {
+            return Ok(AgentEnv::default());
+        };
+        match source.agent_env().await {
+            Ok(env) => {
+                self.inner.refusal_warned.store(false, Ordering::Relaxed);
+                Ok(env)
+            }
+            Err(sentence) => Err(ServiceError::AgentEnvUnresolved(sentence)),
+        }
     }
 
     /// Registers the folder at `path` as a repository, as `choice` says:
@@ -632,11 +694,49 @@ impl AgentService {
     /// session); only one turn per agent runs at a time, and only one among
     /// the agents that work in place in one plain folder: while another's
     /// runs, the message is refused with `FolderBusy` and not kept.
+    ///
+    /// Once the agent (and its folder) is claimed, the agent environment is
+    /// resolved ([`Self::agent_env`]); while it does not resolve, the message
+    /// is refused with `AgentEnvUnresolved` and not kept. The turn is given
+    /// its variables, and what it prints is masked.
     pub async fn send_message(
         &self,
         id: AgentId,
         text: String,
     ) -> Result<ChatMessage, ServiceError> {
+        let reservation = self.reserve_turn(id).await?;
+        let env = match self.agent_env().await {
+            Ok(env) => env,
+            Err(e) => {
+                self.log_refusal(id, &e);
+                return Err(e);
+            }
+        };
+        self.start_turn(id, text, env, reservation).await
+    }
+
+    /// `send_message` with an environment resolved already (an intent's start).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "an intent's start resolves the environment once and passes it here, in the \
+                      task that wires the agent's environment into a start"
+        )
+    )]
+    pub(crate) async fn send_message_with(
+        &self,
+        id: AgentId,
+        text: String,
+        env: AgentEnv,
+    ) -> Result<ChatMessage, ServiceError> {
+        let reservation = self.reserve_turn(id).await?;
+        self.start_turn(id, text, env, reservation).await
+    }
+
+    /// Claims open agent `id` for a turn, and the folder too for an agent
+    /// that works in place.
+    async fn reserve_turn(&self, id: AgentId) -> Result<Reservation, ServiceError> {
         let mut reservation = self.reserve(id, Slot::Turn)?;
         let agent = self.open_agent(id).await?;
         // An agent made while its repository had source control keeps its
@@ -644,12 +744,35 @@ impl AgentService {
         if agent.works_in_place() {
             reservation.claim_folder(agent.repo_id)?;
         }
+        Ok(reservation)
+    }
+
+    /// Records the user's message and spawns its turn, given `env`.
+    async fn start_turn(
+        &self,
+        id: AgentId,
+        text: String,
+        env: AgentEnv,
+        reservation: Reservation,
+    ) -> Result<ChatMessage, ServiceError> {
         let message = self.append(id, Role::User, &text).await?;
         // Nothing below awaits before the spawn, so a caller that stops waiting
         // cannot leave a recorded message without a turn. The task sets `Working`.
         let svc = self.clone();
-        tokio::spawn(async move { svc.run_turn(id, text, reservation).await });
+        tokio::spawn(async move { svc.run_turn(id, text, env, reservation).await });
         Ok(message)
+    }
+
+    /// Logs a message refused for its environment by the failure's class and
+    /// the agent, never its sentence: at `warn` for the first refusal since
+    /// an environment last resolved, else at `debug`.
+    fn log_refusal(&self, id: AgentId, e: &ServiceError) {
+        let logged = e.logged();
+        if self.inner.refusal_warned.swap(true, Ordering::Relaxed) {
+            tracing::debug!(agent_id = %id, "{logged}");
+        } else {
+            tracing::warn!(agent_id = %id, "{logged}");
+        }
     }
 
     /// Number of agents with a turn in flight (state `Working` or `Quiet`).
@@ -741,16 +864,24 @@ impl AgentService {
 
     /// Owns the turn from start to final state. Store errors and panics inside
     /// the turn are recorded as a failure, so the agent always ends `Done` or `Dead`.
-    async fn run_turn(self, id: AgentId, prompt: String, reservation: Reservation) {
-        let end = match AssertUnwindSafe(self.drive_turn(id, prompt))
+    ///
+    /// The turn has one [`Masker`], made from `env`: it masks the turn's
+    /// stream, and each failure that does not come through it, before that
+    /// is kept or logged.
+    async fn run_turn(self, id: AgentId, prompt: String, env: AgentEnv, reservation: Reservation) {
+        let masker = Arc::new(Masker::new(&env));
+        let end = match AssertUnwindSafe(self.drive_turn(id, prompt, env, &masker))
             .catch_unwind()
             .await
         {
             Ok(Ok(end)) => end,
-            Ok(Err(e)) => self.abort_turn(id, &format!("turn aborted: {e}")).await,
+            Ok(Err(e)) => {
+                self.abort_turn(id, &e.to_string(), &e.logged(), &masker)
+                    .await
+            }
             Err(panic) => {
-                let reason = format!("turn aborted: {}", panic_message(&*panic));
-                self.abort_turn(id, &reason).await
+                let cause = panic_message(&*panic);
+                self.abort_turn(id, &cause, &cause, &masker).await
             }
         };
         let state = match end {
@@ -760,11 +891,21 @@ impl AgentService {
         match self.persist_state(id, state).await {
             Ok(agent) => reservation.release_with(EventKind::AgentUpdated(agent)),
             // The reservation is still released when it drops here.
-            Err(e) => tracing::error!(agent_id = %id, "could not record the end of a turn: {e}"),
+            Err(e) => tracing::error!(
+                agent_id = %id,
+                "could not record the end of a turn: {}",
+                masker.mask_for_log(&e.logged())
+            ),
         }
     }
 
-    async fn drive_turn(&self, id: AgentId, prompt: String) -> Result<TurnEnd, ServiceError> {
+    async fn drive_turn(
+        &self,
+        id: AgentId,
+        prompt: String,
+        env: AgentEnv,
+        masker: &Arc<Masker>,
+    ) -> Result<TurnEnd, ServiceError> {
         self.set_state(id, AgentState::Working).await?;
         // Read fresh: the previous turn may have recorded a new session id.
         let agent = self
@@ -786,12 +927,18 @@ impl AgentService {
             resume_session_id: agent.harness_session_id,
             model: None,
             system_prompt_append: self.inner.store.agent_system_prompt_append(id).await?,
-            // Until the agent's environment is resolved for each message.
-            env: AgentEnv::default(),
+            env,
         };
+        // Everything that reads the turn's events reads them masked: the loop
+        // below, and `wait_for_exit` after the turn's end.
         let mut stream = match self.inner.harness.run_turn(request).await {
-            Ok(stream) => stream,
-            Err(e) => return self.record_failure(id, None, &e.to_string()).await,
+            Ok(stream) => masked_events(stream, Arc::clone(masker)),
+            // Before any event: the error's text, masked on its own.
+            Err(e) => {
+                return self
+                    .record_failure(id, None, &masker.mask(&e.to_string()))
+                    .await
+            }
         };
         let mut reply = Reply::default();
         let mut quiet = false;
@@ -900,6 +1047,10 @@ impl AgentService {
 
     /// Keeps the text streamed but not yet saved (`partial`), then records the
     /// failure. The session id is kept.
+    ///
+    /// Both are masked already, each on its own (never the two joined: a
+    /// failure's stderr tail is found by the harness's words, which an agent
+    /// can write too); the daemon's prefix goes before `reason` after that.
     async fn record_failure(
         &self,
         id: AgentId,
@@ -914,11 +1065,20 @@ impl AgentService {
         Ok(TurnEnd::Dead)
     }
 
-    /// Best-effort failure record for a turn that could not finish normally.
-    async fn abort_turn(&self, id: AgentId, reason: &str) -> TurnEnd {
-        tracing::error!(agent_id = %id, "{reason}");
-        if let Err(e) = self.record_failure(id, None, reason).await {
-            tracing::error!(agent_id = %id, "could not record turn failure: {e}");
+    /// Best-effort failure record for a turn that could not finish normally,
+    /// of `cause` (an error's text, or a panic's): kept masked by name, and
+    /// logged as `logged` (the error's [`ServiceError::logged`]) masked for
+    /// the log, which names no variable. Each is masked on its own, before
+    /// the daemon's words go before it.
+    async fn abort_turn(&self, id: AgentId, cause: &str, logged: &str, masker: &Masker) -> TurnEnd {
+        tracing::error!(agent_id = %id, "turn aborted: {}", masker.mask_for_log(logged));
+        let reason = format!("turn aborted: {}", masker.mask(cause));
+        if let Err(e) = self.record_failure(id, None, &reason).await {
+            tracing::error!(
+                agent_id = %id,
+                "could not record turn failure: {}",
+                masker.mask_for_log(&e.logged())
+            );
         }
         TurnEnd::Dead
     }
@@ -1044,6 +1204,7 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
 mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
     use async_trait::async_trait;
     use chrono::{DateTime, FixedOffset};
@@ -1057,17 +1218,20 @@ mod tests {
     };
     use smithagents_core::limits::{PlanStatus, PlanWindow, RateLimitReading, TurnUsage};
     use smithagents_core::palette::palette;
+    use smithagents_plugin_host::Secret;
     use tempfile::TempDir;
     use tokio::sync::broadcast;
 
     use super::*;
-    use crate::harness::claude::ClaudeCodeHarness;
+    use crate::harness::claude::{ClaudeCodeHarness, STDERR_TAIL};
     use crate::harness::fake::FakeHarness;
     use crate::harness::{
         HarnessError, HarnessEvent, StructuredRequest, StructuredResult, TurnRequest,
     };
     use crate::limits::{FixedClock, LimitsMonitor, ScriptedProbe, WallClock};
+    use crate::secrets::AgentEnvSource;
     use crate::store::{RunKind, RunUsageRow};
+    use crate::test_log::Log;
 
     /// A `quiet_after` long enough that no test without a delay ever goes quiet.
     const NEVER_QUIET: Duration = Duration::from_secs(60);
@@ -3208,5 +3372,496 @@ mod tests {
         assert!(rows.is_empty(), "{rows:?}");
         let plan = fx.store.plan_windows().await.unwrap();
         assert!(plan.is_empty(), "{plan:?}");
+    }
+
+    // ------------------------------------------------- the agent's environment
+
+    /// A made-up value, and the variable that holds it.
+    const VALUE: &str = "ghx-12345-5ecret";
+    /// What a source says while GH_TOKEN does not resolve.
+    const UNRESOLVED: &str = "the agent's environment could not be put together: GH_TOKEN (Fake \
+                              Vault is not signed in). See Settings, Secrets.";
+    /// What the log gives for a message refused for its environment.
+    const CLASS: &str = "the agent's environment could not be put together";
+
+    /// A source of agent environments whose answer a test switches; it
+    /// counts how often it is asked. It answers no variables until switched.
+    #[derive(Clone)]
+    struct SwitchedEnv {
+        answer: Arc<Mutex<Result<AgentEnv, String>>>,
+        asked: Arc<AtomicUsize>,
+    }
+
+    impl SwitchedEnv {
+        fn new() -> SwitchedEnv {
+            SwitchedEnv {
+                answer: Arc::new(Mutex::new(Ok(AgentEnv::default()))),
+                asked: Arc::default(),
+            }
+        }
+
+        fn fail(&self, sentence: &str) {
+            *self.answer.lock().unwrap() = Err(sentence.into());
+        }
+
+        fn give(&self, vars: &[(&str, &str)]) {
+            *self.answer.lock().unwrap() = Ok(env_of(vars));
+        }
+
+        fn asked(&self) -> usize {
+            self.asked.load(AtomicOrdering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl AgentEnvSource for SwitchedEnv {
+        async fn agent_env(&self) -> Result<AgentEnv, String> {
+            self.asked.fetch_add(1, AtomicOrdering::SeqCst);
+            self.answer.lock().unwrap().clone()
+        }
+    }
+
+    fn env_of(vars: &[(&str, &str)]) -> AgentEnv {
+        AgentEnv::new(
+            vars.iter()
+                .map(|(name, value)| ((*name).to_owned(), Secret::new(*value)))
+                .collect(),
+        )
+    }
+
+    /// The names of a request's environment, and the value of each.
+    fn given(env: &AgentEnv) -> Vec<(String, String)> {
+        env.names()
+            .map(|name| {
+                let value = env.get(name).map(Secret::expose).unwrap_or_default();
+                (name.to_owned(), value.to_owned())
+            })
+            .collect()
+    }
+
+    fn given_one(name: &str, value: &str) -> Vec<(String, String)> {
+        vec![(name.to_owned(), value.to_owned())]
+    }
+
+    /// The lines of `log` at `WARN` that give `CLASS` for agent `id`.
+    fn refusals_warned(log: &Log, id: AgentId) -> usize {
+        log.lines(CLASS)
+            .iter()
+            .filter(|line| line.contains("WARN") && line.contains(&id.to_string()))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn a_message_is_refused_and_not_kept_while_a_variable_does_not_resolve() {
+        let fx = fixture(vec![a_turn()]).await;
+        let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
+        let source = SwitchedEnv::new();
+        fx.svc.set_agent_env(Arc::new(source.clone()));
+        source.fail(UNRESOLVED);
+        let mut rx = fx.live();
+
+        let err = fx
+            .svc
+            .send_message(agent.id, "hi".into())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, ServiceError::AgentEnvUnresolved(s)
+                if s.contains("GH_TOKEN (Fake Vault is not signed in)")),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            UNRESOLVED,
+            "the source's sentence, unchanged"
+        );
+        assert_eq!(
+            err.status_and_code(),
+            (StatusCode::CONFLICT, "agent_env_unresolved")
+        );
+        assert!(
+            fx.messages(agent.id).await.is_empty(),
+            "the refused message is not kept"
+        );
+        assert!(fx.harness.requests().is_empty());
+        assert!(!fx.svc.turn_in_flight(agent.id));
+        assert_eq!(fx.agent(agent.id).await.state, AgentState::Idle);
+        assert!(
+            matches!(rx.try_recv(), Err(broadcast::error::TryRecvError::Empty)),
+            "nothing is published"
+        );
+
+        source.give(&[("GH_TOKEN", VALUE)]);
+        fx.svc.send_message(agent.id, "hi".into()).await.unwrap();
+        until_turn_ends(&mut rx, agent.id).await;
+        let reqs = fx.harness.requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(given(&reqs[0].env), given_one("GH_TOKEN", VALUE));
+        assert_eq!(
+            fx.messages(agent.id).await,
+            [
+                (Role::User, "hi".to_string()),
+                (Role::Assistant, "ok".to_string())
+            ]
+        );
+        assert_eq!(source.asked(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_environment_is_asked_for_again_at_each_message() {
+        let fx = fixture(vec![a_turn(), a_turn(), a_turn()]).await;
+        let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
+        // Without a source, a turn is given no variables.
+        assert_eq!(run_one_turn(&fx, &fx.svc, agent.id).await, AgentState::Done);
+        assert!(fx.harness.requests()[0].env.is_empty());
+
+        let source = SwitchedEnv::new();
+        fx.svc.set_agent_env(Arc::new(source.clone()));
+        source.give(&[("GH_TOKEN", VALUE)]);
+        assert_eq!(run_one_turn(&fx, &fx.svc, agent.id).await, AgentState::Done);
+        // Nothing of the last turn's environment is kept for the next.
+        source.give(&[("NPM_TOKEN", "npm-5ecret-other")]);
+        assert_eq!(run_one_turn(&fx, &fx.svc, agent.id).await, AgentState::Done);
+
+        let reqs = fx.harness.requests();
+        assert_eq!(given(&reqs[1].env), given_one("GH_TOKEN", VALUE));
+        assert_eq!(
+            given(&reqs[2].env),
+            given_one("NPM_TOKEN", "npm-5ecret-other")
+        );
+        assert_eq!(source.asked(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_turn_and_the_folder_are_claimed_before_the_environment_is_asked_for() {
+        let harness =
+            FakeHarness::scripted(vec![a_turn(), a_turn()]).with_delay(Duration::from_millis(200));
+        let fx = fixture_with(harness, NEVER_QUIET).await;
+        let plain = add_plain(&fx, "notes").await;
+        let a = fx.svc.create_agent(plain.id).await.unwrap();
+        let b = fx.svc.create_agent(plain.id).await.unwrap();
+        let source = SwitchedEnv::new();
+        fx.svc.set_agent_env(Arc::new(source.clone()));
+        let mut rx = fx.live();
+
+        fx.svc.send_message(a.id, "go".into()).await.unwrap();
+        assert_eq!(source.asked(), 1);
+        // A message refused for its turn or its folder never asks.
+        let err = fx.svc.send_message(a.id, "again".into()).await.unwrap_err();
+        assert!(matches!(err, ServiceError::TurnInProgress), "{err:?}");
+        let err = fx.svc.send_message(b.id, "go".into()).await.unwrap_err();
+        assert!(matches!(err, ServiceError::FolderBusy), "{err:?}");
+        assert_eq!(source.asked(), 1);
+        until_turn_ends(&mut rx, a.id).await;
+
+        // A message refused for its environment frees the agent and the
+        // folder it claimed.
+        source.fail(UNRESOLVED);
+        let err = fx.svc.send_message(b.id, "go".into()).await.unwrap_err();
+        assert!(
+            matches!(err, ServiceError::AgentEnvUnresolved(_)),
+            "{err:?}"
+        );
+        assert_eq!(source.asked(), 2);
+        assert!(!fx.svc.turn_in_flight(b.id));
+        assert!(!fx.svc.folder_busy(plain.id));
+        assert!(fx.messages(b.id).await.is_empty());
+
+        source.give(&[]);
+        fx.svc.send_message(a.id, "next".into()).await.unwrap();
+        until_turn_ends(&mut rx, a.id).await;
+        assert_eq!(fx.harness.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn send_message_with_gives_the_turn_the_environment_it_is_handed() {
+        let fx = fixture(vec![vec![
+            started("s1"),
+            text("the brief's ghx-12345-5ecret"),
+            completed("s1", None),
+        ]])
+        .await;
+        let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
+        let source = SwitchedEnv::new();
+        fx.svc.set_agent_env(Arc::new(source.clone()));
+        // The source is not asked: the environment was resolved already.
+        source.fail(UNRESOLVED);
+        let mut rx = fx.live();
+
+        let message = fx
+            .svc
+            .send_message_with(agent.id, "brief".into(), env_of(&[("GH_TOKEN", VALUE)]))
+            .await
+            .unwrap();
+        assert_eq!((message.role, message.text.as_str()), (Role::User, "brief"));
+        until_turn_ends(&mut rx, agent.id).await;
+        assert_eq!(source.asked(), 0);
+        assert_eq!(
+            given(&fx.harness.requests()[0].env),
+            given_one("GH_TOKEN", VALUE)
+        );
+        // Its turn is masked with what it was handed.
+        assert_eq!(
+            fx.messages(agent.id).await.last().unwrap(),
+            &(Role::Assistant, "the brief's [GH_TOKEN]".to_string())
+        );
+    }
+
+    // Review Focus 2.
+    #[tokio::test]
+    async fn what_a_turn_prints_is_masked_before_it_is_kept_or_published() {
+        let fx = fixture(vec![
+            vec![
+                started("s1"),
+                text("token ghx-123"),
+                text("45-5ecret"),
+                tool("Bash", "echo ghx-12345-5ecret"),
+                completed("s1", Some("ghx-12345-5ecret")),
+            ],
+            vec![started("s1"), failed("stderr ghx-12345-5ecret")],
+            // Nothing streamed: the result is the reply.
+            vec![
+                started("s1"),
+                completed("s1", Some("only ghx-12345-5ecret")),
+            ],
+            // A failure after the turn's end, read by the drain.
+            vec![
+                started("s1"),
+                text("done"),
+                completed("s1", Some("done")),
+                failed(&format!(
+                    "claude exited with exit status: 1{STDERR_TAIL}ghx-12345-5ecret"
+                )),
+            ],
+            vec![
+                started("s1"),
+                text("half ghx-12345-5ecret"),
+                HarnessEvent::TurnCompleted {
+                    session_id: "s1".into(),
+                    is_error: true,
+                    result_text: Some("refused ghx-12345-5ecret".into()),
+                },
+            ],
+        ])
+        .await;
+        let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
+        let source = SwitchedEnv::new();
+        fx.svc.set_agent_env(Arc::new(source.clone()));
+        source.give(&[("GH_TOKEN", VALUE)]);
+        let mut rx = fx.live();
+
+        let mut events = Vec::new();
+        for prompt in ["one", "two", "three", "four", "five"] {
+            fx.svc.send_message(agent.id, prompt.into()).await.unwrap();
+            events.extend(until_turn_ends(&mut rx, agent.id).await);
+        }
+        for event in &events {
+            if matches!(
+                event,
+                EventKind::TurnDelta { .. } | EventKind::MessageAppended(_)
+            ) {
+                assert!(!describe(event).contains("5ecret"), "{event:?}");
+            }
+        }
+        let deltas: Vec<String> = events
+            .iter()
+            .filter_map(|event| match event {
+                EventKind::TurnDelta { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(deltas, ["token ", "[GH_TOKEN]", "done", "half [GH_TOKEN]"]);
+        let failure = |text: &str| (Role::Assistant, format!("{FAILURE_PREFIX}{text}"));
+        let said = |role: Role, text: &str| (role, text.to_string());
+        assert_eq!(
+            fx.messages(agent.id).await,
+            [
+                said(Role::User, "one"),
+                said(Role::Assistant, "token [GH_TOKEN]"),
+                said(Role::Tool, "Bash: echo [GH_TOKEN]"),
+                said(Role::User, "two"),
+                failure("stderr [GH_TOKEN]"),
+                said(Role::User, "three"),
+                said(Role::Assistant, "only [GH_TOKEN]"),
+                said(Role::User, "four"),
+                said(Role::Assistant, "done"),
+                failure(&format!(
+                    "claude exited with exit status: 1{STDERR_TAIL}[GH_TOKEN]"
+                )),
+                said(Role::User, "five"),
+                said(Role::Assistant, "half [GH_TOKEN]"),
+                failure("refused [GH_TOKEN]"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failure_is_masked_on_its_own_and_not_with_the_text_before_it() {
+        // The agent wrote the harness's stderr words; the harness's own
+        // failure then has a tail cut through the value. Masked together,
+        // the agent's words would be taken for the tail's start, and the
+        // value's end at the real cut would show.
+        let fx = fixture(vec![vec![
+            started("s1"),
+            text(&format!("see{STDERR_TAIL}")),
+            failed(&format!(
+                "claude exited with exit status: 1{STDERR_TAIL}…5ecret tail"
+            )),
+        ]])
+        .await;
+        let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
+        let source = SwitchedEnv::new();
+        fx.svc.set_agent_env(Arc::new(source.clone()));
+        source.give(&[("GH_TOKEN", VALUE)]);
+
+        assert_eq!(run_one_turn(&fx, &fx.svc, agent.id).await, AgentState::Dead);
+        assert_eq!(
+            fx.messages(agent.id).await[1..],
+            [
+                (Role::Assistant, format!("see{STDERR_TAIL}")),
+                (
+                    Role::Assistant,
+                    format!(
+                        "{FAILURE_PREFIX}claude exited with exit status: 1{STDERR_TAIL}…[GH_TOKEN] \
+                         tail"
+                    )
+                ),
+            ]
+        );
+    }
+
+    /// A harness whose turn cannot start, with an error that says `0`.
+    struct FailsToStart(&'static str);
+
+    #[async_trait]
+    impl Harness for FailsToStart {
+        async fn run_turn(
+            &self,
+            _req: TurnRequest,
+        ) -> Result<BoxStream<'static, HarnessEvent>, HarnessError> {
+            Err(HarnessError::Failed(self.0.into()))
+        }
+
+        async fn run_structured(
+            &self,
+            _req: StructuredRequest,
+        ) -> Result<StructuredResult, HarnessError> {
+            Err(HarnessError::Failed("not used".into()))
+        }
+    }
+
+    /// A harness whose stream panics with `0`.
+    struct PanicsWith(&'static str);
+
+    #[async_trait]
+    impl Harness for PanicsWith {
+        async fn run_turn(
+            &self,
+            _req: TurnRequest,
+        ) -> Result<BoxStream<'static, HarnessEvent>, HarnessError> {
+            let said = self.0;
+            Ok(stream::once(async move { panic!("{said}") }).boxed())
+        }
+
+        async fn run_structured(
+            &self,
+            _req: StructuredRequest,
+        ) -> Result<StructuredResult, HarnessError> {
+            Err(HarnessError::Failed("not used".into()))
+        }
+    }
+
+    // Every line of a turn is logged on this test's thread: a
+    // current-thread runtime runs the turn's task there.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failure_outside_the_stream_is_masked_before_it_is_kept_or_logged() {
+        let fx = fixture(vec![]).await;
+        let source = SwitchedEnv::new();
+        source.give(&[("GH_TOKEN", VALUE)]);
+        let (log, _capturing) = Log::capture();
+        let harnesses: [(Arc<dyn Harness>, &str); 2] = [
+            (
+                Arc::new(FailsToStart("could not start ghx-12345-5ecret")),
+                "harness run failed: could not start [GH_TOKEN]",
+            ),
+            (
+                Arc::new(PanicsWith("exploded ghx-12345-5ecret")),
+                "turn aborted: panic: exploded [GH_TOKEN]",
+            ),
+        ];
+        for (harness, kept) in harnesses {
+            let svc = AgentService::new(
+                fx.store.clone(),
+                fx.bus.clone(),
+                harness,
+                fx.paths.clone(),
+                NEVER_QUIET,
+            );
+            svc.set_agent_env(Arc::new(source.clone()));
+            let agent = svc.create_agent(fx.repo.id).await.unwrap();
+            assert_eq!(run_one_turn(&fx, &svc, agent.id).await, AgentState::Dead);
+            assert_eq!(
+                fx.messages(agent.id).await.last().unwrap(),
+                &(Role::Assistant, format!("{FAILURE_PREFIX}{kept}"))
+            );
+        }
+        // The log masks the value too, and names no variable.
+        assert_eq!(log.lines("turn aborted: panic: exploded [secret]").len(), 1);
+        let logged = log.lines("");
+        assert!(!logged.is_empty());
+        for line in logged {
+            assert!(
+                !line.contains("5ecret") && !line.contains("GH_TOKEN"),
+                "{line}"
+            );
+        }
+    }
+
+    // Every line is logged on this test's thread (a current-thread
+    // runtime); `crate::test_log` captures `info` and above, so the `debug`
+    // line of a repeated refusal is not seen here: `tests/api.rs` counts
+    // both levels.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_refusal_is_logged_by_its_class_at_warn_once_until_the_environment_resolves() {
+        let fx = fixture(vec![a_turn()]).await;
+        let a = fx.svc.create_agent(fx.repo.id).await.unwrap();
+        let b = fx.svc.create_agent(fx.repo.id).await.unwrap();
+        let source = SwitchedEnv::new();
+        fx.svc.set_agent_env(Arc::new(source.clone()));
+        // A token pasted as a variable's name: the sentence names it, the
+        // log never does.
+        let pasted = "ghp_fake5ecret0000000000000000000000000000";
+        source.fail(&format!(
+            "the agent's environment could not be put together: {pasted} (the variable \
+             {pasted}_POINTED is not set). See Settings, Secrets."
+        ));
+        let (log, _capturing) = Log::capture();
+
+        // One flag for the service, not one for each agent.
+        for id in [a.id, a.id, b.id] {
+            let err = fx.svc.send_message(id, "hi".into()).await.unwrap_err();
+            assert!(err.to_string().contains(pasted), "{err}");
+            assert_eq!(err.logged(), CLASS);
+        }
+        assert_eq!(
+            (refusals_warned(&log, a.id), refusals_warned(&log, b.id)),
+            (1, 0)
+        );
+
+        // An environment resolves: the next refusal is a warning again.
+        source.give(&[]);
+        assert_eq!(run_one_turn(&fx, &fx.svc, a.id).await, AgentState::Done);
+        source.fail(&format!(
+            "the agent's environment could not be put together: {pasted} (the variable \
+             {pasted}_POINTED is not set). See Settings, Secrets."
+        ));
+        fx.svc.send_message(b.id, "hi".into()).await.unwrap_err();
+        assert_eq!(refusals_warned(&log, b.id), 1);
+
+        for line in log.lines("") {
+            for held in ["ghp", "5ecret", "POINTED", "See Settings"] {
+                assert!(!line.contains(held), "{held:?} is in the log: {line}");
+            }
+        }
     }
 }

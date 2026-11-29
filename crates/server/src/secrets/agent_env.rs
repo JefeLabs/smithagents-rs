@@ -21,8 +21,9 @@ pub(crate) const RESERVED_VARIABLE: &str = "The names SMITHAGENTS_*, LD_*, DYLD_
 pub(crate) const TOO_MANY_VARIABLES: &str = "A Workspace's agents are given at most 64 variables.";
 
 /// How every sentence of the agent's environment begins, and the line the
-/// daemon's log gives while the file cannot be used.
-const COULD_NOT: &str = "the agent's environment could not be put together";
+/// daemon's log gives while the file cannot be used; alone, what the agent
+/// service's log gives for a message refused for it.
+pub(crate) const COULD_NOT: &str = "the agent's environment could not be put together";
 /// Where the owner sees what to fix.
 const SEE: &str = "See Settings, Secrets.";
 
