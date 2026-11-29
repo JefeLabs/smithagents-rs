@@ -468,10 +468,12 @@ mod tests {
     use crate::api::{serve_socket, Liveness};
     use crate::events::EventBus;
 
-    /// Pings every 50 ms; an events socket silent for 200 ms is closed.
+    /// Pings every 250 ms; an events socket silent for 1 s is closed. The
+    /// limit leaves room for a stall of half a second on the one test thread
+    /// that runs both the server and the client.
     const QUICK: Liveness = Liveness {
-        ping_every: Duration::from_millis(50),
-        silence_limit: Duration::from_millis(200),
+        ping_every: Duration::from_millis(250),
+        silence_limit: Duration::from_secs(1),
     };
     /// Far longer than anything here should take; only guards against a hang.
     const PATIENCE: Duration = Duration::from_secs(15);

@@ -1640,6 +1640,20 @@ pub(crate) async fn serve_socket(
     pings.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
+            // In this order. A frame that has already arrived counts before
+            // the silence is judged, even after a stall that made both ready.
+            // Then the silence, then a ping (due once an interval), then the
+            // events. Neither the read nor the ping can stay ready for ever
+            // and keep the events waiting: each frame read is consumed, and
+            // a ping is due once an interval. A client that sends without
+            // pause delays only its own events.
+            biased;
+            incoming = socket.recv() => match incoming {
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
+                // Any frame says the client is there. Its pings are answered
+                // with pongs by the protocol layer.
+                Some(Ok(_)) => heard_by = tokio::time::Instant::now() + liveness.silence_limit,
+            },
             () = tokio::time::sleep_until(heard_by) => return,
             _ = pings.tick() => {
                 let ping = socket.send(Message::Ping(Bytes::new()));
@@ -1664,12 +1678,6 @@ pub(crate) async fn serve_socket(
                     return;
                 }
                 Err(RecvError::Closed) => return,
-            },
-            incoming = socket.recv() => match incoming {
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return,
-                // Any frame says the client is there. Its pings are answered
-                // with pongs by the protocol layer.
-                Some(Ok(_)) => heard_by = tokio::time::Instant::now() + liveness.silence_limit,
             },
         }
     }
@@ -2290,10 +2298,12 @@ mod tests {
 
         use super::super::*;
 
-        /// Pings every 50 ms; a socket silent for 200 ms is closed.
+        /// Pings every 250 ms; a socket silent for 1 s is closed. The limit
+        /// leaves room for a stall of half a second on the one test thread
+        /// that runs both the server and the client.
         const QUICK: Liveness = Liveness {
-            ping_every: Duration::from_millis(50),
-            silence_limit: Duration::from_millis(200),
+            ping_every: Duration::from_millis(250),
+            silence_limit: Duration::from_secs(1),
         };
         /// Far longer than anything here should take; only guards against a hang.
         const PATIENCE: Duration = Duration::from_secs(15);
@@ -2375,7 +2385,8 @@ mod tests {
                 }
             });
 
-            tokio::time::sleep(QUICK.silence_limit * 4).await;
+            // Past the silence limit, and six ping intervals.
+            tokio::time::sleep(QUICK.silence_limit + QUICK.ping_every * 2).await;
             assert!(pings.load(Ordering::SeqCst) >= 3, "pinged {:?}", pings);
             assert_eq!(clients.load(Ordering::SeqCst), 1, "closed");
             bus.publish(EventKind::AgentClosed {
@@ -2405,27 +2416,37 @@ mod tests {
         #[tokio::test]
         async fn events_sent_to_a_silent_peer_do_not_postpone_its_close() {
             // A trickle, every write of which goes through; and a flood, which
-            // fills the peer's window so that a write waits.
-            for (what, size, pause, count) in [
-                ("a trickle", 100, Duration::from_millis(20), 1000),
-                ("a flood", 16 * 1024, Duration::ZERO, 400),
+            // fills the socket's buffers and the peer's window so that a
+            // write waits. Both go on until the socket closes (or for longer
+            // than the wait below): about 5 KB/s, and about 16 MB/s, more
+            // than any socket buffer holds within the silence limit. Paced,
+            // so the socket keeps up with the bus until a write waits, and no
+            // lag can close it in place of the silence.
+            for (what, size, pause) in [
+                ("a trickle", 100, Duration::from_millis(20)),
+                ("a flood", 16 * 1024, Duration::from_millis(1)),
             ] {
                 let bus = EventBus::new(512);
                 let (port, clients) = events_server(bus.clone(), QUICK).await;
                 let _silent = silent_client(port).await;
+                let opened = Instant::now();
                 counted(&clients, 1, what).await;
                 let publisher = tokio::spawn(async move {
-                    for _ in 0..count {
+                    loop {
                         bus.publish(delta(size));
-                        if pause.is_zero() {
-                            tokio::task::yield_now().await;
-                        } else {
-                            tokio::time::sleep(pause).await;
-                        }
+                        tokio::time::sleep(pause).await;
                     }
                 });
                 counted(&clients, 0, what).await;
                 publisher.abort();
+                // Not postponed: closed at the silence limit, with room for a
+                // stall. (A write left to wait is let through by the system
+                // only after seconds: about 5 s on macOS.)
+                assert!(
+                    opened.elapsed() < QUICK.silence_limit * 3,
+                    "{what}: closed {:?} after it opened",
+                    opened.elapsed()
+                );
             }
         }
     }
