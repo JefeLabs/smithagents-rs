@@ -2529,7 +2529,8 @@ fn removing_a_workspace_deletes_nothing_on_disk(cx: &mut TestAppContext) {
     assert_eq!(
         label(cx, window, REMOVE_DESCRIPTION_ID),
         format!(
-            "Its folder, {}, stays on disk with its intents and chats.",
+            "Its folder, {}, stays on disk with its intents and chats. \
+             Work it has queued keeps running until it is done.",
             studio_folder.display()
         )
     );

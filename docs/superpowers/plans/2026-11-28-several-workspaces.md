@@ -58,7 +58,7 @@
 | Page's way back | `Back to <name>` (and Escape) |
 | Row menu | `Edit…`, `Remove…`; on the open Workspace both disabled under `Open another Workspace first.` |
 | New | button `New Workspace`; fields `Name`, `Where it runs` with `This computer`; buttons `Create Workspace`, `Cancel`; refusal `Enter a name` |
-| Remove | title `Remove <name> from this app?`; text `Its folder, <folder>, stays on disk with its intents and chats.`; buttons `Remove`, `Cancel` (Cancel is the default) |
+| Remove | title `Remove <name> from this app?`; text `Its folder, <folder>, stays on disk with its intents and chats. Work it has queued keeps running until it is done.`; buttons `Remove`, `Cancel` (Cancel is the default) |
 | Card menu, app menu | the Workspaces, then `New Workspace…` and `Workspaces…`; the app menu's `Workspaces…` is ⇧⌘O (`cmd-shift-o`) |
 | Status bar | `The list of Workspaces could not be read. It was set aside as app-workspaces.json.unreadable.` |
 
@@ -1066,7 +1066,7 @@ Tests: pure (`tests/workspace_vm.rs`) and headless (`tests/app_root.rs`).
   pub const NEWER_REMOVE_TEXT: &str = "Nothing on disk is deleted.";
   pub fn edit_title(name: &str) -> String;           // "Edit {name}"
   pub fn remove_title(name: &str) -> String;         // "Remove {name} from this app?"
-  pub fn remove_local_text(folder: &Path) -> String; // "Its folder, {folder}, stays on disk with its intents and chats."
+  pub fn remove_local_text(folder: &Path) -> String; // "Its folder, {folder}, stays on disk with its intents and chats. Work it has queued keeps running until it is done."
   /// `None`: not in the menu; `Some(enabled)`.
   #[derive(Debug, Clone, PartialEq, Eq)]
   pub struct RowMenuVm { pub edit: Option<bool>, pub remove: Option<bool>, pub reason: Option<&'static str> }
@@ -1115,7 +1115,7 @@ Tests: pure (`tests/workspace_vm.rs`) and headless (`tests/app_root.rs`).
   fn the_remove_question_names_what_stays() {
       assert_eq!(remove_title("Studio"), "Remove Studio from this app?");
       assert_eq!(remove_local_text(Path::new("/path/to/folder")),
-                 "Its folder, /path/to/folder, stays on disk with its intents and chats.");
+                 "Its folder, /path/to/folder, stays on disk with its intents and chats. Work it has queued keeps running until it is done.");
       assert_eq!(edit_title("Studio"), "Edit Studio");
   }
 
@@ -1128,7 +1128,7 @@ Tests: pure (`tests/workspace_vm.rs`) and headless (`tests/app_root.rs`).
       // show the page; Studio's menu; Remove…
       assert_eq!(label(cx, window, REMOVE_TITLE_ID), "Remove Studio from this app?");
       assert_eq!(label(cx, window, REMOVE_DESCRIPTION_ID),
-                 format!("Its folder, {}, stays on disk with its intents and chats.", studio_folder.display()));
+                 format!("Its folder, {}, stays on disk with its intents and chats. Work it has queued keeps running until it is done.", studio_folder.display()));
       click(cx, window, REMOVE_CONFIRM_ID);
       assert_eq!(names(&read_json(&home.join("app-workspaces.json"))), ["Local"]);
       assert_eq!(every_file_with_its_bytes(&home), before);

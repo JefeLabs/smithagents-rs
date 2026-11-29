@@ -65,10 +65,13 @@ pub fn remove_title(name: &str) -> String {
     format!("Remove {name} from this app?")
 }
 
-/// The question's text for a Workspace on this computer: its folder stays.
+/// The question's text for a Workspace on this computer: its folder stays,
+/// and so does its daemon, which works through what it has queued: the app
+/// does not stop it (it stops by itself once idle).
 pub fn remove_local_text(folder: &Path) -> String {
     format!(
-        "Its folder, {}, stays on disk with its intents and chats.",
+        "Its folder, {}, stays on disk with its intents and chats. \
+         Work it has queued keeps running until it is done.",
         folder.display()
     )
 }

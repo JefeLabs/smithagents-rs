@@ -289,7 +289,8 @@ fn the_remove_question_names_what_stays() {
     assert_eq!(remove_title("Studio"), "Remove Studio from this app?");
     assert_eq!(
         remove_local_text(Path::new("/path/to/folder")),
-        "Its folder, /path/to/folder, stays on disk with its intents and chats."
+        "Its folder, /path/to/folder, stays on disk with its intents and chats. \
+         Work it has queued keeps running until it is done."
     );
     assert_eq!(NEWER_REMOVE_TEXT, "Nothing on disk is deleted.");
     assert_eq!(edit_title("Studio"), "Edit Studio");

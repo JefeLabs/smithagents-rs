@@ -283,7 +283,8 @@ bar has the daemon's sentence.
 **Removing.** "Remove build box from this app?" with "The daemon and
 everything in ~/.smithagents on dev@build.example stay as they are.", or for
 a local one "Its folder, /path/to/folder, stays on disk with its intents and
-chats." Buttons "Remove" and "Cancel"; Cancel is the default.
+chats. Work it has queued keeps running until it is done." Buttons "Remove"
+and "Cancel"; Cancel is the default.
 
 ### The daemon: three flags and a second listener
 
