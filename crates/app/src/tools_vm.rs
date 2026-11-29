@@ -181,8 +181,9 @@ pub(crate) fn shown_text(text: &str, max: usize) -> String {
 /// A control character (tabs and line breaks among them), U+2028 and
 /// U+2029, and the bidirectional formatting characters: the marks U+061C,
 /// U+200E and U+200F, the embeddings and overrides U+202A to U+202E and the
-/// isolates U+2066 to U+2069.
-fn hides_or_reorders(c: char) -> bool {
+/// isolates U+2066 to U+2069. The record's detail cleans its texts by the
+/// same rule ([`crate::detail_vm`]).
+pub(crate) fn hides_or_reorders(c: char) -> bool {
     c.is_control()
         || matches!(
             c,

@@ -11,6 +11,7 @@ pub mod feedback;
 pub mod filter_bar;
 pub mod intents;
 pub mod rail;
+pub mod record_pane;
 pub mod settings;
 pub mod status_bar;
 pub mod tabs;

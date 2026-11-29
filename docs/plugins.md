@@ -10,7 +10,7 @@ Contents: [how it works](#how-it-works), [the contract](#the-contract),
 [the manifest](#the-manifest),
 [typed fields, roles and shapes](#typed-fields-roles-and-shapes),
 [views and filters](#views-and-filters), [icons](#icons),
-[HTTP policy](#http-policy), [secrets](#secrets), [commands](#commands),
+[in the app](#in-the-app), [HTTP policy](#http-policy), [secrets](#secrets), [commands](#commands),
 [host modes and discovery](#host-modes-and-discovery),
 [the API](#the-api), [the GitHub plugin](#the-github-plugin),
 [the feedback plugin](#the-feedback-plugin), [packing](#packing-plugins),
@@ -222,16 +222,15 @@ The scheduler starts a resource's next run `interval_secs` after the last one
 (sooner after a failure, per the back-off above, and later after a rate
 limit); a manual sync (`POST .../sync`) queues a run at once.
 
-**Tools.** A plugin declares up to 16 tools, the entries it is to have on
-the app's icon rail (the app does not show them yet: see
-[not built yet](#not-built-yet)). A tool's full id is
-`<plugin id>:<tool id>` (`github:issues`), by which the app is to remember
-the open tool, so never change a tool's id once it has shipped. A tool
-names exactly one of `view` (a `[[views]]` id) or `resource` (a kind, whose
-[default view](#views-and-filters) it opens). `placement` says where the
-app is to open the view: `bottom` (the bottom pane, the default) or `right`
-(the right pane, for a small tool). A tool without an `icon` shows the
-plugin's (see [icons](#icons)).
+**Tools.** A plugin declares up to 16 tools, the entries the app shows on
+its icon rail (see [in the app](#in-the-app)). A tool's full id is
+`<plugin id>:<tool id>` (`github:issues`), by which the app remembers the
+tool its bottom pane shows, so never change a tool's id once it has
+shipped. A tool names exactly one of `view` (a `[[views]]` id) or
+`resource` (a kind, whose [default view](#views-and-filters) it opens).
+`placement` says where the app shows the view: `bottom` (the bottom pane,
+the default) or `right` (the right pane, for a small tool). A tool without
+an `icon` shows the plugin's (see [icons](#icons)).
 `GET /v1/tools` lists them in the rail's order: the enabled plugins by name,
 ignoring case, then by id; each plugin's tools in manifest order.
 
@@ -414,8 +413,9 @@ children = { resource = "branch", columns = ["title", "protected"] }
 
 - **Columns** are field keys, in order, 1 to 16: declared fields of the
   resource, `title`, `url` or `updated_at`. A view sets no widths and no
-  colours: how the app is to draw a cell follows from its field's type (a
-  tone chip for an enum, chips for tags, a relative time for a datetime).
+  colours: how the app shows a cell follows from its field's type (a tone
+  chip for an enum, chips for tags, a relative time for a datetime, a
+  figure on the right for a number).
 - **`sort`** is the order the view opens in: a sortable field, `title` or
   `updated_at`, with `dir` `asc` or `desc` (`desc` when left out). Without
   one, a view sorts by `updated_at`, newest first; so does a listing that
@@ -429,7 +429,7 @@ children = { resource = "branch", columns = ["title", "protected"] }
   its `filter`.
 - **`children`** names a resource whose parent `ref` points at the view's
   resource, with its own `columns` and an optional `sort`, under the same
-  rules. A row is then to expand to its children in the app. One level
+  rules. The app shows a row that expands to its children. One level
   only.
 - A plugin declares at most 32 views.
 
@@ -489,15 +489,15 @@ A plugin may have an icon, and each tool one of its own, in two forms:
 - **A catalog name**: `icon = "git-pull-request"`, a name from the app's
   icon catalog in the catalog's own spelling (Lucide, kebab case),
   `^[a-z][a-z0-9-]{0,63}$`. The catalog lives in the app: the daemon does not
-  know it and checks only the name's form. The app is to draw the name from
-  its catalog, and its generic plugin icon for a name the catalog does not
+  know it and checks only the name's form. The app shows the name from its
+  catalog, and its generic plugin icon for a name the catalog does not
   have.
 - **A file**: `icon = { file = "icons/github.svg" }`, an SVG file in the
   plugin's directory. Its path is relative: 1 to 3 parts of
   `[A-Za-z0-9._-]{1,64}`, none starting with `.`, ending in `.svg`, at most
   128 bytes in all. `cargo plugins pack` copies the files a manifest names
   beside the entry file. The daemon checks the file and serves it (below),
-  but the app is not to draw it, for now: it shows its generic plugin icon
+  but the app does not draw it, for now: it shows its generic plugin icon
   in its place and never asks for the file. Drawing a third party's SVG
   safely needs more than a check of the file (see
   [not built yet](#not-built-yet)), so give a catalog name where one fits.
@@ -567,8 +567,8 @@ every icon file its manifest names is refused.
 
 **Fallback.** A tool without an icon, or whose file was refused, shows the
 plugin's icon. A plugin without one, or whose file was refused, shows none
-(its `icon` is `null`), for which the app is to draw its generic plugin
-icon, as it is for an icon file.
+(its `icon` is `null`), for which the app shows its generic plugin icon, as
+it does for an icon file.
 
 **Serving.** The status and `GET /v1/tools` name an icon as
 `{"kind": "name", "name": "circle-dot"}` or
@@ -585,6 +585,127 @@ plugin's route when the plugin names a catalog name, none, or a file that
 was refused; a tool's route when what the tool shows, by the fallback
 above, is a catalog name or none. So a tool whose own file was refused
 answers 200 with its plugin's file when that loaded.
+
+## In the app
+
+What the desktop app shows of a plugin comes from the open Workspace's
+daemon (`GET /v1/plugins`, `GET /v1/tools` and the items and values
+routes). Nothing of it is drawn in another Workspace: switching Workspaces
+drops the tools, their records, the bottom pane's tool and the selected
+record with the shell that showed them.
+
+**The rail.** Below the built-in entries, after a divider, each tool the
+daemon lists has a button, in the daemon's order, in a group that scrolls
+when it does not fit. Its tooltip and accessible name are its label. A tool
+whose plugin is not ready carries a dot at its top right, `status-warn`
+while the plugin needs a sign-in, settings or a command (`needs_auth`,
+`needs_settings`, `needs_setup`) and `status-error` once it has stopped or
+did not load (`failed`, `load_failed`), and its name is then
+`<label> (needs attention)`. A plugin that is turned off is not in
+`GET /v1/tools`, so its tools leave the rail.
+
+**Where a tool opens.** A `bottom` tool opens in the bottom pane, which
+runs under the center and the right pane, between the left pane and the
+rail; its button again, or its `Close` button, closes the pane. The pane is
+280 px high at first, and 120 to 1,000 px as it is dragged, the panes above
+it keeping at least 160 px. Whether it is open and its height are the
+app's, kept in `app-layout.json` as the right pane's width is; the tool it
+shows is the Workspace's, kept as `"bottom_tool": "<plugin>:<tool>"` in its
+`app-state.json`, and shown once the daemon lists it again. A `right` tool
+(any other placement is `bottom`) opens in the right pane in place of the
+built-in pane there; its button again closes the pane. A right tool and a
+record's detail are not remembered: the right pane comes back on its last
+built-in entry.
+
+**The table.** A tool's pane shows its view's records in a table, in the
+view's columns, its cells by type: an enum's label in its tone's colour,
+tags as chips (at most 50, then `and <n> more`), a number on the right with
+`,` between thousands and at most two decimals (`1,234`, `2.5`), a bool as
+`Yes` or `No`, a datetime as its age (`now`, `5m`, `4h`, `3d`) and a text on
+one line. Sorting and filtering are the daemon's:
+
+- Clicking a sortable column's header sorts by it, in turn descending,
+  ascending and back to the view's own sort.
+- The view's `filters` are chips above the table, and its preset (`where`)
+  is the filter it starts with, each condition a chip that can be changed
+  or cleared; `Reset filters` goes back to the preset. An `enum` or `tags`
+  field takes a menu of values (an enum's declared labels, then the values
+  the daemon lists for the field, at most 200: `More values are not
+  listed.`), of which at most 50 can be chosen; a `ref` field a menu of the
+  record ids the daemon lists, of which one; a `bool` takes `Yes`, `No` or
+  `Any`; a `datetime` and `updated_at` a span (`Last hour` … `Over 30 days
+  ago`, `Any time`); a `text` or `link` field a `contains` text of 1 to 256
+  characters; a `number` `At least` and `At most`. A condition this app
+  cannot read is a chip that says so, and is sent as it was.
+- The table reads pages of 100 records (`limit=100`) as its end comes into
+  view, and holds at most 2,000: then it says `Showing the first 2,000
+  records. Sort or filter to see the others.` It reads its rows again when
+  they may have changed (a sync of its resource, records removed under a
+  parent, a changed count), and swaps the new ones in at once.
+- A view with `children` has a row that expands to its children: one page of
+  at most 200 (`Showing the first 200.`), drawn in the parent's columns. At
+  most 20 rows are expanded at once; expanding another collapses the one
+  expanded longest ago.
+
+**A record's detail.** Selecting a row, with the mouse or the arrow keys (a
+child row too), shows its record in the right pane, in place of the pane
+there, opening it if it is closed; the focus stays in the table, so the
+arrow keys go on moving the selection, unless the table was itself in the
+right pane. The detail's
+heading is the record's title; under it is each declared field with a value,
+as its label over its value, in the resource's order, then `URL` and
+`Updated` (the time it changed, in full); then `Other fields`, collapsed,
+which shows the record's other members of `fields` as JSON: the undeclared
+ones, and a declared one whose value does not fit its type (stored before a
+declaration changed). A field with no value is left out. A newer copy of the
+record, read by a table, shows at once; a record a refresh no longer lists
+keeps its last copy; the detail closes when its tool is no longer listed or
+its plugin is turned off. A record's texts are drawn whole up to 65,536
+characters together (a record the daemon accepts has at most 64 KiB of
+`fields`), its title up to 512 and its first 64 fields; past a bound, a
+text ends with `… (<n> more characters)`. `Other fields` is drawn up to
+65,536 characters and 16 levels deep, a container deeper still as `{…}` or
+`[…]`.
+
+**What opens.** A table's cells open nothing. In the detail, the record's
+`url` and a `link` field's value are links only when they are an absolute
+`http` or `https` address read exactly as written: a host and a port the
+URL parser reads as they are written (ASCII case aside), no user or
+password, and no space, control character, bidirectional mark or backslash,
+in at most 4,096 characters. What opens is the very text the link shows,
+in the system's browser. Anything else is drawn as text and opens nothing.
+
+**What a plugin says is cleaned.** A label, a name, a message, a cell, a
+chip and a title are drawn on one line, with each control character, line
+or paragraph separator and bidirectional mark, override or isolate made a
+space, so none can reorder or hide the app's own words around it, and cut
+with an ellipsis at their bounds. A text in the detail keeps its line
+breaks and is cleaned of the rest the same way; in `Other fields` such
+characters, and the invisible ones, are written as `\uXXXX`.
+
+**A plugin that is not ready.** Its tools stay on the rail, marked, and a
+tool's pane says, above the table, which still lists the records stored
+(`<name>` is the plugin's name, else its id; `<message>` is the daemon's,
+which says what to run, on one line):
+
+| State | The pane says |
+| --- | --- |
+| `needs_auth` | `<name> cannot sign in: <message>` |
+| `needs_settings` | `<name> needs settings: <message> Plugins are configured through the daemon's API until the app has a screen for it.` |
+| `needs_setup` | `<name> cannot start: <message>` |
+| `failed` | `<name> has stopped: <message>` |
+| `load_failed` | `<name> did not load: <message>` |
+| `disabled` | `<name> is turned off.` |
+
+A resource whose last sync failed adds `The last sync failed: <error>`.
+
+**Icons.** The app carries the Lucide catalog that `gpui-kit-assets` 0.11
+bundles, so any name in it can be a tool's icon. A name is drawn when it
+matches `^[a-z][a-z0-9-]{0,63}$` and the catalog has it; anything else
+(no icon, a name the catalog does not have, a name with path characters or
+upper case) shows the generic plugin icon, Lucide's `puzzle`. So does an
+icon file: the app does not draw files and never asks the daemon for their
+bytes, for now (see [icons](#icons) and [not built yet](#not-built-yet)).
 
 ## HTTP policy
 
@@ -1917,15 +2038,12 @@ refused as a whole and the run fails.
 
 Be aware before relying on these; they do not exist today.
 
-- The app's side of plugin data: plugin tools on the icon rail, the table
-  view with its sorting, filter chips and children, icons drawn from the
-  catalog at run time, and a settings or sign-in screen. The daemon declares
-  and serves tools, views, icons and records; the app shows none of them
-  yet. Today a plugin is configured, and a built-in plugin's commands are
-  installed, through the API (or `curl`) and `secrets.toml`.
-- Drawing icon files. The app is to draw a catalog name and to show its
-  generic plugin icon for a file, which it never asks for: an SVG parser's
-  work grows with multipliers that compose (an arc's radius, units, the
+- The app's screens for a plugin's settings and sign-in. Today a plugin is
+  configured, and a built-in plugin's commands are installed, through the
+  API (or `curl`) and `secrets.toml`.
+- Drawing icon files. The app draws a catalog name and shows its generic
+  plugin icon for a file, which it never asks for: an SVG parser's work
+  grows with multipliers that compose (an arc's radius, units, the
   `viewBox`'s scale, transforms, nested viewports, the stroker's tolerance),
   and no check of a third party's file bounds them all. Drawing them safely,
   for example from a fresh SVG the daemon writes in one fixed form, comes

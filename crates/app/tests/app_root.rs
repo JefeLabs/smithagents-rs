@@ -50,7 +50,7 @@ use smithagents_app::layout_store::{saved_left_pane, LayoutStore};
 use smithagents_app::link::{LinkConfig, LinkFailure};
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::shell::{Quit, Shell, ShellOptions, ToggleAgentsPane, LEFT_PANE_ID};
-use smithagents_app::shell_state::ShellState;
+use smithagents_app::shell_state::{RightView, ShellState};
 use smithagents_app::tabs::SharedHost;
 use smithagents_app::tools_vm::tool_button_id;
 use smithagents_app::view_models::LeftPaneMode;
@@ -63,6 +63,7 @@ use smithagents_app::views::center::CHAT_NOTICE_ID;
 use smithagents_app::views::feedback::{FEEDBACK_SUBMIT_ID, SUBMIT_CONFIRM_ID, SUBMIT_IDEA_ID};
 use smithagents_app::views::intents::{CREATE_INPUT_ID, INTENTS_NEW_ID};
 use smithagents_app::views::rail::RailEntry;
+use smithagents_app::views::record_pane::{record_field_id, RECORD_TITLE_ID};
 use smithagents_app::views::status_bar::{STATUS_BAR_ID, STATUS_LIMITS_ID, STATUS_MESSAGE_ID};
 use smithagents_app::views::title_bar::{TITLE_BAR_ID, TITLE_TEXT_ID};
 use smithagents_app::views::tool_table::TOOL_TABLE_ID;
@@ -1068,6 +1069,61 @@ fn keys_do_not_reach_a_tool_under_the_start_page(cx: &mut TestAppContext) {
     press(cx, window, "escape");
     assert!(!page_shown(cx, &root));
     assert_eq!(selected(cx), Some(0), "the keys went to the page");
+}
+
+#[gpui_kit::test]
+fn a_switch_drops_the_detail(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let (Opened { window, root, .. }, tools) = open_two_with_tools(cx, &home);
+    let local = open_issues(cx, window, &root);
+    let local_tools = tools.borrow()[0].clone();
+    local_tools.answer_items(Ok(page(vec![an_issue(7, "Local's issue")], None)));
+    cx.run_until_parked();
+    frame(cx, window);
+    click(cx, window, "table-cell-0:1");
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find(RECORD_TITLE_ID).label(), Some("Local's issue"));
+        assert!(window.try_find(record_field_id("reference")).is_some());
+    })
+    .unwrap();
+    let local_state = shell_state(cx, &root).downgrade();
+    drop(local);
+
+    open_workspace(cx, window, &root, &studio());
+
+    assert_eq!(open_id(cx, &root), studio());
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(RECORD_TITLE_ID).is_none());
+        assert!(window.try_find(record_field_id("reference")).is_none());
+    })
+    .unwrap();
+    shell_state(cx, &root).read_with(cx, |state, _| {
+        assert!(state.selected_record().is_none());
+        assert!(matches!(state.right_view(), RightView::Entry(_)));
+    });
+    assert!(
+        local_state.upgrade().is_none(),
+        "local's state, and the record it held, are gone"
+    );
+    // Nothing of the record is written, in Studio's folder (none yet) or
+    // the app's.
+    let studio_folder = workspace_folder(&home, &studio());
+    for folder in [studio_folder.as_path(), home.as_path()] {
+        for entry in fs::read_dir(folder).into_iter().flatten() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                let text = String::from_utf8_lossy(&fs::read(&path).unwrap()).into_owned();
+                assert!(
+                    !text.contains("Local's issue") && !text.contains("alpha#7"),
+                    "{} holds the record",
+                    path.display()
+                );
+            }
+        }
+    }
 }
 
 /// A repository with git at `path`.

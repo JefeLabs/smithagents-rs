@@ -31,7 +31,9 @@
 //! right dock between the left pane and the rail: gpui-base draws a dock
 //! area's bottom dock inside the center's column instead. Its open state and
 //! height go in the layout file, as the left pane's do; its tool goes in the
-//! Workspace's `app-state.json`.
+//! Workspace's `app-state.json`. A row selected in a tool's table shows its
+//! record in the same group too, in the `Record` panel
+//! ([`ShellEvent::ShowRecord`]), while the right view is the record.
 //!
 //! State lives in a separate [`ShellState`] entity, which the panes observe,
 //! so no view holds a handle back to its owner.
@@ -98,6 +100,7 @@ use crate::views::center::{notify_tab_failure, CenterPanel};
 use crate::views::feedback::{Annotator, FeedbackPane, HoldButton, HoldEvent};
 use crate::views::intents::{IntentsPane, Screen as IntentScreen};
 use crate::views::rail::{rail, RailEntry, RAIL_WIDTH};
+use crate::views::record_pane::RecordPanel;
 use crate::views::settings::SettingsPane;
 use crate::views::status_bar::status_bar;
 use crate::views::title_bar::title_bar;
@@ -146,6 +149,9 @@ pub const INTENTS_PANEL: &str = "Intents";
 /// The persisted name of the right dock's panel of right-placed tools.
 /// Never change it once shipped.
 pub const TOOL_PANEL: &str = "Tool";
+/// The persisted name of the right dock's panel of the selected record's
+/// detail. Never change it once shipped.
+pub const RECORD_PANEL: &str = "Record";
 /// Element id of the left pane's frame.
 pub const LEFT_PANE_ID: &str = "left-pane";
 /// Element id of the left pane's resize handle (expanded only).
@@ -348,6 +354,9 @@ pub struct Shell {
     /// The right dock's Tool panel, and its panel in the dock's group.
     tool_panel: Entity<ToolPanel>,
     tool_panel_id: PanelId,
+    /// The right dock's Record panel, and its panel in the dock's group.
+    record_panel: Entity<RecordPanel>,
+    record_panel_id: PanelId,
     /// The bottom pane's tool views.
     bottom_pane: Entity<BottomPane>,
     /// Whether the bottom pane is open, and its height (as saved or
@@ -510,6 +519,8 @@ impl Shell {
         let hold_button = cx.new(|cx| HoldButton::new(window, cx));
         let tool_panel = cx.new(|cx| ToolPanel::new(state.clone(), cx));
         let tool_panel_id = PanelId::from(tool_panel.entity_id());
+        let record_panel = cx.new(|cx| RecordPanel::new(state.clone(), cx));
+        let record_panel_id = PanelId::from(record_panel.entity_id());
         let bottom_pane = cx.new(|_| BottomPane::new(state.clone()));
         let right_panels = vec![
             (RailEntry::Settings, PanelId::from(settings.entity_id())),
@@ -529,7 +540,8 @@ impl Shell {
                 .panel_view(panel_handle(settings), cx)
                 .panel_view(panel_handle(feedback_pane), cx)
                 .panel_view(panel_handle(intents.clone()), cx)
-                .panel_view(panel_handle(tool_panel.clone()), cx);
+                .panel_view(panel_handle(tool_panel.clone()), cx)
+                .panel_view(panel_handle(record_panel.clone()), cx);
             area.set_center(center, window, cx);
             area.set_dock(DockPlacement::Right, right, window, cx);
             area.set_dock_size(DockPlacement::Right, right_size, window, cx);
@@ -600,6 +612,10 @@ impl Shell {
                     }
                     // The settings view handles its own focus.
                     ShellEvent::FocusSettings(_) => {}
+                    ShellEvent::ShowRecord => {
+                        this.show_record(window, cx);
+                        cx.notify();
+                    }
                 }
             }),
             cx.subscribe_in(&hold_button, window, |this, _, event: &HoldEvent, window, cx| {
@@ -703,6 +719,8 @@ impl Shell {
             intents,
             tool_panel,
             tool_panel_id,
+            record_panel,
+            record_panel_id,
             bottom_pane,
             bottom,
             this: cx.weak_entity(),
@@ -850,12 +868,13 @@ impl Shell {
         }
     }
 
-    /// Whether the focus is inside one of the right panes, the Tool panel
-    /// among them.
+    /// Whether the focus is inside one of the right panes, the Tool and the
+    /// Record panel among them.
     fn right_pane_has_focus(&self, window: &Window, cx: &App) -> bool {
         let dock = self.dock.read(cx);
         let panels = self.right_panels.iter().map(|(_, panel)| *panel);
-        panels.chain([self.tool_panel_id]).any(|panel| {
+        let others = [self.tool_panel_id, self.record_panel_id];
+        panels.chain(others).any(|panel| {
             dock.panel(panel)
                 .is_some_and(|pane| pane.focus_handle(cx).contains_focused(window, cx))
         })
@@ -1066,6 +1085,32 @@ impl Shell {
         });
         self.refit_right_dock(window, cx);
         self.tool_panel.read(cx).focus_handle(cx).focus(window, cx);
+    }
+
+    /// Shows the selected record's detail in the right dock's Record panel
+    /// ([`ShellEvent::ShowRecord`]): makes it the right view, displays its
+    /// panel, opens the dock if it is closed and fits it. The focus stays
+    /// where it is, in the table whose row was selected, so its arrow keys
+    /// go on moving the selection; only a table in the right dock, which the
+    /// detail now covers, gives it to the Record panel.
+    fn show_record(&mut self, window: &mut Window, cx: &mut App) {
+        let had_focus = self.right_pane_has_focus(window, cx);
+        self.state
+            .update(cx, |state, cx| state.set_right_view(RightView::Record, cx));
+        let panel = self.record_panel_id;
+        self.dock.update(cx, |area, cx| {
+            area.select_panel(panel, window, cx);
+            if !area.is_dock_open(DockPlacement::Right) {
+                area.toggle_dock(DockPlacement::Right, window, cx);
+            }
+        });
+        self.refit_right_dock(window, cx);
+        if had_focus {
+            self.record_panel
+                .read(cx)
+                .focus_handle(cx)
+                .focus(window, cx);
+        }
     }
 
     /// Redraws this shell, from a call that has only the app (and may run

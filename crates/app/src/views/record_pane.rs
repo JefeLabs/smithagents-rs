@@ -1,0 +1,437 @@
+//! The right dock's Record panel ([`RecordPanel`]): the detail of the record
+//! a tool's table selected ([`ShellState::selected_record`]), as
+//! [`record_detail`] reads it with the fields of its resource from the
+//! status the model holds. It is visible, and the rail's built-in panes and
+//! the Tool panel are not, while the right view is the record
+//! ([`RightView::Record`]).
+//!
+//! From the top, in one column that scrolls: the record's title as the
+//! heading, each field as its label over its value, `URL` and `Updated`
+//! last, then a button `Other fields` that shows or hides what else the
+//! plugin sent, collapsed for each record selected. Every text wraps in the
+//! pane's width, so no value widens it; how long each can be is
+//! [`crate::detail_vm`]'s.
+//!
+//! **What opens.** A value is a link only when [`detail_link`] says so: the
+//! record's `url` or a `link` field, when it is a web address shown exactly
+//! as it opens. A link is a tab stop that a click, Enter or Space opens,
+//! through one call, `open_link`, to the platform's opener (the headless
+//! test platform records what it is asked to open, and opens nothing).
+//! Anything else of a record, links that are not web addresses among them,
+//! is drawn as text and opens nothing.
+//!
+//! The pane reads the record at every render, so a newer copy
+//! ([`ShellState::refresh_selected`]) shows at once; the detail is worked
+//! out again only when the record, its fields or the time offset change.
+
+use std::rc::Rc;
+
+use chrono::FixedOffset;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::dock::{BasePanel, Panel, PanelControl, PanelEvent};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, IconName, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    div, point, px, AnyElement, App, ClickEvent, Context, ElementId, Entity, EventEmitter,
+    FocusHandle, Focusable, Hsla, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, TestSupportExt as _, Window,
+};
+use smithagents_core::plugin::FieldInfo;
+use smithagents_theme::native::NativeTheme;
+
+use crate::detail_vm::{
+    detail_link, record_detail, DetailFieldVm, DetailValue, DetailVm, OTHER_LABEL,
+};
+use crate::shell::RECORD_PANEL;
+use crate::shell_state::{RightView, SelectedRecord, ShellState};
+use crate::theme_adapter::{region_paint, token_paint, Region};
+use crate::views::pane_heading;
+
+/// Element id of the panel's frame, which holds its focus.
+pub const RECORD_PANE_ID: &str = "record-pane";
+/// Element id of the heading, the record's title.
+pub const RECORD_TITLE_ID: &str = "record-title";
+/// Element id of the `Other fields` button, which shows and hides them.
+pub const RECORD_OTHER_ID: &str = "record-other";
+/// Element id of the other fields' JSON, while shown.
+pub const RECORD_OTHER_TEXT_ID: &str = "record-other-text";
+const RECORD_SCROLL_ID: &str = "record-scroll";
+
+/// The row of one field: its label and its value, named `<Label>: <value>`.
+pub fn record_field_id(key: &str) -> ElementId {
+    ElementId::Name(format!("record-field-{key}").into())
+}
+
+/// The link a field's value is, when it is one.
+pub fn record_link_id(key: &str) -> ElementId {
+    ElementId::Name(format!("record-link-{key}").into())
+}
+
+/// The one place the app opens an address from a record: `address` is what
+/// [`detail_link`] returned, which is the text the link shows.
+fn open_link(address: &str, cx: &mut App) {
+    tracing::debug!("opening a record's link");
+    cx.open_url(address);
+}
+
+/// Whether `event` is a press a link opens on: a left or middle click, a
+/// keyboard click, a tap that is not a long press.
+fn opens_a_link(event: &ClickEvent) -> bool {
+    match event {
+        ClickEvent::Mouse(click) => {
+            matches!(click.up.button, MouseButton::Left | MouseButton::Middle)
+        }
+        ClickEvent::Keyboard(_) => true,
+        ClickEvent::Touch(click) => !click.long_press,
+    }
+}
+
+/// A record by what makes it the same record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RecordKey {
+    plugin: String,
+    resource: String,
+    id: String,
+}
+
+impl RecordKey {
+    fn of(record: &SelectedRecord) -> Self {
+        Self {
+            plugin: record.plugin_id.clone(),
+            resource: record.resource.clone(),
+            id: record.item.id.clone(),
+        }
+    }
+}
+
+/// The detail last worked out, with what it was worked out from.
+struct Drawn {
+    record: SelectedRecord,
+    fields: Vec<FieldInfo>,
+    offset: FixedOffset,
+    detail: Rc<DetailVm>,
+}
+
+/// The right dock's Record panel.
+pub(crate) struct RecordPanel {
+    state: Entity<ShellState>,
+    focus: FocusHandle,
+    scroll: ScrollHandle,
+    /// The record shown last, so that another one starts at the top with
+    /// its other fields hidden.
+    shown: Option<RecordKey>,
+    other_open: bool,
+    drawn: Option<Drawn>,
+    _observe: Subscription,
+}
+
+impl RecordPanel {
+    pub(crate) fn new(state: Entity<ShellState>, cx: &mut Context<Self>) -> Self {
+        let observe = cx.observe(&state, |_, _, cx| cx.notify());
+        Self {
+            state,
+            focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
+            shown: None,
+            other_open: false,
+            drawn: None,
+            _observe: observe,
+        }
+    }
+
+    /// The selected record's detail, worked out again only when the
+    /// record, its resource's fields or the offset changed; `None` with no
+    /// record selected.
+    fn detail(&mut self, cx: &App) -> Option<Rc<DetailVm>> {
+        let state = self.state.read(cx);
+        let Some(record) = state.selected_record() else {
+            self.drawn = None;
+            self.shown = None;
+            return None;
+        };
+        let fields = state
+            .model()
+            .plugins()
+            .resource(&record.plugin_id, &record.resource)
+            .map_or(&[][..], |resource| resource.fields.as_slice());
+        let offset = *state.now().offset();
+        if let Some(drawn) = &self.drawn {
+            if drawn.record == *record && drawn.fields == fields && drawn.offset == offset {
+                return Some(drawn.detail.clone());
+            }
+        }
+        let key = RecordKey::of(record);
+        if self.shown.as_ref() != Some(&key) {
+            self.shown = Some(key);
+            self.other_open = false;
+            self.scroll.set_offset(point(px(0.), px(0.)));
+        }
+        let detail = Rc::new(record_detail(&record.item, fields, offset));
+        self.drawn = Some(Drawn {
+            record: record.clone(),
+            fields: fields.to_vec(),
+            offset,
+            detail: detail.clone(),
+        });
+        Some(detail)
+    }
+}
+
+/// The colours one frame of the pane paints with, all from the theme.
+struct Paint {
+    native: Option<Rc<NativeTheme>>,
+    foreground: Hsla,
+    muted_foreground: Hsla,
+    muted: Hsla,
+}
+
+/// One field's row: its label over its value.
+fn field_row(
+    field: &DetailFieldVm,
+    link: Option<String>,
+    paint: &Paint,
+    cx: &App,
+) -> impl IntoElement {
+    let name = SharedString::from(format!("{}: {}", field.label, field.value.text()));
+    v_flex()
+        .id(record_field_id(&field.key))
+        .role(Role::Group)
+        .test_support()
+        .aria_label(name)
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .gap_0p5()
+        .px_3()
+        .py_1()
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .text_xs()
+                .text_color(paint.muted_foreground)
+                .child(SharedString::from(field.label.clone())),
+        )
+        .child(value_element(field, link, paint, cx))
+}
+
+fn value_element(
+    field: &DetailFieldVm,
+    link: Option<String>,
+    paint: &Paint,
+    cx: &App,
+) -> AnyElement {
+    match (&field.value, link) {
+        (DetailValue::Text(_), Some(address)) => {
+            let shown = SharedString::from(address.clone());
+            div()
+                .id(record_link_id(&field.key))
+                .role(Role::Link)
+                .test_support()
+                .aria_label(shown.clone())
+                .tab_index(0)
+                .w_full()
+                .min_w_0()
+                .text_sm()
+                .underline()
+                .cursor_pointer()
+                .text_color(paint.foreground)
+                .on_click(move |event, _, cx| {
+                    if opens_a_link(event) {
+                        open_link(&address, cx);
+                    }
+                })
+                .child(shown)
+                .into_any_element()
+        }
+        (DetailValue::Text(text), None) => div()
+            .w_full()
+            .min_w_0()
+            .text_sm()
+            .child(SharedString::from(text.clone()))
+            .into_any_element(),
+        (DetailValue::Chip { label, token }, _) => h_flex()
+            .w_full()
+            .min_w_0()
+            .child(chip(
+                label,
+                token_paint(paint.native.as_deref(), token, cx),
+                paint.muted,
+            ))
+            .into_any_element(),
+        (DetailValue::Chips(chips), _) => h_flex()
+            .w_full()
+            .min_w_0()
+            .flex_wrap()
+            .gap_1()
+            .children(
+                chips
+                    .iter()
+                    .map(|label| chip(label, paint.muted_foreground, paint.muted)),
+            )
+            .into_any_element(),
+    }
+}
+
+/// A chip: at most the pane's width, its text cut with an ellipsis.
+fn chip(label: &str, color: Hsla, background: Hsla) -> impl IntoElement {
+    div()
+        .min_w_0()
+        .max_w_full()
+        .px_1()
+        .rounded_sm()
+        .text_xs()
+        .bg(background)
+        .text_color(color)
+        .truncate()
+        .child(SharedString::from(label.to_owned()))
+}
+
+impl BasePanel for RecordPanel {
+    fn panel_name(&self) -> &'static str {
+        RECORD_PANEL
+    }
+
+    /// Drawn only while the right view is the record, so the dock's group
+    /// has one visible panel and draws no tab bar.
+    fn visible(&self, cx: &App) -> bool {
+        self.state.read(cx).right_view() == RightView::Record
+    }
+
+    /// The dock is locked to the shell's layout; its panels never close.
+    fn closable(&self, _: &App) -> bool {
+        false
+    }
+
+    fn zoomable(&self, _: &App) -> bool {
+        false
+    }
+}
+
+impl Panel for RecordPanel {
+    fn tab_name(&self, _: &App) -> Option<SharedString> {
+        Some(RECORD_PANEL.into())
+    }
+
+    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        RECORD_PANEL
+    }
+
+    fn zoom_control(&self, _: &App) -> Option<PanelControl> {
+        None
+    }
+
+    fn inner_padding(&self, _: &App) -> bool {
+        false
+    }
+
+    /// The pane draws its own heading.
+    fn title_bar(&self, _: &App) -> bool {
+        false
+    }
+}
+
+impl EventEmitter<PanelEvent> for RecordPanel {}
+
+impl Focusable for RecordPanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for RecordPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let detail = self.detail(cx);
+        let native = self.state.read(cx).shared_native_theme();
+        let (surface, foreground) = region_paint(native.as_deref(), Region::RightPane, cx);
+        let paint = Paint {
+            native: native.clone(),
+            foreground,
+            muted_foreground: token_paint(native.as_deref(), "muted-foreground", cx),
+            muted: token_paint(native.as_deref(), "muted", cx),
+        };
+        let frame = v_flex()
+            .id(RECORD_PANE_ID)
+            .test_support()
+            .track_focus(&self.focus)
+            .size_full()
+            .overflow_hidden()
+            .bg(surface)
+            .text_color(foreground);
+        let (Some(detail), Some(drawn)) = (detail, self.drawn.as_ref()) else {
+            return frame;
+        };
+        let rows: Vec<AnyElement> = detail
+            .fields
+            .iter()
+            .map(|field| {
+                let link = detail_link(&drawn.record.item, field, &drawn.fields);
+                field_row(field, link, &paint, cx).into_any_element()
+            })
+            .collect();
+        let open = self.other_open;
+        let other = detail.other.clone().map(|json| {
+            let json = SharedString::from(json);
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap_1()
+                .px_3()
+                .py_2()
+                .child(
+                    Button::new(RECORD_OTHER_ID)
+                        .label(OTHER_LABEL)
+                        .ghost()
+                        .small()
+                        .icon(
+                            Icon::new(if open {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .text_color(paint.muted_foreground),
+                        )
+                        .accessibility_label(OTHER_LABEL)
+                        .aria_expanded(open)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.other_open = !this.other_open;
+                            cx.notify();
+                        })),
+                )
+                .when(open, |this| {
+                    this.child(
+                        div()
+                            .id(RECORD_OTHER_TEXT_ID)
+                            .test_support()
+                            .aria_label(json.clone())
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_xs()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .child(json),
+                    )
+                })
+        });
+        frame.child(
+            v_flex()
+                .id(RECORD_SCROLL_ID)
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .child(
+                    pane_heading(RECORD_TITLE_ID, detail.title.clone(), foreground)
+                        .w_full()
+                        .min_w_0()
+                        .px_3()
+                        .pt_3()
+                        .pb_2(),
+                )
+                .children(rows)
+                .children(other),
+        )
+    }
+}

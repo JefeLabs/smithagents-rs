@@ -21,6 +21,10 @@
 //! sort, a filter, a retry with no rows) goes back to its first row with
 //! nothing selected; any other change keeps its place, and its selection on
 //! the record (or child row) it showed.
+//!
+//! A record (or child row) the person selects is the shell's selected
+//! record, which the right pane shows; each answer carries a newer copy of
+//! it, when the table holds one ([`ToolTable::select`]).
 
 use chrono::{DateTime, Utc};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -34,7 +38,7 @@ use gpui_kit::{
 };
 use serde_json::{Map, Value};
 use smithagents_client::ClientError;
-use smithagents_core::plugin::{FieldInfo, ItemsPage, SortInfo, ToolInfo, ViewInfo};
+use smithagents_core::plugin::{FieldInfo, ItemsPage, ResourceItem, SortInfo, ToolInfo, ViewInfo};
 use smithagents_theme::native::NativeTheme;
 
 use crate::link::LinkError;
@@ -107,6 +111,10 @@ pub struct ToolTable {
     /// What the kit's selected row shows, so that the selection stays on it
     /// while rows come and go above it.
     selected: Option<RowKey>,
+    /// The row the table itself put the kit's selection back on, after its
+    /// rows moved, until the kit says so: that is no selection of the
+    /// person's.
+    following: Option<usize>,
     /// The model was given an answer to a read of its rows: from then on a
     /// read of the first page (after a sort, say) says `Loading…` under the
     /// headers, so their sort buttons stay, and not in the table's place.
@@ -195,6 +203,7 @@ impl ToolTable {
             child_columns,
             generation: first.generation,
             selected: None,
+            following: None,
             model,
             rows_answered: false,
             in_flight: Vec::new(),
@@ -288,7 +297,8 @@ impl ToolTable {
         self.answer(&sent.fetch, page, cx);
     }
 
-    /// Gives the model `fetch`'s answer, and sends what it asks next.
+    /// Gives the model `fetch`'s answer, sends what it asks next, and
+    /// carries a newer copy of the shell's selected record to it.
     fn answer(
         &mut self,
         fetch: &Fetch,
@@ -298,6 +308,53 @@ impl ToolTable {
         self.rows_answered |= fetch.target == FetchTarget::Rows;
         let next = self.model.answer(fetch, page);
         self.changed_model(next.into_iter().collect(), cx);
+        self.carry_selected(cx);
+    }
+
+    /// The shell's selected record, when this table holds a copy of it (the
+    /// same plugin, resource and id), takes that copy: the state keeps it
+    /// only when it is no older ([`ShellState::refresh_selected`]).
+    fn carry_selected(&self, cx: &mut App) {
+        let Some(state) = self.state.upgrade() else {
+            return;
+        };
+        let held = {
+            let Some(selected) = state.read(cx).selected_record() else {
+                return;
+            };
+            if selected.plugin_id != self.plugin {
+                return;
+            }
+            self.held(&selected.resource, &selected.item.id)
+                .map(|item| (selected.resource.clone(), item.clone()))
+        };
+        if let Some((resource, item)) = held {
+            state.update(cx, |state, cx| {
+                state.refresh_selected(&self.plugin, &resource, &item, cx)
+            });
+        }
+    }
+
+    /// The record `id` of `resource` as the table holds it: one of its
+    /// records, or of the children drawn under them.
+    fn held(&self, resource: &str, id: &str) -> Option<&ResourceItem> {
+        if resource == self.view.resource {
+            return self.model.records().iter().find(|item| item.id == id);
+        }
+        if self
+            .view
+            .children
+            .as_ref()
+            .is_none_or(|children| children.resource != resource)
+        {
+            return None;
+        }
+        self.rows.iter().find_map(|row| match *row {
+            RowRef::Child { parent, index } => {
+                self.model.child(parent, index).filter(|item| item.id == id)
+            }
+            _ => None,
+        })
     }
 
     /// The connection dropped: every read in flight is answered as not
@@ -402,9 +459,30 @@ impl ToolTable {
         cx.notify();
     }
 
-    /// The kit selected drawn row `row`, or nothing: remembers what it shows.
-    pub(crate) fn select(&mut self, row: Option<usize>) {
+    /// The kit selected drawn row `row`, or nothing: remembers what it
+    /// shows. When the person selected it (with the mouse or the keys, not
+    /// the table putting its selection back on the record it showed), a
+    /// record row or a child row is returned, with its resource: what the
+    /// shell's detail is to show. A children note, and nothing selected,
+    /// return nothing; the detail keeps what it shows.
+    pub(crate) fn select(&mut self, row: Option<usize>) -> Option<(String, ResourceItem)> {
+        let own = row.is_some() && self.following == row;
+        self.following = None;
         self.selected = row.and_then(|row| self.key_of(*self.rows.get(row)?));
+        if own {
+            return None;
+        }
+        match *self.rows.get(row?)? {
+            RowRef::Record(record) => {
+                let item = self.model.records().get(record)?;
+                Some((self.view.resource.clone(), item.clone()))
+            }
+            RowRef::Child { parent, index } => {
+                let resource = self.view.children.as_ref()?.resource.clone();
+                Some((resource, self.model.child(parent, index)?.clone()))
+            }
+            RowRef::ChildNote { .. } => None,
+        }
     }
 
     /// The drawn row that shows what was selected, if one still does.
@@ -692,7 +770,11 @@ fn follow_rows(
         return;
     }
     match wanted {
-        Some(row) => table.set_selected_row(row, cx),
+        Some(row) => {
+            // The kit says it selected the row: not the person.
+            table.delegate_mut().following = Some(row);
+            table.set_selected_row(row, cx)
+        }
         None => table.clear_selection(cx),
     }
 }

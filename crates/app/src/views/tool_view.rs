@@ -3,7 +3,9 @@
 //! failed sync of the tool's resource, the filter chips ([`FilterBar`]),
 //! and the table of its records ([`ToolTable`]) with what the table says
 //! under it while it shows rows. A filter the chips change goes to the
-//! table, which reads its first page again under it. It
+//! table, which reads its first page again under it. A row the person
+//! selects shows its record in the right pane
+//! ([`ShellState::select_record`]). It
 //! reads its tool from the model at every render. In the bottom pane it has
 //! a Close button ([`ToolViewEvent::Close`]).
 //!
@@ -40,7 +42,7 @@ use smithagents_core::plugin::ToolInfo;
 use crate::model::Connection;
 use crate::plugins_model::PluginsModel;
 use crate::shell::TOOL_PANEL;
-use crate::shell_state::{RightView, ShellState};
+use crate::shell_state::{RightView, SelectedRecord, ShellState};
 use crate::theme_adapter::{region_paint, token_paint, Region};
 use crate::tools_vm::{
     placement, plugin_state_text, shown_text, sync_error_text, tool_label, Placement,
@@ -122,14 +124,28 @@ impl ToolView {
             cx.notify();
         });
         let observe_table = cx.observe(&table, |_, _, cx| cx.notify());
-        // The table keeps its selection on the record it shows.
-        let selection = cx.subscribe(&table, |_, table, event: &TableEvent, cx| {
+        // The table keeps its selection on the record it shows, and a record
+        // the person selects is the shell's selected record.
+        let selection = cx.subscribe(&table, |this, table, event: &TableEvent, cx| {
             let row = match event {
                 TableEvent::SelectRow(row) => Some(*row),
                 TableEvent::ClearSelection => None,
                 _ => return,
             };
-            table.update(cx, |table, _| table.delegate_mut().select(row));
+            let (picked, plugin_id) = table.update(cx, |table, _| {
+                let table = table.delegate_mut();
+                (table.select(row), table.plugin().to_owned())
+            });
+            if let Some((resource, item)) = picked {
+                let record = SelectedRecord {
+                    tool_id: this.tool_id.clone(),
+                    plugin_id,
+                    resource,
+                    item,
+                };
+                this.state
+                    .update(cx, |state, cx| state.select_record(record, cx));
+            }
         });
         // The one place a changed filter reaches the table: it reads its
         // first page again under it.
@@ -488,7 +504,7 @@ impl Render for ToolPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = match self.state.read(cx).right_view() {
             RightView::Tool(id) => Some(self.view(&id, window, cx)),
-            RightView::Entry(_) => None,
+            RightView::Entry(_) | RightView::Record => None,
         };
         div()
             .id(TOOL_PANEL)

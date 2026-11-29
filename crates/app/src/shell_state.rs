@@ -26,6 +26,7 @@ use raw_window_handle::HasWindowHandle;
 use smithagents_center_host::{validated_origin, CenterTabHost, PixelRect, TabId};
 use smithagents_core::daemon::DaemonToken;
 use smithagents_core::ids::{AgentId, IntentId, RepoId};
+use smithagents_core::plugin::{PluginState, ResourceItem};
 use smithagents_theme::native::NativeTheme;
 use smithagents_theme::state::{AppearanceSettings, ThemeState};
 use smithagents_theme::tokens::{Appearance, ThemeSet};
@@ -102,12 +103,26 @@ struct PendingOpen {
     selected: Option<AgentId>,
 }
 
-/// What the right dock shows: one of the rail's built-in entries, or a
-/// plugin's tool placed on the right, by its full id.
+/// What the right dock shows: one of the rail's built-in entries, a
+/// plugin's tool placed on the right, by its full id, or the selected
+/// record's detail.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RightView {
     Entry(RailEntry),
     Tool(String),
+    Record,
+}
+
+/// The record a tool's table had selected last: a copy of it as the table
+/// held it, of the tool `tool_id` (its full id), the plugin `plugin_id` and
+/// the resource `resource` (the children's, for a child row). The right
+/// dock's Record panel shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SelectedRecord {
+    pub tool_id: String,
+    pub plugin_id: String,
+    pub resource: String,
+    pub item: ResourceItem,
 }
 
 /// What `ShellState` tells the shell.
@@ -136,6 +151,10 @@ pub enum ShellEvent {
     /// Show the Intents view on this intent's detail. See
     /// [`ShellState::open_intent`].
     OpenIntent(IntentId),
+    /// A record was selected ([`ShellState::select_record`]): show its
+    /// detail in the right dock, which opens if it is closed. The focus
+    /// stays in the table it was selected in.
+    ShowRecord,
 }
 
 pub struct ShellState {
@@ -166,6 +185,12 @@ pub struct ShellState {
     /// The right-placed tool the right dock shows in place of its entry,
     /// since one was shown; never saved.
     right_tool: Option<String>,
+    /// The record a table selected last, while its tool is listed and its
+    /// plugin not turned off; never saved.
+    selected_record: Option<SelectedRecord>,
+    /// The right dock shows the selected record in place of its entry,
+    /// since one was selected; never saved.
+    right_record: bool,
     /// Replaces the local clock (headless tests).
     clock: Option<Clock>,
     command_timeout: Duration,
@@ -246,6 +271,8 @@ impl ShellState {
             tool_commands: None,
             tool_icons: IconCache::default(),
             right_tool: None,
+            selected_record: None,
+            right_record: false,
             clock: None,
             command_timeout: DEFAULT_COMMAND_TIMEOUT,
             app_state_store,
@@ -518,9 +545,19 @@ impl ShellState {
 
     /// What the right dock shows (while it is open): `Entry(right_entry())`
     /// unless a right tool was shown since, and that tool is listed as one
-    /// still. A tool the daemon no longer lists gives the dock back to its
-    /// entry, so it never shows an empty pane.
+    /// still, or a record was selected since, and its tool is listed and its
+    /// plugin not turned off. A tool the daemon no longer lists gives the
+    /// dock back to its entry, so it never shows an empty pane, nor a record
+    /// of a tool that is gone.
     pub fn right_view(&self) -> RightView {
+        if self.right_record
+            && self
+                .selected_record
+                .as_ref()
+                .is_some_and(|record| self.record_tool_listed(record))
+        {
+            return RightView::Record;
+        }
         match &self.right_tool {
             Some(id)
                 if self
@@ -536,24 +573,94 @@ impl ShellState {
     }
 
     /// Makes `view` the right dock's view. An Entry is saved as
-    /// [`ShellState::set_right_entry`] saves it; a Tool is not saved. Only
-    /// the shell calls this, as it switches the dock.
+    /// [`ShellState::set_right_entry`] saves it; a Tool and the Record are
+    /// not saved. Only the shell calls this, as it switches the dock.
     pub fn set_right_view(&mut self, view: RightView, cx: &mut Context<Self>) {
         match view {
             RightView::Entry(entry) => {
-                if self.right_tool.take().is_some() {
+                let record = std::mem::take(&mut self.right_record);
+                if self.right_tool.take().is_some() || record {
                     cx.notify();
                 }
                 self.set_right_entry(entry, cx);
             }
             RightView::Tool(id) => {
-                if self.right_tool.as_deref() != Some(id.as_str()) {
+                let record = std::mem::take(&mut self.right_record);
+                if self.right_tool.as_deref() != Some(id.as_str()) || record {
                     tracing::debug!(tool = %id, "right pane");
                     self.right_tool = Some(id);
                     cx.notify();
                 }
             }
+            RightView::Record => {
+                if self.right_tool.take().is_some() || !self.right_record {
+                    tracing::debug!("right pane: the selected record");
+                    self.right_record = true;
+                    cx.notify();
+                }
+            }
         }
+    }
+
+    /// The record a tool's table selected last, while its tool is listed
+    /// and its plugin not turned off.
+    pub fn selected_record(&self) -> Option<&SelectedRecord> {
+        self.selected_record.as_ref()
+    }
+
+    /// Selects it and emits ShowRecord.
+    ///
+    /// A record of a tool the model does not list, or whose plugin is
+    /// turned off, is not selected.
+    pub fn select_record(&mut self, record: SelectedRecord, cx: &mut Context<Self>) {
+        if !self.record_tool_listed(&record) {
+            tracing::debug!(tool = %record.tool_id, "a record of a tool not listed is not selected");
+            return;
+        }
+        // The tool only: a record's id is the plugin's text.
+        tracing::debug!(tool = %record.tool_id, "record selected");
+        self.selected_record = Some(record);
+        cx.emit(ShellEvent::ShowRecord);
+        cx.notify();
+    }
+
+    /// A newer copy of the selected record (same plugin, resource and id); no event.
+    ///
+    /// `item` is a record of `resource` of the plugin `plugin_id`, as a
+    /// table read it. It replaces the copy held only when it is the same
+    /// record and was stored no earlier (its `synced_at`, which the daemon
+    /// moves each time it stores a change): a record of another plugin or
+    /// resource with the same id, or a copy another table read earlier,
+    /// never does.
+    pub fn refresh_selected(
+        &mut self,
+        plugin_id: &str,
+        resource: &str,
+        item: &ResourceItem,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(held) = self.selected_record.as_mut() else {
+            return;
+        };
+        let same =
+            held.plugin_id == plugin_id && held.resource == resource && held.item.id == item.id;
+        if !same || item.synced_at < held.item.synced_at || held.item == *item {
+            return;
+        }
+        tracing::trace!(tool = %held.tool_id, "a newer copy of the selected record");
+        held.item = item.clone();
+        cx.notify();
+    }
+
+    /// Whether `record`'s tool is listed, of its plugin, and that plugin is
+    /// not turned off.
+    fn record_tool_listed(&self, record: &SelectedRecord) -> bool {
+        self.model
+            .plugins()
+            .tool(&record.tool_id)
+            .is_some_and(|tool| {
+                tool.plugin_id == record.plugin_id && !matches!(tool.state, PluginState::Disabled)
+            })
     }
 
     /// The tool the bottom pane shows (while it is open and the tool is
@@ -609,6 +716,18 @@ impl ShellState {
             if let Some(text) = added {
                 self.set_status(StatusMessage::info(text), cx);
             }
+        }
+        // The selected record goes with its tool: the daemon no longer lists
+        // it, or its plugin was turned off.
+        if self
+            .selected_record
+            .as_ref()
+            .is_some_and(|record| !self.record_tool_listed(record))
+        {
+            tracing::debug!("the selected record's tool is gone; its detail closes");
+            self.selected_record = None;
+            self.right_record = false;
+            cx.notify();
         }
         // An error that happened while the connection was down is stale once
         // it is back.
