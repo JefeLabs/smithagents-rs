@@ -60,9 +60,9 @@ pub enum Action {
     AgentDefaultsLoaded(AgentDefaults),
     /// The feedback settings, as loaded at connect or as a change answers them.
     FeedbackSettingsLoaded(FeedbackSettings),
-    /// The daemon's limits status, as loaded at connect and read again every
-    /// 15 seconds while connected: replaces the status, as a
-    /// `limits_updated` event does.
+    /// The daemon's limits status, as loaded at connect and read again 5
+    /// seconds later and then every 15 seconds while connected: replaces the
+    /// status, as a `limits_updated` event does.
     LimitsLoaded(LimitsStatus),
 }
 

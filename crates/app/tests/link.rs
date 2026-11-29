@@ -313,9 +313,11 @@ async fn changing_a_limit_brings_a_limits_event() {
 #[tokio::test]
 async fn the_limits_status_is_read_again_while_connected() {
     // No event says that the machine's numbers moved: the link reads the
-    // status again on its own, here every 100 ms instead of every 15 s.
+    // status again on its own, here 100 ms after connecting and then every
+    // 100 ms, instead of 5 s and then every 15 s.
     let home = TestHome::new();
     let mut cfg = config(&home);
+    cfg.limits_first = Duration::from_millis(100);
     cfg.limits_interval = Duration::from_millis(100);
     let (_link, mut rx) = DaemonLink::start(cfg);
     until(&mut rx, "connected", |a| {
