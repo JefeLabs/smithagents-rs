@@ -725,8 +725,8 @@ async fn no_value_reaches_the_daemon_s_log_an_answer_or_an_event() {
         (
             format!("[agent_env]\n{PASTED_PROVIDER} = {{ env = \"X\" }}\n"),
             format!(
-                "agent_env.{PASTED_PROVIDER}: a variable's name is a letter or _, then up to \
-                 127 letters, digits or _"
+                "agent_env.{PASTED_PROVIDER}: this name is not a variable's name (a letter or _, \
+                 then up to 127 letters, digits or _)"
             ),
         ),
     ] {

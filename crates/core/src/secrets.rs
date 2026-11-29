@@ -335,6 +335,24 @@ mod tests {
         );
     }
 
+    // `agent_env` is a required member, a change a peer relies on, and the
+    // reason for protocol 6: an older daemon's overview, which has none, is
+    // not read as one with no variables.
+    #[test]
+    fn an_overview_without_the_agent_environment_is_refused() {
+        let mut older: serde_json::Value = serde_json::from_str(OVERVIEW_JSON).unwrap();
+        older
+            .as_object_mut()
+            .unwrap()
+            .remove("agent_env")
+            .expect("the pinned overview has agent_env");
+        let err = serde_json::from_value::<SecretsOverview>(older).unwrap_err();
+        assert!(
+            err.to_string().contains("missing field `agent_env`"),
+            "{err}"
+        );
+    }
+
     #[test]
     fn every_origin_and_state_is_spelled_as_the_design_says() {
         for (origin, json) in [

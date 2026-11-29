@@ -1591,8 +1591,8 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
         (
             format!("[agent_env]\n{PASTED_PROVIDER} = {{ env = \"X\" }}\n"),
             format!(
-                "agent_env.{PASTED_PROVIDER}: a variable's name is a letter or _, then up to \
-                 127 letters, digits or _"
+                "agent_env.{PASTED_PROVIDER}: this name is not a variable's name (a letter or _, \
+                 then up to 127 letters, digits or _)"
             ),
         ),
         (

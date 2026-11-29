@@ -147,8 +147,11 @@ impl Reason {
                 key,
                 mistake,
             } => mistake.reason(table, key),
+            // Not "a variable's name is ...", which an entry whose `env` names
+            // no variable says ([`Mistake::VariableName`]): that one is about
+            // the variable it points at, this one about its own key.
             Reason::AgentVariableName(name) => format!(
-                "{AGENT_ENV}.{}: a variable's name is a letter or _, then up to 127 letters, digits or _",
+                "{AGENT_ENV}.{}: this name is not a variable's name (a letter or _, then up to 127 letters, digits or _)",
                 shown(name)
             ),
             Reason::AgentVariableReserved(name) => format!(
@@ -1459,7 +1462,11 @@ mod tests {
     }
 
     const RESERVED: &str = "the name is reserved (SMITHAGENTS_*, LD_*, DYLD_*, PATH and HOME)";
+    /// Of a key of `[agent_env]`.
     const NOT_A_NAME: &str =
+        "this name is not a variable's name (a letter or _, then up to 127 letters, digits or _)";
+    /// Of an entry's `env`, which names the variable it points at.
+    const NOT_A_POINTED_NAME: &str =
         "a variable's name is a letter or _, then up to 127 letters, digits or _";
 
     /// `[agent_env]` with `count` variables, `{prefix}N = { env = "X" }`.
@@ -1566,9 +1573,11 @@ mod tests {
                 "[agent_env]\nGH_TOKEN = \"literal-5ecret\"\n".to_string(),
                 "agent_env.GH_TOKEN must be { env = ... }, { command = [...] } or { provider = ..., reference = ... }".to_string(),
             ),
+            // A good key whose `env` names no variable: the sentence of
+            // any entry's, not the key's.
             (
                 "[agent_env]\nGH_TOKEN = { env = \"literal-5ecret\" }\n".to_string(),
-                format!("agent_env.GH_TOKEN: {NOT_A_NAME}"),
+                format!("agent_env.GH_TOKEN: {NOT_A_POINTED_NAME}"),
             ),
             // The name is checked before the pointer.
             (

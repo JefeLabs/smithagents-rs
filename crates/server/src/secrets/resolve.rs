@@ -26,6 +26,7 @@ use smithagents_plugin_host::{secret_from_argv, CommandFinder, CommandRunError, 
 use smithagents_plugin_protocol::PluginId;
 use tokio::time::Instant;
 
+use super::file::Unusable;
 use super::pointer::Pointer;
 
 /// How long a value a command printed is used without running it again.
@@ -57,7 +58,7 @@ pub(super) const ENTRY_NO_PROVIDER: &str = "its entry's provider does not provid
 ///
 /// - `log`, when the outcome's maker gave one, is what the log says: the
 ///   class of the file's reason while the file cannot be used
-///   ([`Unusable::logged`](super::file::Unusable::logged)), or a provider's
+///   ([`Outcome::unusable`]), or a provider's
 ///   fixed sentence for each way its resolution can end
 ///   ([`provider`](super::provider)).
 /// - Else an entry's variable or provider is not named: the log says what
@@ -219,6 +220,17 @@ impl Outcome {
             state,
             sentence: sentence.into(),
             log: None,
+        }
+    }
+
+    /// The file cannot be used: `failed`, with the file's sentence, logged
+    /// as its reason's class ([`Unusable::logged`]). The two texts come
+    /// together from the one reason they were made of.
+    pub(crate) fn unusable(unusable: &Unusable) -> Outcome {
+        Outcome::Missing {
+            state: SecretState::Failed,
+            sentence: unusable.sentence().to_owned(),
+            log: Some(Cow::Owned(unusable.logged().to_owned())),
         }
     }
 
@@ -680,10 +692,11 @@ mod tests {
             state,
             sentence,
             log,
-        } = Outcome::logged_as(Failed, unusable.sentence(), unusable.logged().to_owned())
+        } = Outcome::unusable(&unusable)
         else {
             panic!("the file's outcome gives no value");
         };
+        assert_eq!((state, sentence.as_str()), (Failed, unusable.sentence()));
         for source in [None, Some(&daemon), Some(&gh)] {
             assert_eq!(
                 logged(source, state, &sentence, log.as_deref()),

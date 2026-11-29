@@ -685,7 +685,7 @@ asked for through the routes below.
   - `TABLE.KEY: a variable's name is a letter or _, then up to 127 letters, digits or _`
   - `TABLE.KEY: a reference is 1 to 1024 characters, holds no control character and does not begin with -`
   - `TABLE.KEY: a provider is named by its plugin id`
-  - `agent_env.NAME: a variable's name is a letter or _, then up to 127 letters, digits or _`
+  - `agent_env.NAME: this name is not a variable's name (a letter or _, then up to 127 letters, digits or _)`
   - `agent_env.NAME: the name is reserved (SMITHAGENTS_*, LD_*, DYLD_*, PATH and HOME)`
   - `agent_env has more than 64 variables`
 
@@ -709,7 +709,7 @@ asked for through the routes below.
   | `TABLE.KEY: a variable's name is ...` | `an entry's variable name is not valid` |
   | `TABLE.KEY: a reference is ...` | `an entry's reference is not valid` |
   | `TABLE.KEY: a provider is named by its plugin id` | `an entry's provider is not a plugin id` |
-  | `agent_env.NAME: a variable's name is ...` | `an agent variable's name is not valid` |
+  | `agent_env.NAME: this name is not a variable's name ...` | `an agent variable's name is not valid` |
   | `agent_env.NAME: the name is reserved ...` | `an agent variable's name is reserved` |
   | `agent_env has more than 64 variables` | the same (it names nothing of the file) |
 - **A command pointer is written by hand**, on the daemon's machine, so which
@@ -1093,9 +1093,14 @@ entry, the log says
 `its entry's provider does not provide secrets`; for each other sentence of a
 provider, the fixed one of the table under **Providers**; and while the file
 cannot be used, its reason's class (the table under **The file is yours**).
-The daemon's own variable and a key the plugin declares are named. Nor does
+The daemon's own variable and a key the plugin declares are named; a
+variable of `[agent_env]` is not (its line reads
+`a variable of the agent's environment did not resolve: ...`). Nor does
 the log hold a reference, an entry's command's arguments, or anything a
-provider or an entry's command printed.
+provider or an entry's command printed. A failure is a warning when its
+state or sentence is new for that secret or variable, and a debug line while
+the same is found again: a check, or a plugin's run at every interval, would
+otherwise write the same warning each time.
 
 **The routes** are the daemon's, behind its token, as every route of
 [the API](#the-api). A plugin id and a key are each one percent-encoded path
@@ -1104,7 +1109,7 @@ segment.
 | Route | Body | Answer |
 | --- | --- | --- |
 | `GET /v1/secrets` | none | 200, the overview below. It runs nothing. |
-| `POST /v1/secrets/check` | `{}` (every plugin's secrets) or `{"plugin_id": "<id>"}`; `{"plugin_id": null}` is refused | 200, the overview, after dropping what is remembered for that scope, resolving it now, four secrets at a time, and renewing each plugin of the scope that waited in `needs_auth` for a secret and whose secrets all resolved (see **A check renews**). One check runs at a time; another waits for it. Checks of everything are merged: one that waited while a check of everything began after it was asked answers the overview that check left, without running again, so any number sent together run at most two. A check of one plugin is never merged. |
+| `POST /v1/secrets/check` | `{}` (every plugin's secrets and every variable of `[agent_env]`) or `{"plugin_id": "<id>"}`; `{"plugin_id": null}` is refused | 200, the overview, after dropping what is remembered for that scope, resolving it now, four at a time, and renewing each plugin of the scope that waited in `needs_auth` for a secret and whose secrets all resolved (see **A check renews**). One check runs at a time; another waits for it. Checks of everything are merged: one that waited while a check of everything began after it was asked answers the overview that check left, without running again, so any number sent together run at most two. A check of one plugin is never merged. |
 | `PUT /v1/secrets/plugins/{plugin_id}/{key}` | a pointer: `{"kind": "env", "name": "WORK_NPM_TOKEN"}`, or `{"kind": "provider", "provider": "fake-vault", "reference": "team/jira-token"}` | 200, the secret's status after one resolution. The entry is written even when it does not resolve: the state says so. A provider pointer must name a loaded built-in plugin that provides secrets, and is refused for a provider's own secret. |
 | `DELETE /v1/secrets/plugins/{plugin_id}/{key}` | none | 200, the secret's status after one resolution, by whatever applies now: the daemon's variable, the plugin's own command or nothing. Nothing is written when there is no entry. |
 
@@ -1149,8 +1154,10 @@ The overview:
   `checked_at` is when the state was found (for a command's answer taken
   from memory, when it was asked for again, not when the command ran),
   `null` while `unchecked`.
-- `agent_env` lists the variables of `[agent_env]`, sorted by name; it is
-  empty until the agent's own environment comes (see **Not here yet**).
+- `agent_env` lists the variables of `[agent_env]`, sorted by name, each
+  with its `origin`, `state`, `message` and `checked_at` as a secret has
+  them (`unchecked` until it is resolved); it is empty while the file is
+  missing or cannot be used.
 - `unused` lists the file's entries that no loaded plugin declares, most often
   a misspelt plugin id, named as a sentence names them; it is empty while the
   file cannot be used, and never holds an entry of `[agent_env]`.
@@ -1190,8 +1197,9 @@ unusable now). After upgrading, read `GET /v1/secrets` and look at
 1. The agent's own environment: the variables every agent's process is given
    (`[agent_env]`). The daemon reads the table already (each key a
    variable's name, none of `SMITHAGENTS_*`, `LD_*`, `DYLD_*`, `PATH` and
-   `HOME`, at most 64; a key that breaks this makes the file unusable), and
-   gives an agent none of it yet.
+   `HOME`, at most 64; a key that breaks this makes the file unusable),
+   lists its variables in the overview and resolves them in a check of
+   everything, and gives an agent none of it yet.
 2. The app's Secrets section, setting a provider pointer among the rest.
    Until then the file and the routes above (or `curl`) are the way.
 

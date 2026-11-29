@@ -431,6 +431,8 @@ impl From<SecretsError> for ApiError {
             SecretsError::UnknownProvider => (S::BAD_REQUEST, "unknown_provider"),
             SecretsError::FileUnusable(_) => (S::CONFLICT, "secrets_file_unusable"),
             SecretsError::Io => (S::INTERNAL_SERVER_ERROR, "io_error"),
+            SecretsError::InvalidVariable(_) => (S::BAD_REQUEST, "invalid_variable"),
+            SecretsError::VariableNotFound => (S::NOT_FOUND, "variable_not_found"),
         };
         Self::new(status, code, e.to_string())
     }
@@ -806,8 +808,8 @@ async fn check_secrets(
         plugin_id,
         agent_env,
     } = serde_json::from_value(value).map_err(|_| refused())?;
-    // The service does not check the agent's environment yet: a body that
-    // asks for it is neither of the two forms.
+    // No route asks the service for a check of the agent's environment yet:
+    // a body that asks for it is neither of the two forms.
     if agent_env {
         return Err(refused());
     }
