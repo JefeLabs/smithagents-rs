@@ -5,18 +5,24 @@
 //!
 //! `FAKE_SSH_DIR` names its control folder; without it the call exits 255
 //! with `fake-ssh: FAKE_SSH_DIR is not set`. Each call writes its arguments,
-//! each followed by a NUL, to `calls/<6-digit sequence>` (from `000001`),
-//! reads them (a call it cannot read exits 255, see below), then does the
-//! first of these that applies:
+//! each followed by a NUL, to `calls/<6-digit sequence>` (from `000001`) and
+//! its pid to `pids/<the same sequence>`, reads its arguments (a call it
+//! cannot read exits 255, see below), then does the first of these that
+//! applies:
 //!
 //! - the file `fail` (a code on its first line, a line on its second): that
 //!   line to stderr, exit with the code, nothing run;
 //! - the file `hang`: write the pid to `hang.pid`, then sleep until killed;
 //! - `-G`: print the file `G` (nothing when there is none);
-//! - `-N -L 127.0.0.1:F:127.0.0.1:P`: listen on 127.0.0.1:F and copy each
-//!   connection to 127.0.0.1:P until killed. A forward with any other
-//!   address is refused, and a busy F prints `bind [127.0.0.1]:F: Address
-//!   already in use`; both exit 255;
+//! - `-N -L <socket>:127.0.0.1:P`: listen on the Unix-domain socket (mode
+//!   0600, as `StreamLocalBindMask=0177` makes it) and copy each connection
+//!   to 127.0.0.1:P until killed; like ssh, it leaves the socket behind. The
+//!   socket must be an absolute path in a folder of this user's that no one
+//!   else may enter, inside the system's temporary folder or `/tmp`, without
+//!   `\`, `%` or `$`. Any other `-L` is refused (the TCP form too: no caller
+//!   makes it), and a socket path that is taken prints OpenSSH's two lines,
+//!   `unix_listener: cannot bind to path <socket>: Address already in use`
+//!   and `Could not request local forwarding.`; all exit 255;
 //! - otherwise the command, the words after the destination joined with
 //!   spaces as `ssh` joins them, runs as `/bin/sh -c <command>` in the folder
 //!   the file `home` names, with the environment cleared, then `HOME` (that
@@ -43,8 +49,8 @@ use std::convert::Infallible;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
-use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
-use std::path::Path;
+use std::net::{Ipv4Addr, Shutdown, TcpStream};
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::thread;
 use std::time::Duration;
@@ -54,8 +60,9 @@ use std::time::Duration;
 enum Ask {
     /// `-G`: the configuration, from the file `G`.
     Config,
-    /// `-N -L`: a port-forward from 127.0.0.1:`local` to 127.0.0.1:`remote`.
-    Forward { local: u16, remote: u16 },
+    /// `-N -L`: a port-forward from the socket `socket` to
+    /// 127.0.0.1:`remote`.
+    Forward { socket: PathBuf, remote: u16 },
     /// A command to run on the fake remote.
     Run(String),
 }
@@ -108,22 +115,32 @@ fn fake_ssh() -> Result<ExitCode, String> {
             }
             Ok(ExitCode::SUCCESS)
         }
-        Ask::Forward { local, remote } => forward(local, remote),
+        Ask::Forward { socket, remote } => forward(dir, &socket, remote),
         Ask::Run(command) => run(dir, &command),
     }
 }
 
 /// The `-o` options a call may have, each exactly as the runner passes it.
-const KNOWN_OPTIONS: [&str; 5] = [
+const KNOWN_OPTIONS: [&str; 8] = [
     "BatchMode=yes",
     "ConnectTimeout=10",
     "ServerAliveInterval=15",
     "ServerAliveCountMax=3",
     "ExitOnForwardFailure=yes",
+    "StreamLocalBindMask=0177",
+    "ControlMaster=no",
+    "ControlPath=none",
 ];
 
-/// Of [`KNOWN_OPTIONS`], those a forward must have and no other call has.
-const FORWARD_ONLY: [&str; 1] = ["ExitOnForwardFailure=yes"];
+/// Of [`KNOWN_OPTIONS`], those a forward must have and no other call has: a
+/// forward never rides the owner's shared connection, and a command keeps
+/// it.
+const FORWARD_ONLY: [&str; 4] = [
+    "ExitOnForwardFailure=yes",
+    "StreamLocalBindMask=0177",
+    "ControlMaster=no",
+    "ControlPath=none",
+];
 
 /// Reads a call's options, as `ssh` would for the ones it knows, and checks
 /// them as the module's documentation says.
@@ -166,8 +183,8 @@ fn read_call(args: &[String]) -> Result<Call, String> {
         if !no_command || !command.is_empty() {
             return Err("a forward is served only with -N and no command".into());
         }
-        let (local, remote) = read_forward(spec)?;
-        Ask::Forward { local, remote }
+        let (socket, remote) = read_forward(spec)?;
+        Ask::Forward { socket, remote }
     } else if no_command {
         return Err("-N without -L".into());
     } else if command.is_empty() {
@@ -202,25 +219,29 @@ fn read_port(text: &str) -> Option<u16> {
     text.parse().ok().filter(|&port| port != 0)
 }
 
-/// `127.0.0.1:<local>:127.0.0.1:<remote>`, and nothing else.
-fn read_forward(spec: &str) -> Result<(u16, u16), String> {
-    let refused = || format!("a forward goes from 127.0.0.1 to 127.0.0.1 only, not {spec}");
+/// `<absolute socket path>:127.0.0.1:<remote>`, and nothing else; the path
+/// has none of what OpenSSH reads in its own way there (a `:` splits it,
+/// `\` is an escape, `%` and `$` are expanded).
+fn read_forward(spec: &str) -> Result<(PathBuf, u16), String> {
+    let refused = || format!("a forward goes from a socket path to 127.0.0.1 only, not {spec}");
     let parts: Vec<&str> = spec.split(':').collect();
-    let [bind, local, host, remote] = parts[..] else {
+    let [socket, host, remote] = parts[..] else {
         return Err(refused());
     };
-    if bind != "127.0.0.1" || host != "127.0.0.1" {
+    if !socket.starts_with('/') || socket.contains(['\\', '%', '$']) || host != "127.0.0.1" {
         return Err(refused());
     }
     Ok((
-        read_port(local).ok_or_else(refused)?,
+        PathBuf::from(socket),
         read_port(remote).ok_or_else(refused)?,
     ))
 }
 
-/// Writes the call's arguments to the next free `calls/<sequence>`: they go
-/// to a file of this process's own first, which is then linked under the
-/// first free number, so two calls at once never share one.
+/// Writes the call's arguments to the next free `calls/<sequence>`, then its
+/// pid to `pids/<sequence>`. The arguments go to a file of this process's
+/// own first, which is then linked under the first free number, so two
+/// calls at once never share one; the pid file is written whole, through a
+/// rename.
 fn record(dir: &Path, args: &[OsString]) -> io::Result<()> {
     let calls = dir.join("calls");
     fs::create_dir_all(&calls)?;
@@ -243,7 +264,12 @@ fn record(dir: &Path, args: &[OsString]) -> io::Result<()> {
         }
     };
     fs::remove_file(&own)?;
-    linked
+    linked?;
+    let pids = dir.join("pids");
+    fs::create_dir_all(&pids)?;
+    let own = pids.join(format!(".pid-{}", std::process::id()));
+    fs::write(&own, std::process::id().to_string())?;
+    fs::rename(&own, pids.join(format!("{next:06}")))
 }
 
 /// The file `fail`: a code from 0 to 255, and the line to print.
@@ -274,21 +300,37 @@ fn hang(dir: &Path) -> Result<Infallible, String> {
     }
 }
 
-/// Listens on 127.0.0.1:`local` and carries each connection to
-/// 127.0.0.1:`remote`, until killed.
-fn forward(local: u16, remote: u16) -> Result<ExitCode, String> {
-    let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, local)) {
+/// Listens on the socket `socket` and carries each connection to
+/// 127.0.0.1:`remote`, until killed. The socket is left behind, as ssh
+/// leaves its own.
+#[cfg(unix)]
+fn forward(control: &Path, socket: &Path, remote: u16) -> Result<ExitCode, String> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    check_socket_place(control, socket)?;
+    let listener = match UnixListener::bind(socket) {
         Ok(listener) => listener,
         Err(e) => {
-            // As OpenSSH says it.
-            let reason = match e.kind() {
-                io::ErrorKind::AddrInUse => "Address already in use".to_owned(),
-                _ => e.to_string(),
-            };
-            eprintln!("bind [127.0.0.1]:{local}: {reason}");
+            // As OpenSSH says it: unix_listener's line, then
+            // ssh_init_forwarding's.
+            let path = socket.display();
+            match e.kind() {
+                io::ErrorKind::AddrInUse => {
+                    eprintln!("unix_listener: cannot bind to path {path}: Address already in use");
+                }
+                io::ErrorKind::InvalidInput => {
+                    eprintln!("unix_listener: path \"{path}\" too long for Unix domain socket");
+                }
+                _ => eprintln!("unix_listener: cannot bind to path {path}: {e}"),
+            }
+            eprintln!("Could not request local forwarding.");
             return Ok(ExitCode::from(255));
         }
     };
+    // As StreamLocalBindMask=0177 makes it.
+    fs::set_permissions(socket, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("cannot set the socket's mode: {e}"))?;
     end_with_parent();
     for (channel, client) in listener.incoming().enumerate() {
         if let Ok(client) = client {
@@ -298,8 +340,78 @@ fn forward(local: u16, remote: u16) -> Result<ExitCode, String> {
     Err("the forward's listener failed".into())
 }
 
+/// A forward needs a Unix-domain socket.
+#[cfg(not(unix))]
+fn forward(_control: &Path, _socket: &Path, _remote: u16) -> Result<ExitCode, String> {
+    Err("a forward needs a Unix system".into())
+}
+
+/// A socket goes only in a folder of this user's (the control folder's
+/// owner) that no one else may enter, inside the system's temporary folder
+/// or `/tmp`.
+#[cfg(unix)]
+fn check_socket_place(control: &Path, socket: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let folder = socket.parent().ok_or("a socket path without a folder")?;
+    let real = fs::canonicalize(folder)
+        .map_err(|e| format!("{} cannot be used: {e}", folder.display()))?;
+    let temporary = [std::env::temp_dir(), PathBuf::from("/tmp")]
+        .iter()
+        .filter_map(|place| fs::canonicalize(place).ok())
+        .any(|place| real.starts_with(place));
+    if !temporary {
+        return Err(format!(
+            "{} is outside the temporary folders",
+            folder.display()
+        ));
+    }
+    let owner = fs::metadata(control)
+        .map_err(|e| format!("cannot read the control folder: {e}"))?
+        .uid();
+    let found = fs::symlink_metadata(folder)
+        .map_err(|e| format!("{} cannot be used: {e}", folder.display()))?;
+    if !found.file_type().is_dir()
+        || found.uid() != owner
+        || found.permissions().mode() & 0o077 != 0
+    {
+        return Err(format!(
+            "{} is not a folder private to this user",
+            folder.display()
+        ));
+    }
+    Ok(())
+}
+
+/// A connection fake-ssh copies: a TCP one or a Unix-domain one.
+trait Stream: io::Read + io::Write + Send + Sized + 'static {
+    fn twin(&self) -> io::Result<Self>;
+    fn end(&self, how: Shutdown);
+}
+
+impl Stream for TcpStream {
+    fn twin(&self) -> io::Result<Self> {
+        self.try_clone()
+    }
+
+    fn end(&self, how: Shutdown) {
+        let _ = self.shutdown(how);
+    }
+}
+
+#[cfg(unix)]
+impl Stream for std::os::unix::net::UnixStream {
+    fn twin(&self) -> io::Result<Self> {
+        self.try_clone()
+    }
+
+    fn end(&self, how: Shutdown) {
+        let _ = self.shutdown(how);
+    }
+}
+
 /// Copies one connection both ways, each until its side ends.
-fn carry(channel: usize, client: TcpStream, remote: u16) {
+fn carry(channel: usize, client: impl Stream, remote: u16) {
     let upstream = match TcpStream::connect((Ipv4Addr::LOCALHOST, remote)) {
         Ok(upstream) => upstream,
         Err(e) => {
@@ -307,7 +419,7 @@ fn carry(channel: usize, client: TcpStream, remote: u16) {
             return;
         }
     };
-    let (Ok(from_client), Ok(from_upstream)) = (client.try_clone(), upstream.try_clone()) else {
+    let (Ok(from_client), Ok(from_upstream)) = (client.twin(), upstream.twin()) else {
         return;
     };
     let up = thread::spawn(move || copy_then_end(from_client, upstream));
@@ -317,14 +429,12 @@ fn carry(channel: usize, client: TcpStream, remote: u16) {
 
 /// Copies `from` to `to` until `from` ends, then ends `to`'s writing; a
 /// failed copy ends both connections.
-fn copy_then_end(mut from: TcpStream, mut to: TcpStream) {
+fn copy_then_end(mut from: impl Stream, mut to: impl Stream) {
     match io::copy(&mut from, &mut to) {
-        Ok(_) => {
-            let _ = to.shutdown(Shutdown::Write);
-        }
+        Ok(_) => to.end(Shutdown::Write),
         Err(_) => {
-            let _ = to.shutdown(Shutdown::Both);
-            let _ = from.shutdown(Shutdown::Both);
+            to.end(Shutdown::Both);
+            from.end(Shutdown::Both);
         }
     }
 }
@@ -394,17 +504,24 @@ mod tests {
         words
     }
 
+    /// What a forward adds to [`CALL`] before its `-L`.
+    const FORWARD: [&str; 9] = [
+        "-N",
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-o",
+        "StreamLocalBindMask=0177",
+        "-o",
+        "ControlMaster=no",
+        "-o",
+        "ControlPath=none",
+    ];
+
     /// [`CALL`] with a forward's options, `-L spec`, `--` and a destination.
     fn forward_call(spec: &'static str) -> Vec<&'static str> {
-        call(&[
-            "-N",
-            "-o",
-            "ExitOnForwardFailure=yes",
-            "-L",
-            spec,
-            "--",
-            "dev@build.example",
-        ])
+        let mut words = call(&FORWARD);
+        words.extend(["-L", spec, "--", "dev@build.example"]);
+        words
     }
 
     fn read(words: &[&str]) -> Result<Call, String> {
@@ -457,13 +574,16 @@ mod tests {
     }
 
     #[test]
-    fn a_forward_reads_its_two_loopback_ends() {
+    fn a_forward_reads_its_socket_and_its_loopback_end() {
         assert_eq!(
-            read(&forward_call("127.0.0.1:5000:127.0.0.1:7443")).unwrap(),
+            read(&forward_call(
+                "/tmp/smithagents-0a1b/forward:127.0.0.1:7443"
+            ))
+            .unwrap(),
             Call {
                 destination: "dev@build.example".into(),
                 ask: Ask::Forward {
-                    local: 5000,
+                    socket: PathBuf::from("/tmp/smithagents-0a1b/forward"),
                     remote: 7443
                 }
             }
@@ -471,18 +591,55 @@ mod tests {
     }
 
     #[test]
-    fn a_forward_beyond_loopback_is_refused() {
+    fn a_forward_but_from_a_socket_to_loopback_is_refused() {
         for spec in [
-            "127.0.0.1:5000:10.0.0.1:80",
-            "10.0.0.1:5000:127.0.0.1:80",
-            "0.0.0.0:5000:127.0.0.1:80",
-            "localhost:5000:127.0.0.1:80",
+            // The TCP form: no caller makes it.
+            "127.0.0.1:5000:127.0.0.1:80",
             "5000:127.0.0.1:80",
-            "127.0.0.1:5000:127.0.0.1",
-            "127.0.0.1:0:127.0.0.1:80",
-            "127.0.0.1:5000:127.0.0.1:x",
+            "/tmp/s/forward:10.0.0.1:80",
+            "/tmp/s/forward:localhost:80",
+            "/tmp/s/forward:127.0.0.1",
+            "/tmp/s/forward:127.0.0.1:0",
+            "/tmp/s/forward:127.0.0.1:x",
+            "relative/forward:127.0.0.1:80",
+            // What OpenSSH reads in its own way in a socket path.
+            "/tmp/s\\x/forward:127.0.0.1:80",
+            "/tmp/s%h/forward:127.0.0.1:80",
+            "/tmp/s${HOME}/forward:127.0.0.1:80",
         ] {
             assert!(read(&forward_call(spec)).is_err(), "{spec}");
+        }
+    }
+
+    #[test]
+    fn a_forward_never_rides_a_shared_connection() {
+        // Each option of a forward's own is required.
+        for left_out in [2, 4, 6, 8] {
+            let mut words = CALL.to_vec();
+            for (at, word) in FORWARD.iter().enumerate() {
+                if at != left_out && at != left_out - 1 {
+                    words.push(word);
+                }
+            }
+            words.extend([
+                "-L",
+                "/tmp/s/forward:127.0.0.1:80",
+                "--",
+                "dev@build.example",
+            ]);
+            let err = read(&words).unwrap_err();
+            assert!(err.contains(FORWARD[left_out]), "{err}");
+        }
+        // A command keeps the owner's multiplexing: these are a forward's only.
+        for option in [
+            "ControlMaster=no",
+            "ControlPath=none",
+            "StreamLocalBindMask=0177",
+        ] {
+            let mut words = call(&["-o", option]);
+            words.extend(["--", "dev@build.example", "true"]);
+            let err = read(&words).unwrap_err();
+            assert!(err.contains(option), "{err}");
         }
     }
 
@@ -490,19 +647,17 @@ mod tests {
     fn a_call_without_two_dashes_or_batch_mode_is_refused() {
         let err = read(&call(&["dev@build.example", "true"])).unwrap_err();
         assert!(err.contains("--"), "{err}");
-        for words in [
-            vec!["-T", "--", "dev@build.example", "true"],
-            vec![
-                "-T",
-                "-N",
-                "-o",
-                "ExitOnForwardFailure=yes",
+        for words in [vec!["-T", "--", "dev@build.example", "true"], {
+            let mut words = vec!["-T"];
+            words.extend(FORWARD);
+            words.extend([
                 "-L",
-                "127.0.0.1:5000:127.0.0.1:7443",
+                "/tmp/s/forward:127.0.0.1:7443",
                 "--",
                 "dev@build.example",
-            ],
-        ] {
+            ]);
+            words
+        }] {
             let err = read(&words).unwrap_err();
             assert!(err.contains("BatchMode=yes"), "{words:?}: {err}");
         }
@@ -536,7 +691,7 @@ mod tests {
         let without = call(&[
             "-N",
             "-L",
-            "127.0.0.1:5000:127.0.0.1:7443",
+            "/tmp/s/forward:127.0.0.1:7443",
             "--",
             "dev@build.example",
         ]);
@@ -555,7 +710,7 @@ mod tests {
 
     #[test]
     fn what_it_cannot_read_is_refused() {
-        let spec = "127.0.0.1:5000:127.0.0.1:80";
+        let spec = "/tmp/s/forward:127.0.0.1:80";
         for words in [
             vec![],
             call(&[]),

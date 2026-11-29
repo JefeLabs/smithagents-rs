@@ -12,10 +12,15 @@
 //! ends, the upstream is closed. A remote that vanished is noticed by the
 //! pinned connection's TCP keepalive (see [`connect_pinned`]); over a
 //! port-forward, by `ssh`'s own keepalive, which ends the forward.
+//!
+//! A port-forward's local end is a Unix-domain socket in a private folder
+//! (see [`super::Ssh::forward`]), never a loopback port another program
+//! could take first. That path is Unix only.
 
 use std::fmt;
 use std::io;
 use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -41,8 +46,9 @@ pub enum Upstream {
         port: u16,
         fingerprint: Fingerprint,
     },
-    /// The local end of a port-forward.
-    Plain { port: u16 },
+    /// The local end of a port-forward: a Unix-domain socket in a folder of
+    /// this user's alone.
+    Plain { socket: PathBuf },
 }
 
 /// The limits a [`Relay`] keeps. [`Relay::start`] uses the default: 16
@@ -257,7 +263,8 @@ async fn carry(local: TcpStream, to: Upstream, _turn: Option<OwnedSemaphorePermi
             Ok(tls) => pipe(local, tls).await,
             Err(e) => tracing::debug!("the relay could not reach the daemon over HTTPS: {e}"),
         },
-        Upstream::Plain { port } => match connect_plain(port).await {
+        // The system's reason names no path.
+        Upstream::Plain { socket } => match connect_plain(&socket).await {
             Ok(plain) => pipe(local, plain).await,
             Err(e) => tracing::debug!("the relay could not reach the port-forward: {e}"),
         },
@@ -286,18 +293,24 @@ async fn pipe(local: TcpStream, upstream: impl AsyncRead + AsyncWrite + Unpin) {
     }
 }
 
-/// A TCP connection to `127.0.0.1:port`, within [`CONNECT_LIMIT`].
-async fn connect_plain(port: u16) -> io::Result<TcpStream> {
-    let connect = TcpStream::connect((Ipv4Addr::LOCALHOST, port));
-    let tcp = match tokio::time::timeout(CONNECT_LIMIT, connect).await {
-        Ok(connected) => connected?,
-        Err(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "no connection within 5 s",
-            ))
-        }
-    };
-    let _ = tcp.set_nodelay(true);
-    Ok(tcp)
+/// A connection to a port-forward's socket, within [`CONNECT_LIMIT`].
+#[cfg(unix)]
+async fn connect_plain(socket: &Path) -> io::Result<tokio::net::UnixStream> {
+    let connect = tokio::net::UnixStream::connect(socket);
+    match tokio::time::timeout(CONNECT_LIMIT, connect).await {
+        Ok(connected) => connected,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "no connection within 5 s",
+        )),
+    }
+}
+
+/// A port-forward's socket is a Unix-domain one.
+#[cfg(not(unix))]
+async fn connect_plain(_socket: &Path) -> io::Result<TcpStream> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "a port-forward needs a Unix system",
+    ))
 }

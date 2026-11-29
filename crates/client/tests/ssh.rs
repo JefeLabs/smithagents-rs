@@ -1,6 +1,7 @@
 //! The SSH runner, against `fake-ssh` only: the real `ssh` is never run, and
 //! nothing reads this machine's SSH configuration, keys or agent. The "remote
-//! machine" is a scratch folder; a forward reaches a server on 127.0.0.1.
+//! machine" is a scratch folder; a forward carries a Unix-domain socket in a
+//! private folder to a server on 127.0.0.1.
 //!
 //! Limits are passed in small where a test needs to reach them, and every
 //! wait for something to end is bounded by a generous patience instead of
@@ -9,7 +10,7 @@
 mod common;
 
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -18,7 +19,7 @@ use smithagents_client::remote::{
     Script, ShellWord, Ssh,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 
 use common::{fake_ssh_bin, pid_alive, FakeSsh};
 
@@ -667,17 +668,108 @@ async fn echo_server() -> u16 {
     port
 }
 
+/// What the runner's forward passes before its `-L`, in order.
+const FORWARD_OPTIONS: [&str; 18] = [
+    "-T",
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ConnectTimeout=10",
+    "-o",
+    "ServerAliveInterval=15",
+    "-o",
+    "ServerAliveCountMax=3",
+    "-N",
+    "-o",
+    "ExitOnForwardFailure=yes",
+    "-o",
+    "StreamLocalBindMask=0177",
+    "-o",
+    "ControlMaster=no",
+    "-o",
+    "ControlPath=none",
+];
+
+/// [`FORWARD_OPTIONS`], `-L spec`, `--` and the destination.
+fn forward_args(spec: &str) -> Vec<&str> {
+    let mut args = FORWARD_OPTIONS.to_vec();
+    args.extend(["-L", spec, "--", "dev@build.example"]);
+    args
+}
+
+/// The socket a recorded forward call listens on: its `-L` up to the first
+/// `:`.
+fn socket_of(call: &[String]) -> PathBuf {
+    let at = call
+        .iter()
+        .position(|a| a == "-L")
+        .expect("a forward has -L");
+    let (socket, _) = call[at + 1]
+        .split_once(':')
+        .expect("-L <socket>:127.0.0.1:<port>");
+    PathBuf::from(socket)
+}
+
+/// Whether `dir` sits right in the system's temporary folder or in `/tmp`.
+fn right_in_a_temporary_folder(dir: &Path) -> bool {
+    let parent = std::fs::canonicalize(dir.parent().unwrap()).unwrap();
+    [std::env::temp_dir(), PathBuf::from("/tmp")]
+        .iter()
+        .any(|base| std::fs::canonicalize(base).is_ok_and(|base| base == parent))
+}
+
+/// The pid a hanging fake-ssh wrote, once it is there.
+async fn hang_pid_of(fake: &FakeSsh) -> u32 {
+    within("hang.pid", async {
+        loop {
+            if let Some(pid) = fake.hang_pid() {
+                return pid;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+}
+
 #[tokio::test]
-async fn a_forward_carries_a_loopback_port_and_ends_with_its_handle() {
+async fn a_forward_carries_a_private_socket_to_a_loopback_port_and_ends_with_its_handle() {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+
     let s = setup();
     let echo_port = echo_server().await;
     let forward = within("the forward", s.ssh.forward(echo_port))
         .await
         .unwrap();
-    let local = forward.local_port();
-    assert_ne!(local, echo_port);
+    let socket = forward.socket().to_owned();
+    let dir = socket.parent().unwrap().to_owned();
+    // Its Debug names no path.
+    assert_eq!(format!("{forward:?}"), "Forward { .. }");
 
-    let mut stream = TcpStream::connect(("127.0.0.1", local)).await.unwrap();
+    // A socket in a fresh folder of this user's alone, right in a temporary
+    // folder, on a path ssh reads as it is.
+    let text = socket.to_str().unwrap();
+    assert!(text.len() <= 100, "{} bytes: {text}", text.len());
+    assert!(!text.contains([':', '\\', '%', '$']), "{text}");
+    for name in [dir.file_name().unwrap(), socket.file_name().unwrap()] {
+        let name = name.to_str().unwrap();
+        assert!(
+            name.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+            "{name}"
+        );
+    }
+    assert!(right_in_a_temporary_folder(&dir), "{}", dir.display());
+    let mode = std::fs::symlink_metadata(&dir)
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o700);
+    assert!(std::fs::symlink_metadata(&socket)
+        .unwrap()
+        .file_type()
+        .is_socket());
+
+    let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
     stream.write_all(b"ping").await.unwrap();
     let mut back = [0u8; 4];
     within("the echo", stream.read_exact(&mut back))
@@ -686,39 +778,21 @@ async fn a_forward_carries_a_loopback_port_and_ends_with_its_handle() {
     assert_eq!(&back, b"ping");
     drop(stream);
 
-    let spec = format!("127.0.0.1:{local}:127.0.0.1:{echo_port}");
-    assert_eq!(
-        s.fake.calls(),
-        [[
-            "-T",
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=10",
-            "-o",
-            "ServerAliveInterval=15",
-            "-o",
-            "ServerAliveCountMax=3",
-            "-N",
-            "-o",
-            "ExitOnForwardFailure=yes",
-            "-L",
-            &spec,
-            "--",
-            "dev@build.example",
-        ]
-        .map(String::from)]
-    );
+    let mut expected: Vec<String> = FORWARD_OPTIONS.map(String::from).to_vec();
+    expected.extend([
+        "-L".to_owned(),
+        format!("{text}:127.0.0.1:{echo_port}"),
+        "--".to_owned(),
+        "dev@build.example".to_owned(),
+    ]);
+    assert_eq!(s.fake.calls(), [expected]);
 
+    let pid = s.fake.pid(0).expect("fake-ssh wrote its pid");
     drop(forward);
-    let deadline = Instant::now() + PATIENCE;
-    while TcpStream::connect(("127.0.0.1", local)).await.is_ok() {
-        assert!(
-            Instant::now() < deadline,
-            "the forward still answers after its handle was dropped"
-        );
-        tokio::time::sleep(POLL).await;
-    }
+    // Its ssh was killed first, then its socket and folder removed (a killed
+    // ssh never removes its socket).
+    assert!(!dir.exists(), "the forward's folder is left");
+    assert_gone(pid, "the forward's ssh").await;
 }
 
 #[tokio::test]
@@ -733,6 +807,28 @@ async fn a_forward_that_cannot_bind_fails_with_ssh_s_line() {
         }
     );
     assert!(err.retried());
+    // Nothing is left: not its folder, not its ssh.
+    let dir = socket_of(&s.fake.calls()[0]).parent().unwrap().to_owned();
+    assert!(!dir.exists(), "the forward's folder is left");
+    assert_gone(s.fake.pid(0).unwrap(), "the forward's ssh").await;
+}
+
+#[tokio::test]
+async fn a_forward_dropped_before_it_is_ready_leaves_nothing_behind() {
+    let s = setup();
+    // Its ssh never listens: the forward waits until it is dropped, as a
+    // Workspace closed in the middle of a connect drops it.
+    s.fake.hang();
+    let mut forward = Box::pin(s.ssh.forward(7443));
+    let pid = tokio::select! {
+        ended = &mut forward => panic!("the forward ended before it was dropped: {ended:?}"),
+        pid = hang_pid_of(&s.fake) => pid,
+    };
+    let dir = socket_of(&s.fake.calls()[0]).parent().unwrap().to_owned();
+    assert!(dir.exists());
+    drop(forward);
+    assert!(!dir.exists(), "the forward's folder is left");
+    assert_gone(pid, "the forward's ssh").await;
 }
 
 /// Runs the built `fake-ssh` itself with `args`, `FAKE_SSH_DIR` set on it
@@ -761,31 +857,10 @@ fn run_fake_ssh(dir: Option<&Path>, args: &[&str]) -> Output {
     child.wait_with_output().unwrap()
 }
 
-/// What a forward made by the runner passes before its `-L`.
-const FORWARD_OPTIONS: [&str; 12] = [
-    "-T",
-    "-o",
-    "BatchMode=yes",
-    "-o",
-    "ConnectTimeout=10",
-    "-o",
-    "ServerAliveInterval=15",
-    "-o",
-    "ServerAliveCountMax=3",
-    "-N",
-    "-o",
-    "ExitOnForwardFailure=yes",
-];
-
-/// [`FORWARD_OPTIONS`], `-L spec`, `--` and the destination.
-fn forward_args(spec: &str) -> Vec<&str> {
-    let mut args = FORWARD_OPTIONS.to_vec();
-    args.extend(["-L", spec, "--", "dev@build.example"]);
-    args
-}
-
 #[test]
 fn fake_ssh_keeps_to_its_contract() {
+    use std::os::unix::fs::DirBuilderExt;
+
     let s = setup();
     let out = run_fake_ssh(None, &["--", "dev@build.example", "true"]);
     assert_eq!(out.status.code(), Some(255));
@@ -794,25 +869,55 @@ fn fake_ssh_keeps_to_its_contract() {
         "fake-ssh: FAKE_SSH_DIR is not set\n"
     );
 
-    let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = busy.local_addr().unwrap().port();
-    let spec = format!("127.0.0.1:{port}:127.0.0.1:9");
+    // A socket path that is taken: OpenSSH's lines for it, quoted from its
+    // sources (unix_listener, then ssh_init_forwarding), not from a run.
+    let private = s.scratch.path().join("private");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&private)
+        .unwrap();
+    let taken = private.join("taken");
+    let _listener = std::os::unix::net::UnixListener::bind(&taken).unwrap();
     let dir = s.fake.control_dir();
+    let spec = format!("{}:127.0.0.1:9", taken.display());
     let out = run_fake_ssh(Some(dir), &forward_args(&spec));
     assert_eq!(out.status.code(), Some(255));
     assert_eq!(
         String::from_utf8_lossy(&out.stderr),
-        format!("bind [127.0.0.1]:{port}: Address already in use\n")
+        format!(
+            "unix_listener: cannot bind to path {}: Address already in use\n\
+             Could not request local forwarding.\n",
+            taken.display()
+        )
     );
 
-    for spec in [
-        "127.0.0.1:1:10.0.0.1:80",
-        "0.0.0.0:1:127.0.0.1:80",
-        "1:127.0.0.1:80",
+    // Refused, and nothing is bound: the TCP form, another connect end, a
+    // folder others can enter, a folder outside the temporary folders.
+    let open = s.scratch.path().join("open");
+    std::fs::DirBuilder::new()
+        .mode(0o755)
+        .create(&open)
+        .unwrap();
+    let in_private = private.join("a");
+    let in_open = open.join("a");
+    for (spec, says) in [
+        (
+            "127.0.0.1:1:127.0.0.1:80".to_owned(),
+            "127.0.0.1:1:127.0.0.1:80",
+        ),
+        (format!("{}:10.0.0.1:80", in_private.display()), "10.0.0.1"),
+        (format!("{}:127.0.0.1:80", in_open.display()), "private"),
+        ("/a:127.0.0.1:80".to_owned(), "temporary"),
     ] {
-        let out = run_fake_ssh(Some(dir), &forward_args(spec));
+        let out = run_fake_ssh(Some(dir), &forward_args(&spec));
         assert_eq!(out.status.code(), Some(255), "{spec}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.starts_with("fake-ssh: ") && stderr.contains(says),
+            "{spec}: {stderr}"
+        );
     }
+    assert!(!in_private.exists() && !in_open.exists());
 
     // Its arguments are read before `fail` or `hang` apply: a call that
     // lost an option fails as such, whatever the test asked fake-ssh to do.

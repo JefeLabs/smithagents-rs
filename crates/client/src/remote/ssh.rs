@@ -11,8 +11,12 @@
 //! checked word ([`ShellWord`]) in single quotes, so the owner's login shell
 //! and then `sh` read no value as anything but itself.
 //!
-//! Each call has a time limit; when it passes, the call's whole process
-//! group is killed. Standard output can carry the daemon's lockfile, token
+//! A forward's local end is a Unix-domain socket in a fresh folder of this
+//! user's alone, never a loopback port another program could take first;
+//! the forward is Unix only, as the process-group kill is.
+//!
+//! Each call has a time limit; when it passes, or the call is dropped, the
+//! call's whole process group is killed. Standard output can carry the daemon's lockfile, token
 //! included: it is never logged, and is read up to 1 MiB. Of standard error
 //! only the last 4 KiB are kept, for its last line, which is cleaned of
 //! control characters and cut to 256 characters.
@@ -21,16 +25,12 @@ use std::ffi::OsString;
 use std::fmt;
 use std::future::Future;
 use std::io;
-use std::net::Ipv4Addr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
-use tokio::task::JoinHandle;
 
 use super::config::{
     parse_address, unquotable, Destination, InvalidRemote, RemoteConfig, RemoteHome,
@@ -49,15 +49,8 @@ const OPTIONS: [&str; 9] = [
     "-o",
     "ServerAliveCountMax=3",
 ];
-/// What a forward adds to [`OPTIONS`]: no command, and an exit when the
-/// forward cannot be set up (its local port taken, say).
-const FORWARD_OPTIONS: [&str; 3] = ["-N", "-o", "ExitOnForwardFailure=yes"];
 /// `ssh -G` makes no connection.
 const ROUTE_LIMIT: Duration = Duration::from_secs(10);
-/// How long a forward gets until its local port accepts.
-const FORWARD_READY: Duration = Duration::from_secs(15);
-/// How often the forward's local port is tried until then.
-const FORWARD_PROBE: Duration = Duration::from_millis(50);
 /// The most of a call's standard output that is read.
 const STDOUT_LIMIT: usize = 1024 * 1024;
 /// The end of standard error that is kept.
@@ -188,32 +181,32 @@ pub enum Route {
 }
 
 /// A port-forward held open; dropping it ends it (the `ssh` it started is
-/// killed).
+/// killed, then its socket and folder are removed).
 pub struct Forward {
-    local_port: u16,
+    socket: PathBuf,
     _guard: Box<dyn Send + Sync>,
 }
 
 impl Forward {
-    /// A forward whose local end is 127.0.0.1:`local_port`, held open for as
-    /// long as `guard` lives.
-    pub fn new(local_port: u16, guard: impl Send + Sync + 'static) -> Self {
+    /// A forward whose local end is the Unix-domain socket `socket`, held
+    /// open for as long as `guard` lives.
+    pub fn new(socket: PathBuf, guard: impl Send + Sync + 'static) -> Self {
         Self {
-            local_port,
+            socket,
             _guard: Box::new(guard),
         }
     }
 
-    pub fn local_port(&self) -> u16 {
-        self.local_port
+    /// The local end, for [`super::Upstream::Plain`].
+    pub fn socket(&self) -> &Path {
+        &self.socket
     }
 }
 
+/// It names no path: only that it is a forward.
 impl fmt::Debug for Forward {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Forward")
-            .field("local_port", &self.local_port)
-            .finish_non_exhaustive()
+        f.debug_struct("Forward").finish_non_exhaustive()
     }
 }
 
@@ -279,83 +272,25 @@ impl Ssh {
     }
 
     /// `ssh` with the call's options plus `-N -o ExitOnForwardFailure=yes
-    /// -L 127.0.0.1:<F>:127.0.0.1:<remote_port>`, held open; ready once
-    /// 127.0.0.1:<F> accepts (15 s), else ForwardFailed with the last line
-    /// it printed. `F` is a port the system picked a moment before.
+    /// -o StreamLocalBindMask=0177 -o ControlMaster=no -o ControlPath=none
+    /// -L <socket>:127.0.0.1:<remote_port>`, held open. The socket is
+    /// `forward` in a fresh folder of mode 0700; the forward is ready once it
+    /// accepts (15 s), else ForwardFailed with the last line `ssh` printed.
+    /// It never rides the owner's shared connection (a ControlMaster would
+    /// keep the forward after this handle is gone), so it signs in on a
+    /// connection of its own. Dropped before it is ready, as when it fails
+    /// and when its handle goes, it leaves no process and no folder.
+    #[cfg(unix)]
     pub async fn forward(&self, remote_port: u16) -> Result<Forward, RemoteError> {
-        let local_port = free_local_port().map_err(|e| RemoteError::ForwardFailed {
-            last_line: format!("no port is free on 127.0.0.1: {e}"),
-        })?;
-        let mut args = self.options();
-        args.extend(FORWARD_OPTIONS.map(OsString::from));
-        args.push("-L".into());
-        args.push(format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}").into());
-        self.push_destination(&mut args);
-        let options = options_of(&args);
+        socket::forward(self, remote_port).await
+    }
 
-        let mut child = self.spawn(&args, Stdio::null())?;
-        let stderr = child.stderr.take().expect("stderr is piped");
-        let tail = Arc::new(Mutex::new(Tail::default()));
-        let drain = tokio::spawn({
-            let tail = Arc::clone(&tail);
-            // Read for as long as it runs: a pipe left full would stall it.
-            async move {
-                let _ = read_chunks(stderr, |bytes| {
-                    lock(&tail).push(bytes);
-                    Ok(())
-                })
-                .await;
-            }
-        });
-        let mut process = SshProcess { child, drain };
-
-        let ready = tokio::time::timeout(FORWARD_READY, async {
-            loop {
-                if let Some(status) = process.child.try_wait().map_err(NotReady::Lost)? {
-                    return Err(NotReady::Exited(status));
-                }
-                if TcpStream::connect((Ipv4Addr::LOCALHOST, local_port))
-                    .await
-                    .is_ok()
-                {
-                    return Ok(());
-                }
-                tokio::select! {
-                    status = process.child.wait() => {
-                        return Err(status.map_or_else(NotReady::Lost, NotReady::Exited));
-                    }
-                    () = tokio::time::sleep(FORWARD_PROBE) => {}
-                }
-            }
+    /// A forward's local end is a Unix-domain socket.
+    #[cfg(not(unix))]
+    pub async fn forward(&self, _remote_port: u16) -> Result<Forward, RemoteError> {
+        Err(RemoteError::ForwardFailed {
+            last_line: "a port-forward needs a Unix system".to_owned(),
         })
-        .await;
-        let failed = match ready {
-            Ok(Ok(())) => {
-                tracing::debug!(?options, "the SSH port-forward is ready");
-                return Ok(Forward::new(local_port, process));
-            }
-            Ok(Err(not_ready)) => not_ready,
-            Err(_) => NotReady::TimedOut,
-        };
-        // One that exited was reaped, and is not signalled again.
-        kill(&mut process.child);
-        let last_line = process.last_line(&tail).await;
-        reap(&mut process.child).await;
-        let status = match &failed {
-            NotReady::Exited(status) => status.code(),
-            NotReady::Lost(_) | NotReady::TimedOut => None,
-        };
-        tracing::debug!(?options, ?status, "the SSH port-forward did not start");
-        let last_line = match failed {
-            _ if !last_line.is_empty() => last_line,
-            NotReady::Exited(status) => describe(status),
-            NotReady::Lost(e) => format!("ssh could not be waited for: {e}"),
-            NotReady::TimedOut => format!(
-                "the port-forward was not ready within {} s",
-                FORWARD_READY.as_secs()
-            ),
-        };
-        Err(RemoteError::ForwardFailed { last_line })
     }
 
     fn options(&self) -> Vec<OsString> {
@@ -588,13 +523,6 @@ impl From<Lost> for RemoteError {
     }
 }
 
-/// Why a forward did not become ready.
-enum NotReady {
-    Exited(ExitStatus),
-    Lost(io::Error),
-    TimedOut,
-}
-
 /// Hands each chunk read from `pipe` to `each`, until the pipe ends.
 async fn read_chunks(
     mut pipe: impl AsyncRead + Unpin,
@@ -661,46 +589,6 @@ fn unseen(c: char) -> bool {
     )
 }
 
-fn lock(tail: &Mutex<Tail>) -> MutexGuard<'_, Tail> {
-    // Nothing panics while holding it.
-    tail.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// The `ssh` of a forward. Dropping it kills it with its process group and
-/// stops reading its stderr.
-struct SshProcess {
-    child: Running,
-    drain: JoinHandle<()>,
-}
-
-impl SshProcess {
-    /// Its stderr's last line, once the reading ended (a little after it
-    /// exited, at most).
-    async fn last_line(&mut self, tail: &Mutex<Tail>) -> String {
-        if tokio::time::timeout(DRAIN_AFTER_EXIT, &mut self.drain)
-            .await
-            .is_err()
-        {
-            self.drain.abort();
-        }
-        lock(tail).last_line()
-    }
-}
-
-impl Drop for SshProcess {
-    fn drop(&mut self) {
-        // `child` is killed when it is dropped, right after.
-        self.drain.abort();
-    }
-}
-
-/// A port on 127.0.0.1 that was free a moment ago.
-fn free_local_port() -> io::Result<u16> {
-    Ok(std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
-        .local_addr()?
-        .port())
-}
-
 /// Reads `ssh -G`'s `key value` lines.
 fn read_route(text: &str) -> Result<Route, RemoteError> {
     let (mut host, mut proxied) = (None, false);
@@ -729,6 +617,287 @@ fn read_route(text: &str) -> Result<Route, RemoteError> {
     } else {
         Route::Direct { host }
     })
+}
+
+/// The port-forward: `ssh -N -L <socket>:127.0.0.1:<port>`, its socket in a
+/// fresh folder of this user's alone. Unix only.
+#[cfg(unix)]
+mod socket {
+    use std::ffi::OsString;
+    use std::io;
+    use std::path::{Path, PathBuf};
+    use std::process::{ExitStatus, Stdio};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::time::Duration;
+
+    use tokio::net::UnixStream;
+    use tokio::task::JoinHandle;
+
+    use super::{
+        describe, kill, options_of, read_chunks, reap, Forward, RemoteError, Running, Ssh, Tail,
+        DRAIN_AFTER_EXIT,
+    };
+
+    /// What a forward adds to the options of every call: no command; an exit
+    /// when the forward cannot be set up; a socket only this user can open,
+    /// whatever the owner's configuration says; and a connection of its own,
+    /// never the owner's shared one (a ControlMaster would hold the forward
+    /// after this handle is gone, and does not apply ExitOnForwardFailure).
+    pub(super) const FORWARD_OPTIONS: [&str; 9] = [
+        "-N",
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-o",
+        "StreamLocalBindMask=0177",
+        "-o",
+        "ControlMaster=no",
+        "-o",
+        "ControlPath=none",
+    ];
+    /// How long a forward gets until its socket accepts.
+    const FORWARD_READY: Duration = Duration::from_secs(15);
+    /// How often the forward's socket is tried until then.
+    const FORWARD_PROBE: Duration = Duration::from_millis(50);
+    /// The most bytes of a socket's path: macOS allows 103, Linux 107.
+    const SOCKET_PATH_MAX: usize = 100;
+    /// How many fresh names a forward's folder is tried with in each place.
+    const SOCKET_DIR_TRIES: usize = 8;
+    /// The socket's name in its folder.
+    const SOCKET_NAME: &str = "forward";
+    /// What [`SocketDir::new`] says when it cannot make a folder: it names
+    /// no path.
+    pub(super) const NO_FOLDER: &str = "a private folder for the port-forward could not be made";
+
+    pub(super) async fn forward(ssh: &Ssh, remote_port: u16) -> Result<Forward, RemoteError> {
+        let dir = SocketDir::new()?;
+        let mut args = ssh.options();
+        args.extend(FORWARD_OPTIONS.map(OsString::from));
+        args.push("-L".into());
+        let mut spec = dir.socket.clone().into_os_string();
+        spec.push(format!(":127.0.0.1:{remote_port}"));
+        args.push(spec);
+        ssh.push_destination(&mut args);
+        // Logged without the socket's path.
+        let mut options = options_of(&args);
+        if let Some(spec) = options.last_mut() {
+            *spec = format!("<socket>:127.0.0.1:{remote_port}").into();
+        }
+
+        let mut child = ssh.spawn(&args, Stdio::null())?;
+        let stderr = child.stderr.take().expect("stderr is piped");
+        let tail = Arc::new(Mutex::new(Tail::default()));
+        let drain = tokio::spawn({
+            let tail = Arc::clone(&tail);
+            // Read for as long as it runs: a pipe left full would stall it.
+            async move {
+                let _ = read_chunks(stderr, |bytes| {
+                    lock(&tail).push(bytes);
+                    Ok(())
+                })
+                .await;
+            }
+        });
+        // From here, a dropped call kills ssh and removes the folder.
+        let mut process = ForwardProcess {
+            ssh: child,
+            drain,
+            dir,
+        };
+        let socket = process.dir.socket.clone();
+
+        let ready = tokio::time::timeout(FORWARD_READY, async {
+            loop {
+                if let Some(status) = process.ssh.try_wait().map_err(NotReady::Lost)? {
+                    return Err(NotReady::Exited(status));
+                }
+                // Only this user can bind in the folder, and only this ssh
+                // was given the path: what accepts is this forward.
+                if UnixStream::connect(&socket).await.is_ok() {
+                    return Ok(());
+                }
+                tokio::select! {
+                    status = process.ssh.wait() => {
+                        return Err(status.map_or_else(NotReady::Lost, NotReady::Exited));
+                    }
+                    () = tokio::time::sleep(FORWARD_PROBE) => {}
+                }
+            }
+        })
+        .await;
+        let failed = match ready {
+            Ok(Ok(())) => {
+                tracing::debug!(?options, "the SSH port-forward is ready");
+                return Ok(Forward::new(socket, process));
+            }
+            Ok(Err(not_ready)) => not_ready,
+            Err(_) => NotReady::TimedOut,
+        };
+        // One that exited was reaped, and is not signalled again.
+        kill(&mut process.ssh);
+        let last_line = process.last_line(&tail).await;
+        reap(&mut process.ssh).await;
+        let status = match &failed {
+            NotReady::Exited(status) => status.code(),
+            NotReady::Lost(_) | NotReady::TimedOut => None,
+        };
+        tracing::debug!(?options, ?status, "the SSH port-forward did not start");
+        let last_line = match failed {
+            _ if !last_line.is_empty() => last_line,
+            NotReady::Exited(status) => describe(status),
+            NotReady::Lost(e) => format!("ssh could not be waited for: {e}"),
+            NotReady::TimedOut => format!(
+                "the port-forward was not ready within {} s",
+                FORWARD_READY.as_secs()
+            ),
+        };
+        // `process` goes now: its folder is removed before the caller hears.
+        Err(RemoteError::ForwardFailed { last_line })
+    }
+
+    /// Why a forward did not become ready.
+    enum NotReady {
+        Exited(ExitStatus),
+        Lost(io::Error),
+        TimedOut,
+    }
+
+    fn lock(tail: &Mutex<Tail>) -> MutexGuard<'_, Tail> {
+        // Nothing panics while holding it.
+        tail.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What a forward holds. Dropping it stops reading ssh's stderr, then
+    /// (its fields drop in the order they are declared) kills ssh with its
+    /// process group, then removes the socket and its folder: a killed ssh
+    /// never removes its socket.
+    struct ForwardProcess {
+        ssh: Running,
+        drain: JoinHandle<()>,
+        dir: SocketDir,
+    }
+
+    impl ForwardProcess {
+        /// Its stderr's last line, once the reading ended (a little after it
+        /// exited, at most).
+        async fn last_line(&mut self, tail: &Mutex<Tail>) -> String {
+            if tokio::time::timeout(DRAIN_AFTER_EXIT, &mut self.drain)
+                .await
+                .is_err()
+            {
+                self.drain.abort();
+            }
+            lock(tail).last_line()
+        }
+    }
+
+    impl Drop for ForwardProcess {
+        fn drop(&mut self) {
+            self.drain.abort();
+        }
+    }
+
+    /// A fresh folder for one forward's socket, made with mode 0700 so only
+    /// this user can bind or connect in it, and removed, with what is in it,
+    /// when dropped.
+    pub(super) struct SocketDir {
+        pub(super) dir: PathBuf,
+        pub(super) socket: PathBuf,
+    }
+
+    impl SocketDir {
+        /// Right in the system's temporary folder, else in `/tmp`.
+        fn new() -> Result<Self, RemoteError> {
+            Self::new_in(&[std::env::temp_dir(), PathBuf::from("/tmp")])
+        }
+
+        /// In the first of `places` where the socket's path fits (see
+        /// [`socket_path_fits`]) and a folder can be made. A name that is
+        /// taken, a symbolic link too, is never used: another is tried, at
+        /// most [`SOCKET_DIR_TRIES`] in each place.
+        pub(super) fn new_in(places: &[PathBuf]) -> Result<Self, RemoteError> {
+            for place in places {
+                for _ in 0..SOCKET_DIR_TRIES {
+                    let dir = place.join(fresh_name());
+                    let socket = dir.join(SOCKET_NAME);
+                    if !socket_path_fits(&socket) {
+                        break;
+                    }
+                    match create_private_dir(&dir) {
+                        Ok(()) => return Ok(Self { dir, socket }),
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                        Err(e) => {
+                            // The system's reason names no path.
+                            tracing::debug!("a folder for a port-forward could not be made: {e}");
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(RemoteError::ForwardFailed {
+                last_line: NO_FOLDER.to_owned(),
+            })
+        }
+    }
+
+    impl Drop for SocketDir {
+        fn drop(&mut self) {
+            // An ssh killed a moment ago may still finish a bind in it: the
+            // removal is tried again.
+            for _ in 0..3 {
+                match std::fs::remove_dir_all(&self.dir) {
+                    Ok(()) => return,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+                    Err(_) => {}
+                }
+            }
+            tracing::debug!("a port-forward's folder could not be removed");
+        }
+    }
+
+    /// `smithagents-` and 16 hex digits that no other process can foresee
+    /// (the standard library's random hash keys).
+    pub(super) fn fresh_name() -> String {
+        use std::hash::{BuildHasher, Hasher};
+
+        static MADE: AtomicU64 = AtomicU64::new(0);
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u64(MADE.fetch_add(1, Ordering::Relaxed));
+        format!("smithagents-{:016x}", hasher.finish())
+    }
+
+    /// Whether ssh reads this socket path as it is, and the system can bind
+    /// it: UTF-8, absolute, at most [`SOCKET_PATH_MAX`] bytes, and none of
+    /// `:` (ssh splits a forward on it), `\` (an escape there), `%` and `$`
+    /// (ssh expands `%` tokens and `${VAR}` in a socket path), nor a control
+    /// character.
+    pub(super) fn socket_path_fits(path: &Path) -> bool {
+        path.to_str().is_some_and(|text| {
+            text.len() <= SOCKET_PATH_MAX
+                && text.starts_with('/')
+                && !text
+                    .chars()
+                    .any(|c| matches!(c, ':' | '\\' | '%' | '$') || c.is_control())
+        })
+    }
+
+    /// Makes `dir`, which must not exist (a symbolic link there counts as
+    /// existing), with mode 0700 at creation, and checks that it is a folder
+    /// of this user's that no one else may enter.
+    pub(super) fn create_private_dir(dir: &Path) -> io::Result<()> {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+        std::fs::DirBuilder::new().mode(0o700).create(dir)?;
+        let made = std::fs::symlink_metadata(dir)?;
+        let private = made.file_type().is_dir()
+            && made.uid() == rustix::process::geteuid().as_raw()
+            && made.permissions().mode() & 0o077 == 0;
+        if !private {
+            let _ = std::fs::remove_dir(dir);
+            return Err(io::Error::other("the new folder is not this user's alone"));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -815,6 +984,92 @@ mod tests {
         );
         assert!(read_route("user dev\n").is_err());
         assert!(read_route("hostname a b\n").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_socket_path_is_one_ssh_reads_as_it_is() {
+        use super::socket::socket_path_fits;
+
+        assert!(socket_path_fits(Path::new(
+            "/tmp/smithagents-0123456789abcdef/forward"
+        )));
+        // 100 bytes fit, 101 do not.
+        let at_most = format!("/{}/forward", "a".repeat(91));
+        assert!(socket_path_fits(Path::new(&at_most)));
+        let too_long = format!("/{}/forward", "a".repeat(92));
+        assert!(!socket_path_fits(Path::new(&too_long)));
+        for refused in [
+            "relative/forward",
+            "/a:b/forward",
+            "/a\\b/forward",
+            "/a%h/forward",
+            "/a${HOME}/forward",
+            "/a\nb/forward",
+        ] {
+            assert!(!socket_path_fits(Path::new(refused)), "{refused:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_forward_s_folder_is_fresh_private_and_removed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use super::socket::{create_private_dir, fresh_name, SocketDir, NO_FOLDER};
+
+        let name = fresh_name();
+        assert!(
+            name.starts_with("smithagents-") && name.len() == 28,
+            "{name}"
+        );
+        assert!(name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'));
+        assert_ne!(fresh_name(), fresh_name());
+
+        let scratch = tempfile::tempdir().unwrap();
+        // A name that is taken, a symbolic link too, is not used.
+        let taken = scratch.path().join("taken");
+        std::fs::create_dir(&taken).unwrap();
+        let err = create_private_dir(&taken).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        let link = scratch.path().join("link");
+        std::os::unix::fs::symlink(scratch.path().join("nowhere"), &link).unwrap();
+        let err = create_private_dir(&link).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(!scratch.path().join("nowhere").exists());
+
+        // Too long a place, or one with a character ssh reads in its own
+        // way: the next place is used.
+        let long = scratch.path().join("x".repeat(100));
+        let colon = scratch.path().join("a:b");
+        let folder =
+            SocketDir::new_in(&[long.clone(), colon.clone(), scratch.path().to_owned()]).unwrap();
+        assert_eq!(folder.dir.parent(), Some(scratch.path()));
+        assert_eq!(folder.socket, folder.dir.join("forward"));
+        let mode = std::fs::symlink_metadata(&folder.dir)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+        assert!(!long.exists() && !colon.exists());
+        // Dropped, it goes with what is in it.
+        std::fs::write(folder.dir.join("left"), "x").unwrap();
+        let dir = folder.dir.clone();
+        drop(folder);
+        assert!(!dir.exists());
+
+        // Nowhere to make one: a sentence that names no path.
+        let Err(nowhere) = SocketDir::new_in(&[scratch.path().join("missing")]) else {
+            panic!("a folder was made in a place that does not exist");
+        };
+        assert_eq!(
+            nowhere,
+            RemoteError::ForwardFailed {
+                last_line: NO_FOLDER.into()
+            }
+        );
     }
 
     #[test]

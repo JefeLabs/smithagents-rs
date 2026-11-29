@@ -1,5 +1,6 @@
 //! The pinned connection and the relay, on loopback only: TLS test servers
-//! with certificates made in memory, plain TCP servers, and one real daemon
+//! with certificates made in memory, Unix-domain sockets in private scratch
+//! folders standing for a port-forward's local end, and one real daemon
 //! started with `--listen 127.0.0.1:0` in a scratch home.
 //!
 //! The relay's limits are passed in small where a test needs to reach them.
@@ -9,6 +10,7 @@ mod common;
 
 use std::future::Future;
 use std::io;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,7 +24,7 @@ use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::AgentId;
 use smithagents_core::VERSION;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UnixListener};
 
 use common::{
     daemon_bin, echo, fake_claude, free_port, tls_server, Answers, ServerStream, TestHome,
@@ -440,7 +442,8 @@ async fn the_relay_keeps_its_port_and_follows_its_upstream() {
         format!("Relay {{ port: {port}, .. }}")
     );
 
-    relay.set_upstream(Some(Upstream::Plain { port: info.port }));
+    let (_forward_dir, socket) = forward_to(info.port).await;
+    relay.set_upstream(Some(Upstream::Plain { socket }));
     let plain = through(&relay, &info);
     let health = within("health over the plain upstream", plain.health())
         .await
@@ -609,7 +612,9 @@ async fn each_upstream_set_has_its_own_turns() {
     assert_eq!(second.accepted.load(Ordering::SeqCst), 1);
 
     let forward = PlainServer::start().await;
-    relay.set_upstream(Some(Upstream::Plain { port: forward.port }));
+    relay.set_upstream(Some(Upstream::Plain {
+        socket: forward.socket.clone(),
+    }));
     let mut forwarded = Vec::new();
     for byte in *b"123" {
         forwarded.push(carried(&relay, byte).await);
@@ -637,30 +642,61 @@ async fn a_failed_upstream_gives_its_turn_back() {
     assert_eq!(server.accepted.load(Ordering::SeqCst), 17);
 }
 
-/// A plain TCP server on loopback that writes back what it reads and counts
+/// A Unix-domain listener at `<a private scratch folder>/forward`, as a
+/// port-forward's local end is. The folder goes with the returned guard.
+fn socket_listener() -> (tempfile::TempDir, PathBuf, UnixListener) {
+    // tempfile makes its folders 0700.
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("forward");
+    assert!(
+        socket.as_os_str().len() <= 100,
+        "a scratch path too long for a socket: {}",
+        socket.display()
+    );
+    let listener = UnixListener::bind(&socket).unwrap();
+    (dir, socket, listener)
+}
+
+/// A port-forward's local end that carries each connection to
+/// 127.0.0.1:`port`, as `ssh -L <socket>:127.0.0.1:<port>` does.
+async fn forward_to(port: u16) -> (tempfile::TempDir, PathBuf) {
+    let (dir, socket, listener) = socket_listener();
+    tokio::spawn(async move {
+        while let Ok((mut local, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                if let Ok(mut tcp) = TcpStream::connect(("127.0.0.1", port)).await {
+                    let _ = tokio::io::copy_bidirectional(&mut local, &mut tcp).await;
+                }
+            });
+        }
+    });
+    (dir, socket)
+}
+
+/// A port-forward's local end that writes back what it reads and counts
 /// its connections.
 struct PlainServer {
-    port: u16,
+    socket: PathBuf,
     open: Arc<AtomicUsize>,
     most_open: Arc<AtomicUsize>,
+    _dir: tempfile::TempDir,
 }
 
 impl PlainServer {
     async fn start() -> Self {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let port = listener.local_addr().unwrap().port();
+        let (dir, socket, listener) = socket_listener();
         let open = Arc::new(AtomicUsize::new(0));
         let most_open = Arc::new(AtomicUsize::new(0));
         let (o, m) = (open.clone(), most_open.clone());
         tokio::spawn(async move {
-            while let Ok((mut tcp, _)) = listener.accept().await {
+            while let Ok((mut stream, _)) = listener.accept().await {
                 let now = o.fetch_add(1, Ordering::SeqCst) + 1;
                 m.fetch_max(now, Ordering::SeqCst);
                 let o = o.clone();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 1024];
-                    while let Ok(n @ 1..) = tcp.read(&mut buf).await {
-                        if tcp.write_all(&buf[..n]).await.is_err() {
+                    while let Ok(n @ 1..) = stream.read(&mut buf).await {
+                        if stream.write_all(&buf[..n]).await.is_err() {
                             break;
                         }
                     }
@@ -669,9 +705,10 @@ impl PlainServer {
             }
         });
         Self {
-            port,
+            socket,
             open,
             most_open,
+            _dir: dir,
         }
     }
 }
@@ -682,7 +719,7 @@ async fn dropping_the_relay_closes_its_port_and_every_connection() {
     let relay = Relay::start().await.unwrap();
     let port = relay.port();
     relay.set_upstream(Some(Upstream::Plain {
-        port: upstream.port,
+        socket: upstream.socket.clone(),
     }));
     let mut local = carried(&relay, b'x').await;
 
@@ -699,11 +736,11 @@ async fn dropping_the_relay_closes_its_port_and_every_connection() {
     .await;
 }
 
-/// A plain HTTP server on loopback that answers every request as a daemon's
-/// health would, keeps its connections alive, and counts them.
-async fn health_server() -> (u16, Arc<AtomicUsize>) {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let port = listener.local_addr().unwrap().port();
+/// A plain HTTP server on a port-forward's local end that answers every
+/// request as a daemon's health would, keeps its connections alive, and
+/// counts them.
+async fn health_server() -> (tempfile::TempDir, PathBuf, Arc<AtomicUsize>) {
+    let (dir, socket, listener) = socket_listener();
     let accepted = Arc::new(AtomicUsize::new(0));
     let counter = accepted.clone();
     tokio::spawn(async move {
@@ -731,7 +768,7 @@ async fn health_server() -> (u16, Arc<AtomicUsize>) {
             });
         }
     });
-    (port, accepted)
+    (dir, socket, accepted)
 }
 
 /// The daemon's HTTPS listener closes a connection whose next request head
@@ -741,9 +778,9 @@ async fn health_server() -> (u16, Arc<AtomicUsize>) {
 /// time is passed in short here; the wait is longer than it, the only bound.
 #[tokio::test]
 async fn a_connection_left_idle_past_the_pools_time_is_not_reused() {
-    let (port, accepted) = health_server().await;
+    let (_dir, socket, accepted) = health_server().await;
     let relay = Relay::start().await.unwrap();
-    relay.set_upstream(Some(Upstream::Plain { port }));
+    relay.set_upstream(Some(Upstream::Plain { socket }));
     let idle = Duration::from_millis(100);
     let info = DaemonInfo {
         pid: 1,
