@@ -48,7 +48,11 @@ const ENTRY_NO_PROVIDER: &str = "its entry's provider does not provide secrets";
 /// says only that the entry's variable or provider gave nothing; the
 /// overview, which reaches only the owner's app, names it. The daemon's own
 /// variable is made of a plugin id and a key, and is named.
-pub(crate) fn logged<'a>(source: Option<&Source>, state: SecretState, sentence: &'a str) -> &'a str {
+pub(crate) fn logged<'a>(
+    source: Option<&Source>,
+    state: SecretState,
+    sentence: &'a str,
+) -> &'a str {
     match source {
         Some(Source::File(Pointer::Env(_))) if state == SecretState::Failed => {
             ENTRY_VARIABLE_NOT_UTF8

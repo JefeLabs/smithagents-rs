@@ -585,9 +585,9 @@ impl Inner {
                     .zip(sources)
                     .map(|(decl, source)| {
                         let key = (plugin.id.to_string(), decl.key.clone());
-                        let shown = found.get(&key).filter(|found| {
-                            found.shown(source.as_ref(), unusable.as_deref())
-                        });
+                        let shown = found
+                            .get(&key)
+                            .filter(|found| found.shown(source.as_ref(), unusable.as_deref()));
                         decl.status(origin_of(source.as_ref()), shown)
                     })
                     .collect(),

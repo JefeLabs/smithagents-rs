@@ -542,7 +542,10 @@ fn apply(
             expected.insert((table.to_owned(), key.to_owned()), pointer.clone());
         }
         Edit::Remove { table, key } => {
-            if expected.remove(&(table.to_owned(), key.to_owned())).is_none() {
+            if expected
+                .remove(&(table.to_owned(), key.to_owned()))
+                .is_none()
+            {
                 return Ok(Some(false));
             }
             remove(&mut doc, table, key);
