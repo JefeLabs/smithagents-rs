@@ -52,6 +52,13 @@ const MESSAGE_PAGE: usize = 1000;
 const ICON_TIMEOUT: Duration = Duration::from_secs(10);
 /// The code of the error an icon file over [`MAX_ICON_BYTES`] gives.
 const ICON_TOO_LARGE: &str = "icon_too_large";
+/// The most a JSON answer of the daemon may hold, an error's answer too: a
+/// daemon on another machine is not trusted to keep its answers small.
+const MAX_ANSWER_BYTES: usize = 32 * 1024 * 1024;
+/// The code of the error an answer over [`MAX_ANSWER_BYTES`] gives.
+const ANSWER_TOO_LARGE: &str = "answer_too_large";
+/// Its message: a fixed sentence, never what the answer held.
+const ANSWER_TOO_LARGE_TEXT: &str = "the daemon's answer is larger than 32 MiB";
 
 /// `GET /v1/health`.
 ///
@@ -867,21 +874,72 @@ impl Client {
         Ok(ws)
     }
 
-    /// Sends `request` with the token and returns the decoded 2xx body.
+    /// Sends `request` with the token and returns the decoded 2xx body, read
+    /// through [`MAX_ANSWER_BYTES`] ([`answer_body`]).
     async fn fetch<T: DeserializeOwned>(&self, request: RequestBuilder) -> Result<T, ClientError> {
-        Ok(self.send(request).await?.json().await?)
+        let response = self.send(request).await?;
+        let url = response.url().clone();
+        let body = answer_body(response).await?;
+        // Decoded as the HTTP library decodes a whole answer (the `http` types
+        // are the ones it uses), so one that is not a `T` is the same
+        // `ClientError::Http` as before, naming the same address.
+        let whole = reqwest::Response::from(tungstenite::http::Response::new(body));
+        Ok(whole.json().await.map_err(|e| e.with_url(url))?)
     }
 
-    /// Sends `request` with the token; a non-2xx answer becomes `ClientError::Api`.
+    /// Sends `request` with the token; a non-2xx answer becomes
+    /// `ClientError::Api`, its body read through [`MAX_ANSWER_BYTES`].
     async fn send(&self, request: RequestBuilder) -> Result<reqwest::Response, ClientError> {
         let response = request.bearer_auth(self.token.expose()).send().await?;
         let status = response.status();
         if status.is_success() {
             return Ok(response);
         }
-        let body = response.text().await?;
-        Err(api_error(status.as_u16(), &body))
+        // As the HTTP library reads a text without a charset: lossy UTF-8.
+        let body = answer_body(response).await?;
+        Err(api_error(status.as_u16(), &String::from_utf8_lossy(&body)))
     }
+}
+
+/// The body of `response`, at most [`MAX_ANSWER_BYTES`]. An answer whose
+/// length says more is refused before a byte of its body is read, and one
+/// that grows past the limit once no more than the limit and one chunk are
+/// held. Either is `ClientError::Api` with the answer's status, the code
+/// [`ANSWER_TOO_LARGE`] and [`ANSWER_TOO_LARGE_TEXT`]: it comes from the
+/// client, never from the body. A body that breaks off is the
+/// `ClientError::Http` reading it whole gave (a decode error naming the
+/// address).
+async fn answer_body(response: reqwest::Response) -> Result<Vec<u8>, ClientError> {
+    let status = response.status().as_u16();
+    let length = response.content_length();
+    let url = response.url().clone();
+    let chunks = response
+        .bytes_stream()
+        .map(move |chunk| chunk.map_err(|e| e.with_url(url.clone())));
+    capped(status, length, chunks).await
+}
+
+/// [`answer_body`]'s rule, for an answer of `status` whose head says
+/// `length`, its body in `chunks`.
+async fn capped<C: AsRef<[u8]>, E>(
+    status: u16,
+    length: Option<u64>,
+    chunks: impl Stream<Item = Result<C, E>>,
+) -> Result<Vec<u8>, ClientError>
+where
+    ClientError: From<E>,
+{
+    let too_large = || ClientError::Api {
+        status,
+        code: ANSWER_TOO_LARGE.to_owned(),
+        message: ANSWER_TOO_LARGE_TEXT.to_owned(),
+    };
+    if length.is_some_and(|length| length > MAX_ANSWER_BYTES as u64) {
+        return Err(too_large());
+    }
+    at_most(MAX_ANSWER_BYTES, chunks)
+        .await?
+        .ok_or_else(too_large)
 }
 
 /// The body `chunks` give, or `None` once they hold more than `limit`
@@ -1084,5 +1142,36 @@ mod tests {
         assert_eq!(at_most(3, over).await, Ok(None));
         let broken = futures::stream::iter([Ok(b"a".to_vec()), Err("broken")]);
         assert_eq!(at_most(3, broken).await, Err("broken"));
+    }
+
+    fn is_too_large(answer: &Result<Vec<u8>, ClientError>, status: u16) -> bool {
+        matches!(answer, Err(ClientError::Api { status: s, code, message })
+            if *s == status && code == ANSWER_TOO_LARGE && message == ANSWER_TOO_LARGE_TEXT)
+    }
+
+    /// 40 MiB in 1 MiB chunks: refused once the limit and one chunk are read,
+    /// the rest never read; with a length that says more than the limit,
+    /// refused before a chunk is read. The limit itself is read whole.
+    #[tokio::test]
+    async fn an_answer_over_the_limit_is_read_no_further_than_the_limit_and_one_chunk() {
+        const MIB: usize = 1024 * 1024;
+        let read = Cell::new(0);
+        let chunks = |count: usize| {
+            futures::stream::iter((0..count).map(|_| Ok::<_, ClientError>(vec![b' '; MIB])))
+                .inspect(|_| read.set(read.get() + 1))
+        };
+
+        assert!(is_too_large(&capped(200, None, chunks(40)).await, 200));
+        assert_eq!(read.get(), 33, "32 MiB and one chunk of 40");
+
+        read.set(0);
+        let length = Some(MAX_ANSWER_BYTES as u64 + 1);
+        assert!(is_too_large(&capped(500, length, chunks(40)).await, 500));
+        assert_eq!(read.get(), 0, "refused by its length alone");
+
+        read.set(0);
+        let exact = capped(200, Some(MAX_ANSWER_BYTES as u64), chunks(32)).await;
+        assert_eq!(exact.map(|body| body.len()).ok(), Some(MAX_ANSWER_BYTES));
+        assert_eq!(read.get(), 32);
     }
 }
