@@ -45,9 +45,15 @@ pub const MAX_CELL_CHARS: usize = 4_096;
 /// out. The daemon indexes at most as many.
 pub const MAX_CHIPS: usize = 50;
 
+/// The most rows expanded at once: expanding one more collapses the one
+/// expanded longest ago. It bounds the children held, and the reads a change
+/// of their resource sends at once.
+pub const MAX_EXPANDED: usize = 20;
+
 /// The most characters of a chip: the daemon's bound on a tag.
 const MAX_CHIP_CHARS: usize = MAX_SHOWN_LABEL_CHARS;
 const CHILDREN_HELD: usize = CHILDREN_LIMIT as usize;
+const PAGE_ROWS: usize = PAGE_SIZE as usize;
 
 pub const LOADING_TEXT: &str = "Loading…";
 pub const NOTHING_YET_TEXT: &str = "Nothing listed yet.";
@@ -433,30 +439,44 @@ pub fn cell_link(item: &ResourceItem, column: &ColumnVm) -> Option<String> {
     web_address(text)
 }
 
-/// The address `text` opens, as the URL parser writes it: only an absolute
+/// The address a link cell opens, which is `text` itself: what opens is the
+/// very string the cell shows, and `web_address` returns nothing else.
+///
+/// `text` comes from a plugin, so it opens only when it is an absolute
 /// `http://` or `https://` address (in any case) with a host and without a
 /// user or a password, shown in a cell exactly as it is (at most
-/// [`MAX_CELL_CHARS`], no space, control, line break or bidirectional mark)
-/// and without a backslash, which the parser would read as a slash. A
-/// plugin sends it, so `javascript:`, `file:`, `data:`, any other scheme, a
-/// relative path and anything that does not parse open nothing.
+/// [`MAX_CELL_CHARS`], no space, control, line break or bidirectional mark),
+/// without a backslash (which the parser would read as a slash), and whose
+/// authority the URL parser reads as written, ignoring ASCII case. That last
+/// rule refuses every host the parser would turn into another one before
+/// opening it: a look-alike letter it would write in punycode, an encoded or
+/// ideographic dot, a missing host it would take from the path, a number it
+/// would read as an address, and a default or empty port it would drop. A
+/// host the plugin writes in punycode itself is read as written, so it
+/// opens. `javascript:`, `file:`, `data:`, any other scheme, a relative path
+/// and anything that does not parse open nothing.
 pub fn web_address(text: &str) -> Option<String> {
-    let starts_with = |prefix: &str| {
-        text.get(..prefix.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-    };
+    let (scheme, rest) = text.split_once("://")?;
+    let web_scheme = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
     let shown_as_it_is = text.chars().count() <= MAX_CELL_CHARS
         && !text.chars().any(|c| c.is_whitespace() || c == '\\')
         && shown_text(text, MAX_CELL_CHARS) == text;
-    if !shown_as_it_is || !(starts_with("http://") || starts_with("https://")) {
+    if !web_scheme || !shown_as_it_is {
         return None;
     }
     let url = url::Url::parse(text).ok()?;
+    let host = url.host_str().filter(|host| !host.is_empty())?;
+    let read = match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    };
+    // What the authority is as written: up to the path, query or fragment.
+    let written = rest.split(['/', '?', '#']).next().unwrap_or_default();
     let opens = matches!(url.scheme(), "http" | "https")
-        && url.host_str().is_some_and(|host| !host.is_empty())
         && url.username().is_empty()
-        && url.password().is_none();
-    opens.then(|| url.into())
+        && url.password().is_none()
+        && written.eq_ignore_ascii_case(&read);
+    opens.then(|| text.to_owned())
 }
 
 // ---- The table -----------------------------------------------------------------
@@ -515,18 +535,19 @@ pub enum RowRef {
 /// At most one read of the rows is in flight: a first page, the next page
 /// (added as it comes) or a refresh (read aside and swapped in at its end).
 /// An answer counts only when it is for the read the table waits for, of the
-/// current generation; a sort or filter change, and [`retry`](Self::retry),
-/// start a new generation and drop the rows.
+/// current generation; a sort or filter change starts a new generation and
+/// drops the rows.
 ///
 /// What stops a daemon's answers from making work for ever: at most
 /// [`MAX_ROWS`] records are held, and records past them are dropped as they
 /// come; a record is held once; a page that adds no record, or that gives
 /// back the token it was asked with, ends the listing; the next page is read
-/// only when the view asks ([`more`](Self::more)), one at a time; a
+/// only when the view asks ([`more`](Self::more)), one at a time; a refresh
+/// reads at most one page more than the records it reads back need; a
 /// `bad_cursor` starts over from the first page once in a generation and is
 /// a failure after that; a failure reads nothing more until a change or a
-/// retry. Children are held for expanded rows only, one page of at most
-/// [`CHILDREN_LIMIT`], and are dropped with their row.
+/// retry. Children are held for at most [`MAX_EXPANDED`] expanded rows, one
+/// page of at most [`CHILDREN_LIMIT`] each, and are dropped with their row.
 #[derive(Debug, Clone)]
 pub struct TableModel {
     resource: String,
@@ -551,8 +572,10 @@ pub struct TableModel {
     refresh_again: bool,
     /// A `bad_cursor` has started this generation over once.
     bad_cursor_restarted: bool,
-    /// By the id of each expanded record.
+    /// By the id of each expanded record, at most [`MAX_EXPANDED`].
     children: HashMap<String, Children>,
+    /// Counts expansions, so the one made longest ago is known.
+    expansions: u64,
 }
 
 /// The read of the rows in flight.
@@ -562,11 +585,13 @@ enum Reading {
     /// The first page, or the next one: added to the records as it comes.
     Page(Fetch),
     /// A refresh: what it has read so far, kept aside until its last page,
-    /// which comes once it holds `want` records or at the end.
+    /// which comes once it holds `want` records, at the end, or after
+    /// [`refresh_pages`]`(want)` pages.
     Refresh {
         fetch: Fetch,
         read: Held,
         want: usize,
+        pages: usize,
     },
 }
 
@@ -600,6 +625,8 @@ impl Held {
 /// An expanded row's children.
 #[derive(Debug, Clone)]
 struct Children {
+    /// When it was expanded, by [`TableModel::expansions`].
+    since: u64,
     /// The read in flight.
     asking: Option<Fetch>,
     /// A change came while it was in flight: read once more after it.
@@ -653,6 +680,7 @@ impl TableModel {
             refresh_again: false,
             bad_cursor_restarted: false,
             children: HashMap::new(),
+            expansions: 0,
         };
         let first = table.start_over();
         (table, first)
@@ -709,15 +737,29 @@ impl TableModel {
     ///
     /// `None` too for a record that is not held and in a view without
     /// children. Expansion is kept by the record's id, so a refresh keeps it.
+    /// At most [`MAX_EXPANDED`] rows are expanded: expanding one more
+    /// collapses the one expanded longest ago, and its children go.
     pub fn toggle(&mut self, parent: usize) -> Option<Fetch> {
         let id = self.rows.items.get(parent)?.id.clone();
         if self.children.remove(&id).is_some() {
             return None;
         }
         let fetch = children_fetch(self.generation, self.child_view.as_ref()?, &id);
+        if self.children.len() >= MAX_EXPANDED {
+            let oldest = self
+                .children
+                .iter()
+                .min_by_key(|(_, children)| children.since)
+                .map(|(id, _)| id.clone());
+            if let Some(oldest) = oldest {
+                self.children.remove(&oldest);
+            }
+        }
+        self.expansions = self.expansions.wrapping_add(1);
         self.children.insert(
             id,
             Children {
+                since: self.expansions,
                 asking: Some(fetch.clone()),
                 again: false,
                 held: None,
@@ -767,6 +809,13 @@ impl TableModel {
             && self.failure.is_none()
             && self.next.is_some()
             && self.rows.items.len() < MAX_ROWS
+    }
+
+    /// The last read of the rows failed: [`note`](Self::note) says why, with
+    /// the rows still shown or with none, and [`retry`](Self::retry) reads
+    /// again. The view offers `Try again` exactly then.
+    pub fn failed(&self) -> bool {
+        self.failure.is_some()
     }
 
     /// The table holds [`MAX_ROWS`] records and the daemon has others.
@@ -826,10 +875,18 @@ impl TableModel {
 
     /// After a failure: the first page again.
     ///
-    /// It starts the query over in a new generation, so that nothing read
-    /// before is mixed in.
+    /// With rows held it clears the failure and refreshes them: the rows stay
+    /// shown, as many are read back and swapped in at the end, and the
+    /// listing then reads on. A read in flight is no longer waited for. With
+    /// no row held it starts the query over. Either way it gives the query
+    /// back its one start over after a `bad_cursor`: a person asked.
     pub fn retry(&mut self) -> Fetch {
-        self.start_over()
+        if self.rows.items.is_empty() {
+            return self.start_over();
+        }
+        self.failure = None;
+        self.bad_cursor_restarted = false;
+        self.start_refresh()
     }
 
     /// The table's line: loading, empty (by `synced_once` and the filter), failed, or the cap.
@@ -883,15 +940,19 @@ impl TableModel {
                 fetch: asked,
                 mut read,
                 want,
+                pages,
             } => {
                 let (added, cut) = read.add(page.items);
                 let next = next_token(&asked, page.next, added);
-                if let Some(after) = next.clone().filter(|_| read.items.len() < want) {
+                let pages = pages.saturating_add(1);
+                let reads_on = read.items.len() < want && pages < refresh_pages(want);
+                if let Some(after) = next.clone().filter(|_| reads_on) {
                     let fetch = self.rows_fetch(Some(after));
                     self.reading = Reading::Refresh {
                         fetch: fetch.clone(),
                         read,
                         want,
+                        pages,
                     };
                     return Some(fetch);
                 }
@@ -911,9 +972,10 @@ impl TableModel {
         None
     }
 
-    /// A read of the rows failed; nothing is in flight. The rows held stay.
+    /// A read of the rows failed; nothing is in flight. The rows held stay,
+    /// and so does a change that came during the read: the next read to
+    /// succeed refreshes once more.
     fn rows_failed(&mut self, failure: FetchFailure) -> Option<Fetch> {
-        self.refresh_again = false;
         let reason = match failure {
             FetchFailure::BadCursor if !self.bad_cursor_restarted => {
                 self.bad_cursor_restarted = true;
@@ -986,6 +1048,7 @@ impl TableModel {
             fetch: fetch.clone(),
             read: Held::default(),
             want: self.rows.items.len(),
+            pages: 0,
         };
         fetch
     }
@@ -1021,6 +1084,12 @@ fn children_fetch(generation: u64, child_view: &ChildrenInfo, parent: &str) -> F
             ..PluginItemsParams::default()
         },
     }
+}
+
+/// The most pages a refresh reads to read back `want` records: as many as
+/// full pages need, and one more for records that moved between pages.
+fn refresh_pages(want: usize) -> usize {
+    want.div_ceil(PAGE_ROWS).saturating_add(1)
 }
 
 /// `<by>:<dir>`, as the daemon reads a sort.

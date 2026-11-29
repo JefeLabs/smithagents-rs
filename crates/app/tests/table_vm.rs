@@ -13,8 +13,8 @@ use serde_json::{json, Map, Value};
 use smithagents_app::table_vm::{
     cell, cell_link, child_cells, columns, figure_text, tone_token, web_address, Cell, CellKind,
     ColumnVm, Fetch, FetchFailure, FetchTarget, RowRef, TableModel, CAP_TEXT, CHILDREN_CAP_TEXT,
-    CHILDREN_LIMIT, CHILDREN_NONE_TEXT, LOADING_TEXT, MAX_CELL_CHARS, MAX_CHIPS, MAX_ROWS,
-    NOTHING_YET_TEXT, NO_MATCH_TEXT, NO_RECORDS_TEXT, PAGE_SIZE, TRY_AGAIN_LABEL,
+    CHILDREN_LIMIT, CHILDREN_NONE_TEXT, LOADING_TEXT, MAX_CELL_CHARS, MAX_CHIPS, MAX_EXPANDED,
+    MAX_ROWS, NOTHING_YET_TEXT, NO_MATCH_TEXT, NO_RECORDS_TEXT, PAGE_SIZE, TRY_AGAIN_LABEL,
 };
 use smithagents_client::PluginItemsParams;
 use smithagents_core::plugin::{FieldInfo, ResourceItem, ViewInfo};
@@ -524,18 +524,37 @@ fn tones_map_to_status_tokens() {
 
 #[test]
 fn only_an_absolute_web_address_opens() {
+    // What opens is the very text the cell shows.
     for address in [
         "https://github.com/octo/alpha/pull/7",
         "http://octo.example/a?b=c#d",
         "HTTPS://GitHub.com/octo",
+        "https://github.com",
+        "http://octo.example:8080/x",
+        "http://127.0.0.1/",
+        "http://[::1]:8080/",
+        // A host the plugin writes in punycode is shown as written, and
+        // the parser keeps it so: what is read is what opens.
+        "https://xn--mnchen-3ya.de/",
     ] {
-        assert!(web_address(address).is_some(), "{address}");
+        assert_eq!(web_address(address).as_deref(), Some(address));
     }
-    assert_eq!(
-        web_address("HTTPS://GitHub.com/octo").as_deref(),
-        Some("https://github.com/octo")
-    );
     for refused in [
+        // A host the parser would turn into another: a look-alike letter,
+        // an encoded dot, an ideographic full stop, a missing host, a
+        // number in another base.
+        "https://g\u{456}thub.com/",
+        "https://github.com%2Eevil.example/",
+        "https://github.com\u{3002}evil.example/",
+        "http:///octo.example",
+        "http://0x7f.1/",
+        "http://[0:0::1]/",
+        // An authority the parser writes otherwise: an empty user, a
+        // default or empty port.
+        "https://@octo.example/",
+        "http://octo.example:80/",
+        "https://octo.example:443/",
+        "https://octo.example:/",
         "javascript:alert(1)",
         "file:///etc/hosts",
         "data:text/html,<b>hi</b>",
@@ -577,6 +596,11 @@ fn a_link_cell_offers_its_address_only_when_it_is_one() {
     assert_eq!(
         cell_link(&it, &cols[0]).as_deref(),
         Some("https://github.com/octo/alpha/issues/7")
+    );
+    assert_eq!(
+        cell_link(&it, &cols[0]),
+        Some(cell(&it, &cols[0], &fields, now()).text()),
+        "the address opened is the text shown"
     );
     assert_eq!(cell_link(&it, &cols[1]), None, "not a web address");
     assert_eq!(
@@ -1271,4 +1295,307 @@ fn a_child_row_fills_exactly_its_slots() {
     assert_eq!(cells[1], Cell::Empty);
     let cells = child_cells(&bare, &branch_columns(), &branch_fields(), 2, now());
     assert_eq!(cells[1].text(), "Commit: abc1234");
+}
+
+// ---- After a failure, and the bounds on what a person's clicks start ----------
+
+/// An issues table holding pages of these sizes, read one after another,
+/// each but the last with a next token (`t1`, `t2`, …), and the last too
+/// when `more`.
+fn table_of(sizes: &[usize], more: bool) -> TableModel {
+    let (mut table, mut fetch) = TableModel::new(&issues_view());
+    for (n, size) in sizes.iter().enumerate() {
+        let last = n + 1 == sizes.len();
+        let token = format!("t{}", n + 1);
+        let next = (!last || more).then_some(token.as_str());
+        let items = issues(&format!("p{n}-"), *size);
+        assert_eq!(table.answer(&fetch, Ok(page(items, next))), None);
+        if !last {
+            fetch = table.more().expect("the next page");
+        }
+    }
+    table
+}
+
+#[test]
+fn a_retry_with_rows_held_refreshes_them_and_keeps_them_on_screen() {
+    let mut table = table_of(&[100, 100, 100], true);
+    let old = table.records().to_vec();
+    let next = table.more().unwrap();
+    assert_eq!(next.params.after.as_deref(), Some("t3"));
+    table.answer(
+        &next,
+        Err(FetchFailure::Other("Not connected to the daemon".into())),
+    );
+    assert!(table.failed());
+    assert_eq!(
+        table.note(true).as_deref(),
+        Some("Could not load the records: Not connected to the daemon")
+    );
+    assert!(!table.has_more());
+
+    let retry = table.retry();
+    assert_eq!(retry.params.after, None, "the first page again");
+    assert_eq!(retry.params.sort, next.params.sort);
+    assert_eq!(
+        retry.generation, next.generation,
+        "the same query, not a new one"
+    );
+    assert!(!table.failed());
+    assert_eq!(table.note(true), None);
+    assert_eq!(table.more(), None, "one read at a time");
+    assert_eq!(
+        table.records(),
+        old.as_slice(),
+        "the rows stay while it reads"
+    );
+    let follow = table
+        .answer(&retry, Ok(page(issues("n0-", 100), Some("r1"))))
+        .unwrap();
+    assert_eq!(table.records(), old.as_slice());
+    let last = table
+        .answer(&follow, Ok(page(issues("n1-", 100), Some("r2"))))
+        .unwrap();
+    assert_eq!(table.records(), old.as_slice());
+    assert_eq!(
+        table.answer(&last, Ok(page(issues("n2-", 100), Some("r3")))),
+        None
+    );
+    assert_eq!(table.records().len(), 300);
+    assert_eq!(table.records()[0].id, "n0-0");
+    assert!(table.has_more());
+    assert_eq!(
+        table.more().unwrap().params.after.as_deref(),
+        Some("r3"),
+        "and the listing reads on"
+    );
+}
+
+#[test]
+fn a_retry_with_no_rows_held_starts_over() {
+    let (mut table, first) = TableModel::new(&issues_view());
+    table.answer(&first, Err(FetchFailure::Other("Not connected".into())));
+    assert!(table.failed());
+    let retry = table.retry();
+    assert_ne!(retry.generation, first.generation);
+    assert_eq!(retry.params, first.params);
+    assert!(!table.failed());
+    assert_eq!(table.note(true).as_deref(), Some(LOADING_TEXT));
+}
+
+#[test]
+fn a_change_during_a_read_that_fails_is_read_once_more_after_the_next() {
+    let mut table = issues_table(three(), Some("t1"));
+    let next = table.more().unwrap();
+    assert!(table.changed(true, false).is_empty());
+    table.answer(
+        &next,
+        Err(FetchFailure::Other("Not connected to the daemon".into())),
+    );
+    let retry = table.retry();
+    let again = table
+        .answer(&retry, Ok(page(three(), Some("t1"))))
+        .expect("the change is not forgotten");
+    assert_eq!(again.params.after, None);
+    assert_eq!(table.answer(&again, Ok(page(two(), None))), None);
+    assert_eq!(ids(table.records()), ["b", "a"]);
+}
+
+#[test]
+fn at_most_twenty_rows_are_expanded_at_once() {
+    assert_eq!(MAX_EXPANDED, 20);
+    let names: Vec<String> = (0..25).map(|i| format!("github.com/octo/r{i}")).collect();
+    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut table = repos_table(&refs);
+    let asked: Vec<Fetch> = (0..MAX_EXPANDED)
+        .map(|row| table.toggle(row).unwrap())
+        .collect();
+    assert!((0..20).all(|row| table.expanded(row)));
+
+    let one_more = table.toggle(20).unwrap();
+    assert!(
+        !table.expanded(0),
+        "the one expanded longest ago is collapsed"
+    );
+    assert!((1..=20).all(|row| table.expanded(row)));
+    assert_eq!(table.child_note(0), None);
+    assert_eq!(
+        table.answer(&asked[0], Ok(page(vec![branch("main")], None))),
+        None,
+        "its late answer is dropped"
+    );
+    assert_eq!(table.child(0, 0), None);
+    for fetch in asked.iter().skip(1).chain([&one_more]) {
+        table.answer(fetch, Ok(page(vec![branch("main")], None)));
+    }
+    assert_eq!(
+        table.changed(false, true).len(),
+        20,
+        "a change asks for twenty"
+    );
+
+    // Collapsing one makes room for another.
+    assert_eq!(table.toggle(5), None);
+    table.toggle(21).unwrap();
+    assert!(table.expanded(1) && table.expanded(21) && !table.expanded(5));
+    // Expanded again, a row is the newest.
+    assert_eq!(table.toggle(1), None);
+    table.toggle(1).unwrap();
+    table.toggle(22).unwrap();
+    assert!(table.expanded(1) && !table.expanded(2));
+    assert_eq!((0..25).filter(|row| table.expanded(*row)).count(), 20);
+}
+
+#[test]
+fn a_refresh_reads_no_more_pages_than_it_needs_and_one() {
+    let mut table = table_of_250();
+    let mut fetch = table.changed(true, false).remove(0);
+    let mut pages = 0;
+    // A daemon that answers one new record a page, with a new token.
+    loop {
+        pages += 1;
+        assert!(pages < 100, "the refresh does not end");
+        let token = format!("r{pages}");
+        let answer = page(issues(&format!("one{pages}-"), 1), Some(token.as_str()));
+        match table.answer(&fetch, Ok(answer)) {
+            Some(follow) => fetch = follow,
+            None => break,
+        }
+    }
+    assert_eq!(pages, 250_usize.div_ceil(PAGE_SIZE as usize) + 1);
+    assert_eq!(table.records().len(), 4, "it ends with what it has");
+    assert_eq!(table.more().unwrap().params.after.as_deref(), Some("r4"));
+}
+
+#[test]
+fn a_bad_cursor_on_the_first_page_reads_it_once_more() {
+    let (mut table, first) = TableModel::new(&issues_view());
+    let again = table
+        .answer(&first, Err(FetchFailure::BadCursor))
+        .expect("the first page again");
+    assert_eq!(again.params, first.params);
+    assert_eq!(table.note(true).as_deref(), Some(LOADING_TEXT));
+    assert_eq!(table.answer(&again, Ok(page(three(), None))), None);
+    assert_eq!(table.records().len(), 3);
+    assert_eq!(table.note(true), None);
+}
+
+#[test]
+fn a_bad_cursor_on_a_refresh_page_starts_the_refresh_over_once() {
+    let mut table = table_of_250();
+    let old = table.records().to_vec();
+    let refresh = table.changed(true, false).remove(0);
+    let follow = table
+        .answer(&refresh, Ok(page(issues("n-", 100), Some("r1"))))
+        .unwrap();
+    let over = table
+        .answer(&follow, Err(FetchFailure::BadCursor))
+        .expect("the refresh from its first page");
+    assert_eq!(over.params.after, None);
+    assert_eq!(table.records(), old.as_slice());
+    let follow = table
+        .answer(&over, Ok(page(issues("n-", 100), Some("r1"))))
+        .unwrap();
+    assert_eq!(
+        table.answer(&follow, Err(FetchFailure::BadCursor)),
+        None,
+        "once a query"
+    );
+    assert_eq!(
+        table.records(),
+        old.as_slice(),
+        "a failed refresh keeps the rows"
+    );
+    assert!(table.failed());
+}
+
+#[test]
+fn a_refresh_that_reaches_the_cap_says_so() {
+    let mut table = table_of(&[100; 19], true);
+    assert!(!table.at_cap());
+    let refresh = table.changed(true, false).remove(0);
+    assert_eq!(
+        table.answer(&refresh, Ok(page(issues("n-", 2_500), None))),
+        None
+    );
+    assert_eq!(table.records().len(), MAX_ROWS);
+    assert!(table.at_cap(), "records were left out");
+    assert_eq!(table.note(true).as_deref(), Some(CAP_TEXT));
+    assert_eq!(table.more(), None);
+}
+
+#[test]
+fn a_query_change_during_a_refresh_drops_it() {
+    let mut table = table_of_250();
+    let refresh = table.changed(true, false).remove(0);
+    assert!(table.changed(true, false).is_empty());
+    let sorted = table.sort_by("comments", "desc");
+    assert!(table.records().is_empty());
+    assert_eq!(
+        table.answer(&refresh, Ok(page(issues("late-", 100), None))),
+        None
+    );
+    assert!(table.records().is_empty());
+    assert_eq!(
+        table.answer(&sorted, Ok(page(two(), None))),
+        None,
+        "a change before the sort asks nothing more"
+    );
+    assert_eq!(ids(table.records()), ["b", "a"]);
+}
+
+#[test]
+fn a_children_bad_cursor_with_none_held_says_why() {
+    let mut table = repos_table(&["github.com/octo/alpha"]);
+    let kids = table.toggle(0).unwrap();
+    assert_eq!(table.answer(&kids, Err(FetchFailure::BadCursor)), None);
+    assert_eq!(
+        table.child_note(0).as_deref(),
+        Some("Could not load these: The daemon could not continue the listing")
+    );
+}
+
+#[test]
+fn one_change_of_both_resources_asks_for_the_rows_and_each_expanded_row() {
+    let mut table = repos_table(&["github.com/octo/alpha", "github.com/octo/beta"]);
+    let kids = table.toggle(1).unwrap();
+    table.answer(&kids, Ok(page(vec![branch("main")], None)));
+    let fetches = table.changed(true, true);
+    assert_eq!(
+        fetches.iter().map(|f| f.target.clone()).collect::<Vec<_>>(),
+        [
+            FetchTarget::Rows,
+            FetchTarget::Children {
+                parent: "github.com/octo/beta".into()
+            }
+        ]
+    );
+    assert_eq!(fetches[0].params.after, None);
+    table.answer(&fetches[1], Ok(page(vec![branch("dev")], None)));
+    let both = vec![repo("github.com/octo/alpha"), repo("github.com/octo/beta")];
+    assert_eq!(table.answer(&fetches[0], Ok(page(both, None))), None);
+    assert!(table.expanded(1));
+    assert_eq!(table.child(1, 0).map(|b| b.title.as_str()), Some("dev"));
+}
+
+#[test]
+fn collapsing_and_expanding_again_in_one_round_trip_is_late_at_worst() {
+    let mut table = repos_table(&["github.com/octo/alpha", "github.com/octo/beta"]);
+    let first = table.toggle(0).unwrap();
+    assert_eq!(table.toggle(0), None);
+    let second = table.toggle(0).unwrap();
+    assert_eq!(second, first, "the two reads cannot be told apart");
+    let beta = table.toggle(1).unwrap();
+    // The first read's answer is taken for the second: alpha's, never beta's.
+    table.answer(&first, Ok(page(vec![branch("main")], None)));
+    assert_eq!(table.child(0, 0).map(|b| b.title.as_str()), Some("main"));
+    assert_eq!(table.child_note(1).as_deref(), Some(LOADING_TEXT));
+    assert_eq!(
+        table.answer(&second, Ok(page(vec![branch("dev")], None))),
+        None,
+        "the second answer comes late"
+    );
+    assert_eq!(table.child(0, 0).map(|b| b.title.as_str()), Some("main"));
+    table.answer(&beta, Ok(page(vec![branch("trunk")], None)));
+    assert_eq!(table.child(1, 0).map(|b| b.title.as_str()), Some("trunk"));
 }
