@@ -1151,6 +1151,9 @@ pub struct TlsServer {
     pub ended: Arc<AtomicUsize>,
     /// The TCP connections it accepted.
     pub accepted: Arc<AtomicUsize>,
+    /// Set: every connection from now on is closed as soon as it is
+    /// accepted ([`TlsServer::close_at_accept`]).
+    closing: Arc<AtomicBool>,
 }
 
 impl TlsServer {
@@ -1190,9 +1193,12 @@ impl TlsServer {
         let handler = Arc::new(handler);
         let (counter, done) = (Arc::clone(&received), Arc::clone(&ended));
         let count = Arc::clone(&accepted);
+        let closing = Arc::new(AtomicBool::new(false));
+        let full = Arc::clone(&closing);
         tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
-                if count.fetch_add(1, Ordering::SeqCst) < close_first {
+                if count.fetch_add(1, Ordering::SeqCst) < close_first || full.load(Ordering::SeqCst)
+                {
                     drop(tcp);
                     continue;
                 }
@@ -1213,7 +1219,15 @@ impl TlsServer {
             received,
             ended,
             accepted,
+            closing,
         }
+    }
+
+    /// From now on it closes every new connection as soon as it accepts it,
+    /// as a daemon's HTTPS listener that is full does; the connections it
+    /// serves already go on.
+    pub fn close_at_accept(&self) {
+        self.closing.store(true, Ordering::SeqCst);
     }
 
     /// The upstream a relay reaches this server by, pinned to its

@@ -769,6 +769,34 @@ impl Client {
         &self,
         since: Option<u64>,
     ) -> Result<impl Stream<Item = Event> + Send + Unpin + 'static, ClientError> {
+        Ok(events_of(self.open_events(since).await?))
+    }
+
+    /// [`Client::events`], whose stream also ends when no frame of any kind
+    /// (an event, or the daemon's ping) has come for `silence`. The daemon
+    /// pings each events socket every 20 s; through a relay, a daemon whose
+    /// machine vanished leaves the socket open with nothing coming, and
+    /// nothing else would end it. The stream is read for as long as it
+    /// lasts, which is also what answers the pings.
+    pub async fn events_until_silent(
+        &self,
+        since: Option<u64>,
+        silence: Duration,
+    ) -> Result<impl Stream<Item = Event> + Send + Unpin + 'static, ClientError> {
+        Ok(events_of(until_silent(
+            self.open_events(since).await?,
+            silence,
+        )))
+    }
+
+    /// The events WebSocket, its handshake done: the frames as they come.
+    async fn open_events(
+        &self,
+        since: Option<u64>,
+    ) -> Result<
+        impl Stream<Item = Result<Message, tungstenite::Error>> + Send + Unpin + 'static,
+        ClientError,
+    > {
         let mut url = format!("ws://127.0.0.1:{}/v1/events", self.port);
         if let Some(since) = since {
             url.push_str(&format!("?since={since}"));
@@ -799,15 +827,7 @@ impl Client {
                 return Err(tungstenite::Error::Io(timed_out).into());
             }
         };
-        Ok(ws
-            .map(read_step)
-            .take_while(|step| ready(!matches!(step, Step::End)))
-            .filter_map(|step| {
-                ready(match step {
-                    Step::Event(event) => Some(*event),
-                    Step::Skip | Step::End => None,
-                })
-            }))
+        Ok(ws)
     }
 
     /// Sends `request` with the token and returns the decoded 2xx body.
@@ -859,6 +879,47 @@ fn unknown_kind(text: &str) -> Option<String> {
     (!EventKind::TYPES.contains(&kind)).then(|| kind.to_owned())
 }
 
+/// The events in `frames`, until a frame ends the stream (see
+/// [`Client::events`]).
+fn events_of(
+    frames: impl Stream<Item = Result<Message, tungstenite::Error>> + Send + Unpin + 'static,
+) -> impl Stream<Item = Event> + Send + Unpin + 'static {
+    frames
+        .map(read_step)
+        .take_while(|step| ready(!matches!(step, Step::End)))
+        .filter_map(|step| {
+            ready(match step {
+                Step::Event(event) => Some(*event),
+                Step::Skip | Step::End => None,
+            })
+        })
+}
+
+/// `frames`, ended when none has come for `silence`. Once ended it yields
+/// nothing more.
+fn until_silent<S>(
+    frames: S,
+    silence: Duration,
+) -> impl Stream<Item = S::Item> + Send + Unpin + 'static
+where
+    S: Stream + Send + Unpin + 'static,
+    S::Item: Send + 'static,
+{
+    let frames = futures::stream::unfold(frames, move |mut frames| async move {
+        match tokio::time::timeout(silence, frames.next()).await {
+            Ok(Some(frame)) => Some((frame, frames)),
+            Ok(None) => None,
+            Err(_) => {
+                tracing::debug!(
+                    "no frame on the event stream for {silence:?}: its connection counts as dropped"
+                );
+                None
+            }
+        }
+    });
+    Box::pin(frames.fuse())
+}
+
 /// What one WebSocket read means for the event stream.
 enum Step {
     Event(Box<Event>),
@@ -900,5 +961,55 @@ fn read_step(read: Result<Message, tungstenite::Error>) -> Step {
             tracing::warn!("event stream failed: {e}");
             Step::End
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use futures::StreamExt;
+    use tokio::time::Instant;
+
+    use super::until_silent;
+
+    /// On a paused clock: frames that keep coming within the limit keep the
+    /// stream open, however long it lasts; then nothing for the limit ends
+    /// it, and not before.
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_with_no_frame_for_the_limit_ends() {
+        let limit = Duration::from_secs(45);
+        let (frames, rx) = futures::channel::mpsc::unbounded::<u32>();
+        let mut stream = until_silent(rx, limit);
+        let start = Instant::now();
+        // A ping every 20 s, as the daemon sends them, then one just before
+        // the limit.
+        for (n, gap) in [20, 20, 20, 44].into_iter().enumerate() {
+            tokio::time::sleep(Duration::from_secs(gap)).await;
+            frames.unbounded_send(n as u32).unwrap();
+            assert_eq!(stream.next().await, Some(n as u32));
+        }
+        assert_eq!(start.elapsed(), Duration::from_secs(104));
+        let quiet = Instant::now();
+        assert_eq!(stream.next().await, None, "no frame for 45 s");
+        assert_eq!(quiet.elapsed(), limit);
+        // Ended: it let go of what it read from, and yields nothing more.
+        assert!(
+            frames.unbounded_send(9).is_err(),
+            "the frames are still held"
+        );
+        assert_eq!(stream.next().await, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_that_ends_ends_at_once() {
+        let (frames, rx) = futures::channel::mpsc::unbounded::<u32>();
+        let mut stream = until_silent(rx, Duration::from_secs(45));
+        frames.unbounded_send(1).unwrap();
+        drop(frames);
+        let start = Instant::now();
+        assert_eq!(stream.next().await, Some(1));
+        assert_eq!(stream.next().await, None);
+        assert_eq!(start.elapsed(), Duration::ZERO);
     }
 }

@@ -6,6 +6,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
 use serde_json::{json, Value};
+use smithagents_app::link::DaemonPlace;
 use smithagents_app::workspaces::{
     make_workspace_folder, save_for_switch, workspace_folder, Entry, LoadedList, Workspace,
     WorkspaceId, WorkspaceList, WorkspacesStore, LIST_READ_ONLY_TEXT, LIST_SET_ASIDE_TEXT,
@@ -398,8 +399,11 @@ fn a_workspace_keeps_its_daemon_and_its_app_files_in_its_folder() {
     let folder = workspace_folder(&home, &WorkspaceId::random());
     let options = shell_options(&app, &folder);
     let link = options.link.as_ref().unwrap();
-    assert_eq!(link.home, folder);
-    assert_eq!(link.daemon_bin, Path::new("/path/to/smithagentsd"));
+    assert_eq!(link.home(), Some(folder.as_path()));
+    let DaemonPlace::Local { daemon_bin, .. } = &link.daemon else {
+        panic!("not a local daemon: {:?}", link.daemon);
+    };
+    assert_eq!(daemon_bin, Path::new("/path/to/smithagentsd"));
     assert_eq!(link.version, "0.1.0");
     assert_eq!(
         options.app_state.as_ref().unwrap().path(),
@@ -436,7 +440,7 @@ fn local_keeps_every_path_the_app_used_before_there_were_several() {
         version: "0.1.0".into(),
     };
     let options = shell_options(&app, &workspace_folder(&home, &WorkspaceId::local()));
-    assert_eq!(options.link.as_ref().unwrap().home, home);
+    assert_eq!(options.link.as_ref().unwrap().home(), Some(home.as_path()));
     assert_eq!(
         options.app_state.as_ref().unwrap().path(),
         home.join("app-state.json")

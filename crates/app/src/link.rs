@@ -5,7 +5,15 @@
 //! dedicated OS thread and talks to the UI through a channel of [`Action`]s.
 //! The app is only a client: dropping the link stops its thread but never the
 //! daemon, and a healthy daemon is never restarted.
+//!
+//! A daemon on another machine ([`DaemonPlace::Remote`]) is reached through
+//! a [`Connector`]: its relay, on this computer's loopback, carries every
+//! connection to the daemon over pinned HTTPS or an SSH port-forward, so
+//! the snapshot, the events, the commands and the chat tabs all reach it as
+//! they reach a local daemon. A failure that needs the owner stops the link
+//! ([`LinkFailure::Stopped`]); the others are tried again.
 
+use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -14,11 +22,12 @@ use std::time::Duration;
 
 use futures::future::LocalBoxFuture;
 use futures::{FutureExt as _, Stream, StreamExt};
+use smithagents_client::remote::{Connector, PathInUse, Remote, RemoteError};
 use smithagents_client::{
     ensure_daemon_with, Client, ClientError, EnsureError, FeedbackFile, SpawnOptions,
 };
 use smithagents_core::agent::{AddSourceControl, Agent, Repo};
-use smithagents_core::daemon::{read_lockfile, DaemonToken};
+use smithagents_core::daemon::{read_lockfile, DaemonToken, DaemonVersion};
 use smithagents_core::event::Event;
 use smithagents_core::feedback::{
     FeedbackOutcome, FeedbackRequest, FeedbackSettings, FeedbackTargets, SubmissionId,
@@ -33,6 +42,7 @@ use tokio::sync::{mpsc, Notify};
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::model::{Action, Connection};
+use crate::workspace_vm::remote_failure_text;
 
 /// Actions buffered between the link and the UI.
 const CHANNEL_CAPACITY: usize = 256;
@@ -51,15 +61,27 @@ const LIMITS_FIRST_READ: Duration = Duration::from_secs(5);
 /// How often the limits status is read again after that, while connected.
 const LIMITS_READ_EVERY: Duration = Duration::from_secs(15);
 
-/// How to find or start the daemon.
+/// How long the events stream may bring no frame at all before its
+/// connection counts as dropped: the daemon pings each events socket every
+/// 20 s (and closes one silent for 45 s itself).
+const EVENTS_SILENCE: Duration = Duration::from_secs(45);
+
+/// How long a daemon on another machine may answer that it is still
+/// starting before the link stops with "The daemon did not start": each of
+/// those answers comes from a start that waited 10 s for its lockfile.
+const STILL_STARTING: Duration = Duration::from_secs(60);
+
+/// The longest reconnect delay of a link to a daemon on another machine: a
+/// reconnect over a port-forward costs an SSH call.
+const REMOTE_BACKOFF_MAX: Duration = Duration::from_secs(30);
+
+/// Where the daemon is, and how the link connects to it.
 #[derive(Debug, Clone)]
 pub struct LinkConfig {
-    pub home: PathBuf,
-    pub daemon_bin: PathBuf,
+    /// Where the daemon runs: on this computer, or on another machine.
+    pub daemon: DaemonPlace,
     /// The daemon version this app expects.
     pub version: String,
-    /// Extra arguments and environment for a daemon the link starts.
-    pub spawn: SpawnOptions,
     /// First reconnect delay; doubles per failed attempt.
     pub backoff_min: Duration,
     /// Longest reconnect delay.
@@ -73,22 +95,115 @@ pub struct LinkConfig {
     /// connected: no event says that the machine's numbers moved, so this is
     /// how old they may be.
     pub limits_interval: Duration,
+    /// How long the events stream may bring no frame of any kind (an event,
+    /// or the daemon's ping every 20 s) before its connection counts as
+    /// dropped and the link connects again.
+    pub events_silence: Duration,
+    /// How long a daemon on another machine may answer that it is still
+    /// starting before the link stops with "The daemon did not start". Each
+    /// of those answers comes after the start waited 10 s; meanwhile the
+    /// link asks again after its backoff and shows only its headline.
+    pub still_starting: Duration,
+}
+
+/// Where a Workspace's daemon runs.
+#[derive(Clone)]
+pub enum DaemonPlace {
+    /// On this computer: the daemon of `home`, started from `daemon_bin`
+    /// with `spawn`'s extra arguments and environment when none runs there.
+    Local {
+        home: PathBuf,
+        daemon_bin: PathBuf,
+        spawn: SpawnOptions,
+    },
+    /// On another machine, reached through `remote`. `workspace` is the
+    /// Workspace's name, for the sentences.
+    Remote {
+        remote: Arc<dyn Remote>,
+        workspace: String,
+    },
+}
+
+/// A remote prints as its destination: its configuration also names the
+/// `ssh` program and the home there, which no log needs.
+impl fmt::Debug for DaemonPlace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DaemonPlace::Local {
+                home,
+                daemon_bin,
+                spawn,
+            } => f
+                .debug_struct("Local")
+                .field("home", home)
+                .field("daemon_bin", daemon_bin)
+                .field("spawn", spawn)
+                .finish(),
+            DaemonPlace::Remote { remote, workspace } => f
+                .debug_struct("Remote")
+                .field("destination", &remote.config().destination.as_str())
+                .field("workspace", workspace)
+                .finish(),
+        }
+    }
 }
 
 impl LinkConfig {
-    /// Defaults: backoff from 0.5 s to 10 s, the limits status read again
-    /// 5 s after connecting and then every 15 s, no extra daemon arguments.
+    /// A daemon on this computer. Defaults: backoff from 0.5 s to 10 s, the
+    /// limits status read again 5 s after connecting and then every 15 s, an
+    /// events stream silent for 45 s counted as dropped, no extra daemon
+    /// arguments.
     pub fn new(home: PathBuf, daemon_bin: PathBuf, version: String) -> Self {
-        Self {
+        let daemon = DaemonPlace::Local {
             home,
             daemon_bin,
-            version,
             spawn: SpawnOptions::default(),
+        };
+        Self::with_defaults(daemon, version)
+    }
+
+    /// A daemon on another machine, reached through `remote`; `workspace` is
+    /// the Workspace's name, for the sentences. The defaults of
+    /// [`LinkConfig::new`], but the backoff goes from 0.5 s to 30 s: a
+    /// reconnect costs one SSH call (the check) on a port-forward, and none
+    /// over pinned HTTPS while the same daemon answers. A daemon still
+    /// starting is asked again for up to 60 s.
+    pub fn remote(remote: Arc<dyn Remote>, workspace: String, version: String) -> Self {
+        let daemon = DaemonPlace::Remote { remote, workspace };
+        Self {
+            backoff_max: REMOTE_BACKOFF_MAX,
+            ..Self::with_defaults(daemon, version)
+        }
+    }
+
+    fn with_defaults(daemon: DaemonPlace, version: String) -> Self {
+        Self {
+            daemon,
+            version,
             backoff_min: Duration::from_millis(500),
             backoff_max: Duration::from_secs(10),
             snapshot_timeout: Duration::from_secs(10),
             limits_first: LIMITS_FIRST_READ,
             limits_interval: LIMITS_READ_EVERY,
+            events_silence: EVENTS_SILENCE,
+            still_starting: STILL_STARTING,
+        }
+    }
+
+    /// The home of a daemon on this computer.
+    pub fn home(&self) -> Option<&Path> {
+        match &self.daemon {
+            DaemonPlace::Local { home, .. } => Some(home),
+            DaemonPlace::Remote { .. } => None,
+        }
+    }
+
+    /// The extra arguments and environment of a daemon on this computer
+    /// that the link starts.
+    pub fn spawn_mut(&mut self) -> Option<&mut SpawnOptions> {
+        match &mut self.daemon {
+            DaemonPlace::Local { spawn, .. } => Some(spawn),
+            DaemonPlace::Remote { .. } => None,
         }
     }
 }
@@ -115,6 +230,12 @@ pub enum LinkErrorKind {
     /// The daemon did not answer, or answered with an error.
     Unreachable,
     Other,
+    /// No daemon on the other machine, or one this app cannot use there.
+    NotInstalled,
+    /// The daemon on the other machine is older than this app's.
+    Older,
+    /// The daemon on the other machine is newer than this app's.
+    Newer,
 }
 
 /// The link's last connect error, as the UI shows it.
@@ -128,6 +249,13 @@ pub enum LinkFailure {
     VersionMismatch { running: String, expected: String },
     /// Any other failure: its text and kind.
     Other {
+        message: String,
+        kind: LinkErrorKind,
+    },
+    /// A failure the link does not retry: it waits until the Workspace is
+    /// opened again. Its text is the whole sentence, its first line the
+    /// headline.
+    Stopped {
         message: String,
         kind: LinkErrorKind,
     },
@@ -151,14 +279,16 @@ impl LinkFailure {
             LinkFailure::VersionMismatch { running, expected } => {
                 format!("smithagentsd {running} is running, but {expected} is expected")
             }
-            LinkFailure::Other { message, .. } => message.clone(),
+            LinkFailure::Other { message, .. } | LinkFailure::Stopped { message, .. } => {
+                message.clone()
+            }
         }
     }
 
     pub fn kind(&self) -> LinkErrorKind {
         match self {
             LinkFailure::VersionMismatch { .. } => LinkErrorKind::VersionMismatch,
-            LinkFailure::Other { kind, .. } => *kind,
+            LinkFailure::Other { kind, .. } | LinkFailure::Stopped { kind, .. } => *kind,
         }
     }
 }
@@ -174,17 +304,27 @@ fn clamp_backoff(min: Duration, max: Duration) -> (Duration, Duration) {
     (min.clamp(Duration::from_millis(1), max), max)
 }
 
-/// The port and token of the connected daemon.
+/// The port and token of the connected daemon: for a daemon on another
+/// machine, the relay's port on this computer.
 #[derive(Clone, Debug)]
 struct Endpoint {
     port: u16,
     token: DaemonToken,
 }
 
+/// What commands use while connected.
+struct Live {
+    client: Client,
+    endpoint: Endpoint,
+    /// Told when a command finds its connection lost: the link then
+    /// connects again, as when its events stream ends.
+    lost: Arc<Notify>,
+}
+
 #[derive(Default)]
 struct Shared {
     /// Set while connected (snapshot taken, events subscribed).
-    connected: Mutex<Option<(Client, Endpoint)>>,
+    connected: Mutex<Option<Live>>,
     last_error: Mutex<Option<LinkFailure>>,
 }
 
@@ -205,10 +345,20 @@ impl DaemonLink {
     /// Starts the link thread. The receiver yields what the UI must apply:
     /// `Snapshot`, `IntentsLoaded`, `AgentDefaultsLoaded`, `FeedbackSettingsLoaded`,
     /// `LimitsLoaded` (`LimitsUnknown` when the limits status cannot be read),
-    /// `ConnectionChanged(Connected)`, then daemon events, with `LimitsLoaded`
-    /// again [`LinkConfig::limits_first`] after connecting and then every
-    /// [`LinkConfig::limits_interval`]; after a loss
-    /// `ConnectionChanged(Reconnecting)` and the same loads again.
+    /// `DaemonHostLoaded`, `DataPathChanged` (`None` for a daemon on this
+    /// computer), `ConnectionChanged(Connected)`, then daemon events, with
+    /// `LimitsLoaded` again [`LinkConfig::limits_first`] after connecting and
+    /// then every [`LinkConfig::limits_interval`]; after a loss
+    /// `ConnectionChanged(Reconnecting)` and the same loads again. After a
+    /// failure it does not retry ([`LinkFailure::Stopped`]) the link sends
+    /// `ConnectionChanged(Reconnecting)` and waits until it is dropped.
+    ///
+    /// Nothing here waits for the network: the connector of a daemon on
+    /// another machine is made on the link's thread. Dropping the link stops
+    /// that thread at once, and nothing on its way out waits for the network
+    /// or for a process: the relay closes, a port-forward's `ssh` and an
+    /// `ssh` call under way are killed with their process groups, and the
+    /// forward's folder is removed.
     pub fn start(config: LinkConfig) -> (DaemonLink, mpsc::Receiver<Action>) {
         let (tx, rx) = mpsc::channel(CHANNEL_CAPACITY);
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -231,7 +381,11 @@ impl DaemonLink {
                             () = run(config, shared, tx.clone()) => {}
                         }
                     });
-                    // Dropping the runtime cancels command tasks still running.
+                    // Shutting the runtime down cancels command tasks still
+                    // running. It does not wait for a blocking task (a host
+                    // name being looked up for a remote daemon's HTTPS), so
+                    // whoever joins this thread never waits on the network.
+                    runtime.shutdown_background();
                 })
                 .expect("link thread spawns")
         };
@@ -285,11 +439,12 @@ impl DaemonLink {
         self.thread.as_ref().is_none_or(|t| t.is_finished())
     }
 
-    /// Port and token of the connected daemon, for the web tabs.
+    /// Port and token of the connected daemon, for the web tabs: for a
+    /// daemon on another machine, the relay's port on this computer.
     pub fn connection_info(&self) -> Option<(u16, DaemonToken)> {
         lock(&self.shared.connected)
             .as_ref()
-            .map(|(_, e)| (e.port, e.token.clone()))
+            .map(|live| (live.endpoint.port, live.endpoint.token.clone()))
     }
 
     /// The commands return `'static` futures, so a UI executor can hold them
@@ -757,20 +912,38 @@ struct Commander {
 }
 
 impl Commander {
-    /// Runs `f` on the link's runtime, so it works from any executor.
+    /// Runs `f` on the link's runtime, so it works from any executor. A
+    /// failure that says its connection was lost makes the link connect
+    /// again: through a relay, the events socket can go on while new
+    /// connections fail (a daemon's HTTPS listener that is full).
     async fn run<T, F, Fut>(self, f: F) -> Result<T, LinkError>
     where
         T: Send + 'static,
         F: FnOnce(Client, mpsc::Sender<Action>) -> Fut,
         Fut: Future<Output = Result<T, LinkError>> + Send + 'static,
     {
-        let client = lock(&self.shared.connected)
+        let (client, lost) = lock(&self.shared.connected)
             .as_ref()
-            .map(|(c, _)| c.clone())
+            .map(|live| (live.client.clone(), Arc::clone(&live.lost)))
             .ok_or(LinkError::NotConnected)?;
-        let task = self.handle.spawn(f(client, self.tx));
+        let command = f(client, self.tx);
+        let task = self.handle.spawn(async move {
+            let answer = command.await;
+            if matches!(&answer, Err(LinkError::Client(e)) if connection_lost(e)) {
+                lost.notify_one();
+            }
+            answer
+        });
         task.await.map_err(|_| LinkError::Stopped)?
     }
+}
+
+/// Whether a request's failure says its connection was lost: it could not
+/// be made, or it ended before the whole answer came. A time limit that
+/// passed is not that.
+fn connection_lost(error: &ClientError) -> bool {
+    matches!(error, ClientError::Http(e)
+        if !e.is_timeout() && (e.is_connect() || e.is_request() || e.is_body()))
 }
 
 impl Drop for DaemonLink {
@@ -783,7 +956,8 @@ impl Drop for DaemonLink {
 enum Exit {
     /// The UI dropped its receiver: nothing left to serve.
     ReceiverGone,
-    /// The stream ended after being connected.
+    /// The stream ended after being connected, or a request found its
+    /// connection lost.
     StreamEnded,
     Failed(LinkFailure),
 }
@@ -799,9 +973,16 @@ async fn run(config: LinkConfig, shared: Arc<Shared>, tx: mpsc::Sender<Action>) 
     let (backoff_min, backoff_max) = clamp_backoff(config.backoff_min, config.backoff_max);
     let mut delay = backoff_min;
     let mut announced = false;
+    let mut source = match Source::open(&config).await {
+        Ok(source) => source,
+        Err(failure) => return stopped(failure, &shared, &tx, announced).await,
+    };
     loop {
         let mut reached = false;
-        let exit = session(&config, &shared, &tx, &mut reached).await;
+        let exit = session(&config, &mut source, &shared, &tx, &mut reached).await;
+        // At once, before any wait: until the next connect has finished, the
+        // relay carries nothing to a port-forward.
+        source.pause();
         *lock(&shared.connected) = None;
         if reached {
             announced = false;
@@ -810,6 +991,11 @@ async fn run(config: LinkConfig, shared: Arc<Shared>, tx: mpsc::Sender<Action>) 
         match exit {
             Exit::ReceiverGone => return,
             Exit::StreamEnded => tracing::debug!("event stream ended; reconnecting"),
+            Exit::Failed(failure @ LinkFailure::Stopped { .. }) => {
+                // The relay and a forward go now, not when the link does.
+                drop(source);
+                return stopped(failure, &shared, &tx, announced).await;
+            }
             Exit::Failed(failure) => {
                 tracing::debug!("daemon link failed: {}", failure.message());
                 *lock(&shared.last_error) = Some(failure);
@@ -830,15 +1016,228 @@ async fn run(config: LinkConfig, shared: Arc<Shared>, tx: mpsc::Sender<Action>) 
     }
 }
 
+/// A failure the link does not retry: it is recorded, the UI is told the
+/// link is not connected (unless it was already), and the link waits until
+/// it is dropped. Opening the Workspace again makes a new link.
+async fn stopped(
+    failure: LinkFailure,
+    shared: &Shared,
+    tx: &mpsc::Sender<Action>,
+    announced: bool,
+) {
+    tracing::debug!("daemon link stopped: {}", failure.message());
+    *lock(&shared.last_error) = Some(failure);
+    if !announced
+        && tx
+            .send(Action::ConnectionChanged(Connection::Reconnecting))
+            .await
+            .is_err()
+    {
+        return;
+    }
+    std::future::pending::<()>().await;
+}
+
+/// What the link reaches its daemon through, for its whole life.
+enum Source {
+    /// A daemon on this computer, found through its lockfile or started.
+    Local {
+        home: PathBuf,
+        daemon_bin: PathBuf,
+        spawn: SpawnOptions,
+    },
+    /// A daemon on another machine, through a connector's relay.
+    Remote(Box<RemoteSource>),
+}
+
+impl Source {
+    /// For a daemon on another machine, its connector: a relay that cannot
+    /// start stops the link.
+    async fn open(config: &LinkConfig) -> Result<Source, LinkFailure> {
+        match &config.daemon {
+            DaemonPlace::Local {
+                home,
+                daemon_bin,
+                spawn,
+            } => Ok(Source::Local {
+                home: home.clone(),
+                daemon_bin: daemon_bin.clone(),
+                spawn: spawn.clone(),
+            }),
+            DaemonPlace::Remote { remote, workspace } => {
+                let expected = DaemonVersion {
+                    version: config.version.clone(),
+                    protocol: smithagents_core::PROTOCOL,
+                };
+                let connector = Connector::start(Arc::clone(remote), expected)
+                    .await
+                    .map_err(|e| LinkFailure::Stopped {
+                        message: format!("SmithAgents could not open its local relay: {e}"),
+                        kind: LinkErrorKind::Other,
+                    })?;
+                Ok(Source::Remote(Box::new(RemoteSource {
+                    connector,
+                    workspace: workspace.clone(),
+                    destination: remote.config().destination.as_str().to_owned(),
+                    starting_since: None,
+                })))
+            }
+        }
+    }
+
+    async fn reach(&mut self, config: &LinkConfig) -> Result<Reached, Exit> {
+        match self {
+            Source::Local {
+                home,
+                daemon_bin,
+                spawn,
+            } => reach_local(home, daemon_bin, &config.version, spawn).await,
+            Source::Remote(remote) => remote.reach(config.still_starting).await,
+        }
+    }
+
+    /// The session ended: see [`Connector::pause`].
+    fn pause(&mut self) {
+        if let Source::Remote(remote) = self {
+            remote.connector.pause();
+        }
+    }
+}
+
+/// A daemon on another machine.
+struct RemoteSource {
+    connector: Connector,
+    /// The Workspace's name and the destination, for the sentences.
+    workspace: String,
+    destination: String,
+    /// Since when the daemon's start has answered, in a row, that it is
+    /// still starting.
+    starting_since: Option<Instant>,
+}
+
+impl RemoteSource {
+    /// One connect: a client on the relay, and the path the relay uses. The
+    /// client is new at every connect; the one before, and its events
+    /// socket, are gone with the session before.
+    async fn reach(&mut self, patience: Duration) -> Result<Reached, Exit> {
+        match self.connector.connect().await {
+            Ok(connected) => {
+                self.starting_since = None;
+                Ok(Reached {
+                    client: connected.client,
+                    endpoint: Endpoint {
+                        port: self.connector.relay_port(),
+                        token: connected.token,
+                    },
+                    path: Some(connected.path),
+                })
+            }
+            Err(error) => {
+                tracing::debug!("the daemon on the other machine was not reached: {error}");
+                Err(Exit::Failed(self.failure(&error, patience)))
+            }
+        }
+    }
+
+    /// What the link shows for `error`, and whether it tries again
+    /// ([`RemoteError::retried`]): a retried error is its sentence; a
+    /// daemon still starting is asked again with nothing shown but the
+    /// headline, until `patience` has passed since it first said so; any
+    /// other failure stops the link with its sentence.
+    fn failure(&mut self, error: &RemoteError, patience: Duration) -> LinkFailure {
+        let still_starting = matches!(error, RemoteError::DidNotStart { exit: None, .. });
+        if !still_starting {
+            self.starting_since = None;
+        }
+        if error.retried() {
+            return LinkFailure::Other {
+                message: remote_failure_text(&self.workspace, &self.destination, error),
+                kind: LinkErrorKind::Unreachable,
+            };
+        }
+        if still_starting {
+            let since = *self.starting_since.get_or_insert_with(Instant::now);
+            if since.elapsed() < patience {
+                return LinkFailure::Other {
+                    message: String::new(),
+                    kind: LinkErrorKind::StartFailed,
+                };
+            }
+        }
+        LinkFailure::Stopped {
+            message: remote_failure_text(&self.workspace, &self.destination, error),
+            kind: stopped_kind(error),
+        }
+    }
+}
+
+/// The kind of a failure the link does not retry.
+fn stopped_kind(error: &RemoteError) -> LinkErrorKind {
+    match error {
+        RemoteError::NotInstalled | RemoteError::Unusable => LinkErrorKind::NotInstalled,
+        RemoteError::Older { .. } => LinkErrorKind::Older,
+        RemoteError::Newer { .. } => LinkErrorKind::Newer,
+        _ => LinkErrorKind::StartFailed,
+    }
+}
+
+/// A daemon reached: a client of it, what the chat tabs get, and the path
+/// to a daemon on another machine (`None` on this computer).
+struct Reached {
+    client: Client,
+    endpoint: Endpoint,
+    path: Option<PathInUse>,
+}
+
+/// The daemon of `home` on this computer, started from `daemon_bin` when
+/// none runs there.
+async fn reach_local(
+    home: &Path,
+    daemon_bin: &Path,
+    version: &str,
+    spawn: &SpawnOptions,
+) -> Result<Reached, Exit> {
+    let client = ensure_daemon_with(home, daemon_bin, version, spawn)
+        .await
+        .map_err(|e| match e {
+            EnsureError::VersionMismatch { running, expected } => {
+                Exit::Failed(LinkFailure::VersionMismatch { running, expected })
+            }
+            EnsureError::ProtocolMismatch {
+                version,
+                running,
+                expected,
+            } => Exit::Failed(LinkFailure::protocol_mismatch(&version, running, expected)),
+            // The error names what failed: the daemon binary, or a file or
+            // folder of the home that the start needs.
+            e => Exit::Failed(LinkFailure::Other {
+                message: e.to_string(),
+                kind: LinkErrorKind::StartFailed,
+            }),
+        })?;
+    let info = read_lockfile(home)
+        .map_err(unreachable)?
+        .ok_or_else(|| unreachable("the daemon's lockfile is gone"))?;
+    Ok(Reached {
+        client,
+        endpoint: Endpoint {
+            port: info.port,
+            token: info.token,
+        },
+        path: None,
+    })
+}
+
 /// One connection: snapshot, subscribe, forward events until it breaks.
 /// Sets `reached` once `Connected` was sent.
 async fn session(
     config: &LinkConfig,
+    source: &mut Source,
     shared: &Shared,
     tx: &mpsc::Sender<Action>,
     reached: &mut bool,
 ) -> Exit {
-    match connect_and_forward(config, shared, tx, reached).await {
+    match connect_and_forward(config, source, shared, tx, reached).await {
         Ok(()) => Exit::StreamEnded,
         Err(exit) => exit,
     }
@@ -846,55 +1245,46 @@ async fn session(
 
 async fn connect_and_forward(
     config: &LinkConfig,
+    source: &mut Source,
     shared: &Shared,
     tx: &mpsc::Sender<Action>,
     reached: &mut bool,
 ) -> Result<(), Exit> {
-    let client = ensure_daemon_with(
-        &config.home,
-        &config.daemon_bin,
-        &config.version,
-        &config.spawn,
-    )
-    .await
-    .map_err(|e| match e {
-        EnsureError::VersionMismatch { running, expected } => {
-            Exit::Failed(LinkFailure::VersionMismatch { running, expected })
-        }
-        EnsureError::ProtocolMismatch {
-            version,
-            running,
-            expected,
-        } => Exit::Failed(LinkFailure::protocol_mismatch(&version, running, expected)),
-        // The error names what failed: the daemon binary, or a file or
-        // folder of the home that the start needs.
-        e => Exit::Failed(LinkFailure::Other {
-            message: e.to_string(),
-            kind: LinkErrorKind::StartFailed,
-        }),
-    })?;
-    let info = read_lockfile(&config.home)
-        .map_err(unreachable)?
-        .ok_or_else(|| unreachable("the daemon's lockfile is gone"))?;
+    let Reached {
+        client,
+        endpoint,
+        path,
+    } = source.reach(config).await?;
     // The seq is read before listing, so an event between the lists and the
     // subscription is replayed rather than missed; the model drops duplicates.
     // A 410 on subscribing (events too old, or a restarted daemon) is a
     // failure like any other: the next round takes a fresh snapshot. The
     // limits status alone is kept as it came: the connect does not need it.
     let fetch = async {
-        let latest_seq = client.health().await?.latest_seq;
+        let health = client.health().await?;
+        let latest_seq = health.latest_seq;
         let repos = client.list_repos().await?;
         let agents = client.list_agents(false).await?;
         let intents = client.list_intents(IntentFilter::default()).await?;
         let defaults = client.agent_defaults().await?;
         let feedback = client.feedback_settings().await?;
         let limits = client.limits().await;
-        let events = client.events(Some(latest_seq)).await?;
+        let events = client
+            .events_until_silent(Some(latest_seq), config.events_silence)
+            .await?;
         Ok::<_, ClientError>((
-            latest_seq, repos, agents, intents, defaults, feedback, limits, events,
+            health.host,
+            latest_seq,
+            repos,
+            agents,
+            intents,
+            defaults,
+            feedback,
+            limits,
+            events,
         ))
     };
-    let (latest_seq, repos, agents, intents, defaults, feedback, limits, events) =
+    let (host, latest_seq, repos, agents, intents, defaults, feedback, limits, events) =
         match tokio::time::timeout(config.snapshot_timeout, fetch).await {
             Ok(fetched) => fetched.map_err(unreachable)?,
             Err(_) => return Err(unreachable("the daemon did not answer in time")),
@@ -913,14 +1303,15 @@ async fn connect_and_forward(
     send(tx, Action::AgentDefaultsLoaded(defaults)).await?;
     send(tx, Action::FeedbackSettingsLoaded(feedback)).await?;
     send_limits_at_connect(tx, limits).await?;
+    send(tx, Action::DaemonHostLoaded(host)).await?;
+    send(tx, Action::DataPathChanged(path)).await?;
     // Commands work from here on; the UI sees `Connected` after this.
-    *lock(&shared.connected) = Some((
-        client.clone(),
-        Endpoint {
-            port: info.port,
-            token: info.token,
-        },
-    ));
+    let lost = Arc::new(Notify::new());
+    *lock(&shared.connected) = Some(Live {
+        client: client.clone(),
+        endpoint,
+        lost: Arc::clone(&lost),
+    });
     *lock(&shared.last_error) = None;
     send(tx, Action::ConnectionChanged(Connection::Connected)).await?;
     *reached = true;
@@ -929,14 +1320,19 @@ async fn connect_and_forward(
         let client = client.clone();
         async move { client.limits().await }
     };
-    forward(
-        events,
-        config.limits_first,
-        config.limits_interval,
-        read_limits,
-        tx,
-    )
-    .await
+    tokio::select! {
+        forwarded = forward(
+            events,
+            config.limits_first,
+            config.limits_interval,
+            read_limits,
+            tx,
+        ) => forwarded,
+        () = lost.notified() => {
+            tracing::debug!("a request found its connection to the daemon lost; reconnecting");
+            Ok(())
+        }
+    }
 }
 
 /// Sends the limits status read at connect as `Action::LimitsLoaded`. The
@@ -969,7 +1365,9 @@ async fn send_limits_at_connect(
 /// the last status it is given), and there is never more than one read at a
 /// time. A read that fails or takes longer than [`LIMITS_READ_TIMEOUT`] is
 /// logged and sends nothing: the last status stays, and the link stays
-/// connected. The reads end with the stream.
+/// connected. A read whose connection was lost ends the forwarding, as the
+/// stream's end does: through a relay the events socket can go on while
+/// new connections fail. The reads end with the stream.
 async fn forward<R, Fut>(
     mut events: impl Stream<Item = Event> + Unpin,
     first: Duration,
@@ -993,6 +1391,10 @@ where
             },
             _ = ticks.tick() => match tokio::time::timeout(LIMITS_READ_TIMEOUT, read()).await {
                 Ok(Ok(status)) => send(tx, Action::LimitsLoaded(status)).await?,
+                Ok(Err(e)) if connection_lost(&e) => {
+                    tracing::debug!("a read of the limits status lost its connection: {e}");
+                    return Ok(());
+                }
                 Ok(Err(e)) => tracing::debug!("cannot read the limits status: {e}"),
                 Err(_) => tracing::debug!(
                     "the limits status did not come in {LIMITS_READ_TIMEOUT:?}"
@@ -1182,6 +1584,53 @@ mod tests {
             matches!(forwarded, Ok(())),
             "the forwarding, and its reads, end with the stream"
         );
+    }
+
+    /// Through a relay the events socket can go on while new connections
+    /// fail: a read whose connection could not be made ends the forwarding
+    /// as the stream's end would, and the link connects again.
+    #[tokio::test]
+    async fn a_read_whose_connection_is_lost_ends_the_forwarding() {
+        let nothing_there = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let refused = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{nothing_there}/v1/limits"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(refused.is_connect(), "{refused}");
+        let refused = ClientError::Http(refused);
+        assert!(connection_lost(&refused));
+        let answer = Mutex::new(Some(refused));
+        let read = || {
+            let refused = lock(&answer).take().expect("one read");
+            async move { Err(refused) }
+        };
+        // The stream stays open: only the read can end the forwarding.
+        let (_events_tx, events) = futures::channel::mpsc::unbounded::<Event>();
+        let (tx, mut rx) = mpsc::channel(16);
+        let forwarding = forward(
+            events,
+            Duration::from_millis(10),
+            Duration::from_secs(3600),
+            read,
+            &tx,
+        );
+        let forwarded = tokio::time::timeout(Duration::from_secs(10), forwarding)
+            .await
+            .expect("the forwarding ended");
+        assert!(matches!(forwarded, Ok(())));
+        assert!(rx.try_recv().is_err(), "nothing is sent");
+
+        // An answer that says no is not a lost connection.
+        assert!(!connection_lost(&ClientError::Api {
+            status: 401,
+            code: "unauthorized".into(),
+            message: "missing or invalid token".into(),
+        }));
     }
 
     #[tokio::test]

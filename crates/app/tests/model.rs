@@ -1,6 +1,8 @@
 use chrono::{DateTime, Utc};
 use smithagents_app::model::{Action, Connection, Effect, ShellModel};
+use smithagents_client::remote::{ForwardReason, PathInUse};
 use smithagents_core::agent::{Agent, AgentState, Repo, SourceControl};
+use smithagents_core::daemon::HostInfo;
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_core::limits::{
@@ -725,4 +727,54 @@ fn a_status_read_again_unchanged_is_kept_without_a_redraw() {
         m.apply(Action::LimitsLoaded(status.clone()));
         assert_eq!(m.revision(), r + 1, "{status:?}");
     }
+}
+
+#[test]
+fn the_host_and_the_path_are_kept_until_replaced() {
+    let mut m = ShellModel::new();
+    assert_eq!((m.daemon_host(), m.data_path()), (None, None));
+    let host = HostInfo {
+        os: "linux".into(),
+        arch: "x86_64".into(),
+        user_home: Some("/path/to/home".into()),
+    };
+    let https = PathInUse::Https {
+        host: "build.example".into(),
+        port: 7443,
+    };
+    let r = m.revision();
+    m.apply(Action::DaemonHostLoaded(Some(host.clone())));
+    m.apply(Action::DataPathChanged(Some(https.clone())));
+    assert_eq!(
+        (m.daemon_host(), m.data_path()),
+        (Some(&host), Some(&https))
+    );
+    assert_eq!(m.revision(), r + 2, "each is drawn");
+
+    // Kept across a reconnect, and the same again is no change.
+    m.apply(Action::ConnectionChanged(Connection::Reconnecting));
+    let r = m.revision();
+    m.apply(Action::DaemonHostLoaded(Some(host.clone())));
+    m.apply(Action::DataPathChanged(Some(https.clone())));
+    assert_eq!(
+        (m.daemon_host(), m.data_path()),
+        (Some(&host), Some(&https))
+    );
+    assert_eq!(m.revision(), r);
+
+    // Replaced by the next connect's.
+    let forward = PathInUse::PortForward(ForwardReason::Impostor {
+        host: "build.example".into(),
+        port: 7443,
+    });
+    m.apply(Action::DataPathChanged(Some(forward.clone())));
+    assert_eq!(m.data_path(), Some(&forward));
+    assert_eq!(m.revision(), r + 1);
+
+    // None clears: a daemon too old to say its host, a daemon on this
+    // computer.
+    m.apply(Action::DaemonHostLoaded(None));
+    m.apply(Action::DataPathChanged(None));
+    assert_eq!((m.daemon_host(), m.data_path()), (None, None));
+    assert_eq!(m.revision(), r + 3);
 }

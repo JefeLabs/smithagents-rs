@@ -14,16 +14,19 @@ use smithagents_app::link::{LinkErrorKind, LinkFailure};
 use smithagents_app::model::Connection;
 use smithagents_app::workspace_vm::{
     back_label, card_choices, card_dot, card_status, card_vm, edit_title, folder_failed_text,
-    remove_local_text, remove_title, row_menu, runtime_line, save_failed_text, shown_name,
-    shown_name_or_id, validate_name, workspace_rows, CardChoiceVm, CardStatus, RowMenuVm,
-    WorkspaceRowVm, BACK_TO_IT_LABEL, CANCEL_LABEL, CREATE_LABEL, EDIT_LABEL, NAME_LABEL,
-    NAME_REQUIRED, NAME_TOO_LONG, NEWER_KIND_TEXT, NEWER_REMOVE_TEXT, NEW_WORKSPACE_ITEM,
-    NEW_WORKSPACE_LABEL, OPEN_ANOTHER_FIRST, OPEN_LABEL, PAGE_INTRO, PAGE_TITLE, REMOVE_BUTTON,
-    REMOVE_LABEL, SAVE_LABEL, THIS_COMPUTER, WHERE_LABEL, WORKSPACES_ITEM,
+    remote_failure_text, remove_local_text, remove_title, row_menu, runtime_line, save_failed_text,
+    shown_name, shown_name_or_id, validate_name, workspace_rows, CardChoiceVm, CardStatus,
+    RowMenuVm, WorkspaceRowVm, BACK_TO_IT_LABEL, CANCEL_LABEL, CREATE_LABEL, EDIT_LABEL,
+    NAME_LABEL, NAME_REQUIRED, NAME_TOO_LONG, NEWER_KIND_TEXT, NEWER_REMOVE_TEXT,
+    NEW_WORKSPACE_ITEM, NEW_WORKSPACE_LABEL, OPEN_ANOTHER_FIRST, OPEN_LABEL, PAGE_INTRO,
+    PAGE_TITLE, REMOVE_BUTTON, REMOVE_LABEL, SAVE_LABEL, THIS_COMPUTER, WHERE_LABEL,
+    WORKSPACES_ITEM,
 };
 use smithagents_app::workspaces::{
     Runtime, Workspace, WorkspaceId, WorkspaceList, WorkspacesStore, WORKSPACES_FILE,
 };
+use smithagents_client::remote::RemoteError;
+use smithagents_core::daemon::DaemonVersion;
 
 const STUDIO: &str = "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11";
 const NEWER: &str = "3b2f1a9e-5c4d-4e6f-8a7b-9c0d1e2f3a4b";
@@ -436,5 +439,142 @@ fn the_card_menu_lists_the_workspaces_this_version_opens() {
     assert_eq!(
         (NEW_WORKSPACE_ITEM, WORKSPACES_ITEM),
         ("New Workspace…", "Workspaces…")
+    );
+}
+
+// ---- A Workspace on another machine -----------------------------------------
+
+#[test]
+fn every_remote_failure_has_its_sentence() {
+    let t = |e| remote_failure_text("build box", "dev@build.example", &e);
+    let ssh_failed = |line: &str| RemoteError::SshFailed {
+        last_line: line.into(),
+    };
+    assert_eq!(
+        t(RemoteError::SshMissing),
+        "The ssh program was not found on this computer."
+    );
+    assert_eq!(
+        t(ssh_failed("Connection timed out")),
+        "SSH to dev@build.example failed: Connection timed out"
+    );
+    assert_eq!(
+        t(ssh_failed("Host key verification failed.")),
+        "SSH to dev@build.example failed: Host key verification failed. Run \"ssh dev@build.example\" once in a terminal to accept that machine's host key."
+    );
+    assert_eq!(
+        t(ssh_failed(
+            "dev@build.example: Permission denied (publickey)."
+        )),
+        "SSH to dev@build.example failed: dev@build.example: Permission denied (publickey). \
+         SmithAgents uses your SSH keys and agent and never asks for a password. Check that \
+         \"ssh dev@build.example\" works in a terminal without asking anything."
+    );
+    // A program that cannot be started is not a refused key: no hint.
+    assert_eq!(
+        t(ssh_failed(
+            "ssh could not be started: Permission denied (os error 13)"
+        )),
+        "SSH to dev@build.example failed: ssh could not be started: Permission denied (os error 13)"
+    );
+    assert_eq!(
+        t(RemoteError::SshTimedOut),
+        "SSH to dev@build.example did not answer in time."
+    );
+    assert_eq!(
+        t(RemoteError::NoCheck),
+        "dev@build.example answered, but SmithAgents could not run its check there. It needs a \
+         POSIX sh on that machine."
+    );
+    assert_eq!(
+        t(RemoteError::NotInstalled),
+        "SmithAgents is not installed on build box."
+    );
+    assert_eq!(
+        t(RemoteError::Unusable),
+        "The SmithAgents daemon on build box cannot be used by this app."
+    );
+    let v = |version: &str, protocol| DaemonVersion {
+        version: version.into(),
+        protocol,
+    };
+    assert_eq!(
+        t(RemoteError::Older {
+            running: v("0.1.0", 2),
+            needed: v("0.1.0", 3)
+        }),
+        "build box runs an older SmithAgents daemon (0.1.0, protocol 2; this app needs 0.1.0, protocol 3)."
+    );
+    assert_eq!(
+        t(RemoteError::Newer {
+            running: v("0.1.0", 4),
+            needed: v("0.1.0", 3)
+        }),
+        "build box runs a newer SmithAgents daemon (0.1.0, protocol 4; this app has 0.1.0, protocol 3). Update this app to open it."
+    );
+    // The daemon's log's last line on a second line; none, no second line.
+    let did_not_start = |exit, log: &[&str]| RemoteError::DidNotStart {
+        exit,
+        log: log.iter().map(|line| line.to_string()).collect(),
+    };
+    assert_eq!(
+        t(did_not_start(Some(1), &["starting", "boom: no database"])),
+        "The daemon did not start on build box.\nboom: no database"
+    );
+    assert_eq!(
+        t(did_not_start(None, &["still migrating"])),
+        "The daemon did not start on build box.\nstill migrating"
+    );
+    assert_eq!(
+        t(did_not_start(Some(127), &[])),
+        "The daemon did not start on build box."
+    );
+    assert_eq!(
+        t(RemoteError::PortInUse { port: 7443 }),
+        "Port 7443 is already in use on build box. Choose another HTTPS port for this Workspace."
+    );
+    // Exit 4 for another reason: the port from the daemon's own line, which
+    // follows on a second line.
+    let cannot = "smithagentsd: could not listen on 192.0.2.1:7443: Cannot assign requested address (os error 49)";
+    assert_eq!(
+        t(did_not_start(Some(4), &["earlier", cannot])),
+        format!(
+            "The daemon on build box could not listen on port 7443. Choose another HTTPS port \
+             for this Workspace.\n{cannot}"
+        )
+    );
+    let cannot_v6 = "smithagentsd: could not listen on [::]:8443: Permission denied (os error 13)";
+    assert_eq!(
+        t(did_not_start(Some(4), &[cannot_v6])),
+        format!(
+            "The daemon on build box could not listen on port 8443. Choose another HTTPS port \
+             for this Workspace.\n{cannot_v6}"
+        )
+    );
+    // Exit 4 without the daemon's line: it did not start.
+    assert_eq!(
+        t(did_not_start(Some(4), &["boom"])),
+        "The daemon did not start on build box.\nboom"
+    );
+    assert_eq!(t(RemoteError::NotAnswering { in_a_row: 1 }), "");
+    assert_eq!(t(RemoteError::NotAnswering { in_a_row: 2 }), "");
+    for in_a_row in [3, 4, 40] {
+        assert_eq!(
+            t(RemoteError::NotAnswering { in_a_row }),
+            "The daemon on build box is not answering."
+        );
+    }
+    assert_eq!(
+        t(RemoteError::ForwardFailed {
+            last_line: "channel 0: open failed".into()
+        }),
+        "The SSH port-forward to dev@build.example failed: channel 0: open failed"
+    );
+    assert_eq!(
+        t(RemoteError::BadAnswer(
+            "the start printed no exit code or no log".into()
+        )),
+        "dev@build.example answered, but SmithAgents could not read the answer: the start \
+         printed no exit code or no log"
     );
 }

@@ -3,10 +3,15 @@
 //! ([`row_menu`]), the texts of its New and Edit forms and of the question
 //! before a remove, and how a name is checked ([`validate_name`]) and shown
 //! ([`shown_name`]). Also the Workspace card at the top of the left pane
-//! ([`card_vm`]) and its menu ([`card_choices`]). Pure: no GPUI.
+//! ([`card_vm`]) and its menu ([`card_choices`]), and the sentence of each
+//! failure on the way to a daemon on another machine
+//! ([`remote_failure_text`]). Pure: no GPUI.
 
 use std::io;
+use std::net::SocketAddr;
 use std::path::Path;
+
+use smithagents_client::remote::RemoteError;
 
 use crate::link::LinkFailure;
 use crate::model::Connection;
@@ -358,4 +363,96 @@ pub fn card_choices(list: &WorkspaceList, open: &WorkspaceId) -> Vec<CardChoiceV
             Entry::Newer { .. } => None,
         })
         .collect()
+}
+
+// ---- A Workspace on another machine -------------------------------------------
+
+/// How the daemon's line begins when it cannot listen on its `--listen`
+/// address: `smithagentsd: could not listen on <ip>:<port>: <reason>`.
+const CANNOT_LISTEN: &str = "smithagentsd: could not listen on ";
+
+/// The sentence for `error` on the way to the daemon of the Workspace named
+/// `workspace` at `destination`; empty for NotAnswering with `in_a_row`
+/// below 3 (the banner then shows its headline alone). What came from the
+/// other machine (the last line `ssh` printed, the daemon's log) was cleaned
+/// and cut by the runner already, and only that is shown of it.
+pub fn remote_failure_text(workspace: &str, destination: &str, error: &RemoteError) -> String {
+    match error {
+        RemoteError::SshMissing => "The ssh program was not found on this computer.".to_owned(),
+        RemoteError::SshFailed { last_line } => {
+            let mut text = format!("SSH to {destination} failed: {last_line}");
+            if error.host_key_failure() {
+                text.push_str(&format!(
+                    " Run \"ssh {destination}\" once in a terminal to accept that machine's host key."
+                ));
+            }
+            if error.permission_failure() {
+                text.push_str(&format!(
+                    " SmithAgents uses your SSH keys and agent and never asks for a password. \
+                     Check that \"ssh {destination}\" works in a terminal without asking anything."
+                ));
+            }
+            text
+        }
+        RemoteError::SshTimedOut => format!("SSH to {destination} did not answer in time."),
+        RemoteError::NoCheck => format!(
+            "{destination} answered, but SmithAgents could not run its check there. It needs a \
+             POSIX sh on that machine."
+        ),
+        RemoteError::NotInstalled => format!("SmithAgents is not installed on {workspace}."),
+        RemoteError::Unusable => {
+            format!("The SmithAgents daemon on {workspace} cannot be used by this app.")
+        }
+        RemoteError::Older { running, needed } => format!(
+            "{workspace} runs an older SmithAgents daemon ({}, protocol {}; this app needs {}, \
+             protocol {}).",
+            running.version, running.protocol, needed.version, needed.protocol
+        ),
+        RemoteError::Newer { running, needed } => format!(
+            "{workspace} runs a newer SmithAgents daemon ({}, protocol {}; this app has {}, \
+             protocol {}). Update this app to open it.",
+            running.version, running.protocol, needed.version, needed.protocol
+        ),
+        RemoteError::DidNotStart { exit, log } => {
+            let last = log.last();
+            let port = last
+                .filter(|_| *exit == Some(4))
+                .and_then(|line| cannot_listen_on(line));
+            let sentence = match port {
+                Some(port) => format!(
+                    "The daemon on {workspace} could not listen on port {port}. Choose another \
+                     HTTPS port for this Workspace."
+                ),
+                None => format!("The daemon did not start on {workspace}."),
+            };
+            match last {
+                Some(line) => format!("{sentence}\n{line}"),
+                None => sentence,
+            }
+        }
+        RemoteError::PortInUse { port } => format!(
+            "Port {port} is already in use on {workspace}. Choose another HTTPS port for this \
+             Workspace."
+        ),
+        RemoteError::NotAnswering { in_a_row } if *in_a_row < 3 => String::new(),
+        RemoteError::NotAnswering { .. } => {
+            format!("The daemon on {workspace} is not answering.")
+        }
+        RemoteError::ForwardFailed { last_line } => {
+            format!("The SSH port-forward to {destination} failed: {last_line}")
+        }
+        RemoteError::BadAnswer(what) => {
+            format!("{destination} answered, but SmithAgents could not read the answer: {what}")
+        }
+    }
+}
+
+/// The port of the daemon's own line for a `--listen` address it could not
+/// bind; `None` for any other line.
+fn cannot_listen_on(line: &str) -> Option<u16> {
+    let (address, _reason) = line.strip_prefix(CANNOT_LISTEN)?.split_once(": ")?;
+    address
+        .parse::<SocketAddr>()
+        .ok()
+        .map(|address| address.port())
 }

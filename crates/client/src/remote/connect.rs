@@ -56,6 +56,13 @@
 //! forward (and no daemon it knows: the next connect runs every step).
 //! Dropping the Connector stops the relay, then the forward.
 //!
+//! **Between connects.** Neither the relay nor the forward notices that the
+//! daemon behind a forward is gone: the forward's `ssh` lives on, and its
+//! socket refuses only when nothing listens on the remote's port. The link
+//! notices (its events stream ends) and calls [`Connector::pause`] at once,
+//! before it waits to connect again: from then on the relay carries nothing
+//! to the forward, whose remote port any process there may have taken.
+//!
 //! Nothing here logs or shows the token, the fingerprint or a forward's
 //! socket path.
 
@@ -260,6 +267,21 @@ impl Connector {
 
     pub fn relay_port(&self) -> u16 {
         self.relay.port()
+    }
+
+    /// The link's events stream ended, a request found the connection
+    /// closed, or the link chose to connect again: until the next connect
+    /// has finished, a connection to the relay is closed at once rather
+    /// than carried to the forward (what answers the remote's port may be
+    /// another process by now). The forward and the daemon known are kept,
+    /// so the next connect can keep the forward after its one check. A
+    /// pinned HTTPS upstream is left as it is: the pin proves the daemon,
+    /// and step 1 asks through it.
+    pub fn pause(&mut self) {
+        if self.forward.is_some() {
+            self.relay.set_upstream(None);
+            tracing::debug!("the relay carries nothing to the forward until the next connect");
+        }
     }
 
     /// The design's six steps; see the module's documentation. A connect

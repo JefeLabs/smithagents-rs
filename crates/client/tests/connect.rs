@@ -439,6 +439,133 @@ async fn over_a_forward_a_link_comes_back_after_one_check_on_the_same_forward() 
     assert_eq!(second.client.health().await.unwrap().pid, info.pid);
 }
 
+/// The link pauses its Connector the moment its events stream ends: over a
+/// forward the relay then carries nothing (whatever took the remote's port
+/// is sent nothing) until the next connect has finished, and that connect
+/// keeps the forward after its one check.
+#[tokio::test]
+async fn a_paused_connector_carries_nothing_to_a_forward_until_it_connects_again() {
+    let this = DaemonVersion::this_build();
+    let server = HealthServer::start().await;
+    server.healthy(4242, &this);
+    let lockfile = server.lockfile(4242);
+    let remote = forward_remote(&lockfile);
+    let mut c = connector(&remote).await;
+    connect(&mut c).await.unwrap();
+    let through_the_relay = Client::new(&DaemonInfo {
+        port: c.relay_port(),
+        ..lockfile.clone()
+    });
+    assert_eq!(through_the_relay.health().await.unwrap().pid, 4242);
+
+    c.pause();
+    let sent = server.requests();
+    let answer = within(
+        "a request through the paused relay",
+        through_the_relay.health(),
+    )
+    .await;
+    assert!(answer.is_err(), "the paused relay carried a request");
+    assert_eq!(
+        server.requests(),
+        sent,
+        "the forward's port was sent a request"
+    );
+    assert_eq!(remote.open_forwards(), 1, "the forward is kept");
+
+    let again = connect(&mut c).await.unwrap();
+    assert_eq!(
+        remote.asked(),
+        [Asked::Check, Asked::Forward(server.port), Asked::Check],
+        "one check, and no new forward"
+    );
+    assert_eq!(remote.open_forwards(), 1);
+    assert_eq!(again.client.health().await.unwrap().pid, 4242);
+    assert_eq!(through_the_relay.health().await.unwrap().pid, 4242);
+}
+
+/// Over pinned HTTPS `pause` changes nothing: the pin proves the daemon, and
+/// the next connect asks through the relay as it stands, with no SSH.
+#[tokio::test]
+async fn a_paused_connector_leaves_https_as_it_is() {
+    let (_home, info) = daemon().await;
+    let remote = https_remote(&info);
+    let mut c = connector(&remote).await;
+    let first = connect(&mut c).await.unwrap();
+    assert!(matches!(first.path, PathInUse::Https { .. }));
+
+    c.pause();
+    // A new client: a new connection through the relay.
+    let fresh = Client::new(&DaemonInfo {
+        port: c.relay_port(),
+        ..info.clone()
+    });
+    assert_eq!(fresh.health().await.unwrap().pid, info.pid);
+    let calls = remote.asked();
+    let second = connect(&mut c).await.unwrap();
+    assert_eq!(remote.asked(), calls, "no SSH call");
+    assert_eq!(second.path, first.path);
+}
+
+/// A link already on HTTPS whose new connections the daemon's listener
+/// closes at accept (it is full) takes the SSH port-forward at its next
+/// connect: step 1's health is closed, and so is the probe.
+#[tokio::test]
+async fn a_link_on_https_whose_new_connections_are_closed_takes_the_forward_at_its_next_connect() {
+    let (_home, info) = daemon().await;
+    // The daemon's HTTPS listener, played by a server with a certificate of
+    // its own that carries each connection to the daemon's loopback port.
+    let loopback = info.port;
+    let listener = TlsServer::start(
+        Answers::LikeADaemon,
+        move |mut tls: ServerStream| async move {
+            if let Ok(mut tcp) = tokio::net::TcpStream::connect(("127.0.0.1", loopback)).await {
+                let _ = tokio::io::copy_bidirectional(&mut tls, &mut tcp).await;
+            }
+        },
+    )
+    .await;
+    let lockfile = DaemonInfo {
+        tls: Some(TlsEndpoint {
+            port: listener.port,
+            fingerprint: listener.fingerprint.clone(),
+        }),
+        ..info.clone()
+    };
+    let remote = https_remote(&lockfile);
+    let mut c = connector(&remote).await;
+    let first = connect(&mut c).await.unwrap();
+    assert_eq!(
+        first.path,
+        PathInUse::Https {
+            host: localhost(),
+            port: listener.port
+        }
+    );
+    assert_eq!(first.client.health().await.unwrap().pid, info.pid);
+
+    listener.close_at_accept();
+    let accepted = listener.accepted.load(Ordering::SeqCst);
+    c.pause();
+    let second = connect(&mut c).await.unwrap();
+    assert_eq!(
+        second.path,
+        PathInUse::PortForward(ForwardReason::Unreachable {
+            host: localhost(),
+            port: listener.port
+        })
+    );
+    assert_eq!(
+        remote.asked(),
+        [Asked::Check, Asked::Check, Asked::Forward(info.port)]
+    );
+    assert!(
+        listener.accepted.load(Ordering::SeqCst) >= accepted + 2,
+        "step 1's health and the probe were both tried over HTTPS"
+    );
+    assert_eq!(second.client.health().await.unwrap().pid, info.pid);
+}
+
 /// When the daemon behind a forward is gone, whatever takes its port on
 /// that machine can answer health as it did: the same pid, version and
 /// protocol. The check finds another lockfile (or none, and the start

@@ -130,6 +130,46 @@ fn the_banner_names_the_workspace() {
 }
 
 #[test]
+fn a_stopped_link_is_an_error_banner_with_its_sentence() {
+    let stopped = LinkFailure::Stopped {
+        message: "SmithAgents is not installed on build box.".into(),
+        kind: LinkErrorKind::NotInstalled,
+    };
+    let banner = connection_banner("build box", &Connection::Connecting, Some(&stopped)).unwrap();
+    assert_eq!(
+        (banner.text.as_str(), banner.severity),
+        (
+            "SmithAgents is not installed on build box.",
+            BannerSeverity::Error
+        )
+    );
+    assert_eq!(stopped.kind(), LinkErrorKind::NotInstalled);
+    assert_eq!(
+        stopped.message(),
+        "SmithAgents is not installed on build box."
+    );
+    // Whatever the connection's state, while not connected; its first line is
+    // the headline.
+    let two_lines = LinkFailure::Stopped {
+        message: "The daemon did not start on build box.\nboom: no database".into(),
+        kind: LinkErrorKind::StartFailed,
+    };
+    let banner =
+        connection_banner("build box", &Connection::Reconnecting, Some(&two_lines)).unwrap();
+    assert_eq!(
+        (banner.text.as_str(), banner.severity),
+        (
+            "The daemon did not start on build box.\nboom: no database",
+            BannerSeverity::Error
+        )
+    );
+    assert_eq!(
+        connection_banner("build box", &Connection::Connected, Some(&stopped)),
+        None
+    );
+}
+
+#[test]
 fn a_blank_error_adds_no_line_and_the_error_is_trimmed() {
     assert_eq!(
         banner_text("Local", &Connection::Reconnecting, Some(&failed("  \n "))).as_deref(),

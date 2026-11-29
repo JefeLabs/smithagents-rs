@@ -41,3 +41,5 @@ rcgen.workspace = true
 rustls = { workspace = true, features = ["tls12"] }
 # Capturing the client's logs in a test.
 tracing-subscriber.workspace = true
+# The events stream's silence limit, on a paused clock.
+tokio = { workspace = true, features = ["test-util"] }

@@ -1,12 +1,14 @@
 //! GPUI-free shell state: the agent list, open tabs, selection, the
-//! connection, the intents, the agent defaults and the limits status, driven
-//! by [`Action`]s.
+//! connection, the intents, the agent defaults, the limits status, and the
+//! daemon's machine and the path to it, driven by [`Action`]s.
 //! Applying one returns the [`Effect`]s the view layer must carry out. Chat
 //! content is not kept here; it belongs to the web tab.
 
 use std::cmp::Reverse;
 
+use smithagents_client::remote::PathInUse;
 use smithagents_core::agent::{Agent, Repo};
+use smithagents_core::daemon::HostInfo;
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::feedback::FeedbackSettings;
 use smithagents_core::ids::{AgentId, IntentId};
@@ -70,6 +72,13 @@ pub enum Action {
     /// until a read succeeds. A read that fails while connected sends
     /// nothing, and the last status stays.
     LimitsUnknown,
+    /// The machine the daemon runs on, as its health says at each connect;
+    /// `None` from a daemon built before it said so. Kept until replaced.
+    DaemonHostLoaded(Option<HostInfo>),
+    /// How the link reaches a daemon on another machine (pinned HTTPS, or an
+    /// SSH port-forward and why), as at each connect; `None` for a daemon
+    /// on this computer. Kept until replaced.
+    DataPathChanged(Option<PathInUse>),
 }
 
 /// Work for the view layer after an action.
@@ -97,6 +106,8 @@ pub struct ShellModel {
     agent_defaults: Option<AgentDefaults>,
     feedback_settings: Option<FeedbackSettings>,
     limits: Option<LimitsStatus>,
+    daemon_host: Option<HostInfo>,
+    data_path: Option<PathInUse>,
     /// Counts the changes to what the shell draws from the model.
     revision: u64,
 }
@@ -179,9 +190,23 @@ impl ShellModel {
         self.limits.as_ref()
     }
 
+    /// The machine the daemon runs on, as the last connect's health said;
+    /// kept across a reconnect.
+    pub fn daemon_host(&self) -> Option<&HostInfo> {
+        self.daemon_host.as_ref()
+    }
+
+    /// How the link reaches a daemon on another machine, as at the last
+    /// connect; `None` for a daemon on this computer. Kept across a
+    /// reconnect.
+    pub fn data_path(&self) -> Option<&PathInUse> {
+        self.data_path.as_ref()
+    }
+
     /// Counts the changes to what the shell draws from the model: the agents,
     /// the repositories, the selection, the tabs, the connection, the intents,
-    /// the agent defaults and the limits status. An action that leaves it
+    /// the agent defaults, the limits status, the daemon's host and the
+    /// path. An action that leaves it
     /// unchanged (a streamed chunk, a replayed event, an older copy of an
     /// intent, a limits status that differs only in its time, chat content
     /// the web tab shows) needs no redraw.
@@ -273,6 +298,12 @@ impl ShellModel {
             }
             Action::LimitsLoaded(status) => self.replace_limits(status),
             Action::LimitsUnknown => self.limits.take().is_some(),
+            Action::DaemonHostLoaded(host) => {
+                std::mem::replace(&mut self.daemon_host, host) != self.daemon_host
+            }
+            Action::DataPathChanged(path) => {
+                std::mem::replace(&mut self.data_path, path) != self.data_path
+            }
         };
         if changed {
             self.revision += 1;

@@ -47,7 +47,9 @@ pub fn version_mismatch_text(running: &str, expected: &str) -> String {
 /// connected.
 ///
 /// A version mismatch reads as its own error sentence
-/// ([`version_mismatch_text`]), not as a reconnect. Otherwise the first line
+/// ([`version_mismatch_text`]), not as a reconnect, and a failure the link
+/// does not retry ([`LinkFailure::Stopped`]) as its own sentence, an error
+/// whose first line is the headline. Otherwise the first line
 /// says what the link is doing, naming the Workspace; a non-blank failure
 /// (the link's last connect error) follows, trimmed, on a second line, as a
 /// warning.
@@ -64,6 +66,12 @@ pub fn connection_banner(
     if let Some(LinkFailure::VersionMismatch { running, expected }) = failure {
         return Some(BannerVm {
             text: version_mismatch_text(running, expected),
+            severity: BannerSeverity::Error,
+        });
+    }
+    if let Some(LinkFailure::Stopped { message, .. }) = failure {
+        return Some(BannerVm {
+            text: message.clone(),
             severity: BannerSeverity::Error,
         });
     }
