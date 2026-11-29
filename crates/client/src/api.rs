@@ -16,6 +16,7 @@ use reqwest::RequestBuilder;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use smithagents_core::agent::RepoMatch;
 use smithagents_core::agent::{AddSourceControl, Agent, ChatMessage, Repo};
 use smithagents_core::daemon::{DaemonInfo, DaemonToken};
 use smithagents_core::event::{Event, EventKind};
@@ -217,8 +218,41 @@ impl Client {
         self.fetch(self.http.get(self.url("/v1/repos"))).await
     }
 
+    /// Which source repository has the `origin` the identity `repository`
+    /// (`<host>/<owner>/<name>`) names, and whether it has the local branch
+    /// `branch`. It only reads: nothing is fetched. Fails with code
+    /// `bad_request` when either is empty or too long.
+    pub async fn repo_match(
+        &self,
+        repository: &str,
+        branch: &str,
+    ) -> Result<RepoMatch, ClientError> {
+        // An address of the form `http://127.0.0.1:<port>/<path>` always parses.
+        let mut url =
+            reqwest::Url::parse(&self.url("/v1/repos/match")).expect("the daemon's URL parses");
+        url.query_pairs_mut()
+            .append_pair("repository", repository)
+            .append_pair("branch", branch);
+        self.fetch(self.http.get(url)).await
+    }
+
     pub async fn create_agent(&self, repo_id: RepoId) -> Result<Agent, ClientError> {
         let body = json!({ "repo_id": repo_id });
+        self.fetch(self.http.post(self.url("/v1/agents")).json(&body))
+            .await
+    }
+
+    /// An idle agent on a new branch cut from the local branch `base` of
+    /// repository `repo_id`: nothing is fetched and nothing is sent to it.
+    /// Fails with code `invalid_branch`, `branch_not_found` (the repository
+    /// has no local branch of that name) or `needs_source_control` (a plain
+    /// folder).
+    pub async fn create_agent_from_branch(
+        &self,
+        repo_id: RepoId,
+        base: &str,
+    ) -> Result<Agent, ClientError> {
+        let body = json!({ "repo_id": repo_id, "base": base });
         self.fetch(self.http.post(self.url("/v1/agents")).json(&body))
             .await
     }

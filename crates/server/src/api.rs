@@ -82,6 +82,7 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/v1/health", get(health))
         .route("/v1/repos", post(add_repo).get(list_repos))
+        .route("/v1/repos/match", get(repo_match))
         .route("/v1/repos/{id}", patch(set_source_control))
         .route("/v1/agents", post(create_agent).get(list_agents))
         .route("/v1/agents/{id}/close", post(close_agent))
@@ -972,17 +973,74 @@ async fn list_repos(State(s): State<AppState>) -> Result<Json<Vec<Repo>>, ApiErr
     Ok(Json(s.store.list_repos().await?))
 }
 
+/// The query of `GET /v1/repos/match`, both values as a record holds them.
+#[derive(Deserialize)]
+struct RepoMatchQuery {
+    repository: Option<String>,
+    branch: Option<String>,
+}
+
+/// The refusal of a match query that cannot be read (a parameter given
+/// twice): fixed, since a parser's message can quote what it read.
+const MATCH_QUERY: &str = "the query must be repository=<identity>&branch=<name>";
+
+/// Whether a source repository of this Workspace is the record's
+/// `repository` (its identity, compared in lower case as an intent from a
+/// record compares it) and has the record's `branch` as a local branch
+/// ([`crate::repo_identity::repo_match`]). Both values come from a record a
+/// stranger may have written: each is required and bounded, a refusal names
+/// the parameter and never its value, and neither is logged. It reads, and
+/// fetches nothing.
+async fn repo_match(
+    State(s): State<AppState>,
+    uri: Uri,
+) -> Result<Json<smithagents_core::agent::RepoMatch>, ApiError> {
+    let RepoMatchQuery { repository, branch } = axum::extract::Query::try_from_uri(&uri)
+        .map(|q| q.0)
+        .map_err(|_| ApiError::bad_request(MATCH_QUERY))?;
+    let repository = match_param(
+        repository,
+        "repository",
+        smithagents_core::agent::MAX_REPOSITORY_BYTES,
+    )?;
+    let branch = match_param(branch, "branch", smithagents_core::agent::MAX_BRANCH_BYTES)?;
+    let found =
+        crate::repo_identity::repo_match(&s.store, &repository.to_lowercase(), &branch).await?;
+    Ok(Json(found))
+}
+
+/// The value of the match route's parameter `name`: present, not empty and
+/// at most `max` bytes.
+fn match_param(value: Option<String>, name: &str, max: usize) -> Result<String, ApiError> {
+    match value {
+        Some(value) if value.len() > max => Err(ApiError::bad_request(format!(
+            "{name} is at most {max} bytes"
+        ))),
+        Some(value) if !value.is_empty() => Ok(value),
+        _ => Err(ApiError::bad_request(format!("{name} is required"))),
+    }
+}
+
 #[derive(Deserialize)]
 struct CreateAgentBody {
     repo_id: RepoId,
+    /// The local branch the agent's new branch is cut from; absent or
+    /// `null`: the repository's default branch.
+    #[serde(default)]
+    base: Option<String>,
 }
 
 async fn create_agent(State(s): State<AppState>, body: Bytes) -> Result<Json<Agent>, ApiError> {
-    let CreateAgentBody { repo_id } = json_body(&body)?;
+    let CreateAgentBody { repo_id, base } = json_body(&body)?;
     let svc = s.service;
-    detached(async move { svc.create_agent(repo_id).await })
-        .await
-        .map(Json)
+    detached(async move {
+        match base {
+            Some(base) => svc.create_agent_from_branch(repo_id, &base).await,
+            None => svc.create_agent(repo_id).await,
+        }
+    })
+    .await
+    .map(Json)
 }
 
 #[derive(Deserialize, Default)]

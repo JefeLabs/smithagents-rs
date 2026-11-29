@@ -76,6 +76,12 @@ pub enum ServiceError {
     Git(#[from] GitError),
     #[error("store: {0}")]
     Store(#[from] StoreError),
+    /// A branch to start from is not a name a local branch can have.
+    #[error("that is not a valid branch name")]
+    InvalidBranch,
+    /// The repository has no local branch of the name to start from.
+    #[error("the repository has no local branch of that name")]
+    BranchNotFound,
 }
 
 impl ServiceError {
@@ -105,6 +111,8 @@ impl ServiceError {
             Self::Git(_) => (S::INTERNAL_SERVER_ERROR, "git_error"),
             Self::Store(StoreError::DuplicateRepoPath) => (S::CONFLICT, "repo_exists"),
             Self::Store(_) => (S::INTERNAL_SERVER_ERROR, "store_error"),
+            Self::InvalidBranch => (S::BAD_REQUEST, "invalid_branch"),
+            Self::BranchNotFound => (S::CONFLICT, "branch_not_found"),
         }
     }
 }
@@ -612,6 +620,59 @@ impl AgentService {
             .bus
             .publish(EventKind::AgentCreated(agent.clone()));
         Ok(agent)
+    }
+
+    /// An idle agent on a new branch cut from the local `refs/heads/<base>`, made by
+    /// `create_agent_with` as every agent is (so on the program a new agent gets); nothing is
+    /// fetched. RepoNotFound, NeedsSourceControl (a plain folder), InvalidBranch, BranchNotFound.
+    ///
+    /// `base` can be a stranger's choice (a pull request's head branch), so
+    /// no git runs for a plain folder, and otherwise the name is checked by
+    /// [`git::is_valid_branch_name`] (and is at most
+    /// [`MAX_BRANCH_BYTES`](smithagents_core::agent::MAX_BRANCH_BYTES)) before
+    /// git reads it; git then reads it only as the full `refs/heads/<base>`,
+    /// so a tag, a remote-tracking branch or a commit id of that spelling is
+    /// never taken. The local branch does not move and is checked out
+    /// nowhere; the agent's branch and folder are named as every agent's,
+    /// with nothing of `base`. What git prints when the worktree cannot be
+    /// made can quote `base`, so it is not kept.
+    pub async fn create_agent_from_branch(
+        &self,
+        repo_id: RepoId,
+        base: &str,
+    ) -> Result<Agent, ServiceError> {
+        let repo = self
+            .inner
+            .store
+            .get_repo(repo_id)
+            .await?
+            .ok_or(ServiceError::RepoNotFound)?;
+        if repo.is_plain() {
+            return Err(ServiceError::NeedsSourceControl);
+        }
+        if base.len() > smithagents_core::agent::MAX_BRANCH_BYTES
+            || !git::is_valid_branch_name(&repo.path, base).await?
+        {
+            return Err(ServiceError::InvalidBranch);
+        }
+        if !git::branch_exists(&repo.path, base).await? {
+            return Err(ServiceError::BranchNotFound);
+        }
+        let opts = CreateAgentOptions {
+            base: Some(base.to_owned()),
+            ..CreateAgentOptions::default()
+        };
+        self.create_agent_with(repo_id, opts)
+            .await
+            .map_err(|e| match e {
+                ServiceError::Git(GitError::Command { .. }) => {
+                    ServiceError::Git(GitError::Command {
+                        stderr: "the agent's worktree could not be made from that branch"
+                            .to_owned(),
+                    })
+                }
+                e => e,
+            })
     }
 
     /// Marks the agent closed, freeing its name and color; the worktree is kept.

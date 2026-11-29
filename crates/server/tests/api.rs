@@ -1033,6 +1033,10 @@ async fn intent_routes_require_a_token() {
         (Method::GET, "/v1/settings/agent-defaults".to_owned()),
         (Method::PUT, "/v1/settings/agent-defaults".to_owned()),
         (Method::GET, "/v1/limits".to_owned()),
+        (
+            Method::GET,
+            "/v1/repos/match?repository=github.com/octo/alpha&branch=main".to_owned(),
+        ),
     ] {
         let req = Request::builder()
             .method(method)
@@ -2287,4 +2291,659 @@ async fn create_takes_a_kind_and_refuses_an_unknown_one() {
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     assert_error(&body, "bad_request");
+}
+
+// ------------------------------------------------ an agent from a local branch
+
+/// The identity a record names the repository of [`Fx::widgets`] by.
+const WIDGETS: &str = "github.com/octo-org/widgets";
+/// The refusals of a start from a branch (`invalid_branch`, `branch_not_found`).
+const INVALID_BRANCH: &str = "that is not a valid branch name";
+const BRANCH_NOT_FOUND: &str = "the repository has no local branch of that name";
+
+/// A source repository made by [`Fx::widgets`].
+struct Widgets {
+    repo: Repo,
+    dir: std::path::PathBuf,
+    /// Where the tripwire notes each time git starts it for the origin.
+    tripwire: std::path::PathBuf,
+}
+
+impl Widgets {
+    /// The commit the local branch `branch` points at.
+    fn tip(&self, branch: &str) -> String {
+        git_out(
+            &self.dir,
+            &[
+                "rev-parse",
+                "--verify",
+                &format!("refs/heads/{branch}^{{commit}}"),
+            ],
+        )
+    }
+
+    /// git never started ssh for the origin: nothing was fetched from it,
+    /// nor anything asked of it.
+    fn assert_nothing_fetched(&self) {
+        assert!(
+            !self.tripwire.exists(),
+            "git went to the origin: {}",
+            std::fs::read_to_string(&self.tripwire).unwrap_or_default()
+        );
+    }
+}
+
+impl Fx {
+    /// `repo_dir()` with an `origin` that names [`WIDGETS`] as a person
+    /// spells it (`git@github.com:Octo-Org/Widgets.git`) and a local branch
+    /// `feat/x` with one commit of its own, added with git; its checkout
+    /// stays on `main`. The origin is made up and never contacted: for it
+    /// git runs a tripwire instead of ssh, which notes that it ran and fails.
+    async fn widgets(&self) -> Widgets {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = self.repo_dir();
+        let tripwire = self.tmp.path().join("origin-was-reached");
+        let script = self.tmp.path().join("tripwire");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> '{}'\nexit 1\n",
+                tripwire.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for args in [
+            &[
+                "remote",
+                "add",
+                "origin",
+                "git@github.com:Octo-Org/Widgets.git",
+            ][..],
+            &["config", "core.sshCommand", script.to_str().unwrap()],
+            &["checkout", "-q", "-b", "feat/x"],
+            &["commit", "-q", "--allow-empty", "-m", "feat x"],
+            &["checkout", "-q", "main"],
+        ] {
+            common::git(&dir, args);
+        }
+        let repo = self.add_repo().await;
+        let widgets = Widgets {
+            repo,
+            dir,
+            tripwire,
+        };
+        assert_ne!(widgets.tip("feat/x"), widgets.tip("main"));
+        widgets
+    }
+
+    /// `GET /v1/repos/match?<query>`, the query as written.
+    async fn match_query(&self, query: &str) -> (StatusCode, Value) {
+        self.call(Method::GET, &format!("/v1/repos/match?{query}"), None)
+            .await
+    }
+
+    /// `GET /v1/repos/match` for `repository` and `branch`, each encoded.
+    async fn repo_match(&self, repository: &str, branch: &str) -> (StatusCode, Value) {
+        self.match_query(&format!(
+            "repository={}&branch={}",
+            encoded(repository),
+            encoded(branch)
+        ))
+        .await
+    }
+
+    /// `POST /v1/agents` with a `base`.
+    async fn agent_from(&self, repo_id: Value, base: &str) -> (StatusCode, Value) {
+        self.call(
+            Method::POST,
+            "/v1/agents",
+            Some(json!({ "repo_id": repo_id, "base": base })),
+        )
+        .await
+    }
+}
+
+/// `text` as a query value: every byte but an unreserved one percent-encoded.
+fn encoded(text: &str) -> String {
+    text.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+                char::from(b).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+/// What `git <args>` printed in `cwd`, trimmed; panics when git fails.
+fn git_out(cwd: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(cwd)
+        .env("LC_ALL", "C")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// Everything a test's thread logs, at every level: a route and the tasks it
+/// starts run on that thread.
+#[derive(Clone, Default)]
+struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Captured {
+    fn start(&self) -> tracing::subscriber::DefaultGuard {
+        let writer = self.clone();
+        tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::TRACE)
+                .with_ansi(false)
+                .with_writer(move || writer.clone())
+                .finish(),
+        )
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+impl std::io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_repository_is_matched_by_its_origin_and_a_local_branch() {
+    use std::io::Write as _;
+    let fx = default_fx().await;
+    // Both older than the source repository, with its origin and its branch.
+    // A plain folder is not a source repository, so it is never the match.
+    let plain = fx.tmp.path().join("plain-widgets");
+    common::init_repo(&plain);
+    common::git(
+        &plain,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/octo-org/widgets.git",
+        ],
+    );
+    common::git(&plain, &["branch", "feat/x"]);
+    let (status, body) = fx
+        .call(
+            Method::POST,
+            "/v1/repos",
+            Some(json!({ "path": plain, "source_control": "none" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // One whose remote cannot be read any more is passed over.
+    let broken = fx.tmp.path().join("broken-widgets");
+    common::init_repo(&broken);
+    common::git(
+        &broken,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://github.com/octo-org/widgets.git",
+        ],
+    );
+    common::git(&broken, &["branch", "feat/x"]);
+    let (status, body) = fx
+        .call(
+            Method::POST,
+            "/v1/repos",
+            Some(json!({ "path": broken, "source_control": "git" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(broken.join(".git/config"))
+        .unwrap()
+        .write_all(b"[broken\n")
+        .unwrap();
+    let w = fx.widgets().await;
+    let id = json!(w.repo.id);
+
+    assert_eq!(
+        fx.match_query("repository=github.com/octo-org/widgets&branch=feat/x")
+            .await,
+        (
+            StatusCode::OK,
+            json!({ "repo_id": id, "branch_exists": true })
+        )
+    );
+    // Compared in lower case, as an intent from a record compares it.
+    assert_eq!(
+        fx.match_query("repository=GitHub.com/Octo-Org/Widgets&branch=feat/x")
+            .await
+            .1,
+        json!({ "repo_id": id, "branch_exists": true })
+    );
+    assert_eq!(
+        fx.repo_match(WIDGETS, "main").await.1["branch_exists"],
+        true
+    );
+    for branch in ["gone", "..bad"] {
+        assert_eq!(
+            fx.repo_match(WIDGETS, branch).await,
+            (
+                StatusCode::OK,
+                json!({ "repo_id": id, "branch_exists": false })
+            ),
+            "{branch}"
+        );
+    }
+    assert_eq!(
+        fx.match_query("repository=github.com/octo/other&branch=feat/x")
+            .await,
+        (
+            StatusCode::OK,
+            json!({ "repo_id": null, "branch_exists": false })
+        )
+    );
+
+    // Both are required and bounded. A refusal names the parameter, never
+    // what it held.
+    let long_repository = format!("github.com/octo-org/{}", "w".repeat(4096));
+    let long_branch = format!("feat/{}", "x".repeat(1020));
+    for (query, message) in [
+        (
+            "repository=github.com/octo-org/widgets".to_owned(),
+            "branch is required",
+        ),
+        ("branch=feat/x".to_owned(), "repository is required"),
+        (String::new(), "repository is required"),
+        (
+            "repository=&branch=feat/x".to_owned(),
+            "repository is required",
+        ),
+        (
+            "repository=github.com/octo-org/widgets&branch=".to_owned(),
+            "branch is required",
+        ),
+        (
+            format!("repository={long_repository}&branch=feat/x"),
+            "repository is at most 4096 bytes",
+        ),
+        (
+            format!("repository=github.com/octo-org/widgets&branch={long_branch}"),
+            "branch is at most 1024 bytes",
+        ),
+    ] {
+        let (status, body) = fx.match_query(&query).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
+        assert_error(&body, "bad_request");
+        assert_eq!(body["message"], message, "{query}");
+    }
+    let (status, body) = fx
+        .match_query("repository=github.com/octo/a&repository=github.com/octo/b&branch=feat/x")
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_error(&body, "bad_request");
+    assert!(!body.to_string().contains("octo/"), "{body}");
+    // At their bounds both are read.
+    assert_eq!(
+        fx.repo_match(&"r".repeat(4096), "feat/x").await,
+        (
+            StatusCode::OK,
+            json!({ "repo_id": null, "branch_exists": false })
+        )
+    );
+    assert_eq!(
+        fx.repo_match(WIDGETS, &long_branch[..1024]).await,
+        (
+            StatusCode::OK,
+            json!({ "repo_id": id, "branch_exists": false })
+        )
+    );
+    w.assert_nothing_fetched();
+}
+
+#[tokio::test]
+async fn an_agent_starts_on_a_new_branch_cut_from_a_local_one() {
+    let fx = default_fx().await;
+    let w = fx.widgets().await;
+    let tip = w.tip("feat/x");
+    let (status, agent) = fx.agent_from(json!(w.repo.id), "feat/x").await;
+    assert_eq!(status, StatusCode::OK, "{agent}");
+    let branch = agent["branch"].as_str().unwrap();
+    assert!(
+        branch.starts_with("agent/") && branch != "feat/x",
+        "{branch}"
+    );
+    assert_eq!(agent["state"], "idle");
+    assert_eq!(agent["repo_id"], json!(w.repo.id));
+    // Cut from the local branch's commit; the local branch did not move and
+    // is checked out nowhere: the checkout is on `main`, the agent's folder
+    // on the agent's own branch.
+    assert_eq!(w.tip(branch), tip);
+    assert_eq!(w.tip("feat/x"), tip);
+    assert_eq!(
+        git_out(&w.dir, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "main"
+    );
+    let worktree = std::path::PathBuf::from(agent["worktree_path"].as_str().unwrap());
+    assert_eq!(
+        git_out(&worktree, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        branch
+    );
+    let worktrees = git_out(&w.dir, &["worktree", "list", "--porcelain"]);
+    assert!(
+        !worktrees
+            .lines()
+            .any(|line| line == "branch refs/heads/feat/x"),
+        "{worktrees}"
+    );
+    // Its folder is named as every agent's, with nothing of the base.
+    let folder = worktree.file_name().unwrap().to_str().unwrap();
+    assert_eq!(folder, branch.replace('/', "-"));
+    assert!(!folder.contains("feat"), "{folder}");
+    // No turn ran and nothing was sent: no paid run starts.
+    assert!(fx.harness.requests().is_empty(), "no turn ran");
+    assert!(fx.harness.structured_calls().is_empty());
+    let (status, messages) = fx
+        .call(
+            Method::GET,
+            &format!("/v1/agents/{}/messages", agent["id"].as_str().unwrap()),
+            None,
+        )
+        .await;
+    assert_eq!((status, messages), (StatusCode::OK, json!([])));
+
+    for (base, status, code, message) in [
+        (
+            "gone",
+            StatusCode::CONFLICT,
+            "branch_not_found",
+            BRANCH_NOT_FOUND,
+        ),
+        (
+            "..bad",
+            StatusCode::BAD_REQUEST,
+            "invalid_branch",
+            INVALID_BRANCH,
+        ),
+    ] {
+        let (got, body) = fx.agent_from(json!(w.repo.id), base).await;
+        assert_eq!(got, status, "{base}: {body}");
+        assert_error(&body, code);
+        assert_eq!(body["message"], message, "{base}");
+    }
+    // A plain folder with that branch has no source control to start from.
+    let plain = fx.tmp.path().join("plain");
+    common::init_repo(&plain);
+    common::git(&plain, &["branch", "feat/x"]);
+    let (status, body) = fx
+        .call(
+            Method::POST,
+            "/v1/repos",
+            Some(json!({ "path": plain, "source_control": "none" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = fx.agent_from(body["id"].clone(), "feat/x").await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_error(&body, "needs_source_control");
+    let (status, body) = fx
+        .agent_from(json!(smithagents_core::ids::RepoId::new()), "feat/x")
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_error(&body, "repo_not_found");
+    // Without a base, or with a null one, an agent starts off the default
+    // branch as before.
+    for body in [
+        json!({ "repo_id": w.repo.id }),
+        json!({ "repo_id": w.repo.id, "base": null }),
+    ] {
+        let (status, agent) = fx.call(Method::POST, "/v1/agents", Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{agent}");
+        assert_eq!(w.tip(agent["branch"].as_str().unwrap()), w.tip("main"));
+    }
+    // The origin points at no reachable host, and nothing failed: nothing
+    // was fetched.
+    w.assert_nothing_fetched();
+    assert!(fx.harness.requests().is_empty(), "no turn ran");
+}
+
+#[tokio::test]
+async fn a_strangers_branch_name_names_only_a_local_branch() {
+    let fx = default_fx().await;
+    let w = fx.widgets().await;
+    let id = json!(w.repo.id);
+    let (main, feat) = (w.tip("main"), w.tip("feat/x"));
+    // A tag of the branch's own name, on another commit; a tag and a
+    // remote-tracking branch with no local branch of their name.
+    for args in [
+        &["tag", "feat/x", "main"][..],
+        &["tag", "only-a-tag", "feat/x"],
+        &["update-ref", "refs/remotes/origin/feat/remote", &feat],
+    ] {
+        common::git(&w.dir, args);
+    }
+    // Each is checked by the rule before git reads it.
+    let long = "b".repeat(1025);
+    let invalid = [
+        "-b",
+        "--orphan",
+        "--upload-pack=touch pwned",
+        "a..b",
+        "feat/x@{1}",
+        "@{-1}",
+        "feat x",
+        "feat\tx",
+        "feat\u{1}x",
+        "feat\nx",
+        "feat/x.lock",
+        "feat/",
+        "@",
+        "",
+        &long,
+    ];
+    // Each is a valid name, but no local branch has it.
+    let not_local = [
+        "only-a-tag",
+        "feat/remote",
+        "origin/feat/remote",
+        "refs/heads/feat/x",
+        &main,
+        &feat,
+    ];
+    for base in invalid {
+        let (status, body) = fx.agent_from(id.clone(), base).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{base:?}: {body}");
+        assert_error(&body, "invalid_branch");
+        assert_eq!(body["message"], INVALID_BRANCH, "{base:?}");
+    }
+    for base in not_local {
+        let (status, body) = fx.agent_from(id.clone(), base).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{base:?}: {body}");
+        assert_error(&body, "branch_not_found");
+        assert_eq!(body["message"], BRANCH_NOT_FOUND, "{base:?}");
+    }
+    for branch in invalid.iter().chain(&not_local) {
+        // The empty name and the over-long one are refused as parameters.
+        if branch.is_empty() || branch.len() > 1024 {
+            continue;
+        }
+        assert_eq!(
+            fx.repo_match(WIDGETS, branch).await,
+            (
+                StatusCode::OK,
+                json!({ "repo_id": id, "branch_exists": false })
+            ),
+            "{branch:?}"
+        );
+    }
+    // The branch is taken, never the tag of its name.
+    let (status, agent) = fx.agent_from(id.clone(), "feat/x").await;
+    assert_eq!(status, StatusCode::OK, "{agent}");
+    let branch = agent["branch"].as_str().unwrap();
+    assert_eq!(w.tip(branch), feat);
+    // Nothing else was made: one agent, and of branches only its own.
+    let (_, agents) = fx.call(Method::GET, "/v1/agents", None).await;
+    assert_eq!(agents.as_array().unwrap().len(), 1, "{agents}");
+    let branches = git_out(
+        &w.dir,
+        &["for-each-ref", "--format=%(refname)", "refs/heads"],
+    );
+    let mut branches: Vec<&str> = branches.lines().collect();
+    branches.sort_unstable();
+    let mut want = vec![
+        format!("refs/heads/{branch}"),
+        "refs/heads/feat/x".to_owned(),
+        "refs/heads/main".to_owned(),
+    ];
+    want.sort_unstable();
+    assert_eq!(branches, want);
+    assert!(!w.dir.join("pwned").exists());
+    w.assert_nothing_fetched();
+    assert!(fx.harness.requests().is_empty(), "no turn ran");
+}
+
+#[tokio::test]
+async fn nothing_of_a_strangers_branch_reaches_a_name_an_answer_or_the_log() {
+    let log = Captured::default();
+    let _logging = log.start();
+    let fx = default_fx().await;
+    let w = fx.widgets().await;
+    let id = json!(w.repo.id);
+    // What a stranger names: kept apart from everything the daemon writes.
+    const MARKER: &str = "marker-c0ffee";
+    let base = format!("stranger/{MARKER}");
+    common::git(&w.dir, &["branch", &base, "feat/x"]);
+
+    assert_eq!(
+        fx.repo_match(WIDGETS, &base).await,
+        (
+            StatusCode::OK,
+            json!({ "repo_id": id, "branch_exists": true })
+        )
+    );
+    let (status, agent) = fx.agent_from(id.clone(), &base).await;
+    assert_eq!(status, StatusCode::OK, "{agent}");
+    // Its branch and its folder are the daemon's own names.
+    assert!(!agent.to_string().contains(MARKER), "{agent}");
+
+    let refused = [
+        (format!("-{MARKER}"), StatusCode::BAD_REQUEST),
+        (format!("{MARKER}..x"), StatusCode::BAD_REQUEST),
+        (format!("{MARKER} x"), StatusCode::BAD_REQUEST),
+        (
+            format!("{}{MARKER}", "b".repeat(1024)),
+            StatusCode::BAD_REQUEST,
+        ),
+        (format!("gone/{MARKER}"), StatusCode::CONFLICT),
+    ];
+    for (base, status) in &refused {
+        let (got, body) = fx.agent_from(id.clone(), base).await;
+        assert_eq!(got, *status, "{body}");
+        assert!(!body.to_string().contains(MARKER), "{body}");
+        let (_, body) = fx.repo_match(WIDGETS, base).await;
+        assert!(!body.to_string().contains(MARKER), "{body}");
+    }
+    for query in [
+        format!("repository=github.com/octo/{MARKER}&branch={MARKER}"),
+        format!(
+            "repository=github.com/{}{MARKER}&branch=feat/x",
+            "r".repeat(4096)
+        ),
+        format!("repository={WIDGETS}&branch={}{MARKER}", "b".repeat(1024)),
+        format!("repository={MARKER}&repository={MARKER}&branch=x"),
+    ] {
+        let (_, body) = fx.match_query(&query).await;
+        assert!(!body.to_string().contains(MARKER), "{body}");
+    }
+
+    // git's own words about a start that fails can quote the branch: they
+    // are not kept. Here a hook of the repository's fails the checkout of
+    // the agent's worktree, saying the branch's name.
+    let hooks = fx.tmp.path().join("hooks");
+    std::fs::create_dir(&hooks).unwrap();
+    let hook = hooks.join("post-checkout");
+    std::fs::write(
+        &hook,
+        format!("#!/bin/sh\necho \"fatal: invalid reference: refs/heads/{base}\" >&2\nexit 1\n"),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    common::git(
+        &w.dir,
+        &["config", "core.hooksPath", hooks.to_str().unwrap()],
+    );
+    let (status, body) = fx.agent_from(id.clone(), &base).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_error(&body, "git_error");
+    assert!(!body.to_string().contains(MARKER), "{body}");
+
+    let text = log.text();
+    assert!(
+        text.contains("request failed"),
+        "the failed start is logged: {text}"
+    );
+    assert!(!text.contains(MARKER), "{text}");
+    w.assert_nothing_fetched();
+    assert!(fx.harness.requests().is_empty(), "no turn ran");
+}
+
+#[tokio::test]
+async fn a_branch_git_cannot_read_in_time_is_not_there() {
+    let log = Captured::default();
+    let _logging = log.start();
+    let fx = default_fx().await;
+    let w = fx.widgets().await;
+    // git reads the packed branches for a branch that has no file of its
+    // own; a pipe nobody writes to holds it there.
+    let fifo = w.dir.join(".git/packed-refs");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    // A name of its own, so the log can be searched for it.
+    let missing = "gone-5eed";
+    let started = Instant::now();
+    assert_eq!(
+        fx.repo_match(WIDGETS, missing).await,
+        (
+            StatusCode::OK,
+            json!({ "repo_id": w.repo.id, "branch_exists": false })
+        )
+    );
+    // Within one remote's time (5 s), far before git's own limit (60 s).
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(20), "took {took:?}");
+    let text = log.text();
+    let skipped: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("were not read in time"))
+        .collect();
+    assert_eq!(skipped.len(), 1, "{text}");
+    assert!(
+        skipped[0].contains("DEBUG") && skipped[0].contains(&w.repo.id.to_string()),
+        "{text}"
+    );
+    assert!(!text.contains(missing), "{text}");
 }

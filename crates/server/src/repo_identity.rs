@@ -21,7 +21,7 @@
 use std::time::Duration;
 
 use futures::StreamExt;
-use smithagents_core::agent::Repo;
+use smithagents_core::agent::{Repo, RepoMatch};
 use tokio::time::Instant;
 
 use crate::git;
@@ -150,6 +150,63 @@ async fn source_repo_within(
         }
     }
     Ok(None)
+}
+
+/// What `GET /v1/repos/match` answers: the source repository `identity`
+/// names ([`source_repo_for`]), and whether it has the local branch
+/// `branch`. Both come from a record, so a stranger may have chosen them:
+/// neither is logged, and `branch` is checked by
+/// [`git::is_valid_branch_name`] before git reads it, then read only as
+/// `refs/heads/<branch>` ([`git::branch_exists`]), so a tag, a
+/// remote-tracking branch or a commit of that spelling is no branch here.
+/// Nothing is fetched: git only reads the repository's configuration and
+/// refs.
+///
+/// The branch is read for at most [`REMOTE_READ_TIMEOUT`], and never past
+/// [`ALL_REMOTES_TIMEOUT`] after the request began, so the answer comes
+/// within that however many repositories there are. A branch git cannot
+/// read in that time, or at all, is not there, with a debug line naming the
+/// repository's id only.
+pub async fn repo_match(
+    store: &Store,
+    identity: &str,
+    branch: &str,
+) -> Result<RepoMatch, StoreError> {
+    let end = Instant::now() + ALL_REMOTES_TIMEOUT;
+    let Some(repo) = source_repo_for(store, identity).await? else {
+        return Ok(RepoMatch {
+            repo_id: None,
+            branch_exists: false,
+        });
+    };
+    let read = async {
+        Ok::<_, git::GitError>(
+            git::is_valid_branch_name(&repo.path, branch).await?
+                && git::branch_exists(&repo.path, branch).await?,
+        )
+    };
+    let until = (Instant::now() + REMOTE_READ_TIMEOUT).min(end);
+    // git is not started at all once the request's time is up.
+    let read = if Instant::now() < until {
+        tokio::time::timeout_at(until, read).await.ok()
+    } else {
+        None
+    };
+    let branch_exists = match read {
+        Some(Ok(exists)) => exists,
+        Some(Err(_)) => {
+            tracing::debug!(repo_id = %repo.id, "the branches of a repository could not be read, so the branch is taken as missing");
+            false
+        }
+        None => {
+            tracing::debug!(repo_id = %repo.id, "the branches of a repository were not read in time, so the branch is taken as missing");
+            false
+        }
+    };
+    Ok(RepoMatch {
+        repo_id: Some(repo.id),
+        branch_exists,
+    })
 }
 
 /// Whether `repo`'s `origin` names `identity`, read until `until`; git is
