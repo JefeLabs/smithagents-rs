@@ -1205,7 +1205,6 @@ impl Render for Shell {
             .child(body)
             .child(status_bar(
                 self.state.read(cx).status_message(),
-                self.state.read(cx).limits_zone(),
                 native.as_deref(),
                 cx,
             ))

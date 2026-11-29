@@ -6,7 +6,8 @@
 //! are checked ([`validate_destination`], [`validate_port`],
 //! [`validate_remote_home`], [`validate_listen`], [`validate_address`]). Also the Workspace card at the top of the left pane
 //! ([`card_vm`], with how a Workspace on another machine is reached and why
-//! by an SSH port-forward, [`forward_reason_text`]) and its menu
+//! by an SSH port-forward, [`forward_reason_text`], and whether its
+//! runtime's queue is held) and its menu
 //! ([`card_choices`]), the sentence of each failure on the way to a daemon
 //! on another machine ([`remote_failure_text`]), and the label of the
 //! repository path in Settings ([`repo_path_label`]). Pure: no GPUI.
@@ -438,12 +439,20 @@ pub struct CardVm {
     /// What the compact card shows: [`agent_initial`] of the name.
     pub initial: String,
     pub status: CardStatus,
-    /// "{name}\n{line}", and on an SSH port-forward why
-    /// ([`forward_reason_text`]) on a third line.
+    /// On an SSH port-forward while connected, why
+    /// ([`forward_reason_text`]): the runtime's popover and its line's
+    /// description say it, and nothing else does.
+    pub reason: Option<String>,
+    /// The runtime's queue is held: the card carries a mark, and its names
+    /// say so.
+    pub held: bool,
+    /// The tooltip on the name: "{name}\n{line}".
     pub tooltip: String,
-    /// "Workspace {name}, {line}, {connected | connecting | not connected}"
+    /// "Workspace {name}, {line}, {connected | connecting | not
+    /// connected}", and ", queue held" while [`Self::held`].
     pub a11y_label: String,
-    /// The runtime's line's own accessible name: "Runtime: {line}".
+    /// The runtime's line's own accessible name: "Runtime: {line}", and ",
+    /// queue held" while [`Self::held`].
     pub runtime_a11y_label: String,
 }
 
@@ -452,58 +461,77 @@ const HTTPS_PATH: &str = "HTTPS";
 const FORWARD_PATH: &str = "SSH port-forward";
 
 /// The card of `workspace`, its connection being `connection`, the link's
-/// last failure `failure` and the path the link took at its last connect
-/// `path` ([`ShellModel::data_path`](crate::model::ShellModel::data_path)).
+/// last failure `failure`, the path the link took at its last connect
+/// `path` ([`ShellModel::data_path`](crate::model::ShellModel::data_path)),
+/// and whether its runtime's queue is `held`
+/// ([`RuntimeInfoVm::held`](crate::limits_vm::RuntimeInfoVm::held)).
 ///
 /// The line of a Workspace on another machine says the path only while
 /// connected, "{destination} · HTTPS" or "{destination} · SSH port-forward",
-/// and on the forward the tooltip says why on a third line. While not
-/// connected it is the destination alone: the path of the last connect may
-/// be gone, and the next connect says its own before it is connected. A
-/// Workspace on this computer has no path to say.
+/// and on the forward [`CardVm::reason`] says why. While not connected it is
+/// the destination alone: the path of the last connect may be gone, and the
+/// next connect says its own before it is connected. A Workspace on this
+/// computer has no path to say.
 pub fn card_vm(
     workspace: &Workspace,
     connection: &Connection,
     failure: Option<&LinkFailure>,
     path: Option<&PathInUse>,
+    held: bool,
 ) -> CardVm {
-    card_vm_with(workspace, card_status(connection, failure), path)
+    card_vm_with(workspace, card_status(connection, failure), path, held)
 }
 
 /// [`card_vm`] for a status already known ([`card_status_of`]).
-pub fn card_vm_with(workspace: &Workspace, status: CardStatus, path: Option<&PathInUse>) -> CardVm {
+pub fn card_vm_with(
+    workspace: &Workspace,
+    status: CardStatus,
+    path: Option<&PathInUse>,
+    held: bool,
+) -> CardVm {
     let name = shown_name_or_id(&workspace.name, &workspace.id);
     let mut line = runtime_line(&workspace.runtime);
-    // The tooltip's third line: why the port-forward.
-    let mut why = String::new();
+    let mut reason = None;
     let path = path.filter(|_| status == CardStatus::Connected);
     if let (Runtime::Ssh(_), Some(path)) = (&workspace.runtime, path) {
         match path {
             PathInUse::Https { .. } => line = format!("{line} · {HTTPS_PATH}"),
-            PathInUse::PortForward(reason) => {
+            PathInUse::PortForward(why) => {
                 line = format!("{line} · {FORWARD_PATH}");
-                why = format!("\n{}", forward_reason_text(&name, reason));
+                reason = Some(forward_reason_text(&name, why));
             }
         }
     }
-    let state = match status {
-        CardStatus::Connected => "connected",
-        CardStatus::Connecting => "connecting",
-        CardStatus::Failed => "not connected",
-    };
+    let state = card_status_text(status);
+    let held_text = if held { HELD_TEXT } else { "" };
     CardVm {
         initial: agent_initial(&name),
-        tooltip: format!("{name}\n{line}{why}"),
-        a11y_label: format!("Workspace {name}, {line}, {state}"),
-        runtime_a11y_label: format!("Runtime: {line}"),
+        tooltip: format!("{name}\n{line}"),
+        a11y_label: format!("Workspace {name}, {line}, {state}{held_text}"),
+        runtime_a11y_label: format!("Runtime: {line}{held_text}"),
         name,
         line,
         status,
+        reason,
+        held,
+    }
+}
+
+/// What the card's names add while the runtime's queue is held.
+const HELD_TEXT: &str = ", queue held";
+
+/// The connection's word, as the card's name says it: "connected",
+/// "connecting" or "not connected".
+pub fn card_status_text(status: CardStatus) -> &'static str {
+    match status {
+        CardStatus::Connected => "connected",
+        CardStatus::Connecting => "connecting",
+        CardStatus::Failed => "not connected",
     }
 }
 
 /// Why the link of the Workspace named `workspace` (as shown) reaches its
-/// daemon by an SSH port-forward, for the card's tooltip.
+/// daemon by an SSH port-forward, for the runtime's popover.
 ///
 /// A host here is this computer's, never the other machine's: the
 /// Workspace's own address, or the host `ssh -G` reads from this

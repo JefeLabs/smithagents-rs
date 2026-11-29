@@ -39,15 +39,16 @@ use gpui_kit::base::{test_support, Root};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{
-    px, size, App, AppContext as _, Bounds, ElementId, Entity, KeyDownEvent, KeyUpEvent, Keystroke,
-    MouseButton, Pixels, PlatformInput, RenderImage, Role, ScrollDelta, TestAppContext,
+    point, px, size, App, AppContext as _, Bounds, ElementId, Entity, KeyDownEvent, KeyUpEvent,
+    Keystroke, MouseButton, Pixels, PlatformInput, RenderImage, Role, ScrollDelta, TestAppContext,
     VisualTestContext, WindowHandle,
 };
 use serde_json::{json, Value};
 use smithagents_app::app_root::{AppRoot, AppRootOptions, ShellFactory, ShowWorkspaces};
 use smithagents_app::app_state::AppStateStore;
 use smithagents_app::feedback::draft::DraftStore;
-use smithagents_app::layout_store::{saved_left_pane, LayoutStore};
+use smithagents_app::layout_store::{saved_left_pane, LayoutStore, MIN_WINDOW_SIZE};
+use smithagents_app::limits_vm::NO_READINGS_TEXT;
 use smithagents_app::link::{DaemonPlace, LinkConfig, LinkErrorKind, LinkFailure};
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::shell::{Quit, Shell, ShellOptions, ToggleAgentsPane, LEFT_PANE_ID};
@@ -62,9 +63,8 @@ use smithagents_app::views::center::CHAT_NOTICE_ID;
 use smithagents_app::views::feedback::{FEEDBACK_SUBMIT_ID, SUBMIT_CONFIRM_ID, SUBMIT_IDEA_ID};
 use smithagents_app::views::intents::{CREATE_INPUT_ID, INTENTS_NEW_ID};
 use smithagents_app::views::rail::RailEntry;
-use smithagents_app::views::status_bar::{STATUS_BAR_ID, STATUS_LIMITS_ID, STATUS_MESSAGE_ID};
+use smithagents_app::views::status_bar::{STATUS_BAR_ID, STATUS_MESSAGE_ID};
 use smithagents_app::views::title_bar::{TITLE_BAR_ID, TITLE_TEXT_ID};
-use smithagents_app::views::workspaces::CARD_RUNTIME_ID;
 use smithagents_app::views::workspaces::{
     workspace_choice_id, workspace_menu_id, workspace_open_id, workspace_row_id, BACK_ID,
     CANCEL_FORM_ID, CARD_DOT_ID, CARD_ID, CREATE_ID, FORM_ERROR_ID, FORM_ID, FORM_TITLE_ID,
@@ -79,6 +79,9 @@ use smithagents_app::views::workspaces::{
     HOME_ERROR_ID, HOME_HELP_ID, HOME_INPUT_ID, HTTPS_HELP_ID, HTTPS_PORT_ERROR_ID,
     HTTPS_PORT_INPUT_ID, LISTEN_ERROR_ID, LISTEN_INPUT_ID, SSH_PORT_ERROR_ID, SSH_PORT_INPUT_ID,
     WHERE_LOCAL_ID, WHERE_SSH_ID,
+};
+use smithagents_app::views::workspaces::{
+    CARD_MARKER_ID, CARD_NAME_ID, CARD_RUNTIME_ID, CARD_RUNTIME_MARK_ID, RUNTIME_INFO_ID,
 };
 use smithagents_app::workspace_vm::{
     ADDRESS_INVALID, DESTINATION_HELP, DESTINATION_INVALID, DESTINATION_REQUIRED, EDIT_LABEL,
@@ -797,19 +800,6 @@ fn each_workspace_keeps_its_own_app_state(cx: &mut TestAppContext) {
     assert_eq!(AppStateStore::new(&studio_folder).load().right_pane, None);
 }
 
-/// The status bar's limits zone as a new frame draws it, if one is drawn.
-fn limits_zone_text(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Option<String> {
-    let mut text = None;
-    cx.update_window(window.into(), |_, window, cx| {
-        window.render_frame(cx);
-        text = window
-            .try_find(STATUS_LIMITS_ID)
-            .and_then(|zone| zone.label().map(str::to_owned));
-    })
-    .unwrap();
-    text
-}
-
 #[gpui_kit::test]
 fn a_switch_drops_the_limits_status_of_the_workspace_it_leaves(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -841,8 +831,13 @@ fn a_switch_drops_the_limits_status_of_the_workspace_it_leaves(cx: &mut TestAppC
         state.dispatch(Action::LimitsLoaded(status), cx)
     });
     assert_eq!(
-        limits_zone_text(cx, window).as_deref(),
-        Some("CPU 12% · Memory 6.1 GB free · Disk 120 GB free"),
+        rested_popover(cx, window, CARD_RUNTIME_ID),
+        [
+            "This computer",
+            "CPU 12%",
+            "Memory 6.1 GB free",
+            "Disk 120 GB free"
+        ],
         "local's limits are shown"
     );
 
@@ -850,11 +845,11 @@ fn a_switch_drops_the_limits_status_of_the_workspace_it_leaves(cx: &mut TestAppC
 
     assert_eq!(open_id(cx, &root), studio());
     assert_eq!(
-        limits_zone_text(cx, window),
-        None,
+        rested_popover(cx, window, CARD_RUNTIME_ID),
+        ["This computer", NO_READINGS_TEXT],
         "Studio's daemon has said nothing yet"
     );
-    assert!(shell_state(cx, &root).read_with(cx, |state, _| state.limits_zone().is_none()));
+    assert!(shell_state(cx, &root).read_with(cx, |state, _| state.runtime_info().is_none()));
 }
 
 /// A repository with git at `path`.
@@ -3434,24 +3429,13 @@ fn a_compact_card_is_the_initial_with_its_dot(cx: &mut TestAppContext) {
     let left = bounds(cx, window, LEFT_PANE_ID);
     assert!(card.left() >= left.left() && card.right() <= left.right());
 
-    let tooltip = "Local\nThis computer";
-    let shown = |cx: &mut TestAppContext| {
-        let mut shown = false;
-        cx.update_window(window.into(), |_, window, cx| {
-            window.render_frame(cx);
-            shown = test_support::texts(window)
-                .iter()
-                .any(|text| text.text() == tooltip);
-        })
-        .unwrap();
-        shown
-    };
-    assert!(!shown(cx), "no tooltip before hovering");
-    cx.update_window(window.into(), |_, window, cx| window.hover(CARD_ID, cx))
-        .unwrap();
-    cx.executor().advance_clock(Duration::from_secs(1));
-    cx.run_until_parked();
-    assert!(shown(cx), "the tooltip says {tooltip:?}");
+    // The runtime's popover is on the card itself, and names the Workspace
+    // first: the compact card shows only its initial.
+    assert_eq!(popover(cx, window), None, "nothing before hovering");
+    assert_eq!(
+        rested_popover(cx, window, CARD_ID),
+        ["Local", "This computer", NO_READINGS_TEXT]
+    );
 
     // Its menu is the same.
     open_card_menu(cx, window);
@@ -4999,10 +4983,11 @@ fn drawn_texts(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Vec<Strin
     texts
 }
 
-/// The card's tooltip once the pointer has rested on the card: the drawn
-/// texts whose first line is the Workspace's `name` and that have more
-/// lines (the card's own are one line each). The pointer then leaves the
-/// card, and the tooltip goes.
+/// The card's tooltip once the pointer has rested on the Workspace's name:
+/// the drawn texts whose first line is the Workspace's `name` and that have
+/// more lines (the card's own are one line each). The runtime's popover is
+/// not shown with it. The pointer then leaves the card, and the tooltip
+/// goes.
 fn card_tooltip(cx: &mut TestAppContext, window: WindowHandle<Root>, name: &str) -> Vec<String> {
     let first_line = format!("{name}\n");
     let several_lines = |cx: &mut TestAppContext| -> Vec<String> {
@@ -5012,11 +4997,14 @@ fn card_tooltip(cx: &mut TestAppContext, window: WindowHandle<Root>, name: &str)
             .collect()
     };
     assert_eq!(several_lines(cx), Vec::<String>::new(), "no tooltip before");
-    cx.update_window(window.into(), |_, window, cx| window.hover(CARD_ID, cx))
-        .unwrap();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.hover(CARD_NAME_ID, cx)
+    })
+    .unwrap();
     cx.executor().advance_clock(Duration::from_secs(1));
     cx.run_until_parked();
     let shown = several_lines(cx);
+    assert_eq!(popover(cx, window), None, "one of the two at a time");
     cx.update_window(window.into(), |_, window, cx| {
         window.hover(EXPANDED_TITLE_ID, cx)
     })
@@ -5110,9 +5098,15 @@ fn the_card_of_a_remote_workspace_follows_its_path(cx: &mut TestAppContext) {
     assert!(card.contains(&line.center()), "{line:?} in {card:?}");
     assert_eq!(
         card_tooltip(cx, window, "build box"),
+        ["build box\ndev@build.example · SSH port-forward"]
+    );
+    // Why the port-forward: said once, by the runtime's popover.
+    assert_eq!(
+        rested_popover(cx, window, CARD_RUNTIME_ID),
         [
-            "build box\ndev@build.example · SSH port-forward\nThis Workspace always uses an SSH \
-          port-forward."
+            "dev@build.example · SSH port-forward",
+            "This Workspace always uses an SSH port-forward.",
+            NO_READINGS_TEXT
         ]
     );
 
@@ -5133,6 +5127,10 @@ fn the_card_of_a_remote_workspace_follows_its_path(cx: &mut TestAppContext) {
         card_tooltip(cx, window, "build box"),
         ["build box\ndev@build.example · HTTPS"]
     );
+    assert_eq!(
+        rested_popover(cx, window, CARD_RUNTIME_ID),
+        ["dev@build.example · HTTPS", NO_READINGS_TEXT]
+    );
 
     // The link drops: the path it had may be gone, so only the destination.
     dispatch(cx, Action::ConnectionChanged(Connection::Reconnecting));
@@ -5144,6 +5142,10 @@ fn the_card_of_a_remote_workspace_follows_its_path(cx: &mut TestAppContext) {
     assert_eq!(
         card_tooltip(cx, window, "build box"),
         ["build box\ndev@build.example"]
+    );
+    assert_eq!(
+        rested_popover(cx, window, CARD_RUNTIME_ID),
+        ["dev@build.example", "connecting"]
     );
     // It connects again over the port-forward: said from the connect on.
     dispatch(
@@ -5162,8 +5164,15 @@ fn the_card_of_a_remote_workspace_follows_its_path(cx: &mut TestAppContext) {
     assert_eq!(runtime(cx), "Runtime: dev@build.example · SSH port-forward");
     assert_eq!(
         card_tooltip(cx, window, "build box"),
-        ["build box\ndev@build.example · SSH port-forward\nPort 7443 on build.example cannot be \
-          reached from this computer."]
+        ["build box\ndev@build.example · SSH port-forward"]
+    );
+    assert_eq!(
+        rested_popover(cx, window, CARD_RUNTIME_ID),
+        [
+            "dev@build.example · SSH port-forward",
+            "Port 7443 on build.example cannot be reached from this computer.",
+            NO_READINGS_TEXT
+        ]
     );
 
     // The link stops: nothing of the path is said.
@@ -5181,6 +5190,10 @@ fn the_card_of_a_remote_workspace_follows_its_path(cx: &mut TestAppContext) {
     assert_eq!(
         card_tooltip(cx, window, "build box"),
         ["build box\ndev@build.example"]
+    );
+    assert_eq!(
+        rested_popover(cx, window, CARD_RUNTIME_ID),
+        ["dev@build.example", "not connected"]
     );
 
     // A switch: nothing of build box's path or machine is drawn, or kept,
@@ -5272,4 +5285,830 @@ fn a_long_runtime_line_is_cut_to_the_card(cx: &mut TestAppContext) {
     open_workspace(cx, window, &root, &WorkspaceId::local());
     let short = bounds(cx, window, CARD_ID);
     assert_eq!(long.size.height, short.size.height, "two lines either way");
+}
+
+// ---- The runtime's popover ----------------------------------------------------
+
+/// The kit's hover card: the popover opens once the pointer has rested this
+/// long on the runtime's line...
+const OPEN_DELAY: Duration = Duration::from_millis(600);
+/// ...and closes this long after the pointer has left the line and the
+/// popover.
+const CLOSE_DELAY: Duration = Duration::from_millis(300);
+/// A step of the test's clock well under either delay.
+const A_MOMENT: Duration = Duration::from_millis(50);
+
+/// What a daemon says of its machine: CPU use at `cpu` percent, 6.1 GB of
+/// memory and 120 GB of disk free, and `holds` (as the daemon writes them).
+fn machine_status(cpu: f64, holds: Value) -> LimitsStatus {
+    let period = |from: &str, to: &str| {
+        json!({"from": from, "to": to, "counted_tokens": 0, "input_tokens": 0,
+               "output_tokens": 0, "cache_creation_tokens": 0, "cache_read_tokens": 0,
+               "cost_usd": 0.0, "runs": 0})
+    };
+    serde_json::from_value(json!({
+        "at": "2026-11-28T15:04:05Z",
+        "machine": {
+            "cpu_percent": cpu,
+            "memory": {"available_bytes": 6549825126u64, "total_bytes": 17179869184u64},
+            "disks": [{"repo_id": null, "available_bytes": 128849018880u64,
+                       "total_bytes": 494384795648u64}]
+        },
+        "usage": {
+            "day": period("2026-11-28T05:00:00Z", "2026-11-29T05:00:00Z"),
+            "week": period("2026-11-23T05:00:00Z", "2026-11-30T05:00:00Z")
+        },
+        "plan": [],
+        "holds": holds
+    }))
+    .unwrap()
+}
+
+/// The daemon's hold of a queue while CPU use is at 91.3 % over 85 %.
+fn cpu_hold() -> Value {
+    json!([{"kind": "cpu", "percent": 91.3, "max_percent": 85}])
+}
+
+/// The texts of the runtime's popover, top to bottom, on a fresh frame;
+/// `None` while it is not drawn.
+fn popover(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Option<Vec<String>> {
+    let mut found = None;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        found = window.try_find(RUNTIME_INFO_ID).map(|popover| {
+            let within = popover.path().to_vec();
+            test_support::texts(window)
+                .iter()
+                .filter(|text| text.path().starts_with(&within))
+                .map(|text| text.text().to_owned())
+                .collect()
+        });
+    })
+    .unwrap();
+    found
+}
+
+/// Lets `time` pass on the test's clock, then draws a frame.
+fn wait(cx: &mut TestAppContext, window: WindowHandle<Root>, time: Duration) {
+    cx.executor().advance_clock(time);
+    cx.run_until_parked();
+    frame(cx, window);
+}
+
+/// Moves the pointer to the middle of the element `id`.
+fn point_at(cx: &mut TestAppContext, window: WindowHandle<Root>, id: impl Into<ElementId>) {
+    let id = id.into();
+    cx.update_window(window.into(), |_, window, cx| window.hover(id, cx))
+        .unwrap();
+    cx.run_until_parked();
+}
+
+/// Moves the pointer to `at`, in the window.
+fn pointer_to(cx: &mut TestAppContext, window: WindowHandle<Root>, at: gpui_kit::Point<Pixels>) {
+    cx.update_window(window.into(), |_, window, cx| {
+        window.pointer_move(at, None, cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+/// The runtime's popover once the pointer has rested on the element `id`
+/// for the kit's delay. The pointer then leaves for the status bar, and the
+/// popover goes.
+fn rested_popover(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: impl Into<ElementId>,
+) -> Vec<String> {
+    assert_eq!(popover(cx, window), None, "no popover before");
+    point_at(cx, window, id);
+    wait(cx, window, OPEN_DELAY);
+    let shown = popover(cx, window).expect("the popover shows");
+    point_at(cx, window, STATUS_BAR_ID);
+    wait(cx, window, CLOSE_DELAY);
+    assert_eq!(popover(cx, window), None, "the popover went");
+    shown
+}
+
+/// The element `id` as the last frame drew it, on a fresh frame.
+fn node(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: impl Into<ElementId>,
+) -> gpui_kit::test::ElementSnapshot {
+    let id = id.into();
+    let mut found = None;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        found = Some(window.find(id));
+    })
+    .unwrap();
+    found.unwrap()
+}
+
+/// Presses Tab until the element `id` holds the focus.
+fn tab_to(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) {
+    for _ in 0..40 {
+        if has_focus(cx, window, id) {
+            return;
+        }
+        press(cx, window, "tab");
+    }
+    panic!("Tab never reached {id}");
+}
+
+/// Whether the runtime's line holds the focus itself; the card holds it
+/// while its line does, the line being inside it.
+fn line_has_focus(cx: &mut TestAppContext, window: WindowHandle<Root>) -> bool {
+    has_focus(cx, window, CARD_RUNTIME_ID)
+}
+
+/// Whether the card holds the focus and not its line.
+fn card_has_focus(cx: &mut TestAppContext, window: WindowHandle<Root>) -> bool {
+    has_focus(cx, window, CARD_ID) && !line_has_focus(cx, window)
+}
+
+#[gpui_kit::test]
+fn a_runtimes_readings_show_in_a_popover_on_its_line(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let Opened { window, root, .. } = open(cx, home.path(), vec![agent("Mercury")]);
+    let dispatch = |cx: &mut TestAppContext, action: Action| {
+        shell_state(cx, &root).update(cx, |state, cx| state.dispatch(action, cx));
+        frame(cx, window);
+    };
+    dispatch(cx, Action::LimitsLoaded(machine_status(42.0, json!([]))));
+    let readings = [
+        "This computer",
+        "CPU 42%",
+        "Memory 6.1 GB free",
+        "Disk 120 GB free",
+    ];
+    let focus_before = shell_has_focus(cx, window);
+
+    // Nothing until the pointer has rested on the line for the kit's delay.
+    assert_eq!(popover(cx, window), None);
+    point_at(cx, window, CARD_RUNTIME_ID);
+    wait(cx, window, OPEN_DELAY - A_MOMENT);
+    assert_eq!(popover(cx, window), None, "not before the delay");
+    wait(cx, window, A_MOMENT);
+    assert_eq!(popover(cx, window).unwrap(), readings);
+    assert_eq!(
+        shell_has_focus(cx, window),
+        focus_before,
+        "it takes no focus"
+    );
+    assert!(!line_has_focus(cx, window));
+
+    // Under the card: it covers neither the name nor the card's menu button.
+    let (card, info) = (
+        bounds(cx, window, CARD_ID),
+        bounds(cx, window, RUNTIME_INFO_ID),
+    );
+    assert!(info.top() >= card.bottom(), "{info:?} under {card:?}");
+
+    // What assistive technology is given: the line's name, and what the
+    // popover adds as its description; the popover is a tooltip that says
+    // the same.
+    let line = node(cx, window, CARD_RUNTIME_ID);
+    assert_eq!(line.role(), Some(Role::Group));
+    assert_eq!(line.label(), Some("Runtime: This computer"));
+    assert_eq!(
+        line.description(),
+        Some("CPU 42%, Memory 6.1 GB free, Disk 120 GB free")
+    );
+    let tip = node(cx, window, RUNTIME_INFO_ID);
+    assert_eq!(tip.role(), Some(Role::Tooltip));
+    assert_eq!(tip.label(), line.description());
+
+    // While it is open it says what the daemon says now.
+    dispatch(cx, Action::LimitsLoaded(machine_status(57.0, json!([]))));
+    assert_eq!(
+        popover(cx, window).unwrap(),
+        [
+            "This computer",
+            "CPU 57%",
+            "Memory 6.1 GB free",
+            "Disk 120 GB free"
+        ]
+    );
+
+    // The pointer crosses the gap into the popover: it stays.
+    let line = bounds(cx, window, CARD_RUNTIME_ID);
+    let info = bounds(cx, window, RUNTIME_INFO_ID);
+    pointer_to(
+        cx,
+        window,
+        point(line.center().x, (line.bottom() + info.top()) / 2.),
+    );
+    wait(cx, window, CLOSE_DELAY - A_MOMENT);
+    assert!(popover(cx, window).is_some(), "no flicker in the gap");
+    point_at(cx, window, RUNTIME_INFO_ID);
+    wait(cx, window, Duration::from_secs(2));
+    assert!(popover(cx, window).is_some(), "the pointer is on it");
+    // Leaving both closes it, after the kit's delay.
+    point_at(cx, window, STATUS_BAR_ID);
+    wait(cx, window, CLOSE_DELAY - A_MOMENT);
+    assert!(popover(cx, window).is_some());
+    wait(cx, window, A_MOMENT);
+    assert_eq!(popover(cx, window), None, "the pointer left");
+
+    // Escape closes one the pointer opened, wherever the focus is, and
+    // moves no focus.
+    point_at(cx, window, CARD_RUNTIME_ID);
+    wait(cx, window, OPEN_DELAY);
+    assert!(popover(cx, window).is_some());
+    press(cx, window, "escape");
+    assert_eq!(popover(cx, window), None, "Escape closed it");
+    assert_eq!(shell_has_focus(cx, window), focus_before);
+    wait(cx, window, Duration::from_secs(2));
+    assert_eq!(popover(cx, window), None, "it stays closed");
+    point_at(cx, window, STATUS_BAR_ID);
+    wait(cx, window, CLOSE_DELAY);
+
+    // Tab reaches the card, then its runtime's line: the popover shows at
+    // once and the focus stays on the line; Escape closes it.
+    tab_to(cx, window, CARD_ID);
+    assert!(card_has_focus(cx, window), "the card first");
+    assert_eq!(popover(cx, window), None, "the card's own stop shows none");
+    press(cx, window, "tab");
+    assert!(line_has_focus(cx, window), "then its line");
+    assert_eq!(popover(cx, window).unwrap(), readings_now(57));
+    press(cx, window, "escape");
+    assert_eq!(popover(cx, window), None);
+    assert!(line_has_focus(cx, window), "the focus stays on the line");
+
+    assert_eq!(label(cx, window, CARD_RUNTIME_ID), "Runtime: This computer");
+}
+
+/// The local popover of [`machine_status`] at `cpu` percent.
+fn readings_now(cpu: u32) -> Vec<String> {
+    vec![
+        "This computer".to_owned(),
+        format!("CPU {cpu}%"),
+        "Memory 6.1 GB free".to_owned(),
+        "Disk 120 GB free".to_owned(),
+    ]
+}
+
+#[gpui_kit::test]
+fn the_runtimes_line_is_a_keyboard_stop_inside_the_card(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let Opened { window, root, .. } = open(cx, home.path(), vec![agent("Mercury")]);
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::LimitsLoaded(machine_status(42.0, json!([]))), cx)
+    });
+    frame(cx, window);
+
+    // A click on the line opens the card's menu, as a click anywhere on the
+    // card does, and takes no focus.
+    click(cx, window, CARD_RUNTIME_ID);
+    assert!(menu_open(cx, window), "the card's menu is open");
+    assert!(!line_has_focus(cx, window));
+    // The pointer rests on the line while the menu is open: nothing shows
+    // over the menu.
+    point_at(cx, window, CARD_NAME_ID);
+    point_at(cx, window, CARD_RUNTIME_ID);
+    wait(cx, window, Duration::from_secs(1));
+    assert!(menu_open(cx, window));
+    assert_eq!(popover(cx, window), None, "nothing over the menu");
+    press(cx, window, "escape");
+    assert!(!menu_open(cx, window));
+    assert!(
+        !line_has_focus(cx, window),
+        "the press gave the line no focus"
+    );
+    point_at(cx, window, STATUS_BAR_ID);
+    wait(cx, window, CLOSE_DELAY);
+
+    // The card, then its line.
+    tab_to(cx, window, CARD_ID);
+    assert!(card_has_focus(cx, window));
+    press(cx, window, "tab");
+    assert!(line_has_focus(cx, window));
+    assert_eq!(popover(cx, window).unwrap(), readings_now(42));
+
+    // Enter and Space on the line open the card's menu; nothing shows over
+    // it, and when it closes the focus is back on the line, with the
+    // popover.
+    for key in ["enter", "space"] {
+        press(cx, window, key);
+        assert!(menu_open(cx, window), "{key} opens the card's menu");
+        assert_eq!(popover(cx, window), None, "{key}: nothing over the menu");
+        press(cx, window, "escape");
+        assert!(!menu_open(cx, window), "{key}");
+        assert!(line_has_focus(cx, window), "{key}: back on the line");
+        assert_eq!(popover(cx, window).unwrap(), readings_now(42), "{key}");
+    }
+
+    // Escape closes the popover only, and a second one changes nothing.
+    press(cx, window, "escape");
+    assert_eq!(popover(cx, window), None);
+    press(cx, window, "escape");
+    assert_eq!(popover(cx, window), None);
+    assert!(line_has_focus(cx, window), "the focus stays on the line");
+    assert!(!menu_open(cx, window));
+    assert!(!page_shown(cx, &root));
+
+    // Shift-Tab goes back to the card, which shows no popover; Tab comes
+    // back to the line, and the popover with it.
+    press(cx, window, "shift-tab");
+    assert!(card_has_focus(cx, window));
+    assert_eq!(popover(cx, window), None);
+    press(cx, window, "tab");
+    assert!(line_has_focus(cx, window));
+    assert_eq!(popover(cx, window).unwrap(), readings_now(42));
+
+    // The next Tab leaves the card: the popover goes.
+    press(cx, window, "tab");
+    assert!(
+        !has_focus(cx, window, CARD_ID),
+        "the next stop is out of the card"
+    );
+    assert_eq!(popover(cx, window), None);
+}
+
+#[gpui_kit::test]
+fn a_held_queue_marks_the_runtimes_line(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let Opened { window, root, .. } = open(cx, home.path(), vec![agent("Mercury")]);
+    let native = dark_native();
+    let dispatch = |cx: &mut TestAppContext, action: Action| {
+        shell_state(cx, &root).update(cx, |state, cx| state.dispatch(action, cx));
+        frame(cx, window);
+    };
+    dispatch(
+        cx,
+        Action::IntentsLoaded(vec![intent("me", IntentState::Queued, Phase::Review)]),
+    );
+    dispatch(cx, Action::LimitsLoaded(machine_status(91.3, cpu_hold())));
+
+    // Seen without any hover: a dot in status-warn at the line's end, and
+    // the word in the line's name and the card's.
+    assert_eq!(popover(cx, window), None);
+    let (mark, line) = (
+        bounds(cx, window, CARD_RUNTIME_MARK_ID),
+        bounds(cx, window, CARD_RUNTIME_ID),
+    );
+    assert!(line.contains(&mark.center()), "{mark:?} in {line:?}");
+    assert_eq!((mark.size.width, mark.size.height), (px(6.), px(6.)));
+    let mut paint = None;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        paint = Some(painted_at(window, mark.center()));
+    })
+    .unwrap();
+    assert_eq!(paint.unwrap(), token_background(&native, "status-warn"));
+    assert_eq!(
+        label(cx, window, CARD_RUNTIME_ID),
+        "Runtime: This computer, queue held"
+    );
+    assert_eq!(
+        card_label(cx, window),
+        "Workspace Local, This computer, connected, queue held"
+    );
+    assert_eq!(
+        node(cx, window, CARD_RUNTIME_ID).description(),
+        Some("Queue held: CPU use is at 91%, CPU 91%, Memory 6.1 GB free, Disk 120 GB free")
+    );
+
+    // The popover's second line is the hold's sentence.
+    assert_eq!(
+        rested_popover(cx, window, CARD_RUNTIME_ID),
+        [
+            "This computer",
+            "Queue held: CPU use is at 91%",
+            "CPU 91%",
+            "Memory 6.1 GB free",
+            "Disk 120 GB free"
+        ]
+    );
+
+    // The hold ends: no mark.
+    dispatch(cx, Action::LimitsLoaded(machine_status(40.0, json!([]))));
+    assert!(!drawn(cx, window, CARD_RUNTIME_MARK_ID));
+    assert_eq!(label(cx, window, CARD_RUNTIME_ID), "Runtime: This computer");
+    assert_eq!(
+        card_label(cx, window),
+        "Workspace Local, This computer, connected"
+    );
+    // A hold with nothing queued holds nothing yet: no mark either.
+    dispatch(cx, Action::IntentsLoaded(vec![]));
+    dispatch(cx, Action::LimitsLoaded(machine_status(91.3, cpu_hold())));
+    assert!(!drawn(cx, window, CARD_RUNTIME_MARK_ID));
+}
+
+#[gpui_kit::test]
+fn the_compact_card_carries_the_popover_and_the_mark(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let Opened { window, root, .. } = open(cx, home.path(), vec![agent("Mercury")]);
+    let native = dark_native();
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.set_left_pane_mode(LeftPaneMode::Compact, cx);
+        state.dispatch(
+            Action::IntentsLoaded(vec![intent("me", IntentState::Queued, Phase::Review)]),
+            cx,
+        );
+        state.dispatch(Action::LimitsLoaded(machine_status(91.3, cpu_hold())), cx);
+    });
+    frame(cx, window);
+    assert!(
+        !drawn(cx, window, CARD_RUNTIME_ID),
+        "no line in the compact card"
+    );
+
+    // The mark is on the card, and the word in its name.
+    let (mark, card) = (
+        bounds(cx, window, CARD_RUNTIME_MARK_ID),
+        bounds(cx, window, CARD_ID),
+    );
+    assert!(card.contains(&mark.center()), "{mark:?} in {card:?}");
+    let mut paint = None;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        paint = Some(painted_at(window, mark.center()));
+    })
+    .unwrap();
+    assert_eq!(paint.unwrap(), token_background(&native, "status-warn"));
+    assert_eq!(
+        card_label(cx, window),
+        "Workspace Local, This computer, connected, queue held"
+    );
+    // The square is the card's node for assistive technology: a button,
+    // named as the card and described by what the popover says; the kit's
+    // button around it is not in the tree.
+    let marker = node(cx, window, CARD_MARKER_ID);
+    assert_eq!(marker.role(), Some(Role::Button));
+    assert_eq!(
+        marker.label(),
+        Some("Workspace Local, This computer, connected, queue held")
+    );
+    assert_eq!(
+        marker.description(),
+        Some("Queue held: CPU use is at 91%, CPU 91%, Memory 6.1 GB free, Disk 120 GB free")
+    );
+    assert_eq!(node(cx, window, CARD_ID).role(), None);
+
+    // The popover is on the card itself, under it, and names the Workspace
+    // first.
+    let lines = [
+        "Local",
+        "This computer",
+        "Queue held: CPU use is at 91%",
+        "CPU 91%",
+        "Memory 6.1 GB free",
+        "Disk 120 GB free",
+    ];
+    point_at(cx, window, CARD_ID);
+    wait(cx, window, OPEN_DELAY);
+    assert_eq!(popover(cx, window).unwrap(), lines);
+    let info = bounds(cx, window, RUNTIME_INFO_ID);
+    assert!(info.top() >= card.bottom(), "{info:?} under {card:?}");
+    point_at(cx, window, STATUS_BAR_ID);
+    wait(cx, window, CLOSE_DELAY);
+    assert_eq!(popover(cx, window), None);
+
+    // With the keyboard: one stop, the square; the popover shows while it
+    // has the focus, and Escape closes it and leaves the focus there.
+    tab_to(cx, window, CARD_ID);
+    assert!(has_focus(cx, window, CARD_MARKER_ID));
+    assert_eq!(popover(cx, window).unwrap(), lines);
+    press(cx, window, "escape");
+    assert_eq!(popover(cx, window), None);
+    assert!(has_focus(cx, window, CARD_MARKER_ID));
+    // Enter opens the card's menu; nothing shows over it; Escape closes it
+    // and the focus is back.
+    press(cx, window, "enter");
+    assert!(menu_open(cx, window));
+    assert_eq!(popover(cx, window), None);
+    press(cx, window, "escape");
+    assert!(!menu_open(cx, window));
+    assert!(has_focus(cx, window, CARD_MARKER_ID));
+    // The next Tab leaves the card.
+    press(cx, window, "tab");
+    assert!(!has_focus(cx, window, CARD_ID));
+    assert_eq!(popover(cx, window), None);
+}
+
+#[gpui_kit::test]
+fn a_switch_shows_the_other_workspaces_readings(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened { window, root, .. } = open_two(cx, dir.path());
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::LimitsLoaded(machine_status(42.0, json!([]))), cx)
+    });
+    frame(cx, window);
+
+    open_workspace(cx, window, &root, &studio());
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::LimitsLoaded(machine_status(7.0, json!([]))), cx)
+    });
+    frame(cx, window);
+    point_at(cx, window, CARD_RUNTIME_ID);
+    wait(cx, window, OPEN_DELAY);
+    assert_eq!(popover(cx, window).unwrap(), readings_now(7));
+    let drawn = drawn_texts(cx, window);
+    assert!(
+        drawn.iter().all(|text| !text.contains("CPU 42%")),
+        "{drawn:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn the_open_popover_says_what_is_true_now(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list_with_far(&home, far_runtime(), json!(FAR));
+    // The link's last failure, as the shell reads it.
+    let stopped = Rc::new(Cell::new(false));
+    let (mut offline, _) = offline_shells(&home, |_| vec![]);
+    let failing = stopped.clone();
+    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| {
+        let failing = failing.clone();
+        ShellOptions {
+            link_failure: Some(Rc::new(move || {
+                failing.get().then(|| LinkFailure::Stopped {
+                    message: "SmithAgents is not installed on build box.".into(),
+                    kind: LinkErrorKind::NotInstalled,
+                })
+            })),
+            ..offline(workspace, folder)
+        }
+    });
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+    );
+    frame(cx, window);
+    assert_eq!(open_id(cx, &root), far());
+    let dispatch = |cx: &mut TestAppContext, action: Action| {
+        shell_state(cx, &root).update(cx, |state, cx| state.dispatch(action, cx));
+        frame(cx, window);
+    };
+    let unreachable = || {
+        Action::DataPathChanged(Some(PathInUse::PortForward(ForwardReason::Unreachable {
+            host: "build.example".into(),
+            port: 7443,
+        })))
+    };
+    const FORWARD: &str = "dev@build.example · SSH port-forward";
+    const WHY: &str = "Port 7443 on build.example cannot be reached from this computer.";
+    dispatch(cx, unreachable());
+    dispatch(cx, Action::ConnectionChanged(Connection::Connected));
+    dispatch(cx, Action::LimitsLoaded(machine_status(42.0, json!([]))));
+    let description = |cx: &mut TestAppContext| {
+        node(cx, window, CARD_RUNTIME_ID)
+            .description()
+            .map(str::to_owned)
+    };
+
+    // Held open by the keyboard's focus on the line.
+    tab_to(cx, window, CARD_ID);
+    press(cx, window, "tab");
+    assert!(line_has_focus(cx, window));
+    assert_eq!(
+        popover(cx, window).unwrap(),
+        [
+            FORWARD,
+            WHY,
+            "CPU 42%",
+            "Memory 6.1 GB free",
+            "Disk 120 GB free"
+        ]
+    );
+    assert_eq!(
+        description(cx).as_deref(),
+        Some(
+            "Port 7443 on build.example cannot be reached from this computer. CPU 42%, Memory \
+             6.1 GB free, Disk 120 GB free"
+        )
+    );
+
+    // New readings, then a hold: shown at once.
+    dispatch(cx, Action::LimitsLoaded(machine_status(57.0, json!([]))));
+    assert_eq!(popover(cx, window).unwrap()[2], "CPU 57%");
+    dispatch(
+        cx,
+        Action::IntentsLoaded(vec![intent("me", IntentState::Queued, Phase::Review)]),
+    );
+    dispatch(cx, Action::LimitsLoaded(machine_status(91.3, cpu_hold())));
+    assert_eq!(
+        popover(cx, window).unwrap(),
+        [
+            FORWARD,
+            WHY,
+            "Queue held: CPU use is at 91%",
+            "CPU 91%",
+            "Memory 6.1 GB free",
+            "Disk 120 GB free"
+        ]
+    );
+    assert!(drawn(cx, window, CARD_RUNTIME_MARK_ID));
+
+    // HTTPS again: no reason.
+    dispatch(
+        cx,
+        Action::DataPathChanged(Some(PathInUse::Https {
+            host: "build.example".into(),
+            port: 7443,
+        })),
+    );
+    assert_eq!(
+        popover(cx, window).unwrap(),
+        [
+            "dev@build.example · HTTPS",
+            "Queue held: CPU use is at 91%",
+            "CPU 91%",
+            "Memory 6.1 GB free",
+            "Disk 120 GB free"
+        ]
+    );
+
+    // The link drops: nothing of the machine, the hold or the path.
+    dispatch(cx, Action::ConnectionChanged(Connection::Reconnecting));
+    assert_eq!(
+        popover(cx, window).unwrap(),
+        ["dev@build.example", "connecting"]
+    );
+    assert_eq!(description(cx).as_deref(), Some("connecting"));
+    assert!(!drawn(cx, window, CARD_RUNTIME_MARK_ID));
+    // It connects again over the forward, before any reading.
+    dispatch(cx, unreachable());
+    dispatch(cx, Action::LimitsUnknown);
+    dispatch(cx, Action::ConnectionChanged(Connection::Connected));
+    assert_eq!(
+        popover(cx, window).unwrap(),
+        [FORWARD, WHY, NO_READINGS_TEXT]
+    );
+    assert_eq!(
+        description(cx).as_deref(),
+        Some("Port 7443 on build.example cannot be reached from this computer. No readings yet.")
+    );
+
+    // The link stops.
+    stopped.set(true);
+    dispatch(cx, Action::ConnectionChanged(Connection::Reconnecting));
+    assert_eq!(
+        popover(cx, window).unwrap(),
+        ["dev@build.example", "not connected"]
+    );
+    assert!(line_has_focus(cx, window), "held open all along");
+
+    // A switch: nothing of build box is drawn.
+    open_workspace(cx, window, &root, &WorkspaceId::local());
+    assert_eq!(popover(cx, window), None);
+    let drawn = drawn_texts(cx, window);
+    assert!(
+        drawn.iter().all(|text| !text.contains("build.example")
+            && !text.contains("port-forward")
+            && !text.contains("CPU")
+            && !text.contains("Queue held")),
+        "{drawn:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn the_popover_stays_in_the_smallest_window_under_the_card(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // The longest destination the file reads: 255 characters.
+    let destination = format!("dev@{}.example", "b".repeat(243));
+    write_list_with_far(
+        &home,
+        json!({"kind": "ssh", "destination": destination, "port": null,
+               "home": "~/.smithagents", "data_path": "auto", "https_port": 7443,
+               "https_listen": "0.0.0.0", "https_address": null}),
+        json!(FAR),
+    );
+    let (shells, _) = offline_shells(&home, |_| vec![]);
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root_sized(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+        (
+            f32::from(MIN_WINDOW_SIZE.width),
+            f32::from(MIN_WINDOW_SIZE.height),
+        ),
+    );
+    frame(cx, window);
+    assert_eq!(open_id(cx, &root), far());
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(
+            Action::DataPathChanged(Some(PathInUse::PortForward(ForwardReason::Impostor {
+                host: "build.example".into(),
+                port: 7443,
+            }))),
+            cx,
+        );
+        state.dispatch(
+            Action::IntentsLoaded(vec![intent("me", IntentState::Queued, Phase::Review)]),
+            cx,
+        );
+        state.dispatch(Action::LimitsLoaded(machine_status(91.3, cpu_hold())), cx);
+    });
+    frame(cx, window);
+
+    point_at(cx, window, CARD_RUNTIME_ID);
+    wait(cx, window, OPEN_DELAY);
+    let line = format!("{destination} · SSH port-forward");
+    assert_eq!(
+        popover(cx, window).unwrap(),
+        [
+            line.as_str(),
+            "Port 7443 on build.example is answered by something other than this Workspace's \
+             daemon.",
+            "Queue held: CPU use is at 91%",
+            "CPU 91%",
+            "Memory 6.1 GB free",
+            "Disk 120 GB free"
+        ]
+    );
+    let in_the_window = |cx: &mut TestAppContext| {
+        let card = bounds(cx, window, CARD_ID);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let view = window.viewport_size();
+            assert_eq!(
+                (view.width, view.height),
+                (MIN_WINDOW_SIZE.width, MIN_WINDOW_SIZE.height)
+            );
+            let info = window.find(RUNTIME_INFO_ID);
+            let within = info.path().to_vec();
+            let info = info.bounds();
+            assert!(info.top() >= card.bottom(), "{info:?} under {card:?}");
+            assert!(
+                info.left() >= px(0.) && info.right() <= view.width && info.bottom() <= view.height,
+                "{info:?} in {view:?}"
+            );
+            // Every line is drawn to its whole width, inside it.
+            for text in test_support::texts(window)
+                .iter()
+                .filter(|text| text.path().starts_with(&within))
+            {
+                let drawn = text.bounds();
+                assert!(
+                    drawn.left() >= info.left() && drawn.right() <= info.right(),
+                    "{:?}: {drawn:?} in {info:?}",
+                    text.text()
+                );
+            }
+        })
+        .unwrap();
+    };
+    in_the_window(cx);
+
+    // Taller than the room under the card: still under it and in the
+    // window (it scrolls).
+    let far_host = format!("{}.example", "h".repeat(248));
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(
+            Action::DataPathChanged(Some(PathInUse::PortForward(ForwardReason::Proxied {
+                host: far_host.clone(),
+            }))),
+            cx,
+        )
+    });
+    frame(cx, window);
+    assert_eq!(
+        popover(cx, window).unwrap()[1],
+        format!(
+            "{far_host} is reached through another machine, so this Workspace uses an SSH \
+             port-forward."
+        )
+    );
+    in_the_window(cx);
+}
+
+#[gpui_kit::test]
+fn the_popover_never_shows_over_the_start_page(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let Opened { window, root, .. } = open(cx, home.path(), vec![agent("Mercury")]);
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::LimitsLoaded(machine_status(42.0, json!([]))), cx)
+    });
+    frame(cx, window);
+    point_at(cx, window, CARD_RUNTIME_ID);
+    wait(cx, window, OPEN_DELAY);
+    assert_eq!(popover(cx, window).unwrap(), readings_now(42));
+
+    // The page comes over the window while the pointer still rests where
+    // the line was: the popover goes, and stays gone.
+    press(cx, window, "cmd-shift-o");
+    assert!(page_shown(cx, &root));
+    assert_eq!(popover(cx, window), None);
+    wait(cx, window, Duration::from_secs(2));
+    assert_eq!(popover(cx, window), None);
+    // The page's Escape closes the page: the popover had none to take.
+    press(cx, window, "escape");
+    assert!(!page_shown(cx, &root));
 }

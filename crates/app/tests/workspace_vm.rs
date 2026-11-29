@@ -14,17 +14,17 @@ use smithagents_app::link::{LinkErrorKind, LinkFailure};
 use smithagents_app::model::Connection;
 use smithagents_app::views::settings::REPO_PATH_LABEL;
 use smithagents_app::workspace_vm::{
-    back_label, card_choices, card_dot, card_status, card_vm, edit_title, folder_failed_text,
-    remote_failure_text, remove_local_text, remove_ssh_text, remove_title, row_menu, runtime_line,
-    save_failed_text, shown_name, shown_name_or_id, validate_address, validate_destination,
-    validate_listen, validate_name, validate_port, validate_remote_home, workspace_rows,
-    CardChoiceVm, CardStatus, RowMenuVm, WorkspaceRowVm, ADDRESS_INVALID, ADDRESS_LABEL,
-    ADDRESS_PLACEHOLDER, ADVANCED_LABEL, ANOTHER_MACHINE, BACK_TO_IT_LABEL, CANCEL_LABEL,
-    CONNECTION_LABEL, CREATE_LABEL, DESTINATION_HELP, DESTINATION_INVALID, DESTINATION_LABEL,
-    DESTINATION_PLACEHOLDER, DESTINATION_REQUIRED, DESTINATION_TOO_LONG, EDIT_LABEL,
-    FORWARD_CHOICE, FORWARD_HELP, HOME_CHARACTERS_INVALID, HOME_HELP, HOME_INVALID, HOME_LABEL,
-    HOME_TOO_LONG, HTTPS_CHOICE, HTTPS_HELP, HTTPS_PORT_LABEL, LISTEN_INVALID, LISTEN_LABEL,
-    NAME_LABEL, NAME_REQUIRED, NAME_TOO_LONG, NEWER_KIND_TEXT, NEWER_REMOVE_TEXT,
+    back_label, card_choices, card_dot, card_status, card_status_text, card_vm, edit_title,
+    folder_failed_text, remote_failure_text, remove_local_text, remove_ssh_text, remove_title,
+    row_menu, runtime_line, save_failed_text, shown_name, shown_name_or_id, validate_address,
+    validate_destination, validate_listen, validate_name, validate_port, validate_remote_home,
+    workspace_rows, CardChoiceVm, CardStatus, RowMenuVm, WorkspaceRowVm, ADDRESS_INVALID,
+    ADDRESS_LABEL, ADDRESS_PLACEHOLDER, ADVANCED_LABEL, ANOTHER_MACHINE, BACK_TO_IT_LABEL,
+    CANCEL_LABEL, CONNECTION_LABEL, CREATE_LABEL, DESTINATION_HELP, DESTINATION_INVALID,
+    DESTINATION_LABEL, DESTINATION_PLACEHOLDER, DESTINATION_REQUIRED, DESTINATION_TOO_LONG,
+    EDIT_LABEL, FORWARD_CHOICE, FORWARD_HELP, HOME_CHARACTERS_INVALID, HOME_HELP, HOME_INVALID,
+    HOME_LABEL, HOME_TOO_LONG, HTTPS_CHOICE, HTTPS_HELP, HTTPS_PORT_LABEL, LISTEN_INVALID,
+    LISTEN_LABEL, NAME_LABEL, NAME_REQUIRED, NAME_TOO_LONG, NEWER_KIND_TEXT, NEWER_REMOVE_TEXT,
     NEW_WORKSPACE_ITEM, NEW_WORKSPACE_LABEL, OPEN_ANOTHER_FIRST, OPEN_LABEL, PAGE_INTRO,
     PAGE_TITLE, PORT_INVALID, REMOVE_BUTTON, REMOVE_LABEL, SAVE_LABEL, SSH_PORT_LABEL,
     THIS_COMPUTER, UNREADABLE_TEXT, WHERE_LABEL, WORKSPACES_ITEM,
@@ -324,7 +324,13 @@ fn failed(message: &str) -> LinkFailure {
 
 #[test]
 fn the_card_says_where_the_workspace_runs_and_how_it_is() {
-    let vm = card_vm(&Workspace::local(), &Connection::Connected, None, None);
+    let vm = card_vm(
+        &Workspace::local(),
+        &Connection::Connected,
+        None,
+        None,
+        false,
+    );
     assert_eq!(
         (vm.name.as_str(), vm.line.as_str(), vm.initial.as_str()),
         ("Local", "This computer", "L")
@@ -357,13 +363,53 @@ fn the_card_says_where_the_workspace_runs_and_how_it_is() {
 }
 
 #[test]
+fn a_held_queue_is_said_in_the_cards_names() {
+    let vm = card_vm(
+        &Workspace::local(),
+        &Connection::Connected,
+        None,
+        None,
+        true,
+    );
+    assert!(vm.held);
+    assert_eq!(
+        vm.a11y_label,
+        "Workspace Local, This computer, connected, queue held"
+    );
+    assert_eq!(vm.runtime_a11y_label, "Runtime: This computer, queue held");
+    // The line and the tooltip are as they were.
+    assert_eq!(
+        (vm.line.as_str(), vm.tooltip.as_str()),
+        ("This computer", "Local\nThis computer")
+    );
+    let vm = card_vm(
+        &Workspace::local(),
+        &Connection::Connected,
+        None,
+        None,
+        false,
+    );
+    assert!(!vm.held);
+    assert_eq!(vm.runtime_a11y_label, "Runtime: This computer");
+    // Each state's own word, as the card's name says it.
+    assert_eq!(
+        [
+            card_status_text(CardStatus::Connected),
+            card_status_text(CardStatus::Connecting),
+            card_status_text(CardStatus::Failed),
+        ],
+        ["connected", "connecting", "not connected"]
+    );
+}
+
+#[test]
 fn the_card_says_each_state_of_the_connection() {
     let mismatch = LinkFailure::VersionMismatch {
         running: "0.0.9".into(),
         expected: "0.1.0".into(),
     };
     let label = |connection: Connection, failure: Option<&LinkFailure>| {
-        card_vm(&Workspace::local(), &connection, failure, None).a11y_label
+        card_vm(&Workspace::local(), &connection, failure, None, false).a11y_label
     };
     assert_eq!(
         label(Connection::Connecting, None),
@@ -399,7 +445,7 @@ fn the_card_shows_a_hand_edited_name_on_one_line() {
         name: format!("  Studio\nnorth {}  ", "é".repeat(300)),
         runtime: Runtime::Local,
     };
-    let vm = card_vm(&studio, &Connection::Connected, None, None);
+    let vm = card_vm(&studio, &Connection::Connected, None, None, false);
     let shown = format!("Studio north {}", "é".repeat(47));
     assert_eq!(vm.name, shown);
     assert_eq!(vm.initial, "S");
@@ -413,7 +459,7 @@ fn the_card_shows_a_hand_edited_name_on_one_line() {
         name: "\u{7}".into(),
         ..studio
     };
-    let vm = card_vm(&blank, &Connection::Connected, None, None);
+    let vm = card_vm(&blank, &Connection::Connected, None, None, false);
     assert_eq!((vm.name.as_str(), vm.initial.as_str()), (STUDIO, "7"));
 }
 
@@ -777,7 +823,7 @@ fn an_ssh_workspace_is_listed_by_its_destination() {
         name: "build box".into(),
         runtime: Runtime::Ssh(ssh),
     };
-    let vm = card_vm(&workspace, &Connection::Connected, None, None);
+    let vm = card_vm(&workspace, &Connection::Connected, None, None, false);
     assert_eq!(vm.line, "dev@build.example");
     assert_eq!(vm.tooltip, "build box\ndev@build.example");
 }
@@ -832,9 +878,10 @@ fn the_card_says_how_a_remote_workspace_is_reached() {
         host: "build.example".into(),
         port: 7443,
     };
-    let vm = card_vm(&ssh_ws, &Connection::Connected, None, Some(&https));
+    let vm = card_vm(&ssh_ws, &Connection::Connected, None, Some(&https), false);
     assert_eq!(vm.line, "dev@build.example · HTTPS");
     assert_eq!(vm.tooltip, "build box\ndev@build.example · HTTPS");
+    assert_eq!(vm.reason, None, "HTTPS needs no reason");
     assert_eq!(
         vm.a11y_label,
         "Workspace build box, dev@build.example · HTTPS, connected"
@@ -845,12 +892,17 @@ fn the_card_says_how_a_remote_workspace_is_reached() {
         host: "build.example".into(),
         port: 7443,
     });
-    let vm = card_vm(&ssh_ws, &Connection::Connected, None, Some(&fwd));
+    let vm = card_vm(&ssh_ws, &Connection::Connected, None, Some(&fwd), false);
     assert_eq!(vm.line, "dev@build.example · SSH port-forward");
+    // The reason is said once, by the runtime's popover and its line's
+    // description: not by the tooltip on the name.
     assert_eq!(
         vm.tooltip,
-        "build box\ndev@build.example · SSH port-forward\nPort 7443 on build.example cannot be \
-         reached from this computer."
+        "build box\ndev@build.example · SSH port-forward"
+    );
+    assert_eq!(
+        vm.reason.as_deref(),
+        Some("Port 7443 on build.example cannot be reached from this computer.")
     );
     assert_eq!(
         vm.a11y_label,
@@ -875,19 +927,27 @@ fn the_card_says_how_a_remote_workspace_is_reached() {
         ),
     ] {
         for path in [Some(&https), Some(&fwd), None] {
-            let vm = card_vm(&ssh_ws, &connection, failure.as_ref(), path);
+            let vm = card_vm(&ssh_ws, &connection, failure.as_ref(), path, false);
             assert_eq!(vm.line, "dev@build.example", "{connection:?} {path:?}");
             assert_eq!(vm.tooltip, "build box\ndev@build.example");
+            assert_eq!(vm.reason, None, "{connection:?} {path:?}");
             assert_eq!(vm.runtime_a11y_label, "Runtime: dev@build.example");
         }
     }
     assert_eq!(
-        card_vm(&ssh_ws, &Connection::Reconnecting, None, Some(&https)).line,
+        card_vm(
+            &ssh_ws,
+            &Connection::Reconnecting,
+            None,
+            Some(&https),
+            false
+        )
+        .line,
         "dev@build.example"
     );
     // Connected before the link has said its path: the destination.
     assert_eq!(
-        card_vm(&ssh_ws, &Connection::Connected, None, None).line,
+        card_vm(&ssh_ws, &Connection::Connected, None, None, false).line,
         "dev@build.example"
     );
     // A Workspace on this computer has no path to say.
@@ -896,11 +956,13 @@ fn the_card_says_how_a_remote_workspace_is_reached() {
         &Connection::Connected,
         None,
         Some(&fwd),
+        false,
     );
     assert_eq!(
         (vm.line.as_str(), vm.tooltip.as_str()),
         ("This computer", "Local\nThis computer")
     );
+    assert_eq!(vm.reason, None);
     assert_eq!(vm.runtime_a11y_label, "Runtime: This computer");
 
     assert_eq!(
@@ -941,16 +1003,26 @@ fn the_card_says_how_a_remote_workspace_is_reached() {
         forward_reason_text("build box", &ForwardReason::NoHttps),
         "The daemon on build box was started without HTTPS. It uses HTTPS after its next start."
     );
-    // The tooltip names the Workspace as shown.
+    // The reason names the Workspace as shown.
     let renamed = Workspace {
         name: " north\nbox ".into(),
         ..build_box()
     };
     let no_https = PathInUse::PortForward(ForwardReason::NoHttps);
     assert_eq!(
-        card_vm(&renamed, &Connection::Connected, None, Some(&no_https)).tooltip,
-        "north box\ndev@build.example · SSH port-forward\nThe daemon on north box was started \
-         without HTTPS. It uses HTTPS after its next start."
+        card_vm(
+            &renamed,
+            &Connection::Connected,
+            None,
+            Some(&no_https),
+            false
+        )
+        .reason
+        .as_deref(),
+        Some(
+            "The daemon on north box was started without HTTPS. It uses HTTPS after its next \
+             start."
+        )
     );
 
     assert_eq!(

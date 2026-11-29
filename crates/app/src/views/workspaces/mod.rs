@@ -27,8 +27,9 @@ mod form;
 mod remove;
 
 pub use card::{
-    workspace_choice_id, WorkspaceCard, CARD_DOT_ID, CARD_ID, CARD_RUNTIME_ID,
-    NEW_WORKSPACE_ITEM_ID, WORKSPACES_ITEM_ID,
+    workspace_choice_id, WorkspaceCard, CARD_DOT_ID, CARD_ID, CARD_MARKER_ID, CARD_NAME_ID,
+    CARD_RUNTIME_ID, CARD_RUNTIME_MARK_ID, NEW_WORKSPACE_ITEM_ID, RUNTIME_INFO_ID,
+    WORKSPACES_ITEM_ID,
 };
 pub use form::{
     CloseForm, ADDRESS_ERROR_ID, ADDRESS_INPUT_ID, CANCEL_FORM_ID, CONNECTION_FORWARD_ID,

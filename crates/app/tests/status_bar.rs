@@ -1,6 +1,6 @@
 //! Headless checks of the status bar: its place across the window, its
-//! three zones, the status messages, the limits in the left zone and the
-//! update button.
+//! message and version, the status messages, that it shows no readings (they
+//! are a runtime's, on the Workspace card), and the update button.
 
 mod common;
 
@@ -17,7 +17,7 @@ use futures::future::LocalBoxFuture;
 use futures::FutureExt as _;
 use gpui_kit::base::{test_support, Root};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{point, px, AppContext as _, Entity, Role, TestAppContext, WindowHandle};
+use gpui_kit::{point, px, AppContext as _, ElementId, Entity, Role, TestAppContext, WindowHandle};
 use smithagents_app::layout_store::{status_bar_height, MIN_WINDOW_SIZE};
 use smithagents_app::link::{AgentCommands, LinkError};
 use smithagents_app::model::{Action, Connection, ShellModel};
@@ -28,8 +28,8 @@ use smithagents_app::update::{UpdateState, Updater};
 use smithagents_app::view_models::{StatusKind, StatusMessage};
 use smithagents_app::views::rail::RAIL_ID;
 use smithagents_app::views::status_bar::{
-    STATUS_BAR_ID, STATUS_BAR_LABEL, STATUS_ERROR_DOT_ID, STATUS_LIMITS_ID, STATUS_MESSAGE_ID,
-    STATUS_RIGHT_ID, STATUS_VERSION_ID,
+    STATUS_BAR_ID, STATUS_BAR_LABEL, STATUS_ERROR_DOT_ID, STATUS_MESSAGE_ID, STATUS_RIGHT_ID,
+    STATUS_TEXT_ID, STATUS_VERSION_ID,
 };
 use smithagents_app::views::title_bar::{
     TITLE_BAR_ID, TITLE_TEXT_ID, UPDATE_CHIP_ID, UPDATE_CHIP_MARGIN, UPDATE_CHIP_TOKENS,
@@ -38,7 +38,7 @@ use smithagents_center_host::PixelRect;
 use smithagents_core::agent::{AddSourceControl, Agent, Repo, SourceControl};
 use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_core::intent::{IntentState, Phase};
-use smithagents_core::limits::{Hold, LimitsStatus};
+use smithagents_core::limits::LimitsStatus;
 use smithagents_theme::state::{AppearanceSettings, ThemeChoice};
 use smithagents_theme::tokens::{Appearance, ThemeSet};
 
@@ -740,7 +740,7 @@ fn at_the_minimum_window_size_the_title_and_the_widest_chip_do_not_collide(
     }
 }
 
-// ---- The left zone: the limits ----------------------------------------------
+// ---- No readings: they are the runtime's, in its popover on the card -------
 
 /// The design's moment: Saturday 2026-11-28, on a machine five hours behind
 /// UTC.
@@ -778,9 +778,6 @@ const EXAMPLE: &str = r#"{
   ]
 }"#;
 
-/// The example's machine, as the left zone reads it (the least free disk).
-const NUMBERS: &str = "CPU 91% · Memory 6.1 GB free · Disk 80 GB free";
-
 fn example() -> LimitsStatus {
     serde_json::from_str(EXAMPLE).unwrap()
 }
@@ -811,115 +808,68 @@ fn open_with_limits(
     (window, state)
 }
 
-/// The left zone's node, if one is drawn.
-fn limits_node(
-    cx: &mut TestAppContext,
-    window: WindowHandle<Root>,
-) -> Option<gpui_kit::test::ElementSnapshot> {
-    let mut node = None;
-    cx.update_window(window.into(), |_, window, cx| {
-        window.render_frame(cx);
-        node = window.try_find(STATUS_LIMITS_ID);
-    })
-    .unwrap();
-    node
-}
-
-/// The left zone's text as exposed to assistive technology, if one shows.
-fn limits_label(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Option<String> {
-    limits_node(cx, window).and_then(|node| node.label().map(str::to_owned))
-}
-
 #[gpui_kit::test]
-fn the_left_zone_shows_the_machine_while_connected(cx: &mut TestAppContext) {
-    let (window, state) = open_with_limits(cx, example(), None, (1200., 800.));
-    let node = limits_node(cx, window).expect("the left zone is drawn");
-    assert_eq!(node.role(), Some(Role::Status));
-    assert_eq!(node.label(), Some(NUMBERS));
-    cx.update_window(window.into(), |_, window, _| {
-        let zone = node.bounds();
-        let bar = window.find(STATUS_BAR_ID).bounds();
-        let view = window.viewport_size();
-        assert!(zone.left() >= px(0.), "{zone:?}");
-        assert!(
-            zone.right() <= view.width / 2.,
-            "left of the center: {zone:?}"
-        );
-        assert!(
-            zone.top() >= bar.top() && zone.bottom() <= bar.bottom(),
-            "{zone:?} in {bar:?}"
-        );
-    })
-    .unwrap();
-
-    // The model keeps the last status, but the bar shows no number from a
-    // daemon it is not talking to.
-    state.update(cx, |state, cx| {
-        state.dispatch(Action::ConnectionChanged(Connection::Reconnecting), cx)
-    });
-    assert!(limits_node(cx, window).is_none());
-}
-
-#[gpui_kit::test]
-fn a_queued_intent_under_a_hold_shows_the_hold(cx: &mut TestAppContext) {
-    let (window, state) = open_with_limits(cx, example(), Some(IntentState::Queued), (1200., 800.));
-    let node = limits_node(cx, window).expect("the left zone is drawn");
-    assert_eq!(node.role(), Some(Role::Status));
-    assert_eq!(node.label(), Some("Queue held: CPU use is at 91%"));
-
-    // Spacing holds every intent too, for a minute at most: never "Queue
-    // held".
-    let spacing = LimitsStatus {
-        holds: vec![Hold::Spacing {
-            until: "2026-11-28T15:05:00Z".parse().unwrap(),
-        }],
-        ..example()
-    };
-    state.update(cx, |state, cx| {
-        state.dispatch(Action::LimitsLoaded(spacing), cx)
-    });
-    assert_eq!(limits_label(cx, window).as_deref(), Some(NUMBERS));
-}
-
-#[gpui_kit::test]
-fn the_left_text_never_moves_the_centered_message(cx: &mut TestAppContext) {
-    // The longest left text: the plan's limit, until another day.
-    let until = "2026-11-30T05:00:00Z".parse().unwrap();
-    let status = LimitsStatus {
-        holds: vec![Hold::Plan {
-            window: "five_hour".to_owned(),
-            resets_at: Some(until),
-            until,
-        }],
-        ..example()
-    };
+fn the_status_bar_shows_no_readings(cx: &mut TestAppContext) {
     let size = (
         f32::from(MIN_WINDOW_SIZE.width),
         f32::from(MIN_WINDOW_SIZE.height),
     );
-    let (window, state) = open_with_limits(cx, status, Some(IntentState::Queued), size);
+    // Connected with a status and a Queued intent under its CPU hold.
+    let (window, state) = open_with_limits(cx, example(), Some(IntentState::Queued), size);
+    assert!(
+        state.read_with(cx, |state, _| state
+            .runtime_info()
+            .is_some_and(|info| info.held.is_some())),
+        "the queue is held"
+    );
     set_status(cx, &state, StatusMessage::info("Centered"));
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
         window.render_frame(cx);
         let view = window.viewport_size();
         assert_eq!(view.width, MIN_WINDOW_SIZE.width);
-        let zone = window.find(STATUS_LIMITS_ID);
-        assert_eq!(
-            zone.label(),
-            Some("Queue held: the plan's limit is reached until Nov 30 at 12:00 AM")
-        );
-        let zone = zone.bounds();
+        let bar = window.find(STATUS_BAR_ID).bounds();
+        // Nothing of the readings or the hold is in the bar: the message and
+        // the version alone, and the message the one Status node.
+        assert!(window.try_find("status-limits").is_none());
+        let mut in_bar: Vec<String> = window
+            .within(STATUS_BAR_ID)
+            .elements()
+            .iter()
+            .map(|element| format!("{:?}", element.path().last().unwrap()))
+            .collect();
+        in_bar.sort();
+        let mut expected: Vec<String> = [
+            STATUS_MESSAGE_ID,
+            STATUS_TEXT_ID,
+            STATUS_RIGHT_ID,
+            STATUS_VERSION_ID,
+        ]
+        .iter()
+        .map(|&id| format!("{:?}", ElementId::from(id)))
+        .collect();
+        expected.sort();
+        assert_eq!(in_bar, expected);
+        let status: Vec<Option<String>> = window
+            .within(STATUS_BAR_ID)
+            .find_all_by_role(Role::Status)
+            .iter()
+            .map(|node| node.label().map(str::to_owned))
+            .collect();
+        assert_eq!(status, [Some("Centered".to_owned())]);
+        // The message is still in the middle of the window, the version at
+        // the far right, and the bar as high as before.
         let message = window.find(STATUS_MESSAGE_ID).bounds();
         let middle = (message.left() + message.right()) / 2.;
         let off = (middle - view.width / 2.).abs();
         assert!(off <= px(8.), "message middle {middle:?} in {view:?}");
-        assert!(zone.left() >= px(0.), "{zone:?}");
-        assert!(zone.right() <= message.left(), "{zone:?} vs {message:?}");
-        assert!(
-            zone.size.height <= status_bar_height(window.rem_size()),
-            "{zone:?}"
-        );
+        let right = window.find(STATUS_RIGHT_ID).bounds();
+        let version = window.find(STATUS_VERSION_ID).bounds();
+        assert!(message.right() <= right.left(), "{message:?} vs {right:?}");
+        assert!(version.right() <= view.width);
+        assert!(version.right() >= view.width - px(16.), "{version:?}");
+        assert_eq!(bar.size.height, status_bar_height(window.rem_size()));
+        assert_eq!(bar.bottom(), view.height);
     })
     .unwrap();
 }
