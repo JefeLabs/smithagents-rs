@@ -325,3 +325,52 @@ async fn an_ordinary_answer_is_read_as_before() {
         other => panic!("{other:?}"),
     }
 }
+
+/// The two other reads of a connect, over their limits, as the link shows
+/// them after "could not reach the daemon: ": a list of the snapshot (any
+/// JSON answer) is the client's refusal, with its fixed sentence; the events
+/// socket's first answer, its handshake's head, is read to at most 64 KiB
+/// (tungstenite's own bound), over which the socket is not opened. Neither
+/// holds a byte of the answer.
+#[tokio::test]
+async fn a_snapshot_or_an_events_answer_over_its_limit_says_so() {
+    let (client, written_count) = serve(|mut stream| async move {
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+            LIMIT + 1
+        );
+        let _ = stream.write_all(head.as_bytes()).await;
+        write_spaces(&mut stream, LIMIT + 1, false).await
+    })
+    .await;
+    let error = within(client.list_repos()).await.unwrap_err();
+    assert!(error.is_too_large());
+    assert_eq!(
+        error.to_string(),
+        format!("daemon answered 200 {TOO_LARGE}: {TOO_LARGE_TEXT}")
+    );
+    drop(client);
+    written(written_count).await;
+
+    let (client, _) = serve(|mut stream| async move {
+        let _ = stream
+            .write_all(b"HTTP/1.1 101 Switching Protocols\r\nX-Pad: ")
+            .await;
+        let pad = vec![b'q'; 70 * 1024];
+        let _ = stream.write_all(&pad).await;
+        let _ = stream.write_all(b"\r\n\r\n").await;
+        let mut buf = [0u8; 64];
+        let _ = stream.read(&mut buf).await;
+        0
+    })
+    .await;
+    let error = match within(client.events(None)).await {
+        Ok(_) => panic!("an events socket opened on a head over 64 KiB"),
+        Err(error) => error,
+    };
+    assert!(!error.is_too_large());
+    assert_eq!(
+        error.to_string(),
+        "event stream failed: Attack attempt detected"
+    );
+}

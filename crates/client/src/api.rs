@@ -116,6 +116,14 @@ pub enum ClientError {
     File { path: PathBuf, source: io::Error },
 }
 
+impl ClientError {
+    /// The client refused an answer of the daemon for its size: more than
+    /// 32 MiB. Its status is the answer's, not a refusal of the daemon's.
+    pub fn is_too_large(&self) -> bool {
+        matches!(self, ClientError::Api { code, .. } if code == ANSWER_TOO_LARGE)
+    }
+}
+
 /// A file of a feedback upload: the local file at `path`, sent as the part
 /// `part` (`file-<i>` or `annotated-<i>`, `i` the attachment's 1-based
 /// position). The local file name is never sent.

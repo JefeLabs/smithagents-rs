@@ -558,16 +558,7 @@ impl Connector {
                 self.this_apps(running).map_err(Unhealthy::Version)?;
                 Ok(health)
             }
-            Err(ClientError::Http(e)) if e.is_timeout() => Err(Unhealthy::TimedOut),
-            Err(ClientError::Http(e)) if e.is_decode() => {
-                Err(Unhealthy::Failed("its answer could not be read".to_owned()))
-            }
-            Err(ClientError::Api { status, .. }) => {
-                Err(Unhealthy::Failed(format!("it answered {status}")))
-            }
-            Err(_) => Err(Unhealthy::Failed(
-                "the connection was closed or could not be made".to_owned(),
-            )),
+            Err(e) => Err(unhealthy(e)),
         }
     }
 
@@ -580,6 +571,21 @@ impl Connector {
             VersionOrder::Older => Err(RemoteError::Older { running, needed }),
             VersionOrder::Newer => Err(RemoteError::Newer { running, needed }),
         }
+    }
+}
+
+/// Why a health request that failed did not pass, in a fixed text: never
+/// any byte of an answer.
+fn unhealthy(error: ClientError) -> Unhealthy {
+    match error {
+        ClientError::Http(e) if e.is_timeout() => Unhealthy::TimedOut,
+        ClientError::Http(e) if e.is_decode() => {
+            Unhealthy::Failed("its answer could not be read".to_owned())
+        }
+        // The client refused it: the daemon did not say this status.
+        e if e.is_too_large() => Unhealthy::Failed("its answer was too large to read".to_owned()),
+        ClientError::Api { status, .. } => Unhealthy::Failed(format!("it answered {status}")),
+        _ => Unhealthy::Failed("the connection was closed or could not be made".to_owned()),
     }
 }
 
@@ -647,6 +653,51 @@ mod tests {
                 reason(PinError::Handshake(io::Error::new(kind, "not TLS 1.3"))),
                 impostor
             );
+        }
+    }
+
+    /// A health answer over the client's 32 MiB is a failed health with a
+    /// reason of its own, never its status as if the daemon had refused,
+    /// and never any of its bytes.
+    #[tokio::test]
+    async fn a_health_answer_too_large_to_read_says_so() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut buf).await {
+                    Ok(n @ 1..) => head.extend_from_slice(&buf[..n]),
+                    _ => return,
+                }
+            }
+            let length = 32 * 1024 * 1024 + 1;
+            let answer = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                 Content-Length: {length}\r\n\r\n{{\"version\":\"what-the-body-said\""
+            );
+            let _ = stream.write_all(answer.as_bytes()).await;
+            // Held open: the client goes first.
+            let _ = stream.read(&mut buf).await;
+        });
+        let client = Client::new(&DaemonInfo {
+            pid: 4242,
+            port,
+            token: "a-token-for-the-test".into(),
+            version: "0.1.0".into(),
+            tls: None,
+        });
+        let error = client
+            .health_within(Duration::from_secs(30))
+            .await
+            .expect_err("over the limit");
+        match unhealthy(error) {
+            Unhealthy::Failed(why) => assert_eq!(why, "its answer was too large to read"),
+            other => panic!("not a failed health: {other}"),
         }
     }
 
