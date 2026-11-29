@@ -771,8 +771,10 @@ From a design conversation about using SmithAgents without git. Each line is
     without source control does today), **worktree** (a git worktree of its
     own, as a repository with source control does today) and **container**
     (a container of its own, started by the runtime's daemon, which stays
-    outside it). Roadmap part B4 makes the strategy a choice and builds the
-    third.
+    outside it). The container strategy assumes source control: what the
+    agent changed is delivered as a pull request [owner, 2026-11-29], so it
+    is not offered for a repository without source control. Roadmap part B4
+    makes the strategy a choice and builds the third.
   - The grouping itself is never called a "Space": that use in earlier
     revisions came from Coder, where a machine is a "Coder space".
   - **Where each lives** [owner, 2026-11-29]: a Workspace's definition (its
