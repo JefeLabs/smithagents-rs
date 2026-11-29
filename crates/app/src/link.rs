@@ -95,9 +95,11 @@ pub struct LinkConfig {
     /// connected: no event says that the machine's numbers moved, so this is
     /// how old they may be.
     pub limits_interval: Duration,
-    /// How long the events stream may bring no frame of any kind (an event,
-    /// or the daemon's ping every 20 s) before its connection counts as
-    /// dropped and the link connects again.
+    /// For a daemon on another machine: how long the events stream may
+    /// bring no frame of any kind (an event, or the daemon's ping every
+    /// 20 s) before its connection counts as dropped and the link connects
+    /// again. A local link's stream has no such limit, as on `main` (a
+    /// daemon built before the pings sends none).
     pub events_silence: Duration,
     /// How long a daemon on another machine may answer that it is still
     /// starting before the link stops with "The daemon did not start". Each
@@ -150,9 +152,8 @@ impl fmt::Debug for DaemonPlace {
 
 impl LinkConfig {
     /// A daemon on this computer. Defaults: backoff from 0.5 s to 10 s, the
-    /// limits status read again 5 s after connecting and then every 15 s, an
-    /// events stream silent for 45 s counted as dropped, no extra daemon
-    /// arguments.
+    /// limits status read again 5 s after connecting and then every 15 s, no
+    /// extra daemon arguments.
     pub fn new(home: PathBuf, daemon_bin: PathBuf, version: String) -> Self {
         let daemon = DaemonPlace::Local {
             home,
@@ -166,8 +167,9 @@ impl LinkConfig {
     /// the Workspace's name, for the sentences. The defaults of
     /// [`LinkConfig::new`], but the backoff goes from 0.5 s to 30 s: a
     /// reconnect costs one SSH call (the check) on a port-forward, and none
-    /// over pinned HTTPS while the same daemon answers. A daemon still
-    /// starting is asked again for up to 60 s.
+    /// over pinned HTTPS while the same daemon answers. An events stream
+    /// silent for 45 s counts as dropped, and a daemon still starting is
+    /// asked again for up to 60 s.
     pub fn remote(remote: Arc<dyn Remote>, workspace: String, version: String) -> Self {
         let daemon = DaemonPlace::Remote { remote, workspace };
         Self {
@@ -316,9 +318,10 @@ struct Endpoint {
 struct Live {
     client: Client,
     endpoint: Endpoint,
-    /// Told when a command finds its connection lost: the link then
-    /// connects again, as when its events stream ends.
-    lost: Arc<Notify>,
+    /// A remote link's: told when a command finds its connection lost, and
+    /// the link then connects again, as when its events stream ends. A
+    /// local link reports such a failure as the command's alone.
+    lost: Option<Arc<Notify>>,
 }
 
 #[derive(Default)]
@@ -912,10 +915,10 @@ struct Commander {
 }
 
 impl Commander {
-    /// Runs `f` on the link's runtime, so it works from any executor. A
-    /// failure that says its connection was lost makes the link connect
-    /// again: through a relay, the events socket can go on while new
-    /// connections fail (a daemon's HTTPS listener that is full).
+    /// Runs `f` on the link's runtime, so it works from any executor. On a
+    /// remote link, a failure that says its connection was lost makes the
+    /// link connect again: through a relay, the events socket can go on
+    /// while new connections fail (a daemon's HTTPS listener that is full).
     async fn run<T, F, Fut>(self, f: F) -> Result<T, LinkError>
     where
         T: Send + 'static,
@@ -924,13 +927,13 @@ impl Commander {
     {
         let (client, lost) = lock(&self.shared.connected)
             .as_ref()
-            .map(|live| (live.client.clone(), Arc::clone(&live.lost)))
+            .map(|live| (live.client.clone(), live.lost.clone()))
             .ok_or(LinkError::NotConnected)?;
         let command = f(client, self.tx);
         let task = self.handle.spawn(async move {
             let answer = command.await;
-            if matches!(&answer, Err(LinkError::Client(e)) if connection_lost(e)) {
-                lost.notify_one();
+            if let Err(LinkError::Client(e)) = &answer {
+                tell_if_lost(e, lost.as_deref());
             }
             answer
         });
@@ -946,6 +949,14 @@ fn connection_lost(error: &ClientError) -> bool {
         if !e.is_timeout() && (e.is_connect() || e.is_request() || e.is_body()))
 }
 
+/// Tells `lost` (a remote link's; a local link has none) when `error` says
+/// its connection was lost.
+fn tell_if_lost(error: &ClientError, lost: Option<&Notify>) {
+    if let Some(lost) = lost.filter(|_| connection_lost(error)) {
+        lost.notify_one();
+    }
+}
+
 impl Drop for DaemonLink {
     fn drop(&mut self) {
         self.stop_and_join();
@@ -956,8 +967,8 @@ impl Drop for DaemonLink {
 enum Exit {
     /// The UI dropped its receiver: nothing left to serve.
     ReceiverGone,
-    /// The stream ended after being connected, or a request found its
-    /// connection lost.
+    /// The stream ended after being connected, or a remote link's request
+    /// found its connection lost.
     StreamEnded,
     Failed(LinkFailure),
 }
@@ -992,8 +1003,10 @@ async fn run(config: LinkConfig, shared: Arc<Shared>, tx: mpsc::Sender<Action>) 
             Exit::ReceiverGone => return,
             Exit::StreamEnded => tracing::debug!("event stream ended; reconnecting"),
             Exit::Failed(failure @ LinkFailure::Stopped { .. }) => {
-                // The relay and a forward go now, not when the link does.
-                drop(source);
+                // What reaches the other machine goes now; the relay keeps
+                // its port, where the chat pages still send the token, until
+                // the link is dropped.
+                source.disconnect();
                 return stopped(failure, &shared, &tx, announced).await;
             }
             Exit::Failed(failure) => {
@@ -1018,7 +1031,8 @@ async fn run(config: LinkConfig, shared: Arc<Shared>, tx: mpsc::Sender<Action>) 
 
 /// A failure the link does not retry: it is recorded, the UI is told the
 /// link is not connected (unless it was already), and the link waits until
-/// it is dropped. Opening the Workspace again makes a new link.
+/// it is dropped, holding what it holds then (a remote link's relay, with no
+/// upstream). Opening the Workspace again makes a new link.
 async fn stopped(
     failure: LinkFailure,
     shared: &Shared,
@@ -1079,7 +1093,7 @@ impl Source {
                     connector,
                     workspace: workspace.clone(),
                     destination: remote.config().destination.as_str().to_owned(),
-                    starting_since: None,
+                    starting: None,
                 })))
             }
         }
@@ -1102,6 +1116,20 @@ impl Source {
             remote.connector.pause();
         }
     }
+
+    /// The link stopped: see [`Connector::disconnect`].
+    fn disconnect(&mut self) {
+        if let Source::Remote(remote) = self {
+            remote.connector.disconnect();
+        }
+    }
+
+    /// A daemon on another machine: its events stream has a silence limit,
+    /// and a request that finds its connection lost ends the session. A
+    /// local link has neither, as on `main`.
+    fn is_remote(&self) -> bool {
+        matches!(self, Source::Remote(_))
+    }
 }
 
 /// A daemon on another machine.
@@ -1110,9 +1138,9 @@ struct RemoteSource {
     /// The Workspace's name and the destination, for the sentences.
     workspace: String,
     destination: String,
-    /// Since when the daemon's start has answered, in a row, that it is
-    /// still starting.
-    starting_since: Option<Instant>,
+    /// The first of the start's answers, in a row, that the daemon is still
+    /// starting: when it came, and its log's last line.
+    starting: Option<(Instant, Option<String>)>,
 }
 
 impl RemoteSource {
@@ -1122,7 +1150,7 @@ impl RemoteSource {
     async fn reach(&mut self, patience: Duration) -> Result<Reached, Exit> {
         match self.connector.connect().await {
             Ok(connected) => {
-                self.starting_since = None;
+                self.starting = None;
                 Ok(Reached {
                     client: connected.client,
                     endpoint: Endpoint {
@@ -1142,27 +1170,40 @@ impl RemoteSource {
     /// What the link shows for `error`, and whether it tries again
     /// ([`RemoteError::retried`]): a retried error is its sentence; a
     /// daemon still starting is asked again with nothing shown but the
-    /// headline, until `patience` has passed since it first said so; any
-    /// other failure stops the link with its sentence.
+    /// headline, until `patience` has passed since it first said so, and
+    /// then stops the link with the log's last line of that first answer;
+    /// any other failure stops the link with its sentence.
     fn failure(&mut self, error: &RemoteError, patience: Duration) -> LinkFailure {
-        let still_starting = matches!(error, RemoteError::DidNotStart { exit: None, .. });
-        if !still_starting {
-            self.starting_since = None;
+        let RemoteError::DidNotStart { exit: None, log } = error else {
+            self.starting = None;
+            return self.sentence(error);
+        };
+        let (since, first_line) = self
+            .starting
+            .get_or_insert_with(|| (Instant::now(), log.last().cloned()))
+            .clone();
+        if since.elapsed() < patience {
+            return LinkFailure::Other {
+                message: String::new(),
+                kind: LinkErrorKind::StartFailed,
+            };
         }
+        // Each start after the first launched another daemon, which exited
+        // and logged that one runs already: the starting daemon's own line
+        // is the first answer's.
+        self.sentence(&RemoteError::DidNotStart {
+            exit: None,
+            log: first_line.into_iter().collect(),
+        })
+    }
+
+    /// A retried error's sentence, or the stop with its sentence.
+    fn sentence(&self, error: &RemoteError) -> LinkFailure {
         if error.retried() {
             return LinkFailure::Other {
                 message: remote_failure_text(&self.workspace, &self.destination, error),
                 kind: LinkErrorKind::Unreachable,
             };
-        }
-        if still_starting {
-            let since = *self.starting_since.get_or_insert_with(Instant::now);
-            if since.elapsed() < patience {
-                return LinkFailure::Other {
-                    message: String::new(),
-                    kind: LinkErrorKind::StartFailed,
-                };
-            }
         }
         LinkFailure::Stopped {
             message: remote_failure_text(&self.workspace, &self.destination, error),
@@ -1255,6 +1296,7 @@ async fn connect_and_forward(
         endpoint,
         path,
     } = source.reach(config).await?;
+    let remote = source.is_remote();
     // The seq is read before listing, so an event between the lists and the
     // subscription is replayed rather than missed; the model drops duplicates.
     // A 410 on subscribing (events too old, or a restarted daemon) is a
@@ -1269,9 +1311,14 @@ async fn connect_and_forward(
         let defaults = client.agent_defaults().await?;
         let feedback = client.feedback_settings().await?;
         let limits = client.limits().await;
-        let events = client
-            .events_until_silent(Some(latest_seq), config.events_silence)
-            .await?;
+        let events = if remote {
+            client
+                .events_until_silent(Some(latest_seq), config.events_silence)
+                .await?
+                .boxed()
+        } else {
+            client.events(Some(latest_seq)).await?.boxed()
+        };
         Ok::<_, ClientError>((
             health.host,
             latest_seq,
@@ -1306,19 +1353,31 @@ async fn connect_and_forward(
     send(tx, Action::DaemonHostLoaded(host)).await?;
     send(tx, Action::DataPathChanged(path)).await?;
     // Commands work from here on; the UI sees `Connected` after this.
-    let lost = Arc::new(Notify::new());
+    let lost = remote.then(|| Arc::new(Notify::new()));
     *lock(&shared.connected) = Some(Live {
         client: client.clone(),
         endpoint,
-        lost: Arc::clone(&lost),
+        lost: lost.clone(),
     });
     *lock(&shared.last_error) = None;
     send(tx, Action::ConnectionChanged(Connection::Connected)).await?;
     *reached = true;
 
     let read_limits = || {
-        let client = client.clone();
-        async move { client.limits().await }
+        let (client, lost) = (client.clone(), lost.clone());
+        async move {
+            let read = client.limits().await;
+            if let Err(e) = &read {
+                tell_if_lost(e, lost.as_deref());
+            }
+            read
+        }
+    };
+    let lost_connection = async {
+        match &lost {
+            Some(lost) => lost.notified().await,
+            None => std::future::pending().await,
+        }
     };
     tokio::select! {
         forwarded = forward(
@@ -1328,7 +1387,7 @@ async fn connect_and_forward(
             read_limits,
             tx,
         ) => forwarded,
-        () = lost.notified() => {
+        () = lost_connection => {
             tracing::debug!("a request found its connection to the daemon lost; reconnecting");
             Ok(())
         }
@@ -1365,9 +1424,7 @@ async fn send_limits_at_connect(
 /// the last status it is given), and there is never more than one read at a
 /// time. A read that fails or takes longer than [`LIMITS_READ_TIMEOUT`] is
 /// logged and sends nothing: the last status stays, and the link stays
-/// connected. A read whose connection was lost ends the forwarding, as the
-/// stream's end does: through a relay the events socket can go on while
-/// new connections fail. The reads end with the stream.
+/// connected. The reads end with the stream.
 async fn forward<R, Fut>(
     mut events: impl Stream<Item = Event> + Unpin,
     first: Duration,
@@ -1391,10 +1448,6 @@ where
             },
             _ = ticks.tick() => match tokio::time::timeout(LIMITS_READ_TIMEOUT, read()).await {
                 Ok(Ok(status)) => send(tx, Action::LimitsLoaded(status)).await?,
-                Ok(Err(e)) if connection_lost(&e) => {
-                    tracing::debug!("a read of the limits status lost its connection: {e}");
-                    return Ok(());
-                }
                 Ok(Err(e)) => tracing::debug!("cannot read the limits status: {e}"),
                 Err(_) => tracing::debug!(
                     "the limits status did not come in {LIMITS_READ_TIMEOUT:?}"
@@ -1586,11 +1639,11 @@ mod tests {
         );
     }
 
-    /// Through a relay the events socket can go on while new connections
-    /// fail: a read whose connection could not be made ends the forwarding
-    /// as the stream's end would, and the link connects again.
+    /// A remote link is told when a request's connection could not be made
+    /// (it then connects again); an answer that says no is not that, and a
+    /// local link is told nothing.
     #[tokio::test]
-    async fn a_read_whose_connection_is_lost_ends_the_forwarding() {
+    async fn only_a_lost_connection_is_told_and_only_to_a_remote_link() {
         let nothing_there = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -1603,34 +1656,21 @@ mod tests {
             .unwrap_err();
         assert!(refused.is_connect(), "{refused}");
         let refused = ClientError::Http(refused);
-        assert!(connection_lost(&refused));
-        let answer = Mutex::new(Some(refused));
-        let read = || {
-            let refused = lock(&answer).take().expect("one read");
-            async move { Err(refused) }
-        };
-        // The stream stays open: only the read can end the forwarding.
-        let (_events_tx, events) = futures::channel::mpsc::unbounded::<Event>();
-        let (tx, mut rx) = mpsc::channel(16);
-        let forwarding = forward(
-            events,
-            Duration::from_millis(10),
-            Duration::from_secs(3600),
-            read,
-            &tx,
-        );
-        let forwarded = tokio::time::timeout(Duration::from_secs(10), forwarding)
-            .await
-            .expect("the forwarding ended");
-        assert!(matches!(forwarded, Ok(())));
-        assert!(rx.try_recv().is_err(), "nothing is sent");
-
-        // An answer that says no is not a lost connection.
-        assert!(!connection_lost(&ClientError::Api {
+        let unauthorized = ClientError::Api {
             status: 401,
             code: "unauthorized".into(),
             message: "missing or invalid token".into(),
-        }));
+        };
+        assert!(connection_lost(&refused));
+        assert!(!connection_lost(&unauthorized));
+
+        let lost = Notify::new();
+        tell_if_lost(&unauthorized, Some(&lost));
+        assert!(lost.notified().now_or_never().is_none(), "told of a 401");
+        tell_if_lost(&refused, Some(&lost));
+        assert!(lost.notified().now_or_never().is_some(), "not told");
+        // A local link has nothing to tell: nothing happens.
+        tell_if_lost(&refused, None);
     }
 
     #[tokio::test]

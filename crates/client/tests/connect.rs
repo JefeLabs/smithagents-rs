@@ -484,6 +484,88 @@ async fn a_paused_connector_carries_nothing_to_a_forward_until_it_connects_again
     assert_eq!(through_the_relay.health().await.unwrap().pid, 4242);
 }
 
+/// A link that stops (a failure it does not retry) keeps its relay's port,
+/// where the chat pages still send the token, and lets go of everything that
+/// reaches the other machine: the relay carries nothing, and the forward is
+/// gone. The next connect, if any, runs every step.
+#[tokio::test]
+async fn a_disconnected_connector_keeps_its_relay_and_holds_nothing_else() {
+    let server = HealthServer::start().await;
+    server.healthy(4242, &DaemonVersion::this_build());
+    let lockfile = server.lockfile(4242);
+    let remote = forward_remote(&lockfile);
+    let mut c = connector(&remote).await;
+    connect(&mut c).await.unwrap();
+    let port = c.relay_port();
+
+    c.disconnect();
+    assert!(
+        std::net::TcpListener::bind(("127.0.0.1", port)).is_err(),
+        "the relay's port was let go of"
+    );
+    assert_eq!(remote.open_forwards(), 0, "the forward is kept");
+    let sent = server.requests();
+    let page = Client::new(&DaemonInfo {
+        port,
+        ..lockfile.clone()
+    });
+    let answer = within("a request through the relay", page.health()).await;
+    assert!(answer.is_err(), "the relay carried a request");
+    assert_eq!(server.requests(), sent);
+
+    connect(&mut c).await.unwrap();
+    assert_eq!(
+        remote.asked(),
+        [
+            Asked::Check,
+            Asked::Forward(server.port),
+            Asked::Check,
+            Asked::Forward(server.port)
+        ],
+        "the steps after a disconnect"
+    );
+    assert_eq!(page.health().await.unwrap().pid, 4242);
+
+    // Over HTTPS: the daemon's listener, played by a server with its own
+    // certificate that carries each connection to the daemon, is sent
+    // nothing more.
+    let (_home, info) = daemon().await;
+    let loopback = info.port;
+    let listener = TlsServer::start(
+        Answers::LikeADaemon,
+        move |mut tls: ServerStream| async move {
+            if let Ok(mut tcp) = tokio::net::TcpStream::connect(("127.0.0.1", loopback)).await {
+                let _ = tokio::io::copy_bidirectional(&mut tls, &mut tcp).await;
+            }
+        },
+    )
+    .await;
+    let lockfile = DaemonInfo {
+        tls: Some(TlsEndpoint {
+            port: listener.port,
+            fingerprint: listener.fingerprint.clone(),
+        }),
+        ..info.clone()
+    };
+    let remote = https_remote(&lockfile);
+    let mut c = connector(&remote).await;
+    let first = connect(&mut c).await.unwrap();
+    assert!(matches!(first.path, PathInUse::Https { .. }));
+    c.disconnect();
+    let accepted = listener.accepted.load(Ordering::SeqCst);
+    let page = Client::new(&DaemonInfo {
+        port: c.relay_port(),
+        ..info.clone()
+    });
+    let answer = within("a request through the relay", page.health()).await;
+    assert!(answer.is_err(), "the relay carried a request");
+    assert_eq!(
+        listener.accepted.load(Ordering::SeqCst),
+        accepted,
+        "the HTTPS port was reached"
+    );
+}
+
 /// Over pinned HTTPS `pause` changes nothing: the pin proves the daemon, and
 /// the next connect asks through the relay as it stands, with no SSH.
 #[tokio::test]

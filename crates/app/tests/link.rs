@@ -749,28 +749,81 @@ async fn dropping_the_link_while_the_daemon_never_becomes_ready_is_prompt() {
     drop_promptly(link).await;
 }
 
+/// Receives what is already queued, and none of it may be one of a new
+/// session's actions.
+fn no_new_session(rx: &mut Receiver<Action>) {
+    while let Ok(action) = rx.try_recv() {
+        assert!(
+            !matches!(
+                action,
+                Action::ConnectionChanged(Connection::Reconnecting) | Action::Snapshot { .. }
+            ),
+            "a new session: {action:?}"
+        );
+    }
+}
+
 #[tokio::test]
-async fn an_events_stream_silent_for_its_limit_counts_as_dropped() {
-    // The daemon pings its events sockets every 20 s: with a limit of
-    // 300 ms, a quiet daemon's stream is silent for longer than that, and
-    // the link connects again as for a dropped connection.
+async fn a_local_events_stream_has_no_silence_limit() {
+    // As on main: a daemon on this computer may send nothing on its events
+    // socket for as long as it likes (one built before the pings sends
+    // none). Here the limit is 300 ms, and the daemon pings every 20 s.
     let home = TestHome::new();
     let mut cfg = config(&home);
     cfg.events_silence = Duration::from_millis(300);
-    let (_link, mut rx) = DaemonLink::start(cfg);
+    let (link, mut rx) = DaemonLink::start(cfg);
     until(&mut rx, "connected", |a| {
         (*a == Action::ConnectionChanged(Connection::Connected)).then_some(())
     })
     .await;
-    until(&mut rx, "Reconnecting", |a| {
-        (*a == Action::ConnectionChanged(Connection::Reconnecting)).then_some(())
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    no_new_session(&mut rx);
+    assert!(link.feedback_targets().await.is_ok(), "still connected");
+    no_new_session(&mut rx);
+}
+
+/// A local link that reaches a daemon this test started in another home
+/// through a [`Switch`]: its own home's lockfile names that daemon, at the
+/// Switch's port. Returns both homes (each stops its own daemon on drop, and
+/// only its own), the switch, and the link's configuration.
+async fn local_behind_a_switch() -> (TestHome, TestHome, Switch, LinkConfig) {
+    let runs = TestHome::new();
+    let info = local_daemon(&runs).await;
+    let switch = Switch::start(info.port).await;
+    let home = TestHome::new();
+    let lockfile = lockfile_path(home.path());
+    std::fs::create_dir_all(lockfile.parent().unwrap()).unwrap();
+    let through = DaemonInfo {
+        port: switch.port,
+        ..info
+    };
+    std::fs::write(&lockfile, serde_json::to_string(&through).unwrap()).unwrap();
+    let cfg = config(&home);
+    (runs, home, switch, cfg)
+}
+
+#[tokio::test]
+async fn a_local_command_that_loses_its_connection_fails_and_the_session_goes_on() {
+    // As on main: the command's failure is its own, and the link stays
+    // connected (its events stream goes on).
+    let (_runs, _home, switch, cfg) = local_behind_a_switch().await;
+    let (link, mut rx) = DaemonLink::start(cfg);
+    until(&mut rx, "connected", |a| {
+        (*a == Action::ConnectionChanged(Connection::Connected)).then_some(())
     })
     .await;
-    until(&mut rx, "a fresh snapshot", |a| {
-        matches!(a, Action::Snapshot { .. }).then_some(())
-    })
-    .await;
-    loads_then_connected_on(&mut rx, None).await;
+    switch.close_new();
+    let failed = link.feedback_targets().await;
+    assert!(
+        matches!(failed, Err(LinkError::Client(ClientError::Http(_)))),
+        "{failed:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    no_new_session(&mut rx);
+    assert!(link.connection_info().is_some(), "still connected");
+    switch.carry();
+    assert!(link.feedback_targets().await.is_ok());
+    no_new_session(&mut rx);
 }
 
 // ---- A Workspace on another machine -----------------------------------------
@@ -1210,6 +1263,226 @@ async fn an_ssh_link_connects_through_the_relay_and_says_the_path() {
         assert!(!shown.contains(info.token.expose()), "the token is shown");
     }
     drop_promptly(link).await;
+}
+
+#[tokio::test]
+async fn a_remote_events_stream_silent_for_its_limit_counts_as_dropped() {
+    // The daemon pings its events sockets every 20 s: with a limit of
+    // 300 ms, a quiet daemon's stream is silent for longer than that, and
+    // the link connects again as for a dropped connection. Over pinned
+    // HTTPS that reconnect makes no SSH call; over the forward, a check.
+    let fake = FakeRemote::new();
+    for https in [https_on(0), None] {
+        let mut cfg = remote_config(Arc::new(SshRemote::new(fake.config(https))));
+        cfg.events_silence = Duration::from_millis(300);
+        let (link, mut rx) = DaemonLink::start(cfg);
+        within_patience(
+            "connected",
+            until_on(&mut rx, Action::ConnectionChanged(Connection::Connected)),
+        )
+        .await;
+        let calls = fake.ssh().calls().len();
+        until(&mut rx, "Reconnecting", |a| {
+            (*a == Action::ConnectionChanged(Connection::Reconnecting)).then_some(())
+        })
+        .await;
+        until(&mut rx, "a fresh snapshot", |a| {
+            matches!(a, Action::Snapshot { .. }).then_some(())
+        })
+        .await;
+        let info = read_lockfile(&fake.daemon_home()).unwrap().unwrap();
+        let path = match https {
+            Some(_) => PathInUse::Https {
+                host: "127.0.0.1".into(),
+                port: info.tls.as_ref().unwrap().port,
+            },
+            None => PathInUse::PortForward(ForwardReason::Always),
+        };
+        loads_then_connected_on(&mut rx, Some(path)).await;
+        let after = fake.ssh().calls();
+        match https {
+            Some(_) => assert_eq!(after.len(), calls, "an SSH call over HTTPS"),
+            None => {
+                assert!(after.len() > calls, "no check over the forward");
+                assert!(
+                    after[calls..]
+                        .iter()
+                        .all(|call| !call.iter().any(|a| a == "-N")),
+                    "a new forward was opened"
+                );
+            }
+        }
+        drop_promptly(link).await;
+    }
+}
+
+/// Receives until `action`.
+async fn until_on(rx: &mut Receiver<Action>, action: Action) {
+    while rx.recv().await.expect("link closed") != action {}
+}
+
+#[tokio::test]
+async fn a_limits_read_that_finds_the_connection_closed_makes_the_link_connect_again() {
+    // As a command's: through a relay the events socket can go on while new
+    // connections fail. The limits status is read every 100 ms.
+    let (_home, switch, remote, _) = behind_a_switch().await;
+    let mut cfg = scripted_link(&remote);
+    cfg.limits_first = Duration::from_millis(100);
+    cfg.limits_interval = Duration::from_millis(100);
+    let (link, mut rx) = DaemonLink::start(cfg);
+    until(&mut rx, "connected", |a| {
+        (*a == Action::ConnectionChanged(Connection::Connected)).then_some(())
+    })
+    .await;
+    switch.close_new();
+    until(&mut rx, "Reconnecting", |a| {
+        (*a == Action::ConnectionChanged(Connection::Reconnecting)).then_some(())
+    })
+    .await;
+    switch.carry();
+    until(&mut rx, "connected again", |a| {
+        (*a == Action::ConnectionChanged(Connection::Connected)).then_some(())
+    })
+    .await;
+    drop_promptly(link).await;
+}
+
+#[tokio::test]
+async fn a_daemon_still_starting_shows_the_first_answers_log_line() {
+    // Each start while the daemon is still starting launches another, which
+    // exits and adds its own line to the log: the line shown is the one of
+    // the first answer of the streak, the starting daemon's.
+    let remote = ScriptedRemote::new(scripted_config(None));
+    remote.answer_checks(vec![not_running()]);
+    let still = |log: &[&str]| {
+        Err(RemoteError::DidNotStart {
+            exit: None,
+            log: log.iter().map(|line| line.to_string()).collect(),
+        })
+    };
+    remote.answer_starts(vec![
+        still(&["migrating the store"]),
+        still(&[
+            "migrating the store",
+            "smithagentsd: another daemon is already running for /path/to/home/.smithagents",
+        ]),
+    ]);
+    let mut cfg = scripted_link(&remote);
+    cfg.still_starting = Duration::from_millis(300);
+    let (link, _rx) = DaemonLink::start(cfg);
+    let stopped = Some(LinkFailure::Stopped {
+        message: "The daemon did not start on build box.\nmigrating the store".into(),
+        kind: LinkErrorKind::StartFailed,
+    });
+    until_true("the link to stop", || {
+        matches!(link.last_failure(), Some(LinkFailure::Stopped { .. }))
+    })
+    .await;
+    assert_eq!(link.last_failure(), stopped);
+    assert!(remote.times(Asked::Start) >= 2, "asked once");
+    drop_promptly(link).await;
+}
+
+#[tokio::test]
+async fn a_stopped_link_keeps_its_relay_port_and_holds_nothing_else() {
+    // Connected, then the daemon goes and its program with it: the next
+    // check finds none, and the link stops. The chat pages still send the
+    // token to the relay's port, so it stays this process's, and carries
+    // nothing, until the link is dropped.
+    for https in [https_on(0), None] {
+        let fake = FakeRemote::new();
+        let cfg = remote_config(Arc::new(SshRemote::new(fake.config(https))));
+        let (link, mut rx) = DaemonLink::start(cfg);
+        within_patience(
+            "connected",
+            until_on(&mut rx, Action::ConnectionChanged(Connection::Connected)),
+        )
+        .await;
+        let (relay, _) = link.connection_info().unwrap();
+        let info = read_lockfile(&fake.daemon_home()).unwrap().unwrap();
+        fake.remove_daemon();
+        let home = fake.daemon_home();
+        tokio::task::spawn_blocking(move || common::stop_daemon(&home))
+            .await
+            .unwrap();
+        until_true("the link to stop", || {
+            matches!(link.last_failure(), Some(LinkFailure::Stopped { .. }))
+        })
+        .await;
+        assert_eq!(
+            link.last_failure(),
+            Some(LinkFailure::Stopped {
+                message: "SmithAgents is not installed on build box.".into(),
+                kind: LinkErrorKind::NotInstalled
+            })
+        );
+
+        // The relay's port is still bound here.
+        assert!(
+            std::net::TcpListener::bind(("127.0.0.1", relay)).is_err(),
+            "the relay's port was let go of"
+        );
+        // Whatever takes the daemon's old port is sent nothing through it.
+        let old = match https {
+            Some(_) => info.tls.as_ref().unwrap().port,
+            None => info.port,
+        };
+        let stand_in = bind_when_free(old).await;
+        let page = Client::new(&DaemonInfo {
+            port: relay,
+            ..info.clone()
+        });
+        let answer = tokio::time::timeout(WAIT, page.health()).await;
+        assert!(matches!(answer, Ok(Err(_))), "{answer:?}");
+        stand_in.set_nonblocking(true).unwrap();
+        assert!(
+            matches!(stand_in.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "the daemon's old port was reached"
+        );
+
+        // No ssh is left running, and no forward's folder.
+        let calls = fake.ssh().calls();
+        for n in 0..calls.len() {
+            if let Some(pid) = fake.ssh().pid(n) {
+                until_true("an ssh to end", || !pid_alive(pid)).await;
+            }
+        }
+        for call in &calls {
+            if let Some(at) = call.iter().position(|a| a == "-L") {
+                let spec = &call[at + 1];
+                let socket = spec.rsplitn(3, ':').nth(2).expect("<socket>:<host>:<port>");
+                let folder = std::path::Path::new(socket).parent().unwrap();
+                assert!(!folder.exists(), "a forward's folder is left");
+            }
+        }
+        assert_eq!(
+            calls.iter().any(|call| call.iter().any(|a| a == "-N")),
+            https.is_none(),
+            "a forward only on the forward path"
+        );
+
+        drop_promptly(link).await;
+        drop(
+            std::net::TcpListener::bind(("127.0.0.1", relay))
+                .expect("the relay's port is free once the link is dropped"),
+        );
+    }
+}
+
+/// A listener on `127.0.0.1:port`, bound as soon as the port is free (a
+/// daemon that was stopped may hold it for a moment), a minute at most.
+async fn bind_when_free(port: u16) -> std::net::TcpListener {
+    let deadline = Instant::now() + READY_PATIENCE;
+    loop {
+        match std::net::TcpListener::bind(("127.0.0.1", port)) {
+            Ok(listener) => return listener,
+            Err(e) if Instant::now() < deadline => {
+                let _ = e;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => panic!("port {port} stayed taken: {e}"),
+        }
+    }
 }
 
 /// The name of an action's variant (or `Connected`).

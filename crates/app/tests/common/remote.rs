@@ -165,6 +165,13 @@ impl FakeSsh {
         fs::write(self.dir.join("hang"), "").unwrap();
     }
 
+    /// The pid of the `n`th call (from 0), which each call writes to
+    /// `pids/<its sequence>` once it has recorded its arguments.
+    pub fn pid(&self, n: usize) -> Option<u32> {
+        let file = self.dir.join("pids").join(format!("{:06}", n + 1));
+        fs::read_to_string(file).ok()?.trim().parse().ok()
+    }
+
     /// The pid a hanging call wrote.
     pub fn hang_pid(&self) -> Option<u32> {
         let text = fs::read_to_string(self.dir.join("hang.pid")).ok()?;
@@ -239,6 +246,13 @@ impl FakeRemote {
             https_address: Some("127.0.0.1".into()),
             ..self.ssh.config("dev@build.example", "~/.smithagents")
         }
+    }
+
+    /// Takes the daemon's program away (it is renamed): the next check finds
+    /// no daemon there. A daemon running goes on.
+    pub fn remove_daemon(&self) {
+        let bin = self.daemon_home().join("bin");
+        fs::rename(bin.join("smithagentsd"), bin.join("smithagentsd.removed")).unwrap();
     }
 
     /// `run/daemon.log` there.

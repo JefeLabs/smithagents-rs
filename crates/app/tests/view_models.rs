@@ -167,6 +167,24 @@ fn a_stopped_link_is_an_error_banner_with_its_sentence() {
         connection_banner("build box", &Connection::Connected, Some(&stopped)),
         None
     );
+    // The status bar shows an error's lines joined by one space.
+    assert_eq!(
+        status_to_show(
+            "build box",
+            &Connection::Reconnecting,
+            Some(&two_lines),
+            None
+        ),
+        Some(StatusMessage::error(
+            "The daemon did not start on build box. boom: no database"
+        ))
+    );
+    assert_eq!(
+        status_to_show("build box", &Connection::Connecting, Some(&stopped), None),
+        Some(StatusMessage::error(
+            "SmithAgents is not installed on build box."
+        ))
+    );
 }
 
 #[test]

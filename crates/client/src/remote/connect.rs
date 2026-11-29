@@ -284,6 +284,21 @@ impl Connector {
         }
     }
 
+    /// Lets go of everything that reaches the other machine, and keeps the
+    /// relay's port: the relay carries nothing (each connection to it is
+    /// closed as soon as it is accepted, nothing read from it), the forward
+    /// and its `ssh` go, and no daemon is known (a connect after this runs
+    /// every step). For a link that stopped while its Workspace stays open:
+    /// the chat pages still send the token to the relay's port, which no
+    /// other program can take while the relay holds it. Connections already
+    /// carried over HTTPS end when either side does.
+    pub fn disconnect(&mut self) {
+        self.relay.set_upstream(None);
+        self.forward = None;
+        self.known = None;
+        tracing::debug!("the relay carries nothing, and holds its port");
+    }
+
     /// The design's six steps; see the module's documentation. A connect
     /// that fails, or whose future is dropped before it ends, keeps nothing
     /// it set.
