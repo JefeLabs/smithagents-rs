@@ -142,6 +142,101 @@ fn an_entry_of_a_newer_kind_is_kept_as_it_is() {
     assert_eq!(names(&store.load().list), ["Local", "build box", "Studio"]);
 }
 
+/// The keys of the JSON object `value`, in the order the file has them.
+fn keys(value: &Value) -> Vec<&str> {
+    value
+        .as_object()
+        .expect("an object")
+        .keys()
+        .map(String::as_str)
+        .collect()
+}
+
+/// The file at `path` still has, in their places, the keys this version
+/// does not know of the file written by
+/// [`keys_this_version_does_not_know_are_written_back_in_their_places`].
+fn assert_unknown_keys_kept(path: &Path, step: &str) {
+    let file = read_json(path);
+    assert_eq!(
+        keys(&file),
+        ["version", "theme", "last_opened", "workspaces"],
+        "{step}"
+    );
+    assert_eq!(
+        file["theme"],
+        json!({"accent": "teal", "rows": [1, 2]}),
+        "{step}"
+    );
+    let local = &file["workspaces"][0];
+    assert_eq!(keys(local), ["id", "pinned", "name", "runtime"], "{step}");
+    assert_eq!(local["id"], "local", "{step}");
+    assert_eq!(local["pinned"], true, "{step}");
+    assert_eq!(keys(&local["runtime"]), ["nice", "kind"], "{step}");
+    assert_eq!(
+        local["runtime"],
+        json!({"nice": 5, "kind": "local"}),
+        "{step}"
+    );
+}
+
+#[test]
+fn keys_this_version_does_not_know_are_written_back_in_their_places() {
+    let home = tempfile::tempdir().unwrap();
+    // A key this version does not know at the top, one on local and one
+    // inside its runtime, each between or before keys it knows.
+    let text = format!(
+        r#"{{"version": 1, "theme": {{"accent": "teal", "rows": [1, 2]}}, "last_opened": null,
+            "workspaces": [
+              {{"id": "local", "pinned": true, "name": "Local",
+                "runtime": {{"nice": 5, "kind": "local"}}}},
+              {{"id": "{A}", "name": "Studio", "runtime": {{"kind": "local"}}}},
+              {{"id": "{B}", "name": "Annex", "runtime": {{"kind": "local"}}}}]}}"#
+    );
+    fs::write(home.path().join(WORKSPACES_FILE), text).unwrap();
+    let mut store = WorkspacesStore::new(home.path());
+    let loaded = store.load();
+    assert_eq!(loaded.notice, None);
+    let mut list = loaded.list;
+    assert_eq!(names(&list), ["Local", "Studio", "Annex"]);
+
+    // A create.
+    let created = list.add_local("New".into());
+    store.save(&list).unwrap();
+    assert_unknown_keys_kept(&store.path(), "after a create");
+    assert_eq!(
+        read_json(&store.path())["workspaces"][3],
+        json!({"id": created.as_str(), "name": "New", "runtime": {"kind": "local"}})
+    );
+
+    // A rename of another entry.
+    assert!(list.rename(&id(A), "Lab".into()));
+    store.save(&list).unwrap();
+    assert_unknown_keys_kept(&store.path(), "after a rename");
+    assert_eq!(read_json(&store.path())["workspaces"][1]["name"], "Lab");
+
+    // A switch.
+    list.set_last_opened(&id(A));
+    assert_eq!(save_for_switch(&store, &list, None), None);
+    assert_unknown_keys_kept(&store.path(), "after a switch");
+    assert_eq!(read_json(&store.path())["last_opened"], A);
+
+    // A remove of another entry.
+    assert!(list.remove(&id(B)));
+    store.save(&list).unwrap();
+    assert_unknown_keys_kept(&store.path(), "after a remove");
+    assert_eq!(
+        names(&store.load().list),
+        ["Local", "Lab", "New"],
+        "the list reads back"
+    );
+
+    // Read again and saved as it is: the same file.
+    let written = fs::read(store.path()).unwrap();
+    let again = store.load().list;
+    store.save(&again).unwrap();
+    assert_eq!(fs::read(store.path()).unwrap(), written);
+}
+
 #[test]
 fn an_unreadable_file_is_set_aside_and_the_list_starts_over() {
     // Named `app-…`, as the app's other files in the app home are.

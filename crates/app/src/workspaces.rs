@@ -22,6 +22,12 @@
 //! - An entry whose `runtime.kind` this version does not know is kept exactly
 //!   as read ([`Entry::Newer`]) and written back unchanged. It is never opened
 //!   and never edited; it may be removed.
+//! - A key this version does not know, at the top of the file, on an entry
+//!   of a known kind or inside its `runtime`, is kept and written back in its
+//!   place: a newer app, or the owner by hand, may have put it there. An
+//!   object's keys keep the order they were read in (serde_json's
+//!   `preserve_order`); a key this version writes that the file lacked goes
+//!   at the end of its object. Such a key is never logged.
 //! - `last_opened` is the Workspace opened at launch
 //!   ([`WorkspaceList::at_launch`]). Launching writes nothing.
 //! - The file is the owner's. One that cannot be read is set aside as
@@ -39,6 +45,7 @@
 //! The file is written atomically with mode 0600 (see
 //! [`crate::atomic_file::write_private`]).
 
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, DirBuilder};
 use std::io;
@@ -46,7 +53,7 @@ use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use uuid::Uuid;
 
 /// The name `local` gets when the list starts over or the file lacks it.
@@ -68,6 +75,11 @@ pub const MAX_NAME_CHARS: usize = 60;
 const VERSION: u64 = 1;
 const LOCAL_ID: &str = "local";
 const LOCAL_KIND: &str = "local";
+/// The keys this version reads and writes: of the file, of an entry of a
+/// known kind and of its `runtime`. Any other is kept ([`Unknown`]).
+const FILE_KEYS: [&str; 3] = ["version", "last_opened", "workspaces"];
+const ENTRY_KEYS: [&str; 3] = ["id", "name", "runtime"];
+const RUNTIME_KEYS: [&str; 1] = ["kind"];
 /// The folder, in the app home, that holds every Workspace's folder but `local`'s.
 const WORKSPACES_FOLDER: &str = "app-workspaces";
 
@@ -190,6 +202,22 @@ impl Entry {
 pub struct WorkspaceList {
     last_opened: Option<WorkspaceId>,
     entries: Vec<Entry>,
+    /// What the file held that this version does not know.
+    unknown: Unknown,
+}
+
+/// The keys a file held that this version does not know, to be written back
+/// in their places: those of the file's object, and those of each entry of a
+/// known kind and of its `runtime`. An object is kept only when it holds
+/// such a key, whole, with the keys this version writes set to `null` to
+/// mark their places; an entry's `runtime` is kept inside it the same way.
+/// An entry of a newer kind is kept whole in [`Entry::Newer`] instead.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Unknown {
+    /// The file's object.
+    file: Option<Map<String, Value>>,
+    /// The object of each entry of a known kind, by its id.
+    entries: HashMap<WorkspaceId, Map<String, Value>>,
 }
 
 impl WorkspaceList {
@@ -198,6 +226,7 @@ impl WorkspaceList {
         Self {
             last_opened: None,
             entries: vec![Entry::Known(Workspace::local())],
+            unknown: Unknown::default(),
         }
     }
 
@@ -267,6 +296,7 @@ impl WorkspaceList {
             return false;
         };
         self.entries.remove(index);
+        self.unknown.entries.remove(id);
         if self.last_opened.as_ref() == Some(id) {
             self.last_opened = None;
         }
@@ -465,7 +495,7 @@ impl WorkspacesStore {
                 "{WORKSPACES_FILE} could not be read or set aside, so it is not written over"
             )));
         }
-        let json = serde_json::to_vec_pretty(&ListFile::from(list)).map_err(io::Error::other)?;
+        let json = serde_json::to_vec_pretty(&list_file(list)).map_err(io::Error::other)?;
         crate::atomic_file::write_private(&self.app_home, WORKSPACES_FILE, &json)
     }
 
@@ -585,6 +615,10 @@ fn parse_list(bytes: &[u8]) -> Result<WorkspaceList, String> {
         return Err("it has no list of workspaces".to_owned());
     };
     let mut entries: Vec<Entry> = Vec::with_capacity(items.len() + 1);
+    let mut unknown = Unknown {
+        file: kept_layout(&file, &FILE_KEYS),
+        entries: HashMap::new(),
+    };
     for (index, item) in items.iter().enumerate() {
         let place = format!("workspaces[{index}]");
         let entry = parse_entry(&place, item)?;
@@ -593,6 +627,11 @@ fn parse_list(bytes: &[u8]) -> Result<WorkspaceList, String> {
                 "{place} has the id {} of an earlier entry",
                 entry.id()
             ));
+        }
+        if let (Entry::Known(workspace), Value::Object(fields)) = (&entry, item) {
+            if let Some(layout) = entry_layout(fields) {
+                unknown.entries.insert(workspace.id.clone(), layout);
+            }
         }
         entries.push(entry);
     }
@@ -610,6 +649,7 @@ fn parse_list(bytes: &[u8]) -> Result<WorkspaceList, String> {
     Ok(WorkspaceList {
         last_opened,
         entries,
+        unknown,
     })
 }
 
@@ -652,54 +692,99 @@ fn parse_entry(place: &str, item: &Value) -> Result<Entry, String> {
     }
 }
 
-/// The file as written, its keys in the order of the module's example.
-#[derive(Serialize)]
-struct ListFile<'a> {
-    version: u64,
-    last_opened: Option<&'a WorkspaceId>,
-    workspaces: Vec<EntryFile<'a>>,
+/// `object` with the values of its `known` keys set to `null`, when it holds
+/// another key; else `None`, as nothing of it need be kept.
+fn kept_layout(object: &Map<String, Value>, known: &[&str]) -> Option<Map<String, Value>> {
+    let has_unknown = object.keys().any(|key| !known.contains(&key.as_str()));
+    has_unknown.then(|| layout(object, known))
 }
 
-#[derive(Serialize)]
-#[serde(untagged)]
-enum EntryFile<'a> {
-    Known {
-        id: &'a WorkspaceId,
-        name: &'a str,
-        runtime: RuntimeFile,
-    },
-    /// Written back exactly as read.
-    Newer(&'a Value),
+/// `object` with the values of its `known` keys set to `null`, which marks
+/// where they go when it is written back.
+fn layout(object: &Map<String, Value>, known: &[&str]) -> Map<String, Value> {
+    object
+        .iter()
+        .map(|(key, value)| {
+            let value = if known.contains(&key.as_str()) {
+                Value::Null
+            } else {
+                value.clone()
+            };
+            (key.clone(), value)
+        })
+        .collect()
 }
 
-#[derive(Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum RuntimeFile {
-    Local,
-}
-
-impl<'a> From<&'a WorkspaceList> for ListFile<'a> {
-    fn from(list: &'a WorkspaceList) -> Self {
-        let workspaces = list
-            .entries
-            .iter()
-            .map(|entry| match entry {
-                Entry::Known(workspace) => EntryFile::Known {
-                    id: &workspace.id,
-                    name: &workspace.name,
-                    runtime: match workspace.runtime {
-                        Runtime::Local => RuntimeFile::Local,
-                    },
-                },
-                Entry::Newer { raw, .. } => EntryFile::Newer(raw),
-            })
-            .collect();
-        Self {
-            version: VERSION,
-            last_opened: list.last_opened.as_ref(),
-            workspaces,
-        }
+/// What to keep of an entry of a known kind, read as `fields`: its layout,
+/// with its `runtime`'s inside it, when either holds a key this version does
+/// not know; else `None`.
+fn entry_layout(fields: &Map<String, Value>) -> Option<Map<String, Value>> {
+    let runtime = match fields.get("runtime") {
+        Some(Value::Object(runtime)) => kept_layout(runtime, &RUNTIME_KEYS),
+        _ => None,
+    };
+    let entry = kept_layout(fields, &ENTRY_KEYS);
+    if entry.is_none() && runtime.is_none() {
+        return None;
     }
+    let mut entry = entry.unwrap_or_else(|| layout(fields, &ENTRY_KEYS));
+    if let Some(runtime) = runtime {
+        entry.insert("runtime".to_owned(), Value::Object(runtime));
+    }
+    Some(entry)
+}
+
+/// The object `kept` (a layout, or a new object when nothing was kept) with
+/// `values` set: each in its place when `kept` has its key, else at the end,
+/// in the order given.
+fn filled(kept: Option<&Map<String, Value>>, values: Vec<(&str, Value)>) -> Value {
+    let mut object = kept.cloned().unwrap_or_default();
+    for (key, value) in values {
+        object.insert(key.to_owned(), value);
+    }
+    Value::Object(object)
+}
+
+/// The file as written: the keys this version knows in the order of the
+/// module's example, and those it does not know in their places as read.
+fn list_file(list: &WorkspaceList) -> Value {
+    let workspaces = list
+        .entries
+        .iter()
+        .map(|entry| match entry {
+            Entry::Known(workspace) => {
+                let kept = list.unknown.entries.get(&workspace.id);
+                let kept_runtime = kept
+                    .and_then(|kept| kept.get("runtime"))
+                    .and_then(Value::as_object);
+                let kind = match workspace.runtime {
+                    Runtime::Local => LOCAL_KIND,
+                };
+                filled(
+                    kept,
+                    vec![
+                        ("id", Value::from(workspace.id.as_str())),
+                        ("name", Value::from(workspace.name.as_str())),
+                        ("runtime", filled(kept_runtime, vec![("kind", kind.into())])),
+                    ],
+                )
+            }
+            // Written back exactly as read.
+            Entry::Newer { raw, .. } => raw.clone(),
+        })
+        .collect();
+    let last_opened = list
+        .last_opened
+        .as_ref()
+        .map_or(Value::Null, |id| Value::from(id.as_str()));
+    filled(
+        list.unknown.file.as_ref(),
+        vec![
+            ("version", Value::from(VERSION)),
+            ("last_opened", last_opened),
+            ("workspaces", Value::Array(workspaces)),
+        ],
+    )
 }
 
 #[cfg(test)]
