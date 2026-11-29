@@ -1341,6 +1341,107 @@ Tests: pure (`tests/workspace_vm.rs`) and headless (`tests/app_root.rs`, `tests/
 
 ---
 
+### Task 10: A runtime's readings leave the status bar for a popover on its line
+
+Added on 2026-11-29, at the owner's request: "the resource display on footer should be listed in runtime info area not on app shell", and "we can display info about each runtime as a onHover pop over". The machine's numbers and the queue's hold are one runtime's, so they go with the runtime, under the Workspace's name. A Workspace has one runtime in this plan; a later part (one Workspace on several runtimes) turns the runtime's line into a selector whose rows each carry the same popover.
+
+Tests: pure (`tests/limits_vm.rs`, `tests/workspace_vm.rs`) and headless (`tests/status_bar.rs`, `tests/app_root.rs`, and the card's own test file).
+
+**Files:**
+- Modify: `crates/app/src/limits_vm.rs` (`LimitsZoneVm` and `limits_zone` become `RuntimeInfoVm` and `runtime_info`), `crates/app/src/shell_state.rs` (`limits_zone` becomes `runtime_info`), `crates/app/src/workspace_vm.rs` (`CardVm` gains `held`), `crates/app/src/views/workspaces/card.rs` (the runtime's line, its mark and its popover), `crates/app/src/views/status_bar.rs` (the left zone and `STATUS_LIMITS_ID` go), `crates/app/src/shell.rs` (what it passes to each), `docs/limits.md`, `docs/workspaces.md`
+- Test: `crates/app/tests/limits_vm.rs`, `crates/app/tests/workspace_vm.rs`, `crates/app/tests/status_bar.rs`, `crates/app/tests/app_root.rs`, the card's tests
+
+**Interfaces:**
+- Consumes: Task 9's `card_vm` and the card's runtime line as its own element; the limits' `limits_zone` and its texts (on `main`).
+- Produces:
+  ```rust
+  // limits_vm.rs
+  /// What a runtime's popover says. `None` unless connected with a status.
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub struct RuntimeInfoVm {
+      /// While an intent is Queued and a hold on every intent other than `spacing` exists: the
+      /// first such hold, as `limits_zone` wrote it ("Queue held: CPU use is at 91%").
+      pub held: Option<String>,
+      /// The machine's numbers that are known, in this order, each as `limits_zone` wrote it:
+      /// "CPU 91%", "Memory 6.1 GB free", "Disk 80 GB free". A number that is not available is left out.
+      pub readings: Vec<String>,
+  }
+  impl RuntimeInfoVm {
+      /// One line for a screen reader: the hold, then the readings joined with ", ".
+      pub fn text(&self) -> String;
+  }
+  pub fn runtime_info(model: &ShellModel, now: DateTime<Utc>, zone: &dyn LocalZone) -> Option<RuntimeInfoVm>;
+  pub const NO_READINGS_TEXT: &str = "No readings yet.";
+
+  // views/workspaces/card.rs
+  pub const CARD_RUNTIME_ID: &str = "workspace-card-runtime";        // the runtime's line
+  pub const CARD_RUNTIME_MARK_ID: &str = "workspace-card-runtime-mark";
+  pub const RUNTIME_INFO_ID: &str = "runtime-info";                  // the popover
+  ```
+- **The runtime's line** is the card's second line (`CardVm::line`), its own element under the Workspace's name. Its accessible name is `Runtime: <line>`, with `, queue held` after it while `held` is some. While held it carries a 6 px dot in `status-warn` at its end (`CARD_RUNTIME_MARK_ID`), as a rail tool's mark is drawn, so a hold is seen without the pointer. A click on the line opens the card's menu as a click anywhere on the card does.
+- **The popover** (`RUNTIME_INFO_ID`) shows while the pointer rests on the runtime's line and while that line has the keyboard's focus (the line is a tab stop); it never takes the focus, and leaving the line or Escape closes it. It holds, top to bottom: the line's own text; the hold's sentence in `status-warn`, when there is one; the readings, one per line. Not connected: the line's text and the connection's own word as the card says it. Connected with no status yet: `No readings yet.`. In the compact card (the left pane collapsed) the popover is on the card itself.
+- The card's own tooltip (`CardVm::tooltip`) stays on the Workspace's name and no longer covers the runtime's line: two tooltips never show at once.
+- **The status bar** loses its left zone: `STATUS_LIMITS_ID` is removed, and `status_bar(message, native, cx)` has no `limits` parameter. Its message, error dot, version and right zone are as they were.
+- No wording changes except the two new texts (`Runtime: ` and `No readings yet.`): the hold's sentence and each reading are exactly what `limits_zone` wrote.
+- After a switch of Workspace the popover shows the NEW Workspace's daemon's readings (each Workspace has its own daemon and model); nothing of the Workspace that was left is shown.
+- `docs/limits.md`: "The status bar's left zone" becomes the runtime's popover (where it is, what it holds, the mark), and "How fresh" and "While the app is not connected" name the popover. `docs/workspaces.md`: the card's second line is the runtime, with its popover and its mark.
+
+- [ ] **Step 1: Write the failing tests**
+
+  ```rust
+  // crates/app/tests/limits_vm.rs: the cases of limits_zone's tests, as runtime_info
+  #[test]
+  fn a_runtimes_info_holds_the_hold_first_and_then_what_the_machine_reads() {
+      // connected, CPU 91 %, 6.1 GB free, 80 GB free, nothing queued:
+      //   held None; readings ["CPU 91%", "Memory 6.1 GB free", "Disk 80 GB free"]
+      // an intent Queued and a hold on every intent: held Some("Queue held: CPU use is at 91%"),
+      //   the readings still listed; text() == "Queue held: CPU use is at 91%, CPU 91%, Memory 6.1 GB free, Disk 80 GB free"
+      // a `spacing` hold alone: held None; a number that is not available is left out; not connected: None
+  }
+
+  // the card's tests (headless)
+  #[gpui_kit::test]
+  fn a_runtimes_readings_show_in_a_popover_on_its_line(cx: &mut TestAppContext) {
+      // connected with a status: no RUNTIME_INFO_ID element; hover CARD_RUNTIME_ID: the popover is drawn with
+      // "This computer", "CPU 42%", "Memory 6.1 GB free", "Disk 120 GB free", in that order; the pointer leaves: gone
+      // Tab to the runtime's line: the popover is drawn, the focus stays on the line; Escape: gone
+      // the line's accessible name is "Runtime: This computer"
+  }
+
+  #[gpui_kit::test]
+  fn a_held_queue_marks_the_runtimes_line(cx: &mut TestAppContext) {
+      // an intent Queued and a hold: CARD_RUNTIME_MARK_ID is drawn in status-warn without any hover;
+      // the accessible name ends ", queue held"; the popover's second line is the hold's sentence in status-warn;
+      // the hold ends: no mark
+  }
+
+  // crates/app/tests/status_bar.rs
+  #[gpui_kit::test]
+  fn the_status_bar_shows_no_readings(cx: &mut TestAppContext) {
+      // connected with a status and a hold: no element STATUS_LIMITS_ID; the message, the version and the right zone are drawn as before
+  }
+
+  // crates/app/tests/app_root.rs
+  #[gpui_kit::test]
+  fn a_switch_shows_the_other_workspaces_readings(cx: &mut TestAppContext) {
+      // local reads CPU 42 %, studio CPU 7 %: open studio, hover its runtime's line: "CPU 7%", and no "CPU 42%" anywhere
+  }
+  ```
+
+- [ ] **Step 2: Run them and see them fail** — `cargo test -p smithagents-app --test limits_vm a_runtimes_info 2>&1 | tail -20`. Expected: unresolved import `runtime_info`.
+
+- [ ] **Step 3: `RuntimeInfoVm` and `runtime_info`**, from `limits_zone` (the same reading of the model's limits; nothing new is computed). The old name and type are removed, not kept beside the new ones.
+
+- [ ] **Step 4: The card and the status bar** as under Interfaces. Use the kit's own hover and focus popover (a tooltip that takes an element, or its hover card): say in the report which, and what delay it has.
+
+- [ ] **Step 5: The two guides.**
+
+- [ ] **Step 6: Run the gate.** Expected: clean.
+
+- [ ] **Step 7: Commit** — `feat(app): a runtime's readings show in a popover on its line, not in the status bar`.
+
+---
+
 ## After the last task
 
 - The whole-branch review reads the diff against the design's "Worth a test" list (the token, the wrong fingerprint, the restarted daemon, the closed and the impostor port, the escaping destination and home, the noisy check, the reused pid, `--listen` on a busy port, `--no-idle-exit`) and the Review Focus above.
