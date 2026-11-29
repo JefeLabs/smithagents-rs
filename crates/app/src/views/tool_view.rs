@@ -1,7 +1,9 @@
 //! A plugin tool's view ([`ToolView`]): its heading, its plugin's state
 //! while that is not ready (the daemon's message says the fix), the last
-//! failed sync of the tool's resource, and the table of its records
-//! ([`ToolTable`]) with what the table says under it while it shows rows. It
+//! failed sync of the tool's resource, the filter chips ([`FilterBar`]),
+//! and the table of its records ([`ToolTable`]) with what the table says
+//! under it while it shows rows. A filter the chips change goes to the
+//! table, which reads its first page again under it. It
 //! reads its tool from the model at every render. In the bottom pane it has
 //! a Close button ([`ToolViewEvent::Close`]).
 //!
@@ -44,6 +46,7 @@ use crate::tools_vm::{
     placement, plugin_state_text, shown_text, sync_error_text, tool_label, Placement,
     MAX_SHOWN_LABEL_CHARS,
 };
+use crate::views::filter_bar::{FilterBar, FilterBarEvent};
 use crate::views::pane_heading;
 use crate::views::tool_table::{note_line, Retry, ToolTable, TOOL_TABLE_ID};
 
@@ -74,6 +77,8 @@ pub struct ToolView {
     placement: Placement,
     focus: FocusHandle,
     table: Entity<TableState<ToolTable>>,
+    /// The filter chips above the table.
+    filter_bar: Entity<FilterBar>,
     /// The data revisions of the table's resource and of its children's
     /// resource when the view last looked.
     seen: (u64, u64),
@@ -82,6 +87,7 @@ pub struct ToolView {
     _observe: Subscription,
     _observe_table: Subscription,
     _selection: Subscription,
+    _filters: Subscription,
 }
 
 impl ToolView {
@@ -125,17 +131,28 @@ impl ToolView {
             };
             table.update(cx, |table, _| table.delegate_mut().select(row));
         });
+        // The one place a changed filter reaches the table: it reads its
+        // first page again under it.
+        let filter_bar = cx.new(|cx| FilterBar::new(state.clone(), table.clone(), cx));
+        let filters = cx.subscribe(&filter_bar, |this, _, event: &FilterBarEvent, cx| {
+            let FilterBarEvent::Changed(filter) = event;
+            this.table.update(cx, |table, cx| {
+                table.delegate_mut().set_filter(filter.clone(), cx)
+            });
+        });
         Self {
             state,
             tool_id,
             placement,
             focus: cx.focus_handle(),
             table,
+            filter_bar,
             seen,
             connected,
             _observe: observe,
             _observe_table: observe_table,
             _selection: selection,
+            _filters: filters,
         }
     }
 
@@ -321,6 +338,7 @@ impl Render for ToolView {
                 .when_some(said.sync_error, |this, text| {
                     this.child(status_line(TOOL_SYNC_ERROR_ID, text, destructive))
                 })
+                .child(self.filter_bar.clone())
                 .child(
                     div()
                         .id(TOOL_TABLE_ID)

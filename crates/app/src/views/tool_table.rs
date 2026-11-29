@@ -18,9 +18,9 @@
 //! the rows in view, and the rows are read from the model's
 //! [`rows`](TableModel::rows) again after each change of it, so a row the
 //! model collapsed is never drawn open. A table whose model starts over (a
-//! sort, a retry with no rows) goes back to its first row with nothing
-//! selected; any other change keeps its place, and its selection on the
-//! record (or child row) it showed.
+//! sort, a filter, a retry with no rows) goes back to its first row with
+//! nothing selected; any other change keeps its place, and its selection on
+//! the record (or child row) it showed.
 
 use chrono::{DateTime, Utc};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -32,6 +32,7 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, Task, TestSupportExt as _, WeakEntity, Window,
 };
+use serde_json::{Map, Value};
 use smithagents_client::ClientError;
 use smithagents_core::plugin::{FieldInfo, ItemsPage, SortInfo, ToolInfo, ViewInfo};
 use smithagents_theme::native::NativeTheme;
@@ -328,6 +329,38 @@ impl ToolTable {
         self.changed_model(fetches, cx);
     }
 
+    /// Lists under `filter` from its first page: the model starts over, so
+    /// the table goes back to its first row with nothing selected
+    /// ([`Self::changed_model`]). A read in flight is answered, and dropped.
+    pub(crate) fn set_filter(
+        &mut self,
+        filter: Map<String, Value>,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        tracing::debug!(plugin = %self.plugin, "the table's filter changed");
+        let fetch = self.model.set_filter(filter);
+        self.changed_model(vec![fetch], cx);
+    }
+
+    /// The filter the table lists under.
+    pub(crate) fn filter(&self) -> &Map<String, Value> {
+        &self.model.query().filter
+    }
+
+    /// The tool's view and its resource's fields, as the table was built
+    /// from them; and the plugin's id.
+    pub(crate) fn view(&self) -> &ViewInfo {
+        &self.view
+    }
+
+    pub(crate) fn fields(&self) -> &[FieldInfo] {
+        &self.fields
+    }
+
+    pub(crate) fn plugin(&self) -> &str {
+        &self.plugin
+    }
+
     /// `Try again`: only after a failed read, since at another moment the
     /// model would give up a read in flight for a refresh.
     pub(crate) fn retry(&mut self, cx: &mut Context<TableState<Self>>) {
@@ -345,7 +378,7 @@ impl ToolTable {
 
     /// After every change of the model: its rows read again, `fetches` sent,
     /// and the table drawn again. When the model started over (a sort, a
-    /// `Try again` with no rows, later a filter), the table goes back to its
+    /// `Try again` with no rows, a filter), the table goes back to its
     /// first row and nothing is selected; otherwise the selection stays on
     /// what it shows. Both are done once the kit's table is free
     /// ([`follow_rows`]).

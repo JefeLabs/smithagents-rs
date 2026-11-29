@@ -8,6 +8,7 @@ pub mod banner;
 pub mod bottom_pane;
 pub mod center;
 pub mod feedback;
+pub mod filter_bar;
 pub mod intents;
 pub mod rail;
 pub mod settings;

@@ -460,6 +460,16 @@ impl FakeTools {
         let _ = sender.send(result);
     }
 
+    /// How many values calls wait for an answer that something still
+    /// waits for: a call whose asker was dropped is not counted.
+    pub fn values_awaited(&self) -> usize {
+        self.values
+            .borrow()
+            .iter()
+            .filter(|sender| !sender.is_canceled())
+            .count()
+    }
+
     /// What every icon call for the tool `tool_id` (its full id,
     /// `<plugin>:<tool>`) answers.
     pub fn set_icon(&self, tool_id: &str, result: IconReply) {
