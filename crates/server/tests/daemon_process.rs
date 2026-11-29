@@ -883,6 +883,67 @@ async fn over_https_a_request_without_the_token_ends_its_connection() {
     assert!(daemon.exited().is_none(), "log:\n{}", daemon.log_text());
 }
 
+/// The secrets routes are among the routes both listeners serve: a remote
+/// Workspace's app reaches its daemon's secrets over the pinned HTTPS
+/// connection. With the token the overview is the very one the loopback
+/// port answers; without it the answer is a 401 and the connection ends, as
+/// for every route there. The home's `secrets.toml` names a plugin no
+/// daemon has, so the overview read from it is not an empty one.
+#[cfg(unix)]
+#[tokio::test]
+async fn over_https_the_secrets_overview_is_the_loopback_one_behind_the_token() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let file = home.join("secrets.toml");
+    std::fs::write(
+        &file,
+        "[no-such-plug]\ntoken = { env = \"B1_HTTPS_FILE_V1\" }\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mut daemon = Daemon::spawn(
+        tmp.path(),
+        "daemon",
+        &home,
+        &["--listen", "127.0.0.1:0"],
+        None,
+    );
+    let info = daemon.wait_for_lockfile(&home).await;
+    let tls = tls_of(&info);
+    let token = info.token.expose();
+
+    let (status, on_loopback) = http_get(info.port, "/v1/secrets", Some(token)).await;
+    assert_eq!(status, 200, "{on_loopback}");
+    let overview: Value = serde_json::from_str(&on_loopback).unwrap();
+    assert_eq!(
+        overview["unused"],
+        json!([{"table": "no-such-plug", "key": "token"}])
+    );
+    let (status, over_https) =
+        https_get(tls.port, &tls.fingerprint, "/v1/secrets", Some(token)).await;
+    assert_eq!(status, 200, "{over_https}");
+    assert_eq!(over_https, on_loopback);
+
+    let wrong = "0".repeat(64);
+    for (what, token) in [("no token", None), ("a wrong token", Some(wrong.as_str()))] {
+        let (mut stream, _) = connect_pinned(tls.port, &tls.fingerprint).await;
+        send_head(&mut stream, &get_head("/v1/secrets", token)).await;
+        let (status, headers, _) = read_response(&mut stream).await;
+        assert_eq!(status, 401, "{what}");
+        assert!(
+            headers.iter().any(|h| h == "connection: close"),
+            "{what}: {headers:?}"
+        );
+        // Well before the daemon's 10 s head limit could close it.
+        let rest = until_closed(&mut stream, Duration::from_secs(5)).await;
+        assert!(rest.is_empty(), "{what}: more after the answer");
+    }
+    assert!(daemon.exited().is_none(), "log:\n{}", daemon.log_text());
+}
+
 /// The app's pages are browsers behind the relay, and a browser's preflight
 /// carries no token: over HTTPS it gets the very CORS answer the loopback
 /// port gives, and then its connection ends, as every connection whose

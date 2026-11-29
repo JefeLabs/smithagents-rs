@@ -17,18 +17,17 @@ use std::time::{Duration, Instant};
 
 use futures::{Stream, StreamExt};
 use smithagents_client::remote::{connect_pinned, PinError, Relay, RelayLimits, Upstream};
-use smithagents_client::{ensure_daemon_with, Client, SpawnOptions};
+use smithagents_client::{Client, SpawnOptions};
 use smithagents_core::agent::{AddSourceControl, Agent};
 use smithagents_core::daemon::{read_lockfile, DaemonInfo, Fingerprint};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::AgentId;
-use smithagents_core::VERSION;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener};
 
 use common::{
-    daemon_bin, echo, fake_claude, free_port, tls_server, Answers, ServerStream, TestHome,
-    TlsServer,
+    daemon_bin, echo, ensure_ready, fake_claude, free_port, tls_server, Answers, ServerStream,
+    TestHome, TlsServer,
 };
 
 /// Bounds each wait: a hang is a failure, not a stuck run.
@@ -268,7 +267,10 @@ async fn a_closed_port_is_unreachable() {
 }
 
 /// A daemon started by the test in a scratch home, serving HTTPS on
-/// `127.0.0.1` at a port the system picks. The home stops it on drop.
+/// `127.0.0.1` at a port the system picks. Started with [`ensure_ready`],
+/// which asks again while it is still starting: these tests are about the
+/// relay, not the daemon's start. The home stops it on drop, also one still
+/// starting.
 async fn daemon_with_https() -> (TestHome, DaemonInfo) {
     let home = TestHome::new();
     let options = SpawnOptions {
@@ -280,12 +282,7 @@ async fn daemon_with_https() -> (TestHome, DaemonInfo) {
         ],
         env: vec![],
     };
-    within(
-        "the daemon to start",
-        ensure_daemon_with(home.path(), daemon_bin(), VERSION, &options),
-    )
-    .await
-    .unwrap_or_else(|e| panic!("the daemon did not start: {e}; log:\n{}", home.log()));
+    ensure_ready(&home, daemon_bin(), &options).await;
     let info = read_lockfile(home.path())
         .unwrap()
         .expect("the daemon wrote its lockfile");
