@@ -115,6 +115,9 @@ struct Inner {
     bus: EventBus,
     /// Taken for a whole check: one check at a time.
     checking: tokio::sync::Mutex<()>,
+    /// How many checks of everything have begun: raised by each once it
+    /// holds `checking`.
+    checks_begun: AtomicU64,
     /// Taken for every write of the file: two edits at once would each apply
     /// to the same read, and one would be lost. Held by the write itself, on
     /// its blocking thread, until it ends.
@@ -212,6 +215,7 @@ impl SecretsService {
                 tickets: AtomicU64::new(0),
                 bus,
                 checking: tokio::sync::Mutex::new(()),
+                checks_begun: AtomicU64::new(0),
                 writing: Arc::new(tokio::sync::Mutex::new(())),
             }),
         }
@@ -224,6 +228,12 @@ impl SecretsService {
 
     /// Drops what is remembered for the scope, resolves it now, four at a time,
     /// and answers the overview. One check at a time; a second waits.
+    ///
+    /// Checks of everything are merged: one that waited while a check of
+    /// everything began after it was asked answers the overview that check
+    /// left, without running again (that check did this one's work since it
+    /// was asked), so any number asked together run at most two. A check of
+    /// one plugin is merged with nothing.
     pub async fn check(&self, scope: CheckScope) -> Result<SecretsOverview, SecretsError> {
         let inner = &*self.inner;
         let plugins: Vec<&Plugin> = match &scope {
@@ -232,9 +242,16 @@ impl SecretsService {
                 vec![inner.plugins.get(id).ok_or(SecretsError::UnknownPlugin)?]
             }
         };
+        let asked = inner.checks_begun.load(Ordering::SeqCst);
         let _turn = inner.checking.lock().await;
         match scope {
-            CheckScope::All => inner.memory.drop_all(),
+            CheckScope::All => {
+                if inner.checks_begun.load(Ordering::SeqCst) != asked {
+                    return Ok(inner.overview());
+                }
+                inner.checks_begun.fetch_add(1, Ordering::SeqCst);
+                inner.memory.drop_all();
+            }
             CheckScope::Plugin(_) => plugins.iter().for_each(|plugin| inner.forget(&plugin.id)),
         }
         // Made here, run below: a future does nothing until it is polled.

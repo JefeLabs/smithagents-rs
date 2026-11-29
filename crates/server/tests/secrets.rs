@@ -932,6 +932,56 @@ async fn a_second_check_waits_for_the_first() {
     assert_eq!(lines(&runs), ["start", "end"]);
 }
 
+// Checks of everything asked while one runs are merged: a request that
+// waited for a check that began after it asked answers that check's overview,
+// so three asked together run two. Each step waits on a file the test writes,
+// never on time passing.
+#[tokio::test]
+async fn checks_of_everything_asked_together_run_at_most_two() {
+    let fx = Fixture::new(&[]);
+    let (runs, go) = (fx.scratch.join("runs.log"), fx.scratch.join("go"));
+    fx.write(
+        &format!(
+            "[fixture-gh]\ntoken = {{ command = [\"sh\", \"-c\", \
+             \"echo run >> '{runs}'; until [ -e '{go}' ]; do sleep 0.02; done; \
+             echo held-5ecret\"] }}\n\
+             [plain-plug]\ntoken = {{ env = \"A1_SVC_MERGED_UNSET_W1\" }}\n",
+            runs = runs.display(),
+            go = go.display()
+        ),
+        0o600,
+    );
+    let svc = fx.svc.clone();
+    let first = tokio::spawn(async move { svc.check(CheckScope::All).await });
+    while lines(&runs).is_empty() {
+        assert!(
+            !first.is_finished(),
+            "the first check ended before its command started"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Asked while the first runs: each has looked before it waits.
+    let mut second = Box::pin(fx.svc.check(CheckScope::All));
+    let mut third = Box::pin(fx.svc.check(CheckScope::All));
+    assert!(futures::poll!(&mut second).is_pending());
+    assert!(futures::poll!(&mut third).is_pending());
+
+    fs::write(&go, "").unwrap();
+    let (first, second, third) = tokio::join!(first, second, third);
+    for o in [first.unwrap().unwrap(), second.unwrap(), third.unwrap()] {
+        assert_eq!(secret(&o, "fixture-gh", "token").state, SecretState::Ok);
+        assert_eq!(secret(&o, "plain-plug", "token").state, SecretState::Empty);
+    }
+    assert_eq!(lines(&runs), ["run", "run"]);
+
+    // A check of one plugin is merged with nothing.
+    fx.svc
+        .check(CheckScope::Plugin("fixture-gh".into()))
+        .await
+        .unwrap();
+    assert_eq!(lines(&runs).len(), 3);
+}
+
 // The overview shows what was found under the pointer as it is now, not
 // under its shape on the wire: an argument edited by hand, the count
 // unchanged, shows `unchecked` until it is found again.
