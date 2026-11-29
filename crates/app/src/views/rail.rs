@@ -54,8 +54,8 @@ impl RailEntry {
         }
     }
 
-    /// The button's icon (from the full catalog; one outside the Kit's
-    /// defaults must be in [`AppIcons`](crate::assets::AppIcons)).
+    /// The button's icon, from the catalog
+    /// [`AppAssets`](crate::assets::AppAssets) serves whole.
     pub fn icon(self) -> IconName {
         match self {
             RailEntry::Settings => IconName::Settings,

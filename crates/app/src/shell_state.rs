@@ -41,6 +41,7 @@ use crate::link::{
 use crate::model::{Action, Connection, Effect, ShellModel};
 use crate::tabs::{PlaceholderHost, TabError, TabManager, DEFAULT_PAGE_ORIGIN};
 use crate::theme_adapter::apply_framework_theme;
+use crate::tool_icons::{self, IconCache};
 use crate::update::{NoUpdater, UpdateState, Updater};
 use crate::view_models::{
     connection_banner, repository_added_text, status_to_show, tab_error_text, BannerVm,
@@ -151,6 +152,8 @@ pub struct ShellState {
     feedback_commands: Option<Rc<dyn FeedbackCommands>>,
     /// Replaces the link for tool commands (headless tests).
     tool_commands: Option<Rc<dyn ToolCommands>>,
+    /// The icon files of this Workspace's tools, fetched from its daemon.
+    tool_icons: IconCache,
     /// Replaces the local clock (headless tests).
     clock: Option<Clock>,
     command_timeout: Duration,
@@ -229,6 +232,7 @@ impl ShellState {
             intent_commands: None,
             feedback_commands: None,
             tool_commands: None,
+            tool_icons: IconCache::default(),
             clock: None,
             command_timeout: DEFAULT_COMMAND_TIMEOUT,
             app_state_store,
@@ -371,6 +375,49 @@ impl ShellState {
     /// Replaces the link for tool commands.
     pub(crate) fn set_tool_commands(&mut self, commands: Rc<dyn ToolCommands>) {
         self.tool_commands = Some(commands);
+    }
+
+    /// The icon files of the tools, as far as they are fetched.
+    pub fn tool_icons(&self) -> &IconCache {
+        &self.tool_icons
+    }
+
+    /// Asks for each icon file the tools name that is not held, in flight
+    /// or failed at its version, and takes each answer in under the version
+    /// its tool named when asked, then asks for what the tools name by then.
+    /// Nothing is asked offline, nor before `Connected`: the link sends the
+    /// plugins before its commands work. An answer that comes after the
+    /// state is gone goes nowhere; the link ends every fetch when it stops.
+    fn fetch_tool_icons(&mut self, cx: &mut Context<Self>) {
+        self.tool_icons.retain_named(self.model.plugins().tools());
+        if self.model.connection() != Connection::Connected {
+            return;
+        }
+        let Some(commands) = self.tool_commands() else {
+            return;
+        };
+        let asks: Vec<_> = self
+            .tool_icons
+            .wanted(self.model.plugins().tools())
+            .into_iter()
+            .map(|want| {
+                let answer = commands.tool_icon(&want.plugin_id, &want.tool);
+                (want, answer)
+            })
+            .collect();
+        for (want, answer) in asks {
+            self.tool_icons.started(&want);
+            cx.spawn(async move |state, cx| {
+                let answer = answer.await;
+                let _ = state.update(cx, |state, cx| {
+                    let bytes = tool_icons::drawable(&want, answer, &cx.svg_renderer());
+                    state.tool_icons.answered(&want, bytes);
+                    state.fetch_tool_icons(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
     }
 
     /// The current time as the views show it: the injected clock's, else the
@@ -557,6 +604,8 @@ impl ShellState {
     /// the tabs then re-open with its port and token.
     fn apply(&mut self, action: Action, cx: &mut Context<Self>) {
         let connected = action == Action::ConnectionChanged(Connection::Connected);
+        let plugins_loaded = matches!(action, Action::PluginsLoaded { .. });
+        let tools_loaded = plugins_loaded || matches!(action, Action::ToolsLoaded(_));
         if let Action::ConnectionChanged(connection) = &action {
             tracing::debug!(?connection, "daemon connection changed");
         }
@@ -574,6 +623,12 @@ impl ShellState {
         self.opening = None;
         if connected {
             self.refresh_tab_connections(cx);
+        }
+        if plugins_loaded {
+            self.tool_icons.forget_failures();
+        }
+        if tools_loaded || connected {
+            self.fetch_tool_icons(cx);
         }
     }
 
