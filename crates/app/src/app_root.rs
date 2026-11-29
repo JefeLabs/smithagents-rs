@@ -11,8 +11,11 @@
 //! ([`WorkspacesStore`]), builds the one [`Shell`] for the Workspace opened
 //! at launch ([`WorkspaceList::at_launch`]) from its [`ShellFactory`], with
 //! that Workspace's folder and name, and draws it at full size. Launching
-//! writes nothing. A list that could not be read is said in the shell's status
-//! bar, and stays there when the connection comes up.
+//! writes nothing to the list but the set-aside of one that could not be
+//! understood. What loading the list found (it was set aside, it could not
+//! be read or set aside, or another app process holds it) is said in the
+//! shell's status bar, where it stays when the connection comes up, and on
+//! the start page for the whole run.
 //!
 //! Opening another Workspace ([`AppRoot::open_workspace`]) records it in the
 //! list, shuts the shell down and builds the next one, from the same factory
@@ -167,8 +170,11 @@ pub struct AppRoot {
     list: WorkspaceList,
     /// The notice of a list the store refuses to save, which every shell
     /// says: one that could not be read or set aside (held), or one another
-    /// app process holds (read-only).
+    /// app process holds (read-only). It decides whether a switch saves.
     unsaved_notice: Option<String>,
+    /// What loading the list at launch found, of any kind (set aside, held
+    /// or read-only), which the start page says for the whole run.
+    launch_notice: Option<String>,
     /// The Workspace the shell is for.
     open_id: WorkspaceId,
     _subscriptions: Vec<Subscription>,
@@ -179,7 +185,7 @@ impl AppRoot {
     /// loads the list of Workspaces from the app home, then builds the shell
     /// from `options.shells` for the Workspace opened at launch, on the
     /// engine. A notice from loading the list goes to the shell's status
-    /// bar.
+    /// bar, and is kept for the start page.
     pub fn new(options: AppRootOptions, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let AppRootOptions {
             app_home,
@@ -206,6 +212,7 @@ impl AppRoot {
         let unsaved_notice = notice
             .clone()
             .filter(|_| store.is_held() || store.is_read_only());
+        let launch_notice = notice.clone();
         let workspace = list.at_launch().clone();
         tracing::info!(workspace = %workspace.id, "opening the Workspace");
         let shell = build_shell(&mut shells, &engine, &app_home, &workspace, window, cx);
@@ -278,6 +285,7 @@ impl AppRoot {
             store,
             list,
             unsaved_notice,
+            launch_notice,
             open_id: workspace.id,
             _subscriptions: subscriptions,
         }
@@ -314,17 +322,18 @@ impl AppRoot {
     /// Hides the chat pages, lists the Workspaces on the page and focuses it.
     /// What had the focus is remembered, for the way back.
     ///
-    /// The page says once, above the rows, that the list's changes are not
-    /// saved when the store refuses to save it (it could not be read or set
-    /// aside, or another app process holds it): the status bar that says it
-    /// too is under the page.
+    /// The page says once, above the rows, what loading the list at launch
+    /// found, for the whole run: that it was set aside, or that its changes
+    /// are not saved (it could not be read or set aside, or another app
+    /// process holds it). The status bar that said it at launch is under the
+    /// page, and a later status may have replaced it there.
     ///
     /// Shown again while it is shown, the page keeps its open form (New or
     /// Edit), what was typed in it and a focus already on the page.
     pub fn show_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         tracing::debug!(workspace = %self.open_id, "showing the start page");
         self.list_on_page(cx);
-        let notice = self.unsaved_notice.clone();
+        let notice = self.launch_notice.clone();
         self.page.update(cx, |page, cx| page.set_notice(notice, cx));
         self.engine.set_hidden(true);
         if !self.page_shown {
@@ -444,11 +453,12 @@ impl AppRoot {
     ///   [`folder_failed_text`].
     /// - A failed save takes the entry back out, removes the Workspace's
     ///   folder when this call made it and it is still empty, and answers
-    ///   [`save_failed_text`]. Only the store that loaded the list saves it,
-    ///   so a list that could not be read or set aside always fails here and
-    ///   is never written.
+    ///   [`save_failed_text`].
     /// - In an app process that does not hold the app home's lock, a create
     ///   is refused before anything is done, with [`LIST_READ_ONLY_TEXT`].
+    /// - On a list that could not be read or set aside, which is never
+    ///   written, a create is refused before anything is done, with
+    ///   [`save_failed_text`] of the store's refusal: no folder is made.
     ///
     /// The name is checked again ([`validate_name`]): a refused one answers
     /// its sentence and adds nothing. Nothing opens after a failure. A
@@ -462,6 +472,10 @@ impl AppRoot {
         if self.store.is_read_only() {
             tracing::info!("not creating a Workspace: another app process holds the list");
             return Err(LIST_READ_ONLY_TEXT.to_owned());
+        }
+        if let Err(e) = self.store.writable() {
+            tracing::info!("not creating a Workspace: {e}");
+            return Err(save_failed_text(&e));
         }
         let name = validate_name(&name).map_err(str::to_owned)?;
         let id = self.list.add_local(name);

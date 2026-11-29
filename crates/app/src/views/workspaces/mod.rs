@@ -9,8 +9,8 @@
 //!
 //! From the top: `Back to <name>` (the open Workspace's); the heading and
 //! the sentence that says what a Workspace is, with `New Workspace` beside
-//! them; the notice of a list whose changes are not saved (when there is
-//! one); the New or Edit form while one is open; why the last remove
+//! them; what loading the list at launch found (when there is something to
+//! say: it was set aside, or its changes are not saved); the New or Edit form while one is open; why the last remove
 //! failed (when it did); then one row per Workspace: its name, where it
 //! runs, `Open` (`Back to it` on the open one, no button on an entry of a
 //! newer kind), and its menu ([`row_menu`](crate::workspace_vm::row_menu)):
@@ -69,8 +69,9 @@ pub const HEADING_ID: &str = "workspaces-heading";
 pub const INTRO_ID: &str = "workspaces-intro";
 /// Element id of the `Back to <name>` button.
 pub const BACK_ID: &str = "workspaces-back";
-/// Element id of the notice of a list whose changes are not saved (a
-/// status; absent when there is none).
+/// Element id of what loading the list at launch found: it was set aside,
+/// or its changes are not saved (a status; absent when there is nothing to
+/// say).
 pub const NOTICE_ID: &str = "workspaces-notice";
 /// Element id of why the last remove failed, above the rows (a status;
 /// absent when there is nothing to say).
@@ -123,7 +124,7 @@ pub struct WorkspacesPage {
     rows: Vec<WorkspaceRowVm>,
     /// The open Workspace's name, for the way back.
     open_name: String,
-    /// The notice of a list whose changes are not saved.
+    /// What loading the list at launch found.
     notice: Option<String>,
     /// The New or the Edit form, while one is open.
     form: Option<WorkspaceForm>,
@@ -246,8 +247,8 @@ impl WorkspacesPage {
         cx.notify();
     }
 
-    /// Says `notice` once, above the rows, while the list's changes are not
-    /// saved; `None` says nothing.
+    /// Says `notice` once, above the rows: what loading the list at launch
+    /// found; `None` says nothing.
     pub fn set_notice(&mut self, notice: Option<String>, cx: &mut Context<Self>) {
         self.notice = notice;
         cx.notify();

@@ -1733,6 +1733,47 @@ fn a_held_list_still_lists_local_and_says_once_that_it_is_not_saved(cx: &mut Tes
     }
 }
 
+/// The notices the start page draws, on a fresh frame.
+fn page_notices(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Vec<String> {
+    let mut notices = Vec::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        notices = window.find_all(NOTICE_ID).into_iter().map(reads).collect();
+    })
+    .unwrap();
+    notices
+}
+
+#[gpui_kit::test]
+fn a_list_set_aside_is_said_on_the_page_for_the_whole_run(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    fs::write(home.join(WORKSPACES_FILE), "{not json").unwrap();
+    let TwoOpened { window, root, .. } = open_listed(cx, &home);
+    activate(cx, window);
+
+    press(cx, window, "cmd-shift-o");
+    assert_eq!(page_notices(cx, window), [LIST_SET_ASIDE_TEXT], "at launch");
+
+    // A switch, to a Workspace made on the page, and back.
+    click(cx, window, NEW_WORKSPACE_ID);
+    type_text(cx, window, "Studio");
+    click(cx, window, CREATE_ID);
+    let created = open_id(cx, &root);
+    assert!(!created.is_local());
+    assert!(!page_shown(cx, &root));
+    press(cx, window, "cmd-shift-o");
+    assert_eq!(
+        page_notices(cx, window),
+        [LIST_SET_ASIDE_TEXT],
+        "after a switch"
+    );
+    click(cx, window, workspace_open_id(&WorkspaceId::local()));
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    press(cx, window, "cmd-shift-o");
+    assert_eq!(page_notices(cx, window), [LIST_SET_ASIDE_TEXT], "and back");
+}
+
 // ---- A new Workspace ------------------------------------------------------
 
 fn mode(path: &Path) -> u32 {
@@ -1974,10 +2015,9 @@ fn a_list_that_could_not_be_set_aside_creates_nothing(cx: &mut TestAppContext) {
     assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 1);
     assert_eq!(open_id(cx, &root), WorkspaceId::local());
     assert_eq!(folders.borrow().len(), 1);
-    assert_eq!(
-        folder_names(&home),
-        Vec::<String>::new(),
-        "its folder went again"
+    assert!(
+        !home.join("app-workspaces").exists(),
+        "refused before any folder is made"
     );
     assert_eq!(
         fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap(),
@@ -3539,6 +3579,7 @@ fn a_held_list_lists_local_in_the_card_menu_and_new_workspace_creates_nothing(
     );
     assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 1);
     assert_eq!(folders.borrow().len(), 1, "nothing opened");
+    assert!(!home.join("app-workspaces").exists(), "no folder was made");
     assert_eq!(
         fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap(),
         "{not json",

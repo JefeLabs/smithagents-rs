@@ -518,6 +518,48 @@ fn a_folder_at_the_file_name_is_held_and_nothing_is_written() {
 }
 
 #[test]
+fn a_file_that_cannot_be_read_is_held_where_it_is() {
+    // Only a file that was read and could not be understood is set aside: one
+    // the app may not read may well be a good list.
+    if rustix::process::geteuid().is_root() {
+        // Root reads a file of mode 000, so there is nothing to test.
+        eprintln!("skipped: run as root, which reads a file of mode 000");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    write_file(
+        home,
+        &json!({"version": 1, "last_opened": A, "workspaces": [
+            {"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+            {"id": A, "name": "Studio", "runtime": {"kind": "local"}}]}),
+    );
+    let file = home.join(WORKSPACES_FILE);
+    let written = fs::read(&file).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let mut store = WorkspacesStore::new(home);
+    let loaded = store.load();
+
+    let notice = loaded.notice.unwrap();
+    assert!(
+        notice.starts_with("The list of Workspaces could not be read or set aside ("),
+        "{notice}"
+    );
+    assert!(
+        notice.ends_with("). Changes to the list are not saved."),
+        "{notice}"
+    );
+    assert!(store.is_held());
+    assert_eq!(loaded.list, WorkspaceList::local_only());
+    assert!(store.save(&loaded.list).is_err());
+    assert!(!home.join(SET_ASIDE_FILE).exists(), "not set aside");
+    assert_eq!(mode(&file), 0o000, "left as it is");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), written, "never written over");
+}
+
+#[test]
 fn a_held_list_is_not_saved_for_a_switch_and_its_notice_is_said() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();

@@ -30,9 +30,12 @@
 //!   at the end of its object. Such a key is never logged.
 //! - `last_opened` is the Workspace opened at launch
 //!   ([`WorkspaceList::at_launch`]). Launching writes nothing.
-//! - The file is the owner's. One that cannot be read is set aside as
-//!   [`SET_ASIDE_FILE`], never deleted and never written over, and the list
-//!   starts over with `local` ([`WorkspacesStore::load`]).
+//! - The file is the owner's. One that was read and could not be
+//!   understood is set aside as [`SET_ASIDE_FILE`], never deleted and never
+//!   written over, and the list starts over with `local`. One that could not
+//!   be read at all (its permissions, an I/O error) may be a good list: it
+//!   is held, left where it is and never written over, and the list's
+//!   changes are not saved ([`WorkspacesStore::load`]).
 //! - Only one app process per app home changes the list (the one that holds
 //!   the app home's lock, [`crate::app_lock`]). Another reads it as always
 //!   but never writes it ([`WorkspacesStore::read_only`]).
@@ -400,14 +403,17 @@ impl WorkspacesStore {
         self.read_only
     }
 
-    /// Never fails. Missing file: local alone, no notice, nothing written. Unreadable: renamed
-    /// to SET_ASIDE_FILE, local alone, notice LIST_SET_ASIDE_TEXT; when the rename fails, the
-    /// file stays, the notice is "The list of Workspaces could not be read or set aside
-    /// (<error>). Changes to the list are not saved." and `save` refuses from then on.
+    /// Never fails. Missing file: local alone, no notice, nothing written. Read and not
+    /// understood: renamed to SET_ASIDE_FILE, local alone, notice LIST_SET_ASIDE_TEXT; when
+    /// the rename fails, the file stays, the notice is "The list of Workspaces could not be
+    /// read or set aside (<error>). Changes to the list are not saved." and `save` refuses
+    /// from then on.
     ///
     /// The move never replaces anything: something already at SET_ASIDE_FILE
     /// makes it fail (see `set_aside`). A file that cannot be read for any
-    /// reason but its absence, such as a folder at its name, is unreadable.
+    /// reason but its absence (its permissions, an I/O error, a folder at its
+    /// name) may be a good list, so it is never moved: it is held as a failed
+    /// set-aside is, with the same notice.
     pub fn load(&mut self) -> LoadedList {
         self.load_on(&RealDisk)
     }
@@ -419,18 +425,30 @@ impl WorkspacesStore {
             return self.load_read_only();
         }
         let path = self.path();
-        let reason = match fs::read(&path) {
-            Ok(bytes) => match parse_list(&bytes) {
-                Ok(list) => return LoadedList { list, notice: None },
-                Err(reason) => reason,
-            },
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 return LoadedList {
                     list: WorkspaceList::local_only(),
                     notice: None,
                 }
             }
-            Err(e) => format!("it cannot be read: {e}"),
+            Err(e) => {
+                tracing::warn!(
+                    "cannot read the list of Workspaces {}: {e}; \
+                     it is left where it is and not written over",
+                    path.display()
+                );
+                self.held = true;
+                return LoadedList {
+                    list: WorkspaceList::local_only(),
+                    notice: Some(held_text(&e)),
+                };
+            }
+        };
+        let reason = match parse_list(&bytes) {
+            Ok(list) => return LoadedList { list, notice: None },
+            Err(reason) => reason,
         };
         tracing::warn!(
             "the list of Workspaces {} is unreadable: {reason}",
@@ -441,10 +459,7 @@ impl WorkspacesStore {
             Err(e) => {
                 tracing::warn!("cannot set aside {}: {e}", path.display());
                 self.held = true;
-                format!(
-                    "The list of Workspaces could not be read or set aside ({e}). \
-                     Changes to the list are not saved."
-                )
+                held_text(&e)
             }
         };
         LoadedList {
@@ -483,8 +498,17 @@ impl WorkspacesStore {
     }
 
     /// Atomic, 0600, through `atomic_file::write_private`. Refused when the
-    /// list is held or read-only.
+    /// list is held or read-only ([`WorkspacesStore::writable`]).
     pub fn save(&self, list: &WorkspaceList) -> io::Result<()> {
+        self.writable()?;
+        let json = serde_json::to_vec_pretty(&list_file(list)).map_err(io::Error::other)?;
+        crate::atomic_file::write_private(&self.app_home, WORKSPACES_FILE, &json)
+    }
+
+    /// Whether [`WorkspacesStore::save`] would write: the error it answers
+    /// when the list is read-only or held, so a change can be refused before
+    /// anything is done.
+    pub fn writable(&self) -> io::Result<()> {
         if self.read_only {
             return Err(io::Error::other(
                 "another SmithAgents process holds the list of Workspaces",
@@ -495,8 +519,7 @@ impl WorkspacesStore {
                 "{WORKSPACES_FILE} could not be read or set aside, so it is not written over"
             )));
         }
-        let json = serde_json::to_vec_pretty(&list_file(list)).map_err(io::Error::other)?;
-        crate::atomic_file::write_private(&self.app_home, WORKSPACES_FILE, &json)
+        Ok(())
     }
 
     /// Moves the file to SET_ASIDE_FILE beside it, never replacing anything:
@@ -512,6 +535,13 @@ impl WorkspacesStore {
     /// - Where links are not supported (exFAT, some network shares) and the
     ///   name is free, a rename, which then has nothing to replace. Every
     ///   other failure of the link is a failed set-aside.
+    ///
+    /// The checks between two calls narrow the window in which another
+    /// writer could change a name; they do not close it. Since the app
+    /// home's lock ([`crate::app_lock`]), only the process that holds it sets
+    /// the list aside or saves it, so a second writer exists only when the
+    /// lock could not be taken at all
+    /// ([`AppLock::Unavailable`](crate::app_lock::AppLock::Unavailable)).
     fn set_aside(&self, disk: &impl Disk) -> io::Result<()> {
         let path = self.path();
         let aside = self.app_home.join(SET_ASIDE_FILE);
@@ -540,6 +570,15 @@ impl WorkspacesStore {
         }
         disk.remove_file(&path)
     }
+}
+
+/// The notice of a list held because the file could not be read, or could
+/// not be set aside, for `error`.
+fn held_text(error: &io::Error) -> String {
+    format!(
+        "The list of Workspaces could not be read or set aside ({error}). \
+         Changes to the list are not saved."
+    )
 }
 
 /// Saves `list` through `store`, the store that loaded it, as another
