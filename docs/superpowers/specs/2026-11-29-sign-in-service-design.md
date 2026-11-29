@@ -10,7 +10,8 @@ Revised on 2026-11-29 for three agent programs, by part E1
 (`docs/superpowers/specs/2026-11-29-agent-programs-design.md` on
 `feat/agent-programs`): agents are run by Claude Code, agy or Codex, and the
 agents' sign-in is one per agent program per daemon. Where this document says
-"E1", it means that design.
+"E1", it means that design. Amended on 2026-11-29 for what agy's recording
+runs showed (E1, "Real runs needed"): agy's check and refusal readings.
 
 Legend: **[owner]** = the owner's words. **[decided]** = already in the
 architecture design or a recorded decision. **[my call]** = the
@@ -166,7 +167,7 @@ plans (or, for E1, its design) say:
 | A1 plan 3 (`2026-11-29-the-agents-environment.md`) | `[agent_env]`; `AgentEnv`; the `AgentEnvSource` seam (`agent_env() -> Result<AgentEnv, String>`) and `AgentService::set_agent_env`; `child_env::agent_process_env` / `set_agent_env` (taking a program's `SignInRule`, as E1's change set to that plan makes them); `SignInRule`, `CLAUDE_CODE_SIGN_IN` (its 19 `CLAUDE_CODE_SIGN_IN_VARIABLES` and `CLAUDE_CONFIG_DIR`) and `assigns_sign_in(rule, name)`; the 409 `agent_env_unresolved` on a message, a chat and Send, an intent's start error, a polish pass's start error, each with the source's sentence; the scheduler waking on `secrets_updated`; masking; `fake-claude`'s `FAKE_CLAUDE_ENV_*` files |
 | A1 plan 4 (`2026-11-29-secrets-in-the-app.md`) | the Secrets section and `SecretCommands`; `secrets_vm`'s pointer form (`points_to_choices`, `field_label`, `pointer_of`) |
 | B1 plans 2 and 3 (branch `feat/remote-runtimes`) | the `ssh` runtime (`destination`, `port`, `home`), so the app can say where to run a command on another machine |
-| E1 plan 1 (design `2026-11-29-agent-programs-design.md`) | `AgentProgram` (`claude_code`, `agy`, `codex`) and `Agent.program`, `Intent.program`, the Workspace's default program; `sign_in_rule(program)`, `AGY_SIGN_IN`, `CODEX_SIGN_IN`; `TurnRequest.program`; the program status (`--agy-bin`, `--codex-bin`, `GET /v1/programs`); the program hold (`program_holds`, 409 `program_held`, Try again, `programs_updated`) with room for this part's reasons; `fake-agy`, `fake-codex` |
+| E1 plan 1 (design `2026-11-29-agent-programs-design.md`) | `AgentProgram` (`claude_code`, `agy`, `codex`) and `Agent.program`, `Intent.program`, the Workspace's default program; `sign_in_rule(program)`, `AGY_SIGN_IN`, `CODEX_SIGN_IN`; `TurnRequest.program`; the program status (`--agy-bin`, `--codex-bin`, `GET /v1/programs`); the program hold (`program_holds`, 409 `program_held`, Try again, `programs_updated`) with room for this part's reasons; `fake-agy`, `fake-codex`; and from E1's plan 3, agy's `/usage` run (`--gemini_dir <home>/agy-home`, at most once a minute) and its answer |
 
 ## What each agent program's documentation says
 
@@ -315,32 +316,43 @@ Read on 2026-11-29 (E1, "What was read"): the `auth`, `noninteractive`,
 
 Read on 2026-11-29 (E1, "What was read"): Antigravity's `install` (sign-in),
 `cli/headless`, `cli/reference`, `cli/troubleshooting`, `ide/extensions/acp`
-and `faq` pages; `agy --help` and `agy help acp` of agy 1.5.18. None was run.
+and `faq` pages; `agy --help` and `agy help acp` of agy 1.5.18. None was run
+then; agy's recording runs were made later that day (E1, "Real runs
+needed"), and what they showed is said as "seen".
 
 1. **Where the login is kept**: the operating system's keyring (the Keychain
    item "Antigravity CLI" on macOS, the secret service over D-Bus on Linux,
    Credential Manager on Windows), one per OS user, shared by Antigravity's
    app, CLI and editor extensions ("Signing in on one local surface shares
-   your credentials across your local environment"). No variable or flag of
-   print mode moves it (`agy acp` alone has `--app-data-dir` and
-   `--gemini-dir`). A headless Linux session needs an unlocked secret service.
-2. **Signing in**: an interactive `agy`, which opens a browser, or over SSH
-   prints an address and asks for the code it then shows; or `agy acp
-   --login` ("Sign in with Google interactively in the terminal by pasting a
-   code, then exit. Works over SSH."). Signing out: `/logout` inside `agy`;
-   no command line does it.
+   your credentials across your local environment"). No variable or flag
+   moves it: agy's configuration folder flag, `--gemini_dir` (not in `agy
+   --help`), works in print mode and E1 always passes it (`<home>/agy-home`),
+   but a run in a new empty folder still signed in from the keyring (seen).
+   A headless Linux session needs an unlocked secret service.
+2. **Signing in**: run `agy` once in a terminal, which opens a browser, or
+   over SSH prints an address and asks for the code it then shows
+   [documented]; agy has no `login`, `logout` or status subcommand (seen).
+   (`agy help acp` lists `agy acp --login`; the `acp` mode was not run.)
+   Signing out: `/logout` inside `agy`; no command line does it.
 3. **An API key instead**: `GEMINI_API_KEY` with `modelProvider: "gemini"`
    in the settings ("Only setting a `GEMINI_API_KEY` environment variable on
    its own has no effect"); E1 passes `modelProvider` through `--settings` for
-   a run whose environment holds the key. `GOOGLE_GEMINI_BASE_URL` changes
+   a run whose environment holds the key (seen: a run given an invented key
+   so was refused by Google's service). `GOOGLE_GEMINI_BASE_URL` changes
    where requests go. Application Default Credentials: `AGY_ADC_AUTH=true`.
-4. **A check**: none is documented. `agy -p /usage` answers a quota report
-   from the service without a model turn [unconfirmed: E1's real run A5].
+4. **A check**: `agy --gemini_dir <home>/agy-home -p /usage` prints the plan's
+   windows, four tab-separated lines, without a model turn, exit 0 in about
+   2 s (seen, signed in); E1 runs it ("Limits per program"). What it prints
+   signed out was not seen [unconfirmed]. It reads the stored login's plan;
+   with a key it was not run.
 5. **A refused sign-in**: "a run that isn't already authenticated exits with
    an `authentication required` error instead of hanging"; in stream-json,
-   the `result` has `status: "ERROR"` and that `error` [documented; the exact
-   spelling of `error` unconfirmed]. A wrong API key: [unconfirmed: E1's real
-   run A6]. Nothing names the account.
+   the `result` has `status` `ERROR` and that `error` [documented; a
+   signed-out agy was not seen, so the spelling is unconfirmed]. A wrong API
+   key (seen): an `error_message` step, then `result.status` `ERROR`,
+   `finished_reason` `error`, `result.error` holding `API key not valid`,
+   exit 3. Nothing in the output names the account (agy's log does, and E1
+   never reads it).
 6. **Terms**: Antigravity's FAQ says that wrapping `agy` in another
    application "is not supported under consumer plans" (E1, "Sign-in per
    program").
@@ -354,7 +366,7 @@ and `faq` pages; `agy --help` and `agy help acp` of agy 1.5.18. None was run.
 | Sign-in | One thing this daemon can be signed in to: one agent program of its agents (Claude Code, agy or Codex), a plugin's service, or a secrets provider. |
 | Check | Finding a sign-in's state now, by running something that spends nothing. |
 | Assignment | Which account one agent program uses for a Workspace's agents: the machine's own sign-in, the Workspace's own sign-in folder for that program, or that program's sign-in variables in `[agent_env]`. One per program per daemon [owner]. |
-| Own sign-in folder | A program's configuration folder of this daemon's own, given to that program's agents: Claude Code's `<home>/claude-config/` as `CLAUDE_CONFIG_DIR`, Codex's `<home>/codex-home/` as `CODEX_HOME`. agy has none. |
+| Own sign-in folder | A program's configuration folder of this daemon's own, given to that program's agents: Claude Code's `<home>/claude-config/` as `CLAUDE_CONFIG_DIR`, Codex's `<home>/codex-home/` as `CODEX_HOME`. agy has none (E1's `<home>/agy-home/`, agy's own folder, holds no login). |
 | Hold | One program's sign-in known to fail: E1's program hold of that program, with this part's reasons; no turn, intent start or polish pass of that program until it is fixed. |
 
 ### One service
@@ -629,7 +641,7 @@ Per program (each program's sign-in variables reach only its own agents, E1):
 | | Claude Code | Codex | agy |
 | --- | --- | --- | --- |
 | `machine` | `~/.claude` of the daemon's user, as above | `~/.codex` of the daemon's user (`auth.json` or the OS keyring, as its `cli_auth_credentials_store` says) | the Google login in the OS keyring of the daemon's user, shared with every Workspace of that user that uses agy without a key and with Antigravity's own app |
-| `own_folder` | `CLAUDE_CONFIG_DIR=<home>/claude-config` | `CODEX_HOME=<home>/codex-home`, and `-c cli_auth_credentials_store="file"` on every run and in the shown login command, so the login is that folder's `auth.json` (mode 0600) on every system [my call: whether a keyring entry is keyed per `CODEX_HOME` is not documented] | not offered: agy documents no folder for its login (409 `own_folder_not_offered`) |
+| `own_folder` | `CLAUDE_CONFIG_DIR=<home>/claude-config` | `CODEX_HOME=<home>/codex-home`, and `-c cli_auth_credentials_store="file"` on every run and in the shown login command, so the login is that folder's `auth.json` (mode 0600) on every system [my call: whether a keyring entry is keyed per `CODEX_HOME` is not documented] | not offered: agy keeps its login in the keyring whatever folder it runs with (seen; E1's `<home>/agy-home` is agy's own folder, not a sign-in) (409 `own_folder_not_offered`) |
 | `secrets` | `CLAUDE_CODE_OAUTH_TOKEN` (a year), or another of its 19, or `CLAUDE_CONFIG_DIR` | `CODEX_API_KEY` (an OpenAI API key, billed at API prices, not a ChatGPT plan), or another of `CODEX_SIGN_IN`'s, or `CODEX_HOME` | `GEMINI_API_KEY` (a Google AI Studio key); the daemon then runs agy with `modelProvider: "gemini"` (E1) |
 | The recommended choice | `own_folder` | `own_folder` | `secrets` with `GEMINI_API_KEY`, the only way to keep two Workspaces of one OS user apart, and within Antigravity's FAQ |
 
@@ -806,8 +818,10 @@ and 3).
    Secrets, billed at API prices, not the ChatGPT plan.
 5. **agy, in Local and Studio.** agy's login is one per OS user, in the
    keyring, shared by both Workspaces and by Antigravity's own app: on this
-   computer, as this user, Local and Studio cannot use two Google accounts.
-   Each row says so (E1, "agy's sign-in and the owner's rule"). To give each
+   computer, as this user, Local and Studio cannot use two Google accounts
+   (each daemon's own `agy-home` folder, E1, keeps their agy conversations
+   apart, not the login). Each row says so (E1, "agy's sign-in and the
+   owner's rule"). To give each
    its own, each gets its own `GEMINI_API_KEY` in Secrets (a Google AI Studio
    key, billed by AI Studio, not the Google AI plan); or one of them runs as
    another OS user, on another machine (build box has its own user's login)
@@ -890,7 +904,7 @@ to run it:
 | Codex, `own_folder` | `CODEX_HOME='<folder>' codex login -c cli_auth_credentials_store=file`; on another machine, `--device-auth` added |
 | Codex, `machine` | `codex login` (on another machine, `codex login --device-auth`) |
 | Codex, a key | the key steps (texts below) |
-| agy, `machine` | `agy acp --login` (signs in with Google by pasting a code, then exits; works over SSH) [documented] |
+| agy, `machine` | `agy`, run once in a terminal: it signs in with Google (over SSH it prints an address and asks for the code it shows), then quit it [documented]; agy has no `login` subcommand (seen) |
 | agy, a key | the key steps (texts below) |
 
 **No `store` binding.** [my call] A1 left it to A2. Every sign-in above
@@ -914,7 +928,7 @@ can open it on the daemon's machine with the command typed and not run.
 | `provider` | its declared `check`; without one, A1's `check(Plugin(p))` of each plugin whose sign-in secrets point at it |
 | `agents:claude_code` | `claude auth status --json` (below) |
 | `agents:codex` | `codex login status`, by its exit status only (below) |
-| `agents:agy` | nothing: agy has no command that checks a sign-in without a turn (below) |
+| `agents:agy` | E1's `/usage` run, `agy --gemini_dir <home>/agy-home -p /usage`, by whether it reads (below) |
 
 **Claude Code's check:**
 
@@ -967,19 +981,32 @@ What is in effect decides what is expected, whatever the choice (with
    with when signed out, E1's real run C5]. It says credentials are present,
    not that the service accepts them; no method, folder or account is read.
 
-**agy's check:** none. Its row is `unknown`, `agy has no command that checks
-its sign-in without a turn; its turns say when it is not signed in.`, until
-its turns say more (a refusal holds it; a turn that ran makes it
-`signed_in`, below). `agy -p /usage` may become its check [unconfirmed: E1's
-real run A5 shows whether it answers without a model turn and how it exits];
-until that is settled nothing runs. Check now on agy's row says so, and runs
-nothing.
+**agy's check** [decided, from agy's recordings]: E1's `/usage` run, which
+spends nothing (no model turn).
+
+1. With the hold `gone`, nothing runs. Otherwise what is in effect is found
+   as in Claude Code's step 2, from `agent_env(agy)`, with `&AGY_SIGN_IN`.
+2. With `GEMINI_API_KEY` or `AGY_ADC_AUTH` (a sign-in variable of agy's) in
+   effect, nothing runs either: `/usage` reads the stored Google login's
+   plan, and it was not run with a key [unconfirmed]. The row is `unknown`:
+   `A Gemini API key is assigned, and agy's /usage does not check one. agy's
+   turns say whether it works.`
+3. Otherwise the daemon asks E1 for its `/usage` run (`agy --gemini_dir
+   <home>/agy-home --log-file <file> -p /usage`, at most 15 seconds). E1 runs
+   it at most once a minute: a check within a minute of the last run uses
+   that run's answer, so here a check on request may not run anew.
+4. Exit 0 with at least one line E1 can read is `signed_in`. Anything else is
+   `unknown` ("cannot tell"): what a signed-out agy prints was not seen, so
+   this check never says `signed_out`. It says the stored login answered,
+   not which account (nothing in its output names one). Its lines are E1's;
+   this part uses only whether one was read.
 
 **When checks run:**
 
 - **On request**: `POST /v1/sign-ins/check`, all rows or one. A check on
   request always runs, except that it joins a check of the same row that is
-  already running.
+  already running, and agy's takes E1's `/usage` answer when it is under a
+  minute old.
 - **After a change**: each agents row with a check, on `secrets_updated`
   and on any change of its own choice or settings, two seconds after the last change
   and at most once every 30 seconds. Plugin and provider rows are not
@@ -1018,7 +1045,8 @@ Workspace scope for the same reason.
 command (`gh auth token`) prints a token: A1 already keeps it only as a
 `Secret` and drops it. A declared `check` command, `codex login status` and
 `claude auth status` may print anything: the first two are never read past
-their exit status; of the third, only the exit status, the three documented fields and the three
+their exit status; agy's `/usage` lines are E1's plan readings, and this
+part learns only whether one was read; of the third, only the exit status, the three documented fields and the three
 account fields leave the code that parses it, each bounded (`authMethod`
 must be one of the six spellings or it is `null`; `loginExpiresAt` must
 parse as a time; the account fields as "The account" says). Neither output
@@ -1050,7 +1078,7 @@ after "Agent process failed:"). Each reading is ignored when it is absent:
 | Program | Readings |
 | --- | --- |
 | Claude Code | `system/init`'s `apiKeySource` (`ANTHROPIC_API_KEY`, `apiKeyHelper`, `/login managed key`, `none`; any other value is ignored); an `assistant` line's `error` of `authentication_failed`, `account_on_hold` or `oauth_org_not_allowed`: a sign-in refusal (`billing_error` and `rate_limit` are not sign-in reasons: E1's `limit` reads the rate limit); a `result` line's `api_error_status` of 401: a sign-in refusal. A polish pass's `json` result is read for `api_error_status` the same way. |
-| agy | a `result` with `status: "ERROR"` whose `error` contains `authentication required`: a refusal [documented for a run with no cached credentials; its exact spelling unconfirmed]; a wrong API key's line [unconfirmed: E1's real run A6]. No line says which credential a turn used. |
+| agy | a `result` (fields nested under `result`) with `status` `ERROR` whose `error` holds `API key not valid` (a refused key, seen: `finished_reason` `error`, exit 3) or `authentication required` (no login [documented; a signed-out agy was not seen]): a refusal. `finished_reason` `interrupted` is a stop, never a refusal. No line says which credential a turn used. |
 | Codex | none yet [unconfirmed: what a refused sign-in prints in `exec --json`, E1's real run C5]. Until it is recorded, a Codex refusal is one of E1's "cannot tell" runs, and E1 holds Codex (`failing`) after two of them in a row. No line says which credential a turn used. |
 
 **A signal that is absent is "cannot tell".** [my call] Another version of a
@@ -1060,7 +1088,7 @@ that is there. Each turn sets that program's `last_turn`:
 
 | The turn | `found` | What follows |
 | --- | --- | --- |
-| a refusal reading (Claude Code's `error` of the three categories or `api_error_status` 401; agy's `authentication required`) | `refused` | the hold |
+| a refusal reading (Claude Code's `error` of the three categories or `api_error_status` 401; agy's `API key not valid` or `authentication required`) | `refused` | the hold |
 | Claude Code: an `apiKeySource` other than the expected one | `other` | the hold `other_sign_in` |
 | Claude Code: completed, not an error, `apiKeySource` present and as expected | `assigned` | the row becomes `signed_in`, `checked_at` the turn's end |
 | agy, Codex: completed, not an error | `ran` | the row becomes `signed_in` (the program answered, so it was signed in with something; with which credential it does not say), `checked_at` the turn's end; it lifts nothing |
@@ -1089,7 +1117,7 @@ refusal came (the queue limit's worth) fail; the rest wait, untouched.
 | --- | --- |
 | `signed_out` from a check | a check finds the program signed in |
 | `other_sign_in` from a check | a check finds the expected method (and folder) |
-| `refused`, `account_on_hold`, `organization`, `other_sign_in` from a turn | a check asked for by a person (Check now, Check all) finds the program signed in with the expected method (Claude Code; Codex: its exit 0); or the assignment changes and the check that follows does; or a person presses E1's **Try again** (for agy, which has no check, the only way) |
+| `refused`, `account_on_hold`, `organization`, `other_sign_in` from a turn | a check asked for by a person (Check now, Check all) finds the program signed in with the expected method (Claude Code; Codex: its exit 0; agy: its `/usage` read, with no key in effect); or the assignment changes and the check that follows does; or a person presses E1's **Try again** (for agy's refused key, which its check does not see, the only way) |
 | `gone` | an assignment comes back, or the owner chooses the machine's own sign-in |
 
 An interval check never lifts a turn's refusal: `auth status` and `login
@@ -1233,8 +1261,8 @@ opens the popover.
   Antigravity FAQ says that running agy inside another application is not
   supported on consumer plans. A Gemini API key (GEMINI_API_KEY in Secrets)
   keeps within it.`), and buttons: **Sign in** (any state but `signed_in`,
-  when `sign_in` is not null), **Check now** (not on agy's row, which has no
-  check), **Sign out** (when `sign_out` is not null), **Try again** (while
+  when `sign_in` is not null), **Check now**, **Sign out** (when `sign_out`
+  is not null), **Try again** (while
   the program is held for a reason a person may lift, E1).
 - The account line, when Claude Code named any of it: `Account:` and the
   fields present joined by ` · `, as `Account: owner@example.com · Example
@@ -1307,7 +1335,8 @@ alone; colours are tokens.
   3. `Point CLAUDE_CODE_OAUTH_TOKEN at it: in Settings, Secrets for a variable or a provider, or by hand in secrets.toml under [agent_env] for a command.`
   4. `Then Check now.`
 - For Codex's key: `Create an API key for these agents in your OpenAI account's API settings. It is billed at API prices, not by your ChatGPT plan.`, line 2 above with `key` for `token`, `Point CODEX_API_KEY at it: …` as line 3, and `Then send a message: codex login status does not check a key, and the first turn says whether it works.`
-- For agy's key: `Create a Gemini API key for these agents in Google AI Studio. It is billed by AI Studio, not by your Google AI plan.`, line 2 above with `key` for `token`, `Point GEMINI_API_KEY at it: …` as line 3, and `Then send a message: agy has no check, and the first turn says whether the key works.`
+- For agy's stored login, before the command: `Run agy once in that terminal and sign in with Google when it asks, then quit it. agy has no login command.`
+- For agy's key: `Create a Gemini API key for these agents in Google AI Studio. It is billed by AI Studio, not by your Google AI plan.`, line 2 above with `key` for `token`, `Point GEMINI_API_KEY at it: …` as line 3, and `Then send a message: agy's check does not see a key, and the first turn says whether it works.`
 
 **Sign out**, opened under its row:
 
@@ -1338,7 +1367,7 @@ Appearance, Agent defaults, Sign-ins, Secrets, Source repositories, Limits
 - **Check all**.
 - Group `Agents`: one row per program in use, as in the popover, each with
   **Assign…** (for `machine`) or **Change…**, **Renew…** (Claude Code's
-  token), **Sign in**, **Sign out** (own folder), **Check now** (not agy),
+  token), **Sign in**, **Sign out** (own folder), **Check now**,
   **Try again** (while held, E1).
 - Group `Plugins and providers`: their rows; with none: `No plugin needs a
   sign-in.`
@@ -1452,7 +1481,8 @@ is the row's program's name.
 | `own_folder`, the check exits 1 (Claude Code) or not 0 (Codex) | `signed_out` | `This Workspace's own PROGRAM folder has no login yet.` |
 | Claude Code, sign-in variables in effect (`secrets`, or `machine` with them), exit 1 | `signed_out` | `Claude Code does not sign in with the variables assigned in Secrets.` |
 | Codex, a key in effect (no check runs) | `unknown` | `An API key is assigned, and codex login status does not check one. Codex's turns say whether it works.` |
-| agy (no check) | `unknown` | `agy has no command that checks its sign-in without a turn; its turns say when it is not signed in.` |
+| agy, a key in effect (no check runs) | `unknown` | `A Gemini API key is assigned, and agy's /usage does not check one. agy's turns say whether it works.` |
+| agy, its `/usage` run read nothing | `unknown` | `agy's plan report could not be read, so the daemon cannot tell whether agy is signed in. Its turns say when it is not.` |
 | agy or Codex, the last turn ran | `signed_in` | `PROGRAM's last turn ran, so it is signed in. It does not say with which account.` |
 | a sign-in variable does not resolve | `signed_out` | `The assigned sign-in cannot be read: NAME (SENTENCE).` (A1's sentence; several joined by `; `) |
 | another variable does not | `unknown` | `The agents' environment cannot be put together, so PROGRAM was not asked. See Settings, Secrets.` |
@@ -1479,7 +1509,7 @@ times):
 
 | Reason | Sentence |
 | --- | --- |
-| `refused` | `PROGRAM refused the agents' sign-in, so its agents wait. Sign it in again, then Check now in Sign-ins.` (for agy, which has no check: `… then press Try again in Sign-ins.`) |
+| `refused` | `PROGRAM refused the agents' sign-in, so its agents wait. Sign it in again, then Check now in Sign-ins.` (for agy's refused key, which its check does not see: `… then press Try again in Sign-ins.`) |
 | `account_on_hold` | `the agents' Claude Code account is on hold, so its agents wait. When it is restored, Check now in Sign-ins.` |
 | `organization` | `the agents' Claude Code sign-in is not allowed by its organization, so its agents wait. Assign another in Sign-ins.` |
 | `signed_out` | `PROGRAM is signed out, so its agents wait. Sign in (Sign-ins shows how), then Check now.` |
@@ -1577,13 +1607,15 @@ test spends anything or signs anything in or out.
   `login …` or `logout` run appended to `FAKE_CODEX_AUTH_LOG` with the value
   of `CODEX_HOME` and whether `-c cli_auth_credentials_store=file` was
   given; it answers them first and exits, writing none of a turn's files, as
-  `fake-claude`'s `auth` branch does. **`fake-agy`** (E1) needs no branch:
-  nothing checks agy.
-- **agy's and Codex's refusal fixtures**: `agy_stream_signed_out.jsonl`,
-  hand-made from the documented `authentication required` error (marked so
-  in its file name's test, and replaced by a recording when one exists);
-  Codex's from E1's real run C5 (until then no Codex refusal fixture, and
-  the tests prove only that a failed Codex turn is `nothing`).
+  `fake-claude`'s `auth` branch does. **`fake-agy`** (E1) needs no branch
+  of its own: E1's `FAKE_AGY_USAGE`, `FAKE_AGY_USAGE_EXIT` and
+  `FAKE_AGY_USAGE_LOG` answer and record agy's check.
+- **agy's and Codex's refusal fixtures**: E1's `agy_stream_key_refused.jsonl`
+  (made from the recording of a refused key) and `agy_stream_signed_out.jsonl`,
+  hand-made from it with its `error` set to the documented `authentication
+  required` (marked so in its test's name, and replaced by a recording when
+  one exists); Codex's from E1's real run C5 (until then no Codex refusal
+  fixture, and the tests prove only that a failed Codex turn is `nothing`).
 - **`fake-vault`** (A1 plan 2) answers `status` by its control files
   already (`signed-out` exits 4).
 - **A fixture plugin** with `[sign_in.command]` and a `check` script in the
@@ -1609,8 +1641,9 @@ and the rest still shows.
 `FAKE_CLAUDE_AUTH_LOG` holds only `auth status --json` and, after the
 sign-out route alone, `auth logout`; never `auth login` or `setup-token`;
 `FAKE_CODEX_AUTH_LOG` holds only `login status` and, after Codex's sign-out
-route alone, `logout`, never `login` without `status`; `fake-agy` never runs
-for a check;
+route alone, `logout`, never `login` without `status`; `fake-agy` is run for
+a check only as `--gemini_dir <home>/agy-home --log-file <file> -p /usage`,
+never for a turn;
 `fake-vault`'s `calls.log` never holds `login` or `logout`; `fake-gh` never
 `auth login` or `auth logout`.
 
@@ -1630,9 +1663,14 @@ Worth a test, because the design implies it and it is easy to miss:
   with its own program's environment (`CLAUDE_CONFIG_DIR` for one,
   `CODEX_HOME` and the file store for the other), never the other's; a
   Codex own folder is `<home>/codex-home/`, mode 0700; `own_folder` for agy
-  is 409 `own_folder_not_offered`; agy's row is `unknown` and Check now runs
-  nothing; an agy turn whose `result` is `ERROR` with `authentication
-  required` holds agy only, and only Try again lifts it; an agy or Codex
+  is 409 `own_folder_not_offered`; agy's row is `signed_in` when `fake-agy`'s
+  `/usage` prints a line E1 reads, `unknown` when it exits non-zero or prints
+  none, and `unknown` with no `/usage` run when `[agent_env]` names
+  `GEMINI_API_KEY`; two checks within a minute make one `/usage` run; an agy
+  turn whose `result.error` holds `API key not valid` or `authentication
+  required` holds agy only; with the key in effect only Try again lifts it,
+  and with the stored login a person's check whose `/usage` reads does too;
+  an agy turn ended `interrupted` is not a refusal; an agy or Codex
   turn that completes makes its row `signed_in` (`ran`); `[agent_env]`
   naming `CODEX_API_KEY` makes Codex's row `unknown` with its sentence and
   runs no `login status`; a version 1 record reads as Claude Code's, its
@@ -1713,7 +1751,8 @@ Worth a test, because the design implies it and it is easy to miss:
   get exactly the environment they got before, sign-in variables of
   `[agent_env]` included, until its owner assigns something in Sign-ins.
   What is new for every Workspace, assigned or not: the daemon runs
-  `claude auth status` (and `codex login status` once a Codex row exists) to
+  `claude auth status` (and `codex login status` once a Codex row exists,
+  and agy's `/usage` once an agy row exists) to
   check each program's sign-in (at its start and on the interval), and a
   turn that a program says was refused holds that program instead of
   letting the queue start intent after intent. Every existing Workspace has
@@ -1730,7 +1769,7 @@ a program E1 does not run yet has no row.
 1. **The sign-in service in the daemon.** The wire types, `[sign_in]` in
    the manifest and GitHub's manifest, rows from A1's overview and the
    plugins' states, one agents row per program in use, the checks through
-   `claude auth status` and `codex login status`, the
+   `claude auth status`, `codex login status` and agy's `/usage` (E1's run), the
    checks (on request, after a change, the interval, single flight,
    back-off), the settings record, `GET` and `POST /check` and
    `PUT /settings`, the event, the client calls, `PROTOCOL`, the guide's
@@ -1804,9 +1843,10 @@ not repeated. The hold's record is E1's `program_holds`, with A2's reasons and
 - **A direct message is refused while the hold stands**, and the intents
   whose turns were already running when the refusal came still fail.
 - **agy's sign-in cannot be kept apart per Workspace** on one OS user
-  except by an API key, cannot be checked without a turn, and its stored
-  login needs an unlocked keyring (a remote Linux daemon over SSH may have
-  none). Antigravity's FAQ says wrapping agy in another application is not
+  except by an API key; its check is its plan report (`/usage`), which says
+  the stored login answered, not which account, sees no key, and was never
+  seen signed out; and its stored login needs an unlocked keyring (a remote
+  Linux daemon over SSH may have none). Antigravity's FAQ says wrapping agy in another application is not
   supported on consumer plans; the rows say both.
 - **Codex's check says only that credentials are present**, not which
   method, folder or account; its refusal line is not recorded yet, so until
@@ -1861,8 +1901,10 @@ not repeated. The hold's record is E1's `program_holds`, with A2's reasons and
 8. Claude Code's check is `claude auth status --json` with its agents'
    environment, taken as its word, not as proof; each turn's `apiKeySource`
    is checked against the assignment. Codex's is `codex login status`, by
-   its exit status only, and none with a key assigned. agy has none until
-   E1's real run A5 settles `agy -p /usage`. An agy or Codex turn that ran
+   its exit status only, and none with a key assigned. agy's is E1's
+   `/usage` run (decided by the coordinator on 2026-11-29 from agy's
+   recordings): exit 0 with a line read is signed in, anything else cannot
+   tell, and none with a key assigned. An agy or Codex turn that ran
    makes its row `signed_in` (`ran`).
 9. A refused, signed-out or other sign-in holds that program's turns,
    intent starts and polish passes, as E1's program hold with this part's
