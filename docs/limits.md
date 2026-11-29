@@ -4,7 +4,7 @@
 
 Every limit is off until you set it. With every limit off, starting an intent does not ask the limits anything, so nothing about limits can hold or fail a start, and the queue behaves as it did before there were limits. The daemon still measures the machine, records what every run used and keeps the plan's last readings, so the numbers can be shown before you set anything.
 
-Contents: [setting a limit](#setting-a-limit), [what holds and what never waits](#what-holds-and-what-never-waits), [measuring the machine](#measuring-the-machine), [token budgets](#token-budgets), [the plan's windows](#the-plans-windows), [spacing](#spacing), [what the app shows](#what-the-app-shows), [the API](#the-api), [not built / known gaps](#not-built--known-gaps).
+Contents: [setting a limit](#setting-a-limit), [with several Workspaces](#with-several-workspaces), [what holds and what never waits](#what-holds-and-what-never-waits), [measuring the machine](#measuring-the-machine), [token budgets](#token-budgets), [the plan's windows](#the-plans-windows), [spacing](#spacing), [what the app shows](#what-the-app-shows), [the API](#the-api), [not built / known gaps](#not-built--known-gaps).
 
 ## Setting a limit
 
@@ -30,6 +30,10 @@ The two help lines under the controls:
 
 - "Limits hold queued intents only. A turn that is running is never stopped, and agents you start yourself never wait. CPU use is averaged over the last minute. With a machine limit or the plan limit on, queued intents start at least a minute apart."
 - "Counts input, output and cache-write tokens of every turn and polish run. Cache reads are not counted. A day starts at midnight and a week on Monday, by the clock of the machine the daemon runs on."
+
+## With several Workspaces
+
+Each Workspace has its own daemon ([Workspaces](workspaces.md)), and the limits are that daemon's: it keeps them, its token counts, the plan's readings and **Agents working at once**. A new Workspace starts with every limit off. Two Workspaces can work at once, each within its own limits; nothing is shared or added up across them. Workspaces on this computer read the same machine, so the same CPU, memory or disk limit set in each holds each of their queues while the computer is busy. A token budget or **Agents working at once** counts one Workspace only: three Workspaces with a budget of 5M tokens a day can use 15M between them.
 
 ## What holds and what never waits
 
@@ -58,7 +62,7 @@ The daemon samples CPU use and free memory every 5 seconds, and the free space o
 
 - **CPU use.** Each sample is the use of all cores together over the 5 seconds before it, from 0 to 100% (100% means every core is busy). The limit is judged on the mean of the samples of the last 60 seconds, and holds while that mean is above it. It is CPU use, not the system's load average. After the machine has slept for a minute or more, the samples from before are too old to count, so the figure starts again from one fresh sample, and is a minute's mean again once a minute of samples has built up.
 - **Free memory** is the memory that can be given to a new program now, without swapping: on macOS, free, inactive and purgeable memory less the compressed pages; on Linux, the kernel's `MemAvailable`. It is about what a free-memory tool reports, and lower than Activity Monitor's "Memory Pressure" suggests: macOS keeps memory in use for caches, so a healthy machine can show little free. Look at the figure in Settings before choosing a floor: one chosen without looking can hold the queue for good. The limit is judged on the latest sample.
-- **Free disk space** is what the file system says the daemon's user can still write, as `df` shows it. Finder shows more, because it counts space macOS could purge. Two kinds of folder are read: the daemon's home (`<home>` is `~/.smithagents`, or `SMITHAGENTS_HOME` when set), where the worktrees and the database are, and the folder of every repository of the Workspace (such as `/path/to/repo`). The limit is judged on the latest reading.
+- **Free disk space** is what the file system says the daemon's user can still write, as `df` shows it. Finder shows more, because it counts space macOS could purge. Two kinds of folder are read: the daemon's home (`<home>` is `~/.smithagents`, or `SMITHAGENTS_HOME` when set; for a Workspace other than the first, it is that Workspace's folder, `~/.smithagents/app-workspaces/<id>/`), where the worktrees and the database are, and the folder of every repository of the Workspace (such as `/path/to/repo`). The limit is judged on the latest reading.
 
 **A reading that cannot be taken is not available, and its limit holds nothing.** That is: the system gives no figure, a repository's folder is gone, a disk does not answer within 2 seconds (it is not read again until that read ends), and every reading before the daemon's first sample. The Now block then says "CPU use cannot be read on this machine, so its limit is not applied." (and the same with "Memory", and with "Disk space" when no disk has a reading), and the status bar leaves the number out. The daemon logs once when a reading goes and once when it comes back. The other way, holding until a reading comes, would stop all queued work on a machine where it never comes.
 
@@ -219,10 +223,11 @@ All routes are on the daemon's loopback port, with the header `Authorization: Be
 
 With every limit off, nothing about limits can fail a start. With a limit on, each decision to start reads the usage and the plan's readings from the daemon's database; if that read fails, nothing starts: the queue's pass logs the failure and is run again after the next sample, and a Send answers 500 `store_error`.
 
-To look at it by hand (the daemon writes its port and token to `<home>/run/daemon.json`):
+To look at it by hand (the daemon writes its port and token to `<home>/run/daemon.json`; for a Workspace other than the first, `<home>` is that Workspace's folder, `~/.smithagents/app-workspaces/<id>/`):
 
 ```sh
 home=${SMITHAGENTS_HOME:-$HOME/.smithagents}
+# home=$home/app-workspaces/<id>   # for a Workspace other than the first
 port=$(jq -r .port "$home/run/daemon.json")
 token=$(jq -r .token "$home/run/daemon.json")
 
@@ -246,7 +251,6 @@ Treat the token like a password: it grants full control of the local daemon.
 - **A turn's usage is taken as its own.** Whether the agent CLI reports a resumed session's running total instead has not been checked against a real CLI.
 - **The plan's line is not documented.** The spelling of its keys is not documented, so the daemon reads both `rateLimitType` and `rate_limit_type`, `resetsAt` and `resets_at`. A line it cannot read is skipped; if no line ever reads, the app keeps saying the plan's usage is not known yet, and the plan hold holds nothing.
 - **A hold that never ends** (a full disk, a memory floor above the machine's memory) keeps a local daemon running for as long as intents wait for it, and every one of them says why. Change the limit to let them go.
-- **Several daemons on one machine** each measure the same machine, space their own starts and keep their own budget.
 
 ## Manual check before release (for testers)
 

@@ -11,7 +11,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use common::ui::{
-    agent, open_shell, open_shell_options, painted_at, theme_state, token_background,
+    agent, allow_link_threads, open_shell, open_shell_options, painted_at, theme_state,
+    token_background,
 };
 use gpui_kit::base::Root;
 use gpui_kit::component::dock::{
@@ -122,10 +123,7 @@ fn the_banner_shows_until_the_link_is_connected(cx: &mut TestAppContext) {
 
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
-        assert_eq!(
-            window.find(BANNER_ID).label(),
-            Some("Connecting to the local daemon…")
-        );
+        assert_eq!(window.find(BANNER_ID).label(), Some("Connecting to Local…"));
         assert!(window.find(EMPTY_HINT_ID).visible(), "no tab is open");
     })
     .unwrap();
@@ -137,7 +135,7 @@ fn the_banner_shows_until_the_link_is_connected(cx: &mut TestAppContext) {
         window.render_frame(cx);
         assert_eq!(
             window.find(BANNER_ID).label(),
-            Some("Reconnecting to the local daemon…")
+            Some("Reconnecting to Local…")
         );
     })
     .unwrap();
@@ -791,6 +789,7 @@ fn a_compact_left_pane_and_a_wide_right_dock_keep_the_center_wide_enough(cx: &mu
 
 #[gpui_kit::test]
 fn the_link_error_is_polled_only_while_disconnected(cx: &mut TestAppContext) {
+    allow_link_threads(cx);
     let home = tempfile::tempdir().unwrap();
     let missing = home.path().join("bin").join("smithagentsd");
     let mut link = LinkConfig::new(
@@ -835,7 +834,7 @@ fn the_link_error_is_polled_only_while_disconnected(cx: &mut TestAppContext) {
             .unwrap_or_default()
             .to_owned();
         assert!(
-            label.starts_with("Reconnecting to the local daemon…\ncould not start "),
+            label.starts_with("Reconnecting to Local…\ncould not start "),
             "{label}"
         );
         assert!(label.contains("smithagentsd"), "{label}");

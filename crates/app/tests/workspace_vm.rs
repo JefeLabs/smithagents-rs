@@ -1,0 +1,440 @@
+//! The start page's texts and rows ([`workspace_rows`]): one row per
+//! Workspace, the open one saying "Back to it", one of a newer kind with no
+//! way to open it; each row's menu ([`row_menu`]); how a name is checked
+//! ([`validate_name`]) and shown ([`shown_name`]); the Workspace card
+//! ([`card_vm`]) and its menu ([`card_choices`]). Pure: no GPUI. Every list
+//! is read from a scratch app home.
+
+use std::fs;
+use std::io;
+use std::path::Path;
+
+use serde_json::{json, Value};
+use smithagents_app::link::{LinkErrorKind, LinkFailure};
+use smithagents_app::model::Connection;
+use smithagents_app::workspace_vm::{
+    back_label, card_choices, card_dot, card_status, card_vm, edit_title, folder_failed_text,
+    remove_local_text, remove_title, row_menu, runtime_line, save_failed_text, shown_name,
+    shown_name_or_id, validate_name, workspace_rows, CardChoiceVm, CardStatus, RowMenuVm,
+    WorkspaceRowVm, BACK_TO_IT_LABEL, CANCEL_LABEL, CREATE_LABEL, EDIT_LABEL, NAME_LABEL,
+    NAME_REQUIRED, NAME_TOO_LONG, NEWER_KIND_TEXT, NEWER_REMOVE_TEXT, NEW_WORKSPACE_ITEM,
+    NEW_WORKSPACE_LABEL, OPEN_ANOTHER_FIRST, OPEN_LABEL, PAGE_INTRO, PAGE_TITLE, REMOVE_BUTTON,
+    REMOVE_LABEL, SAVE_LABEL, THIS_COMPUTER, WHERE_LABEL, WORKSPACES_ITEM,
+};
+use smithagents_app::workspaces::{
+    Runtime, Workspace, WorkspaceId, WorkspaceList, WorkspacesStore, WORKSPACES_FILE,
+};
+
+const STUDIO: &str = "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11";
+const NEWER: &str = "3b2f1a9e-5c4d-4e6f-8a7b-9c0d1e2f3a4b";
+const BLANK: &str = "0d3f8a52-9a4e-4f1b-8c2d-5e6f7a8b9c0d";
+
+fn id(text: &str) -> WorkspaceId {
+    WorkspaceId::parse(text).unwrap()
+}
+
+/// The list `workspaces` makes, as the app reads it from its file.
+fn list_of(workspaces: Value) -> WorkspaceList {
+    let home = tempfile::tempdir().unwrap();
+    let file = json!({"version": 1, "workspaces": workspaces});
+    fs::write(home.path().join(WORKSPACES_FILE), file.to_string()).unwrap();
+    let loaded = WorkspacesStore::new(home.path()).load();
+    assert_eq!(loaded.notice, None, "the list is readable");
+    loaded.list
+}
+
+fn row(
+    id: &WorkspaceId,
+    name: &str,
+    (line, runtime): (&str, Option<Runtime>),
+    (is_open, open_label): (bool, Option<&'static str>),
+    menu: RowMenuVm,
+) -> WorkspaceRowVm {
+    WorkspaceRowVm {
+        id: id.clone(),
+        name: name.to_owned(),
+        edit_name: name.to_owned(),
+        line: line.to_owned(),
+        runtime,
+        is_open,
+        open_label,
+        menu,
+    }
+}
+
+/// A row's menu: `Edit…` and `Remove…` (`None`: not in it; `Some(enabled)`),
+/// and the line above them.
+fn menu(edit: Option<bool>, remove: Option<bool>, reason: Option<&'static str>) -> RowMenuVm {
+    RowMenuVm {
+        edit,
+        remove,
+        reason,
+    }
+}
+
+#[test]
+fn the_rows_say_which_workspace_is_open_and_which_cannot_be() {
+    let list = list_of(json!([
+        {"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local"}},
+        {"id": NEWER, "name": "build box", "runtime": {"kind": "orbital"}},
+    ]));
+    let (local, studio, newer) = (WorkspaceId::local(), id(STUDIO), id(NEWER));
+    let here = || ("This computer", Some(Runtime::Local));
+    assert_eq!(
+        workspace_rows(&list, &studio),
+        vec![
+            row(
+                &local,
+                "Local",
+                here(),
+                (false, Some("Open")),
+                menu(Some(true), None, None)
+            ),
+            row(
+                &studio,
+                "Studio",
+                here(),
+                (true, Some("Back to it")),
+                menu(Some(false), Some(false), Some(OPEN_ANOTHER_FIRST))
+            ),
+            row(
+                &newer,
+                "build box",
+                ("Needs a newer SmithAgents", None),
+                (false, None),
+                menu(None, Some(true), None)
+            ),
+        ]
+    );
+    assert_eq!(back_label("build box"), "Back to build box");
+}
+
+#[test]
+fn the_page_says_what_a_workspace_is() {
+    assert_eq!(PAGE_TITLE, "Workspaces");
+    assert_eq!(
+        PAGE_INTRO,
+        "A Workspace groups repositories, agents, a queue and routines with the runtime they run on."
+    );
+    assert_eq!(
+        (OPEN_LABEL, BACK_TO_IT_LABEL, NEWER_KIND_TEXT),
+        ("Open", "Back to it", "Needs a newer SmithAgents")
+    );
+    assert_eq!(runtime_line(&Runtime::Local), THIS_COMPUTER);
+    assert_eq!(THIS_COMPUTER, "This computer");
+}
+
+#[test]
+fn a_row_whose_name_is_blank_shows_its_id() {
+    // Only an entry of a newer kind can have a blank name: the file is
+    // the owner's, and such an entry is kept as read.
+    let list = list_of(json!([
+        {"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+        {"id": BLANK, "name": "", "runtime": {"kind": "orbital"}},
+        {"id": NEWER, "name": " \n\t ", "runtime": {"kind": "orbital"}},
+    ]));
+    let names: Vec<String> = workspace_rows(&list, &WorkspaceId::local())
+        .into_iter()
+        .map(|row| row.name)
+        .collect();
+    assert_eq!(names, ["Local", BLANK, NEWER]);
+}
+
+#[test]
+fn the_edit_form_of_a_name_shown_as_its_id_starts_empty() {
+    // A hand-edited name of control characters only: not blank to the
+    // file's check, empty once shown.
+    let list = list_of(json!([
+        {"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "\u{7}\u{1b}", "runtime": {"kind": "local"}},
+        {"id": NEWER, "name": "  Studio\nnorth ", "runtime": {"kind": "local"}},
+    ]));
+    let rows = workspace_rows(&list, &WorkspaceId::local());
+    let shown: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|row| (row.name.as_str(), row.edit_name.as_str()))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("Local", "Local"),
+            (STUDIO, ""),
+            ("Studio north", "Studio north")
+        ]
+    );
+}
+
+#[test]
+fn a_name_is_trimmed_and_1_to_60_characters() {
+    assert_eq!(validate_name("  Studio "), Ok("Studio".to_owned()));
+    assert_eq!(validate_name(" \t "), Err(NAME_REQUIRED));
+    assert_eq!(validate_name(&"é".repeat(60)), Ok("é".repeat(60)));
+    assert_eq!(validate_name(&"é".repeat(61)), Err(NAME_TOO_LONG));
+}
+
+#[test]
+fn a_name_is_one_line() {
+    // Its lines are joined by a space, a tab is a space: the banner shows
+    // the name on its first line.
+    assert_eq!(
+        validate_name(" Studio \r\n\r\n north\twing \n"),
+        Ok("Studio north wing".to_owned())
+    );
+    assert_eq!(validate_name("\n\r\n"), Err(NAME_REQUIRED));
+    // Counted as it is stored: 30, a space, 30.
+    let two_lines = format!("{}\n{}", "é".repeat(30), "é".repeat(30));
+    assert_eq!(validate_name(&two_lines), Err(NAME_TOO_LONG));
+    let two_lines = format!("{}\n{}", "é".repeat(30), "é".repeat(29));
+    assert_eq!(
+        validate_name(&two_lines),
+        Ok(format!("{} {}", "é".repeat(30), "é".repeat(29)))
+    );
+}
+
+#[test]
+fn the_form_says_what_the_plan_says() {
+    assert_eq!(
+        (NEW_WORKSPACE_LABEL, NAME_LABEL, WHERE_LABEL),
+        ("New Workspace", "Name", "Where it runs")
+    );
+    assert_eq!((CREATE_LABEL, CANCEL_LABEL), ("Create Workspace", "Cancel"));
+    assert_eq!(
+        (NAME_REQUIRED, NAME_TOO_LONG),
+        ("Enter a name", "A name has at most 60 characters.")
+    );
+    assert_eq!(
+        save_failed_text(&io::Error::other("the disk is full")),
+        "Could not save the list of Workspaces: the disk is full"
+    );
+    assert_eq!(
+        folder_failed_text(
+            Path::new("/path/to/home/app-workspaces/x"),
+            &io::Error::other("permission denied")
+        ),
+        "Could not create the folder /path/to/home/app-workspaces/x: permission denied"
+    );
+}
+
+#[test]
+fn a_hand_edited_name_is_shown_trimmed_on_one_line_and_cut_to_60_characters() {
+    assert_eq!(shown_name("  Studio "), "Studio");
+    assert_eq!(shown_name("Studio\n  north\r\nwing"), "Studio north wing");
+    assert_eq!(shown_name(&"é".repeat(70)), "é".repeat(60));
+    // Cut where a space would end it: no space is left at the end.
+    assert_eq!(shown_name(&format!("{} x", "é".repeat(59))), "é".repeat(59));
+
+    let long = format!("  Studio\nnorth {}  ", "é".repeat(60));
+    let list = list_of(json!([
+        {"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": long, "runtime": {"kind": "local"}},
+        {"id": NEWER, "name": "\n\t", "runtime": {"kind": "orbital"}},
+    ]));
+    let names: Vec<String> = workspace_rows(&list, &WorkspaceId::local())
+        .into_iter()
+        .map(|row| row.name)
+        .collect();
+    let shown = format!("Studio north {}", "é".repeat(47));
+    assert_eq!(shown.chars().count(), 60);
+    assert_eq!(names, ["Local", shown.as_str(), NEWER]);
+    // The list keeps the name as read: only what is shown changes.
+    assert_eq!(list.entries()[1].name(), long);
+}
+
+#[test]
+fn a_name_that_shows_as_nothing_shows_the_id() {
+    // The file's check takes a name that is not blank once trimmed, as
+    // control characters are not.
+    let studio = id(STUDIO);
+    assert_eq!(shown_name_or_id("  Studio\n", &studio), "Studio");
+    assert_eq!(shown_name_or_id("\u{7}\u{1b}", &studio), STUDIO);
+    assert_eq!(shown_name_or_id("", &studio), STUDIO);
+    let list = list_of(json!([
+        {"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "\u{7}", "runtime": {"kind": "local"}},
+    ]));
+    assert_eq!(workspace_rows(&list, &studio)[1].name, STUDIO);
+}
+
+#[test]
+fn the_row_menu_follows_the_open_workspace_and_local() {
+    let list = list_of(json!([
+        {"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local"}},
+        {"id": NEWER, "name": "build box", "runtime": {"kind": "orbital"}},
+    ]));
+    let [local, studio, newer] = list.entries() else {
+        panic!("three entries: {:?}", list.entries());
+    };
+    let (local_id, studio_id) = (WorkspaceId::local(), id(STUDIO));
+    assert_eq!(row_menu(local, &studio_id), menu(Some(true), None, None));
+    assert_eq!(
+        row_menu(local, &local_id),
+        menu(Some(false), None, Some(OPEN_ANOTHER_FIRST))
+    );
+    assert_eq!(
+        row_menu(studio, &local_id),
+        menu(Some(true), Some(true), None)
+    );
+    assert_eq!(
+        row_menu(studio, &studio_id),
+        menu(Some(false), Some(false), Some(OPEN_ANOTHER_FIRST))
+    );
+    assert_eq!(row_menu(newer, &local_id), menu(None, Some(true), None));
+    assert_eq!(row_menu(newer, &studio_id), menu(None, Some(true), None));
+}
+
+#[test]
+fn the_remove_question_names_what_stays() {
+    assert_eq!(remove_title("Studio"), "Remove Studio from this app?");
+    assert_eq!(
+        remove_local_text(Path::new("/path/to/folder")),
+        "Its folder, /path/to/folder, stays on disk with its intents and chats. \
+         Work it has queued keeps running until it is done."
+    );
+    assert_eq!(NEWER_REMOVE_TEXT, "Nothing on disk is deleted.");
+    assert_eq!(edit_title("Studio"), "Edit Studio");
+    assert_eq!(
+        (EDIT_LABEL, REMOVE_LABEL, OPEN_ANOTHER_FIRST),
+        ("Edit…", "Remove…", "Open another Workspace first.")
+    );
+    assert_eq!((SAVE_LABEL, REMOVE_BUTTON), ("Save", "Remove"));
+}
+
+// ---- The Workspace card ------------------------------------------------------
+
+/// A link failure other than a version mismatch.
+fn failed(message: &str) -> LinkFailure {
+    LinkFailure::Other {
+        message: message.into(),
+        kind: LinkErrorKind::Unreachable,
+    }
+}
+
+#[test]
+fn the_card_says_where_the_workspace_runs_and_how_it_is() {
+    let vm = card_vm(&Workspace::local(), &Connection::Connected, None);
+    assert_eq!(
+        (vm.name.as_str(), vm.line.as_str(), vm.initial.as_str()),
+        ("Local", "This computer", "L")
+    );
+    assert_eq!(vm.tooltip, "Local\nThis computer");
+    assert_eq!(vm.a11y_label, "Workspace Local, This computer, connected");
+    assert_eq!(vm.status, CardStatus::Connected);
+    assert_eq!(
+        card_status(&Connection::Reconnecting, Some(&failed("refused"))),
+        CardStatus::Connecting
+    );
+    assert_eq!(
+        card_status(
+            &Connection::Connecting,
+            Some(&LinkFailure::VersionMismatch {
+                running: "0.0.9".into(),
+                expected: "0.1.0".into()
+            })
+        ),
+        CardStatus::Failed
+    );
+    assert_eq!(
+        [
+            card_dot(CardStatus::Connected).token,
+            card_dot(CardStatus::Connecting).token,
+            card_dot(CardStatus::Failed).token
+        ],
+        ["status-ok", "status-warn", "status-error"]
+    );
+}
+
+#[test]
+fn the_card_says_each_state_of_the_connection() {
+    let mismatch = LinkFailure::VersionMismatch {
+        running: "0.0.9".into(),
+        expected: "0.1.0".into(),
+    };
+    let label = |connection: Connection, failure: Option<&LinkFailure>| {
+        card_vm(&Workspace::local(), &connection, failure).a11y_label
+    };
+    assert_eq!(
+        label(Connection::Connecting, None),
+        "Workspace Local, This computer, connecting"
+    );
+    assert_eq!(
+        label(Connection::Reconnecting, Some(&failed("refused"))),
+        "Workspace Local, This computer, connecting"
+    );
+    assert_eq!(
+        label(Connection::Reconnecting, Some(&mismatch)),
+        "Workspace Local, This computer, not connected"
+    );
+    // Connected, a failure left over from before says nothing.
+    assert_eq!(
+        card_status(&Connection::Connected, Some(&mismatch)),
+        CardStatus::Connected
+    );
+    for status in [
+        CardStatus::Connected,
+        CardStatus::Connecting,
+        CardStatus::Failed,
+    ] {
+        let dot = card_dot(status);
+        assert!(dot.filled && !dot.dimmed, "{status:?}: {dot:?}");
+    }
+}
+
+#[test]
+fn the_card_shows_a_hand_edited_name_on_one_line() {
+    let studio = Workspace {
+        id: id(STUDIO),
+        name: format!("  Studio\nnorth {}  ", "é".repeat(300)),
+        runtime: Runtime::Local,
+    };
+    let vm = card_vm(&studio, &Connection::Connected, None);
+    let shown = format!("Studio north {}", "é".repeat(47));
+    assert_eq!(vm.name, shown);
+    assert_eq!(vm.initial, "S");
+    assert_eq!(vm.tooltip, format!("{shown}\nThis computer"));
+    assert_eq!(
+        vm.a11y_label,
+        format!("Workspace {shown}, This computer, connected")
+    );
+    // Nothing of the name left: the id, as everywhere else.
+    let blank = Workspace {
+        name: "\u{7}".into(),
+        ..studio
+    };
+    let vm = card_vm(&blank, &Connection::Connected, None);
+    assert_eq!((vm.name.as_str(), vm.initial.as_str()), (STUDIO, "7"));
+}
+
+#[test]
+fn the_card_menu_lists_the_workspaces_this_version_opens() {
+    let list = list_of(json!([
+        {"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": " Studio\nnorth ", "runtime": {"kind": "local"}},
+        {"id": NEWER, "name": "build box", "runtime": {"kind": "orbital"}},
+    ]));
+    let choice = |id: &WorkspaceId, name: &str, checked: bool| CardChoiceVm {
+        id: id.clone(),
+        name: name.to_owned(),
+        checked,
+    };
+    let (local, studio) = (WorkspaceId::local(), id(STUDIO));
+    assert_eq!(
+        card_choices(&list, &local),
+        [
+            choice(&local, "Local", true),
+            choice(&studio, "Studio north", false)
+        ]
+    );
+    assert_eq!(
+        card_choices(&list, &studio),
+        [
+            choice(&local, "Local", false),
+            choice(&studio, "Studio north", true)
+        ]
+    );
+    assert_eq!(
+        (NEW_WORKSPACE_ITEM, WORKSPACES_ITEM),
+        ("New Workspace…", "Workspaces…")
+    );
+}

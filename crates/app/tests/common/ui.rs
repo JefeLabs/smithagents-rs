@@ -203,3 +203,11 @@ pub fn dark_native() -> NativeTheme {
         .native(&theme_state(Appearance::Dark).theme)
         .unwrap()
 }
+
+/// For a test whose shell has a link with a thread of its own: the thread
+/// hands the shell's task its actions (a failed start, a connection) from
+/// outside the test's scheduler, at a time of its own, which GPUI would
+/// otherwise report as a test that is not deterministic.
+pub fn allow_link_threads(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+}

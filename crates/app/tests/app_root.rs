@@ -1,0 +1,3950 @@
+//! The main window's root view ([`AppRoot`]): it builds the web engine once,
+//! attaches it to the window, builds the one shell on it, and shuts the
+//! shell and then the engine down when the window closes or the app quits.
+//! It switches Workspaces, shows the start page (the list of Workspaces)
+//! over the open one, and creates, renames and removes Workspaces from it.
+//! Each shell has the Workspace card at the top of its left pane, whose
+//! menu opens a Workspace or the page.
+//! Headless (`#[gpui_kit::test]`): no real window, no
+//! daemon.
+//!
+//! Kit names are imported one by one: with `test-support` on, a glob import
+//! would bring in GPUI's `test` attribute and shadow the built-in `#[test]`.
+
+mod common;
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use common::feedback::{act, capture_now, FeedbackSetup};
+use common::feedback_submit::{outcome_with_issue, targets, FakeFeedback};
+use common::intents::{intent, model_with, FakeIntents};
+use common::root::{engine_on, offline_shells, open_root, recording_engine, NoWindowHost};
+use common::ui::{
+    agent, allow_link_threads, dark_native, open_shell_options, painted_at, theme_state,
+    token_background, FakeAppearance,
+};
+use gpui_kit::base::{test_support, Root};
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+use gpui_kit::{
+    px, size, App, AppContext as _, Bounds, ElementId, Entity, KeyDownEvent, KeyUpEvent, Keystroke,
+    MouseButton, Pixels, PlatformInput, RenderImage, Role, TestAppContext, WindowHandle,
+};
+use serde_json::{json, Value};
+use smithagents_app::app_root::{AppRoot, AppRootOptions, ShellFactory, ShowWorkspaces};
+use smithagents_app::app_state::AppStateStore;
+use smithagents_app::feedback::draft::DraftStore;
+use smithagents_app::layout_store::{saved_left_pane, LayoutStore};
+use smithagents_app::link::{LinkConfig, LinkFailure};
+use smithagents_app::model::{Action, Connection, ShellModel};
+use smithagents_app::shell::{Quit, Shell, ShellOptions, ToggleAgentsPane, LEFT_PANE_ID};
+use smithagents_app::shell_state::ShellState;
+use smithagents_app::tabs::SharedHost;
+use smithagents_app::view_models::LeftPaneMode;
+use smithagents_app::views::agents::{
+    EXPANDED_TITLE_ID, NEW_AGENT_ID, NOTICE_ID as AGENTS_NOTICE_ID,
+};
+use smithagents_app::views::banner::BANNER_ID;
+use smithagents_app::views::center::CHAT_NOTICE_ID;
+use smithagents_app::views::feedback::{FEEDBACK_SUBMIT_ID, SUBMIT_CONFIRM_ID, SUBMIT_IDEA_ID};
+use smithagents_app::views::intents::{CREATE_INPUT_ID, INTENTS_NEW_ID};
+use smithagents_app::views::rail::RailEntry;
+use smithagents_app::views::status_bar::{STATUS_BAR_ID, STATUS_LIMITS_ID, STATUS_MESSAGE_ID};
+use smithagents_app::views::title_bar::{TITLE_BAR_ID, TITLE_TEXT_ID};
+use smithagents_app::views::workspaces::{
+    workspace_choice_id, workspace_menu_id, workspace_open_id, workspace_row_id, BACK_ID,
+    CANCEL_FORM_ID, CARD_DOT_ID, CARD_ID, CREATE_ID, FORM_ERROR_ID, FORM_ID, FORM_TITLE_ID,
+    HEADING_ID, INTRO_ID, NAME_ERROR_ID, NAME_INPUT_ID, NEW_WORKSPACE_ID, NEW_WORKSPACE_ITEM_ID,
+    NOTICE_ID, PAGE_ID, REMOVE_CANCEL_ID, REMOVE_CONFIRM_ID, REMOVE_DESCRIPTION_ID,
+    REMOVE_ERROR_ID, REMOVE_TITLE_ID, ROW_LINE_ID, ROW_NAME_ID, SAVE_ID, WHERE_ID,
+    WORKSPACES_ITEM_ID,
+};
+use smithagents_app::workspace_vm::{EDIT_LABEL, OPEN_ANOTHER_FIRST, PAGE_INTRO, REMOVE_LABEL};
+use smithagents_app::workspaces::{
+    workspace_folder, WorkspaceId, LIST_READ_ONLY_TEXT, LIST_SET_ASIDE_TEXT, SET_ASIDE_FILE,
+    WORKSPACES_FILE,
+};
+use smithagents_app::{shell_options, AppConfig};
+use smithagents_center_host::{CenterTabHost, HostCall, PixelRect, RecordingHost, TabId};
+use smithagents_core::agent::{Agent, Repo, SourceControl};
+use smithagents_core::feedback::FeedbackSettings;
+use smithagents_core::ids::RepoId;
+use smithagents_core::intent::{IntentState, Phase};
+use smithagents_core::limits::LimitsStatus;
+use smithagents_theme::state::{AppearanceSettings, ThemeChoice};
+use smithagents_theme::tokens::Appearance;
+
+/// Studio's id in the lists the tests write.
+const STUDIO: &str = "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11";
+/// The id of an entry of a kind this version does not know.
+const NEWER: &str = "3b2f1a9e-5c4d-4e6f-8a7b-9c0d1e2f3a4b";
+
+fn studio() -> WorkspaceId {
+    WorkspaceId::parse(STUDIO).unwrap()
+}
+
+/// Writes `<home>/app-workspaces.json`: local, then Studio; `last_opened` as given.
+fn write_list(home: &Path, last_opened: Value) {
+    let list = json!({"version": 1, "last_opened": last_opened,
+        "workspaces": [{"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+                       {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local"}}]});
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+}
+
+fn open_id(cx: &mut TestAppContext, root: &Entity<AppRoot>) -> WorkspaceId {
+    root.read_with(cx, |root, _| root.open_id().clone())
+}
+
+/// The banner's text as a new frame draws it; empty when there is none.
+fn banner_text(cx: &mut TestAppContext, window: WindowHandle<Root>) -> String {
+    let mut text = String::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        text = window
+            .try_find(BANNER_ID)
+            .and_then(|banner| banner.label().map(str::to_owned))
+            .unwrap_or_default();
+    })
+    .unwrap();
+    text
+}
+
+fn shutdowns(host: &Rc<RefCell<RecordingHost>>) -> usize {
+    host.borrow()
+        .calls()
+        .iter()
+        .filter(|call| **call == HostCall::Shutdown)
+        .count()
+}
+
+fn without_bounds(calls: Vec<HostCall>) -> Vec<HostCall> {
+    calls
+        .into_iter()
+        .filter(|call| !matches!(call, HostCall::SetBounds(_)))
+        .collect()
+}
+
+fn frame(cx: &mut TestAppContext, window: WindowHandle<Root>) {
+    cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
+        .unwrap();
+}
+
+fn shell_state(cx: &mut TestAppContext, root: &Entity<AppRoot>) -> Entity<ShellState> {
+    root.read_with(cx, |root, cx| root.shell().read(cx).state().clone())
+}
+
+/// The status bar's message as the last frame drew it.
+fn status_text(cx: &mut TestAppContext, window: WindowHandle<Root>) -> String {
+    let mut text = String::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        text = window
+            .find(STATUS_MESSAGE_ID)
+            .label()
+            .unwrap_or_default()
+            .to_owned();
+    })
+    .unwrap();
+    text
+}
+
+/// The root in a test window over a recording engine, with one offline
+/// shell whose agents are `agents`, its app home `home`.
+struct Opened {
+    window: WindowHandle<Root>,
+    root: Entity<AppRoot>,
+    host: Rc<RefCell<RecordingHost>>,
+}
+
+fn open(cx: &mut TestAppContext, home: &Path, agents: Vec<Agent>) -> Opened {
+    let (tab_host, host, _) = recording_engine();
+    let (shells, _) = offline_shells(home, move |_| agents.clone());
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.to_owned(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+    );
+    frame(cx, window);
+    Opened { window, root, host }
+}
+
+/// Shells as the app builds them ([`shell_options`]) with a daemon that does
+/// not exist: each link fails to start it on its own thread, then waits an
+/// hour before it tries again.
+fn missing_daemon_shells(home: &Path) -> ShellFactory {
+    let app = AppConfig {
+        app_home: home.to_owned(),
+        daemon_bin: home.join("bin").join("smithagentsd"),
+        version: smithagents_core::VERSION.to_owned(),
+    };
+    Box::new(move |folder: &Path| {
+        let mut options = shell_options(&app, folder);
+        let link = options.link.as_mut().expect("a Workspace has a link");
+        // One failed start, then a long wait: the test never sees a retry.
+        link.backoff_min = Duration::from_secs(3600);
+        link.backoff_max = Duration::from_secs(3600);
+        options.system_appearance = Some(FakeAppearance::new(Appearance::Dark));
+        options
+    })
+}
+
+/// The list local (agent Mercury) and Studio (agent Venus), with local open,
+/// in a root over a recording engine with offline shells.
+struct TwoOpened {
+    window: WindowHandle<Root>,
+    root: Entity<AppRoot>,
+    host: Rc<RefCell<RecordingHost>>,
+    /// The folders the factory was asked for, in order.
+    folders: Rc<RefCell<Vec<PathBuf>>>,
+    mercury: Agent,
+    venus: Agent,
+}
+
+fn open_two(cx: &mut TestAppContext, home: &Path) -> TwoOpened {
+    write_list(home, Value::Null);
+    open_listed(cx, home)
+}
+
+/// [`open_two`] on the list already in `home`.
+fn open_listed(cx: &mut TestAppContext, home: &Path) -> TwoOpened {
+    open_listed_with(cx, home, false)
+}
+
+/// [`open_listed`]; `list_read_only` as `run` passes it when another app
+/// process holds the app home's lock.
+fn open_listed_with(cx: &mut TestAppContext, home: &Path, list_read_only: bool) -> TwoOpened {
+    let (mercury, venus) = (agent("Mercury"), agent("Venus"));
+    let local = home.to_owned();
+    let (in_local, in_studio) = (mercury.clone(), venus.clone());
+    let (shells, folders) = offline_shells(home, move |folder| {
+        if folder == local {
+            vec![in_local.clone()]
+        } else {
+            vec![in_studio.clone()]
+        }
+    });
+    let (tab_host, host, _) = recording_engine();
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.to_owned(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only,
+        },
+    );
+    frame(cx, window);
+    TwoOpened {
+        window,
+        root,
+        host,
+        folders,
+        mercury,
+        venus,
+    }
+}
+
+/// Opens Workspace `id` in the root's window, then draws a frame.
+fn open_workspace(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    root: &Entity<AppRoot>,
+    id: &WorkspaceId,
+) {
+    cx.update_window(window.into(), |_, window, cx| {
+        root.update(cx, |root, cx| root.open_workspace(id, window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    frame(cx, window);
+}
+
+/// Each call in a few words: `open 1 Mercury`, `show 1`, `close 1`.
+fn kinds(calls: Vec<HostCall>) -> Vec<String> {
+    calls
+        .iter()
+        .map(|call| match call {
+            HostCall::Attach => "attach".to_owned(),
+            HostCall::Open { spec, .. } => format!("open {} {}", spec.id.0, spec.title),
+            HostCall::Close(id) => format!("close {}", id.0),
+            HostCall::Show(id) => format!("show {}", id.0),
+            HostCall::SetBounds(_) => "bounds".to_owned(),
+            HostCall::PushTheme(_) => "theme".to_owned(),
+            HostCall::OpenExternal(url) => format!("external {}", url.as_str()),
+            HostCall::Shutdown => "shutdown".to_owned(),
+        })
+        .collect()
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+}
+
+fn right_entry(cx: &mut TestAppContext, root: &Entity<AppRoot>) -> RailEntry {
+    shell_state(cx, root).read_with(cx, |state, _| state.right_entry())
+}
+
+#[gpui_kit::test]
+fn the_root_builds_the_engine_once_and_one_shell_on_it(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let app_home = home.path().to_owned();
+    let mercury = agent("Mercury");
+    let (tab_host, host, built) = recording_engine();
+    let given = vec![mercury.clone()];
+    let (shells, folders) = offline_shells(&app_home, move |_| given.clone());
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: app_home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+    );
+    frame(cx, window);
+
+    assert_eq!(built.get(), 1);
+    assert_eq!(*folders.borrow(), vec![app_home.clone()]);
+    assert_eq!(host.borrow().calls(), [HostCall::Attach]);
+
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::OpenTab(mercury.id), cx)
+    });
+    assert_eq!(host.borrow().opened_ids(), vec![TabId(1)]);
+
+    // The shell fills the window: its status bar runs along the bottom edge.
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let bar = window.find(STATUS_BAR_ID).bounds();
+        assert_eq!((bar.left(), bar.right()), (px(0.), px(1200.)));
+        assert_eq!(bar.bottom(), px(800.));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn closing_the_window_closes_the_tabs_then_shuts_the_engine_down_once(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let mercury = agent("Mercury");
+    let Opened { window, root, host } = open(cx, home.path(), vec![mercury.clone()]);
+    let state = shell_state(cx, &root);
+    state.update(cx, |state, cx| {
+        state.dispatch(Action::OpenTab(mercury.id), cx)
+    });
+    let weak = state.downgrade();
+    drop((state, root));
+
+    cx.update_window(window.into(), |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+
+    let calls = without_bounds(host.borrow().calls().to_vec());
+    assert_eq!(
+        calls[calls.len() - 2..],
+        [HostCall::Close(TabId(1)), HostCall::Shutdown]
+    );
+    assert!(weak.upgrade().is_none(), "the shell's state is gone");
+    cx.quit();
+    assert_eq!(shutdowns(&host), 1, "not again at quit");
+}
+
+#[gpui_kit::test]
+fn quitting_with_the_window_open_shuts_the_engine_down_once(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let mercury = agent("Mercury");
+    let Opened { root, host, .. } = open(cx, home.path(), vec![mercury.clone()]);
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::OpenTab(mercury.id), cx)
+    });
+    drop(root);
+
+    cx.quit();
+
+    assert_eq!(shutdowns(&host), 1);
+    let calls = without_bounds(host.borrow().calls().to_vec());
+    assert_eq!(
+        calls[calls.len() - 2..],
+        [HostCall::Close(TabId(1)), HostCall::Shutdown]
+    );
+}
+
+#[gpui_kit::test]
+fn quit_saves_the_shells_layout(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let Opened { root, .. } = open(cx, home.path(), vec![]);
+    // A change whose save is still debounced when Quit comes.
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.set_left_pane_mode(LeftPaneMode::Compact, cx)
+    });
+    drop(root);
+
+    cx.update(|cx| cx.dispatch_action(&Quit));
+    cx.run_until_parked();
+
+    let saved = LayoutStore::new(home.path())
+        .load()
+        .expect("the layout was saved");
+    assert_eq!(
+        saved_left_pane(&saved).map(|left| left.mode),
+        Some(LeftPaneMode::Compact)
+    );
+}
+
+#[gpui_kit::test]
+fn an_engine_that_cannot_attach_is_said_in_the_status_bar(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let (tab_host, host, _) = engine_on(NoWindowHost::default());
+    let (shells, _) = offline_shells(home.path(), |_| vec![]);
+    let (window, _root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.path().to_owned(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+    );
+    assert_eq!(
+        status_text(cx, window),
+        "Chats cannot show: web engine error: no window"
+    );
+    assert_eq!(
+        host.borrow().0.calls(),
+        [HostCall::Attach],
+        "attached once, by the root"
+    );
+}
+
+#[gpui_kit::test]
+fn shutting_a_shell_down_stops_its_link_and_does_it_once(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let missing = home.path().join("bin").join("smithagentsd");
+    let mut link = LinkConfig::new(
+        home.path().join("home"),
+        missing,
+        smithagents_core::VERSION.to_owned(),
+    );
+    // One failed start, then a long wait: the test never sees a retry.
+    link.backoff_min = Duration::from_secs(3600);
+    link.backoff_max = Duration::from_secs(3600);
+    let host = SharedHost::new(RecordingHost::default());
+    let handle = host.handle();
+    let (_window, shell) = open_shell_options(
+        cx,
+        ShellOptions {
+            link: Some(link),
+            tab_host: Some(Box::new(move |_: &mut App| {
+                Box::new(host) as Box<dyn CenterTabHost>
+            })),
+            ..Default::default()
+        },
+        (1200., 800.),
+    );
+    // No `allow_link_threads`: nothing runs the scheduler while the link's
+    // thread lives, so the thread wakes no task of the shell's.
+    let state = shell.read_with(cx, |shell, _| shell.state().clone());
+    assert!(state.read_with(cx, |state, _| state.link().is_some()));
+
+    shell.update(cx, |shell, cx| shell.shut_down(None, cx));
+    shell.update(cx, |shell, cx| shell.shut_down(None, cx));
+
+    assert!(state.read_with(cx, |state, _| state.link().is_none()));
+    assert_eq!(
+        shutdowns(&handle),
+        1,
+        "a shell built alone still owns its host"
+    );
+}
+
+#[gpui_kit::test]
+fn the_app_opens_the_workspace_it_had_open_last(cx: &mut TestAppContext) {
+    allow_link_threads(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list(&home, json!(STUDIO));
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells: missing_daemon_shells(&home),
+            list_read_only: false,
+        },
+    );
+    assert_eq!(open_id(cx, &root), studio());
+    let state = shell_state(cx, &root);
+    assert_eq!(
+        state.read_with(cx, |state, _| state.workspace_name().to_owned()),
+        "Studio"
+    );
+
+    // The link fails to start the missing daemon on its own thread, then
+    // says it is reconnecting; the poll brings its error into the banner.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        let label = banner_text(cx, window);
+        if label.starts_with("Reconnecting to Studio…\ncould not start ") {
+            assert!(label.contains("smithagentsd"), "{label}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "the banner reads {label:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(home
+        .join("app-workspaces")
+        .join(STUDIO)
+        .join("run")
+        .join("daemon.log")
+        .is_file());
+    assert!(!home.join("run").exists(), "local's daemon was not started");
+}
+
+#[gpui_kit::test]
+fn a_first_launch_opens_local_and_writes_no_list(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let (tab_host, _, _) = recording_engine();
+    let (shells, folders) = offline_shells(&home, |_| vec![]);
+    let (_window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+    );
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    assert_eq!(*folders.borrow(), vec![home.clone()]);
+    assert_eq!(
+        shell_state(cx, &root).read_with(cx, |state, _| state.workspace_name().to_owned()),
+        "Local"
+    );
+    assert!(!home.join(WORKSPACES_FILE).exists());
+}
+
+#[gpui_kit::test]
+fn a_last_opened_that_is_gone_opens_local(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // An id that no entry has.
+    write_list(&home, json!("0d3f8a52-9a4e-4f1b-8c2d-5e6f7a8b9c0d"));
+    let written = fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap();
+    let (tab_host, _, _) = recording_engine();
+    let (shells, folders) = offline_shells(&home, |_| vec![]);
+    let (_window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+    );
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    assert_eq!(*folders.borrow(), vec![home.clone()]);
+    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 2);
+    assert_eq!(
+        fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap(),
+        written,
+        "launching writes nothing"
+    );
+}
+
+#[gpui_kit::test]
+fn an_unreadable_list_is_said_in_the_status_bar_and_stays(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    fs::write(home.join(WORKSPACES_FILE), "{not json").unwrap();
+    let Opened { window, root, .. } = open(cx, &home, vec![]);
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    assert_eq!(status_text(cx, window), LIST_SET_ASIDE_TEXT);
+    assert_eq!(
+        fs::read_to_string(home.join(SET_ASIDE_FILE)).unwrap(),
+        "{not json"
+    );
+
+    let state = shell_state(cx, &root);
+    for connection in [Connection::Reconnecting, Connection::Connected] {
+        state.update(cx, |state, cx| {
+            state.dispatch(Action::ConnectionChanged(connection), cx)
+        });
+    }
+    assert_eq!(status_text(cx, window), LIST_SET_ASIDE_TEXT);
+}
+
+#[gpui_kit::test]
+fn a_list_that_cannot_be_set_aside_is_said_once_connected_and_kept(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    fs::write(home.join(WORKSPACES_FILE), "{not json").unwrap();
+    // Something at the set-aside name: the file cannot be set aside.
+    fs::create_dir(home.join(SET_ASIDE_FILE)).unwrap();
+    // Shells that start out connecting, as the app's do.
+    let (mut offline, _) = offline_shells(&home, |_| vec![]);
+    let shells: ShellFactory = Box::new(move |folder: &Path| ShellOptions {
+        model: ShellModel::new(),
+        ..offline(folder)
+    });
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+    );
+    assert_eq!(status_text(cx, window), "Connecting to Local…");
+
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::ConnectionChanged(Connection::Connected), cx)
+    });
+    let shown = status_text(cx, window);
+    assert!(
+        shown.starts_with("The list of Workspaces could not be read or set aside ("),
+        "{shown}"
+    );
+    assert!(
+        shown.ends_with("). Changes to the list are not saved."),
+        "{shown}"
+    );
+    assert_eq!(
+        fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap(),
+        "{not json",
+        "the owner's file stays where it was"
+    );
+}
+
+#[gpui_kit::test]
+fn switching_closes_the_first_workspaces_tabs_and_never_reuses_an_id(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened {
+        window,
+        root,
+        host,
+        mercury,
+        venus,
+        ..
+    } = open_two(cx, dir.path());
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::OpenTab(mercury.id), cx)
+    });
+
+    open_workspace(cx, window, &root, &studio());
+    let state = shell_state(cx, &root);
+    state.update(cx, |state, cx| {
+        state.dispatch(Action::OpenTab(venus.id), cx)
+    });
+    // The new shell numbers its tabs from 1 again, as the old one did.
+    assert_eq!(
+        state.read_with(cx, |state, _| state.tab_id(venus.id)),
+        Some(TabId(1))
+    );
+
+    let after_attach = || {
+        let calls = host.borrow().calls().to_vec();
+        assert_eq!(calls[0], HostCall::Attach, "attached once, by the root");
+        kinds(without_bounds(calls[1..].to_vec()))
+    };
+    assert_eq!(
+        after_attach(),
+        [
+            "open 1 Mercury",
+            "show 1",
+            "close 1",
+            "open 2 Venus",
+            "show 2"
+        ]
+    );
+    assert_eq!(shutdowns(&host), 0);
+
+    drop((state, root));
+    cx.quit();
+    // Venus's tab, the new shell's tab 1, closes as the engine's tab 2:
+    // the old page, the engine's tab 1, hears nothing more.
+    assert_eq!(after_attach()[5..], ["close 2", "shutdown"]);
+    assert_eq!(shutdowns(&host), 1);
+    assert_eq!(host.borrow().calls().last(), Some(&HostCall::Shutdown));
+}
+
+#[gpui_kit::test]
+fn switching_drops_the_first_shell_and_stops_its_link(cx: &mut TestAppContext) {
+    allow_link_threads(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list(&home, Value::Null);
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells: missing_daemon_shells(&home),
+            list_read_only: false,
+        },
+    );
+    frame(cx, window);
+    let first = root.read_with(cx, |root, cx| root.shell().read(cx).state().downgrade());
+    // The first link fails to start the missing daemon, then waits an hour
+    // before it tries again: the switch does not wait for that.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while first.upgrade().unwrap().read_with(cx, |state, _| {
+        state.link().expect("a link").last_failure().is_none()
+    }) {
+        assert!(Instant::now() < deadline, "the first link never failed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let started = Instant::now();
+    open_workspace(cx, window, &root, &studio());
+    // Generous: it tells local work from a wait for the hour-long backoff.
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "the switch took {:?}",
+        started.elapsed()
+    );
+
+    assert!(
+        first.upgrade().is_none(),
+        "the first shell's state, and its link, are gone"
+    );
+    assert_eq!(open_id(cx, &root), studio());
+    let new_state = shell_state(cx, &root);
+    assert_eq!(
+        new_state.read_with(cx, |state, _| state.workspace_name().to_owned()),
+        "Studio"
+    );
+    assert!(!new_state.read_with(cx, |state, _| state.link().unwrap().is_finished()));
+}
+
+#[gpui_kit::test]
+fn the_layout_is_saved_before_the_next_workspace_opens(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened { window, root, .. } = open_two(cx, dir.path());
+    // A change whose save is still debounced when the switch comes: only
+    // the root's shutdown of the shell, before the next one is built,
+    // writes it in time (the old shell's own release comes after).
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.set_left_pane_mode(LeftPaneMode::Compact, cx)
+    });
+
+    open_workspace(cx, window, &root, &studio());
+
+    let new_state = shell_state(cx, &root);
+    assert_eq!(
+        new_state.read_with(cx, |state, _| state.left_pane_mode()),
+        LeftPaneMode::Compact
+    );
+}
+
+#[gpui_kit::test]
+fn each_workspace_keeps_its_own_app_state(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let TwoOpened { window, root, .. } = open_two(cx, &home);
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.set_right_entry(RailEntry::Intents, cx)
+    });
+
+    open_workspace(cx, window, &root, &studio());
+    assert_eq!(right_entry(cx, &root), RailEntry::Settings);
+
+    open_workspace(cx, window, &root, &WorkspaceId::local());
+    assert_eq!(right_entry(cx, &root), RailEntry::Intents);
+    assert_eq!(
+        AppStateStore::new(&home).load().right_pane,
+        Some(RailEntry::Intents)
+    );
+    let studio_folder = workspace_folder(&home, &studio());
+    assert_eq!(AppStateStore::new(&studio_folder).load().right_pane, None);
+}
+
+/// The status bar's limits zone as a new frame draws it, if one is drawn.
+fn limits_zone_text(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Option<String> {
+    let mut text = None;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        text = window
+            .try_find(STATUS_LIMITS_ID)
+            .and_then(|zone| zone.label().map(str::to_owned));
+    })
+    .unwrap();
+    text
+}
+
+#[gpui_kit::test]
+fn a_switch_drops_the_limits_status_of_the_workspace_it_leaves(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened { window, root, .. } = open_two(cx, dir.path());
+    // Local's daemon has said its limits: its machine, none held.
+    let status: LimitsStatus = serde_json::from_value(json!({
+        "at": "2026-11-28T15:04:05Z",
+        "machine": {
+            "cpu_percent": 12.0,
+            "memory": {"available_bytes": 6549825126u64, "total_bytes": 17179869184u64},
+            "disks": [{"repo_id": null, "available_bytes": 128849018880u64,
+                       "total_bytes": 494384795648u64}]
+        },
+        "usage": {
+            "day": {"from": "2026-11-28T05:00:00Z", "to": "2026-11-29T05:00:00Z",
+                    "counted_tokens": 0, "input_tokens": 0, "output_tokens": 0,
+                    "cache_creation_tokens": 0, "cache_read_tokens": 0,
+                    "cost_usd": 0.0, "runs": 0},
+            "week": {"from": "2026-11-23T05:00:00Z", "to": "2026-11-30T05:00:00Z",
+                     "counted_tokens": 0, "input_tokens": 0, "output_tokens": 0,
+                     "cache_creation_tokens": 0, "cache_read_tokens": 0,
+                     "cost_usd": 0.0, "runs": 0}
+        },
+        "plan": [],
+        "holds": []
+    }))
+    .unwrap();
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::LimitsLoaded(status), cx)
+    });
+    assert_eq!(
+        limits_zone_text(cx, window).as_deref(),
+        Some("CPU 12% · Memory 6.1 GB free · Disk 120 GB free"),
+        "local's limits are shown"
+    );
+
+    open_workspace(cx, window, &root, &studio());
+
+    assert_eq!(open_id(cx, &root), studio());
+    assert_eq!(
+        limits_zone_text(cx, window),
+        None,
+        "Studio's daemon has said nothing yet"
+    );
+    assert!(shell_state(cx, &root).read_with(cx, |state, _| state.limits_zone().is_none()));
+}
+
+/// A repository with git at `path`.
+fn git_repo(path: &str) -> Repo {
+    let at: DateTime<Utc> = "2026-11-20T09:00:00Z".parse().unwrap();
+    Repo {
+        id: RepoId::new(),
+        path: path.into(),
+        source_control: Some(SourceControl::Git {
+            default_branch: "main".into(),
+        }),
+        created_at: at,
+    }
+}
+
+/// Clicks the element `id` on a fresh frame, then draws the next one.
+fn click(cx: &mut TestAppContext, window: WindowHandle<Root>, id: impl Into<ElementId>) {
+    let id = id.into();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(id, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    frame(cx, window);
+}
+
+/// Offline shells whose feedback draft is in their own folder, with
+/// `setup`'s capturer, picker and frame hops, and its commands sent to
+/// `fake`; `repo` is their one repository, the meta repository.
+fn feedback_shells(
+    home: &Path,
+    setup: &Rc<FeedbackSetup>,
+    fake: &Rc<FakeFeedback>,
+    repo: &Repo,
+) -> ShellFactory {
+    let (mut offline, _) = offline_shells(home, |_| vec![]);
+    let (repo, commands, feedback_setup) = (repo.clone(), fake.clone(), setup.clone());
+    Box::new(move |folder: &Path| {
+        let mut model = model_with(vec![], vec![], vec![repo.clone()]);
+        model.apply(Action::FeedbackSettingsLoaded(FeedbackSettings {
+            meta_repo_id: Some(repo.id),
+        }));
+        let mut feedback = feedback_setup.options().feedback.expect("feedback options");
+        feedback.store = Some(DraftStore::new(folder));
+        ShellOptions {
+            model,
+            feedback: Some(feedback),
+            feedback_commands: Some(commands.clone()),
+            intent_commands: Some(Rc::new(FakeIntents::default())),
+            ..offline(folder)
+        }
+    })
+}
+
+/// Whether `image` is in the window's atlas.
+fn in_atlas(cx: &mut TestAppContext, window: WindowHandle<Root>, image: &Arc<RenderImage>) -> bool {
+    cx.update_window(window.into(), |_, window, _| {
+        window.has_image_atlas_entry(image)
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+fn a_switch_takes_the_old_shells_pictures_out_of_the_atlas(cx: &mut TestAppContext) {
+    let setup = Rc::new(FeedbackSetup::new());
+    let home = setup.home.path().to_owned();
+    write_list(&home, Value::Null);
+    let shells = feedback_shells(
+        &home,
+        &setup,
+        &Rc::new(FakeFeedback::default()),
+        &git_repo("/work/alpha"),
+    );
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+    );
+    frame(cx, window);
+
+    // In local: a screenshot, its card's thumbnail drawn.
+    click(cx, window, RailEntry::Feedback.element_id());
+    let feedback = root.read_with(cx, |root, cx| root.shell().read(cx).feedback().clone());
+    capture_now(cx, window, &feedback, &setup);
+    act(cx, window, &feedback, |feedback, _, cx| {
+        feedback.finish_annotating(cx)
+    });
+    frame(cx, window);
+    let shot = feedback.read_with(cx, |feedback, _| feedback.draft().attachments[0].id.clone());
+    let thumbnail = feedback
+        .read_with(cx, |feedback, _| feedback.thumbnail(&shot))
+        .expect("a thumbnail");
+    assert!(in_atlas(cx, window, &thumbnail), "the card drew it");
+    // Then the annotator open on it again, its picture drawn.
+    act(cx, window, &feedback, |feedback, _, cx| {
+        feedback.open_annotator(&shot, cx)
+    });
+    frame(cx, window);
+    let annotator = root
+        .read_with(cx, |root, cx| root.shell().read(cx).annotator().cloned())
+        .expect("the annotator is open");
+    let picture = annotator
+        .read_with(cx, |annotator, _| annotator.image())
+        .expect("the picture is decoded");
+    assert!(in_atlas(cx, window, &picture));
+    drop((feedback, annotator));
+
+    open_workspace(cx, window, &root, &studio());
+
+    assert!(
+        !in_atlas(cx, window, &picture),
+        "the annotator's picture left the atlas"
+    );
+    assert!(
+        !in_atlas(cx, window, &thumbnail),
+        "the thumbnail left the atlas"
+    );
+}
+
+#[gpui_kit::test]
+fn a_feedback_upload_cut_off_by_a_switch_leaves_its_draft(cx: &mut TestAppContext) {
+    let setup = Rc::new(FeedbackSetup::new());
+    let home = setup.home.path().to_owned();
+    write_list(&home, Value::Null);
+    let alpha = git_repo("/work/alpha");
+    // Every shell sends its feedback to one fake, which answers a submit
+    // only when the test does.
+    let fake = Rc::new(FakeFeedback::default());
+    let shells = feedback_shells(&home, &setup, &fake, &alpha);
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+    );
+    // Tall enough for the whole Submit screen.
+    cx.simulate_window_resize(window.into(), size(px(1200.), px(1400.)));
+    frame(cx, window);
+
+    // In local: one screenshot, then the Submit screen, "Fix the zoom", sent.
+    click(cx, window, RailEntry::Feedback.element_id());
+    let feedback = root.read_with(cx, |root, cx| root.shell().read(cx).feedback().clone());
+    capture_now(cx, window, &feedback, &setup);
+    act(cx, window, &feedback, |feedback, _, cx| {
+        feedback.finish_annotating(cx)
+    });
+    drop(feedback);
+    frame(cx, window);
+    fake.queue_targets(Ok(targets(&[(alpha.id, false, None)], true, false)));
+    click(cx, window, FEEDBACK_SUBMIT_ID);
+    click(cx, window, SUBMIT_IDEA_ID);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.input("Fix the zoom", cx)
+    })
+    .unwrap();
+    frame(cx, window);
+    click(cx, window, SUBMIT_CONFIRM_ID);
+    assert_eq!(fake.outcomes_waiting(), 1);
+    let sent = fake.submits()[0].0.submission_id;
+
+    open_workspace(cx, window, &root, &studio());
+    // A complete answer naming the issue made: had it reached local's
+    // Submit screen, the draft would be deleted.
+    fake.answer_outcome(Ok(outcome_with_issue(
+        sent,
+        alpha.id,
+        "https://github.com/octo/alpha/issues/1",
+    )));
+    cx.run_until_parked();
+    let draft = home.join("feedback").join("draft");
+    assert!(
+        draft.join("draft.json").is_file() && draft.join("submission.json").is_file(),
+        "an answer that reached no shell deleted nothing"
+    );
+
+    open_workspace(cx, window, &root, &WorkspaceId::local());
+    let feedback = root.read_with(cx, |root, cx| root.shell().read(cx).feedback().clone());
+    feedback.read_with(cx, |feedback, _| {
+        assert!(!feedback.submitting());
+        assert_eq!(feedback.draft().main_idea, "Fix the zoom");
+        assert_eq!(
+            feedback.pending().map(|pending| pending.submission_id),
+            Some(sent),
+            "Submit sends it again under the same id"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn opening_records_last_opened_and_the_open_one_rebuilds_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list(&home, Value::Null);
+    // An entry of a kind this version does not know, listed after them.
+    let mut list = read_json(&home.join(WORKSPACES_FILE));
+    list["workspaces"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": NEWER, "name": "Far away", "runtime": {"kind": "ssh"}}));
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+    let TwoOpened {
+        window,
+        root,
+        folders,
+        ..
+    } = open_listed(cx, &home);
+    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 3);
+    let written = fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap();
+    let shell = root.read_with(cx, |root, _| root.shell().clone());
+
+    open_workspace(cx, window, &root, &WorkspaceId::local());
+    assert_eq!(root.read_with(cx, |root, _| root.shell().clone()), shell);
+    assert_eq!(folders.borrow().len(), 1);
+
+    // An id the list does not hold, and a listed one of a newer kind.
+    for id in [WorkspaceId::random(), WorkspaceId::parse(NEWER).unwrap()] {
+        open_workspace(cx, window, &root, &id);
+        assert_eq!(root.read_with(cx, |root, _| root.shell().clone()), shell);
+        assert_eq!(open_id(cx, &root), WorkspaceId::local());
+        assert_eq!(folders.borrow().len(), 1);
+        assert_eq!(
+            fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap(),
+            written,
+            "nothing is written"
+        );
+    }
+
+    open_workspace(cx, window, &root, &studio());
+    assert_eq!(
+        *folders.borrow(),
+        vec![home.clone(), workspace_folder(&home, &studio())]
+    );
+    let json = read_json(&home.join(WORKSPACES_FILE));
+    assert_eq!(json["last_opened"], STUDIO);
+    assert_eq!(
+        json["workspaces"][2],
+        json!({"id": NEWER, "name": "Far away", "runtime": {"kind": "ssh"}}),
+        "the newer kind is kept as read"
+    );
+}
+
+#[gpui_kit::test]
+fn a_list_that_cannot_be_saved_still_switches_and_says_so(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list(&home, Value::Null);
+    // Shells that start out connecting, as the app's do.
+    let (mut offline, _) = offline_shells(&home, |_| vec![]);
+    let shells: ShellFactory = Box::new(move |folder: &Path| ShellOptions {
+        model: ShellModel::new(),
+        ..offline(folder)
+    });
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+    );
+    // The list's file becomes a folder holding a file: no save can replace it.
+    let file = home.join(WORKSPACES_FILE);
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    fs::write(file.join("kept"), "").unwrap();
+
+    open_workspace(cx, window, &root, &studio());
+
+    assert_eq!(open_id(cx, &root), studio());
+    assert_eq!(status_text(cx, window), "Connecting to Studio…");
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::ConnectionChanged(Connection::Connected), cx)
+    });
+    let shown = status_text(cx, window);
+    assert!(
+        shown.starts_with("Could not save the list of Workspaces: "),
+        "{shown}"
+    );
+    assert!(file.join("kept").is_file());
+}
+
+// ---- The start page -------------------------------------------------------
+
+/// The id of an entry of a newer kind whose name is blank.
+const BLANK: &str = "5e6f7a8b-9c0d-4e1f-8a2b-3c4d5e6f7a8b";
+
+/// Presses `key` on a fresh frame, then draws the next one.
+fn press(cx: &mut TestAppContext, window: WindowHandle<Root>, key: &str) {
+    cx.update_window(window.into(), |_, window, cx| window.press(key, cx))
+        .unwrap();
+    cx.run_until_parked();
+    frame(cx, window);
+}
+
+fn page_shown(cx: &mut TestAppContext, root: &Entity<AppRoot>) -> bool {
+    root.read_with(cx, |root, _| root.page_shown())
+}
+
+/// What a drawn element reads: a `Label`'s text (its value), else its name.
+fn reads(element: gpui_kit::test::ElementSnapshot) -> String {
+    element
+        .value()
+        .or(element.label())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// What the element `id` reads on a fresh frame.
+fn label(cx: &mut TestAppContext, window: WindowHandle<Root>, id: impl Into<ElementId>) -> String {
+    let id = id.into();
+    let mut text = String::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        text = reads(window.find(id));
+    })
+    .unwrap();
+    text
+}
+
+/// What the row of Workspace `id` reads on a fresh frame: its name, its
+/// line, then its open button's label when it has one.
+fn row_texts(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &WorkspaceId) -> Vec<String> {
+    let mut texts = Vec::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let row = window.within(workspace_row_id(id));
+        for part in [
+            ElementId::from(ROW_NAME_ID),
+            ElementId::from(ROW_LINE_ID),
+            workspace_open_id(id),
+        ] {
+            texts.extend(row.try_find(part).map(reads));
+        }
+    })
+    .unwrap();
+    texts
+}
+
+fn host_calls(host: &Rc<RefCell<RecordingHost>>) -> Vec<HostCall> {
+    host.borrow().calls().to_vec()
+}
+
+/// The rectangle the engine was told last.
+fn last_bounds(host: &Rc<RefCell<RecordingHost>>) -> PixelRect {
+    host_calls(host)
+        .into_iter()
+        .rev()
+        .find_map(|call| match call {
+            HostCall::SetBounds(rect) => Some(rect),
+            _ => None,
+        })
+        .expect("the engine was told a rectangle")
+}
+
+fn closes(host: &Rc<RefCell<RecordingHost>>) -> usize {
+    host_calls(host)
+        .iter()
+        .filter(|call| matches!(call, HostCall::Close(_)))
+        .count()
+}
+
+fn current_shell(cx: &mut TestAppContext, root: &Entity<AppRoot>) -> Entity<Shell> {
+    root.read_with(cx, |root, _| root.shell().clone())
+}
+
+/// The center's rectangle, as the shell last reported it.
+fn center_rect(cx: &mut TestAppContext, root: &Entity<AppRoot>) -> PixelRect {
+    shell_state(cx, root)
+        .read_with(cx, |state, _| state.center_rect())
+        .expect("the center was laid out")
+}
+
+fn action_available(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    action: &dyn gpui_kit::Action,
+) -> bool {
+    let mut available = false;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        available = window.is_action_available(action, cx);
+    })
+    .unwrap();
+    available
+}
+
+/// Whether the focus is in the shell: its own keys act (it handles the pane
+/// toggles on its own element only).
+fn shell_has_focus(cx: &mut TestAppContext, window: WindowHandle<Root>) -> bool {
+    action_available(cx, window, &ToggleAgentsPane)
+}
+
+/// Makes the window the active one, as the app's is: focus listeners hear
+/// only an active window's focus.
+fn activate(cx: &mut TestAppContext, window: WindowHandle<Root>) {
+    cx.update_window(window.into(), |_, window, _| window.activate_window())
+        .unwrap();
+    frame(cx, window);
+}
+
+/// [`open`], with Mercury's chat open and drawn, in the active window.
+fn open_with_a_chat(cx: &mut TestAppContext, home: &Path) -> Opened {
+    let mercury = agent("Mercury");
+    let opened = open(cx, home, vec![mercury.clone()]);
+    activate(cx, opened.window);
+    shell_state(cx, &opened.root).update(cx, |state, cx| {
+        state.dispatch(Action::OpenTab(mercury.id), cx)
+    });
+    cx.run_until_parked();
+    frame(cx, opened.window);
+    opened
+}
+
+#[gpui_kit::test]
+fn cmd_shift_o_shows_the_page_over_the_open_workspace_and_escape_returns(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let Opened { window, root, host } = open_with_a_chat(cx, home.path());
+    let shell = current_shell(cx, &root);
+    let before = last_bounds(&host);
+    assert_eq!(before, center_rect(cx, &root));
+    assert!(shell_has_focus(cx, window));
+
+    press(cx, window, "cmd-shift-o");
+    assert!(page_shown(cx, &root));
+    assert_eq!(label(cx, window, HEADING_ID), "Workspaces");
+    assert_eq!(label(cx, window, INTRO_ID), PAGE_INTRO);
+    assert_eq!(label(cx, window, BACK_ID), "Back to Local");
+    assert_eq!(
+        label(cx, window, workspace_open_id(&WorkspaceId::local())),
+        "Back to it"
+    );
+    assert_eq!(
+        row_texts(cx, window, &WorkspaceId::local()),
+        ["Local", "This computer", "Back to it"]
+    );
+    assert_eq!(
+        last_bounds(&host),
+        PixelRect {
+            w: 0.0,
+            h: 0.0,
+            ..before
+        }
+    );
+    assert_eq!(closes(&host), 0);
+    assert_eq!(
+        current_shell(cx, &root),
+        shell,
+        "the open Workspace stays underneath"
+    );
+    assert!(
+        !shell_has_focus(cx, window),
+        "the shell under the page takes no keys"
+    );
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        // From the title bar's bottom to the window's.
+        let page = window.find(PAGE_ID).bounds();
+        let bar = window.find(TITLE_BAR_ID).bounds();
+        assert_eq!(
+            (page.origin.y, page.bottom(), page.left(), page.right()),
+            (bar.bottom(), px(800.), px(0.), px(1200.))
+        );
+        assert!(window.try_find(NOTICE_ID).is_none(), "the list is saved");
+    })
+    .unwrap();
+
+    press(cx, window, "escape");
+    assert!(!page_shown(cx, &root));
+    assert_eq!(last_bounds(&host), before, "the rectangle of before");
+    assert_eq!(last_bounds(&host), center_rect(cx, &root));
+    assert!(shell_has_focus(cx, window));
+}
+
+#[gpui_kit::test]
+fn a_click_on_the_title_bar_leaves_the_keys_with_the_page(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let Opened { window, root, host } = open_with_a_chat(cx, home.path());
+    press(cx, window, "cmd-shift-o");
+
+    // The title bar is the shell's: a click there would give the shell
+    // under the page the focus, and ⌘W would close a chat no one sees.
+    click(cx, window, TITLE_TEXT_ID);
+    assert!(page_shown(cx, &root));
+    assert!(!shell_has_focus(cx, window));
+    press(cx, window, "cmd-w");
+    assert_eq!(closes(&host), 0);
+
+    press(cx, window, "escape");
+    assert!(!page_shown(cx, &root));
+    assert!(shell_has_focus(cx, window));
+}
+
+fn dialog_open(cx: &mut TestAppContext, window: WindowHandle<Root>) -> bool {
+    let mut open = false;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        open = window.has_active_dialog(cx);
+    })
+    .unwrap();
+    open
+}
+
+#[gpui_kit::test]
+fn a_dialog_over_the_page_keeps_the_focus_and_its_keys(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let Opened { window, root, .. } = open_with_a_chat(cx, home.path());
+    press(cx, window, "cmd-shift-o");
+
+    // A confirmation drawn by the Kit's dialog layer, beside the root's view,
+    // as the page's own Remove… will be.
+    let confirmed = Rc::new(Cell::new(0));
+    for key in ["enter", "escape"] {
+        let ok = confirmed.clone();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.open_alert_dialog(cx, move |alert, _, _| {
+                let ok = ok.clone();
+                alert
+                    .title("Remove Studio from this app?")
+                    .on_ok(move |_, _, _| {
+                        ok.set(ok.get() + 1);
+                        true
+                    })
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        frame(cx, window);
+        assert!(dialog_open(cx, window), "{key}");
+
+        press(cx, window, key);
+        assert!(!dialog_open(cx, window), "{key} closed the dialog");
+        assert!(page_shown(cx, &root), "{key} left the page shown");
+        assert!(!shell_has_focus(cx, window), "{key}");
+    }
+    assert_eq!(confirmed.get(), 1, "Enter confirmed in the dialog");
+
+    // The dialog gave the focus back to the page: Escape closes it now.
+    press(cx, window, "escape");
+    assert!(!page_shown(cx, &root));
+}
+
+/// Presses `key` as the platform sends it, a key down then a key up, and
+/// draws no frame of its own: only those GPUI draws itself when the key
+/// changed what is shown, as it does in the app.
+fn press_alone(cx: &mut TestAppContext, window: WindowHandle<Root>, key: &str) {
+    cx.update_window(window.into(), |_, window, cx| {
+        let keystroke = Keystroke::parse_with_os(key, cx.platform_info().os).unwrap();
+        window.dispatch_event(
+            PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+    })
+    .unwrap();
+}
+
+/// Whether the shell's keys act on the frame last drawn, without drawing
+/// another: what a key pressed now would reach.
+fn shell_has_keys_now(cx: &mut TestAppContext, window: WindowHandle<Root>) -> bool {
+    cx.update_window(window.into(), |_, window, cx| {
+        window.is_action_available(&ToggleAgentsPane, cx)
+    })
+    .unwrap()
+}
+
+/// This passes without the root's focus-lost guard too: this Kit draws a
+/// second frame after an alert dialog closes, and in it the guard on the
+/// focus entering the shell's area already acts. The test that pins the
+/// focus-lost guard is `the_form_going_away_leaves_the_keys_with_the_page`.
+#[gpui_kit::test]
+fn enter_in_a_dialog_over_the_page_leaves_the_keys_with_the_page(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let Opened { window, root, .. } = open_with_a_chat(cx, home.path());
+    // The dialog closes at once: no frame of its exit follows.
+    cx.update(|cx| cx.set_reduce_motion(true));
+    press(cx, window, "cmd-shift-o");
+    cx.update_window(window.into(), |_, window, cx| {
+        window.open_alert_dialog(cx, |alert, _, _| {
+            alert
+                .title("Remove Studio from this app?")
+                .on_ok(|_, _, _| true)
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+    frame(cx, window);
+    assert!(dialog_open(cx, window));
+
+    press_alone(cx, window, "enter");
+
+    assert!(
+        !shell_has_keys_now(cx, window),
+        "the shell under the page has the keys"
+    );
+    assert!(page_shown(cx, &root));
+    assert!(!dialog_open(cx, window));
+}
+
+#[gpui_kit::test]
+fn a_chat_opened_under_the_page_has_no_size_until_it_closes(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let mercury = agent("Mercury");
+    let Opened { window, root, host } = open(cx, home.path(), vec![mercury.clone()]);
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::OpenTab(mercury.id), cx)
+    });
+    cx.run_until_parked();
+    frame(cx, window);
+
+    assert!(page_shown(cx, &root));
+    assert_eq!(host.borrow().opened_ids(), [TabId(1)]);
+    let hidden = last_bounds(&host);
+    assert_eq!((hidden.w, hidden.h), (0.0, 0.0), "{hidden:?}");
+    press(cx, window, "escape");
+    assert_eq!(last_bounds(&host), center_rect(cx, &root));
+}
+
+#[gpui_kit::test]
+fn back_and_back_to_it_return_to_the_open_workspace(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let TwoOpened {
+        window,
+        root,
+        host,
+        folders,
+        mercury,
+        ..
+    } = open_two(cx, &home);
+    activate(cx, window);
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::OpenTab(mercury.id), cx)
+    });
+    cx.run_until_parked();
+    frame(cx, window);
+    let written = fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap();
+    let shell = current_shell(cx, &root);
+    let before = last_bounds(&host);
+
+    for way_back in [
+        ElementId::from(BACK_ID),
+        workspace_open_id(&WorkspaceId::local()),
+    ] {
+        press(cx, window, "cmd-shift-o");
+        assert!(page_shown(cx, &root));
+        click(cx, window, way_back.clone());
+        assert!(!page_shown(cx, &root), "{way_back:?}");
+        assert_eq!(current_shell(cx, &root), shell, "{way_back:?}");
+        assert_eq!(last_bounds(&host), before, "{way_back:?}");
+        assert!(shell_has_focus(cx, window), "{way_back:?}");
+    }
+    assert_eq!(folders.borrow().len(), 1, "no shell was built");
+    assert_eq!(closes(&host), 0, "no chat was closed");
+    assert_eq!(
+        fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap(),
+        written,
+        "nothing was saved"
+    );
+}
+
+#[gpui_kit::test]
+fn open_on_another_row_opens_that_workspace(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened { window, root, .. } = open_two(cx, dir.path());
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    assert_eq!(
+        row_texts(cx, window, &studio()),
+        ["Studio", "This computer", "Open"]
+    );
+
+    click(cx, window, workspace_open_id(&studio()));
+
+    assert_eq!(open_id(cx, &root), studio());
+    assert!(!page_shown(cx, &root));
+    assert!(!root.read_with(cx, |root, _| root.engine().is_hidden()));
+    assert!(shell_has_focus(cx, window));
+    assert_eq!(
+        read_json(&dir.path().join(WORKSPACES_FILE))["last_opened"],
+        STUDIO
+    );
+    press(cx, window, "cmd-shift-o");
+    assert_eq!(label(cx, window, BACK_ID), "Back to Studio");
+    assert_eq!(
+        row_texts(cx, window, &WorkspaceId::local()),
+        ["Local", "This computer", "Open"]
+    );
+}
+
+/// The root on the list in `home`, in the active window, with offline shells
+/// that have one repository and send their intent commands to the returned
+/// fake (which answers only when the test does); local's Intents pane is on
+/// its create screen, the focus in its text box.
+fn open_on_an_intent_draft(
+    cx: &mut TestAppContext,
+    home: &Path,
+) -> (WindowHandle<Root>, Entity<AppRoot>, Rc<FakeIntents>) {
+    let fake = Rc::new(FakeIntents::default());
+    let (mut offline, _) = offline_shells(home, |_| vec![]);
+    let (commands, repo) = (fake.clone(), git_repo("/work/alpha"));
+    let shells: ShellFactory = Box::new(move |folder: &Path| ShellOptions {
+        model: model_with(vec![], vec![], vec![repo.clone()]),
+        intent_commands: Some(commands.clone()),
+        ..offline(folder)
+    });
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.to_owned(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+    );
+    activate(cx, window);
+    click(cx, window, RailEntry::Intents.element_id());
+    click(cx, window, INTENTS_NEW_ID);
+    (window, root, fake)
+}
+
+/// Types `text` into what has the focus, then draws a frame.
+fn type_text(cx: &mut TestAppContext, window: WindowHandle<Root>, text: &str) {
+    cx.update_window(window.into(), |_, window, cx| window.input(text, cx))
+        .unwrap();
+    frame(cx, window);
+}
+
+/// The intent draft's text box: its text, and whether it has the focus.
+fn draft(cx: &mut TestAppContext, window: WindowHandle<Root>) -> (String, bool) {
+    let mut draft = (String::new(), false);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let field = window
+            .within(CREATE_INPUT_ID)
+            .find_by_label("Describe what you want");
+        draft = (
+            field.value().unwrap_or_default().to_owned(),
+            field.focused() == Some(true),
+        );
+    })
+    .unwrap();
+    draft
+}
+
+#[gpui_kit::test]
+fn the_way_back_gives_the_focus_back_to_where_it_was(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (window, root, _) = open_on_an_intent_draft(cx, dir.path());
+    type_text(cx, window, "Fix the");
+    assert_eq!(draft(cx, window), ("Fix the".to_owned(), true));
+
+    for way_back in ["escape", "back"] {
+        press(cx, window, "cmd-shift-o");
+        assert!(!draft(cx, window).1, "{way_back}: the page has the focus");
+        if way_back == "escape" {
+            press(cx, window, "escape");
+        } else {
+            click(cx, window, BACK_ID);
+        }
+        assert!(!page_shown(cx, &root), "{way_back}");
+        assert!(draft(cx, window).1, "{way_back}: the caret is back");
+    }
+    type_text(cx, window, " zoom");
+    assert_eq!(draft(cx, window), ("Fix the zoom".to_owned(), true));
+}
+
+#[gpui_kit::test]
+fn open_on_the_page_switches_while_a_command_is_in_flight(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list(&home, Value::Null);
+    let (window, root, fake) = open_on_an_intent_draft(cx, &home);
+    // In local: a new intent, sent and not answered yet, the focus in its
+    // draft's text box.
+    type_text(cx, window, "Fix the zoom");
+    press(cx, window, "alt-b");
+    assert_eq!(fake.calls.borrow().len(), 1, "the create was sent");
+    assert!(draft(cx, window).1);
+    let first = shell_state(cx, &root).downgrade();
+
+    press(cx, window, "cmd-shift-o");
+    click(cx, window, workspace_open_id(&studio()));
+
+    assert_eq!(open_id(cx, &root), studio());
+    assert!(!page_shown(cx, &root));
+    assert!(
+        shell_has_focus(cx, window),
+        "the new shell has the focus, not local's text box"
+    );
+    assert!(first.upgrade().is_none(), "local's shell is gone");
+    // The answer comes after the switch: it reaches no shell.
+    fake.answer(Ok(intent(
+        "fix-the-zoom",
+        IntentState::Draft,
+        Phase::Questions,
+    )));
+    cx.run_until_parked();
+    frame(cx, window);
+    assert!(shell_state(cx, &root).read_with(cx, |state, _| state.model().intents().is_empty()));
+    assert_eq!(open_id(cx, &root), studio());
+}
+
+#[gpui_kit::test]
+fn the_page_does_not_open_over_the_annotator(cx: &mut TestAppContext) {
+    let setup = Rc::new(FeedbackSetup::new());
+    let home = setup.home.path().to_owned();
+    let shells = feedback_shells(
+        &home,
+        &setup,
+        &Rc::new(FakeFeedback::default()),
+        &git_repo("/work/alpha"),
+    );
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+    );
+    activate(cx, window);
+    assert!(action_available(cx, window, &ShowWorkspaces));
+    click(cx, window, RailEntry::Feedback.element_id());
+    let feedback = root.read_with(cx, |root, cx| root.shell().read(cx).feedback().clone());
+    capture_now(cx, window, &feedback, &setup);
+    frame(cx, window);
+    assert!(root.read_with(cx, |root, cx| root.shell().read(cx).annotator().is_some()));
+
+    assert!(!action_available(cx, window, &ShowWorkspaces));
+    press(cx, window, "cmd-shift-o");
+    assert!(!page_shown(cx, &root));
+
+    act(cx, window, &feedback, |feedback, _, cx| {
+        feedback.finish_annotating(cx)
+    });
+    frame(cx, window);
+    assert!(
+        action_available(cx, window, &ShowWorkspaces),
+        "once the annotator is closed"
+    );
+}
+
+#[gpui_kit::test]
+fn a_theme_change_under_the_page_reaches_the_chat_pages(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let Opened { window, root, host } = open_with_a_chat(cx, home.path());
+    press(cx, window, "cmd-shift-o");
+    let shown_at = host_calls(&host).len();
+
+    let light = theme_state(Appearance::Light);
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.set_appearance(
+            AppearanceSettings {
+                theme: ThemeChoice::Id(light.theme.clone()),
+                ..AppearanceSettings::default()
+            },
+            cx,
+        )
+    });
+    frame(cx, window);
+
+    assert!(page_shown(cx, &root));
+    let pushed: Vec<String> = host_calls(&host)[shown_at..]
+        .iter()
+        .filter_map(|call| match call {
+            HostCall::PushTheme(state) => Some(state.theme.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pushed, [light.theme]);
+}
+
+#[gpui_kit::test]
+fn a_newer_kind_is_listed_without_open_and_a_blank_name_shows_its_id(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list(&home, Value::Null);
+    let mut list = read_json(&home.join(WORKSPACES_FILE));
+    let workspaces = list["workspaces"].as_array_mut().unwrap();
+    workspaces.push(json!({"id": NEWER, "name": "build box", "runtime": {"kind": "orbital"}}));
+    workspaces.push(json!({"id": BLANK, "name": " ", "runtime": {"kind": "orbital"}}));
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+    let TwoOpened { window, .. } = open_listed(cx, &home);
+    activate(cx, window);
+
+    press(cx, window, "cmd-shift-o");
+
+    let newer_line = "Needs a newer SmithAgents";
+    assert_eq!(
+        row_texts(cx, window, &WorkspaceId::parse(NEWER).unwrap()),
+        ["build box", newer_line],
+        "no Open"
+    );
+    assert_eq!(
+        row_texts(cx, window, &WorkspaceId::parse(BLANK).unwrap()),
+        [BLANK, newer_line]
+    );
+}
+
+#[gpui_kit::test]
+fn a_held_list_still_lists_local_and_says_once_that_it_is_not_saved(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    fs::write(home.join(WORKSPACES_FILE), "{not json").unwrap();
+    // Something at the set-aside name: the file cannot be set aside.
+    fs::create_dir(home.join(SET_ASIDE_FILE)).unwrap();
+    let Opened { window, root, .. } = open(cx, &home, vec![]);
+    activate(cx, window);
+
+    for _ in 0..2 {
+        press(cx, window, "cmd-shift-o");
+        assert!(page_shown(cx, &root));
+        assert_eq!(
+            row_texts(cx, window, &WorkspaceId::local()),
+            ["Local", "This computer", "Back to it"]
+        );
+        let mut notices = Vec::new();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            notices = window.find_all(NOTICE_ID).into_iter().map(reads).collect();
+        })
+        .unwrap();
+        assert_eq!(notices.len(), 1, "said once: {notices:?}");
+        assert!(
+            notices[0].starts_with("The list of Workspaces could not be read or set aside ("),
+            "{}",
+            notices[0]
+        );
+        assert!(
+            notices[0].ends_with("). Changes to the list are not saved."),
+            "{}",
+            notices[0]
+        );
+        press(cx, window, "escape");
+        assert!(!page_shown(cx, &root));
+    }
+}
+
+/// The notices the start page draws, on a fresh frame.
+fn page_notices(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Vec<String> {
+    let mut notices = Vec::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        notices = window.find_all(NOTICE_ID).into_iter().map(reads).collect();
+    })
+    .unwrap();
+    notices
+}
+
+#[gpui_kit::test]
+fn a_list_set_aside_is_said_on_the_page_for_the_whole_run(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    fs::write(home.join(WORKSPACES_FILE), "{not json").unwrap();
+    let TwoOpened { window, root, .. } = open_listed(cx, &home);
+    activate(cx, window);
+
+    press(cx, window, "cmd-shift-o");
+    assert_eq!(page_notices(cx, window), [LIST_SET_ASIDE_TEXT], "at launch");
+
+    // A switch, to a Workspace made on the page, and back.
+    click(cx, window, NEW_WORKSPACE_ID);
+    type_text(cx, window, "Studio");
+    click(cx, window, CREATE_ID);
+    let created = open_id(cx, &root);
+    assert!(!created.is_local());
+    assert!(!page_shown(cx, &root));
+    press(cx, window, "cmd-shift-o");
+    assert_eq!(
+        page_notices(cx, window),
+        [LIST_SET_ASIDE_TEXT],
+        "after a switch"
+    );
+    click(cx, window, workspace_open_id(&WorkspaceId::local()));
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    press(cx, window, "cmd-shift-o");
+    assert_eq!(page_notices(cx, window), [LIST_SET_ASIDE_TEXT], "and back");
+}
+
+// ---- A new Workspace ------------------------------------------------------
+
+fn mode(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+fn workspace_name(cx: &mut TestAppContext, root: &Entity<AppRoot>) -> String {
+    shell_state(cx, root).read_with(cx, |state, _| state.workspace_name().to_owned())
+}
+
+/// Whether the element `id` is drawn, on a fresh frame.
+fn drawn(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) -> bool {
+    let mut found = false;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        found = window.try_find(id).is_some();
+    })
+    .unwrap();
+    found
+}
+
+/// The name field on a fresh frame: its text, and whether it has the focus.
+fn name_field(cx: &mut TestAppContext, window: WindowHandle<Root>) -> (String, bool) {
+    let mut field = (String::new(), false);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let input = window.find(NAME_INPUT_ID);
+        field = (
+            input.value().unwrap_or_default().to_owned(),
+            input.focused() == Some(true),
+        );
+    })
+    .unwrap();
+    field
+}
+
+/// [`open_listed`] (local alone when `home` has no list), in the active
+/// window, with the page shown and its New form opened by its button.
+fn open_form(cx: &mut TestAppContext, home: &Path) -> TwoOpened {
+    let opened = open_listed(cx, home);
+    activate(cx, opened.window);
+    press(cx, opened.window, "cmd-shift-o");
+    click(cx, opened.window, NEW_WORKSPACE_ID);
+    opened
+}
+
+/// What `<home>/app-workspaces/` holds, by name.
+fn folder_names(home: &Path) -> Vec<String> {
+    fs::read_dir(home.join("app-workspaces"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// How many rows the page draws, on a fresh frame.
+fn rows_drawn(cx: &mut TestAppContext, window: WindowHandle<Root>) -> usize {
+    let mut rows = 0;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        rows = window.find_all(ROW_NAME_ID).len();
+    })
+    .unwrap();
+    rows
+}
+
+/// The list's file becomes a folder holding a file: no save can replace it.
+fn block_the_list(home: &Path) {
+    let file = home.join(WORKSPACES_FILE);
+    let _ = fs::remove_file(&file);
+    fs::create_dir(&file).unwrap();
+    fs::write(file.join("kept"), "").unwrap();
+}
+
+#[gpui_kit::test]
+fn creating_a_workspace_makes_its_folder_and_saves_it_then_opens_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let TwoOpened {
+        window,
+        root,
+        folders,
+        ..
+    } = open_form(cx, &home);
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "New Workspace");
+    assert_eq!(label(cx, window, WHERE_ID), "This computer");
+    assert_eq!(label(cx, window, CREATE_ID), "Create Workspace");
+    assert_eq!(label(cx, window, CANCEL_FORM_ID), "Cancel");
+    assert!(
+        !drawn(cx, window, NEW_WORKSPACE_ID),
+        "the form takes its place"
+    );
+
+    type_text(cx, window, " Studio ");
+    click(cx, window, CREATE_ID);
+
+    let id = open_id(cx, &root);
+    assert!(!id.is_local());
+    let json = read_json(&home.join(WORKSPACES_FILE));
+    assert_eq!(
+        json["workspaces"][1],
+        json!({"id": id.as_str(), "name": "Studio", "runtime": {"kind": "local"}})
+    );
+    assert_eq!(json["last_opened"], id.as_str());
+    let folder = home.join("app-workspaces").join(id.as_str());
+    assert_eq!(mode(&folder), 0o700);
+    assert_eq!(mode(&home.join("app-workspaces")), 0o700);
+    assert_eq!(folders.borrow().last(), Some(&folder));
+    assert_eq!(workspace_name(cx, &root), "Studio");
+    assert!(!page_shown(cx, &root));
+    assert!(shell_has_focus(cx, window), "the new Workspace's shell");
+
+    // Shown again, the page lists it as the open one, and the form is gone.
+    press(cx, window, "cmd-shift-o");
+    assert_eq!(
+        row_texts(cx, window, &id),
+        ["Studio", "This computer", "Back to it"]
+    );
+    assert!(!drawn(cx, window, FORM_ID));
+    assert_eq!(label(cx, window, NEW_WORKSPACE_ID), "New Workspace");
+}
+
+#[gpui_kit::test]
+fn enter_in_the_name_field_creates_the_workspace(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened { window, root, .. } = open_form(cx, dir.path());
+    type_text(cx, window, "Studio");
+
+    press(cx, window, "enter");
+
+    assert!(!open_id(cx, &root).is_local());
+    assert_eq!(workspace_name(cx, &root), "Studio");
+    assert!(!page_shown(cx, &root));
+}
+
+#[gpui_kit::test]
+fn a_blank_name_is_refused_under_the_field(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let TwoOpened {
+        window,
+        root,
+        folders,
+        ..
+    } = open_form(cx, &home);
+    type_text(cx, window, "   ");
+
+    click(cx, window, CREATE_ID);
+
+    assert_eq!(label(cx, window, NAME_ERROR_ID), "Enter a name");
+    assert!(!home.join(WORKSPACES_FILE).exists());
+    assert!(!home.join("app-workspaces").exists());
+    assert!(page_shown(cx, &root));
+    assert_eq!(folders.borrow().len(), 1, "nothing opened");
+    // The sentence goes once the name changes.
+    click(cx, window, NAME_INPUT_ID);
+    type_text(cx, window, "S");
+    assert!(!drawn(cx, window, NAME_ERROR_ID));
+}
+
+#[gpui_kit::test]
+fn a_name_longer_than_60_characters_is_refused_under_the_field(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let TwoOpened { window, root, .. } = open_form(cx, &home);
+    type_text(cx, window, &"é".repeat(61));
+
+    press(cx, window, "enter");
+
+    assert_eq!(
+        label(cx, window, NAME_ERROR_ID),
+        "A name has at most 60 characters."
+    );
+    assert!(!home.join(WORKSPACES_FILE).exists());
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    assert_eq!(name_field(cx, window), ("é".repeat(61), true), "kept");
+}
+
+#[gpui_kit::test]
+fn a_list_that_cannot_be_saved_opens_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let TwoOpened {
+        window,
+        root,
+        folders,
+        ..
+    } = open_form(cx, &home);
+    // After the root opened: the save's rename fails.
+    block_the_list(&home);
+    type_text(cx, window, "Studio");
+
+    click(cx, window, CREATE_ID);
+
+    let said = label(cx, window, FORM_ERROR_ID);
+    assert!(
+        said.starts_with("Could not save the list of Workspaces: "),
+        "{said}"
+    );
+    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 1);
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    assert_eq!(folders.borrow().len(), 1, "no shell was built");
+    assert_eq!(
+        folder_names(&home),
+        Vec::<String>::new(),
+        "its folder went again"
+    );
+    assert!(home.join(WORKSPACES_FILE).join("kept").is_file());
+    // The page and the form stay, with what was typed.
+    assert!(page_shown(cx, &root));
+    assert_eq!(name_field(cx, window).0, "Studio");
+    assert_eq!(
+        row_texts(cx, window, &WorkspaceId::local()),
+        ["Local", "This computer", "Back to it"]
+    );
+}
+
+#[gpui_kit::test]
+fn a_list_that_could_not_be_set_aside_creates_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    fs::write(home.join(WORKSPACES_FILE), "{not json").unwrap();
+    // Something at the set-aside name: the file cannot be set aside.
+    fs::create_dir(home.join(SET_ASIDE_FILE)).unwrap();
+    let TwoOpened {
+        window,
+        root,
+        folders,
+        ..
+    } = open_form(cx, &home);
+    type_text(cx, window, "Studio");
+
+    click(cx, window, CREATE_ID);
+
+    let said = label(cx, window, FORM_ERROR_ID);
+    assert!(
+        said.starts_with("Could not save the list of Workspaces: "),
+        "{said}"
+    );
+    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 1);
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    assert_eq!(folders.borrow().len(), 1);
+    assert!(
+        !home.join("app-workspaces").exists(),
+        "refused before any folder is made"
+    );
+    assert_eq!(
+        fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap(),
+        "{not json",
+        "the owner's file is never written over"
+    );
+    assert!(page_shown(cx, &root));
+}
+
+#[gpui_kit::test]
+fn a_folder_that_cannot_be_made_creates_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let TwoOpened {
+        window,
+        root,
+        folders,
+        ..
+    } = open_form(cx, &home);
+    // A file where the Workspaces' folders go.
+    fs::write(home.join("app-workspaces"), "").unwrap();
+    type_text(cx, window, "Studio");
+
+    click(cx, window, CREATE_ID);
+
+    let said = label(cx, window, FORM_ERROR_ID);
+    let expected = format!(
+        "Could not create the folder {}: something that is not a folder is there",
+        home.join("app-workspaces").display()
+    );
+    assert_eq!(said, expected);
+    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 1);
+    assert!(!home.join(WORKSPACES_FILE).exists(), "nothing was saved");
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    assert_eq!(folders.borrow().len(), 1, "nothing opened");
+    // The page and the form stay, with what was typed, and no new row.
+    assert!(page_shown(cx, &root));
+    assert_eq!(name_field(cx, window).0, "Studio");
+    assert_eq!(
+        row_texts(cx, window, &WorkspaceId::local()),
+        ["Local", "This computer", "Back to it"]
+    );
+    assert_eq!(rows_drawn(cx, window), 1);
+}
+
+#[gpui_kit::test]
+fn a_workspaces_folder_of_the_owners_keeps_its_mode(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let workspaces = home.join("app-workspaces");
+    fs::create_dir(&workspaces).unwrap();
+    fs::set_permissions(&workspaces, fs::Permissions::from_mode(0o755)).unwrap();
+    let TwoOpened { window, root, .. } = open_form(cx, &home);
+    type_text(cx, window, "Studio");
+
+    click(cx, window, CREATE_ID);
+
+    let id = open_id(cx, &root);
+    assert!(!id.is_local());
+    assert_eq!(mode(&workspaces), 0o755);
+    assert_eq!(mode(&workspaces.join(id.as_str())), 0o700);
+    assert!(!page_shown(cx, &root));
+}
+
+#[gpui_kit::test]
+fn escape_closes_the_form_then_the_page(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened { window, root, .. } = open_form(cx, dir.path());
+    type_text(cx, window, "Stu");
+
+    press(cx, window, "escape");
+    assert!(!drawn(cx, window, FORM_ID));
+    assert!(page_shown(cx, &root));
+    assert!(drawn(cx, window, NEW_WORKSPACE_ID));
+
+    press(cx, window, "escape");
+    assert!(!page_shown(cx, &root));
+}
+
+#[gpui_kit::test]
+fn cancel_closes_the_form_and_forgets_the_name(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let TwoOpened { window, root, .. } = open_form(cx, &home);
+    type_text(cx, window, "Stu");
+
+    click(cx, window, CANCEL_FORM_ID);
+
+    assert!(!drawn(cx, window, FORM_ID));
+    assert!(page_shown(cx, &root));
+    assert!(!home.join(WORKSPACES_FILE).exists());
+    click(cx, window, NEW_WORKSPACE_ID);
+    assert_eq!(name_field(cx, window), (String::new(), true));
+}
+
+#[gpui_kit::test]
+fn the_name_field_takes_what_is_typed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened { window, root, .. } = open_listed(cx, dir.path());
+    activate(cx, window);
+
+    // As the card's "New Workspace…" opens it.
+    cx.update_window(window.into(), |_, window, cx| {
+        root.update(cx, |root, cx| root.show_page_with_form(window, cx))
+    })
+    .unwrap();
+    frame(cx, window);
+    assert!(page_shown(cx, &root));
+    assert_eq!(name_field(cx, window), (String::new(), true));
+
+    type_text(cx, window, "Studio b");
+    press(cx, window, "backspace");
+    type_text(cx, window, "B");
+    assert_eq!(name_field(cx, window), ("Studio B".to_owned(), true));
+    assert!(!shell_has_focus(cx, window));
+}
+
+#[gpui_kit::test]
+fn cmd_shift_o_keeps_the_form_and_what_was_typed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened { window, root, .. } = open_form(cx, dir.path());
+    type_text(cx, window, "Stu");
+
+    press(cx, window, "cmd-shift-o");
+
+    assert!(page_shown(cx, &root));
+    assert_eq!(name_field(cx, window), ("Stu".to_owned(), true));
+    type_text(cx, window, "dio");
+    assert_eq!(name_field(cx, window), ("Studio".to_owned(), true));
+}
+
+#[gpui_kit::test]
+fn the_form_going_away_leaves_the_keys_with_the_page(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened { window, root, .. } = open_form(cx, dir.path());
+
+    // Escape in the name field.
+    press_alone(cx, window, "escape");
+    assert!(!shell_has_keys_now(cx, window), "after Escape");
+    assert!(page_shown(cx, &root));
+
+    // Cancel: pressing it leaves the focus in the field, which goes away.
+    click(cx, window, NEW_WORKSPACE_ID);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click(CANCEL_FORM_ID, cx)
+    })
+    .unwrap();
+    assert!(!shell_has_keys_now(cx, window), "after Cancel");
+    assert!(page_shown(cx, &root));
+
+    // The page has the keys: Escape closes it.
+    press(cx, window, "escape");
+    assert!(!page_shown(cx, &root));
+}
+
+#[gpui_kit::test]
+fn a_hand_edited_name_is_shown_on_one_line_and_cut_and_its_file_kept(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let edited = format!("  Studio\nnorth {}  ", "é".repeat(60));
+    let list = json!({"version": 1, "last_opened": STUDIO,
+        "workspaces": [{"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+                       {"id": STUDIO, "name": edited, "runtime": {"kind": "local"}}]});
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+    let written = fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap();
+    let TwoOpened { window, root, .. } = open_listed(cx, &home);
+    activate(cx, window);
+    let shown = format!("Studio north {}", "é".repeat(47));
+
+    assert_eq!(workspace_name(cx, &root), shown, "the banner's name");
+    press(cx, window, "cmd-shift-o");
+    assert_eq!(label(cx, window, BACK_ID), format!("Back to {shown}"));
+    assert_eq!(row_texts(cx, window, &studio())[0], shown);
+    assert_eq!(
+        fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap(),
+        written,
+        "showing it changes nothing in the file"
+    );
+
+    // Opening another Workspace saves the list: the name stays as read.
+    click(cx, window, workspace_open_id(&WorkspaceId::local()));
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    let json = read_json(&home.join(WORKSPACES_FILE));
+    assert_eq!(json["workspaces"][1]["name"], edited.as_str());
+}
+
+#[gpui_kit::test]
+fn a_name_of_only_control_characters_shows_the_id_everywhere(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // Not blank to the file's check, empty once shown.
+    let list = json!({"version": 1, "last_opened": STUDIO,
+        "workspaces": [{"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+                       {"id": STUDIO, "name": "\u{7}\u{1b}", "runtime": {"kind": "local"}}]});
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+    // Shells that start out connecting, as the app's do.
+    let (mut offline, _) = offline_shells(&home, |_| vec![]);
+    let shells: ShellFactory = Box::new(move |folder: &Path| ShellOptions {
+        model: ShellModel::new(),
+        ..offline(folder)
+    });
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+    );
+    activate(cx, window);
+
+    assert_eq!(open_id(cx, &root), studio());
+    assert_eq!(workspace_name(cx, &root), STUDIO);
+    assert_eq!(status_text(cx, window), format!("Connecting to {STUDIO}…"));
+    press(cx, window, "cmd-shift-o");
+    assert_eq!(label(cx, window, BACK_ID), format!("Back to {STUDIO}"));
+    assert_eq!(row_texts(cx, window, &studio())[0], STUDIO);
+}
+
+#[gpui_kit::test]
+fn the_guards_give_the_focus_back_to_the_open_form(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened { window, root, .. } = open_form(cx, dir.path());
+    type_text(cx, window, "Stu");
+
+    // The focus enters the shell's area: the title bar is the shell's.
+    click(cx, window, TITLE_TEXT_ID);
+    assert_eq!(name_field(cx, window), ("Stu".to_owned(), true));
+
+    // The focus is lost: a dialog over the page closes on Enter.
+    cx.update_window(window.into(), |_, window, cx| {
+        window.open_alert_dialog(cx, |alert, _, _| {
+            alert
+                .title("Remove Studio from this app?")
+                .on_ok(|_, _, _| true)
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+    frame(cx, window);
+    assert!(dialog_open(cx, window));
+    press_alone(cx, window, "enter");
+    assert!(!shell_has_keys_now(cx, window));
+    assert_eq!(name_field(cx, window), ("Stu".to_owned(), true));
+
+    // Escape closes the form only.
+    press(cx, window, "escape");
+    assert!(!drawn(cx, window, FORM_ID));
+    assert!(page_shown(cx, &root));
+}
+
+// ---- Another app process holds the list --------------------------------------
+
+/// Local, then Studio, opened last: the list a second app process reads.
+fn write_studio_last(home: &Path) -> Vec<u8> {
+    write_list(home, json!(STUDIO));
+    fs::read(home.join(WORKSPACES_FILE)).unwrap()
+}
+
+#[gpui_kit::test]
+fn a_second_app_process_shows_the_list_and_says_once_that_it_is_not_saved(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let written = write_studio_last(&home);
+
+    let TwoOpened { window, root, .. } = open_listed_with(cx, &home, true);
+    activate(cx, window);
+
+    assert_eq!(open_id(cx, &root), studio(), "the list is read as always");
+    assert_eq!(status_text(cx, window), LIST_READ_ONLY_TEXT);
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::ConnectionChanged(Connection::Connected), cx)
+    });
+    assert_eq!(status_text(cx, window), LIST_READ_ONLY_TEXT, "it lasts");
+    press(cx, window, "cmd-shift-o");
+    let mut notices = Vec::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        notices = window.find_all(NOTICE_ID).into_iter().map(reads).collect();
+    })
+    .unwrap();
+    assert_eq!(notices, [LIST_READ_ONLY_TEXT]);
+    assert_eq!(rows_drawn(cx, window), 2);
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+}
+
+#[gpui_kit::test]
+fn a_create_in_a_second_app_process_is_refused_and_changes_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let written = write_studio_last(&home);
+    let TwoOpened {
+        window,
+        root,
+        folders,
+        ..
+    } = open_listed_with(cx, &home, true);
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    click(cx, window, NEW_WORKSPACE_ID);
+    type_text(cx, window, "Annex");
+
+    click(cx, window, CREATE_ID);
+
+    assert_eq!(label(cx, window, FORM_ERROR_ID), LIST_READ_ONLY_TEXT);
+    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 2);
+    assert_eq!(rows_drawn(cx, window), 2);
+    assert!(!home.join("app-workspaces").exists(), "no folder was made");
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+    assert_eq!(open_id(cx, &root), studio());
+    assert_eq!(folders.borrow().len(), 1);
+    assert!(page_shown(cx, &root));
+}
+
+#[gpui_kit::test]
+fn a_switch_in_a_second_app_process_works_and_writes_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let written = write_studio_last(&home);
+    let TwoOpened {
+        window,
+        root,
+        folders,
+        ..
+    } = open_listed_with(cx, &home, true);
+
+    open_workspace(cx, window, &root, &WorkspaceId::local());
+
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    assert_eq!(
+        *folders.borrow(),
+        vec![workspace_folder(&home, &studio()), home.clone()]
+    );
+    assert_eq!(
+        fs::read(home.join(WORKSPACES_FILE)).unwrap(),
+        written,
+        "not remembered as last opened"
+    );
+    assert_eq!(
+        status_text(cx, window),
+        LIST_READ_ONLY_TEXT,
+        "the new shell says it"
+    );
+}
+
+// ---- Edit and Remove ------------------------------------------------------
+
+/// Opens the menu of Workspace `id`'s row, by its button.
+fn open_row_menu(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &WorkspaceId) {
+    click(cx, window, workspace_menu_id(id));
+}
+
+/// What the open menu reads, top to bottom: its line above the items, when
+/// it has one, then its items.
+fn menu_lines(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Vec<String> {
+    let mut lines = Vec::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        lines = window
+            .within("popup-menu")
+            .find_all_by_role(Role::MenuItem)
+            .into_iter()
+            .map(reads)
+            .collect();
+    })
+    .unwrap();
+    lines
+}
+
+/// Chooses the item `label` of the open menu: a click where it is drawn.
+fn choose_in_menu(cx: &mut TestAppContext, window: WindowHandle<Root>, label: &str) {
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let at = window
+            .within("popup-menu")
+            .find_by_label(label)
+            .bounds()
+            .center();
+        window.pointer_down(at, MouseButton::Left, cx);
+        window.pointer_up(at, MouseButton::Left, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    frame(cx, window);
+}
+
+fn menu_open(cx: &mut TestAppContext, window: WindowHandle<Root>) -> bool {
+    drawn(cx, window, "popup-menu")
+}
+
+/// `Remove…` in Workspace `id`'s row menu: the question is open.
+fn ask_to_remove(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &WorkspaceId) {
+    open_row_menu(cx, window, id);
+    choose_in_menu(cx, window, REMOVE_LABEL);
+    assert!(dialog_open(cx, window), "the question is asked");
+}
+
+/// `Edit…` in Workspace `id`'s row menu: the Edit form is open.
+fn edit(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &WorkspaceId) {
+    open_row_menu(cx, window, id);
+    choose_in_menu(cx, window, EDIT_LABEL);
+    assert!(drawn(cx, window, FORM_ID), "the form is open");
+}
+
+/// Whether the element `id` has the focus, on a fresh frame.
+fn has_focus(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) -> bool {
+    let mut focused = false;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        focused = window.find(id).focused() == Some(true);
+    })
+    .unwrap();
+    focused
+}
+
+/// The names in a list's file, in its order.
+fn names(json: &Value) -> Vec<String> {
+    json["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// The names in the root's list, in its order.
+fn listed_names(cx: &mut TestAppContext, root: &Entity<AppRoot>) -> Vec<String> {
+    root.read_with(cx, |root, _| {
+        root.list()
+            .entries()
+            .iter()
+            .map(|entry| entry.name().to_owned())
+            .collect()
+    })
+}
+
+/// Everything under `dir` but the list's own file, by its path from `dir`:
+/// a file with its bytes, a folder with `None`.
+fn every_file_with_its_bytes(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    fn walk(base: &Path, dir: &Path, found: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.strip_prefix(base).unwrap().to_owned();
+            if path.is_dir() {
+                found.insert(name, None);
+                walk(base, &path, found);
+            } else {
+                found.insert(name, Some(fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let mut found = BTreeMap::new();
+    walk(dir, dir, &mut found);
+    found.remove(Path::new(WORKSPACES_FILE));
+    found
+}
+
+/// The list local, Studio, then two entries of a newer kind: `build box`
+/// and one whose name is empty.
+fn write_list_with_newer(home: &Path) -> [Value; 2] {
+    write_list(home, Value::Null);
+    let newer = [
+        json!({"id": NEWER, "name": "build box", "runtime": {"kind": "orbital", "at": "x"}}),
+        json!({"id": BLANK, "name": "", "runtime": {"kind": "orbital"}}),
+    ];
+    let mut list = read_json(&home.join(WORKSPACES_FILE));
+    list["workspaces"]
+        .as_array_mut()
+        .unwrap()
+        .extend(newer.iter().cloned());
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+    newer
+}
+
+#[gpui_kit::test]
+fn removing_a_workspace_deletes_nothing_on_disk(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list(&home, Value::Null);
+    let studio_folder = workspace_folder(&home, &studio());
+    for (file, bytes) in [
+        ("app-state.json", "{}"),
+        ("feedback/draft/draft.json", "{}"),
+        ("run/daemon.log", "a line\n"),
+        ("marker", "kept"),
+    ] {
+        let path = studio_folder.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+    let TwoOpened { window, root, .. } = open_listed(cx, &home);
+    activate(cx, window);
+    let before = every_file_with_its_bytes(&home);
+    assert!(before.contains_key(
+        Path::new("app-workspaces")
+            .join(STUDIO)
+            .join("marker")
+            .as_path()
+    ));
+
+    press(cx, window, "cmd-shift-o");
+    ask_to_remove(cx, window, &studio());
+    assert_eq!(
+        label(cx, window, REMOVE_TITLE_ID),
+        "Remove Studio from this app?"
+    );
+    assert_eq!(
+        label(cx, window, REMOVE_DESCRIPTION_ID),
+        format!(
+            "Its folder, {}, stays on disk with its intents and chats. \
+             Work it has queued keeps running until it is done.",
+            studio_folder.display()
+        )
+    );
+    assert_eq!(label(cx, window, REMOVE_CANCEL_ID), "Cancel");
+    assert_eq!(label(cx, window, REMOVE_CONFIRM_ID), "Remove");
+    click(cx, window, REMOVE_CONFIRM_ID);
+
+    assert!(!dialog_open(cx, window));
+    assert_eq!(names(&read_json(&home.join(WORKSPACES_FILE))), ["Local"]);
+    assert_eq!(every_file_with_its_bytes(&home), before);
+    assert_eq!(listed_names(cx, &root), ["Local"]);
+    // The page stays, and lists what is left.
+    assert!(page_shown(cx, &root));
+    assert_eq!(rows_drawn(cx, window), 1);
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+}
+
+#[gpui_kit::test]
+fn remove_asks_first_and_enter_cancels(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let TwoOpened { window, root, .. } = open_two(cx, &home);
+    let written = fs::read(home.join(WORKSPACES_FILE)).unwrap();
+    // The question closes at once: no frame of its exit follows.
+    cx.update(|cx| cx.set_reduce_motion(true));
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    ask_to_remove(cx, window, &studio());
+    cx.run_until_parked();
+    assert!(
+        has_focus(cx, window, REMOVE_CANCEL_ID),
+        "the question keeps the focus, on Cancel"
+    );
+
+    press_alone(cx, window, "enter");
+
+    assert!(
+        !shell_has_keys_now(cx, window),
+        "the shell under the page has the keys"
+    );
+    assert!(page_shown(cx, &root));
+    assert!(!dialog_open(cx, window));
+    assert_eq!(
+        row_texts(cx, window, &studio()),
+        ["Studio", "This computer", "Open"]
+    );
+    assert_eq!(listed_names(cx, &root), ["Local", "Studio"]);
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+}
+
+#[gpui_kit::test]
+fn escape_closes_the_remove_question_and_not_the_page(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let TwoOpened { window, root, .. } = open_two(cx, &home);
+    let written = fs::read(home.join(WORKSPACES_FILE)).unwrap();
+    cx.update(|cx| cx.set_reduce_motion(true));
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    ask_to_remove(cx, window, &studio());
+
+    press_alone(cx, window, "escape");
+
+    assert!(
+        !shell_has_keys_now(cx, window),
+        "the shell under the page has the keys"
+    );
+    assert!(page_shown(cx, &root));
+    assert!(!dialog_open(cx, window));
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+    // The page has the keys: the next Escape closes it.
+    press(cx, window, "escape");
+    assert!(!page_shown(cx, &root));
+    assert_eq!(listed_names(cx, &root), ["Local", "Studio"]);
+}
+
+#[gpui_kit::test]
+fn the_open_workspace_cannot_be_edited_or_removed_and_local_is_never_removed(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let written = write_studio_last(&home);
+    let TwoOpened { window, root, .. } = open_listed(cx, &home);
+    activate(cx, window);
+    assert_eq!(open_id(cx, &root), studio());
+    press(cx, window, "cmd-shift-o");
+
+    open_row_menu(cx, window, &studio());
+    assert_eq!(
+        menu_lines(cx, window),
+        [OPEN_ANOTHER_FIRST, "Edit…", "Remove…"]
+    );
+    // Both are disabled: choosing them does nothing, and the menu stays.
+    choose_in_menu(cx, window, EDIT_LABEL);
+    choose_in_menu(cx, window, REMOVE_LABEL);
+    assert!(menu_open(cx, window));
+    assert!(!drawn(cx, window, FORM_ID));
+    assert!(!dialog_open(cx, window));
+    press(cx, window, "escape");
+    assert!(!menu_open(cx, window));
+    assert!(page_shown(cx, &root), "Escape closed the menu only");
+
+    // Local's menu: Edit…, which works, and no Remove….
+    open_row_menu(cx, window, &WorkspaceId::local());
+    assert_eq!(menu_lines(cx, window), ["Edit…"]);
+    choose_in_menu(cx, window, EDIT_LABEL);
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit Local");
+
+    assert!(root
+        .update(cx, |root, cx| root.remove_workspace(&studio(), cx))
+        .is_err());
+    assert!(root
+        .update(cx, |root, cx| root
+            .remove_workspace(&WorkspaceId::local(), cx))
+        .is_err());
+    assert!(root
+        .update(cx, |root, cx| root.rename_workspace(
+            &studio(),
+            "Lab".into(),
+            cx
+        ))
+        .is_err());
+    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 2);
+    assert_eq!(listed_names(cx, &root), ["Local", "Studio"]);
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+    assert_eq!(rows_drawn(cx, window), 2);
+}
+
+#[gpui_kit::test]
+fn editing_renames_and_saves(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let TwoOpened { window, root, .. } = open_two(cx, &home);
+    let written = fs::read(home.join(WORKSPACES_FILE)).unwrap();
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+
+    edit(cx, window, &studio());
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit Studio");
+    assert_eq!(name_field(cx, window), ("Studio".to_owned(), true));
+    assert_eq!(label(cx, window, SAVE_ID), "Save");
+    assert_eq!(label(cx, window, CANCEL_FORM_ID), "Cancel");
+    assert!(!drawn(cx, window, WHERE_ID), "where it runs is not edited");
+    assert!(
+        !drawn(cx, window, NEW_WORKSPACE_ID),
+        "the form takes its place"
+    );
+
+    // A blank name is refused under the field, and nothing is saved.
+    press(cx, window, "cmd-a");
+    type_text(cx, window, "   ");
+    click(cx, window, SAVE_ID);
+    assert_eq!(label(cx, window, NAME_ERROR_ID), "Enter a name");
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+    assert_eq!(listed_names(cx, &root), ["Local", "Studio"]);
+
+    // ⇧⌘O keeps the form and what was typed.
+    press(cx, window, "cmd-shift-o");
+    assert_eq!(name_field(cx, window), ("   ".to_owned(), true));
+
+    press(cx, window, "cmd-a");
+    type_text(cx, window, " Lab ");
+    click(cx, window, SAVE_ID);
+
+    assert_eq!(
+        names(&read_json(&home.join(WORKSPACES_FILE))),
+        ["Local", "Lab"]
+    );
+    assert_eq!(listed_names(cx, &root), ["Local", "Lab"]);
+    assert_eq!(
+        row_texts(cx, window, &studio()),
+        ["Lab", "This computer", "Open"]
+    );
+    assert!(!drawn(cx, window, FORM_ID));
+    assert!(page_shown(cx, &root));
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    // The keys are with the page: Escape closes it.
+    press(cx, window, "escape");
+    assert!(!page_shown(cx, &root));
+
+    // The root checks the name again, with Create's check.
+    let renamed = root.update(cx, |root, cx| {
+        root.rename_workspace(&studio(), " \n ".into(), cx)
+    });
+    assert_eq!(renamed, Err("Enter a name".to_owned()));
+    let renamed = root.update(cx, |root, cx| {
+        root.rename_workspace(&studio(), " Annex\n wing ".into(), cx)
+    });
+    assert_eq!(renamed, Ok(()));
+    assert_eq!(
+        names(&read_json(&home.join(WORKSPACES_FILE))),
+        ["Local", "Annex wing"]
+    );
+}
+
+#[gpui_kit::test]
+fn escape_closes_the_edit_form_then_the_page(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let TwoOpened { window, root, .. } = open_two(cx, &home);
+    let written = fs::read(home.join(WORKSPACES_FILE)).unwrap();
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    edit(cx, window, &studio());
+    type_text(cx, window, " B");
+
+    press(cx, window, "escape");
+    assert!(!drawn(cx, window, FORM_ID));
+    assert!(page_shown(cx, &root));
+    assert!(drawn(cx, window, NEW_WORKSPACE_ID));
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+
+    press(cx, window, "escape");
+    assert!(!page_shown(cx, &root));
+}
+
+#[gpui_kit::test]
+fn the_edit_form_of_a_name_shown_as_its_id_starts_empty(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // Not blank to the file's check, empty once shown: the row shows the id.
+    let list = json!({"version": 1, "last_opened": null,
+        "workspaces": [{"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+                       {"id": STUDIO, "name": "\u{7}\u{1b}", "runtime": {"kind": "local"}}]});
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+    let written = fs::read(home.join(WORKSPACES_FILE)).unwrap();
+    let TwoOpened { window, .. } = open_listed(cx, &home);
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    assert_eq!(row_texts(cx, window, &studio())[0], STUDIO);
+
+    edit(cx, window, &studio());
+
+    assert_eq!(label(cx, window, FORM_TITLE_ID), format!("Edit {STUDIO}"));
+    assert_eq!(
+        name_field(cx, window),
+        (String::new(), true),
+        "the id is not a name"
+    );
+    // Save cannot store the id as the name.
+    click(cx, window, SAVE_ID);
+    assert_eq!(label(cx, window, NAME_ERROR_ID), "Enter a name");
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+}
+
+#[gpui_kit::test]
+fn edit_on_the_row_being_edited_keeps_its_form_and_what_was_typed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened { window, root, .. } = open_two(cx, dir.path());
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    edit(cx, window, &studio());
+    press(cx, window, "cmd-a");
+    type_text(cx, window, "Lab");
+
+    edit(cx, window, &studio());
+
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit Studio");
+    assert_eq!(name_field(cx, window), ("Lab".to_owned(), true));
+    type_text(cx, window, "s");
+    assert_eq!(name_field(cx, window), ("Labs".to_owned(), true));
+    assert_eq!(
+        listed_names(cx, &root),
+        ["Local", "Studio"],
+        "nothing saved"
+    );
+}
+
+#[gpui_kit::test]
+fn edit_over_the_new_form_takes_its_place(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    write_list(dir.path(), Value::Null);
+    let TwoOpened { window, root, .. } = open_form(cx, dir.path());
+    type_text(cx, window, "Annex");
+
+    edit(cx, window, &studio());
+
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit Studio");
+    assert_eq!(name_field(cx, window), ("Studio".to_owned(), true));
+    assert!(!drawn(cx, window, WHERE_ID), "not the New form");
+    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 2);
+    // What was typed in the New form is gone with it.
+    click(cx, window, CANCEL_FORM_ID);
+    click(cx, window, NEW_WORKSPACE_ID);
+    assert_eq!(name_field(cx, window), (String::new(), true));
+}
+
+#[gpui_kit::test]
+fn new_workspace_over_an_edit_form_takes_its_place(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let TwoOpened { window, root, .. } = open_two(cx, &home);
+    let written = fs::read(home.join(WORKSPACES_FILE)).unwrap();
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    edit(cx, window, &studio());
+    press(cx, window, "cmd-a");
+    type_text(cx, window, "Lab");
+
+    // As the card's "New Workspace…" opens it.
+    cx.update_window(window.into(), |_, window, cx| {
+        root.update(cx, |root, cx| root.show_page_with_form(window, cx))
+    })
+    .unwrap();
+    frame(cx, window);
+
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "New Workspace");
+    assert_eq!(label(cx, window, WHERE_ID), "This computer");
+    assert_eq!(name_field(cx, window), (String::new(), true));
+    assert_eq!(
+        listed_names(cx, &root),
+        ["Local", "Studio"],
+        "nothing saved"
+    );
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+}
+
+#[gpui_kit::test]
+fn the_edit_form_and_the_question_name_a_workspace_as_its_row_does(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let list = json!({"version": 1, "last_opened": null,
+        "workspaces": [{"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+                       {"id": STUDIO, "name": "  Studio\nnorth ", "runtime": {"kind": "local"}}]});
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+    let TwoOpened { window, .. } = open_listed(cx, &home);
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    assert_eq!(row_texts(cx, window, &studio())[0], "Studio north");
+
+    edit(cx, window, &studio());
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit Studio north");
+    assert_eq!(name_field(cx, window).0, "Studio north");
+    ask_to_remove(cx, window, &studio());
+    assert_eq!(
+        label(cx, window, REMOVE_TITLE_ID),
+        "Remove Studio north from this app?"
+    );
+}
+
+#[gpui_kit::test]
+fn an_entry_of_a_newer_kind_can_only_be_removed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let [_, blank_entry] = write_list_with_newer(&home);
+    let (newer, blank) = (
+        WorkspaceId::parse(NEWER).unwrap(),
+        WorkspaceId::parse(BLANK).unwrap(),
+    );
+    let TwoOpened { window, root, .. } = open_listed(cx, &home);
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    assert_eq!(
+        row_texts(cx, window, &newer),
+        ["build box", "Needs a newer SmithAgents"],
+        "no Open"
+    );
+
+    open_row_menu(cx, window, &newer);
+    assert_eq!(menu_lines(cx, window), ["Remove…"]);
+    choose_in_menu(cx, window, REMOVE_LABEL);
+    assert_eq!(
+        label(cx, window, REMOVE_TITLE_ID),
+        "Remove build box from this app?"
+    );
+    assert_eq!(
+        label(cx, window, REMOVE_DESCRIPTION_ID),
+        "Nothing on disk is deleted."
+    );
+    click(cx, window, REMOVE_CONFIRM_ID);
+
+    let json = read_json(&home.join(WORKSPACES_FILE));
+    let ids: Vec<&str> = json["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["local", STUDIO, BLANK]);
+    assert_eq!(json["workspaces"][2], blank_entry, "kept as read");
+    assert_eq!(rows_drawn(cx, window), 3);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(workspace_row_id(&newer)).is_none());
+    })
+    .unwrap();
+
+    // An empty name: the row and the question show its id. It is never
+    // edited.
+    assert_eq!(row_texts(cx, window, &blank)[0], BLANK);
+    ask_to_remove(cx, window, &blank);
+    assert_eq!(
+        label(cx, window, REMOVE_TITLE_ID),
+        format!("Remove {BLANK} from this app?")
+    );
+    press(cx, window, "escape");
+    assert!(!dialog_open(cx, window));
+    assert!(root
+        .update(cx, |root, cx| root.rename_workspace(
+            &blank,
+            "Annex".into(),
+            cx
+        ))
+        .is_err());
+    assert_eq!(
+        read_json(&home.join(WORKSPACES_FILE))["workspaces"][2],
+        blank_entry
+    );
+}
+
+#[gpui_kit::test]
+fn the_remove_question_gives_the_focus_back_to_the_open_form(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list(&home, Value::Null);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let TwoOpened { window, root, .. } = open_form(cx, &home);
+    type_text(cx, window, "Stu");
+
+    for key in ["enter", "escape"] {
+        ask_to_remove(cx, window, &studio());
+        press_alone(cx, window, key);
+        assert!(!shell_has_keys_now(cx, window), "{key}");
+        assert_eq!(name_field(cx, window), ("Stu".to_owned(), true), "{key}");
+    }
+    ask_to_remove(cx, window, &studio());
+    click(cx, window, REMOVE_CONFIRM_ID);
+    assert_eq!(listed_names(cx, &root), ["Local"]);
+    assert_eq!(name_field(cx, window), ("Stu".to_owned(), true), "removed");
+
+    // Escape closes the form only.
+    press(cx, window, "escape");
+    assert!(!drawn(cx, window, FORM_ID));
+    assert!(page_shown(cx, &root));
+}
+
+#[gpui_kit::test]
+fn removing_the_workspace_being_edited_closes_its_form(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let TwoOpened { window, root, .. } = open_two(cx, &home);
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    edit(cx, window, &studio());
+
+    ask_to_remove(cx, window, &studio());
+    click(cx, window, REMOVE_CONFIRM_ID);
+
+    assert_eq!(listed_names(cx, &root), ["Local"]);
+    assert!(!drawn(cx, window, FORM_ID), "nothing left to edit");
+    assert!(page_shown(cx, &root));
+    press(cx, window, "escape");
+    assert!(!page_shown(cx, &root), "the page has the keys");
+}
+
+#[gpui_kit::test]
+fn a_rename_that_cannot_be_saved_is_taken_back(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let TwoOpened { window, root, .. } = open_two(cx, &home);
+    activate(cx, window);
+    // After the root opened: the save's rename fails.
+    block_the_list(&home);
+    press(cx, window, "cmd-shift-o");
+    edit(cx, window, &studio());
+    press(cx, window, "cmd-a");
+    type_text(cx, window, "Lab");
+
+    click(cx, window, SAVE_ID);
+
+    let said = label(cx, window, FORM_ERROR_ID);
+    assert!(
+        said.starts_with("Could not save the list of Workspaces: "),
+        "{said}"
+    );
+    assert_eq!(listed_names(cx, &root), ["Local", "Studio"]);
+    assert_eq!(row_texts(cx, window, &studio())[0], "Studio");
+    assert!(home.join(WORKSPACES_FILE).join("kept").is_file());
+    // The form stays, with what was typed.
+    assert_eq!(name_field(cx, window).0, "Lab");
+    assert!(page_shown(cx, &root));
+}
+
+#[gpui_kit::test]
+fn a_remove_that_cannot_be_saved_is_taken_back(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let TwoOpened { window, root, .. } = open_two(cx, &home);
+    activate(cx, window);
+    block_the_list(&home);
+    press(cx, window, "cmd-shift-o");
+    ask_to_remove(cx, window, &studio());
+
+    click(cx, window, REMOVE_CONFIRM_ID);
+
+    let said = label(cx, window, REMOVE_ERROR_ID);
+    assert!(
+        said.starts_with("Could not save the list of Workspaces: "),
+        "{said}"
+    );
+    assert_eq!(listed_names(cx, &root), ["Local", "Studio"]);
+    assert_eq!(rows_drawn(cx, window), 2);
+    assert_eq!(
+        row_texts(cx, window, &studio()),
+        ["Studio", "This computer", "Open"]
+    );
+    assert!(home.join(WORKSPACES_FILE).join("kept").is_file());
+    // The sentence goes with the page.
+    press(cx, window, "escape");
+    press(cx, window, "cmd-shift-o");
+    assert!(!drawn(cx, window, REMOVE_ERROR_ID));
+}
+
+#[gpui_kit::test]
+fn an_edit_in_a_second_app_process_is_refused_and_changes_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list(&home, Value::Null);
+    let written = fs::read(home.join(WORKSPACES_FILE)).unwrap();
+    let TwoOpened { window, root, .. } = open_listed_with(cx, &home, true);
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    edit(cx, window, &studio());
+    press(cx, window, "cmd-a");
+    type_text(cx, window, "Lab");
+
+    click(cx, window, SAVE_ID);
+
+    assert_eq!(label(cx, window, FORM_ERROR_ID), LIST_READ_ONLY_TEXT);
+    assert_eq!(listed_names(cx, &root), ["Local", "Studio"]);
+    assert_eq!(row_texts(cx, window, &studio())[0], "Studio");
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+    assert!(drawn(cx, window, FORM_ID), "the form stays");
+}
+
+#[gpui_kit::test]
+fn a_remove_in_a_second_app_process_is_refused_and_changes_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list(&home, Value::Null);
+    let written = fs::read(home.join(WORKSPACES_FILE)).unwrap();
+    let TwoOpened { window, root, .. } = open_listed_with(cx, &home, true);
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    ask_to_remove(cx, window, &studio());
+
+    click(cx, window, REMOVE_CONFIRM_ID);
+
+    assert_eq!(label(cx, window, REMOVE_ERROR_ID), LIST_READ_ONLY_TEXT);
+    assert_eq!(listed_names(cx, &root), ["Local", "Studio"]);
+    assert_eq!(rows_drawn(cx, window), 2);
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+    assert!(root
+        .update(cx, |root, cx| root.remove_workspace(&studio(), cx))
+        .is_err());
+    assert_eq!(listed_names(cx, &root), ["Local", "Studio"]);
+}
+
+// ---- The Workspace card ---------------------------------------------------
+
+/// The element `id`'s bounds on a fresh frame.
+fn bounds(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: impl Into<ElementId>,
+) -> Bounds<Pixels> {
+    let id = id.into();
+    let mut found = Bounds::default();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        found = window.find(id).bounds();
+    })
+    .unwrap();
+    found
+}
+
+/// The texts painted inside the element `id`, in paint order, on a fresh
+/// frame.
+fn texts_in(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: impl Into<ElementId>,
+) -> Vec<String> {
+    let id = id.into();
+    let mut found = Vec::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let within = window.find(id).path().to_vec();
+        found = test_support::texts(window)
+            .iter()
+            .filter(|text| text.path().starts_with(&within))
+            .map(|text| text.text().to_owned())
+            .collect();
+    })
+    .unwrap();
+    found
+}
+
+/// What the open menu reads, top to bottom: each item's text, a checked one
+/// with "✓ " before it, and "---" for the separator, which has none.
+fn card_menu(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Vec<String> {
+    let mut lines = Vec::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let texts = test_support::texts(window);
+        lines = window
+            .within("popup-menu")
+            .find_all_by_role(Role::MenuItem)
+            .into_iter()
+            .map(|item| {
+                let text: Vec<&str> = texts
+                    .iter()
+                    .filter(|text| text.path().starts_with(item.path()))
+                    .map(|text| text.text())
+                    .collect();
+                match (text.join(" "), item.checked()) {
+                    (text, _) if text.is_empty() => "---".to_owned(),
+                    (text, Some(true)) => format!("✓ {text}"),
+                    (text, _) => text,
+                }
+            })
+            .collect();
+    })
+    .unwrap();
+    lines
+}
+
+/// Opens the card's menu by a click on the card.
+fn open_card_menu(cx: &mut TestAppContext, window: WindowHandle<Root>) {
+    click(cx, window, CARD_ID);
+    assert!(menu_open(cx, window), "the card's menu is open");
+}
+
+/// The card's label, which ends with the connection's state.
+fn card_label(cx: &mut TestAppContext, window: WindowHandle<Root>) -> String {
+    label(cx, window, CARD_ID)
+}
+
+#[gpui_kit::test]
+fn the_card_sits_above_the_agents(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let Opened { window, .. } = open(cx, home.path(), vec![agent("Mercury")]);
+
+    assert_eq!(
+        card_label(cx, window),
+        "Workspace Local, This computer, connected"
+    );
+    assert_eq!(texts_in(cx, window, CARD_ID), ["Local", "This computer"]);
+    let card = bounds(cx, window, CARD_ID);
+    let left = bounds(cx, window, LEFT_PANE_ID);
+    assert!(card.bottom() <= bounds(cx, window, EXPANDED_TITLE_ID).top());
+    assert!(
+        card.top() >= left.top() && card.left() >= left.left() && card.right() <= left.right(),
+        "in the left pane: {card:?} in {left:?}"
+    );
+    // The dot, inside the card.
+    let dot = bounds(cx, window, CARD_DOT_ID);
+    assert!(card.contains(&dot.center()), "{dot:?} in {card:?}");
+}
+
+#[gpui_kit::test]
+fn the_card_menu_lists_the_workspaces_and_opens_the_one_chosen(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list(&home, Value::Null);
+    let mut list = read_json(&home.join(WORKSPACES_FILE));
+    list["workspaces"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": NEWER, "name": "build box", "runtime": {"kind": "orbital"}}));
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+    let TwoOpened {
+        window,
+        root,
+        folders,
+        ..
+    } = open_listed(cx, &home);
+    activate(cx, window);
+    let first = shell_state(cx, &root).downgrade();
+
+    open_card_menu(cx, window);
+    assert_eq!(
+        card_menu(cx, window),
+        ["✓ Local", "Studio", "---", "New Workspace…", "Workspaces…"],
+        "no build box"
+    );
+    assert_eq!(label(cx, window, workspace_choice_id(&studio())), "Studio");
+    assert_eq!(label(cx, window, NEW_WORKSPACE_ITEM_ID), "New Workspace…");
+    assert_eq!(label(cx, window, WORKSPACES_ITEM_ID), "Workspaces…");
+
+    click(cx, window, workspace_choice_id(&studio()));
+
+    assert_eq!(open_id(cx, &root), studio());
+    assert_eq!(
+        card_label(cx, window),
+        "Workspace Studio, This computer, connected"
+    );
+    assert!(!menu_open(cx, window));
+    assert!(!page_shown(cx, &root));
+    assert!(shell_has_focus(cx, window), "the new Workspace's shell");
+    assert!(
+        first.upgrade().is_none(),
+        "the old shell's state is gone: its card does not keep it"
+    );
+    assert_eq!(
+        *folders.borrow(),
+        vec![home.clone(), workspace_folder(&home, &studio())]
+    );
+    assert_eq!(
+        read_json(&home.join(WORKSPACES_FILE))["last_opened"],
+        STUDIO
+    );
+    // The new card's menu checks the new one.
+    open_card_menu(cx, window);
+    assert_eq!(
+        card_menu(cx, window),
+        ["Local", "✓ Studio", "---", "New Workspace…", "Workspaces…"]
+    );
+}
+
+#[gpui_kit::test]
+fn choosing_the_open_workspace_in_the_card_menu_does_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let TwoOpened {
+        window,
+        root,
+        folders,
+        ..
+    } = open_two(cx, &home);
+    activate(cx, window);
+    let written = fs::read(home.join(WORKSPACES_FILE)).unwrap();
+    let shell = current_shell(cx, &root);
+
+    open_card_menu(cx, window);
+    click(cx, window, workspace_choice_id(&WorkspaceId::local()));
+
+    assert_eq!(current_shell(cx, &root), shell, "nothing was torn down");
+    assert_eq!(folders.borrow().len(), 1, "no shell was built");
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+    assert!(!menu_open(cx, window));
+    assert!(!page_shown(cx, &root));
+}
+
+#[gpui_kit::test]
+fn new_workspace_and_workspaces_open_the_page(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened { window, root, .. } = open_two(cx, dir.path());
+    activate(cx, window);
+
+    open_card_menu(cx, window);
+    click(cx, window, NEW_WORKSPACE_ITEM_ID);
+    assert!(page_shown(cx, &root));
+    assert!(drawn(cx, window, FORM_ID));
+    assert_eq!(name_field(cx, window), (String::new(), true));
+    assert!(!menu_open(cx, window));
+
+    press(cx, window, "escape");
+    assert!(page_shown(cx, &root), "the first Escape closes the form");
+    press(cx, window, "escape");
+    assert!(!page_shown(cx, &root));
+    assert!(shell_has_focus(cx, window));
+
+    open_card_menu(cx, window);
+    click(cx, window, WORKSPACES_ITEM_ID);
+    assert!(page_shown(cx, &root));
+    assert!(!drawn(cx, window, FORM_ID));
+    assert!(!shell_has_focus(cx, window), "the page has the keys");
+    press(cx, window, "escape");
+    assert!(!page_shown(cx, &root));
+    assert!(shell_has_focus(cx, window));
+}
+
+#[gpui_kit::test]
+fn a_compact_card_is_the_initial_with_its_dot(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let Opened { window, root, .. } = open(cx, home.path(), vec![agent("Mercury")]);
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.set_left_pane_mode(LeftPaneMode::Compact, cx)
+    });
+    frame(cx, window);
+
+    assert_eq!(texts_in(cx, window, CARD_ID), ["L"]);
+    assert_eq!(
+        card_label(cx, window),
+        "Workspace Local, This computer, connected"
+    );
+    let card = bounds(cx, window, CARD_ID);
+    assert!(card.contains(&bounds(cx, window, CARD_DOT_ID).center()));
+    let left = bounds(cx, window, LEFT_PANE_ID);
+    assert!(card.left() >= left.left() && card.right() <= left.right());
+
+    let tooltip = "Local\nThis computer";
+    let shown = |cx: &mut TestAppContext| {
+        let mut shown = false;
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            shown = test_support::texts(window)
+                .iter()
+                .any(|text| text.text() == tooltip);
+        })
+        .unwrap();
+        shown
+    };
+    assert!(!shown(cx), "no tooltip before hovering");
+    cx.update_window(window.into(), |_, window, cx| window.hover(CARD_ID, cx))
+        .unwrap();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(shown(cx), "the tooltip says {tooltip:?}");
+
+    // Its menu is the same.
+    open_card_menu(cx, window);
+    assert_eq!(
+        card_menu(cx, window),
+        ["✓ Local", "---", "New Workspace…", "Workspaces…"]
+    );
+}
+
+/// The color the card's dot is painted with, on a fresh frame.
+fn dot_paint(cx: &mut TestAppContext, window: WindowHandle<Root>) -> gpui_kit::Background {
+    let at = bounds(cx, window, CARD_DOT_ID).center();
+    let mut paint = None;
+    cx.update_window(window.into(), |_, window, _| {
+        paint = Some(painted_at(window, at));
+    })
+    .unwrap();
+    paint.unwrap()
+}
+
+#[gpui_kit::test]
+fn the_dot_follows_the_connection(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // The link's last failure, as the shell reads it.
+    let mismatch = Rc::new(Cell::new(false));
+    let (mut offline, _) = offline_shells(&home, |_| vec![]);
+    let failing = mismatch.clone();
+    let shells: ShellFactory = Box::new(move |folder: &Path| {
+        let failing = failing.clone();
+        ShellOptions {
+            link_failure: Some(Rc::new(move || {
+                failing.get().then(|| LinkFailure::VersionMismatch {
+                    running: "0.0.9".into(),
+                    expected: "0.1.0".into(),
+                })
+            })),
+            ..offline(folder)
+        }
+    });
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+    );
+    let native = dark_native();
+    let connection = |cx: &mut TestAppContext, connection: Connection| {
+        shell_state(cx, &root).update(cx, |state, cx| {
+            state.dispatch(Action::ConnectionChanged(connection), cx)
+        });
+        frame(cx, window);
+    };
+    assert!(card_label(cx, window).ends_with(", connected"));
+    assert_eq!(
+        dot_paint(cx, window),
+        token_background(&native, "status-ok")
+    );
+
+    connection(cx, Connection::Reconnecting);
+    assert!(card_label(cx, window).ends_with(", connecting"));
+    assert_eq!(
+        dot_paint(cx, window),
+        token_background(&native, "status-warn")
+    );
+
+    // Another daemon version runs: the one failure a local link does not
+    // get over by itself.
+    mismatch.set(true);
+    connection(cx, Connection::Reconnecting);
+    assert!(card_label(cx, window).ends_with(", not connected"));
+    assert_eq!(
+        dot_paint(cx, window),
+        token_background(&native, "status-error")
+    );
+
+    mismatch.set(false);
+    connection(cx, Connection::Connected);
+    assert!(card_label(cx, window).ends_with(", connected"));
+    assert_eq!(
+        dot_paint(cx, window),
+        token_background(&native, "status-ok")
+    );
+}
+
+/// Whether either kind of notification the shell pushes is on screen: a
+/// chat that did not open, or one of the agents pane's.
+fn notices_drawn(cx: &mut TestAppContext, window: WindowHandle<Root>) -> [bool; 2] {
+    [
+        drawn(cx, window, CHAT_NOTICE_ID),
+        drawn(cx, window, AGENTS_NOTICE_ID),
+    ]
+}
+
+/// The open shell pushes both notifications: `agent`'s chat does not open
+/// (the shell has no daemon to open it on), and New agent, with no
+/// repository, says to add one.
+fn push_both_notices(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    root: &Entity<AppRoot>,
+    agent: &Agent,
+) {
+    shell_state(cx, root).update(cx, |state, cx| {
+        state.dispatch(Action::OpenTab(agent.id), cx)
+    });
+    cx.run_until_parked();
+    click(cx, window, NEW_AGENT_ID);
+    assert_eq!(notices_drawn(cx, window), [true, true]);
+}
+
+#[gpui_kit::test]
+fn a_switch_takes_the_old_shells_notifications_away(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list(&home, Value::Null);
+    let (mercury, venus) = (agent("Mercury"), agent("Venus"));
+    let (in_local, in_studio, local) = (mercury.clone(), venus.clone(), home.clone());
+    let (mut offline, _) = offline_shells(&home, move |folder| {
+        if folder == local {
+            vec![in_local.clone()]
+        } else {
+            vec![in_studio.clone()]
+        }
+    });
+    // No daemon to open a chat on.
+    let shells: ShellFactory = Box::new(move |folder: &Path| ShellOptions {
+        connection_info: Some(Rc::new(|| None)),
+        ..offline(folder)
+    });
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+    );
+    activate(cx, window);
+    // Past the exit of a notification taken away, well short of the five
+    // seconds after which one goes by itself.
+    let settle = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(Duration::from_millis(300));
+        cx.run_until_parked();
+        frame(cx, window);
+    };
+
+    // From the card's menu.
+    push_both_notices(cx, window, &root, &mercury);
+    open_card_menu(cx, window);
+    click(cx, window, workspace_choice_id(&studio()));
+    settle(cx);
+    assert_eq!(open_id(cx, &root), studio());
+    assert_eq!(notices_drawn(cx, window), [false, false], "from the card");
+
+    // From the page's Open.
+    push_both_notices(cx, window, &root, &venus);
+    press(cx, window, "cmd-shift-o");
+    click(cx, window, workspace_open_id(&WorkspaceId::local()));
+    settle(cx);
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    assert_eq!(notices_drawn(cx, window), [false, false], "from the page");
+}
+
+#[gpui_kit::test]
+fn the_card_menu_cannot_be_opened_under_the_page(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened { window, root, .. } = open_two(cx, dir.path());
+    activate(cx, window);
+    let shell = current_shell(cx, &root);
+    press(cx, window, "cmd-shift-o");
+
+    // Where the card is drawn, the page takes the click (what the page has
+    // there, its way back, may act on it).
+    click(cx, window, CARD_ID);
+
+    assert!(!menu_open(cx, window));
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    assert_eq!(current_shell(cx, &root), shell);
+}
+
+#[gpui_kit::test]
+fn the_card_menu_reads_the_list_when_it_opens(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened { window, root, .. } = open_two(cx, dir.path());
+    activate(cx, window);
+    open_card_menu(cx, window);
+    assert_eq!(
+        card_menu(cx, window),
+        ["✓ Local", "Studio", "---", "New Workspace…", "Workspaces…"]
+    );
+    press(cx, window, "escape");
+    assert!(!menu_open(cx, window));
+
+    // Renamed on the page.
+    press(cx, window, "cmd-shift-o");
+    edit(cx, window, &studio());
+    press(cx, window, "cmd-a");
+    type_text(cx, window, "Lab");
+    click(cx, window, SAVE_ID);
+    press(cx, window, "escape");
+    assert!(!page_shown(cx, &root));
+    open_card_menu(cx, window);
+    assert_eq!(
+        card_menu(cx, window),
+        ["✓ Local", "Lab", "---", "New Workspace…", "Workspaces…"]
+    );
+    press(cx, window, "escape");
+
+    // Removed on the page.
+    press(cx, window, "cmd-shift-o");
+    ask_to_remove(cx, window, &studio());
+    click(cx, window, REMOVE_CONFIRM_ID);
+    press(cx, window, "escape");
+    assert!(!page_shown(cx, &root));
+    open_card_menu(cx, window);
+    assert_eq!(
+        card_menu(cx, window),
+        ["✓ Local", "---", "New Workspace…", "Workspaces…"]
+    );
+}
+
+#[gpui_kit::test]
+fn new_workspace_keeps_a_new_form_already_open(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened { window, root, .. } = open_two(cx, dir.path());
+    activate(cx, window);
+    // The card's menu stays drawn when ⇧⌘O shows the page from it.
+    open_card_menu(cx, window);
+    press(cx, window, "cmd-shift-o");
+    assert!(page_shown(cx, &root));
+    assert!(menu_open(cx, window));
+    cx.update_window(window.into(), |_, window, cx| {
+        root.update(cx, |root, cx| root.show_page_with_form(window, cx))
+    })
+    .unwrap();
+    type_text(cx, window, "Stu");
+    assert!(menu_open(cx, window));
+
+    click(cx, window, NEW_WORKSPACE_ITEM_ID);
+
+    assert!(page_shown(cx, &root));
+    assert_eq!(name_field(cx, window), ("Stu".to_owned(), true));
+    type_text(cx, window, "dio");
+    assert_eq!(name_field(cx, window), ("Studio".to_owned(), true));
+}
+
+#[gpui_kit::test]
+fn a_workspace_chosen_in_a_menu_left_over_the_page_opens_and_closes_the_page(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened { window, root, .. } = open_two(cx, dir.path());
+    activate(cx, window);
+    open_card_menu(cx, window);
+    press(cx, window, "cmd-shift-o");
+    assert!(page_shown(cx, &root));
+
+    click(cx, window, workspace_choice_id(&studio()));
+
+    assert_eq!(open_id(cx, &root), studio());
+    assert!(!page_shown(cx, &root), "as the page's own Open does");
+    assert!(!root.read_with(cx, |root, _| root.engine().is_hidden()));
+    assert!(shell_has_focus(cx, window));
+    press(cx, window, "cmd-shift-o");
+    assert_eq!(label(cx, window, BACK_ID), "Back to Studio");
+}
+
+#[gpui_kit::test]
+fn a_workspace_removed_on_the_page_is_not_opened_from_a_menu_left_over_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened {
+        window,
+        root,
+        folders,
+        ..
+    } = open_two(cx, dir.path());
+    activate(cx, window);
+    open_card_menu(cx, window);
+    press(cx, window, "cmd-shift-o");
+    cx.update_window(window.into(), |_, window, cx| {
+        root.update(cx, |root, cx| root.show_page_with_form(window, cx))
+    })
+    .unwrap();
+    type_text(cx, window, "Stu");
+    // Removed on the page while the menu, built before, still lists it.
+    root.update(cx, |root, cx| root.remove_workspace(&studio(), cx))
+        .unwrap();
+    assert!(menu_open(cx, window));
+
+    click(cx, window, workspace_choice_id(&studio()));
+
+    assert!(page_shown(cx, &root), "the page stays");
+    assert!(drawn(cx, window, FORM_ID), "and its form");
+    assert_eq!(name_field(cx, window).0, "Stu", "with what was typed");
+    assert!(!shell_has_focus(cx, window));
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    assert_eq!(folders.borrow().len(), 1, "nothing opened");
+}
+
+#[gpui_kit::test]
+fn back_to_the_open_workspace_from_a_menu_left_over_the_page_gives_the_shell_the_keys(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened { window, root, .. } = open_two(cx, dir.path());
+    activate(cx, window);
+    let shell = current_shell(cx, &root);
+    open_card_menu(cx, window);
+    press(cx, window, "cmd-shift-o");
+    assert!(page_shown(cx, &root));
+
+    click(cx, window, workspace_choice_id(&WorkspaceId::local()));
+
+    assert!(!page_shown(cx, &root), "as the page's own Back to it does");
+    assert_eq!(current_shell(cx, &root), shell, "nothing was rebuilt");
+    assert!(!menu_open(cx, window));
+    assert!(shell_has_focus(cx, window), "the shell has the keys");
+}
+
+#[gpui_kit::test]
+fn new_workspace_in_a_second_app_process_opens_the_form_and_the_create_is_refused(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let written = write_studio_last(&home);
+    let TwoOpened { window, root, .. } = open_listed_with(cx, &home, true);
+    activate(cx, window);
+    open_card_menu(cx, window);
+    assert_eq!(
+        card_menu(cx, window),
+        ["Local", "✓ Studio", "---", "New Workspace…", "Workspaces…"]
+    );
+
+    // As the page's own New Workspace does there.
+    click(cx, window, NEW_WORKSPACE_ITEM_ID);
+    assert!(page_shown(cx, &root));
+    assert_eq!(name_field(cx, window), (String::new(), true));
+    type_text(cx, window, "Annex");
+    click(cx, window, CREATE_ID);
+
+    assert_eq!(label(cx, window, FORM_ERROR_ID), LIST_READ_ONLY_TEXT);
+    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 2);
+    assert!(!home.join("app-workspaces").exists(), "no folder was made");
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+    assert_eq!(open_id(cx, &root), studio());
+}
+
+#[gpui_kit::test]
+fn a_held_list_lists_local_in_the_card_menu_and_new_workspace_creates_nothing(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    fs::write(home.join(WORKSPACES_FILE), "{not json").unwrap();
+    // Something at the set-aside name: the file cannot be set aside.
+    fs::create_dir(home.join(SET_ASIDE_FILE)).unwrap();
+    let TwoOpened {
+        window,
+        root,
+        folders,
+        ..
+    } = open_listed(cx, &home);
+    activate(cx, window);
+    open_card_menu(cx, window);
+    assert_eq!(
+        card_menu(cx, window),
+        ["✓ Local", "---", "New Workspace…", "Workspaces…"]
+    );
+
+    // As the page's own New Workspace does there.
+    click(cx, window, NEW_WORKSPACE_ITEM_ID);
+    assert!(page_shown(cx, &root));
+    assert_eq!(name_field(cx, window), (String::new(), true));
+    type_text(cx, window, "Studio");
+    click(cx, window, CREATE_ID);
+
+    let said = label(cx, window, FORM_ERROR_ID);
+    assert!(
+        said.starts_with("Could not save the list of Workspaces: "),
+        "{said}"
+    );
+    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 1);
+    assert_eq!(folders.borrow().len(), 1, "nothing opened");
+    assert!(!home.join("app-workspaces").exists(), "no folder was made");
+    assert_eq!(
+        fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap(),
+        "{not json",
+        "the owner's file is never written over"
+    );
+}
+
+#[gpui_kit::test]
+fn a_hand_edited_name_keeps_the_card_on_two_lines(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let edited = format!("  Studio\nnorth {}  ", "é".repeat(300));
+    let list = json!({"version": 1, "last_opened": STUDIO,
+        "workspaces": [{"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+                       {"id": STUDIO, "name": edited, "runtime": {"kind": "local"}}]});
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+    let TwoOpened { window, root, .. } = open_listed(cx, &home);
+    activate(cx, window);
+    let shown = format!("Studio north {}", "é".repeat(47));
+
+    assert_eq!(
+        card_label(cx, window),
+        format!("Workspace {shown}, This computer, connected")
+    );
+    assert_eq!(
+        texts_in(cx, window, CARD_ID),
+        [shown.as_str(), "This computer"]
+    );
+    let long = bounds(cx, window, CARD_ID);
+    let left = bounds(cx, window, LEFT_PANE_ID);
+    assert!(long.right() <= left.right(), "{long:?} in {left:?}");
+    // The name is cut to the card's width, not drawn past it.
+    let mut name = Bounds::default();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        name = test_support::texts(window)
+            .iter()
+            .find(|text| text.text() == shown)
+            .expect("the name is drawn")
+            .bounds();
+    })
+    .unwrap();
+    assert!(name.right() <= long.right(), "{name:?} in {long:?}");
+    open_card_menu(cx, window);
+    assert_eq!(label(cx, window, workspace_choice_id(&studio())), shown);
+    click(cx, window, workspace_choice_id(&WorkspaceId::local()));
+
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    let short = bounds(cx, window, CARD_ID);
+    assert_eq!(long.size.height, short.size.height, "two lines either way");
+}
+
+// ---- Another tool's files in the app home ---------------------------------
+
+/// What `home` holds of another tool that shares it: its `workspaces.json`
+/// and its `workspaces/` folder, by path from `home`, each with its bytes
+/// (`None` for a folder), the names it holds (a folder's) and when it was
+/// last modified.
+type Foreign = Vec<(PathBuf, Option<Vec<u8>>, Vec<String>, std::time::SystemTime)>;
+
+fn foreign_files(home: &Path) -> Foreign {
+    ["workspaces.json", "workspaces", "workspaces/notes.txt"]
+        .into_iter()
+        .map(|name| {
+            let path = home.join(name);
+            let meta = fs::metadata(&path).unwrap();
+            let (bytes, names) = if meta.is_dir() {
+                let mut names: Vec<String> = fs::read_dir(&path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                    .collect();
+                names.sort();
+                (None, names)
+            } else {
+                (Some(fs::read(&path).unwrap()), Vec::new())
+            };
+            (PathBuf::from(name), bytes, names, meta.modified().unwrap())
+        })
+        .collect()
+}
+
+/// Writes another tool's `workspaces.json` (one object mapping a name to a
+/// string, of no shape this app reads) and its `workspaces/` folder with a
+/// file in it, all last modified long ago.
+fn write_foreign_files(home: &Path) -> Foreign {
+    fs::write(
+        home.join("workspaces.json"),
+        r#"{"default": "/path/to/project", "scratch": "/path/to/scratch"}"#,
+    )
+    .unwrap();
+    fs::create_dir(home.join("workspaces")).unwrap();
+    fs::write(home.join("workspaces").join("notes.txt"), "kept").unwrap();
+    let long_ago = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    for name in ["workspaces/notes.txt", "workspaces.json", "workspaces"] {
+        fs::File::open(home.join(name))
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
+    }
+    foreign_files(home)
+}
+
+#[gpui_kit::test]
+fn another_tools_workspaces_file_and_folder_are_left_as_they_are(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let before = write_foreign_files(&home);
+
+    // A launch.
+    let TwoOpened { window, root, .. } = open_listed(cx, &home);
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    assert_eq!(listed_names(cx, &root), ["Local"]);
+    assert_eq!(foreign_files(&home), before, "after the launch");
+    assert!(!home.join("workspaces.json.unreadable").exists());
+
+    // A create, which opens the new Workspace.
+    let created = cx
+        .update_window(window.into(), |_, window, cx| {
+            root.update(cx, |root, cx| {
+                root.create_workspace("Studio".into(), window, cx)
+            })
+        })
+        .unwrap()
+        .expect("created");
+    cx.run_until_parked();
+    assert_eq!(open_id(cx, &root), created);
+    assert_eq!(foreign_files(&home), before, "after the create");
+
+    // A switch.
+    open_workspace(cx, window, &root, &WorkspaceId::local());
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    assert_eq!(foreign_files(&home), before, "after the switch");
+
+    // A rename and a remove.
+    root.update(cx, |root, cx| {
+        root.rename_workspace(&created, "Lab".into(), cx)
+    })
+    .unwrap();
+    assert_eq!(listed_names(cx, &root), ["Local", "Lab"]);
+    assert_eq!(foreign_files(&home), before, "after the rename");
+    root.update(cx, |root, cx| root.remove_workspace(&created, cx))
+        .unwrap();
+    assert_eq!(listed_names(cx, &root), ["Local"]);
+    assert_eq!(foreign_files(&home), before, "after the remove");
+
+    // The app's own list and folder, beside them.
+    assert_eq!(
+        names(&read_json(&home.join("app-workspaces.json"))),
+        ["Local"]
+    );
+    assert!(home.join("app-workspaces").join(created.as_str()).is_dir());
+    assert!(!home.join("workspaces.json.unreadable").exists());
+}

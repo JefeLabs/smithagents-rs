@@ -1,4 +1,4 @@
-//! The macOS menu bar, Quit, the tab shortcuts (⌘W, ctrl-tab,
+//! The macOS menu bar, Quit, Workspaces… (⇧⌘O), the tab shortcuts (⌘W, ctrl-tab,
 //! ctrl-shift-tab) and the tab host's lifecycle (built by a factory once the
 //! app exists, shut down once). Headless (`#[gpui_kit::test]`).
 //!
@@ -10,12 +10,13 @@ mod common;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use common::ui::{agent, fake_connection, open_shell_options};
+use common::ui::{agent, allow_link_threads, fake_connection, open_shell_options};
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     Action, App, AppContext as _, Entity, Keystroke, OwnedMenuItem, TestAppContext, WindowHandle,
 };
+use smithagents_app::app_root::ShowWorkspaces;
 use smithagents_app::layout_store::{saved_left_pane, LayoutStore};
 use smithagents_app::model::{Action as ModelAction, Connection, ShellModel};
 use smithagents_app::shell::{
@@ -139,7 +140,10 @@ fn the_menu_bar_has_quit_view_and_window_entries(cx: &mut TestAppContext) {
         [
             (
                 "SmithAgents".to_owned(),
-                vec![item("Quit SmithAgents", &Quit)]
+                vec![
+                    item("Workspaces…", &ShowWorkspaces),
+                    item("Quit SmithAgents", &Quit)
+                ]
             ),
             (
                 "View".to_owned(),
@@ -161,6 +165,7 @@ fn the_menu_bar_has_quit_view_and_window_entries(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn every_menu_action_has_its_key(cx: &mut TestAppContext) {
     let _opened = open(cx, &[], None);
+    cx.update(smithagents_app::app_root::init);
     cx.update(|cx| {
         let keymap = cx.key_bindings();
         let keymap = keymap.borrow();
@@ -173,6 +178,7 @@ fn every_menu_action_has_its_key(cx: &mut TestAppContext) {
                 .any(|binding| binding.match_keystrokes(&typed) == Some(false))
         };
         assert!(bound(&Quit, "cmd-q"), "cmd-q");
+        assert!(bound(&ShowWorkspaces, "cmd-shift-o"), "cmd-shift-o");
         assert!(bound(&ToggleAgentsPane, "cmd-b"), "cmd-b");
         assert!(bound(&ToggleSettingsPane, "cmd-alt-b"), "cmd-alt-b");
         assert!(bound(&ToggleFeedbackPane, "cmd-alt-f"), "cmd-alt-f");
@@ -284,6 +290,7 @@ fn quit_leaves_the_daemon_running(cx: &mut TestAppContext) {
     use smithagents_core::daemon::read_lockfile;
     use std::time::{Duration, Instant};
 
+    allow_link_threads(cx);
     let home = common::TestHome::new();
     let mut link = LinkConfig::new(
         home.path().to_owned(),

@@ -5,8 +5,9 @@ use smithagents_app::tabs::TabError;
 use smithagents_app::view_models::{
     agent_initial, agent_rows, banner_text, center_rect, command_error_text, connection_banner,
     new_agent_plan, repo_choices, repo_title, state_dot, state_kind, state_label, state_token,
-    tab_error_text, tab_title, BannerSeverity, DotStyle, LeftPaneMode, NewAgentPlan, StateKind,
-    DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT, OPEN_CHAT_FAILED,
+    status_to_show, tab_error_text, tab_title, BannerSeverity, DotStyle, LeftPaneMode,
+    NewAgentPlan, StateKind, StatusMessage, DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT,
+    OPEN_CHAT_FAILED,
 };
 use smithagents_center_host::HostError;
 use smithagents_client::ClientError;
@@ -45,9 +46,13 @@ fn failed(message: &str) -> LinkFailure {
 
 #[test]
 fn no_banner_while_connected() {
-    assert_eq!(banner_text(&Connection::Connected, None), None);
+    assert_eq!(banner_text("Local", &Connection::Connected, None), None);
     assert_eq!(
-        banner_text(&Connection::Connected, Some(&failed("stale error"))),
+        banner_text(
+            "Local",
+            &Connection::Connected,
+            Some(&failed("stale error"))
+        ),
         None,
         "a leftover error never shows once connected"
     );
@@ -56,16 +61,16 @@ fn no_banner_while_connected() {
 #[test]
 fn connecting_banner_without_an_error() {
     assert_eq!(
-        banner_text(&Connection::Connecting, None).as_deref(),
-        Some("Connecting to the local daemon…")
+        banner_text("Local", &Connection::Connecting, None).as_deref(),
+        Some("Connecting to Local…")
     );
 }
 
 #[test]
 fn reconnecting_banner_without_an_error() {
     assert_eq!(
-        banner_text(&Connection::Reconnecting, None).as_deref(),
-        Some("Reconnecting to the local daemon…")
+        banner_text("Local", &Connection::Reconnecting, None).as_deref(),
+        Some("Reconnecting to Local…")
     );
 }
 
@@ -73,27 +78,71 @@ fn reconnecting_banner_without_an_error() {
 fn the_error_goes_on_a_second_line() {
     assert_eq!(
         banner_text(
+            "Local",
             &Connection::Reconnecting,
             Some(&failed("could not start /x/smithagentsd: not found"))
         )
         .as_deref(),
-        Some("Reconnecting to the local daemon…\ncould not start /x/smithagentsd: not found")
+        Some("Reconnecting to Local…\ncould not start /x/smithagentsd: not found")
     );
     assert_eq!(
-        banner_text(&Connection::Connecting, Some(&failed("refused"))).as_deref(),
-        Some("Connecting to the local daemon…\nrefused")
+        banner_text("Local", &Connection::Connecting, Some(&failed("refused"))).as_deref(),
+        Some("Connecting to Local…\nrefused")
+    );
+}
+
+#[test]
+fn the_banner_names_the_workspace() {
+    assert_eq!(
+        banner_text("build box", &Connection::Connecting, None).as_deref(),
+        Some("Connecting to build box…")
+    );
+    assert_eq!(
+        banner_text(
+            "build box",
+            &Connection::Reconnecting,
+            Some(&failed("refused"))
+        )
+        .as_deref(),
+        Some("Reconnecting to build box…\nrefused")
+    );
+    assert_eq!(
+        status_to_show(
+            "Local",
+            &Connection::Reconnecting,
+            Some(&failed("refused")),
+            None
+        ),
+        Some(StatusMessage::info("Reconnecting to Local…: refused"))
+    );
+    // The version mismatch sentence does not change.
+    let mismatch = LinkFailure::VersionMismatch {
+        running: "0.0.9".into(),
+        expected: "0.1.0".into(),
+    };
+    assert_eq!(
+        banner_text("build box", &Connection::Reconnecting, Some(&mismatch)).as_deref(),
+        Some(
+            "A different SmithAgents daemon version is running (0.0.9; this app needs \
+             0.1.0). Quit it to continue."
+        )
     );
 }
 
 #[test]
 fn a_blank_error_adds_no_line_and_the_error_is_trimmed() {
     assert_eq!(
-        banner_text(&Connection::Reconnecting, Some(&failed("  \n "))).as_deref(),
-        Some("Reconnecting to the local daemon…")
+        banner_text("Local", &Connection::Reconnecting, Some(&failed("  \n "))).as_deref(),
+        Some("Reconnecting to Local…")
     );
     assert_eq!(
-        banner_text(&Connection::Connecting, Some(&failed("  refused\n"))).as_deref(),
-        Some("Connecting to the local daemon…\nrefused")
+        banner_text(
+            "Local",
+            &Connection::Connecting,
+            Some(&failed("  refused\n"))
+        )
+        .as_deref(),
+        Some("Connecting to Local…\nrefused")
     );
 }
 
@@ -102,7 +151,7 @@ fn a_protocol_mismatch_reads_as_a_version_mismatch_that_names_both_protocols() {
     // Builds share a version; what differs between them is the protocol.
     let failure = LinkFailure::protocol_mismatch("0.1.0", 0, 1);
     assert_eq!(failure.kind(), LinkErrorKind::VersionMismatch);
-    let banner = connection_banner(&Connection::Reconnecting, Some(&failure)).unwrap();
+    let banner = connection_banner("Local", &Connection::Reconnecting, Some(&failure)).unwrap();
     assert_eq!(
         banner.text,
         "A different SmithAgents daemon version is running (0.1.0, protocol 0; this app \
@@ -121,21 +170,22 @@ fn a_version_mismatch_names_both_versions_and_is_an_error_not_a_reconnect() {
     let wording = "A different SmithAgents daemon version is running (0.0.9; this app \
                    needs 0.1.0). Quit it to continue.";
     for connection in [Connection::Connecting, Connection::Reconnecting] {
-        let banner = connection_banner(&connection, Some(&failure)).unwrap();
+        let banner = connection_banner("Local", &connection, Some(&failure)).unwrap();
         assert_eq!(banner.text, wording, "{connection:?}");
         assert_eq!(banner.severity, BannerSeverity::Error);
         assert!(!banner.text.contains("onnecting"), "{}", banner.text);
     }
     assert_eq!(
-        connection_banner(&Connection::Connected, Some(&failure)),
+        connection_banner("Local", &Connection::Connected, Some(&failure)),
         None
     );
     // Any other failure is a warning under the connection's own line.
-    let other = connection_banner(&Connection::Reconnecting, Some(&failed("refused"))).unwrap();
+    let other =
+        connection_banner("Local", &Connection::Reconnecting, Some(&failed("refused"))).unwrap();
     assert_eq!(other.severity, BannerSeverity::Warning);
-    assert_eq!(other.text, "Reconnecting to the local daemon…\nrefused");
+    assert_eq!(other.text, "Reconnecting to Local…\nrefused");
     assert_eq!(
-        connection_banner(&Connection::Connecting, None)
+        connection_banner("Local", &Connection::Connecting, None)
             .unwrap()
             .severity,
         BannerSeverity::Warning
@@ -591,10 +641,14 @@ mod status_bar {
 
     #[test]
     fn nothing_shows_when_connected_and_idle() {
-        assert_eq!(status_to_show(&Connection::Connected, None, None), None);
+        assert_eq!(
+            status_to_show("Local", &Connection::Connected, None, None),
+            None
+        );
         // A stale link error never shows while connected.
         assert_eq!(
             status_to_show(
+                "Local",
                 &Connection::Connected,
                 Some(&super::failed("refused")),
                 None
@@ -607,12 +661,12 @@ mod status_bar {
     fn the_transient_message_shows_while_connected() {
         let msg = info("Agent Mercury created");
         assert_eq!(
-            status_to_show(&Connection::Connected, None, Some(&msg)),
+            status_to_show("Local", &Connection::Connected, None, Some(&msg)),
             Some(msg.clone())
         );
         let msg = error("boom");
         assert_eq!(
-            status_to_show(&Connection::Connected, None, Some(&msg)),
+            status_to_show("Local", &Connection::Connected, None, Some(&msg)),
             Some(msg.clone())
         );
     }
@@ -621,32 +675,38 @@ mod status_bar {
     fn the_connection_wins_over_a_transient_message() {
         let msg = error("boom");
         assert_eq!(
-            status_to_show(&Connection::Connecting, None, Some(&msg)),
-            Some(info("Connecting to the local daemon…"))
+            status_to_show("Local", &Connection::Connecting, None, Some(&msg)),
+            Some(info("Connecting to Local…"))
         );
         assert_eq!(
-            status_to_show(&Connection::Reconnecting, None, Some(&msg)),
-            Some(info("Reconnecting to the local daemon…"))
+            status_to_show("Local", &Connection::Reconnecting, None, Some(&msg)),
+            Some(info("Reconnecting to Local…"))
         );
     }
 
     #[test]
     fn the_connection_text_carries_the_link_error_on_one_line() {
         let shown = status_to_show(
+            "Local",
             &Connection::Reconnecting,
             Some(&super::failed("  refused \n")),
             None,
         )
         .unwrap();
         assert_eq!(shown.kind, StatusKind::Info);
-        assert_eq!(shown.text, "Reconnecting to the local daemon…: refused");
+        assert_eq!(shown.text, "Reconnecting to Local…: refused");
         assert!(!shown.text.contains('\n'));
         // A blank error adds nothing.
         assert_eq!(
-            status_to_show(&Connection::Connecting, Some(&super::failed("  ")), None)
-                .unwrap()
-                .text,
-            "Connecting to the local daemon…"
+            status_to_show(
+                "Local",
+                &Connection::Connecting,
+                Some(&super::failed("  ")),
+                None
+            )
+            .unwrap()
+            .text,
+            "Connecting to Local…"
         );
     }
 
@@ -657,7 +717,8 @@ mod status_bar {
             expected: "0.1.0".into(),
         };
         for connection in [Connection::Connecting, Connection::Reconnecting] {
-            let shown = status_to_show(&connection, Some(&failure), Some(&info("hi"))).unwrap();
+            let shown =
+                status_to_show("Local", &connection, Some(&failure), Some(&info("hi"))).unwrap();
             assert_eq!(shown.kind, StatusKind::Error);
             assert_eq!(
                 shown.text,

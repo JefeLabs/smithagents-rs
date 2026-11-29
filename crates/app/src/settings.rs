@@ -21,7 +21,7 @@ impl AppSettingsStore {
         }
     }
 
-    fn path(&self) -> PathBuf {
+    pub fn path(&self) -> PathBuf {
         self.home.join(FILE_NAME)
     }
 

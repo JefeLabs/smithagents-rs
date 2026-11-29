@@ -1179,6 +1179,16 @@ impl Feedback {
         std::mem::take(&mut self.retired)
     }
 
+    /// Every thumbnail, retired or shown, each answered once, for the window
+    /// to release when the shell goes while the window stays (a switch of
+    /// Workspaces). The draft keeps its attachments: a shell built on it
+    /// reads their thumbnails again.
+    pub fn take_images(&mut self) -> Vec<Arc<RenderImage>> {
+        let mut images = std::mem::take(&mut self.retired);
+        images.extend(self.thumbnails.drain().map(|(_, thumbnail)| thumbnail));
+        images
+    }
+
     /// Saves the draft; whether it was saved (a failure is said). The draft
     /// changed, so the last success sentence goes.
     fn save(&mut self) -> bool {

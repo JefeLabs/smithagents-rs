@@ -1,0 +1,780 @@
+//! The main window's root view, [`AppRoot`], above the shell.
+//!
+//! It owns the window's one web engine ([`Engine`]): it builds the engine
+//! once, as the root is built, attaches it to the window once and shuts it
+//! down once, when the window closes or the app quits, after the shell. The engine therefore
+//! outlives the shell, which reaches it through its own
+//! [`ShellTabs`](crate::engine::ShellTabs) and closes only its own tabs when
+//! it shuts down.
+//!
+//! The root reads the list of Workspaces from the app home
+//! ([`WorkspacesStore`]), builds the one [`Shell`] for the Workspace opened
+//! at launch ([`WorkspaceList::at_launch`]) from its [`ShellFactory`], with
+//! that Workspace's folder and name, and draws it at full size. Launching
+//! writes nothing to the list but the set-aside of one that could not be
+//! understood. What loading the list found (it was set aside, it could not
+//! be read or set aside, or another app process holds it) is said in the
+//! shell's status bar, where it stays when the connection comes up, and on
+//! the start page for the whole run.
+//!
+//! Opening another Workspace ([`AppRoot::open_workspace`]) records it in the
+//! list, shuts the shell down and builds the next one, from the same factory
+//! and on the same engine. Only the store that loaded the list saves it; a
+//! list that could not be read or set aside is never saved, and every shell
+//! says so.
+//!
+//! The root also owns the start page ([`WorkspacesPage`]), made once. ⇧⌘O
+//! ([`ShowWorkspaces`], the app menu's "Workspaces…") draws it over the
+//! shell, from the title bar's bottom to the window's: the open Workspace
+//! stays connected underneath and its chat pages are hidden on the engine
+//! ([`Engine::set_hidden`]). While it is shown the focus never rests in the
+//! shell. Escape ([`CloseWorkspaces`]) or the page's way back closes it and
+//! gives the focus back to where it was. What the page chooses reaches the
+//! root as a [`PageEvent`], after the page's own update and outside any
+//! update of the shell, so a switch from it can drop the shell.
+//!
+//! The page's New form creates a Workspace on this computer
+//! ([`AppRoot::create_workspace`]): its folder is made, then the list is
+//! saved with it, then it opens.
+//!
+//! A row's menu renames a Workspace ([`AppRoot::rename_workspace`]) or
+//! removes it ([`AppRoot::remove_workspace`]) from the list. Removing deletes
+//! nothing on disk: its folder, daemon home, database and app files stay.
+//! Neither acts on the open Workspace, `local` is never removed, and a save
+//! that fails takes the change back. The page lists the Workspaces again
+//! after each.
+//!
+//! In an app process that does not hold the app home's lock
+//! ([`AppRootOptions::list_read_only`]) the list is read and shown as
+//! always and Workspaces open, but nothing is saved to the list, a create,
+//! a rename and a remove are refused, and the shells and the page say so.
+//!
+//! Every shell the root builds gets a Workspace card ([`WorkspaceCard`]) at
+//! the top of its left pane. Its menu's choices reach the root after the
+//! menu's click, outside any update of the shell: a Workspace
+//! ([`AppRoot::open_from_card`], the same switch as the page's), the page
+//! with its New form ([`AppRoot::show_page_with_form`]), or the page
+//! ([`AppRoot::show_page`]). The menu lists what the root's list holds as
+//! it opens. A switch takes the notifications of the shell it drops off
+//! the window.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    div, rems, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _,
+    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Render, Styled as _,
+    Subscription, WeakFocusHandle, Window,
+};
+use smithagents_center_host::CenterTabHost;
+
+use crate::engine::Engine;
+use crate::layout_store::TITLE_BAR_HEIGHT_REMS;
+use crate::shell::{Shell, ShellOptions, TabHostFactory};
+use crate::tabs::PlaceholderHost;
+use crate::view_models::StatusMessage;
+use crate::views::workspaces::{CloseForm, PageEvent, WorkspaceCard, WorkspacesPage};
+use crate::workspace_vm::{
+    folder_failed_text, save_failed_text, shown_name_or_id, validate_name, workspace_rows,
+    NEWER_KIND_TEXT, OPEN_ANOTHER_FIRST,
+};
+use crate::workspaces::{
+    make_workspace_folder, save_for_switch, workspace_folder, LoadedList, Workspace, WorkspaceId,
+    WorkspaceList, WorkspacesStore, LIST_READ_ONLY_TEXT,
+};
+
+gpui_kit::actions!(
+    smithagents_app,
+    [
+        /// Show the start page, the list of Workspaces, over the open
+        /// Workspace.
+        ShowWorkspaces,
+        /// Close the start page: back to the open Workspace.
+        CloseWorkspaces,
+    ]
+);
+
+/// Key context of the root view, for its key bindings.
+pub const KEY_CONTEXT: &str = "SmithAgentsApp";
+
+/// Why `local` is never removed: the row menu has no `Remove…` for it.
+const LOCAL_STAYS_TEXT: &str = "This Workspace is built in and cannot be removed.";
+/// Why a Workspace that is not in the list is neither renamed nor removed.
+const NOT_LISTED_TEXT: &str = "That Workspace is no longer in the list.";
+
+/// cmd-shift-o: ShowWorkspaces (KEY_CONTEXT); escape: CloseWorkspaces (the page's context).
+/// Escape in the page's New form is CloseForm, in the form's context: it is
+/// deeper than the page's, so its binding comes first, and the form's text
+/// box, which handles Escape and passes it on, closes the form, not the page.
+///
+/// Call it after [`crate::shell::init`]. The menu bar shows ⇧⌘O on its
+/// "Workspaces…" item ([`crate::shell::app_menus`]).
+pub fn init(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("cmd-shift-o", ShowWorkspaces, Some(KEY_CONTEXT)),
+        KeyBinding::new(
+            "escape",
+            CloseWorkspaces,
+            Some(crate::views::workspaces::KEY_CONTEXT),
+        ),
+        KeyBinding::new(
+            "escape",
+            CloseForm,
+            Some(crate::views::workspaces::FORM_KEY_CONTEXT),
+        ),
+    ]);
+}
+
+/// Builds the options of the shell for the Workspace whose folder on this
+/// computer is given (its daemon home and the folder of its app files).
+pub type ShellFactory = Box<dyn FnMut(&Path) -> ShellOptions>;
+
+/// How to build an [`AppRoot`].
+pub struct AppRootOptions {
+    /// Where the app keeps its files: the list of Workspaces, and every
+    /// Workspace's folder ([`workspace_folder`]).
+    pub app_home: PathBuf,
+    /// Builds the engine, once, as the root is built; `None` is
+    /// [`PlaceholderHost`].
+    pub tab_host: Option<TabHostFactory>,
+    /// Builds the shell's options; the root puts the shell on its engine
+    /// (it replaces their `tab_host`) and names the Workspace (their
+    /// `workspace_name`).
+    pub shells: ShellFactory,
+    /// Another app process holds the app home's lock (`run` takes it, see
+    /// [`crate::app_lock`]): the list is read and shown as always but never
+    /// saved, and the shells and the page say so.
+    pub list_read_only: bool,
+}
+
+/// The main window's root view: the engine, the list of Workspaces, the
+/// one shell, for the open Workspace, and the start page.
+pub struct AppRoot {
+    engine: Engine,
+    app_home: PathBuf,
+    shells: ShellFactory,
+    shell: Entity<Shell>,
+    /// The start page, drawn over the shell while `page_shown`.
+    page: Entity<WorkspacesPage>,
+    page_shown: bool,
+    /// Tracked on the element that holds the shell: the focus entering it
+    /// while the page is shown goes to the page.
+    shell_area: FocusHandle,
+    /// What had the focus when the page was shown, for the way back.
+    focus_before_page: Option<WeakFocusHandle>,
+    /// The one writer of the list's file: only the store that loaded the
+    /// list may save it.
+    store: WorkspacesStore,
+    list: WorkspaceList,
+    /// The notice of a list the store refuses to save, which every shell
+    /// says: one that could not be read or set aside (held), or one another
+    /// app process holds (read-only). It decides whether a switch saves.
+    unsaved_notice: Option<String>,
+    /// What loading the list at launch found, of any kind (set aside, held
+    /// or read-only), which the start page says for the whole run.
+    launch_notice: Option<String>,
+    /// The Workspace the shell is for.
+    open_id: WorkspaceId,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl AppRoot {
+    /// Builds the engine from `options.tab_host` and attaches it to `window`,
+    /// loads the list of Workspaces from the app home, then builds the shell
+    /// from `options.shells` for the Workspace opened at launch, on the
+    /// engine. A notice from loading the list goes to the shell's status
+    /// bar, and is kept for the start page.
+    pub fn new(options: AppRootOptions, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let AppRootOptions {
+            app_home,
+            tab_host,
+            mut shells,
+            list_read_only,
+        } = options;
+        let host = match tab_host {
+            Some(factory) => factory(cx),
+            None => Box::new(PlaceholderHost) as Box<dyn CenterTabHost>,
+        };
+        let engine = Engine::new(host);
+        // A failure is the shell's to say: its own attach answers the same.
+        if let Err(e) = engine.attach(&*window) {
+            tracing::debug!("the web engine cannot attach to the window: {e}");
+        }
+
+        let mut store = if list_read_only {
+            WorkspacesStore::read_only(&app_home)
+        } else {
+            WorkspacesStore::new(&app_home)
+        };
+        let LoadedList { list, notice } = store.load();
+        let unsaved_notice = notice
+            .clone()
+            .filter(|_| store.is_held() || store.is_read_only());
+        let launch_notice = notice.clone();
+        let workspace = list.at_launch().clone();
+        tracing::info!(workspace = %workspace.id, "opening the Workspace");
+        let shell = build_shell(&mut shells, &engine, &app_home, &workspace, window, cx);
+        if let Some(notice) = notice {
+            say_lasting(&shell, notice, cx);
+        }
+        let page = cx.new(|cx| WorkspacesPage::new(app_home.clone(), window, cx));
+        let shell_area = cx.focus_handle();
+
+        let subscriptions = vec![
+            cx.subscribe_in(&page, window, |this, _, event: &PageEvent, window, cx| {
+                this.on_page_event(event, window, cx)
+            }),
+            // The focus never rests in the shell while the page is shown:
+            // the title bar is the shell's, and a click there would give the
+            // shell under the page the focus, so its keys would act on what
+            // is hidden. Only the shell is guarded: what the Kit draws beside
+            // the root (a dialog over the page) keeps the focus it takes.
+            // The page takes it in its New form's field while that is open,
+            // so the next Escape closes the form, not the page.
+            cx.on_focus_in(&shell_area, window, |this, window, cx| {
+                if this.page_shown {
+                    tracing::debug!(
+                        "the shell took the focus under the start page; giving it to the page"
+                    );
+                    this.page.update(cx, |page, cx| page.focus(window, cx));
+                }
+            }),
+            // The guard above acts on the next drawn frame. When the focus is
+            // lost altogether (a dialog over the page closes, or a focused
+            // field on the page goes away), the shell's own fallback gives
+            // the shell the focus within that frame, and nothing need draw
+            // another. So, once the frame is done, the page takes the focus
+            // if the shell has it or nothing does: run then, this wins over
+            // the fallback whichever of the two hears the loss first.
+            cx.on_focus_lost(window, |this, window, cx| {
+                if !this.page_shown {
+                    return;
+                }
+                cx.defer_in(window, |this, window, cx| {
+                    let lost = window.focused(cx).is_none()
+                        || this.shell_area.contains_focused(window, cx);
+                    if this.page_shown && lost {
+                        tracing::debug!(
+                            "the focus was lost under the start page; giving it to the page"
+                        );
+                        this.page.update(cx, |page, cx| page.focus(window, cx));
+                    }
+                });
+            }),
+            // The app quits (a signal, or the system's own Quit) with the
+            // window still open.
+            cx.on_app_quit(|this, cx| {
+                this.shut_down(cx);
+                async {}
+            }),
+            // Closing the window (and Quit, which closes it first) releases
+            // the root before the app quits.
+            cx.on_release(|this, cx| this.shut_down(cx)),
+        ];
+        Self {
+            engine,
+            app_home,
+            shells,
+            shell,
+            page,
+            page_shown: false,
+            shell_area,
+            focus_before_page: None,
+            store,
+            list,
+            unsaved_notice,
+            launch_notice,
+            open_id: workspace.id,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// The Workspace the shell is for.
+    pub fn open_id(&self) -> &WorkspaceId {
+        &self.open_id
+    }
+
+    /// The Workspaces this app knows.
+    pub fn list(&self) -> &WorkspaceList {
+        &self.list
+    }
+
+    pub fn shell(&self) -> &Entity<Shell> {
+        &self.shell
+    }
+
+    pub fn engine(&self) -> &Engine {
+        &self.engine
+    }
+
+    /// The start page.
+    pub fn page(&self) -> &Entity<WorkspacesPage> {
+        &self.page
+    }
+
+    /// Whether the start page is drawn over the shell.
+    pub fn page_shown(&self) -> bool {
+        self.page_shown
+    }
+
+    /// Hides the chat pages, lists the Workspaces on the page and focuses it.
+    /// What had the focus is remembered, for the way back.
+    ///
+    /// The page says once, above the rows, what loading the list at launch
+    /// found, for the whole run: that it was set aside, or that its changes
+    /// are not saved (it could not be read or set aside, or another app
+    /// process holds it). The status bar that said it at launch is under the
+    /// page, and a later status may have replaced it there.
+    ///
+    /// Shown again while it is shown, the page keeps its open form (New or
+    /// Edit), what was typed in it and a focus already on the page.
+    pub fn show_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        tracing::debug!(workspace = %self.open_id, "showing the start page");
+        self.list_on_page(cx);
+        let notice = self.launch_notice.clone();
+        self.page.update(cx, |page, cx| page.set_notice(notice, cx));
+        self.engine.set_hidden(true);
+        if !self.page_shown {
+            self.focus_before_page = window.focused(cx).map(|focus| focus.downgrade());
+        }
+        self.page_shown = true;
+        if !self.page.focus_handle(cx).contains_focused(window, cx) {
+            self.page.update(cx, |page, cx| page.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// The page, with the New form open (the card's "New Workspace…"). A New
+    /// form already open stays, with what was typed in it, as ⇧⌘O keeps it;
+    /// an Edit form gives way to it. It is the page's own New Workspace:
+    /// what a create then does where the list is held or read-only is the
+    /// root's, as for the page's button.
+    pub fn show_page_with_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_page(window, cx);
+        self.page.update(cx, |page, cx| page.open_form(window, cx));
+    }
+
+    /// A Workspace chosen in the card's menu: [`AppRoot::open_workspace`],
+    /// which does nothing for the open one. The card is under the start
+    /// page, but its menu, opened before ⇧⌘O showed the page, stays drawn
+    /// over it: a choice made there is the page's own `Open`, which closes
+    /// the page as well.
+    ///
+    /// That menu lists the Workspaces as they were when it opened: one
+    /// removed on the page since is no longer a Workspace this version
+    /// opens, and choosing it does nothing at all, so the page and a form
+    /// open on it, with what was typed, stay.
+    pub(crate) fn open_from_card(
+        &mut self,
+        id: &WorkspaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.list.workspace(id).is_none() {
+            tracing::debug!(workspace = %id, "chosen in the card's menu, but no longer listed");
+            return;
+        }
+        if self.page_shown {
+            self.on_page_event(&PageEvent::Open(id.clone()), window, cx);
+        } else {
+            self.open_workspace(id, window, cx);
+        }
+    }
+
+    /// Gives the page the rows of the list as it is now: they are a
+    /// snapshot, taken again after every change to the list while it shows.
+    fn list_on_page(&mut self, cx: &mut Context<Self>) {
+        let rows = workspace_rows(&self.list, &self.open_id);
+        let open_name = self.open_name();
+        self.page
+            .update(cx, |page, cx| page.set_list(rows, open_name, cx));
+    }
+
+    /// Shows the chat pages again and gives the focus back to what had it
+    /// when the page was shown, when that is still drawn; else to the
+    /// shell. The open form closes with the page.
+    pub fn hide_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        tracing::debug!(workspace = %self.open_id, "closing the start page");
+        self.page_shown = false;
+        self.page.update(cx, |page, cx| page.close_form(cx));
+        self.engine.set_hidden(false);
+        let before = self
+            .focus_before_page
+            .take()
+            .and_then(|weak| weak.upgrade())
+            .filter(|focus| focus.is_rendered(window));
+        match before {
+            Some(focus) => focus.focus(window, cx),
+            None => self.shell.update(cx, |shell, cx| shell.focus(window, cx)),
+        }
+        cx.notify();
+    }
+
+    /// `Open` (or `Back to it`, which opens nothing) then closes the page;
+    /// `Back` closes it; `Create` creates a Workspace, whose failure the
+    /// form says, the page and the form staying. `Rename` closes the Edit
+    /// form once saved, else the form says why; `Remove` leaves the page
+    /// shown, which says why when it failed. This runs after the page's
+    /// update, never inside the shell's, so the switch may drop the shell.
+    /// After a switch the new shell has the focus: what had it before was
+    /// the old shell's.
+    fn on_page_event(&mut self, event: &PageEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            PageEvent::Open(id) => {
+                let before = self.open_id.clone();
+                self.open_workspace(id, window, cx);
+                if self.open_id != before {
+                    self.focus_before_page = None;
+                }
+                self.hide_page(window, cx);
+            }
+            PageEvent::Back => self.hide_page(window, cx),
+            PageEvent::Create { name } => {
+                if let Err(text) = self.create_workspace(name.clone(), window, cx) {
+                    self.page.update(cx, |page, cx| page.form_failed(text, cx));
+                }
+            }
+            PageEvent::Rename { id, name } => {
+                let renamed = self.rename_workspace(id, name.clone(), cx);
+                self.page.update(cx, |page, cx| match renamed {
+                    Ok(()) => page.close_form(cx),
+                    Err(text) => page.form_failed(text, cx),
+                });
+            }
+            PageEvent::Remove(id) => {
+                if let Err(text) = self.remove_workspace(id, cx) {
+                    self.page
+                        .update(cx, |page, cx| page.remove_failed(text, cx));
+                }
+            }
+        }
+    }
+
+    /// Adds a local Workspace, makes its folder (0700, and `app-workspaces/`
+    /// 0700 when missing), saves the list, then opens it and hides the page.
+    /// No failure leaves an entry without a folder, nor a folder this call
+    /// made without an entry:
+    ///
+    /// - A folder that cannot be made (or something that is not a folder in
+    ///   its place) takes the entry back out and answers
+    ///   [`folder_failed_text`].
+    /// - A failed save takes the entry back out, removes the Workspace's
+    ///   folder when this call made it and it is still empty, and answers
+    ///   [`save_failed_text`].
+    /// - In an app process that does not hold the app home's lock, a create
+    ///   is refused before anything is done, with [`LIST_READ_ONLY_TEXT`].
+    /// - On a list that could not be read or set aside, which is never
+    ///   written, a create is refused before anything is done, with
+    ///   [`save_failed_text`] of the store's refusal: no folder is made.
+    ///
+    /// The name is checked again ([`validate_name`]): a refused one answers
+    /// its sentence and adds nothing. Nothing opens after a failure. A
+    /// `app-workspaces/` the owner made with another mode keeps it.
+    pub fn create_workspace(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<WorkspaceId, String> {
+        if self.store.is_read_only() {
+            tracing::info!("not creating a Workspace: another app process holds the list");
+            return Err(LIST_READ_ONLY_TEXT.to_owned());
+        }
+        if let Err(e) = self.store.writable() {
+            tracing::info!("not creating a Workspace: {e}");
+            return Err(save_failed_text(&e));
+        }
+        let name = validate_name(&name).map_err(str::to_owned)?;
+        let id = self.list.add_local(name);
+        tracing::info!(workspace = %id, "creating a Workspace on this computer");
+        let made = match make_workspace_folder(&self.app_home, &id) {
+            Ok(made) => made,
+            Err((folder, e)) => {
+                tracing::warn!(workspace = %id, "cannot create the folder {}: {e}", folder.display());
+                self.list.remove(&id);
+                return Err(folder_failed_text(&folder, &e));
+            }
+        };
+        if let Err(e) = self.store.save(&self.list) {
+            tracing::warn!(
+                workspace = %id,
+                "cannot save the list of Workspaces to {}: {e}",
+                self.store.path().display()
+            );
+            self.list.remove(&id);
+            if made {
+                let folder = workspace_folder(&self.app_home, &id);
+                // `remove_dir` refuses a folder that is no longer empty.
+                if let Err(e) = fs::remove_dir(&folder) {
+                    tracing::warn!("cannot remove the folder {} again: {e}", folder.display());
+                }
+            }
+            return Err(save_failed_text(&e));
+        }
+        self.open_workspace(&id, window, cx);
+        self.focus_before_page = None;
+        self.hide_page(window, cx);
+        Ok(id)
+    }
+
+    /// Renames Workspace `id` to `name`, checked and trimmed again
+    /// ([`validate_name`]), and saves the list through the store that loaded
+    /// it; the page lists the Workspaces again. Nothing on disk but
+    /// `app-workspaces.json` is touched. Refused, changing nothing:
+    ///
+    /// - in an app process that does not hold the app home's lock, with
+    ///   [`LIST_READ_ONLY_TEXT`];
+    /// - on the open Workspace, with [`OPEN_ANOTHER_FIRST`];
+    /// - a name the check refuses, with its sentence;
+    /// - an entry of a newer kind, which is never edited.
+    ///
+    /// A save that fails (it always does on a list that could not be read
+    /// or set aside) takes the new name back and answers
+    /// [`save_failed_text`].
+    pub fn rename_workspace(
+        &mut self,
+        id: &WorkspaceId,
+        name: String,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.store.is_read_only() {
+            tracing::info!(workspace = %id, "not renaming: another app process holds the list");
+            return Err(LIST_READ_ONLY_TEXT.to_owned());
+        }
+        if *id == self.open_id {
+            return Err(OPEN_ANOTHER_FIRST.to_owned());
+        }
+        let name = validate_name(&name).map_err(str::to_owned)?;
+        let before = self.list.clone();
+        if !self.list.rename(id, name) {
+            let listed = self.list.entries().iter().any(|entry| entry.id() == id);
+            return Err(if listed {
+                NEWER_KIND_TEXT
+            } else {
+                NOT_LISTED_TEXT
+            }
+            .to_owned());
+        }
+        tracing::info!(workspace = %id, "renaming a Workspace");
+        self.save_change(before, cx)
+    }
+
+    /// Takes Workspace `id` out of the list and saves it through the store
+    /// that loaded it; the page lists the Workspaces again. Only the list
+    /// changes: nothing on disk but `app-workspaces.json` is touched, so its
+    /// folder, daemon home, database and app files all stay. Refused,
+    /// changing nothing:
+    ///
+    /// - in an app process that does not hold the app home's lock, with
+    ///   [`LIST_READ_ONLY_TEXT`];
+    /// - on the open Workspace, with [`OPEN_ANOTHER_FIRST`];
+    /// - on `local`, which is never removed.
+    ///
+    /// A save that fails puts the entry back where it was and answers
+    /// [`save_failed_text`].
+    pub fn remove_workspace(
+        &mut self,
+        id: &WorkspaceId,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.store.is_read_only() {
+            tracing::info!(workspace = %id, "not removing: another app process holds the list");
+            return Err(LIST_READ_ONLY_TEXT.to_owned());
+        }
+        if *id == self.open_id {
+            return Err(OPEN_ANOTHER_FIRST.to_owned());
+        }
+        if id.is_local() {
+            return Err(LOCAL_STAYS_TEXT.to_owned());
+        }
+        let before = self.list.clone();
+        if !self.list.remove(id) {
+            return Err(NOT_LISTED_TEXT.to_owned());
+        }
+        tracing::info!(workspace = %id, "removing a Workspace from the list; its folder stays");
+        self.save_change(before, cx)
+    }
+
+    /// Saves the list just changed, through the one store that loaded it;
+    /// when that fails the list is `before` again. Either way the page lists
+    /// the Workspaces as they are now.
+    fn save_change(&mut self, before: WorkspaceList, cx: &mut Context<Self>) -> Result<(), String> {
+        let saved = self.store.save(&self.list);
+        if let Err(e) = &saved {
+            tracing::warn!(
+                "cannot save the list of Workspaces to {}: {e}",
+                self.store.path().display()
+            );
+            self.list = before;
+        }
+        self.list_on_page(cx);
+        saved.map_err(|e| save_failed_text(&e))
+    }
+
+    fn on_show_workspaces(
+        &mut self,
+        _: &ShowWorkspaces,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_page(window, cx);
+    }
+
+    fn on_close_workspaces(
+        &mut self,
+        _: &CloseWorkspaces,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.hide_page(window, cx);
+    }
+
+    /// The open Workspace's name, as shown.
+    fn open_name(&self) -> String {
+        self.list.workspace(&self.open_id).map_or_else(
+            || self.open_id.to_string(),
+            |open| shown_name_or_id(&open.name, &open.id),
+        )
+    }
+
+    /// Opens Workspace `id`. Not a Workspace this version opens: nothing (a debug log).
+    /// The open one: nothing is rebuilt. Another: records it as last_opened and saves the
+    /// list (a failure is an Error status in the new shell: "Could not save the list of
+    /// Workspaces: <error>"), shuts the current shell down (`Shell::shut_down`) and drops it,
+    /// then builds the new one from the factory with its folder and name (a shell takes the
+    /// focus as it is built).
+    ///
+    /// A list the store refuses to save (it could not be read or set aside,
+    /// or another app process holds it) is not saved: the new shell says
+    /// its notice instead, once. Both texts are lasting statuses, which the
+    /// connection coming up does not clear.
+    ///
+    /// The old shell's shutdown saves its layout, so the new shell reads it,
+    /// takes its pictures out of the window's atlas, closes its tabs on the
+    /// engine and stops its daemon link, waiting for the link's thread,
+    /// which ends at its next await: what the switch waits on is local
+    /// files and, at most, a daemon being spawned, never the network.
+    /// Then the notifications it pushed (a chat that did not open, the
+    /// agents pane's) are taken off the window: they are about a Workspace
+    /// no longer shown. Nothing keeps the old shell alive once it is
+    /// replaced, nor its card, which goes with it.
+    pub fn open_workspace(
+        &mut self,
+        id: &WorkspaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.list.workspace(id).cloned() else {
+            tracing::debug!(workspace = %id, "not a Workspace this version opens");
+            return;
+        };
+        if workspace.id == self.open_id {
+            tracing::debug!(workspace = %id, "the Workspace is already open");
+            return;
+        }
+        tracing::info!(workspace = %id, "opening the Workspace");
+        self.list.set_last_opened(id);
+        let status = save_for_switch(&self.store, &self.list, self.unsaved_notice.as_deref());
+
+        self.shell
+            .update(cx, |shell, cx| shell.shut_down(Some(window), cx));
+        // Only the shells push notifications.
+        window.clear_notifications(cx);
+        // Replacing the shell drops the root's handle, the only one: the old
+        // shell is released when this update ends.
+        self.shell = build_shell(
+            &mut self.shells,
+            &self.engine,
+            &self.app_home,
+            &workspace,
+            window,
+            cx,
+        );
+        self.open_id = workspace.id;
+        if let Some(text) = status {
+            say_lasting(&self.shell, text, cx);
+        }
+        cx.notify();
+    }
+
+    /// Shuts the shell down (its tabs close on the engine), then the engine;
+    /// each happens once, whichever of quit and close comes first.
+    fn shut_down(&mut self, cx: &mut App) {
+        self.shell.update(cx, |shell, cx| shell.shut_down(None, cx));
+        self.engine.shutdown();
+    }
+}
+
+/// The shell of `workspace`: its options from `shells` for its folder, on
+/// its own host on `engine`, with its name as shown, and its Workspace card,
+/// which only the shell holds. It takes the focus.
+fn build_shell(
+    shells: &mut ShellFactory,
+    engine: &Engine,
+    app_home: &Path,
+    workspace: &Workspace,
+    window: &mut Window,
+    cx: &mut Context<AppRoot>,
+) -> Entity<Shell> {
+    let mut options = shells(&workspace_folder(app_home, &workspace.id));
+    options.workspace_name = Some(shown_name_or_id(&workspace.name, &workspace.id));
+    let shell_host = engine.shell_host();
+    options.tab_host = Some(Box::new(move |_: &mut App| {
+        Box::new(shell_host) as Box<dyn CenterTabHost>
+    }));
+    let shell = cx.new(|cx| Shell::new(options, window, cx));
+    let state = shell.read(cx).state().clone();
+    let root = cx.weak_entity();
+    let card = cx.new(|cx| WorkspaceCard::new(root, state, workspace.clone(), cx));
+    shell.update(cx, |shell, cx| shell.set_workspace_card(card.into(), cx));
+    shell
+}
+
+/// Says `text` in `shell`'s status bar as an error the connection coming up
+/// does not clear: it is about the app.
+fn say_lasting(shell: &Entity<Shell>, text: String, cx: &mut App) {
+    let state = shell.read(cx).state().clone();
+    state.update(cx, |state, cx| {
+        state.set_lasting_status(StatusMessage::error(text), cx)
+    });
+}
+
+impl Render for AppRoot {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let annotating = self.shell.read(cx).annotator().is_some();
+        div()
+            .key_context(KEY_CONTEXT)
+            // Not while a screenshot is annotated: the menu's "Workspaces…"
+            // is then disabled, as the shell's own items are.
+            .when(!annotating, |this| {
+                this.on_action(cx.listener(Self::on_show_workspaces))
+            })
+            .when(self.page_shown, |this| {
+                this.on_action(cx.listener(Self::on_close_workspaces))
+            })
+            .relative()
+            .size_full()
+            .child(
+                div()
+                    .size_full()
+                    .track_focus(&self.shell_area)
+                    .child(self.shell.clone()),
+            )
+            // Below the title bar, which stays the shell's; the page takes
+            // every click over the shell.
+            .when(self.page_shown, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top(rems(TITLE_BAR_HEIGHT_REMS))
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .occlude()
+                        .child(self.page.clone()),
+                )
+            })
+    }
+}

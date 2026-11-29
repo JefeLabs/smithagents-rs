@@ -1,4 +1,5 @@
-//! The main window's root view.
+//! The main window's shell, under its root view
+//! ([`AppRoot`](crate::app_root::AppRoot)).
 //!
 //! Layout, top to bottom: the title bar, the main row, and the status bar
 //! ([`status_bar`](crate::views::status_bar)) across the full width. The main
@@ -28,11 +29,15 @@
 //! window (title bar, panes, dock and rail) as the root's last child. When
 //! it closes, the Feedback pane is shown.
 //!
-//! The center tabs' web engine is a [`CenterTabHost`] ([`ShellOptions::tab_host`],
-//! [`PlaceholderHost`] by default). The shell attaches it to the window once;
-//! the state feeds it the center's rectangle and every theme change itself;
-//! the shell shows a notification when a tab does not open
-//! ([`ShellEvent::TabOpenFailed`]).
+//! The center tabs go to a [`CenterTabHost`] ([`ShellOptions::tab_host`],
+//! [`PlaceholderHost`] by default). In the app the root view owns the web
+//! engine ([`Engine`](crate::engine::Engine)), which outlives the shell: the
+//! shell's host is its [`ShellTabs`](crate::engine::ShellTabs) on that
+//! engine, whose attach answers the engine's one attach and whose shutdown
+//! ([`Shell::shut_down`]) closes only this shell's tabs. A shell built alone
+//! (the tests) owns its host and shuts it down. The state feeds the host the
+//! center's rectangle and every theme change itself; the shell shows a
+//! notification when a tab does not open ([`ShellEvent::TabOpenFailed`]).
 
 use std::rc::Rc;
 use std::time::Duration;
@@ -45,10 +50,10 @@ use gpui_kit::component::dock::{
 use gpui_kit::component::{h_flex, resize_handle, v_flex, ActiveTheme as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, App, AppContext as _, Axis, Context, DragMoveEvent, Empty, Entity, FocusHandle,
-    Focusable as _, InteractiveElement as _, IntoElement, KeyBinding, Menu, MenuItem, MouseButton,
-    ParentElement as _, Pixels, Render, Styled as _, Subscription, Task, TestSupportExt as _,
-    WeakFocusHandle, Window,
+    div, px, AnyView, App, AppContext as _, Axis, Context, DragMoveEvent, Empty, Entity,
+    FocusHandle, Focusable as _, InteractiveElement as _, IntoElement, KeyBinding, Menu, MenuItem,
+    MouseButton, ParentElement as _, Pixels, Render, Styled as _, Subscription, Task,
+    TestSupportExt as _, WeakFocusHandle, Window,
 };
 use smithagents_center_host::CenterTabHost;
 use smithagents_theme::tokens::ThemeSet;
@@ -171,16 +176,18 @@ pub fn init(cx: &mut App) {
     crate::views::feedback::init(cx);
 }
 
-/// The macOS menu bar: the app menu (Quit), View (the pane toggles) and
-/// Window (Close Tab, enabled only while a tab is active: the shell
+/// The macOS menu bar: the app menu ("Workspaces…", the start page, which
+/// the root view handles; then "Quit SmithAgents"), View (the pane toggles)
+/// and Window (Close Tab, enabled only while a tab is active: the shell
 /// handles [`CloseActiveTab`] only then). Set once with `App::set_menus`;
 /// each item shows its key binding.
 pub fn app_menus() -> Vec<Menu> {
     vec![
-        Menu::new(crate::WINDOW_TITLE).items([MenuItem::action(
-            format!("Quit {}", crate::WINDOW_TITLE),
-            Quit,
-        )]),
+        Menu::new(crate::WINDOW_TITLE).items([
+            MenuItem::action("Workspaces…", crate::app_root::ShowWorkspaces),
+            MenuItem::separator(),
+            MenuItem::action(format!("Quit {}", crate::WINDOW_TITLE), Quit),
+        ]),
         Menu::new("View").items([
             MenuItem::action("Toggle Agents Pane", ToggleAgentsPane),
             MenuItem::action("Toggle Settings", ToggleSettingsPane),
@@ -210,7 +217,8 @@ pub(crate) fn quit_app(cx: &mut App) {
     });
 }
 
-/// Builds the center tabs' web engine. It runs once, in [`Shell::new`],
+/// Builds the center tabs' web engine. It runs once, in [`Shell::new`] or,
+/// for the app's engine, in [`AppRoot::new`](crate::app_root::AppRoot::new),
 /// after the GPUI app exists (an engine such as CEF must be created then).
 pub type TabHostFactory = Box<dyn FnOnce(&mut App) -> Box<dyn CenterTabHost>>;
 
@@ -253,6 +261,8 @@ pub struct ShellOptions {
     /// shell is built); `None` is [`PlaceholderHost`], which draws nothing
     /// and logs. Tests inject a recording host (through
     /// [`SharedHost`](crate::tabs::SharedHost) to keep a handle on it).
+    /// Under the root view it is the shell's host on the window's engine
+    /// ([`Engine::shell_host`](crate::engine::Engine::shell_host)).
     pub tab_host: Option<TabHostFactory>,
     /// Where chat pages load from; `None` is [`DEFAULT_PAGE_ORIGIN`]. The app
     /// passes `SMITHAGENTS_WEB_ORIGIN` when set, in debug builds only (see
@@ -281,6 +291,9 @@ pub struct ShellOptions {
     /// The feedback draft's directory, capturer, file picker and frame hop;
     /// `None` is [`FeedbackOptions::default`], which reaches none of them.
     pub feedback: Option<FeedbackOptions>,
+    /// The open Workspace's name, for the banner; `None` is
+    /// [`LOCAL_NAME`](crate::workspaces::LOCAL_NAME).
+    pub workspace_name: Option<String>,
 }
 
 /// The drag payload of the left pane's resize handle; draws nothing.
@@ -293,7 +306,7 @@ impl Render for LeftPaneResize {
     }
 }
 
-/// The root view of the main window.
+/// The main window's shell, under its root view.
 pub struct Shell {
     state: Entity<ShellState>,
     dock: Entity<DockArea>,
@@ -302,6 +315,9 @@ pub struct Shell {
     right_panels: Vec<(RailEntry, PanelId)>,
     /// The left pane's content: the agents pane, in either mode.
     left_pane: Entity<AgentsPane>,
+    /// Drawn above the agents pane: the Workspace card the root gives the
+    /// shell ([`Shell::set_workspace_card`]).
+    workspace_card: Option<AnyView>,
     /// The Intents pane, which [`ShellEvent::OpenIntent`] opens on a detail.
     intents: Entity<IntentsPane>,
     feedback: Entity<Feedback>,
@@ -357,6 +373,7 @@ impl Shell {
             feedback_commands,
             clock,
             feedback,
+            workspace_name,
         } = options;
         let link = link.map(DaemonLink::start);
         let tab_host = match tab_host {
@@ -394,6 +411,9 @@ impl Shell {
         );
         let state = cx.new(|cx| {
             let mut state = ShellState::new(model, appearance, link, left, commands, app_state, cx);
+            if let Some(name) = workspace_name {
+                state.set_workspace_name(name);
+            }
             if let Some(timeout) = command_timeout {
                 state.set_command_timeout(timeout);
             }
@@ -605,17 +625,12 @@ impl Shell {
             // The app quits (a signal, or the system's own Quit) with the
             // window still open.
             cx.on_app_quit(|this, cx| {
-                this.pending_save = None;
-                this.save_layout(cx);
-                this.shut_down_tabs(cx);
+                this.shut_down(None, cx);
                 async {}
             }),
             // Closing the window (and Quit, which closes it first) releases
             // the shell before the app quits.
-            cx.on_release(|this, cx| {
-                this.save_layout(cx);
-                this.shut_down_tabs(cx);
-            }),
+            cx.on_release(|this, cx| this.shut_down(None, cx)),
         ];
 
         let focus = cx.focus_handle();
@@ -625,6 +640,7 @@ impl Shell {
             dock,
             right_panels,
             left_pane,
+            workspace_card: None,
             intents,
             feedback,
             hold_button,
@@ -644,6 +660,18 @@ impl Shell {
 
     pub fn state(&self) -> &Entity<ShellState> {
         &self.state
+    }
+
+    /// Draws `card` at the top of the left pane, above the agents, in both modes.
+    pub fn set_workspace_card(&mut self, card: AnyView, cx: &mut Context<Self>) {
+        self.workspace_card = Some(card);
+        cx.notify();
+    }
+
+    /// Gives the shell the focus, as it takes it when built: its keys act
+    /// again (the start page closed over it).
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.focus.focus(window, cx);
     }
 
     /// The feedback draft and its capture sequence.
@@ -686,6 +714,34 @@ impl Shell {
         annotator.update(cx, |annotator, cx| annotator.release(window, cx));
         self.focus.focus(window, cx);
         cx.notify();
+    }
+
+    /// Ends this shell's work; harmless to call again. Saves the layout now
+    /// (a debounced save is dropped), shuts its tabs down (on
+    /// [`ShellTabs`](crate::engine::ShellTabs): closes them on the engine)
+    /// and stops its daemon link (the daemon keeps running).
+    ///
+    /// `window` is the window the shell leaves while it stays open (a switch
+    /// of Workspaces): this shell's pictures leave its atlas, the annotator's
+    /// and the feedback draft's thumbnails. A window that closes takes them
+    /// with it, so quitting and closing pass `None`.
+    pub fn shut_down(&mut self, window: Option<&mut Window>, cx: &mut App) {
+        self.pending_save = None;
+        self.save_layout(cx);
+        if let Some(window) = window {
+            if let Some(annotator) = self.annotator.take() {
+                annotator.update(cx, |annotator, cx| annotator.release(window, cx));
+            }
+            let images = self
+                .feedback
+                .update(cx, |feedback, _| feedback.take_images());
+            for image in images {
+                // `Some(window)`: the window being updated is skipped otherwise.
+                cx.drop_image(image, Some(window));
+            }
+        }
+        self.shut_down_tabs(cx);
+        self.state.update(cx, |state, _| state.stop_link());
     }
 
     /// Shuts the tab host down (once, whichever of quit and close comes
@@ -1074,7 +1130,19 @@ impl Render for Shell {
             .bg(left_surface)
             .border_r_1()
             .border_color(theme.border)
-            .child(self.left_pane.clone())
+            // The card, when set, then the agents pane in the rest.
+            .child(
+                v_flex()
+                    .size_full()
+                    .children(self.workspace_card.clone())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(self.left_pane.clone()),
+                    ),
+            )
             // Only an expanded pane resizes; a compact one is a fixed strip.
             .when(expanded, |this| {
                 this.child(

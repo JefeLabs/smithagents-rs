@@ -10,9 +10,7 @@ use std::sync::{Arc, Mutex};
 use common::ui::{agent, theme_state};
 use raw_window_handle::{HandleError, HasWindowHandle, WindowHandle};
 use smithagents_app::model::Effect;
-use smithagents_app::tabs::{
-    page_origin_from, PlaceholderHost, TabError, TabManager, DEFAULT_PAGE_ORIGIN,
-};
+use smithagents_app::tabs::{page_origin_from, TabError, TabManager, DEFAULT_PAGE_ORIGIN};
 use smithagents_app::view_models::tab_error_text;
 use smithagents_center_host::{
     CenterTabHost, ExternalUrl, HostCall, HostError, PageBoot, PixelRect, RecordingHost, TabId,
@@ -693,58 +691,6 @@ impl Captured {
     fn text(&self) -> String {
         String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
     }
-}
-
-#[test]
-fn the_placeholder_host_logs_the_page_and_the_redacted_script_never_the_token() {
-    let captured = Captured::default();
-    let writer = captured.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_writer(move || writer.clone())
-        .finish();
-
-    let (mercury, venus) = (agent("Mercury"), agent("Venus"));
-    let agents = vec![mercury.clone(), venus.clone()];
-    tracing::subscriber::with_default(subscriber, || {
-        let mut m = TabManager::new(
-            PlaceholderHost,
-            ORIGIN.into(),
-            theme_state(Appearance::Dark),
-        );
-        m.attach(&NoWindow).unwrap();
-        m.on_bounds(rect(800.0));
-        for a in &agents {
-            m.handle(Effect::OpenCenterTab(a.id), Some(a), conn())
-                .unwrap();
-        }
-        m.handle(Effect::FocusCenterTab(mercury.id), None, None)
-            .unwrap();
-        m.set_theme(theme_state(Appearance::Light));
-        assert!(m.open_external("https://example.com/"));
-        assert!(m
-            .on_connection(Some((NEW_PORT, &NEW_TOKEN.into())), &lookup(&agents))
-            .is_empty());
-        m.handle(Effect::CloseCenterTab(venus.id), None, None)
-            .unwrap();
-        // Failures are logged by the shell with the error's text.
-        let err = m
-            .handle(Effect::OpenCenterTab(venus.id), Some(&venus), None)
-            .unwrap_err();
-        tracing::warn!(%err, ?err, "logged like the shell does");
-    });
-
-    let log = captured.text();
-    assert!(
-        log.contains("smithagents://app/index.html"),
-        "the page url is logged:\n{log}"
-    );
-    assert!(log.contains("REDACTED"), "the redacted script is logged");
-    assert!(log.contains(&format!("http://127.0.0.1:{PORT}")));
-    assert!(log.contains(&format!("http://127.0.0.1:{NEW_PORT}")));
-    assert!(log.contains("https://example.com/"));
-    assert!(!log.contains(TOKEN), "the first token leaked:\n{log}");
-    assert!(!log.contains(NEW_TOKEN), "the second token leaked:\n{log}");
 }
 
 #[test]

@@ -1,0 +1,724 @@
+//! The list of Workspaces and `app-workspaces.json`. Every test passes a scratch
+//! app home; none touches the real one.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::Path;
+
+use serde_json::{json, Value};
+use smithagents_app::workspaces::{
+    make_workspace_folder, save_for_switch, workspace_folder, Entry, LoadedList, Workspace,
+    WorkspaceId, WorkspaceList, WorkspacesStore, LIST_READ_ONLY_TEXT, LIST_SET_ASIDE_TEXT,
+    SET_ASIDE_FILE, WORKSPACES_FILE,
+};
+use smithagents_app::{shell_options, AppConfig};
+
+const A: &str = "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11";
+const B: &str = "0d3f8a52-9a4e-4f1b-8c2d-5e6f7a8b9c0d";
+
+fn mode(path: &Path) -> u32 {
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+}
+
+fn write_file(home: &Path, value: &Value) {
+    fs::write(home.join(WORKSPACES_FILE), value.to_string()).unwrap();
+}
+
+fn names(list: &WorkspaceList) -> Vec<&str> {
+    list.entries().iter().map(Entry::name).collect()
+}
+
+fn id(text: &str) -> WorkspaceId {
+    WorkspaceId::parse(text).unwrap()
+}
+
+#[test]
+fn a_missing_file_is_local_alone_and_nothing_is_written() {
+    let home = tempfile::tempdir().unwrap();
+    let loaded = WorkspacesStore::new(home.path()).load();
+    assert_eq!(loaded.notice, None);
+    assert_eq!(loaded.list.at_launch(), &Workspace::local());
+    assert_eq!(loaded.list.entries().len(), 1);
+    assert!(!home.path().join(WORKSPACES_FILE).exists());
+    assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn the_list_round_trips_and_is_private() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = WorkspacesStore::new(home.path());
+    assert_eq!(store.path(), home.path().join(WORKSPACES_FILE));
+    let mut list = WorkspaceList::local_only();
+    let studio = list.add_local("Studio".into());
+    list.set_last_opened(&studio);
+    store.save(&list).unwrap();
+    assert_eq!(mode(&store.path()), 0o600);
+    assert_eq!(
+        read_json(&store.path()),
+        json!({"version": 1, "last_opened": studio.as_str(),
+            "workspaces": [{"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+                           {"id": studio.as_str(), "name": "Studio", "runtime": {"kind": "local"}}]})
+    );
+    let loaded = store.load();
+    assert_eq!(loaded.notice, None);
+    assert_eq!(loaded.list, list);
+    assert_eq!(loaded.list.at_launch().name, "Studio");
+    assert_eq!(WorkspaceId::parse(studio.as_str()), Some(studio));
+}
+
+#[test]
+fn a_file_without_local_gets_it_back_first() {
+    let home = tempfile::tempdir().unwrap();
+    write_file(
+        home.path(),
+        &json!({"version": 1, "last_opened": A,
+            "workspaces": [{"id": A, "name": "Studio", "runtime": {"kind": "local"}}]}),
+    );
+    let loaded = WorkspacesStore::new(home.path()).load();
+    assert_eq!(loaded.notice, None);
+    let list = loaded.list;
+    assert_eq!(names(&list), ["Local", "Studio"]);
+    assert_eq!(list.entries()[0], Entry::Known(Workspace::local()));
+    assert_eq!(list.at_launch().name, "Studio");
+    assert_eq!(list.at_launch().id, id(A));
+}
+
+#[test]
+fn a_last_opened_that_names_no_entry_is_dropped() {
+    for last_opened in [json!(B), json!("../x"), json!(null)] {
+        let home = tempfile::tempdir().unwrap();
+        write_file(
+            home.path(),
+            &json!({"version": 1, "last_opened": last_opened,
+                "workspaces": [{"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+                               {"id": A, "name": "Studio", "runtime": {"kind": "local"}}]}),
+        );
+        let mut store = WorkspacesStore::new(home.path());
+        let loaded = store.load();
+        assert_eq!(loaded.notice, None, "{last_opened}");
+        assert_eq!(
+            loaded.list.at_launch(),
+            &Workspace::local(),
+            "{last_opened}"
+        );
+        store.save(&loaded.list).unwrap();
+        assert_eq!(read_json(&store.path())["last_opened"], Value::Null);
+    }
+}
+
+#[test]
+fn an_entry_of_a_newer_kind_is_kept_as_it_is() {
+    let home = tempfile::tempdir().unwrap();
+    let newer = json!({"id": B, "name": "build box", "extra": [1, 2],
+                       "runtime": {"kind": "ssh", "destination": "dev@build.example", "port": null}});
+    write_file(
+        home.path(),
+        &json!({"version": 1, "last_opened": B,
+            "workspaces": [{"id": "local", "name": "Local", "runtime": {"kind": "local"}}, newer]}),
+    );
+    let mut store = WorkspacesStore::new(home.path());
+    let loaded = store.load();
+    assert_eq!(loaded.notice, None);
+    let mut list = loaded.list;
+    let id_b = id(B);
+    assert!(matches!(&list.entries()[1], Entry::Newer { name, .. } if name == "build box"));
+    assert_eq!(list.entries()[1].id(), &id_b);
+    assert_eq!(list.workspace(&id_b), None);
+    assert_eq!(
+        list.at_launch().id,
+        WorkspaceId::local(),
+        "a newer kind is never opened"
+    );
+    assert!(!list.rename(&id_b, "x".into()));
+    list.add_local("Studio".into());
+    store.save(&list).unwrap();
+    let written = read_json(&store.path());
+    assert_eq!(written["workspaces"][1], newer);
+    assert_eq!(written["last_opened"], B, "last_opened is written back");
+    assert_eq!(names(&store.load().list), ["Local", "build box", "Studio"]);
+}
+
+/// The keys of the JSON object `value`, in the order the file has them.
+fn keys(value: &Value) -> Vec<&str> {
+    value
+        .as_object()
+        .expect("an object")
+        .keys()
+        .map(String::as_str)
+        .collect()
+}
+
+/// The file at `path` still has, in their places, the keys this version
+/// does not know of the file written by
+/// [`keys_this_version_does_not_know_are_written_back_in_their_places`].
+fn assert_unknown_keys_kept(path: &Path, step: &str) {
+    let file = read_json(path);
+    assert_eq!(
+        keys(&file),
+        ["version", "theme", "last_opened", "workspaces"],
+        "{step}"
+    );
+    assert_eq!(
+        file["theme"],
+        json!({"accent": "teal", "rows": [1, 2]}),
+        "{step}"
+    );
+    let local = &file["workspaces"][0];
+    assert_eq!(keys(local), ["id", "pinned", "name", "runtime"], "{step}");
+    assert_eq!(local["id"], "local", "{step}");
+    assert_eq!(local["pinned"], true, "{step}");
+    assert_eq!(keys(&local["runtime"]), ["nice", "kind"], "{step}");
+    assert_eq!(
+        local["runtime"],
+        json!({"nice": 5, "kind": "local"}),
+        "{step}"
+    );
+}
+
+#[test]
+fn keys_this_version_does_not_know_are_written_back_in_their_places() {
+    let home = tempfile::tempdir().unwrap();
+    // A key this version does not know at the top, one on local and one
+    // inside its runtime, each between or before keys it knows.
+    let text = format!(
+        r#"{{"version": 1, "theme": {{"accent": "teal", "rows": [1, 2]}}, "last_opened": null,
+            "workspaces": [
+              {{"id": "local", "pinned": true, "name": "Local",
+                "runtime": {{"nice": 5, "kind": "local"}}}},
+              {{"id": "{A}", "name": "Studio", "runtime": {{"kind": "local"}}}},
+              {{"id": "{B}", "name": "Annex", "runtime": {{"kind": "local"}}}}]}}"#
+    );
+    fs::write(home.path().join(WORKSPACES_FILE), text).unwrap();
+    let mut store = WorkspacesStore::new(home.path());
+    let loaded = store.load();
+    assert_eq!(loaded.notice, None);
+    let mut list = loaded.list;
+    assert_eq!(names(&list), ["Local", "Studio", "Annex"]);
+
+    // A create.
+    let created = list.add_local("New".into());
+    store.save(&list).unwrap();
+    assert_unknown_keys_kept(&store.path(), "after a create");
+    assert_eq!(
+        read_json(&store.path())["workspaces"][3],
+        json!({"id": created.as_str(), "name": "New", "runtime": {"kind": "local"}})
+    );
+
+    // A rename of another entry.
+    assert!(list.rename(&id(A), "Lab".into()));
+    store.save(&list).unwrap();
+    assert_unknown_keys_kept(&store.path(), "after a rename");
+    assert_eq!(read_json(&store.path())["workspaces"][1]["name"], "Lab");
+
+    // A switch.
+    list.set_last_opened(&id(A));
+    assert_eq!(save_for_switch(&store, &list, None), None);
+    assert_unknown_keys_kept(&store.path(), "after a switch");
+    assert_eq!(read_json(&store.path())["last_opened"], A);
+
+    // A remove of another entry.
+    assert!(list.remove(&id(B)));
+    store.save(&list).unwrap();
+    assert_unknown_keys_kept(&store.path(), "after a remove");
+    assert_eq!(
+        names(&store.load().list),
+        ["Local", "Lab", "New"],
+        "the list reads back"
+    );
+
+    // Read again and saved as it is: the same file.
+    let written = fs::read(store.path()).unwrap();
+    let again = store.load().list;
+    store.save(&again).unwrap();
+    assert_eq!(fs::read(store.path()).unwrap(), written);
+}
+
+#[test]
+fn an_unreadable_file_is_set_aside_and_the_list_starts_over() {
+    // Named `app-…`, as the app's other files in the app home are.
+    assert_eq!(WORKSPACES_FILE, "app-workspaces.json");
+    assert_eq!(SET_ASIDE_FILE, "app-workspaces.json.unreadable");
+    assert_eq!(
+        LIST_SET_ASIDE_TEXT,
+        "The list of Workspaces could not be read. \
+         It was set aside as app-workspaces.json.unreadable."
+    );
+    let local = r#"{"id": "local", "name": "Local", "runtime": {"kind": "local"}}"#;
+    let upper_a = A.to_uppercase();
+    for text in [
+        "{not json".to_owned(),
+        "[]".to_owned(),
+        r#"{"version": 1}"#.to_owned(),
+        r#"{"version": 2, "workspaces": []}"#.to_owned(),
+        r#"{"version": 1, "last_opened": 7, "workspaces": []}"#.to_owned(),
+        r#"{"version": 1, "workspaces": [{"id": "../x", "name": "x", "runtime": {"kind": "local"}}]}"#
+            .to_owned(),
+        format!(
+            r#"{{"version": 1, "workspaces": [{local},
+                {{"id": "{A}", "name": "one", "runtime": {{"kind": "local"}}}},
+                {{"id": "{A}", "name": "two", "runtime": {{"kind": "ssh"}}}}]}}"#
+        ),
+        r#"{"version": 1, "workspaces": [{"id": "local", "name": "Local", "runtime": {"kind": "ssh"}}]}"#
+            .to_owned(),
+        format!(
+            r#"{{"version": 1, "workspaces": [{{"id": "{A}", "name": "   ", "runtime": {{"kind": "local"}}}}]}}"#
+        ),
+        format!(r#"{{"version": 1, "workspaces": [{{"id": "{A}", "runtime": {{"kind": "local"}}}}]}}"#),
+        format!(
+            r#"{{"version": 1, "workspaces": [{{"id": "{A}", "name": 7, "runtime": {{"kind": "ssh"}}}}]}}"#
+        ),
+        format!(r#"{{"version": 1, "workspaces": [{{"id": "{A}", "name": "x", "runtime": {{}}}}]}}"#),
+        format!(
+            r#"{{"version": 1, "workspaces": [{{"id": "{upper_a}", "name": "x", "runtime": {{"kind": "local"}}}}]}}"#
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        fs::write(home.join(WORKSPACES_FILE), &text).unwrap();
+        let mut store = WorkspacesStore::new(home);
+        let loaded = store.load();
+        assert_eq!(loaded.notice.as_deref(), Some(LIST_SET_ASIDE_TEXT), "{text}");
+        assert!(!store.is_held(), "{text}");
+        assert_eq!(
+            fs::read_to_string(home.join(SET_ASIDE_FILE)).unwrap(),
+            text
+        );
+        assert!(!home.join(WORKSPACES_FILE).exists(), "{text}");
+        assert_eq!(loaded.list, WorkspaceList::local_only(), "{text}");
+
+        // A save afterwards writes a fresh file and leaves the set-aside one as it was.
+        store.save(&loaded.list).unwrap();
+        assert_eq!(
+            fs::read_to_string(home.join(SET_ASIDE_FILE)).unwrap(),
+            text
+        );
+        assert_eq!(store.load().list, WorkspaceList::local_only(), "{text}");
+    }
+}
+
+#[test]
+fn a_list_that_cannot_be_set_aside_is_never_written_over() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    fs::write(home.join(WORKSPACES_FILE), "{not json").unwrap();
+    // A folder holding a file at the set-aside name, so setting aside fails
+    // where a write would not.
+    fs::create_dir(home.join(SET_ASIDE_FILE)).unwrap();
+    fs::write(home.join(SET_ASIDE_FILE).join("kept"), "kept").unwrap();
+    let mut store = WorkspacesStore::new(home);
+    let loaded = store.load();
+    let notice = loaded.notice.unwrap();
+    assert!(
+        notice.starts_with("The list of Workspaces could not be read or set aside ("),
+        "{notice}"
+    );
+    assert!(
+        notice.ends_with("). Changes to the list are not saved."),
+        "{notice}"
+    );
+    assert_eq!(loaded.list, WorkspaceList::local_only());
+    assert!(store.is_held());
+    assert!(store.save(&loaded.list).is_err());
+    assert_eq!(
+        fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap(),
+        "{not json"
+    );
+    assert_eq!(
+        fs::read_to_string(home.join(SET_ASIDE_FILE).join("kept")).unwrap(),
+        "kept"
+    );
+}
+
+#[test]
+fn an_older_set_aside_file_is_never_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    fs::write(home.join(SET_ASIDE_FILE), "the older list").unwrap();
+    fs::write(home.join(WORKSPACES_FILE), "{not json").unwrap();
+    let mut store = WorkspacesStore::new(home);
+    let loaded = store.load();
+    let notice = loaded.notice.unwrap();
+    assert!(
+        notice.starts_with("The list of Workspaces could not be read or set aside ("),
+        "{notice}"
+    );
+    assert!(store.save(&loaded.list).is_err());
+    assert_eq!(
+        fs::read_to_string(home.join(SET_ASIDE_FILE)).unwrap(),
+        "the older list"
+    );
+    assert_eq!(
+        fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap(),
+        "{not json"
+    );
+}
+
+#[test]
+fn a_workspace_folder_never_leaves_the_workspaces_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    assert_eq!(workspace_folder(home, &WorkspaceId::local()), home);
+    let id = WorkspaceId::random();
+    assert!(!id.is_local());
+    assert_eq!(
+        workspace_folder(home, &id),
+        home.join("app-workspaces").join(id.as_str())
+    );
+    assert_eq!(id.to_string(), id.as_str());
+    assert!(WorkspaceId::local().is_local());
+    assert_eq!(WorkspaceId::parse("local"), Some(WorkspaceId::local()));
+    for text in [
+        "../x",
+        "a/b",
+        "",
+        ".",
+        "LOCAL",
+        "7C0E6C1E-6F0B-4C53-9D0B-1F6F0F5E2A11",
+        "7c0e6c1e6f0b4c539d0b1f6f0f5e2a11",
+        "{7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11}",
+        "urn:uuid:7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11",
+    ] {
+        assert_eq!(WorkspaceId::parse(text), None, "{text:?}");
+    }
+}
+
+#[test]
+fn a_workspace_keeps_its_daemon_and_its_app_files_in_its_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let app = AppConfig {
+        app_home: home.clone(),
+        daemon_bin: "/path/to/smithagentsd".into(),
+        version: "0.1.0".into(),
+    };
+    let folder = workspace_folder(&home, &WorkspaceId::random());
+    let options = shell_options(&app, &folder);
+    let link = options.link.as_ref().unwrap();
+    assert_eq!(link.home, folder);
+    assert_eq!(link.daemon_bin, Path::new("/path/to/smithagentsd"));
+    assert_eq!(link.version, "0.1.0");
+    assert_eq!(
+        options.app_state.as_ref().unwrap().path(),
+        folder.join("app-state.json")
+    );
+    let feedback = options.feedback.as_ref().unwrap();
+    assert_eq!(
+        feedback.store.as_ref().unwrap().dir(),
+        folder.join("feedback").join("draft")
+    );
+    assert!(feedback.capturer.is_none() && feedback.picker.is_none());
+    assert_eq!(options.page_origin, None);
+    assert_eq!(
+        options.layout.as_ref().unwrap().path(),
+        home.join("app-layout.json")
+    );
+    assert_eq!(
+        options.settings.as_ref().unwrap().path(),
+        home.join("app-settings.json")
+    );
+    assert_eq!(options.workspace_name, None, "the root names the Workspace");
+    assert_eq!(fs::read_dir(&home).unwrap().count(), 0, "nothing is made");
+}
+
+#[test]
+fn local_keeps_every_path_the_app_used_before_there_were_several() {
+    // A person who upgrades finds their daemon, their agents and their app
+    // files where they were: all in the app home.
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let app = AppConfig {
+        app_home: home.clone(),
+        daemon_bin: "/path/to/smithagentsd".into(),
+        version: "0.1.0".into(),
+    };
+    let options = shell_options(&app, &workspace_folder(&home, &WorkspaceId::local()));
+    assert_eq!(options.link.as_ref().unwrap().home, home);
+    assert_eq!(
+        options.app_state.as_ref().unwrap().path(),
+        home.join("app-state.json")
+    );
+    assert_eq!(
+        options
+            .feedback
+            .as_ref()
+            .unwrap()
+            .store
+            .as_ref()
+            .unwrap()
+            .dir(),
+        home.join("feedback").join("draft")
+    );
+    assert_eq!(
+        options.layout.as_ref().unwrap().path(),
+        home.join("app-layout.json")
+    );
+    assert_eq!(
+        options.layout.as_ref().unwrap().window_path(),
+        home.join("app-window.json")
+    );
+    assert_eq!(
+        options.settings.as_ref().unwrap().path(),
+        home.join("app-settings.json")
+    );
+}
+
+#[test]
+fn local_is_never_removed_and_the_others_are() {
+    let home = tempfile::tempdir().unwrap();
+    write_file(
+        home.path(),
+        &json!({"version": 1, "last_opened": B,
+            "workspaces": [{"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+                           {"id": B, "name": "build box", "runtime": {"kind": "ssh"}}]}),
+    );
+    let mut list = WorkspacesStore::new(home.path()).load().list;
+    let newer_id = id(B);
+    let studio = list.add_local("Studio".into());
+    list.set_last_opened(&studio);
+    assert!(!list.remove(&WorkspaceId::local()));
+    assert!(list.rename(&WorkspaceId::local(), "Laptop".into()));
+    assert!(list.rename(&studio, "Studio 2".into()));
+    assert_eq!(list.workspace(&studio).unwrap().name, "Studio 2");
+    assert!(list.remove(&studio));
+    assert!(!list.remove(&studio), "it is gone already");
+    assert_eq!(
+        list.at_launch().id,
+        WorkspaceId::local(),
+        "the removed Workspace is no longer opened at launch"
+    );
+    assert!(list.remove(&newer_id));
+    assert_eq!(names(&list), ["Laptop"]);
+    assert_eq!(list.at_launch().name, "Laptop");
+}
+
+#[test]
+fn a_folder_at_the_file_name_is_held_and_nothing_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    fs::create_dir(home.join(WORKSPACES_FILE)).unwrap();
+    fs::write(home.join(WORKSPACES_FILE).join("kept"), "kept").unwrap();
+    let mut store = WorkspacesStore::new(home);
+    let loaded = store.load();
+    let notice = loaded.notice.unwrap();
+    assert!(
+        notice.starts_with("The list of Workspaces could not be read or set aside ("),
+        "{notice}"
+    );
+    assert_eq!(loaded.list, WorkspaceList::local_only());
+    assert!(store.save(&loaded.list).is_err());
+    assert_eq!(
+        fs::read_to_string(home.join(WORKSPACES_FILE).join("kept")).unwrap(),
+        "kept"
+    );
+    assert!(!home.join(SET_ASIDE_FILE).exists());
+}
+
+#[test]
+fn a_file_that_cannot_be_read_is_held_where_it_is() {
+    // Only a file that was read and could not be understood is set aside: one
+    // the app may not read may well be a good list.
+    if rustix::process::geteuid().is_root() {
+        // Root reads a file of mode 000, so there is nothing to test.
+        eprintln!("skipped: run as root, which reads a file of mode 000");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    write_file(
+        home,
+        &json!({"version": 1, "last_opened": A, "workspaces": [
+            {"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+            {"id": A, "name": "Studio", "runtime": {"kind": "local"}}]}),
+    );
+    let file = home.join(WORKSPACES_FILE);
+    let written = fs::read(&file).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let mut store = WorkspacesStore::new(home);
+    let loaded = store.load();
+
+    let notice = loaded.notice.unwrap();
+    assert!(
+        notice.starts_with("The list of Workspaces could not be read or set aside ("),
+        "{notice}"
+    );
+    assert!(
+        notice.ends_with("). Changes to the list are not saved."),
+        "{notice}"
+    );
+    assert!(store.is_held());
+    assert_eq!(loaded.list, WorkspaceList::local_only());
+    assert!(store.save(&loaded.list).is_err());
+    assert!(!home.join(SET_ASIDE_FILE).exists(), "not set aside");
+    assert_eq!(mode(&file), 0o000, "left as it is");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), written, "never written over");
+}
+
+#[test]
+fn a_held_list_is_not_saved_for_a_switch_and_its_notice_is_said() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    fs::write(home.join(WORKSPACES_FILE), "{not json").unwrap();
+    // A folder at the set-aside name: the file cannot be set aside.
+    fs::create_dir(home.join(SET_ASIDE_FILE)).unwrap();
+    let mut store = WorkspacesStore::new(home);
+    let LoadedList { mut list, notice } = store.load();
+    let notice = notice.expect("a notice");
+    assert!(store.is_held());
+    // A list with one more entry, opened last.
+    let studio = list.add_local("Studio".to_owned());
+    list.set_last_opened(&studio);
+
+    assert_eq!(
+        save_for_switch(&store, &list, Some(&notice)),
+        Some(notice.clone())
+    );
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), b"{not json");
+}
+
+#[test]
+fn a_switch_saves_the_list_or_says_why_it_could_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    write_file(
+        home,
+        &json!({"version": 1, "workspaces": [
+            {"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+            {"id": A, "name": "Studio", "runtime": {"kind": "local"}}]}),
+    );
+    let mut store = WorkspacesStore::new(home);
+    let mut list = store.load().list;
+    let studio = WorkspaceId::parse(A).unwrap();
+    list.set_last_opened(&studio);
+
+    assert_eq!(save_for_switch(&store, &list, None), None);
+    assert_eq!(read_json(&home.join(WORKSPACES_FILE))["last_opened"], A);
+
+    // The file becomes a folder holding a file: no save can replace it.
+    let file = home.join(WORKSPACES_FILE);
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    fs::write(file.join("kept"), "").unwrap();
+    let said = save_for_switch(&store, &list, None).expect("a failure is said");
+    assert!(
+        said.starts_with("Could not save the list of Workspaces: "),
+        "{said}"
+    );
+    assert!(file.join("kept").is_file());
+}
+
+// ---- Another app process holds the list --------------------------------------
+
+#[test]
+fn a_read_only_store_reads_the_whole_list_and_never_writes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    write_file(
+        home,
+        &json!({"version": 1, "last_opened": A, "workspaces": [
+            {"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+            {"id": A, "name": "Studio", "runtime": {"kind": "local"}},
+            {"id": B, "name": "build box", "runtime": {"kind": "orbital"}}]}),
+    );
+    let written = fs::read(home.join(WORKSPACES_FILE)).unwrap();
+    let mut store = WorkspacesStore::read_only(home);
+    let LoadedList { mut list, notice } = store.load();
+
+    assert_eq!(names(&list), ["Local", "Studio", "build box"]);
+    assert_eq!(list.at_launch().id, id(A));
+    assert_eq!(notice.as_deref(), Some(LIST_READ_ONLY_TEXT));
+    assert_eq!(
+        LIST_READ_ONLY_TEXT,
+        "SmithAgents is already open on this computer. \
+         Changes to the list of Workspaces are not saved in this window."
+    );
+    assert!(store.is_read_only());
+    assert!(!store.is_held(), "a third state, not a held list");
+    list.add_local("Annex".to_owned());
+    assert!(store.save(&list).is_err());
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+    // A switch says the notice and saves nothing.
+    assert_eq!(
+        save_for_switch(&store, &list, Some(LIST_READ_ONLY_TEXT)),
+        Some(LIST_READ_ONLY_TEXT.to_owned())
+    );
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+}
+
+#[test]
+fn a_read_only_store_never_sets_a_file_aside_nor_makes_one() {
+    // The file is the other process's: an unreadable one is left where it is.
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    fs::write(home.join(WORKSPACES_FILE), "{not json").unwrap();
+    let mut store = WorkspacesStore::read_only(home);
+    let loaded = store.load();
+    assert_eq!(names(&loaded.list), ["Local"]);
+    assert_eq!(loaded.notice.as_deref(), Some(LIST_READ_ONLY_TEXT));
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), b"{not json");
+    assert!(!home.join(SET_ASIDE_FILE).exists());
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = WorkspacesStore::read_only(dir.path());
+    let loaded = store.load();
+    assert_eq!(names(&loaded.list), ["Local"]);
+    assert_eq!(loaded.notice.as_deref(), Some(LIST_READ_ONLY_TEXT));
+    assert!(store.save(&loaded.list).is_err());
+    assert!(!dir.path().join(WORKSPACES_FILE).exists());
+}
+
+// ---- A Workspace's folder ------------------------------------------------------
+
+#[test]
+fn a_workspace_folder_is_made_owner_only_and_says_whether_this_call_made_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let a = id(A);
+    let folder = workspace_folder(home, &a);
+
+    assert!(make_workspace_folder(home, &a).unwrap());
+    assert_eq!(mode(&home.join("app-workspaces")), 0o700);
+    assert_eq!(mode(&folder), 0o700);
+    // Already there: kept as it is, and not this call's.
+    assert!(!make_workspace_folder(home, &a).unwrap());
+
+    // An `app-workspaces/` of the owner's keeps its mode.
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    fs::create_dir(home.join("app-workspaces")).unwrap();
+    fs::set_permissions(
+        home.join("app-workspaces"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    assert!(make_workspace_folder(home, &a).unwrap());
+    assert_eq!(mode(&home.join("app-workspaces")), 0o755);
+    assert_eq!(mode(&workspace_folder(home, &a)), 0o700);
+}
+
+#[test]
+fn something_that_is_not_a_folder_is_never_taken_for_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let a = id(A);
+    let folder = workspace_folder(home, &a);
+    fs::create_dir(home.join("app-workspaces")).unwrap();
+    fs::write(&folder, "").unwrap();
+    let (at, e) = make_workspace_folder(home, &a).unwrap_err();
+    assert_eq!(at, folder);
+    assert_eq!(e.to_string(), "something that is not a folder is there");
+    assert!(folder.is_file(), "left as it is");
+
+    // The same one level up.
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    fs::write(home.join("app-workspaces"), "").unwrap();
+    let (at, e) = make_workspace_folder(home, &a).unwrap_err();
+    assert_eq!(at, home.join("app-workspaces"));
+    assert_eq!(e.to_string(), "something that is not a folder is there");
+}
