@@ -1,8 +1,11 @@
 //! Icon files a plugin ships. The app draws them and the daemon serves their
-//! bytes, so a file is checked to hold plain shapes only: no script or event
-//! handler, no reference to anything outside the file, and no style sheet.
-//! The daemon checks a file as it loads it, and the app checks the bytes it
-//! is served again, before anything parses them as an SVG.
+//! bytes, so a file is checked to hold small line art only: plain shapes
+//! with plain attributes and small numbers, no script or event handler, no
+//! reference to anything outside the file, no style sheet, filter or layer.
+//! An SVG parser does work that grows with the numbers it is given (an arc
+//! is split into curves by its radius), so what passes is cheap to parse and
+//! to draw. The daemon checks a file as it loads it, and the app checks the
+//! bytes it is served again, before anything parses them as an SVG.
 
 use std::hash::{DefaultHasher, Hasher};
 
@@ -11,11 +14,31 @@ use roxmltree::{Document, Node, NodeType, ParsingOptions};
 /// The largest icon file.
 pub const MAX_ICON_BYTES: usize = 32 * 1024;
 
-/// The most characters of an element's name an [`IconError::Element`] keeps.
+/// The most characters of an element's or an attribute's name an
+/// [`IconError::Element`] or an [`IconError::Attribute`] keeps.
 const MAX_NAME_CHARS: usize = 32;
 
 /// The deepest elements may nest, the root being the first level.
-const MAX_DEPTH: usize = 64;
+const MAX_DEPTH: usize = 16;
+
+/// The most elements an icon holds, the root among them.
+const MAX_ELEMENTS: usize = 512;
+
+/// The largest number an attribute may hold, in size, is 1,000,000: ten to
+/// this power.
+const MAX_NUMBER_PLACE: i64 = 6;
+
+/// The most digits a number's exponent may have.
+const MAX_EXPONENT_DIGITS: usize = 2;
+
+/// The significant digits kept of a number to tell its value.
+const KEPT_DIGITS: usize = 17;
+
+/// How many times the picture's one side may be the other.
+const MAX_SIDE_RATIO: f64 = 4.0;
+
+/// The namespace of the `xml:` attributes.
+const XML_NAMESPACE: &str = "http://www.w3.org/XML/1998/namespace";
 
 /// The namespace every element must be in.
 const SVG_NAMESPACE: &str = "http://www.w3.org/2000/svg";
@@ -26,8 +49,56 @@ const PLAIN_ELEMENTS: [&str; 11] = [
     "svg", "g", "path", "circle", "ellipse", "rect", "line", "polyline", "polygon", "title", "desc",
 ];
 
+/// The elements that draw: the only ones that may have `opacity`.
+const SHAPES: [&str; 7] = [
+    "path", "circle", "ellipse", "rect", "line", "polyline", "polygon",
+];
+
+/// The attributes an element may have, by local name in any ASCII case,
+/// besides `xml:space` and `xml:lang`.
+const PLAIN_ATTRIBUTES: [&str; 37] = [
+    "id",
+    "class",
+    "version",
+    "viewBox",
+    "width",
+    "height",
+    "preserveAspectRatio",
+    "x",
+    "y",
+    "x1",
+    "y1",
+    "x2",
+    "y2",
+    "cx",
+    "cy",
+    "r",
+    "rx",
+    "ry",
+    "d",
+    "points",
+    "transform",
+    "fill",
+    "fill-rule",
+    "fill-opacity",
+    "clip-rule",
+    "stroke",
+    "stroke-width",
+    "stroke-linecap",
+    "stroke-linejoin",
+    "stroke-miterlimit",
+    "stroke-opacity",
+    "color",
+    "opacity",
+    "role",
+    "focusable",
+    "aria-hidden",
+    "aria-label",
+];
+
 /// Why an icon file is refused. The text names the kind of problem and
-/// quotes nothing from the file but an element's name, cut to 32 characters.
+/// quotes nothing from the file but an element's or an attribute's name, cut
+/// to 32 characters.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum IconError {
@@ -43,24 +114,53 @@ pub enum IconError {
     Reference,
     #[error("it holds a script or an event handler")]
     Script,
-    #[error("it nests elements more than 64 deep")]
+    #[error("it nests elements more than 16 deep")]
     TooDeep,
+    /// An attribute that is not one of a plain shape's, by its local name.
+    #[error("it holds a {0} attribute, and only a plain shape's attributes are allowed")]
+    Attribute(String),
+    /// A number over 1,000,000 in size, or with an exponent of more than
+    /// two digits.
+    #[error("it holds a number larger than 1,000,000")]
+    Number,
+    /// The root's `viewBox`, or its `width` and `height` when both are plain
+    /// numbers, give a side that is not above 0 or is more than 4 times the
+    /// other.
+    #[error("its picture has no size, or one side more than 4 times the other")]
+    Proportions,
+    #[error("it puts opacity on a group, and only a shape may have it")]
+    GroupOpacity,
+    #[error("it holds more than 512 elements")]
+    TooMany,
 }
 
-/// Plain shapes only. The file must be UTF-8 XML of at most
+/// Small line art only. The file must be UTF-8 XML of at most
 /// [`MAX_ICON_BYTES`], with no DTD (so no entity is ever expanded) and an
-/// `svg` root, with elements nested at most 64 deep. Every element must be
-/// in the SVG namespace and be `svg`, `g`, `path`, `circle`, `ellipse`,
-/// `rect`, `line`, `polyline`, `polygon`, `title` or `desc`. No attribute
-/// may be an event handler (`on…`) or an `href` that does not start with
-/// `#`, and no attribute's value may hold a backslash or a quote (with which
-/// CSS can name an address without `url(`) or a `url(` that does not go on
-/// with `#`. No text, comment or processing instruction may hold `<`, which
-/// would be markup once the bytes are put into an HTML page (whose parser
-/// ends a comment or an instruction sooner than XML does), and no style
-/// sheet may be named before the document. Names are compared without their
-/// namespace prefix, and `on`, `href` and `url(` in any case, as HTML and
-/// CSS read them.
+/// `svg` root, with at most 512 elements nested at most 16 deep. Every
+/// element must be in the SVG namespace and be `svg`, `g`, `path`, `circle`,
+/// `ellipse`, `rect`, `line`, `polyline`, `polygon`, `title` or `desc`.
+///
+/// No attribute may be an event handler (`on…`) or an `href` that does not
+/// start with `#`, and no attribute's value may hold a backslash or a quote
+/// (with which CSS can name an address without `url(`) or a `url(` that
+/// does not go on with `#`. Then every attribute must be one of a plain
+/// shape's (the list in `PLAIN_ATTRIBUTES`, `xml:space` and `xml:lang`), so no
+/// `style`, `filter`, `mask`, `clip-path`, font, dash, blend or `href` at
+/// all; `opacity` may be on a shape only, never on `svg` or `g`, which would
+/// make it a layer of its own; and every number in a value, as SVG writes
+/// numbers, must be at most 1,000,000 in size once its exponent (of at most
+/// two digits) is applied. A `#` and the colour or name after it hold no
+/// number.
+///
+/// No text, comment or processing instruction may hold `<`, which would be
+/// markup once the bytes are put into an HTML page (whose parser ends a
+/// comment or an instruction sooner than XML does), and no style sheet may
+/// be named before the document. Last, the picture is not a strip: the
+/// root's `viewBox`, if it has one, is four numbers whose width and height
+/// are above 0 and neither more than 4 times the other, and so are its
+/// `width` and `height` when both are plain numbers. Names are compared
+/// without their namespace prefix, `on`, `href` and `url(` and the
+/// attributes in any case, as HTML and CSS read them.
 pub fn check_svg(bytes: &[u8]) -> Result<(), IconError> {
     if bytes.len() > MAX_ICON_BYTES {
         return Err(IconError::TooLarge);
@@ -69,26 +169,34 @@ pub fn check_svg(bytes: &[u8]) -> Result<(), IconError> {
     // The default options refuse a DTD.
     let doc = Document::parse_with_options(text, ParsingOptions::default())
         .map_err(|_| IconError::NotSvg)?;
-    let root = doc.root_element().tag_name();
-    if root.name() != "svg" || root.namespace() != Some(SVG_NAMESPACE) {
+    let root = doc.root_element();
+    let name = root.tag_name();
+    if name.name() != "svg" || name.namespace() != Some(SVG_NAMESPACE) {
         return Err(IconError::NotSvg);
     }
+    let mut elements = 0;
     doc.root()
         .children()
-        .try_for_each(|node| check_node(node, 1))
+        .try_for_each(|node| check_node(node, 1, &mut elements))?;
+    check_proportions(root)
 }
 
-/// `node`, at `depth` elements deep if it is an element, and what it holds.
-/// Recurses at most [`MAX_DEPTH`] deep.
-fn check_node(node: Node, depth: usize) -> Result<(), IconError> {
+/// `node`, at `depth` elements deep if it is an element, and what it holds,
+/// counting the elements seen into `elements`. Recurses at most
+/// [`MAX_DEPTH`] deep.
+fn check_node(node: Node, depth: usize, elements: &mut usize) -> Result<(), IconError> {
     match node.node_type() {
         NodeType::Element => {
             if depth > MAX_DEPTH {
                 return Err(IconError::TooDeep);
             }
+            *elements += 1;
+            if *elements > MAX_ELEMENTS {
+                return Err(IconError::TooMany);
+            }
             check_element(node)?;
             node.children()
-                .try_for_each(|child| check_node(child, depth + 1))
+                .try_for_each(|child| check_node(child, depth + 1, elements))
         }
         // A comment's text is its content.
         NodeType::Text | NodeType::Comment
@@ -107,14 +215,12 @@ fn check_node(node: Node, depth: usize) -> Result<(), IconError> {
 
 /// One element and its attributes.
 fn check_element(node: Node) -> Result<(), IconError> {
-    let name = node.tag_name();
-    if name.name() == "script" {
+    let element = node.tag_name();
+    if element.name() == "script" {
         return Err(IconError::Script);
     }
-    if name.namespace() != Some(SVG_NAMESPACE) || !PLAIN_ELEMENTS.contains(&name.name()) {
-        return Err(IconError::Element(
-            name.name().chars().take(MAX_NAME_CHARS).collect(),
-        ));
+    if element.namespace() != Some(SVG_NAMESPACE) || !PLAIN_ELEMENTS.contains(&element.name()) {
+        return Err(IconError::Element(short(element.name())));
     }
     for attr in node.attributes() {
         let name = attr.name();
@@ -130,8 +236,202 @@ fn check_element(node: Node) -> Result<(), IconError> {
         if value.contains(['\\', '\'', '"']) || refers_outside(value) {
             return Err(IconError::Reference);
         }
+        let plain = match attr.namespace() {
+            Some(XML_NAMESPACE) => name == "space" || name == "lang",
+            _ => PLAIN_ATTRIBUTES
+                .iter()
+                .any(|plain| plain.eq_ignore_ascii_case(name)),
+        };
+        if !plain {
+            return Err(IconError::Attribute(short(name)));
+        }
+        if name.eq_ignore_ascii_case("opacity") && !SHAPES.contains(&element.name()) {
+            return Err(IconError::GroupOpacity);
+        }
+        if Numbers::new(value).any(|number| number.is_none()) {
+            return Err(IconError::Number);
+        }
     }
     Ok(())
+}
+
+/// The root's picture: its `viewBox`, if it has one, and its `width` and
+/// `height`, when both are plain numbers, are not a strip.
+fn check_proportions(root: Node) -> Result<(), IconError> {
+    let attribute = |name: &str| {
+        root.attributes()
+            .find(|attr| attr.namespace().is_none() && attr.name().eq_ignore_ascii_case(name))
+            .map(|attr| attr.value())
+    };
+    let within = |width: f64, height: f64| {
+        width > 0.0
+            && height > 0.0
+            && width <= height * MAX_SIDE_RATIO
+            && height <= width * MAX_SIDE_RATIO
+    };
+    if let Some(view_box) = attribute("viewBox") {
+        let numbers: Vec<_> = Numbers::new(view_box).take(5).collect();
+        let fits = match numbers[..] {
+            [Some(_), Some(_), Some(width), Some(height)] => within(width, height),
+            _ => false,
+        };
+        if !fits {
+            return Err(IconError::Proportions);
+        }
+    }
+    if let (Some(width), Some(height)) = (
+        attribute("width").and_then(plain_number),
+        attribute("height").and_then(plain_number),
+    ) {
+        if !within(width, height) {
+            return Err(IconError::Proportions);
+        }
+    }
+    Ok(())
+}
+
+/// `value` when it is one number and nothing else but spaces around it.
+fn plain_number(value: &str) -> Option<f64> {
+    let value = value.trim_matches(|c: char| c.is_ascii_whitespace());
+    let mut numbers = Numbers::new(value);
+    if !numbers.at_number() {
+        return None;
+    }
+    let number = numbers.number()?;
+    (numbers.at == value.len()).then_some(number)
+}
+
+/// `name`, cut to [`MAX_NAME_CHARS`].
+fn short(name: &str) -> String {
+    name.chars().take(MAX_NAME_CHARS).collect()
+}
+
+/// The numbers in an attribute's value, in order, as SVG writes numbers: an
+/// optional sign, digits with an optional fraction (`1`, `1.5`, `.5`, `1.`),
+/// and an optional exponent (`1e6`, `2E-3`). Each is its value when it is at
+/// most 1,000,000 in size, else `None`, as is one whose exponent has
+/// more than two digits. Anything else between them (spaces, commas, a
+/// path's command letters, a word, a unit) is passed over, and a `#` with
+/// the colour or name after it holds no number. A number's value is told
+/// from its first [`KEPT_DIGITS`] significant digits and the place of the
+/// first: no float is parsed from the text, whatever its length.
+struct Numbers<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Numbers<'a> {
+    fn new(value: &'a str) -> Self {
+        Numbers {
+            bytes: value.as_bytes(),
+            at: 0,
+        }
+    }
+
+    fn peek(&self, ahead: usize) -> Option<u8> {
+        self.bytes.get(self.at + ahead).copied()
+    }
+
+    fn digit(&self, ahead: usize) -> bool {
+        self.peek(ahead).is_some_and(|b| b.is_ascii_digit())
+    }
+
+    /// Whether a number starts here.
+    fn at_number(&self) -> bool {
+        let unsigned =
+            |ahead| self.digit(ahead) || (self.peek(ahead) == Some(b'.') && self.digit(ahead + 1));
+        match self.peek(0) {
+            Some(b'+' | b'-') => unsigned(1),
+            Some(_) => unsigned(0),
+            None => false,
+        }
+    }
+
+    /// Skips the digits from here, returning them.
+    fn digits(&mut self) -> &'a [u8] {
+        let start = self.at;
+        while self.digit(0) {
+            self.at += 1;
+        }
+        &self.bytes[start..self.at]
+    }
+
+    /// Reads the number that starts here.
+    fn number(&mut self) -> Option<f64> {
+        let negative = self.peek(0) == Some(b'-');
+        if matches!(self.peek(0), Some(b'+' | b'-')) {
+            self.at += 1;
+        }
+        let whole = self.digits();
+        let mut fraction: &[u8] = &[];
+        if self.peek(0) == Some(b'.') && (!whole.is_empty() || self.digit(1)) {
+            self.at += 1;
+            fraction = self.digits();
+        }
+        let mut exponent: i64 = 0;
+        let mut long_exponent = false;
+        if matches!(self.peek(0), Some(b'e' | b'E')) {
+            let signed = matches!(self.peek(1), Some(b'+' | b'-'));
+            let first = if signed { 2 } else { 1 };
+            if self.digit(first) {
+                let below = self.peek(1) == Some(b'-');
+                self.at += first;
+                let digits = self.digits();
+                if digits.len() > MAX_EXPONENT_DIGITS {
+                    long_exponent = true;
+                } else {
+                    let read = digits.iter().fold(0, |n, d| n * 10 + i64::from(d - b'0'));
+                    exponent = if below { -read } else { read };
+                }
+            }
+        }
+        if long_exponent {
+            return None;
+        }
+        let all = || whole.iter().chain(fraction).copied();
+        // The place of the first significant digit: 0 for the units.
+        let Some(first) = all().position(|d| d != b'0') else {
+            return Some(0.0);
+        };
+        let place = whole.len() as i64 - 1 - first as i64 + exponent;
+        if place > MAX_NUMBER_PLACE {
+            return None;
+        }
+        // At the limit's place, only the limit itself: a one, then zeros.
+        if place == MAX_NUMBER_PLACE
+            && (all().nth(first) != Some(b'1') || !all().skip(first + 1).all(|d| d == b'0'))
+        {
+            return None;
+        }
+        let kept: Vec<u8> = all().skip(first).take(KEPT_DIGITS).collect();
+        let mantissa = kept.iter().fold(0u64, |n, d| n * 10 + u64::from(d - b'0'));
+        let power = (place - (kept.len() as i64 - 1)).clamp(-400, MAX_NUMBER_PLACE);
+        let size = mantissa as f64 * 10f64.powi(power as i32);
+        Some(if negative { -size } else { size })
+    }
+}
+
+impl Iterator for Numbers<'_> {
+    type Item = Option<f64>;
+
+    fn next(&mut self) -> Option<Option<f64>> {
+        while let Some(b) = self.peek(0) {
+            if b == b'#' {
+                self.at += 1;
+                while self
+                    .peek(0)
+                    .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                {
+                    self.at += 1;
+                }
+            } else if self.at_number() {
+                return Some(self.number());
+            } else {
+                self.at += 1;
+            }
+        }
+        None
+    }
 }
 
 /// Whether `value` holds a `url(`, in any case, that does not go on with

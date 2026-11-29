@@ -5,10 +5,11 @@
 //!
 //! An icon file is data from outside. The daemon checked it as it loaded it,
 //! and the app checks the bytes it is served again with the daemon's own
-//! check ([`check_svg`]: plain shapes only, with no DTD and no reference
+//! check ([`check_svg`]: small line art only, plain shapes with plain
+//! attributes and numbers of at most 1,000,000, with no DTD and no reference
 //! outside the file, at most [`MAX_ICON_BYTES`]) before anything parses
 //! them as an SVG: GPUI's parser would follow an `<image href>` to any local
-//! file. The app never writes a file anywhere and never logs it (the
+//! file, and splits an arc into curves by its radius, with no cap. The app never writes a file anywhere and never logs it (the
 //! `Debug` output here gives its length only), and draws it only as an
 //! image, a mask in one colour from GPUI's SVG renderer ([`icon_element`]),
 //! never parsed into the app's own elements. A file the check refuses, one
@@ -35,10 +36,11 @@ use smithagents_core::plugin::{IconRef, ToolInfo};
 use crate::assets::{catalog_icon_path, GENERIC_TOOL_ICON};
 use crate::link::LinkError;
 
-/// How long a fetch of an icon file may go unanswered before it counts as
-/// failed: the one limit the shell acts on. (The client gives the request
-/// itself the same 10 s, so one the shell gave up on does not go on reading
-/// on the link's runtime.)
+/// How long a fetch of an icon file may go unanswered before the shell
+/// gives up on it. The client has its own limit on the request, also 10 s,
+/// so that a request the shell gave up on does not go on reading on the
+/// link's runtime: the two are separate constants, either may end a fetch
+/// first, and both end it as a failure.
 pub const ICON_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The most icon fetches one shell runs at once; the others wait, and each

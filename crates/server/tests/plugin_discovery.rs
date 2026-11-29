@@ -679,6 +679,47 @@ fn a_good_icon_is_loaded_and_a_bad_one_is_a_note_not_a_rejection() {
 
 #[cfg(unix)]
 #[test]
+fn an_icon_too_heavy_to_draw_is_a_note_and_the_plugin_still_loads() {
+    // An arc a parser would split into some 10^11 curves, filter passes, a
+    // layer: refused here, by the check alone, which only reads the XML.
+    let tmp = tempfile::tempdir().unwrap();
+    let installed = tmp.path().join("installed");
+    let dir = plain_plugin(&installed, "iconic", &with_icons(&["arc", "blur", "layer"]));
+    write_icon(&dir, "plugin.svg", PLAIN_SVG);
+    write_icon(
+        &dir,
+        "arc.svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M0 0A1e70 1e70 0 1 1 1e70 0"/></svg>"#,
+    );
+    write_icon(
+        &dir,
+        "blur.svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 4h16" filter="blur(9) blur(9)"/></svg>"#,
+    );
+    write_icon(
+        &dir,
+        "layer.svg",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><g opacity="0.5"><path d="M4 4h16"/></g></svg>"#,
+    );
+
+    let (found, rejected) = discover(None, &installed);
+
+    assert!(rejected.is_empty(), "{rejected:?}");
+    let d = &found[0];
+    assert_eq!(d.icons().len(), 1, "only the plugin's own");
+    assert_eq!(d.icons()[0].tool, None);
+    assert_eq!(
+        d.notes(),
+        [
+            "icon for arc: it holds a number larger than 1,000,000",
+            "icon for blur: it holds a filter attribute, and only a plain shape's attributes are allowed",
+            "icon for layer: it puts opacity on a group, and only a shape may have it",
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn an_icon_too_large_missing_or_behind_a_linked_folder_is_a_note() {
     let tmp = tempfile::tempdir().unwrap();
     let installed = tmp.path().join("installed");

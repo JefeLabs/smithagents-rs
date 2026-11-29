@@ -76,9 +76,33 @@ fn padded(len: usize) -> Vec<u8> {
 
 /// Files the daemon's check refuses, by the tool that ships each: what
 /// GPUI's parser would follow outside the file (no path named exists), a
-/// DTD, a style sheet, a file one byte over the limit.
+/// DTD, a style sheet, a file one byte over the limit, and what is heavy to
+/// parse or draw only as far as is safe to parse (an arc of radius 1e7 is
+/// some 15 curves; [`unparsable_files`] has the ones that are not).
 fn refused_files() -> Vec<(&'static str, Vec<u8>)> {
     vec![
+        (
+            "typed:arc",
+            svg_with(r#"<path d="M0 0A1e7 1e7 0 1 1 1e7 0"/>"#),
+        ),
+        (
+            "typed:blur",
+            svg_with(r#"<path d="M0 0h1" filter="blur(9) blur(9)"/>"#),
+        ),
+        (
+            "typed:dashes",
+            svg_with(r#"<path d="M0 0h1" stroke-dasharray="1 1"/>"#),
+        ),
+        (
+            "typed:layer",
+            svg_with(r#"<g opacity="0.5"><path d="M0 0h1"/></g>"#),
+        ),
+        (
+            "typed:strip",
+            br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 4000"><path d="M0 0h1"/></svg>"#
+                .to_vec(),
+        ),
+        ("typed:many", svg_with(&r#"<path d="M0 0h1"/>"#.repeat(512))),
         (
             "typed:image",
             svg_with(r#"<image href="/no/such/file.png" width="1" height="1"/>"#),
@@ -147,6 +171,20 @@ fn loaded(tools: Vec<ToolInfo>) -> Action {
         plugins: vec![status],
         tools,
     }
+}
+
+/// Files that would hang GPUI's parser or exhaust memory: an arc split into
+/// some 10^11 curves, a circle into millions. ONLY for a test that never
+/// parses, even when it fails: the cache's own, whose `answered` runs the
+/// daemon's check alone.
+fn unparsable_files() -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        (
+            "typed:huge-arc",
+            svg_with(r#"<path d="M0 0A1e70 1e70 0 1 1 1e70 0"/>"#),
+        ),
+        ("typed:huge-circle", svg_with(r#"<circle r="3e38"/>"#)),
+    ]
 }
 
 // The cache on its own.
@@ -269,6 +307,7 @@ fn an_icon_of_exactly_the_limit_is_held() {
 fn only_a_file_the_daemons_check_accepts_is_held() {
     let mut cache = IconCache::default();
     let mut files = refused_files();
+    files.extend(unparsable_files());
     files.push(("typed:plain", SVG.to_vec()));
     let tools: Vec<_> = files.iter().map(|(id, _)| file_tool(id, "v1")).collect();
     for (want, (_, bytes)) in cache.wanted(&tools).into_iter().zip(files) {

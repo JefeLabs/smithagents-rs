@@ -499,8 +499,11 @@ A plugin may have an icon, and each tool one of its own, in two forms:
 
 An icon file is read once, when the daemon discovers the plugin, through the
 plugin's directory only. It is meant to be drawn as one shape in the theme's
-icon colour, so colours in it do not count, and it must hold plain shapes
-only. The daemon refuses a file when:
+icon colour, so colours in it do not count, and it must be small line art:
+plain shapes, with plain attributes and small numbers. An SVG parser does
+work that grows with what it is given (an arc is split into curves by its
+radius), so the app checks the file again, the same way, before it parses
+it. The daemon refuses a file when:
 
 - the file, or a directory on its path, is a symbolic link; it is not a
   regular file; or the file or a directory it is read through is not owned
@@ -511,13 +514,38 @@ only. The daemon refuses a file when:
   is not one of `svg`, `g`, `path`, `circle`, `ellipse`, `rect`, `line`,
   `polyline`, `polygon`, `title` and `desc` (so no `script`, `style`,
   `image`, `use`, `a` or `foreignObject`);
-- elements nest more than 64 deep;
+- it holds more than 512 elements, or elements nest more than 16 deep;
 - an attribute is an event handler (its name starts with `on`, in any case);
 - an `href` attribute, with or without a prefix, does not start with `#`;
 - an attribute's value holds a backslash or a quote, or a `url(` (in any
   case) that does not go on with `#`: nothing may refer outside the file;
+- an attribute is not one of a plain shape's: `id`, `class`, `version`,
+  `viewBox`, `width`, `height`, `preserveAspectRatio`, `x`, `y`, `x1`,
+  `y1`, `x2`, `y2`, `cx`, `cy`, `r`, `rx`, `ry`, `d`, `points`, `transform`,
+  `fill`, `fill-rule`, `fill-opacity`, `clip-rule`, `stroke`,
+  `stroke-width`, `stroke-linecap`, `stroke-linejoin`, `stroke-miterlimit`,
+  `stroke-opacity`, `color`, `opacity`, `role`, `focusable`, `aria-hidden`,
+  `aria-label`, `xml:space` and `xml:lang`, by name without its prefix, in
+  any case. So no `style`, `filter`, `mask`, `clip-path`, font, dash
+  (`stroke-dasharray`), `mix-blend-mode`, `isolation` or local `href`
+  either; namespace declarations are not attributes;
+- `opacity` is on an `svg` or a `g` (which would make a layer of its own)
+  rather than on a shape; `fill-opacity` and `stroke-opacity` may be
+  anywhere;
+- a number in an attribute's value, as SVG writes numbers (`12`, `-0.5`,
+  `.5`, `1e3`), is larger than 1,000,000 in size once its exponent is
+  applied, or has an exponent of more than two digits. A `#` colour such as
+  `#9e9e9e` holds no number; but a number in any value counts, an `id` or an
+  `aria-label` too;
+- the picture is a strip: the root's `viewBox` is not four numbers whose
+  width and height are above 0 and neither more than 4 times the other, or
+  the root's `width` and `height`, when both are plain numbers, are not;
 - a text, a comment or a processing instruction holds `<`, or an
   `xml-stylesheet` instruction names a style sheet.
+
+An icon of the app's own catalog (Lucide's, 24 by 24, a few paths and
+circles in `stroke="currentColor"`) passes all of this; so does one drawn
+in the same style.
 
 **A refused file never stops the plugin.** The plugin loads without that
 icon, and its status's `not_honoured` says whose icon it was and why:
