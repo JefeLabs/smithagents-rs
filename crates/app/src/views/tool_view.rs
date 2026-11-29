@@ -45,8 +45,7 @@ use crate::shell::TOOL_PANEL;
 use crate::shell_state::{RightView, SelectedRecord, ShellState};
 use crate::theme_adapter::{region_paint, token_paint, Region};
 use crate::tools_vm::{
-    placement, plugin_state_text, shown_text, sync_error_text, tool_label, Placement,
-    MAX_SHOWN_LABEL_CHARS,
+    placement, plugin_name, plugin_state_text, sync_error_text, tool_label, Placement,
 };
 use crate::views::filter_bar::{FilterBar, FilterBarEvent};
 use crate::views::pane_heading;
@@ -241,12 +240,8 @@ impl ToolView {
     fn said(&self, cx: &App) -> Option<Said> {
         let plugins = self.state.read(cx).model().plugins();
         let tool = plugins.tool(&self.tool_id)?;
-        let name = plugins
-            .plugin(&tool.plugin_id)
-            .map(|plugin| plugin.name.as_str())
-            .filter(|name| !shown_text(name, MAX_SHOWN_LABEL_CHARS).is_empty())
-            .unwrap_or(&tool.plugin_id);
-        let state = plugin_state_text(name, &tool.state);
+        let name = plugin_name(plugins, &tool.plugin_id);
+        let state = plugin_state_text(&name, &tool.state);
         let sync_error = match state {
             Some(_) => None,
             None => plugins

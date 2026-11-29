@@ -56,6 +56,8 @@ pub struct RailToolVm {
     pub id: String,
     /// The label as shown: one line, at most [`MAX_SHOWN_LABEL_CHARS`].
     pub label: String,
+    /// Its plugin's name as shown ([`plugin_name`]).
+    pub plugin: String,
     pub icon: ToolIcon,
     /// The token of the dot its plugin's state puts on it ([`state_mark`]),
     /// none for a plugin never set up.
@@ -65,12 +67,14 @@ pub struct RailToolVm {
 }
 
 impl RailToolVm {
-    /// The tooltip and accessible name: the label, or `<label> (needs
-    /// attention)` while the button is marked.
+    /// The tooltip and accessible name: `<label> (<plugin>)`, or `<label>
+    /// (<plugin>, needs attention)` while the button is marked. The plugin's
+    /// name tells two plugins' tools of one label apart, and a tool from a
+    /// built-in entry of the same label and icon.
     pub fn accessible_label(&self) -> String {
         match self.mark {
-            Some(_) => format!("{} (needs attention)", self.label),
-            None => self.label.clone(),
+            Some(_) => format!("{} ({}, needs attention)", self.label, self.plugin),
+            None => format!("{} ({})", self.label, self.plugin),
         }
     }
 }
@@ -87,11 +91,22 @@ pub fn rail_tools(model: &ShellModel, icons: &IconCache, shown: &[String]) -> Ve
         .map(|tool| RailToolVm {
             id: tool.id.clone(),
             label: tool_label(tool),
+            plugin: plugin_name(plugins, &tool.plugin_id),
             icon: icons.icon(tool),
             mark: tool_mark(tool, plugins),
             selected: shown.contains(&tool.id),
         })
         .collect()
+}
+
+/// The plugin's name as shown (one line, cut), else its id: when the model
+/// does not hold the plugin, or nothing of its name is left to show.
+pub(crate) fn plugin_name(plugins: &PluginsModel, plugin_id: &str) -> String {
+    plugins
+        .plugin(plugin_id)
+        .map(|plugin| shown_text(&plugin.name, MAX_SHOWN_LABEL_CHARS))
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| shown_text(plugin_id, MAX_SHOWN_LABEL_CHARS))
 }
 
 /// The mark on a tool's button: its plugin's state's ([`state_mark`]),

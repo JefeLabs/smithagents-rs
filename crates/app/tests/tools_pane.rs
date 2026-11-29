@@ -173,9 +173,9 @@ fn a_bottom_tool_opens_under_the_center_and_the_right_pane(cx: &mut TestAppConte
         let intents = window.find(RailEntry::Intents.element_id()).bounds();
         let mut above = intents.bottom();
         for (id, label) in [
-            ("github:pulls", "Pull requests"),
-            ("github:issues", "Issues"),
-            ("github:repos", "Repositories"),
+            ("github:pulls", "Pull requests (GitHub)"),
+            ("github:issues", "Issues (GitHub)"),
+            ("github:repos", "Repositories (GitHub)"),
         ] {
             let button = window.find(tool_button_id(id));
             assert_eq!(button.label(), Some(label));
@@ -262,7 +262,7 @@ fn a_tool_whose_plugin_is_not_ready_is_marked_and_says_why(cx: &mut TestAppConte
 
     assert_eq!(
         label_of(cx, window, tool_button_id("github:issues")).as_deref(),
-        Some("Issues (needs attention)")
+        Some("Issues (GitHub, needs attention)")
     );
     // The dot at the button's top right, in the mark's token.
     with_window(cx, window, |window, _| {
@@ -309,7 +309,7 @@ fn a_tool_whose_plugin_is_not_ready_is_marked_and_says_why(cx: &mut TestAppConte
     assert_eq!(label_of(cx, window, TOOL_SYNC_ERROR_ID), None);
     assert_eq!(
         label_of(cx, window, tool_button_id("github:issues")).as_deref(),
-        Some("Issues")
+        Some("Issues (GitHub)")
     );
 }
 

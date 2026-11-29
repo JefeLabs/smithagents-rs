@@ -61,7 +61,7 @@ fn the_rail_lists_the_tools_in_the_daemons_order_each_marked_by_its_plugins_stat
     );
     assert_eq!(
         (rail[0].mark, rail[0].accessible_label()),
-        (None, "Pull requests".to_string())
+        (None, "Pull requests (GitHub)".to_string())
     );
     let model = loaded_with(with_state(github_status(), needs_auth()));
     let rail = rail_tools(&model, &IconCache::default(), &[]);
@@ -69,7 +69,7 @@ fn the_rail_lists_the_tools_in_the_daemons_order_each_marked_by_its_plugins_stat
         (rail[0].mark, rail[0].accessible_label()),
         (
             Some("status-warn"),
-            "Pull requests (needs attention)".to_string()
+            "Pull requests (GitHub, needs attention)".to_string()
         )
     );
     assert_eq!(
@@ -79,6 +79,53 @@ fn the_rail_lists_the_tools_in_the_daemons_order_each_marked_by_its_plugins_stat
         Some("status-error")
     );
     assert_eq!(state_mark(&PluginState::Ready), None);
+}
+
+#[test]
+fn a_tools_name_carries_its_plugin() {
+    // Two plugins' Issues, and a tool that copies a built-in entry's label.
+    let github = github_status();
+    let mut other = right_tool_status();
+    other.id = "tracker".into();
+    other.name = "Tracker\u{200b}".into();
+    other.tools[0].id = "tracker:issues".into();
+    other.tools[0].plugin_id = "tracker".into();
+    other.tools[0].label = "Issues".into();
+    let mut copycat = right_tool_status();
+    copycat.id = "copycat".into();
+    copycat.name = " \u{3164} ".into();
+    copycat.tools[0].id = "copycat:settings".into();
+    copycat.tools[0].plugin_id = "copycat".into();
+    copycat.tools[0].label = "Settings".into();
+    let mut tools = github.tools.clone();
+    tools.extend(other.tools.clone());
+    tools.extend(copycat.tools.clone());
+    // A tool whose plugin the model does not hold.
+    let mut orphan = right_tool_status().tools.remove(0);
+    orphan.id = "gone:recent".into();
+    orphan.plugin_id = "gone".into();
+    tools.push(orphan);
+    let mut model = ShellModel::new();
+    model.apply(Action::PluginsLoaded {
+        plugins: vec![github, other, copycat],
+        tools,
+    });
+    let names: Vec<String> = rail_tools(&model, &IconCache::default(), &[])
+        .iter()
+        .map(|tool| tool.accessible_label())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "Pull requests (GitHub)",
+            "Issues (GitHub)",
+            "Repositories (GitHub)",
+            "Issues (Tracker)",
+            // A name with nothing to show: the plugin's id.
+            "Settings (copycat)",
+            "Recent notes (gone)",
+        ]
+    );
 }
 
 #[test]

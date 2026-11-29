@@ -606,12 +606,14 @@ record with the shell that showed them.
 
 **The rail.** Below the built-in entries, after a divider, each tool the
 daemon lists has a button, in the daemon's order, in a group that scrolls
-when it does not fit. Its tooltip and accessible name are its label. A tool
-whose plugin is not ready carries a dot at its top right, `status-warn`
-while the plugin needs a sign-in, settings or a command (`needs_auth`,
-`needs_settings`, `needs_setup`) and `status-error` once it has stopped or
-did not load (`failed`, `load_failed`), and its name is then
-`<label> (needs attention)`. A plugin that needs settings while none of its
+when it does not fit. Its tooltip and accessible name are
+`<label> (<plugin>)`, `<plugin>` being the plugin's name, else its id, so
+two plugins' tools of one label, or a tool that copies a built-in entry's
+label and icon, read apart. A tool whose plugin is not ready carries a dot
+at its top right, `status-warn` while the plugin needs a sign-in, settings
+or a command (`needs_auth`, `needs_settings`, `needs_setup`) and
+`status-error` once it has stopped or did not load (`failed`,
+`load_failed`), and its name is then `<label> (<plugin>, needs attention)`. A plugin that needs settings while none of its
 resources has ever synced was never set up (the GitHub plugin ships enabled),
 so its tools carry no dot and no `(needs attention)`; their pane still says
 what it needs. A plugin that is turned off is not in `GET /v1/tools`, so its
