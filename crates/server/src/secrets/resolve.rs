@@ -168,7 +168,8 @@ impl Outcome {
 }
 
 /// One source's last answer and when it arrived; `None` before the first
-/// run, and after an answer that is not kept.
+/// run, after an answer that is not kept, and while a run replaces an
+/// answer that passed its time.
 type Kept = Option<(Instant, Outcome)>;
 /// One source's memory. Its lock is held while the source's command runs.
 type Slot = Arc<tokio::sync::Mutex<Kept>>;
@@ -190,9 +191,11 @@ type Slot = Arc<tokio::sync::Mutex<Kept>>;
 ///
 /// The map has at most one slot per command source followed since it was
 /// last emptied: the file's command entries and the plugins' declarations,
-/// which the service drops all at once when it reads a changed file. A slot
-/// whose time has passed is not removed: its next run replaces what it
-/// holds, or a drop removes it.
+/// which the service drops all at once when it reads a changed file, writes
+/// it, or checks everything. A slot whose answer passed its time is not
+/// removed from the map, but the next asker that finds it so takes the
+/// answer out before running the command, so no value is held past its time
+/// by a run that is cancelled.
 pub(crate) struct Memory {
     finder: CommandFinder,
     slots: Mutex<HashMap<Source, Slot>>,
@@ -230,6 +233,11 @@ impl Memory {
             } => {
                 self.remembered(source, async {
                     let answer = self.finder.secret(command, args).await;
+                    // A command that is not installed ran nothing and
+                    // answered nothing, so it is not remembered: looking it
+                    // up again costs two `metadata` calls per search
+                    // directory and logs nothing, and remembering it would
+                    // hide an install for 30 s (plan decision 15).
                     let ran = !matches!(answer, Err(CommandRunError::NotFound));
                     (plugin_command(answer, command, label, help.as_deref()), ran)
                 })
@@ -265,7 +273,7 @@ impl Memory {
 
     /// The answer `source`'s slot holds while it is fresh; else `run`'s,
     /// stored when `run` says the command ran. `run` is not started before
-    /// the slot is held.
+    /// the slot is held and emptied.
     async fn remembered(
         &self,
         source: &Source,
@@ -278,6 +286,9 @@ impl Memory {
                 return outcome.clone();
             }
         }
+        // Past its time: out of the slot before the run, so a cancelled run
+        // leaves no stale value behind.
+        kept.take();
         let (outcome, ran) = run.await;
         *kept = ran.then(|| (Instant::now(), outcome.clone()));
         outcome
@@ -348,6 +359,7 @@ mod tests {
     use smithagents_core::secrets::{SecretOrigin, SecretState};
     use smithagents_plugin_host::{CommandFinder, Secret};
     use tempfile::TempDir;
+    use tokio::task::JoinHandle;
 
     use super::*;
     use crate::secrets::pointer::Pointer;
@@ -400,16 +412,43 @@ mod tests {
         fs::read_to_string(runs).map_or(0, |text| text.lines().count())
     }
 
-    /// Waits on the real clock until the command has started `n` times.
-    async fn until_runs(runs: &Path, n: usize) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while count(runs) < n {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the command did not start"
-            );
+    /// Waits until the command has started `n` times while `asker` runs it.
+    /// No deadline of its own: when the command never starts, the asker's
+    /// run ends (at the latest by the command's own 10 s limit), and that
+    /// fails the test.
+    async fn until_runs(runs: &Path, n: usize, asker: &JoinHandle<Outcome>) {
+        loop {
+            let ended = asker.is_finished();
+            if count(runs) >= n {
+                return;
+            }
+            assert!(!ended, "the asker's run ended before the command started");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    /// Yields until `n` hold `src`'s slot: the map and the askers that took
+    /// it. Bounded by turns, not by time.
+    async fn until_slot_held(memory: &Memory, src: &Source, n: usize) {
+        for _ in 0..10_000 {
+            let held = memory
+                .slots
+                .lock()
+                .unwrap()
+                .get(src)
+                .map_or(0, Arc::strong_count);
+            if held == n {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("the slot was never held by {n}");
+    }
+
+    /// `memory.follow(src)` in a task of its own.
+    fn ask(memory: &Arc<Memory>, src: &Source) -> JoinHandle<Outcome> {
+        let (memory, src) = (memory.clone(), src.clone());
+        tokio::spawn(async move { memory.follow(&src).await })
     }
 
     #[track_caller]
@@ -604,7 +643,8 @@ mod tests {
 
     // Review Focus 5. `follow` runs the command on the real clock; the clock
     // is paused only while no process runs (a paused clock would race the
-    // command's timeout).
+    // command's timeout), and at once after the answer is stored, so how
+    // long anything takes on the real clock changes no assertion.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_value_is_remembered_five_minutes() {
@@ -618,9 +658,10 @@ mod tests {
             value.display()
         ));
         fs::write(&value, "v1-5ecret\n").unwrap();
-        assert_value(memory.follow(&src).await, "v1-5ecret");
-        fs::write(&value, "v2-5ecret\n").unwrap();
+        let out = memory.follow(&src).await;
         tokio::time::pause();
+        assert_value(out, "v1-5ecret");
+        fs::write(&value, "v2-5ecret\n").unwrap();
         tokio::time::advance(VALUE_TTL - Duration::from_secs(1)).await;
         assert_value(memory.follow(&src).await, "v1-5ecret");
         tokio::time::advance(Duration::from_secs(2)).await;
@@ -659,8 +700,9 @@ mod tests {
         {
             let runs = dir.path().join(format!("runs-{n}.log"));
             let src = sh_source(&format!("echo run >> '{}'; {tail}", runs.display()));
-            assert_missing(memory.follow(&src).await, state, sentence);
+            let out = memory.follow(&src).await;
             tokio::time::pause();
+            assert_missing(out, state, sentence);
             tokio::time::advance(FAILURE_TTL - Duration::from_secs(1)).await;
             assert_missing(memory.follow(&src).await, state, sentence);
             assert_eq!(count(&runs), 1, "{tail}: remembered, not run");
@@ -669,6 +711,55 @@ mod tests {
             assert_missing(memory.follow(&src).await, state, sentence);
             assert_eq!(count(&runs), 2, "{tail}: run again");
         }
+    }
+
+    // Review Focus 5 for a plugin's own command: signed out, it is not run on
+    // every pass of the queue; signed in, not on every request.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_plugin_s_own_command_is_remembered_thirty_seconds_signed_out_and_five_minutes_signed_in(
+    ) {
+        let (bin, logs) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let runs = logs.path().join("runs.log");
+        let memory = Memory::new(CommandFinder::new(vec![bin.path().into()]));
+        let src = gh_source(None);
+        let signed_out = "GitHub CLI is not signed in";
+
+        script(
+            bin.path(),
+            "gh",
+            &format!("echo run >> '{}'; exit 1", runs.display()),
+        );
+        let out = memory.follow(&src).await;
+        tokio::time::pause();
+        assert_missing(out, SignedOut, signed_out);
+        tokio::time::advance(FAILURE_TTL - Duration::from_secs(1)).await;
+        assert_missing(memory.follow(&src).await, SignedOut, signed_out);
+        assert_eq!(count(&runs), 1, "signed out: remembered, not run");
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::time::resume();
+        assert_missing(memory.follow(&src).await, SignedOut, signed_out);
+        assert_eq!(count(&runs), 2, "signed out: run again past 30 s");
+
+        // Signed in, and forgotten (a check, or a fresh sign-in).
+        script(
+            bin.path(),
+            "gh",
+            &format!("echo run >> '{}'; echo gh-5ecret", runs.display()),
+        );
+        memory.drop_source(&src);
+        let out = memory.follow(&src).await;
+        tokio::time::pause();
+        assert_value(out, "gh-5ecret");
+        assert_value(memory.follow(&src).await, "gh-5ecret");
+        assert_eq!(count(&runs), 3, "signed in: one run");
+        tokio::time::advance(VALUE_TTL - Duration::from_secs(1)).await;
+        assert_value(memory.follow(&src).await, "gh-5ecret");
+        assert_eq!(count(&runs), 3, "signed in: remembered, not run");
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::time::resume();
+        assert_value(memory.follow(&src).await, "gh-5ecret");
+        assert_eq!(count(&runs), 4, "signed in: run again past five minutes");
     }
 
     // A plugin's own command that is not installed ran nothing: it is looked
@@ -699,23 +790,20 @@ mod tests {
             "echo run >> '{}'; sleep 0.3; echo shared-5ecret",
             runs.display()
         ));
-        let askers: Vec<_> = (0..4)
-            .map(|_| {
-                let (memory, src) = (memory.clone(), src.clone());
-                tokio::spawn(async move { memory.follow(&src).await })
-            })
-            .collect();
+        let askers: Vec<_> = (0..4).map(|_| ask(&memory, &src)).collect();
         for asker in askers {
             assert_value(asker.await.unwrap(), "shared-5ecret");
         }
         assert_eq!(count(&runs), 1);
     }
 
-    // Decision 4: a dropped slot is gone; the run in flight keeps its answer
-    // to its own asker, and the next asker runs the command again.
+    // Decision 4: a dropped slot is gone. The run in flight keeps its answer
+    // to its own asker and to an asker already waiting on that slot (they
+    // asked before the drop); the next asker gets a new slot and runs the
+    // command again.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_drop_during_a_run_leaves_its_answer_to_the_asker_in_flight() {
+    async fn a_drop_during_a_run_leaves_its_answer_to_the_askers_already_there() {
         for drop_everything in [false, true] {
             let dir = TempDir::new().unwrap();
             let path = |name: &str| dir.path().join(name);
@@ -728,11 +816,11 @@ mod tests {
                 value.display()
             ));
             fs::write(&value, "v1-5ecret\n").unwrap();
-            let in_flight = tokio::spawn({
-                let (memory, src) = (memory.clone(), src.clone());
-                async move { memory.follow(&src).await }
-            });
-            until_runs(&runs, 1).await;
+            let in_flight = ask(&memory, &src);
+            until_runs(&runs, 1, &in_flight).await;
+            let waiting = ask(&memory, &src);
+            // The map, the asker in flight and the one waiting behind it.
+            until_slot_held(&memory, &src, 3).await;
             if drop_everything {
                 memory.drop_all();
             } else {
@@ -740,6 +828,8 @@ mod tests {
             }
             fs::write(&go, "").unwrap();
             assert_value(in_flight.await.unwrap(), "v1-5ecret");
+            assert_value(waiting.await.unwrap(), "v1-5ecret");
+            assert_eq!(count(&runs), 1, "the waiting asker ran nothing");
 
             fs::write(&value, "v2-5ecret\n").unwrap();
             assert_value(memory.follow(&src).await, "v2-5ecret");
@@ -747,8 +837,57 @@ mod tests {
         }
     }
 
+    // An asker cancelled while its command runs (its future dropped) leaves
+    // the slot unlocked and empty, even of the value that had passed its
+    // time, and its command killed; the next asker runs the command.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancelled_asker_leaves_no_value_and_no_command_behind() {
+        let dir = TempDir::new().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        let (runs, go, finished, value) = (
+            path("runs.log"),
+            path("go"),
+            path("finished.log"),
+            path("value"),
+        );
+        let memory = Arc::new(Memory::new(no_finder()));
+        let src = sh_source(&format!(
+            "echo run >> '{}'; until [ -e '{}' ]; do sleep 0.02; done; echo done >> '{}'; cat '{}'",
+            runs.display(),
+            go.display(),
+            finished.display(),
+            value.display()
+        ));
+        fs::write(&value, "v1-5ecret\n").unwrap();
+        fs::write(&go, "").unwrap();
+        assert_value(memory.follow(&src).await, "v1-5ecret");
+        fs::remove_file(&go).unwrap();
+        tokio::time::pause();
+        tokio::time::advance(VALUE_TTL + Duration::from_secs(1)).await;
+        tokio::time::resume();
+
+        let cancelled = ask(&memory, &src);
+        until_runs(&runs, 2, &cancelled).await;
+        cancelled.abort();
+        assert!(cancelled.await.unwrap_err().is_cancelled());
+        let slot = memory.slots.lock().unwrap()[&src].clone();
+        assert!(
+            slot.try_lock().expect("the slot is unlocked").is_none(),
+            "the value that passed its time is not kept"
+        );
+
+        fs::write(&value, "v2-5ecret\n").unwrap();
+        fs::write(&go, "").unwrap();
+        assert_value(memory.follow(&src).await, "v2-5ecret");
+        assert_eq!(count(&runs), 3);
+        // The first run and the last: the cancelled one was killed before
+        // the `go` file came.
+        assert_eq!(count(&finished), 2, "the cancelled command did not finish");
+    }
+
     #[test]
-    fn a_source_prints_no_argument() {
+    fn a_source_prints_no_argument_and_no_reference() {
         let s = Source::PluginCommand {
             command: "gh".into(),
             args: vec!["--token".into(), "pasted-5ecret".into()],
@@ -793,6 +932,27 @@ mod tests {
             daemon.origin(),
             SecretOrigin::DaemonVariable {
                 name: "SMITHAGENTS_SECRET_GITHUB__TOKEN".into()
+            }
+        );
+
+        // A reference is counted in characters; the wire's origin carries it.
+        let provider = Source::File(Pointer::Provider {
+            provider: "fake-vault".parse().unwrap(),
+            reference: "team/jira-token".into(),
+        });
+        assert_eq!(
+            format!("{provider:?}"),
+            r#"File(Provider { provider: "fake-vault", reference: 15 })"#
+        );
+        assert_eq!(
+            format!("{provider:#?}"),
+            "File(\n    Provider {\n        provider: \"fake-vault\",\n        reference: 15,\n    },\n)"
+        );
+        assert_eq!(
+            provider.origin(),
+            SecretOrigin::Provider {
+                provider: "fake-vault".into(),
+                reference: "team/jira-token".into()
             }
         );
     }

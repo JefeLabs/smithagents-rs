@@ -19,7 +19,8 @@ pub(crate) const BAD_PROVIDER: &str = "A provider is named by its plugin id.";
 
 /// Where a secret's value is found: one entry of `secrets.toml`, or what the
 /// app asked for. A command's arguments may hold a pasted token, so they are
-/// counted wherever a pointer is shown, never printed.
+/// counted wherever a pointer is shown, never printed; a reference is shown
+/// only on the wire, never in a `Debug` print.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Pointer {
     /// A variable of the daemon's environment, by name.
@@ -35,8 +36,10 @@ pub(crate) enum Pointer {
 
 /// Names and counts only: `Env("NAME")`,
 /// `Command { program: "/opt/homebrew/bin/gh", args: 2 }`,
-/// `Provider { provider: "fake-vault", reference: "team/x" }`. Never a
-/// command's arguments.
+/// `Provider { provider: "fake-vault", reference: 15 }` (the reference's
+/// length in characters). Never a command's arguments or a reference's text,
+/// which a log must not name; [`Pointer::origin`] carries the reference to
+/// the wire.
 impl fmt::Debug for Pointer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -54,7 +57,7 @@ impl fmt::Debug for Pointer {
             } => f
                 .debug_struct("Provider")
                 .field("provider", &provider.as_ref())
-                .field("reference", reference)
+                .field("reference", &reference.chars().count())
                 .finish(),
         }
     }
@@ -173,20 +176,34 @@ mod tests {
                 name: "NAME".into()
             }
         );
+        // A reference is counted in characters, never printed; the wire's
+        // origin carries it.
         let provider = Pointer::Provider {
             provider: "fake-vault".parse().unwrap(),
-            reference: "team/x".into(),
+            reference: "team/jira-token".into(),
         };
         assert_eq!(
             format!("{provider:?}"),
-            r#"Provider { provider: "fake-vault", reference: "team/x" }"#
+            r#"Provider { provider: "fake-vault", reference: 15 }"#
+        );
+        assert_eq!(
+            format!("{provider:#?}"),
+            "Provider {\n    provider: \"fake-vault\",\n    reference: 15,\n}"
         );
         assert_eq!(
             provider.origin(),
             SecretOrigin::Provider {
                 provider: "fake-vault".into(),
-                reference: "team/x".into()
+                reference: "team/jira-token".into()
             }
+        );
+        let accented = Pointer::Provider {
+            provider: "fake-vault".parse().unwrap(),
+            reference: "é".repeat(3),
+        };
+        assert_eq!(
+            format!("{accented:?}"),
+            r#"Provider { provider: "fake-vault", reference: 3 }"#
         );
     }
 

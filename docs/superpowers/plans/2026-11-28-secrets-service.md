@@ -84,6 +84,7 @@ Not in this plan, and nothing here may close them off: `[provides.secrets]`, its
 12. **The process-level proof** that no value reaches the daemon's log is a client test against the real daemon (Task 8); the in-process proof is Task 7's.
 13. **Reading the file** uses `std::fs` under a short lock, never held across an `.await`: it is one small file, as the daemon read it at start before.
 14. **`SecretsService::new` takes the `LoadedPlugin` list**, keeping the first plugin of an id, as the manager does.
+15. **A plugin's own command that is not installed is not remembered**: the next use looks for it again (decided in Task 4's review). Why: nothing ran and nothing answered, looking it up costs two `metadata` calls per search directory and logs nothing, and remembering it would hide an install for 30 seconds, since an install drops nothing. If wrong (the lookups prove costly): the `ran` flag in `secrets/resolve.rs` remembers it too, and an install must then drop the plugin's pointers.
 
 ## Review Focus
 
