@@ -590,11 +590,14 @@ from a machine five hours behind UTC, on a Saturday.
 
 ### The app
 
-**Settings, "Agent defaults"**, under "Agents working at once". Each control
-is a menu like that one: the entry "Off" first, the current value checked, a
-stored value that is not offered shown as it is. A choice sends the whole
+**Settings, "Limits"**, a section of its own, the last, below "Source
+repositories". Each control is a menu like the one of "Agents working at
+once" in "Agent defaults": the entry "Off" first, the current value checked,
+a stored value that is not offered shown as it is. A choice sends the whole
 record with one value changed; nothing changes on screen until the daemon
-answers; one change is in flight at a time. [my call on the texts]
+answers; one change is in flight at a time, across both sections, since they
+edit one record. [my call on the texts; the section is a call made during
+the build, number 20 below]
 
 - Caption of the group: `Hold the queue while`
 - `CPU use is above` (the entries read `50%` to `95%`)
@@ -845,3 +848,10 @@ One plan of twelve tasks is possible if a single file is wanted.
     named: plan, week, day, disk, memory, CPU, spacing.
 19. Not in this part: a ceiling on the plan's windows, a budget in dollars,
     usage per agent on screen, a time-zone setting.
+20. (Made during the build.) The limits are a Settings section of their
+    own, "Limits", the last, not rows of "Agent defaults" under "Agents
+    working at once". Their six rows, two help lines and the `Now` block
+    made "Agent defaults" about 600 px taller and put "Source
+    repositories", the section used most, below the fold. They still edit
+    the agent defaults record, so one change is in flight for both
+    sections.

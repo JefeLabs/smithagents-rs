@@ -520,19 +520,23 @@ pub fn command_error_text(error: &LinkError) -> String {
 pub enum SettingsSection {
     /// App scope: theme, text size, font.
     Appearance,
-    /// Workspace scope: what the daemon does for every agent, today the limit
-    /// on agents working at once.
+    /// Workspace scope: the limit on agents working at once. The limits, in
+    /// the same record, have a section of their own.
     AgentDefaults,
     /// Workspace scope: the daemon's source repositories.
     Repositories,
+    /// Workspace scope: the limits that hold the queue, and what the daemon
+    /// measures. They are part of the same record as Agent defaults.
+    Limits,
 }
 
 impl SettingsSection {
     /// Every section, in the pane's order (the order is the scroll index).
-    pub const ALL: [SettingsSection; 3] = [
+    pub const ALL: [SettingsSection; 4] = [
         SettingsSection::Appearance,
         SettingsSection::AgentDefaults,
         SettingsSection::Repositories,
+        SettingsSection::Limits,
     ];
 
     /// The section's heading, also its accessible group name.
@@ -541,6 +545,7 @@ impl SettingsSection {
             SettingsSection::Appearance => "Appearance",
             SettingsSection::AgentDefaults => "Agent defaults",
             SettingsSection::Repositories => "Source repositories",
+            SettingsSection::Limits => "Limits",
         }
     }
 
@@ -550,6 +555,7 @@ impl SettingsSection {
             SettingsSection::Appearance => "appearance",
             SettingsSection::AgentDefaults => "agent_defaults",
             SettingsSection::Repositories => "repositories",
+            SettingsSection::Limits => "limits",
         }
     }
 

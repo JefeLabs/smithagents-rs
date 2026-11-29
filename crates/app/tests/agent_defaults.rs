@@ -1,7 +1,8 @@
-//! Headless checks of Settings -> Agent defaults: the limit on agents working
-//! at once, the limits that hold the queue, and the `Now` block of what the
-//! daemon measures. Commands go to `FakeIntents`, so no daemon runs, and the
-//! shell's clock is fixed.
+//! Headless checks of Settings -> Agent defaults, the limit on agents working
+//! at once, and Settings -> Limits, the limits that hold the queue and the
+//! `Now` block of what the daemon measures. Both edit one record, with one
+//! change in flight across the two sections. Commands go to `FakeIntents`,
+//! so no daemon runs, and the shell's clock is fixed.
 //!
 //! Kit names are imported one by one: with `test-support` on, a glob import
 //! would bring in GPUI's `test` attribute and shadow the built-in `#[test]`.
@@ -14,7 +15,7 @@ use std::time::Duration;
 use common::intents::{fixed_clock, model_with, FakeIntents, IntentCall};
 use common::ui::open_shell_options;
 use gpui_kit::base::Root;
-use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
+use gpui_kit::test::{ElementSnapshot, TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{AppContext as _, ElementId, Entity, Role, TestAppContext, WindowHandle};
 use smithagents_app::limits_vm::{LimitField, BUDGETS_HELP, LIMITS_HELP};
 use smithagents_app::model::{Action, Connection};
@@ -22,9 +23,9 @@ use smithagents_app::shell::ShellOptions;
 use smithagents_app::shell_state::ShellState;
 use smithagents_app::view_models::{SettingsSection, DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT};
 use smithagents_app::views::settings::{
-    limit_error_id, limit_item_id, queue_limit_item_id, section_header_id, BUDGETS_HELP_ID,
-    LIMITS_CAPTION_ID, LIMITS_HELP_ID, LIMITS_NOW_ID, QUEUE_LIMIT_ERROR_ID, QUEUE_LIMIT_HELP,
-    QUEUE_LIMIT_HELP_ID, QUEUE_LIMIT_ID, QUEUE_LIMIT_LABEL, QUEUE_LIMIT_LABEL_ID,
+    limit_error_id, limit_item_id, queue_limit_item_id, section_header_id, section_id,
+    BUDGETS_HELP_ID, LIMITS_CAPTION_ID, LIMITS_HELP_ID, LIMITS_NOW_ID, QUEUE_LIMIT_ERROR_ID,
+    QUEUE_LIMIT_HELP, QUEUE_LIMIT_HELP_ID, QUEUE_LIMIT_ID, QUEUE_LIMIT_LABEL, QUEUE_LIMIT_LABEL_ID,
 };
 use smithagents_core::intent::{AgentDefaults, IntentState, Phase};
 use smithagents_core::limits::{Limits, LimitsStatus};
@@ -121,7 +122,9 @@ fn open_at(
             clock: Some(fixed_clock(now)),
             ..Default::default()
         },
-        (1200., 1000.),
+        // Tall enough for every section, so each limit, in the last, can be
+        // clicked.
+        (1200., 2000.),
     );
     let state = shell.read_with(cx, |shell, _| shell.state().clone());
     frame(cx, window);
@@ -431,7 +434,8 @@ fn nothing_can_be_chosen_before_the_defaults_load(cx: &mut TestAppContext) {
         label_of(cx, window, QUEUE_LIMIT_HELP_ID).as_deref(),
         Some(NOT_CONNECTED_TEXT)
     );
-    // A limit that is not known yet never reads as off.
+    // A limit that is not known yet never reads as off, and the Limits
+    // section says why, as Agent defaults does.
     for field in LimitField::ALL {
         assert_eq!(
             label_of(cx, window, field.id()).as_deref(),
@@ -439,6 +443,14 @@ fn nothing_can_be_chosen_before_the_defaults_load(cx: &mut TestAppContext) {
             "{field:?}"
         );
     }
+    assert_eq!(
+        label_of(cx, window, LIMITS_HELP_ID).as_deref(),
+        Some(NOT_CONNECTED_TEXT)
+    );
+    assert_eq!(
+        label_of(cx, window, BUDGETS_HELP_ID).as_deref(),
+        Some(BUDGETS_HELP)
+    );
     for id in controls() {
         click(cx, window, id);
         with_window(cx, window, |window, _| {
@@ -476,15 +488,116 @@ fn the_section_collapses_and_is_remembered(cx: &mut TestAppContext) {
                 .expanded(),
             Some(false)
         );
+        // The limits are another section, still open.
+        assert!(window.try_find(LimitField::Cpu.id()).is_some());
     });
+    assert_eq!(
+        collapsed_sections(&opened),
+        serde_json::json!(["agent_defaults"])
+    );
+}
+
+/// The sections `app-state.json` remembers as collapsed.
+fn collapsed_sections(opened: &Opened) -> serde_json::Value {
     let json: serde_json::Value = serde_json::from_str(
         &std::fs::read_to_string(opened.home.path().join("app-state.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(
-        json["collapsed_settings_sections"],
-        serde_json::json!(["agent_defaults"])
-    );
+    json["collapsed_settings_sections"].clone()
+}
+
+#[gpui_kit::test]
+fn the_limits_are_a_section_of_their_own_after_source_repositories(cx: &mut TestAppContext) {
+    let opened = open(cx, Some(queue_limit(None)), Some(example()));
+    with_window(cx, opened.window, |window, _| {
+        let limits = window.find(section_id(SettingsSection::Limits));
+        assert_eq!(limits.role(), Some(Role::Group));
+        assert_eq!(limits.label(), Some("Limits"));
+        let defaults = window.find(section_id(SettingsSection::AgentDefaults));
+        let repositories = window.find(section_id(SettingsSection::Repositories));
+        assert!(repositories.bounds().origin.y < limits.bounds().origin.y);
+        let inside = |id: ElementId, section: &ElementSnapshot| {
+            window.find(id).path().starts_with(section.path())
+        };
+        for id in [
+            LIMITS_CAPTION_ID,
+            LIMITS_HELP_ID,
+            BUDGETS_HELP_ID,
+            LIMITS_NOW_ID,
+        ]
+        .map(ElementId::from)
+        .into_iter()
+        .chain(LimitField::ALL.map(|field| field.id().into()))
+        {
+            assert!(inside(id.clone(), &limits), "{id:?} is in Limits");
+            assert!(
+                !inside(id.clone(), &defaults),
+                "{id:?} is not in Agent defaults"
+            );
+        }
+        assert!(inside(QUEUE_LIMIT_ID.into(), &defaults));
+        assert!(!inside(QUEUE_LIMIT_ID.into(), &limits));
+    });
+}
+
+#[gpui_kit::test]
+fn the_limits_section_collapses_and_is_remembered(cx: &mut TestAppContext) {
+    let opened = open(cx, Some(queue_limit(Some(2))), Some(example()));
+    let window = opened.window;
+    click(cx, window, section_header_id(SettingsSection::Limits));
+    with_window(cx, window, |window, _| {
+        for id in [LIMITS_CAPTION_ID, LIMITS_NOW_ID]
+            .map(ElementId::from)
+            .into_iter()
+            .chain(LimitField::ALL.map(|field| field.id().into()))
+        {
+            assert!(window.try_find(id.clone()).is_none(), "{id:?}");
+        }
+        assert_eq!(
+            window
+                .find(section_header_id(SettingsSection::Limits))
+                .expanded(),
+            Some(false)
+        );
+        assert!(window.try_find(QUEUE_LIMIT_ID).is_some());
+    });
+    assert_eq!(collapsed_sections(&opened), serde_json::json!(["limits"]));
+}
+
+#[gpui_kit::test]
+fn one_change_is_in_flight_for_the_record_across_both_sections(cx: &mut TestAppContext) {
+    let opened = open(cx, Some(queue_limit(None)), None);
+    let window = opened.window;
+
+    // The queue limit's change in flight disables the six limits too.
+    choose(cx, &opened, Some(4));
+    assert!(all_disabled(cx, window), "every limit waits too");
+    click(cx, window, LimitField::Cpu.id());
+    with_window(cx, window, |window, _| {
+        assert!(window.try_find("popup-menu").is_none());
+    });
+    assert_eq!(calls(&opened).len(), 1);
+    store(cx, &opened, queue_limit(Some(4)));
+    assert!(!all_disabled(cx, window));
+
+    // A limit's change in flight disables the queue limit.
+    choose_limit(cx, &opened, LimitField::Cpu, Some(80));
+    assert!(all_disabled(cx, window), "the queue limit waits too");
+    click(cx, window, QUEUE_LIMIT_ID);
+    with_window(cx, window, |window, _| {
+        assert!(window.try_find("popup-menu").is_none());
+    });
+    let sent = AgentDefaults {
+        queue_limit: Some(4),
+        limits: Limits {
+            cpu_max_percent: Some(80),
+            ..Limits::default()
+        },
+    };
+    assert_eq!(calls(&opened)[1..], [IntentCall::SetDefaults(sent.clone())]);
+    store(cx, &opened, sent);
+    assert!(!all_disabled(cx, window));
+    assert_eq!(calls(&opened).len(), 2);
 }
 
 #[gpui_kit::test]

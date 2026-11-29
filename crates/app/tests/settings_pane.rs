@@ -153,8 +153,8 @@ struct Setup {
     system: Rc<FakeAppearance>,
     commands: Rc<FakeRepos>,
     command_timeout: Option<Duration>,
-    /// The window's size; by default tall enough for every section, the
-    /// limits of Agent defaults and Source repositories below them included.
+    /// The window's size; by default tall enough for every section, Limits,
+    /// the last and tallest, included.
     size: (f32, f32),
 }
 
@@ -505,7 +505,7 @@ fn reopening_with_the_same_home_restores_every_choice(cx: &mut TestAppContext) {
     // Tall enough that, at the larger monospace text, the pane still has
     // empty card below its sections where `painted` looks.
     let setup = Setup {
-        size: (1200., 1000.),
+        size: (1200., 1600.),
         ..Setup::new().home(home.path())
     };
     let (window, _, state) = setup.open(cx);
@@ -896,7 +896,7 @@ fn an_offline_shell_says_it_is_not_connected(cx: &mut TestAppContext) {
             system_appearance: Some(FakeAppearance::new(Appearance::Dark)),
             ..Default::default()
         },
-        Setup::new().size,
+        (1200., 800.),
     );
     frame(cx, window);
     type_path(cx, window, "/src/app");
@@ -1319,12 +1319,9 @@ fn new_agent_without_a_repository_opens_settings_on_the_path_field(cx: &mut Test
     let open = |cx: &mut TestAppContext| {
         dock.read_with(cx, |dock, _| dock.is_dock_open(DockPlacement::Right))
     };
-    // Collapse Source repositories (its header is below the fold), then hide
-    // the dock.
+    // Collapse Source repositories, then hide the dock.
     let header = section_header_id(SettingsSection::Repositories);
-    state.update(cx, |state, cx| {
-        state.set_settings_section_expanded(SettingsSection::Repositories, false, cx)
-    });
+    with_window(cx, window, |window, cx| window.click(header.clone(), cx));
     frame(cx, window);
     with_window(cx, window, |window, cx| {
         assert_eq!(window.find(header.clone()).expanded(), Some(false));
