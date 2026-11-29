@@ -297,7 +297,7 @@ Not in this plan, and nothing here may close them off: `[provides.secrets]`, its
       assert_eq!(line(secret_from_argv(&[]).await), Err(CommandRunError::NotStarted));
       // Without a shell, `$HOME;` reaches the program as it is.
       assert_eq!(line(secret_from_argv(&["echo".into(), "$HOME;".into(), "x".into()]).await), Ok(Some("$HOME; x".into())));
-      script(dir.path(), "gh", "echo \"$*\" >> calls.log; echo gh-5ecret");
+      script(dir.path(), "gh", "echo gh-5ecret");
       assert!(finder(&dir).secret("gh", &["auth".into(), "token".into()]).await.unwrap().is_some());
       assert_eq!(finder(&dir).secret("absent", &[]).await.unwrap_err(), CommandRunError::NotFound);
       let secret = finder(&dir).secret("gh", &[]).await.unwrap().unwrap();
