@@ -123,8 +123,11 @@ impl Daemon {
         // to find. A daemon just copied, which loads libraries just copied
         // before it is ready, can take longer than that on a busy machine:
         // the test then waits, up to its patience, for that daemon's
-        // lockfile, and asks again.
-        let deadline = Instant::now() + PATIENCE;
+        // lockfile, and asks again. How long that took is printed, so a
+        // slow start still shows in the test's output.
+        let begun = Instant::now();
+        let deadline = begun + PATIENCE;
+        let mut asked_again = false;
         let started = loop {
             let left = deadline.saturating_duration_since(Instant::now());
             let attempt =
@@ -134,7 +137,14 @@ impl Daemon {
             if !gave_up || !lockfile_written(&home, deadline).await {
                 break attempt;
             }
+            asked_again = true;
         };
+        if asked_again {
+            eprintln!(
+                "slow daemon start: the client gave up at its own deadline; {:?} in all",
+                begun.elapsed()
+            );
+        }
         let client = match started {
             Ok(Ok(client)) => client,
             other => {
