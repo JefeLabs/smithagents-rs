@@ -209,8 +209,9 @@ pub fn remove_local_text(folder: &Path) -> String {
 /// The trimmed name, or the sentence under the field.
 ///
 /// A name is one line: its lines and tabs are joined by a space, as the
-/// banner shows the name on its first line. It is then 1 to
-/// [`MAX_NAME_CHARS`] characters (`char`s).
+/// banner shows the name on its first line, and so is what is around a
+/// character that draws nothing or reorders the text ([`text::hidden`]). It
+/// is then 1 to [`MAX_NAME_CHARS`] characters (`char`s).
 pub fn validate_name(input: &str) -> Result<String, &'static str> {
     let name = one_line(input);
     if name.is_empty() {
@@ -232,7 +233,7 @@ pub fn shown_name(name: &str) -> String {
 
 /// What the app shows for Workspace `id` named `name`: the name as shown
 /// ([`shown_name`]) or, when nothing of it is left (a hand-edited name of
-/// control characters only), the id. The rows, the page's way back, and the
+/// hidden characters only), the id. The rows, the page's way back, and the
 /// banner and status texts all show this.
 pub fn shown_name_or_id(name: &str, id: &WorkspaceId) -> String {
     match shown_name(name) {
@@ -241,10 +242,14 @@ pub fn shown_name_or_id(name: &str, id: &WorkspaceId) -> String {
     }
 }
 
-/// `text`'s lines, each trimmed, joined by one space; a tab or another
-/// control character ends a line too, and blank lines are left out.
+/// `text`'s lines, each trimmed, joined by one space; a tab, another
+/// control character or any other hidden character ([`text::hidden`]: one
+/// that draws nothing or reorders the text, the zero-width joiner and the
+/// variation selectors among them) ends a line too, and blank lines are
+/// left out. So two names never read the same and differ, and a joined
+/// emoji is shown as its parts.
 fn one_line(text: &str) -> String {
-    text.split(|c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    text.split(text::hidden)
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
@@ -339,6 +344,32 @@ pub const THIS_COMPUTER_IN_SENTENCE: &str = "this computer";
 /// something left of it once cleaned.
 fn own_shown_name(name: Option<&str>) -> Option<String> {
     name.map(shown_name).filter(|shown| !shown.is_empty())
+}
+
+/// What a Rename form's Save stores for a Workspace whose file holds the
+/// name `stored`: `sent`, checked ([`validate_name`]), unless it is
+/// `stored` as the form showed it ([`shown_name`]), unchanged; then
+/// `stored`, as the file holds it. A name edited by hand (longer than the
+/// form shows, or on several lines) is the owner's: a Save that did not
+/// touch it keeps it.
+pub fn name_to_store(stored: &str, sent: String) -> String {
+    if sent == shown_name(stored) {
+        stored.to_owned()
+    } else {
+        sent
+    }
+}
+
+/// [`name_to_store`] for a runtime's name: `sent`, checked
+/// ([`validate_runtime_name`]; `None` is no name), unless it is what the
+/// Edit form showed of `stored` (its own name as shown, or nothing when it
+/// has none or nothing of it is left once cleaned); then `stored`.
+pub fn runtime_name_to_store(stored: Option<&str>, sent: Option<String>) -> Option<String> {
+    if sent == own_shown_name(stored) {
+        stored.map(str::to_owned)
+    } else {
+        sent
+    }
 }
 
 /// Its name as [`shown_name`] cleans it, else (no name, or nothing of it

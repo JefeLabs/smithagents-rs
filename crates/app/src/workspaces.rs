@@ -382,7 +382,7 @@ impl SshRuntime {
 }
 
 /// A runtime this version can use.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Runtime {
     pub id: RuntimeId,
     /// The name its owner gave it; `None`: it has none.
@@ -391,6 +391,21 @@ pub struct Runtime {
     /// and written back, and nothing acts on it yet.
     pub connect: bool,
     pub place: Place,
+}
+
+/// Its id and its kind, never its name or a value of its place: a `Debug`
+/// line may reach a log, and a name is what its owner typed.
+impl fmt::Debug for Runtime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self.place {
+            Place::ThisComputer => LOCAL_KIND,
+            Place::Ssh(_) => SSH_KIND,
+        };
+        f.debug_struct("Runtime")
+            .field("id", &self.id)
+            .field("kind", &kind)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Runtime {
@@ -417,7 +432,7 @@ pub enum Kept {
 }
 
 /// One runtime of a Workspace.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum RuntimeEntry {
     Known(Runtime),
     /// Kept exactly as read and written back so. Found by its place; `id` is
@@ -430,6 +445,22 @@ pub enum RuntimeEntry {
         name: Option<String>,
         raw: Value,
     },
+}
+
+/// A known runtime as its own `Debug` says it; a kept one by why it is kept
+/// and the id it took, never its name or a value it holds, which may be
+/// anything a newer SmithAgents or a hand wrote.
+impl fmt::Debug for RuntimeEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RuntimeEntry::Known(runtime) => f.debug_tuple("Known").field(runtime).finish(),
+            RuntimeEntry::Kept { why, id, .. } => f
+                .debug_struct("Kept")
+                .field("why", why)
+                .field("id", id)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 impl RuntimeEntry {

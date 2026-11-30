@@ -562,3 +562,64 @@ fn removing_a_workspace_takes_its_runtimes_with_it() {
     assert_eq!(list, load(file(vec![local(), build_box()])));
     assert_eq!(saved(&list), file(vec![local(), build_box()]));
 }
+
+#[test]
+fn a_runtime_prints_its_id_and_kind_and_never_its_name_or_values() {
+    let here = json!({"kind": "local", "name": "lantern laptop", "glow": "lantern-glow"});
+    let kept = json!({"id": R1, "kind": "orbital", "name": "lantern kept",
+                      "zone": "lantern-zone", "port": 4321});
+    let far = json!({"kind": "ssh", "name": "lantern box", "destination": "dev@lantern.example",
+        "port": 2222, "home": "~/lantern-home", "data_path": "port_forward", "https_port": 8443,
+        "https_listen": "10.9.8.7", "https_address": "lantern-address.example"});
+    let list = load(file(vec![
+        local(),
+        json!({"id": A, "name": "Studio", "runtime": here, "more_runtimes": [kept]}),
+        json!({"id": B, "name": "build box", "runtime": far}),
+    ]));
+    let studio = list.get(&id(A)).unwrap();
+    let build_box = list.get(&id(B)).unwrap();
+    let entries = [
+        &studio.runtimes()[0],
+        &studio.runtimes()[1],
+        build_box.first(),
+    ];
+    assert_eq!(
+        entries.map(shape),
+        [
+            ("known", Some(A.to_owned())),
+            ("newer", Some(R1.to_owned())),
+            ("known", Some(B.to_owned()))
+        ]
+    );
+    let values = [
+        "lantern",
+        "orbital",
+        "4321",
+        "2222",
+        "port_forward",
+        "8443",
+        "10.9.8.7",
+        "smithagents",
+    ];
+    for entry in entries {
+        for shown in [format!("{entry:?}"), format!("{entry:#?}")] {
+            for value in values {
+                assert!(!shown.contains(value), "{value} in {shown}");
+            }
+        }
+    }
+    let runtime = build_box.runtime().unwrap();
+    for shown in [format!("{runtime:?}"), format!("{runtime:#?}")] {
+        for value in values {
+            assert!(!shown.contains(value), "{value} in {shown}");
+        }
+    }
+    assert_eq!(
+        format!("{runtime:?}"),
+        format!("Runtime {{ id: RuntimeId({B:?}), kind: \"ssh\", .. }}")
+    );
+    assert_eq!(
+        format!("{:?}", entries[1]),
+        format!("Kept {{ why: NewerKind, id: Some(RuntimeId({R1:?})), .. }}")
+    );
+}

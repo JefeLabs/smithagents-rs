@@ -20,19 +20,20 @@ use smithagents_app::view_models::{
 use smithagents_app::views::settings::REPO_PATH_LABEL;
 use smithagents_app::workspace_vm::{
     back_label, card_choices, card_dot, card_status, card_status_text, card_vm, edit_title,
-    entry_shown_name, folder_failed_text, kept_shown_name, other_shown_names, remote_failure_text,
-    remove_local_text, remove_ssh_text, remove_text, remove_title, rename_title,
-    runtime_default_name, runtime_in_sentence, runtime_menu_label, runtime_name_taken,
-    runtime_shown_name, save_failed_text, shown_name, shown_name_or_id, validate_address,
-    validate_destination, validate_listen, validate_name, validate_port, validate_remote_home,
-    validate_runtime_name, workspace_menu, workspace_menu_label, workspace_rows, CardChoiceVm,
-    CardStatus, RuntimeMenuVm, RuntimeRowVm, WorkspaceMenuVm, WorkspaceRowVm, ADDRESS_INVALID,
-    ADDRESS_LABEL, ADDRESS_PLACEHOLDER, ADVANCED_LABEL, ANOTHER_MACHINE, BACK_TO_IT_LABEL,
-    CANCEL_LABEL, CONNECTION_LABEL, CREATE_LABEL, DESTINATION_HELP, DESTINATION_INVALID,
-    DESTINATION_LABEL, DESTINATION_PLACEHOLDER, DESTINATION_REQUIRED, DESTINATION_TOO_LONG,
-    EDIT_LABEL, FORWARD_CHOICE, FORWARD_HELP, HOME_CHARACTERS_INVALID, HOME_HELP, HOME_INVALID,
-    HOME_LABEL, HOME_TOO_LONG, HTTPS_CHOICE, HTTPS_HELP, HTTPS_PORT_LABEL, LISTEN_INVALID,
-    LISTEN_LABEL, NAME_LABEL, NAME_REQUIRED, NAME_TOO_LONG, NEWER_KIND_TEXT, NEWER_REMOVE_TEXT,
+    entry_shown_name, folder_failed_text, kept_shown_name, name_to_store, other_shown_names,
+    remote_failure_text, remove_local_text, remove_ssh_text, remove_text, remove_title,
+    rename_title, runtime_default_name, runtime_in_sentence, runtime_menu_label,
+    runtime_name_taken, runtime_name_to_store, runtime_shown_name, save_failed_text, shown_name,
+    shown_name_or_id, validate_address, validate_destination, validate_listen, validate_name,
+    validate_port, validate_remote_home, validate_runtime_name, workspace_menu,
+    workspace_menu_label, workspace_rows, CardChoiceVm, CardStatus, RuntimeMenuVm, RuntimeRowVm,
+    WorkspaceMenuVm, WorkspaceRowVm, ADDRESS_INVALID, ADDRESS_LABEL, ADDRESS_PLACEHOLDER,
+    ADVANCED_LABEL, ANOTHER_MACHINE, BACK_TO_IT_LABEL, CANCEL_LABEL, CONNECTION_LABEL,
+    CREATE_LABEL, DESTINATION_HELP, DESTINATION_INVALID, DESTINATION_LABEL,
+    DESTINATION_PLACEHOLDER, DESTINATION_REQUIRED, DESTINATION_TOO_LONG, EDIT_LABEL,
+    FORWARD_CHOICE, FORWARD_HELP, HOME_CHARACTERS_INVALID, HOME_HELP, HOME_INVALID, HOME_LABEL,
+    HOME_TOO_LONG, HTTPS_CHOICE, HTTPS_HELP, HTTPS_PORT_LABEL, LISTEN_INVALID, LISTEN_LABEL,
+    NAME_LABEL, NAME_REQUIRED, NAME_TOO_LONG, NEWER_KIND_TEXT, NEWER_REMOVE_TEXT,
     NEW_WORKSPACE_ITEM, NEW_WORKSPACE_LABEL, NOT_USED_TEXT, OPEN_ANOTHER_FIRST, OPEN_LABEL,
     PAGE_INTRO, PAGE_TITLE, PORT_INVALID, REMOVE_BUTTON, REMOVE_LABEL, RENAME_LABEL,
     RUNTIMES_CAPTION, RUNTIME_LABEL, RUNTIME_NAME_LABEL, SAVE_LABEL, SSH_PORT_LABEL, THIS_COMPUTER,
@@ -335,6 +336,104 @@ fn a_name_is_one_line() {
     assert_eq!(
         validate_name(&two_lines),
         Ok(format!("{} {}", "é".repeat(30), "é".repeat(29)))
+    );
+}
+
+#[test]
+fn a_name_of_characters_that_draw_nothing_is_no_name() {
+    for hidden in [
+        "\u{200b}",
+        "\u{feff}",
+        " \u{200b}\u{2060} ",
+        "\u{200d}\u{fe0f}",
+    ] {
+        assert_eq!(validate_name(hidden), Err(NAME_REQUIRED), "{hidden:?}");
+        assert_eq!(validate_runtime_name(hidden), Ok(None), "{hidden:?}");
+        assert_eq!(shown_name(hidden), "", "{hidden:?}");
+    }
+}
+
+#[test]
+fn a_character_that_reorders_a_name_is_not_kept_in_it() {
+    // A right-to-left override would draw "build box" as "xob dliub".
+    for name in ["build\u{202e}box", "build \u{202e}box\u{202c}"] {
+        assert_eq!(validate_name(name), Ok("build box".to_owned()), "{name:?}");
+        assert_eq!(
+            validate_runtime_name(name),
+            Ok(Some("build box".to_owned())),
+            "{name:?}"
+        );
+        assert_eq!(shown_name(name), "build box", "{name:?}");
+    }
+}
+
+#[test]
+fn a_name_that_only_looks_like_another_runtimes_is_taken() {
+    let others = ["build box".to_owned()];
+    for look_alike in [
+        "build box\u{200b}",
+        "\u{feff}build box",
+        "build\u{200b} box",
+    ] {
+        let shown = validate_runtime_name(look_alike)
+            .unwrap()
+            .expect("a name is left");
+        assert_eq!(shown, "build box", "{look_alike:?}");
+        assert!(
+            runtime_name_taken(&others, &shown).is_some(),
+            "{look_alike:?}"
+        );
+        // A name the file holds is shown cleaned, so it is taken too.
+        assert!(
+            runtime_name_taken(&others, &shown_name(look_alike)).is_some(),
+            "{look_alike:?}"
+        );
+    }
+}
+
+#[test]
+fn a_name_sent_back_as_the_form_showed_it_keeps_the_one_stored() {
+    let long = format!("Studio\nnorth {}", "é".repeat(70));
+    assert_eq!(name_to_store(&long, shown_name(&long)), long);
+    assert_eq!(name_to_store(&long, "Lab".into()), "Lab");
+    assert_eq!(
+        runtime_name_to_store(Some(&long), Some(shown_name(&long))),
+        Some(long.clone())
+    );
+    assert_eq!(
+        runtime_name_to_store(Some(&long), Some("Lab".into())),
+        Some("Lab".to_owned())
+    );
+    // A stored name with nothing left once cleaned shows as no name.
+    assert_eq!(
+        runtime_name_to_store(Some("\u{200b}"), None),
+        Some("\u{200b}".to_owned())
+    );
+    assert_eq!(runtime_name_to_store(Some("gpu box"), None), None);
+    assert_eq!(
+        runtime_name_to_store(None, Some("gpu box".into())),
+        Some("gpu box".to_owned())
+    );
+    assert_eq!(runtime_name_to_store(None, None), None);
+}
+
+#[test]
+fn a_name_with_an_emoji_or_accents_is_kept_as_typed() {
+    // Accents precomposed and combining, an emoji, and another script.
+    for name in ["Café Zürich", "Cafe\u{301} naïve", "Studio 🚀", "日本の箱"] {
+        assert_eq!(validate_name(name), Ok(name.to_owned()), "{name:?}");
+        assert_eq!(
+            validate_runtime_name(name),
+            Ok(Some(name.to_owned())),
+            "{name:?}"
+        );
+        assert_eq!(shown_name(name), name, "{name:?}");
+    }
+    // A joined emoji is shown as its parts: the joiner and the variation
+    // selector are hidden too.
+    assert_eq!(
+        validate_name("Team \u{1f468}\u{200d}\u{1f4bb}"),
+        Ok("Team \u{1f468} \u{1f4bb}".to_owned())
     );
 }
 

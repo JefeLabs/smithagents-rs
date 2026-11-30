@@ -1624,8 +1624,17 @@ fn row_texts(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &Workspace
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
         let mut card = window.within(workspace_row_id(id));
-        for part in [ElementId::from(ROW_NAME_ID), workspace_open_id(id)] {
-            texts.extend(card.try_find(part).map(reads));
+        let name = card.try_find(ROW_NAME_ID).map(reads);
+        texts.extend(name.clone());
+        // The button is named "<label> <name>" (`open_buttons_name_their_workspace`):
+        // its label is what it shows.
+        if let Some(open) = card.try_find(workspace_open_id(id)) {
+            let said = reads(open);
+            let suffix = format!(" {}", name.unwrap_or_default());
+            let label = said
+                .strip_suffix(&suffix)
+                .unwrap_or_else(|| panic!("{said:?} does not end with {suffix:?}"));
+            texts.push(label.to_owned());
         }
         for index in 0.. {
             if card.try_find(runtime_row_id(id, index)).is_none() {
@@ -1732,9 +1741,10 @@ fn cmd_shift_o_shows_the_page_over_the_open_workspace_and_escape_returns(cx: &mu
     assert_eq!(label(cx, window, HEADING_ID), "Workspaces");
     assert_eq!(label(cx, window, INTRO_ID), PAGE_INTRO);
     assert_eq!(label(cx, window, BACK_ID), "Back to Main");
+    // The button shows "Back to it" and is named with its Workspace.
     assert_eq!(
         label(cx, window, workspace_open_id(&WorkspaceId::local())),
-        "Back to it"
+        "Back to it Main"
     );
     assert_eq!(
         row_texts(cx, window, &WorkspaceId::local()),
@@ -1970,6 +1980,35 @@ fn back_and_back_to_it_return_to_the_open_workspace(cx: &mut TestAppContext) {
         written,
         "nothing was saved"
     );
+}
+
+#[gpui_kit::test]
+fn open_buttons_name_their_workspace(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened { window, .. } = open_two(cx, dir.path());
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    // Local is open; each button reads its label, and is named with its
+    // Workspace, as the menu buttons beside it are.
+    assert_eq!(
+        row_texts(cx, window, &WorkspaceId::local())[1],
+        "Back to it"
+    );
+    assert_eq!(row_texts(cx, window, &studio())[1], "Open");
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        for (id, name) in [
+            (WorkspaceId::local(), "Back to it Local"),
+            (studio(), "Open Studio"),
+        ] {
+            let button = window.find(workspace_open_id(&id));
+            assert_eq!(
+                (button.role(), button.label()),
+                (Some(Role::Button), Some(name))
+            );
+        }
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -7930,6 +7969,71 @@ fn an_edit_saves_the_runtime_and_nothing_else(cx: &mut TestAppContext) {
     assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), saved);
     press(cx, window, "escape");
     assert!(!page_shown(cx, &root));
+}
+
+#[gpui_kit::test]
+fn a_save_that_leaves_a_name_as_shown_keeps_the_name_the_file_holds(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // Names of 80 characters, edited by hand, which the forms show cut to
+    // 60; the runtime's on two lines.
+    let name = format!("build box {}", "x".repeat(70));
+    let runtime_name = format!("gpu\nbox {}", "y".repeat(72));
+    assert_eq!(
+        (name.chars().count(), runtime_name.chars().count()),
+        (80, 80)
+    );
+    let mut runtime = far_runtime();
+    runtime["name"] = json!(runtime_name);
+    write_list_with_far(&home, runtime, Value::Null);
+    let mut list = read_json(&home.join(WORKSPACES_FILE));
+    list["workspaces"][2]["name"] = json!(name);
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+    let file = || fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap();
+    let in_file = |text: &str| serde_json::to_string(text).unwrap();
+    let (window, root, _) = open_tall(cx, &home);
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+
+    // The Rename form saved as it opened: the name stays, byte for byte.
+    rename(cx, window, &far());
+    click(cx, window, SAVE_ID);
+    assert!(!drawn(cx, window, FORM_ID), "saved");
+    assert!(file().contains(&in_file(&name)), "{}", file());
+    assert_eq!(
+        read_json(&home.join(WORKSPACES_FILE))["workspaces"][2]["name"],
+        name.as_str()
+    );
+
+    // The runtime's Edit form saved with its HTTPS port changed and its
+    // name as it opened: the port is saved, the name stays, byte for byte.
+    edit(cx, window, &far());
+    fill(cx, window, HTTPS_PORT_INPUT_ID, "8443");
+    click(cx, window, SAVE_ID);
+    assert!(!drawn(cx, window, FORM_ID), "saved");
+    let json = read_json(&home.join(WORKSPACES_FILE));
+    assert_eq!(json["workspaces"][2]["runtime"]["https_port"], 8443);
+    assert_eq!(
+        json["workspaces"][2]["runtime"]["name"],
+        runtime_name.as_str()
+    );
+    assert!(file().contains(&in_file(&runtime_name)), "{}", file());
+    assert_eq!(json["workspaces"][2]["name"], name.as_str());
+
+    // A name changed in the form is the one saved.
+    edit(cx, window, &far());
+    fill(cx, window, RUNTIME_NAME_INPUT_ID, "gpu box");
+    click(cx, window, SAVE_ID);
+    rename(cx, window, &far());
+    fill(cx, window, NAME_INPUT_ID, "build box");
+    click(cx, window, SAVE_ID);
+    let json = read_json(&home.join(WORKSPACES_FILE));
+    assert_eq!(
+        (
+            &json["workspaces"][2]["name"],
+            &json["workspaces"][2]["runtime"]["name"]
+        ),
+        (&json!("build box"), &json!("gpu box"))
+    );
 }
 
 #[gpui_kit::test]

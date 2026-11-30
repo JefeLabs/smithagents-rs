@@ -87,10 +87,10 @@ use crate::tabs::PlaceholderHost;
 use crate::view_models::StatusMessage;
 use crate::views::workspaces::{CloseForm, PageEvent, WorkspaceCard, WorkspacesPage};
 use crate::workspace_vm::{
-    folder_failed_text, other_shown_names, runtime_in_sentence, runtime_name_taken,
-    runtime_shown_name, save_failed_text, shown_name_or_id, validate_name, validate_runtime_name,
-    workspace_rows, ADDRESS_INVALID, NEWER_KIND_TEXT, OPEN_ANOTHER_FIRST, PORT_INVALID,
-    UNREADABLE_TEXT,
+    folder_failed_text, name_to_store, other_shown_names, runtime_in_sentence, runtime_name_taken,
+    runtime_name_to_store, runtime_shown_name, save_failed_text, shown_name_or_id, validate_name,
+    validate_runtime_name, workspace_rows, ADDRESS_INVALID, NEWER_KIND_TEXT, OPEN_ANOTHER_FIRST,
+    PORT_INVALID, UNREADABLE_TEXT,
 };
 use crate::workspaces::{
     make_workspace_folder, save_for_switch, workspace_folder, Kept, LoadedList, Place,
@@ -591,7 +591,9 @@ impl AppRoot {
 
     /// Gives Workspace `id` the name `name`, checked and trimmed again
     /// ([`validate_name`]), and saves the list through the store that loaded
-    /// it; the page lists the Workspaces again. Its runtimes are not
+    /// it; the page lists the Workspaces again. A name sent as the form
+    /// showed the one the file holds, unchanged, keeps that one as it is
+    /// ([`name_to_store`]). Its runtimes are not
     /// touched: one this version cannot use is written back as it was read.
     /// Nothing on disk but `app-workspaces.json` is touched. The open
     /// Workspace is renamed too: a name is a label, which its card and the
@@ -617,6 +619,10 @@ impl AppRoot {
             return Err(LIST_READ_ONLY_TEXT.to_owned());
         }
         let name = validate_name(&name).map_err(str::to_owned)?;
+        let name = match self.list.get(id) {
+            Some(listed) => name_to_store(&listed.name, name),
+            None => name,
+        };
         let before = self.list.clone();
         if !self.list.rename(id, name) {
             return Err(NOT_LISTED_TEXT.to_owned());
@@ -627,7 +633,9 @@ impl AppRoot {
 
     /// Gives the runtime `runtime` of Workspace `workspace` the name `name`,
     /// checked and trimmed again ([`validate_runtime_name`]; blank or `None`
-    /// is no name), and the place `place`, of the kind it has (for one on
+    /// is no name; sent as the form showed the one the file holds,
+    /// unchanged, that one as it is, [`runtime_name_to_store`]), and the
+    /// place `place`, of the kind it has (for one on
     /// another machine its ports and address checked again, as a create's
     /// are); and saves the list through the store that loaded it; the page
     /// lists the Workspaces again. The Workspace's name, its other runtimes
@@ -706,6 +714,10 @@ impl AppRoot {
             }
             .to_owned());
         }
+        let stored = listed.runtimes()[index]
+            .known()
+            .and_then(|known| known.name.as_deref());
+        let name = runtime_name_to_store(stored, name);
         let before = self.list.clone();
         if !self.list.update_runtime(workspace, runtime, name, place) {
             return Err(SAME_RUNTIME_TEXT.to_owned());

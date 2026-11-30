@@ -422,6 +422,8 @@ impl WorkspacesPage {
             let id = row.id.clone();
             Button::new(workspace_open_id(&row.id))
                 .label(label)
+                // Named with its Workspace: "Open" alone is on every card.
+                .accessibility_label(format!("{label} {}", row.name))
                 .small()
                 .when(row.is_open, |button| button.outline())
                 .when(!row.is_open, |button| button.primary())
