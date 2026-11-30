@@ -571,6 +571,8 @@ fn warm(path: &Path) {
 }
 
 /// The wrapper of the built daemon: it exports fake-claude's fixture and
+/// the program guard, `SMITHAGENTS_NO_PROGRAM_LOOKUP=1` (fake-ssh clears the
+/// environment, so cargo's `[env]` does not reach the daemon), and
 /// execs the built daemon with `--claude-bin <fake-claude>`, `--agy-bin` and
 /// `--codex-bin` at `no-agy` and `no-codex` beside it, which nothing makes
 /// (nothing may be made in a `bin`), and its own arguments; for each run but
@@ -589,6 +591,7 @@ fn wrapper() -> String {
          printf \"%s\\n\" \"$@\" > \"$r.args\"; printf \"%s\" \"$PATH\" > \"$r.path\"; \
          echo launched >> \"$r.launches\";; esac\n\
          FAKE_CLAUDE_FIXTURE={}\nexport FAKE_CLAUDE_FIXTURE\n\
+         SMITHAGENTS_NO_PROGRAM_LOOKUP=1\nexport SMITHAGENTS_NO_PROGRAM_LOOKUP\n\
          exec {} --claude-bin {} --agy-bin \"$(dirname \"$0\")/no-agy\" \
          --codex-bin \"$(dirname \"$0\")/no-codex\" \"$@\"",
         quoted(&claude_fixture()),
@@ -1026,4 +1029,28 @@ pub fn not_running() -> Result<CheckReport, RemoteError> {
         DaemonFound::Found(DaemonVersion::this_build()),
         None,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wrapper_exports_the_program_guard_and_still_passes_the_three_flags() {
+        let text = wrapper();
+        assert!(
+            text.contains(
+                "\nSMITHAGENTS_NO_PROGRAM_LOOKUP=1\nexport SMITHAGENTS_NO_PROGRAM_LOOKUP\n"
+            ),
+            "{text}"
+        );
+        let exec = text.find("\nexec ").expect("the wrapper execs the daemon");
+        assert!(
+            text.find("export SMITHAGENTS_NO_PROGRAM_LOOKUP").unwrap() < exec,
+            "{text}"
+        );
+        for flag in ["--claude-bin", "--agy-bin", "--codex-bin"] {
+            assert!(text[exec..].contains(flag), "{flag}: {text}");
+        }
+    }
 }

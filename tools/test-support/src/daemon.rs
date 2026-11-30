@@ -94,15 +94,11 @@ impl Drop for TestHome {
 /// the daemon has stopped; skipped while the thread panics. A log that is
 /// not there is clean; one that cannot be read fails too.
 pub fn no_program_looked_up(log: &Path) {
-    if std::thread::panicking() {
+    let Some(text) = checked_log(log) else {
         return;
-    }
-    let text = match fs::read(log) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        read => read.unwrap_or_else(|e| panic!("{} could not be read: {e}", log.display())),
     };
     assert!(
-        !String::from_utf8_lossy(&text).contains(AGENT_COMMAND_LOOKED_UP),
+        !text.contains(AGENT_COMMAND_LOOKED_UP),
         "{} says \"{AGENT_COMMAND_LOOKED_UP}\": start this test's daemon with \
          --claude-bin, --agy-bin and --codex-bin",
         log.display()
@@ -115,19 +111,30 @@ pub fn no_program_looked_up(log: &Path) {
 /// out of; skipped while the thread panics. A log that is not there is clean;
 /// one that cannot be read fails.
 pub fn no_mise_installed(log: &Path) {
-    if std::thread::panicking() {
+    let Some(text) = checked_log(log) else {
         return;
+    };
+    assert!(
+        !text.contains(MISE_INSTALL_STARTED),
+        "{} says \"{MISE_INSTALL_STARTED}\": a test's daemon began to install mise \
+         for this computer's user, which no test may do",
+        log.display()
+    );
+}
+
+/// A daemon's `log` as a drop's check reads it ([`no_program_looked_up`],
+/// [`no_mise_installed`]): `None` while the thread panics, when no check is
+/// made; empty when the log is not there, which is clean; and a panic
+/// naming it when it is there and cannot be read.
+fn checked_log(log: &Path) -> Option<String> {
+    if std::thread::panicking() {
+        return None;
     }
     let text = match fs::read(log) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         read => read.unwrap_or_else(|e| panic!("{} could not be read: {e}", log.display())),
     };
-    assert!(
-        !String::from_utf8_lossy(&text).contains(MISE_INSTALL_STARTED),
-        "{} says \"{MISE_INSTALL_STARTED}\": a test's daemon began to install mise \
-         for this computer's user, which no test may do",
-        log.display()
-    );
+    Some(String::from_utf8_lossy(&text).into_owned())
 }
 
 /// When a daemon holds `home`'s instance lock and no lockfile names it yet,

@@ -14,7 +14,7 @@ use std::ffi::{OsStr, OsString};
 use std::future::{Future, IntoFuture as _};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
@@ -27,6 +27,7 @@ use smithagents_server::events::EventBus;
 use smithagents_server::feedback::FeedbackService;
 use smithagents_server::git;
 use smithagents_server::harness::claude::ClaudeCodeHarness;
+use smithagents_server::harness::{Harness, NoProgramHarness};
 use smithagents_server::intents::IntentService;
 use smithagents_server::lifecycle::{
     acquire_instance_lock, generate_instance_id, generate_token, remove_lockfile, write_lockfile,
@@ -314,12 +315,16 @@ async fn run(
     };
 
     let bus = EventBus::new(EVENT_BUFFER);
-    // Before `--claude-bin` goes to the harness, which runs it as given.
+    // Before `--claude-bin` is moved into what the harness runs (`harness_program`).
     let no_lookup = std::env::var_os(NO_PROGRAM_LOOKUP);
+    if let Some(line) = guard_notice(no_lookup.as_deref()) {
+        tracing::info!("{line}");
+    }
     let commands = program_finder(&opts, no_lookup.as_deref());
-    let harness = Arc::new(ClaudeCodeHarness {
-        bin: harness_program(opts.claude_bin, no_lookup.as_deref(), &paths.home),
-    });
+    let harness: Arc<dyn Harness> = match harness_program(opts.claude_bin, no_lookup.as_deref()) {
+        TurnProgram::Run(bin) => Arc::new(ClaudeCodeHarness { bin }),
+        TurnProgram::NoneByTheGuard => Arc::new(NoProgramHarness),
+    };
     let service = AgentService::new(
         store.clone(),
         bus.clone(),
@@ -471,19 +476,41 @@ fn program_finder(opts: &Options, no_lookup: Option<&OsStr>) -> CommandFinder {
     guard_program_lookup(finder, no_lookup)
 }
 
-/// The program an agent's turn and a polish pass run. A flag wins: the file
-/// or name `--claude-bin` gives (`claude_bin`). Without one (the flag's
+/// What an agent's turn and a polish pass run ([`harness_program`]).
+#[derive(Debug, PartialEq)]
+enum TurnProgram {
+    /// This program, as given: `--claude-bin`, or `claude`, found on the
+    /// daemon's `PATH`.
+    Run(PathBuf),
+    /// None, by the guard: the daemon's harness is [`NoProgramHarness`],
+    /// which starts nothing and fails each run with a sentence that names
+    /// SMITHAGENTS_NO_PROGRAM_LOOKUP.
+    NoneByTheGuard,
+}
+
+/// What an agent's turn and a polish pass run. A flag wins: the file or
+/// name `--claude-bin` gives (`claude_bin`). Without one (the flag's
 /// default is the command's own name, which overrides nothing, as in
 /// [`program_finder`]): when `no_lookup`, the value of
-/// SMITHAGENTS_NO_PROGRAM_LOOKUP, is exactly `1`, a path in the daemon's
-/// `home` where nothing is, named for why, so a turn fails as it does for a
-/// missing program and nothing of this computer runs; else `claude`, found
-/// on the daemon's `PATH` as before.
-fn harness_program(claude_bin: PathBuf, no_lookup: Option<&OsStr>, home: &Path) -> PathBuf {
+/// SMITHAGENTS_NO_PROGRAM_LOOKUP, is exactly `1`, none, so nothing of this
+/// computer runs; else `claude` as before.
+fn harness_program(claude_bin: PathBuf, no_lookup: Option<&OsStr>) -> TurnProgram {
     if claude_bin.as_os_str() == "claude" && no_lookup == Some(OsStr::new("1")) {
-        return home.join(format!("no-claude-while-{NO_PROGRAM_LOOKUP}-is-1"));
+        return TurnProgram::NoneByTheGuard;
     }
-    claude_bin
+    TurnProgram::Run(claude_bin)
+}
+
+/// What a daemon under the program guard logs once, at `info`, when it
+/// starts: the variable and what follows from it, and no path.
+const GUARD_NOTICE: &str = "SMITHAGENTS_NO_PROGRAM_LOOKUP is 1: claude, agy and codex are found \
+                            only where --claude-bin, --agy-bin and --codex-bin give them, and \
+                            with no --claude-bin agents do not run";
+
+/// [`GUARD_NOTICE`] when `no_lookup`, the value of
+/// SMITHAGENTS_NO_PROGRAM_LOOKUP, is exactly `1`; else nothing is logged.
+fn guard_notice(no_lookup: Option<&OsStr>) -> Option<&'static str> {
+    (no_lookup == Some(OsStr::new("1"))).then_some(GUARD_NOTICE)
 }
 
 /// Finds the plugins, builds a runtime for each and starts the manager with
@@ -906,54 +933,62 @@ mod tests {
 
     #[test]
     fn with_the_guard_on_a_turn_runs_the_flag_s_program() {
-        let home = Path::new("/path/to/home");
         for flag in ["/bin/fake", "claude-dev"] {
             assert_eq!(
-                harness_program(
-                    claude_bin(&["--claude-bin", flag]),
-                    Some(OsStr::new("1")),
-                    home
-                ),
-                PathBuf::from(flag)
+                harness_program(claude_bin(&["--claude-bin", flag]), Some(OsStr::new("1"))),
+                TurnProgram::Run(PathBuf::from(flag))
             );
         }
     }
 
     #[test]
     fn with_the_guard_off_a_turn_runs_the_flag_s_program() {
-        let home = Path::new("/path/to/home");
         for off in [None, Some("0"), Some("")] {
             assert_eq!(
                 harness_program(
                     claude_bin(&["--claude-bin", "/bin/fake"]),
-                    off.map(OsStr::new),
-                    home
+                    off.map(OsStr::new)
                 ),
-                PathBuf::from("/bin/fake"),
+                TurnProgram::Run(PathBuf::from("/bin/fake")),
                 "{off:?}"
             );
         }
     }
 
     #[test]
-    fn with_the_guard_on_and_no_flag_a_turn_runs_a_path_in_the_home_where_nothing_is() {
-        let home = Path::new("/path/to/home");
+    fn with_the_guard_on_and_no_flag_a_turn_runs_no_program() {
         assert_eq!(
-            harness_program(claude_bin(&[]), Some(OsStr::new("1")), home),
-            home.join("no-claude-while-SMITHAGENTS_NO_PROGRAM_LOOKUP-is-1")
+            harness_program(claude_bin(&[]), Some(OsStr::new("1"))),
+            TurnProgram::NoneByTheGuard
         );
     }
 
     #[test]
     fn with_the_guard_off_and_no_flag_a_turn_runs_claude() {
-        let home = Path::new("/path/to/home");
         // Unset, `0` and empty leave it off.
         for off in [None, Some("0"), Some("")] {
             assert_eq!(
-                harness_program(claude_bin(&[]), off.map(OsStr::new), home),
-                PathBuf::from("claude"),
+                harness_program(claude_bin(&[]), off.map(OsStr::new)),
+                TurnProgram::Run(PathBuf::from("claude")),
                 "{off:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_guarded_daemon_says_so_once_at_its_start_and_names_no_path() {
+        assert_eq!(guard_notice(Some(OsStr::new("1"))), Some(GUARD_NOTICE));
+        // Unset, `0` and empty leave it off: nothing is logged.
+        for off in [None, Some("0"), Some("")] {
+            assert_eq!(guard_notice(off.map(OsStr::new)), None, "{off:?}");
+        }
+        assert_eq!(
+            GUARD_NOTICE,
+            "SMITHAGENTS_NO_PROGRAM_LOOKUP is 1: claude, agy and codex are found only where \
+             --claude-bin, --agy-bin and --codex-bin give them, and with no --claude-bin agents \
+             do not run"
+        );
+        assert!(GUARD_NOTICE.starts_with(NO_PROGRAM_LOOKUP));
+        assert!(!GUARD_NOTICE.contains('/'), "no path");
     }
 }

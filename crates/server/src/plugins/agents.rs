@@ -30,8 +30,8 @@ pub const AGENT_PROGRAM_COMMANDS: [&str; 3] = ["claude", "agy", "codex"];
 /// it for every program cargo runs, so a test's daemon that forgot a flag
 /// never runs one of them to read its plugins, and one given no
 /// `--claude-bin` runs no `claude` for an agent's turn or a polish pass
-/// either: the daemon gives its harness a path in its home where nothing
-/// is (an install still runs mise).
+/// either: its harness starts nothing and fails each run with a sentence
+/// that names this variable (an install still runs mise).
 pub const NO_PROGRAM_LOOKUP: &str = "SMITHAGENTS_NO_PROGRAM_LOOKUP";
 
 /// An agent provider the daemon honours.

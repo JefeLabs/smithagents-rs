@@ -2652,9 +2652,11 @@ async fn the_program_flags_give_the_agent_providers_their_files() {
 }
 
 // Under the guard, a daemon given no `--claude-bin` runs no `claude` for an
-// agent's turn: the turn fails as it does for a missing program. A stand-in
-// named `claude`, first on the daemon's `PATH`, only writes a marker: were
-// the guard broken, it would run there, never this computer's own program.
+// agent's turn: the turn fails with a sentence that says why, and the
+// daemon said so when it started. A stand-in named `claude`, first on the
+// daemon's `PATH` (then only `/usr/bin` and `/bin`), only writes a marker:
+// were the guard broken, it would run there, never this computer's own
+// program.
 #[tokio::test]
 async fn under_the_guard_a_daemon_given_no_claude_bin_runs_no_claude_for_a_turn() {
     use smithagents_server::plugins::NO_PROGRAM_LOOKUP;
@@ -2679,10 +2681,8 @@ async fn under_the_guard_a_daemon_given_no_claude_bin_runs_no_claude_for_a_turn(
     let claude = bin.join("claude");
     std::fs::write(&claude, format!("#!/bin/sh\n: > '{marker_text}'\n")).unwrap();
     std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let path = std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(
-        &std::env::var_os("PATH").unwrap_or_default(),
-    )))
-    .unwrap();
+    let path =
+        std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
     // Started as `Daemon::spawn` starts one, but without `--claude-bin`.
     let log = tmp.path().join("daemon.log");
     let out = File::create(&log).unwrap();
@@ -2719,13 +2719,28 @@ async fn under_the_guard_a_daemon_given_no_claude_bin_runs_no_claude_for_a_turn(
     );
     assert_eq!(ended.state, AgentState::Dead, "log:\n{}", daemon.log_text());
     let reply = client.messages(agent.id, 0).await.unwrap();
-    // ENOENT: what the start of a program that is not there fails with.
     assert_eq!(
-        reply.last().map(|m| m.text.clone()),
-        Some(format!(
-            "Agent process failed: failed to spawn harness process: {}",
-            std::io::Error::from_raw_os_error(2)
-        ))
+        reply.last().map(|m| m.text.as_str()),
+        Some(
+            "Agent process failed: Agents do not run here: this daemon was started with \
+             SMITHAGENTS_NO_PROGRAM_LOOKUP=1 and no --claude-bin (the repository sets that \
+             variable for everything cargo runs). Start it with \
+             SMITHAGENTS_NO_PROGRAM_LOOKUP=0 to run agents."
+        )
     );
-    assert!(daemon.exited().is_none(), "log:\n{}", daemon.log_text());
+    let log = daemon.log_text();
+    let said: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("SMITHAGENTS_NO_PROGRAM_LOOKUP"))
+        .collect();
+    assert_eq!(said.len(), 1, "once, at the start:\n{log}");
+    assert!(
+        said[0].contains(
+            "INFO smithagentsd: SMITHAGENTS_NO_PROGRAM_LOOKUP is 1: claude, agy and codex are \
+             found only where --claude-bin, --agy-bin and --codex-bin give them, and with no \
+             --claude-bin agents do not run"
+        ),
+        "{log}"
+    );
+    assert!(daemon.exited().is_none(), "log:\n{log}");
 }

@@ -2010,9 +2010,9 @@ HTTPS through the host.
   daemon looks up instead of the command's. Each flag's default is the
   command's own name, which changes nothing. A daemon started with
   `SMITHAGENTS_NO_PROGRAM_LOOKUP` set to `1` finds `claude`, `agy` and
-  `codex` only where a flag gives them, and, given no `--claude-bin`, runs
-  no `claude` for an agent's turn or a polish pass either; the
-  repository's tests set it.
+  `codex` only where a flag gives them, and, given no `--claude-bin` (or
+  its default, `claude`), runs no `claude` for an agent's turn or a polish
+  pass either; the repository's tests set it.
 - **Version.** With `min_version`, the daemon runs `<command> --version` and
   compares the first version in the first line. Without `min_version` the
   command is not run to check it. An agent provider's command is run with
@@ -2194,8 +2194,10 @@ agent still runs Claude Code from `--claude-bin`, as before, so disabling
 runs can differ today, too: `claude-code`'s state comes from the lookup
 under [commands](#commands) (or the flag's file, made absolute when the
 daemon starts), while an agent runs `--claude-bin` as given (by default the
-first `claude` on the daemon's `PATH`, whatever its modes; a relative value
-from the agent's folder), so it can read `not installed` while agents run,
+first `claude` on the daemon's `PATH`, whatever its modes, and nothing when
+`SMITHAGENTS_NO_PROGRAM_LOOKUP` is `1`, see **Lookup** under
+[commands](#commands); a relative value from the agent's folder), so it can
+read `not installed` while agents run,
 or `ready` while they do not start; running an agent through its
 provider's program, which is planned, makes the two one. Nothing applies
 the manifests' sign-in rules, default models or plan windows to an agent
