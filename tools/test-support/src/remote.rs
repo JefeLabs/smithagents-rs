@@ -581,6 +581,12 @@ fn warm(path: &Path) {
 /// `<home>/bin/smithagentsd`), one per line, its `PATH` to
 /// `smithagentsd.path`, and a line to `smithagentsd.launches`.
 fn wrapper() -> String {
+    wrapper_text(&claude_fixture(), daemon_bin(), &fake_claude())
+}
+
+/// The text of [`wrapper`] for the given fixture, daemon and fake-claude
+/// paths, so a test can check it without building a daemon.
+fn wrapper_text(fixture: &Path, daemon: &Path, claude: &Path) -> String {
     let quoted = |path: &Path| {
         let text = path.to_str().unwrap();
         assert!(!text.contains('\''), "a path with a quote: {text}");
@@ -594,9 +600,9 @@ fn wrapper() -> String {
          SMITHAGENTS_NO_PROGRAM_LOOKUP=1\nexport SMITHAGENTS_NO_PROGRAM_LOOKUP\n\
          exec {} --claude-bin {} --agy-bin \"$(dirname \"$0\")/no-agy\" \
          --codex-bin \"$(dirname \"$0\")/no-codex\" \"$@\"",
-        quoted(&claude_fixture()),
-        quoted(daemon_bin()),
-        quoted(&fake_claude()),
+        quoted(fixture),
+        quoted(daemon),
+        quoted(claude),
     )
 }
 
@@ -1037,7 +1043,11 @@ mod tests {
 
     #[test]
     fn the_wrapper_exports_the_program_guard_and_still_passes_the_three_flags() {
-        let text = wrapper();
+        let text = wrapper_text(
+            Path::new("/path/to/fixture"),
+            Path::new("/path/to/smithagentsd"),
+            Path::new("/path/to/fake-claude"),
+        );
         assert!(
             text.contains(
                 "\nSMITHAGENTS_NO_PROGRAM_LOOKUP=1\nexport SMITHAGENTS_NO_PROGRAM_LOOKUP\n"
