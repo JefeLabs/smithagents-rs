@@ -62,7 +62,7 @@ fn no_banner_while_connected() {
 fn connecting_banner_without_an_error() {
     assert_eq!(
         banner_text("Local", &Connection::Connecting, None).as_deref(),
-        Some("Connecting to Local…")
+        Some("Connecting to the daemon on Local…")
     );
 }
 
@@ -70,7 +70,7 @@ fn connecting_banner_without_an_error() {
 fn reconnecting_banner_without_an_error() {
     assert_eq!(
         banner_text("Local", &Connection::Reconnecting, None).as_deref(),
-        Some("Reconnecting to Local…")
+        Some("Reconnecting to the daemon on Local…")
     );
 }
 
@@ -83,19 +83,32 @@ fn the_error_goes_on_a_second_line() {
             Some(&failed("could not start /x/smithagentsd: not found"))
         )
         .as_deref(),
-        Some("Reconnecting to Local…\ncould not start /x/smithagentsd: not found")
+        Some("Reconnecting to the daemon on Local…\ncould not start /x/smithagentsd: not found")
     );
     assert_eq!(
         banner_text("Local", &Connection::Connecting, Some(&failed("refused"))).as_deref(),
-        Some("Connecting to Local…\nrefused")
+        Some("Connecting to the daemon on Local…\nrefused")
     );
 }
 
 #[test]
-fn the_banner_names_the_workspace() {
+fn the_banner_names_the_daemon_on_the_runtime() {
+    assert_eq!(
+        banner_text("this computer", &Connection::Connecting, None).as_deref(),
+        Some("Connecting to the daemon on this computer…")
+    );
+    assert_eq!(
+        banner_text(
+            "build box",
+            &Connection::Reconnecting,
+            Some(&failed("no answer"))
+        )
+        .as_deref(),
+        Some("Reconnecting to the daemon on build box…\nno answer")
+    );
     assert_eq!(
         banner_text("build box", &Connection::Connecting, None).as_deref(),
-        Some("Connecting to build box…")
+        Some("Connecting to the daemon on build box…")
     );
     assert_eq!(
         banner_text(
@@ -104,7 +117,7 @@ fn the_banner_names_the_workspace() {
             Some(&failed("refused"))
         )
         .as_deref(),
-        Some("Reconnecting to build box…\nrefused")
+        Some("Reconnecting to the daemon on build box…\nrefused")
     );
     assert_eq!(
         status_to_show(
@@ -113,7 +126,9 @@ fn the_banner_names_the_workspace() {
             Some(&failed("refused")),
             None
         ),
-        Some(StatusMessage::info("Reconnecting to Local…: refused"))
+        Some(StatusMessage::info(
+            "Reconnecting to the daemon on Local…: refused"
+        ))
     );
     // The version mismatch sentence does not change.
     let mismatch = LinkFailure::VersionMismatch {
@@ -191,7 +206,7 @@ fn a_stopped_link_is_an_error_banner_with_its_sentence() {
 fn a_blank_error_adds_no_line_and_the_error_is_trimmed() {
     assert_eq!(
         banner_text("Local", &Connection::Reconnecting, Some(&failed("  \n "))).as_deref(),
-        Some("Reconnecting to Local…")
+        Some("Reconnecting to the daemon on Local…")
     );
     assert_eq!(
         banner_text(
@@ -200,7 +215,7 @@ fn a_blank_error_adds_no_line_and_the_error_is_trimmed() {
             Some(&failed("  refused\n"))
         )
         .as_deref(),
-        Some("Connecting to Local…\nrefused")
+        Some("Connecting to the daemon on Local…\nrefused")
     );
 }
 
@@ -241,7 +256,7 @@ fn a_version_mismatch_names_both_versions_and_is_an_error_not_a_reconnect() {
     let other =
         connection_banner("Local", &Connection::Reconnecting, Some(&failed("refused"))).unwrap();
     assert_eq!(other.severity, BannerSeverity::Warning);
-    assert_eq!(other.text, "Reconnecting to Local…\nrefused");
+    assert_eq!(other.text, "Reconnecting to the daemon on Local…\nrefused");
     assert_eq!(
         connection_banner("Local", &Connection::Connecting, None)
             .unwrap()
@@ -734,11 +749,11 @@ mod status_bar {
         let msg = error("boom");
         assert_eq!(
             status_to_show("Local", &Connection::Connecting, None, Some(&msg)),
-            Some(info("Connecting to Local…"))
+            Some(info("Connecting to the daemon on Local…"))
         );
         assert_eq!(
             status_to_show("Local", &Connection::Reconnecting, None, Some(&msg)),
-            Some(info("Reconnecting to Local…"))
+            Some(info("Reconnecting to the daemon on Local…"))
         );
     }
 
@@ -752,7 +767,7 @@ mod status_bar {
         )
         .unwrap();
         assert_eq!(shown.kind, StatusKind::Info);
-        assert_eq!(shown.text, "Reconnecting to Local…: refused");
+        assert_eq!(shown.text, "Reconnecting to the daemon on Local…: refused");
         assert!(!shown.text.contains('\n'));
         // A blank error adds nothing.
         assert_eq!(
@@ -764,7 +779,7 @@ mod status_bar {
             )
             .unwrap()
             .text,
-            "Connecting to Local…"
+            "Connecting to the daemon on Local…"
         );
     }
 
@@ -1264,7 +1279,7 @@ mod settings_pane {
             (
                 409,
                 "repo_overlaps",
-                "That folder overlaps another repository of this Workspace, or SmithAgents' own folder.",
+                "That folder overlaps another repository of this runtime, or SmithAgents' own folder.",
             ),
             (
                 409,

@@ -1,14 +1,28 @@
-//! The start page's two forms, one open at a time
-//! ([`WorkspacesPage::open_form`], [`WorkspacesPage::open_edit`]), drawn in
-//! place of the page's `New Workspace` button:
+//! The start page's three forms, one open at a time
+//! ([`WorkspacesPage::open_form`], [`WorkspacesPage::open_rename`],
+//! [`WorkspacesPage::open_edit_runtime`]), drawn in place of the page's
+//! `New Workspace` button:
 //!
-//! - The New form: a Workspace's name, its `Runtime` (a choice:
-//!   `This computer`, selected, or `Another machine, over SSH`), the SSH
-//!   fields for the second, and `Create Workspace` and `Cancel`.
-//! - The Edit form of a Workspace: `Edit <name>`, its name filled in, its
-//!   runtime as a line, `Runtime: <choice>` (a Workspace never moves to
-//!   another kind of runtime), the SSH fields filled in for one on another
-//!   machine, and `Save` and `Cancel`.
+//! - The New form: a Workspace's name, then its first runtime's fields as
+//!   one group: its `Runtime name` (blank, the default it would have in
+//!   grey), its `Runtime` (a choice: `This computer`, selected, or `Another
+//!   machine, over SSH`) and the SSH fields for the second; then `Create
+//!   Workspace` and `Cancel`.
+//! - The Rename form of a Workspace: `Rename <name>`, its name filled in,
+//!   and `Save` and `Cancel`.
+//! - The Edit form of a runtime: `Edit <its shown name>`, its `Runtime name`
+//!   filled in (blank when it has none, the default it would have in grey),
+//!   its kind as a line, `Runtime: <choice>` (a runtime never moves to
+//!   another kind), the SSH fields filled in for one on another machine, and
+//!   `Save` and `Cancel`. On the open Workspace only the name changes: the
+//!   SSH fields and the Connection choice are drawn disabled under the line
+//!   [`OPEN_ANOTHER_FIRST`] ([`SSH_FIELDS_REASON_ID`]), are no Tab stops and
+//!   are not checked, and the form sends the place the runtime has.
+//!
+//! In the New and Edit forms the runtime name's placeholder is the default
+//! the runtime would have with what the form holds: `This computer`, or the
+//! SSH destination as typed and trimmed, none while that is blank. It is
+//! only a hint: a blank runtime name is no name.
 //!
 //! The SSH fields, in the design's order: `SSH destination` (placeholder
 //! `user@host`), `SSH port` (blank: SSH decides), `Folder on that machine`
@@ -19,13 +33,17 @@
 //! under it where the design gives one.
 //!
 //! Enter in any field is the primary button. Every field shown is checked
-//! ([`validate_name`] for the name, the same check for both forms, and the
-//! checks of [`crate::workspace_vm`] for the SSH fields, each the client's
-//! own rule): each refusal shows under its field, and nothing is sent while
-//! one shows; else the page says [`PageEvent::Create`] or
-//! [`PageEvent::Edit`] and the root acts. A refusal goes once its field
-//! changes. Why the root's create or save failed shows under the buttons
-//! ([`WorkspacesPage::form_failed`]). A field that is not shown is not
+//! ([`validate_name`] for a Workspace's name, the same check for both forms;
+//! [`validate_runtime_name`] for a runtime's, then, in the Edit form, that
+//! no other runtime of its Workspace is shown by the name it would have
+//! ([`runtime_name_taken`]);
+//! and the checks of [`crate::workspace_vm`] for the SSH fields, each the
+//! client's own rule): each refusal shows under its field, and nothing is
+//! sent while one shows; else the page says [`PageEvent::Create`],
+//! [`PageEvent::Rename`] or [`PageEvent::EditRuntime`] and the root acts. A
+//! refusal goes once its field changes. Why the root's create or save
+//! failed shows under the buttons ([`WorkspacesPage::form_failed`]). A
+//! field that is not shown is not
 //! checked: with the port-forward chosen, the HTTPS port and the Advanced
 //! fields give what they hold when it passes, else what the form started
 //! with.
@@ -36,8 +54,9 @@
 //! view when the keyboard moves the focus into it (Tab, Shift-Tab), and a
 //! refused submit gives the focus to the first field refused and scrolls
 //! it, its refusal with it, into view ([`WorkspacesPage::reveal`]). A form
-//! just shown is scrolled to its name field once, however it was opened
-//! (Edit chosen with the pointer from a row far down opens it out of view).
+//! just shown is scrolled to its first field once, however it was opened
+//! (Rename or Edit chosen with the pointer from a card far down opens it
+//! out of view).
 //! Otherwise a focus the mouse moves, or the window becoming active again,
 //! scrolls nothing.
 //!
@@ -65,25 +84,27 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     canvas, div, px, rems, transparent_black, App, AppContext as _, Bounds, Context, ElementId,
-    Entity, FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement, Orientation,
-    ParentElement, Pixels, Role, SharedString, StatefulInteractiveElement as _, Styled,
-    Subscription, TestSupportExt as _, Window,
+    Entity, FocusHandle, Focusable as _, FontWeight, Hsla, InteractiveElement, IntoElement,
+    Orientation, ParentElement, Pixels, Role, SharedString, StatefulInteractiveElement as _,
+    Styled, Subscription, TestSupportExt as _, Window,
 };
 
 use super::{PageEvent, WorkspacesPage};
 use crate::views::pane_heading;
 use crate::views::settings::{SelectNextOption, SelectPreviousOption, RADIO_KEY_CONTEXT};
 use crate::workspace_vm::{
-    edit_title, shown_runtime_line, validate_address, validate_destination, validate_listen,
-    validate_name, validate_port, validate_remote_home, ADDRESS_LABEL, ADDRESS_PLACEHOLDER,
-    ADVANCED_LABEL, ANOTHER_MACHINE, CANCEL_LABEL, CONNECTION_LABEL, CREATE_LABEL,
-    DESTINATION_HELP, DESTINATION_LABEL, DESTINATION_PLACEHOLDER, FORWARD_CHOICE, FORWARD_HELP,
-    HOME_HELP, HOME_LABEL, HTTPS_CHOICE, HTTPS_HELP, HTTPS_PORT_LABEL, LISTEN_LABEL, NAME_LABEL,
-    NEW_WORKSPACE_LABEL, PORT_INVALID, RUNTIME_LABEL, SAVE_LABEL, SSH_PORT_LABEL, THIS_COMPUTER,
+    edit_title, rename_title, runtime_name_taken, runtime_shown_name, shown_name,
+    shown_runtime_line, validate_address, validate_destination, validate_listen, validate_name,
+    validate_port, validate_remote_home, validate_runtime_name, RuntimeRowVm, WorkspaceRowVm,
+    ADDRESS_LABEL, ADDRESS_PLACEHOLDER, ADVANCED_LABEL, ANOTHER_MACHINE, CANCEL_LABEL,
+    CONNECTION_LABEL, CREATE_LABEL, DESTINATION_HELP, DESTINATION_LABEL, DESTINATION_PLACEHOLDER,
+    FORWARD_CHOICE, FORWARD_HELP, HOME_HELP, HOME_LABEL, HTTPS_CHOICE, HTTPS_HELP,
+    HTTPS_PORT_LABEL, LISTEN_LABEL, NAME_LABEL, NEW_WORKSPACE_LABEL, OPEN_ANOTHER_FIRST,
+    PORT_INVALID, RUNTIME_LABEL, RUNTIME_NAME_LABEL, SAVE_LABEL, SSH_PORT_LABEL, THIS_COMPUTER,
 };
 use crate::workspaces::{
-    DataPathChoice, Runtime, SshRuntime, WorkspaceId, DEFAULT_HTTPS_LISTEN, DEFAULT_HTTPS_PORT,
-    DEFAULT_REMOTE_HOME,
+    DataPathChoice, Place, Runtime, RuntimeId, SshRuntime, WorkspaceId, DEFAULT_HTTPS_LISTEN,
+    DEFAULT_HTTPS_PORT, DEFAULT_REMOTE_HOME,
 };
 
 gpui_kit::actions!(
@@ -99,16 +120,20 @@ gpui_kit::actions!(
 pub const FORM_KEY_CONTEXT: &str = "WorkspaceForm";
 /// Element id of the form.
 pub const FORM_ID: &str = "workspace-form";
-/// Element id of the form's title: `New Workspace`, or `Edit <name>`.
+/// Element id of the form's title: `New Workspace`, `Rename <name>` or
+/// `Edit <name>`.
 pub const FORM_TITLE_ID: &str = "workspace-form-title";
-/// Element id of the name field.
+/// Element id of the Workspace's name field.
 pub const NAME_INPUT_ID: &str = "workspace-name";
 /// Element id of the sentence under the name field (a status; absent when
 /// the name was not refused). Each field's sentence has its field's id and
 /// `-error`.
 pub const NAME_ERROR_ID: &str = "workspace-name-error";
-/// Element id of the Workspace's runtime: the New form's choice (a radio
-/// group, [`WHERE_LOCAL_ID`] and [`WHERE_SSH_ID`]), the Edit form's line.
+/// Element ids of the Edit form's runtime name field and its refusal.
+pub const RUNTIME_NAME_INPUT_ID: &str = "workspace-runtime-name";
+pub const RUNTIME_NAME_ERROR_ID: &str = "workspace-runtime-name-error";
+/// Element id of the runtime's kind: the New form's choice (a radio group,
+/// [`WHERE_LOCAL_ID`] and [`WHERE_SSH_ID`]), the Edit form's line.
 pub const WHERE_ID: &str = "workspace-where";
 /// Element id of the New form's `This computer`.
 pub const WHERE_LOCAL_ID: &str = "workspace-where-local";
@@ -147,22 +172,41 @@ pub const ADDRESS_INPUT_ID: &str = "workspace-address";
 pub const ADDRESS_ERROR_ID: &str = "workspace-address-error";
 /// Element id of the New form's `Create Workspace`.
 pub const CREATE_ID: &str = "workspace-create";
-/// Element id of the Edit form's `Save`.
+/// Element id of the Rename and Edit forms' `Save`.
 pub const SAVE_ID: &str = "workspace-save";
 /// Element id of the form's `Cancel`.
 pub const CANCEL_FORM_ID: &str = "workspace-form-cancel";
 /// Element id of why the last create or save failed, under the buttons (a
 /// status; absent when there is nothing to say).
 pub const FORM_ERROR_ID: &str = "workspace-form-error";
+/// Element id of the line over the SSH fields of the open Workspace's
+/// runtime, which says why they are disabled (absent on any other form).
+pub const SSH_FIELDS_REASON_ID: &str = "workspace-ssh-fields-reason";
+/// Element id of the group of the SSH fields, with that line: on the open
+/// Workspace's runtime its description says why they are disabled.
+pub const SSH_FIELDS_ID: &str = "workspace-ssh-fields";
 
 /// Which form is open.
 enum FormKind {
     New,
-    /// The Edit form of Workspace `id`; `title` is [`edit_title`] of its name
-    /// as shown when the form opened.
-    Edit {
+    /// The Rename form of Workspace `id`; `title` is [`rename_title`] of its
+    /// name as its card showed it when the form opened.
+    Rename {
         id: WorkspaceId,
         title: String,
+    },
+    /// The Edit form of the runtime `runtime` of Workspace `workspace`;
+    /// `title` is [`edit_title`] of its shown name when the form opened, and
+    /// `others` the other runtimes' shown names, as last listed. `kept` is
+    /// the place the runtime had when the form opened on the open
+    /// Workspace, whose runtime is reached as it is while it is open: the
+    /// SSH fields are drawn disabled, and the form sends that place.
+    EditRuntime {
+        workspace: WorkspaceId,
+        runtime: RuntimeId,
+        title: String,
+        others: Vec<String>,
+        kept: Option<Place>,
     },
 }
 
@@ -170,6 +214,7 @@ enum FormKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FieldName {
     Name,
+    RuntimeName,
     Destination,
     SshPort,
     Home,
@@ -181,6 +226,10 @@ enum FieldName {
 /// Room left below a refused field when it is scrolled into view before
 /// its refusal is first drawn: the refusal is one line of small text.
 const REFUSAL_ROOM: Pixels = px(24.);
+
+/// How a disabled choice is dimmed, as the kit's input dims a disabled
+/// field.
+const DISABLED_OPACITY: f32 = 0.5;
 
 /// Where a part of the form was drawn in the last frame, in the window.
 #[derive(Clone, Default)]
@@ -240,9 +289,11 @@ impl Part {
 struct Field {
     input: Entity<InputState>,
     /// Why what it holds was refused, until it changes.
-    error: Option<&'static str>,
+    error: Option<SharedString>,
     /// The field with its caption, its text and its refusal.
     part: Part,
+    /// Drawn disabled ([`Field::disable`]).
+    disabled: bool,
     _events: Subscription,
 }
 
@@ -270,7 +321,7 @@ impl Field {
             window,
             move |page, _, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { .. } => page.submit_form(window, cx),
-                InputEvent::Change => page.field_changed(name, cx),
+                InputEvent::Change => page.field_changed(name, window, cx),
                 InputEvent::Focus | InputEvent::Blur => {}
             },
         );
@@ -278,8 +329,18 @@ impl Field {
             input,
             error: None,
             part: Part::new(window, cx),
+            disabled: false,
             _events: events,
         }
+    }
+
+    /// Drawn disabled from now on: it shows what it holds, takes neither
+    /// typing nor a click, and is no Tab stop. The kit's input stays one
+    /// when disabled, so its focus handle is made none: a handle's clone
+    /// shares whether it is a Tab stop.
+    fn disable(&mut self, cx: &App) {
+        self.disabled = true;
+        let _ = self.input.read(cx).focus_handle(cx).tab_stop(false);
     }
 
     /// What `check` makes of the text; its refusal goes under the field.
@@ -294,7 +355,7 @@ impl Field {
                 Some(value)
             }
             Err(text) => {
-                self.error = Some(text);
+                self.error = Some(text.into());
                 None
             }
         }
@@ -321,9 +382,12 @@ fn required_port(text: &str) -> Result<u16, &'static str> {
 /// The open form.
 pub(super) struct WorkspaceForm {
     kind: FormKind,
+    /// A Workspace's name: the New and Rename forms'.
     name: Field,
-    /// Where it runs: on another machine. The New form's choice; the Edit
-    /// form's Workspace's, which never changes.
+    /// A runtime's own name, which may be blank: the New and Edit forms'.
+    runtime_name: Field,
+    /// The runtime is on another machine. The New form's choice; the Edit
+    /// form's runtime's, which never changes.
     ssh: bool,
     destination: Field,
     ssh_port: Field,
@@ -359,37 +423,81 @@ enum Group {
 }
 
 impl WorkspaceForm {
-    /// The New form: an empty name, on this computer, and the SSH fields
-    /// with the design's defaults.
+    /// The New form: an empty name, an empty runtime name (its placeholder
+    /// `This computer`), on this computer, and the SSH fields with the
+    /// design's defaults.
     pub(super) fn new(window: &mut Window, cx: &mut Context<WorkspacesPage>) -> Self {
-        Self::with_kind(FormKind::New, None, window, cx)
+        let form = Self::with_kind(FormKind::New, None, window, cx);
+        form.show_runtime_default(window, cx);
+        form
     }
 
-    /// The Edit form of Workspace `id`, which runs where `runtime` says: its
-    /// title names it `title_name`, as its row does, its name field is
-    /// filled in with `value`, and for another machine the SSH fields with
-    /// what `runtime` holds.
-    pub(super) fn edit(
+    /// The Rename form of Workspace `id`: its title names it `title_name`,
+    /// as its card does, and its name field is filled in with `value`.
+    pub(super) fn rename(
         id: WorkspaceId,
         title_name: &str,
         value: &str,
-        runtime: &Runtime,
         window: &mut Window,
         cx: &mut Context<WorkspacesPage>,
     ) -> Self {
-        let kind = FormKind::Edit {
+        let kind = FormKind::Rename {
             id,
-            title: edit_title(title_name),
+            title: rename_title(title_name),
         };
-        let ssh = match runtime {
-            Runtime::Local => None,
-            Runtime::Ssh(ssh) => Some(ssh),
-        };
-        let form = Self::with_kind(kind, ssh, window, cx);
+        let form = Self::with_kind(kind, None, window, cx);
         let value = value.to_owned();
         form.name
             .input
             .update(cx, |field, cx| field.set_value(value, window, cx));
+        form
+    }
+
+    /// The Edit form of `runtime`, of Workspace `workspace`, as its row
+    /// `row` shows it: its title names it by its shown name, its runtime
+    /// name field is filled in with its own name as shown (empty when it has
+    /// none), and for another machine the SSH fields with what it holds. Its
+    /// name is checked against the others `row` lists. On the open
+    /// Workspace (`open`) only the name can change: the SSH fields and the
+    /// Connection choice are drawn disabled, under [`OPEN_ANOTHER_FIRST`],
+    /// and the form sends the place the runtime has now.
+    pub(super) fn edit_runtime(
+        workspace: WorkspaceId,
+        row: &RuntimeRowVm,
+        runtime: &Runtime,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<WorkspacesPage>,
+    ) -> Self {
+        let kind = FormKind::EditRuntime {
+            workspace,
+            runtime: runtime.id.clone(),
+            title: edit_title(&row.shown),
+            others: row.others.clone(),
+            kept: open.then(|| runtime.place.clone()),
+        };
+        let ssh = match &runtime.place {
+            Place::ThisComputer => None,
+            Place::Ssh(ssh) => Some(ssh),
+        };
+        let mut form = Self::with_kind(kind, ssh, window, cx);
+        if open {
+            for field in [
+                &mut form.destination,
+                &mut form.ssh_port,
+                &mut form.home,
+                &mut form.https_port,
+                &mut form.listen,
+                &mut form.address,
+            ] {
+                field.disable(cx);
+            }
+        }
+        let value = runtime.name.as_deref().map(shown_name).unwrap_or_default();
+        form.runtime_name
+            .input
+            .update(cx, |field, cx| field.set_value(value, window, cx));
+        form.show_runtime_default(window, cx);
         form
     }
 
@@ -415,6 +523,7 @@ impl WorkspaceForm {
         Self {
             kind,
             name: Field::new(FieldName::Name, "", None, window, cx),
+            runtime_name: Field::new(FieldName::RuntimeName, "", None, window, cx),
             ssh: ssh.is_some(),
             destination: Field::new(
                 FieldName::Destination,
@@ -453,27 +562,105 @@ impl WorkspaceForm {
         }
     }
 
-    /// The Workspace the Edit form is for; `None` for the New form.
-    pub(super) fn edits(&self) -> Option<&WorkspaceId> {
+    /// Whether it is the New form.
+    pub(super) fn is_new(&self) -> bool {
+        matches!(self.kind, FormKind::New)
+    }
+
+    /// The Workspace the Rename form is for; `None` for another form.
+    pub(super) fn renames(&self) -> Option<&WorkspaceId> {
         match &self.kind {
-            FormKind::New => None,
-            FormKind::Edit { id, .. } => Some(id),
+            FormKind::Rename { id, .. } => Some(id),
+            _ => None,
         }
     }
 
+    /// The Workspace and the runtime the Edit form is for; `None` for
+    /// another form.
+    pub(super) fn edits_runtime(&self) -> Option<(&WorkspaceId, &RuntimeId)> {
+        match &self.kind {
+            FormKind::EditRuntime {
+                workspace, runtime, ..
+            } => Some((workspace, runtime)),
+            _ => None,
+        }
+    }
+
+    /// Whether the runtime is reached as it is, whatever its fields hold:
+    /// the Edit form of the open Workspace's runtime.
+    fn keeps_place(&self) -> bool {
+        matches!(self.kind, FormKind::EditRuntime { kept: Some(_), .. })
+    }
+
+    /// Follows the cards given anew: whether what the form changes is still
+    /// listed. The Rename form's Workspace is found by its id; the Edit
+    /// form's runtime by its id, as the runtime its Workspace uses, and it
+    /// takes the other runtimes' shown names as they are now. The New form
+    /// always stays.
+    pub(super) fn follow(&mut self, rows: &[WorkspaceRowVm]) -> bool {
+        match &mut self.kind {
+            FormKind::New => true,
+            FormKind::Rename { id, .. } => rows.iter().any(|row| &row.id == id),
+            FormKind::EditRuntime {
+                workspace,
+                runtime,
+                others,
+                ..
+            } => {
+                let listed = rows
+                    .iter()
+                    .filter(|row| &row.id == workspace)
+                    .flat_map(|row| &row.runtimes)
+                    .find(|row| row.runtime.as_ref().is_some_and(|it| &it.id == runtime));
+                match listed {
+                    Some(row) => {
+                        others.clone_from(&row.others);
+                        true
+                    }
+                    None => false,
+                }
+            }
+        }
+    }
+
+    /// The form's first field takes the focus: the runtime name in the Edit
+    /// form, else the Workspace's name.
     pub(super) fn focus(&self, window: &mut Window, cx: &mut Context<WorkspacesPage>) {
-        self.name
-            .input
-            .update(cx, |name, cx| name.focus(window, cx));
+        let first = match self.kind {
+            FormKind::EditRuntime { .. } => &self.runtime_name,
+            FormKind::New | FormKind::Rename { .. } => &self.name,
+        };
+        first.input.update(cx, |name, cx| name.focus(window, cx));
     }
 
     pub(super) fn set_error(&mut self, text: String) {
         self.error = Some(text);
     }
 
+    /// The runtime name's placeholder: the default the runtime would have
+    /// with what the form holds now, "This computer", or the SSH
+    /// destination as typed and trimmed (none while it is blank).
+    fn show_runtime_default(&self, window: &mut Window, cx: &mut Context<WorkspacesPage>) {
+        let default: SharedString = if self.ssh {
+            self.destination
+                .input
+                .read(cx)
+                .value()
+                .trim()
+                .to_owned()
+                .into()
+        } else {
+            THIS_COMPUTER.into()
+        };
+        self.runtime_name
+            .input
+            .update(cx, |field, cx| field.set_placeholder(default, window, cx));
+    }
+
     fn field_mut(&mut self, name: FieldName) -> &mut Field {
         match name {
             FieldName::Name => &mut self.name,
+            FieldName::RuntimeName => &mut self.runtime_name,
             FieldName::Destination => &mut self.destination,
             FieldName::SshPort => &mut self.ssh_port,
             FieldName::Home => &mut self.home,
@@ -487,6 +674,7 @@ impl WorkspaceForm {
     fn first_refused(&self) -> Option<&Field> {
         [
             &self.name,
+            &self.runtime_name,
             &self.destination,
             &self.ssh_port,
             &self.home,
@@ -498,10 +686,73 @@ impl WorkspaceForm {
         .find(|field| field.error.is_some())
     }
 
-    /// The name and the runtime the shown fields make, each checked; `None`
-    /// when one is refused, with every refusal under its field.
-    fn read(&mut self, cx: &App) -> Option<(String, Runtime)> {
-        let name = self.name.checked(validate_name, cx);
+    /// What the shown fields make, each checked, as the event the page
+    /// says: a Workspace's name and its runtime's name and place (the New
+    /// form), its new name (Rename), or a runtime's name and place (Edit,
+    /// whose name is also checked against the other runtimes' shown names).
+    /// `None` when one is refused, with every refusal under its field.
+    fn read(&mut self, cx: &App) -> Option<PageEvent> {
+        match &self.kind {
+            FormKind::New => {
+                let name = self.name.checked(validate_name, cx);
+                let runtime_name = self.runtime_name.checked(validate_runtime_name, cx);
+                let place = self.place(cx);
+                Some(PageEvent::Create {
+                    name: name?,
+                    runtime_name: runtime_name?,
+                    place: place?,
+                })
+            }
+            FormKind::Rename { id, .. } => {
+                let id = id.clone();
+                let name = self.name.checked(validate_name, cx)?;
+                Some(PageEvent::Rename { id, name })
+            }
+            FormKind::EditRuntime {
+                workspace,
+                runtime,
+                others,
+                kept,
+                ..
+            } => {
+                let (workspace, runtime, others, kept) = (
+                    workspace.clone(),
+                    runtime.clone(),
+                    others.clone(),
+                    kept.clone(),
+                );
+                let name = self.runtime_name.checked(validate_runtime_name, cx);
+                // On the open Workspace, the place it has: its fields are
+                // disabled and never checked.
+                let place = match kept {
+                    Some(place) => Some(place),
+                    None => self.place(cx),
+                };
+                let (name, place) = (name?, place?);
+                let shown = runtime_shown_name(&Runtime {
+                    id: runtime.clone(),
+                    name: name.clone(),
+                    connect: true,
+                    place: place.clone(),
+                });
+                if let Some(taken) = runtime_name_taken(&others, &shown) {
+                    self.runtime_name.error = Some(taken.into());
+                    return None;
+                }
+                Some(PageEvent::EditRuntime {
+                    workspace,
+                    runtime,
+                    name,
+                    place,
+                })
+            }
+        }
+    }
+
+    /// The place of the runtime the shown fields make, each checked: this
+    /// computer, or another machine with the SSH fields; `None` when one is
+    /// refused, with every refusal under its field.
+    fn place(&mut self, cx: &App) -> Option<Place> {
         if !self.ssh {
             for field in [
                 &mut self.destination,
@@ -513,7 +764,7 @@ impl WorkspaceForm {
             ] {
                 field.error = None;
             }
-            return name.map(|name| (name, Runtime::Local));
+            return Some(Place::ThisComputer);
         }
         let destination = self.destination.checked(validate_destination, cx);
         let port = self.ssh_port.checked(|text| validate_port(text, true), cx);
@@ -546,7 +797,7 @@ impl WorkspaceForm {
             https_listen: https_listen?,
             https_address: https_address?,
         };
-        Some((name?, Runtime::Ssh(runtime)))
+        Some(Place::Ssh(runtime))
     }
 
     pub(super) fn render(&self, cx: &Context<WorkspacesPage>) -> impl IntoElement {
@@ -563,23 +814,55 @@ impl WorkspaceForm {
         let (border, foreground) = (theme.border, theme.foreground);
         let (title, primary_id, primary_label): (SharedString, _, _) = match &self.kind {
             FormKind::New => (NEW_WORKSPACE_LABEL.into(), CREATE_ID, CREATE_LABEL),
-            FormKind::Edit { title, .. } => (title.clone().into(), SAVE_ID, SAVE_LABEL),
+            FormKind::Rename { title, .. } | FormKind::EditRuntime { title, .. } => {
+                (title.clone().into(), SAVE_ID, SAVE_LABEL)
+            }
         };
-        let is_new = matches!(self.kind, FormKind::New);
-        // A Workspace's runtime is chosen when it is made. The Edit form's
-        // line says it with its own word, so it has no caption.
-        let where_it_runs = if is_new {
-            self.where_choice(&paint, cx).into_any_element()
-        } else {
-            Label::new(shown_runtime_line(if self.ssh {
-                ANOTHER_MACHINE
+        let is_new = self.is_new();
+        let is_rename = matches!(self.kind, FormKind::Rename { .. });
+        let name = (!matches!(self.kind, FormKind::EditRuntime { .. })).then(|| {
+            text_field(
+                &self.name,
+                (NAME_LABEL, NAME_INPUT_ID, NAME_ERROR_ID),
+                None,
+                &paint,
+            )
+        });
+        let runtime_name = (!is_rename).then(|| {
+            text_field(
+                &self.runtime_name,
+                (
+                    RUNTIME_NAME_LABEL,
+                    RUNTIME_NAME_INPUT_ID,
+                    RUNTIME_NAME_ERROR_ID,
+                ),
+                None,
+                &paint,
+            )
+        });
+        // A runtime's kind is chosen when it is made. The Edit form's line
+        // says it with its own word, so it has no caption. The Rename form
+        // has neither.
+        let kind = (!is_rename).then(|| {
+            let kind = if is_new {
+                self.where_choice(&paint, cx).into_any_element()
             } else {
-                THIS_COMPUTER
-            }))
-            .id(WHERE_ID)
-            .text_sm()
-            .into_any_element()
-        };
+                Label::new(shown_runtime_line(if self.ssh {
+                    ANOTHER_MACHINE
+                } else {
+                    THIS_COMPUTER
+                }))
+                .id(WHERE_ID)
+                .text_sm()
+                .into_any_element()
+            };
+            v_flex()
+                .gap_1p5()
+                .when(is_new, |this| {
+                    this.child(caption(RUNTIME_LABEL, paint.muted))
+                })
+                .child(kind)
+        });
         v_flex()
             .id(FORM_ID)
             .role(Role::Group)
@@ -594,20 +877,10 @@ impl WorkspaceForm {
             .border_1()
             .border_color(border)
             .child(pane_heading(FORM_TITLE_ID, title, foreground))
-            .child(text_field(
-                &self.name,
-                (NAME_LABEL, NAME_INPUT_ID, NAME_ERROR_ID),
-                None,
-                &paint,
-            ))
-            .child(
-                v_flex()
-                    .gap_1p5()
-                    .when(is_new, |this| {
-                        this.child(caption(RUNTIME_LABEL, paint.muted))
-                    })
-                    .child(where_it_runs),
-            )
+            .children(name)
+            .children(runtime_name)
+            .children(kind)
+            // The Rename form is never on another machine.
             .when(self.ssh, |this| this.child(self.ssh_fields(&paint, cx)))
             .child(
                 self.buttons.wrap(
@@ -653,8 +926,9 @@ impl WorkspaceForm {
                 self.where_local.wrap(
                     choice(WHERE_LOCAL_ID, THIS_COMPUTER, !self.ssh, (1, 2), paint)
                         .track_focus(&self.where_radios[0])
-                        .on_change(move |_, _, _, cx| {
-                            let _ = here.update(cx, |page, cx| page.choose_where(false, cx));
+                        .on_change(move |_, _, window, cx| {
+                            let _ =
+                                here.update(cx, |page, cx| page.choose_where(false, window, cx));
                         }),
                 ),
             )
@@ -662,17 +936,35 @@ impl WorkspaceForm {
                 self.where_ssh.wrap(
                     choice(WHERE_SSH_ID, ANOTHER_MACHINE, self.ssh, (2, 2), paint)
                         .track_focus(&self.where_radios[1])
-                        .on_change(move |_, _, _, cx| {
-                            let _ = there.update(cx, |page, cx| page.choose_where(true, cx));
+                        .on_change(move |_, _, window, cx| {
+                            let _ =
+                                there.update(cx, |page, cx| page.choose_where(true, window, cx));
                         }),
                 ),
             )
     }
 
-    /// The fields of a Workspace on another machine, in the design's order.
+    /// The SSH fields of a runtime on another machine, in the design's
+    /// order, as a group ([`SSH_FIELDS_ID`]) named as the choice above it
+    /// ([`ANOTHER_MACHINE`]); on the open Workspace drawn disabled, under
+    /// the line that says why, which also describes the group: the kit's
+    /// text field does not tell assistive technology that it is disabled,
+    /// and here it is no Tab stop, so entering the group says why.
     fn ssh_fields(&self, paint: &Paint, cx: &Context<WorkspacesPage>) -> impl IntoElement {
         v_flex()
+            .id(SSH_FIELDS_ID)
+            .role(Role::Group)
+            .aria_label(ANOTHER_MACHINE)
+            .test_support()
             .gap_3()
+            .when(self.keeps_place(), |this| {
+                this.aria_description(OPEN_ANOTHER_FIRST).child(
+                    Label::new(OPEN_ANOTHER_FIRST)
+                        .id(SSH_FIELDS_REASON_ID)
+                        .text_sm()
+                        .text_color(paint.muted),
+                )
+            })
             .child(text_field(
                 &self.destination,
                 (
@@ -722,9 +1014,11 @@ impl WorkspaceForm {
     }
 
     /// HTTPS, with its port while it is chosen, or always the port-forward;
-    /// each choice with its text under it.
+    /// each choice with its text under it. On the open Workspace neither
+    /// can be chosen, nor is a Tab stop.
     fn connection_choice(&self, paint: &Paint, cx: &Context<WorkspacesPage>) -> impl IntoElement {
         let (https, forward) = (cx.entity().downgrade(), cx.entity().downgrade());
+        let disabled = self.keeps_place();
         arrow_keys(
             radio_group(CONNECTION_ID, CONNECTION_LABEL),
             Group::Connection,
@@ -738,6 +1032,8 @@ impl WorkspaceForm {
                     .child(
                         choice(CONNECTION_HTTPS_ID, HTTPS_CHOICE, self.https, (1, 2), paint)
                             .track_focus(&self.connection_radios[0])
+                            .disabled(disabled)
+                            .when(disabled, |radio| radio.opacity(DISABLED_OPACITY))
                             .on_change(move |_, _, _, cx| {
                                 let _ =
                                     https.update(cx, |page, cx| page.choose_connection(true, cx));
@@ -766,6 +1062,8 @@ impl WorkspaceForm {
                             paint,
                         )
                         .track_focus(&self.connection_radios[1])
+                        .disabled(disabled)
+                        .when(disabled, |radio| radio.opacity(DISABLED_OPACITY))
                         .on_change(move |_, _, _, cx| {
                             let _ =
                                 forward.update(cx, |page, cx| page.choose_connection(false, cx));
@@ -779,9 +1077,10 @@ impl WorkspaceForm {
 
 impl WorkspacesPage {
     /// Checks every field shown: each refusal shows under its field; else
-    /// the page says [`PageEvent::Create`] (the New form) or
-    /// [`PageEvent::Edit`] (the Edit form) with the name trimmed and the
-    /// runtime the fields make.
+    /// the page says [`PageEvent::Create`] (the New form),
+    /// [`PageEvent::Rename`] (the Rename form) or [`PageEvent::EditRuntime`]
+    /// (the Edit form) with the names trimmed and the runtime's place the
+    /// fields make.
     ///
     /// On a refusal the first field refused, top to bottom, takes the focus
     /// and is scrolled into view with room for its refusal below it.
@@ -790,26 +1089,18 @@ impl WorkspacesPage {
             return;
         };
         form.error = None;
-        let event = match form.read(cx) {
-            Some((name, runtime)) => Some(match &form.kind {
-                FormKind::New => {
-                    tracing::debug!("create, from the start page");
-                    PageEvent::Create { name, runtime }
-                }
-                FormKind::Edit { id, .. } => {
-                    tracing::debug!(workspace = %id, "edit, from the start page");
-                    PageEvent::Edit {
-                        id: id.clone(),
-                        name,
-                        runtime,
-                    }
-                }
-            }),
-            None => {
-                tracing::debug!("a field of the form is refused");
-                None
+        let event = form.read(cx);
+        match &event {
+            Some(PageEvent::Create { .. }) => tracing::debug!("create, from the start page"),
+            Some(PageEvent::Rename { id, .. }) => {
+                tracing::debug!(workspace = %id, "rename, from the start page")
             }
-        };
+            Some(PageEvent::EditRuntime { workspace, .. }) => {
+                tracing::debug!(workspace = %workspace, "a runtime's edit, from the start page")
+            }
+            Some(_) => {}
+            None => tracing::debug!("a field of the form is refused"),
+        }
         let refused = form
             .first_refused()
             .map(|field| (field.input.clone(), field.part.drawn.0.get()));
@@ -823,20 +1114,25 @@ impl WorkspacesPage {
         cx.notify();
     }
 
-    /// A field's refusal goes once it changes.
-    fn field_changed(&mut self, name: FieldName, cx: &mut Context<Self>) {
+    /// A field's refusal goes once it changes. A change of the SSH
+    /// destination is the runtime name's new placeholder.
+    fn field_changed(&mut self, name: FieldName, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(form) = self.form.as_mut() {
             if form.field_mut(name).error.take().is_some() {
                 cx.notify();
+            }
+            if name == FieldName::Destination {
+                form.show_runtime_default(window, cx);
             }
         }
     }
 
     /// The New form's choice: on another machine (`ssh`), or on this
-    /// computer.
-    fn choose_where(&mut self, ssh: bool, cx: &mut Context<Self>) {
-        if let Some(form) = self.form.as_mut().filter(|form| form.edits().is_none()) {
+    /// computer. The runtime name's placeholder follows it.
+    fn choose_where(&mut self, ssh: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(form) = self.form.as_mut().filter(|form| form.is_new()) {
             form.ssh = ssh;
+            form.show_runtime_default(window, cx);
             cx.notify();
         }
     }
@@ -868,7 +1164,7 @@ impl WorkspacesPage {
         tracing::debug!(?group, next, "a choice's arrow key");
         to.focus(window, cx);
         match group {
-            Group::Where => self.choose_where(next == 1, cx),
+            Group::Where => self.choose_where(next == 1, window, cx),
             Group::Connection => self.choose_connection(next == 0, cx),
         }
     }
@@ -994,6 +1290,7 @@ fn field_of(
     let input = Input::new(&field.input)
         .id(input_id)
         .aria_label(label)
+        .disabled(field.disabled)
         .small();
     field.part.wrap(
         v_flex()
@@ -1008,7 +1305,7 @@ fn field_of(
             })
             // The input has no way to point at its error, so the line is a
             // status that announces itself.
-            .when_some(field.error, |this, text| {
+            .when_some(field.error.clone(), |this, text| {
                 this.child(status(error_id, text, paint.danger))
             }),
     )

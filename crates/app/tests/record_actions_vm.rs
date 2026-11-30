@@ -565,13 +565,21 @@ const AFTER_SUBJECT: &str = " is listed by GitHub. Starting checks out your loca
 
 /// Where a start of a Workspace whose runtime is this computer happens.
 fn here() -> StartPlace {
-    start_place("Local", false)
+    start_place("this computer", false)
 }
 
 #[test]
 fn the_start_question_says_where_it_happens() {
-    assert_eq!(start_place("Local", false), StartPlace::ThisComputer);
-    assert_eq!(start_place("Build box", true), StartPlace::AnotherMachine);
+    assert_eq!(
+        start_place("this computer", false),
+        StartPlace::ThisComputer
+    );
+    assert_eq!(
+        start_place("dev@build.example", true),
+        StartPlace::AnotherMachine {
+            runtime: "dev@build.example".into()
+        }
+    );
     // On this computer.
     assert_eq!(
         start_agent_question(&pull7(), "change", &pull_fields(), "GitHub", &here()),
@@ -581,26 +589,25 @@ fn the_start_question_says_where_it_happens() {
          them. Git LFS files stay as pointers. No agent runs until you send it a message. Once you \
          do, the branch's own files can instruct the agent and run commands on this computer."
     );
-    // In a Workspace whose runtime is another machine, the match, the
-    // checkout and the agent's commands happen there. The Workspace is no
-    // machine: its name is not in the question.
+    // On a runtime on another machine, dev@build.example, the match, the
+    // checkout and the agent's commands happen there. The question names
+    // the runtime.
     let there = start_agent_question(
         &pull7(),
         "change",
         &pull_fields(),
         "GitHub",
-        &start_place("Build box", true),
+        &start_place("dev@build.example", true),
     );
     assert_eq!(
         there,
         "The branch of pull request #7 is listed by GitHub. Starting checks out the branch of that \
-         name in the repository on this Workspace's runtime (another machine), as it is there \
-         now, into a new worktree on that machine: nothing is fetched, so it may not be the \
-         latest, and it may hold files someone else wrote. No git hook runs on them. Git LFS files \
-         stay as pointers. No agent runs until you send it a message. Once you do, the branch's \
-         own files can instruct the agent and run commands on that machine."
+         name in the repository on dev@build.example, as it is there now, into a new worktree on \
+         that machine: nothing is fetched, so it may not be the latest, and it may hold files \
+         someone else wrote. No git hook runs on them. Git LFS files stay as pointers. No agent \
+         runs until you send it a message. Once you do, the branch's own files can instruct the \
+         agent and run commands on that machine."
     );
-    assert!(!there.contains("Build box"), "{there}");
     assert!(!there.contains("this computer"), "{there}");
 }
 

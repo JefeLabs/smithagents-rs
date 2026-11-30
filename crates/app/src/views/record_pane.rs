@@ -44,13 +44,14 @@
 //!   notification says the intent is in the Intents list.
 //! - For a record with a repository and a branch (a pull request, a branch),
 //!   "Start an agent from this branch…" ([`start_agent_question`]): what is
-//!   checked out is the owner's local branch of that name as it is, its
-//!   files may be someone else's, and once the agent is sent a message they
-//!   can instruct it, on the machine the Workspace's daemon runs on. Once
+//!   checked out is the branch of that name in the repository on the
+//!   runtime as it is, its files may be someone else's, and once the agent
+//!   is sent a message they can instruct it, on the machine the runtime's
+//!   daemon runs on. Once
 //!   such a record has stayed the one shown for [`MATCH_REST`] (a selection
 //!   the keys move on sooner, or a right dock that shows something else by
 //!   then, asks nothing), the pane asks the daemon once (`repo_match`)
-//!   whether a source repository of this Workspace has that local branch,
+//!   whether one of its source repositories has that local branch,
 //!   and the button is drawn only once it says so, for that record as it is
 //!   shown. Any other answer draws no button and says nothing, and is not
 //!   asked again until the record is shown anew or changes, unless no

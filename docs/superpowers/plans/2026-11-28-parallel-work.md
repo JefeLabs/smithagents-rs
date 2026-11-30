@@ -28,7 +28,7 @@ Last updated 2026-11-29.
 | E1 | agent programs: Claude Code, agy and Codex | designed (`specs/2026-11-29-agent-programs-design.md` on its branch): one adapter per program over one shared runner, an agent keeps its program, sign-in variables and holds per program; four plans, written after A1's plan for the agent's environment, which is prepared for it (the sign-in variables are a rule handed to the builder of an agent's process). The Codex plan waits for a Codex subscription | `feat/agent-programs` | `.worktrees/agent-programs` | `smithagents-rs-51` | A1's plan for the agent's environment, to build |
 | B2 | runtime providers | not started. Planned providers: Coder, RunPod, Thunder Compute, and a container on this computer (the daemon inside it: a runtime of its own). Whatever a provider creates is reached over SSH, so what B1 builds (install, recovery, the data path) applies to each | | | | B1 and A2; a build slot |
 | B4 | agent isolation | not started. The strategy a runtime's daemon runs an agent with, one of three: folder, worktree or container. Folder and worktree exist today (which one follows from whether the repository has source control); the part makes the strategy a choice and builds the container one, with the daemon outside it: still one runtime. A container assumes source control: its changes are delivered as a pull request | | | | B1; a build slot |
-| B3 | a Workspace and its runtimes | designed 2026-11-30 (`specs/2026-11-30-workspace-runtimes-design.md`), moved forward after the owner said the built screens misrepresent a Workspace (it is the grouping made in the app and never runs somewhere: its runtimes do, each a destination where a daemon runs and manages its agents). Four plans; the first, the words, the model and the file with one runtime per Workspace still (`plans/2026-11-30-workspace-runtimes-words-model-file.md`), is being built. B1's third plan builds its screens after it, as "add a runtime on another machine" | `feat/workspace-runtimes` | `.worktrees/workspace-runtimes` | `smithagents-rs-51` | five questions for the owner at the design's end, each with a decision taken meanwhile |
+| B3 | a Workspace and its runtimes | designed 2026-11-30 (`specs/2026-11-30-workspace-runtimes-design.md`), moved forward after the owner said the built screens misrepresent a Workspace (it is the grouping made in the app and never runs somewhere: its runtimes do, each a destination where a daemon runs and manages its agents). Four plans; the first, the words, the model and the file with one runtime per Workspace still (`plans/2026-11-30-workspace-runtimes-words-model-file.md`), is merged into `main`, 2026-11-30: the list's file holds each Workspace's runtimes (and keeps what a newer or an older app wrote), runtimes have names, the Workspaces page shows a Workspace's card with its runtime's own row and menu, the open Workspace can be renamed, and nothing on screen, in the guides or in the daemon's sentences says a Workspace runs somewhere; two vocabulary tests hold the words. Next on this chain: the screens of B1's third plan, planned again as "add a runtime on another machine" (thirteen tasks), then the second plan (several runtimes in a Workspace, one shown at a time) | `feat/workspace-runtimes` | `.worktrees/workspace-runtimes` | `smithagents-rs-51` | five questions for the owner at the design's end, each with a decision taken meanwhile |
 | D3 to D7, A3 | see the roadmap | not started | | | | the part before each; a build slot |
 
 Branch and worktree names are reserved, not made: make them when the work
@@ -36,11 +36,13 @@ starts, from `main` as it is then.
 
 ## What may run side by side
 
-- **Now:** B3's build (its first plan) and E1's build (its first plan,
-  agent providers, on `feat/agent-programs`). A1 and D2 have merged, and so
-  has the machine side of B1's third plan; its screens wait for B3's first
-  plan. They touch different parts of the code (below); each edits the
-  app's shell only where its task says.
+- **Now:** E1's build (its first plan, agent providers, on
+  `feat/agent-programs`), D3's build (plugin actions, the daemon's side, on
+  `feat/plugin-actions`, on top of the agent providers) and B1's screens
+  ("add a runtime on another machine"). A1 and D2 have merged, and so have
+  the machine side of B1's third plan and B3's first plan. They touch
+  different parts of the code (below); each edits the app's shell only
+  where its task says.
 - **D1 and C1 have merged.** A plugin manifest says `[[commands]]` and
   `from_command`; the limits are in `main` with their own Settings section.
   A branch cut before either rebases onto `main` before its next task.

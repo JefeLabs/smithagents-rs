@@ -189,7 +189,7 @@ fn main() -> ExitCode {
     }));
     // Before anything runs git. Nothing does at start: where git is not
     // installed, running it can open the system's dialog offering to
-    // install it, and a Workspace of plain folders needs none.
+    // install it, and a daemon whose repositories are all plain folders needs none.
     git::set_program(opts.git_bin.clone());
 
     let paths = match resolve_paths(opts.home.clone()) {

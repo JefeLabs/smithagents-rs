@@ -41,7 +41,7 @@ fn https() -> Option<HttpsListen> {
     })
 }
 
-/// A Connector on a scripted remote of a Workspace with HTTPS at
+/// A Connector on a scripted remote of a runtime with HTTPS at
 /// 127.0.0.1, whose check finds this app's daemon running with `lockfile`.
 async fn scripted(lockfile: &DaemonInfo) -> (Arc<ScriptedRemote>, Connector) {
     let remote = ScriptedRemote::new(scripted_config(https(), Some("127.0.0.1")));
@@ -85,7 +85,7 @@ async fn the_token_is_in_no_ssh_argument_and_no_log_line() {
     assert!(matches!(on_https.path, PathInUse::Https { .. }));
     an_agent_answers(&on_https.client, &fake.scratch().join("one"), &fake).await;
 
-    // The same daemon through a Workspace that always uses the forward:
+    // The same daemon through a runtime that always uses the forward:
     // the check, and the forward.
     let mut forward = Connector::start(
         Arc::new(SshRemote::new(fake.config(None))),

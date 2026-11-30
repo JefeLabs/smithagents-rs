@@ -73,10 +73,12 @@ fn click(cx: &mut TestAppContext, window: WindowHandle<Root>, id: impl Into<Elem
 }
 
 /// Makes the window the active one, as the app's is: focus listeners hear
-/// only an active window's focus.
+/// only an active window's focus. The test platform activates a window in a
+/// task of its own, which is run here, so the window is active on return.
 fn activate(cx: &mut TestAppContext, window: WindowHandle<Root>) {
     cx.update_window(window.into(), |_, window, _| window.activate_window())
         .unwrap();
+    cx.run_until_parked();
     frame(cx, window);
 }
 

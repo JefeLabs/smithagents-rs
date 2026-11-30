@@ -13,7 +13,8 @@ const DAEMON_BIN: &str = "smithagentsd";
 fn main() {
     init_logging();
     // The app home: the same home rule the daemon uses, made absolute like
-    // the daemon does. It is the `local` Workspace's daemon home.
+    // the daemon does. It is the daemon home of the built-in Workspace's
+    // runtime.
     let app_home = smithagents_core::daemon::home_from_env();
     let app_home = std::path::absolute(&app_home).unwrap_or(app_home);
     let daemon_bin = daemon_bin();
@@ -30,7 +31,7 @@ fn main() {
         app_home,
         daemon_bin,
         version: smithagents_core::VERSION.to_owned(),
-        // A Workspace on another machine is reached with the system's
+        // A runtime on another machine is reached with the system's
         // `ssh`, found on PATH: the only place it is named.
         ssh_program: "ssh".into(),
     };

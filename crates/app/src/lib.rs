@@ -63,8 +63,8 @@ use crate::link::LinkConfig;
 use crate::settings::AppSettingsStore;
 use crate::shell::{ShellOptions, TabHostFactory};
 use crate::tabs::{page_origin_from, PAGE_ORIGIN_ENV};
-use crate::workspace_vm::shown_name_or_id;
-use crate::workspaces::{Runtime, Workspace};
+use crate::workspace_vm::runtime_in_sentence;
+use crate::workspaces::{Place, Workspace};
 
 /// The main window's title.
 pub const WINDOW_TITLE: &str = "SmithAgents";
@@ -76,15 +76,15 @@ pub struct AppConfig {
     /// Where the app keeps its files (`SMITHAGENTS_HOME` or `~/.smithagents`,
     /// made absolute): the list of Workspaces, the files every Workspace
     /// shares, and every Workspace's folder
-    /// ([`workspace_folder`](workspaces::workspace_folder)). It is `local`'s
-    /// folder and daemon home.
+    /// ([`workspace_folder`](workspaces::workspace_folder)). It is the
+    /// built-in Workspace's folder and the daemon home of its runtime.
     pub app_home: PathBuf,
-    /// The daemon's executable, which a Workspace's link starts when no
-    /// daemon runs in its folder.
+    /// The daemon's executable, which the link to a runtime on this computer
+    /// starts when no daemon runs in its daemon home.
     pub daemon_bin: PathBuf,
     /// The daemon version this app expects.
     pub version: String,
-    /// The `ssh` program a Workspace on another machine is reached with.
+    /// The `ssh` program a runtime on another machine is reached with.
     /// `host-desktop` names the system's `ssh`; tests name `fake-ssh`.
     pub ssh_program: PathBuf,
 }
@@ -94,32 +94,35 @@ pub struct AppConfig {
 /// the appearance settings in the app home. No page origin, capturer or file
 /// picker: `run`'s factory adds those to what this returns.
 ///
-/// The link of a Workspace on this computer is
+/// The link to a runtime on this computer is
 /// `LinkConfig::new(folder, daemon_bin, version)`: `folder` is its daemon's
-/// home. That of a Workspace on another machine is
+/// home. That to a runtime on another machine is
 /// `LinkConfig::remote(SshRemote::new(runtime.remote_config(ssh_program)),
-/// <its name as shown>, version)`: its daemon's home is on that machine,
-/// and its app files are in `folder` all the same. Building it runs
-/// nothing: the link's thread does, once the shell starts it.
+/// runtime_in_sentence(runtime), version)`: its daemon's home is on that
+/// machine, and the Workspace's app files are in `folder` all the same.
+/// Building it runs nothing: the link's thread does, once the shell starts
+/// it. The link goes to the runtime the Workspace uses
+/// ([`Workspace::runtime`]); one whose first runtime this version cannot
+/// use, which the root never opens, has none.
 ///
 /// The one place a Workspace's paths are decided. For `local`, whose folder
 /// is the app home, every path is the one the app used before there were
 /// several Workspaces.
 pub fn shell_options(app: &AppConfig, workspace: &Workspace, folder: &Path) -> ShellOptions {
-    let link = match &workspace.runtime {
-        Runtime::Local => LinkConfig::new(
+    let link = workspace.runtime().map(|runtime| match &runtime.place {
+        Place::ThisComputer => LinkConfig::new(
             folder.to_owned(),
             app.daemon_bin.clone(),
             app.version.clone(),
         ),
-        Runtime::Ssh(ssh) => LinkConfig::remote(
+        Place::Ssh(ssh) => LinkConfig::remote(
             Arc::new(SshRemote::new(ssh.remote_config(&app.ssh_program))),
-            shown_name_or_id(&workspace.name, &workspace.id),
+            runtime_in_sentence(runtime),
             app.version.clone(),
         ),
-    };
+    });
     ShellOptions {
-        link: Some(link),
+        link,
         layout: Some(LayoutStore::new(&app.app_home)),
         settings: Some(AppSettingsStore::new(&app.app_home)),
         app_state: Some(AppStateStore::new(folder)),

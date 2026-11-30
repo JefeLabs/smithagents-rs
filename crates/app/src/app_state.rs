@@ -38,8 +38,9 @@ pub struct AppState {
     #[serde(serialize_with = "rail_entry_name")]
     pub right_pane: Option<RailEntry>,
     /// The tool the bottom pane showed last, by its full id
-    /// (`<plugin>:<tool>`): a tool of this Workspace's daemon. It is kept
-    /// while the daemon does not list it, and shown again once it does.
+    /// (`<plugin>:<tool>`): a tool of the daemon on the Workspace's runtime.
+    /// It is kept while the daemon does not list it, and shown again once it
+    /// does.
     pub bottom_tool: Option<String>,
 }
 
