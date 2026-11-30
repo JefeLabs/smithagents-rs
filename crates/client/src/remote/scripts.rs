@@ -22,9 +22,11 @@
 //!
 //! All read the same in this machine's `/bin/sh` (bash in its POSIX mode),
 //! in a Linux `dash`, in ksh93 and in `zsh --emulate sh` (the tests run all
-//! four), and the check and the start in busybox's `sh` too (run by hand on
-//! a Linux machine): no `local`, `[[`, arrays, `echo -n`, `$'…'`, `source`
-//! or `pipefail`. What a reader might take for a difference:
+//! four), and in busybox's `sh` too: every script was run there by hand, on
+//! a scratch Linux machine over a real SSH connection, after the tasks that
+//! wrote them (the start's questions, then copy, activate, stop and the
+//! log, then the machine's three checks). No `local`, `[[`, arrays, `echo
+//! -n`, `$'…'`, `source` or `pipefail`. What a reader might take for a difference:
 //! - `${h#??}` drops the `~/` a `case` pattern matched: `~` written in the
 //!   word of `${h#~/}` would be expanded by the shell itself.
 //! - `${l#*pid?:}` and `${p%%,*}` (patterns in a parameter expansion, inside
@@ -371,7 +373,7 @@ macro_rules! login_path {
 pub const CHECK_SCRIPT: Script = checked(check_body!());
 
 /// "Check the machine", its first call: the home as the owner typed it
-/// (`$1`) and the Workspace's HTTPS port (`$2`, digits, or empty for none).
+/// (`$1`) and the daemon's HTTPS port (`$2`, digits, or empty for none).
 ///
 /// It runs the check whole ([`CHECK_SCRIPT`]), then prints
 /// `smithagents_machine=1` and a line for each of these, each value on one
@@ -745,9 +747,11 @@ macro_rules! copy_failed {
 /// answer are its bound. Exactly `$2` makes `bin.part` the new `bin.new`
 /// (one `mv`) and prints `copied=1`; anything else, no file there included,
 /// removes `bin.part` and prints `copied=0` and `got=` with that line (empty
-/// when there was none). So a `bin.new` there is always a whole, checked
-/// copy; a copy killed in the middle leaves a `bin.part`, which the next
-/// one removes first. `bin` and a running daemon are never touched, and the
+/// when there was none). A `bin.new` there by then (another copy's, made
+/// since the test above) fails it as a leftover that stays does, rather
+/// than move this copy inside that one. So a `bin.new` there is always a
+/// whole, checked copy; a copy killed in the middle leaves a `bin.part`,
+/// which the next one removes first. `bin` and a running daemon are never touched, and the
 /// lockfile is neither read nor printed.
 pub const COPY_SCRIPT: Script = checked(concat!(
     home!(),
@@ -781,7 +785,10 @@ pub const COPY_SCRIPT: Script = checked(concat!(
     "; then set -- \"$tm\" -k 1 5; else set --; fi; ",
     "g=; if [ -f \"$k/smithagentsd\" ]; then g=\"$(\"$@\" \"$k/smithagentsd\" --version ",
     "</dev/null 2>/dev/null | dd ibs=1 count=4096 2>/dev/null | head -n 1)\"; fi; ",
-    "if [ -n \"$v\" ] && [ \"$g\" = \"$v\" ]; then e=\"$(mv \"$k\" \"$n\" 2>&1)\" || ",
+    "if [ -n \"$v\" ] && [ \"$g\" = \"$v\" ]; then ",
+    "if [ -e \"$n\" ] || [ -h \"$n\" ]; then rm -rf \"$k\"; echo copied=0; ",
+    "echo \"failed=an earlier copy could not be removed there\"; exit 0; fi; ",
+    "e=\"$(mv \"$k\" \"$n\" 2>&1)\" || ",
     copy_failed!("mv", "tail"),
     "echo copied=1; else rm -rf \"$k\"; ",
     "echo copied=0; printf \"got=%s\" \"$g\"; echo; fi",
@@ -804,9 +811,12 @@ pub const COPY_SCRIPT: Script = checked(concat!(
 /// the daemon (`stop!`, which prints `stopped=`); one that did not stop
 /// ends it there, with nothing moved. Then `bin.old` is removed, `bin`
 /// (when there: a first install has none) moved to `bin.old`, `bin.new` to
-/// `bin`, and `bin.old` removed: `moved=1`. A step that fails puts
+/// `bin`, and `bin.old` removed: `moved=1`. A `bin` there again just before
+/// `bin.new` is moved (another activation's first step put it back) fails
+/// that step, rather than move `bin.new` inside it. A step that fails puts
 /// `bin.old` back as `bin` where `bin` is gone, and prints `moved=0` and
-/// `failed=` with its last line.
+/// `failed=` with its last line, or `the new daemon could not be put in
+/// place` when it printed none.
 ///
 /// Then, the daemon having been stopped either way, the start's whole body
 /// runs (`start_body!`, the same text as [`START_SCRIPT`] after the home):
@@ -833,9 +843,10 @@ pub const ACTIVATE_SCRIPT: Script = checked(concat!(
     "if [ -e \"$o\" ] || [ -h \"$o\" ]; then m=0; fi; ",
     "if [ \"$m\" = 1 ] && { [ -e \"$b\" ] || [ -h \"$b\" ]; }; then ",
     "e=\"$(mv \"$b\" \"$o\" 2>&1)\" || m=0; fi; ",
-    "if [ \"$m\" = 1 ]; then e=\"$(mv \"$n\" \"$b\" 2>&1)\" || { m=0; ",
+    "if [ \"$m\" = 1 ]; then if [ -e \"$b\" ] || [ -h \"$b\" ]; then m=0; e=; ",
+    "else e=\"$(mv \"$n\" \"$b\" 2>&1)\" || { m=0; ",
     "if [ -e \"$b\" ] || [ -h \"$b\" ]; then :; elif [ -e \"$o\" ] || [ -h \"$o\" ]; then ",
-    "mv \"$o\" \"$b\" 2>/dev/null; fi; }; fi; ",
+    "mv \"$o\" \"$b\" 2>/dev/null; fi; }; fi; fi; ",
     "if [ \"$m\" = 1 ]; then rm -rf \"$o\" 2>/dev/null; echo moved=1; else echo moved=0; ",
     "printf \"failed=%s\" \"$(printf \"%s\" \"${e:-the new daemon could not be put in place}\" ",
     "| tail -n 1)\"; echo; fi; ",
@@ -2991,6 +3002,9 @@ mod tests {
                             let least = std::time::Duration::from_secs(3);
                             assert!(took >= least, "{what}: {took:?}");
                             assert!(m.path("timeout.pids").exists(), "{what}");
+                            // The question that hung did run: nothing left
+                            // of it below is not nothing looked at.
+                            assert!(m.path("hung.pid").exists(), "{what}");
                         }
                         // Neither the hung process nor the stand-in timeout,
                         // its watcher or their sleeps outlived the start.
@@ -4069,6 +4083,90 @@ mod tests {
         assert_eq!(m.ticks(), ["0.2", "1"].repeat(17), "{shell}");
         m.deaf_to_signals(false);
         drop(deaf);
+    }
+
+    /// Two runs that meet on one machine and folder never nest one folder
+    /// inside another: a `bin.new` that another copy made after this one
+    /// removed the leftovers fails this copy as a leftover that stays does,
+    /// and a `bin` that another activation put back after this one moved
+    /// it away fails the move of `bin.new`, which stays where it is. Each
+    /// is made by a stand-in of the command just before the move (`find`,
+    /// which the copy's count runs; `mv`, which puts `bin` back at once).
+    #[test]
+    fn two_runs_that_meet_never_nest_one_folder_inside_another() {
+        std::thread::scope(|threads| {
+            for shell in shells() {
+                threads.spawn(move || {
+                    let m = Machine::new(shell);
+                    m.ps_knows_the_daemons();
+                    m.on_term(OnTerm::Ends);
+
+                    // The copy: another copy's bin.new appears while this
+                    // one counts what it unpacked.
+                    let home = m.home().join("met");
+                    let (bin, new, part) = (
+                        home.join("bin"),
+                        home.join("bin.new"),
+                        home.join("bin.part"),
+                    );
+                    m.stand_in_program(
+                        "find",
+                        "case \"$1\" in */bin.part) mkdir -p \"${1%.part}.new/plugins\";; esac\n\
+                         exec /usr/bin/find \"$@\"",
+                    );
+                    let stream = m.bundle_stream("met-bundle", STAND_IN_LINE);
+                    let out = m.run_fed(
+                        COPY_SCRIPT,
+                        &["~/met", STAND_IN_LINE, &entries(&stream)],
+                        &stream,
+                    );
+                    std::fs::remove_file(m.path("bin").join("find")).unwrap();
+                    assert_eq!(
+                        out, "copied=0\nfailed=an earlier copy could not be removed there\n",
+                        "{shell}"
+                    );
+                    assert!(!part.exists(), "{shell}");
+                    let names: Vec<_> = std::fs::read_dir(&new)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().file_name())
+                        .collect();
+                    assert_eq!(names, ["plugins"], "{shell}");
+                    std::fs::remove_dir_all(&new).unwrap();
+
+                    // The activation: `bin` is back as soon as it was moved.
+                    m.place_stand_in(&bin);
+                    m.start("~/met", "");
+                    m.place_stand_in(&new);
+                    mark(&new, "new");
+                    m.stand_in_program(
+                        "mv",
+                        "if [ $# = 2 ] && [ \"$2\" = \"$1.old\" ]; then \
+                         /bin/mv \"$1\" \"$2\" && /bin/mv \"$2\" \"$1\"; exit; fi\n\
+                         exec /bin/mv \"$@\"",
+                    );
+                    let out = m.run(ACTIVATE_SCRIPT, &["~/met", ""]);
+                    std::fs::remove_file(m.path("bin").join("mv")).unwrap();
+                    assert!(
+                        out.starts_with(
+                            "stopped=1\nmoved=0\nfailed=the new daemon could not be put in place\n"
+                        ),
+                        "{shell}: {out}"
+                    );
+                    assert_eq!(
+                        parse_activate(&out, None),
+                        Err(RemoteError::CopyFailed {
+                            last_line: "the new daemon could not be put in place".into()
+                        }),
+                        "{shell}"
+                    );
+                    assert!(
+                        marked(&new, "new") && !bin.join("bin.new").exists(),
+                        "{shell}"
+                    );
+                    assert_eq!(m.run(STOP_SCRIPT, &["~/met"]), "stopped=1\n", "{shell}");
+                });
+            }
+        });
     }
 
     /// The copied daemon's `--version` is asked through the machine's

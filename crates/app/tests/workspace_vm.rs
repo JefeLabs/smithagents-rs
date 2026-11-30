@@ -876,9 +876,17 @@ fn the_room_sentence_never_shows_one_figure_twice() {
     }
 
     // Each power of ten, each edge of a unit and of rounding to the
-    // nearest, and the least a daemon needs (100 MB): one below, at, and one
-    // above, for both figures.
-    let mut edges = vec![500_000, 100_000_000, 500_000_000, 999_500_000, u64::MAX];
+    // nearest, the edge of the figure rounded up into GB (999 MB), and the
+    // least a daemon needs (100 MB): one below, at, and one above, for both
+    // figures.
+    let mut edges = vec![
+        500_000,
+        100_000_000,
+        500_000_000,
+        999_000_000,
+        999_500_000,
+        u64::MAX,
+    ];
     edges.extend((0..=19).map(|power| 10u64.pow(power)));
     let mut sizes: Vec<u64> = edges
         .iter()

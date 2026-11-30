@@ -1,6 +1,6 @@
 //! What can go wrong on the way to a remote daemon.
 //!
-//! The app's sentences (with the Workspace's name and the destination) are
+//! The app's sentences (with the runtime's name and the destination) are
 //! made from these by the app; the `Display` texts here are for logs. No
 //! variant carries the daemon's token, a fingerprint, or what `ssh` printed
 //! on its standard output.

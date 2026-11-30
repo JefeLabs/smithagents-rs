@@ -21,6 +21,7 @@
 //! the [`MachineCheck`]; neither stops a run. Nothing here logs.
 
 use smithagents_core::daemon::{DaemonInfo, DaemonVersion};
+use smithagents_core::text;
 
 use super::bundle::{tar_len, Bundle, BundleError, BundleRoots};
 use super::check::{version_order, DaemonFound, VersionOrder};
@@ -31,6 +32,9 @@ use super::ssh::clean;
 
 /// What a copy needs free there beyond the bundle's own size: 100 MB.
 const ROOM_TO_SPARE: u64 = 100_000_000;
+/// The most characters kept of each word the other machine said for its
+/// kind (`os`, `arch`) in [`RemoteError::NoBundle`], as the app shows them.
+const KIND_WORD_CHARS: usize = 32;
 
 /// What a run does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +143,16 @@ pub fn install_stops(
 /// after a copy, for a restart [`Remote::stop`] then [`Remote::start`], and
 /// else [`Remote::start`]. Err: the step that failed and why, which was the
 /// last event told.
+///
+/// No start of the same home may run from before the copy until the run
+/// has ended: the caller holds its own link to that daemon off for the
+/// whole run (it closes the link before and opens it again after), since
+/// nothing here can. A daemon still starting has written no lockfile yet,
+/// so the activation's stop does not see it; and a start that lands
+/// between the stop's last look and the moves launches the old `bin`: the
+/// new daemon then ends with code 3 (another holds the home), the start's
+/// body waits for the old program's lockfile, and the activation answers
+/// Ok with the old program running.
 pub async fn run_install(
     remote: &dyn Remote,
     kind: InstallKind,
@@ -391,8 +405,10 @@ fn plan(
 }
 
 /// What a bundle that cannot be found or read stops a copy with. `os` and
-/// `arch` are the other machine's words, kept for the app to show bounded
-/// and cleaned. A [`BundleError`] is never printed: its fields make
+/// `arch` are the other machine's words, kept as one line of at most 32
+/// characters each (`text::line`), as the app shows them: the error is
+/// cloned into [`InstallEvent::Failed`], whose `Debug` prints them. A
+/// [`BundleError`] is never printed: its fields make
 /// `BadBundle`'s reason, `<the file, relative to the bundle's folder>:
 /// <what is wrong>`, the name and an io error's text each cleaned and
 /// bounded as `ssh`'s last line is.
@@ -400,14 +416,16 @@ fn bundle_stop(error: BundleError, os: &str, arch: &str) -> RemoteError {
     let (path, file, what) = match error {
         BundleError::NoBundle { folder } => {
             return RemoteError::NoBundle {
-                os: os.to_owned(),
-                arch: arch.to_owned(),
+                os: text::line(os, KIND_WORD_CHARS),
+                arch: text::line(arch, KIND_WORD_CHARS),
                 folder,
             }
         }
-        BundleError::NotAFile { folder, file } => {
-            (folder, file, "is a link or a special file".to_owned())
-        }
+        BundleError::NotAFile { folder, file } => (
+            folder,
+            file,
+            "is not a plain file or folder where one belongs".to_owned(),
+        ),
         BundleError::TooLong { folder, file } => {
             (folder, file, "has a name too long to copy".to_owned())
         }

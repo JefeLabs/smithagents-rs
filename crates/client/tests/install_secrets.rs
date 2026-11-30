@@ -1,7 +1,10 @@
 //! The daemon's token and its certificate's fingerprint are in no argument
 //! of `ssh` and in no log line through an install with `fake-ssh` and the
 //! daemon's bundle on a fake remote: the copy (`Ssh::run_with_input`), the
-//! activation and the log (`Ssh::run`). Neither is in what the log answers.
+//! activation, the log, the check of the machine, a restart run in order
+//! (`run_install`) and the stop (`Ssh::run`). Neither is in what the log
+//! answers, nor in the `Debug` of what the check of the machine answers and
+//! of each event a run tells.
 //!
 //! Alone in its test binary on purpose, as `connect_secrets.rs` is: tracing
 //! keeps whether a log statement is enabled in one cache for the whole
@@ -15,7 +18,11 @@
 
 mod common;
 
-use smithagents_client::remote::{Remote, RemoteError, SshRemote};
+use std::sync::Mutex;
+
+use smithagents_client::remote::{
+    run_install, BundleRoots, InstallEvent, InstallKind, Remote, RemoteError, SshRemote,
+};
 use smithagents_core::daemon::{read_lockfile, DaemonInfo, DaemonVersion};
 
 use common::{https_on, log_capture, FakeRemote};
@@ -39,11 +46,45 @@ async fn the_install_puts_no_token_in_an_argument_or_a_log_line() {
     };
     let log = remote.log().await.unwrap();
     assert_eq!(read_lockfile(&home).unwrap(), Some(info.clone()));
+    let check = remote.check_machine().await.unwrap();
+    assert_eq!(check.check.running.as_ref(), Some(&info));
+    let mut shown = vec![format!("{check:?}"), format!("{check:#?}")];
 
-    let token = info.token.expose().to_owned();
-    let fingerprint = info.tls.as_ref().unwrap().fingerprint.as_str();
-    let digits = fingerprint["sha256:".len()..].to_owned();
-    assert!(token.len() >= 32 && digits.len() == 64);
+    // A restart, its steps in order: its events as they are told.
+    let told = Mutex::new(Vec::new());
+    let bundles = BundleRoots {
+        own: None,
+        daemons_dir: fake.scratch().join("daemons"),
+    };
+    let tell = |event: InstallEvent| told.lock().unwrap().push(event);
+    let restarted = match run_install(
+        &remote,
+        InstallKind::Restart,
+        &bundles,
+        &DaemonVersion::this_build(),
+        &tell,
+    )
+    .await
+    {
+        Ok(info) => info,
+        Err((_, RemoteError::DidNotStart { exit: None, .. })) => started(&remote).await,
+        Err((step, e)) => panic!("the restart failed at {step:?}: {e}"),
+    };
+    let events = told.into_inner().unwrap();
+    assert!(events.len() >= 6, "{} events", events.len());
+    shown.extend(events.iter().map(|event| format!("{event:?}")));
+    remote.stop().await.unwrap();
+    assert_eq!(read_lockfile(&home).unwrap(), None);
+
+    let mut secrets = Vec::new();
+    for info in [&info, &restarted] {
+        let token = info.token.expose().to_owned();
+        let fingerprint = info.tls.as_ref().unwrap().fingerprint.as_str();
+        let digits = fingerprint["sha256:".len()..].to_owned();
+        assert!(token.len() >= 32 && digits.len() == 64);
+        secrets.push((token, digits));
+    }
+    let (token, digits) = secrets[0].clone();
 
     // The capture did capture: the runner's own lines are there, the copy's
     // (which is compressed) among them.
@@ -56,23 +97,29 @@ async fn the_install_puts_no_token_in_an_argument_or_a_log_line() {
         logged.contains("Compression=yes"),
         "the copy's line was not captured"
     );
-    assert!(!logged.contains(&token), "a log line holds the token");
-    assert!(
-        !logged.contains(&digits),
-        "a log line holds the fingerprint"
-    );
+    for (token, digits) in &secrets {
+        assert!(!logged.contains(token), "a log line holds the token");
+        assert!(!logged.contains(digits), "a log line holds the fingerprint");
+        for text in &shown {
+            assert!(!text.contains(token), "a Debug text holds the token");
+            assert!(!text.contains(digits), "a Debug text holds the fingerprint");
+        }
+    }
 
-    // The copy, the activation (and any start asked while it was starting)
-    // and the log.
+    // The copy, the activation (and any start asked while it was starting),
+    // the log, the check of the machine's three calls, the restart's three
+    // and more, and the stop.
     let calls = fake.ssh().calls();
-    assert!(calls.len() >= 3, "{} calls", calls.len());
+    assert!(calls.len() >= 12, "{} calls", calls.len());
     for call in &calls {
         for arg in call {
-            assert!(!arg.contains(&token), "an argument of ssh holds the token");
-            assert!(
-                !arg.contains(&digits),
-                "an argument of ssh holds the fingerprint"
-            );
+            for (token, digits) in &secrets {
+                assert!(!arg.contains(token), "an argument of ssh holds the token");
+                assert!(
+                    !arg.contains(digits),
+                    "an argument of ssh holds the fingerprint"
+                );
+            }
         }
     }
     assert!(!log.lines.is_empty(), "the daemon wrote nothing to its log");

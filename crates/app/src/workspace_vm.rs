@@ -10,8 +10,10 @@
 //! runtime's queue is held) and its menu
 //! ([`card_choices`]), the sentence of each failure on the way to a daemon
 //! on another machine ([`remote_failure_text`]) with how it names a kind of
-//! machine ([`machine_kind_text`]) and a size ([`size_text`]), and the label
-//! of the repository path in Settings ([`repo_path_label`]). Pure: no GPUI.
+//! machine ([`machine_kind_text`]) and a size ([`size_text`]; the sentence
+//! of too little room rounds the free space down and what is needed up,
+//! so that its two figures never read the same), and the label of the
+//! repository path in Settings ([`repo_path_label`]). Pure: no GPUI.
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};

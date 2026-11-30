@@ -1,4 +1,4 @@
-//! A Workspace on another machine, without one: `fake-ssh` with a fake
+//! A runtime on another machine, without one: `fake-ssh` with a fake
 //! remote machine in a scratch folder ([`FakeSsh`]), with or without a
 //! daemon put there by hand ([`FakeRemote`]), a scripted `Remote` whose
 //! answers a test queues ([`ScriptedRemote`]), and the configurations and

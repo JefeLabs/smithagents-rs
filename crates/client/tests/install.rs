@@ -21,13 +21,11 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use futures::future::BoxFuture;
 use smithagents_client::remote::{
-    install_stops, run_install, tar_len, BinFolder, Bundle, BundleRoots, CheckReport, Connector,
-    DaemonFound, DaemonLog, Forward, InstallEvent, InstallKind, MachineCheck, PathInUse, Remote,
-    RemoteConfig, RemoteError, Route, SshRemote, Step, StepNote, ACTIVATE_SCRIPT, CHECK_SCRIPT,
-    COPY_SCRIPT, LOG_SCRIPT, MACHINE_SCRIPT, OWN_CONNECTION_SCRIPT, START_SCRIPT, STOP_SCRIPT,
-    TOOLS_SCRIPT,
+    install_stops, run_install, tar_len, BinFolder, Bundle, BundleRoots, Connector, DaemonFound,
+    InstallEvent, InstallKind, MachineCheck, PathInUse, Remote, RemoteError, SshRemote, Step,
+    StepNote, ACTIVATE_SCRIPT, CHECK_SCRIPT, COPY_SCRIPT, LOG_SCRIPT, MACHINE_SCRIPT,
+    OWN_CONNECTION_SCRIPT, START_SCRIPT, STOP_SCRIPT, TOOLS_SCRIPT,
 };
 use smithagents_core::daemon::{read_lockfile, DaemonInfo, DaemonVersion};
 
@@ -618,6 +616,24 @@ async fn install_stops_names_every_stop_in_order() {
             folder: None
         }]
     );
+    // Its words, as long and as odd as that machine printed them, are kept
+    // as one line of 32 characters each: the event of the step that failed
+    // prints them. (The check's own report keeps them as they came.)
+    odd.check.os = format!("os\u{1b}[31m\u{202e}{}", "x".repeat(1024 * 1024));
+    odd.check.arch = "arch\nnext".into();
+    let [RemoteError::NoBundle { os, arch, .. }] =
+        &install_stops(&odd, Install, &no_bundle, &this())[..]
+    else {
+        panic!("not NoBundle alone");
+    };
+    assert_eq!(os, &format!("os [31m {}\u{2026}", "x".repeat(23)));
+    assert_eq!(arch, "arch next");
+    let remote = remote_with(odd);
+    let (_, events) = run(&*remote, Install, &no_bundle).await;
+    let Some(failed @ Failed(Copy, RemoteError::NoBundle { .. })) = events.last() else {
+        panic!("the run did not fail at the copy");
+    };
+    assert!(format!("{failed:?}").len() < 512);
 }
 
 /// A bundle that cannot be copied says which file, relative to its folder,
@@ -633,7 +649,7 @@ async fn a_bundle_that_cannot_be_copied_says_which_file_and_why() {
     std::os::unix::fs::symlink("/path/to/elsewhere", plugins.join("x")).unwrap();
     let link = RemoteError::BadBundle {
         path: folder.clone(),
-        reason: "plugins/x: is a link or a special file".into(),
+        reason: "plugins/x: is not a plain file or folder where one belongs".into(),
     };
     assert_eq!(
         install_stops(&check, Install, &bundles, &this()),
@@ -643,6 +659,21 @@ async fn a_bundle_that_cannot_be_copied_says_which_file_and_why() {
     let (answer, _) = run(&*remote, Install, &bundles).await;
     assert_eq!(answer, Err((Copy, link)));
     assert_eq!(remote.asked(), [Asked::CheckMachine]);
+
+    // A plain file where the plugins' folder belongs.
+    std::fs::remove_file(plugins.join("x")).unwrap();
+    std::fs::remove_dir(&plugins).unwrap();
+    std::fs::write(&plugins, "").unwrap();
+    assert_eq!(
+        install_stops(&check, Install, &bundles, &this()),
+        [RemoteError::BadBundle {
+            path: folder.clone(),
+            reason: "plugins: is not a plain file or folder where one belongs".into(),
+        }]
+    );
+    std::fs::remove_file(&plugins).unwrap();
+    std::fs::create_dir(&plugins).unwrap();
+    std::os::unix::fs::symlink("/path/to/elsewhere", plugins.join("x")).unwrap();
 
     // A folder that cannot be read: the system's words, and no path.
     std::fs::remove_file(plugins.join("x")).unwrap();
@@ -800,69 +831,78 @@ async fn the_progress_ends_at_its_total() {
     assert!(events.contains(&Done(Copy, StepNote::Copied { bytes: total })));
 }
 
-/// A scripted remote whose copy counts one byte more than its stream,
-/// which no real copy does.
-struct OverCounting(Arc<ScriptedRemote>);
-
-impl Remote for OverCounting {
-    fn config(&self) -> &RemoteConfig {
-        self.0.config()
-    }
-
-    fn check(&self) -> BoxFuture<'_, Result<CheckReport, RemoteError>> {
-        self.0.check()
-    }
-
-    fn start(&self) -> BoxFuture<'_, Result<DaemonInfo, RemoteError>> {
-        self.0.start()
-    }
-
-    fn route(&self) -> BoxFuture<'_, Result<Route, RemoteError>> {
-        self.0.route()
-    }
-
-    fn forward(&self, remote_port: u16) -> BoxFuture<'_, Result<Forward, RemoteError>> {
-        self.0.forward(remote_port)
-    }
-
-    fn copy<'a>(
-        &'a self,
-        bundle: &'a Bundle,
-        _expected: &'a DaemonVersion,
-        progress: &'a (dyn Fn(u64) + Send + Sync),
-    ) -> BoxFuture<'a, Result<(), RemoteError>> {
-        Box::pin(async move {
-            progress(tar_len(bundle) + 1);
-            Ok(())
-        })
-    }
-
-    fn activate(&self) -> BoxFuture<'_, Result<DaemonInfo, RemoteError>> {
-        self.0.activate()
-    }
-
-    fn stop(&self) -> BoxFuture<'_, Result<(), RemoteError>> {
-        self.0.stop()
-    }
-
-    fn log(&self) -> BoxFuture<'_, Result<DaemonLog, RemoteError>> {
-        self.0.log()
-    }
-
-    fn check_machine(&self) -> BoxFuture<'_, Result<MachineCheck, RemoteError>> {
-        self.0.check_machine()
-    }
-}
-
-/// A copy that counts past its total fails a test build, rather than show
-/// a full bar while bytes still go.
+/// A copy that counts past its stream is caught by a `debug_assert!`, which
+/// only a test build has: this type and its test are built only there.
 #[cfg(debug_assertions)]
-#[tokio::test]
-#[should_panic(expected = "the copy counted more than its stream")]
-async fn a_copy_that_counts_past_its_total_fails_a_test_build() {
-    let (_scratch, bundles) = daemons(Some(48_000_000));
-    let remote = OverCounting(remote_with(machine_check(DaemonFound::Missing, None)));
-    let _ = run(&remote, Install, &bundles).await;
+mod over_counting {
+    use futures::future::BoxFuture;
+    use smithagents_client::remote::{CheckReport, DaemonLog, Forward, RemoteConfig, Route};
+
+    use super::*;
+
+    /// A scripted remote whose copy counts one byte more than its stream,
+    /// which no real copy does.
+    struct OverCounting(Arc<ScriptedRemote>);
+
+    impl Remote for OverCounting {
+        fn config(&self) -> &RemoteConfig {
+            self.0.config()
+        }
+
+        fn check(&self) -> BoxFuture<'_, Result<CheckReport, RemoteError>> {
+            self.0.check()
+        }
+
+        fn start(&self) -> BoxFuture<'_, Result<DaemonInfo, RemoteError>> {
+            self.0.start()
+        }
+
+        fn route(&self) -> BoxFuture<'_, Result<Route, RemoteError>> {
+            self.0.route()
+        }
+
+        fn forward(&self, remote_port: u16) -> BoxFuture<'_, Result<Forward, RemoteError>> {
+            self.0.forward(remote_port)
+        }
+
+        fn copy<'a>(
+            &'a self,
+            bundle: &'a Bundle,
+            _expected: &'a DaemonVersion,
+            progress: &'a (dyn Fn(u64) + Send + Sync),
+        ) -> BoxFuture<'a, Result<(), RemoteError>> {
+            Box::pin(async move {
+                progress(tar_len(bundle) + 1);
+                Ok(())
+            })
+        }
+
+        fn activate(&self) -> BoxFuture<'_, Result<DaemonInfo, RemoteError>> {
+            self.0.activate()
+        }
+
+        fn stop(&self) -> BoxFuture<'_, Result<(), RemoteError>> {
+            self.0.stop()
+        }
+
+        fn log(&self) -> BoxFuture<'_, Result<DaemonLog, RemoteError>> {
+            self.0.log()
+        }
+
+        fn check_machine(&self) -> BoxFuture<'_, Result<MachineCheck, RemoteError>> {
+            self.0.check_machine()
+        }
+    }
+
+    /// A copy that counts past its total fails a test build, rather than show
+    /// a full bar while bytes still go.
+    #[tokio::test]
+    #[should_panic(expected = "the copy counted more than its stream")]
+    async fn a_copy_that_counts_past_its_total_fails_a_test_build() {
+        let (_scratch, bundles) = daemons(Some(48_000_000));
+        let remote = OverCounting(remote_with(machine_check(DaemonFound::Missing, None)));
+        let _ = run(&remote, Install, &bundles).await;
+    }
 }
 
 #[tokio::test]

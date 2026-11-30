@@ -144,6 +144,12 @@ pub trait Remote: Send + Sync + 'static {
     /// Stops the daemon there, puts bin.new in bin's place, starts the daemon as start does
     /// (ACTIVATE_LIMIT, 60 s; its doc names what it can spend: the connection, stop's 17 s, the
     /// moves, the two questions' 7 s, the 10 s wait, the owner's login script).
+    ///
+    /// No start of the same home may run from before the copy until the activation has ended:
+    /// the caller holds its link to that daemon off (see [`super::run_install`]). A daemon still
+    /// starting has no lockfile yet, so the stop does not see it, and a start between the stop's
+    /// last look and the moves launches the old `bin`; the activation then answers Ok with the
+    /// old program running.
     fn activate(&self) -> BoxFuture<'_, Result<DaemonInfo, RemoteError>>;
     /// STOP_LIMIT, 35 s (the connection, 15 s for SIGTERM, 2 s after SIGKILL, the looks between
     /// its ticks).
@@ -537,8 +543,9 @@ fn push_run(out: &mut String, run: &mut String) {
 /// `started=1` and the first `lock=` after it is the daemon's lockfile;
 /// `started=0`, its `exit=` (empty: no code, the daemon did not end in
 /// time) and, after `log_begin=1`, the log's lines, which are shown in a
-/// sentence: cleaned and bounded as `ssh`'s last line is, blank ones
-/// dropped, the last [`LOG_LINES`] kept. `https_port` is the port the
+/// sentence: each run of 64 or more hex digits hidden as the log's read
+/// hides it ([`parse_log`]), then cleaned and bounded as `ssh`'s last line
+/// is, blank ones dropped, the last [`LOG_LINES`] kept. `https_port` is the port the
 /// daemon was given with `--listen`, if any.
 pub(super) fn parse_start(
     stdout: &str,
@@ -572,7 +579,10 @@ pub(super) fn parse_start(
                     RemoteError::BadAnswer("the start's exit code is not a number".to_owned())
                 })?),
             };
-            let mut log: Vec<String> = lines.map(clean).filter(|line| !line.is_empty()).collect();
+            let mut log: Vec<String> = lines
+                .map(|line| clean(&hide_hex_runs(line)))
+                .filter(|line| !line.is_empty())
+                .collect();
             log.drain(..log.len().saturating_sub(LOG_LINES));
             match (exit, https_port) {
                 (Some(4), Some(port)) if log.last().is_some_and(|line| in_use(line)) => {
@@ -692,6 +702,14 @@ mod tests {
         assert_eq!(log[0], "line 13");
         assert_eq!(log[18], "[31mred[0m reversed");
         assert_eq!(log[19], "x".repeat(256));
+        // A run of 64 hex digits (a token's, a fingerprint's) is hidden, as
+        // the log's read hides it.
+        let token = "0123456789abcdef".repeat(4);
+        let out = not_started("1", &[&format!("token={token} at start")]);
+        let RemoteError::DidNotStart { log, .. } = parse_start(&out, None).unwrap_err() else {
+            panic!("not DidNotStart")
+        };
+        assert_eq!(log, ["token=[hidden] at start"]);
     }
 
     #[test]

@@ -7,7 +7,7 @@
 use std::env::consts::{ARCH, OS};
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{symlink, PermissionsExt};
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -622,9 +622,21 @@ fn a_file_ustar_cannot_size_is_refused_and_a_bundle_has_no_limit_of_its_own() {
     let scratch = TempDir::new().unwrap();
     let b = scratch.path().join("b");
     bundle_in(&b);
-    // Sparse files: no room is taken on disk.
+    // Sparse files: no room is taken on disk. Where the file system took
+    // room for the first all the same (it has no sparse files), the test
+    // stops there: it never writes a second 8 GiB.
     let largest = fs::File::create(b.join("plugins/a/largest.bin")).unwrap();
     largest.set_len(USTAR_MAX_SIZE).unwrap();
+    let taken = fs::metadata(b.join("plugins/a/largest.bin"))
+        .unwrap()
+        .blocks()
+        * 512;
+    if taken > 1024 * 1024 {
+        drop(largest);
+        fs::remove_file(b.join("plugins/a/largest.bin")).unwrap();
+        eprintln!("skipped: this file system wrote {taken} bytes for a sparse file");
+        return;
+    }
     let second = fs::File::create(b.join("plugins/a/second.bin")).unwrap();
     second.set_len(USTAR_MAX_SIZE).unwrap();
 

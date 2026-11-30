@@ -169,6 +169,12 @@ impl Bundle {
     /// hold [`BundleError::TooLong`], and a folder of either is not walked
     /// into; a file of 8 GiB or more is [`BundleError::TooLarge`]. `folder`
     /// itself is the owner's to name, and may be reached through a link.
+    ///
+    /// It walks by path, one look at each: a folder swapped for a link
+    /// after it was looked at is listed through that link. Only
+    /// [`write_tar`] is safe against such a change: it opens each part
+    /// from the folder before it without following a link, so what it
+    /// sends never comes from outside the bundle's folder.
     pub fn read(folder: &Path) -> Result<Bundle, BundleError> {
         let mut reader = Reader {
             folder,
@@ -433,6 +439,10 @@ fn executable(_meta: &fs::Metadata) -> bool {
 /// exactly at an entry's end unpacks with exit 0 under GNU tar, busybox tar
 /// and bsdtar alike, which is why the copy is told how many entries to
 /// expect. A mode is sent with its owner's bits only.
+///
+/// That promise holds on Unix, where each part is opened by its folder's
+/// descriptor. Elsewhere a part is looked at, then opened by its path, so
+/// a link put in its place between the two would be followed.
 pub fn write_tar(bundle: &Bundle, mut out: impl Write) -> io::Result<()> {
     let names = checked_names(bundle)?;
     // The folders open now, from the bundle's own down to the last one
@@ -598,12 +608,14 @@ fn open_folder(folder: &Folder, name: &OsStr) -> io::Result<Folder> {
     Ok(fs::File::from(openat(folder, name, flags, Mode::empty())?))
 }
 
-/// The file `name` in `folder`, not through a link and without waiting on a
-/// pipe put in its place (its kind is checked once it is open).
+/// The file `name` in `folder`, not through a link, without waiting on a
+/// pipe put in its place (its kind is checked once it is open) and without
+/// a terminal put there becoming this process's own.
 #[cfg(unix)]
 fn open_file(folder: &Folder, name: &OsStr) -> io::Result<fs::File> {
     use rustix::fs::{openat, Mode, OFlags};
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let flags =
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
     Ok(fs::File::from(openat(folder, name, flags, Mode::empty())?))
 }
 

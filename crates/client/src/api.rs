@@ -65,7 +65,7 @@ const ANSWER_TOO_LARGE: &str = "answer_too_large";
 /// Its message: a fixed sentence, never what the answer held.
 const ANSWER_TOO_LARGE_TEXT: &str = "the daemon's answer is larger than 32 MiB";
 /// The most characters of a remote daemon's error message the client keeps.
-pub const MAX_ERROR_MESSAGE_CHARS: usize = 500;
+const MAX_ERROR_MESSAGE_CHARS: usize = 500;
 /// The longest error code of a remote daemon's the client keeps.
 const MAX_ERROR_CODE_CHARS: usize = 64;
 

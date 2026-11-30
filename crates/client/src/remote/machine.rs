@@ -33,7 +33,10 @@ const VERSION_CHARS: usize = 200;
 
 /// What "Check the machine" found. Nothing in it is a secret but
 /// `check.running`'s lockfile, whose Debug hides the token and the
-/// fingerprint.
+/// fingerprint. Its `Debug` carries no tool's path ([`ToolFound`]), but it
+/// does carry that machine's own words as they came: the check's `home`
+/// and `user_home` (folders there), its `os` and `arch`, and an error's
+/// line: it is for a test's failure, never for a log.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MachineCheck {
     /// The link's check, as Remote::check answers it: the machine, the daemon there, the one
@@ -76,8 +79,8 @@ pub struct Machine {
     /// The user's own service manager answers (busctl --user, the systemd Manager's Version);
     /// asked only when the user lingers (and logind answered both of its questions), else None.
     pub user_manager: Option<bool>,
-    /// Something listens on the Workspace's HTTPS port (/proc/net/tcp and tcp6, state 0A); None
-    /// where it cannot be read, or the Workspace has no HTTPS.
+    /// Something listens on the daemon's HTTPS port (/proc/net/tcp and tcp6, state 0A); None
+    /// where it cannot be read, or the runtime has no HTTPS.
     pub port_listening: Option<bool>,
 }
 
@@ -141,9 +144,9 @@ impl Tool {
     }
 }
 
-/// A tool found there. Its `Debug` leaves out `path` (as `SshOutput`'s leaves out stdout), so a
-/// `?check` log line, or anything that prints a MachineCheck's Debug, carries no path of that
-/// machine.
+/// A tool found there. Its `Debug` leaves out `path` (as `SshOutput`'s leaves out stdout), so
+/// anything that prints a MachineCheck's Debug carries no tool's path; it does carry the check's
+/// folders (see [`MachineCheck`]).
 #[derive(Clone, PartialEq, Eq)]
 pub struct ToolFound {
     /// Where command -v found it under the login shell's PATH (text::line, 1024): never shown or
