@@ -27,14 +27,20 @@ rustls.workspace = true
 tokio-rustls.workspace = true
 # TCP keepalive on a pinned connection, so a remote that vanished is noticed.
 socket2.workspace = true
+# The daemon's bundle, written as a tar stream into `ssh` for another machine.
+tar.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["process"] }
+# `fs`: a bundle's files are opened each from the folder before it, never
+# through a link.
+rustix = { workspace = true, features = ["process", "fs"] }
 
 [dev-dependencies]
 tempfile.workspace = true
 chrono.workspace = true
 smithagents-plugins-tool = { path = "../../tools/plugins" }
+# The helpers this crate's and the app's integration tests share.
+smithagents-test-support = { path = "../../tools/test-support" }
 # Test certificates, made in memory.
 rcgen.workspace = true
 # A test server that speaks TLS 1.2 only, to see the pinned connection refuse it.

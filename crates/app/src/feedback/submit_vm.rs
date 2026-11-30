@@ -139,9 +139,10 @@ pub fn send_failure(error: &LinkError) -> SendFailure {
             SendFailure::NotSent
         }
         LinkError::Client(ClientError::Http(e)) if e.is_connect() => SendFailure::NotSent,
-        LinkError::Stopped | LinkError::Client(ClientError::Http(_) | ClientError::Ws(_)) => {
-            SendFailure::MayExist
-        }
+        LinkError::Stopped
+        | LinkError::Client(
+            ClientError::Http(_) | ClientError::Ws(_) | ClientError::EventsHandshakeTooLarge,
+        ) => SendFailure::MayExist,
         LinkError::Client(ClientError::Api { status, code, .. }) => match code.as_str() {
             "submission_not_found" => SendFailure::NotRecorded,
             "repo_not_found" => SendFailure::RepoGone,
@@ -408,9 +409,9 @@ pub fn submit_error_text(error: &LinkError) -> String {
     match error {
         LinkError::NotConnected => NOT_CONNECTED_TEXT.to_owned(),
         LinkError::Stopped => LINK_STOPPED_TEXT.to_owned(),
-        LinkError::Client(ClientError::Http(_) | ClientError::Ws(_)) => {
-            DAEMON_UNREACHABLE_TEXT.to_owned()
-        }
+        LinkError::Client(
+            ClientError::Http(_) | ClientError::Ws(_) | ClientError::EventsHandshakeTooLarge,
+        ) => DAEMON_UNREACHABLE_TEXT.to_owned(),
         LinkError::Client(ClientError::File { .. }) => FILE_UNREADABLE_TEXT.to_owned(),
         LinkError::Client(ClientError::Api { code, message, .. }) => {
             if let Some(text) = feedback_code_text(code) {

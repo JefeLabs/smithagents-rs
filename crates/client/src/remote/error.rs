@@ -1,6 +1,6 @@
 //! What can go wrong on the way to a remote daemon.
 //!
-//! The app's sentences (with the Workspace's name and the destination) are
+//! The app's sentences (with the runtime's name and the destination) are
 //! made from these by the app; the `Display` texts here are for logs. No
 //! variant carries the daemon's token, a fingerprint, or what `ssh` printed
 //! on its standard output.
@@ -64,6 +64,59 @@ pub enum RemoteError {
     /// an answer can hold the token.
     #[error("the answer could not be read: {0}")]
     BadAnswer(String),
+    /// The daemon's bundle could not be copied there, or put in the daemon's
+    /// place: the last line of what failed (a command there, `ssh`, or what
+    /// was sent), cleaned and bounded as `ssh`'s last line is. It can name a
+    /// folder of either machine, so the `Display` leaves it out.
+    #[error("the daemon could not be copied there")]
+    CopyFailed { last_line: String },
+    /// The daemon copied from the bundle in `folder` (on this computer)
+    /// printed `got` for its `--version` there, cleaned and bounded (None
+    /// when it printed nothing: not a program that machine can run), not
+    /// this app's `needed`. The copy was removed there.
+    #[error("the daemon copied there is not the one this app needs")]
+    WrongBundle {
+        folder: std::path::PathBuf,
+        got: Option<String>,
+        needed: DaemonVersion,
+    },
+    /// The daemon there was still running 2 s after its SIGKILL.
+    #[error("the daemon there did not stop")]
+    DidNotStop,
+    /// The machine has no `tar` to unpack the daemon's bundle with.
+    #[error("tar is not installed there")]
+    NoTar,
+    /// No bundle on this computer for the kind of machine `os` and `arch`
+    /// name (the other machine's own words, as the check read them: shown
+    /// only bounded and cleaned). `folder`: where a bundle would go; None
+    /// when the kind's names cannot name a folder.
+    #[error("there is no daemon on this computer for that kind of machine")]
+    NoBundle {
+        os: String,
+        arch: String,
+        folder: Option<std::path::PathBuf>,
+    },
+    /// The bundle in `path` (on this computer) cannot be copied: `reason`
+    /// is `<the file, relative to it>: <what is wrong>`, each part cleaned
+    /// and bounded as `ssh`'s last line is.
+    #[error("the daemon's bundle on this computer cannot be copied")]
+    BadBundle {
+        path: std::path::PathBuf,
+        reason: String,
+    },
+    /// The daemon's folder there, or the folder it would be made in, cannot
+    /// be written.
+    #[error("the daemon's folder there cannot be written")]
+    NotWritable,
+    /// Less free there, in bytes, than the bundle and 100 MB.
+    #[error("not enough free space there ({free} bytes free, {needed} needed)")]
+    NoRoom { free: u64, needed: u64 },
+    /// The daemon's folder there has a `bin` that is not SmithAgents' own
+    /// ([`super::BinFolder::NotOurs`]: a folder holding other files, a
+    /// link, a file), which a copy and an activation would replace: no
+    /// install goes there.
+    #[error("the daemon's folder there has a bin folder that is not SmithAgents' own")]
+    ForeignBin,
 }
 
 /// How the last line of `ssh` begins when the remote's host key is not the
@@ -96,23 +149,29 @@ impl RemoteError {
         )
     }
 
-    /// An [`RemoteError::SshFailed`] whose line begins, after any
-    /// `<word>: ` lead, with one of [`HOST_KEY_FAILURES`].
+    /// An [`RemoteError::SshFailed`] or [`RemoteError::ForwardFailed`]
+    /// whose line begins, after any `<word>: ` lead, with one of
+    /// [`HOST_KEY_FAILURES`].
     pub fn host_key_failure(&self) -> bool {
         self.ssh_message()
             .is_some_and(|m| HOST_KEY_FAILURES.iter().any(|text| m.starts_with(text)))
     }
 
-    /// An [`RemoteError::SshFailed`] whose line begins, after any
-    /// `<word>: ` lead, with [`PERMISSION_FAILURE`].
+    /// An [`RemoteError::SshFailed`] or [`RemoteError::ForwardFailed`]
+    /// whose line begins, after any `<word>: ` lead, with
+    /// [`PERMISSION_FAILURE`].
     pub fn permission_failure(&self) -> bool {
         self.ssh_message()
             .is_some_and(|m| m.starts_with(PERMISSION_FAILURE))
     }
 
+    /// The message of the last line `ssh` printed: of a call, or of the
+    /// port-forward, which signs in on a connection of its own.
     fn ssh_message(&self) -> Option<&str> {
         match self {
-            Self::SshFailed { last_line } => Some(message(last_line)),
+            Self::SshFailed { last_line } | Self::ForwardFailed { last_line } => {
+                Some(message(last_line))
+            }
             _ => None,
         }
     }
@@ -184,11 +243,28 @@ mod tests {
             let e = failed(line);
             assert!(!e.host_key_failure() && !e.permission_failure(), "{line}");
         }
-        // Only an SSH failure is either.
-        let forward = RemoteError::ForwardFailed {
-            last_line: "Host key verification failed.".into(),
+    }
+
+    /// The port-forward signs in on a connection of its own: a key refused
+    /// there, or a host key not known, is read as on any other SSH call. Its
+    /// own failures are neither.
+    #[test]
+    fn a_refused_port_forward_is_read_as_a_refused_call() {
+        let forward = |line: &str| RemoteError::ForwardFailed {
+            last_line: line.into(),
         };
-        assert!(!forward.host_key_failure() && !forward.permission_failure());
+        assert!(forward("dev@build.example: Permission denied (publickey).").permission_failure());
+        assert!(forward("Host key verification failed.").host_key_failure());
+        for line in [
+            "Could not request local forwarding.",
+            "the port-forward's socket was answered by another user's program",
+            "the temporary folder cannot be trusted: another user owns it or can write in it",
+        ] {
+            assert!(
+                !forward(line).permission_failure() && !forward(line).host_key_failure(),
+                "{line}"
+            );
+        }
     }
 
     #[test]
@@ -226,8 +302,81 @@ mod tests {
                 log: vec![],
             },
             RemoteError::PortInUse { port: 7443 },
+            RemoteError::CopyFailed {
+                last_line: "x".into(),
+            },
+            RemoteError::WrongBundle {
+                folder: "/path/to/daemons/linux-x86_64".into(),
+                got: None,
+                needed: DaemonVersion::this_build(),
+            },
+            RemoteError::DidNotStop,
+            RemoteError::NoTar,
+            RemoteError::NoBundle {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                folder: None,
+            },
+            RemoteError::BadBundle {
+                path: "/path/to/daemons/linux-x86_64".into(),
+                reason: "plugins/x: is a link or a special file".into(),
+            },
+            RemoteError::NotWritable,
+            RemoteError::NoRoom {
+                free: 120_000_000,
+                needed: 148_000_000,
+            },
+            RemoteError::ForeignBin,
         ] {
             assert!(!e.retried(), "{e:?}");
+        }
+    }
+
+    /// What a copy says can name a folder there or here: its `Display`, the
+    /// text for logs, names none.
+    #[test]
+    fn a_copy_failure_logs_no_path() {
+        for e in [
+            RemoteError::CopyFailed {
+                last_line: "mkdir: /path/to/home/.smithagents: Permission denied".into(),
+            },
+            RemoteError::WrongBundle {
+                folder: "/path/to/daemons/linux-x86_64".into(),
+                got: Some("/path/to/home: not a version".into()),
+                needed: DaemonVersion::this_build(),
+            },
+        ] {
+            let text = e.to_string();
+            assert!(!text.contains("/path"), "{text}");
+        }
+    }
+
+    /// What stops an install names, for logs, no folder of either machine
+    /// and none of the other machine's words for its kind.
+    #[test]
+    fn what_stops_an_install_logs_no_path_and_no_kind_of_machine() {
+        for e in [
+            RemoteError::NoTar,
+            RemoteError::NoBundle {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                folder: Some("/path/to/daemons/linux-x86_64".into()),
+            },
+            RemoteError::BadBundle {
+                path: "/path/to/daemons/linux-x86_64".into(),
+                reason: "plugins/x: is a link or a special file".into(),
+            },
+            RemoteError::NotWritable,
+            RemoteError::NoRoom {
+                free: 120_000_000,
+                needed: 148_000_000,
+            },
+            RemoteError::ForeignBin,
+        ] {
+            let text = e.to_string();
+            for word in ["/path", "plugins", "linux", "x86_64"] {
+                assert!(!text.contains(word), "{word} in {text}");
+            }
         }
     }
 }

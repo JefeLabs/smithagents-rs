@@ -194,7 +194,10 @@ pub fn version_order(running: &DaemonVersion, needed: &DaemonVersion) -> Version
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::remote::{Script, CHECK_SCRIPT, START_SCRIPT};
+    use crate::remote::{
+        Script, ACTIVATE_SCRIPT, CHECK_SCRIPT, COPY_SCRIPT, LOG_SCRIPT, MACHINE_SCRIPT,
+        OWN_CONNECTION_SCRIPT, START_SCRIPT, STOP_SCRIPT, TOOLS_SCRIPT,
+    };
     use smithagents_core::daemon::{Fingerprint, TlsEndpoint};
 
     /// A check's answer as the script prints it, each line replaced by the
@@ -544,7 +547,17 @@ mod tests {
         // Task 4's review: the scripts are `Script`s; building each one checks it.
         // The compiler already refuses one that would not pass: this says the
         // rule where it can be read. No `!` either, for csh and tcsh.
-        for script in [CHECK_SCRIPT, START_SCRIPT] {
+        for script in [
+            CHECK_SCRIPT,
+            START_SCRIPT,
+            COPY_SCRIPT,
+            ACTIVATE_SCRIPT,
+            STOP_SCRIPT,
+            LOG_SCRIPT,
+            MACHINE_SCRIPT,
+            TOOLS_SCRIPT,
+            OWN_CONNECTION_SCRIPT,
+        ] {
             assert!(Script::new(script.as_str()).is_ok());
             assert!(!script.as_str().contains(['\'', '\\', '!', '\n', '\r']));
         }

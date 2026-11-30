@@ -735,9 +735,9 @@ pub fn secret_error_text(error: &LinkError) -> String {
     match error {
         LinkError::NotConnected => NOT_CONNECTED_TEXT.to_owned(),
         LinkError::Stopped => LINK_STOPPED_TEXT.to_owned(),
-        LinkError::Client(ClientError::Http(_) | ClientError::Ws(_)) => {
-            DAEMON_UNREACHABLE_TEXT.to_owned()
-        }
+        LinkError::Client(
+            ClientError::Http(_) | ClientError::Ws(_) | ClientError::EventsHandshakeTooLarge,
+        ) => DAEMON_UNREACHABLE_TEXT.to_owned(),
         // A secrets command never uploads a file, so this cannot occur.
         LinkError::Client(ClientError::File { .. }) => FILE_UNREADABLE_TEXT.to_owned(),
         LinkError::Client(ClientError::Api { code, message, .. }) => {

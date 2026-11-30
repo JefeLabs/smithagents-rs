@@ -1,0 +1,952 @@
+//! The steps of an install, an upgrade, a reinstall and a restart
+//! (`run_install`), and what stops one (`install_stops`): against a scripted
+//! `Remote`, which runs no `ssh` and records what it was asked, and end to
+//! end against `fake-ssh` and a fake remote machine (a scratch folder) with
+//! the real daemon, run with fake-claude. The real `ssh` is never run.
+//! Bundles are folders of a test's scratch, never the app's own daemons
+//! folder.
+//!
+//! What must hold, each pinned here: nothing on the other machine is
+//! stopped, replaced or written before every check passed; the daemon's
+//! copy is put in its place (`activate`) only right after a copy that
+//! answered Ok in the same run; a newer daemon is never replaced by any
+//! kind of run; a copy that fails leaves the running daemon running; and
+//! each step is told once as running and once as ended, in order, nothing
+//! after a failure.
+
+mod common;
+
+use std::future::Future;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use smithagents_client::remote::{
+    install_stops, run_install, tar_len, BinFolder, Bundle, BundleRoots, Connector, DaemonFound,
+    InstallEvent, InstallKind, MachineCheck, PathInUse, Remote, RemoteError, SshRemote, Step,
+    StepNote, ACTIVATE_SCRIPT, CHECK_SCRIPT, COPY_SCRIPT, LOG_SCRIPT, MACHINE_SCRIPT,
+    OWN_CONNECTION_SCRIPT, START_SCRIPT, STOP_SCRIPT, TOOLS_SCRIPT,
+};
+use smithagents_core::daemon::{read_lockfile, DaemonInfo, DaemonVersion};
+
+use common::{
+    connect_patiently, https_on, machine_check, pid_alive, runs_the_daemon_of, scripted_config,
+    Asked, FakeRemote, ScriptedRemote,
+};
+use InstallEvent::{Done, Failed, Progress, Running};
+use InstallKind::{Install, Reinstall, Restart, Upgrade};
+use Step::{Check, Copy, Ssh, Start};
+
+/// Bounds each wait: a hang is a failure, not a stuck run.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// What `install_stops` says when nothing would stop a run.
+const NONE: [RemoteError; 0] = [];
+
+fn this() -> DaemonVersion {
+    DaemonVersion::this_build()
+}
+
+fn older() -> DaemonVersion {
+    DaemonVersion {
+        protocol: this().protocol - 1,
+        ..this()
+    }
+}
+
+fn newer() -> DaemonVersion {
+    DaemonVersion {
+        protocol: this().protocol + 1,
+        ..this()
+    }
+}
+
+/// The lockfile of a daemon running there as `pid`.
+fn info(pid: u32) -> DaemonInfo {
+    DaemonInfo {
+        pid,
+        port: 50123,
+        token: "made-up-token".into(),
+        version: this().version,
+        tls: None,
+    }
+}
+
+/// Where bundles are looked for: `<scratch>/daemons`, holding, when `bytes`
+/// is given, `linux-x86_64/smithagentsd` of that many bytes (the kind of
+/// machine [`machine_check`] describes) and nothing else.
+fn daemons(bytes: Option<u64>) -> (tempfile::TempDir, BundleRoots) {
+    let scratch = tempfile::tempdir().unwrap();
+    let daemons_dir = scratch.path().join("daemons");
+    std::fs::create_dir(&daemons_dir).unwrap();
+    if let Some(bytes) = bytes {
+        let kind = daemons_dir.join("linux-x86_64");
+        std::fs::create_dir(&kind).unwrap();
+        std::fs::File::create(kind.join("smithagentsd"))
+            .unwrap()
+            .set_len(bytes)
+            .unwrap();
+    }
+    let roots = BundleRoots {
+        own: None,
+        daemons_dir,
+    };
+    (scratch, roots)
+}
+
+/// The bundle [`daemons`] put there.
+fn the_bundle(bundles: &BundleRoots) -> Bundle {
+    Bundle::read(&bundles.daemons_dir.join("linux-x86_64")).unwrap()
+}
+
+/// A scripted remote whose check of the machine answers `check`, and whose
+/// every other call answers well: a run that asks one it should not is
+/// seen in what it was asked, not in a panic.
+fn remote_with(check: MachineCheck) -> Arc<ScriptedRemote> {
+    let remote = ScriptedRemote::new(scripted_config(None, None));
+    remote.answer_machine_checks(vec![Ok(check)]);
+    remote.answer_copies(vec![Ok(())]);
+    remote.answer_activates(vec![Ok(info(5151))]);
+    remote.answer_stops(vec![Ok(())]);
+    remote.answer_starts(vec![Ok(info(6161))]);
+    remote
+}
+
+/// `future`, which must be one another thread can run: the app runs the
+/// steps on a runtime of its own.
+fn sent<F: Future + Send>(future: F) -> F {
+    future
+}
+
+/// `run_install` of `kind` on `remote` for this build, with every event it
+/// told, in order.
+async fn run(
+    remote: &dyn Remote,
+    kind: InstallKind,
+    bundles: &BundleRoots,
+) -> (Result<DaemonInfo, (Step, RemoteError)>, Vec<InstallEvent>) {
+    let events = Mutex::new(Vec::new());
+    let answer = sent(run_install(remote, kind, bundles, &this(), &|event| {
+        events.lock().unwrap().push(event)
+    }))
+    .await;
+    (answer, events.into_inner().unwrap())
+}
+
+/// `events` without the copy's progress.
+fn steps(events: &[InstallEvent]) -> Vec<InstallEvent> {
+    events
+        .iter()
+        .filter(|event| !matches!(event, Progress { .. }))
+        .cloned()
+        .collect()
+}
+
+/// The events of a run of `kind` tell each of its steps, in its order, as
+/// running and then as done or failed, once each; the copy's progress comes
+/// only between the copy's two; a failure is the last event.
+fn assert_told_in_order(events: &[InstallEvent], kind: InstallKind) {
+    let mut due = kind.steps().iter();
+    let mut told = events.iter();
+    while let Some(event) = told.next() {
+        let Running(step) = event else {
+            panic!("{event:?} where a step's start was due: {events:?}");
+        };
+        assert_eq!(Some(step), due.next(), "{events:?}");
+        loop {
+            match told.next() {
+                Some(Progress { .. }) if *step == Copy => {}
+                Some(Done(done, _)) if done == step => break,
+                Some(Failed(failed, _)) if failed == step => {
+                    assert_eq!(told.next(), None, "told after a failure: {events:?}");
+                    return;
+                }
+                other => panic!("{other:?} after Running({step:?}): {events:?}"),
+            }
+        }
+    }
+    assert_eq!(due.next(), None, "a step never told: {events:?}");
+}
+
+#[tokio::test]
+async fn an_install_runs_its_four_steps_in_order() {
+    let check = machine_check(DaemonFound::Missing, None);
+    let remote = remote_with(check.clone());
+    let (_scratch, bundles) = daemons(Some(48_000_000));
+    let bytes = tar_len(&the_bundle(&bundles));
+    let (answer, events) = run(&*remote, Install, &bundles).await;
+    assert_eq!(answer, Ok(info(5151)));
+    assert_eq!(
+        steps(&events),
+        [
+            Running(Ssh),
+            Done(Ssh, StepNote::None),
+            Running(Check),
+            Done(Check, StepNote::Machine(Box::new(check))),
+            Running(Copy),
+            Done(Copy, StepNote::Copied { bytes }),
+            Running(Start),
+            Done(Start, StepNote::Started(info(5151))),
+        ]
+    );
+    assert_told_in_order(&events, Install);
+    assert_eq!(
+        remote.asked(),
+        [Asked::CheckMachine, Asked::Copy, Asked::Activate]
+    );
+    for kind in [Install, Upgrade, Reinstall] {
+        assert_eq!(kind.steps(), [Ssh, Check, Copy, Start], "{kind:?}");
+    }
+    assert_eq!(Restart.steps(), [Ssh, Check, Start]);
+}
+
+/// Nothing copied in a run, nothing put in the daemon's place: a `bin.new`
+/// an earlier run left there is never activated by a run that did not copy.
+#[tokio::test]
+async fn the_right_daemon_is_not_copied_again() {
+    let (_scratch, bundles) = daemons(Some(48_000_000));
+    for (kind, running) in [
+        (Install, None),
+        (Upgrade, None),
+        (Install, Some(info(4242))),
+        (Upgrade, Some(info(4242))),
+    ] {
+        let remote = remote_with(machine_check(DaemonFound::Found(this()), running.clone()));
+        let (answer, events) = run(&*remote, kind, &bundles).await;
+        assert_eq!(answer, Ok(info(6161)), "{kind:?} {running:?}");
+        assert!(
+            steps(&events).contains(&Done(Copy, StepNote::AlreadyInstalled)),
+            "{events:?}"
+        );
+        assert_told_in_order(&events, kind);
+        assert_eq!(
+            remote.asked(),
+            [Asked::CheckMachine, Asked::Start],
+            "{kind:?}"
+        );
+    }
+
+    let remote = remote_with(machine_check(DaemonFound::Found(this()), Some(info(4242))));
+    let (answer, events) = run(&*remote, Reinstall, &bundles).await;
+    assert_eq!(answer, Ok(info(5151)));
+    assert_told_in_order(&events, Reinstall);
+    assert_eq!(
+        remote.asked(),
+        [Asked::CheckMachine, Asked::Copy, Asked::Activate]
+    );
+}
+
+#[tokio::test]
+async fn a_newer_daemon_is_never_replaced() {
+    let (_scratch, bundles) = daemons(Some(48_000_000));
+    let refusal = RemoteError::Newer {
+        running: newer(),
+        needed: this(),
+    };
+    for kind in [Install, Upgrade, Reinstall, Restart] {
+        for running in [None, Some(info(4242))] {
+            let check = machine_check(DaemonFound::Found(newer()), running);
+            assert_eq!(
+                install_stops(&check, kind, &bundles, &this()).first(),
+                Some(&refusal),
+                "{kind:?}"
+            );
+            let remote = remote_with(check);
+            let (answer, events) = run(&*remote, kind, &bundles).await;
+            assert_eq!(answer, Err((Check, refusal.clone())), "{kind:?}");
+            assert_eq!(events.last(), Some(&Failed(Check, refusal.clone())));
+            assert_told_in_order(&events, kind);
+            // Nothing copied, nothing stopped, nothing started.
+            assert_eq!(remote.asked(), [Asked::CheckMachine], "{kind:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_install_on_an_older_daemon_asks_for_the_upgrade() {
+    let (_scratch, bundles) = daemons(Some(48_000_000));
+    let check = machine_check(DaemonFound::Found(older()), Some(info(4242)));
+    let remote = remote_with(check.clone());
+    let (answer, events) = run(&*remote, Install, &bundles).await;
+    let older_one = RemoteError::Older {
+        running: older(),
+        needed: this(),
+    };
+    assert_eq!(answer, Err((Check, older_one)));
+    assert_told_in_order(&events, Install);
+    assert_eq!(remote.asked(), [Asked::CheckMachine]);
+
+    let remote = remote_with(check);
+    let (answer, events) = run(&*remote, Upgrade, &bundles).await;
+    assert_eq!(answer, Ok(info(5151)));
+    assert_told_in_order(&events, Upgrade);
+    assert_eq!(
+        remote.asked(),
+        [Asked::CheckMachine, Asked::Copy, Asked::Activate]
+    );
+
+    // An upgrade where nothing is installed installs; a daemon that cannot
+    // be used is replaced by an install.
+    for (kind, daemon) in [
+        (Upgrade, DaemonFound::Missing),
+        (Install, DaemonFound::Unusable),
+        (Upgrade, DaemonFound::Unusable),
+    ] {
+        let remote = remote_with(machine_check(daemon.clone(), None));
+        let (answer, _) = run(&*remote, kind, &bundles).await;
+        assert_eq!(answer, Ok(info(5151)), "{kind:?} {daemon:?}");
+        assert_eq!(
+            remote.asked(),
+            [Asked::CheckMachine, Asked::Copy, Asked::Activate],
+            "{kind:?} {daemon:?}"
+        );
+    }
+}
+
+/// Which script each call of `calls` ran: its last argument is
+/// `sh -c '<script>' smithagents <arguments>`.
+fn scripts_run(calls: &[Vec<String>]) -> Vec<&'static str> {
+    let scripts = [
+        ("check", CHECK_SCRIPT),
+        ("start", START_SCRIPT),
+        ("copy", COPY_SCRIPT),
+        ("activate", ACTIVATE_SCRIPT),
+        ("stop", STOP_SCRIPT),
+        ("log", LOG_SCRIPT),
+        ("machine", MACHINE_SCRIPT),
+        ("tools", TOOLS_SCRIPT),
+        ("own connection", OWN_CONNECTION_SCRIPT),
+    ];
+    calls
+        .iter()
+        .map(|call| {
+            let command = call.last().unwrap();
+            scripts
+                .iter()
+                .find(|(_, script)| {
+                    command.starts_with(&format!("sh -c '{}' smithagents", script.as_str()))
+                })
+                .map_or("another", |(name, _)| *name)
+        })
+        .collect()
+}
+
+/// `<scratch>/daemons` of `fake`, with `bundle`'s folder moved there as
+/// `<os>-<arch>` of this computer's kind: the fake remote is this computer,
+/// so its check names that kind.
+fn daemons_holding(fake: &FakeRemote, bundle: Bundle) -> BundleRoots {
+    let daemons_dir = fake.scratch().join("daemons");
+    std::fs::create_dir_all(&daemons_dir).unwrap();
+    let kind = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    std::fs::rename(&bundle.folder, daemons_dir.join(kind)).unwrap();
+    BundleRoots {
+        own: None,
+        daemons_dir,
+    }
+}
+
+/// The daemon of `remote` started, the start asked again while it answers
+/// that the daemon is still starting (as the link asks), for up to a
+/// minute.
+async fn start_patiently(remote: &SshRemote, fake: &FakeRemote, home: &Path) -> DaemonInfo {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        match remote.start().await {
+            Ok(info) => return info,
+            Err(RemoteError::DidNotStart { exit: None, .. }) if Instant::now() < deadline => {}
+            Err(e) => panic!("the start failed: {e:?}; daemon log:\n{}", fake.log(home)),
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_upgrade_whose_copy_fails_leaves_the_old_daemon_running() {
+    let (_scratch, bundles) = daemons(Some(48_000_000));
+    let remote = remote_with(machine_check(DaemonFound::Found(older()), Some(info(4242))));
+    let failed = RemoteError::CopyFailed {
+        last_line: "tar: write error".into(),
+    };
+    remote.answer_copies(vec![Err(failed.clone())]);
+    let (answer, events) = run(&*remote, Upgrade, &bundles).await;
+    assert_eq!(answer, Err((Copy, failed.clone())));
+    assert_eq!(events.last(), Some(&Failed(Copy, failed)));
+    assert_told_in_order(&events, Upgrade);
+    assert_eq!(remote.asked(), [Asked::CheckMachine, Asked::Copy]);
+
+    // End to end: a copy that runs there and is refused there.
+    let fake = FakeRemote::new();
+    let home = fake.daemon_home();
+    let remote = SshRemote::new(fake.config(None));
+    let running = start_patiently(&remote, &fake, &home).await;
+    let program = home.join("bin").join("smithagentsd");
+    let before = std::fs::read(&program).unwrap();
+    let bundles = daemons_holding(&fake, fake.bundle_script("smithagentsd 0.1.0 protocol 99"));
+    let folder = bundles.daemons_dir.join(format!(
+        "{}-{}",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ));
+    let calls_before = fake.ssh().calls().len();
+    let (answer, events) = run(&remote, Reinstall, &bundles).await;
+    assert_eq!(
+        answer,
+        Err((
+            Copy,
+            RemoteError::WrongBundle {
+                folder,
+                got: Some("smithagentsd 0.1.0 protocol 99".into()),
+                needed: this(),
+            }
+        ))
+    );
+    assert_told_in_order(&events, Reinstall);
+    assert!(pid_alive(running.pid));
+    assert_eq!(read_lockfile(&home).unwrap(), Some(running));
+    assert_eq!(std::fs::read(&program).unwrap(), before);
+    assert!(!home.join("bin.new").exists());
+    assert_eq!(
+        scripts_run(&fake.ssh().calls()[calls_before..]),
+        ["machine", "tools", "own connection", "copy"]
+    );
+}
+
+/// Every file under `dir`, relative to it, with its bytes, in order.
+fn files_of(dir: &Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut found = Vec::new();
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    names.sort();
+    for path in names {
+        if path.is_dir() {
+            found.extend(files_of(&path));
+        } else {
+            found.push((path.clone(), std::fs::read(&path).unwrap()));
+        }
+    }
+    found
+}
+
+/// A `bin` in the chosen folder that is not SmithAgents' own (here it holds
+/// the daemon and a program of the owner's: an owner who put the daemon on
+/// their `PATH` by hand, in a folder they share): a reinstall stops before
+/// a byte is copied, that `bin` is as it was, and its daemon runs on. Taken
+/// away, the program leaves a folder that is SmithAgents' own, and the same
+/// reinstall goes through.
+#[tokio::test]
+async fn a_reinstall_never_touches_a_bin_that_is_not_smithagents_own() {
+    let fake = FakeRemote::new();
+    let home = fake.daemon_home();
+    let remote = SshRemote::new(fake.config(None));
+    let running = start_patiently(&remote, &fake, &home).await;
+    let bin = home.join("bin");
+    std::fs::write(bin.join("tool"), "#!/bin/sh\necho tool\n").unwrap();
+    let before = files_of(&bin);
+    let bundles = daemons_holding(&fake, fake.bundle_of_this_daemon());
+    let calls_before = fake.ssh().calls().len();
+    let (answer, events) = run(&remote, Reinstall, &bundles).await;
+    assert_eq!(answer, Err((Copy, RemoteError::ForeignBin)));
+    assert_told_in_order(&events, Reinstall);
+    assert_eq!(
+        scripts_run(&fake.ssh().calls()[calls_before..]),
+        ["machine", "tools", "own connection"]
+    );
+    assert_eq!(files_of(&bin), before);
+    assert!(!home.join("bin.new").exists() && !home.join("bin.part").exists());
+    assert!(pid_alive(running.pid));
+    assert_eq!(read_lockfile(&home).unwrap(), Some(running.clone()));
+
+    std::fs::remove_file(bin.join("tool")).unwrap();
+    let (answer, events) = run(&remote, Reinstall, &bundles).await;
+    assert_told_in_order(&events, Reinstall);
+    match answer {
+        Ok(info) => assert!(runs_the_daemon_of(info.pid, &home)),
+        // Still starting when the activation stopped waiting for it.
+        Err((Start, RemoteError::DidNotStart { exit: None, .. })) => {}
+        Err(e) => panic!(
+            "the reinstall failed: {e:?}; daemon log:\n{}",
+            fake.log(&home)
+        ),
+    }
+    assert!(!pid_alive(running.pid));
+    assert!(bin.join("plugins/fixture/plugin.toml").is_file());
+}
+
+#[tokio::test]
+async fn install_stops_names_every_stop_in_order() {
+    let mut check = machine_check(DaemonFound::Missing, None);
+    check.machine.tar = false;
+    check.machine.writable = Some(false);
+    check.machine.bin = Some(BinFolder::NotOurs);
+    check.machine.free_bytes = Some(10_000_000);
+    let (_none, no_bundle) = daemons(None);
+    let no_daemon = RemoteError::NoBundle {
+        os: "linux".into(),
+        arch: "x86_64".into(),
+        folder: Some(no_bundle.daemons_dir.join("linux-x86_64")),
+    };
+    assert_eq!(
+        install_stops(&check, Install, &no_bundle, &this()),
+        [
+            RemoteError::NoTar,
+            RemoteError::NotWritable,
+            RemoteError::ForeignBin,
+            no_daemon
+        ]
+    );
+    let remote = remote_with(check.clone());
+    let (answer, events) = run(&*remote, Install, &no_bundle).await;
+    assert_eq!(answer, Err((Copy, RemoteError::NoTar)));
+    assert_told_in_order(&events, Install);
+    assert_eq!(remote.asked(), [Asked::CheckMachine]);
+
+    // With a bundle of 48 MB and 120 MB free, the rest fine.
+    let (_scratch, bundles) = daemons(Some(48_000_000));
+    let mut roomless = machine_check(DaemonFound::Missing, None);
+    roomless.machine.free_bytes = Some(120_000_000);
+    let no_room = RemoteError::NoRoom {
+        free: 120_000_000,
+        needed: 148_000_000,
+    };
+    assert_eq!(
+        install_stops(&roomless, Install, &bundles, &this()),
+        std::slice::from_ref(&no_room)
+    );
+    let remote = remote_with(roomless.clone());
+    let (answer, _) = run(&*remote, Install, &bundles).await;
+    assert_eq!(answer, Err((Copy, no_room)));
+    assert_eq!(remote.asked(), [Asked::CheckMachine]);
+    // Exactly enough is enough; free space not read stops nothing.
+    roomless.machine.free_bytes = Some(148_000_000);
+    assert_eq!(install_stops(&roomless, Install, &bundles, &this()), NONE);
+    roomless.machine.free_bytes = None;
+    assert_eq!(install_stops(&roomless, Install, &bundles, &this()), NONE);
+    // Whether the home can be written, not read: nothing stops.
+    roomless.machine.writable = None;
+    assert_eq!(install_stops(&roomless, Install, &bundles, &this()), NONE);
+    // A `bin` that is SmithAgents' own, none, or one not read: nothing
+    // stops. One that is not stops the copy, alone.
+    for bin in [Some(BinFolder::Ours), Some(BinFolder::Absent), None] {
+        roomless.machine.bin = bin;
+        assert_eq!(
+            install_stops(&roomless, Install, &bundles, &this()),
+            NONE,
+            "{bin:?}"
+        );
+    }
+    roomless.machine.bin = Some(BinFolder::NotOurs);
+    assert_eq!(
+        install_stops(&roomless, Install, &bundles, &this()),
+        [RemoteError::ForeignBin]
+    );
+    let remote = remote_with(roomless.clone());
+    let (answer, events) = run(&*remote, Install, &bundles).await;
+    assert_eq!(answer, Err((Copy, RemoteError::ForeignBin)));
+    assert_told_in_order(&events, Install);
+    assert_eq!(remote.asked(), [Asked::CheckMachine]);
+
+    // In the order the steps meet them: the check's, then the copy's.
+    let mut older_one = check.clone();
+    older_one.check.daemon = DaemonFound::Found(older());
+    let stops = install_stops(&older_one, Install, &bundles, &this());
+    assert_eq!(
+        stops,
+        [
+            RemoteError::Older {
+                running: older(),
+                needed: this()
+            },
+            RemoteError::NoTar,
+            RemoteError::NotWritable,
+            RemoteError::ForeignBin,
+            RemoteError::NoRoom {
+                free: 10_000_000,
+                needed: 148_000_000
+            },
+        ]
+    );
+    // The copy's stops only when a copy is needed: never for a restart,
+    // not for this app's daemon, always for a reinstall.
+    let mut this_one = check.clone();
+    this_one.check.daemon = DaemonFound::Found(this());
+    for kind in [Install, Upgrade, Restart] {
+        assert_eq!(
+            install_stops(&this_one, kind, &no_bundle, &this()),
+            NONE,
+            "{kind:?}"
+        );
+    }
+    assert_eq!(
+        install_stops(&this_one, Reinstall, &no_bundle, &this())[0],
+        RemoteError::NoTar
+    );
+    // A restart replaces nothing: it needs this app's daemon there.
+    for (daemon, stop) in [
+        (DaemonFound::Missing, RemoteError::NotInstalled),
+        (DaemonFound::Unusable, RemoteError::Unusable),
+        (
+            DaemonFound::Found(older()),
+            RemoteError::Older {
+                running: older(),
+                needed: this(),
+            },
+        ),
+    ] {
+        let mut restart = check.clone();
+        restart.check.daemon = daemon;
+        assert_eq!(
+            install_stops(&restart, Restart, &no_bundle, &this()),
+            std::slice::from_ref(&stop)
+        );
+        let remote = remote_with(restart);
+        let (answer, events) = run(&*remote, Restart, &no_bundle).await;
+        assert_eq!(answer, Err((Check, stop)));
+        assert_told_in_order(&events, Restart);
+        assert_eq!(remote.asked(), [Asked::CheckMachine]);
+    }
+    // A kind of machine whose names cannot name a folder.
+    let mut odd = machine_check(DaemonFound::Missing, None);
+    odd.check.os = "Linux/../x".into();
+    assert_eq!(
+        install_stops(&odd, Install, &no_bundle, &this()),
+        [RemoteError::NoBundle {
+            os: "Linux/../x".into(),
+            arch: "x86_64".into(),
+            folder: None
+        }]
+    );
+    // Its words, as long and as odd as that machine printed them, are kept
+    // as one line of 32 characters each: the event of the step that failed
+    // prints them. (The check's own report keeps them as they came.)
+    odd.check.os = format!("os\u{1b}[31m\u{202e}{}", "x".repeat(1024 * 1024));
+    odd.check.arch = "arch\nnext".into();
+    let [RemoteError::NoBundle { os, arch, .. }] =
+        &install_stops(&odd, Install, &no_bundle, &this())[..]
+    else {
+        panic!("not NoBundle alone");
+    };
+    assert_eq!(os, &format!("os [31m {}\u{2026}", "x".repeat(23)));
+    assert_eq!(arch, "arch next");
+    let remote = remote_with(odd);
+    let (_, events) = run(&*remote, Install, &no_bundle).await;
+    let Some(failed @ Failed(Copy, RemoteError::NoBundle { .. })) = events.last() else {
+        panic!("the run did not fail at the copy");
+    };
+    assert!(format!("{failed:?}").len() < 512);
+}
+
+/// A bundle that cannot be copied says which file, relative to its folder,
+/// and why, and nothing of this computer's paths but the folder.
+#[tokio::test]
+async fn a_bundle_that_cannot_be_copied_says_which_file_and_why() {
+    use std::os::unix::fs::PermissionsExt;
+    let check = machine_check(DaemonFound::Missing, None);
+    let (_scratch, bundles) = daemons(Some(1_000_000));
+    let folder = bundles.daemons_dir.join("linux-x86_64");
+    let plugins = folder.join("plugins");
+    std::fs::create_dir(&plugins).unwrap();
+    std::os::unix::fs::symlink("/path/to/elsewhere", plugins.join("x")).unwrap();
+    let link = RemoteError::BadBundle {
+        path: folder.clone(),
+        reason: "plugins/x: is not a plain file or folder where one belongs".into(),
+    };
+    assert_eq!(
+        install_stops(&check, Install, &bundles, &this()),
+        std::slice::from_ref(&link)
+    );
+    let remote = remote_with(check.clone());
+    let (answer, _) = run(&*remote, Install, &bundles).await;
+    assert_eq!(answer, Err((Copy, link)));
+    assert_eq!(remote.asked(), [Asked::CheckMachine]);
+
+    // A plain file where the plugins' folder belongs.
+    std::fs::remove_file(plugins.join("x")).unwrap();
+    std::fs::remove_dir(&plugins).unwrap();
+    std::fs::write(&plugins, "").unwrap();
+    assert_eq!(
+        install_stops(&check, Install, &bundles, &this()),
+        [RemoteError::BadBundle {
+            path: folder.clone(),
+            reason: "plugins: is not a plain file or folder where one belongs".into(),
+        }]
+    );
+    std::fs::remove_file(&plugins).unwrap();
+    std::fs::create_dir(&plugins).unwrap();
+    std::os::unix::fs::symlink("/path/to/elsewhere", plugins.join("x")).unwrap();
+
+    // A folder that cannot be read: the system's words, and no path.
+    std::fs::remove_file(plugins.join("x")).unwrap();
+    std::fs::set_permissions(&plugins, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = std::fs::read_dir(&plugins).is_ok();
+    let stops = install_stops(&check, Install, &bundles, &this());
+    std::fs::set_permissions(&plugins, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if readable {
+        eprintln!("skipped: this user reads a folder of mode 000");
+        return;
+    }
+    let [RemoteError::BadBundle { path, reason }] = &stops[..] else {
+        panic!("{stops:?}");
+    };
+    assert_eq!(path, &folder);
+    assert!(
+        reason.starts_with("plugins: could not be read: Permission denied"),
+        "{reason}"
+    );
+    assert!(!reason.contains('/'), "{reason}");
+}
+
+#[tokio::test]
+async fn a_restart_stops_then_starts() {
+    let (_scratch, no_bundle) = daemons(None);
+    let remote = remote_with(machine_check(DaemonFound::Found(this()), Some(info(4242))));
+    let (answer, events) = run(&*remote, Restart, &no_bundle).await;
+    assert_eq!(answer, Ok(info(6161)));
+    assert_eq!(
+        steps(&events),
+        [
+            Running(Ssh),
+            Done(Ssh, StepNote::None),
+            Running(Check),
+            Done(
+                Check,
+                StepNote::Machine(Box::new(machine_check(
+                    DaemonFound::Found(this()),
+                    Some(info(4242))
+                )))
+            ),
+            Running(Start),
+            Done(Start, StepNote::Started(info(6161))),
+        ]
+    );
+    assert_eq!(
+        remote.asked(),
+        [Asked::CheckMachine, Asked::Stop, Asked::Start]
+    );
+
+    // A daemon that does not stop is not started again.
+    let remote = remote_with(machine_check(DaemonFound::Found(this()), Some(info(4242))));
+    remote.answer_stops(vec![Err(RemoteError::DidNotStop)]);
+    let (answer, events) = run(&*remote, Restart, &no_bundle).await;
+    assert_eq!(answer, Err((Start, RemoteError::DidNotStop)));
+    assert_told_in_order(&events, Restart);
+    assert_eq!(remote.asked(), [Asked::CheckMachine, Asked::Stop]);
+}
+
+/// Each step ends once, as done or failed; a failure ends the run: nothing
+/// more is told, nothing more is asked of the remote.
+#[tokio::test]
+async fn a_failure_ends_the_run_at_its_step() {
+    let (_scratch, bundles) = daemons(Some(48_000_000));
+    for (error, step) in [
+        (RemoteError::SshMissing, Ssh),
+        (
+            RemoteError::SshFailed {
+                last_line: "dev@build.example: Permission denied (publickey).".into(),
+            },
+            Ssh,
+        ),
+        (RemoteError::SshTimedOut, Ssh),
+        (RemoteError::NoCheck, Check),
+        (
+            RemoteError::BadAnswer("the check printed no os".into()),
+            Check,
+        ),
+    ] {
+        let remote = ScriptedRemote::new(scripted_config(None, None));
+        remote.answer_machine_checks(vec![Err(error.clone())]);
+        let (answer, events) = run(&*remote, Install, &bundles).await;
+        assert_eq!(answer, Err((step, error.clone())));
+        assert_eq!(events.last(), Some(&Failed(step, error.clone())));
+        assert_told_in_order(&events, Install);
+        assert_eq!(remote.asked(), [Asked::CheckMachine], "{error:?}");
+    }
+
+    // The activation fails: the copy was done, the start fails.
+    let remote = remote_with(machine_check(DaemonFound::Missing, None));
+    remote.answer_activates(vec![Err(RemoteError::DidNotStop)]);
+    let (answer, events) = run(&*remote, Install, &bundles).await;
+    assert_eq!(answer, Err((Start, RemoteError::DidNotStop)));
+    assert_told_in_order(&events, Install);
+    assert_eq!(
+        remote.asked(),
+        [Asked::CheckMachine, Asked::Copy, Asked::Activate]
+    );
+
+    // A start that fails where no copy was needed.
+    let remote = remote_with(machine_check(DaemonFound::Found(this()), None));
+    let failed = RemoteError::DidNotStart {
+        exit: Some(1),
+        log: vec!["boom".into()],
+    };
+    remote.answer_starts(vec![Err(failed.clone())]);
+    let (answer, events) = run(&*remote, Install, &bundles).await;
+    assert_eq!(answer, Err((Start, failed)));
+    assert_told_in_order(&events, Install);
+    assert_eq!(remote.asked(), [Asked::CheckMachine, Asked::Start]);
+}
+
+/// The tools' call and the connection of its own keep their own failures in
+/// the check: neither stops a run (the app tells them).
+#[tokio::test]
+async fn the_tools_and_a_connection_of_its_own_stop_nothing() {
+    let (_scratch, bundles) = daemons(Some(48_000_000));
+    let mut check = machine_check(DaemonFound::Missing, None);
+    check.tools = Err(RemoteError::SshTimedOut);
+    check.own_connection = Err(RemoteError::SshFailed {
+        last_line: "dev@build.example: Permission denied (publickey).".into(),
+    });
+    assert_eq!(install_stops(&check, Install, &bundles, &this()), NONE);
+    let remote = remote_with(check);
+    let (answer, events) = run(&*remote, Install, &bundles).await;
+    assert_eq!(answer, Ok(info(5151)));
+    assert_told_in_order(&events, Install);
+    assert_eq!(
+        remote.asked(),
+        [Asked::CheckMachine, Asked::Copy, Asked::Activate]
+    );
+}
+
+#[tokio::test]
+async fn the_progress_ends_at_its_total() {
+    let (_scratch, bundles) = daemons(Some(48_000_000));
+    let total = tar_len(&the_bundle(&bundles));
+    let remote = remote_with(machine_check(DaemonFound::Missing, None));
+    let (_, events) = run(&*remote, Install, &bundles).await;
+    // The scripted copy tells its progress in two halves.
+    let progress: Vec<&InstallEvent> = events
+        .iter()
+        .filter(|event| matches!(event, Progress { .. }))
+        .collect();
+    assert_eq!(
+        progress,
+        [
+            &Progress {
+                done: total / 2,
+                total
+            },
+            &Progress { done: total, total }
+        ]
+    );
+    assert!(events.contains(&Done(Copy, StepNote::Copied { bytes: total })));
+}
+
+/// A copy that counts past its stream is caught by a `debug_assert!`, which
+/// only a test build has: this type and its test are built only there.
+#[cfg(debug_assertions)]
+mod over_counting {
+    use futures::future::BoxFuture;
+    use smithagents_client::remote::{CheckReport, DaemonLog, Forward, RemoteConfig, Route};
+
+    use super::*;
+
+    /// A scripted remote whose copy counts one byte more than its stream,
+    /// which no real copy does.
+    struct OverCounting(Arc<ScriptedRemote>);
+
+    impl Remote for OverCounting {
+        fn config(&self) -> &RemoteConfig {
+            self.0.config()
+        }
+
+        fn check(&self) -> BoxFuture<'_, Result<CheckReport, RemoteError>> {
+            self.0.check()
+        }
+
+        fn start(&self) -> BoxFuture<'_, Result<DaemonInfo, RemoteError>> {
+            self.0.start()
+        }
+
+        fn route(&self) -> BoxFuture<'_, Result<Route, RemoteError>> {
+            self.0.route()
+        }
+
+        fn forward(&self, remote_port: u16) -> BoxFuture<'_, Result<Forward, RemoteError>> {
+            self.0.forward(remote_port)
+        }
+
+        fn copy<'a>(
+            &'a self,
+            bundle: &'a Bundle,
+            _expected: &'a DaemonVersion,
+            progress: &'a (dyn Fn(u64) + Send + Sync),
+        ) -> BoxFuture<'a, Result<(), RemoteError>> {
+            Box::pin(async move {
+                progress(tar_len(bundle) + 1);
+                Ok(())
+            })
+        }
+
+        fn activate(&self) -> BoxFuture<'_, Result<DaemonInfo, RemoteError>> {
+            self.0.activate()
+        }
+
+        fn stop(&self) -> BoxFuture<'_, Result<(), RemoteError>> {
+            self.0.stop()
+        }
+
+        fn log(&self) -> BoxFuture<'_, Result<DaemonLog, RemoteError>> {
+            self.0.log()
+        }
+
+        fn check_machine(&self) -> BoxFuture<'_, Result<MachineCheck, RemoteError>> {
+            self.0.check_machine()
+        }
+    }
+
+    /// A copy that counts past its total fails a test build, rather than show
+    /// a full bar while bytes still go.
+    #[tokio::test]
+    #[should_panic(expected = "the copy counted more than its stream")]
+    async fn a_copy_that_counts_past_its_total_fails_a_test_build() {
+        let (_scratch, bundles) = daemons(Some(48_000_000));
+        let remote = OverCounting(remote_with(machine_check(DaemonFound::Missing, None)));
+        let _ = run(&remote, Install, &bundles).await;
+    }
+}
+
+#[tokio::test]
+async fn an_install_over_ssh_works_end_to_end() {
+    let fake = FakeRemote::without_daemon();
+    let home = fake.daemon_home();
+    let bundles = daemons_holding(&fake, fake.bundle_of_this_daemon());
+    let remote = SshRemote::new(fake.config(https_on(0)));
+    let (answer, events) = run(&remote, Install, &bundles).await;
+    assert_told_in_order(&events, Install);
+    match answer {
+        Ok(info) => assert!(runs_the_daemon_of(info.pid, &home)),
+        // Still starting when the activation stopped waiting for it: the
+        // connect below finds it, as the link would.
+        Err((Start, RemoteError::DidNotStart { exit: None, .. })) => {}
+        Err(e) => panic!(
+            "the install failed: {e:?}; daemon log:\n{}",
+            fake.log(&home)
+        ),
+    }
+    assert!(steps(&events)
+        .iter()
+        .any(|event| matches!(event, Done(Copy, StepNote::Copied { .. }))));
+    assert_eq!(
+        scripts_run(&fake.ssh().calls()),
+        ["machine", "tools", "own connection", "copy", "activate"]
+    );
+    assert!(home.join("bin").join("smithagentsd").is_file());
+    assert!(home.join("bin/plugins/fixture/lib.so").is_file());
+    assert!(home.join("bin/plugins/fixture/plugin.toml").is_file());
+    assert!(!home.join("bin.new").exists());
+
+    // Plan 2's Connector then connects, over HTTPS.
+    let mut connector =
+        Connector::start(Arc::new(SshRemote::new(fake.config(https_on(0)))), this())
+            .await
+            .unwrap();
+    let connected = connect_patiently(&mut connector, &fake).await;
+    assert!(
+        matches!(connected.path, PathInUse::Https { .. }),
+        "{:?}",
+        connected.path
+    );
+    let lock = read_lockfile(&home).unwrap().unwrap();
+    assert!(runs_the_daemon_of(lock.pid, &home));
+    connected.client.list_agents(true).await.unwrap();
+}
