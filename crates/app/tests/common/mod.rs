@@ -4,6 +4,7 @@
 //! root view, [`intents`] for the intent tests, [`remote`] for the link of
 //! a Workspace on another machine and [`tools`] for those of the plugins'
 //! tools.
+//! [`secrets`] has the daemon's secrets overviews, for the Secrets section's tests.
 #![allow(dead_code)]
 
 pub mod feedback;
@@ -11,6 +12,7 @@ pub mod feedback_submit;
 pub mod intents;
 pub mod remote;
 pub mod root;
+pub mod secrets;
 pub mod tools;
 pub mod ui;
 
