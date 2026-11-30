@@ -24,7 +24,8 @@ use crate::link::LinkFailure;
 use crate::model::Connection;
 use crate::view_models::{agent_initial, connection_banner, BannerSeverity, BannerVm, DotStyle};
 use crate::workspaces::{
-    Kept, Place, RuntimeEntry, SshRuntime, Workspace, WorkspaceId, WorkspaceList, MAX_NAME_CHARS,
+    Kept, Place, Runtime, RuntimeEntry, SshRuntime, Workspace, WorkspaceId, WorkspaceList,
+    MAX_NAME_CHARS,
 };
 
 /// The page's heading.
@@ -273,9 +274,8 @@ pub fn back_label(name: &str) -> String {
     format!("Back to {name}")
 }
 
-/// What a Workspace's line says of its runtime: "This computer", or the
-/// destination. [`shown_runtime_line`] puts the word before it.
-pub fn runtime_line(place: &Place) -> String {
+/// "This computer" ([`THIS_COMPUTER`]), or the SSH destination.
+pub fn runtime_default_name(place: &Place) -> String {
     match place {
         Place::ThisComputer => THIS_COMPUTER.to_owned(),
         Place::Ssh(ssh) => ssh.destination.as_str().to_owned(),
@@ -284,11 +284,91 @@ pub fn runtime_line(place: &Place) -> String {
 
 /// A Workspace's runtime said in full (a row of the page, the Edit form,
 /// the card's popover, tooltip and accessible names): "Runtime: {line}",
-/// `line` being what is said of it ([`runtime_line`], with the card's path,
-/// or the Edit form's choice), as it is. The card's own line, which is
+/// `line` being what is said of it ([`runtime_shown_name`], with the card's
+/// path, or the Edit form's choice), as it is. The card's own line, which is
 /// narrow, draws `line` alone ([`CardVm::line`]).
 pub fn shown_runtime_line(line: &str) -> String {
     format!("{RUNTIME_LABEL}: {line}")
+}
+
+/// An unnamed runtime on this computer inside a sentence
+/// ([`runtime_in_sentence`]).
+pub const THIS_COMPUTER_IN_SENTENCE: &str = "this computer";
+
+/// A runtime's own name as shown ([`shown_name`]), when it has one with
+/// something left of it once cleaned.
+fn own_shown_name(name: Option<&str>) -> Option<String> {
+    name.map(shown_name).filter(|shown| !shown.is_empty())
+}
+
+/// Its name as [`shown_name`] cleans it, else (no name, or nothing of it
+/// left) its default ([`runtime_default_name`]). The runtime keeps its name
+/// as read: only what is shown is cleaned.
+pub fn runtime_shown_name(runtime: &Runtime) -> String {
+    own_shown_name(runtime.name.as_deref()).unwrap_or_else(|| runtime_default_name(&runtime.place))
+}
+
+/// [`runtime_shown_name`], but an unnamed this computer reads
+/// [`THIS_COMPUTER_IN_SENTENCE`].
+pub fn runtime_in_sentence(runtime: &Runtime) -> String {
+    match (own_shown_name(runtime.name.as_deref()), &runtime.place) {
+        (Some(name), _) => name,
+        (None, Place::ThisComputer) => THIS_COMPUTER_IN_SENTENCE.to_owned(),
+        (None, place) => runtime_default_name(place),
+    }
+}
+
+/// A runtime this version cannot use, at `index` (from 0) in its Workspace:
+/// its name as shown when it has a text one with something left, else
+/// "Runtime {index + 1}".
+pub fn kept_shown_name(name: Option<&str>, index: usize) -> String {
+    own_shown_name(name).unwrap_or_else(|| format!("Runtime {}", index + 1))
+}
+
+/// The shown name of the runtime at `index` of `workspace`, usable
+/// ([`runtime_shown_name`]) or kept ([`kept_shown_name`]). `index` is one of
+/// its runtimes'.
+pub fn entry_shown_name(workspace: &Workspace, index: usize) -> String {
+    match &workspace.runtimes()[index] {
+        RuntimeEntry::Known(runtime) => runtime_shown_name(runtime),
+        RuntimeEntry::Kept { name, .. } => kept_shown_name(name.as_deref(), index),
+    }
+}
+
+/// The shown names of `workspace`'s runtimes but the one at `index`, in
+/// order.
+pub fn other_shown_names(workspace: &Workspace, index: usize) -> Vec<String> {
+    (0..workspace.runtimes().len())
+        .filter(|&other| other != index)
+        .map(|other| entry_shown_name(workspace, other))
+        .collect()
+}
+
+/// The runtime name typed: `Ok(None)` when blank; else the name on one
+/// line, 1 to [`MAX_NAME_CHARS`] characters ([`validate_name`]'s rule and
+/// its [`NAME_TOO_LONG`]).
+pub fn validate_runtime_name(input: &str) -> Result<Option<String>, &'static str> {
+    match validate_name(input) {
+        Ok(name) => Ok(Some(name)),
+        Err(NAME_REQUIRED) => Ok(None),
+        Err(refusal) => Err(refusal),
+    }
+}
+
+/// When `shown` is already the shown name of one of `others` (compared
+/// ignoring letter case), the sentence under the runtime's name, naming
+/// that other as it is shown.
+pub fn runtime_name_taken(others: &[String], shown: &str) -> Option<String> {
+    let shown = shown.to_lowercase();
+    others
+        .iter()
+        .find(|other| other.to_lowercase() == shown)
+        .map(|other| {
+            format!(
+                "Another runtime of this Workspace is shown as {other}. Give this one another \
+                 name."
+            )
+        })
 }
 
 /// The items of a row's menu: `None`, not in the menu; `Some(enabled)`.
@@ -336,7 +416,7 @@ pub struct WorkspaceRowVm {
     /// ([`shown_name`]), empty when nothing of it is left, so that Save
     /// never stores the id as a name.
     pub edit_name: String,
-    /// What its line says of its runtime ([`runtime_line`]), or
+    /// What its line says of its runtime ([`runtime_shown_name`]), or
     /// [`NEWER_KIND_TEXT`] or [`UNREADABLE_TEXT`]; the row shows
     /// [`Self::shown_line`].
     pub line: String,
@@ -378,7 +458,7 @@ pub fn workspace_rows(list: &WorkspaceList, open: &WorkspaceId) -> Vec<Workspace
                         id,
                         name,
                         edit_name,
-                        line: runtime_line(&runtime.place),
+                        line: runtime_shown_name(runtime),
                         runtime: Some(runtime.place.clone()),
                         is_open,
                         open_label: Some(if is_open {
@@ -460,9 +540,9 @@ pub struct CardVm {
     /// Its name as shown ([`shown_name_or_id`]): one line, at most
     /// [`MAX_NAME_CHARS`] characters.
     pub name: String,
-    /// What the runtime's line says of it ([`runtime_line`]) and, for a
-    /// Workspace on another machine while connected, how it is reached:
-    /// "{destination} · HTTPS" or "{destination} · SSH port-forward". The
+    /// What the runtime's line says of it ([`runtime_shown_name`]) and, for
+    /// a Workspace on another machine while connected, how it is reached:
+    /// "{shown name} · HTTPS" or "{shown name} · SSH port-forward". The
     /// card's line draws it as it is; its popover says it after
     /// [`shown_runtime_line`]'s word ([`Self::shown_line`]), and so do the
     /// tooltip and the accessible names.
@@ -510,9 +590,9 @@ const FORWARD_PATH: &str = "SSH port-forward";
 /// ([`RuntimeInfoVm::held`](crate::limits_vm::RuntimeInfoVm::held)).
 ///
 /// The line of a Workspace on another machine says the path only while
-/// connected, "{destination} · HTTPS" or "{destination} · SSH port-forward",
+/// connected, "{shown name} · HTTPS" or "{shown name} · SSH port-forward",
 /// and on the forward [`CardVm::reason`] says why. While not connected it is
-/// the destination alone: the path of the last connect may be gone, and the
+/// the shown name alone: the path of the last connect may be gone, and the
 /// next connect says its own before it is connected. A Workspace on this
 /// computer has no path to say.
 pub fn card_vm(
@@ -535,8 +615,9 @@ pub fn card_vm_with(
     let name = shown_name_or_id(&workspace.name, &workspace.id);
     // The card's Workspace is the open one, which this version opens: its
     // first runtime is one it can use.
-    let place = workspace.runtime().map(|runtime| &runtime.place);
-    let mut line = place.map(runtime_line).unwrap_or_default();
+    let runtime = workspace.runtime();
+    let place = runtime.map(|runtime| &runtime.place);
+    let mut line = runtime.map(runtime_shown_name).unwrap_or_default();
     let mut reason = None;
     let mut still_listens = None;
     let path = path.filter(|_| status == CardStatus::Connected);

@@ -16,7 +16,8 @@ use smithagents_app::model::{Action, Connection};
 use smithagents_app::workspaces::{
     make_workspace_folder, save_for_switch, workspace_folder, DataPathChoice, Kept, LoadedList,
     Place, Runtime, RuntimeEntry, RuntimeId, SshRuntime, Workspace, WorkspaceId, WorkspaceList,
-    WorkspacesStore, LIST_READ_ONLY_TEXT, LIST_SET_ASIDE_TEXT, SET_ASIDE_FILE, WORKSPACES_FILE,
+    WorkspacesStore, BUILT_IN_NAME, LIST_READ_ONLY_TEXT, LIST_SET_ASIDE_TEXT, SET_ASIDE_FILE,
+    WORKSPACES_FILE,
 };
 use smithagents_app::{shell_options, AppConfig};
 use smithagents_client::remote::{Destination, HttpsListen, RemoteHome};
@@ -46,6 +47,14 @@ fn names(list: &WorkspaceList) -> Vec<&str> {
 
 fn id(text: &str) -> WorkspaceId {
     WorkspaceId::parse(text).unwrap()
+}
+
+/// The built-in Workspace as a file holds it under the name `name`: the
+/// name is the file's, never [`BUILT_IN_NAME`] by itself.
+fn built_in_named(name: &str) -> Workspace {
+    let mut local = Workspace::local();
+    local.name = name.to_owned();
+    local
 }
 
 /// The app's configuration with the app home `home`: a daemon and an `ssh`
@@ -87,7 +96,7 @@ fn the_list_round_trips_and_is_private() {
     assert_eq!(
         read_json(&store.path()),
         json!({"version": 1, "last_opened": studio.as_str(),
-            "workspaces": [{"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+            "workspaces": [{"id": "local", "name": "Main", "runtime": {"kind": "local"}},
                            {"id": studio.as_str(), "name": "Studio", "runtime": {"kind": "local"}}]})
     );
     let loaded = store.load();
@@ -108,10 +117,84 @@ fn a_file_without_local_gets_it_back_first() {
     let loaded = WorkspacesStore::new(home.path()).load();
     assert_eq!(loaded.notice, None);
     let list = loaded.list;
-    assert_eq!(names(&list), ["Local", "Studio"]);
+    assert_eq!(names(&list), ["Main", "Studio"]);
     assert_eq!(list.workspaces()[0], Workspace::local());
     assert_eq!(list.at_launch().name, "Studio");
     assert_eq!(list.at_launch().id, id(A));
+}
+
+#[test]
+fn a_new_home_names_the_built_in_workspace_main_and_an_old_one_keeps_its_name() {
+    assert_eq!(BUILT_IN_NAME, "Main");
+
+    // A new home, with no file: the built-in Workspace is "Main", opened at
+    // launch, and nothing is written.
+    let dir = tempfile::tempdir().unwrap();
+    let loaded = WorkspacesStore::new(dir.path()).load();
+    assert_eq!(loaded.notice, None);
+    assert_eq!(loaded.list.at_launch().id, WorkspaceId::local());
+    assert_eq!(loaded.list.at_launch().name, "Main");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+
+    // A file without local: it is added first, named "Main".
+    let dir = tempfile::tempdir().unwrap();
+    write_file(
+        dir.path(),
+        &json!({"version": 1,
+            "workspaces": [{"id": A, "name": "Studio", "runtime": {"kind": "local"}}]}),
+    );
+    let loaded = WorkspacesStore::new(dir.path()).load();
+    assert_eq!(loaded.notice, None);
+    assert_eq!(names(&loaded.list), ["Main", "Studio"]);
+
+    // A file today's app wrote, whose built-in Workspace is "Local": the
+    // name is the owner's and stays.
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let local = json!({"id": "local", "name": "Local", "runtime": {"kind": "local"}});
+    write_file(
+        &home,
+        &json!({"version": 1, "workspaces": [local.clone(),
+            {"id": A, "name": "Studio", "runtime": {"kind": "local"}}]}),
+    );
+    let before = fs::read(home.join(WORKSPACES_FILE)).unwrap();
+    // A launch: the list is read and the Workspace opened at launch gets
+    // its shell's options. It writes nothing.
+    let mut store = WorkspacesStore::new(&home);
+    let LoadedList { mut list, notice } = store.load();
+    assert_eq!(notice, None);
+    assert_eq!(names(&list), ["Local", "Studio"]);
+    let opened = list.at_launch().clone();
+    assert_eq!(
+        (opened.id.clone(), opened.name.as_str()),
+        (WorkspaceId::local(), "Local")
+    );
+    let _options = shell_options(
+        &app_config(&home),
+        &opened,
+        &workspace_folder(&home, &opened.id),
+    );
+    assert_eq!(
+        fs::read(home.join(WORKSPACES_FILE)).unwrap(),
+        before,
+        "a launch writes nothing"
+    );
+    // A switch to Studio saves the list; then Studio is renamed and saved.
+    let studio = id(A);
+    list.set_last_opened(&studio);
+    assert_eq!(save_for_switch(&store, &list, None), None);
+    assert_eq!(read_json(&store.path())["workspaces"][0], local);
+    assert!(list.rename(&studio, "Lab".into()));
+    store.save(&list).unwrap();
+    let saved = read_json(&store.path());
+    assert_eq!(saved["workspaces"][0], local);
+    assert_eq!(saved["last_opened"], A);
+    let loaded = store.load();
+    assert_eq!(names(&loaded.list), ["Local", "Lab"]);
+    assert_eq!(
+        loaded.list.get(&WorkspaceId::local()).unwrap().name,
+        "Local"
+    );
 }
 
 #[test]
@@ -129,7 +212,7 @@ fn a_last_opened_that_names_no_entry_is_dropped() {
         assert_eq!(loaded.notice, None, "{last_opened}");
         assert_eq!(
             loaded.list.at_launch(),
-            &Workspace::local(),
+            &built_in_named("Local"),
             "{last_opened}"
         );
         store.save(&loaded.list).unwrap();
@@ -711,7 +794,7 @@ fn a_read_only_store_never_sets_a_file_aside_nor_makes_one() {
     fs::write(home.join(WORKSPACES_FILE), "{not json").unwrap();
     let mut store = WorkspacesStore::read_only(home);
     let loaded = store.load();
-    assert_eq!(names(&loaded.list), ["Local"]);
+    assert_eq!(names(&loaded.list), ["Main"]);
     assert_eq!(loaded.notice.as_deref(), Some(LIST_READ_ONLY_TEXT));
     assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), b"{not json");
     assert!(!home.join(SET_ASIDE_FILE).exists());
@@ -719,7 +802,7 @@ fn a_read_only_store_never_sets_a_file_aside_nor_makes_one() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = WorkspacesStore::read_only(dir.path());
     let loaded = store.load();
-    assert_eq!(names(&loaded.list), ["Local"]);
+    assert_eq!(names(&loaded.list), ["Main"]);
     assert_eq!(loaded.notice.as_deref(), Some(LIST_READ_ONLY_TEXT));
     assert!(store.save(&loaded.list).is_err());
     assert!(!dir.path().join(WORKSPACES_FILE).exists());
@@ -985,7 +1068,7 @@ fn an_ssh_entry_this_version_cannot_read_is_kept_as_read_and_never_opened() {
             "{entry}: {kept:?}"
         );
         assert_eq!(list.workspace(&id(A)), None, "{entry}");
-        assert_eq!(list.at_launch(), &Workspace::local(), "{entry}");
+        assert_eq!(list.at_launch(), &built_in_named("Local"), "{entry}");
         let first = RuntimeId::of_workspace(&id(A));
         assert!(!list.update_runtime(&id(A), &first, None, Place::ThisComputer));
         assert!(!list.update_runtime(

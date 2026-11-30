@@ -51,7 +51,7 @@ use crate::view_models::{
     LeftPaneMode, SettingsSection, StatusKind, StatusMessage, OPEN_CHAT_FAILED,
 };
 use crate::views::rail::RailEntry;
-use crate::workspaces::LOCAL_NAME;
+use crate::workspaces::BUILT_IN_NAME;
 
 /// How often the link's last error is re-read while the link is not
 /// connected: it changes the error between retries without sending an action.
@@ -262,7 +262,7 @@ impl ShellState {
         );
         let mut state = Self {
             model,
-            workspace_name: LOCAL_NAME.to_owned(),
+            workspace_name: BUILT_IN_NAME.to_owned(),
             workspace_is_remote: false,
             left_pane,
             effects: VecDeque::new(),
@@ -308,7 +308,7 @@ impl ShellState {
         &self.model
     }
 
-    /// The open Workspace's name ([`LOCAL_NAME`] unless set).
+    /// The open Workspace's name ([`BUILT_IN_NAME`] unless set).
     pub fn workspace_name(&self) -> &str {
         &self.workspace_name
     }

@@ -323,7 +323,7 @@ pub struct ShellOptions {
     /// `None` is [`FeedbackOptions::default`], which reaches none of them.
     pub feedback: Option<FeedbackOptions>,
     /// The open Workspace's name, for the banner; `None` is
-    /// [`LOCAL_NAME`](crate::workspaces::LOCAL_NAME).
+    /// [`BUILT_IN_NAME`](crate::workspaces::BUILT_IN_NAME).
     pub workspace_name: Option<String>,
     /// The open Workspace runs on another machine: Settings reads a
     /// repository's path as one on that machine

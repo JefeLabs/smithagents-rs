@@ -5,7 +5,7 @@
 //! { "version": 1,
 //!   "last_opened": "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11",
 //!   "workspaces": [
-//!     { "id": "local", "name": "Local", "runtime": { "kind": "local" } },
+//!     { "id": "local", "name": "Main", "runtime": { "kind": "local" } },
 //!     { "id": "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11", "name": "Studio",
 //!       "runtime": { "kind": "local", "name": "Laptop" },
 //!       "more_runtimes": [
@@ -23,7 +23,8 @@
 //!   Workspace the app had before there were several: its folder is the app
 //!   home, and its first runtime is always this computer, of id `local`,
 //!   with that folder as its daemon's home. A file without it gets it back,
-//!   first, named [`LOCAL_NAME`].
+//!   first, named [`BUILT_IN_NAME`]. A name the file holds is never changed:
+//!   an older app named it "Local", and a list it wrote keeps that name.
 //! - Every other entry has a UUID id (lower case, with hyphens) and the
 //!   folder `<app home>/app-workspaces/<id>/` ([`workspace_folder`]); when
 //!   its first runtime is this computer, that folder is the daemon's home.
@@ -107,7 +108,7 @@ use smithagents_client::remote::{
 use uuid::Uuid;
 
 /// The name `local` gets when the list starts over or the file lacks it.
-pub const LOCAL_NAME: &str = "Local";
+pub const BUILT_IN_NAME: &str = "Main";
 /// The list's file, in the app home.
 pub const WORKSPACES_FILE: &str = "app-workspaces.json";
 /// Where a file that cannot be read is set aside, in the app home.
@@ -470,11 +471,11 @@ impl Workspace {
     }
 
     /// The built-in Workspace as a list that starts over has it: `local`,
-    /// named [`LOCAL_NAME`], its one runtime this computer of id `local`.
+    /// named [`BUILT_IN_NAME`], its one runtime this computer of id `local`.
     pub fn local() -> Self {
         let id = WorkspaceId::local();
         let first = Runtime::first_of(&id, Place::ThisComputer);
-        Self::new(id, LOCAL_NAME.to_owned(), first)
+        Self::new(id, BUILT_IN_NAME.to_owned(), first)
     }
 
     /// Its runtimes, the first first.

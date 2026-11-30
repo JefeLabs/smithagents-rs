@@ -564,7 +564,7 @@ fn a_first_launch_opens_local_and_writes_no_list(cx: &mut TestAppContext) {
     assert_eq!(*folders.borrow(), vec![home.clone()]);
     assert_eq!(
         shell_state(cx, &root).read_with(cx, |state, _| state.workspace_name().to_owned()),
-        "Local"
+        "Main"
     );
     assert!(!home.join(WORKSPACES_FILE).exists());
 }
@@ -645,7 +645,7 @@ fn a_list_that_cannot_be_set_aside_is_said_once_connected_and_kept(cx: &mut Test
             list_read_only: false,
         },
     );
-    assert_eq!(status_text(cx, window), "Connecting to Local…");
+    assert_eq!(status_text(cx, window), "Connecting to Main…");
 
     shell_state(cx, &root).update(cx, |state, cx| {
         state.dispatch(Action::ConnectionChanged(Connection::Connected), cx)
@@ -1656,14 +1656,14 @@ fn cmd_shift_o_shows_the_page_over_the_open_workspace_and_escape_returns(cx: &mu
     assert!(page_shown(cx, &root));
     assert_eq!(label(cx, window, HEADING_ID), "Workspaces");
     assert_eq!(label(cx, window, INTRO_ID), PAGE_INTRO);
-    assert_eq!(label(cx, window, BACK_ID), "Back to Local");
+    assert_eq!(label(cx, window, BACK_ID), "Back to Main");
     assert_eq!(
         label(cx, window, workspace_open_id(&WorkspaceId::local())),
         "Back to it"
     );
     assert_eq!(
         row_texts(cx, window, &WorkspaceId::local()),
-        ["Local", "Runtime: This computer", "Back to it"]
+        ["Main", "Runtime: This computer", "Back to it"]
     );
     assert_eq!(
         last_bounds(&host),
@@ -2154,7 +2154,7 @@ fn a_held_list_still_lists_local_and_says_once_that_it_is_not_saved(cx: &mut Tes
         assert!(page_shown(cx, &root));
         assert_eq!(
             row_texts(cx, window, &WorkspaceId::local()),
-            ["Local", "Runtime: This computer", "Back to it"]
+            ["Main", "Runtime: This computer", "Back to it"]
         );
         let mut notices = Vec::new();
         cx.update_window(window.into(), |_, window, cx| {
@@ -2434,7 +2434,7 @@ fn a_list_that_cannot_be_saved_opens_nothing(cx: &mut TestAppContext) {
     assert_eq!(name_field(cx, window).0, "Studio");
     assert_eq!(
         row_texts(cx, window, &WorkspaceId::local()),
-        ["Local", "Runtime: This computer", "Back to it"]
+        ["Main", "Runtime: This computer", "Back to it"]
     );
 }
 
@@ -2512,7 +2512,7 @@ fn a_folder_that_cannot_be_made_creates_nothing(cx: &mut TestAppContext) {
     assert_eq!(name_field(cx, window).0, "Studio");
     assert_eq!(
         row_texts(cx, window, &WorkspaceId::local()),
-        ["Local", "Runtime: This computer", "Back to it"]
+        ["Main", "Runtime: This computer", "Back to it"]
     );
     assert_eq!(rows_drawn(cx, window), 1);
 }
@@ -3647,9 +3647,9 @@ fn the_card_sits_above_the_agents(cx: &mut TestAppContext) {
 
     assert_eq!(
         card_label(cx, window),
-        "Workspace Local, Runtime: This computer, connected"
+        "Workspace Main, Runtime: This computer, connected"
     );
-    assert_eq!(texts_in(cx, window, CARD_ID), ["Local", "This computer"]);
+    assert_eq!(texts_in(cx, window, CARD_ID), ["Main", "This computer"]);
     let card = bounds(cx, window, CARD_ID);
     let left = bounds(cx, window, LEFT_PANE_ID);
     assert!(card.bottom() <= bounds(cx, window, EXPANDED_TITLE_ID).top());
@@ -3784,10 +3784,10 @@ fn a_compact_card_is_the_initial_with_its_dot(cx: &mut TestAppContext) {
     });
     frame(cx, window);
 
-    assert_eq!(texts_in(cx, window, CARD_ID), ["L"]);
+    assert_eq!(texts_in(cx, window, CARD_ID), ["M"]);
     assert_eq!(
         card_label(cx, window),
-        "Workspace Local, Runtime: This computer, connected"
+        "Workspace Main, Runtime: This computer, connected"
     );
     let card = bounds(cx, window, CARD_ID);
     assert!(card.contains(&bounds(cx, window, CARD_DOT_ID).center()));
@@ -3799,14 +3799,14 @@ fn a_compact_card_is_the_initial_with_its_dot(cx: &mut TestAppContext) {
     assert_eq!(popover(cx, window), None, "nothing before hovering");
     assert_eq!(
         rested_popover(cx, window, CARD_ID),
-        ["Local", "Runtime: This computer", NO_READINGS_TEXT]
+        ["Main", "Runtime: This computer", NO_READINGS_TEXT]
     );
 
     // Its menu is the same.
     open_card_menu(cx, window);
     assert_eq!(
         card_menu(cx, window),
-        ["✓ Local", "---", "New Workspace…", "Workspaces…"]
+        ["✓ Main", "---", "New Workspace…", "Workspaces…"]
     );
 }
 
@@ -4178,7 +4178,7 @@ fn a_held_list_lists_local_in_the_card_menu_and_new_workspace_creates_nothing(
     open_card_menu(cx, window);
     assert_eq!(
         card_menu(cx, window),
-        ["✓ Local", "---", "New Workspace…", "Workspaces…"]
+        ["✓ Main", "---", "New Workspace…", "Workspaces…"]
     );
 
     // As the page's own New Workspace does there.
@@ -4310,7 +4310,7 @@ fn another_tools_workspaces_file_and_folder_are_left_as_they_are(cx: &mut TestAp
     // A launch.
     let TwoOpened { window, root, .. } = open_listed(cx, &home);
     assert_eq!(open_id(cx, &root), WorkspaceId::local());
-    assert_eq!(listed_names(cx, &root), ["Local"]);
+    assert_eq!(listed_names(cx, &root), ["Main"]);
     assert_eq!(foreign_files(&home), before, "after the launch");
     assert!(!home.join("workspaces.json.unreadable").exists());
 
@@ -4337,17 +4337,17 @@ fn another_tools_workspaces_file_and_folder_are_left_as_they_are(cx: &mut TestAp
         root.edit_workspace(&created, "Lab".into(), Place::ThisComputer, cx)
     })
     .unwrap();
-    assert_eq!(listed_names(cx, &root), ["Local", "Lab"]);
+    assert_eq!(listed_names(cx, &root), ["Main", "Lab"]);
     assert_eq!(foreign_files(&home), before, "after the rename");
     root.update(cx, |root, cx| root.remove_workspace(&created, cx))
         .unwrap();
-    assert_eq!(listed_names(cx, &root), ["Local"]);
+    assert_eq!(listed_names(cx, &root), ["Main"]);
     assert_eq!(foreign_files(&home), before, "after the remove");
 
     // The app's own list and folder, beside them.
     assert_eq!(
         names(&read_json(&home.join("app-workspaces.json"))),
-        ["Local"]
+        ["Main"]
     );
     assert!(home.join("app-workspaces").join(created.as_str()).is_dir());
     assert!(!home.join("workspaces.json.unreadable").exists());
@@ -6187,7 +6187,7 @@ fn a_held_queue_marks_the_runtimes_line(cx: &mut TestAppContext) {
     );
     assert_eq!(
         card_label(cx, window),
-        "Workspace Local, Runtime: This computer, connected, queue held"
+        "Workspace Main, Runtime: This computer, connected, queue held"
     );
     assert_eq!(
         node(cx, window, CARD_RUNTIME_ID).description(),
@@ -6212,7 +6212,7 @@ fn a_held_queue_marks_the_runtimes_line(cx: &mut TestAppContext) {
     assert_eq!(label(cx, window, CARD_RUNTIME_ID), "Runtime: This computer");
     assert_eq!(
         card_label(cx, window),
-        "Workspace Local, Runtime: This computer, connected"
+        "Workspace Main, Runtime: This computer, connected"
     );
     // A hold with nothing queued holds nothing yet: no mark either.
     dispatch(cx, Action::IntentsLoaded(vec![]));
@@ -6254,7 +6254,7 @@ fn the_compact_card_carries_the_popover_and_the_mark(cx: &mut TestAppContext) {
     assert_eq!(paint.unwrap(), token_background(&native, "status-warn"));
     assert_eq!(
         card_label(cx, window),
-        "Workspace Local, Runtime: This computer, connected, queue held"
+        "Workspace Main, Runtime: This computer, connected, queue held"
     );
     // The square is the card's node for assistive technology: a button,
     // named as the card and described by what the popover says; the kit's
@@ -6263,7 +6263,7 @@ fn the_compact_card_carries_the_popover_and_the_mark(cx: &mut TestAppContext) {
     assert_eq!(marker.role(), Some(Role::Button));
     assert_eq!(
         marker.label(),
-        Some("Workspace Local, Runtime: This computer, connected, queue held")
+        Some("Workspace Main, Runtime: This computer, connected, queue held")
     );
     assert_eq!(
         marker.description(),
@@ -6274,7 +6274,7 @@ fn the_compact_card_carries_the_popover_and_the_mark(cx: &mut TestAppContext) {
     // The popover is on the card itself, under it, and names the Workspace
     // first.
     let lines = [
-        "Local",
+        "Main",
         "Runtime: This computer",
         "Queue held: CPU use is at 91%",
         "CPU 91%",
