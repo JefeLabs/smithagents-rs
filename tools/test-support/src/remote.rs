@@ -16,7 +16,7 @@ use futures::future::BoxFuture;
 use smithagents_client::remote::{
     tar_len, BinFolder, Bundle, CheckReport, DaemonFound, DaemonLog, Destination, Forward,
     HttpsListen, Machine, MachineCheck, Remote, RemoteConfig, RemoteError, RemoteHome, Route, Tool,
-    ToolFound, Tools,
+    ToolFound, Tools, FINDER_FIXED_DIRS,
 };
 use smithagents_core::daemon::{DaemonInfo, DaemonVersion};
 use tokio::io::AsyncReadExt;
@@ -39,7 +39,10 @@ pub fn https_on(port: u16) -> Option<HttpsListen> {
 /// `HOME`, `<scratch>/login-sh` the remote `SHELL` (a login shell that reads
 /// no profile), and `<scratch>/ssh` the program a [`RemoteConfig`] names: a
 /// script that sets `FAKE_SSH_DIR` for `fake-ssh` alone and execs it, so no
-/// test changes its own process's environment.
+/// test changes its own process's environment. The fake machine's folders
+/// that `fake-ssh` gives the tools' check in the place of the two of
+/// [`FINDER_FIXED_DIRS`] are made empty in the control folder
+/// ([`FakeSsh::fixed_dir`]).
 pub struct FakeSsh {
     dir: PathBuf,
     remote: PathBuf,
@@ -51,6 +54,9 @@ impl FakeSsh {
         let (dir, remote) = (scratch.join("fake-ssh"), scratch.join("remote"));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::create_dir_all(&remote).unwrap();
+        for i in 0..FINDER_FIXED_DIRS.len() {
+            std::fs::create_dir_all(dir.join(format!("fixed-{i}"))).unwrap();
+        }
         // "-l" would make /bin/sh read this machine's profiles, which can
         // change PATH; the fake remote's login shell drops it.
         let login = shell_script(
@@ -94,6 +100,14 @@ impl FakeSsh {
     /// The control folder, what `FAKE_SSH_DIR` names.
     pub fn control_dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// The fake machine's folder that `fake-ssh` gives the tools script in the place of
+    /// `FINDER_FIXED_DIRS[i]`: `<control folder>/fixed-<i>` (`$FAKE_SSH_DIR/fixed-<i>`), made
+    /// empty.
+    pub fn fixed_dir(&self, i: usize) -> PathBuf {
+        assert!(i < FINDER_FIXED_DIRS.len(), "there are two fixed folders");
+        self.dir.join(format!("fixed-{i}"))
     }
 
     /// The arguments of each call so far, in order.
@@ -190,7 +204,12 @@ impl FakeSsh {
 /// machine's check looks for are stand-ins a test puts in `remote-bin`
 /// ([`FakeRemote::with_tools`]), the shared tools folder holds git's
 /// stand-in (so this machine's own git is never run), and a tool left out
-/// of both is looked up in the system folders too. So that no test reaches
+/// of both is looked up in the system folders too. For any tool but git,
+/// the tools' check also looks where the daemon there would: mise's shims
+/// folder and `.local/bin` under the fake remote's `HOME`, and the two
+/// fixed folders, which `fake-ssh` gives as the fake machine's
+/// ([`FakeSsh::fixed_dir`]): all of them the fake machine's, and empty
+/// until a test puts something there. So that no test reaches
 /// a real agent program or `mise` there, making a fake remote panics,
 /// naming the program and the folder, when `claude`, `agy`, `codex` or
 /// `mise` is in `/usr/bin` or `/bin`. The login shell and git's stand-in

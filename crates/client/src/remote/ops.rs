@@ -20,6 +20,10 @@ use super::scripts::{
 };
 use super::ssh::{clean, Forward, Route, ShellWord, Ssh};
 
+/// The two fixed folders the daemon's own finder searches after the login `PATH` and mise's
+/// shims (`CommandFinder::default`), which the tools script is given as its two arguments.
+pub const FINDER_FIXED_DIRS: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
+
 /// How long the check gets, `ssh` included.
 const CHECK_LIMIT: Duration = Duration::from_secs(20);
 /// How long the machine check's first call gets, `ssh` included. It can
@@ -157,9 +161,9 @@ pub trait Remote: Send + Sync + 'static {
     /// LOG_LIMIT, 20 s.
     fn log(&self) -> BoxFuture<'_, Result<DaemonLog, RemoteError>>;
     /// MACHINE_SCRIPT (home, the HTTPS port or empty; MACHINE_LIMIT 30 s), then TOOLS_SCRIPT
-    /// (TOOLS_LIMIT 45 s), then OWN_CONNECTION_SCRIPT on a connection of its own
-    /// (OWN_CONNECTION_LIMIT 20 s). Err: the first call's failure (SSH, NoCheck, BadAnswer), and
-    /// nothing more is run.
+    /// (the two FINDER_FIXED_DIRS; TOOLS_LIMIT 45 s), then OWN_CONNECTION_SCRIPT on a connection
+    /// of its own (OWN_CONNECTION_LIMIT 20 s). Err: the first call's failure (SSH, NoCheck,
+    /// BadAnswer), and nothing more is run.
     fn check_machine(&self) -> BoxFuture<'_, Result<MachineCheck, RemoteError>>;
 }
 
@@ -325,7 +329,8 @@ impl Remote for SshRemote {
     /// [`MACHINE_SCRIPT`] with the home and the HTTPS port (empty for none),
     /// within [`MACHINE_LIMIT`]: its failure, or an answer that does not
     /// read ([`parse_machine`]), is the check's, and nothing more is run.
-    /// Then [`TOOLS_SCRIPT`] within [`TOOLS_LIMIT`], and
+    /// Then [`TOOLS_SCRIPT`] with the two [`FINDER_FIXED_DIRS`] within
+    /// [`TOOLS_LIMIT`], and
     /// [`OWN_CONNECTION_SCRIPT`] on a connection of its own within
     /// [`OWN_CONNECTION_LIMIT`], each keeping its own failure. What the
     /// machine answered is the other machine's text: kept as
@@ -339,9 +344,12 @@ impl Remote for SshRemote {
             let args = [ShellWord::from(&self.config.home), port];
             let out = self.ssh.run(&MACHINE_SCRIPT, &args, MACHINE_LIMIT).await?;
             let (check, machine) = parse_machine(&out.stdout)?;
+            // Absolute paths of plain characters: always words.
+            let fixed = FINDER_FIXED_DIRS
+                .map(|dir| ShellWord::new(dir).expect("a fixed folder is a shell word"));
             let tools = self
                 .ssh
-                .run(&TOOLS_SCRIPT, &[], TOOLS_LIMIT)
+                .run(&TOOLS_SCRIPT, &fixed, TOOLS_LIMIT)
                 .await
                 .and_then(|out| parse_tools(&out.stdout));
             let own_connection = self

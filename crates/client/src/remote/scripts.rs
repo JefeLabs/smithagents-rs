@@ -15,7 +15,8 @@
 //! fragments joined when they are compiled (`home!`, `running!`, `stop!`,
 //! `start_body!`, `check_body!`, `login_path!` and the rest). What varies
 //! (the home, the listen address, the HTTPS port, the version line a copy
-//! needs and the number of entries it is sent) reaches a script only as a
+//! needs, the number of entries it is sent, and the two fixed folders the
+//! tools' check searches) reaches a script only as a
 //! positional argument, used only inside double quotes: never through
 //! `eval`, never unquoted, never as a command's name. A line is printed
 //! with `printf "key=%s" "$v"; echo`, so no value is ever read as a format.
@@ -590,18 +591,72 @@ macro_rules! perl_watch {
     };
 }
 
-/// "Check the machine", its second call, with no argument: the tools
-/// there, as the owner's login shell finds them (`login_path!`).
+/// `fp`: the folders the daemon on this machine searches for a program,
+/// joined by `:` as a `PATH`, in the order of its own finder
+/// (`CommandFinder::default` and `default_dirs` in
+/// `crates/plugin-host/src/commands.rs`; this is the one place the tools'
+/// check writes that order):
+/// 1. each folder of the login shell's `PATH` (`p`, from `login_path!`),
+///    in its order: the daemon is started with that `PATH` (`launch!`);
+/// 2. mise's shims folder, `<data folder>/shims`, the data folder being
+///    `MISE_DATA_DIR`, else `$XDG_DATA_HOME/mise`, else
+///    `$HOME/.local/share/mise` (a variable that is empty is read as unset,
+///    and with none of the three there is no shims folder);
+/// 3. the script's first argument, then its second (the client's
+///    `FINDER_FIXED_DIRS`, `/opt/homebrew/bin` and `/usr/local/bin`);
+/// 4. `$HOME/.local/bin` (none without a `HOME`).
+///
+/// A folder that is not an absolute path is left out, as the finder leaves
+/// it out, and so is one that holds a `:`, which a `PATH` cannot hold. The
+/// daemon reads `HOME`, `MISE_DATA_DIR` and `XDG_DATA_HOME` from the same
+/// kind of session as this script's, so it finds the same shims folder.
+/// Its other variables are `fr`, `fd`, `fm`, `fs` and `fh`.
+macro_rules! finder_path {
+    () => {
+        concat!(
+            "fp=; fr=\"$p:\"; while [ -n \"$fr\" ]; do fd=\"${fr%%:*}\"; fr=\"${fr#*:}\"; ",
+            "case \"$fd\" in /*) fp=\"$fp:$fd\";; esac; done; ",
+            "fm=\"$MISE_DATA_DIR\"; if [ -n \"$fm\" ]; then :; ",
+            "elif [ -n \"$XDG_DATA_HOME\" ]; then fm=\"$XDG_DATA_HOME/mise\"; ",
+            "elif [ -n \"$HOME\" ]; then fm=\"$HOME/.local/share/mise\"; fi; ",
+            "fs=; if [ -n \"$fm\" ]; then fs=\"$fm/shims\"; fi; ",
+            "fh=; if [ -n \"$HOME\" ]; then fh=\"$HOME/.local/bin\"; fi; ",
+            "for fd in \"$fs\" \"$1\" \"$2\" \"$fh\"; do ",
+            "case \"$fd\" in *:*) ;; /*) fp=\"$fp:$fd\";; esac; done; fp=\"${fp#:}\"; "
+        )
+    };
+}
+
+/// "Check the machine", its second call, with the two fixed folders the
+/// daemon's finder searches as its arguments (`$1` and `$2`, the client's
+/// `FINDER_FIXED_DIRS`): the tools there, as the daemon there will find
+/// them.
 ///
 /// It prints `smithagents_tools=1`, then, for each of `git`, `mise`,
 /// `claude`, `agy` and `codex` in that order, `<name>=` with the path
-/// `command -v <name>` prints under the login shell's `PATH` (empty when
-/// none is found, and when what it prints is not an absolute path or holds
-/// a line break), and `<name>_version=` with the first line of what that
-/// program printed for `--version`, of the first 4 KiB, when it exited 0
-/// (else, and for a tool not found, empty). Each program runs with the
-/// login shell's `PATH`, standard input from `/dev/null` and standard error
-/// thrown away, and `agy` with `AGY_CLI_DISABLE_AUTO_UPDATE=true` too.
+/// `command -v <name>` prints (empty when none is found, and when what it
+/// prints is not an absolute path or holds a line break), and
+/// `<name>_version=` with the first line of what that program printed for
+/// `--version`, of the first 4 KiB, when it exited 0 (else, and for a tool
+/// not found, empty). `git` is looked up under the login shell's `PATH`
+/// (`login_path!`), as built; the four others under the folders the daemon
+/// there searches, in its order (`finder_path!`): that `PATH`, then mise's
+/// shims, the two arguments and `~/.local/bin`, so a program installed
+/// with mise or by an installer that writes to `~/.local/bin` is found
+/// where the login shell's `PATH` does not reach it.
+///
+/// Each program runs with `PATH` the list it was found in, standard input
+/// from `/dev/null` and standard error thrown away, and with
+/// `MISE_DISABLE_UPDATE_WARNING=1`, `MISE_STATE_DIR=/dev/null/mise` and
+/// `CODEX_HOME=/dev/null/codex`; `agy` with `AGY_CLI_DISABLE_AUTO_UPDATE=true`
+/// too. Measured (decision 97): without these, `mise --version` and `codex
+/// --version` write on that machine and call out to the network; with
+/// them, each prints its version, exits 0, writes nothing and asks the
+/// network nothing. `claude --version`, and `agy --version` with its
+/// setting, write nothing as they are. A program found
+/// through mise's shims runs mise, so every program gets mise's two.
+/// `MISE_OFFLINE`, `MISE_QUIET` and `MISE_NO_CONFIG` do not stop mise's
+/// writes, and are not used.
 ///
 /// Each `--version` is another party's program, which may never end, or
 /// may start a process that outlives it (a wrapper script runs its real
@@ -646,10 +701,12 @@ macro_rules! perl_watch {
 /// prints a line `smithagents_exit=0` itself, and, under the `perl` watch
 /// or busybox's `timeout`, a program that handles SIGTERM by exiting 0. A
 /// `case` pattern is never used inside the command substitution: bash 3.2
-/// ends the substitution at its `)`. It writes nothing.
+/// ends the substitution at its `)`. It writes nothing, and neither do the
+/// programs it runs, as they are asked.
 pub const TOOLS_SCRIPT: Script = checked(concat!(
     newline!(),
     login_path!(),
+    finder_path!(),
     find_timeout!(),
     "tu=; if ",
     timeout_works!(),
@@ -661,9 +718,12 @@ pub const TOOLS_SCRIPT: Script = checked(concat!(
     "\"; else pl=; fi; fi; ",
     "echo smithagents_tools=1; ",
     "for c in git mise claude agy codex; do ",
-    "b=\"$(PATH=\"$p\"; command -v \"$c\" 2>/dev/null)\"; ",
+    "s=\"$fp\"; if [ \"$c\" = git ]; then s=\"$p\"; fi; ",
+    "b=\"$(PATH=\"$s\"; command -v \"$c\" 2>/dev/null)\"; ",
     "case \"$b\" in *\"$n\"*) b=;; /*) ;; *) b=;; esac; ",
-    "v=; if [ -n \"$b\" ]; then v=\"$({ PATH=\"$p\"; export PATH; ",
+    "v=; if [ -n \"$b\" ]; then v=\"$({ PATH=\"$s\"; export PATH; ",
+    "MISE_DISABLE_UPDATE_WARNING=1; MISE_STATE_DIR=/dev/null/mise; CODEX_HOME=/dev/null/codex; ",
+    "export MISE_DISABLE_UPDATE_WARNING MISE_STATE_DIR CODEX_HOME; ",
     "if [ \"$c\" = agy ]; then AGY_CLI_DISABLE_AUTO_UPDATE=true; ",
     "export AGY_CLI_DISABLE_AUTO_UPDATE; fi; ",
     "if [ -n \"$tu\" ]; then \"$tm\" -k 1 5 \"$b\" --version; ",
@@ -1446,13 +1506,24 @@ mod tests {
         }
 
         /// The five tools on the fake machine's `PATH`, each answering
-        /// `--version` alone with its line of [`TOOL_LINES`] and writing the
-        /// `PATH` it was given to `<name>.path`. `agy` answers only when it
-        /// was given `AGY_CLI_DISABLE_AUTO_UPDATE=true`, and the others only
-        /// when they were not. They are hard links to one script, which
-        /// tells them apart by the name it was run by, written and run once
-        /// (see [`warm`]): one file for macOS to look at, not five.
+        /// `--version` alone with its line of [`TOOL_LINES`], writing the
+        /// `PATH` it was given to `<name>.path` and the whole environment it
+        /// was run with to `<name>.env` (`/usr/bin/env`'s lines). `agy`
+        /// answers only when it was given `AGY_CLI_DISABLE_AUTO_UPDATE=true`,
+        /// and the others only when they were not. They are hard links to
+        /// one script, which tells them apart by the name it was run by,
+        /// written and run once (see [`warm`]): one file for macOS to look
+        /// at, not five.
         fn tools(&self) {
+            for (name, _) in TOOL_LINES {
+                self.tool_in(name, &self.path("bin"));
+            }
+        }
+
+        /// The stand-in of the tool `name` ([`Machine::tools`]) at
+        /// `<folder>/<name>`, the folder made when it is not there: its
+        /// path.
+        fn tool_in(&self, name: &str, folder: &Path) -> PathBuf {
             let source = self.path("stand-in").join("tool");
             if !source.exists() {
                 std::fs::create_dir_all(source.parent().unwrap()).unwrap();
@@ -1468,19 +1539,44 @@ mod tests {
                          a=\"$AGY_CLI_DISABLE_AUTO_UPDATE\"\n\
                          case \"$n\" in agy) [ \"$a\" = true ] || exit 3;; \
                          *) [ -z \"$a\" ] || exit 3;; esac\n\
-                         printf \"%s\" \"$PATH\" > {}/\"$n.path\"\n\
+                         printf \"%s\" \"$PATH\" > {scratch}/\"$n.path\"\n\
+                         /usr/bin/env > {scratch}/\"$n.env\"\n\
                          case \"$n\" in\n{lines}*) exit 4;;\nesac\n\
                          printf \"%s\\n\" \"$l\"",
-                        quoted(self.scratch.path())
+                        scratch = quoted(self.scratch.path())
                     ),
                 );
                 warm(&source);
             }
-            for (name, _) in TOOL_LINES {
-                let placed = self.path("bin").join(name);
-                let _ = std::fs::remove_file(&placed);
-                std::fs::hard_link(&source, &placed).unwrap();
-            }
+            std::fs::create_dir_all(folder).unwrap();
+            let placed = folder.join(name);
+            let _ = std::fs::remove_file(&placed);
+            std::fs::hard_link(&source, &placed).unwrap();
+            placed
+        }
+
+        /// The fake machine's folders the tools' check is given as its two
+        /// arguments in the place of [`super::super::FINDER_FIXED_DIRS`]
+        /// (`<scratch>/fixed-0` and `<scratch>/fixed-1`, made when they are
+        /// not there), so that no run of it looks in this machine's own.
+        fn fixed_args(&self) -> [String; 2] {
+            [0, 1].map(|i| {
+                let fixed = self.path(&format!("fixed-{i}"));
+                std::fs::create_dir_all(&fixed).unwrap();
+                fixed.to_str().unwrap().to_owned()
+            })
+        }
+
+        /// [`TOOLS_SCRIPT`] run as [`Machine::run`] runs a script, with the
+        /// two folders of [`Machine::fixed_args`] and the environment `fake-ssh`
+        /// gives a command, `env` added to it.
+        fn run_tools(&self, env: &[(&str, &str)]) -> String {
+            let fixed = self.fixed_args();
+            let words = fixed.each_ref().map(|dir| ShellWord::new(dir).unwrap());
+            self.warm_questions();
+            let mut login = self.login(&["/bin/sh"], &remote_command(&TOOLS_SCRIPT, &words));
+            login.envs(env.iter().copied());
+            self.output_of(&["/bin/sh"], login)
         }
 
         /// The stand-in `agy` prints `prints` for its `--version`, then runs
@@ -2207,15 +2303,15 @@ mod tests {
             (self.answer(&["/bin/sh"], status, &stdout, &stderr), took)
         }
 
-        /// [`TOOLS_SCRIPT`], run as [`Machine::run`] runs it, and how long
-        /// it took, every stand-in it runs (`sh`, `timeout`, `perl`, the
-        /// tools and the login shell) run once first (see [`warm`]).
+        /// [`TOOLS_SCRIPT`], run as [`Machine::run_tools`] runs it, and how
+        /// long it took, every stand-in it runs (`sh`, `timeout`, `perl`,
+        /// the tools and the login shell) run once first (see [`warm`]).
         fn timed_tools(&self) -> (String, std::time::Duration) {
             self.warm_bin(&["sh", "timeout"]);
             self.warm_questions();
             warm(&self.path("login-sh"));
             let began = std::time::Instant::now();
-            let out = self.run(TOOLS_SCRIPT, &[]);
+            let out = self.run_tools(&[]);
             (out, began.elapsed())
         }
     }
@@ -5565,9 +5661,16 @@ mod tests {
         );
 
         // The tools, each found on the login shell's PATH and asked through
-        // `timeout -k 1 5` under it.
-        let out = unchanged(&|| m.run(TOOLS_SCRIPT, &[]));
+        // `timeout -k 1 5` under the list it was found in: git under that
+        // PATH, the others under the folders the daemon there searches.
+        let out = unchanged(&|| m.run_tools(&[]));
         let tools = parse_tools(&out).unwrap_or_else(|e| panic!("{shell}: {e:?}: {out}"));
+        let [first, second] = m.fixed_args();
+        let searched = format!(
+            "{profile}:{}:{first}:{second}:{}",
+            home.join(".local/share/mise/shims").display(),
+            home.join(".local/bin").display()
+        );
         for (tool, (name, line)) in Tool::ALL.into_iter().zip(TOOL_LINES) {
             assert_eq!(tool.command(), name);
             let found = tools
@@ -5576,7 +5679,8 @@ mod tests {
             assert_eq!(found.path, bin.join(name).to_str().unwrap(), "{shell}");
             assert_eq!(found.version_line.as_deref(), Some(line), "{shell}");
             let path = std::fs::read_to_string(m.path(&format!("{name}.path"))).unwrap();
-            assert_eq!(path, profile, "{shell} {name}");
+            let list = if name == "git" { &profile } else { &searched };
+            assert_eq!(&path, list, "{shell} {name}");
         }
         let mut bounded = vec!["-k 1 3 true".to_owned()];
         bounded.extend(
@@ -5594,9 +5698,10 @@ mod tests {
         // with no usable timeout or perl, the quickest.
         m.timeout_refuses_k();
         m.perl_refuses();
+        let fixed = m.fixed_args();
         let runs: [(Script, &[&str]); 3] = [
             (MACHINE_SCRIPT, &["~/.smithagents", ""]),
-            (TOOLS_SCRIPT, &[]),
+            (TOOLS_SCRIPT, &[&fixed[0], &fixed[1]]),
             (OWN_CONNECTION_SCRIPT, &[]),
         ];
         for (script, args) in runs {
@@ -5612,6 +5717,244 @@ mod tests {
             Vec::<String>::new(),
             "{shell}"
         );
+    }
+
+    /// Every `--version` the tools' check runs is given the three settings
+    /// that keep mise and Codex from writing anything there or asking the
+    /// network (measured, decision 97), and `agy` its own as well: each
+    /// stand-in records the environment it was run with. A program found
+    /// through mise's shims runs mise, so each of them gets mise's. The
+    /// shells in turn.
+    #[test]
+    fn a_version_request_writes_nothing_and_calls_nobody() {
+        for shell in shells() {
+            let m = Machine::new(shell);
+            m.timeout_refuses_k();
+            m.perl_refuses();
+            m.tools();
+            let out = m.run_tools(&[]);
+            let tools = parse_tools(&out).unwrap_or_else(|e| panic!("{shell}: {e:?}: {out}"));
+            for (tool, (name, line)) in Tool::ALL.into_iter().zip(TOOL_LINES) {
+                let what = format!("{shell} {name}");
+                let found = tools.get(tool).unwrap_or_else(|| panic!("{what}"));
+                assert_eq!(found.version_line.as_deref(), Some(line), "{what}");
+                let env = std::fs::read_to_string(m.path(&format!("{name}.env"))).unwrap();
+                let given: Vec<&str> = env.lines().collect();
+                for setting in [
+                    "MISE_DISABLE_UPDATE_WARNING=1",
+                    "MISE_STATE_DIR=/dev/null/mise",
+                    "CODEX_HOME=/dev/null/codex",
+                ] {
+                    assert!(given.contains(&setting), "{what}: {env}");
+                }
+                assert_eq!(
+                    given.contains(&"AGY_CLI_DISABLE_AUTO_UPDATE=true"),
+                    name == "agy",
+                    "{what}: {env}"
+                );
+            }
+        }
+    }
+
+    /// Each tool but git is found where the daemon there will find it
+    /// (`finder_path!`): a stand-in `claude` alone in each of those places
+    /// in turn is found there, and asked under the list searched, which
+    /// holds the one shims folder mise's variables choose (`MISE_DATA_DIR`
+    /// over `XDG_DATA_HOME`, an empty one read as unset). The login shell's
+    /// `PATH` comes first, and git is found on it alone. That `PATH` here is
+    /// a folder holding its own `printenv` and nothing else, so no tool is
+    /// looked for in this machine's system folders. The shells in turn.
+    #[test]
+    fn the_tools_are_found_where_the_daemon_there_finds_them() {
+        for shell in shells() {
+            let m = Machine::new(shell);
+            m.timeout_refuses_k();
+            m.perl_refuses();
+            let home = m.home();
+            let login = m.path("login-bin");
+            std::fs::create_dir(&login).unwrap();
+            std::os::unix::fs::symlink("/usr/bin/printenv", login.join("printenv")).unwrap();
+            m.login_shell(&format!(
+                "if [ \"$1\" = -lc ]; then shift; PATH={}; export PATH; \
+                 exec /bin/sh -c \"$@\"; fi\nexec /bin/sh \"$@\"",
+                quoted(&login)
+            ));
+            let [first, second] = m.fixed_args();
+            let local = home.join(".local").join("bin");
+            let searched = |shims: &Path| {
+                format!(
+                    "{}:{}:{first}:{second}:{}",
+                    login.display(),
+                    shims.display(),
+                    local.display()
+                )
+            };
+            let shims = home.join(".local/share/mise/shims");
+            let (data, xdg) = (m.path("mise-data"), m.path("xdg"));
+            let (data_dir, xdg_dir) = (data.to_str().unwrap(), xdg.to_str().unwrap());
+            let places = [
+                (shims.clone(), vec![], shims.clone()),
+                (
+                    data.join("shims"),
+                    vec![("MISE_DATA_DIR", data_dir), ("XDG_DATA_HOME", xdg_dir)],
+                    data.join("shims"),
+                ),
+                (
+                    xdg.join("mise/shims"),
+                    vec![("XDG_DATA_HOME", xdg_dir)],
+                    xdg.join("mise/shims"),
+                ),
+                (shims.clone(), vec![("MISE_DATA_DIR", "")], shims.clone()),
+                (PathBuf::from(&first), vec![], shims.clone()),
+                (PathBuf::from(&second), vec![], shims.clone()),
+                (local.clone(), vec![], shims.clone()),
+            ];
+            for (folder, env, chosen) in places {
+                let what = format!("{shell} {} {env:?}", folder.display());
+                let placed = m.tool_in("claude", &folder);
+                let out = m.run_tools(&env);
+                let tools = parse_tools(&out).unwrap_or_else(|e| panic!("{what}: {e:?}: {out}"));
+                let claude = tools
+                    .get(Tool::ClaudeCode)
+                    .unwrap_or_else(|| panic!("{what}: {out}"));
+                assert_eq!(claude.path, placed.to_str().unwrap(), "{what}");
+                assert_eq!(
+                    claude.version_line.as_deref(),
+                    Some("2.1.332 (Claude Code)"),
+                    "{what}"
+                );
+                let path = std::fs::read_to_string(m.path("claude.path")).unwrap();
+                assert_eq!(path, searched(&chosen), "{what}");
+                for tool in [Tool::Git, Tool::Mise, Tool::Agy, Tool::Codex] {
+                    assert_eq!(tools.get(tool), None, "{what} {tool:?}");
+                }
+                std::fs::remove_file(&placed).unwrap();
+            }
+
+            // One on the login shell's PATH and one in the shims: the
+            // login shell's.
+            let ahead = m.tool_in("claude", &login);
+            let behind = m.tool_in("claude", &shims);
+            let tools = parse_tools(&m.run_tools(&[])).unwrap();
+            let claude = tools.get(Tool::ClaudeCode).unwrap();
+            assert_eq!(claude.path, ahead.to_str().unwrap(), "{shell}");
+            for placed in [ahead, behind] {
+                std::fs::remove_file(placed).unwrap();
+            }
+            // A git in the shims folder only: not found.
+            m.tool_in("git", &shims);
+            let tools = parse_tools(&m.run_tools(&[])).unwrap();
+            assert_eq!(tools.get(Tool::Git), None, "{shell}");
+        }
+    }
+
+    /// `finder_path!` alone builds the folders the daemon's own finder
+    /// searches, in its order (`CommandFinder::default` and `default_dirs`
+    /// in `crates/plugin-host/src/commands.rs`, whose own test pins the same
+    /// list): the login shell's `PATH`, mise's shims folder, the two
+    /// arguments, `~/.local/bin`; an empty variable is read as unset, and a
+    /// folder that is not an absolute path, or that holds a `:`, is left
+    /// out. The finder's text is read as well, so that neither changes
+    /// without the other.
+    #[test]
+    fn the_tools_places_are_the_finders_in_its_order() {
+        let shims = "/path/to/home/.local/share/mise/shims";
+        let local = "/path/to/home/.local/bin";
+        let cases: [(&str, &str, Vec<&str>); 9] = [
+            ("", "/a:/b", vec!["/a", "/b", shims, "/x", "/y", local]),
+            (
+                "MISE_DATA_DIR=/m; ",
+                "/a:/b",
+                vec!["/a", "/b", "/m/shims", "/x", "/y", local],
+            ),
+            (
+                "XDG_DATA_HOME=/d; ",
+                "/a:/b",
+                vec!["/a", "/b", "/d/mise/shims", "/x", "/y", local],
+            ),
+            (
+                "MISE_DATA_DIR=/m; XDG_DATA_HOME=/d; ",
+                "/a:/b",
+                vec!["/a", "/b", "/m/shims", "/x", "/y", local],
+            ),
+            (
+                "MISE_DATA_DIR=; ",
+                "/a:/b",
+                vec!["/a", "/b", shims, "/x", "/y", local],
+            ),
+            (
+                "MISE_DATA_DIR=rel; XDG_DATA_HOME=/d; ",
+                "/a:/b",
+                vec!["/a", "/b", "/x", "/y", local],
+            ),
+            ("", "/a:rel::/b", vec!["/a", "/b", shims, "/x", "/y", local]),
+            ("HOME=; ", "/a:/b", vec!["/a", "/b", "/x", "/y"]),
+            ("HOME=/odd:home; ", "/a", vec!["/a", "/x", "/y"]),
+        ];
+        for shell in shells() {
+            let m = Machine::new(shell);
+            for (set, path, expected) in &cases {
+                let text = [
+                    "HOME=/path/to/home; ",
+                    set,
+                    "p=",
+                    path,
+                    "; ",
+                    finder_path!(),
+                    "r=\"$fp:\"; while [ -n \"$r\" ]; do printf \"%s\" \"${r%%:*}\"; echo; ",
+                    "r=\"${r#*:}\"; done",
+                ]
+                .concat();
+                let out = m.run_text(&text, &["/x", "/y"]);
+                let built: Vec<&str> = out.lines().collect();
+                assert_eq!(built, *expected, "{shell} {set}{path}");
+            }
+        }
+
+        // The finder searches so: `PATH`, `HOME`, `MISE_DATA_DIR` and
+        // `XDG_DATA_HOME`, each empty one read as unset; then, in its
+        // list, those folders in this order.
+        let finder = include_str!("../../../plugin-host/src/commands.rs");
+        let body = |start: &str| {
+            let at = finder.find(start).unwrap_or_else(|| panic!("no {start}"));
+            let rest = &finder[at..];
+            &rest[..rest.find("\n}\n").unwrap()]
+        };
+        let in_order = |text: &str, marks: &[&str]| {
+            let mut from = 0;
+            for mark in marks {
+                let at = text[from..]
+                    .find(mark)
+                    .unwrap_or_else(|| panic!("{mark} is not after the one before in {text}"));
+                from += at + mark.len();
+            }
+        };
+        let default = body("impl Default for CommandFinder");
+        assert!(default.contains(".filter(|v| !v.is_empty())"), "{default}");
+        in_order(
+            default,
+            &[
+                "var(\"PATH\")",
+                "var(\"HOME\")",
+                "var(\"MISE_DATA_DIR\")",
+                "var(\"XDG_DATA_HOME\")",
+            ],
+        );
+        let fixed = super::super::FINDER_FIXED_DIRS.map(|dir| format!("PathBuf::from({dir:?})"));
+        in_order(
+            body("fn default_dirs("),
+            &[
+                "split_paths(&p)",
+                "mise_data_dir",
+                "xdg_data_home.map(|d| d.join(\"mise\"))",
+                "h.join(\".local/share/mise\")",
+                "d.join(\"shims\")",
+                &fixed[0],
+                &fixed[1],
+                "h.join(\".local/bin\")",
+            ],
+        );
+        assert!(body("pub fn new(dirs").contains("dir.is_absolute()"));
     }
 
     /// Without a usable `timeout` (none on the machine, or one that refuses

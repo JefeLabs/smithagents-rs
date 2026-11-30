@@ -75,7 +75,7 @@ pub use install::{install_stops, run_install, InstallEvent, InstallKind, Step, S
 pub use machine::{
     parse_machine, parse_tools, BinFolder, BinOthers, Machine, MachineCheck, Tool, ToolFound, Tools,
 };
-pub use ops::{DaemonLog, Remote, SshRemote};
+pub use ops::{DaemonLog, Remote, SshRemote, FINDER_FIXED_DIRS};
 pub use pin::{connect_pinned, PinError};
 pub use relay::{Relay, RelayLimits, Upstream};
 pub use scripts::{

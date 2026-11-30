@@ -21,10 +21,13 @@
 //! in its `remote-bin`, first on its login shell's `PATH`, and git's in
 //! the shared tools folder; a tool a test leaves out is looked up in
 //! `/usr/bin` and `/bin` too, where the support crate makes sure no agent
-//! program or `mise` is. Each `--version` there
-//! is bounded by this machine's own programs: the real `perl` watch on
-//! macOS (no `timeout`), the real `timeout` on Linux, each of which ends
-//! the tool's whole process group.
+//! program or `mise` is, and, but for git, where the daemon's finder looks
+//! after that `PATH`: mise's shims and `.local/bin` under the fake remote's
+//! `HOME`, and the two fixed folders, which `fake-ssh` gives as the fake
+//! machine's (`FakeSsh::fixed_dir`), never this computer's. Each
+//! `--version` there is bounded by this machine's own programs: the real
+//! `perl` watch on macOS (no `timeout`), the real `timeout` on Linux, each
+//! of which ends the tool's whole process group.
 
 mod common;
 
@@ -942,7 +945,8 @@ async fn the_tools_are_found_on_the_login_shells_path_only() {
     fake.with_tools(&[Tool::ClaudeCode]);
     // The login shell's own `printenv`, and neither the shared tools
     // folder (git's stand-in) nor the system's folders (this machine's
-    // git): no git there.
+    // git): no git there. The other places the finder adds are the fake
+    // machine's own, and empty.
     let own = fake.scratch().join("login-bin");
     std::fs::create_dir(&own).unwrap();
     std::os::unix::fs::symlink("/usr/bin/printenv", own.join("printenv")).unwrap();
@@ -964,6 +968,50 @@ async fn the_tools_are_found_on_the_login_shells_path_only() {
     for tool in [Tool::Git, Tool::Mise, Tool::Agy, Tool::Codex] {
         assert_eq!(tools.get(tool), None, "{tool:?}");
     }
+}
+
+/// A tool the login shell's `PATH` does not reach, in the first of the two
+/// fixed folders the daemon's finder searches, is found there, as the
+/// daemon there would find it. The call holds the two folders as they were
+/// sent; `fake-ssh` gave the check the fake machine's folders in their
+/// place, so none of this computer's was searched.
+#[tokio::test]
+async fn the_check_finds_a_tool_only_the_daemon_would_find() {
+    let fake = FakeRemote::new();
+    let codex = fake.ssh().fixed_dir(0).join("codex");
+    shell_script(
+        &codex,
+        "[ -z \"$STAND_IN_WARM_UP\" ] || exit 0\n\
+         if [ \"$*\" = --version ]; then echo \"codex-cli 0.151.0\"; exit 0; fi\nexit 1",
+    );
+    // Its first run, here where nothing is bounded: macOS looks at a new
+    // program the first time it runs, which can take seconds.
+    let warmed = Command::new(&codex)
+        .env_clear()
+        .env("STAND_IN_WARM_UP", "1")
+        .status()
+        .unwrap();
+    assert!(warmed.success(), "{warmed:?}");
+    let check = SshRemote::new(fake.config(None))
+        .check_machine()
+        .await
+        .unwrap();
+    let tools = check.tools.unwrap();
+    let found = tools.get(Tool::Codex).unwrap();
+    assert_eq!(found.path, text(&codex));
+    assert_eq!(
+        found.version_line.as_deref(),
+        Some(stand_in_line(Tool::Codex))
+    );
+    for tool in [Tool::Mise, Tool::ClaudeCode, Tool::Agy] {
+        assert_eq!(tools.get(tool), None, "{tool:?}");
+    }
+    let calls = fake.ssh().calls();
+    let sent = calls[1].last().unwrap();
+    assert!(
+        sent.ends_with("' smithagents '/opt/homebrew/bin' '/usr/local/bin'"),
+        "{sent}"
+    );
 }
 
 #[tokio::test]
@@ -1051,13 +1099,15 @@ async fn the_own_connection_check_never_rides_a_shared_one() {
         );
     }
     // The machine's call takes the home and the HTTPS port (a value only:
-    // nothing binds it); the others take nothing.
+    // nothing binds it); the tools' call the two fixed folders the daemon's
+    // finder searches; the last takes nothing.
     assert!(
         calls[0][calls[0].len() - 1].ends_with("' smithagents '~/.smithagents' '7443'"),
         "{:?}",
         calls[0].last()
     );
-    assert!(calls[1][calls[1].len() - 1].ends_with("' smithagents"));
+    assert!(calls[1][calls[1].len() - 1]
+        .ends_with("' smithagents '/opt/homebrew/bin' '/usr/local/bin'"));
     assert_eq!(
         calls[2][calls[2].len() - 1],
         "sh -c 'echo smithagents_alone=1' smithagents"
