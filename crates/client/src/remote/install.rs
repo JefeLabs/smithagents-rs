@@ -119,7 +119,7 @@ pub fn install_stops(
     expected: &DaemonVersion,
 ) -> Vec<RemoteError> {
     plan(check, kind, bundles, expected)
-        .stops
+        .stops()
         .into_iter()
         .map(|(_, error)| error)
         .collect()
@@ -155,44 +155,63 @@ pub async fn run_install(
     };
     events(InstallEvent::Done(Step::Ssh, StepNote::None));
     events(InstallEvent::Running(Step::Check));
-    let Plan { stops, copy } = plan(&check, kind, bundles, expected);
-    let first = stops.into_iter().next();
-    if let Some((Step::Check, error)) = first {
-        return failed(events, Step::Check, error);
-    }
+    let copy = match plan(&check, kind, bundles, expected) {
+        Plan::Stopped {
+            first: (Step::Check, error),
+            ..
+        } => return failed(events, Step::Check, error),
+        Plan::Stopped {
+            first: (step, error),
+            ..
+        } => {
+            events(InstallEvent::Done(
+                Step::Check,
+                StepNote::Machine(Box::new(check)),
+            ));
+            // A stop of a later step (the copy's): that step starts, and fails.
+            events(InstallEvent::Running(step));
+            return failed(events, step, error);
+        }
+        Plan::Clear(copy) => copy,
+    };
     events(InstallEvent::Done(
         Step::Check,
         StepNote::Machine(Box::new(check)),
     ));
-    // A stop of a later step (the copy's): that step starts, and fails.
-    if let Some((step, error)) = first {
-        events(InstallEvent::Running(step));
-        return failed(events, step, error);
-    }
-    let mut copied = false;
-    if kind.steps().contains(&Step::Copy) {
-        events(InstallEvent::Running(Step::Copy));
-        match copy {
-            Some(bundle) => {
-                let total = tar_len(&bundle);
-                let progress = |done: u64| {
-                    events(InstallEvent::Progress {
-                        done: done.min(total),
-                        total,
-                    })
-                };
-                if let Err(error) = remote.copy(&bundle, expected, &progress).await {
-                    return failed(events, Step::Copy, error);
-                }
-                events(InstallEvent::Done(
-                    Step::Copy,
-                    StepNote::Copied { bytes: total },
-                ));
-                copied = true;
+    let copied = match copy {
+        Copying::Bundle(bundle) => {
+            events(InstallEvent::Running(Step::Copy));
+            let total = tar_len(&bundle);
+            let progress = |done: u64| {
+                // The count is the bytes `ssh` took of a stream of exactly
+                // `total`: one above it is a miscount, which a test build
+                // shows rather than a full bar while bytes still go.
+                debug_assert!(
+                    done <= total,
+                    "the copy counted more than its stream: {done} of {total}"
+                );
+                events(InstallEvent::Progress {
+                    done: done.min(total),
+                    total,
+                })
+            };
+            if let Err(error) = remote.copy(&bundle, expected, &progress).await {
+                return failed(events, Step::Copy, error);
             }
-            None => events(InstallEvent::Done(Step::Copy, StepNote::AlreadyInstalled)),
+            events(InstallEvent::Done(
+                Step::Copy,
+                StepNote::Copied { bytes: total },
+            ));
+            true
         }
-    }
+        Copying::NotNeeded => {
+            if kind.steps().contains(&Step::Copy) {
+                events(InstallEvent::Running(Step::Copy));
+                events(InstallEvent::Done(Step::Copy, StepNote::AlreadyInstalled));
+            }
+            false
+        }
+    };
     events(InstallEvent::Running(Step::Start));
     let started = if copied {
         remote.activate().await
@@ -234,12 +253,64 @@ fn ssh_failure(error: &RemoteError) -> bool {
     )
 }
 
-/// What the check decides for a run: what stops it, each with the step it
-/// fails, in order; and the bundle to copy, when a copy is needed and one
-/// was found (a needed copy without one always has a stop).
-struct Plan {
-    stops: Vec<(Step, RemoteError)>,
-    copy: Option<Bundle>,
+/// What the check decides for a run: what stops it, or, when nothing does,
+/// the copy it makes. A plan cannot hold a copy that is needed with no
+/// bundle to make it from: that is a stop.
+enum Plan {
+    /// What stops the run, each with the step it fails, in the order the
+    /// steps meet them: `first`, then `rest`.
+    Stopped {
+        first: (Step, RemoteError),
+        rest: Vec<(Step, RemoteError)>,
+    },
+    /// Nothing stops it.
+    Clear(Copying),
+}
+
+/// The copy of a run that nothing stops.
+enum Copying {
+    /// None: this app's daemon is there already, or the run is a restart.
+    NotNeeded,
+    /// The bundle to copy.
+    Bundle(Bundle),
+}
+
+impl Plan {
+    /// Stopped by `stops`, in order, if there are any; else clear, with
+    /// `copy`.
+    fn of(stops: Vec<(Step, RemoteError)>, copy: Copying) -> Plan {
+        let mut stops = stops.into_iter();
+        match stops.next() {
+            Some(first) => Plan::Stopped {
+                first,
+                rest: stops.collect(),
+            },
+            None => Plan::Clear(copy),
+        }
+    }
+
+    /// Stopped by `stops`, then by `last`.
+    fn stopped_by(stops: Vec<(Step, RemoteError)>, last: (Step, RemoteError)) -> Plan {
+        let mut stops = stops.into_iter();
+        match stops.next() {
+            Some(first) => Plan::Stopped {
+                first,
+                rest: stops.chain([last]).collect(),
+            },
+            None => Plan::Stopped {
+                first: last,
+                rest: Vec::new(),
+            },
+        }
+    }
+
+    /// Every stop, in order; none for a clear plan.
+    fn stops(self) -> Vec<(Step, RemoteError)> {
+        match self {
+            Plan::Stopped { first, rest } => std::iter::once(first).chain(rest).collect(),
+            Plan::Clear(_) => Vec::new(),
+        }
+    }
 }
 
 /// The rules of [`install_stops`], each stop with its step.
@@ -285,30 +356,32 @@ fn plan(
             matches!(order, None | Some(VersionOrder::Older))
         }
     };
-    let mut copy = None;
-    if copy_needed {
-        let machine = &check.machine;
-        if !machine.tar {
-            stops.push((Step::Copy, RemoteError::NoTar));
-        }
-        if machine.writable == Some(false) {
-            stops.push((Step::Copy, RemoteError::NotWritable));
-        }
-        match bundles.find(&check.check.os, &check.check.arch) {
-            Ok(bundle) => {
-                let needed = bundle.size.saturating_add(ROOM_TO_SPARE);
-                if let Some(free) = machine.free_bytes.filter(|free| *free < needed) {
-                    stops.push((Step::Copy, RemoteError::NoRoom { free, needed }));
-                }
-                copy = Some(bundle);
+    if !copy_needed {
+        return Plan::of(stops, Copying::NotNeeded);
+    }
+    let machine = &check.machine;
+    if !machine.tar {
+        stops.push((Step::Copy, RemoteError::NoTar));
+    }
+    if machine.writable == Some(false) {
+        stops.push((Step::Copy, RemoteError::NotWritable));
+    }
+    match bundles.find(&check.check.os, &check.check.arch) {
+        Ok(bundle) => {
+            let needed = bundle.size.saturating_add(ROOM_TO_SPARE);
+            if let Some(free) = machine.free_bytes.filter(|free| *free < needed) {
+                stops.push((Step::Copy, RemoteError::NoRoom { free, needed }));
             }
-            Err(error) => stops.push((
+            Plan::of(stops, Copying::Bundle(bundle))
+        }
+        Err(error) => Plan::stopped_by(
+            stops,
+            (
                 Step::Copy,
                 bundle_stop(error, &check.check.os, &check.check.arch),
-            )),
-        }
+            ),
+        ),
     }
-    Plan { stops, copy }
 }
 
 /// What a bundle that cannot be found or read stops a copy with. `os` and

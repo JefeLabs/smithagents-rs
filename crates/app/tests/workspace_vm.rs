@@ -802,6 +802,105 @@ fn a_size_is_whole_megabytes_then_whole_gigabytes() {
     }
 }
 
+/// The not-enough-room sentence rounds the free space down and what the
+/// daemon needs up, so the two figures never read the same while there is
+/// less free than needed.
+#[test]
+fn the_room_sentence_never_shows_one_figure_twice() {
+    let t = |free, needed| {
+        remote_failure_text(
+            "build box",
+            "dev@build.example",
+            &RemoteError::NoRoom { free, needed },
+        )
+    };
+    for (free, needed, text) in [
+        (
+            120_000_000,
+            148_000_000,
+            "Only 120 MB free on build box; the daemon needs 148 MB.",
+        ),
+        (
+            147_999_999,
+            148_000_000,
+            "Only 147 MB free on build box; the daemon needs 148 MB.",
+        ),
+        (
+            147_000_000,
+            148_000_001,
+            "Only 147 MB free on build box; the daemon needs 149 MB.",
+        ),
+        // Each to the nearest, both read 2 GB.
+        (
+            1_500_000_000,
+            2_400_000_000,
+            "Only 1 GB free on build box; the daemon needs 3 GB.",
+        ),
+        // Under 1 MB free.
+        (
+            999_999,
+            148_000_000,
+            "Only 0 MB free on build box; the daemon needs 148 MB.",
+        ),
+        // About the edge of the units: never "1000 MB", never "0 GB".
+        (
+            999_999_999,
+            1_000_000_000,
+            "Only 999 MB free on build box; the daemon needs 1 GB.",
+        ),
+        (
+            999_000_001,
+            999_999_999,
+            "Only 999 MB free on build box; the daemon needs 1 GB.",
+        ),
+    ] {
+        assert_eq!(t(free, needed), text, "{free} {needed}");
+    }
+
+    // Each power of ten, each edge of a unit and of rounding to the
+    // nearest, and the least a daemon needs (100 MB): one below, at, and one
+    // above, for both figures.
+    let mut edges = vec![500_000, 100_000_000, 500_000_000, 999_500_000, u64::MAX];
+    edges.extend((0..=19).map(|power| 10u64.pow(power)));
+    let mut sizes: Vec<u64> = edges
+        .iter()
+        .flat_map(|edge| [edge.saturating_sub(1), *edge, edge.saturating_add(1)])
+        .collect();
+    sizes.sort_unstable();
+    sizes.dedup();
+    for &free in &sizes {
+        for &needed in sizes.iter().filter(|needed| free < **needed) {
+            let text = t(free, needed);
+            let rest = text.strip_prefix("Only ").unwrap();
+            let (shown_free, rest) = rest
+                .split_once(" free on build box; the daemon needs ")
+                .unwrap();
+            let shown_needed = rest.strip_suffix('.').unwrap();
+            assert_ne!(shown_free, shown_needed, "{text}");
+            assert!(bytes_shown(shown_free) <= u128::from(free), "{text}");
+            assert!(bytes_shown(shown_needed) >= u128::from(needed), "{text}");
+        }
+    }
+}
+
+/// The bytes a figure of the room sentence stands for: `<n> MB` below 1000,
+/// or `<n> GB` from 1.
+fn bytes_shown(figure: &str) -> u128 {
+    let (number, unit) = figure.split_once(' ').unwrap();
+    let number: u128 = number.parse().unwrap();
+    match unit {
+        "MB" => {
+            assert!(number < 1000, "{figure}");
+            number * 1_000_000
+        }
+        "GB" => {
+            assert!(number >= 1, "{figure}");
+            number * 1_000_000_000
+        }
+        other => panic!("{other} in {figure}"),
+    }
+}
+
 /// The port-forward signs in on a connection of its own (no shared
 /// connection): its sentence names the command that tests exactly that.
 #[test]

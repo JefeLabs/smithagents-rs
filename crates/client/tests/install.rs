@@ -21,11 +21,12 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use futures::future::BoxFuture;
 use smithagents_client::remote::{
-    install_stops, run_install, tar_len, Bundle, BundleRoots, Connector, DaemonFound, InstallEvent,
-    InstallKind, MachineCheck, PathInUse, Remote, RemoteError, SshRemote, Step, StepNote,
-    ACTIVATE_SCRIPT, CHECK_SCRIPT, COPY_SCRIPT, LOG_SCRIPT, MACHINE_SCRIPT, OWN_CONNECTION_SCRIPT,
-    START_SCRIPT, STOP_SCRIPT, TOOLS_SCRIPT,
+    install_stops, run_install, tar_len, Bundle, BundleRoots, CheckReport, Connector, DaemonFound,
+    DaemonLog, Forward, InstallEvent, InstallKind, MachineCheck, PathInUse, Remote, RemoteConfig,
+    RemoteError, Route, SshRemote, Step, StepNote, ACTIVATE_SCRIPT, CHECK_SCRIPT, COPY_SCRIPT,
+    LOG_SCRIPT, MACHINE_SCRIPT, OWN_CONNECTION_SCRIPT, START_SCRIPT, STOP_SCRIPT, TOOLS_SCRIPT,
 };
 use smithagents_core::daemon::{read_lockfile, DaemonInfo, DaemonVersion};
 
@@ -706,6 +707,71 @@ async fn the_progress_ends_at_its_total() {
         ]
     );
     assert!(events.contains(&Done(Copy, StepNote::Copied { bytes: total })));
+}
+
+/// A scripted remote whose copy counts one byte more than its stream,
+/// which no real copy does.
+struct OverCounting(Arc<ScriptedRemote>);
+
+impl Remote for OverCounting {
+    fn config(&self) -> &RemoteConfig {
+        self.0.config()
+    }
+
+    fn check(&self) -> BoxFuture<'_, Result<CheckReport, RemoteError>> {
+        self.0.check()
+    }
+
+    fn start(&self) -> BoxFuture<'_, Result<DaemonInfo, RemoteError>> {
+        self.0.start()
+    }
+
+    fn route(&self) -> BoxFuture<'_, Result<Route, RemoteError>> {
+        self.0.route()
+    }
+
+    fn forward(&self, remote_port: u16) -> BoxFuture<'_, Result<Forward, RemoteError>> {
+        self.0.forward(remote_port)
+    }
+
+    fn copy<'a>(
+        &'a self,
+        bundle: &'a Bundle,
+        _expected: &'a DaemonVersion,
+        progress: &'a (dyn Fn(u64) + Send + Sync),
+    ) -> BoxFuture<'a, Result<(), RemoteError>> {
+        Box::pin(async move {
+            progress(tar_len(bundle) + 1);
+            Ok(())
+        })
+    }
+
+    fn activate(&self) -> BoxFuture<'_, Result<DaemonInfo, RemoteError>> {
+        self.0.activate()
+    }
+
+    fn stop(&self) -> BoxFuture<'_, Result<(), RemoteError>> {
+        self.0.stop()
+    }
+
+    fn log(&self) -> BoxFuture<'_, Result<DaemonLog, RemoteError>> {
+        self.0.log()
+    }
+
+    fn check_machine(&self) -> BoxFuture<'_, Result<MachineCheck, RemoteError>> {
+        self.0.check_machine()
+    }
+}
+
+/// A copy that counts past its total fails a test build, rather than show
+/// a full bar while bytes still go.
+#[cfg(debug_assertions)]
+#[tokio::test]
+#[should_panic(expected = "the copy counted more than its stream")]
+async fn a_copy_that_counts_past_its_total_fails_a_test_build() {
+    let (_scratch, bundles) = daemons(Some(48_000_000));
+    let remote = OverCounting(remote_with(machine_check(DaemonFound::Missing, None)));
+    let _ = run(&remote, Install, &bundles).await;
 }
 
 #[tokio::test]

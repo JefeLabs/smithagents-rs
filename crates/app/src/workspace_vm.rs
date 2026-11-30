@@ -768,10 +768,12 @@ pub fn remote_failure_text(workspace: &str, destination: &str, error: &RemoteErr
             "The daemon's folder on {workspace} cannot be written, so the daemon cannot be put \
              there. Choose another folder with Edit…, or make it writable there."
         ),
+        // Free space rounded down and what is needed rounded up: the two
+        // never read the same while there is less free than needed.
         RemoteError::NoRoom { free, needed } => format!(
             "Only {} free on {workspace}; the daemon needs {}.",
-            size_text(*free),
-            size_text(*needed)
+            size_text_rounded(*free, Rounding::Down),
+            size_text_rounded(*needed, Rounding::Up)
         ),
     }
 }
@@ -811,6 +813,31 @@ pub fn size_text(bytes: u64) -> String {
             let gb = bytes / 1_000_000_000 + u64::from(bytes % 1_000_000_000 >= 500_000_000);
             format!("{gb} GB")
         }
+    }
+}
+
+/// Which way [`size_text_rounded`] rounds.
+#[derive(Clone, Copy)]
+enum Rounding {
+    Down,
+    Up,
+}
+
+/// A size as [`size_text`] says it, in whole decimal megabytes below 1000
+/// and whole gigabytes from there, but rounded down or up rather than to
+/// the nearest; the unit is chosen by the figure so rounded, so it never
+/// reads `1000 MB` nor `0 GB`. Rounded down, less than 1 MB reads `0 MB`.
+/// The not-enough-room sentence shows its free space rounded down and
+/// what is needed rounded up, so that its two figures differ whenever free
+/// is less than needed.
+fn size_text_rounded(bytes: u64, rounding: Rounding) -> String {
+    let whole = |unit: u64| match rounding {
+        Rounding::Down => bytes / unit,
+        Rounding::Up => bytes / unit + u64::from(!bytes.is_multiple_of(unit)),
+    };
+    match whole(1_000_000) {
+        mb if mb < 1000 => format!("{mb} MB"),
+        _ => format!("{} GB", whole(1_000_000_000)),
     }
 }
 
