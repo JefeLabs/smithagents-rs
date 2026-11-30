@@ -42,18 +42,19 @@
 //! - For a record with a repository and a branch (a pull request, a branch),
 //!   "Start an agent from this branch…" ([`start_agent_question`]): the
 //!   branch's files may be someone else's, and once the agent is sent a
-//!   message they can instruct it. Showing such a record asks the daemon
-//!   once (`repo_match`) whether a source repository of this Workspace has
-//!   that local branch, and the button is drawn only once it says so, for
-//!   that record as it is shown. A failed or slow answer draws no button and
-//!   says nothing, and is not asked again until the record is shown anew or
-//!   changes; a match is never used for another record, nor for a newer copy
-//!   whose repository or branch changed. "Start agent" asks for an idle agent
-//!   on a new branch cut from that branch, in the repository the match named:
-//!   nothing is fetched and no message is sent. The status says the agent
-//!   was created; while the pane still shows that record its chat opens, as
-//!   soon as the model has the agent, and otherwise a notification says it
-//!   is in the Agents list.
+//!   message they can instruct it. Once such a record has stayed the one
+//!   shown for [`MATCH_REST`] (a selection the keys move on sooner asks
+//!   nothing), the pane asks the daemon once (`repo_match`) whether a source
+//!   repository of this Workspace has that local branch, and the button is
+//!   drawn only once it says so, for that record as it is shown. A failed
+//!   or slow answer draws no button and says nothing, and is not asked
+//!   again until the record is shown anew or changes; a match is never used
+//!   for another record, nor for a newer copy whose repository or branch
+//!   changed. "Start agent" asks for an idle agent on a new branch cut from
+//!   that branch, in the repository the match named: nothing is fetched and
+//!   no message is sent. The status says the agent was created; while the
+//!   pane still shows that record its chat opens, as soon as the model has
+//!   the agent, and otherwise a notification says it is in the Agents list.
 //!
 //! The actions are in the `actions` module.
 //!
@@ -65,6 +66,7 @@ mod actions;
 
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Duration;
 
 use chrono::FixedOffset;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -119,6 +121,11 @@ pub const START_AGENT_DESCRIPTION_ID: &str = "record-start-agent-description";
 pub const START_AGENT_CANCEL_ID: &str = "record-start-agent-cancel";
 pub const START_AGENT_CONFIRM_ID: &str = "record-start-agent-confirm";
 const RECORD_SCROLL_ID: &str = "record-scroll";
+
+/// How long a record that offers a start stays the record shown before the
+/// pane asks the daemon its match: a selection that moves on sooner, as the
+/// arrow keys move it over rows, asks nothing.
+pub const MATCH_REST: Duration = Duration::from_millis(250);
 
 /// The row of one field: its label and its value, named `<Label>: <value>`.
 pub fn record_field_id(key: &str) -> ElementId {
@@ -196,9 +203,9 @@ pub(crate) struct RecordPanel {
     start_focus: FocusHandle,
     /// The create or the start in flight, if any: one at a time.
     creating: Option<Creating>,
-    /// What the daemon was asked of the record shown, whether a source
-    /// repository has its branch, and its answer: at most one, for that
-    /// record as it is shown.
+    /// What the daemon is asked, once the record shown has rested, or was
+    /// asked of it, whether a source repository has its branch, and its
+    /// answer: at most one, for that record as it is shown.
     matched: Option<Match>,
     /// An agent started from the record shown, whose chat opens as soon as
     /// the model has it.

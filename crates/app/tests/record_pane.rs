@@ -15,8 +15,9 @@
 //!
 //! A record with a repository and a branch offers "Start an agent from this
 //! branch…" once the daemon has said, for that record as it is shown, that
-//! a source repository has that local branch: one read per record shown, and
-//! a failed or slow one draws no button. It asks first, and "Start agent"
+//! a source repository has that local branch: one read per record shown,
+//! once it has stayed shown for `MATCH_REST` (rows passed over ask nothing),
+//! and a failed or slow one draws no button. It asks first, and "Start agent"
 //! sends one start, for the record, branch and repository the question
 //! named; the agent's chat opens while its record is still shown, and a
 //! refusal or no answer says what to do.
@@ -63,9 +64,10 @@ use smithagents_app::views::intents::DETAIL_TITLE_ID;
 use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::record_pane::{
     record_field_id, record_link_id, CREATE_INTENT_CANCEL_ID, CREATE_INTENT_CONFIRM_ID,
-    CREATE_INTENT_DESCRIPTION_ID, CREATE_INTENT_TITLE_ID, RECORD_ACTIONS_ID, RECORD_NOTICE_ID,
-    RECORD_OTHER_ID, RECORD_OTHER_TEXT_ID, RECORD_PANE_ID, RECORD_TITLE_ID, START_AGENT_CANCEL_ID,
-    START_AGENT_CONFIRM_ID, START_AGENT_DESCRIPTION_ID, START_AGENT_TITLE_ID,
+    CREATE_INTENT_DESCRIPTION_ID, CREATE_INTENT_TITLE_ID, MATCH_REST, RECORD_ACTIONS_ID,
+    RECORD_NOTICE_ID, RECORD_OTHER_ID, RECORD_OTHER_TEXT_ID, RECORD_PANE_ID, RECORD_TITLE_ID,
+    START_AGENT_CANCEL_ID, START_AGENT_CONFIRM_ID, START_AGENT_DESCRIPTION_ID,
+    START_AGENT_TITLE_ID,
 };
 use smithagents_app::views::settings::SETTINGS_TITLE_ID;
 use smithagents_app::views::tool_table::disclosure_id;
@@ -1765,6 +1767,13 @@ fn matches_asked(tools: &FakeTools) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Lets the record shown rest for the moment after which the pane asks
+/// its match.
+fn rest(cx: &mut TestAppContext, window: WindowHandle<Root>) {
+    cx.executor().advance_clock(MATCH_REST);
+    frame(cx, window);
+}
+
 /// A match of `octo/alpha`'s `branch`, as `matches_asked` lists it.
 fn alpha_branch(branch: &str) -> (String, String) {
     ("github.com/octo/alpha".to_owned(), branch.to_owned())
@@ -1787,8 +1796,8 @@ const START_QUESTION_7: &str = "The branch of pull request #7 comes from GitHub 
      and run commands on this computer.";
 
 /// A shell from `options` with the GitHub plugin's pull requests open, #7
-/// from `branch` and #8 from `other` listed, and #7's detail on screen: its
-/// match is asked, and not answered.
+/// from `branch` and #8 from `other` listed, and #7's detail on screen and
+/// rested: its match is asked, and not answered.
 fn pull_shown(cx: &mut TestAppContext, branch: &str, options: ShellOptions) -> Opened {
     let opened = open_with(cx, options);
     load(cx, &opened, vec![github_status()]);
@@ -1799,6 +1808,7 @@ fn pull_shown(cx: &mut TestAppContext, branch: &str, options: ShellOptions) -> O
     frame(cx, opened.window);
     click(cx, opened.window, "table-cell-0:1");
     assert_eq!(title(cx, &opened).as_deref(), Some("Pull request 7"));
+    rest(cx, opened.window);
     assert_eq!(matches_asked(&opened.tools), [alpha_branch(branch)]);
     opened
 }
@@ -1899,9 +1909,11 @@ fn a_branch_record_offers_an_agent_only_where_the_branch_is_local(cx: &mut TestA
     tools.answer_items(Ok(page(vec![branch("feat/x"), branch("")], None)));
     frame(cx, window);
 
-    // Its branch feat/x shown: one match asked, and no button yet.
+    // Its branch feat/x shown and rested: one match asked, and no button
+    // yet.
     click(cx, window, "table-cell-1:1");
     assert_eq!(title(cx, &opened).as_deref(), Some("feat/x"));
+    rest(cx, window);
     assert_eq!(matches_asked(&tools), [alpha_branch("feat/x")]);
     assert!(!drawn(cx, window, start_button()));
     assert!(!drawn(cx, window, RECORD_ACTIONS_ID));
@@ -1919,6 +1931,7 @@ fn a_branch_record_offers_an_agent_only_where_the_branch_is_local(cx: &mut TestA
     // again, and the button is there.
     click(cx, window, RailEntry::Settings.element_id());
     click(cx, window, "table-cell-1:1");
+    rest(cx, window);
     assert_eq!(right_view(cx, &opened), RightView::Record);
     assert!(drawn(cx, window, start_button()));
     assert_eq!(matches_asked(&tools).len(), 1);
@@ -1946,12 +1959,14 @@ fn a_branch_record_offers_an_agent_only_where_the_branch_is_local(cx: &mut TestA
     for (n, answer) in not_here.into_iter().enumerate() {
         click(cx, window, "table-cell-0:1");
         assert_eq!(title(cx, &opened).as_deref(), Some("octo/alpha"));
+        rest(cx, window);
         assert_eq!(
             matches_asked(&tools).len(),
             n + 1,
             "the repository asks nothing"
         );
         click(cx, window, "table-cell-1:1");
+        rest(cx, window);
         assert_eq!(matches_asked(&tools).len(), n + 2, "asked again");
         assert!(!drawn(cx, window, start_button()));
         match answer {
@@ -1973,6 +1988,7 @@ fn a_branch_record_offers_an_agent_only_where_the_branch_is_local(cx: &mut TestA
     // A branch whose name is empty offers nothing, and asks nothing.
     click(cx, window, "table-cell-2:1");
     assert_eq!(title(cx, &opened).as_deref(), Some("unnamed"));
+    rest(cx, window);
     assert_eq!(matches_asked(&tools).len(), 5);
     assert!(!drawn(cx, window, RECORD_ACTIONS_ID));
 
@@ -1982,9 +1998,51 @@ fn a_branch_record_offers_an_agent_only_where_the_branch_is_local(cx: &mut TestA
     frame(cx, window);
     click(cx, window, "table-cell-0:1");
     assert_eq!(title(cx, &opened).as_deref(), Some("Crash on save"));
+    rest(cx, window);
     assert!(drawn(cx, window, create_button()));
     assert!(!drawn(cx, window, start_button()));
     assert_eq!(matches_asked(&tools).len(), 5);
+}
+
+#[gpui_kit::test]
+fn passing_over_rows_quickly_asks_no_match_and_resting_on_one_asks_once(cx: &mut TestAppContext) {
+    let (opened, view) = tool_of(cx, github_status(), "github:pulls");
+    let (window, tools) = (opened.window, opened.tools.clone());
+    with_window(cx, window, |window, _| window.activate_window());
+    let pulls = (1..=6).map(|n| pull(n, &format!("fix-{n}"))).collect();
+    tools.answer_items(Ok(page(pulls, None)));
+    frame(cx, window);
+
+    // Five pull requests, each shown for half the moment before Down moves
+    // on: each detail is drawn, and nothing is asked, though more than the
+    // moment passes in all.
+    click(cx, window, "table-cell-0:1");
+    for n in 1..=5u64 {
+        assert_eq!(title(cx, &opened), Some(format!("Pull request {n}")));
+        cx.executor().advance_clock(MATCH_REST / 2);
+        frame(cx, window);
+        if n < 5 {
+            press(cx, window, "down");
+        }
+    }
+    assert_eq!(selected_row(cx, &view), Some(4));
+    assert_eq!(matches_asked(&tools), [], "passing over asks nothing");
+
+    // Resting on the fifth: asked once the moment has passed since it was
+    // shown, for it, and never again while it stays.
+    cx.executor()
+        .advance_clock(MATCH_REST / 2 - Duration::from_millis(1));
+    frame(cx, window);
+    assert_eq!(matches_asked(&tools), [], "not before the moment");
+    cx.executor().advance_clock(Duration::from_millis(1));
+    frame(cx, window);
+    assert_eq!(matches_asked(&tools), [alpha_branch("fix-5")]);
+    tools.answer_match(Ok(found(RepoId::new())));
+    frame(cx, window);
+    assert!(drawn(cx, window, start_button()));
+    cx.executor().advance_clock(MATCH_REST * 4);
+    frame(cx, window);
+    assert_eq!(matches_asked(&tools).len(), 1);
 }
 
 #[gpui_kit::test]
@@ -2080,11 +2138,11 @@ fn starting_an_agent_asks_first_and_sends_what_it_named(cx: &mut TestAppContext)
     opened.state.update(cx, |state, cx| {
         state.refresh_selected("github", "pull_request", &newer(pull(7, "other")), cx)
     });
-    frame(cx, window);
+    rest(cx, window);
     opened.state.update(cx, |state, cx| {
         state.select_record(selected_pull(8, "other"), cx)
     });
-    frame(cx, window);
+    rest(cx, window);
     assert!(dialog_open(cx, window));
     assert_eq!(title(cx, &opened).as_deref(), Some("Pull request 8"));
     assert_eq!(
@@ -2094,6 +2152,9 @@ fn starting_an_agent_asks_first_and_sends_what_it_named(cx: &mut TestAppContext)
     click(cx, window, START_AGENT_CONFIRM_ID);
     assert!(!dialog_open(cx, window));
     assert_eq!(tools.agent_starts(), [(repo, "fix-save".to_owned())]);
+    // The question was open long enough to finish coming in: it takes its
+    // exit animation to leave.
+    settle(cx, window);
 
     // #8's own match answered, its button is drawn, and disabled while #7's
     // start waits: a press asks nothing.
@@ -2168,7 +2229,7 @@ fn a_match_is_used_only_for_the_record_it_answered(cx: &mut TestAppContext) {
     opened.state.update(cx, |state, cx| {
         state.refresh_selected("github", "pull_request", &newer(pull(7, "fix-save-2")), cx)
     });
-    frame(cx, window);
+    rest(cx, window);
     assert_eq!(
         matches_asked(&tools),
         [alpha_branch("fix-save"), alpha_branch("fix-save-2")]
@@ -2194,8 +2255,10 @@ fn a_match_is_used_only_for_the_record_it_answered(cx: &mut TestAppContext) {
     // used for it).
     click(cx, window, "table-cell-1:1");
     assert_eq!(title(cx, &opened).as_deref(), Some("Pull request 8"));
+    rest(cx, window);
     click(cx, window, "table-cell-0:1");
     assert_eq!(title(cx, &opened).as_deref(), Some("Pull request 7"));
+    rest(cx, window);
     assert_eq!(
         matches_asked(&tools)[2..],
         [alpha_branch("other"), alpha_branch("fix-save")]
@@ -2245,7 +2308,9 @@ fn a_match_is_used_only_for_the_record_it_answered(cx: &mut TestAppContext) {
         !dialog_open(cx, window),
         "nothing asked of a branch not shown"
     );
-    // Drawn for the newer copy once answered, then the selection moves.
+    // Drawn for the newer copy once rested and answered, then the selection
+    // moves.
+    rest(cx, window);
     assert_eq!(matches_asked(&tools).last(), Some(&alpha_branch("moved")));
     tools.answer_match(Ok(found(again)));
     frame(cx, window);
@@ -2339,6 +2404,7 @@ fn starting_an_agent_creates_it_on_the_branch_and_opens_its_chat(cx: &mut TestAp
     // Settings shown in the right dock while it waited: the same.
     clear_notices(cx, window);
     click(cx, window, "table-cell-0:1");
+    rest(cx, window);
     tools.answer_match(Ok(found(repo)));
     tools.answer_match(Ok(found(repo)));
     frame(cx, window);
@@ -2370,6 +2436,7 @@ fn starting_an_agent_creates_it_on_the_branch_and_opens_its_chat(cx: &mut TestAp
     tools.answer_items(Ok(page(vec![pull(7, "feat/x")], None)));
     frame(cx, window);
     click(cx, window, "table-cell-0:1");
+    rest(cx, window);
     tools.answer_match(Ok(found(repo)));
     frame(cx, window);
     assert_eq!(disabled(cx, window, start_button()), Some(false));

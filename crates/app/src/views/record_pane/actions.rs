@@ -23,8 +23,8 @@ use smithagents_core::plugin::{FieldInfo, RecordRef};
 
 use super::{
     RecordKey, RecordPanel, CREATE_INTENT_CANCEL_ID, CREATE_INTENT_CONFIRM_ID,
-    CREATE_INTENT_DESCRIPTION_ID, CREATE_INTENT_TITLE_ID, RECORD_ACTIONS_ID, RECORD_NOTICE_ID,
-    START_AGENT_CANCEL_ID, START_AGENT_CONFIRM_ID, START_AGENT_DESCRIPTION_ID,
+    CREATE_INTENT_DESCRIPTION_ID, CREATE_INTENT_TITLE_ID, MATCH_REST, RECORD_ACTIONS_ID,
+    RECORD_NOTICE_ID, START_AGENT_CANCEL_ID, START_AGENT_CONFIRM_ID, START_AGENT_DESCRIPTION_ID,
     START_AGENT_TITLE_ID,
 };
 use crate::intent_vm::{default_repo, intent_error_text};
@@ -89,6 +89,9 @@ pub(super) struct Match {
 }
 
 enum Matched {
+    /// Not asked yet: the record has not stayed the one shown for
+    /// [`MATCH_REST`]. Dropping the wait drops the ask before it is made.
+    Resting { _wait: Task<()> },
     /// Asked, not answered yet. Dropping the wait drops the ask: an answer
     /// that comes after is never used.
     Asking { _wait: Task<()> },
@@ -306,9 +309,10 @@ impl RecordPanel {
             })
     }
 
-    /// Drops the kept match, and its wait with it, unless it is for the
-    /// selected record as it is now: not another record, nor none, nor a
-    /// newer copy whose repository or branch changed.
+    /// Drops the kept match, and its wait with it (the rest before the ask,
+    /// or the ask), unless it is for the selected record as it is now: not
+    /// another record, nor none, nor a newer copy whose repository or branch
+    /// changed.
     pub(super) fn drop_stale_match(&mut self, cx: &App) {
         let Some(kept) = &self.matched else {
             return;
@@ -320,9 +324,9 @@ impl RecordPanel {
     }
 
     /// Keeps the match of the record shown: drops one that is for another,
-    /// then, when the record offers a start and nothing is kept, asks the
-    /// daemon once which source repository has its branch (a read), at most
-    /// the shell's command timeout. Whatever the answer, it is not asked
+    /// then, when the record offers a start and nothing is kept, waits
+    /// [`MATCH_REST`] and asks then ([`Self::ask_match`]), unless the
+    /// selection has moved on by then. Whatever the answer, it is not asked
     /// again until the record is shown anew or changes.
     pub(super) fn keep_match(&mut self, cx: &mut Context<Self>) {
         self.drop_stale_match(cx);
@@ -330,6 +334,31 @@ impl RecordPanel {
             return;
         }
         let Some(offered) = self.offered_start(cx) else {
+            return;
+        };
+        let rest = cx.background_executor().timer(MATCH_REST);
+        let wait = cx.spawn(async move |this, cx| {
+            rest.await;
+            let _ = this.update(cx, |this, cx| this.ask_match(cx));
+        });
+        self.matched = Some(Match {
+            offered,
+            answer: Matched::Resting { _wait: wait },
+        });
+    }
+
+    /// The record shown has rested for [`MATCH_REST`]: asks the daemon once
+    /// which source repository has its branch (a read), at most the shell's
+    /// command timeout. Nothing unless the kept match is still resting, for
+    /// the record as it is shown.
+    fn ask_match(&mut self, cx: &mut Context<Self>) {
+        self.drop_stale_match(cx);
+        let Some(offered) = self
+            .matched
+            .as_ref()
+            .filter(|kept| matches!(kept.answer, Matched::Resting { .. }))
+            .map(|kept| kept.offered.clone())
+        else {
             return;
         };
         let (command, timeout) = {
