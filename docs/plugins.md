@@ -1358,7 +1358,7 @@ given its `config` as `FAKE_VAULT_CONFIG`.
 
 The daemon's own environment reaches agents and `git`, except every
 `SMITHAGENTS_SECRET_*` variable, which the daemon removes from the processes
-it starts, and, for an agent whose program `[agent_env]` assigns a sign-in,
+it starts, and, for an agent whose program's sign-in `[agent_env]` assigns,
 the sign-in variables of that program (see
 [the agent's environment](#the-agents-environment)). So a `{ env = "NAME" }`
 pointer names a variable that agents still inherit, unless `NAME` starts
@@ -2578,8 +2578,8 @@ the test fixtures too.
 
 Details:
 
-- Builds go to `target/plugin-pack`, apart from the workspace's own target
-  directory.
+- Builds go to `target/plugin-pack`, apart from the Cargo workspace's own
+  target directory.
 - A `dylib` plugin's entry file is named for the platform (`lib<name>.dylib`
   on macOS, `lib<name>.so` on Linux, `<name>.dll` on Windows). The packer
   writes the manifest with `entry` set to the file it actually built, replacing

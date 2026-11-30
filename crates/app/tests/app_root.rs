@@ -7191,6 +7191,30 @@ fn the_compact_card_carries_the_popover_and_the_mark(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn enter_and_space_on_the_expanded_cards_button_open_its_menu(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let Opened { window, root, .. } = open(cx, home.path(), vec![agent("Mercury")]);
+    // Tab reaches the Workspace's button; Enter and Space on it open the
+    // Workspace's menu, as a click does; Escape closes it and the focus is
+    // back on the button.
+    tab_to(cx, window, CARD_ID);
+    assert!(card_has_focus(cx, window));
+    for key in ["enter", "space"] {
+        press(cx, window, key);
+        assert!(menu_open(cx, window), "{key} opens the Workspace's menu");
+        assert_eq!(
+            card_menu(cx, window),
+            ["✓ Main", "---", "New Workspace…", "Workspaces…"],
+            "{key}"
+        );
+        assert!(!page_shown(cx, &root), "{key}");
+        press(cx, window, "escape");
+        assert!(!menu_open(cx, window), "{key}");
+        assert!(card_has_focus(cx, window), "{key}: back on the button");
+    }
+}
+
+#[gpui_kit::test]
 fn a_switch_shows_the_other_workspaces_readings(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let TwoOpened { window, root, .. } = open_two(cx, dir.path());
