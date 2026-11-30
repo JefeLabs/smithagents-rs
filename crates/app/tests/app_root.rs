@@ -100,8 +100,8 @@ use smithagents_app::workspace_vm::{workspace_rows, NOT_USED_TEXT, RENAME_LABEL}
 use smithagents_app::workspace_vm::{
     ADDRESS_INVALID, DESTINATION_HELP, DESTINATION_INVALID, DESTINATION_REQUIRED, EDIT_LABEL,
     FORWARD_CHOICE, FORWARD_HELP, HOME_CHARACTERS_INVALID, HOME_HELP, HOME_INVALID, HTTPS_CHOICE,
-    HTTPS_HELP, LISTEN_INVALID, NEWER_KIND_TEXT, OPEN_ANOTHER_FIRST, PAGE_INTRO, PORT_INVALID,
-    REMOVE_LABEL, UNREADABLE_TEXT,
+    HTTPS_HELP, LISTEN_INVALID, NAME_TOO_LONG, NEWER_KIND_TEXT, OPEN_ANOTHER_FIRST, PAGE_INTRO,
+    PORT_INVALID, REMOVE_LABEL, UNREADABLE_TEXT,
 };
 use smithagents_app::workspaces::{
     workspace_folder, Place, SshRuntime, Workspace, WorkspaceId, LIST_READ_ONLY_TEXT,
@@ -4695,7 +4695,7 @@ fn another_tools_workspaces_file_and_folder_are_left_as_they_are(cx: &mut TestAp
     let created = cx
         .update_window(window.into(), |_, window, cx| {
             root.update(cx, |root, cx| {
-                root.create_workspace("Studio".into(), Place::ThisComputer, window, cx)
+                root.create_workspace("Studio".into(), None, Place::ThisComputer, window, cx)
             })
         })
         .unwrap()
@@ -4923,6 +4923,7 @@ fn a_new_ssh_workspace_is_saved_then_opened(cx: &mut TestAppContext) {
     // In the design's order, top to bottom.
     let order = [
         NAME_INPUT_ID,
+        RUNTIME_NAME_INPUT_ID,
         WHERE_ID,
         DESTINATION_INPUT_ID,
         SSH_PORT_INPUT_ID,
@@ -4942,6 +4943,11 @@ fn a_new_ssh_workspace_is_saved_then_opened(cx: &mut TestAppContext) {
 
     fill(cx, window, NAME_INPUT_ID, "build box");
     fill(cx, window, DESTINATION_INPUT_ID, "dev@build.example");
+    // The runtime's name is left blank: its default is only a hint.
+    assert_eq!(
+        field(cx, window, RUNTIME_NAME_INPUT_ID),
+        (String::new(), Some("dev@build.example".to_owned()))
+    );
     click(cx, window, CREATE_ID);
 
     let id = open_id(cx, &root);
@@ -4983,6 +4989,7 @@ fn the_form_refuses_under_each_field_and_sends_nothing(cx: &mut TestAppContext) 
     click(cx, window, NEW_WORKSPACE_ID);
     click(cx, window, WHERE_SSH_ID);
     fill(cx, window, NAME_INPUT_ID, "build box");
+    fill(cx, window, RUNTIME_NAME_INPUT_ID, &"é".repeat(61));
     fill(cx, window, DESTINATION_INPUT_ID, "-x");
     fill(cx, window, SSH_PORT_INPUT_ID, "0");
     fill(cx, window, HOME_INPUT_ID, "src");
@@ -4993,6 +5000,7 @@ fn the_form_refuses_under_each_field_and_sends_nothing(cx: &mut TestAppContext) 
     click(cx, window, CREATE_ID);
 
     let refusals = [
+        (RUNTIME_NAME_ERROR_ID, NAME_TOO_LONG),
         (DESTINATION_ERROR_ID, DESTINATION_INVALID),
         (SSH_PORT_ERROR_ID, PORT_INVALID),
         (HOME_ERROR_ID, HOME_INVALID),
@@ -5017,6 +5025,7 @@ fn the_form_refuses_under_each_field_and_sends_nothing(cx: &mut TestAppContext) 
     );
     // Each refusal sits under its own field.
     for (error, input) in [
+        (RUNTIME_NAME_ERROR_ID, RUNTIME_NAME_INPUT_ID),
         (DESTINATION_ERROR_ID, DESTINATION_INPUT_ID),
         (HOME_ERROR_ID, HOME_INPUT_ID),
         (HTTPS_PORT_ERROR_ID, HTTPS_PORT_INPUT_ID),
@@ -5061,6 +5070,10 @@ fn the_form_refuses_under_each_field_and_sends_nothing(cx: &mut TestAppContext) 
     fill(cx, window, DESTINATION_INPUT_ID, "dev@build.example");
     fill(cx, window, SSH_PORT_INPUT_ID, "2222");
     fill(cx, window, HOME_INPUT_ID, "/path/to/smithagents");
+    // A blank runtime name is no name.
+    assert!(drawn(cx, window, RUNTIME_NAME_ERROR_ID));
+    fill(cx, window, RUNTIME_NAME_INPUT_ID, " ");
+    assert!(!drawn(cx, window, RUNTIME_NAME_ERROR_ID));
     click(cx, window, CREATE_ID);
 
     let id = open_id(cx, &root);
@@ -5093,12 +5106,208 @@ fn this_computer_hides_the_ssh_fields_and_their_refusals(cx: &mut TestAppContext
     for id in [DESTINATION_INPUT_ID, DESTINATION_ERROR_ID, CONNECTION_ID] {
         assert!(!drawn(cx, window, id), "{id} is drawn");
     }
+    // The runtime's name is not an SSH field: it stays, its default this
+    // computer's.
+    assert_eq!(
+        field(cx, window, RUNTIME_NAME_INPUT_ID),
+        (String::new(), Some("This computer".to_owned()))
+    );
     click(cx, window, CREATE_ID);
     let id = open_id(cx, &root);
     assert!(!id.is_local());
     assert_eq!(
         read_json(&home.join(WORKSPACES_FILE))["workspaces"][1]["runtime"],
         json!({"kind": "local"})
+    );
+}
+
+#[gpui_kit::test]
+fn a_new_workspace_can_name_its_first_runtime(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let (window, root, asked) = open_tall(cx, &home);
+    click(cx, window, NEW_WORKSPACE_ID);
+
+    // The Workspace's name, then its runtime's group: the runtime's name,
+    // then the choice. Each is named as its caption reads, top to bottom.
+    let mut tops = Vec::new();
+    for (id, name) in [
+        (NAME_INPUT_ID, "Name"),
+        (RUNTIME_NAME_INPUT_ID, "Runtime name"),
+        (WHERE_ID, "Runtime"),
+    ] {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find(id).label(), Some(name), "{id}");
+        })
+        .unwrap();
+        tops.push(top(cx, window, id));
+    }
+    assert!(tops.windows(2).all(|pair| pair[0] < pair[1]), "{tops:?}");
+    // The keyboard goes the same way.
+    assert!(has_focus(cx, window, NAME_INPUT_ID));
+    for (key, to) in [
+        ("tab", RUNTIME_NAME_INPUT_ID),
+        ("tab", WHERE_LOCAL_ID),
+        ("shift-tab", RUNTIME_NAME_INPUT_ID),
+        ("shift-tab", NAME_INPUT_ID),
+    ] {
+        press(cx, window, key);
+        assert!(has_focus(cx, window, to), "{key} to {to}");
+    }
+
+    // The runtime name's placeholder is the default the runtime would have
+    // with what the form holds: this computer's; on another machine none
+    // while the SSH destination is blank, then the destination as typed
+    // and trimmed.
+    let placeholder = |cx: &mut TestAppContext| field(cx, window, RUNTIME_NAME_INPUT_ID).1;
+    assert_eq!(
+        field(cx, window, RUNTIME_NAME_INPUT_ID),
+        (String::new(), Some("This computer".to_owned()))
+    );
+    click(cx, window, WHERE_SSH_ID);
+    assert_eq!(placeholder(cx), None);
+    fill(cx, window, DESTINATION_INPUT_ID, " dev@build.example ");
+    assert_eq!(placeholder(cx).as_deref(), Some("dev@build.example"));
+    // It follows the choice, made with the pointer or the arrow keys.
+    click(cx, window, WHERE_LOCAL_ID);
+    assert_eq!(placeholder(cx).as_deref(), Some("This computer"));
+    click(cx, window, NAME_INPUT_ID);
+    press(cx, window, "tab");
+    press(cx, window, "tab");
+    assert!(has_focus(cx, window, WHERE_LOCAL_ID));
+    press(cx, window, "down");
+    assert_eq!(chosen(cx, window, WHERE_ID), "Another machine, over SSH");
+    assert_eq!(placeholder(cx).as_deref(), Some("dev@build.example"));
+    press(cx, window, "up");
+    assert_eq!(chosen(cx, window, WHERE_ID), "This computer");
+    assert_eq!(placeholder(cx).as_deref(), Some("This computer"));
+
+    fill(cx, window, NAME_INPUT_ID, "Studio");
+    fill(cx, window, RUNTIME_NAME_INPUT_ID, " Laptop ");
+    click(cx, window, CREATE_ID);
+
+    // Saved as typed and trimmed, and opened with it.
+    let studio = open_id(cx, &root);
+    assert!(!studio.is_local());
+    assert_eq!(
+        read_json(&home.join(WORKSPACES_FILE))["workspaces"][1],
+        json!({"id": studio.as_str(), "name": "Studio",
+            "runtime": {"kind": "local", "name": "Laptop"}})
+    );
+    let opened = asked.borrow().last().cloned().expect("a shell was built");
+    assert_eq!(
+        (opened.id.clone(), opened.runtime().unwrap().name.as_deref()),
+        (studio.clone(), Some("Laptop"))
+    );
+    assert_eq!(
+        shell_state(cx, &root).read_with(cx, |state, _| state.runtime_name().to_owned()),
+        "Laptop"
+    );
+    press(cx, window, "cmd-shift-o");
+    assert_eq!(
+        row_texts(cx, window, &studio),
+        ["Studio", "Back to it", "Runtime: Laptop · This computer"]
+    );
+
+    // Without a runtime name the placeholder is not saved: the file is
+    // written exactly as an app without runtime names writes it.
+    click(cx, window, NEW_WORKSPACE_ID);
+    fill(cx, window, NAME_INPUT_ID, "Lab");
+    assert_eq!(
+        field(cx, window, RUNTIME_NAME_INPUT_ID),
+        (String::new(), Some("This computer".to_owned()))
+    );
+    click(cx, window, CREATE_ID);
+    let lab = open_id(cx, &root);
+    assert!(!lab.is_local() && lab != studio);
+    let expected = json!({"version": 1, "last_opened": lab.as_str(), "workspaces": [
+        {"id": "local", "name": "Main", "runtime": {"kind": "local"}},
+        {"id": studio.as_str(), "name": "Studio", "runtime": {"kind": "local", "name": "Laptop"}},
+        {"id": lab.as_str(), "name": "Lab", "runtime": {"kind": "local"}},
+    ]});
+    assert_eq!(
+        fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap(),
+        serde_json::to_string_pretty(&expected).unwrap()
+    );
+}
+
+#[gpui_kit::test]
+fn a_runtime_name_longer_than_60_characters_is_refused(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let TwoOpened {
+        window,
+        root,
+        folders,
+        ..
+    } = open_form(cx, &home);
+    type_text(cx, window, "Studio");
+    press(cx, window, "tab");
+    type_text(cx, window, &"é".repeat(61));
+
+    press(cx, window, "enter");
+
+    // Under its own field, and announced as every field's refusal is; the
+    // field keeps what was typed, and the focus.
+    assert_eq!(
+        label(cx, window, RUNTIME_NAME_ERROR_ID),
+        "A name has at most 60 characters."
+    );
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(RUNTIME_NAME_ERROR_ID).role(),
+            Some(Role::Status)
+        );
+    })
+    .unwrap();
+    let tops =
+        [RUNTIME_NAME_INPUT_ID, RUNTIME_NAME_ERROR_ID, WHERE_ID].map(|id| top(cx, window, id));
+    assert!(tops[0] < tops[1] && tops[1] < tops[2], "{tops:?}");
+    assert!(
+        !drawn(cx, window, NAME_ERROR_ID),
+        "the Workspace's name passes"
+    );
+    assert_eq!(
+        name_field(cx, window, RUNTIME_NAME_INPUT_ID),
+        ("é".repeat(61), true)
+    );
+    // Nothing is created.
+    assert!(!home.join(WORKSPACES_FILE).exists());
+    assert!(!home.join("app-workspaces").exists());
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    assert_eq!(folders.borrow().len(), 1, "nothing opened");
+    assert!(page_shown(cx, &root));
+
+    // The root checks it again: nothing is created either.
+    let created = cx
+        .update_window(window.into(), |_, window, cx| {
+            root.update(cx, |root, cx| {
+                root.create_workspace(
+                    "Studio".into(),
+                    Some("é".repeat(61)),
+                    Place::ThisComputer,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .unwrap();
+    assert_eq!(created, Err("A name has at most 60 characters.".to_owned()));
+    assert!(!home.join(WORKSPACES_FILE).exists());
+    assert!(!home.join("app-workspaces").exists());
+    assert_eq!(folders.borrow().len(), 1, "nothing opened");
+
+    // The sentence goes once the name changes; sixty characters are taken.
+    press(cx, window, "backspace");
+    assert!(!drawn(cx, window, RUNTIME_NAME_ERROR_ID));
+    press(cx, window, "enter");
+    let id = open_id(cx, &root);
+    assert!(!id.is_local());
+    assert_eq!(
+        read_json(&home.join(WORKSPACES_FILE))["workspaces"][1]["runtime"],
+        json!({"kind": "local", "name": "é".repeat(60)})
     );
 }
 
@@ -5175,7 +5384,7 @@ fn editing_a_runtime_on_another_machine_keeps_its_kind(cx: &mut TestAppContext) 
     let created = cx
         .update_window(window.into(), |_, window, cx| {
             root.update(cx, |root, cx| {
-                root.create_workspace("again".into(), port_zero, window, cx)
+                root.create_workspace("again".into(), None, port_zero, window, cx)
             })
         })
         .unwrap();
@@ -5481,7 +5690,7 @@ fn ssh_entries_this_version_cannot_read_are_kept_and_never_reach_ssh(cx: &mut Te
     let created = cx
         .update_window(window.into(), |_, window, cx| {
             root.update(cx, |root, cx| {
-                root.create_workspace("New".into(), Place::ThisComputer, window, cx)
+                root.create_workspace("New".into(), None, Place::ThisComputer, window, cx)
             })
         })
         .unwrap()
@@ -5627,6 +5836,8 @@ fn the_forms_choices_take_the_arrow_keys(cx: &mut TestAppContext) {
     click(cx, window, NEW_WORKSPACE_ID);
     fill(cx, window, NAME_INPUT_ID, "build box");
     press(cx, window, "tab");
+    assert!(has_focus(cx, window, RUNTIME_NAME_INPUT_ID));
+    press(cx, window, "tab");
     assert!(has_focus(cx, window, WHERE_LOCAL_ID));
     assert!(!drawn(cx, window, DESTINATION_INPUT_ID));
 
@@ -5699,6 +5910,7 @@ fn at_the_apps_window_size_the_page_shows_the_focused_field_and_the_first_refusa
     // From the name to Create Workspace by Tab: each stop is drawn in view.
     fill(cx, window, NAME_INPUT_ID, "build box");
     let stops = [
+        RUNTIME_NAME_INPUT_ID,
         WHERE_LOCAL_ID,
         WHERE_SSH_ID,
         DESTINATION_INPUT_ID,
@@ -5865,7 +6077,10 @@ fn coming_back_to_the_window_leaves_the_page_where_it_was(cx: &mut TestAppContex
     assert_eq!(focused_and_shown(cx, window, NAME_INPUT_ID), (true, false));
     // The keyboard still does.
     press(cx, window, "tab");
-    assert_eq!(focused_and_shown(cx, window, WHERE_LOCAL_ID), (true, true));
+    assert_eq!(
+        focused_and_shown(cx, window, RUNTIME_NAME_INPUT_ID),
+        (true, true)
+    );
 }
 
 #[gpui_kit::test]
@@ -5875,6 +6090,7 @@ fn enter_in_the_field_refused_shows_its_refusal(cx: &mut TestAppContext) {
     let window = open_ssh_form_at_the_apps_size(cx, dir.path());
     fill(cx, window, NAME_INPUT_ID, "build box");
     let to_the_address = [
+        RUNTIME_NAME_INPUT_ID,
         WHERE_LOCAL_ID,
         WHERE_SSH_ID,
         DESTINATION_INPUT_ID,
@@ -7173,7 +7389,7 @@ fn an_edit_refused_changes_nothing_in_the_list(cx: &mut TestAppContext) {
     let created = cx
         .update_window(window.into(), |_, window, cx| {
             root.update(cx, |root, cx| {
-                root.create_workspace("New".into(), Place::ThisComputer, window, cx)
+                root.create_workspace("New".into(), None, Place::ThisComputer, window, cx)
             })
         })
         .unwrap()

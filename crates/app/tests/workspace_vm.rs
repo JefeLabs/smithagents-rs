@@ -1224,7 +1224,7 @@ fn the_form_has_the_designs_labels_and_texts() {
     assert_eq!(
         HTTPS_HELP,
         "The daemon listens on this port on every network address of that machine (0.0.0.0) \
-         unless you change Listen address. It answers nothing without this Workspace's token."
+         unless you change Listen address. It answers nothing without its daemon's token."
     );
     assert_eq!(HTTPS_PORT_LABEL, "HTTPS port");
     assert_eq!(FORWARD_CHOICE, "Always an SSH port-forward");

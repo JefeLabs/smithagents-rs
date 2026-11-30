@@ -451,8 +451,18 @@ impl AppRoot {
                 self.hide_page(window, cx);
             }
             PageEvent::Back => self.hide_page(window, cx),
-            PageEvent::Create { name, runtime } => {
-                let created = self.create_workspace(name.clone(), runtime.clone(), window, cx);
+            PageEvent::Create {
+                name,
+                runtime_name,
+                place,
+            } => {
+                let created = self.create_workspace(
+                    name.clone(),
+                    runtime_name.clone(),
+                    place.clone(),
+                    window,
+                    cx,
+                );
                 if let Err(text) = created {
                     self.page.update(cx, |page, cx| page.form_failed(text, cx));
                 }
@@ -485,7 +495,8 @@ impl AppRoot {
         }
     }
 
-    /// Adds a Workspace whose one runtime is at `place`, makes its folder on
+    /// Adds a Workspace whose one runtime is at `place`, named
+    /// `runtime_name` (blank or `None` is no name), makes its folder on
     /// this computer (0700, and `app-workspaces/` 0700 when missing), saves
     /// the list, then opens it and hides the page.
     /// No failure leaves an entry without a folder, nor a folder this call
@@ -503,14 +514,16 @@ impl AppRoot {
     ///   written, a create is refused before anything is done, with
     ///   [`save_failed_text`] of the store's refusal: no folder is made.
     ///
-    /// The name is checked again ([`validate_name`]), and so are the ports
-    /// and the address of a Workspace on another machine, which the file
-    /// would not read back otherwise: a refused one answers its sentence and
-    /// adds nothing. Nothing opens after a failure. A `app-workspaces/` the
+    /// The name is checked again ([`validate_name`]), and so are the
+    /// runtime's name ([`validate_runtime_name`]) and the ports and the
+    /// address of a runtime on another machine, which the file would not
+    /// read back otherwise: a refused one answers its sentence and adds
+    /// nothing. Nothing opens after a failure. A `app-workspaces/` the
     /// owner made with another mode keeps it.
     pub fn create_workspace(
         &mut self,
         name: String,
+        runtime_name: Option<String>,
         place: Place,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -524,11 +537,15 @@ impl AppRoot {
             return Err(save_failed_text(&e));
         }
         let name = validate_name(&name).map_err(str::to_owned)?;
+        let runtime_name = match runtime_name {
+            Some(runtime_name) => validate_runtime_name(&runtime_name).map_err(str::to_owned)?,
+            None => None,
+        };
         if let Some(text) = runtime_refused(&place) {
             return Err(text.to_owned());
         }
         let here = matches!(place, Place::ThisComputer);
-        let id = self.list.add(name, None, place);
+        let id = self.list.add(name, runtime_name, place);
         if here {
             tracing::info!(workspace = %id, "creating a Workspace on this computer");
         } else {

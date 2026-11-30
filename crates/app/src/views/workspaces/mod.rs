@@ -139,9 +139,15 @@ pub enum PageEvent {
     /// `Back to <name>`.
     Back,
     /// The New form's `Create Workspace`, with a name already checked and
-    /// trimmed ([`crate::workspace_vm::validate_name`]) and the place of the
-    /// runtime its fields make, each checked.
-    Create { name: String, runtime: Place },
+    /// trimmed ([`crate::workspace_vm::validate_name`]), its first runtime's
+    /// name checked and trimmed
+    /// ([`crate::workspace_vm::validate_runtime_name`]; `None` when blank),
+    /// and the place of that runtime its fields make, each checked.
+    Create {
+        name: String,
+        runtime_name: Option<String>,
+        place: Place,
+    },
     /// The Rename form's `Save`, with a name checked as Create's.
     Rename { id: WorkspaceId, name: String },
     /// A runtime's Edit form's `Save`: the runtime `runtime` of Workspace

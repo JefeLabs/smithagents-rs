@@ -80,7 +80,7 @@ pub const CONNECTION_LABEL: &str = "Connection";
 pub const HTTPS_CHOICE: &str = "HTTPS, with an SSH port-forward when the port cannot be reached";
 pub const HTTPS_HELP: &str =
     "The daemon listens on this port on every network address of that machine (0.0.0.0) \
-     unless you change Listen address. It answers nothing without this Workspace's token.";
+     unless you change Listen address. It answers nothing without its daemon's token.";
 pub const FORWARD_CHOICE: &str = "Always an SSH port-forward";
 /// A daemon there runs as it was started until it is stopped: the choice
 /// takes effect at its next start.

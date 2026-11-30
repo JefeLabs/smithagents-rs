@@ -3,18 +3,23 @@
 //! [`WorkspacesPage::open_edit_runtime`]), drawn in place of the page's
 //! `New Workspace` button:
 //!
-//! - The New form: a Workspace's name, its `Runtime` (a choice:
-//!   `This computer`, selected, or `Another machine, over SSH`), the SSH
-//!   fields for the second, and `Create Workspace` and `Cancel`.
+//! - The New form: a Workspace's name, then its first runtime's fields as
+//!   one group: its `Runtime name` (blank, the default it would have in
+//!   grey), its `Runtime` (a choice: `This computer`, selected, or `Another
+//!   machine, over SSH`) and the SSH fields for the second; then `Create
+//!   Workspace` and `Cancel`.
 //! - The Rename form of a Workspace: `Rename <name>`, its name filled in,
 //!   and `Save` and `Cancel`.
 //! - The Edit form of a runtime: `Edit <its shown name>`, its `Runtime name`
 //!   filled in (blank when it has none, the default it would have in grey),
 //!   its kind as a line, `Runtime: <choice>` (a runtime never moves to
 //!   another kind), the SSH fields filled in for one on another machine, and
-//!   `Save` and `Cancel`. The runtime name's placeholder is the default the
-//!   runtime would have with what the form holds: `This computer`, or the
-//!   SSH destination as typed, none while that is blank.
+//!   `Save` and `Cancel`.
+//!
+//! In the New and Edit forms the runtime name's placeholder is the default
+//! the runtime would have with what the form holds: `This computer`, or the
+//! SSH destination as typed and trimmed, none while that is blank. It is
+//! only a hint: a blank runtime name is no name.
 //!
 //! The SSH fields, in the design's order: `SSH destination` (placeholder
 //! `user@host`), `SSH port` (blank: SSH decides), `Folder on that machine`
@@ -26,8 +31,9 @@
 //!
 //! Enter in any field is the primary button. Every field shown is checked
 //! ([`validate_name`] for a Workspace's name, the same check for both forms;
-//! [`validate_runtime_name`] for a runtime's, then that no other runtime of
-//! its Workspace is shown by the name it would have ([`runtime_name_taken`]);
+//! [`validate_runtime_name`] for a runtime's, then, in the Edit form, that
+//! no other runtime of its Workspace is shown by the name it would have
+//! ([`runtime_name_taken`]);
 //! and the checks of [`crate::workspace_vm`] for the SSH fields, each the
 //! client's own rule): each refusal shows under its field, and nothing is
 //! sent while one shows; else the page says [`PageEvent::Create`],
@@ -349,7 +355,7 @@ pub(super) struct WorkspaceForm {
     kind: FormKind,
     /// A Workspace's name: the New and Rename forms'.
     name: Field,
-    /// A runtime's own name, which may be blank: the Edit form's.
+    /// A runtime's own name, which may be blank: the New and Edit forms'.
     runtime_name: Field,
     /// The runtime is on another machine. The New form's choice; the Edit
     /// form's runtime's, which never changes.
@@ -388,10 +394,13 @@ enum Group {
 }
 
 impl WorkspaceForm {
-    /// The New form: an empty name, on this computer, and the SSH fields
-    /// with the design's defaults.
+    /// The New form: an empty name, an empty runtime name (its placeholder
+    /// `This computer`), on this computer, and the SSH fields with the
+    /// design's defaults.
     pub(super) fn new(window: &mut Window, cx: &mut Context<WorkspacesPage>) -> Self {
-        Self::with_kind(FormKind::New, None, window, cx)
+        let form = Self::with_kind(FormKind::New, None, window, cx);
+        form.show_runtime_default(window, cx);
+        form
     }
 
     /// The Rename form of Workspace `id`: its title names it `title_name`,
@@ -626,7 +635,7 @@ impl WorkspaceForm {
     }
 
     /// What the shown fields make, each checked, as the event the page
-    /// says: a Workspace's name and the place of its runtime (the New
+    /// says: a Workspace's name and its runtime's name and place (the New
     /// form), its new name (Rename), or a runtime's name and place (Edit,
     /// whose name is also checked against the other runtimes' shown names).
     /// `None` when one is refused, with every refusal under its field.
@@ -634,10 +643,12 @@ impl WorkspaceForm {
         match &self.kind {
             FormKind::New => {
                 let name = self.name.checked(validate_name, cx);
+                let runtime_name = self.runtime_name.checked(validate_runtime_name, cx);
                 let place = self.place(cx);
                 Some(PageEvent::Create {
                     name: name?,
-                    runtime: place?,
+                    runtime_name: runtime_name?,
+                    place: place?,
                 })
             }
             FormKind::Rename { id, .. } => {
@@ -755,7 +766,7 @@ impl WorkspaceForm {
                 &paint,
             )
         });
-        let runtime_name = matches!(self.kind, FormKind::EditRuntime { .. }).then(|| {
+        let runtime_name = (!is_rename).then(|| {
             text_field(
                 &self.runtime_name,
                 (
@@ -853,8 +864,9 @@ impl WorkspaceForm {
                 self.where_local.wrap(
                     choice(WHERE_LOCAL_ID, THIS_COMPUTER, !self.ssh, (1, 2), paint)
                         .track_focus(&self.where_radios[0])
-                        .on_change(move |_, _, _, cx| {
-                            let _ = here.update(cx, |page, cx| page.choose_where(false, cx));
+                        .on_change(move |_, _, window, cx| {
+                            let _ =
+                                here.update(cx, |page, cx| page.choose_where(false, window, cx));
                         }),
                 ),
             )
@@ -862,8 +874,9 @@ impl WorkspaceForm {
                 self.where_ssh.wrap(
                     choice(WHERE_SSH_ID, ANOTHER_MACHINE, self.ssh, (2, 2), paint)
                         .track_focus(&self.where_radios[1])
-                        .on_change(move |_, _, _, cx| {
-                            let _ = there.update(cx, |page, cx| page.choose_where(true, cx));
+                        .on_change(move |_, _, window, cx| {
+                            let _ =
+                                there.update(cx, |page, cx| page.choose_where(true, window, cx));
                         }),
                 ),
             )
@@ -1030,10 +1043,11 @@ impl WorkspacesPage {
     }
 
     /// The New form's choice: on another machine (`ssh`), or on this
-    /// computer.
-    fn choose_where(&mut self, ssh: bool, cx: &mut Context<Self>) {
+    /// computer. The runtime name's placeholder follows it.
+    fn choose_where(&mut self, ssh: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(form) = self.form.as_mut().filter(|form| form.is_new()) {
             form.ssh = ssh;
+            form.show_runtime_default(window, cx);
             cx.notify();
         }
     }
@@ -1065,7 +1079,7 @@ impl WorkspacesPage {
         tracing::debug!(?group, next, "a choice's arrow key");
         to.focus(window, cx);
         match group {
-            Group::Where => self.choose_where(next == 1, cx),
+            Group::Where => self.choose_where(next == 1, window, cx),
             Group::Connection => self.choose_connection(next == 0, cx),
         }
     }
