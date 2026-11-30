@@ -163,6 +163,42 @@ impl<F: Fn() -> usize> IdleMonitor<F> {
     }
 }
 
+/// What a panic's line says in place of a message the code formatted.
+pub const PANIC_MESSAGE_WITHHELD: &str = "(message withheld)";
+
+/// Writes the daemon's one line for a panic to `out`:
+/// `smithagentsd: a thread panicked at FILE:LINE:COLUMN: MESSAGE`.
+///
+/// The place is always given. The message is given only when it is a text
+/// fixed when the daemon was built (a string literal: `panic!("…")` with
+/// nothing put in it, `unreachable!()`, `assert!` without a message of its
+/// own), which can hold no value. A message the code formatted
+/// (`panic!("{x}")`, `expect`, `unwrap` on an error, an index or a slice out
+/// of range, `assert_eq!`) can quote whatever it was given, a secret's value
+/// or the text of `secrets.toml` among them: it is
+/// [`PANIC_MESSAGE_WITHHELD`] instead.
+///
+/// The daemon's hook, set in its `main` right after logging, writes it to
+/// standard error, which is the daemon's log: Rust's own hook would print
+/// any message there as it is.
+pub fn write_panic_line(
+    info: &std::panic::PanicHookInfo<'_>,
+    out: &mut impl io::Write,
+) -> io::Result<()> {
+    let message = info
+        .payload()
+        .downcast_ref::<&'static str>()
+        .copied()
+        .unwrap_or(PANIC_MESSAGE_WITHHELD);
+    // Made whole first: one write, so the line is not interleaved with
+    // another thread's.
+    let line = match info.location() {
+        Some(at) => format!("smithagentsd: a thread panicked at {at}: {message}\n"),
+        None => format!("smithagentsd: a thread panicked: {message}\n"),
+    };
+    out.write_all(line.as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
