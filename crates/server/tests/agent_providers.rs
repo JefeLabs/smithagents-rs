@@ -360,7 +360,7 @@ async fn an_installed_plugin_never_provides_an_agent_program() {
     assert!(
         logged.lines().any(|line| line.contains("plugin rejected")
             && line.contains("plugin=theirs")
-            && line.contains("plugin.toml is not valid here: an installed plugin cannot provide agent programs until approving a third party's commands is built")),
+            && line.contains("reason=plugin.toml is not valid here: an installed plugin cannot provide agent programs until approving a third party's commands is built")),
         "{logged}"
     );
 }
@@ -372,7 +372,8 @@ async fn an_installed_plugin_never_provides_an_agent_program() {
 async fn an_unreadable_version_holds_back_any_plugin_but_an_agent_provider() {
     let bin = TempDir::new().unwrap();
     script(bin.path(), "speechless", "exit 0"); // prints no version
-                                                // Its command, with min_version 1.0.0.
+
+    // Its command, with min_version 1.0.0.
     let provider =
         agent("talker", "codex", &["TALKER_KEY"], None).replace("talker-cli", "speechless");
     let plain = "id = \"plain\"\nname = \"Plain\"\nversion = \"0.1.0\"\ncontract = 1\nhost = \"in-process\"\n\
@@ -397,12 +398,13 @@ async fn an_unreadable_version_holds_back_any_plugin_but_an_agent_provider() {
 #[tokio::test]
 async fn an_agent_provider_s_command_is_checked_and_installed_with_its_fixed_env() {
     let bin = TempDir::new().unwrap();
-    // `--version` writes the one variable the test names, then 1.0.0.
+    // `--version` adds the one variable the test names to its record, then
+    // prints 1.0.0: each check is a line of its own.
     let records = |name: &str| {
         script(
             bin.path(),
             name,
-            &format!("printf '%s\\n' \"${{T6_FIXED-unset}}\" > \"$(dirname \"$0\")/{name}.seen\"; echo 1.0.0"),
+            &format!("printf '%s\\n' \"${{T6_FIXED-unset}}\" >> \"$(dirname \"$0\")/{name}.seen\"; echo 1.0.0"),
         )
     };
     records("fixed-cli");
@@ -432,7 +434,8 @@ async fn an_agent_provider_s_command_is_checked_and_installed_with_its_fixed_env
     std::fs::remove_file(bin.path().join("fixed-cli.seen")).unwrap();
     m.command_state("fixed", "fixed-cli").await.unwrap();
     assert_eq!(seen("fixed-cli"), "on\n");
-    // An install: mise gets none of it, the check after it does.
+    // An install: mise gets none of it, the install's own check after it
+    // does (the first line), and so does the status read that follows.
     script(
         bin.path(),
         "mise",
@@ -441,7 +444,7 @@ async fn an_agent_provider_s_command_is_checked_and_installed_with_its_fixed_env
     std::fs::remove_file(bin.path().join("fixed-cli.seen")).unwrap();
     m.install_command("fixed", "fixed-cli").await.unwrap();
     assert_eq!(seen("mise"), "unset\n");
-    assert_eq!(seen("fixed-cli"), "on\n");
+    assert_eq!(seen("fixed-cli"), "on\non\n");
 }
 
 #[tokio::test]
@@ -523,9 +526,12 @@ async fn reading_the_rail_checks_no_command_of_a_plugin_without_tools() {
     );
 }
 
-// Not a clock: each stand-in waits (up to 5 s) until all three have started,
+// Not a clock: each stand-in waits (up to 3 s) until all three have started,
 // and says a version too old when they did not. Checked one after another,
-// the first would wait alone and print 0.0.1.
+// the first would wait alone and print 0.0.1. The bound stays well under the
+// 10 s command timeout: a stand-in killed by that timeout reads as an
+// unknown version, which is ready for an agent command, so a wait that long
+// would pass for the wrong reason.
 #[tokio::test]
 async fn listing_the_plugins_checks_their_commands_together() {
     let (bin, marks) = (TempDir::new().unwrap(), TempDir::new().unwrap());
@@ -536,8 +542,8 @@ async fn listing_the_plugins_checks_their_commands_together() {
             &format!("{id}-cli"),
             &format!(
                 "touch '{marks}/{id}'\ni=0\n\
-                 while [ \"$(ls '{marks}' | wc -l | tr -d ' ')\" -lt 3 ] && [ \"$i\" -lt 50 ]; do sleep 0.1; i=$((i+1)); done\n\
-                 if [ \"$i\" -lt 50 ]; then echo 1.0.0; else echo 0.0.1; fi"
+                 while [ \"$(ls '{marks}' | wc -l | tr -d ' ')\" -lt 3 ] && [ \"$i\" -lt 30 ]; do sleep 0.1; i=$((i+1)); done\n\
+                 if [ \"$i\" -lt 30 ]; then echo 1.0.0; else echo 0.0.1; fi"
             ),
         );
     }

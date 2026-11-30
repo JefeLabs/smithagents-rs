@@ -46,8 +46,10 @@ pub enum CommandState {
     },
     /// Found at `path`, but a `min_version` is set and `<name> --version`
     /// printed no version (or failed), so it cannot be said to be new enough.
-    /// A plugin reads it as `needs_setup` (`could not read its version`),
-    /// except an agent provider's command, which runs with a warning.
+    /// A plugin reads it as needs_setup (could not read its version), except
+    /// the command an agent provider's binding names, which its plugin reads
+    /// as ready (that program's own state is unknown_version: usable, with a
+    /// warning).
     UnknownVersion {
         path: PathBuf,
     },
