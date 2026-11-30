@@ -142,7 +142,7 @@ pub const AGENT_ENV_GROUP_ID: &str = "secrets-agent-env";
 pub const AGENT_ENV_HELP_ID: &str = "secrets-agent-env-help";
 /// Element id of the line that says an inherited value is not masked.
 pub const AGENT_ENV_INHERITED_ID: &str = "secrets-agent-env-inherited";
-/// Element id of the line that says Workspaces on one computer are no wall.
+/// Element id of the line that says daemons on one computer are no wall.
 pub const AGENT_ENV_NO_WALL_ID: &str = "secrets-agent-env-no-wall";
 /// Element id of the line in place of the variables when there is none.
 pub const AGENT_ENV_EMPTY_ID: &str = "secrets-agent-env-empty";

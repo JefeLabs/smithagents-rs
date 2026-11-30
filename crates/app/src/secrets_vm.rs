@@ -78,7 +78,7 @@ pub const AGENT_ENV_HELP: &str =
 pub const INHERITED_NOT_MASKED: &str = "A value an agent only inherited is not masked.";
 /// Under [`INHERITED_NOT_MASKED`], always (`docs/plugins.md`, the agent's
 /// environment).
-pub const NO_WALL: &str = "Workspaces on one computer are no wall between their agents.";
+pub const NO_WALL: &str = "Daemons on one computer are no wall between their agents.";
 /// The agent's environment without a variable.
 pub const NO_VARIABLES_TEXT: &str = "No variables.";
 /// The agent's environment while the file cannot be used: the daemon then

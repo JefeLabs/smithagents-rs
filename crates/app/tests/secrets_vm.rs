@@ -52,7 +52,7 @@ fn the_section_s_texts_are_the_design_s_word_for_word() {
         ),
         (
             NO_WALL,
-            "Workspaces on one computer are no wall between their agents.",
+            "Daemons on one computer are no wall between their agents.",
         ),
         (NO_VARIABLES_TEXT, "No variables."),
         (

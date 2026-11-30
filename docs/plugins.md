@@ -817,10 +817,10 @@ settings or a restart of the daemon. While the plugin waits for a secret
 (`missing` names it), the pane offers `Open Settings, Secrets` under its
 line, as an intent's start error and a failed polish pass do when the
 daemon refused them for the agent's environment (their sentence ends with
-`See Settings, Secrets.`): that section's `Check now` is such a check (see
-[the app's Secrets section](#secrets-in-the-app)), and for the other fixes
-the app has no control yet. The other states say in their own message what
-to do. A resource whose last sync failed adds
+`See Settings, Secrets.`). The `Check now` of Settings → Secrets is such a
+check (see [the app's Secrets section](#secrets-in-the-app)); for the other
+fixes the app has no control yet. The other states say in their own message
+what to do. A resource whose last sync failed adds
 `The last sync failed: <error>` only while the pane says none of these, so
 the failure that put a plugin in one of them is not said twice.
 
@@ -1504,9 +1504,9 @@ polish pass, whether or not it has `[agent_env]` (see
 [the agent's environment](#the-agents-environment)). After upgrading, read
 `GET /v1/secrets` and look at `file.state`: `unusable` comes with the
 sentence that says what to fix. A refusal's sentence ends with
-`See Settings, Secrets.`, the app's section that shows that sentence (see
-[the app's Secrets section](#secrets-in-the-app)): the reason before those
-words says what to fix in the file.
+`See Settings, Secrets.`, the app's section, which shows the file's
+sentence (see [the app's Secrets section](#secrets-in-the-app)): the reason
+before those words says what to fix in the file.
 
 <a id="the-agents-environment"></a>**The agent's environment.** `[agent_env]`
 names the variables every agent's process of the Workspace is given. Each
@@ -1611,7 +1611,7 @@ Claude Code's documentation as read on 2026-11-29, are in three groups:
   agent's tools can read the rest. Point at a variable named
   `SMITHAGENTS_SECRET_…` (above), a command or a provider instead: each
   keeps the token out of the environment agents inherit.
-- **Workspaces on one computer are no wall between their agents.** Their
+- **Daemons on one computer are no wall between their agents.** Their
   agents run as one user, with the agent program's permission checks
   bypassed, so an agent can run the command or ask the provider that another Workspace's
   entry names, read another daemon's files (its `secrets.toml`, and its
@@ -1794,16 +1794,16 @@ sends `secrets_updated`, which wakes the queue (above).
 - Nothing Claude Code prints says which account ran a turn. The daemon sets
   the assigned variables and does not check the account.
 
-<a id="secrets-in-the-app"></a>**In the app.** Settings, Secrets, between
-Agent defaults and Source repositories, shows where the open Workspace's
-daemon's secrets point (for a Workspace whose runtime is another machine,
-that runtime's daemon's, through the same connection as the rest of the
-app). Nothing of a value reaches the app: the overview carries none. Under
-its first line, top to bottom: `Check now`; while `secrets.toml` cannot be
-used, the file's sentence; the agent's environment, under
-`Agent environment`, with `Add variable`; the providers, each
-`Fake Vault: ready` or the provider's own sentence; each plugin's secrets,
-under the plugin's name; the entries nothing uses.
+<a id="secrets-in-the-app"></a>**In the app.** Settings → Secrets, between
+Agent defaults and Source repositories, shows where the secrets of the
+daemon on the open Workspace's runtime point (a runtime on another machine
+is read through the same connection as the rest of the app). Nothing of a
+value reaches the app: the overview carries none. Under its first line, top
+to bottom: `Check now`; while `secrets.toml` cannot be used, the file's
+sentence; the agent's environment, under `Agent environment`, with
+`Add variable`; the providers, each `Fake Vault: ready` or the provider's
+own sentence; each plugin's secrets, under the plugin's name; the entries
+nothing uses.
 
 - **A row**, a variable's or a plugin's secret's, shows its origin
   (`Nothing`, `Variable SMITHAGENTS_SECRET_WORK_NPM`,
@@ -1817,7 +1817,7 @@ under the plugin's name; the entries nothing uses.
   cleaned as a plugin's is ([what a plugin says is cleaned](#in-the-app)).
 - **The agent's environment** says, whatever its variables,
   `A value an agent only inherited is not masked.` and
-  `Workspaces on one computer are no wall between their agents.`, as
+  `Daemons on one computer are no wall between their agents.`, as
   [the agent's environment](#the-agents-environment) does. Under its
   variables, a line names each agent program whose sign-in they assign:
   `Claude Code signs in with the variables above: none of the daemon's own Claude Code sign-in variables reaches its agents.`
@@ -1827,44 +1827,69 @@ under the plugin's name; the entries nothing uses.
   `Checking…` meanwhile; a check that outlasts the app's command timeout
   says `The daemon is still checking: each row changes as its state is found.`
 - **`Change`** on a row, or **`Add variable`**, opens a form under it, one
-  at a time: opening another drops what was typed. It asks for a pointer,
-  never for a value: a new variable's `Name`; `Points to`, either
+  at a time: opening another drops what was typed, and pressing the one
+  already open gives it the focus, what was typed kept. It asks for a
+  pointer, never for a value: a new variable's `Name`; `Points to`, either
   `A variable of the daemon` or a listed provider (for a provider's own
   secret, the variable only); and one field, the variable's name or the
-  provider's reference. Never type a value there: `Save` writes what was
-  typed into `secrets.toml`, and the row shows it. The form says
-  `A command is written in secrets.toml on the daemon's machine.` (see
-  **A command pointer is written by hand** above), and, for a Workspace
-  whose runtime is another machine, while the variable is chosen,
+  provider's reference. Under the field the form always says
+  `Never the secret itself: Save writes this text in secrets.toml, and the row shows it.`
+  It says `A command is written in secrets.toml on the daemon's machine.`
+  too (see **A command pointer is written by hand** above), and, for a
+  Workspace whose runtime is another machine, while the variable is
+  chosen,
   `This daemon runs on another machine: the variables you set for the app on this computer do not reach it.`
+- **`Add variable` never replaces a variable.** While the `Name`, trimmed,
+  is the name of a variable the section lists (exactly, case and all),
+  `Save` and Enter do nothing, and under the `Name` the form says
+  `GH_TOKEN is already a variable: use its Change.`: the daemon's set
+  would point that variable elsewhere without a word, a command pointer
+  the app cannot write again included.
 - **`Save`** sends what was typed, trimmed of white space at both ends,
-  and is off while a field it needs is empty. A text the app could not
-  show as typed, one with a line break, a hidden character or repeated
-  spaces, or longer than 1024 characters, is not sent, and under the
-  field the form says
+  and is off while a field it needs is empty. A pointer the app could not
+  show as typed is not sent, and under the field the form says
   `That text cannot be shown as typed: it holds a line break, a hidden character or repeated spaces, or it is too long. Type it again.`
-  Every other rule is the daemon's: its refusal shows under the form, what
-  was typed kept. A chosen provider that is no longer listed reads as the
-  variable: the field asks for a variable's name, keeps its text, and
-  `Save` sends a variable. A form whose row has gone, removed here or
-  elsewhere, closes by itself.
+  (too long is more than 1024 characters). Every other rule is the
+  daemon's: its refusal shows under the form, what was typed kept. A
+  chosen provider that is no longer listed reads as the variable: the
+  field asks for a variable's name, keeps its text, and `Save` sends a
+  variable. A form whose row has gone, removed here or elsewhere, closes
+  by itself; while its `Save` waits, it closes when the answer comes,
+  whatever it is. The daemon resolves the new pointer before it answers a
+  `Save`, so with a slow provider the form can say
+  `The daemon did not answer` just before the row changes.
 - **`Remove`**, on a row whose origin is an entry of the file (a
-  variable, a command or a provider pointer), removes that entry at once,
-  without a question: it removes a pointer, never a value. A plugin's
-  secret then comes from what applies without the entry (the daemon's
-  variable, the plugin's own command or nothing); a variable goes with
-  its entry.
+  variable, a command or a provider pointer), removes that entry: it
+  removes a pointer, never a value. It asks first where the app could not
+  put the entry back: for every variable of the agent's environment,
+  whose row goes with its entry, and for an entry that runs a command,
+  which the app cannot write. The question, `Remove GH_TOKEN?`, says
+  `Agents will no longer be given GH_TOKEN.` for a variable, then
+  `Agents then run under the sign-in the daemon itself has.` for one
+  that assigns a sign-in, or
+  `GitHub will no longer get GitHub sign-in from this entry.` for a
+  plugin's secret, and then, for a command,
+  `This entry runs a command, and the app cannot write a command pointer: to put it back you edit secrets.toml on the daemon's machine by hand.`
+  `Cancel` has the focus and Enter is `Cancel`; only the question's
+  `Remove` goes ahead. A plugin's secret whose entry is a variable or a
+  provider pointer goes at once: its row stays, and `Change` puts one
+  back. Without its entry, a plugin's secret comes from what applies
+  then (the daemon's variable, the plugin's own command or nothing).
 - **One command at a time.** While `Check now`, `Save` or `Remove` waits
-  for the daemon, the section's other buttons and the form wait too. A
-  refusal shows under the control that sent it: under `Check now`, under
-  the form, or in the row. An edit with no answer within the app's
-  command timeout, and any of the three whose connection drops, says
-  `The daemon did not answer`.
+  for the daemon, the section's other buttons and the form wait too, and
+  no question opens. A refusal shows under the control that sent it:
+  under `Check now`, under the form, or in the row (a row's line stays
+  until the next `Remove`, or until a command of the section succeeds).
+  An edit with no answer within the app's command timeout says
+  `The daemon did not answer`; a command whose connection drops says
+  `The daemon did not answer`, or `Could not reach the daemon` when its
+  own request failed before the drop was seen. The line under
+  `Check now` goes when the connection drops.
 - **While `secrets.toml` cannot be used**, the section shows the file's
   sentence and that nothing resolves
   (`secrets.toml cannot be used: it is writable by group or others. Nothing resolves until it is fixed.`),
   and under it
-  `A mistake in a plugin's table stops every agent's messages, starts and polish passes until it is fixed.`
+  `While it cannot be used, every agent's messages, starts and polish passes are refused.`
   The variables cannot be listed then, and `Add variable`, `Change`,
   `Remove` and `Save` are off, as the daemon would refuse each;
   `Check now` is not.
@@ -1873,7 +1898,10 @@ under the plugin's name; the entries nothing uses.
   each of the section's commands that succeeds, and each time the section
   comes into view (the right pane open on Settings with the section
   expanded), so a `secrets.toml` edited by hand shows when the section is
-  opened.
+  opened. When the read at connect fails or does not answer, the section
+  says `The daemon has not said where its secrets point yet.`, and the app
+  reads it again with each read of the limits (5 seconds after it
+  connects, then every 15 seconds) until one answers.
 
 ## Commands
 
@@ -2678,7 +2706,7 @@ Be aware before relying on these; they do not exist today.
 
 - The app's screen for a plugin's settings. Today a plugin is configured,
   and a built-in plugin's commands are installed, through the API (or
-  `curl`). Where its secrets point is set in the app's Settings, Secrets
+  `curl`). Where its secrets point is set in the app's Settings → Secrets
   ([the app's Secrets section](#secrets-in-the-app)), through the API or
   in `secrets.toml`; a command pointer only in the file.
 - Drawing icon files. The app draws a catalog name and shows its generic
