@@ -70,7 +70,9 @@ pub enum RunState {
     /// Being carried out.
     Running,
     Done,
-    /// The plugin or the service refused it.
+    /// The plugin refused it, in its plan or on reading the answer. A
+    /// service's refusal is `failed` unless the plugin's completion refuses
+    /// it.
     Refused,
     Failed,
     /// The plan changed since it was approved (awaiting a decision on the
@@ -162,6 +164,7 @@ pub enum RunPlan {
     },
     /// The command line the daemon runs, without a shell.
     Command {
+        /// The command's name, never a path.
         program: String,
         /// Each one line of at most 512 characters.
         args: Vec<String>,
@@ -185,8 +188,9 @@ pub struct PlannedRequest {
     pub headers: Vec<(String, String)>,
     pub credential: Option<Credential>,
     pub body: Option<RequestBody>,
-    /// Showing changed a header value or the body's text (a hidden
-    /// character, a cut, bytes not UTF-8).
+    /// Showing changed something: a hidden character or bytes that are not
+    /// UTF-8 anywhere in what is shown, or a header's value that was cut (a
+    /// body that was cut does not set it).
     pub hidden_characters: bool,
 }
 
@@ -210,7 +214,7 @@ pub struct RequestBody {
 pub struct RunOutcome {
     /// One line of at most 1 KiB.
     pub message: Option<String>,
-    /// A page that shows what the run did.
+    /// A page that shows what the run did: at most 4 KiB.
     pub url: Option<String>,
 }
 
@@ -272,6 +276,12 @@ impl ActionRun {
     /// Open and not running.
     pub fn cancellable(&self) -> bool {
         self.is_open() && self.state != RunState::Running
+    }
+
+    /// Open and awaiting a decision: the one place the rule "what may be
+    /// approved" is written.
+    pub fn approvable(&self) -> bool {
+        self.is_open() && self.awaits_decision
     }
 }
 
@@ -466,7 +476,7 @@ mod tests {
             effect: "local".into(),
             awaits_decision: false,
             plan: Some(RunPlan::Command {
-                program: "/path/to/work".into(),
+                program: "work".into(),
                 args: vec!["finish".into(), "--json".into()],
                 cwd: "/path/to/project".into(),
                 hidden_characters: false,
@@ -479,7 +489,7 @@ mod tests {
         let v = serde_json::to_value(&command).unwrap();
         assert_eq!(
             v["plan"],
-            json!({"kind": "command", "program": "/path/to/work", "args": ["finish", "--json"],
+            json!({"kind": "command", "program": "work", "args": ["finish", "--json"],
                    "cwd": "/path/to/project", "hidden_characters": false})
         );
         assert_eq!(serde_json::from_value::<ActionRun>(v).unwrap(), command);
@@ -503,21 +513,26 @@ mod tests {
 
     #[test]
     fn open_is_proposed_running_or_a_conflict_that_awaits_a_decision() {
-        for (state, awaits, open, cancellable) in [
-            (RunState::Proposed, true, true, true),
-            (RunState::Proposed, false, true, true),
-            (RunState::Running, false, true, false),
-            (RunState::Conflict, true, true, true),
-            (RunState::Conflict, false, false, false),
-            (RunState::Done, false, false, false),
-            (RunState::Refused, false, false, false),
-            (RunState::Failed, false, false, false),
-            (RunState::Cancelled, false, false, false),
+        for (state, awaits, open, cancellable, approvable) in [
+            (RunState::Proposed, true, true, true, true),
+            (RunState::Proposed, false, true, true, false),
+            (RunState::Running, false, true, false, false),
+            (RunState::Conflict, true, true, true, true),
+            (RunState::Conflict, false, false, false, false),
+            (RunState::Done, false, false, false, false),
+            (RunState::Refused, false, false, false, false),
+            (RunState::Failed, false, false, false, false),
+            (RunState::Cancelled, false, false, false, false),
+            // Members that contradict each other, which no run should hold:
+            // `is_open` answers these by the state alone, and `approvable`
+            // reads both.
+            (RunState::Running, true, true, false, true),
+            (RunState::Done, true, false, false, false),
         ] {
             let run = run_in(state, awaits);
             assert_eq!(
-                (run.is_open(), run.cancellable()),
-                (open, cancellable),
+                (run.is_open(), run.cancellable(), run.approvable()),
+                (open, cancellable, approvable),
                 "{state:?} {awaits}"
             );
         }

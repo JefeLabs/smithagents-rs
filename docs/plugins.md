@@ -2564,7 +2564,7 @@ HTTPS on that address too: the same routes on both, each with the header
 | `GET /v1/plugins` | Every plugin, sorted by id. |
 | `GET /v1/plugins/{id}` | One plugin's status. |
 | `GET /v1/tools` | The tools of every enabled plugin, in the rail's order: plugins by name, ignoring case, then by id; then each plugin's tools in manifest order. Each has `id` (`<plugin id>:<tool id>`), `plugin_id`, `tool_id`, `label`, `icon`, `placement`, `view` (the view it opens, its sort filled in) and the plugin's `state`. |
-| `GET /v1/catalog` | Everything that can be composed: `filter_grammar` (the version of the filter grammar the daemon reads, now `1`), `plugins` (every enabled plugin, sorted by id, with `id`, `name`, `state`, `resources` as in its status, and `views`), and `vocabulary` (each role with the field types that may carry it, each shape with the roles it needs, the categories and the tones). |
+| `GET /v1/catalog` | Everything that can be composed: `filter_grammar` (the version of the filter grammar the daemon reads, now `1`), `plugins` (every enabled plugin, sorted by id, with `id`, `name`, `state`, `resources` as in its status, `views` and `actions`), and `vocabulary` (each role with the field types that may carry it, each shape with the roles it needs, the categories and the tones). |
 | `GET /v1/plugins/{id}/icon` | The plugin's own icon file (see [icons](#icons)). |
 | `GET /v1/plugins/{id}/tools/{tool}/icon` | The icon file the tool shows: its own, else its plugin's. |
 | `POST /v1/plugins/{id}/enable`, `.../disable` | Turns it on or off; enabling starts a sync. |
@@ -2607,9 +2607,10 @@ A plugin's status carries `id`, `name`, `version`, `host`, `builtin`,
 `resources`, `icon`, `tools` (as `GET /v1/tools` gives them), `views` (those
 it declares, each sort filled in), `not_honoured` (what loaded but is not
 honoured, a sentence each: words the daemon does not know, then icon files
-it refused, then why an agent provider provides no agent program) and
+it refused, then why an agent provider provides no agent program),
 `provides` (its categories' words, in the order of the table at the top of
-this guide: `context`, `agent`, `secrets`; `[]` for none). Each resource
+this guide: `context`, `agent`, `secrets`; `[]` for none) and `actions`
+(those it declares, in the manifest's order; `[]` for none). Each resource
 has `kind`, `label`, `item_count`, `last_run_at`,
 `last_ok_at`, `next_due_at`, `last_error`, `syncing`, `shape` and `fields`
 (each with `key`, `label`, `type`, `role`, `sortable`, `filterable`, `values`,
@@ -2759,8 +2760,8 @@ Events on `/v1/events` include `plugin_updated` (a plugin's state, counts or
 syncs changed) and `resource_synced` (a run stored items: plugin, resource,
 counts). The status inside `plugin_updated` leaves out what the plugin
 declares, which does not change while the daemon runs: each resource's
-`shape` and `fields`, and the plugin's `tools`, `views`, `not_honoured` and
-`provides`.
+`shape` and `fields`, and the plugin's `tools`, `views`, `not_honoured`,
+`provides` and `actions`.
 A client reads those from `GET /v1/plugins/{id}` (or `GET /v1/tools`) and
 takes state, counts and errors from the events.
 
