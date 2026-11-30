@@ -103,7 +103,19 @@ impl ServiceError {
         match self {
             Self::AgentEnvUnresolved(_) => Cow::Borrowed(AGENT_ENV_CLASS),
             Self::Git(_) => Cow::Owned(format!("git failed: {}", self.status_and_code().1)),
-            other => Cow::Owned(other.to_string()),
+            // Every other variant by name, so that a new one is logged only
+            // once someone decides how: these are fixed texts, and the
+            // store's error.
+            Self::RepoNotFound
+            | Self::AgentNotFound
+            | Self::AgentClosed
+            | Self::TurnInProgress
+            | Self::NeedsSourceControl
+            | Self::FolderBusy
+            | Self::RepoInUse
+            | Self::RepoOverlaps
+            | Self::FeedbackIntentsOpen
+            | Self::Store(_) => Cow::Owned(self.to_string()),
         }
     }
 

@@ -226,7 +226,22 @@ impl IntentError {
     pub(crate) fn logged(&self) -> Cow<'_, str> {
         match self {
             IntentError::Service(inner) => inner.logged(),
-            other => Cow::Owned(other.to_string()),
+            // Every other variant by name, so that a new one is logged only
+            // once someone decides how.
+            IntentError::NotFound
+            | IntentError::RepoNotFound
+            | IntentError::AgentNotFound
+            | IntentError::InvalidState { .. }
+            | IntentError::Polishing
+            | IntentError::AlreadyAnswered
+            | IntentError::Invalid(_)
+            | IntentError::DependencyCycle
+            | IntentError::DependencyCrossRepo
+            | IntentError::EvidenceInRepo
+            | IntentError::FixedDependency
+            | IntentError::BaseBranchFailed
+            | IntentError::NeedsSourceControl
+            | IntentError::Store(_) => Cow::Owned(self.to_string()),
         }
     }
 
@@ -2118,7 +2133,12 @@ impl PassFailure {
         match self {
             PassFailure::AgentEnv(_) => Cow::Borrowed(AGENT_ENV_CLASS),
             PassFailure::Service(e) => e.logged(),
-            other => Cow::Owned(other.to_string()),
+            // By name, so that a new variant is logged only once someone
+            // decides how; the caller masks these with the pass's masker.
+            PassFailure::Harness(_)
+            | PassFailure::Output(_)
+            | PassFailure::RepoMissing
+            | PassFailure::Store(_) => Cow::Owned(self.to_string()),
         }
     }
 

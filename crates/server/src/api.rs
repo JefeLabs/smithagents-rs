@@ -275,10 +275,14 @@ impl From<FeedbackError> for ApiError {
         let status = e.status();
         if status.is_server_error() {
             // The system's own words (an `io_error`'s source) go to the log
-            // only: the answer is the fixed sentence.
-            match std::error::Error::source(&e) {
-                Some(source) => tracing::error!("request failed: {e}: {source}"),
-                None => tracing::error!("request failed: {e}"),
+            // only: the answer is the fixed sentence. A wrapped intent error
+            // is logged as the intent service's own are.
+            match (&e, std::error::Error::source(&e)) {
+                (FeedbackError::Intent(inner), _) => {
+                    tracing::error!("request failed: {}", inner.logged());
+                }
+                (_, Some(source)) => tracing::error!("request failed: {e}: {source}"),
+                (_, None) => tracing::error!("request failed: {e}"),
             }
         }
         Self::new(status, e.code().to_owned(), e.to_string())
@@ -1834,6 +1838,25 @@ mod tests {
         "Service",
         "Store",
     ];
+
+    // A feedback error that wraps an intent error answered 5xx is logged as
+    // the intent service's own errors are: git's words name a branch an
+    // intent's slug made, which a model's title made.
+    #[test]
+    fn a_feedback_error_that_wraps_an_intent_error_is_logged_as_that_error_is() {
+        let (log, _capturing) = crate::test_log::Log::capture();
+        let git = GitError::Command {
+            stderr: "fatal: a branch named 'intent/a1-model-named-slug' already exists".into(),
+        };
+        let wrapped = FeedbackError::Intent(IntentError::Service(ServiceError::Git(git)));
+        let answer = ApiError::from(wrapped);
+        assert_eq!(
+            (answer.status, answer.code.as_ref()),
+            (StatusCode::INTERNAL_SERVER_ERROR, "git_error")
+        );
+        assert_eq!(log.lines("request failed: git failed: git_error").len(), 1);
+        assert!(log.lines("a1-model-named").is_empty());
+    }
 
     #[test]
     fn every_intent_error_maps_to_a_fixed_status_and_code() {
