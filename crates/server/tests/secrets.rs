@@ -2248,17 +2248,24 @@ async fn until_lines<T>(log: &Path, n: usize, task: &tokio::task::JoinHandle<T>)
 async fn a_resolution_that_began_before_a_newer_one_does_not_overwrite_its_state() {
     let fx = Fixture::new(&[]);
     let (go, first) = (fx.scratch.join("go"), fx.scratch.join("first"));
+    let waiting = fx.scratch.join("waiting.log");
     // Only the first run (the one that makes `first`) waits, and is signed
-    // out; every later one is signed in.
+    // out; every later one is signed in. The run that made `first` says so
+    // in `waiting.log`.
     fx.gh(&format!(
         "if mkdir '{first}' 2>/dev/null; then\n\
+         echo waiting >> '{waiting}'\n\
          until [ -e '{go}' ]; do sleep 0.02; done\nexit 1\nfi\necho gh-5ecret",
         first = first.display(),
+        waiting = waiting.display(),
         go = go.display()
     ));
     let svc = fx.svc.clone();
     let old = tokio::spawn(async move { svc.resolve(&id("fixture-gh"), "token").await });
-    until_lines(&fx.scratch.join("gh.log"), 1, &old).await;
+    // Once the old run is the one that waits: its line in `gh.log` comes
+    // before its `mkdir`, and a check started at that line could make
+    // `first` itself and wait until its command's limit.
+    until_lines(&waiting, 1, &old).await;
 
     let o = fx
         .svc
