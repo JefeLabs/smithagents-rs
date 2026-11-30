@@ -3,13 +3,12 @@
 //! All commands are spawned directly (never through a shell) with arguments
 //! passed separately, so paths containing spaces or unicode need no escaping.
 
-use std::collections::HashMap;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -231,22 +230,13 @@ fn parse_version(text: &str) -> Option<Version> {
     Some((major, minor, patch))
 }
 
-/// What each git program's `--version` said, read once per program; `None`
-/// when it says nothing [`parse_version`] reads.
-static VERSIONS: OnceLock<Mutex<HashMap<PathBuf, Option<Version>>>> = OnceLock::new();
-
-/// The version of the git program in use, read once per program.
+/// The version of the git program in use, as its `--version` says now;
+/// `None` when it says nothing [`parse_version`] reads. Asked at every call
+/// and never kept: the git at a path can change while the daemon runs (on
+/// macOS `/usr/bin/git` is the selected developer tools' git, and an update
+/// of them changes it), and what it said before would then decide for
+/// another git.
 async fn program_version() -> Result<Option<Version>, GitError> {
-    let versions = VERSIONS.get_or_init(Default::default);
-    let program = program();
-    let known = versions
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&program)
-        .copied();
-    if let Some(known) = known {
-        return Ok(known);
-    }
     let ran = run(
         git_command(Path::new("/"), &["--version"]),
         local_timeout(),
@@ -255,12 +245,7 @@ async fn program_version() -> Result<Option<Version>, GitError> {
     )
     .await?;
     ran.ok()?;
-    let version = parse_version(&ran.stdout_text());
-    versions
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(program, version);
-    Ok(version)
+    Ok(parse_version(&ran.stdout_text()))
 }
 
 /// What git was last found to be: not looked for yet, missing, or there.
@@ -875,10 +860,11 @@ async fn lacks_objects(repo_root: &Path, commit: &str) -> Result<bool, GitError>
 /// [`create_worktree_with`] for [`Checkout::Untrusted`], in steps, so that
 /// no hook runs on the files of `commit`, a commit someone else may have
 /// written:
-/// 0. Before anything is made, the version of the git in use is read (once
-///    per program); one that cannot be read is [`GitError::NotSafe`]. A
-///    partial clone that lacks some of the commit's files is
-///    [`GitError::NotFetched`] ([`lacks_objects`]).
+/// 0. Before anything is made, the version of the git in use is read (at
+///    every checkout, never from an earlier one: [`program_version`]); one
+///    that cannot be read is [`GitError::NotSafe`]. A partial clone that
+///    lacks some of the commit's files is [`GitError::NotFetched`]
+///    ([`lacks_objects`]).
 /// 1. The worktree is made with no files (`worktree add --no-checkout`), so
 ///    git runs no `post-checkout` hook for it.
 /// 2. On git 2.54 and later, the names of the hooks the configuration
@@ -4218,6 +4204,117 @@ mod tests {
             assert_eq!(listed.matches("worktree ").count(), 1, "{case}: {listed}");
             assert_eq!(g(&repo, &["branch", "--list", "agent/x"]), "", "{case}");
         }
+    }
+
+    /// A git program that is `real`, but answers the first `--version` it
+    /// is asked with `old`: a git that was changed at its path after it was
+    /// first asked. Beside it, the file where it notes each command it is
+    /// given, a line of arguments each.
+    fn git_that_was_older(tmp: &Path, real: &Path, old: &str) -> (PathBuf, PathBuf) {
+        let path = tmp.join("git-that-was-older");
+        let asked = tmp.join("asked");
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{asked}'\n\
+                 if [ \"$1\" = --version ] && [ ! -e '{answered}' ]; then\n\
+                 \t: > '{answered}'; echo '{old}'; exit 0\n\
+                 fi\n\
+                 exec '{real}' \"$@\"\n",
+                asked = asked.display(),
+                answered = tmp.join("answered-as-older").display(),
+                real = real.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        (path, asked)
+    }
+
+    // The git at a path can change while the daemon runs (on macOS
+    // `/usr/bin/git` is the selected developer tools' git, and an update of
+    // them changes it): what it said at an earlier checkout decides nothing.
+    #[tokio::test]
+    async fn an_untrusted_checkout_reads_the_gits_version_every_time() {
+        on_each_git(
+            "an_untrusted_checkout_reads_the_gits_version_every_time",
+            |real, version| async move {
+                let tmp = TempDir::new().unwrap();
+                let (repo, commit) = repo_with_files(tmp.path());
+                let marks = tmp.path().join("marks");
+                std::fs::create_dir(&marks).unwrap();
+                // A hook of the repository's configuration for each event
+                // the filling fires, noting the folder it ran in.
+                let mut hooks = Vec::new();
+                for event in FILL_EVENTS {
+                    let name = format!("repo-{event}");
+                    g(&repo, &["config", &format!("hook.{name}.event"), event]);
+                    g(
+                        &repo,
+                        &[
+                            "config",
+                            &format!("hook.{name}.command"),
+                            &format!("pwd >> '{}'; :", marks.join(&name).display()),
+                        ],
+                    );
+                    hooks.push(name);
+                }
+                hooks.sort();
+                let (program, asked) = git_that_was_older(tmp.path(), &real, "git version 2.50.1");
+                let asked = || -> Vec<String> {
+                    let noted = std::fs::read_to_string(&asked).unwrap();
+                    noted.lines().map(str::to_owned).collect()
+                };
+                let wts = tmp.path().join("wts");
+                with_git_program(program, async {
+                    // The first checkout is told the older version.
+                    create_worktree_with(&repo, &wts, "agent/x", &commit, Checkout::Untrusted)
+                        .await
+                        .unwrap();
+                    let before = asked().len();
+                    let dir =
+                        create_worktree_with(&repo, &wts, "agent/y", &commit, Checkout::Untrusted)
+                            .await
+                            .unwrap();
+                    assert_eq!(std::fs::read_to_string(dir.join("d/b.txt")).unwrap(), "b\n");
+                    // The second asked again, and so was told the truth.
+                    let second = asked().split_off(before);
+                    let ran = |command: &str| second.iter().any(|line| line.ends_with(command));
+                    assert!(
+                        ran("--version"),
+                        "{version}: the version was not asked again: {second:#?}"
+                    );
+                    if !runs_hooks_from_configuration(&version) {
+                        println!("{version} runs no hook defined in configuration");
+                        return;
+                    }
+                    // So it made the check: the names read, and the
+                    // question asked for each event the filling fires.
+                    let names = format!(" {} {HOOK_KEYS_PATTERN}", HOOK_KEYS.join(" "));
+                    assert!(ran(&names), "{version}: no name was read: {second:#?}");
+                    for event in FILL_EVENTS {
+                        assert!(
+                            ran(&format!(" hook list -z {event}")),
+                            "{version}: git was not asked about {event}: {second:#?}"
+                        );
+                    }
+                    assert_eq!(
+                        ran_in(&marks, &dir),
+                        Vec::<String>::new(),
+                        "{version}: a hook ran on the branch's files"
+                    );
+                    // An ordinary checkout runs them in its worktree.
+                    let other = create_worktree(&repo, &wts, "agent/z", &commit)
+                        .await
+                        .unwrap();
+                    assert_eq!(ran_in(&marks, &other), hooks, "{version}");
+                })
+                .await;
+            },
+        )
+        .await;
     }
 
     #[test]
