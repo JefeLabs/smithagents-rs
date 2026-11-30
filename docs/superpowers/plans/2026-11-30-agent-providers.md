@@ -18,9 +18,9 @@ Not in this plan (later plans of the design; nothing here may close them off): `
 
 ## Global Constraints
 
-- **The contract is designed apart from how it is fulfilled** (the owner's rule: plugins are not all command-line integrations). `[provides.agent]` (`AgentRole`) is the declaration; `[provides.agent.command]` (`AgentCommand`) is one binding, and a command is the only binding built. No field of `AgentRole`, no rule of it and no sentence about it names a process, a flag, an argument or a file: those are the binding's (`adapter`, `command`, `plan_windows_args`, `fixed_env`). A plugin never starts an agent's process, never sees its environment and supplies no code: the binding names one of the daemon's compiled-in adapters.
+- **The contract is designed apart from how it is fulfilled** (the owner's rule: plugins are not all command-line integrations). `[provides.agent]` (`AgentRole`) is the declaration; `[provides.agent.command]` (`AgentCommand`) is one binding, and a command is the only binding built. No field of `AgentRole`, no rule of it and no sentence about it names a process, a flag or an argument: those are the binding's (`adapter`, `command`, `plan_windows_args`, `fixed_env`). `sign_in_folder` is a variable naming a folder, which a binding without a process leaves out (the design's own reading of an HTTP binding). A plugin never starts an agent's process, never sees its environment and supplies no code: the binding names one of the daemon's compiled-in adapters.
 - **No agent runs through it yet.** `ClaudeCodeHarness { bin: opts.claude_bin }` is built as today and every test that passes `--claude-bin` runs unchanged. The sign-in rule, the default model and the plan windows of the manifests are data nothing reads in this plan (plan 3 switches the reader of the sign-in rule; a test of Task 8 pins Claude Code's list equal, in its order, to `smithagents_core::secrets::CLAUDE_CODE_SIGN_IN_VARIABLES`, which the daemon applies today).
-- **A real run of `claude`, `agy` or `codex` spends the owner's money: no test, no task step and no implementer ever runs one, also not with `--version`.** Never a real `mise`, `gh`, `agent-browser` or `ssh`, no network beyond loopback. The stand-ins: `crates/server/tests/bin/fake-claude` (with `--version` alone it prints `FAKE_CLAUDE_VERSION`, or exits 1 when that is unset, and records nothing), shell scripts a test writes into its own temporary folder (the `script` helpers of `crates/plugin-host/tests/commands.rs`, `crates/server/tests/feedback_plugin.rs` and `plugin_manager.rs`), `FakeCommands` (`crates/server/tests/common/feedback.rs`), and a path in the test's own folder that nothing makes. Every test this plan adds that checks a command gives its manager or finder the test's own folders (`CommandFinder::new(vec![dir])`), never `CommandFinder::default()`. **A daemon a test starts whose plugins, tools or catalog are read (by the test, or by the app's link when it connects) is started with `--claude-bin`, `--agy-bin` and `--codex-bin`**, each at a stand-in or at a path that does not exist (Task 7 lists every such place): otherwise it would run the machine's own programs for their version. A stand-in records only the variables a test names, never the whole environment (the developer's holds real credentials). Codex is parked: its manifest is embedded as the design gives it; nothing here needs a recording.
+- **A real run of `claude`, `agy` or `codex` spends the owner's money: no test, no task step and no implementer ever runs one, also not with `--version`.** Never a real `mise`, `gh`, `agent-browser` or `ssh`, no network beyond loopback. The stand-ins: `crates/server/tests/bin/fake-claude` (with `--version` alone it prints `FAKE_CLAUDE_VERSION`, or exits 1 when that is unset, and records nothing), shell scripts a test writes into its own temporary folder (the `script` helpers of `crates/plugin-host/tests/commands.rs`, `crates/server/tests/feedback_plugin.rs` and `plugin_manager.rs`), `FakeCommands` (`crates/server/tests/common/feedback.rs`), and a path in the test's own folder that nothing makes. Every test this plan adds that checks a command gives its manager or finder the test's own folders (`CommandFinder::new(vec![dir])`), never `CommandFinder::default()`. **A daemon a test starts whose plugins, tools or catalog are read (by the test, or by the app's link when it connects) is started with `--claude-bin`, `--agy-bin` and `--codex-bin`**, each at a stand-in or at a path that does not exist (Task 7 states the rule and lists the places): otherwise it would run the machine's own programs for their version. **A forgotten flag is loud** (Task 7): a daemon that looks an agent provider's command up because no flag names it logs `smithagents_core::plugin::AGENT_COMMAND_LOOKED_UP` once, and every test home that owns a daemon's log fails when it is dropped if that line is there. The tests' shared helpers may have moved when Task 7 is built (into the crate `tools/test-support`, which the install-over-SSH plan's machine-side part brings; the coordinator's decision 88 merges it into `main` first): Task 7 then puts the flags, `no_agy_or_codex` and the drop check there, because the rule binds, not a list of today's files. A stand-in records only the variables a test names, never the whole environment (the developer's holds real credentials). Codex is parked: its manifest is embedded as the design gives it; nothing here needs a recording.
 - **Every value of a built-in manifest is copied from the design**, never from memory: the three manifests are in Task 8, word for word. The design gives no `install.mise` for agy, no `default_model` for Claude Code or Codex, and no `sign_in_folder` for agy: so none is written.
 - **Nothing that runs today stops running:** a home with the feedback and GitHub plugins, a daemon started with `--claude-bin`, every route's answer for a plugin that is not an agent provider (with the one new member `provides`), a plugin with a command whose version cannot be read (still `needs_setup`, `could not read its version`), the install route for every command no flag overrides. An older app ignores `provides`. Each task names the built behaviour it must leave as it is and the test that holds it.
 - **The log** never holds a secret's value or text from `secrets.toml`, and gains no line holding a path under a person's home beyond what it logs today: a refused installed agent provider is logged in the form of every refused folder (`plugin rejected`, its directory and its reason, as `start_plugins` logs it today) or, when the manager drops one, with its id only; `command_overridden` and its log line name the flag, never the path; nothing logs an override's file.
@@ -28,7 +28,7 @@ Not in this plan (later plans of the design; nothing here may close them off): `
 - **Public repository.** No personal names, emails, tokens, home-directory paths or private repository names in anything committed; paths in docs are `/path/to/...`; made-up values look made up (`EXAMPLE_API_KEY`, `example-1.5-fast`).
 - **No migration** (`crates/server/migrations` gains nothing), **no change of `smithagents_core::PROTOCOL`** (`provides` is a member an older client ignores; the part's one raise belongs to the plans that add routes and events). **No new crate dependency.** `unsafe_code` is forbidden. Nothing is installed on the machine; no global `rustup update`.
 - **Shared files** (`docs/plugins.md`, `crates/server/src/bin/smithagentsd.rs`, the plugin manager, the app's and the client's test helpers) are edited exactly where each step says, adding at the end of what is extended; nothing is reordered or reformatted. When another build merges into `main` while this plan is built, `main` is merged into the branch between tasks.
-- **Exact names:** `Provides::agent`, `AgentRole`, `AgentCommand`, `PlanWindows` (`InTurn`, `OwnRun`, `NotRead`; words `in_turn`, `own_run`, `none`); `ManifestError::{AgentNeedsCommand, AgentSignInVariable, AgentDefaultModel, AgentUnknownCommand, AgentPlanWindowsArgs, AgentFixedEnv}`; `ManifestNote::UnknownPlanWindows`; `CommandState::UnknownVersion`; `CommandOverride`, `OverrideTo`; `CommandFinder::{with_override, overridden, check_with, install_with}`; `InstallError::Overridden`; `PluginStatus::provides`; `smithagents_server::plugins::{ADAPTERS, AgentProvider, CLAUDE_CODE_PLUGIN_ID, AGY_PLUGIN_ID, CODEX_PLUGIN_ID}`; `PluginManager::agent_providers`; the plugin ids `claude-code`, `agy`, `codex`; the adapters `claude_code`, `agy`, `codex`; the error code `command_overridden`.
+- **Exact names:** `Provides::agent`, `AgentRole`, `AgentCommand`, `PlanWindows` (`InTurn`, `OwnRun`, `NotRead`; words `in_turn`, `own_run`, `none`); `ManifestError::{AgentNeedsCommand, AgentSignInVariable, AgentDefaultModel, AgentUnknownCommand, AgentPlanWindowsArgs, AgentFixedEnv}`; `ManifestNote::UnknownPlanWindows`; `CommandState::UnknownVersion`; `CommandOverride`, `OverrideTo`; `CommandFinder::{with_override, overridden, check_with, install_with}`; `InstallError::Overridden`; `PluginStatus::provides`; `smithagents_core::plugin::AGENT_COMMAND_LOOKED_UP`; `smithagents_server::plugins::{ADAPTERS, AgentProvider, CLAUDE_CODE_PLUGIN_ID, AGY_PLUGIN_ID, CODEX_PLUGIN_ID}`; `PluginManager::agent_providers`; `no_agy_or_codex`; the plugin ids `claude-code`, `agy`, `codex`; the adapters `claude_code`, `agy`, `codex`; the error code `command_overridden`.
 - **Limits:** at most 32 sign-in variables; at most 8 `fixed_env` variables, each value 1 to 256 characters; `plan_windows_args` 1 to 16 arguments of 1 to 128 characters; a model 1 to 100 characters. A variable's name is `^[A-Za-z_][A-Za-z0-9_]{0,127}$` and not reserved (`CommandDecl::is_valid_env_name`, `CommandDecl::is_reserved_env_name`: `SMITHAGENTS_*`, `LD_*`, `DYLD_*`, `PATH`, `HOME`). A model is 1 to 100 ASCII letters, digits and `. _ : / @ [ ] -`, not starting with `-`.
 - **Sentences** (exact; `"WORD"` and `"NAME"` are the manifest's word as Rust's `{:?}` writes a string, quotes included, as the built notes write a role; `NAME` unquoted is a variable's name; `FLAG` is the flag as typed):
 
@@ -46,6 +46,7 @@ Not in this plan (later plans of the design; nothing here may close them off): `
   | `not_honoured`: a variable a provider before it names | `[provides.agent] names NAME, which is already another agent provider's sign-in variable, so this one provides no agent program` |
   | an installed plugin that declares the role (discovery's reason; the manager's log) | `plugin.toml is not valid here: an installed plugin cannot provide agent programs until approving a third party's commands is built` |
   | `InstallError::Overridden`; 409 `command_overridden` | `this daemon was started with FLAG, so it runs that file; an install would not change what runs` |
+  | `AGENT_COMMAND_LOOKED_UP`, logged at `info` with `plugin = <id>` | `an agent provider's command is looked up: no flag gives its file` |
 
 - **The full check**, the last step before each task's commit, from the worktree's root: `bash ../../.superpowers/roadmap/gate.sh "$PWD"`, in the foreground with the longest timeout. `GATE BUSY` (exit 75): run the same command again at once. Judge it by `cargo test`'s exit and the three other exits, never by pass counts. No known flaky test on `main`: a failing test is a real failure until shown otherwise; three unclean runs in a row, stop and report BLOCKED.
 - **Commits:** one per task, in the style of `git log`, with a body that says what changed and why, ending with the co-author trailer your own session's instructions give. Never push, merge, amend, force, `git reset --hard` or `git stash` in any form.
@@ -61,18 +62,21 @@ The code on `main` (8b11517) is newer than the design's memory of it; where they
 5. **The daemon's adapters are a constant in this plan**, `smithagents_server::plugins::ADAPTERS = ["claude_code", "agy", "codex"]` (the design's "fixed list", the wire names of `AgentProgram`), because `AgentProgram` comes with plan 3, which derives the list from `AgentProgram::ALL` and removes the constant. An adapter of the list is "had" whether or not this build can run it yet: that is plan 3's `unsupported`, not a load note.
 6. **Which providers are honoured is decided once, at the manager's start, in load order** (embedded first, then built-in folders by id), whatever each plugin's enabled state: a disabled provider keeps its adapter and its variables, and a plugin that is not honoured claims nothing. `PluginManager::agent_providers()` answers the honoured ones (plan 3 reads it). A plugin that is not honoured still loads and still lists `"agent"` in `provides`: categories are what the manifest declares.
 7. **An installed plugin that declares `[provides.agent]` is refused twice**: by discovery (the design's reason, logged as every refused folder) and, should a list bypass discovery, dropped by the manager at its start with the same sentence and the plugin's id, as `load_runtime` refuses an installed `dylib` that bypassed discovery.
-8. **Overrides.** A flag's value equal to the command's own name is no override (it is each flag's default, so a daemon started without the flags overrides nothing, and `--claude-bin claude` is what runs today); a value holding `/` is a file, made absolute against the daemon's working directory at its start (the version check runs from `/`); any other value is a name looked up in place of the command's. An override is kept by `CommandFinder` with the flag that gave it, and both kinds refuse an install (`command_overridden`, the flag named, never the path). The design says a flag's file runs "as given, with no lookup and no check of who owns it": `find` answers it when it is a regular file (after links) with an execute bit, else nothing (so a missing path is `not installed`, and the folders are never searched instead). The harness keeps the flag's value as given, as today.
+8. **Overrides.** A flag's value equal to the command's own name is no override (it is each flag's default, so a daemon started without the flags overrides nothing, and `--claude-bin claude` is what runs today); a value holding `/` is a file, made absolute against the daemon's working directory at its start (the version check runs from `/`); any other value is a name looked up in place of the command's. An override is kept by `CommandFinder` with the flag that gave it, and both kinds refuse an install (`command_overridden`, the flag named, never the path). The design says a flag's file runs "as given, with no lookup and no check of who owns it": `find` answers it when it is a regular file (after links) with an execute bit, else nothing (so a missing path is `not installed`, and the folders are never searched instead). The harness keeps the flag's value as given, as today. So for a RELATIVE value the check and the harness can mean two files (the harness runs it from the agent's folder): accepted here, since the state is advice and the tests pass absolute paths; plan 3, which makes the harness run the file the check found, owns it.
 9. **`check_with` and `install_with` beside `check` and `install`.** The design says `check` "takes the caller's variables"; adding the `_with` forms keeps the dozens of callers and tests of `check`/`install` as they are (each is the `_with` form with no variables). `install_with`'s variables reach only the check after the install, never mise.
 10. **`MissingReason` keeps its one variant, `NotFound`**, so every `Missing { reason: MissingReason::NotFound }` match stays as written; `UnreadableVersion` goes, as the design says.
 11. **`UnknownVersion` is read as ready for the command an agent provider's binding names**, decided from the manifest's declaration (each built-in provider has one command); any other command of any plugin keeps `could not read its version`. `command_state` answers the raw state (`UnknownVersion`).
 12. **`PluginStatus` is the core crate's**, so `crates/core/src/plugin.rs` gains `provides` (last on the wire, `#[serde(default)]`), and the four struct literals that build a status (`core` event test, the server's status, two app test helpers) gain the member. The rest of the app is not touched.
 13. **The guide gains a section of its own, "Agent providers"**, after "Commands" (the declaration, its binding, the rules, the three built-in manifests, the flags), and the Contents line its link; every other item of the change set goes exactly where the design names it.
 14. **The embedded list keeps `feedback` first** (`feedback`, `claude-code`, `agy`, `codex`), so `embedded_plugins()[0]` stays the feedback plugin for the tests that index it.
-15. **Plans 1 and 2 may merge in either order** (the design's words). If this one merges first, Install of Claude Code or Codex with mise present runs `mise use --global npm:…` without first making sure of Node.js, and fails with mise's exit status where Node.js is missing, as the feedback plugin's `npm:agent-browser` does today; plan 2 adds Node.js.
+15. **Plans 1 and 2 may merge in either order** (the design's words). If this one merges first, Install of Claude Code or Codex with mise present runs `mise use --global npm:…` without first making sure of Node.js, and fails with mise's exit status where Node.js is missing, as the feedback plugin's `npm:agent-browser` does today; plan 2 adds Node.js. The design's "touch different code" is not so: both plans change `CommandFinder::install`, `InstallError`, `install_error` and the guide's Installing bullet and error codes, and plan 2's new `GET …/install` must refuse `command_overridden` too. Whichever merges second wires `Overridden` into plan 2's `install_plan` and its `GET`, keeping the order `no_installer`, then `command_overridden`, then mise.
+16. **A model name is ASCII** (letters, digits and `. _ : / @ [ ] -`), where the design says "letters": it reaches `--model` as one argument, and every recorded slug is ASCII. Plan 3's `invalid_model` sentence should then say "ASCII letters".
+17. **Listing the plugins settles them at once** (S7 of the pre-flight scan, Task 6). Read in the manager: `status::status` holds no lock across an `.await` (a plugin's `Live` is a `std` mutex taken only inside blocks, documented "Never held across an `.await`"; the command check's cache is per plugin, with its epoch), the plugin map is fixed after the start, and `futures` is already a dependency (`manager/run.rs`). So `PluginManager::list` awaits every plugin's status together with `futures::future::join_all`, which keeps the order: three version checks of a second each cost the listing about a second, not three. Nothing about how the manager locks or orders its state changes. `catalog()` stays one plugin after another (nothing in the app reads it). And `status::tools` skips the command check of a plugin that declares no `[[tools]]` (it returns no tool whatever the state), so a connect no longer checks each program twice.
+18. **The tripwire's sentence is a constant of the core crate**, `smithagents_core::plugin::AGENT_COMMAND_LOOKED_UP`, so the daemon and every test home (in `crates/app`, `crates/client`, `crates/server` or `tools/test-support`) read one text, never a copy. It is logged once per plugin per daemon run, at the manager's every look-up of an agent provider's bound command with no override (a status read's check, `command_state`, and an install's check after mise).
 
 ## Review Focus
 
-1. **A real agent program run by a test.** A test-started daemon whose plugins are listed (by the test, or by the app's link at connect) checks every agent provider's command, so without the flags it would run the developer's own `claude`, `agy` and `codex --version`. Every such start gets the three flags (Task 7), and the end-to-end test of the packed plugins shows agy and Codex `not installed`, proof that nothing on the machine was found (Task 8).
+1. **A real agent program run by a test.** A test-started daemon whose plugins are listed (by the test, or by the app's link at connect) checks every agent provider's command, so without the flags it would run the developer's own `claude`, `agy` and `codex --version`. Every such start gets the three flags (Task 7), the end-to-end test of the packed plugins shows agy and Codex `not installed`, proof that nothing on the machine was found (Task 8), and a forgotten flag fails the test whose home owns the daemon's log (Task 7's tripwire). What the tripwire does not catch: a daemon whose log no test home owns (started by hand with `Command::new` and no drop check), and an in-process manager (there the finder is the test's own folder, by the rule above, so no real program can be found).
 2. **A version line that cannot be read.** `gh` and a secrets provider's command stay `needs_setup` (`could not read its version`); an agent provider's command is `ready`; the same unreadable command declared by a plain plugin beside it is `needs_setup` (Tasks 2, 6).
 3. **A flag's value.** A relative path, a missing file, a file that is not executable, a link, a file others can write, a bare name equal to the command, another bare name, an empty value: each is what Decision 8 says, an install is refused naming the flag and never the path, and a missing path is never replaced by a lookup (Tasks 3, 7, 8).
 4. **A plugin claiming what another has.** A plugin folder named `claude-code`, `agy` or `codex`; a built-in folder plugin binding `claude_code` or naming `ANTHROPIC_API_KEY`; an installed plugin declaring `[provides.agent]`: refused, or loaded and not honoured with its sentence, or not loaded and not listed (Tasks 5, 8).
@@ -314,7 +318,7 @@ The code on `main` (8b11517) is newer than the design's memory of it; where they
   }
 
   #[test]
-  fn a_model_name_is_a_plain_argument() {
+  fn a_model_name_is_letters_digits_and_a_few_marks() {
       for ok in ["gemini-3.8-flash-medium", "claude-sonnet-5-5[1m]", "gpt-5.1-codex", "models/x@2:y_z", &"m".repeat(100)] {
           assert!(AgentRole::is_model_name(ok), "{ok}");
       }
@@ -365,7 +369,7 @@ The plugin host's state changes shape; every reader says exactly what it said be
   ```
 - Leaves as built (each test passes unchanged): `plugin_manager.rs` `a_command_too_old_or_without_a_readable_version_needs_setup_saying_why`; `secret_providers.rs` `a_provider_s_command_is_checked_for_its_version_before_it_runs` (sentence `… could not read its version`, log `its entry's provider's command's version could not be read`); every `feedback_*` test.
 
-- [ ] **Step 1: Write the failing tests.** In `tests/commands.rs`, rename the test to `a_version_that_cannot_be_read_is_unknown_only_when_a_minimum_is_set` and make both of its `Missing { reason: UnreadableVersion }` expectations `CommandState::UnknownVersion { path: path.clone() }` (the second, the script that prints a version and exits 1, at the same path); in `more_than_64_kib_of_output_is_refused`, `CommandState::UnknownVersion { path: dir.path().join("gh") }`. In `commands.rs`'s `mod tests`:
+- [ ] **Step 1: Write the failing tests.** In `tests/commands.rs`, rename the test to `a_version_that_cannot_be_read_is_unknown_only_when_a_minimum_is_set` and make both of its `Missing { reason: UnreadableVersion }` expectations `CommandState::UnknownVersion { path: path.clone() }` (the second, the script that prints a version and exits 1, at the same path), and its middle assertion, which moves `path` today, `CommandState::Ready { path: path.clone(), version: None }`; in `more_than_64_kib_of_output_is_refused`, `CommandState::UnknownVersion { path: dir.path().join("gh") }`. In `commands.rs`'s `mod tests`, a pin (it passes before any change, since `first_version` already reads all three lines; it holds the design's recorded lines so that no later change of `first_version` loses one):
 
   ```rust
   #[test]
@@ -378,7 +382,7 @@ The plugin host's state changes shape; every reader says exactly what it said be
   }
   ```
 
-- [ ] **Step 2: Run them and see them fail** — `cargo test -p smithagents-plugin-host --test commands 2>&1 | head -30`. Expected: `no variant named UnknownVersion`.
+- [ ] **Step 2: Run them and see them fail** — `cargo test -p smithagents-plugin-host --test commands 2>&1 | head -30`. Expected: `no variant named UnknownVersion` (the pin passes already).
 
 - [ ] **Step 3: Change the state and its readers.** `check` answers `UnknownVersion { path }` where it answered `Missing { reason: UnreadableVersion }`. `missing_command` maps `UnknownVersion { .. }` to `could not read its version`; `command_log` maps it to `LOG_NO_VERSION`; `command_readiness` maps it to `could not read its version`.
 
@@ -557,7 +561,7 @@ The plugin host's state changes shape; every reader says exactly what it said be
   }
   ```
 
-  In `crates/server/tests/plugin_api.rs`, after `install_refusals_say_why`:
+  In `crates/server/tests/plugin_api.rs` (its `use smithagents_plugin_host::{…}` gains `CommandOverride` and `OverrideTo`), after `install_refusals_say_why`:
 
   ```rust
   #[tokio::test]
@@ -623,7 +627,7 @@ The plugin host's state changes shape; every reader says exactly what it said be
   fn provides(manifest: &Manifest) -> Vec<String>;
   ```
 - `for_event` clears `provides`; `apply_event` keeps the held status's.
-- Test helpers of `agent_providers.rs`, used by Tasks 5, 6 and 8: `start(plugins: Vec<LoadedPlugin>, bin: &Path) -> PluginManager` (a fresh in-memory store, `StaticSecrets` with nothing, `ManagerConfig { commands: CommandFinder::new(vec![bin]), ..default }`); `builtin(text: &str) -> LoadedPlugin` and `installed(text: &str) -> LoadedPlugin` (the manifest parsed, a runtime that answers every sync with a contract error, no icons or notes); `status(m, id) -> PluginStatus`; `script(dir, name, body) -> PathBuf`.
+- Test helpers of `agent_providers.rs`, made here because this task's test uses each of them, and used by Tasks 5 to 8: `start(plugins: Vec<LoadedPlugin>, bin: &Path) -> PluginManager` (a fresh in-memory store, `StaticSecrets` with nothing, `ManagerConfig { commands: CommandFinder::new(vec![bin]), ..default }`); `builtin(text: &str) -> LoadedPlugin` (the manifest parsed, `Origin::Builtin`, a runtime that answers every sync with a contract error, no icons or notes); `status(m, id) -> PluginStatus`. Each later helper arrives with the first test that uses it (`installed`, `logs` and `agent` in Task 5, `script` in Task 6, `start_with` in Task 7): an integration test file has no `#![allow(dead_code)]`, and none is added anywhere.
 - Leaves as built: `core`'s `an_events_status_leaves_out_what_the_plugin_declares`, `an_events_status_merged_into_the_full_one_gives_it_back` and the older status's test pass with the new member set as below; every route's answer is as before but for the added member.
 
 - [ ] **Step 1: Write the failing tests.** In `crates/core/src/plugin.rs`: `declared_status()` sets `status.provides = vec!["context".into()]`; the test that reads `OLDER_STATUS` asserts `status.provides.is_empty()`; `an_events_status_leaves_out_what_the_plugin_declares` asserts `event.provides.is_empty()` and clears `rest.provides`; `what_a_plugin_declares_on_the_wire` asserts `value["provides"] == json!(["context"])`.
@@ -691,14 +695,17 @@ The plugin host's state changes shape; every reader says exactly what it said be
   #[derive(Debug, Clone)]
   pub struct AgentProvider {
       pub plugin_id: String,
-      /// Its `[provides.agent]`, the binding inside.
+      /// Its `[provides.agent]`.
       pub role: AgentRole,
+      /// Its `[provides.agent.command]`, held here so no reader has to
+      /// `expect` it out of `role`.
+      pub binding: AgentCommand,
       /// The `[[commands]]` entry its binding names.
       pub command: CommandDecl,
   }
   impl AgentProvider {
+      /// `binding.adapter`.
       pub fn adapter(&self) -> &str;
-      pub fn binding(&self) -> &AgentCommand;
   }
 
   /// The providers among `plugins` the daemon honours, in their order, and,
@@ -711,10 +718,10 @@ The plugin host's state changes shape; every reader says exactly what it said be
   /// one's enabled state.
   pub fn agent_providers(&self) -> Vec<AgentProvider>;
   ```
-- `honour`: walking the plugins in order, a plugin that declares `[provides.agent]` gets the first sentence that applies and claims nothing: its adapter is not in `ADAPTERS`; its adapter is one an honoured plugin before it has; one of its `sign_in_names()` is one of an honoured plugin's before it (the first such name in its order). Otherwise it is honoured and claims its adapter and its names.
+- `honour`: walking the plugins in order, a plugin that declares `[provides.agent]` gets the first sentence that applies and claims nothing: its adapter is not in `ADAPTERS`; its adapter is one an honoured plugin before it has; one of its `sign_in_names()` is one of an honoured plugin's before it (the first such name in its order). Otherwise it is honoured and claims its adapter and its names. A role without a binding, or whose binding names a command the manifest lacks (neither passes `Manifest::parse`; only a manifest deserialized without it can be one), is not honoured, with no sentence: there is no panic path.
 - Leaves as built: `plugin_discovery.rs`'s every test; `plugin_manager.rs` and `plugin_api.rs` (no plugin there declares the role, so `not_honoured` and the lists are as before).
 
-- [ ] **Step 1: Write the failing tests.** In `agent_providers.rs`, two helpers that Tasks 6 and 8 use too: `logs()`, a global subscriber capturing everything the test binary logs (as `plugin_api.rs`'s `logs()` and `Logs`), and
+- [ ] **Step 1: Write the failing tests.** In `agent_providers.rs`, three helpers that later tasks use too: `installed(text: &str) -> LoadedPlugin` (as `builtin`, with `Origin::Installed`); `logs()`, a global subscriber capturing everything the test binary logs (as `plugin_api.rs`'s `logs()` and `Logs`); and
 
   ```rust
   /// A made-up agent provider: one command `<id>-cli` (label `<id> CLI`,
@@ -745,10 +752,15 @@ The plugin host's state changes shape; every reader says exactly what it said be
           builtin(&agent("fourth", "copilot", &["FOURTH_KEY"], None)),
           builtin(&agent("fifth", "agy", &["FIFTH_KEY"], Some("FIRST_KEY"))),
           builtin(&agent("sixth", "agy", &["SIXTH_KEY"], None)),
+          // "second" was not honoured, so it claimed nothing: its variable is free.
+          builtin(&agent("seventh", "claude_code", &["SECOND_KEY"], None)),
       ], bin.path()).await;
       let honoured: Vec<(String, String)> = m.agent_providers().iter()
           .map(|p| (p.plugin_id.clone(), p.adapter().to_owned())).collect();
-      assert_eq!(honoured, [("first".into(), "codex".into()), ("sixth".into(), "agy".into())]);
+      assert_eq!(honoured, [("first".into(), "codex".into()), ("sixth".into(), "agy".into()),
+                            ("seventh".into(), "claude_code".into())]);
+      let first = &m.agent_providers()[0];
+      assert_eq!((first.binding.command.as_str(), first.command.name.as_str()), ("first-cli", "first-cli"));
       for (id, sentence) in [
           ("second", "[provides.agent.command] names the adapter \"codex\", which another plugin provides, so this one provides no agent program"),
           ("third", "[provides.agent] names FIRST_HOME, which is already another agent provider's sign-in variable, so this one provides no agent program"),
@@ -761,9 +773,10 @@ The plugin host's state changes shape; every reader says exactly what it said be
           assert_eq!(s.provides, ["agent"], "{id}");
       }
       assert!(status(&m, "first").await.not_honoured.is_empty());
+      assert!(status(&m, "seventh").await.not_honoured.is_empty());
       // A disabled provider keeps what it claimed.
       m.set_enabled("first", false).await.unwrap();
-      assert_eq!(m.agent_providers().len(), 2);
+      assert_eq!(m.agent_providers().len(), 3);
   }
 
   #[tokio::test]
@@ -833,7 +846,8 @@ The plugin host's state changes shape; every reader says exactly what it said be
 
 **Files:**
 - Modify: `crates/server/src/plugins/manager/commands.rs` (two private functions; `check_now` and `install` use them)
-- Modify: `crates/server/src/plugins/manager.rs` (`command_state` checks with the variables)
+- Modify: `crates/server/src/plugins/manager.rs` (`command_state` checks with the variables; `list` settles every plugin at once, Decision 17)
+- Modify: `crates/server/src/plugins/manager/status.rs` (`tools`: a plugin that declares no `[[tools]]` answers no tool before its state is read)
 - Test: `crates/server/tests/agent_providers.rs`
 
 **Interfaces:**
@@ -848,9 +862,10 @@ The plugin host's state changes shape; every reader says exactly what it said be
   fn is_agent_command(manifest: &Manifest, decl: &CommandDecl) -> bool;
   ```
 - `check_now`: `check_with(decl, &fixed_env(..))`; `UnknownVersion` of an agent command adds no `MissingCommand`. `install`: `install_with(decl, &fixed_env(..))`. `command_state`: `check_with(decl, &fixed_env(..))`, answered as found (`UnknownVersion` included).
-- Leaves as built: `plugin_manager.rs` `a_command_too_old_or_without_a_readable_version_needs_setup_saying_why`, `feedback_plugin.rs` (every test: neither plugin is an agent provider, `fixed_env` is empty).
+- `PluginManager::list`: `futures::future::join_all` over the plugins' `status::status`, in id order as before (Decision 17: nothing holds a lock across an `.await` there, and the order of the answer does not change). `status::tools`: `if plugin.manifest.tools.is_empty() { return Vec::new(); }` first, so reading the rail checks no command of a plugin without tools (the feedback plugin, the agent providers). `catalog()` is left one plugin after another.
+- Leaves as built: `plugin_manager.rs` `a_command_too_old_or_without_a_readable_version_needs_setup_saying_why`, `feedback_plugin.rs` (every test: neither plugin is an agent provider, `fixed_env` is empty); `plugin_api.rs` `lists_and_gets_plugins_sorted_and_disabled` (the list's order) and `tools_lists_enabled_plugins_in_rail_order` (a plugin with tools still carries its state).
 
-- [ ] **Step 1: Write the failing tests:**
+- [ ] **Step 1: Write the failing tests.** The helper `script(dir: &Path, name: &str, body: &str) -> PathBuf` (an executable `#!/bin/sh` file, as `plugin_manager.rs`'s) arrives here, with its first users:
 
   ```rust
   #[tokio::test]
@@ -904,13 +919,55 @@ The plugin host's state changes shape; every reader says exactly what it said be
       assert_eq!(seen("mise"), "unset\n");
       assert_eq!(seen("fixed-cli"), "on\n");
   }
+
+  const THREE: [(&str, &str); 3] = [("one", "claude_code"), ("two", "agy"), ("three", "codex")];
+  fn three_providers() -> Vec<LoadedPlugin> {
+      THREE.iter()
+          .map(|(id, adapter)| builtin(&agent(id, adapter, &[format!("{}_KEY", id.to_uppercase()).as_str()], None)))
+          .collect()
+  }
+
+  #[tokio::test]
+  async fn reading_the_rail_checks_no_command_of_a_plugin_without_tools() {
+      let bin = TempDir::new().unwrap();
+      for (id, _) in THREE {
+          script(bin.path(), &format!("{id}-cli"), "touch \"$0.ran\"; echo 1.0.0");
+      }
+      let ran = |id: &str| bin.path().join(format!("{id}-cli.ran")).exists();
+      let m = start(three_providers(), bin.path()).await;
+      assert!(m.tools().await.is_empty());
+      assert!(THREE.iter().all(|(id, _)| !ran(id)), "no version was asked for");
+      m.list().await;
+      assert!(THREE.iter().all(|(id, _)| ran(id)), "the listing does check");
+  }
+
+  // Not a clock: each stand-in waits (up to 5 s) until all three have started,
+  // and says a version too old when they did not. Checked one after another,
+  // the first would wait alone and print 0.0.1.
+  #[tokio::test]
+  async fn listing_the_plugins_checks_their_commands_together() {
+      let (bin, marks) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+      let marks = marks.path().display().to_string();
+      for (id, _) in THREE {
+          script(bin.path(), &format!("{id}-cli"), &format!(
+              "touch '{marks}/{id}'\ni=0\n\
+               while [ \"$(ls '{marks}' | wc -l | tr -d ' ')\" -lt 3 ] && [ \"$i\" -lt 50 ]; do sleep 0.1; i=$((i+1)); done\n\
+               if [ \"$i\" -lt 50 ]; then echo 1.0.0; else echo 0.0.1; fi"));
+      }
+      let m = start(three_providers(), bin.path()).await;
+      let listed = m.list().await;
+      for (id, _) in THREE {
+          let s = listed.iter().find(|s| s.id == id).unwrap();
+          assert_eq!(s.state, PluginState::Ready, "{id}: {s:?}");
+      }
+  }
   ```
 
-- [ ] **Step 2: Run them and see them fail** — `cargo test -p smithagents-server --test agent_providers`. Expected: `talker` is `NeedsSetup`; `fixed-cli.seen` holds `unset`.
+- [ ] **Step 2: Run them and see them fail** — `cargo test -p smithagents-server --test agent_providers`. Expected: `talker` is `NeedsSetup`; `fixed-cli.seen` holds `unset`; the rail's read leaves `.ran` files; the listing's providers are `NeedsSetup` (`older than the required version 1.0.0`).
 
 - [ ] **Step 3: Implement** as the Interfaces say.
 
-- [ ] **Step 4: Run the tests** — `cargo test -p smithagents-server --test agent_providers --test plugin_manager --test feedback_plugin --test secret_providers`. Expected: PASS.
+- [ ] **Step 4: Run the tests** — `cargo test -p smithagents-server --test agent_providers --test plugin_manager --test plugin_api --test feedback_plugin --test secret_providers`. Expected: PASS.
 
 - [ ] **Step 5: Run the full check.** Expected: clean.
 
@@ -918,24 +975,50 @@ The plugin host's state changes shape; every reader says exactly what it said be
 
 ---
 
-### Task 7: The program flags, and test daemons that run no real program
+### Task 7: The program flags, test daemons that run no real program, and the tripwire
 
-The flags arrive before the programs' plugins (Task 8), so that from the first commit that embeds them no test can run the machine's own programs.
+The flags arrive before the programs' plugins (Task 8), so that from the first commit that embeds them no test can run the machine's own programs; and a flag forgotten later, by a new test or by a merge that loses a line, fails the test that forgot it.
+
+**The rule** (it binds, whatever files the tree has when this task is built):
+1. Every daemon a test starts whose plugins, tools or catalog are read (by the test, or by the app's link when it connects) is given `--claude-bin`, `--agy-bin` and `--codex-bin`, each at a stand-in or at a path in the test's own folder that nothing makes.
+2. Every test home that owns a daemon's log checks, when it is dropped and after it has stopped its daemon, that the log does not contain `AGENT_COMMAND_LOOKED_UP`, and panics naming the log's path when it does. The check is skipped while `std::thread::panicking()`, and for a home whose test opted out by name (`allow_program_lookup()`, for a test that means to exercise the look-up; none does in this plan).
+
+**Where, in the tree's two possible shapes.** The coordinator's context for this task says which one the tree has; the implementer also greps `daemon_bin()`, `CARGO_BIN_EXE_smithagentsd`, `SpawnOptions`, `LinkConfig::new`, `struct TestHome`, `struct FakeRemote` and `impl Drop for Daemon` and judges every hit by the rule, and the reviewer checks the same.
+
+- **Shape A, the tests' helpers in `crates/{app,client}/tests/common` (as on `main` at `8b11517`):**
+  - `crates/app/tests/common/mod.rs`: a new `no_agy_or_codex(dir: &Path) -> Vec<OsString>`, after `fake_claude`.
+  - The flags: `crates/app/tests/link.rs` (`config_with_bin`), `crates/app/tests/feedback_link.rs` (`config`), `crates/app/tests/intent_link.rs` (`config`), `crates/app/tests/menu_and_keys.rs` (its `SpawnOptions`), `crates/app/tests/common/remote.rs` (`local_daemon`): each adds `no_agy_or_codex(<the test's home folder>)` after its `--claude-bin` pair. `crates/app/tests/common/remote.rs` (`install_daemon`'s wrapper): its `exec` line gains `--agy-bin "$(dirname "$0")/no-agy" --codex-bin "$(dirname "$0")/no-codex"` before `"$@"`. `crates/client/tests/plugins.rs`: `args` becomes `--claude-bin <fake_claude()>`, `--agy-bin <home>/no-agy`, `--codex-bin <home>/no-codex`. `crates/server/tests/plugin_e2e.rs` (`Daemon::start`): `args` becomes the three flags at `<tmp>/no-claude`, `<tmp>/no-agy` and `<tmp>/no-codex`.
+  - The drop check: `crates/app/tests/common/mod.rs` `TestHome` (`<home>/run/daemon.log`), `crates/app/tests/common/remote.rs` `FakeRemote` (when it has a daemon: `daemon_home()/run/daemon.log`), `crates/client/tests/common/mod.rs` `TestHome` (`<home>/run/daemon.log`) and `FakeRemote` (each of its `homes`' `run/daemon.log`), `crates/server/tests/plugin_e2e.rs` `Daemon` (`home()/run/daemon.log`), `crates/server/tests/daemon_process.rs` `Daemon` (its `log` file). `allow_program_lookup()` on the four in `common` modules (which allow dead code); the two server `Daemon`s get it with the first test that needs it (an unused method fails clippy there).
+- **Shape B, once `tools/test-support` is in the tree** (the install-over-SSH plan's machine-side part; the coordinator's decision 88 merges it first): `no_agy_or_codex` lives in `tools/test-support/src/lib.rs` beside `fake_claude` and is re-exported by each crate's `tests/common`; `wrapper()` (`tools/test-support/src/remote.rs`) gains the two pairs in its `exec` line, before `"$@"`, so its `smithagentsd.args` record does not change; `local_daemon` (`tools/test-support/src/daemon.rs`) gains `no_agy_or_codex(home.path())`; the inline sites of shape A that remain (the app's `config`s and `menu_and_keys.rs`, `crates/client/tests/plugins.rs`, `plugin_e2e.rs`) are changed where they then are; the drop check goes into test-support's `TestHome` and `FakeRemote` and the two server `Daemon`s.
+
+Not changed, by the rule (no plugin, tool or catalog is read): every other test that starts a daemon (the rest of `daemon_process.rs`; `crates/client/tests/{ensure,e2e,intents,connect,relay,feedback,secrets}.rs`; the client's own remote wrapper in shape A). Their homes still check the log, which stays clean because nothing looks a program up.
 
 **Files:**
 - Modify: `crates/server/src/bin/smithagentsd.rs` (`USAGE`: `[--agy-bin <path>] [--codex-bin <path>]` right after `[--claude-bin <path>]`; `Options` gains `agy_bin` and `codex_bin` after `claude_bin`, defaults `agy` and `codex`; `parse_args`; `program_finder`; `start_plugins` takes the finder; its tests)
-- Modify, each daemon a test starts whose plugins, tools or catalog are read:
-  - `crates/app/tests/common/mod.rs`: a new `no_agy_or_codex(dir: &Path) -> Vec<OsString>`, after `fake_claude`
-  - `crates/app/tests/link.rs` (`config_with_bin`), `crates/app/tests/feedback_link.rs` (`config`), `crates/app/tests/intent_link.rs` (`config`), `crates/app/tests/menu_and_keys.rs` (its `SpawnOptions`), `crates/app/tests/common/remote.rs` (`install_daemon`'s wrapper line and `local_daemon`): each adds `no_agy_or_codex(<the test's home folder>)` after its `--claude-bin` pair
-  - `crates/client/tests/plugins.rs`: `args` becomes `--claude-bin <fake_claude()>` and `no_agy_or_codex`'s two pairs, written inline at `<home>/no-agy` and `<home>/no-codex`
-  - `crates/server/tests/plugin_e2e.rs` (`Daemon::start`): `args` becomes `--claude-bin`, `--agy-bin` and `--codex-bin` at `<tmp>/no-claude`, `<tmp>/no-agy` and `<tmp>/no-codex`
-
-  Not changed (no plugin status is read; the coordinator is told): every other test that starts a daemon (`crates/server/tests/daemon_process.rs`, `crates/client/tests/{ensure,e2e,intents,connect,relay,feedback,secrets}.rs`, the client's remote wrapper).
+- Modify: `crates/core/src/plugin.rs` (`AGENT_COMMAND_LOOKED_UP`, after `PluginStatus`'s impl)
+- Modify: `crates/server/src/plugins/manager.rs` (`Managed` gains `looked_up: AtomicBool`, false in `prepare`; `command_state` notes a look-up) and `crates/server/src/plugins/manager/commands.rs` (`note_lookup`, called by `check_now`, `command_state` and `install` before they check)
+- Modify: the test sites and homes of the shape the tree has (above)
+- Test: `crates/server/tests/agent_providers.rs` (`start_with`; the tripwire's line), `crates/client/tests/plugins.rs` (the drop check)
 
 **Interfaces:**
-- Consumes: Task 3's `CommandOverride::from_flag`, `CommandFinder::with_override`.
+- Consumes: Task 3's `CommandOverride::from_flag`, `CommandFinder::with_override`, `CommandFinder::overridden`; Task 6's `is_agent_command`; Tasks 4 to 6's test helpers.
 - Produces:
   ```rust
+  // smithagents_core::plugin
+  /// What a daemon logs, once per agent provider per run, when it looks that
+  /// provider's command up because no flag gives its file. Every test home
+  /// that owns a daemon's log fails when it is dropped if this is there.
+  pub const AGENT_COMMAND_LOOKED_UP: &str = "an agent provider's command is looked up: no flag gives its file";
+
+  // server::plugins::manager::commands
+  /// Logs AGENT_COMMAND_LOOKED_UP at `info` with `plugin = <id>` (no path, no
+  /// flag's value) the first time in this run that `decl` is the plugin's
+  /// agent command (`is_agent_command`) and no override names it.
+  fn note_lookup(inner: &Inner, plugin: &Managed, decl: &CommandDecl);
+
+  // crates/server/tests/agent_providers.rs (`start` becomes `start_with` over a finder of `bin`)
+  async fn start_with(plugins: Vec<LoadedPlugin>, commands: CommandFinder) -> PluginManager;
+
   // bin/smithagentsd.rs
   struct Options { /* … */ claude_bin: PathBuf, agy_bin: PathBuf, codex_bin: PathBuf, /* … */ }
   /// `CommandFinder::default()` with the overrides the three flags make:
@@ -944,11 +1027,16 @@ The flags arrive before the programs' plugins (Task 8), so that from the first c
   async fn start_plugins(paths: &Paths, store: &Store, bus: &EventBus, commands: CommandFinder)
       -> Result<(PluginManager, SecretsService), Box<dyn Error>>;   // ManagerConfig { commands, ..default }
 
-  // crates/app/tests/common/mod.rs
+  // crates/app/tests/common/mod.rs (shape A) or tools/test-support/src/lib.rs (shape B)
   /// `--agy-bin` and `--codex-bin` at `dir/no-agy` and `dir/no-codex`, which
   /// nothing makes: a daemon a test starts then finds neither program and
   /// runs neither, not even for its version, when the app lists its plugins.
   pub fn no_agy_or_codex(dir: &Path) -> Vec<OsString>;
+
+  // each test home of the rule's point 2
+  /// This home's test means to exercise the look-up of an agent program:
+  /// its drop does not check the daemon's log for AGENT_COMMAND_LOOKED_UP.
+  pub fn allow_program_lookup(&self);
   ```
 - The harness still gets `opts.claude_bin` as given (`ClaudeCodeHarness { bin: opts.claude_bin }`), and the secrets service the same finder as the manager, as today (`cfg.commands.clone()`).
 - Leaves as built: every test that starts a daemon with `--claude-bin` runs as before (`daemon_process.rs`, the client's and the app's link tests), and `defaults_without_flags`' other members.
@@ -973,11 +1061,62 @@ The flags arrive before the programs' plugins (Task 8), so that from the first c
   }
   ```
 
-- [ ] **Step 2: Run them and see them fail** — `cargo test -p smithagents-server --bin smithagentsd`. Expected: `no field agy_bin`.
+  In `agent_providers.rs`:
 
-- [ ] **Step 3: Implement** the flags, `program_finder` and `start_plugins`' parameter (`run` builds the finder from `opts` before it moves `opts.claude_bin` into the harness). Then add the flags at every test site listed under Files. No log line names an override.
+  ```rust
+  #[tokio::test]
+  async fn a_look_up_of_an_agent_provider_s_command_is_logged_once_and_never_under_a_flag() {
+      let logs = logs();
+      let bin = TempDir::new().unwrap();
+      script(bin.path(), "looked-cli", "echo 1.0.0");
+      let target = script(bin.path(), "flag-target", "echo 1.0.0");
+      let finder = CommandFinder::new(vec![bin.path().to_path_buf()]).with_override(
+          "flagged-cli",
+          CommandOverride { flag: "--flagged-bin".into(), to: OverrideTo::Path(target) },
+      );
+      let m = start_with(vec![builtin(&agent("looked", "codex", &["LOOKED_KEY"], None)),
+                              builtin(&agent("flagged", "agy", &["FLAGGED_KEY"], None))], finder).await;
+      for _ in 0..3 {
+          m.list().await;
+          m.command_state("looked", "looked-cli").await.unwrap();
+          m.command_state("flagged", "flagged-cli").await.unwrap();
+      }
+      let logged = logs.text();
+      let line = |id: &str| format!("{AGENT_COMMAND_LOOKED_UP} plugin={id}");
+      assert_eq!(logged.matches(&line("looked")).count(), 1, "once however often: {logged}");
+      assert_eq!(logged.matches(&line("flagged")).count(), 0, "never under a flag: {logged}");
+      let at = bin.path().display().to_string();
+      assert!(!logged.lines().any(|l| l.contains(AGENT_COMMAND_LOOKED_UP) && l.contains(&at)), "no path");
+      assert_eq!(AGENT_COMMAND_LOOKED_UP, "an agent provider's command is looked up: no flag gives its file");
+  }
+  ```
 
-- [ ] **Step 4: Run the tests** — `cargo test -p smithagents-server --bin smithagentsd`, `cargo test -p smithagents-server --test plugin_e2e`, `cargo test -p smithagents-client --test plugins`, `cargo test -p smithagents-app --test link --test feedback_link --test intent_link --test menu_and_keys`. Expected: PASS.
+  In `crates/client/tests/plugins.rs` (its `TestHome`, wherever the shape puts it):
+
+  ```rust
+  #[test]
+  fn a_home_whose_daemon_looked_a_program_up_fails_when_dropped() {
+      let planted = |home: &TestHome| {
+          std::fs::create_dir_all(home.path().join("run")).unwrap();
+          std::fs::write(home.path().join("run").join("daemon.log"),
+              format!("INFO x: {AGENT_COMMAND_LOOKED_UP} plugin=agy\n")).unwrap();
+      };
+      let home = TestHome::new();
+      planted(&home);
+      let dropped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(home)));
+      assert!(dropped.is_err(), "the drop fails on the line");
+      let home = TestHome::new();
+      planted(&home);
+      home.allow_program_lookup();
+      drop(home);   // opted out: no panic
+  }
+  ```
+
+- [ ] **Step 2: Run them and see them fail** — `cargo test -p smithagents-server --bin smithagentsd` (expected: `no field agy_bin`), `cargo test -p smithagents-server --test agent_providers` and `cargo test -p smithagents-client --test plugins` (expected: `cannot find value AGENT_COMMAND_LOOKED_UP`).
+
+- [ ] **Step 3: Implement** the flags, `program_finder` and `start_plugins`' parameter (`run` builds the finder from `opts` before it moves `opts.claude_bin` into the harness); the constant, `looked_up` and `note_lookup`; then, in the shape the tree has, the flags at every site and the drop check in every home of the rule. No log line names an override.
+
+- [ ] **Step 4: Run the tests** — `cargo test -p smithagents-server --bin smithagentsd`, `cargo test -p smithagents-server --test agent_providers --test plugin_e2e --test daemon_process`, `cargo test -p smithagents-client --test plugins`, `cargo test -p smithagents-app --test link --test feedback_link --test intent_link --test menu_and_keys` (in shape B, also `cargo test -p smithagents-test-support`). Expected: PASS, and no home's drop fails.
 
 - [ ] **Step 5: Run the full check.** Expected: clean.
 
@@ -1201,7 +1340,7 @@ The flags arrive before the programs' plugins (Task 8), so that from the first c
   assert_eq!(all.iter().find(|p| p.id == "github").unwrap().provides, ["context"]);
   ```
 
-  In `daemon_process.rs`:
+  In `daemon_process.rs` (its imports gain `smithagents_core::plugin::{PluginState, PluginStatus}`; `std::os::unix::fs::PermissionsExt` is imported inside the test, as the file's other tests do):
 
   ```rust
   #[tokio::test]
@@ -1264,7 +1403,7 @@ The flags arrive before the programs' plugins (Task 8), so that from the first c
 **Files:**
 - Modify: `docs/plugins.md` only, at the places named; nothing in "In the app" moves.
 
-Leaves as built: every section and sentence the steps do not name, word for word (the "In the app" part, the secrets sections, the GitHub and feedback plugins); the full check holds the guide's vocabulary tests that `main` has.
+Leaves as built: every section and sentence the steps do not name, word for word (the "In the app" part, the secrets sections, the GitHub and feedback plugins). No test reads the guide: Step 7 and the reviewer are its check.
 
 The change set, items 1 to 7 of the design's "What this changes in the plugin part (built)" and the parenthesis of item 10. Each place says what is built now and nothing of the later plans but where a sentence says "planned".
 
@@ -1274,7 +1413,7 @@ The change set, items 1 to 7 of the design's "What this changes in the plugin pa
 
 - [ ] **Step 3: Commands (items 3 to 5).** **Lookup** gains, at its end: an agent provider's command whose path a flag gives (`--claude-bin`, `--agy-bin`, `--codex-bin`) is that file, with no lookup and no check of who owns it; a flag that gives a bare name other than the command's makes the daemon look that name up instead. **Version** gains: an agent provider's command is run with its binding's `fixed_env` (agy's `AGY_CLI_DISABLE_AUTO_UPDATE=true`); a version line that cannot be read makes the plugin `needs_setup` (`could not read its version`), except an agent provider's command, whose plugin stays `ready`, because a program's version line can change without notice and that must never stop every agent. **Installing** gains: while a flag gives the command's path, the install is refused with `command_overridden`. **Installed plugins** gains: an installed plugin that declares `[provides.agent]` does not load at all, with its sentence.
 
-- [ ] **Step 4: A new section `## Agent providers`** after "Commands", before "Host modes and discovery": the declaration and its binding (the form of `[provides.secrets]` and its `[provides.secrets.command]`; a command is the only binding built; what each key means), Claude Code's manifest as embedded, agy's and Codex's in the design's table (`AgentProgram` and adapter, plugin id, `name`, command, `min_version`, `install.mise`); only built in, and why (a provider chooses what an unattended agent runs; approving a third party's commands is not built); what stays in the daemon and why (the process, its environment, masking, the time limits, the holds and each program's parser; a plugin never starts an agent's process and never sees its environment); the three flags as the overrides and the install refusal; and, said plainly, what is built today: the three plugins declare the programs and their state says whether each command is there and new enough, while every agent still runs Claude Code from `--claude-bin` as before, and the sign-in variables of Claude Code's manifest are the 19 the agent's environment uses (see [secrets](#secrets)), held equal by a test.
+- [ ] **Step 4: A new section `## Agent providers`** after "Commands", before "Host modes and discovery": the declaration and its binding (the form of `[provides.secrets]` and its `[provides.secrets.command]`; a command is the only binding built; what each key means), Claude Code's manifest as embedded, agy's and Codex's in the design's table with the columns `Adapter` (not the design's "`AgentProgram` and adapter": no such type is built yet), plugin id, `name`, command, `min_version`, `install.mise`; only built in, and why (a provider chooses what an unattended agent runs; approving a third party's commands is not built); what stays in the daemon and why (the process, its environment, masking, the time limits, the holds and each program's parser; a plugin never starts an agent's process and never sees its environment); the three flags as the overrides and the install refusal; and, said plainly, what is built today: the three plugins declare the programs and their state says whether each command is there and new enough, while every agent still runs Claude Code from `--claude-bin` as before, and the sign-in variables of Claude Code's manifest are the 19 the agent's environment uses (see [secrets](#secrets)), held equal by a test. Two more sentences of this stage: disabling `claude-code` (or `agy` or `codex`) changes nothing yet, since every agent still runs `--claude-bin`; and an Install of `claude-code` or `codex` through the route runs `mise use --global npm:…` without first naming or installing Node.js (Node.js comes with a later plan, and the app's question before an Install with another).
 
 - [ ] **Step 5: Host modes and discovery (items 5 and 6).** **Where plugins live**: "Embedded: compiled into the daemon (today only `feedback`)" names `feedback`, `claude-code`, `agy` and `codex`. **Discovery's trust rules**: the bullet about the ids of plugins compiled into the daemon names the four; a bullet right after "an installed plugin may not be `dylib`…": an installed plugin may not declare `[provides.agent]` (its sentence).
 
@@ -1288,10 +1427,22 @@ The change set, items 1 to 7 of the design's "What this changes in the plugin pa
 
 ---
 
-## For the coordinator to rule on
+## Rulings
 
-1. **Test-started daemons and the machine's own programs (Task 7).** Once the three plugins are embedded, a daemon checks each program's `--version` whenever its plugins are listed. This plan gives `--claude-bin`, `--agy-bin` and `--codex-bin` (stand-ins or absent paths) to the eight places that start a daemon whose plugins are read: six in `crates/app/tests` (files `feat/workspace-runtimes` also edits), `crates/client/tests/plugins.rs` and `crates/server/tests/plugin_e2e.rs`. The other daemon-starting tests read no plugin status and are left as they are. **Plan 3 checks every program at the daemon's start**: from then on every test that starts a daemon (about 25 places, among them `ensure_daemon` with the client's default options in `crates/client/tests/ensure.rs`) must pass the three flags, or it runs the machine's own `claude`, `agy` and `codex --version`. Plan 3's brief must carry this (or choose one mechanism every test start goes through).
-2. **The owner's own daemon, once a build from this plan runs:** listing its plugins runs `claude --version`, `agy --version` (with `AGY_CLI_DISABLE_AUTO_UPDATE=true`) and `codex --version` on that machine, at most once a minute each. No model turn, nothing spent, as the design intends; the owner may want to know before the next app build.
-3. **`crates/core` is touched** for `PluginStatus::provides` (Decision 12), and two literals in `crates/app/tests/common/tools.rs`; the brief named the plugin part only.
-4. **The guide gains its own section** "Agent providers" (Decision 13); the design's change set does not name one. Say if the declaration should live inside "The manifest" instead.
-5. **The six refusals' `Display` is their `rule()`** (Decision 2).
+The coordinator ruled on the plan's five open points (`.superpowers/roadmap/e1p1-preflight-rulings.md`, after the pre-flight scan); none is open:
+
+1. **Test-started daemons:** Task 7's rule, its places in the tree's two shapes, and the tripwire (the scan's W1 and W2). The branch whose merge moves the tests' helpers is `feat/remote-runtimes` (the install-over-SSH plan), not `feat/workspace-runtimes`.
+2. **The owner's own daemon:** the coordinator tells the owner, corrected: before Task 6 a connect could check each program twice and a slow one could make the app connect without its plugins; after it, a connect checks each program once and the three together (Decision 17).
+3. **`crates/core` gains `PluginStatus::provides`** (and `AGENT_COMMAND_LOOKED_UP`): accepted.
+4. **The guide's own section "Agent providers":** accepted.
+5. **`Display` of the six refusals is their `rule()`:** accepted.
+
+## Applied differently from the rulings
+
+- **W2, where the line's text lives:** a constant of the core crate (`AGENT_COMMAND_LOOKED_UP`, Decision 18), so the daemon and the homes in four crates read one text rather than copies.
+- **W2, when the line is logged:** also at an install's check after mise (the manager's `install`), beside `check_now` and `command_state`: an install with no flag looks the command up as well.
+- **W2, the opt-out:** `allow_program_lookup()` on the homes in the `common` modules (and test-support's); the two server `Daemon`s get it with the first test that needs it, since an unused method fails clippy there (as B1).
+- **W2, one test more:** `a_home_whose_daemon_looked_a_program_up_fails_when_dropped` (`crates/client/tests/plugins.rs`) proves the drop check fires, and that the opt-out silences it.
+- **W1, the wrapper's paths:** `"$(dirname "$0")/no-agy"` and `"$(dirname "$0")/no-codex"`, in both shapes, because test-support's `wrapper()` knows no home.
+- **S5:** a binding that names a command the manifest lacks is not honoured either (the second way only a manifest built without `parse` can be broken).
+- **S7, second half: done**, in `PluginManager::list` only (`futures::future::join_all`; `catalog()` stays one after another, nothing in the app reads it). The manager allows it without any change of locking or order (Decision 17). Its test is a rendezvous of the three stand-ins, not a one-second clock, because the gate's busy-machine flakes came from clocks.
