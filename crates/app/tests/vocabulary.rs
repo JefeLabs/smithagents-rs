@@ -1,5 +1,6 @@
-//! Nothing the app, the client or a guide says has a Workspace run somewhere (the
-//! design's D3). `docs/superpowers/` is history and is not read.
+//! Nothing the app, its binary (`host-desktop`), the client or a guide says has
+//! a Workspace run somewhere (the design's D3). `docs/superpowers/` is history
+//! and is not read.
 
 use std::path::{Path, PathBuf};
 
@@ -113,7 +114,11 @@ fn no_sentence_says_a_workspace_runs_somewhere() {
         .nth(2)
         .expect("the repository's folder");
     let mut files = Vec::new();
-    for dir in ["crates/app/src", "crates/client/src"] {
+    for dir in [
+        "crates/app/src",
+        "crates/client/src",
+        "crates/host-desktop/src",
+    ] {
         let before = files.len();
         files_under(&root.join(dir), &mut files);
         assert!(files.len() > before, "no file was found under {dir}");
