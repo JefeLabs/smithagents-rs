@@ -114,9 +114,16 @@ pub enum RemoteError {
     /// The daemon's folder there has a `bin` that is not SmithAgents' own
     /// ([`super::BinFolder::NotOurs`]: a folder holding other files, a
     /// link, a file), which a copy and an activation would replace: no
-    /// install goes there.
+    /// install goes there. A real folder that could be listed and holds the
+    /// daemon's program as a plain file is [`RemoteError::StrayInBin`]
+    /// instead ([`super::Machine::bin_refusal`]).
     #[error("the daemon's folder there has a bin folder that is not SmithAgents' own")]
     ForeignBin,
+    /// The daemon's own `bin` there also holds entries that are not SmithAgents' own: `names` (up to
+    /// five, cleaned and cut) of `count` in all. Nothing is removed for the owner (decision 95). Not
+    /// retried; the `Display` names none of them.
+    #[error("the daemon's bin folder there holds entries that are not SmithAgents' own")]
+    StrayInBin { names: Vec<String>, count: u64 },
 }
 
 /// How the last line of `ssh` begins when the remote's host key is not the
@@ -327,6 +334,10 @@ mod tests {
                 needed: 148_000_000,
             },
             RemoteError::ForeignBin,
+            RemoteError::StrayInBin {
+                names: vec![".DS_Store".into()],
+                count: 1,
+            },
         ] {
             assert!(!e.retried(), "{e:?}");
         }
@@ -372,9 +383,13 @@ mod tests {
                 needed: 148_000_000,
             },
             RemoteError::ForeignBin,
+            RemoteError::StrayInBin {
+                names: vec!["logged-entry".into()],
+                count: 1,
+            },
         ] {
             let text = e.to_string();
-            for word in ["/path", "plugins", "linux", "x86_64"] {
+            for word in ["/path", "plugins", "linux", "x86_64", "logged-entry"] {
                 assert!(!text.contains(word), "{word} in {text}");
             }
         }

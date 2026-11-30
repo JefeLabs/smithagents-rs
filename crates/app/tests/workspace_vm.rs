@@ -1371,6 +1371,46 @@ fn every_install_stop_has_its_sentence() {
 }
 
 #[test]
+fn a_stray_entry_in_the_daemons_bin_is_named_and_left_for_the_owner() {
+    let stray = |names: &[&str], count| RemoteError::StrayInBin {
+        names: names.iter().map(|n| n.to_string()).collect(),
+        count,
+    };
+    let text = |e| remote_failure_text("build box", "dev@build.example", &e);
+    assert_eq!(
+        text(stray(&[".DS_Store"], 1)),
+        "The daemon's bin folder on build box also holds \".DS_Store\", which is not \
+         SmithAgents' own. Remove it there, then try again."
+    );
+    assert_eq!(
+        text(stray(&["a", "b"], 2)),
+        "The daemon's bin folder on build box also holds \"a\" and \"b\", which are not \
+         SmithAgents' own. Remove them there, then try again."
+    );
+    assert_eq!(
+        text(stray(&["a", "b", "c", "d", "e"], 7)),
+        "The daemon's bin folder on build box also holds \"a\", \"b\", \"c\", \"d\", \"e\" and 2 \
+         more, which are not SmithAgents' own. Remove them there, then try again."
+    );
+    assert_eq!(
+        text(stray(&[], 1)),
+        "The daemon's bin folder on build box also holds 1 entry, which is not SmithAgents' own. \
+         Remove it there, then try again."
+    );
+    assert_eq!(
+        text(stray(&[], 2)),
+        "The daemon's bin folder on build box also holds 2 entries, which are not SmithAgents' \
+         own. Remove them there, then try again."
+    );
+    // Three names: commas, and "and" before the last.
+    assert_eq!(
+        text(stray(&["a", "b", "c"], 3)),
+        "The daemon's bin folder on build box also holds \"a\", \"b\" and \"c\", which are not \
+         SmithAgents' own. Remove them there, then try again."
+    );
+}
+
+#[test]
 fn a_kind_of_machine_is_named_as_people_know_it() {
     assert_eq!(machine_kind_text("linux", "x86_64"), "Linux x86_64");
     assert_eq!(machine_kind_text("linux", "aarch64"), "Linux aarch64");

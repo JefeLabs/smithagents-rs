@@ -22,10 +22,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use smithagents_client::remote::{
-    install_stops, run_install, tar_len, BinFolder, Bundle, BundleRoots, Connector, DaemonFound,
-    InstallEvent, InstallKind, MachineCheck, PathInUse, Remote, RemoteError, SshRemote, Step,
-    StepNote, ACTIVATE_SCRIPT, CHECK_SCRIPT, COPY_SCRIPT, LOG_SCRIPT, MACHINE_SCRIPT,
-    OWN_CONNECTION_SCRIPT, START_SCRIPT, STOP_SCRIPT, TOOLS_SCRIPT,
+    install_stops, run_install, tar_len, BinFolder, BinOthers, Bundle, BundleRoots, Connector,
+    DaemonFound, InstallEvent, InstallKind, MachineCheck, PathInUse, Remote, RemoteError,
+    SshRemote, Step, StepNote, ACTIVATE_SCRIPT, CHECK_SCRIPT, COPY_SCRIPT, LOG_SCRIPT,
+    MACHINE_SCRIPT, OWN_CONNECTION_SCRIPT, START_SCRIPT, STOP_SCRIPT, TOOLS_SCRIPT,
 };
 use smithagents_core::daemon::{read_lockfile, DaemonInfo, DaemonVersion};
 
@@ -446,7 +446,16 @@ async fn a_reinstall_never_touches_a_bin_that_is_not_smithagents_own() {
     let bundles = daemons_holding(&fake, fake.bundle_of_this_daemon());
     let calls_before = fake.ssh().calls().len();
     let (answer, events) = run(&remote, Reinstall, &bundles).await;
-    assert_eq!(answer, Err((Copy, RemoteError::ForeignBin)));
+    assert_eq!(
+        answer,
+        Err((
+            Copy,
+            RemoteError::StrayInBin {
+                names: vec!["tool".into()],
+                count: 1
+            }
+        ))
+    );
     assert_told_in_order(&events, Reinstall);
     assert_eq!(
         scripts_run(&fake.ssh().calls()[calls_before..]),
@@ -545,26 +554,58 @@ async fn install_stops_names_every_stop_in_order() {
     assert_eq!(answer, Err((Copy, RemoteError::ForeignBin)));
     assert_told_in_order(&events, Install);
     assert_eq!(remote.asked(), [Asked::CheckMachine]);
+    // One that holds the daemon's program and entries of the owner's: the
+    // stop names them, in ForeignBin's place. Without the program there, it
+    // is ForeignBin still.
+    let others = |has_daemon| BinOthers {
+        has_daemon,
+        names: vec![".DS_Store".into()],
+        count: 1,
+    };
+    let stray = RemoteError::StrayInBin {
+        names: vec![".DS_Store".into()],
+        count: 1,
+    };
+    roomless.machine.bin_others = Some(others(true));
+    assert_eq!(
+        install_stops(&roomless, Install, &bundles, &this()),
+        std::slice::from_ref(&stray)
+    );
+    let remote = remote_with(roomless.clone());
+    let (answer, events) = run(&*remote, Install, &bundles).await;
+    assert_eq!(answer, Err((Copy, stray.clone())));
+    assert_told_in_order(&events, Install);
+    assert_eq!(remote.asked(), [Asked::CheckMachine]);
+    roomless.machine.bin_others = Some(others(false));
+    assert_eq!(
+        install_stops(&roomless, Install, &bundles, &this()),
+        [RemoteError::ForeignBin]
+    );
 
     // In the order the steps meet them: the check's, then the copy's.
     let mut older_one = check.clone();
     older_one.check.daemon = DaemonFound::Found(older());
     let stops = install_stops(&older_one, Install, &bundles, &this());
-    assert_eq!(
-        stops,
-        [
+    let in_order = |bin_stop: RemoteError| {
+        vec![
             RemoteError::Older {
                 running: older(),
-                needed: this()
+                needed: this(),
             },
             RemoteError::NoTar,
             RemoteError::NotWritable,
-            RemoteError::ForeignBin,
+            bin_stop,
             RemoteError::NoRoom {
                 free: 10_000_000,
-                needed: 148_000_000
+                needed: 148_000_000,
             },
         ]
+    };
+    assert_eq!(stops, in_order(RemoteError::ForeignBin));
+    older_one.machine.bin_others = Some(others(true));
+    assert_eq!(
+        install_stops(&older_one, Install, &bundles, &this()),
+        in_order(stray)
     );
     // The copy's stops only when a copy is needed: never for a restart,
     // not for this app's daemon, always for a reinstall.

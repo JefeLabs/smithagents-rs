@@ -1113,6 +1113,31 @@ pub fn remote_failure_text(runtime: &str, destination: &str, error: &RemoteError
             "The daemon's folder on {runtime} has a bin folder that is not SmithAgents' own, \
              so the daemon cannot be put there. Choose another folder with Edit…."
         ),
+        // The names were cleaned and cut by the library. They read
+        // `".DS_Store"`, `"a" and "b"`, `"a", "b" and "c"`; with more entries
+        // than names, `"a", "b", "c", "d", "e" and 2 more`; with no name,
+        // `1 entry` or `<count> entries`. The number of the verb and the
+        // pronoun is the count's.
+        RemoteError::StrayInBin { names, count } => {
+            let quoted: Vec<String> = names.iter().map(|name| format!("\"{name}\"")).collect();
+            let rest = count.saturating_sub(names.len() as u64);
+            let entries = match quoted.split_last() {
+                None if *count == 1 => "1 entry".to_owned(),
+                None => format!("{count} entries"),
+                Some(_) if rest > 0 => format!("{} and {rest} more", quoted.join(", ")),
+                Some((last, [])) => last.clone(),
+                Some((last, first)) => format!("{} and {last}", first.join(", ")),
+            };
+            let (verb, pronoun) = if *count == 1 {
+                ("is", "it")
+            } else {
+                ("are", "them")
+            };
+            format!(
+                "The daemon's bin folder on {runtime} also holds {entries}, which {verb} not \
+                 SmithAgents' own. Remove {pronoun} there, then try again."
+            )
+        }
     }
 }
 

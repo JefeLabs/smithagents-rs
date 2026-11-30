@@ -977,6 +977,7 @@ pub fn machine_check(daemon: DaemonFound, running: Option<DaemonInfo>) -> Machin
             lingers: None,
             user_manager: None,
             port_listening: None,
+            bin_others: None,
         },
         tools: Ok(Tools::default()
             .with(Tool::Git, found("/usr/bin/git", "git version 2.43.0"))

@@ -73,7 +73,7 @@ pub use connect::{ConnectLimits, Connected, Connector, ForwardReason, PathInUse}
 pub use error::RemoteError;
 pub use install::{install_stops, run_install, InstallEvent, InstallKind, Step, StepNote};
 pub use machine::{
-    parse_machine, parse_tools, BinFolder, Machine, MachineCheck, Tool, ToolFound, Tools,
+    parse_machine, parse_tools, BinFolder, BinOthers, Machine, MachineCheck, Tool, ToolFound, Tools,
 };
 pub use ops::{DaemonLog, Remote, SshRemote};
 pub use pin::{connect_pinned, PinError};
