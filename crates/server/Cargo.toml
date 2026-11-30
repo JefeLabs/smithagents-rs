@@ -71,6 +71,8 @@ log = "0.4"
 smithagents-plugin-fixture = { path = "../../plugins/fixture" }
 smithagents-plugin-github = { path = "../../plugins/github" }
 smithagents-client = { path = "../client" }
+# The tripwire's check of a test daemon's log (`no_program_looked_up`).
+smithagents-test-support = { path = "../../tools/test-support" }
 smithagents-plugins-tool = { path = "../../tools/plugins" }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

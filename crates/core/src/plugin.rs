@@ -227,9 +227,9 @@ pub struct SettingField {
 
 /// A plugin as `GET /v1/plugins/{id}` shows it. A `plugin_updated` event
 /// carries one without what the plugin declares ([`Self::for_event`]): no
-/// resource's `fields` or `shape`, and no `tools`, `views` or
-/// `not_honoured`. Read the status route for those, and merge an event
-/// into it with [`Self::apply_event`].
+/// resource's `fields` or `shape`, and no `tools`, `views`,
+/// `not_honoured` or `provides`. Read the status route for those, and
+/// merge an event into it with [`Self::apply_event`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PluginStatus {
     pub id: String,
@@ -254,17 +254,24 @@ pub struct PluginStatus {
     #[serde(default)]
     pub views: Vec<ViewInfo>,
     /// What loaded but is not honoured, and why: words of the vocabulary
-    /// the daemon does not know, then icon files that were refused.
+    /// the daemon does not know, then icon files that were refused, then
+    /// why an agent provider provides no agent program.
     #[serde(default)]
     pub not_honoured: Vec<String>,
+    /// The categories its manifest declares, in this order: `context`
+    /// (`[[resources]]` or `[[tools]]`), `agent` (`[provides.agent]`), `secrets`
+    /// (`[provides.secrets]`). Empty for none. Never changes while the daemon
+    /// runs, so `plugin_updated` leaves it out. An older client ignores it.
+    #[serde(default)]
+    pub provides: Vec<String>,
 }
 
 impl PluginStatus {
     /// The status as a `plugin_updated` event carries it: without what the
     /// plugin declares and never changes while the daemon runs, which is
     /// many times the rest (each resource's `fields` and `shape`, and the
-    /// plugin's `tools`, `views` and `not_honoured`). Its state, counts,
-    /// syncs, errors and icon stay.
+    /// plugin's `tools`, `views`, `not_honoured` and `provides`). Its state,
+    /// counts, syncs, errors and icon stay.
     pub fn for_event(mut self) -> PluginStatus {
         for resource in &mut self.resources {
             resource.shape = None;
@@ -273,6 +280,7 @@ impl PluginStatus {
         self.tools = Vec::new();
         self.views = Vec::new();
         self.not_honoured = Vec::new();
+        self.provides = Vec::new();
         self
     }
 
@@ -281,10 +289,10 @@ impl PluginStatus {
     /// Everything comes from `event` (state, counts, syncs, errors, icon and
     /// the rest) but what [`Self::for_event`] leaves out, which is kept from
     /// `self`: each resource's `shape` and `fields`, matched by kind, and
-    /// the plugin's `tools`, `views` and `not_honoured`. A resource `self`
-    /// does not have is taken as the event gives it. Each kept tool carries
-    /// the plugin's state, so it takes the event's, as the status route
-    /// would give it; nothing else about a tool changes.
+    /// the plugin's `tools`, `views`, `not_honoured` and `provides`. A
+    /// resource `self` does not have is taken as the event gives it. Each
+    /// kept tool carries the plugin's state, so it takes the event's, as the
+    /// status route would give it; nothing else about a tool changes.
     pub fn apply_event(&mut self, event: PluginStatus) {
         let held = std::mem::replace(self, event);
         self.tools = held.tools;
@@ -293,6 +301,7 @@ impl PluginStatus {
         }
         self.views = held.views;
         self.not_honoured = held.not_honoured;
+        self.provides = held.provides;
         let mut declared: BTreeMap<String, (Option<String>, Vec<FieldInfo>)> = held
             .resources
             .into_iter()
@@ -306,6 +315,12 @@ impl PluginStatus {
         }
     }
 }
+
+/// What a daemon logs, once per agent provider per run, when it looks that
+/// provider's command up because no flag gives its file. Every test home
+/// that owns a daemon's log fails when it is dropped if this is there.
+pub const AGENT_COMMAND_LOOKED_UP: &str =
+    "an agent provider's command is looked up: no flag gives its file";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResourceItem {
@@ -368,6 +383,7 @@ mod tests {
         assert!(status.tools.is_empty());
         assert!(status.views.is_empty());
         assert!(status.not_honoured.is_empty());
+        assert!(status.provides.is_empty());
         assert_eq!(status.resources[0].shape, None);
         assert!(status.resources[0].fields.is_empty());
 
@@ -412,6 +428,7 @@ mod tests {
         }];
         status.views = vec![view];
         status.not_honoured = vec!["a note".into()];
+        status.provides = vec!["context".into()];
         status.resources[0].shape = Some("ticket".into());
         status.resources[0].fields = vec![FieldInfo {
             key: "status".into(),
@@ -449,6 +466,7 @@ mod tests {
             serde_json::json!({"status": ["open"]})
         );
         assert_eq!(value["resources"][0]["fields"][0]["type"], "enum");
+        assert_eq!(value["provides"], serde_json::json!(["context"]));
         assert_eq!(
             serde_json::from_value::<PluginStatus>(value).unwrap(),
             status
@@ -461,6 +479,7 @@ mod tests {
         let event = status.clone().for_event();
         assert!(event.tools.is_empty() && event.views.is_empty());
         assert!(event.not_honoured.is_empty());
+        assert!(event.provides.is_empty());
         assert_eq!(event.resources[0].shape, None);
         assert!(event.resources[0].fields.is_empty());
 
@@ -469,6 +488,7 @@ mod tests {
         rest.tools.clear();
         rest.views.clear();
         rest.not_honoured.clear();
+        rest.provides.clear();
         rest.resources[0].shape = None;
         rest.resources[0].fields.clear();
         assert_eq!(event, rest);

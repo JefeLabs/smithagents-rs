@@ -5,13 +5,15 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use smithagents_client::{ensure_daemon_with, EnsureError, SpawnOptions};
 use smithagents_core::daemon::{read_lockfile, DaemonInfo};
+use smithagents_core::plugin::AGENT_COMMAND_LOOKED_UP;
 use smithagents_core::VERSION;
 
-use crate::{daemon_bin, fake_claude};
+use crate::{daemon_bin, fake_claude, no_agy_or_codex};
 
 /// How long a stopped daemon gets to remove its lockfile before SIGKILL. Covers
 /// the daemon's 5 s shutdown grace.
@@ -25,10 +27,13 @@ pub const READY_PATIENCE: Duration = Duration::from_secs(60);
 /// stops the daemon its lockfile names before the directory is deleted, and
 /// one that is still starting (it holds the home's instance lock and has not
 /// yet written its lockfile) once it has, so a failing test never leaves a
-/// daemon running.
+/// daemon running; then it fails if that daemon looked an agent program up
+/// ([`no_program_looked_up`]).
 pub struct TestHome {
     home: PathBuf,
     tmp: tempfile::TempDir,
+    /// [`TestHome::allow_program_lookup`].
+    lookup_allowed: AtomicBool,
 }
 
 impl TestHome {
@@ -39,7 +44,17 @@ impl TestHome {
     pub fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
-        Self { home, tmp }
+        Self {
+            home,
+            tmp,
+            lookup_allowed: AtomicBool::new(false),
+        }
+    }
+
+    /// This home's test means to exercise the look-up of an agent program:
+    /// its drop does not check the daemon's log for AGENT_COMMAND_LOOKED_UP.
+    pub fn allow_program_lookup(&self) {
+        self.lookup_allowed.store(true, Ordering::SeqCst);
     }
 
     /// The home directory (not created until a daemon starts).
@@ -62,7 +77,32 @@ impl Drop for TestHome {
     fn drop(&mut self) {
         stop_daemon(&self.home);
         stop_a_starting_daemon(&self.home);
+        if !self.lookup_allowed.load(Ordering::SeqCst) {
+            no_program_looked_up(&self.home.join("run").join("daemon.log"));
+        }
     }
+}
+
+/// Panics, naming `log`, when the daemon that wrote it looked an agent
+/// provider's command up because no flag gave its file: a test's daemon
+/// whose plugins are read is started with `--claude-bin`, `--agy-bin` and
+/// `--codex-bin`, or it could run this computer's own program. Called once
+/// the daemon has stopped; skipped while the thread panics. A log that is
+/// not there is clean; one that cannot be read fails too.
+pub fn no_program_looked_up(log: &Path) {
+    if std::thread::panicking() {
+        return;
+    }
+    let text = match fs::read(log) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        read => read.unwrap_or_else(|e| panic!("{} could not be read: {e}", log.display())),
+    };
+    assert!(
+        !String::from_utf8_lossy(&text).contains(AGENT_COMMAND_LOOKED_UP),
+        "{} says \"{AGENT_COMMAND_LOOKED_UP}\": start this test's daemon with \
+         --claude-bin, --agy-bin and --codex-bin",
+        log.display()
+    );
 }
 
 /// When a daemon holds `home`'s instance lock and no lockfile names it yet,
@@ -209,10 +249,10 @@ fn zombie(pid: u32) -> bool {
 }
 
 /// The lockfile of a daemon started on this computer in `home`, with
-/// fake-claude, asked again while it is still starting, for up to 60 s. The
-/// home stops it on drop.
+/// fake-claude and no agy or Codex ([`no_agy_or_codex`]), asked again while
+/// it is still starting, for up to 60 s. The home stops it on drop.
 pub async fn local_daemon(home: &TestHome) -> DaemonInfo {
-    let options = SpawnOptions {
+    let mut options = SpawnOptions {
         args: vec![
             "--claude-bin".into(),
             fake_claude().into(),
@@ -221,6 +261,7 @@ pub async fn local_daemon(home: &TestHome) -> DaemonInfo {
         ],
         env: Vec::new(),
     };
+    options.args.extend(no_agy_or_codex(home.path()));
     let deadline = Instant::now() + READY_PATIENCE;
     loop {
         match ensure_daemon_with(home.path(), daemon_bin(), VERSION, &options).await {

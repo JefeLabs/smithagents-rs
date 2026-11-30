@@ -261,9 +261,10 @@ fn the_feedback_manifest_has_two_commands_and_no_resources() {
     assert!(m.secrets.is_empty());
     assert!(m.settings.is_empty());
 
-    // The daemon registers exactly this, as a built-in plugin.
+    // The daemon registers exactly this, as its first built-in plugin.
     let plugins = embedded_plugins();
-    assert_eq!(plugins.len(), 1);
+    let ids: Vec<&str> = plugins.iter().map(|p| p.manifest.id.as_ref()).collect();
+    assert_eq!(ids, ["feedback", "claude-code", "agy", "codex"]);
     assert_eq!(plugins[0].manifest, m);
     assert_eq!(plugins[0].origin, Origin::Builtin);
 }
@@ -309,7 +310,10 @@ async fn it_is_listed_as_a_ready_built_in_plugin() {
     assert_eq!(s.resources, []);
     assert!(s.hosts.is_empty() && s.secrets.is_empty() && s.settings.is_empty());
     assert_eq!(s.state, PluginState::Ready);
-    assert_eq!(m.list().await, [s]);
+    let all = m.list().await;
+    let ids: Vec<&str> = all.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(ids, ["agy", "claude-code", "codex", "feedback"]);
+    assert!(all.contains(&s), "{all:?}");
     // Reading the status only looks for the commands; none was run.
     assert_eq!(fake.calls(), Vec::<String>::new());
 }
@@ -439,7 +443,10 @@ async fn an_embedded_id_wins_over_a_directory_plugin() {
     let ids = |plugins: &[LoadedPlugin]| -> Vec<String> {
         plugins.iter().map(|p| p.manifest.id.to_string()).collect()
     };
-    assert_eq!(ids(&embedded_first(Vec::new())), ["feedback"]);
+    assert_eq!(
+        ids(&embedded_first(Vec::new())),
+        ["feedback", "claude-code", "agy", "codex"]
+    );
 
     // Discovery refuses a directory with an embedded id; should one get
     // through, the order the daemon starts with keeps the embedded plugin.
@@ -449,7 +456,10 @@ async fn an_embedded_id_wins_over_a_directory_plugin() {
         Origin::Installed,
         impostor.clone(),
     )]);
-    assert_eq!(ids(&plugins), ["feedback", "feedback"]);
+    assert_eq!(
+        ids(&plugins),
+        ["feedback", "claude-code", "agy", "codex", "feedback"]
+    );
     assert_eq!(plugins[0].origin, Origin::Builtin);
     let store = Store::open_in_memory().await.unwrap();
     let m = start(store, plugins, &fake).await;
@@ -457,12 +467,13 @@ async fn an_embedded_id_wins_over_a_directory_plugin() {
     let all = m.list().await;
 
     let ids: Vec<&str> = all.iter().map(|p| p.id.as_str()).collect();
-    assert_eq!(ids, ["feedback"]);
-    assert!(all[0].builtin && all[0].enabled);
-    assert_eq!(all[0].name, "Feedback");
-    assert_eq!(all[0].host, "in-process");
-    assert_eq!(all[0].resources, []);
-    assert_eq!(all[0].state, PluginState::Ready);
+    assert_eq!(ids, ["agy", "claude-code", "codex", "feedback"]);
+    let feedback = all.iter().find(|p| p.id == "feedback").unwrap();
+    assert!(feedback.builtin && feedback.enabled);
+    assert_eq!(feedback.name, "Feedback");
+    assert_eq!(feedback.host, "in-process");
+    assert_eq!(feedback.resources, []);
+    assert_eq!(feedback.state, PluginState::Ready);
     assert_eq!(impostor.calls(), 0);
 }
 

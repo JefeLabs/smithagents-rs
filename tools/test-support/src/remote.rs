@@ -23,7 +23,7 @@ use tokio::io::AsyncReadExt;
 use tokio::net::{TcpStream, UnixListener, UnixStream};
 use tokio::task::{AbortHandle, JoinSet};
 
-use crate::daemon::{stop_a_starting_daemon, stop_daemon};
+use crate::daemon::{no_program_looked_up, stop_a_starting_daemon, stop_daemon};
 use crate::{claude_fixture, daemon_bin, fake_claude, fake_ssh_bin, shell_script};
 
 /// HTTPS on 127.0.0.1 at `port` (0: the system picks it).
@@ -189,7 +189,8 @@ impl FakeSsh {
 /// A fake remote machine with a daemon put there by hand: a [`FakeSsh`]
 /// whose remote home holds `.smithagents/bin/smithagentsd`, a wrapper that
 /// exports fake-claude's fixture and execs the built daemon with
-/// `--claude-bin <fake-claude>` and its own arguments. The wrapper writes the
+/// `--claude-bin <fake-claude>`, `--agy-bin` and `--codex-bin` at paths
+/// beside it that nothing makes, and its own arguments. The wrapper writes the
 /// arguments of each run but `--version` to `smithagentsd.args` in the
 /// daemon home (beside `bin`, never in it: a `bin` holding anything but the
 /// daemon's program and its plugins is not SmithAgents' own, and no install
@@ -229,6 +230,8 @@ pub struct FakeRemote {
     homes: Mutex<Vec<PathBuf>>,
     bundles: AtomicUsize,
     scratch: tempfile::TempDir,
+    /// [`FakeRemote::allow_program_lookup`].
+    lookup_allowed: AtomicBool,
 }
 
 impl FakeRemote {
@@ -256,6 +259,7 @@ impl FakeRemote {
             homes: Mutex::new(vec![home]),
             bundles: AtomicUsize::new(0),
             scratch,
+            lookup_allowed: AtomicBool::new(false),
         };
         std::fs::create_dir(remote.remote_bin()).unwrap();
         let shared = shared_stand_ins();
@@ -470,6 +474,12 @@ impl FakeRemote {
     pub fn log(&self, home: &Path) -> String {
         std::fs::read_to_string(home.join("run").join("daemon.log")).unwrap_or_default()
     }
+
+    /// This remote's test means to exercise the look-up of an agent program:
+    /// its drop does not check the daemons' logs for AGENT_COMMAND_LOOKED_UP.
+    pub fn allow_program_lookup(&self) {
+        self.lookup_allowed.store(true, Ordering::SeqCst);
+    }
 }
 
 /// The programs no test may reach: the agent programs and `mise`.
@@ -578,8 +588,10 @@ fn warm(path: &Path) {
 }
 
 /// The wrapper of the built daemon: it exports fake-claude's fixture and
-/// execs the built daemon with `--claude-bin <fake-claude>` and its own
-/// arguments; for each run but `--version` it writes those arguments to
+/// execs the built daemon with `--claude-bin <fake-claude>`, `--agy-bin` and
+/// `--codex-bin` at `no-agy` and `no-codex` beside it, which nothing makes
+/// (nothing may be made in a `bin`), and its own arguments; for each run but
+/// `--version` it writes its own arguments to
 /// `smithagentsd.args` in the folder above its own (the daemon home, for
 /// `<home>/bin/smithagentsd`), one per line, its `PATH` to
 /// `smithagentsd.path`, and a line to `smithagentsd.launches`.
@@ -594,7 +606,8 @@ fn wrapper() -> String {
          printf \"%s\\n\" \"$@\" > \"$r.args\"; printf \"%s\" \"$PATH\" > \"$r.path\"; \
          echo launched >> \"$r.launches\";; esac\n\
          FAKE_CLAUDE_FIXTURE={}\nexport FAKE_CLAUDE_FIXTURE\n\
-         exec {} --claude-bin {} \"$@\"",
+         exec {} --claude-bin {} --agy-bin \"$(dirname \"$0\")/no-agy\" \
+         --codex-bin \"$(dirname \"$0\")/no-codex\" \"$@\"",
         quoted(&claude_fixture()),
         quoted(daemon_bin()),
         quoted(&fake_claude()),
@@ -604,9 +617,15 @@ fn wrapper() -> String {
 impl Drop for FakeRemote {
     fn drop(&mut self) {
         let homes = std::mem::take(&mut *self.homes.lock().unwrap_or_else(|e| e.into_inner()));
-        for home in homes {
-            stop_daemon(&home);
-            stop_a_starting_daemon(&home);
+        for home in &homes {
+            stop_daemon(home);
+            stop_a_starting_daemon(home);
+        }
+        // After every daemon has stopped, so a failing check leaves none running.
+        if !self.lookup_allowed.load(Ordering::SeqCst) {
+            for home in &homes {
+                no_program_looked_up(&home.join("run").join("daemon.log"));
+            }
         }
     }
 }

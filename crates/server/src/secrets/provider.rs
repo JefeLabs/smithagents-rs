@@ -257,9 +257,7 @@ fn not_installed(name: &str, role: &Provider) -> Option<String> {
 /// The log's sentence for a command that is not ready.
 fn command_log(state: &CommandState) -> &'static str {
     match state {
-        CommandState::Missing {
-            reason: MissingReason::UnreadableVersion,
-        } => LOG_NO_VERSION,
+        CommandState::UnknownVersion { .. } => LOG_NO_VERSION,
         CommandState::TooOld { .. } => LOG_TOO_OLD,
         CommandState::Missing {
             reason: MissingReason::NotFound,
