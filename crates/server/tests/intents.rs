@@ -1903,6 +1903,32 @@ fn budgets(full: Duration, runs: u32) -> impl Iterator<Item = Duration> {
     (1..=runs).map(move |k| full * 3 * k / (2 * runs))
 }
 
+/// How long a test of dropped calls waits, once they are all dropped, for
+/// what they left running to land. Patience with a busy machine, never a
+/// limit the service is held to: a dropped call goes on detached from its
+/// caller, and its write lands whenever its task next runs.
+const SETTLE_PATIENCE: Duration = Duration::from_secs(10);
+
+/// Polls `look` until it answers `Ok`, for at most [`SETTLE_PATIENCE`].
+/// `look` answers `Err` with what it saw while something is still on its
+/// way, and panics on what no later write can make right.
+async fn until_settled<T, F: Future<Output = Result<T, String>>>(
+    what: &str,
+    look: impl Fn() -> F,
+) -> T {
+    let deadline = tokio::time::Instant::now() + SETTLE_PATIENCE;
+    loop {
+        match look().await {
+            Ok(settled) => return settled,
+            Err(seen) => assert!(
+                tokio::time::Instant::now() < deadline,
+                "{what} did not settle within {SETTLE_PATIENCE:?}: {seen}"
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 /// Puts a seeded intent into the questions phase with one open question.
 async fn with_one_question(f: &Fx, id: IntentId) -> QuestionId {
     let mut i = f.store.get_intent(id).await.unwrap().unwrap();
@@ -1929,7 +1955,9 @@ async fn with_one_question(f: &Fx, id: IntentId) -> QuestionId {
 
 /// Stopping at every point of the call: whether or not the answer was
 /// written, the intent never stays in `Polishing` without a job, and every
-/// written last answer runs pass 2 exactly once.
+/// written last answer runs pass 2 exactly once. A dropped call's write can
+/// land long after the drop, so the intents are counted once everything has
+/// landed, by what each one holds: its answer written or not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dropped_answer_calls_never_strand_pass_two() {
     const RUNS: u32 = 40;
@@ -1956,31 +1984,52 @@ async fn dropped_answer_calls_never_strand_pass_two() {
     let full = started.elapsed();
     f.wait_phase(id, Phase::Review).await;
 
-    let mut reviewed = 1;
+    let mut ids = vec![id];
     for budget in budgets(full, RUNS) {
         let (id, qid) = seeded().await;
         run_then_drop(f.svc.answer(id, qid, AnswerInput::Skip), budget).await;
-        // Let a write that was already on its way land.
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        // A pass 2 under way ends before the next drop. An answer still on
+        // its way shows `Questions` here, and is counted below once landed.
         let end = f
             .wait(id, |x| x.phase != Phase::Polishing { pass: 2 })
             .await;
         match end.phase {
-            Phase::Review => reviewed += 1,
-            Phase::Questions => {}
+            Phase::Review | Phase::Questions => {}
             other => panic!("dropped after {budget:?}: unexpected {other:?}"),
         }
+        ids.push(id);
     }
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(
-        f.h.entered(),
-        reviewed,
-        "one pass 2 per written last answer"
-    );
+    // Settled once no intent is in pass 2 and no pass 2 began while the
+    // intents were read: then every answer written so far has had its pass.
+    let (fx, ids) = (&f, &ids);
+    let (entered, reviewed) = until_settled("the dropped answers", || async move {
+        let entered = fx.h.entered();
+        let mut reviewed = 0;
+        for id in ids {
+            let i = fx.store.get_intent(*id).await.unwrap().unwrap();
+            let written = i.content.questions[0].answer != Answer::Unanswered;
+            match (&i.phase, written) {
+                (Phase::Review, true) => reviewed += 1,
+                (Phase::Questions, false) => {}
+                (Phase::Polishing { pass: 2 }, true) => {
+                    return Err(format!("{id} is in pass 2"));
+                }
+                (other, _) => panic!("{id}: unexpected {other:?}, answer written: {written}"),
+            }
+        }
+        if fx.h.entered() != entered {
+            return Err("a pass 2 began while the intents were read".into());
+        }
+        Ok((entered, reviewed))
+    })
+    .await;
+    assert_eq!(entered, reviewed, "one pass 2 per written last answer");
 }
 
 /// Same for `create` and `retry_polish`, which write `Polishing{pass}` and
 /// then start it: a written `Polishing` always comes with exactly one start.
+/// A dropped call's write and its start land on the call's own task, which
+/// can run long after the drop: they are judged once both have landed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dropped_create_and_retry_calls_never_strand_polishing() {
     const RUNS: u32 = 80;
@@ -2023,15 +2072,23 @@ async fn dropped_create_and_retry_calls_never_strand_polishing() {
     for budget in budgets(full_create, RUNS) {
         run_then_drop(create(), budget).await;
     }
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let created: Vec<Intent> = f
-        .svc
-        .list(IntentFilter::default())
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|i| i.id != first.id)
-        .collect();
+    // Settled once every intent written so far has its start.
+    let (fx, starts, first_id) = (&f, &starts, first.id);
+    let created: Vec<Intent> = until_settled("the dropped creates", || async move {
+        let created: Vec<Intent> = fx
+            .svc
+            .list(IntentFilter::default())
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|i| i.id != first_id)
+            .collect();
+        match created.iter().find(|i| starts(i.id, 1) == 0) {
+            Some(i) => Err(format!("created {} without a start", i.id)),
+            None => Ok(created),
+        }
+    })
+    .await;
     for i in &created {
         assert_eq!(i.phase, Phase::Polishing { pass: 1 });
         assert_eq!(starts(i.id, 1), 1, "created {} without a start", i.id);
@@ -2041,15 +2098,33 @@ async fn dropped_create_and_retry_calls_never_strand_polishing() {
         fail(i).await;
         run_then_drop(f.svc.retry_polish(i.id), budget).await;
     }
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    for i in &created {
-        let now = f.svc.get(i.id).await.unwrap();
-        let expected = match now.phase {
-            Phase::Polishing { pass: 2 } => 1,
-            Phase::Failed { .. } => 0,
-            ref other => panic!("unexpected {other:?}"),
-        };
-        assert_eq!(starts(i.id, 2), expected, "{} is {:?}", i.id, now.phase);
+    // Each intent is judged by its phase and its starts as they stand
+    // together: read again when a start came while the phase was read, and
+    // waited for while it is written `Polishing` and its start is on its way.
+    let created = &created;
+    until_settled("the dropped retries", || async move {
+        for i in created {
+            let started = starts(i.id, 2);
+            let now = fx.svc.get(i.id).await.unwrap();
+            if starts(i.id, 2) != started {
+                return Err(format!("{} started while it was read", i.id));
+            }
+            let expected = match now.phase {
+                Phase::Polishing { pass: 2 } => 1,
+                Phase::Failed { .. } => 0,
+                ref other => panic!("unexpected {other:?}"),
+            };
+            if started < expected {
+                return Err(format!("{} is {:?} without a start", i.id, now.phase));
+            }
+            assert_eq!(started, expected, "{} is {:?}", i.id, now.phase);
+        }
+        Ok(())
+    })
+    .await;
+    // No pass 1 started again meanwhile.
+    for i in created {
+        assert_eq!(starts(i.id, 1), 1, "{} started pass 1 again", i.id);
     }
 }
 
