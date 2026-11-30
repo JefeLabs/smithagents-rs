@@ -27,9 +27,13 @@ rustls.workspace = true
 tokio-rustls.workspace = true
 # TCP keepalive on a pinned connection, so a remote that vanished is noticed.
 socket2.workspace = true
+# The daemon's bundle, written as a tar stream into `ssh` for another machine.
+tar.workspace = true
 
 [target.'cfg(unix)'.dependencies]
-rustix = { workspace = true, features = ["process"] }
+# `fs`: a bundle's files are opened each from the folder before it, never
+# through a link.
+rustix = { workspace = true, features = ["process", "fs"] }
 
 [dev-dependencies]
 tempfile.workspace = true

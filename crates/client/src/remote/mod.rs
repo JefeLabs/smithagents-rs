@@ -18,6 +18,7 @@
 //! at a port-forward ([`PathInUse`]), giving a [`Client`](crate::Client) on
 //! the relay ([`Connected`]).
 
+mod bundle;
 mod check;
 mod config;
 mod connect;
@@ -28,6 +29,9 @@ mod relay;
 mod scripts;
 mod ssh;
 
+pub use bundle::{
+    megabytes, tar_len, write_tar, Bundle, BundleError, BundleFile, BundleRoots, OwnDaemon,
+};
 pub use check::{parse_check, version_order, CheckReport, DaemonFound, VersionOrder};
 pub use config::{
     parse_address, Destination, HttpsListen, InvalidRemote, RemoteConfig, RemoteHome,
