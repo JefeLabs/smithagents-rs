@@ -11,6 +11,14 @@
 //! - **Agent defaults** (Workspace scope, [`agent_defaults`]): "Agents
 //!   working at once", a menu of "No limit" and 1 to 16. The daemon's
 //!   answer, not the press, changes the value shown.
+//! - **Secrets** (Workspace scope, [`secrets`]): where each of the daemon's
+//!   secrets points and whether it resolves, never a value: the agent's
+//!   environment, the providers, each plugin's declared secrets and the
+//!   entries nothing uses, from the model's overview, and "Check now". The
+//!   overview is read again when the section comes into view. One inline
+//!   form at a time changes a pointer ("Change", "Add variable"), and a
+//!   row's "Remove" takes an entry of `secrets.toml` out; one secrets
+//!   command runs at a time.
 //! - **Source repositories** (Workspace scope, [`repositories`]): the
 //!   daemon's repositories, each with its source control and the button that
 //!   turns it on or off, and an "Add repository" form: which of the three a
@@ -31,8 +39,12 @@
 //! asks for Source repositories ([`ShellEvent::FocusSettings`]): the section
 //! is expanded and scrolled toward the top of the pane, as far as the content
 //! below it allows (with Limits collapsed below it, that may leave it at the
-//! bottom of the pane, still in view), and its path field takes the focus. No
-//! other section is ever asked for.
+//! bottom of the pane, still in view), and its path field takes the focus.
+//! Secrets is asked for too, by the "Open Settings, Secrets" button
+//! ([`open_secrets_button`]) beside a refusal for the agent's environment and
+//! under a tool whose plugin waits for a secret: it is expanded and scrolled
+//! to in the same way, and its header takes the focus, so the next Tab stays
+//! in the section (Check now). No other section is ever asked for.
 //!
 //! The pane paints its whole area from `Region::RightPane` (`card`,
 //! `card-foreground`); muted text, errors and borders come from tokens.
@@ -41,6 +53,7 @@ mod agent_defaults;
 mod appearance;
 mod limits;
 mod repositories;
+mod secrets;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -60,6 +73,7 @@ use smithagents_core::agent::AddSourceControl;
 use smithagents_core::ids::RepoId;
 
 use crate::model::Connection;
+use crate::secrets_vm::OPEN_SECRETS_LABEL;
 use crate::shell::SETTINGS_PANEL;
 use crate::shell_state::{RightView, ShellEvent, ShellState};
 use crate::theme_adapter::{region_paint, token_paint, Region};
@@ -87,6 +101,19 @@ pub use repositories::{
     REPOS_EMPTY_ID, REPO_LIST_ID, REPO_META_ERROR_ID, REPO_PATH_ERROR_ID, REPO_PATH_INPUT_ID,
     REPO_PATH_LABEL, REPO_PATH_LABEL_ID, TURN_OFF_CANCEL_ID, TURN_OFF_CONFIRM_ID,
     TURN_OFF_DESCRIPTION_ID, TURN_OFF_TITLE_ID,
+};
+pub use secrets::{
+    plugin_group_id, provider_line_id, secret_change_id, secret_message_id, secret_origin_id,
+    secret_remove_id, secret_row_error_id, secret_row_id, secret_state_id, secret_state_mark_id,
+    secret_warning_id, secret_warning_mark_id, sign_in_line_id, ADD_VARIABLE_ID,
+    AGENT_ENV_EMPTY_ID, AGENT_ENV_GROUP_ID, AGENT_ENV_HELP_ID, AGENT_ENV_INHERITED_ID,
+    AGENT_ENV_NO_WALL_ID, NO_PLUGIN_SECRETS_ID, POINTS_TO_ID, PROVIDERS_GROUP_ID,
+    SECRETS_CHECK_ERROR_ID, SECRETS_CHECK_ID, SECRETS_FILE_ID, SECRETS_FILE_NOTE_ID,
+    SECRETS_INTRO_ID, SECRETS_UNKNOWN_ID, SECRET_CANCEL_ID, SECRET_FIELD_INPUT_ID,
+    SECRET_FIELD_NOTE_ID, SECRET_FIELD_PROBLEM_ID, SECRET_FORM_ERROR_ID, SECRET_FORM_ID,
+    SECRET_FORM_NOTE_ID, SECRET_NAME_INPUT_ID, SECRET_NAME_PROBLEM_ID, SECRET_REMOTE_NOTE_ID,
+    SECRET_REMOVE_CANCEL_ID, SECRET_REMOVE_CONFIRM_ID, SECRET_REMOVE_TEXT_ID,
+    SECRET_REMOVE_TITLE_ID, SECRET_SAVE_ID, UNUSED_LINE_ID,
 };
 
 /// Element id of the pane's heading.
@@ -145,6 +172,30 @@ pub struct SettingsPane {
     switching: Option<(RepoId, Task<()>)>,
     /// The line in a repository's row: why its last switch failed.
     switch_error: Option<(RepoId, String)>,
+    /// The one secrets command in flight, if any, and what it is. Dropping
+    /// it gives it up.
+    secrets_busy: Option<(secrets::SecretsBusy, Task<()>)>,
+    /// The line under Check now: why the last check failed, or that the
+    /// daemon goes on checking.
+    secrets_check_error: Option<String>,
+    /// The line in a row of the Secrets section: why its last command
+    /// failed.
+    secret_row_error: Option<(crate::secrets_vm::RowTarget, String)>,
+    /// The Secrets section's one form, while it is open: what it is for,
+    /// its inputs and their subscriptions, its choice and its error line.
+    /// Dropping it drops what was typed.
+    secret_form: Option<secrets::SecretForm>,
+    /// The Secrets control the focus goes back to (a row's Change, or Add
+    /// variable) when the form closes or after a Remove; it tracks
+    /// `secret_return_focus`.
+    secret_return: Option<secrets::FormFor>,
+    secret_return_focus: FocusHandle,
+    /// The read of the secrets overview asked for as the section came into
+    /// view; it blocks nothing.
+    secrets_refresh: Option<Task<()>>,
+    /// Whether the Secrets section is in view (the right dock open on
+    /// Settings, the section expanded), to notice it coming into view.
+    secrets_in_view: bool,
     /// The connection as last seen, to notice it dropping.
     connection: Connection,
     /// One focus handle per theme option, and per font option (their radio
@@ -153,6 +204,11 @@ pub struct SettingsPane {
     font_focus: Vec<FocusHandle>,
     /// One focus handle per choice of the add form.
     add_choice_focus: Vec<FocusHandle>,
+    /// One focus handle per choice of the Secrets form's "Points to".
+    points_to_focus: Vec<FocusHandle>,
+    /// The Secrets section's header, which takes the focus when the section
+    /// is asked for.
+    secrets_header_focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -196,6 +252,7 @@ impl SettingsPane {
         ];
         Self {
             connection: state.read(cx).model().connection(),
+            secrets_in_view: secrets::secrets_in_view(state.read(cx)),
             state,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
@@ -212,9 +269,18 @@ impl SettingsPane {
             meta_error: None,
             switching: None,
             switch_error: None,
+            secrets_busy: None,
+            secrets_check_error: None,
+            secret_row_error: None,
+            secret_form: None,
+            secret_return: None,
+            secret_return_focus: cx.focus_handle(),
+            secrets_refresh: None,
             theme_focus: Vec::new(),
             font_focus: Vec::new(),
             add_choice_focus: Vec::new(),
+            points_to_focus: Vec::new(),
+            secrets_header_focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         }
     }
@@ -239,13 +305,20 @@ impl SettingsPane {
         if dropped && self.switching.is_some() {
             self.give_up_switch();
         }
+        if dropped {
+            self.give_up_secrets();
+        }
         self.notice_late_add(window, cx);
+        self.notice_secrets_in_view(window, cx);
+        self.notice_secret_form_gone(window, cx);
+        self.notice_remove_button_gone(window, cx);
         cx.notify();
     }
 
     /// Scrolls toward `section` (expanded by the request), as far as the
     /// content below it allows, and, for Source repositories, focuses the
-    /// path field.
+    /// path field. For Secrets it focuses the section's header, so the next
+    /// Tab stays in the section rather than going to Appearance, far above.
     fn focus_section(
         &mut self,
         section: SettingsSection,
@@ -257,6 +330,9 @@ impl SettingsPane {
         if section == SettingsSection::Repositories {
             self.path_input
                 .update(cx, |input, cx| input.focus(window, cx));
+        }
+        if section == SettingsSection::Secrets {
+            self.secrets_header_focus.focus(window, cx);
         }
         cx.notify();
     }
@@ -311,6 +387,9 @@ impl SettingsPane {
                     )
                     .accessibility_label(title)
                     .aria_expanded(expanded)
+                    .when(section == SettingsSection::Secrets, |header| {
+                        header.track_focus(&self.secrets_header_focus)
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_section(section, cx))),
             )
             .when(expanded, |this| {
@@ -372,8 +451,9 @@ impl Focusable for SettingsPane {
 }
 
 impl Render for SettingsPane {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_radio_focus(cx);
+        self.sync_secret_placeholder(window, cx);
         let paint = Paint::new(self.state.read(cx), cx);
         // One child per section, in `SettingsSection::ALL` order, which is
         // what `SettingsSection::index` (the scroll target) counts.
@@ -387,6 +467,7 @@ impl Render for SettingsPane {
                     SettingsSection::AgentDefaults => {
                         self.agent_defaults_content(&paint, cx).into_any_element()
                     }
+                    SettingsSection::Secrets => self.secrets_content(&paint, cx).into_any_element(),
                     SettingsSection::Repositories => {
                         self.repositories_content(&paint, cx).into_any_element()
                     }
@@ -458,6 +539,26 @@ impl Paint {
             radius: cx.theme().radius,
         }
     }
+}
+
+/// "Open Settings, Secrets", a small outline button named by its label, at
+/// element id `id`: beside a refusal for the agent's environment, and under
+/// a tool whose plugin waits for a secret. It routes and does nothing else:
+/// Settings shows with the Secrets section expanded, scrolled to and its
+/// header focused ([`ShellState::request_settings_focus`]); the section reads the overview
+/// as it comes into view, as it always does. Its log line names `id` alone.
+pub(crate) fn open_secrets_button(id: &'static str, state: &Entity<ShellState>) -> Button {
+    let state = state.downgrade();
+    Button::new(id)
+        .label(OPEN_SECRETS_LABEL)
+        .outline()
+        .small()
+        .on_click(move |_, _, cx| {
+            tracing::debug!(from = %id, "opening Settings, Secrets");
+            let _ = state.update(cx, |state, cx| {
+                state.request_settings_focus(SettingsSection::Secrets, cx)
+            });
+        })
 }
 
 /// A field's visible caption (its accessible name is on the control).
