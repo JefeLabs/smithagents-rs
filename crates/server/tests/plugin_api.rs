@@ -1064,6 +1064,99 @@ async fn a_client_that_drops_an_install_request_does_not_cancel_it() {
     assert_eq!(mise_log(dir.path(), "gh"), "use\n--global\ngh\n");
 }
 
+/// Waits until no process has the id `pid`: it has ended and been reaped.
+async fn reaped(pid: i32) {
+    use rustix::process::{test_kill_process, Pid};
+
+    let pid = Pid::from_raw(pid).expect("a process id");
+    let deadline = Instant::now() + PATIENCE;
+    while test_kill_process(pid).is_ok() {
+        assert!(Instant::now() < deadline, "process {pid:?} never ended");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+// A list whose caller gives up, as the app does after 3 s while it connects,
+// still ends the version checks it started and keeps their answer. Not a
+// clock: the command waits (up to 5 s) until the test releases it, and says
+// no version when it was not released, which is another state. The bound
+// stays well under the 10 s command timeout, which would end the check for
+// another reason.
+#[tokio::test]
+async fn a_plugin_list_whose_caller_gives_up_keeps_its_answer() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (bin, marks) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let m = marks.path().display();
+    // Notes its process id, waits for `release`, marks its end, then says a
+    // version older than the manifest's minimum.
+    let held = bin.path().join("held-cli");
+    std::fs::write(
+        &held,
+        format!(
+            "#!/bin/sh\n\
+             echo $$ >> '{m}/runs'\n\
+             i=0\n\
+             while [ ! -f '{m}/release' ] && [ \"$i\" -lt 50 ]; do sleep 0.1; i=$((i+1)); done\n\
+             : > '{m}/ended'\n\
+             if [ \"$i\" -lt 50 ]; then echo 0.9.0; fi\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let manifest = Manifest::parse(
+        "id = \"held\"\nname = \"Test held\"\nversion = \"1.0.0\"\ncontract = 1\n\
+         host = \"in-process\"\n\
+         [[commands]]\nname = \"held-cli\"\nlabel = \"Held CLI\"\nmin_version = \"1.0.0\"\n",
+    )
+    .unwrap();
+    let fx = app(
+        |_gate| vec![builtin(manifest, Arc::new(Fixture))],
+        StaticSecrets(Default::default()),
+        ManagerConfig {
+            commands: CommandFinder::new(vec![bin.path().to_path_buf()]),
+            ..ManagerConfig::default()
+        },
+    )
+    .await;
+    let list = Request::builder()
+        .uri("/v1/plugins")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    let first = tokio::spawn(router(fx.state.clone()).oneshot(list));
+    file_appears(marks.path().join("runs")).await;
+    // What hyper does to a handler whose client went away.
+    first.abort();
+    assert!(
+        first.await.unwrap_err().is_cancelled(),
+        "the list ended first"
+    );
+    std::fs::write(marks.path().join("release"), "").unwrap();
+    // Never there when the check was ended with its request.
+    file_appears(marks.path().join("ended")).await;
+    // The task that keeps the answer reaps the command and keeps the answer
+    // in the same poll, and one thread runs this test: once the command is
+    // reaped, its answer is kept. A list sent sooner would start a check of
+    // its own.
+    let runs = std::fs::read_to_string(marks.path().join("runs")).unwrap();
+    reaped(runs.trim().parse().unwrap()).await;
+
+    let listed = get(&fx, "/v1/plugins").await;
+    assert_eq!(listed[0]["id"], "held", "{listed}");
+    assert_eq!(listed[0]["state"]["kind"], "needs_setup", "{listed}");
+    assert_eq!(
+        listed[0]["state"]["commands"][0]["reason"], "older than the required version 1.0.0",
+        "{listed}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(marks.path().join("runs")).unwrap(),
+        runs,
+        "the command ran once"
+    );
+    assert_eq!(runs.lines().count(), 1, "{runs}");
+}
+
 // ------------------------------------------------------ what a plugin declares
 //
 // The plugin is the typed test fixture, built in, so it is enabled at once and

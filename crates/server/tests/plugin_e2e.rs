@@ -28,7 +28,7 @@ use smithagents_client::{
 };
 use smithagents_core::daemon::read_lockfile;
 use smithagents_core::event::Event;
-use smithagents_core::plugin::{PluginState, PluginStatus, AGENT_COMMAND_LOOKED_UP};
+use smithagents_core::plugin::{PluginState, PluginStatus};
 use smithagents_core::VERSION;
 use smithagents_plugin_github::GitHub;
 use smithagents_plugin_host::{
@@ -208,19 +208,7 @@ impl Drop for Daemon {
     /// read (skipped while the thread panics).
     fn drop(&mut self) {
         stop_daemon(&self.home());
-        if !std::thread::panicking() {
-            let log = self.home().join("run").join("daemon.log");
-            let text = match fs::read(&log) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                read => read.unwrap_or_else(|e| panic!("{} could not be read: {e}", log.display())),
-            };
-            assert!(
-                !String::from_utf8_lossy(&text).contains(AGENT_COMMAND_LOOKED_UP),
-                "{} says \"{AGENT_COMMAND_LOOKED_UP}\": start this test's daemon with \
-                 --claude-bin, --agy-bin and --codex-bin",
-                log.display()
-            );
-        }
+        smithagents_test_support::no_program_looked_up(&self.home().join("run").join("daemon.log"));
     }
 }
 
@@ -1591,7 +1579,7 @@ async fn a_ticket_becomes_an_intent_in_its_own_source_repository() {
 
     // With no repository named, and none the record's own: refused, with
     // or without the member.
-    let no_repository = "a repository is required: the record's repository is not a source repository of this Workspace";
+    let no_repository = "a repository is required: the record's repository is not a source repository of this daemon";
     assert_refused(
         gh.make_from_record(record_request("issue", &issue, &Value::Null))
             .await,

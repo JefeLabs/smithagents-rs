@@ -29,13 +29,13 @@
 //!    returned as it is (a daemon still starting after the start's 10 s is
 //!    `DidNotStart { exit: None }`: the link decides when to ask again);
 //!    running: its lockfile.
-//! 4. **The address** for HTTPS, when the Workspace has HTTPS and the
+//! 4. **The address** for HTTPS, when the runtime has HTTPS and the
 //!    lockfile a `tls` entry: `https_address`, else [`Remote::route`]'s host.
 //!    A machine reached through another one skips HTTPS.
 //! 5. **The path.** One pinned connection ([`connect_pinned`]) to the
 //!    address and the lockfile's HTTPS port. It passes: the relay carries to
 //!    HTTPS. It fails: an SSH port-forward to the daemon's loopback port, and
-//!    the reason ([`ForwardReason`]). No HTTPS in the Workspace, or none in
+//!    the reason ([`ForwardReason`]). No HTTPS for the runtime, or none in
 //!    the running daemon: the forward too. The token is sent on no path that
 //!    failed: the pin is checked before any byte of a request.
 //! 6. **Health** through the relay (5 s): the pid must be the lockfile's,
@@ -86,7 +86,7 @@ use crate::api::{Client, ClientError, Health};
 /// Why the relay carries to an SSH port-forward rather than to HTTPS.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForwardReason {
-    /// The Workspace always uses the forward. `still_listens` is the HTTPS
+    /// The runtime always uses the forward. `still_listens` is the HTTPS
     /// port the running daemon's lockfile names, when it was started with
     /// `--listen` (with HTTPS chosen then): the choice takes effect at its
     /// next start, and until then it listens there. A number read over SSH,
@@ -102,7 +102,7 @@ pub enum ForwardReason {
     /// its handshake ended (a daemon's listener that is full closes one at
     /// accept), or silent through it.
     Unreachable { host: String, port: u16 },
-    /// The HTTPS port is answered by something other than this Workspace's
+    /// The HTTPS port is answered by something other than this runtime's
     /// daemon: another certificate, or no TLS 1.3.
     Impostor { host: String, port: u16 },
 }
@@ -160,11 +160,11 @@ impl Default for ConnectLimits {
     }
 }
 
-/// What the link of a Workspace whose daemon runs on another machine
-/// connects with: the [`Remote`], the version this app needs, the relay, the
-/// daemon of the last connect, the forward the relay carries to, and the
-/// connects in a row whose daemon did not answer. See the module's
-/// documentation for the steps.
+/// What the link to a daemon on another machine connects with: the
+/// [`Remote`], the version this app needs, the relay, the daemon of the last
+/// connect, the forward the relay carries to, and the connects in a row
+/// whose daemon did not answer. See the module's documentation for the
+/// steps.
 pub struct Connector {
     remote: Arc<dyn Remote>,
     expected: DaemonVersion,
@@ -294,10 +294,10 @@ impl Connector {
     /// relay's port: the relay carries nothing (each connection to it is
     /// closed as soon as it is accepted, nothing read from it), the forward
     /// and its `ssh` go, and no daemon is known (a connect after this runs
-    /// every step). For a link that stopped while its Workspace stays open:
-    /// the chat pages still send the token to the relay's port, which no
-    /// other program can take while the relay holds it. Connections already
-    /// carried over HTTPS end when either side does.
+    /// every step). For a link that stopped while the app still shows its
+    /// runtime: the chat pages still send the token to the relay's port,
+    /// which no other program can take while the relay holds it. Connections
+    /// already carried over HTTPS end when either side does.
     pub fn disconnect(&mut self) {
         self.relay.set_upstream(None);
         self.forward = None;

@@ -114,7 +114,7 @@ fn a_key_this_version_does_not_know_is_never_logged() {
         // A file that cannot be read, by the process that holds the list and
         // by another.
         let loaded = WorkspacesStore::read_only(unreadable.path()).load();
-        assert_eq!(loaded.list.entries().len(), 1);
+        assert_eq!(loaded.list.workspaces().len(), 1);
         let loaded = WorkspacesStore::new(unreadable.path()).load();
         assert_eq!(loaded.notice.as_deref(), Some(LIST_SET_ASIDE_TEXT));
     });

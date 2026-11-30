@@ -88,7 +88,7 @@ fn on_tls_port(info: &DaemonInfo, port: u16) -> DaemonInfo {
     info
 }
 
-/// A scripted remote of a Workspace with HTTPS reached at 127.0.0.1, whose
+/// A scripted remote of a runtime with HTTPS reached at 127.0.0.1, whose
 /// check finds the daemon `info` running.
 fn https_remote(info: &DaemonInfo) -> Arc<ScriptedRemote> {
     let remote = ScriptedRemote::new(scripted_config(https_on(0), Some("127.0.0.1")));
@@ -96,7 +96,7 @@ fn https_remote(info: &DaemonInfo) -> Arc<ScriptedRemote> {
     remote
 }
 
-/// A scripted remote of a Workspace that always uses the forward, whose
+/// A scripted remote of a runtime that always uses the forward, whose
 /// check finds the daemon `info` running.
 fn forward_remote(info: &DaemonInfo) -> Arc<ScriptedRemote> {
     let remote = ScriptedRemote::new(scripted_config(None, None));
@@ -333,7 +333,7 @@ async fn always_the_forward_asks_no_route_and_makes_no_tls_connection() {
         ..info.clone()
     };
 
-    // The Workspace always uses the forward. Its daemon was started with
+    // The runtime always uses the forward. Its daemon was started with
     // HTTPS and still listens there: the reason says that port.
     let remote = forward_remote(&lockfile);
     let mut c = connector(&remote).await;
@@ -1238,11 +1238,11 @@ async fn a_remote_daemons_error_body_is_one_bounded_line() {
         "x".repeat(1024 * 1024)
     );
     let hostile = serde_json::json!({ "error": "x\u{1b}[31m", "message": message }).to_string();
-    let plain = r#"{"error":"repo_overlaps","message":"That folder overlaps another repository of this Workspace."}"#;
+    let plain = r#"{"error":"repo_overlaps","message":"That folder overlaps another repository of this daemon."}"#;
     let overlaps = (
         409,
         "repo_overlaps".to_owned(),
-        "That folder overlaps another repository of this Workspace.".to_owned(),
+        "That folder overlaps another repository of this daemon.".to_owned(),
     );
 
     server.answers(409, &hostile);

@@ -96,7 +96,7 @@ impl Default for ManagerConfig {
             backoff_min: Duration::from_secs(30),
             backoff_max: Duration::from_secs(30 * 60),
             http: HttpPolicy::default(),
-            commands: CommandFinder::default(),
+            commands: agents::default_finder(),
         }
     }
 }

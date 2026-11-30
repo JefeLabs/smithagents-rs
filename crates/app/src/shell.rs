@@ -327,13 +327,18 @@ pub struct ShellOptions {
     /// The feedback draft's directory, capturer, file picker and frame hop;
     /// `None` is [`FeedbackOptions::default`], which reaches none of them.
     pub feedback: Option<FeedbackOptions>,
-    /// The open Workspace's name, for the banner; `None` is
-    /// [`LOCAL_NAME`](crate::workspaces::LOCAL_NAME).
+    /// The open Workspace's name; `None` is
+    /// [`BUILT_IN_NAME`](crate::workspaces::BUILT_IN_NAME).
     pub workspace_name: Option<String>,
-    /// The open Workspace runs on another machine: Settings reads a
+    /// The open Workspace's runtime is on another machine: Settings reads a
     /// repository's path as one on that machine
     /// ([`ShellState::repo_path_home`]).
     pub workspace_is_remote: bool,
+    /// The open runtime's name in a sentence, as its link starts with it
+    /// ([`runtime_in_sentence`](crate::workspace_vm::runtime_in_sentence)):
+    /// the banner and the status bar say it. `None` is
+    /// [`THIS_COMPUTER_IN_SENTENCE`](crate::workspace_vm::THIS_COMPUTER_IN_SENTENCE).
+    pub runtime_name: Option<String>,
 }
 
 /// The drag payload of the left pane's resize handle; draws nothing.
@@ -433,6 +438,7 @@ impl Shell {
             feedback,
             workspace_name,
             workspace_is_remote,
+            runtime_name,
         } = options;
         let link = link.map(DaemonLink::start);
         let tab_host = match tab_host {
@@ -479,6 +485,9 @@ impl Shell {
                 state.set_workspace_name(name);
             }
             state.set_workspace_is_remote(workspace_is_remote);
+            if let Some(name) = runtime_name {
+                state.set_runtime_name(name);
+            }
             if let Some(timeout) = command_timeout {
                 state.set_command_timeout(timeout);
             }

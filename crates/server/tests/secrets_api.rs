@@ -63,7 +63,7 @@ const POINTER_BODY: &str = r#"the body must be {"kind": "env", "name": ...} or {
 const CHECK_BODY: &str = r#"the body must be {}, {"plugin_id": "<id>"} or {"agent_env": true}"#;
 /// What the check warns of an `env` pointer whose variable every agent
 /// inherits.
-const INHERITED_POINTER: &str = "Agents of every Workspace started from the same environment can \
+const INHERITED_POINTER: &str = "Agents of every daemon started from the same environment can \
                                  read the variable this points at. Point at a variable named \
                                  SMITHAGENTS_SECRET_…, a command or a provider.";
 const COMMAND_BY_HAND: &str =
@@ -74,7 +74,7 @@ const BAD_VARIABLE_NAME: &str =
 /// [`BAD_VARIABLE_NAME`]: a reserved name, and a 65th variable.
 const RESERVED_VARIABLE: &str = "The names SMITHAGENTS_*, LD_*, DYLD_*, PATH and HOME are the \
                                  daemon's: an agent's variable cannot have one.";
-const TOO_MANY_VARIABLES: &str = "A Workspace's agents are given at most 64 variables.";
+const TOO_MANY_VARIABLES: &str = "This daemon's agents are given at most 64 variables.";
 const NO_VARIABLE: &str = "no variable of that name";
 /// The first line of a `secrets.toml` the daemon makes.
 const HEADER: &str = "# Where SmithAgents finds secrets. Pointers only: never put a value here.";

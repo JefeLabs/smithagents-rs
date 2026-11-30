@@ -9,7 +9,8 @@
 //! those two crates, never a dependency of anything built into the app or
 //! the daemon, and not published. A unit test inside `crates/client/src`
 //! would see a second copy of the client's types. Each crate's
-//! `tests/common` re-exports what its tests use from here.
+//! `tests/common` re-exports what its tests use from here. The server's
+//! integration tests are a third user, of [`no_program_looked_up`] alone.
 
 mod daemon;
 mod logs;

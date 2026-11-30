@@ -680,7 +680,7 @@ fn the_three_agent_providers_are_embedded_as_the_design_gives_them() {
             "Claude Code",
             "2.1.331",
             "https://code.claude.com/docs/en/setup",
-            Some("npm:@anthropic-ai/claude-code"),
+            "claude",
         ),
         (
             AGY_PLUGIN_ID,
@@ -689,7 +689,7 @@ fn the_three_agent_providers_are_embedded_as_the_design_gives_them() {
             "agy",
             "1.5.18",
             "https://antigravity.google/docs/cli/install",
-            None,
+            "agy",
         ),
         (
             CODEX_PLUGIN_ID,
@@ -698,7 +698,7 @@ fn the_three_agent_providers_are_embedded_as_the_design_gives_them() {
             "Codex",
             "0.151.0",
             "https://github.com/openai/codex",
-            Some("npm:@openai/codex"),
+            "codex",
         ),
     ] {
         let p = get(id);
@@ -729,8 +729,9 @@ fn the_three_agent_providers_are_embedded_as_the_design_gives_them() {
             Some(min)
         );
         assert_eq!(c.install_url.as_deref(), Some(url));
-        assert_eq!(c.install.get("mise").map(String::as_str), mise);
-        assert_eq!(c.install.len(), usize::from(mise.is_some()));
+        // mise's own registry name: a native program, with no Node.js.
+        assert_eq!(c.install.get("mise").map(String::as_str), Some(mise));
+        assert_eq!(c.install.len(), 1);
         assert!(c.env.is_empty());
         let b = m.provides.agent.as_ref().unwrap().command.as_ref().unwrap();
         assert_eq!(b.command, command);

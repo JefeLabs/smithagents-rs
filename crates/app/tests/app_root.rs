@@ -75,6 +75,10 @@ use smithagents_app::views::title_bar::{TITLE_BAR_ID, TITLE_TEXT_ID};
 use smithagents_app::views::tool_table::TOOL_TABLE_ID;
 use smithagents_app::views::tool_view::{ToolView, TOOL_TITLE_ID};
 use smithagents_app::views::workspaces::{
+    runtime_menu_id, runtime_row_id, PageEvent, ROW_NOTE_ID, RUNTIMES_CAPTION_ID,
+    RUNTIME_NAME_ERROR_ID, RUNTIME_NAME_INPUT_ID,
+};
+use smithagents_app::views::workspaces::{
     workspace_choice_id, workspace_menu_id, workspace_open_id, workspace_row_id, BACK_ID,
     CANCEL_FORM_ID, CARD_DOT_ID, CARD_ID, CREATE_ID, FORM_ERROR_ID, FORM_ID, FORM_TITLE_ID,
     HEADING_ID, INTRO_ID, NAME_ERROR_ID, NAME_INPUT_ID, NEW_WORKSPACE_ID, NEW_WORKSPACE_ITEM_ID,
@@ -86,25 +90,27 @@ use smithagents_app::views::workspaces::{
     ADDRESS_ERROR_ID, ADDRESS_INPUT_ID, CONNECTION_FORWARD_ID, CONNECTION_HTTPS_ID, CONNECTION_ID,
     DESTINATION_ERROR_ID, DESTINATION_HELP_ID, DESTINATION_INPUT_ID, FORWARD_HELP_ID,
     HOME_ERROR_ID, HOME_HELP_ID, HOME_INPUT_ID, HTTPS_HELP_ID, HTTPS_PORT_ERROR_ID,
-    HTTPS_PORT_INPUT_ID, LISTEN_ERROR_ID, LISTEN_INPUT_ID, SSH_PORT_ERROR_ID, SSH_PORT_INPUT_ID,
-    WHERE_LOCAL_ID, WHERE_SSH_ID,
+    HTTPS_PORT_INPUT_ID, LISTEN_ERROR_ID, LISTEN_INPUT_ID, SSH_FIELDS_ID, SSH_FIELDS_REASON_ID,
+    SSH_PORT_ERROR_ID, SSH_PORT_INPUT_ID, WHERE_LOCAL_ID, WHERE_SSH_ID,
 };
 use smithagents_app::views::workspaces::{
     CARD_MARKER_ID, CARD_NAME_ID, CARD_RUNTIME_ID, CARD_RUNTIME_MARK_ID, RUNTIME_INFO_ID,
 };
+use smithagents_app::workspace_vm::{workspace_rows, ANOTHER_MACHINE, NOT_USED_TEXT, RENAME_LABEL};
 use smithagents_app::workspace_vm::{
     ADDRESS_INVALID, DESTINATION_HELP, DESTINATION_INVALID, DESTINATION_REQUIRED, EDIT_LABEL,
     FORWARD_CHOICE, FORWARD_HELP, HOME_CHARACTERS_INVALID, HOME_HELP, HOME_INVALID, HTTPS_CHOICE,
-    HTTPS_HELP, LISTEN_INVALID, OPEN_ANOTHER_FIRST, PAGE_INTRO, PORT_INVALID, REMOVE_LABEL,
-    UNREADABLE_TEXT,
+    HTTPS_HELP, LISTEN_INVALID, NAME_TOO_LONG, NEWER_KIND_TEXT, OPEN_ANOTHER_FIRST, PAGE_INTRO,
+    PORT_INVALID, REMOVE_LABEL, UNREADABLE_TEXT,
 };
 use smithagents_app::workspaces::{
-    workspace_folder, Runtime, SshRuntime, Workspace, WorkspaceId, LIST_READ_ONLY_TEXT,
-    LIST_SET_ASIDE_TEXT, SET_ASIDE_FILE, WORKSPACES_FILE,
+    workspace_folder, DataPathChoice, Place, SshRuntime, Workspace, WorkspaceId,
+    LIST_READ_ONLY_TEXT, LIST_SET_ASIDE_TEXT, SET_ASIDE_FILE, WORKSPACES_FILE,
 };
+use smithagents_app::workspaces::{RuntimeId, WorkspacesStore};
 use smithagents_app::{shell_options, AppConfig};
 use smithagents_center_host::{CenterTabHost, HostCall, PixelRect, RecordingHost, TabId};
-use smithagents_client::remote::{Destination, ForwardReason, PathInUse, Remote};
+use smithagents_client::remote::{Destination, ForwardReason, PathInUse, Remote, RemoteHome};
 use smithagents_core::agent::{Agent, Repo, SourceControl};
 use smithagents_core::daemon::HostInfo;
 use smithagents_core::feedback::FeedbackSettings;
@@ -112,6 +118,7 @@ use smithagents_core::ids::RepoId;
 use smithagents_core::intent::{IntentState, Phase};
 use smithagents_core::limits::LimitsStatus;
 use smithagents_core::plugin::ResourceItem;
+use smithagents_core::{PROTOCOL, VERSION};
 use smithagents_theme::state::{AppearanceSettings, ThemeChoice};
 use smithagents_theme::tokens::Appearance;
 
@@ -532,7 +539,7 @@ fn the_app_opens_the_workspace_it_had_open_last(cx: &mut TestAppContext) {
         cx.executor().advance_clock(Duration::from_secs(2));
         cx.run_until_parked();
         let label = banner_text(cx, window);
-        if label.starts_with("Reconnecting to Studio…\ncould not start ") {
+        if label.starts_with("Reconnecting to the daemon on this computer…\ncould not start ") {
             assert!(label.contains("smithagentsd"), "{label}");
             break;
         }
@@ -567,7 +574,7 @@ fn a_first_launch_opens_local_and_writes_no_list(cx: &mut TestAppContext) {
     assert_eq!(*folders.borrow(), vec![home.clone()]);
     assert_eq!(
         shell_state(cx, &root).read_with(cx, |state, _| state.workspace_name().to_owned()),
-        "Local"
+        "Main"
     );
     assert!(!home.join(WORKSPACES_FILE).exists());
 }
@@ -592,7 +599,10 @@ fn a_last_opened_that_is_gone_opens_local(cx: &mut TestAppContext) {
     );
     assert_eq!(open_id(cx, &root), WorkspaceId::local());
     assert_eq!(*folders.borrow(), vec![home.clone()]);
-    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 2);
+    assert_eq!(
+        root.read_with(cx, |root, _| root.list().workspaces().len()),
+        2
+    );
     assert_eq!(
         fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap(),
         written,
@@ -645,7 +655,10 @@ fn a_list_that_cannot_be_set_aside_is_said_once_connected_and_kept(cx: &mut Test
             list_read_only: false,
         },
     );
-    assert_eq!(status_text(cx, window), "Connecting to Local…");
+    assert_eq!(
+        status_text(cx, window),
+        "Connecting to the daemon on this computer…"
+    );
 
     shell_state(cx, &root).update(cx, |state, cx| {
         state.dispatch(Action::ConnectionChanged(Connection::Connected), cx)
@@ -840,10 +853,13 @@ fn a_switch_drops_the_limits_status_of_the_workspace_it_leaves(cx: &mut TestAppC
     shell_state(cx, &root).update(cx, |state, cx| {
         state.dispatch(Action::LimitsLoaded(status), cx)
     });
+    let version = version_line();
     assert_eq!(
         rested_popover(cx, window, CARD_RUNTIME_ID),
         [
             "Runtime: This computer",
+            "Connected",
+            version.as_str(),
             "CPU 12%",
             "Memory 6.1 GB free",
             "Disk 120 GB free"
@@ -856,7 +872,12 @@ fn a_switch_drops_the_limits_status_of_the_workspace_it_leaves(cx: &mut TestAppC
     assert_eq!(open_id(cx, &root), studio());
     assert_eq!(
         rested_popover(cx, window, CARD_RUNTIME_ID),
-        ["Runtime: This computer", NO_READINGS_TEXT],
+        [
+            "Runtime: This computer",
+            "Connected",
+            version.as_str(),
+            NO_READINGS_TEXT
+        ],
         "Studio's daemon has said nothing yet"
     );
     assert!(shell_state(cx, &root).read_with(cx, |state, _| state.runtime_info().is_none()));
@@ -1453,7 +1474,10 @@ fn opening_records_last_opened_and_the_open_one_rebuilds_nothing(cx: &mut TestAp
         folders,
         ..
     } = open_listed(cx, &home);
-    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 3);
+    assert_eq!(
+        root.read_with(cx, |root, _| root.list().workspaces().len()),
+        3
+    );
     let written = fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap();
     let shell = root.read_with(cx, |root, _| root.shell().clone());
 
@@ -1518,7 +1542,10 @@ fn a_list_that_cannot_be_saved_still_switches_and_says_so(cx: &mut TestAppContex
     open_workspace(cx, window, &root, &studio());
 
     assert_eq!(open_id(cx, &root), studio());
-    assert_eq!(status_text(cx, window), "Connecting to Studio…");
+    assert_eq!(
+        status_text(cx, window),
+        "Connecting to the daemon on this computer…"
+    );
     shell_state(cx, &root).update(cx, |state, cx| {
         state.dispatch(Action::ConnectionChanged(Connection::Connected), cx)
     });
@@ -1589,19 +1616,34 @@ fn chosen(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str)
     text
 }
 
-/// What the row of Workspace `id` reads on a fresh frame: its name, its
-/// line, then its open button's label when it has one.
+/// What the card of Workspace `id` reads on a fresh frame: its name, its
+/// open button's label when it has one, then each runtime row's line and
+/// its note when it has one, in order.
 fn row_texts(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &WorkspaceId) -> Vec<String> {
     let mut texts = Vec::new();
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
-        let row = window.within(workspace_row_id(id));
-        for part in [
-            ElementId::from(ROW_NAME_ID),
-            ElementId::from(ROW_LINE_ID),
-            workspace_open_id(id),
-        ] {
-            texts.extend(row.try_find(part).map(reads));
+        let mut card = window.within(workspace_row_id(id));
+        let name = card.try_find(ROW_NAME_ID).map(reads);
+        texts.extend(name.clone());
+        // The button is named "<label> <name>" (`open_buttons_name_their_workspace`):
+        // its label is what it shows.
+        if let Some(open) = card.try_find(workspace_open_id(id)) {
+            let said = reads(open);
+            let suffix = format!(" {}", name.unwrap_or_default());
+            let label = said
+                .strip_suffix(&suffix)
+                .unwrap_or_else(|| panic!("{said:?} does not end with {suffix:?}"));
+            texts.push(label.to_owned());
+        }
+        for index in 0.. {
+            if card.try_find(runtime_row_id(id, index)).is_none() {
+                break;
+            }
+            let row = card.within(runtime_row_id(id, index));
+            for part in [ROW_LINE_ID, ROW_NOTE_ID] {
+                texts.extend(row.try_find(part).map(reads));
+            }
         }
     })
     .unwrap();
@@ -1663,10 +1705,12 @@ fn shell_has_focus(cx: &mut TestAppContext, window: WindowHandle<Root>) -> bool 
 }
 
 /// Makes the window the active one, as the app's is: focus listeners hear
-/// only an active window's focus.
+/// only an active window's focus. The test platform activates a window in a
+/// task of its own, which is run here, so the window is active on return.
 fn activate(cx: &mut TestAppContext, window: WindowHandle<Root>) {
     cx.update_window(window.into(), |_, window, _| window.activate_window())
         .unwrap();
+    cx.run_until_parked();
     frame(cx, window);
 }
 
@@ -1696,14 +1740,15 @@ fn cmd_shift_o_shows_the_page_over_the_open_workspace_and_escape_returns(cx: &mu
     assert!(page_shown(cx, &root));
     assert_eq!(label(cx, window, HEADING_ID), "Workspaces");
     assert_eq!(label(cx, window, INTRO_ID), PAGE_INTRO);
-    assert_eq!(label(cx, window, BACK_ID), "Back to Local");
+    assert_eq!(label(cx, window, BACK_ID), "Back to Main");
+    // The button shows "Back to it" and is named with its Workspace.
     assert_eq!(
         label(cx, window, workspace_open_id(&WorkspaceId::local())),
-        "Back to it"
+        "Back to it Main"
     );
     assert_eq!(
         row_texts(cx, window, &WorkspaceId::local()),
-        ["Local", "Runtime: This computer", "Back to it"]
+        ["Main", "Back to it", "Runtime: This computer"]
     );
     assert_eq!(
         last_bounds(&host),
@@ -1938,6 +1983,35 @@ fn back_and_back_to_it_return_to_the_open_workspace(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn open_buttons_name_their_workspace(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened { window, .. } = open_two(cx, dir.path());
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    // Local is open; each button reads its label, and is named with its
+    // Workspace, as the menu buttons beside it are.
+    assert_eq!(
+        row_texts(cx, window, &WorkspaceId::local())[1],
+        "Back to it"
+    );
+    assert_eq!(row_texts(cx, window, &studio())[1], "Open");
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        for (id, name) in [
+            (WorkspaceId::local(), "Back to it Local"),
+            (studio(), "Open Studio"),
+        ] {
+            let button = window.find(workspace_open_id(&id));
+            assert_eq!(
+                (button.role(), button.label()),
+                (Some(Role::Button), Some(name))
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn open_on_another_row_opens_that_workspace(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let TwoOpened { window, root, .. } = open_two(cx, dir.path());
@@ -1945,7 +2019,7 @@ fn open_on_another_row_opens_that_workspace(cx: &mut TestAppContext) {
     press(cx, window, "cmd-shift-o");
     assert_eq!(
         row_texts(cx, window, &studio()),
-        ["Studio", "Runtime: This computer", "Open"]
+        ["Studio", "Open", "Runtime: This computer"]
     );
 
     click(cx, window, workspace_open_id(&studio()));
@@ -1962,7 +2036,7 @@ fn open_on_another_row_opens_that_workspace(cx: &mut TestAppContext) {
     assert_eq!(label(cx, window, BACK_ID), "Back to Studio");
     assert_eq!(
         row_texts(cx, window, &WorkspaceId::local()),
-        ["Local", "Runtime: This computer", "Open"]
+        ["Local", "Open", "Runtime: This computer"]
     );
 }
 
@@ -2194,7 +2268,7 @@ fn a_held_list_still_lists_local_and_says_once_that_it_is_not_saved(cx: &mut Tes
         assert!(page_shown(cx, &root));
         assert_eq!(
             row_texts(cx, window, &WorkspaceId::local()),
-            ["Local", "Runtime: This computer", "Back to it"]
+            ["Main", "Back to it", "Runtime: This computer"]
         );
         let mut notices = Vec::new();
         cx.update_window(window.into(), |_, window, cx| {
@@ -2270,7 +2344,8 @@ fn workspace_name(cx: &mut TestAppContext, root: &Entity<AppRoot>) -> String {
 }
 
 /// Whether the element `id` is drawn, on a fresh frame.
-fn drawn(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) -> bool {
+fn drawn(cx: &mut TestAppContext, window: WindowHandle<Root>, id: impl Into<ElementId>) -> bool {
+    let id = id.into();
     let mut found = false;
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -2280,12 +2355,17 @@ fn drawn(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) 
     found
 }
 
-/// The name field on a fresh frame: its text, and whether it has the focus.
-fn name_field(cx: &mut TestAppContext, window: WindowHandle<Root>) -> (String, bool) {
+/// The name field `id` (a Workspace's or a runtime's) on a fresh frame: its
+/// text, and whether it has the focus.
+fn name_field(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: &'static str,
+) -> (String, bool) {
     let mut field = (String::new(), false);
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
-        let input = window.find(NAME_INPUT_ID);
+        let input = window.find(id);
         field = (
             input.value().unwrap_or_default().to_owned(),
             input.focused() == Some(true),
@@ -2374,7 +2454,7 @@ fn creating_a_workspace_makes_its_folder_and_saves_it_then_opens_it(cx: &mut Tes
     press(cx, window, "cmd-shift-o");
     assert_eq!(
         row_texts(cx, window, &id),
-        ["Studio", "Runtime: This computer", "Back to it"]
+        ["Studio", "Back to it", "Runtime: This computer"]
     );
     assert!(!drawn(cx, window, FORM_ID));
     assert_eq!(label(cx, window, NEW_WORKSPACE_ID), "New Workspace");
@@ -2433,7 +2513,11 @@ fn a_name_longer_than_60_characters_is_refused_under_the_field(cx: &mut TestAppC
     );
     assert!(!home.join(WORKSPACES_FILE).exists());
     assert_eq!(open_id(cx, &root), WorkspaceId::local());
-    assert_eq!(name_field(cx, window), ("é".repeat(61), true), "kept");
+    assert_eq!(
+        name_field(cx, window, NAME_INPUT_ID),
+        ("é".repeat(61), true),
+        "kept"
+    );
 }
 
 #[gpui_kit::test]
@@ -2457,7 +2541,10 @@ fn a_list_that_cannot_be_saved_opens_nothing(cx: &mut TestAppContext) {
         said.starts_with("Could not save the list of Workspaces: "),
         "{said}"
     );
-    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 1);
+    assert_eq!(
+        root.read_with(cx, |root, _| root.list().workspaces().len()),
+        1
+    );
     assert_eq!(open_id(cx, &root), WorkspaceId::local());
     assert_eq!(folders.borrow().len(), 1, "no shell was built");
     assert_eq!(
@@ -2468,10 +2555,10 @@ fn a_list_that_cannot_be_saved_opens_nothing(cx: &mut TestAppContext) {
     assert!(home.join(WORKSPACES_FILE).join("kept").is_file());
     // The page and the form stay, with what was typed.
     assert!(page_shown(cx, &root));
-    assert_eq!(name_field(cx, window).0, "Studio");
+    assert_eq!(name_field(cx, window, NAME_INPUT_ID).0, "Studio");
     assert_eq!(
         row_texts(cx, window, &WorkspaceId::local()),
-        ["Local", "Runtime: This computer", "Back to it"]
+        ["Main", "Back to it", "Runtime: This computer"]
     );
 }
 
@@ -2497,7 +2584,10 @@ fn a_list_that_could_not_be_set_aside_creates_nothing(cx: &mut TestAppContext) {
         said.starts_with("Could not save the list of Workspaces: "),
         "{said}"
     );
-    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 1);
+    assert_eq!(
+        root.read_with(cx, |root, _| root.list().workspaces().len()),
+        1
+    );
     assert_eq!(open_id(cx, &root), WorkspaceId::local());
     assert_eq!(folders.borrow().len(), 1);
     assert!(
@@ -2534,16 +2624,19 @@ fn a_folder_that_cannot_be_made_creates_nothing(cx: &mut TestAppContext) {
         home.join("app-workspaces").display()
     );
     assert_eq!(said, expected);
-    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 1);
+    assert_eq!(
+        root.read_with(cx, |root, _| root.list().workspaces().len()),
+        1
+    );
     assert!(!home.join(WORKSPACES_FILE).exists(), "nothing was saved");
     assert_eq!(open_id(cx, &root), WorkspaceId::local());
     assert_eq!(folders.borrow().len(), 1, "nothing opened");
     // The page and the form stay, with what was typed, and no new row.
     assert!(page_shown(cx, &root));
-    assert_eq!(name_field(cx, window).0, "Studio");
+    assert_eq!(name_field(cx, window, NAME_INPUT_ID).0, "Studio");
     assert_eq!(
         row_texts(cx, window, &WorkspaceId::local()),
-        ["Local", "Runtime: This computer", "Back to it"]
+        ["Main", "Back to it", "Runtime: This computer"]
     );
     assert_eq!(rows_drawn(cx, window), 1);
 }
@@ -2595,7 +2688,7 @@ fn cancel_closes_the_form_and_forgets_the_name(cx: &mut TestAppContext) {
     assert!(page_shown(cx, &root));
     assert!(!home.join(WORKSPACES_FILE).exists());
     click(cx, window, NEW_WORKSPACE_ID);
-    assert_eq!(name_field(cx, window), (String::new(), true));
+    assert_eq!(name_field(cx, window, NAME_INPUT_ID), (String::new(), true));
 }
 
 #[gpui_kit::test]
@@ -2611,12 +2704,15 @@ fn the_name_field_takes_what_is_typed(cx: &mut TestAppContext) {
     .unwrap();
     frame(cx, window);
     assert!(page_shown(cx, &root));
-    assert_eq!(name_field(cx, window), (String::new(), true));
+    assert_eq!(name_field(cx, window, NAME_INPUT_ID), (String::new(), true));
 
     type_text(cx, window, "Studio b");
     press(cx, window, "backspace");
     type_text(cx, window, "B");
-    assert_eq!(name_field(cx, window), ("Studio B".to_owned(), true));
+    assert_eq!(
+        name_field(cx, window, NAME_INPUT_ID),
+        ("Studio B".to_owned(), true)
+    );
     assert!(!shell_has_focus(cx, window));
 }
 
@@ -2629,9 +2725,15 @@ fn cmd_shift_o_keeps_the_form_and_what_was_typed(cx: &mut TestAppContext) {
     press(cx, window, "cmd-shift-o");
 
     assert!(page_shown(cx, &root));
-    assert_eq!(name_field(cx, window), ("Stu".to_owned(), true));
+    assert_eq!(
+        name_field(cx, window, NAME_INPUT_ID),
+        ("Stu".to_owned(), true)
+    );
     type_text(cx, window, "dio");
-    assert_eq!(name_field(cx, window), ("Studio".to_owned(), true));
+    assert_eq!(
+        name_field(cx, window, NAME_INPUT_ID),
+        ("Studio".to_owned(), true)
+    );
 }
 
 #[gpui_kit::test]
@@ -2672,7 +2774,7 @@ fn a_hand_edited_name_is_shown_on_one_line_and_cut_and_its_file_kept(cx: &mut Te
     activate(cx, window);
     let shown = format!("Studio north {}", "é".repeat(47));
 
-    assert_eq!(workspace_name(cx, &root), shown, "the banner's name");
+    assert_eq!(workspace_name(cx, &root), shown, "the Workspace's name");
     press(cx, window, "cmd-shift-o");
     assert_eq!(label(cx, window, BACK_ID), format!("Back to {shown}"));
     assert_eq!(row_texts(cx, window, &studio())[0], shown);
@@ -2718,7 +2820,10 @@ fn a_name_of_only_control_characters_shows_the_id_everywhere(cx: &mut TestAppCon
 
     assert_eq!(open_id(cx, &root), studio());
     assert_eq!(workspace_name(cx, &root), STUDIO);
-    assert_eq!(status_text(cx, window), format!("Connecting to {STUDIO}…"));
+    assert_eq!(
+        status_text(cx, window),
+        "Connecting to the daemon on this computer…"
+    );
     press(cx, window, "cmd-shift-o");
     assert_eq!(label(cx, window, BACK_ID), format!("Back to {STUDIO}"));
     assert_eq!(row_texts(cx, window, &studio())[0], STUDIO);
@@ -2732,7 +2837,10 @@ fn the_guards_give_the_focus_back_to_the_open_form(cx: &mut TestAppContext) {
 
     // The focus enters the shell's area: the title bar is the shell's.
     click(cx, window, TITLE_TEXT_ID);
-    assert_eq!(name_field(cx, window), ("Stu".to_owned(), true));
+    assert_eq!(
+        name_field(cx, window, NAME_INPUT_ID),
+        ("Stu".to_owned(), true)
+    );
 
     // The focus is lost: a dialog over the page closes on Enter.
     cx.update_window(window.into(), |_, window, cx| {
@@ -2748,7 +2856,10 @@ fn the_guards_give_the_focus_back_to_the_open_form(cx: &mut TestAppContext) {
     assert!(dialog_open(cx, window));
     press_alone(cx, window, "enter");
     assert!(!shell_has_keys_now(cx, window));
-    assert_eq!(name_field(cx, window), ("Stu".to_owned(), true));
+    assert_eq!(
+        name_field(cx, window, NAME_INPUT_ID),
+        ("Stu".to_owned(), true)
+    );
 
     // Escape closes the form only.
     press(cx, window, "escape");
@@ -2810,7 +2921,10 @@ fn a_create_in_a_second_app_process_is_refused_and_changes_nothing(cx: &mut Test
     click(cx, window, CREATE_ID);
 
     assert_eq!(label(cx, window, FORM_ERROR_ID), LIST_READ_ONLY_TEXT);
-    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 2);
+    assert_eq!(
+        root.read_with(cx, |root, _| root.list().workspaces().len()),
+        2
+    );
     assert_eq!(rows_drawn(cx, window), 2);
     assert!(!home.join("app-workspaces").exists(), "no folder was made");
     assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
@@ -2850,11 +2964,17 @@ fn a_switch_in_a_second_app_process_works_and_writes_nothing(cx: &mut TestAppCon
     );
 }
 
-// ---- Edit and Remove ------------------------------------------------------
+// ---- Rename, Edit and Remove ----------------------------------------------
 
-/// Opens the menu of Workspace `id`'s row, by its button.
+/// Opens the menu of Workspace `id`, by its button on its card.
 fn open_row_menu(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &WorkspaceId) {
     click(cx, window, workspace_menu_id(id));
+}
+
+/// Opens the menu of Workspace `id`'s first runtime, by its button on the
+/// runtime's row.
+fn open_runtime_menu(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &WorkspaceId) {
+    click(cx, window, runtime_menu_id(id, 0));
 }
 
 /// What the open menu reads, top to bottom: its line above the items, when
@@ -2895,22 +3015,48 @@ fn menu_open(cx: &mut TestAppContext, window: WindowHandle<Root>) -> bool {
     drawn(cx, window, "popup-menu")
 }
 
-/// `Remove…` in Workspace `id`'s row menu: the question is open.
+/// `Remove…` in Workspace `id`'s menu: the question is open.
 fn ask_to_remove(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &WorkspaceId) {
     open_row_menu(cx, window, id);
     choose_in_menu(cx, window, REMOVE_LABEL);
     assert!(dialog_open(cx, window), "the question is asked");
 }
 
-/// `Edit…` in Workspace `id`'s row menu: the Edit form is open.
-fn edit(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &WorkspaceId) {
+/// [`rename`] or [`edit`]: what opens a form on a Workspace's card.
+type OpenForm = fn(&mut TestAppContext, WindowHandle<Root>, &WorkspaceId);
+
+/// `Rename…` in Workspace `id`'s menu: the Rename form is open.
+fn rename(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &WorkspaceId) {
     open_row_menu(cx, window, id);
+    choose_in_menu(cx, window, RENAME_LABEL);
+    assert!(drawn(cx, window, FORM_ID), "the form is open");
+}
+
+/// `Edit…` in the menu of Workspace `id`'s first runtime: its Edit form is
+/// open.
+fn edit(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &WorkspaceId) {
+    open_runtime_menu(cx, window, id);
     choose_in_menu(cx, window, EDIT_LABEL);
     assert!(drawn(cx, window, FORM_ID), "the form is open");
 }
 
+/// The id of the first runtime of Workspace `id`, in the root's list.
+fn first_runtime(cx: &mut TestAppContext, root: &Entity<AppRoot>, id: &WorkspaceId) -> RuntimeId {
+    root.read_with(cx, |root, _| {
+        root.list()
+            .get(id)
+            .and_then(|workspace| workspace.first().id().cloned())
+            .unwrap_or_else(|| RuntimeId::of_workspace(id))
+    })
+}
+
 /// Whether the element `id` has the focus, on a fresh frame.
-fn has_focus(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) -> bool {
+fn has_focus(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: impl Into<ElementId>,
+) -> bool {
+    let id = id.into();
     let mut focused = false;
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -2934,9 +3080,9 @@ fn names(json: &Value) -> Vec<String> {
 fn listed_names(cx: &mut TestAppContext, root: &Entity<AppRoot>) -> Vec<String> {
     root.read_with(cx, |root, _| {
         root.list()
-            .entries()
+            .workspaces()
             .iter()
-            .map(|entry| entry.name().to_owned())
+            .map(|workspace| workspace.name.clone())
             .collect()
     })
 }
@@ -3060,7 +3206,7 @@ fn remove_asks_first_and_enter_cancels(cx: &mut TestAppContext) {
     assert!(!dialog_open(cx, window));
     assert_eq!(
         row_texts(cx, window, &studio()),
-        ["Studio", "Runtime: This computer", "Open"]
+        ["Studio", "Open", "Runtime: This computer"]
     );
     assert_eq!(listed_names(cx, &root), ["Local", "Studio"]);
     assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
@@ -3093,7 +3239,7 @@ fn escape_closes_the_remove_question_and_not_the_page(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn the_open_workspace_cannot_be_edited_or_removed_and_local_is_never_removed(
+fn the_open_workspace_can_be_renamed_but_not_removed_and_local_is_never_removed(
     cx: &mut TestAppContext,
 ) {
     let dir = tempfile::tempdir().unwrap();
@@ -3107,10 +3253,9 @@ fn the_open_workspace_cannot_be_edited_or_removed_and_local_is_never_removed(
     open_row_menu(cx, window, &studio());
     assert_eq!(
         menu_lines(cx, window),
-        [OPEN_ANOTHER_FIRST, "Edit…", "Remove…"]
+        [OPEN_ANOTHER_FIRST, "Rename…", "Remove…"]
     );
-    // Both are disabled: choosing them does nothing, and the menu stays.
-    choose_in_menu(cx, window, EDIT_LABEL);
+    // Remove… is disabled: choosing it does nothing, and the menu stays.
     choose_in_menu(cx, window, REMOVE_LABEL);
     assert!(menu_open(cx, window));
     assert!(!drawn(cx, window, FORM_ID));
@@ -3118,12 +3263,34 @@ fn the_open_workspace_cannot_be_edited_or_removed_and_local_is_never_removed(
     press(cx, window, "escape");
     assert!(!menu_open(cx, window));
     assert!(page_shown(cx, &root), "Escape closed the menu only");
+    // Rename… works: a name is a label.
+    open_row_menu(cx, window, &studio());
+    choose_in_menu(cx, window, RENAME_LABEL);
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "Rename Studio");
+    click(cx, window, CANCEL_FORM_ID);
+    assert!(!drawn(cx, window, FORM_ID));
 
-    // Local's menu: Edit…, which works, and no Remove….
+    // Its runtime's menu: Edit…, which works, under no line.
+    open_runtime_menu(cx, window, &studio());
+    assert_eq!(menu_lines(cx, window), ["Edit…"]);
+    press(cx, window, "escape");
+    assert!(!menu_open(cx, window));
+    assert!(page_shown(cx, &root), "Escape closed the menu only");
+    open_runtime_menu(cx, window, &studio());
+    choose_in_menu(cx, window, EDIT_LABEL);
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit This computer");
+    click(cx, window, CANCEL_FORM_ID);
+
+    // Local's menu: Rename…, which works, and no Remove…; its runtime's
+    // Edit… works too.
     open_row_menu(cx, window, &WorkspaceId::local());
+    assert_eq!(menu_lines(cx, window), ["Rename…"]);
+    choose_in_menu(cx, window, RENAME_LABEL);
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "Rename Local");
+    open_runtime_menu(cx, window, &WorkspaceId::local());
     assert_eq!(menu_lines(cx, window), ["Edit…"]);
     choose_in_menu(cx, window, EDIT_LABEL);
-    assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit Local");
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit This computer");
 
     assert!(root
         .update(cx, |root, cx| root.remove_workspace(&studio(), cx))
@@ -3132,22 +3299,17 @@ fn the_open_workspace_cannot_be_edited_or_removed_and_local_is_never_removed(
         .update(cx, |root, cx| root
             .remove_workspace(&WorkspaceId::local(), cx))
         .is_err());
-    assert!(root
-        .update(cx, |root, cx| root.edit_workspace(
-            &studio(),
-            "Lab".into(),
-            Runtime::Local,
-            cx
-        ))
-        .is_err());
-    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 2);
+    assert_eq!(
+        root.read_with(cx, |root, _| root.list().workspaces().len()),
+        2
+    );
     assert_eq!(listed_names(cx, &root), ["Local", "Studio"]);
     assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
     assert_eq!(rows_drawn(cx, window), 2);
 }
 
 #[gpui_kit::test]
-fn editing_renames_and_saves(cx: &mut TestAppContext) {
+fn renaming_checks_the_name_and_saves(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_owned();
     let TwoOpened { window, root, .. } = open_two(cx, &home);
@@ -3155,17 +3317,23 @@ fn editing_renames_and_saves(cx: &mut TestAppContext) {
     activate(cx, window);
     press(cx, window, "cmd-shift-o");
 
-    edit(cx, window, &studio());
-    assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit Studio");
-    assert_eq!(name_field(cx, window), ("Studio".to_owned(), true));
+    rename(cx, window, &studio());
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "Rename Studio");
+    assert_eq!(
+        name_field(cx, window, NAME_INPUT_ID),
+        ("Studio".to_owned(), true)
+    );
     assert_eq!(label(cx, window, SAVE_ID), "Save");
     assert_eq!(label(cx, window, CANCEL_FORM_ID), "Cancel");
-    assert_eq!(
-        label(cx, window, WHERE_ID),
-        "Runtime: This computer",
-        "its runtime is a line, not a choice"
-    );
-    assert!(!drawn(cx, window, WHERE_SSH_ID));
+    // A rename says nothing of a runtime: neither its line nor its fields.
+    for id in [
+        WHERE_ID,
+        WHERE_SSH_ID,
+        RUNTIME_NAME_INPUT_ID,
+        DESTINATION_INPUT_ID,
+    ] {
+        assert!(!drawn(cx, window, id), "{id} is drawn");
+    }
     assert!(
         !drawn(cx, window, NEW_WORKSPACE_ID),
         "the form takes its place"
@@ -3181,7 +3349,10 @@ fn editing_renames_and_saves(cx: &mut TestAppContext) {
 
     // ⇧⌘O keeps the form and what was typed.
     press(cx, window, "cmd-shift-o");
-    assert_eq!(name_field(cx, window), ("   ".to_owned(), true));
+    assert_eq!(
+        name_field(cx, window, NAME_INPUT_ID),
+        ("   ".to_owned(), true)
+    );
 
     press(cx, window, "cmd-a");
     type_text(cx, window, " Lab ");
@@ -3194,7 +3365,7 @@ fn editing_renames_and_saves(cx: &mut TestAppContext) {
     assert_eq!(listed_names(cx, &root), ["Local", "Lab"]);
     assert_eq!(
         row_texts(cx, window, &studio()),
-        ["Lab", "Runtime: This computer", "Open"]
+        ["Lab", "Open", "Runtime: This computer"]
     );
     assert!(!drawn(cx, window, FORM_ID));
     assert!(page_shown(cx, &root));
@@ -3205,11 +3376,11 @@ fn editing_renames_and_saves(cx: &mut TestAppContext) {
 
     // The root checks the name again, with Create's check.
     let renamed = root.update(cx, |root, cx| {
-        root.edit_workspace(&studio(), " \n ".into(), Runtime::Local, cx)
+        root.rename_workspace(&studio(), " \n ".into(), cx)
     });
     assert_eq!(renamed, Err("Enter a name".to_owned()));
     let renamed = root.update(cx, |root, cx| {
-        root.edit_workspace(&studio(), " Annex\n wing ".into(), Runtime::Local, cx)
+        root.rename_workspace(&studio(), " Annex\n wing ".into(), cx)
     });
     assert_eq!(renamed, Ok(()));
     assert_eq!(
@@ -3225,22 +3396,25 @@ fn escape_closes_the_edit_form_then_the_page(cx: &mut TestAppContext) {
     let TwoOpened { window, root, .. } = open_two(cx, &home);
     let written = fs::read(home.join(WORKSPACES_FILE)).unwrap();
     activate(cx, window);
-    press(cx, window, "cmd-shift-o");
-    edit(cx, window, &studio());
-    type_text(cx, window, " B");
+    // The Rename form, then a runtime's Edit form.
+    for open in [rename as OpenForm, edit] {
+        press(cx, window, "cmd-shift-o");
+        open(cx, window, &studio());
+        type_text(cx, window, " B");
 
-    press(cx, window, "escape");
-    assert!(!drawn(cx, window, FORM_ID));
-    assert!(page_shown(cx, &root));
-    assert!(drawn(cx, window, NEW_WORKSPACE_ID));
-    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+        press(cx, window, "escape");
+        assert!(!drawn(cx, window, FORM_ID));
+        assert!(page_shown(cx, &root));
+        assert!(drawn(cx, window, NEW_WORKSPACE_ID));
+        assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
 
-    press(cx, window, "escape");
-    assert!(!page_shown(cx, &root));
+        press(cx, window, "escape");
+        assert!(!page_shown(cx, &root));
+    }
 }
 
 #[gpui_kit::test]
-fn the_edit_form_of_a_name_shown_as_its_id_starts_empty(cx: &mut TestAppContext) {
+fn the_rename_form_of_a_name_shown_as_its_id_starts_empty(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_owned();
     // Not blank to the file's check, empty once shown: the row shows the id.
@@ -3254,11 +3428,11 @@ fn the_edit_form_of_a_name_shown_as_its_id_starts_empty(cx: &mut TestAppContext)
     press(cx, window, "cmd-shift-o");
     assert_eq!(row_texts(cx, window, &studio())[0], STUDIO);
 
-    edit(cx, window, &studio());
+    rename(cx, window, &studio());
 
-    assert_eq!(label(cx, window, FORM_TITLE_ID), format!("Edit {STUDIO}"));
+    assert_eq!(label(cx, window, FORM_TITLE_ID), format!("Rename {STUDIO}"));
     assert_eq!(
-        name_field(cx, window),
+        name_field(cx, window, NAME_INPUT_ID),
         (String::new(), true),
         "the id is not a name"
     );
@@ -3274,16 +3448,52 @@ fn edit_on_the_row_being_edited_keeps_its_form_and_what_was_typed(cx: &mut TestA
     let TwoOpened { window, root, .. } = open_two(cx, dir.path());
     activate(cx, window);
     press(cx, window, "cmd-shift-o");
-    edit(cx, window, &studio());
+    rename(cx, window, &studio());
     press(cx, window, "cmd-a");
     type_text(cx, window, "Lab");
 
-    edit(cx, window, &studio());
+    rename(cx, window, &studio());
 
-    assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit Studio");
-    assert_eq!(name_field(cx, window), ("Lab".to_owned(), true));
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "Rename Studio");
+    assert_eq!(
+        name_field(cx, window, NAME_INPUT_ID),
+        ("Lab".to_owned(), true)
+    );
     type_text(cx, window, "s");
-    assert_eq!(name_field(cx, window), ("Labs".to_owned(), true));
+    assert_eq!(
+        name_field(cx, window, NAME_INPUT_ID),
+        ("Labs".to_owned(), true)
+    );
+
+    // The runtime's Edit… takes the Rename form's place; chosen again on
+    // the runtime being edited, it keeps its form and what was typed.
+    edit(cx, window, &studio());
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit This computer");
+    assert_eq!(
+        name_field(cx, window, RUNTIME_NAME_INPUT_ID),
+        (String::new(), true)
+    );
+    type_text(cx, window, "Laptop");
+    edit(cx, window, &studio());
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit This computer");
+    assert_eq!(
+        name_field(cx, window, RUNTIME_NAME_INPUT_ID),
+        ("Laptop".to_owned(), true)
+    );
+    type_text(cx, window, "s");
+    assert_eq!(
+        name_field(cx, window, RUNTIME_NAME_INPUT_ID),
+        ("Laptops".to_owned(), true)
+    );
+
+    // Rename… takes the Edit form's place, with nothing of before.
+    rename(cx, window, &studio());
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "Rename Studio");
+    assert_eq!(
+        name_field(cx, window, NAME_INPUT_ID),
+        ("Studio".to_owned(), true)
+    );
+    assert!(!drawn(cx, window, RUNTIME_NAME_INPUT_ID));
     assert_eq!(
         listed_names(cx, &root),
         ["Local", "Studio"],
@@ -3296,18 +3506,30 @@ fn edit_over_the_new_form_takes_its_place(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     write_list(dir.path(), Value::Null);
     let TwoOpened { window, root, .. } = open_form(cx, dir.path());
-    type_text(cx, window, "Annex");
 
-    edit(cx, window, &studio());
+    // Rename…, then a runtime's Edit…, each over a New form.
+    let forms: [(OpenForm, &str, &'static str, &str); 2] = [
+        (rename, "Rename Studio", NAME_INPUT_ID, "Studio"),
+        (edit, "Edit This computer", RUNTIME_NAME_INPUT_ID, ""),
+    ];
+    for (open, title, first, value) in forms {
+        type_text(cx, window, "Annex");
 
-    assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit Studio");
-    assert_eq!(name_field(cx, window), ("Studio".to_owned(), true));
-    assert!(!drawn(cx, window, WHERE_SSH_ID), "not the New form");
-    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 2);
-    // What was typed in the New form is gone with it.
-    click(cx, window, CANCEL_FORM_ID);
-    click(cx, window, NEW_WORKSPACE_ID);
-    assert_eq!(name_field(cx, window), (String::new(), true));
+        open(cx, window, &studio());
+
+        assert_eq!(label(cx, window, FORM_TITLE_ID), title);
+        assert_eq!(field(cx, window, first).0, value, "{title}");
+        assert!(has_focus(cx, window, first), "{title}");
+        assert!(!drawn(cx, window, WHERE_SSH_ID), "not the New form");
+        assert_eq!(
+            root.read_with(cx, |root, _| root.list().workspaces().len()),
+            2
+        );
+        // What was typed in the New form is gone with it.
+        click(cx, window, CANCEL_FORM_ID);
+        click(cx, window, NEW_WORKSPACE_ID);
+        assert_eq!(name_field(cx, window, NAME_INPUT_ID), (String::new(), true));
+    }
 }
 
 #[gpui_kit::test]
@@ -3318,53 +3540,99 @@ fn new_workspace_over_an_edit_form_takes_its_place(cx: &mut TestAppContext) {
     let written = fs::read(home.join(WORKSPACES_FILE)).unwrap();
     activate(cx, window);
     press(cx, window, "cmd-shift-o");
-    edit(cx, window, &studio());
-    press(cx, window, "cmd-a");
-    type_text(cx, window, "Lab");
+    // A Rename form, then a runtime's Edit form, each with something typed.
+    for open in [rename as OpenForm, edit] {
+        open(cx, window, &studio());
+        press(cx, window, "cmd-a");
+        type_text(cx, window, "Lab");
 
-    // As the card's "New Workspace…" opens it.
-    cx.update_window(window.into(), |_, window, cx| {
-        root.update(cx, |root, cx| root.show_page_with_form(window, cx))
-    })
-    .unwrap();
-    frame(cx, window);
+        // As the card's "New Workspace…" opens it.
+        cx.update_window(window.into(), |_, window, cx| {
+            root.update(cx, |root, cx| root.show_page_with_form(window, cx))
+        })
+        .unwrap();
+        frame(cx, window);
 
-    assert_eq!(label(cx, window, FORM_TITLE_ID), "New Workspace");
-    assert_eq!(chosen(cx, window, WHERE_ID), "This computer");
-    assert_eq!(name_field(cx, window), (String::new(), true));
-    assert_eq!(
-        listed_names(cx, &root),
-        ["Local", "Studio"],
-        "nothing saved"
-    );
-    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+        assert_eq!(label(cx, window, FORM_TITLE_ID), "New Workspace");
+        assert_eq!(chosen(cx, window, WHERE_ID), "This computer");
+        assert_eq!(name_field(cx, window, NAME_INPUT_ID), (String::new(), true));
+        assert_eq!(
+            listed_names(cx, &root),
+            ["Local", "Studio"],
+            "nothing saved"
+        );
+        assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+    }
 }
 
 #[gpui_kit::test]
 fn the_edit_form_and_the_question_name_a_workspace_as_its_row_does(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_owned();
+    // Hand-edited names: the Workspace's on two lines, its runtime's with
+    // spaces and a line break around it.
     let list = json!({"version": 1, "last_opened": null,
         "workspaces": [{"id": "local", "name": "Local", "runtime": {"kind": "local"}},
-                       {"id": STUDIO, "name": "  Studio\nnorth ", "runtime": {"kind": "local"}}]});
+                       {"id": STUDIO, "name": "  Studio\nnorth ",
+                        "runtime": {"kind": "local", "name": " Laptop\n"}}]});
     fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
     let TwoOpened { window, .. } = open_listed(cx, &home);
     activate(cx, window);
     press(cx, window, "cmd-shift-o");
-    assert_eq!(row_texts(cx, window, &studio())[0], "Studio north");
+    assert_eq!(
+        row_texts(cx, window, &studio()),
+        ["Studio north", "Open", "Runtime: Laptop · This computer"]
+    );
 
-    edit(cx, window, &studio());
-    assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit Studio north");
-    assert_eq!(name_field(cx, window).0, "Studio north");
+    rename(cx, window, &studio());
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "Rename Studio north");
+    assert_eq!(name_field(cx, window, NAME_INPUT_ID).0, "Studio north");
     ask_to_remove(cx, window, &studio());
     assert_eq!(
         label(cx, window, REMOVE_TITLE_ID),
         "Remove Studio north from this app?"
     );
+    press(cx, window, "escape");
+
+    // The runtime's Edit form names it as its row does, and says its kind
+    // as a line, not a choice; its placeholder is the default it would
+    // have.
+    edit(cx, window, &studio());
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit Laptop");
+    assert_eq!(
+        field(cx, window, RUNTIME_NAME_INPUT_ID),
+        ("Laptop".to_owned(), Some("This computer".to_owned()))
+    );
+    assert_eq!(label(cx, window, WHERE_ID), "Runtime: This computer");
+    assert_ne!(
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.find(WHERE_ID).role()
+        })
+        .unwrap(),
+        Some(Role::RadioGroup),
+        "not a choice"
+    );
+    for id in [NAME_INPUT_ID, WHERE_SSH_ID, DESTINATION_INPUT_ID] {
+        assert!(!drawn(cx, window, id), "{id} is drawn");
+    }
+    // The menu buttons are named after what they open.
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(workspace_menu_id(&studio())).label(),
+            Some("Studio north menu")
+        );
+        assert_eq!(
+            window.find(runtime_menu_id(&studio(), 0)).label(),
+            Some("Laptop menu, a runtime of Studio north")
+        );
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
-fn an_entry_of_a_newer_kind_can_only_be_removed(cx: &mut TestAppContext) {
+fn an_entry_of_a_newer_kind_can_be_renamed_and_removed(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_owned();
     let [_, blank_entry] = write_list_with_newer(&home);
@@ -3380,9 +3648,13 @@ fn an_entry_of_a_newer_kind_can_only_be_removed(cx: &mut TestAppContext) {
         ["build box", "Needs a newer SmithAgents"],
         "no Open"
     );
+    assert!(
+        !drawn(cx, window, runtime_menu_id(&newer, 0)),
+        "its runtime has no menu"
+    );
 
     open_row_menu(cx, window, &newer);
-    assert_eq!(menu_lines(cx, window), ["Remove…"]);
+    assert_eq!(menu_lines(cx, window), ["Rename…", "Remove…"]);
     choose_in_menu(cx, window, REMOVE_LABEL);
     assert_eq!(
         label(cx, window, REMOVE_TITLE_ID),
@@ -3410,8 +3682,8 @@ fn an_entry_of_a_newer_kind_can_only_be_removed(cx: &mut TestAppContext) {
     })
     .unwrap();
 
-    // An empty name: the row and the question show its id. It is never
-    // edited.
+    // An empty name: the card and the question show its id. Its runtime is
+    // never edited.
     assert_eq!(row_texts(cx, window, &blank)[0], BLANK);
     ask_to_remove(cx, window, &blank);
     assert_eq!(
@@ -3420,18 +3692,35 @@ fn an_entry_of_a_newer_kind_can_only_be_removed(cx: &mut TestAppContext) {
     );
     press(cx, window, "escape");
     assert!(!dialog_open(cx, window));
-    assert!(root
-        .update(cx, |root, cx| root.edit_workspace(
+    let runtime = first_runtime(cx, &root, &blank);
+    assert_eq!(
+        root.update(cx, |root, cx| root.edit_runtime(
             &blank,
-            "Annex".into(),
-            Runtime::Local,
+            &runtime,
+            Some("Annex".into()),
+            Place::ThisComputer,
             cx
-        ))
-        .is_err());
+        )),
+        Err(NEWER_KIND_TEXT.to_owned())
+    );
     assert_eq!(
         read_json(&home.join(WORKSPACES_FILE))["workspaces"][2],
         blank_entry
     );
+
+    // Renamed, from its menu: the name, and nothing else, changes.
+    rename(cx, window, &blank);
+    assert_eq!(label(cx, window, FORM_TITLE_ID), format!("Rename {BLANK}"));
+    assert_eq!(name_field(cx, window, NAME_INPUT_ID), (String::new(), true));
+    type_text(cx, window, "Annex");
+    click(cx, window, SAVE_ID);
+    let mut renamed = blank_entry.clone();
+    renamed["name"] = json!("Annex");
+    assert_eq!(
+        read_json(&home.join(WORKSPACES_FILE))["workspaces"][2],
+        renamed
+    );
+    assert_eq!(row_texts(cx, window, &blank), ["Annex", NEWER_KIND_TEXT]);
 }
 
 #[gpui_kit::test]
@@ -3447,12 +3736,20 @@ fn the_remove_question_gives_the_focus_back_to_the_open_form(cx: &mut TestAppCon
         ask_to_remove(cx, window, &studio());
         press_alone(cx, window, key);
         assert!(!shell_has_keys_now(cx, window), "{key}");
-        assert_eq!(name_field(cx, window), ("Stu".to_owned(), true), "{key}");
+        assert_eq!(
+            name_field(cx, window, NAME_INPUT_ID),
+            ("Stu".to_owned(), true),
+            "{key}"
+        );
     }
     ask_to_remove(cx, window, &studio());
     click(cx, window, REMOVE_CONFIRM_ID);
     assert_eq!(listed_names(cx, &root), ["Local"]);
-    assert_eq!(name_field(cx, window), ("Stu".to_owned(), true), "removed");
+    assert_eq!(
+        name_field(cx, window, NAME_INPUT_ID),
+        ("Stu".to_owned(), true),
+        "removed"
+    );
 
     // Escape closes the form only.
     press(cx, window, "escape");
@@ -3464,17 +3761,73 @@ fn the_remove_question_gives_the_focus_back_to_the_open_form(cx: &mut TestAppCon
 fn removing_the_workspace_being_edited_closes_its_form(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_owned();
-    let TwoOpened { window, root, .. } = open_two(cx, &home);
+    // local, Studio and Lab, each with this computer as its runtime.
+    write_list(&home, Value::Null);
+    let mut list = read_json(&home.join(WORKSPACES_FILE));
+    list["workspaces"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": LAB, "name": "Lab", "runtime": {"kind": "local"}}));
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+    let lab = WorkspaceId::parse(LAB).unwrap();
+    let TwoOpened { window, root, .. } = open_listed(cx, &home);
     activate(cx, window);
     press(cx, window, "cmd-shift-o");
-    edit(cx, window, &studio());
+    let page = root.read_with(cx, |root, _| root.page().clone());
+    let lab_runtime = first_runtime(cx, &root, &lab);
 
-    ask_to_remove(cx, window, &studio());
-    click(cx, window, REMOVE_CONFIRM_ID);
+    // Studio's Rename form, then the Edit form of Lab's runtime, each with
+    // something typed, and what its Save says.
+    let forms: [(OpenForm, WorkspaceId, PageEvent, &[&str]); 2] = [
+        (
+            rename,
+            studio(),
+            PageEvent::Rename {
+                id: studio(),
+                name: "Studios".into(),
+            },
+            &["Local", "Lab"],
+        ),
+        (
+            edit,
+            lab.clone(),
+            PageEvent::EditRuntime {
+                workspace: lab.clone(),
+                runtime: lab_runtime,
+                name: Some("Laptop".into()),
+                place: Place::ThisComputer,
+            },
+            &["Local"],
+        ),
+    ];
+    for (open, id, save, left) in forms {
+        open(cx, window, &id);
+        type_text(cx, window, "s");
 
-    assert_eq!(listed_names(cx, &root), ["Local"]);
-    assert!(!drawn(cx, window, FORM_ID), "nothing left to edit");
-    assert!(page_shown(cx, &root));
+        // Removed through the root: its list changes, and the page with it.
+        ask_to_remove(cx, window, &id);
+        click(cx, window, REMOVE_CONFIRM_ID);
+
+        assert_eq!(listed_names(cx, &root), left);
+        assert!(!drawn(cx, window, FORM_ID), "nothing left to edit");
+        assert!(page_shown(cx, &root));
+
+        // A Save after the entry has gone: Enter, the form's primary button
+        // in its fields, then what its Save says, reaching the root. Nothing
+        // is saved, to that entry or another, and nothing panics. That the
+        // root refuses an id no longer listed is pinned by
+        // `an_edit_refused_changes_nothing_in_the_list`.
+        let written = fs::read(home.join(WORKSPACES_FILE)).unwrap();
+        let listed = root.read_with(cx, |root, _| root.list().clone());
+        press(cx, window, "enter");
+        page.update(cx, |_, cx| cx.emit(save));
+        frame(cx, window);
+        assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+        assert_eq!(root.read_with(cx, |root, _| root.list().clone()), listed);
+        assert!(!drawn(cx, window, FORM_ID));
+        assert!(!drawn(cx, window, FORM_ERROR_ID));
+        assert!(page_shown(cx, &root));
+    }
     press(cx, window, "escape");
     assert!(!page_shown(cx, &root), "the page has the keys");
 }
@@ -3485,10 +3838,11 @@ fn a_rename_that_cannot_be_saved_is_taken_back(cx: &mut TestAppContext) {
     let home = dir.path().to_owned();
     let TwoOpened { window, root, .. } = open_two(cx, &home);
     activate(cx, window);
+    let before = root.read_with(cx, |root, _| root.list().clone());
     // After the root opened: the save's rename fails.
     block_the_list(&home);
     press(cx, window, "cmd-shift-o");
-    edit(cx, window, &studio());
+    rename(cx, window, &studio());
     press(cx, window, "cmd-a");
     type_text(cx, window, "Lab");
 
@@ -3503,8 +3857,28 @@ fn a_rename_that_cannot_be_saved_is_taken_back(cx: &mut TestAppContext) {
     assert_eq!(row_texts(cx, window, &studio())[0], "Studio");
     assert!(home.join(WORKSPACES_FILE).join("kept").is_file());
     // The form stays, with what was typed.
-    assert_eq!(name_field(cx, window).0, "Lab");
+    assert_eq!(name_field(cx, window, NAME_INPUT_ID).0, "Lab");
     assert!(page_shown(cx, &root));
+
+    // A runtime's edit, the same: taken back in memory too.
+    edit(cx, window, &studio());
+    type_text(cx, window, "Laptop");
+    click(cx, window, SAVE_ID);
+    let said = label(cx, window, FORM_ERROR_ID);
+    assert!(
+        said.starts_with("Could not save the list of Workspaces: "),
+        "{said}"
+    );
+    assert_eq!(root.read_with(cx, |root, _| root.list().clone()), before);
+    assert_eq!(
+        row_texts(cx, window, &studio()),
+        ["Studio", "Open", "Runtime: This computer"]
+    );
+    assert_eq!(
+        name_field(cx, window, RUNTIME_NAME_INPUT_ID),
+        ("Laptop".to_owned(), true)
+    );
+    assert!(home.join(WORKSPACES_FILE).join("kept").is_file());
 }
 
 #[gpui_kit::test]
@@ -3528,7 +3902,7 @@ fn a_remove_that_cannot_be_saved_is_taken_back(cx: &mut TestAppContext) {
     assert_eq!(rows_drawn(cx, window), 2);
     assert_eq!(
         row_texts(cx, window, &studio()),
-        ["Studio", "Runtime: This computer", "Open"]
+        ["Studio", "Open", "Runtime: This computer"]
     );
     assert!(home.join(WORKSPACES_FILE).join("kept").is_file());
     // The sentence goes with the page.
@@ -3545,18 +3919,26 @@ fn an_edit_in_a_second_app_process_is_refused_and_changes_nothing(cx: &mut TestA
     let written = fs::read(home.join(WORKSPACES_FILE)).unwrap();
     let TwoOpened { window, root, .. } = open_listed_with(cx, &home, true);
     activate(cx, window);
+    let before = root.read_with(cx, |root, _| root.list().clone());
     press(cx, window, "cmd-shift-o");
-    edit(cx, window, &studio());
-    press(cx, window, "cmd-a");
-    type_text(cx, window, "Lab");
+    // A rename, then a runtime's edit.
+    for open in [rename as OpenForm, edit] {
+        open(cx, window, &studio());
+        press(cx, window, "cmd-a");
+        type_text(cx, window, "Lab");
 
-    click(cx, window, SAVE_ID);
+        click(cx, window, SAVE_ID);
 
-    assert_eq!(label(cx, window, FORM_ERROR_ID), LIST_READ_ONLY_TEXT);
-    assert_eq!(listed_names(cx, &root), ["Local", "Studio"]);
-    assert_eq!(row_texts(cx, window, &studio())[0], "Studio");
-    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
-    assert!(drawn(cx, window, FORM_ID), "the form stays");
+        assert_eq!(label(cx, window, FORM_ERROR_ID), LIST_READ_ONLY_TEXT);
+        assert_eq!(listed_names(cx, &root), ["Local", "Studio"]);
+        assert_eq!(root.read_with(cx, |root, _| root.list().clone()), before);
+        assert_eq!(
+            row_texts(cx, window, &studio()),
+            ["Studio", "Open", "Runtime: This computer"]
+        );
+        assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+        assert!(drawn(cx, window, FORM_ID), "the form stays");
+    }
 }
 
 #[gpui_kit::test]
@@ -3667,21 +4049,118 @@ fn the_card_sits_above_the_agents(cx: &mut TestAppContext) {
     let home = tempfile::tempdir().unwrap();
     let Opened { window, .. } = open(cx, home.path(), vec![agent("Mercury")]);
 
+    assert_eq!(card_label(cx, window), "Workspace Main, connected");
+    assert_eq!(texts_in(cx, window, CARD_ID), ["Main"]);
     assert_eq!(
-        card_label(cx, window),
-        "Workspace Local, Runtime: This computer, connected"
+        texts_in(cx, window, CARD_RUNTIME_ID),
+        ["Runtime: This computer"]
     );
-    assert_eq!(texts_in(cx, window, CARD_ID), ["Local", "This computer"]);
     let card = bounds(cx, window, CARD_ID);
+    let line = bounds(cx, window, CARD_RUNTIME_ID);
     let left = bounds(cx, window, LEFT_PANE_ID);
-    assert!(card.bottom() <= bounds(cx, window, EXPANDED_TITLE_ID).top());
-    assert!(
-        card.top() >= left.top() && card.left() >= left.left() && card.right() <= left.right(),
-        "in the left pane: {card:?} in {left:?}"
-    );
+    let agents = bounds(cx, window, EXPANDED_TITLE_ID);
+    for element in [card, line] {
+        assert!(
+            element.bottom() <= agents.top(),
+            "{element:?} above {agents:?}"
+        );
+        assert!(
+            element.top() >= left.top()
+                && element.left() >= left.left()
+                && element.right() <= left.right(),
+            "in the left pane: {element:?} in {left:?}"
+        );
+    }
     // The dot, inside the card.
     let dot = bounds(cx, window, CARD_DOT_ID);
     assert!(card.contains(&dot.center()), "{dot:?} in {card:?}");
+}
+
+#[gpui_kit::test]
+fn the_runtimes_line_is_its_own_element_under_the_workspaces_button(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list(&home, json!(STUDIO));
+    let TwoOpened { window, root, .. } = open_listed(cx, &home);
+    assert_eq!(open_id(cx, &root), studio());
+
+    // The Workspace's button holds its name; the runtime's line is drawn
+    // apart from it.
+    assert_eq!(texts_in(cx, window, CARD_ID), ["Studio"]);
+    assert_eq!(
+        texts_in(cx, window, CARD_RUNTIME_ID),
+        ["Runtime: This computer"]
+    );
+    // Under the button and not inside it; in the card, above the agents.
+    let (button, line) = (
+        bounds(cx, window, CARD_ID),
+        bounds(cx, window, CARD_RUNTIME_ID),
+    );
+    assert!(line.top() >= button.bottom(), "{line:?} under {button:?}");
+    assert!(
+        !button.contains(&line.center()),
+        "{line:?} out of {button:?}"
+    );
+    let left = bounds(cx, window, LEFT_PANE_ID);
+    assert!(
+        line.left() >= left.left() && line.right() <= left.right(),
+        "{line:?} in {left:?}"
+    );
+    assert!(line.bottom() <= bounds(cx, window, EXPANDED_TITLE_ID).top());
+
+    // Each has its own name, and each says the connection.
+    assert_eq!(card_label(cx, window), "Workspace Studio, connected");
+    let node_of_line = node(cx, window, CARD_RUNTIME_ID);
+    assert_eq!(node_of_line.role(), Some(Role::Group));
+    assert_eq!(
+        node_of_line.label(),
+        Some("Runtime: This computer, connected")
+    );
+    let version = format!("Daemon {VERSION}, protocol {PROTOCOL}");
+    assert_eq!(
+        node_of_line.description(),
+        Some(format!("Connected. {version}. {NO_READINGS_TEXT}").as_str())
+    );
+    // The popover shows in an active window, as in the app: the activation
+    // has completed before the pointer rests on the line.
+    activate(cx, window);
+    assert_eq!(
+        rested_popover(cx, window, CARD_RUNTIME_ID),
+        [
+            "Runtime: This computer",
+            "Connected",
+            version.as_str(),
+            NO_READINGS_TEXT
+        ]
+    );
+
+    // A click on the line opens nothing, and takes no focus.
+    click(cx, window, CARD_RUNTIME_ID);
+    assert!(!menu_open(cx, window), "a click on the line");
+    assert!(!line_has_focus(cx, window));
+    assert!(!page_shown(cx, &root));
+    point_at(cx, window, STATUS_BAR_ID);
+    wait(cx, window, CLOSE_DELAY);
+
+    // Tab reaches the button, then the line; Enter and Space on the line
+    // open nothing either.
+    tab_to(cx, window, CARD_ID);
+    assert!(card_has_focus(cx, window));
+    press(cx, window, "tab");
+    assert!(line_has_focus(cx, window), "then the line");
+    for key in ["enter", "space"] {
+        press(cx, window, key);
+        assert!(!menu_open(cx, window), "{key} on the line");
+        assert!(!page_shown(cx, &root), "{key}");
+        assert!(line_has_focus(cx, window), "{key}: the focus stays");
+    }
+
+    // A click on the button opens the Workspace's menu.
+    open_card_menu(cx, window);
+    assert_eq!(
+        card_menu(cx, window),
+        ["Local", "✓ Studio", "---", "New Workspace…", "Workspaces…"]
+    );
 }
 
 #[gpui_kit::test]
@@ -3717,10 +4196,7 @@ fn the_card_menu_lists_the_workspaces_and_opens_the_one_chosen(cx: &mut TestAppC
     click(cx, window, workspace_choice_id(&studio()));
 
     assert_eq!(open_id(cx, &root), studio());
-    assert_eq!(
-        card_label(cx, window),
-        "Workspace Studio, Runtime: This computer, connected"
-    );
+    assert_eq!(card_label(cx, window), "Workspace Studio, connected");
     assert!(!menu_open(cx, window));
     assert!(!page_shown(cx, &root));
     assert!(shell_has_focus(cx, window), "the new Workspace's shell");
@@ -3778,7 +4254,7 @@ fn new_workspace_and_workspaces_open_the_page(cx: &mut TestAppContext) {
     click(cx, window, NEW_WORKSPACE_ITEM_ID);
     assert!(page_shown(cx, &root));
     assert!(drawn(cx, window, FORM_ID));
-    assert_eq!(name_field(cx, window), (String::new(), true));
+    assert_eq!(name_field(cx, window, NAME_INPUT_ID), (String::new(), true));
     assert!(!menu_open(cx, window));
 
     press(cx, window, "escape");
@@ -3806,10 +4282,10 @@ fn a_compact_card_is_the_initial_with_its_dot(cx: &mut TestAppContext) {
     });
     frame(cx, window);
 
-    assert_eq!(texts_in(cx, window, CARD_ID), ["L"]);
+    assert_eq!(texts_in(cx, window, CARD_ID), ["M"]);
     assert_eq!(
         card_label(cx, window),
-        "Workspace Local, Runtime: This computer, connected"
+        "Workspace Main, Runtime: This computer, connected"
     );
     let card = bounds(cx, window, CARD_ID);
     assert!(card.contains(&bounds(cx, window, CARD_DOT_ID).center()));
@@ -3819,16 +4295,23 @@ fn a_compact_card_is_the_initial_with_its_dot(cx: &mut TestAppContext) {
     // The runtime's popover is on the card itself, and names the Workspace
     // first: the compact card shows only its initial.
     assert_eq!(popover(cx, window), None, "nothing before hovering");
+    let version = version_line();
     assert_eq!(
         rested_popover(cx, window, CARD_ID),
-        ["Local", "Runtime: This computer", NO_READINGS_TEXT]
+        [
+            "Main",
+            "Runtime: This computer",
+            "Connected",
+            version.as_str(),
+            NO_READINGS_TEXT
+        ]
     );
 
     // Its menu is the same.
     open_card_menu(cx, window);
     assert_eq!(
         card_menu(cx, window),
-        ["✓ Local", "---", "New Workspace…", "Workspaces…"]
+        ["✓ Main", "---", "New Workspace…", "Workspaces…"]
     );
 }
 
@@ -3880,14 +4363,30 @@ fn the_dot_follows_the_connection(cx: &mut TestAppContext) {
         });
         frame(cx, window);
     };
-    assert!(card_label(cx, window).ends_with(", connected"));
+    // What the dot shows is said in words: in the Workspace's button's name
+    // and in the runtime's line's.
+    let names =
+        |cx: &mut TestAppContext| [card_label(cx, window), label(cx, window, CARD_RUNTIME_ID)];
+    assert_eq!(
+        names(cx),
+        [
+            "Workspace Main, connected",
+            "Runtime: This computer, connected"
+        ]
+    );
     assert_eq!(
         dot_paint(cx, window),
         token_background(&native, "status-ok")
     );
 
     connection(cx, Connection::Reconnecting);
-    assert!(card_label(cx, window).ends_with(", connecting"));
+    assert_eq!(
+        names(cx),
+        [
+            "Workspace Main, connecting",
+            "Runtime: This computer, connecting"
+        ]
+    );
     assert_eq!(
         dot_paint(cx, window),
         token_background(&native, "status-warn")
@@ -3897,7 +4396,13 @@ fn the_dot_follows_the_connection(cx: &mut TestAppContext) {
     // get over by itself.
     mismatch.set(true);
     connection(cx, Connection::Reconnecting);
-    assert!(card_label(cx, window).ends_with(", not connected"));
+    assert_eq!(
+        names(cx),
+        [
+            "Workspace Main, not connected",
+            "Runtime: This computer, not connected"
+        ]
+    );
     assert_eq!(
         dot_paint(cx, window),
         token_background(&native, "status-error")
@@ -3905,7 +4410,13 @@ fn the_dot_follows_the_connection(cx: &mut TestAppContext) {
 
     mismatch.set(false);
     connection(cx, Connection::Connected);
-    assert!(card_label(cx, window).ends_with(", connected"));
+    assert_eq!(
+        names(cx),
+        [
+            "Workspace Main, connected",
+            "Runtime: This computer, connected"
+        ]
+    );
     assert_eq!(
         dot_paint(cx, window),
         token_background(&native, "status-ok")
@@ -4025,7 +4536,7 @@ fn the_card_menu_reads_the_list_when_it_opens(cx: &mut TestAppContext) {
 
     // Renamed on the page.
     press(cx, window, "cmd-shift-o");
-    edit(cx, window, &studio());
+    rename(cx, window, &studio());
     press(cx, window, "cmd-a");
     type_text(cx, window, "Lab");
     click(cx, window, SAVE_ID);
@@ -4071,9 +4582,15 @@ fn new_workspace_keeps_a_new_form_already_open(cx: &mut TestAppContext) {
     click(cx, window, NEW_WORKSPACE_ITEM_ID);
 
     assert!(page_shown(cx, &root));
-    assert_eq!(name_field(cx, window), ("Stu".to_owned(), true));
+    assert_eq!(
+        name_field(cx, window, NAME_INPUT_ID),
+        ("Stu".to_owned(), true)
+    );
     type_text(cx, window, "dio");
-    assert_eq!(name_field(cx, window), ("Studio".to_owned(), true));
+    assert_eq!(
+        name_field(cx, window, NAME_INPUT_ID),
+        ("Studio".to_owned(), true)
+    );
 }
 
 #[gpui_kit::test]
@@ -4123,7 +4640,11 @@ fn a_workspace_removed_on_the_page_is_not_opened_from_a_menu_left_over_it(cx: &m
 
     assert!(page_shown(cx, &root), "the page stays");
     assert!(drawn(cx, window, FORM_ID), "and its form");
-    assert_eq!(name_field(cx, window).0, "Stu", "with what was typed");
+    assert_eq!(
+        name_field(cx, window, NAME_INPUT_ID).0,
+        "Stu",
+        "with what was typed"
+    );
     assert!(!shell_has_focus(cx, window));
     assert_eq!(open_id(cx, &root), WorkspaceId::local());
     assert_eq!(folders.borrow().len(), 1, "nothing opened");
@@ -4167,12 +4688,15 @@ fn new_workspace_in_a_second_app_process_opens_the_form_and_the_create_is_refuse
     // As the page's own New Workspace does there.
     click(cx, window, NEW_WORKSPACE_ITEM_ID);
     assert!(page_shown(cx, &root));
-    assert_eq!(name_field(cx, window), (String::new(), true));
+    assert_eq!(name_field(cx, window, NAME_INPUT_ID), (String::new(), true));
     type_text(cx, window, "Annex");
     click(cx, window, CREATE_ID);
 
     assert_eq!(label(cx, window, FORM_ERROR_ID), LIST_READ_ONLY_TEXT);
-    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 2);
+    assert_eq!(
+        root.read_with(cx, |root, _| root.list().workspaces().len()),
+        2
+    );
     assert!(!home.join("app-workspaces").exists(), "no folder was made");
     assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
     assert_eq!(open_id(cx, &root), studio());
@@ -4197,13 +4721,13 @@ fn a_held_list_lists_local_in_the_card_menu_and_new_workspace_creates_nothing(
     open_card_menu(cx, window);
     assert_eq!(
         card_menu(cx, window),
-        ["✓ Local", "---", "New Workspace…", "Workspaces…"]
+        ["✓ Main", "---", "New Workspace…", "Workspaces…"]
     );
 
     // As the page's own New Workspace does there.
     click(cx, window, NEW_WORKSPACE_ITEM_ID);
     assert!(page_shown(cx, &root));
-    assert_eq!(name_field(cx, window), (String::new(), true));
+    assert_eq!(name_field(cx, window, NAME_INPUT_ID), (String::new(), true));
     type_text(cx, window, "Studio");
     click(cx, window, CREATE_ID);
 
@@ -4212,7 +4736,10 @@ fn a_held_list_lists_local_in_the_card_menu_and_new_workspace_creates_nothing(
         said.starts_with("Could not save the list of Workspaces: "),
         "{said}"
     );
-    assert_eq!(root.read_with(cx, |root, _| root.list().entries().len()), 1);
+    assert_eq!(
+        root.read_with(cx, |root, _| root.list().workspaces().len()),
+        1
+    );
     assert_eq!(folders.borrow().len(), 1, "nothing opened");
     assert!(!home.join("app-workspaces").exists(), "no folder was made");
     assert_eq!(
@@ -4237,13 +4764,15 @@ fn a_hand_edited_name_keeps_the_card_on_two_lines(cx: &mut TestAppContext) {
 
     assert_eq!(
         card_label(cx, window),
-        format!("Workspace {shown}, Runtime: This computer, connected")
+        format!("Workspace {shown}, connected")
     );
+    assert_eq!(texts_in(cx, window, CARD_ID), [shown.as_str()]);
     assert_eq!(
-        texts_in(cx, window, CARD_ID),
-        [shown.as_str(), "This computer"]
+        texts_in(cx, window, CARD_RUNTIME_ID),
+        ["Runtime: This computer"]
     );
     let long = bounds(cx, window, CARD_ID);
+    let long_line = bounds(cx, window, CARD_RUNTIME_ID);
     let left = bounds(cx, window, LEFT_PANE_ID);
     assert!(long.right() <= left.right(), "{long:?} in {left:?}");
     // The name is cut to the card's width, not drawn past it.
@@ -4263,8 +4792,11 @@ fn a_hand_edited_name_keeps_the_card_on_two_lines(cx: &mut TestAppContext) {
     click(cx, window, workspace_choice_id(&WorkspaceId::local()));
 
     assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    // The button and the line under it, one line each either way.
     let short = bounds(cx, window, CARD_ID);
-    assert_eq!(long.size.height, short.size.height, "two lines either way");
+    assert_eq!(long.size.height, short.size.height, "the button");
+    let short_line = bounds(cx, window, CARD_RUNTIME_ID);
+    assert_eq!(long_line.size.height, short_line.size.height, "the line");
 }
 
 // ---- Another tool's files in the app home ---------------------------------
@@ -4326,7 +4858,7 @@ fn another_tools_workspaces_file_and_folder_are_left_as_they_are(cx: &mut TestAp
     // A launch.
     let TwoOpened { window, root, .. } = open_listed(cx, &home);
     assert_eq!(open_id(cx, &root), WorkspaceId::local());
-    assert_eq!(listed_names(cx, &root), ["Local"]);
+    assert_eq!(listed_names(cx, &root), ["Main"]);
     assert_eq!(foreign_files(&home), before, "after the launch");
     assert!(!home.join("workspaces.json.unreadable").exists());
 
@@ -4334,7 +4866,7 @@ fn another_tools_workspaces_file_and_folder_are_left_as_they_are(cx: &mut TestAp
     let created = cx
         .update_window(window.into(), |_, window, cx| {
             root.update(cx, |root, cx| {
-                root.create_workspace("Studio".into(), Runtime::Local, window, cx)
+                root.create_workspace("Studio".into(), None, Place::ThisComputer, window, cx)
             })
         })
         .unwrap()
@@ -4350,28 +4882,29 @@ fn another_tools_workspaces_file_and_folder_are_left_as_they_are(cx: &mut TestAp
 
     // A rename and a remove.
     root.update(cx, |root, cx| {
-        root.edit_workspace(&created, "Lab".into(), Runtime::Local, cx)
+        root.rename_workspace(&created, "Lab".into(), cx)
     })
     .unwrap();
-    assert_eq!(listed_names(cx, &root), ["Local", "Lab"]);
+    assert_eq!(listed_names(cx, &root), ["Main", "Lab"]);
     assert_eq!(foreign_files(&home), before, "after the rename");
     root.update(cx, |root, cx| root.remove_workspace(&created, cx))
         .unwrap();
-    assert_eq!(listed_names(cx, &root), ["Local"]);
+    assert_eq!(listed_names(cx, &root), ["Main"]);
     assert_eq!(foreign_files(&home), before, "after the remove");
 
     // The app's own list and folder, beside them.
     assert_eq!(
         names(&read_json(&home.join("app-workspaces.json"))),
-        ["Local"]
+        ["Main"]
     );
     assert!(home.join("app-workspaces").join(created.as_str()).is_dir());
     assert!(!home.join("workspaces.json.unreadable").exists());
 }
 
-// ---- A Workspace on another machine -------------------------------------------
+// ---- A runtime on another machine ---------------------------------------------
 
-/// The id of an SSH Workspace in the lists these tests write.
+/// The id of a Workspace whose runtime is another machine, in the lists
+/// these tests write.
 const FAR: &str = "5a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
 
 fn far() -> WorkspaceId {
@@ -4382,8 +4915,9 @@ fn build_example() -> Destination {
     Destination::parse("dev@build.example").unwrap()
 }
 
-/// The list local, Studio, then `build box` on another machine, with
-/// `runtime` as its runtime in the file; `last_opened` as given.
+/// The list local, Studio, then `build box`, whose runtime is another
+/// machine, with `runtime` as its runtime in the file; `last_opened` as
+/// given.
 fn write_list_with_far(home: &Path, runtime: Value, last_opened: Value) {
     write_list(home, last_opened);
     let mut list = read_json(&home.join(WORKSPACES_FILE));
@@ -4465,8 +4999,69 @@ fn top(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) ->
     top
 }
 
+/// Lab's id in the list of [`the_banner_names_the_runtime_and_never_the_workspace`].
+const LAB: &str = "8c3d4e5f-6a7b-4c8d-9e0f-1a2b3c4d5e6f";
+
 #[gpui_kit::test]
-fn a_new_ssh_workspace_is_saved_then_opened(cx: &mut TestAppContext) {
+fn the_banner_names_the_runtime_and_never_the_workspace(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // No Workspace is named as its runtime is shown: Studio's runtime is
+    // this computer, Lab's this computer named "Laptop", build box's
+    // dev@build.example, unnamed.
+    let list = json!({"version": 1, "last_opened": STUDIO,
+        "workspaces": [{"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+                       {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local"}},
+                       {"id": LAB, "name": "Lab", "runtime": {"kind": "local", "name": "Laptop"}},
+                       {"id": FAR, "name": "build box", "runtime": far_runtime()}]});
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+    // Shells that stay connecting: no link ever connects them.
+    let (mut offline, _) = offline_shells(&home, |_| vec![]);
+    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| ShellOptions {
+        model: ShellModel::new(),
+        ..offline(workspace, folder)
+    });
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+    );
+    frame(cx, window);
+    assert_eq!(open_id(cx, &root), studio());
+
+    let lab = WorkspaceId::parse(LAB).unwrap();
+    for (opened, runtime) in [
+        (None, "this computer"),
+        (Some(lab), "Laptop"),
+        (Some(far()), "dev@build.example"),
+    ] {
+        if let Some(id) = opened {
+            open_workspace(cx, window, &root, &id);
+            assert_eq!(open_id(cx, &root), id);
+        }
+        assert_eq!(
+            shell_state(cx, &root).read_with(cx, |state, _| state.runtime_name().to_owned()),
+            runtime
+        );
+        let headline = format!("Connecting to the daemon on {runtime}…");
+        let (banner, status) = (banner_text(cx, window), status_text(cx, window));
+        assert_eq!((banner.as_str(), status.as_str()), (&*headline, &*headline));
+        for workspace in ["Studio", "Lab", "build box"] {
+            assert!(
+                !banner.contains(workspace) && !status.contains(workspace),
+                "{banner:?} {status:?}"
+            );
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn a_new_workspace_whose_runtime_is_another_machine_is_saved_then_opened(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_owned();
     let (window, root, asked) = open_tall(cx, &home);
@@ -4501,6 +5096,7 @@ fn a_new_ssh_workspace_is_saved_then_opened(cx: &mut TestAppContext) {
     // In the design's order, top to bottom.
     let order = [
         NAME_INPUT_ID,
+        RUNTIME_NAME_INPUT_ID,
         WHERE_ID,
         DESTINATION_INPUT_ID,
         SSH_PORT_INPUT_ID,
@@ -4520,6 +5116,11 @@ fn a_new_ssh_workspace_is_saved_then_opened(cx: &mut TestAppContext) {
 
     fill(cx, window, NAME_INPUT_ID, "build box");
     fill(cx, window, DESTINATION_INPUT_ID, "dev@build.example");
+    // The runtime's name is left blank: its default is only a hint.
+    assert_eq!(
+        field(cx, window, RUNTIME_NAME_INPUT_ID),
+        (String::new(), Some("dev@build.example".to_owned()))
+    );
     click(cx, window, CREATE_ID);
 
     let id = open_id(cx, &root);
@@ -4538,8 +5139,8 @@ fn a_new_ssh_workspace_is_saved_then_opened(cx: &mut TestAppContext) {
     let opened = asked.borrow().last().cloned().expect("a shell was built");
     assert_eq!(opened.id, id);
     assert_eq!(
-        opened.runtime,
-        Runtime::Ssh(SshRuntime::new(build_example()))
+        opened.runtime().unwrap().place,
+        Place::Ssh(SshRuntime::new(build_example()))
     );
     assert_eq!(workspace_name(cx, &root), "build box");
     assert!(!page_shown(cx, &root));
@@ -4547,7 +5148,7 @@ fn a_new_ssh_workspace_is_saved_then_opened(cx: &mut TestAppContext) {
     press(cx, window, "cmd-shift-o");
     assert_eq!(
         row_texts(cx, window, &id),
-        ["build box", "Runtime: dev@build.example", "Back to it"]
+        ["build box", "Back to it", "Runtime: dev@build.example"]
     );
 }
 
@@ -4561,6 +5162,7 @@ fn the_form_refuses_under_each_field_and_sends_nothing(cx: &mut TestAppContext) 
     click(cx, window, NEW_WORKSPACE_ID);
     click(cx, window, WHERE_SSH_ID);
     fill(cx, window, NAME_INPUT_ID, "build box");
+    fill(cx, window, RUNTIME_NAME_INPUT_ID, &"é".repeat(61));
     fill(cx, window, DESTINATION_INPUT_ID, "-x");
     fill(cx, window, SSH_PORT_INPUT_ID, "0");
     fill(cx, window, HOME_INPUT_ID, "src");
@@ -4571,6 +5173,7 @@ fn the_form_refuses_under_each_field_and_sends_nothing(cx: &mut TestAppContext) 
     click(cx, window, CREATE_ID);
 
     let refusals = [
+        (RUNTIME_NAME_ERROR_ID, NAME_TOO_LONG),
         (DESTINATION_ERROR_ID, DESTINATION_INVALID),
         (SSH_PORT_ERROR_ID, PORT_INVALID),
         (HOME_ERROR_ID, HOME_INVALID),
@@ -4595,6 +5198,7 @@ fn the_form_refuses_under_each_field_and_sends_nothing(cx: &mut TestAppContext) 
     );
     // Each refusal sits under its own field.
     for (error, input) in [
+        (RUNTIME_NAME_ERROR_ID, RUNTIME_NAME_INPUT_ID),
         (DESTINATION_ERROR_ID, DESTINATION_INPUT_ID),
         (HOME_ERROR_ID, HOME_INPUT_ID),
         (HTTPS_PORT_ERROR_ID, HTTPS_PORT_INPUT_ID),
@@ -4639,6 +5243,10 @@ fn the_form_refuses_under_each_field_and_sends_nothing(cx: &mut TestAppContext) 
     fill(cx, window, DESTINATION_INPUT_ID, "dev@build.example");
     fill(cx, window, SSH_PORT_INPUT_ID, "2222");
     fill(cx, window, HOME_INPUT_ID, "/path/to/smithagents");
+    // A blank runtime name is no name.
+    assert!(drawn(cx, window, RUNTIME_NAME_ERROR_ID));
+    fill(cx, window, RUNTIME_NAME_INPUT_ID, " ");
+    assert!(!drawn(cx, window, RUNTIME_NAME_ERROR_ID));
     click(cx, window, CREATE_ID);
 
     let id = open_id(cx, &root);
@@ -4671,6 +5279,12 @@ fn this_computer_hides_the_ssh_fields_and_their_refusals(cx: &mut TestAppContext
     for id in [DESTINATION_INPUT_ID, DESTINATION_ERROR_ID, CONNECTION_ID] {
         assert!(!drawn(cx, window, id), "{id} is drawn");
     }
+    // The runtime's name is not an SSH field: it stays, its default this
+    // computer's.
+    assert_eq!(
+        field(cx, window, RUNTIME_NAME_INPUT_ID),
+        (String::new(), Some("This computer".to_owned()))
+    );
     click(cx, window, CREATE_ID);
     let id = open_id(cx, &root);
     assert!(!id.is_local());
@@ -4681,19 +5295,209 @@ fn this_computer_hides_the_ssh_fields_and_their_refusals(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
-fn editing_an_ssh_workspace_keeps_its_runtime(cx: &mut TestAppContext) {
+fn a_new_workspace_can_name_its_first_runtime(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let (window, root, asked) = open_tall(cx, &home);
+    click(cx, window, NEW_WORKSPACE_ID);
+
+    // The Workspace's name, then its runtime's group: the runtime's name,
+    // then the choice. Each is named as its caption reads, top to bottom.
+    let mut tops = Vec::new();
+    for (id, name) in [
+        (NAME_INPUT_ID, "Name"),
+        (RUNTIME_NAME_INPUT_ID, "Runtime name"),
+        (WHERE_ID, "Runtime"),
+    ] {
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find(id).label(), Some(name), "{id}");
+        })
+        .unwrap();
+        tops.push(top(cx, window, id));
+    }
+    assert!(tops.windows(2).all(|pair| pair[0] < pair[1]), "{tops:?}");
+    // The keyboard goes the same way.
+    assert!(has_focus(cx, window, NAME_INPUT_ID));
+    for (key, to) in [
+        ("tab", RUNTIME_NAME_INPUT_ID),
+        ("tab", WHERE_LOCAL_ID),
+        ("shift-tab", RUNTIME_NAME_INPUT_ID),
+        ("shift-tab", NAME_INPUT_ID),
+    ] {
+        press(cx, window, key);
+        assert!(has_focus(cx, window, to), "{key} to {to}");
+    }
+
+    // The runtime name's placeholder is the default the runtime would have
+    // with what the form holds: this computer's; on another machine none
+    // while the SSH destination is blank, then the destination as typed
+    // and trimmed.
+    let placeholder = |cx: &mut TestAppContext| field(cx, window, RUNTIME_NAME_INPUT_ID).1;
+    assert_eq!(
+        field(cx, window, RUNTIME_NAME_INPUT_ID),
+        (String::new(), Some("This computer".to_owned()))
+    );
+    click(cx, window, WHERE_SSH_ID);
+    assert_eq!(placeholder(cx), None);
+    fill(cx, window, DESTINATION_INPUT_ID, " dev@build.example ");
+    assert_eq!(placeholder(cx).as_deref(), Some("dev@build.example"));
+    // It follows the choice, made with the pointer or the arrow keys.
+    click(cx, window, WHERE_LOCAL_ID);
+    assert_eq!(placeholder(cx).as_deref(), Some("This computer"));
+    click(cx, window, NAME_INPUT_ID);
+    press(cx, window, "tab");
+    press(cx, window, "tab");
+    assert!(has_focus(cx, window, WHERE_LOCAL_ID));
+    press(cx, window, "down");
+    assert_eq!(chosen(cx, window, WHERE_ID), "Another machine, over SSH");
+    assert_eq!(placeholder(cx).as_deref(), Some("dev@build.example"));
+    press(cx, window, "up");
+    assert_eq!(chosen(cx, window, WHERE_ID), "This computer");
+    assert_eq!(placeholder(cx).as_deref(), Some("This computer"));
+
+    fill(cx, window, NAME_INPUT_ID, "Studio");
+    fill(cx, window, RUNTIME_NAME_INPUT_ID, " Laptop ");
+    click(cx, window, CREATE_ID);
+
+    // Saved as typed and trimmed, and opened with it.
+    let studio = open_id(cx, &root);
+    assert!(!studio.is_local());
+    assert_eq!(
+        read_json(&home.join(WORKSPACES_FILE))["workspaces"][1],
+        json!({"id": studio.as_str(), "name": "Studio",
+            "runtime": {"kind": "local", "name": "Laptop"}})
+    );
+    let opened = asked.borrow().last().cloned().expect("a shell was built");
+    assert_eq!(
+        (opened.id.clone(), opened.runtime().unwrap().name.as_deref()),
+        (studio.clone(), Some("Laptop"))
+    );
+    assert_eq!(
+        shell_state(cx, &root).read_with(cx, |state, _| state.runtime_name().to_owned()),
+        "Laptop"
+    );
+    press(cx, window, "cmd-shift-o");
+    assert_eq!(
+        row_texts(cx, window, &studio),
+        ["Studio", "Back to it", "Runtime: Laptop · This computer"]
+    );
+
+    // Without a runtime name the placeholder is not saved: the file is
+    // written exactly as an app without runtime names writes it.
+    click(cx, window, NEW_WORKSPACE_ID);
+    fill(cx, window, NAME_INPUT_ID, "Lab");
+    assert_eq!(
+        field(cx, window, RUNTIME_NAME_INPUT_ID),
+        (String::new(), Some("This computer".to_owned()))
+    );
+    click(cx, window, CREATE_ID);
+    let lab = open_id(cx, &root);
+    assert!(!lab.is_local() && lab != studio);
+    let expected = json!({"version": 1, "last_opened": lab.as_str(), "workspaces": [
+        {"id": "local", "name": "Main", "runtime": {"kind": "local"}},
+        {"id": studio.as_str(), "name": "Studio", "runtime": {"kind": "local", "name": "Laptop"}},
+        {"id": lab.as_str(), "name": "Lab", "runtime": {"kind": "local"}},
+    ]});
+    assert_eq!(
+        fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap(),
+        serde_json::to_string_pretty(&expected).unwrap()
+    );
+}
+
+#[gpui_kit::test]
+fn a_runtime_name_longer_than_60_characters_is_refused(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let TwoOpened {
+        window,
+        root,
+        folders,
+        ..
+    } = open_form(cx, &home);
+    type_text(cx, window, "Studio");
+    press(cx, window, "tab");
+    type_text(cx, window, &"é".repeat(61));
+
+    press(cx, window, "enter");
+
+    // Under its own field, and announced as every field's refusal is; the
+    // field keeps what was typed, and the focus.
+    assert_eq!(
+        label(cx, window, RUNTIME_NAME_ERROR_ID),
+        "A name has at most 60 characters."
+    );
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(RUNTIME_NAME_ERROR_ID).role(),
+            Some(Role::Status)
+        );
+    })
+    .unwrap();
+    let tops =
+        [RUNTIME_NAME_INPUT_ID, RUNTIME_NAME_ERROR_ID, WHERE_ID].map(|id| top(cx, window, id));
+    assert!(tops[0] < tops[1] && tops[1] < tops[2], "{tops:?}");
+    assert!(
+        !drawn(cx, window, NAME_ERROR_ID),
+        "the Workspace's name passes"
+    );
+    assert_eq!(
+        name_field(cx, window, RUNTIME_NAME_INPUT_ID),
+        ("é".repeat(61), true)
+    );
+    // Nothing is created.
+    assert!(!home.join(WORKSPACES_FILE).exists());
+    assert!(!home.join("app-workspaces").exists());
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    assert_eq!(folders.borrow().len(), 1, "nothing opened");
+    assert!(page_shown(cx, &root));
+
+    // The root checks it again: nothing is created either.
+    let created = cx
+        .update_window(window.into(), |_, window, cx| {
+            root.update(cx, |root, cx| {
+                root.create_workspace(
+                    "Studio".into(),
+                    Some("é".repeat(61)),
+                    Place::ThisComputer,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .unwrap();
+    assert_eq!(created, Err("A name has at most 60 characters.".to_owned()));
+    assert!(!home.join(WORKSPACES_FILE).exists());
+    assert!(!home.join("app-workspaces").exists());
+    assert_eq!(folders.borrow().len(), 1, "nothing opened");
+
+    // The sentence goes once the name changes; sixty characters are taken.
+    press(cx, window, "backspace");
+    assert!(!drawn(cx, window, RUNTIME_NAME_ERROR_ID));
+    press(cx, window, "enter");
+    let id = open_id(cx, &root);
+    assert!(!id.is_local());
+    assert_eq!(
+        read_json(&home.join(WORKSPACES_FILE))["workspaces"][1]["runtime"],
+        json!({"kind": "local", "name": "é".repeat(60)})
+    );
+}
+
+#[gpui_kit::test]
+fn editing_a_runtime_on_another_machine_keeps_its_kind(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_owned();
     write_list_with_far(&home, far_runtime(), Value::Null);
     let (window, root, _) = open_tall(cx, &home);
     assert_eq!(
         row_texts(cx, window, &far()),
-        ["build box", "Runtime: dev@build.example", "Open"]
+        ["build box", "Open", "Runtime: dev@build.example"]
     );
 
     edit(cx, window, &far());
 
-    assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit build box");
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit dev@build.example");
     assert_eq!(
         label(cx, window, WHERE_ID),
         "Runtime: Another machine, over SSH"
@@ -4734,22 +5538,26 @@ fn editing_an_ssh_workspace_keeps_its_runtime(cx: &mut TestAppContext) {
 
     // The root takes no other kind of runtime for it, and checks the ports
     // again.
+    let runtime = first_runtime(cx, &root, &far());
     let moved = root.update(cx, |root, cx| {
-        root.edit_workspace(&far(), "build box".into(), Runtime::Local, cx)
+        root.edit_runtime(&far(), &runtime, None, Place::ThisComputer, cx)
     });
-    assert!(moved.is_err(), "{moved:?}");
-    let port_zero = Runtime::Ssh(SshRuntime {
+    assert_eq!(
+        moved,
+        Err("A runtime cannot be changed from this computer to another machine, or back.".into())
+    );
+    let port_zero = Place::Ssh(SshRuntime {
         https_port: 0,
         ..SshRuntime::new(build_example())
     });
     let refused = root.update(cx, |root, cx| {
-        root.edit_workspace(&far(), "build box".into(), port_zero.clone(), cx)
+        root.edit_runtime(&far(), &runtime, None, port_zero.clone(), cx)
     });
     assert_eq!(refused, Err(PORT_INVALID.to_owned()));
     let created = cx
         .update_window(window.into(), |_, window, cx| {
             root.update(cx, |root, cx| {
-                root.create_workspace("again".into(), port_zero, window, cx)
+                root.create_workspace("again".into(), None, port_zero, window, cx)
             })
         })
         .unwrap();
@@ -4765,15 +5573,16 @@ fn editing_an_ssh_workspace_keeps_its_runtime(cx: &mut TestAppContext) {
     );
 }
 
-/// A second Workspace on the same machine as `build box`, for the reopen
-/// test: a switch from one SSH Workspace to another.
+/// A second Workspace whose runtime is on the same machine as `build
+/// box`'s, for the reopen test: a switch between two Workspaces whose
+/// runtimes are on another machine.
 const NEAR: &str = "6b2c3d4e-5f60-4b7c-9d8e-0f1a2b3c4d5e";
 
 #[gpui_kit::test]
 fn reopening_a_stopped_workspace_drops_its_old_link_first(cx: &mut TestAppContext) {
-    // Two Workspaces on the fake remote, over fake-ssh and the SSH
-    // port-forward (the daemon opens no network port), with the links the
-    // app builds for them; `build box` is opened at launch.
+    // Two Workspaces whose runtimes are on the fake remote, over fake-ssh
+    // and the SSH port-forward (the daemon opens no network port), with the
+    // links the app builds for them; `build box` is opened at launch.
     allow_link_threads(cx);
     let fake = FakeRemote::new();
     let dir = tempfile::tempdir().unwrap();
@@ -4812,25 +5621,26 @@ fn reopening_a_stopped_workspace_drops_its_old_link_first(cx: &mut TestAppContex
     let first_relay: Rc<Cell<Option<u16>>> = Rc::default();
     let (built, seen, relay_port) = (remotes.clone(), at_each_build.clone(), first_relay.clone());
     let (mut offline, _) = offline_shells(&home, |_| vec![]);
-    let shells: ShellFactory = Box::new(
-        move |workspace: &Workspace, folder: &Path| match &workspace.runtime {
-            Runtime::Local => offline(workspace, folder),
-            Runtime::Ssh(_) => {
-                let free = relay_port
-                    .get()
-                    .map(|port| std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
-                seen.borrow_mut().push((alive(&built), free));
-                let mut options = shell_options(&app, workspace, folder);
-                let link = options.link.as_ref().expect("a link");
-                let DaemonPlace::Remote { remote, .. } = &link.daemon else {
-                    panic!("not a remote link: {:?}", link.daemon);
-                };
-                built.borrow_mut().push(Arc::downgrade(remote));
-                options.system_appearance = Some(FakeAppearance::new(Appearance::Dark));
-                options
+    let shells: ShellFactory =
+        Box::new(move |workspace: &Workspace, folder: &Path| {
+            match &workspace.runtime().unwrap().place {
+                Place::ThisComputer => offline(workspace, folder),
+                Place::Ssh(_) => {
+                    let free = relay_port
+                        .get()
+                        .map(|port| std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
+                    seen.borrow_mut().push((alive(&built), free));
+                    let mut options = shell_options(&app, workspace, folder);
+                    let link = options.link.as_ref().expect("a link");
+                    let DaemonPlace::Remote { remote, .. } = &link.daemon else {
+                        panic!("not a remote link: {:?}", link.daemon);
+                    };
+                    built.borrow_mut().push(Arc::downgrade(remote));
+                    options.system_appearance = Some(FakeAppearance::new(Appearance::Dark));
+                    options
+                }
             }
-        },
-    );
+        });
     let (tab_host, _, _) = recording_engine();
     let (window, root) = open_root(
         cx,
@@ -4881,8 +5691,9 @@ fn reopening_a_stopped_workspace_drops_its_old_link_first(cx: &mut TestAppContex
     );
     assert_eq!(alive(&remotes), 1);
 
-    // Away to the other Workspace on that machine: the old shell's link, its
-    // relay and its thread went before the next shell was asked for.
+    // Away to the other Workspace, whose runtime is on that machine: the old
+    // shell's link, its relay and its thread went before the next shell was
+    // asked for.
     open_workspace(cx, window, &root, &near);
     assert_eq!(open_id(cx, &root), near);
     assert_eq!(
@@ -4919,9 +5730,10 @@ fn reopening_a_stopped_workspace_drops_its_old_link_first(cx: &mut TestAppContex
 
 #[gpui_kit::test]
 fn ssh_entries_this_version_cannot_read_are_kept_and_never_reach_ssh(cx: &mut TestAppContext) {
-    // Local, a good Workspace on the fake remote (no daemon there: its link
-    // checks, then stops), and eight SSH entries this version cannot read,
-    // each marked with "bad" where a leak to ssh would show it.
+    // Local, a good Workspace whose runtime is on the fake remote (no daemon
+    // there: its link checks, then stops), and eight SSH entries this
+    // version cannot read, each marked with "bad" where a leak to ssh would
+    // show it.
     allow_link_threads(cx);
     let fake = FakeRemote::without_daemon();
     let dir = tempfile::tempdir().unwrap();
@@ -4978,15 +5790,16 @@ fn ssh_entries_this_version_cannot_read_are_kept_and_never_reach_ssh(cx: &mut Te
         ssh_program: fake.ssh().program().to_owned(),
     };
     let (mut offline, _) = offline_shells(&home, |_| vec![]);
-    let shells: ShellFactory = Box::new(
-        move |workspace: &Workspace, folder: &Path| match &workspace.runtime {
-            Runtime::Local => offline(workspace, folder),
-            Runtime::Ssh(_) => ShellOptions {
-                system_appearance: Some(FakeAppearance::new(Appearance::Dark)),
-                ..shell_options(&app, workspace, folder)
-            },
-        },
-    );
+    let shells: ShellFactory =
+        Box::new(move |workspace: &Workspace, folder: &Path| {
+            match &workspace.runtime().unwrap().place {
+                Place::ThisComputer => offline(workspace, folder),
+                Place::Ssh(_) => ShellOptions {
+                    system_appearance: Some(FakeAppearance::new(Appearance::Dark)),
+                    ..shell_options(&app, workspace, folder)
+                },
+            }
+        });
     let (tab_host, _, _) = recording_engine();
     let (window, root) = open_root(
         cx,
@@ -5000,7 +5813,7 @@ fn ssh_entries_this_version_cannot_read_are_kept_and_never_reach_ssh(cx: &mut Te
     frame(cx, window);
     assert_eq!(open_id(cx, &root), WorkspaceId::local());
     assert_eq!(
-        root.read_with(cx, |root, _| root.list().entries().len()),
+        root.read_with(cx, |root, _| root.list().workspaces().len()),
         11
     );
 
@@ -5015,7 +5828,7 @@ fn ssh_entries_this_version_cannot_read_are_kept_and_never_reach_ssh(cx: &mut Te
     }
     assert_eq!(
         row_texts(cx, window, &far()),
-        ["build box", "Runtime: dev@build.example", "Open"]
+        ["build box", "Open", "Runtime: dev@build.example"]
     );
     press(cx, window, "escape");
 
@@ -5037,11 +5850,13 @@ fn ssh_entries_this_version_cannot_read_are_kept_and_never_reach_ssh(cx: &mut Te
     for (id, _) in &bad {
         open_workspace(cx, window, &root, id);
         assert_eq!(open_id(cx, &root), far(), "a bad entry is never opened");
+        let runtime = first_runtime(cx, &root, id);
         let edited = root.update(cx, |root, cx| {
-            root.edit_workspace(
+            root.edit_runtime(
                 id,
-                "x".into(),
-                Runtime::Ssh(SshRuntime::new(build_example())),
+                &runtime,
+                Some("x".into()),
+                Place::Ssh(SshRuntime::new(build_example())),
                 cx,
             )
         });
@@ -5051,7 +5866,7 @@ fn ssh_entries_this_version_cannot_read_are_kept_and_never_reach_ssh(cx: &mut Te
     let created = cx
         .update_window(window.into(), |_, window, cx| {
             root.update(cx, |root, cx| {
-                root.create_workspace("New".into(), Runtime::Local, window, cx)
+                root.create_workspace("New".into(), None, Place::ThisComputer, window, cx)
             })
         })
         .unwrap()
@@ -5112,9 +5927,10 @@ fn focused_and_shown(
     seen
 }
 
-/// The Edit form opened with the pointer from a row the page was scrolled
-/// down to: the form is drawn above the rows, out of view, so it is
-/// scrolled into view once, its name field shown with the focus.
+/// The Rename form, then a runtime's Edit form, opened with the pointer from
+/// a card the page was scrolled down to: the form is drawn above the cards,
+/// out of view, so it is scrolled into view once, its first field shown with
+/// the focus.
 #[gpui_kit::test]
 fn the_edit_form_opened_with_the_pointer_is_scrolled_into_view(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -5146,22 +5962,29 @@ fn the_edit_form_opened_with_the_pointer_is_scrolled_into_view(cx: &mut TestAppC
     frame(cx, window);
     activate(cx, window);
     press(cx, window, "cmd-shift-o");
-    wheel(cx, window, -100_000.);
     let last = WorkspaceId::parse(ids.last().unwrap()).unwrap();
-    let page = bounds_of(cx, window, PAGE_ID);
-    let row = bounds(cx, window, workspace_menu_id(&last));
-    assert!(
-        row.bottom() <= page.bottom() && row.top() >= page.top(),
-        "set-up: the last row's menu in view"
-    );
+    let forms: [(OpenForm, ElementId, &'static str); 2] = [
+        (rename, workspace_menu_id(&last), NAME_INPUT_ID),
+        (edit, runtime_menu_id(&last, 0), RUNTIME_NAME_INPUT_ID),
+    ];
+    for (open, menu, first) in forms {
+        wheel(cx, window, -100_000.);
+        let page = bounds_of(cx, window, PAGE_ID);
+        let row = bounds(cx, window, menu.clone());
+        assert!(
+            row.bottom() <= page.bottom() && row.top() >= page.top(),
+            "set-up: the last card's menu in view: {menu:?}"
+        );
 
-    edit(cx, window, &last);
+        open(cx, window, &last);
 
-    assert_eq!(
-        focused_and_shown(cx, window, NAME_INPUT_ID),
-        (true, true),
-        "the form's name field, focused and in view"
-    );
+        assert_eq!(
+            focused_and_shown(cx, window, first),
+            (true, true),
+            "the form's first field, focused and in view: {first}"
+        );
+        click(cx, window, CANCEL_FORM_ID);
+    }
 }
 
 /// The form's two choices take the arrow keys, as the Settings pane's radio
@@ -5188,6 +6011,8 @@ fn the_forms_choices_take_the_arrow_keys(cx: &mut TestAppContext) {
     press(cx, window, "cmd-shift-o");
     click(cx, window, NEW_WORKSPACE_ID);
     fill(cx, window, NAME_INPUT_ID, "build box");
+    press(cx, window, "tab");
+    assert!(has_focus(cx, window, RUNTIME_NAME_INPUT_ID));
     press(cx, window, "tab");
     assert!(has_focus(cx, window, WHERE_LOCAL_ID));
     assert!(!drawn(cx, window, DESTINATION_INPUT_ID));
@@ -5261,6 +6086,7 @@ fn at_the_apps_window_size_the_page_shows_the_focused_field_and_the_first_refusa
     // From the name to Create Workspace by Tab: each stop is drawn in view.
     fill(cx, window, NAME_INPUT_ID, "build box");
     let stops = [
+        RUNTIME_NAME_INPUT_ID,
         WHERE_LOCAL_ID,
         WHERE_SSH_ID,
         DESTINATION_INPUT_ID,
@@ -5415,8 +6241,6 @@ fn coming_back_to_the_window_leaves_the_page_where_it_was(cx: &mut TestAppContex
     VisualTestContext::from_window(window.into(), cx).deactivate_window();
     frame(cx, window);
     activate(cx, window);
-    // The test platform makes the window active when its tasks run.
-    cx.run_until_parked();
     frame(cx, window);
 
     assert_eq!(
@@ -5427,7 +6251,10 @@ fn coming_back_to_the_window_leaves_the_page_where_it_was(cx: &mut TestAppContex
     assert_eq!(focused_and_shown(cx, window, NAME_INPUT_ID), (true, false));
     // The keyboard still does.
     press(cx, window, "tab");
-    assert_eq!(focused_and_shown(cx, window, WHERE_LOCAL_ID), (true, true));
+    assert_eq!(
+        focused_and_shown(cx, window, RUNTIME_NAME_INPUT_ID),
+        (true, true)
+    );
 }
 
 #[gpui_kit::test]
@@ -5437,6 +6264,7 @@ fn enter_in_the_field_refused_shows_its_refusal(cx: &mut TestAppContext) {
     let window = open_ssh_form_at_the_apps_size(cx, dir.path());
     fill(cx, window, NAME_INPUT_ID, "build box");
     let to_the_address = [
+        RUNTIME_NAME_INPUT_ID,
         WHERE_LOCAL_ID,
         WHERE_SSH_ID,
         DESTINATION_INPUT_ID,
@@ -5522,7 +6350,7 @@ fn card_tooltip(cx: &mut TestAppContext, window: WindowHandle<Root>, name: &str)
 }
 
 #[gpui_kit::test]
-fn the_card_of_a_remote_workspace_follows_its_path(cx: &mut TestAppContext) {
+fn the_card_follows_the_path_to_a_runtime_on_another_machine(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_owned();
     write_list_with_far(&home, far_runtime(), json!(FAR));
@@ -5559,15 +6387,17 @@ fn the_card_of_a_remote_workspace_follows_its_path(cx: &mut TestAppContext) {
         shell_state(cx, &root).update(cx, |state, cx| state.dispatch(action, cx));
         frame(cx, window);
     };
+    // The runtime's line as drawn, and its name, which says the connection.
+    let line = |cx: &mut TestAppContext| texts_in(cx, window, CARD_RUNTIME_ID);
     let runtime = |cx: &mut TestAppContext| label(cx, window, CARD_RUNTIME_ID);
+    let version = version_line();
+    const LINE: &str = "Runtime: dev@build.example";
 
     // Connected (the offline shell) before the link said its path: the
-    // destination alone.
-    assert_eq!(
-        card_label(cx, window),
-        "Workspace build box, Runtime: dev@build.example, connected"
-    );
-    assert_eq!(runtime(cx), "Runtime: dev@build.example");
+    // word alone.
+    assert_eq!(card_label(cx, window), "Workspace build box, connected");
+    assert_eq!(runtime(cx), "Runtime: dev@build.example, connected");
+    assert_eq!(line(cx), [LINE]);
 
     // A connect's last actions, in the link's order.
     dispatch(
@@ -5585,35 +6415,33 @@ fn the_card_of_a_remote_workspace_follows_its_path(cx: &mut TestAppContext) {
         }))),
     );
     dispatch(cx, Action::ConnectionChanged(Connection::Connected));
-    assert_eq!(
-        card_label(cx, window),
-        "Workspace build box, Runtime: dev@build.example · SSH port-forward, connected"
-    );
-    assert_eq!(runtime(cx), "Runtime: dev@build.example · SSH port-forward");
-    // Its own element, under the name, in the card.
-    assert_eq!(
-        texts_in(cx, window, CARD_ID),
-        ["build box", "dev@build.example · SSH port-forward"]
-    );
-    assert_eq!(
-        texts_in(cx, window, CARD_RUNTIME_ID),
-        ["dev@build.example · SSH port-forward"]
-    );
-    let (card, line) = (
+    assert_eq!(card_label(cx, window), "Workspace build box, connected");
+    assert_eq!(runtime(cx), "Runtime: dev@build.example, connected");
+    // Its own element, under the Workspace's button and out of it, in the
+    // card; it says the runtime, not the path.
+    assert_eq!(texts_in(cx, window, CARD_ID), ["build box"]);
+    assert_eq!(line(cx), [LINE]);
+    let (card, line_bounds) = (
         bounds(cx, window, CARD_ID),
         bounds(cx, window, CARD_RUNTIME_ID),
     );
-    assert!(card.contains(&line.center()), "{line:?} in {card:?}");
+    assert!(
+        line_bounds.top() >= card.bottom(),
+        "{line_bounds:?} under {card:?}"
+    );
     assert_eq!(
         card_tooltip(cx, window, "build box"),
-        ["build box\nRuntime: dev@build.example · SSH port-forward"]
+        ["build box\nRuntime: dev@build.example"]
     );
-    // Why the port-forward: said once, by the runtime's popover.
+    // The path and why the port-forward: said once, by the runtime's
+    // popover.
     assert_eq!(
         rested_popover(cx, window, CARD_RUNTIME_ID),
         [
-            "Runtime: dev@build.example · SSH port-forward",
-            "This Workspace always uses an SSH port-forward.",
+            LINE,
+            "Connected through an SSH port-forward",
+            "This runtime always uses an SSH port-forward.",
+            version.as_str(),
             NO_READINGS_TEXT
         ]
     );
@@ -5630,22 +6458,27 @@ fn the_card_of_a_remote_workspace_follows_its_path(cx: &mut TestAppContext) {
     assert_eq!(
         rested_popover(cx, window, CARD_RUNTIME_ID),
         [
-            "Runtime: dev@build.example · SSH port-forward",
-            "This Workspace always uses an SSH port-forward.",
+            LINE,
+            "Connected through an SSH port-forward",
+            "This runtime always uses an SSH port-forward.",
             listens,
+            version.as_str(),
             NO_READINGS_TEXT
         ]
     );
     assert_eq!(
         node(cx, window, CARD_RUNTIME_ID).description(),
         Some(
-            format!("This Workspace always uses an SSH port-forward. {listens} {NO_READINGS_TEXT}")
-                .as_str()
+            format!(
+                "Connected through an SSH port-forward. This runtime always uses an SSH \
+                 port-forward. {listens} {version}. {NO_READINGS_TEXT}"
+            )
+            .as_str()
         )
     );
-    assert_eq!(runtime(cx), "Runtime: dev@build.example · SSH port-forward");
+    assert_eq!(line(cx), [LINE]);
 
-    // HTTPS comes back: the line follows at once, and says no reason.
+    // HTTPS comes back: the popover follows at once, and says no reason.
     dispatch(
         cx,
         Action::DataPathChanged(Some(PathInUse::Https {
@@ -5653,34 +6486,36 @@ fn the_card_of_a_remote_workspace_follows_its_path(cx: &mut TestAppContext) {
             port: 7443,
         })),
     );
-    assert_eq!(runtime(cx), "Runtime: dev@build.example · HTTPS");
-    assert_eq!(
-        card_label(cx, window),
-        "Workspace build box, Runtime: dev@build.example · HTTPS, connected"
-    );
-    assert_eq!(
-        card_tooltip(cx, window, "build box"),
-        ["build box\nRuntime: dev@build.example · HTTPS"]
-    );
-    assert_eq!(
-        rested_popover(cx, window, CARD_RUNTIME_ID),
-        ["Runtime: dev@build.example · HTTPS", NO_READINGS_TEXT]
-    );
-
-    // The link drops: the path it had may be gone, so only the destination.
-    dispatch(cx, Action::ConnectionChanged(Connection::Reconnecting));
-    assert_eq!(runtime(cx), "Runtime: dev@build.example");
-    assert_eq!(
-        card_label(cx, window),
-        "Workspace build box, Runtime: dev@build.example, connecting"
-    );
+    assert_eq!(line(cx), [LINE]);
+    assert_eq!(runtime(cx), "Runtime: dev@build.example, connected");
+    assert_eq!(card_label(cx, window), "Workspace build box, connected");
     assert_eq!(
         card_tooltip(cx, window, "build box"),
         ["build box\nRuntime: dev@build.example"]
     );
     assert_eq!(
         rested_popover(cx, window, CARD_RUNTIME_ID),
-        ["Runtime: dev@build.example", "connecting"]
+        [
+            LINE,
+            "Connected over HTTPS, port 7443",
+            version.as_str(),
+            NO_READINGS_TEXT
+        ]
+    );
+
+    // The link drops: the path it had may be gone, so only the
+    // connection's word.
+    dispatch(cx, Action::ConnectionChanged(Connection::Reconnecting));
+    assert_eq!(line(cx), [LINE]);
+    assert_eq!(runtime(cx), "Runtime: dev@build.example, connecting");
+    assert_eq!(card_label(cx, window), "Workspace build box, connecting");
+    assert_eq!(
+        card_tooltip(cx, window, "build box"),
+        ["build box\nRuntime: dev@build.example"]
+    );
+    assert_eq!(
+        rested_popover(cx, window, CARD_RUNTIME_ID),
+        [LINE, "Reconnecting…"]
     );
     // It connects again over the port-forward: said from the connect on.
     dispatch(
@@ -5691,55 +6526,55 @@ fn the_card_of_a_remote_workspace_follows_its_path(cx: &mut TestAppContext) {
         }))),
     );
     assert_eq!(
-        runtime(cx),
-        "Runtime: dev@build.example",
+        rested_popover(cx, window, CARD_RUNTIME_ID),
+        [LINE, "Reconnecting…"],
         "not connected yet"
     );
     dispatch(cx, Action::ConnectionChanged(Connection::Connected));
-    assert_eq!(runtime(cx), "Runtime: dev@build.example · SSH port-forward");
-    assert_eq!(
-        card_tooltip(cx, window, "build box"),
-        ["build box\nRuntime: dev@build.example · SSH port-forward"]
-    );
-    assert_eq!(
-        rested_popover(cx, window, CARD_RUNTIME_ID),
-        [
-            "Runtime: dev@build.example · SSH port-forward",
-            "Port 7443 on build.example cannot be reached from this computer.",
-            NO_READINGS_TEXT
-        ]
-    );
-
-    // The link stops: nothing of the path is said.
-    stopped.set(true);
-    dispatch(cx, Action::ConnectionChanged(Connection::Reconnecting));
-    assert_eq!(
-        card_label(cx, window),
-        "Workspace build box, Runtime: dev@build.example, not connected"
-    );
-    assert_eq!(runtime(cx), "Runtime: dev@build.example");
-    assert_eq!(
-        texts_in(cx, window, CARD_ID),
-        ["build box", "dev@build.example"]
-    );
+    assert_eq!(line(cx), [LINE]);
+    assert_eq!(runtime(cx), "Runtime: dev@build.example, connected");
     assert_eq!(
         card_tooltip(cx, window, "build box"),
         ["build box\nRuntime: dev@build.example"]
     );
     assert_eq!(
         rested_popover(cx, window, CARD_RUNTIME_ID),
-        ["Runtime: dev@build.example", "not connected"]
+        [
+            LINE,
+            "Connected through an SSH port-forward",
+            "Port 7443 on build.example cannot be reached from this computer.",
+            version.as_str(),
+            NO_READINGS_TEXT
+        ]
+    );
+
+    // The link stops: nothing of the path is said; the failure is.
+    stopped.set(true);
+    dispatch(cx, Action::ConnectionChanged(Connection::Reconnecting));
+    assert_eq!(card_label(cx, window), "Workspace build box, not connected");
+    assert_eq!(runtime(cx), "Runtime: dev@build.example, not connected");
+    assert_eq!(texts_in(cx, window, CARD_ID), ["build box"]);
+    assert_eq!(line(cx), [LINE]);
+    assert_eq!(
+        card_tooltip(cx, window, "build box"),
+        ["build box\nRuntime: dev@build.example"]
+    );
+    assert_eq!(
+        rested_popover(cx, window, CARD_RUNTIME_ID),
+        [
+            LINE,
+            "Not connected",
+            "SmithAgents is not installed on build box."
+        ]
     );
 
     // A switch: nothing of build box's path or machine is drawn, or kept,
     // for the Workspace opened.
     let left = shell_state(cx, &root).downgrade();
     open_workspace(cx, window, &root, &WorkspaceId::local());
-    assert_eq!(
-        card_label(cx, window),
-        "Workspace Local, Runtime: This computer, connected"
-    );
-    assert_eq!(runtime(cx), "Runtime: This computer");
+    assert_eq!(card_label(cx, window), "Workspace Local, connected");
+    assert_eq!(runtime(cx), "Runtime: This computer, connected");
+    assert_eq!(line(cx), ["Runtime: This computer"]);
     let drawn = drawn_texts(cx, window);
     assert!(
         drawn.iter().all(|text| !text.contains("build.example")
@@ -5759,10 +6594,13 @@ fn the_card_of_a_remote_workspace_follows_its_path(cx: &mut TestAppContext) {
     // Back to build box: a new shell, whose link has said nothing yet.
     stopped.set(false);
     open_workspace(cx, window, &root, &far());
-    assert_eq!(runtime(cx), "Runtime: dev@build.example");
+    assert_eq!(line(cx), [LINE]);
+    assert_eq!(runtime(cx), "Runtime: dev@build.example, connected");
+    assert_eq!(card_label(cx, window), "Workspace build box, connected");
     assert_eq!(
-        card_label(cx, window),
-        "Workspace build box, Runtime: dev@build.example, connected"
+        rested_popover(cx, window, CARD_RUNTIME_ID),
+        [LINE, "Connected", version.as_str(), NO_READINGS_TEXT],
+        "no path said yet"
     );
     shell_state(cx, &root).read_with(cx, |state, _| {
         assert!(state.workspace_is_remote());
@@ -5775,11 +6613,15 @@ fn the_card_of_a_remote_workspace_follows_its_path(cx: &mut TestAppContext) {
     });
 }
 
+/// The id of `gpu box`, a second Workspace, whose runtime is another
+/// machine, in [`a_long_runtime_line_is_cut_to_the_card`]'s list.
+const GPU_BOX: &str = "6b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e";
+
 #[gpui_kit::test]
 fn a_long_runtime_line_is_cut_to_the_card(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_owned();
-    // The longest destination the file reads: 255 characters.
+    // The longest destination the file reads: 255 characters, build box's.
     let destination = format!("dev@{}.example", "b".repeat(243));
     write_list_with_far(
         &home,
@@ -5788,40 +6630,71 @@ fn a_long_runtime_line_is_cut_to_the_card(cx: &mut TestAppContext) {
                "https_listen": "0.0.0.0", "https_address": null}),
         json!(FAR),
     );
+    // The longest name a runtime has: 60 characters, gpu box's.
+    let name = "w".repeat(60);
+    let mut list = read_json(&home.join(WORKSPACES_FILE));
+    list["workspaces"].as_array_mut().unwrap().push(json!({
+        "id": GPU_BOX, "name": "gpu box",
+        "runtime": {"kind": "ssh", "destination": "dev@gpu.example", "port": null,
+                    "home": "~/.smithagents", "data_path": "auto", "https_port": 7443,
+                    "https_listen": "0.0.0.0", "https_address": null, "name": name}}));
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
     let TwoOpened { window, root, .. } = open_listed(cx, &home);
     assert_eq!(open_id(cx, &root), far());
-    shell_state(cx, &root).update(cx, |state, cx| {
-        state.dispatch(
-            Action::DataPathChanged(Some(PathInUse::PortForward(ForwardReason::Always {
-                still_listens: None,
-            }))),
-            cx,
-        )
-    });
-    let line = format!("{destination} · SSH port-forward");
-    assert_eq!(
-        label(cx, window, CARD_RUNTIME_ID),
-        format!("Runtime: {line}")
-    );
-    let long = bounds(cx, window, CARD_ID);
-    let left = bounds(cx, window, LEFT_PANE_ID);
-    assert!(long.right() <= left.right(), "{long:?} in {left:?}");
-    // The line is cut to the card's width, not drawn past it.
-    let mut drawn = Bounds::default();
-    cx.update_window(window.into(), |_, window, cx| {
-        window.render_frame(cx);
-        drawn = test_support::texts(window)
-            .iter()
-            .find(|text| text.text() == line)
-            .expect("the line is drawn")
-            .bounds();
-    })
-    .unwrap();
-    assert!(drawn.right() <= long.right(), "{drawn:?} in {long:?}");
 
+    let left = bounds(cx, window, LEFT_PANE_ID);
+    let mut heights = Vec::new();
+    for (workspace, shown) in [("build box", &destination), ("gpu box", &name)] {
+        if workspace == "gpu box" {
+            open_workspace(cx, window, &root, &WorkspaceId::parse(GPU_BOX).unwrap());
+        }
+        let line = format!("Runtime: {shown}");
+        // (a) The whole text is in the line's name.
+        assert_eq!(
+            label(cx, window, CARD_RUNTIME_ID),
+            format!("{line}, connected"),
+            "{workspace}"
+        );
+        // (b) The line is cut to the card's width, not drawn past it.
+        let (button, runtime) = (
+            bounds(cx, window, CARD_ID),
+            bounds(cx, window, CARD_RUNTIME_ID),
+        );
+        for element in [button, runtime] {
+            assert!(element.right() <= left.right(), "{element:?} in {left:?}");
+        }
+        let mut drawn = Bounds::default();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            drawn = test_support::texts(window)
+                .iter()
+                .find(|text| text.text() == line)
+                .expect("the line is drawn")
+                .bounds();
+        })
+        .unwrap();
+        assert!(drawn.right() <= left.right(), "{drawn:?} in {left:?}");
+        assert!(drawn.right() <= runtime.right(), "{drawn:?} in {runtime:?}");
+        heights.push((button.size.height, runtime.size.height));
+        // (d) The tooltip and the popover's first line say it whole.
+        assert_eq!(
+            card_tooltip(cx, window, workspace),
+            [format!("{workspace}\n{line}")]
+        );
+        assert_eq!(rested_popover(cx, window, CARD_RUNTIME_ID)[0], line);
+    }
+
+    // (c) One line either way: as high as a short line, and the button too.
     open_workspace(cx, window, &root, &WorkspaceId::local());
-    let short = bounds(cx, window, CARD_ID);
-    assert_eq!(long.size.height, short.size.height, "two lines either way");
+    assert_eq!(
+        texts_in(cx, window, CARD_RUNTIME_ID),
+        ["Runtime: This computer"]
+    );
+    let short = (
+        bounds(cx, window, CARD_ID).size.height,
+        bounds(cx, window, CARD_RUNTIME_ID).size.height,
+    );
+    assert_eq!(heights, [short, short], "one line either way");
 }
 
 // ---- The runtime's popover ----------------------------------------------------
@@ -5954,13 +6827,12 @@ fn tab_to(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str)
     panic!("Tab never reached {id}");
 }
 
-/// Whether the runtime's line holds the focus itself; the card holds it
-/// while its line does, the line being inside it.
+/// Whether the runtime's line holds the focus.
 fn line_has_focus(cx: &mut TestAppContext, window: WindowHandle<Root>) -> bool {
     has_focus(cx, window, CARD_RUNTIME_ID)
 }
 
-/// Whether the card holds the focus and not its line.
+/// Whether the Workspace's button holds the focus, and not the line.
 fn card_has_focus(cx: &mut TestAppContext, window: WindowHandle<Root>) -> bool {
     has_focus(cx, window, CARD_ID) && !line_has_focus(cx, window)
 }
@@ -5974,12 +6846,7 @@ fn a_runtimes_readings_show_in_a_popover_on_its_line(cx: &mut TestAppContext) {
         frame(cx, window);
     };
     dispatch(cx, Action::LimitsLoaded(machine_status(42.0, json!([]))));
-    let readings = [
-        "Runtime: This computer",
-        "CPU 42%",
-        "Memory 6.1 GB free",
-        "Disk 120 GB free",
-    ];
+    let readings = readings_now(42);
     let focus_before = shell_has_focus(cx, window);
 
     // Nothing until the pointer has rested on the line for the kit's delay.
@@ -6002,16 +6869,27 @@ fn a_runtimes_readings_show_in_a_popover_on_its_line(cx: &mut TestAppContext) {
         bounds(cx, window, RUNTIME_INFO_ID),
     );
     assert!(info.top() >= card.bottom(), "{info:?} under {card:?}");
+    let runtime = bounds(cx, window, CARD_RUNTIME_ID);
+    assert!(
+        info.top() >= runtime.bottom(),
+        "{info:?} under the runtime's line {runtime:?}"
+    );
 
     // What assistive technology is given: the line's name, and what the
-    // popover adds as its description; the popover is a tooltip that says
-    // the same.
+    // popover adds as its description, each line said as drawn and ended
+    // with a full stop; the popover is a tooltip that says the same.
     let line = node(cx, window, CARD_RUNTIME_ID);
     assert_eq!(line.role(), Some(Role::Group));
-    assert_eq!(line.label(), Some("Runtime: This computer"));
+    assert_eq!(line.label(), Some("Runtime: This computer, connected"));
     assert_eq!(
         line.description(),
-        Some("CPU 42%, Memory 6.1 GB free, Disk 120 GB free")
+        Some(
+            format!(
+                "Connected. Daemon {VERSION}, protocol {PROTOCOL}. CPU 42%. Memory 6.1 GB free. \
+                 Disk 120 GB free."
+            )
+            .as_str()
+        )
     );
     let tip = node(cx, window, RUNTIME_INFO_ID);
     assert_eq!(tip.role(), Some(Role::Tooltip));
@@ -6019,15 +6897,7 @@ fn a_runtimes_readings_show_in_a_popover_on_its_line(cx: &mut TestAppContext) {
 
     // While it is open it says what the daemon says now.
     dispatch(cx, Action::LimitsLoaded(machine_status(57.0, json!([]))));
-    assert_eq!(
-        popover(cx, window).unwrap(),
-        [
-            "Runtime: This computer",
-            "CPU 57%",
-            "Memory 6.1 GB free",
-            "Disk 120 GB free"
-        ]
-    );
+    assert_eq!(popover(cx, window).unwrap(), readings_now(57));
 
     // The pointer crosses the gap into the popover: it stays.
     let line = bounds(cx, window, CARD_RUNTIME_ID);
@@ -6062,25 +6932,40 @@ fn a_runtimes_readings_show_in_a_popover_on_its_line(cx: &mut TestAppContext) {
     point_at(cx, window, STATUS_BAR_ID);
     wait(cx, window, CLOSE_DELAY);
 
-    // Tab reaches the card, then its runtime's line: the popover shows at
-    // once and the focus stays on the line; Escape closes it.
+    // Tab reaches the Workspace's button, then the runtime's line: the
+    // popover shows at once and the focus stays on the line; Escape closes
+    // it.
     tab_to(cx, window, CARD_ID);
-    assert!(card_has_focus(cx, window), "the card first");
-    assert_eq!(popover(cx, window), None, "the card's own stop shows none");
+    assert!(card_has_focus(cx, window), "the button first");
+    assert_eq!(
+        popover(cx, window),
+        None,
+        "the button's own stop shows none"
+    );
     press(cx, window, "tab");
-    assert!(line_has_focus(cx, window), "then its line");
+    assert!(line_has_focus(cx, window), "then the line");
     assert_eq!(popover(cx, window).unwrap(), readings_now(57));
     press(cx, window, "escape");
     assert_eq!(popover(cx, window), None);
     assert!(line_has_focus(cx, window), "the focus stays on the line");
 
-    assert_eq!(label(cx, window, CARD_RUNTIME_ID), "Runtime: This computer");
+    assert_eq!(
+        label(cx, window, CARD_RUNTIME_ID),
+        "Runtime: This computer, connected"
+    );
+}
+
+/// The daemon's line of the runtime's popover while connected.
+fn version_line() -> String {
+    format!("Daemon {VERSION}, protocol {PROTOCOL}")
 }
 
 /// The local popover of [`machine_status`] at `cpu` percent.
 fn readings_now(cpu: u32) -> Vec<String> {
     vec![
         "Runtime: This computer".to_owned(),
+        "Connected".to_owned(),
+        version_line(),
         format!("CPU {cpu}%"),
         "Memory 6.1 GB free".to_owned(),
         "Disk 120 GB free".to_owned(),
@@ -6096,13 +6981,19 @@ fn the_runtimes_line_is_a_keyboard_stop_inside_the_card(cx: &mut TestAppContext)
     });
     frame(cx, window);
 
-    // A click on the line opens the card's menu, as a click anywhere on the
-    // card does, and takes no focus.
+    // A click on the line opens nothing, and takes no focus.
     click(cx, window, CARD_RUNTIME_ID);
-    assert!(menu_open(cx, window), "the card's menu is open");
-    assert!(!line_has_focus(cx, window));
-    // The pointer rests on the line while the menu is open: nothing shows
-    // over the menu.
+    assert!(!menu_open(cx, window), "a click on the line opens no menu");
+    assert!(
+        !line_has_focus(cx, window),
+        "the press gave the line no focus"
+    );
+    point_at(cx, window, STATUS_BAR_ID);
+    wait(cx, window, CLOSE_DELAY);
+    // A click on the Workspace's button opens its menu; the pointer then
+    // rests on the line while the menu is open: nothing shows over the
+    // menu.
+    open_card_menu(cx, window);
     point_at(cx, window, CARD_NAME_ID);
     point_at(cx, window, CARD_RUNTIME_ID);
     wait(cx, window, Duration::from_secs(1));
@@ -6110,30 +7001,24 @@ fn the_runtimes_line_is_a_keyboard_stop_inside_the_card(cx: &mut TestAppContext)
     assert_eq!(popover(cx, window), None, "nothing over the menu");
     press(cx, window, "escape");
     assert!(!menu_open(cx, window));
-    assert!(
-        !line_has_focus(cx, window),
-        "the press gave the line no focus"
-    );
+    assert!(!line_has_focus(cx, window));
     point_at(cx, window, STATUS_BAR_ID);
     wait(cx, window, CLOSE_DELAY);
 
-    // The card, then its line.
+    // The Workspace's button, then the line.
     tab_to(cx, window, CARD_ID);
     assert!(card_has_focus(cx, window));
     press(cx, window, "tab");
     assert!(line_has_focus(cx, window));
     assert_eq!(popover(cx, window).unwrap(), readings_now(42));
 
-    // Enter and Space on the line open the card's menu; nothing shows over
-    // it, and when it closes the focus is back on the line, with the
-    // popover.
+    // Enter and Space on the line open nothing: no menu, and the focus and
+    // the popover stay.
     for key in ["enter", "space"] {
         press(cx, window, key);
-        assert!(menu_open(cx, window), "{key} opens the card's menu");
-        assert_eq!(popover(cx, window), None, "{key}: nothing over the menu");
-        press(cx, window, "escape");
-        assert!(!menu_open(cx, window), "{key}");
-        assert!(line_has_focus(cx, window), "{key}: back on the line");
+        assert!(!menu_open(cx, window), "{key} opens no menu");
+        assert!(!page_shown(cx, &root), "{key}");
+        assert!(line_has_focus(cx, window), "{key}: still on the line");
         assert_eq!(popover(cx, window).unwrap(), readings_now(42), "{key}");
     }
 
@@ -6146,8 +7031,8 @@ fn the_runtimes_line_is_a_keyboard_stop_inside_the_card(cx: &mut TestAppContext)
     assert!(!menu_open(cx, window));
     assert!(!page_shown(cx, &root));
 
-    // Shift-Tab goes back to the card, which shows no popover; Tab comes
-    // back to the line, and the popover with it.
+    // Shift-Tab goes back to the Workspace's button, which shows no
+    // popover; Tab comes back to the line, and the popover with it.
     press(cx, window, "shift-tab");
     assert!(card_has_focus(cx, window));
     assert_eq!(popover(cx, window), None);
@@ -6158,7 +7043,7 @@ fn the_runtimes_line_is_a_keyboard_stop_inside_the_card(cx: &mut TestAppContext)
     // The next Tab leaves the card: the popover goes.
     press(cx, window, "tab");
     assert!(
-        !has_focus(cx, window, CARD_ID),
+        !has_focus(cx, window, CARD_ID) && !line_has_focus(cx, window),
         "the next stop is out of the card"
     );
     assert_eq!(popover(cx, window), None);
@@ -6180,7 +7065,8 @@ fn a_held_queue_marks_the_runtimes_line(cx: &mut TestAppContext) {
     dispatch(cx, Action::LimitsLoaded(machine_status(91.3, cpu_hold())));
 
     // Seen without any hover: a dot in status-warn at the line's end, and
-    // the word in the line's name and the card's.
+    // the words in the line's name; the Workspace's button says the
+    // Workspace, whose runtime's queue it is not.
     assert_eq!(popover(cx, window), None);
     let (mark, line) = (
         bounds(cx, window, CARD_RUNTIME_MARK_ID),
@@ -6197,22 +7083,28 @@ fn a_held_queue_marks_the_runtimes_line(cx: &mut TestAppContext) {
     assert_eq!(paint.unwrap(), token_background(&native, "status-warn"));
     assert_eq!(
         label(cx, window, CARD_RUNTIME_ID),
-        "Runtime: This computer, queue held"
+        "Runtime: This computer, connected, queue held"
     );
-    assert_eq!(
-        card_label(cx, window),
-        "Workspace Local, Runtime: This computer, connected, queue held"
-    );
+    assert_eq!(card_label(cx, window), "Workspace Main, connected");
+    let version = version_line();
     assert_eq!(
         node(cx, window, CARD_RUNTIME_ID).description(),
-        Some("Queue held: CPU use is at 91%, CPU 91%, Memory 6.1 GB free, Disk 120 GB free")
+        Some(
+            format!(
+                "Connected. {version}. Queue held: CPU use is at 91%. CPU 91%. Memory 6.1 GB \
+                 free. Disk 120 GB free."
+            )
+            .as_str()
+        )
     );
 
-    // The popover's second line is the hold's sentence.
+    // The hold's sentence comes after the daemon's line.
     assert_eq!(
         rested_popover(cx, window, CARD_RUNTIME_ID),
         [
             "Runtime: This computer",
+            "Connected",
+            version.as_str(),
             "Queue held: CPU use is at 91%",
             "CPU 91%",
             "Memory 6.1 GB free",
@@ -6223,11 +7115,11 @@ fn a_held_queue_marks_the_runtimes_line(cx: &mut TestAppContext) {
     // The hold ends: no mark.
     dispatch(cx, Action::LimitsLoaded(machine_status(40.0, json!([]))));
     assert!(!drawn(cx, window, CARD_RUNTIME_MARK_ID));
-    assert_eq!(label(cx, window, CARD_RUNTIME_ID), "Runtime: This computer");
     assert_eq!(
-        card_label(cx, window),
-        "Workspace Local, Runtime: This computer, connected"
+        label(cx, window, CARD_RUNTIME_ID),
+        "Runtime: This computer, connected"
     );
+    assert_eq!(card_label(cx, window), "Workspace Main, connected");
     // A hold with nothing queued holds nothing yet: no mark either.
     dispatch(cx, Action::IntentsLoaded(vec![]));
     dispatch(cx, Action::LimitsLoaded(machine_status(91.3, cpu_hold())));
@@ -6268,7 +7160,7 @@ fn the_compact_card_carries_the_popover_and_the_mark(cx: &mut TestAppContext) {
     assert_eq!(paint.unwrap(), token_background(&native, "status-warn"));
     assert_eq!(
         card_label(cx, window),
-        "Workspace Local, Runtime: This computer, connected, queue held"
+        "Workspace Main, Runtime: This computer, connected, queue held"
     );
     // The square is the card's node for assistive technology: a button,
     // named as the card and described by what the popover says; the kit's
@@ -6277,19 +7169,28 @@ fn the_compact_card_carries_the_popover_and_the_mark(cx: &mut TestAppContext) {
     assert_eq!(marker.role(), Some(Role::Button));
     assert_eq!(
         marker.label(),
-        Some("Workspace Local, Runtime: This computer, connected, queue held")
+        Some("Workspace Main, Runtime: This computer, connected, queue held")
     );
     assert_eq!(
         marker.description(),
-        Some("Queue held: CPU use is at 91%, CPU 91%, Memory 6.1 GB free, Disk 120 GB free")
+        Some(
+            format!(
+                "Runtime: This computer. Connected. Daemon {VERSION}, protocol {PROTOCOL}. \
+                 Queue held: CPU use is at 91%. CPU 91%. Memory 6.1 GB free. Disk 120 GB free."
+            )
+            .as_str()
+        )
     );
     assert_eq!(node(cx, window, CARD_ID).role(), None);
 
     // The popover is on the card itself, under it, and names the Workspace
     // first.
+    let version = version_line();
     let lines = [
-        "Local",
+        "Main",
         "Runtime: This computer",
+        "Connected",
+        version.as_str(),
         "Queue held: CPU use is at 91%",
         "CPU 91%",
         "Memory 6.1 GB free",
@@ -6326,6 +7227,30 @@ fn the_compact_card_carries_the_popover_and_the_mark(cx: &mut TestAppContext) {
     press(cx, window, "tab");
     assert!(!has_focus(cx, window, CARD_ID));
     assert_eq!(popover(cx, window), None);
+}
+
+#[gpui_kit::test]
+fn enter_and_space_on_the_expanded_cards_button_open_its_menu(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let Opened { window, root, .. } = open(cx, home.path(), vec![agent("Mercury")]);
+    // Tab reaches the Workspace's button; Enter and Space on it open the
+    // Workspace's menu, as a click does; Escape closes it and the focus is
+    // back on the button.
+    tab_to(cx, window, CARD_ID);
+    assert!(card_has_focus(cx, window));
+    for key in ["enter", "space"] {
+        press(cx, window, key);
+        assert!(menu_open(cx, window), "{key} opens the Workspace's menu");
+        assert_eq!(
+            card_menu(cx, window),
+            ["✓ Main", "---", "New Workspace…", "Workspaces…"],
+            "{key}"
+        );
+        assert!(!page_shown(cx, &root), "{key}");
+        press(cx, window, "escape");
+        assert!(!menu_open(cx, window), "{key}");
+        assert!(card_has_focus(cx, window), "{key}: back on the button");
+    }
 }
 
 #[gpui_kit::test]
@@ -6395,8 +7320,11 @@ fn the_open_popover_says_what_is_true_now(cx: &mut TestAppContext) {
             port: 7443,
         })))
     };
-    const FORWARD: &str = "Runtime: dev@build.example · SSH port-forward";
+    const LINE: &str = "Runtime: dev@build.example";
+    const FORWARD: &str = "Connected through an SSH port-forward";
     const WHY: &str = "Port 7443 on build.example cannot be reached from this computer.";
+    let version = version_line();
+    let version = version.as_str();
     dispatch(cx, unreachable());
     dispatch(cx, Action::ConnectionChanged(Connection::Connected));
     dispatch(cx, Action::LimitsLoaded(machine_status(42.0, json!([]))));
@@ -6413,24 +7341,26 @@ fn the_open_popover_says_what_is_true_now(cx: &mut TestAppContext) {
     assert_eq!(
         popover(cx, window).unwrap(),
         [
+            LINE,
             FORWARD,
             WHY,
+            version,
             "CPU 42%",
             "Memory 6.1 GB free",
             "Disk 120 GB free"
         ]
     );
     assert_eq!(
-        description(cx).as_deref(),
-        Some(
-            "Port 7443 on build.example cannot be reached from this computer. CPU 42%, Memory \
-             6.1 GB free, Disk 120 GB free"
-        )
+        description(cx),
+        Some(format!(
+            "{FORWARD}. Port 7443 on build.example cannot be reached from this computer. \
+             {version}. CPU 42%. Memory 6.1 GB free. Disk 120 GB free."
+        ))
     );
 
     // New readings, then a hold: shown at once.
     dispatch(cx, Action::LimitsLoaded(machine_status(57.0, json!([]))));
-    assert_eq!(popover(cx, window).unwrap()[2], "CPU 57%");
+    assert_eq!(popover(cx, window).unwrap()[4], "CPU 57%");
     dispatch(
         cx,
         Action::IntentsLoaded(vec![intent("me", IntentState::Queued, Phase::Review)]),
@@ -6439,8 +7369,10 @@ fn the_open_popover_says_what_is_true_now(cx: &mut TestAppContext) {
     assert_eq!(
         popover(cx, window).unwrap(),
         [
+            LINE,
             FORWARD,
             WHY,
+            version,
             "Queue held: CPU use is at 91%",
             "CPU 91%",
             "Memory 6.1 GB free",
@@ -6460,7 +7392,9 @@ fn the_open_popover_says_what_is_true_now(cx: &mut TestAppContext) {
     assert_eq!(
         popover(cx, window).unwrap(),
         [
-            "Runtime: dev@build.example · HTTPS",
+            LINE,
+            "Connected over HTTPS, port 7443",
+            version,
             "Queue held: CPU use is at 91%",
             "CPU 91%",
             "Memory 6.1 GB free",
@@ -6468,13 +7402,11 @@ fn the_open_popover_says_what_is_true_now(cx: &mut TestAppContext) {
         ]
     );
 
-    // The link drops: nothing of the machine, the hold or the path.
+    // The link drops: nothing of the machine, the hold, the daemon or the
+    // path.
     dispatch(cx, Action::ConnectionChanged(Connection::Reconnecting));
-    assert_eq!(
-        popover(cx, window).unwrap(),
-        ["Runtime: dev@build.example", "connecting"]
-    );
-    assert_eq!(description(cx).as_deref(), Some("connecting"));
+    assert_eq!(popover(cx, window).unwrap(), [LINE, "Reconnecting…"]);
+    assert_eq!(description(cx).as_deref(), Some("Reconnecting…"));
     assert!(!drawn(cx, window, CARD_RUNTIME_MARK_ID));
     // It connects again over the forward, before any reading.
     dispatch(cx, unreachable());
@@ -6482,11 +7414,14 @@ fn the_open_popover_says_what_is_true_now(cx: &mut TestAppContext) {
     dispatch(cx, Action::ConnectionChanged(Connection::Connected));
     assert_eq!(
         popover(cx, window).unwrap(),
-        [FORWARD, WHY, NO_READINGS_TEXT]
+        [LINE, FORWARD, WHY, version, NO_READINGS_TEXT]
     );
     assert_eq!(
-        description(cx).as_deref(),
-        Some("Port 7443 on build.example cannot be reached from this computer. No readings yet.")
+        description(cx),
+        Some(format!(
+            "{FORWARD}. Port 7443 on build.example cannot be reached from this computer. \
+             {version}. No readings yet."
+        ))
     );
 
     // The link stops.
@@ -6494,7 +7429,15 @@ fn the_open_popover_says_what_is_true_now(cx: &mut TestAppContext) {
     dispatch(cx, Action::ConnectionChanged(Connection::Reconnecting));
     assert_eq!(
         popover(cx, window).unwrap(),
-        ["Runtime: dev@build.example", "not connected"]
+        [
+            LINE,
+            "Not connected",
+            "SmithAgents is not installed on build box."
+        ]
+    );
+    assert_eq!(
+        description(cx).as_deref(),
+        Some("Not connected. SmithAgents is not installed on build box.")
     );
     assert!(line_has_focus(cx, window), "held open all along");
 
@@ -6559,13 +7502,16 @@ fn the_popover_stays_in_the_smallest_window_under_the_card(cx: &mut TestAppConte
 
     point_at(cx, window, CARD_RUNTIME_ID);
     wait(cx, window, OPEN_DELAY);
-    let line = format!("Runtime: {destination} · SSH port-forward");
+    let line = format!("Runtime: {destination}");
+    let version = version_line();
     assert_eq!(
         popover(cx, window).unwrap(),
         [
             line.as_str(),
-            "Port 7443 on build.example is answered by something other than this Workspace's \
+            "Connected through an SSH port-forward",
+            "Port 7443 on build.example is answered by something other than this runtime's \
              daemon.",
+            version.as_str(),
             "Queue held: CPU use is at 91%",
             "CPU 91%",
             "Memory 6.1 GB free",
@@ -6619,9 +7565,9 @@ fn the_popover_stays_in_the_smallest_window_under_the_card(cx: &mut TestAppConte
     });
     frame(cx, window);
     assert_eq!(
-        popover(cx, window).unwrap()[1],
+        popover(cx, window).unwrap()[2],
         format!(
-            "{far_host} is reached through another machine, so this Workspace uses an SSH \
+            "{far_host} is reached through another machine, so this runtime uses an SSH \
              port-forward."
         )
     );
@@ -6650,4 +7596,1267 @@ fn the_popover_never_shows_over_the_start_page(cx: &mut TestAppContext) {
     // The page's Escape closes the page: the popover had none to take.
     press(cx, window, "escape");
     assert!(!page_shown(cx, &root));
+}
+
+#[gpui_kit::test]
+fn an_edit_refused_changes_nothing_in_the_list(cx: &mut TestAppContext) {
+    // A Workspace whose first runtime is of a kind this version does not
+    // know, and one whose first runtime it cannot read, both not open.
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list(&home, Value::Null);
+    let newer_entry = json!({"name": "Far away", "id": NEWER, "pinned": 1,
+        "runtime": {"kind": "orbital", "at": "x"}});
+    let unreadable = WorkspaceId::random();
+    let unreadable_entry = json!({"id": unreadable.as_str(), "name": "Bad box",
+        "runtime": {"kind": "ssh", "destination": "-dev@build.example"}});
+    let mut list = read_json(&home.join(WORKSPACES_FILE));
+    list["workspaces"]
+        .as_array_mut()
+        .unwrap()
+        .extend([newer_entry.clone(), unreadable_entry.clone()]);
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+    let TwoOpened { window, root, .. } = open_listed(cx, &home);
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    let newer = WorkspaceId::parse(NEWER).unwrap();
+    let before = root.read_with(cx, |root, _| root.list().clone());
+
+    for (id, place, refusal) in [
+        (&newer, Place::ThisComputer, NEWER_KIND_TEXT),
+        (
+            &newer,
+            Place::Ssh(SshRuntime::new(build_example())),
+            NEWER_KIND_TEXT,
+        ),
+        (&unreadable, Place::ThisComputer, UNREADABLE_TEXT),
+        (
+            &unreadable,
+            Place::Ssh(SshRuntime::new(build_example())),
+            UNREADABLE_TEXT,
+        ),
+    ] {
+        let runtime = first_runtime(cx, &root, id);
+        let edited = root.update(cx, |root, cx| {
+            root.edit_runtime(id, &runtime, Some("Lab".into()), place, cx)
+        });
+        assert_eq!(edited, Err(refusal.to_owned()));
+        assert_eq!(
+            listed_names(cx, &root),
+            ["Local", "Studio", "Far away", "Bad box"]
+        );
+        assert_eq!(root.read_with(cx, |root, _| root.list().clone()), before);
+    }
+    // Studio's runtime is this computer: it never moves to another machine,
+    // and its name stays.
+    let runtime = first_runtime(cx, &root, &studio());
+    let moved = root.update(cx, |root, cx| {
+        root.edit_runtime(
+            &studio(),
+            &runtime,
+            Some("Lab".into()),
+            Place::Ssh(SshRuntime::new(build_example())),
+            cx,
+        )
+    });
+    assert!(moved.is_err(), "{moved:?}");
+    assert_eq!(root.read_with(cx, |root, _| root.list().clone()), before);
+    // A runtime that is not listed, of a Workspace that is or is not.
+    let gone = RuntimeId::random();
+    for (id, refusal) in [
+        (&studio(), "That runtime is no longer in the list."),
+        (
+            &WorkspaceId::random(),
+            "That Workspace is no longer in the list.",
+        ),
+    ] {
+        let edited = root.update(cx, |root, cx| {
+            root.edit_runtime(id, &gone, None, Place::ThisComputer, cx)
+        });
+        assert_eq!(edited, Err(refusal.to_owned()));
+        assert_eq!(root.read_with(cx, |root, _| root.list().clone()), before);
+    }
+
+    // A create that saves afterwards writes both entries exactly as they
+    // were read: the refused renames are not in memory either.
+    let created = cx
+        .update_window(window.into(), |_, window, cx| {
+            root.update(cx, |root, cx| {
+                root.create_workspace("New".into(), None, Place::ThisComputer, window, cx)
+            })
+        })
+        .unwrap()
+        .expect("created");
+    let json = read_json(&home.join(WORKSPACES_FILE));
+    assert_eq!(
+        names(&json),
+        ["Local", "Studio", "Far away", "Bad box", "New"]
+    );
+    let keys =
+        |value: &Value| -> Vec<String> { value.as_object().unwrap().keys().cloned().collect() };
+    for (written, entry) in [
+        (&json["workspaces"][2], &newer_entry),
+        (&json["workspaces"][3], &unreadable_entry),
+    ] {
+        assert_eq!(written, entry);
+        assert_eq!(keys(written), keys(entry));
+        assert_eq!(keys(&written["runtime"]), keys(&entry["runtime"]));
+    }
+    assert_eq!(json["workspaces"][4]["id"], created.as_str());
+}
+
+// ---- A Workspace's runtimes on the page -----------------------------------
+
+/// The id of build box's runtime, after a Workspace's first.
+const BUILD_BOX_RUNTIME: &str = "0d3f8a52-9a4e-4f1b-8c2d-5e6f7a8b9c0e";
+/// The id of a runtime of a kind this version does not know.
+const ORBITAL_RUNTIME: &str = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d";
+/// The id of a first runtime that has one of its own.
+const LAPTOP_RUNTIME: &str = "5b1c2d3e-4f5a-4b6c-8d7e-9f0a1b2c3d4e";
+
+/// `build box` on dev@build.example, with its own id and name, as the
+/// runtime after a Workspace's first.
+fn build_box_runtime() -> Value {
+    let mut runtime = far_runtime();
+    runtime["id"] = json!(BUILD_BOX_RUNTIME);
+    runtime["name"] = json!("build box");
+    runtime
+}
+
+/// Writes local, then Studio, its first runtime `first` and its others
+/// `more`, then build box, whose runtime is dev@build.example;
+/// `last_opened` null.
+fn write_list_with_runtimes(home: &Path, first: Value, more: Value) {
+    let list = json!({"version": 1, "last_opened": null,
+        "workspaces": [{"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+                       {"id": STUDIO, "name": "Studio", "runtime": first,
+                        "more_runtimes": more},
+                       {"id": FAR, "name": "build box", "runtime": far_runtime()}]});
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+}
+
+#[gpui_kit::test]
+fn a_workspace_on_the_page_has_its_runtimes_rows_and_two_menus(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list(&home, Value::Null);
+    // Lab: its first runtime this computer named "Laptop", then build box
+    // on dev@build.example, then a runtime of a kind this version does not
+    // know.
+    let mut list = read_json(&home.join(WORKSPACES_FILE));
+    list["workspaces"].as_array_mut().unwrap().push(json!({
+        "id": LAB, "name": "Lab", "runtime": {"kind": "local", "name": "Laptop"},
+        "more_runtimes": [build_box_runtime(), {"id": ORBITAL_RUNTIME, "kind": "orbital"}]}));
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+    let written = fs::read(home.join(WORKSPACES_FILE)).unwrap();
+    let lab = WorkspaceId::parse(LAB).unwrap();
+    let TwoOpened { window, root, .. } = open_listed(cx, &home);
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+
+    // One runtime: its row says it after the word, under no caption.
+    assert_eq!(
+        row_texts(cx, window, &studio()),
+        ["Studio", "Open", "Runtime: This computer"]
+    );
+    open_row_menu(cx, window, &studio());
+    assert_eq!(menu_lines(cx, window), ["Rename…", "Remove…"]);
+    press(cx, window, "escape");
+    assert!(!menu_open(cx, window));
+    open_runtime_menu(cx, window, &studio());
+    assert_eq!(menu_lines(cx, window), ["Edit…"]);
+    press(cx, window, "escape");
+    assert!(!menu_open(cx, window));
+    assert!(page_shown(cx, &root), "Escape closed the menus only");
+
+    // Several: the caption, then every row in the file's order, each note
+    // in words; only the first row, the runtime this version uses, has a
+    // menu button.
+    assert_eq!(
+        row_texts(cx, window, &lab),
+        [
+            "Lab",
+            "Open",
+            "Laptop · This computer",
+            "build box · dev@build.example",
+            NOT_USED_TEXT,
+            "Runtime 3",
+            NEWER_KIND_TEXT,
+        ]
+    );
+    let mut tops = Vec::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find_all(RUNTIMES_CAPTION_ID).len(),
+            1,
+            "only Lab has a caption"
+        );
+        let card = window.within(workspace_row_id(&lab));
+        let caption = card.find(RUNTIMES_CAPTION_ID);
+        assert_eq!(reads(caption.clone()), "Runtimes");
+        tops.push(caption.bounds().top());
+        for index in 0..3 {
+            tops.push(card.find(runtime_row_id(&lab, index)).bounds().top());
+        }
+    })
+    .unwrap();
+    assert!(
+        tops.windows(2).all(|pair| pair[0] < pair[1]),
+        "top to bottom: {tops:?}"
+    );
+    assert!(drawn(cx, window, runtime_menu_id(&lab, 0)));
+    assert!(!drawn(cx, window, runtime_menu_id(&lab, 1)));
+    assert!(!drawn(cx, window, runtime_menu_id(&lab, 2)));
+    open_runtime_menu(cx, window, &lab);
+    assert_eq!(menu_lines(cx, window), ["Edit…"]);
+    choose_in_menu(cx, window, EDIT_LABEL);
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit Laptop");
+
+    // Showing the rows changes nothing in the file.
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+}
+
+#[gpui_kit::test]
+fn the_keyboard_goes_through_a_card_open_then_its_menu_then_its_runtimes(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened { window, .. } = open_two(cx, dir.path());
+    activate(cx, window);
+    press(cx, window, "cmd-shift-o");
+    let local = WorkspaceId::local();
+    let stops: [ElementId; 8] = [
+        BACK_ID.into(),
+        NEW_WORKSPACE_ID.into(),
+        workspace_open_id(&local),
+        workspace_menu_id(&local),
+        runtime_menu_id(&local, 0),
+        workspace_open_id(&studio()),
+        workspace_menu_id(&studio()),
+        runtime_menu_id(&studio(), 0),
+    ];
+    for stop in &stops {
+        press(cx, window, "tab");
+        assert!(has_focus(cx, window, stop.clone()), "Tab to {stop:?}");
+    }
+    for stop in stops.iter().rev().skip(1) {
+        press(cx, window, "shift-tab");
+        assert!(has_focus(cx, window, stop.clone()), "Shift-Tab to {stop:?}");
+    }
+    // Enter on the runtime's menu button opens its menu; Escape gives the
+    // focus back to the button.
+    for _ in 0..4 {
+        press(cx, window, "tab");
+    }
+    assert!(has_focus(cx, window, runtime_menu_id(&local, 0)));
+    press(cx, window, "enter");
+    assert!(menu_open(cx, window));
+    assert_eq!(menu_lines(cx, window), ["Edit…"]);
+    press(cx, window, "escape");
+    assert!(!menu_open(cx, window));
+    assert!(has_focus(cx, window, runtime_menu_id(&local, 0)));
+}
+
+#[gpui_kit::test]
+fn rename_saves_the_name_and_nothing_else(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // Studio with a key this version does not know on its entry and in its
+    // runtime, and a runtime it cannot use after its first.
+    let list = json!({"version": 1, "last_opened": null, "pinned": [STUDIO],
+        "workspaces": [{"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+                       {"name": "Studio", "id": STUDIO, "colour": "teal",
+                        "runtime": {"kind": "local", "nice": 1},
+                        "more_runtimes": [{"id": ORBITAL_RUNTIME, "kind": "orbital", "zone": 1}]},
+                       {"id": FAR, "name": "build box", "runtime": far_runtime()}]});
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+    let TwoOpened { window, root, .. } = open_listed(cx, &home);
+    activate(cx, window);
+    // The app writes the list once in its own way, changing nothing: build
+    // box keeps its name.
+    root.update(cx, |root, cx| {
+        root.rename_workspace(&far(), "build box".into(), cx)
+    })
+    .unwrap();
+    let before = fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap();
+    assert_eq!(before.matches(r#""name": "Studio""#).count(), 1);
+    assert_eq!(read_json(&home.join(WORKSPACES_FILE)), list);
+    press(cx, window, "cmd-shift-o");
+
+    rename(cx, window, &studio());
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "Rename Studio");
+    assert_eq!(
+        name_field(cx, window, NAME_INPUT_ID),
+        ("Studio".to_owned(), true)
+    );
+    press(cx, window, "cmd-a");
+    type_text(cx, window, " Lab ");
+    click(cx, window, SAVE_ID);
+
+    // The name, trimmed, and not one other byte.
+    assert_eq!(
+        fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap(),
+        before.replace(r#""name": "Studio""#, r#""name": "Lab""#)
+    );
+    assert_eq!(
+        row_texts(cx, window, &studio()),
+        ["Lab", "Open", "This computer", "Runtime 2", NEWER_KIND_TEXT]
+    );
+    assert!(!drawn(cx, window, FORM_ID));
+    assert_eq!(listed_names(cx, &root), ["Local", "Lab", "build box"]);
+}
+
+#[gpui_kit::test]
+fn an_edit_saves_the_runtime_and_nothing_else(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // Studio with a key this version does not know on its entry and in its
+    // runtime, and a runtime it cannot use after its first.
+    let list = json!({"version": 1, "last_opened": null, "pinned": [STUDIO],
+        "workspaces": [{"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+                       {"name": "Studio", "id": STUDIO, "colour": "teal",
+                        "runtime": {"kind": "local", "nice": 1},
+                        "more_runtimes": [{"id": ORBITAL_RUNTIME, "kind": "orbital", "zone": 1}]},
+                       {"id": FAR, "name": "build box", "runtime": far_runtime()}]});
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+    let TwoOpened { window, root, .. } = open_listed(cx, &home);
+    activate(cx, window);
+    // The app writes the list once in its own way, changing nothing: build
+    // box keeps its name.
+    root.update(cx, |root, cx| {
+        root.rename_workspace(&far(), "build box".into(), cx)
+    })
+    .unwrap();
+    let before = fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap();
+    let nice = "\"nice\": 1\n";
+    assert_eq!(before.matches(nice).count(), 1);
+    assert_eq!(read_json(&home.join(WORKSPACES_FILE)), list);
+    press(cx, window, "cmd-shift-o");
+
+    edit(cx, window, &studio());
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit This computer");
+    type_text(cx, window, " Laptop ");
+    click(cx, window, SAVE_ID);
+
+    // The name, trimmed, after the runtime's own keys, and not one other
+    // byte: the key it does not know, its kept runtime and every other
+    // entry are as they were.
+    assert_eq!(
+        fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap(),
+        before.replace(nice, "\"nice\": 1,\n        \"name\": \"Laptop\"\n")
+    );
+    assert_eq!(
+        row_texts(cx, window, &studio()),
+        [
+            "Studio",
+            "Open",
+            "Laptop · This computer",
+            "Runtime 2",
+            NEWER_KIND_TEXT
+        ]
+    );
+    assert!(!drawn(cx, window, FORM_ID));
+    // The keys are with the page: Escape closes it.
+    press(cx, window, "escape");
+    assert!(!page_shown(cx, &root));
+
+    // Cancel saves nothing, and leaves the keys with the page too.
+    let saved = fs::read(home.join(WORKSPACES_FILE)).unwrap();
+    press(cx, window, "cmd-shift-o");
+    edit(cx, window, &studio());
+    press(cx, window, "cmd-a");
+    type_text(cx, window, "Lab");
+    click(cx, window, CANCEL_FORM_ID);
+    assert!(!drawn(cx, window, FORM_ID));
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), saved);
+    press(cx, window, "escape");
+    assert!(!page_shown(cx, &root));
+}
+
+#[gpui_kit::test]
+fn a_save_that_leaves_a_name_as_shown_keeps_the_name_the_file_holds(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // Names of 80 characters, edited by hand, which the forms show cut to
+    // 60; the runtime's on two lines.
+    let name = format!("build box {}", "x".repeat(70));
+    let runtime_name = format!("gpu\nbox {}", "y".repeat(72));
+    assert_eq!(
+        (name.chars().count(), runtime_name.chars().count()),
+        (80, 80)
+    );
+    let mut runtime = far_runtime();
+    runtime["name"] = json!(runtime_name);
+    write_list_with_far(&home, runtime, Value::Null);
+    let mut list = read_json(&home.join(WORKSPACES_FILE));
+    list["workspaces"][2]["name"] = json!(name);
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+    let file = || fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap();
+    let in_file = |text: &str| serde_json::to_string(text).unwrap();
+    let (window, root, _) = open_tall(cx, &home);
+    assert_eq!(open_id(cx, &root), WorkspaceId::local());
+
+    // The Rename form saved as it opened: the name stays, byte for byte.
+    rename(cx, window, &far());
+    click(cx, window, SAVE_ID);
+    assert!(!drawn(cx, window, FORM_ID), "saved");
+    assert!(file().contains(&in_file(&name)), "{}", file());
+    assert_eq!(
+        read_json(&home.join(WORKSPACES_FILE))["workspaces"][2]["name"],
+        name.as_str()
+    );
+
+    // The runtime's Edit form saved with its HTTPS port changed and its
+    // name as it opened: the port is saved, the name stays, byte for byte.
+    edit(cx, window, &far());
+    fill(cx, window, HTTPS_PORT_INPUT_ID, "8443");
+    click(cx, window, SAVE_ID);
+    assert!(!drawn(cx, window, FORM_ID), "saved");
+    let json = read_json(&home.join(WORKSPACES_FILE));
+    assert_eq!(json["workspaces"][2]["runtime"]["https_port"], 8443);
+    assert_eq!(
+        json["workspaces"][2]["runtime"]["name"],
+        runtime_name.as_str()
+    );
+    assert!(file().contains(&in_file(&runtime_name)), "{}", file());
+    assert_eq!(json["workspaces"][2]["name"], name.as_str());
+
+    // A name changed in the form is the one saved.
+    edit(cx, window, &far());
+    fill(cx, window, RUNTIME_NAME_INPUT_ID, "gpu box");
+    click(cx, window, SAVE_ID);
+    rename(cx, window, &far());
+    fill(cx, window, NAME_INPUT_ID, "build box");
+    click(cx, window, SAVE_ID);
+    let json = read_json(&home.join(WORKSPACES_FILE));
+    assert_eq!(
+        (
+            &json["workspaces"][2]["name"],
+            &json["workspaces"][2]["runtime"]["name"]
+        ),
+        (&json!("build box"), &json!("gpu box"))
+    );
+}
+
+#[gpui_kit::test]
+fn editing_a_runtime_changes_its_name_and_how_it_is_reached(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list_with_far(&home, far_runtime(), Value::Null);
+    let (window, root, asked) = open_tall(cx, &home);
+
+    edit(cx, window, &far());
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit dev@build.example");
+    assert_eq!(
+        label(cx, window, WHERE_ID),
+        "Runtime: Another machine, over SSH"
+    );
+    // Its name is empty, its default in grey.
+    assert_eq!(
+        field(cx, window, RUNTIME_NAME_INPUT_ID),
+        (String::new(), Some("dev@build.example".to_owned()))
+    );
+    assert!(has_focus(cx, window, RUNTIME_NAME_INPUT_ID));
+    assert!(
+        !drawn(cx, window, NAME_INPUT_ID),
+        "not the Workspace's name"
+    );
+    // The default follows the SSH destination as it is typed; while that
+    // is blank there is none.
+    fill(cx, window, DESTINATION_INPUT_ID, "dev@gpu.example");
+    assert_eq!(
+        field(cx, window, RUNTIME_NAME_INPUT_ID).1.as_deref(),
+        Some("dev@gpu.example")
+    );
+    click(cx, window, DESTINATION_INPUT_ID);
+    press(cx, window, "cmd-a");
+    press(cx, window, "backspace");
+    assert_eq!(field(cx, window, DESTINATION_INPUT_ID).0, "");
+    assert_eq!(field(cx, window, RUNTIME_NAME_INPUT_ID).1, None);
+    fill(cx, window, DESTINATION_INPUT_ID, "dev@build.example");
+    assert_eq!(
+        field(cx, window, RUNTIME_NAME_INPUT_ID).1.as_deref(),
+        Some("dev@build.example")
+    );
+
+    fill(cx, window, RUNTIME_NAME_INPUT_ID, "gpu box");
+    fill(cx, window, HTTPS_PORT_INPUT_ID, "8443");
+    click(cx, window, SAVE_ID);
+
+    let mut expected = far_runtime();
+    expected["name"] = json!("gpu box");
+    expected["https_port"] = json!(8443);
+    let json = read_json(&home.join(WORKSPACES_FILE));
+    assert_eq!(
+        json["workspaces"][2],
+        json!({"id": FAR, "name": "build box", "runtime": expected})
+    );
+    assert_eq!(json["workspaces"][1]["name"], "Studio");
+    assert!(!drawn(cx, window, FORM_ID));
+    assert_eq!(
+        row_texts(cx, window, &far()),
+        ["build box", "Open", "Runtime: gpu box · dev@build.example"]
+    );
+    assert_eq!(open_id(cx, &root), WorkspaceId::local(), "nothing opened");
+    assert_eq!(asked.borrow().len(), 1, "no shell was built");
+
+    // Opened again, the form starts with the name it has now, and a blank
+    // name takes it away.
+    edit(cx, window, &far());
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit gpu box");
+    assert_eq!(
+        field(cx, window, RUNTIME_NAME_INPUT_ID),
+        ("gpu box".to_owned(), Some("dev@build.example".to_owned()))
+    );
+    fill(cx, window, RUNTIME_NAME_INPUT_ID, "  ");
+    click(cx, window, SAVE_ID);
+    expected.as_object_mut().unwrap().remove("name");
+    assert_eq!(
+        read_json(&home.join(WORKSPACES_FILE))["workspaces"][2]["runtime"],
+        expected
+    );
+    assert_eq!(
+        row_texts(cx, window, &far()),
+        ["build box", "Open", "Runtime: dev@build.example"]
+    );
+}
+
+#[gpui_kit::test]
+fn a_runtime_name_another_runtime_shows_is_refused_under_the_field(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // build box, then "Laptop" on dev@gpu.example.
+    write_list_with_far(&home, far_runtime(), Value::Null);
+    let mut list = read_json(&home.join(WORKSPACES_FILE));
+    let mut laptop = far_runtime();
+    laptop["id"] = json!(BUILD_BOX_RUNTIME);
+    laptop["name"] = json!("Laptop");
+    laptop["destination"] = json!("dev@gpu.example");
+    list["workspaces"][2]["more_runtimes"] = json!([laptop]);
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+    let written = fs::read(home.join(WORKSPACES_FILE)).unwrap();
+    let (window, root, _) = open_tall(cx, &home);
+    let before = root.read_with(cx, |root, _| root.list().clone());
+
+    edit(cx, window, &far());
+    fill(cx, window, RUNTIME_NAME_INPUT_ID, "laptop");
+    click(cx, window, SAVE_ID);
+
+    let taken = "Another runtime of this Workspace is shown as Laptop. Give this one another name.";
+    assert_eq!(label(cx, window, RUNTIME_NAME_ERROR_ID), taken);
+    assert!(has_focus(cx, window, RUNTIME_NAME_INPUT_ID));
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+    assert!(drawn(cx, window, FORM_ID), "the form stays");
+    // The sentence goes once the name changes.
+    type_text(cx, window, "s");
+    assert!(!drawn(cx, window, RUNTIME_NAME_ERROR_ID));
+
+    // The root checks it again.
+    let (runtime, place) = root.read_with(cx, |root, _| {
+        let first = root.list().get(&far()).unwrap().runtime().unwrap().clone();
+        (first.id, first.place)
+    });
+    let edited = root.update(cx, |root, cx| {
+        root.edit_runtime(&far(), &runtime, Some("laptop".into()), place, cx)
+    });
+    assert_eq!(edited, Err(taken.to_owned()));
+    assert_eq!(root.read_with(cx, |root, _| root.list().clone()), before);
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+}
+
+#[gpui_kit::test]
+fn a_workspace_whose_first_runtime_cannot_be_used_can_be_renamed_and_never_opens(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // build box: an SSH destination this version refuses; Far away: a kind
+    // it does not know.
+    let mut bad = far_runtime();
+    bad["destination"] = json!("-bad");
+    write_list_with_far(&home, bad.clone(), Value::Null);
+    let mut list = read_json(&home.join(WORKSPACES_FILE));
+    let newer_entry = json!({"id": NEWER, "name": "Far away",
+        "runtime": {"kind": "orbital", "zone": 1}});
+    list["workspaces"]
+        .as_array_mut()
+        .unwrap()
+        .push(newer_entry.clone());
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+    let newer = WorkspaceId::parse(NEWER).unwrap();
+    let TwoOpened {
+        window,
+        root,
+        folders,
+        ..
+    } = open_listed(cx, &home);
+    activate(cx, window);
+
+    // The card's menu lists neither.
+    open_card_menu(cx, window);
+    let lines = card_menu(cx, window);
+    assert!(
+        !lines
+            .iter()
+            .any(|line| line.contains("build box") || line.contains("Far away")),
+        "{lines:?}"
+    );
+    press(cx, window, "escape");
+
+    press(cx, window, "cmd-shift-o");
+    for (id, name, line) in [
+        (far(), "build box", UNREADABLE_TEXT),
+        (newer.clone(), "Far away", NEWER_KIND_TEXT),
+    ] {
+        assert_eq!(row_texts(cx, window, &id), [name, line], "no Open");
+        assert!(!drawn(cx, window, runtime_menu_id(&id, 0)), "{name}");
+        open_row_menu(cx, window, &id);
+        assert_eq!(menu_lines(cx, window), ["Rename…", "Remove…"], "{name}");
+        press(cx, window, "escape");
+    }
+
+    // Renamed from the page: its runtime is written back exactly as read.
+    rename(cx, window, &newer);
+    press(cx, window, "cmd-a");
+    type_text(cx, window, "Lab");
+    click(cx, window, SAVE_ID);
+    let keys =
+        |value: &Value| -> Vec<String> { value.as_object().unwrap().keys().cloned().collect() };
+    let json = read_json(&home.join(WORKSPACES_FILE));
+    let mut renamed = newer_entry.clone();
+    renamed["name"] = json!("Lab");
+    assert_eq!(json["workspaces"][3], renamed);
+    assert_eq!(keys(&json["workspaces"][3]), keys(&newer_entry));
+    assert_eq!(json["workspaces"][3]["runtime"], newer_entry["runtime"]);
+    assert_eq!(row_texts(cx, window, &newer), ["Lab", NEWER_KIND_TEXT]);
+    // And by the root: the same for the one whose destination is refused.
+    root.update(cx, |root, cx| {
+        root.rename_workspace(&far(), "Lab box".into(), cx)
+    })
+    .unwrap();
+    let json = read_json(&home.join(WORKSPACES_FILE));
+    assert_eq!(json["workspaces"][2]["name"], "Lab box");
+    assert_eq!(json["workspaces"][2]["runtime"], bad);
+    assert_eq!(keys(&json["workspaces"][2]["runtime"]), keys(&bad));
+    press(cx, window, "escape");
+
+    // Neither opens: no shell is built, and local stays open.
+    for id in [far(), newer] {
+        open_workspace(cx, window, &root, &id);
+        assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    }
+    assert_eq!(*folders.borrow(), vec![home.clone()], "no shell was built");
+}
+
+#[gpui_kit::test]
+fn a_runtime_never_changes_kind(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list_with_far(&home, far_runtime(), Value::Null);
+    let written = fs::read(home.join(WORKSPACES_FILE)).unwrap();
+    let TwoOpened { root, .. } = open_listed(cx, &home);
+    let before = root.read_with(cx, |root, _| root.list().clone());
+    let never =
+        Err("A runtime cannot be changed from this computer to another machine, or back.".into());
+
+    let runtime = first_runtime(cx, &root, &studio());
+    let edited = root.update(cx, |root, cx| {
+        root.edit_runtime(
+            &studio(),
+            &runtime,
+            None,
+            Place::Ssh(SshRuntime::new(build_example())),
+            cx,
+        )
+    });
+    assert_eq!(edited, never);
+    let runtime = first_runtime(cx, &root, &far());
+    let edited = root.update(cx, |root, cx| {
+        root.edit_runtime(&far(), &runtime, None, Place::ThisComputer, cx)
+    });
+    assert_eq!(edited, never);
+    assert_eq!(root.read_with(cx, |root, _| root.list().clone()), before);
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+}
+
+#[gpui_kit::test]
+fn a_form_whose_workspace_or_runtime_leaves_the_list_closes(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // Studio: this computer, with an id of its own, then build box.
+    let laptop = json!({"kind": "local", "id": LAPTOP_RUNTIME});
+    write_list_with_runtimes(&home, laptop.clone(), json!([build_box_runtime()]));
+    let written = fs::read(home.join(WORKSPACES_FILE)).unwrap();
+    let TwoOpened { window, root, .. } = open_listed(cx, &home);
+    activate(cx, window);
+    let before = root.read_with(cx, |root, _| root.list().clone());
+    press(cx, window, "cmd-shift-o");
+    let page = root.read_with(cx, |root, _| root.page().clone());
+    // Gives the page the cards of the list of `workspaces`, local first.
+    let give = |cx: &mut TestAppContext, workspaces: Value| {
+        let other = tempfile::tempdir().unwrap();
+        let local = json!({"id": "local", "name": "Local", "runtime": {"kind": "local"}});
+        let mut all = vec![local];
+        all.extend(workspaces.as_array().unwrap().iter().cloned());
+        let file = json!({"version": 1, "workspaces": all});
+        fs::write(other.path().join(WORKSPACES_FILE), file.to_string()).unwrap();
+        let list = WorkspacesStore::new(other.path()).load().list;
+        let rows = workspace_rows(&list, &WorkspaceId::local(), &home);
+        page.update(cx, |page, cx| page.set_list(rows, "Local".into(), cx));
+        frame(cx, window);
+    };
+    let studio_with = |first: &Value, more: Value| json!([{"id": STUDIO, "name": "Studio", "runtime": first, "more_runtimes": more}]);
+
+    // The other runtimes change: the Edit form stays, with what was typed,
+    // and checks its name against them as they are now.
+    edit(cx, window, &studio());
+    type_text(cx, window, "laptop");
+    let mut renamed = build_box_runtime();
+    renamed["name"] = json!("Laptop");
+    give(cx, studio_with(&laptop, json!([renamed])));
+    assert_eq!(
+        name_field(cx, window, RUNTIME_NAME_INPUT_ID),
+        ("laptop".to_owned(), true)
+    );
+    click(cx, window, SAVE_ID);
+    assert_eq!(
+        label(cx, window, RUNTIME_NAME_ERROR_ID),
+        "Another runtime of this Workspace is shown as Laptop. Give this one another name."
+    );
+
+    // The runtime it edits is listed, but no longer the one Studio uses
+    // (build box came first): the form closes.
+    give(
+        cx,
+        studio_with(&build_box_runtime(), json!([laptop.clone()])),
+    );
+    assert!(!drawn(cx, window, FORM_ID), "the form closed");
+    assert!(page_shown(cx, &root));
+
+    // The runtime it edits is gone, Studio staying: the same. Here the
+    // Edit form of build box, the runtime the cards say Studio uses.
+    edit(cx, window, &studio());
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit build box");
+    give(cx, studio_with(&laptop, json!([])));
+    assert!(!drawn(cx, window, FORM_ID), "the form closed");
+
+    // Studio is gone: its Rename form closes.
+    rename(cx, window, &studio());
+    type_text(cx, window, " north");
+    give(cx, json!([]));
+    assert!(!drawn(cx, window, FORM_ID), "the form closed");
+    assert!(page_shown(cx, &root));
+    // The keys are with the page: Escape closes it.
+    press(cx, window, "escape");
+    assert!(!page_shown(cx, &root));
+
+    // Nothing was saved, to them or to another.
+    assert_eq!(root.read_with(cx, |root, _| root.list().clone()), before);
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+}
+
+// ---- Renaming the open Workspace and its runtime ------------------------------
+
+#[gpui_kit::test]
+fn the_open_workspace_can_be_renamed_and_shows_it_at_once(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list(&home, json!(STUDIO));
+    let TwoOpened {
+        window,
+        root,
+        folders,
+        ..
+    } = open_listed(cx, &home);
+    activate(cx, window);
+    assert_eq!(open_id(cx, &root), studio());
+    // The app writes the list once in its own way, changing nothing.
+    root.update(cx, |root, cx| {
+        root.rename_workspace(&WorkspaceId::local(), "Local".into(), cx)
+    })
+    .unwrap();
+    let before = fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap();
+    assert_eq!(before.matches(r#""name": "Studio""#).count(), 1);
+    let (shell, state) = (current_shell(cx, &root), shell_state(cx, &root));
+    let built = folders.borrow().len();
+    assert_eq!(card_label(cx, window), "Workspace Studio, connected");
+
+    press(cx, window, "cmd-shift-o");
+    rename(cx, window, &studio());
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "Rename Studio");
+    press(cx, window, "cmd-a");
+    type_text(cx, window, "Lab");
+    click(cx, window, SAVE_ID);
+
+    // The name, and not one other byte.
+    assert_eq!(
+        fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap(),
+        before.replace(r#""name": "Studio""#, r#""name": "Lab""#)
+    );
+    // The page: its row and its way back.
+    assert!(!drawn(cx, window, FORM_ID));
+    assert_eq!(
+        row_texts(cx, window, &studio()),
+        ["Lab", "Back to it", "Runtime: This computer"]
+    );
+    assert_eq!(label(cx, window, BACK_ID), "Back to Lab");
+    // The card, on the next frame: its name, drawn and said.
+    assert_eq!(texts_in(cx, window, CARD_ID), ["Lab"]);
+    assert_eq!(card_label(cx, window), "Workspace Lab, connected");
+    press(cx, window, "escape");
+    assert!(!page_shown(cx, &root));
+    assert_eq!(
+        card_tooltip(cx, window, "Lab"),
+        ["Lab\nRuntime: This computer"]
+    );
+    open_card_menu(cx, window);
+    assert_eq!(
+        card_menu(cx, window),
+        ["Local", "✓ Lab", "---", "New Workspace…", "Workspaces…"]
+    );
+    press(cx, window, "escape");
+    // The compact card: its initial and its name.
+    state.update(cx, |state, cx| {
+        state.set_left_pane_mode(LeftPaneMode::Compact, cx)
+    });
+    frame(cx, window);
+    assert_eq!(texts_in(cx, window, CARD_ID), ["L"]);
+    assert_eq!(
+        card_label(cx, window),
+        "Workspace Lab, Runtime: This computer, connected"
+    );
+
+    // Nothing else of the shell changed: no shell was built, and the one
+    // shown keeps its state, which names the Workspace anew.
+    assert_eq!(folders.borrow().len(), built, "no shell was built");
+    assert_eq!(current_shell(cx, &root), shell);
+    assert_eq!(shell_state(cx, &root), state);
+    assert_eq!(workspace_name(cx, &root), "Lab");
+    assert_eq!(open_id(cx, &root), studio());
+}
+
+#[gpui_kit::test]
+fn a_rename_of_the_open_workspace_that_cannot_be_saved_shows_the_old_name(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list(&home, json!(STUDIO));
+    let TwoOpened { window, root, .. } = open_listed(cx, &home);
+    activate(cx, window);
+    assert_eq!(open_id(cx, &root), studio());
+    let before = root.read_with(cx, |root, _| root.list().clone());
+    // After the root opened: the save's rename fails.
+    block_the_list(&home);
+    press(cx, window, "cmd-shift-o");
+    // A rename of the Workspace, then of its runtime: each is taken back,
+    // in the list, on the page and on the card.
+    for (open, field, typed) in [
+        (rename as OpenForm, NAME_INPUT_ID, "Lab"),
+        (edit, RUNTIME_NAME_INPUT_ID, "Laptop"),
+    ] {
+        open(cx, window, &studio());
+        fill(cx, window, field, typed);
+        click(cx, window, SAVE_ID);
+
+        let said = label(cx, window, FORM_ERROR_ID);
+        assert!(
+            said.starts_with("Could not save the list of Workspaces: "),
+            "{said}"
+        );
+        assert_eq!(root.read_with(cx, |root, _| root.list().clone()), before);
+        assert_eq!(
+            row_texts(cx, window, &studio()),
+            ["Studio", "Back to it", "Runtime: This computer"]
+        );
+        assert_eq!(label(cx, window, BACK_ID), "Back to Studio");
+        assert_eq!(texts_in(cx, window, CARD_ID), ["Studio"]);
+        assert_eq!(
+            texts_in(cx, window, CARD_RUNTIME_ID),
+            ["Runtime: This computer"]
+        );
+        assert_eq!(card_label(cx, window), "Workspace Studio, connected");
+        assert_eq!(workspace_name(cx, &root), "Studio");
+        // The form stays, with what was typed.
+        assert_eq!(name_field(cx, window, field).0, typed);
+        click(cx, window, CANCEL_FORM_ID);
+    }
+    assert!(home.join(WORKSPACES_FILE).join("kept").is_file());
+}
+
+/// build box, whose runtime is dev@build.example, unnamed, open in a
+/// 1200x1600 test window, the active one, its shell reconnecting after its
+/// link failed on `failure`. Offline shells, which record the folders they
+/// were asked for.
+fn open_far_failing(
+    cx: &mut TestAppContext,
+    home: &Path,
+    failure: LinkFailure,
+) -> (WindowHandle<Root>, Entity<AppRoot>, Asked<PathBuf>) {
+    write_list_with_far(home, far_runtime(), json!(FAR));
+    let (mut offline, folders) = offline_shells(home, |_| vec![]);
+    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| {
+        let failure = failure.clone();
+        ShellOptions {
+            link_failure: Some(Rc::new(move || Some(failure.clone()))),
+            ..offline(workspace, folder)
+        }
+    });
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root_sized(
+        cx,
+        AppRootOptions {
+            app_home: home.to_owned(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+        (1200., 1600.),
+    );
+    frame(cx, window);
+    activate(cx, window);
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::ConnectionChanged(Connection::Reconnecting), cx)
+    });
+    frame(cx, window);
+    (window, root, folders)
+}
+
+#[gpui_kit::test]
+fn a_runtime_renamed_while_its_link_fails_shows_its_new_name_where_it_is_a_label(
+    cx: &mut TestAppContext,
+) {
+    let not_installed = "SmithAgents is not installed on dev@build.example.";
+    let reconnecting = "Reconnecting to the daemon on dev@build.example…";
+    // The link reconnects after a failure (a warning), or has stopped on
+    // one (an error, the design's own case): the banner, the status bar and
+    // the popover's connection lines, and the card's state.
+    for (failure, banner, status, connection, said) in [
+        (
+            LinkFailure::Other {
+                message: "no answer".into(),
+                kind: LinkErrorKind::Unreachable,
+            },
+            format!("{reconnecting}\nno answer"),
+            format!("{reconnecting}: no answer"),
+            ["Reconnecting…", "no answer"],
+            "connecting",
+        ),
+        (
+            LinkFailure::Stopped {
+                message: not_installed.into(),
+                kind: LinkErrorKind::NotInstalled,
+            },
+            not_installed.to_owned(),
+            not_installed.to_owned(),
+            ["Not connected", not_installed],
+            "not connected",
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_owned();
+        let (window, root, folders) = open_far_failing(cx, &home, failure);
+        assert_eq!(open_id(cx, &root), far());
+        assert_eq!(
+            (banner_text(cx, window), status_text(cx, window)),
+            (banner.clone(), status.clone())
+        );
+        assert_eq!(
+            label(cx, window, CARD_RUNTIME_ID),
+            format!("Runtime: dev@build.example, {said}")
+        );
+        // The app writes the list once in its own way, changing nothing.
+        root.update(cx, |root, cx| {
+            root.rename_workspace(&studio(), "Studio".into(), cx)
+        })
+        .unwrap();
+        let before = fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap();
+        let address = "\"https_address\": \"build.example\"\n";
+        assert_eq!(before.matches(address).count(), 1);
+        let (shell, state) = (current_shell(cx, &root), shell_state(cx, &root));
+        let built = folders.borrow().len();
+
+        press(cx, window, "cmd-shift-o");
+        edit(cx, window, &far());
+        assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit dev@build.example");
+        // How it is reached cannot change while its Workspace is open: the
+        // SSH fields and the Connection choice are disabled, under the line
+        // that says why, which assistive technology reads too.
+        let reason = node(cx, window, SSH_FIELDS_REASON_ID);
+        assert_eq!(
+            (reason.role(), reason.value()),
+            (Some(Role::Label), Some(OPEN_ANOTHER_FIRST))
+        );
+        assert!(top(cx, window, SSH_FIELDS_REASON_ID) < top(cx, window, DESTINATION_INPUT_ID));
+        for id in [CONNECTION_HTTPS_ID, CONNECTION_FORWARD_ID] {
+            assert_eq!(node(cx, window, id).disabled(), Some(true), "{id}");
+        }
+        // A click takes no focus there and types nothing there; the
+        // choice stays.
+        click(cx, window, DESTINATION_INPUT_ID);
+        type_text(cx, window, "x");
+        assert_eq!(
+            field(cx, window, DESTINATION_INPUT_ID).0,
+            "dev@build.example"
+        );
+        assert_eq!(
+            name_field(cx, window, RUNTIME_NAME_INPUT_ID),
+            ("x".to_owned(), true),
+            "the focus stayed on the runtime's name"
+        );
+        click(cx, window, CONNECTION_FORWARD_ID);
+        assert_eq!(chosen(cx, window, CONNECTION_ID), HTTPS_CHOICE);
+        // Tab goes from the runtime's name to the buttons, and back: no
+        // disabled field is a Tab stop.
+        for stop in [CANCEL_FORM_ID, SAVE_ID] {
+            press(cx, window, "tab");
+            assert!(has_focus(cx, window, stop), "Tab to {stop}");
+        }
+        for stop in [CANCEL_FORM_ID, RUNTIME_NAME_INPUT_ID] {
+            press(cx, window, "shift-tab");
+            assert!(has_focus(cx, window, stop), "Shift-Tab to {stop}");
+        }
+
+        fill(cx, window, RUNTIME_NAME_INPUT_ID, "gpu box");
+        click(cx, window, SAVE_ID);
+
+        // The name, after the runtime's own keys, and not one other byte.
+        assert_eq!(
+            fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap(),
+            before.replace(
+                address,
+                "\"https_address\": \"build.example\",\n        \"name\": \"gpu box\"\n"
+            )
+        );
+        // Where the name is a label, the new one at once: the page's row,
+        // the card's line and its names, its tooltip, the popover's first
+        // lines.
+        assert!(!drawn(cx, window, FORM_ID));
+        assert_eq!(
+            row_texts(cx, window, &far()),
+            [
+                "build box",
+                "Back to it",
+                "Runtime: gpu box · dev@build.example"
+            ]
+        );
+        assert_eq!(texts_in(cx, window, CARD_RUNTIME_ID), ["Runtime: gpu box"]);
+        assert_eq!(
+            label(cx, window, CARD_RUNTIME_ID),
+            format!("Runtime: gpu box, {said}")
+        );
+        assert_eq!(
+            card_label(cx, window),
+            format!("Workspace build box, {said}")
+        );
+        press(cx, window, "escape");
+        assert!(!page_shown(cx, &root));
+        assert_eq!(
+            card_tooltip(cx, window, "build box"),
+            ["build box\nRuntime: gpu box"]
+        );
+        let mut popover = vec!["Runtime: gpu box", "dev@build.example"];
+        popover.extend(connection);
+        assert_eq!(rested_popover(cx, window, CARD_RUNTIME_ID), popover);
+        // Every sentence about the connection keeps the name its link was
+        // started with: the banner, the status bar, the failure.
+        assert_eq!(
+            (banner_text(cx, window), status_text(cx, window)),
+            (banner, status)
+        );
+        assert_eq!(
+            state.read_with(cx, |state, _| state.runtime_name().to_owned()),
+            "dev@build.example"
+        );
+        // No new shell, and no link restarted.
+        assert_eq!(folders.borrow().len(), built, "no shell was built");
+        assert_eq!(current_shell(cx, &root), shell);
+        assert_eq!(shell_state(cx, &root), state);
+        // The compact card's name says the runtime's new name too.
+        state.update(cx, |state, cx| {
+            state.set_left_pane_mode(LeftPaneMode::Compact, cx)
+        });
+        frame(cx, window);
+        assert_eq!(
+            card_label(cx, window),
+            format!("Workspace build box, Runtime: gpu box, {said}")
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn the_open_workspaces_runtime_keeps_how_it_is_reached(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list_with_far(&home, far_runtime(), json!(FAR));
+    let TwoOpened { window, root, .. } = open_listed(cx, &home);
+    activate(cx, window);
+    assert_eq!(open_id(cx, &root), far());
+    // Connected over the port-forward, its daemon started without HTTPS:
+    // the reason names the runtime as the link was started with it.
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(
+            Action::DataPathChanged(Some(PathInUse::PortForward(ForwardReason::NoHttps))),
+            cx,
+        )
+    });
+    frame(cx, window);
+    let no_https = "The daemon on dev@build.example was started without HTTPS. It uses HTTPS \
+                    after its next start.";
+    let (version, connected) = (version_line(), "Connected through an SSH port-forward");
+    assert_eq!(
+        rested_popover(cx, window, CARD_RUNTIME_ID),
+        [
+            "Runtime: dev@build.example",
+            connected,
+            no_https,
+            version.as_str(),
+            NO_READINGS_TEXT
+        ]
+    );
+    // The app writes the list once in its own way, changing nothing.
+    root.update(cx, |root, cx| {
+        root.rename_workspace(&studio(), "Studio".into(), cx)
+    })
+    .unwrap();
+    let written = fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap();
+    let before = root.read_with(cx, |root, _| root.list().clone());
+    let (runtime, place) = root.read_with(cx, |root, _| {
+        let first = root.list().get(&far()).unwrap().runtime().unwrap().clone();
+        (first.id, first.place)
+    });
+    let Place::Ssh(ssh) = place.clone() else {
+        panic!("build box's runtime is another machine: {place:?}");
+    };
+
+    // Any other place, whatever a form sends, is refused, and nothing
+    // changes: another port, machine, folder, connection, listen address or
+    // address this computer connects to, a value the file would not read
+    // back, or this computer.
+    for other in [
+        SshRuntime {
+            https_port: 8443,
+            ..ssh.clone()
+        },
+        SshRuntime {
+            destination: Destination::parse("dev@gpu.example").unwrap(),
+            ..ssh.clone()
+        },
+        SshRuntime {
+            port: None,
+            ..ssh.clone()
+        },
+        SshRuntime {
+            home: RemoteHome::parse("/path/to/smithagents").unwrap(),
+            ..ssh.clone()
+        },
+        SshRuntime {
+            data_path: DataPathChoice::PortForward,
+            ..ssh.clone()
+        },
+        SshRuntime {
+            https_listen: "127.0.0.1".parse().unwrap(),
+            ..ssh.clone()
+        },
+        SshRuntime {
+            https_address: None,
+            ..ssh.clone()
+        },
+        SshRuntime {
+            https_port: 0,
+            ..ssh.clone()
+        },
+    ]
+    .map(Place::Ssh)
+    .into_iter()
+    .chain([Place::ThisComputer])
+    {
+        let edited = root.update(cx, |root, cx| {
+            root.edit_runtime(&far(), &runtime, Some("gpu box".into()), other.clone(), cx)
+        });
+        assert_eq!(edited, Err(OPEN_ANOTHER_FIRST.to_owned()), "{other:?}");
+        assert_eq!(root.read_with(cx, |root, _| root.list().clone()), before);
+        assert_eq!(
+            fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap(),
+            written
+        );
+    }
+
+    // The same place: only the name changes.
+    let edited = root.update(cx, |root, cx| {
+        root.edit_runtime(&far(), &runtime, Some("gpu box".into()), place, cx)
+    });
+    assert_eq!(edited, Ok(()));
+    let address = "\"https_address\": \"build.example\"\n";
+    assert_eq!(written.matches(address).count(), 1);
+    assert_eq!(
+        fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap(),
+        written.replace(
+            address,
+            "\"https_address\": \"build.example\",\n        \"name\": \"gpu box\"\n"
+        )
+    );
+    // The popover's first lines say the new name; the reason, a sentence,
+    // still names the runtime as the link was started with it.
+    assert_eq!(
+        rested_popover(cx, window, CARD_RUNTIME_ID),
+        [
+            "Runtime: gpu box",
+            "dev@build.example",
+            connected,
+            no_https,
+            version.as_str(),
+            NO_READINGS_TEXT
+        ]
+    );
+
+    // Remove… on the open Workspace is still refused.
+    let saved = fs::read(home.join(WORKSPACES_FILE)).unwrap();
+    assert_eq!(
+        root.update(cx, |root, cx| root.remove_workspace(&far(), cx)),
+        Err(OPEN_ANOTHER_FIRST.to_owned())
+    );
+    assert_eq!(listed_names(cx, &root), ["Local", "Studio", "build box"]);
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), saved);
+}
+
+#[gpui_kit::test]
+fn the_ssh_fields_say_why_they_are_disabled_only_on_the_open_workspace(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list_with_far(&home, far_runtime(), Value::Null);
+    let (window, root, _) = open_tall(cx, &home);
+    // Whether the element `id` is drawn inside the SSH fields' group.
+    let in_group = |cx: &mut TestAppContext, id: &'static str| {
+        let group = node(cx, window, SSH_FIELDS_ID);
+        node(cx, window, id).path().starts_with(group.path())
+    };
+
+    // build box is not open: its SSH fields are a group named as the
+    // choice above it that says nothing more, under no line.
+    edit(cx, window, &far());
+    let group = node(cx, window, SSH_FIELDS_ID);
+    assert_eq!(
+        (group.role(), group.label(), group.description()),
+        (Some(Role::Group), Some(ANOTHER_MACHINE), None)
+    );
+    assert!(!drawn(cx, window, SSH_FIELDS_REASON_ID));
+    assert!(in_group(cx, DESTINATION_INPUT_ID));
+    click(cx, window, CANCEL_FORM_ID);
+    press(cx, window, "escape");
+    assert!(!page_shown(cx, &root));
+
+    // Open: entering the group says why its fields are disabled, as the
+    // line over them does.
+    open_workspace(cx, window, &root, &far());
+    press(cx, window, "cmd-shift-o");
+    edit(cx, window, &far());
+    let group = node(cx, window, SSH_FIELDS_ID);
+    assert_eq!(
+        (group.role(), group.label(), group.description()),
+        (
+            Some(Role::Group),
+            Some(ANOTHER_MACHINE),
+            Some(OPEN_ANOTHER_FIRST)
+        )
+    );
+    for id in [SSH_FIELDS_REASON_ID, DESTINATION_INPUT_ID, ADDRESS_INPUT_ID] {
+        assert!(in_group(cx, id), "{id} in the group");
+    }
 }

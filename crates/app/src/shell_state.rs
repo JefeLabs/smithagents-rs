@@ -52,7 +52,8 @@ use crate::view_models::{
     LeftPaneMode, SettingsSection, StatusKind, StatusMessage, OPEN_CHAT_FAILED,
 };
 use crate::views::rail::RailEntry;
-use crate::workspaces::LOCAL_NAME;
+use crate::workspace_vm::THIS_COMPUTER_IN_SENTENCE;
+use crate::workspaces::BUILT_IN_NAME;
 
 /// How often the link's last error is re-read while the link is not
 /// connected: it changes the error between retries without sending an action.
@@ -161,9 +162,9 @@ pub enum ShellEvent {
 
 pub struct ShellState {
     model: ShellModel,
-    /// The open Workspace's name, which the banner and the status bar say.
+    /// The open Workspace's name as shown.
     workspace_name: String,
-    /// The open Workspace runs on another machine.
+    /// The open Workspace's runtime is on another machine.
     workspace_is_remote: bool,
     /// The left pane is never hidden: expanded or compact.
     left_pane: LeftPaneLayout,
@@ -236,6 +237,9 @@ pub struct ShellState {
     /// Whether the right dock is open, as the shell last said
     /// ([`ShellState::set_right_dock_open`]); open until it says otherwise.
     right_dock_open: bool,
+    /// The open runtime's name in a sentence, as its link started with it,
+    /// which the banner and the status bar say.
+    runtime_name: String,
 }
 
 impl ShellState {
@@ -268,7 +272,7 @@ impl ShellState {
         );
         let mut state = Self {
             model,
-            workspace_name: LOCAL_NAME.to_owned(),
+            workspace_name: BUILT_IN_NAME.to_owned(),
             workspace_is_remote: false,
             left_pane,
             effects: VecDeque::new(),
@@ -306,6 +310,7 @@ impl ShellState {
             update: UpdateState::UpToDate,
             update_task: None,
             right_dock_open: true,
+            runtime_name: THIS_COMPUTER_IN_SENTENCE.to_owned(),
         };
         state.link_error = state.current_link_error();
         state.sync_error_watch(cx);
@@ -316,31 +321,45 @@ impl ShellState {
         &self.model
     }
 
-    /// The open Workspace's name ([`LOCAL_NAME`] unless set).
+    /// The open Workspace's name ([`BUILT_IN_NAME`] unless set).
     pub fn workspace_name(&self) -> &str {
         &self.workspace_name
     }
 
-    /// Names the open Workspace (while the shell is built).
+    /// Names the open Workspace (while the shell is built, and again after
+    /// the open Workspace is renamed).
     pub(crate) fn set_workspace_name(&mut self, name: String) {
         self.workspace_name = name;
     }
 
-    /// Whether the open Workspace runs on another machine (false unless
-    /// set): a repository's path is then a path on that machine.
+    /// Whether the open Workspace's runtime is on another machine (false
+    /// unless set): a repository's path is then a path on that machine.
     pub fn workspace_is_remote(&self) -> bool {
         self.workspace_is_remote
     }
 
-    /// Says where the open Workspace runs (while the shell is built).
+    /// Says where the open Workspace's runtime is (while the shell is built).
     pub(crate) fn set_workspace_is_remote(&mut self, remote: bool) {
         self.workspace_is_remote = remote;
     }
 
+    /// The open runtime's name in a sentence, as its link started with it
+    /// ([`THIS_COMPUTER_IN_SENTENCE`] unless set): the banner and the status
+    /// bar say it.
+    pub fn runtime_name(&self) -> &str {
+        &self.runtime_name
+    }
+
+    /// Names the open runtime as its link starts with it (while the shell
+    /// is built).
+    pub(crate) fn set_runtime_name(&mut self, name: String) {
+        self.runtime_name = name;
+    }
+
     /// What `~` means in the repository path: the daemon's `host.user_home`
-    /// when the health answer had one; else this computer's home for a local
-    /// Workspace, and None for a remote one (`~` is then refused: this
-    /// computer's home is no path on that machine).
+    /// when the health answer had one; else this computer's home for a
+    /// runtime on this computer, and None for one on another machine (`~` is
+    /// then refused: this computer's home is no path on that machine).
     pub fn repo_path_home(&self) -> Option<PathBuf> {
         let said = self
             .model
@@ -987,7 +1006,7 @@ impl ShellState {
     /// The connection banner, or `None` while connected.
     pub fn banner(&self) -> Option<BannerVm> {
         connection_banner(
-            &self.workspace_name,
+            &self.runtime_name,
             &self.model.connection(),
             self.link_error.as_ref(),
         )
@@ -997,7 +1016,7 @@ impl ShellState {
     /// connected, else the transient message.
     pub fn status_message(&self) -> Option<StatusMessage> {
         status_to_show(
-            &self.workspace_name,
+            &self.runtime_name,
             &self.model.connection(),
             self.link_error.as_ref(),
             self.status.as_ref(),

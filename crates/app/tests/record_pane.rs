@@ -2469,7 +2469,8 @@ fn starting_an_agent_asks_first_and_sends_what_it_named(cx: &mut TestAppContext)
 
 // In a Workspace whose runtime is another machine, the match, the checkout
 // and the agent's commands happen there, and the question says so, naming
-// the runtime and never the Workspace as if it were the machine.
+// the runtime as the banner does and never the Workspace as if it were the
+// machine: here the Workspace "Build box" and its runtime dev@build.example.
 #[gpui_kit::test]
 fn the_start_question_says_the_runtime_is_another_machine(cx: &mut TestAppContext) {
     let (opened, _) = start_offered(
@@ -2478,6 +2479,7 @@ fn the_start_question_says_the_runtime_is_another_machine(cx: &mut TestAppContex
         ShellOptions {
             workspace_name: Some("Build box".into()),
             workspace_is_remote: true,
+            runtime_name: Some("dev@build.example".into()),
             ..Default::default()
         },
     );
@@ -2487,11 +2489,11 @@ fn the_start_question_says_the_runtime_is_another_machine(cx: &mut TestAppContex
     assert_eq!(
         asked,
         "The branch of pull request #7 is listed by GitHub. Starting checks out the branch of \
-         that name in the repository on this Workspace's runtime (another machine), as it is \
-         there now, into a new worktree on that machine: nothing is fetched, so it may not be \
-         the latest, and it may hold files someone else wrote. No git hook runs on them. Git LFS \
-         files stay as pointers. No agent runs until you send it a message. Once you do, the \
-         branch's own files can instruct the agent and run commands on that machine."
+         that name in the repository on dev@build.example, as it is there now, into a new \
+         worktree on that machine: nothing is fetched, so it may not be the latest, and it may \
+         hold files someone else wrote. No git hook runs on them. Git LFS files stay as pointers. \
+         No agent runs until you send it a message. Once you do, the branch's own files can \
+         instruct the agent and run commands on that machine."
     );
     assert!(!asked.contains("Build box"), "{asked}");
     assert!(!asked.contains("this computer"), "{asked}");

@@ -783,10 +783,9 @@ From a design conversation about using SmithAgents without git. Each line is
     and knows nothing of the grouping. So the client is the only place that
     sees a whole Workspace, and another client has its own list.
   - A Workspace has one or more runtimes. Each has its own daemon, with its
-    own home and its own limits. Until one Workspace can span several
-    (roadmap part B3) a Workspace has exactly one, so one daemon home is
-    one Workspace, and the client may connect to several (item 7 already
-    said so).
+    own home and its own limits. The app's list holds a Workspace's
+    runtimes in their order; until the second plan of "A Workspace and its
+    runtimes" the app uses the first only.
 - **Repositories and META.** A Workspace has one or more repositories, and
   exactly one is the META repository, which holds its intents and feedback.
 - **Creating a Workspace** chooses, in this order: the runtime (local, or
@@ -839,7 +838,7 @@ Chain A  credentials and hosts
   A3 hosts through plugins: pull requests, issues, clone from a provider,
      built as plugin actions                       needs A2 and D3
 
-Chain B  where a Workspace runs
+Chain B  a Workspace's runtimes
   B1 several Workspaces and remote runtimes (SSH to install and recover,
      HTTPS and WebSockets for data)
   B2 runtime providers that create Coder spaces, RunPod pods, Thunder
@@ -900,10 +899,14 @@ D1. Only folder mode was needed to use SmithAgents without git.
 - (Resolved: v1 uses CEF for the center web views, to prove early that
   CEF embedded in GPUI works. See the Platform and first-milestone bullets.)
 - (Resolved: v1 is desktop only, no browser host.)
-- Raised by the owner 2026-11-27: should one Workspace run on several
-  runtimes, to spread the work, each with its own agents and queue and all
-  cloning the same repositories? Designer's pick, not decided: yes, after
-  remote runtimes, as one home runtime that owns the Workspace's intents,
-  dependencies and routines plus worker runtimes that only run agents; only
-  repositories with source control and a host can be on more than one. It
-  replaces "Workspace = one daemon" (item 7) when it is designed.
+- (Resolved by `2026-11-30-workspace-runtimes-design.md`: a Workspace's
+  runtimes are peers, each with its own daemon, put together in the app;
+  the designer's pick below, one home runtime and worker runtimes, is
+  replaced.) Raised by the owner 2026-11-27: should one Workspace run on
+  several runtimes, to spread the work, each with its own agents and queue
+  and all cloning the same repositories? Designer's pick, not decided: yes,
+  after remote runtimes, as one home runtime that owns the Workspace's
+  intents, dependencies and routines plus worker runtimes that only run
+  agents; only repositories with source control and a host can be on more
+  than one. It replaces "Workspace = one daemon" (item 7) when it is
+  designed.

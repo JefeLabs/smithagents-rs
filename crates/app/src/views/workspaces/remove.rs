@@ -1,4 +1,4 @@
-//! The question a row's `Remove…` asks before a Workspace leaves the list
+//! The question a Workspace's `Remove…` asks before it leaves the list
 //! ([`confirm_remove`]).
 //!
 //! It is the "Close agent" confirmation's kind (`views/agents/close.rs`): an
@@ -33,8 +33,11 @@ pub const REMOVE_CANCEL_ID: &str = "workspace-remove-cancel";
 pub const REMOVE_CONFIRM_ID: &str = "workspace-remove-confirm";
 
 /// Asks before Workspace `id`, named `name` as shown, leaves the list:
-/// "Remove <name> from this app?" with `text`, Cancel (focused, and what
-/// Enter does) and a danger "Remove", the only way to remove.
+/// "Remove <name> from this app?" with `text`, what its card says stays of
+/// each runtime ([`WorkspaceRowVm::remove_text`]), Cancel (focused, and
+/// what Enter does) and a danger "Remove", the only way to remove.
+///
+/// [`WorkspaceRowVm::remove_text`]: crate::workspace_vm::WorkspaceRowVm::remove_text
 pub(super) fn confirm_remove(
     page: WeakEntity<WorkspacesPage>,
     id: WorkspaceId,

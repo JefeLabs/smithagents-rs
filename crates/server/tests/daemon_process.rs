@@ -25,7 +25,7 @@ use smithagents_core::intent::{
 };
 use smithagents_core::limits::{PlanStatus, PlanWindow};
 use smithagents_core::palette::palette;
-use smithagents_core::plugin::{PluginState, PluginStatus, AGENT_COMMAND_LOOKED_UP};
+use smithagents_core::plugin::{PluginState, PluginStatus};
 use smithagents_server::paths::Paths;
 use smithagents_server::store::{RunKind, Store};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -153,20 +153,7 @@ impl Drop for Daemon {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        if !std::thread::panicking() {
-            let text = match std::fs::read(&self.log) {
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                read => {
-                    read.unwrap_or_else(|e| panic!("{} could not be read: {e}", self.log.display()))
-                }
-            };
-            assert!(
-                !String::from_utf8_lossy(&text).contains(AGENT_COMMAND_LOOKED_UP),
-                "{} says \"{AGENT_COMMAND_LOOKED_UP}\": start this test's daemon with \
-                 --claude-bin, --agy-bin and --codex-bin",
-                self.log.display()
-            );
-        }
+        smithagents_test_support::no_program_looked_up(&self.log);
     }
 }
 
@@ -901,8 +888,8 @@ async fn over_https_a_request_without_the_token_ends_its_connection() {
     assert!(daemon.exited().is_none(), "log:\n{}", daemon.log_text());
 }
 
-/// The secrets routes are among the routes both listeners serve: a remote
-/// Workspace's app reaches its daemon's secrets over the pinned HTTPS
+/// The secrets routes are among the routes both listeners serve: the app
+/// reaches the secrets of a daemon on another machine over the pinned HTTPS
 /// connection. With the token the overview is the very one the loopback
 /// port answers; without it the answer is a 401 and the connection ends, as
 /// for every route there. The home's `secrets.toml` names a plugin no
@@ -1559,7 +1546,7 @@ fn make_git_repo(dir: &Path) {
 #[tokio::test]
 async fn a_daemon_runs_no_git_until_git_is_asked_for() {
     // Where git is not installed, running it can open the system's dialog
-    // offering to install it: a Workspace of plain folders must never.
+    // offering to install it: a daemon of plain folders must never.
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     let calls = tmp.path().join("git-calls");
@@ -2211,7 +2198,7 @@ async fn the_first_pass_starts_a_queued_intent_under_the_assigned_sign_in() {
     );
 }
 
-// ------------------------------------------------- a sign-in per Workspace
+// ---------------------------------------------------- a sign-in per daemon
 //
 // Each daemon below runs in an environment the test builds whole: nothing
 // of the test process's own environment reaches it, so no sign-in of the
@@ -2297,7 +2284,7 @@ fn home_with_secrets(dir: &Path, name: &str, secrets: &str) -> PathBuf {
 /// The whole environment of a daemon of these tests, the same for each but
 /// for the files fake-claude writes: `PATH` (the system's own tools, which
 /// fake-claude runs), a `HOME` and a `TMPDIR` of the test's own; the made-up
-/// tokens of two Workspaces; one variable of each group of Claude Code's
+/// tokens of two daemons; one variable of each group of Claude Code's
 /// sign-in variables (a provider switch, a credential, the address its
 /// requests go to); a plugin's secret; and fake-claude's settings: a turn
 /// that says hello, the names of its environment in `<dir>/<name>-names`,
@@ -2380,18 +2367,18 @@ fn recorded_names(path: &Path) -> Vec<String> {
         .collect()
 }
 
-// Review Focus 1, the owner's case: two Workspaces on one computer, each
-// daemon started with the same environment, which holds a provider switch,
-// a credential and a gateway's address of Claude Code's; each Workspace's
+// Review Focus 1, the owner's case: two daemons on one computer, each
+// started with the same environment, which holds a provider switch, a
+// credential and a gateway's address of Claude Code's; each daemon's
 // `[agent_env]` gives `CLAUDE_CODE_OAUTH_TOKEN` from a variable of its own.
-// Each agent's process holds its own Workspace's token and none of the
-// three. A Workspace whose `[agent_env]` names no sign-in variable gives its
+// Each agent's process holds its own daemon's token and none of the
+// three. A daemon whose `[agent_env]` names no sign-in variable gives its
 // agents the three as before; one that names them beside the token, each a
 // pointer to the daemon's own variable, gives them again. Nothing a daemon
 // logged or kept holds a value.
 #[cfg(unix)]
 #[tokio::test]
-async fn each_workspaces_agents_run_under_its_own_assigned_sign_in() {
+async fn each_daemons_agents_run_under_its_own_assigned_sign_in() {
     const GROUPS: [&str; 3] = [
         "CLAUDE_CODE_USE_BEDROCK",
         "ANTHROPIC_API_KEY",
@@ -2405,7 +2392,7 @@ async fn each_workspaces_agents_run_under_its_own_assigned_sign_in() {
         .iter()
         .map(|name| format!("{name} = {{ env = \"{name}\" }}\n"))
         .collect();
-    let workspaces = [
+    let sign_ins = [
         ("one", format!("[agent_env]\n{}", token("A1_WS_ONE_TOKEN"))),
         ("two", format!("[agent_env]\n{}", token("A1_WS_TWO_TOKEN"))),
         (
@@ -2418,7 +2405,7 @@ async fn each_workspaces_agents_run_under_its_own_assigned_sign_in() {
         ),
     ];
     let mut daemons = Vec::new();
-    for (name, secrets) in &workspaces {
+    for (name, secrets) in &sign_ins {
         let home = home_with_secrets(dir, name, secrets);
         let daemon = Daemon::spawn_in_env(
             dir,
@@ -2515,8 +2502,9 @@ async fn each_workspaces_agents_run_under_its_own_assigned_sign_in() {
     }
 }
 
-// A Workspace's sign-in that does not resolve refuses the message: its
-// agent is never started on the daemon's own sign-in instead.
+// A sign-in a daemon's `[agent_env]` gives its agents that does not resolve
+// refuses the message: the agent is never started on the daemon's own
+// sign-in instead.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_message_is_refused_by_a_real_daemon_while_its_sign_in_does_not_resolve() {
@@ -2634,8 +2622,11 @@ async fn the_program_flags_give_the_agent_providers_their_files() {
         reason(&client.plugin("codex").await.unwrap()),
         "not installed"
     );
+    // Each of the three has an install.mise, so each install is refused for
+    // the flag that gives its file.
     for (id, command, flag) in [
         ("claude-code", "claude", "--claude-bin"),
+        ("agy", "agy", "--agy-bin"),
         ("codex", "codex", "--codex-bin"),
     ] {
         match client.install_plugin_command(id, command).await {
@@ -2650,10 +2641,6 @@ async fn the_program_flags_give_the_agent_providers_their_files() {
             other => panic!("{other:?}"),
         }
     }
-    assert_eq!(
-        refusal(client.install_plugin_command("agy", "agy").await),
-        (400, "no_installer".into())
-    );
     let log = daemon.log_text();
     assert!(
         !log.contains("agy-stand-in") && !log.contains("no-codex"),

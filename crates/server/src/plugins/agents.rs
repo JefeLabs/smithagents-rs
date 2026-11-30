@@ -9,6 +9,9 @@
 //! that declares `[provides.agent]` is refused by discovery, and dropped by
 //! the manager should a list bypass discovery.
 
+use std::ffi::OsStr;
+
+use smithagents_plugin_host::CommandFinder;
 use smithagents_plugin_protocol::{AgentCommand, AgentRole, CommandDecl, Manifest};
 
 use super::LoadedPlugin;
@@ -17,6 +20,17 @@ use super::LoadedPlugin;
 pub const ADAPTERS: [&str; 3] = ["claude_code", "agy", "codex"];
 /// Discovery's reason for an installed plugin that declares `[provides.agent]`.
 pub(crate) const INSTALLED_AGENT_PROVIDER: &str = "plugin.toml is not valid here: an installed plugin cannot provide agent programs until approving a third party's commands is built";
+/// The commands the embedded agent providers' bindings name: Claude Code's,
+/// agy's and Codex's programs. A test holds it equal to the manifests.
+pub const AGENT_PROGRAM_COMMANDS: [&str; 3] = ["claude", "agy", "codex"];
+/// The variable that, set to exactly `1` (unset, empty or any other value
+/// leaves it off), keeps a daemon from looking [`AGENT_PROGRAM_COMMANDS`]
+/// up: each is found only where a flag gives it
+/// ([`guard_program_lookup`]). The repository's `.cargo/config.toml` sets
+/// it for every program cargo runs, so a test's daemon that forgot a flag
+/// never runs one of them to read its plugins (an agent's turn still runs
+/// `--claude-bin` as given, and an install still runs mise).
+pub const NO_PROGRAM_LOOKUP: &str = "SMITHAGENTS_NO_PROGRAM_LOOKUP";
 
 /// An agent provider the daemon honours.
 #[derive(Debug, Clone)]
@@ -36,6 +50,31 @@ impl AgentProvider {
     pub fn adapter(&self) -> &str {
         &self.binding.adapter
     }
+}
+
+/// `finder`, with each of [`AGENT_PROGRAM_COMMANDS`] that no override names
+/// never looked up ([`CommandFinder::never_looked_up`]) when `value`,
+/// [`NO_PROGRAM_LOOKUP`]'s, is exactly `1`; else `finder` as it is.
+pub fn guard_program_lookup(finder: CommandFinder, value: Option<&OsStr>) -> CommandFinder {
+    if value != Some(OsStr::new("1")) {
+        return finder;
+    }
+    AGENT_PROGRAM_COMMANDS
+        .into_iter()
+        .fold(finder, |finder, command| match finder.overridden(command) {
+            Some(_) => finder,
+            None => finder.never_looked_up(command),
+        })
+}
+
+/// [`CommandFinder::default`], guarded as this process's
+/// [`NO_PROGRAM_LOOKUP`] says ([`guard_program_lookup`]): the finder of
+/// [`ManagerConfig::default`](super::ManagerConfig).
+pub(crate) fn default_finder() -> CommandFinder {
+    guard_program_lookup(
+        CommandFinder::default(),
+        std::env::var_os(NO_PROGRAM_LOOKUP).as_deref(),
+    )
 }
 
 /// The providers among `plugins` the daemon honours, in their order, and,
@@ -147,5 +186,33 @@ mod tests {
         assert_eq!(ids, ["kept"]);
         assert!(sentences.iter().all(Vec::is_empty), "{sentences:?}");
         assert_eq!(sentences.len(), 4);
+    }
+
+    #[test]
+    fn the_guarded_commands_are_the_ones_the_embedded_providers_bind() {
+        let mut bound: Vec<String> = crate::plugins::embedded_plugins()
+            .iter()
+            .filter_map(|plugin| provider(&plugin.manifest))
+            .map(|provider| provider.binding.command)
+            .collect();
+        bound.sort();
+        let mut guarded = AGENT_PROGRAM_COMMANDS.map(String::from).to_vec();
+        guarded.sort();
+        assert_eq!(bound, guarded);
+    }
+
+    #[test]
+    fn this_test_process_has_the_guard_on_and_the_default_manager_looks_none_up() {
+        assert_eq!(
+            std::env::var_os(NO_PROGRAM_LOOKUP).as_deref(),
+            Some(OsStr::new("1")),
+            "{NO_PROGRAM_LOOKUP} is 1 in every program cargo runs here \
+             (.cargo/config.toml): run the tests through cargo"
+        );
+        let finder = crate::plugins::ManagerConfig::default().commands;
+        for command in AGENT_PROGRAM_COMMANDS {
+            assert!(!finder.looks_up(command), "{command}");
+        }
+        assert!(finder.looks_up("gh"), "only the agent programs");
     }
 }

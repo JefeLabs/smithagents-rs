@@ -1,48 +1,75 @@
-//! The Workspaces this app knows: `<app home>/app-workspaces.json`, for example
+//! The Workspaces this app knows and their runtimes:
+//! `<app home>/app-workspaces.json`, for example
 //!
 //! ```json
 //! { "version": 1,
 //!   "last_opened": "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11",
 //!   "workspaces": [
-//!     { "id": "local", "name": "Local", "runtime": { "kind": "local" } },
-//!     { "id": "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11", "name": "Studio", "runtime": { "kind": "local" } },
-//!     { "id": "0d3f8a52-9a4e-4f1b-8c2d-5e6f7a8b9c0d", "name": "build box",
-//!       "runtime": { "kind": "ssh", "destination": "dev@build.example", "port": null,
-//!                    "home": "~/.smithagents", "data_path": "auto", "https_port": 7443,
-//!                    "https_listen": "0.0.0.0", "https_address": null } } ] }
+//!     { "id": "local", "name": "Main", "runtime": { "kind": "local" } },
+//!     { "id": "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11", "name": "Studio",
+//!       "runtime": { "kind": "local", "name": "Laptop" },
+//!       "more_runtimes": [
+//!         { "id": "0d3f8a52-9a4e-4f1b-8c2d-5e6f7a8b9c0d", "name": "build box",
+//!           "kind": "ssh", "destination": "dev@build.example", "port": null,
+//!           "home": "~/.smithagents", "data_path": "auto", "https_port": 7443,
+//!           "https_listen": "0.0.0.0", "https_address": null },
+//!         { "id": "5b1c2d3e-4f5a-4b6c-8d7e-9f0a1b2c3d4e",
+//!           "kind": "ssh", "destination": "dev@gpu.example", "port": null,
+//!           "home": "~/.smithagents", "data_path": "port_forward", "https_port": 7443,
+//!           "https_listen": "0.0.0.0", "https_address": null, "connect": false } ] } ] }
 //! ```
 //!
 //! - The entry `local` always exists and cannot be removed. It is the
-//!   Workspace the app had before there were several: its folder and daemon
-//!   home is the app home. A file without it gets it back, first, named
-//!   [`LOCAL_NAME`].
+//!   Workspace the app had before there were several: its folder is the app
+//!   home, and its first runtime is always this computer, of id `local`,
+//!   with that folder as its daemon's home. A file without it gets it back,
+//!   first, named [`BUILT_IN_NAME`]. A name the file holds is never changed:
+//!   an older app named it "Local", and a list it wrote keeps that name.
 //! - Every other entry has a UUID id (lower case, with hyphens) and the
-//!   folder `<app home>/app-workspaces/<id>/` ([`workspace_folder`]); for a local
-//!   runtime that folder is the daemon home. Ids are checked whenever the file
-//!   is read, so an id is always safe as a folder name.
+//!   folder `<app home>/app-workspaces/<id>/` ([`workspace_folder`]); when
+//!   its first runtime is this computer, that folder is the daemon's home.
+//!   Ids are checked whenever the file is read, so an id is always safe as a
+//!   folder name.
 //! - A name is 1 to [`MAX_NAME_CHARS`] characters after trimming and is
 //!   stored trimmed (the form that takes it checks it). Names need not be
 //!   unique.
-//! - A runtime is `local` (this computer) or `ssh` (another machine,
-//!   [`SshRuntime`]). An `ssh` entry holds what its keys say and nothing
-//!   else: each value is checked as it is read, as the form checks it (a
-//!   destination and a home by the client's own parsers, ports 1 to 65535).
-//!   `port` and `https_address` may be `null` or left out. One with a value
-//!   that does not pass, or a blank name, is kept exactly as read
-//!   ([`Entry::Unreadable`]), as an entry of a newer kind is: a later
-//!   version may write a value this one refuses, and the owner's other
-//!   Workspaces must not be lost for it. It is never opened or edited, and
-//!   nothing of it reaches `ssh`; it may be removed.
-//! - An entry whose `runtime.kind` this version does not know is kept exactly
-//!   as read ([`Entry::Newer`]) and written back unchanged. It is never opened
-//!   and never edited; it may be removed. An older SmithAgents that knows
-//!   only `local` keeps an `ssh` entry the same way.
+//! - A Workspace has one or more runtimes ([`Workspace::runtimes`]): the
+//!   first in `runtime`, the others in `more_runtimes`, which is left out
+//!   when there is one. This version uses the first only. A runtime object
+//!   is a `kind` with that kind's keys, `local` (this computer) or `ssh`
+//!   (another machine, [`SshRuntime`]), and three keys of every kind: `id`
+//!   ([`RuntimeId`]; in `runtime` only when it is not the Workspace's id),
+//!   `name` (left out when it has none) and `connect` (left out when true).
+//!   So a list in which no runtime was added, named or removed is written as
+//!   an app that knows one runtime per Workspace writes it.
+//! - A runtime's id is unique across the whole file. A first runtime that
+//!   carries none has its Workspace's id; every Workspace's id is kept for
+//!   its own first runtime, and `local`'s first runtime has the id `local`
+//!   whatever its `id` says.
+//! - An `ssh` runtime holds what its keys say and nothing else: each value
+//!   is checked as it is read, as the form checks it (a destination and a
+//!   home by the client's own parsers, ports 1 to 65535). `port` and
+//!   `https_address` may be `null` or left out.
+//! - A runtime this version cannot use is kept exactly as read and written
+//!   back so, in its place ([`RuntimeEntry::Kept`]): one of a kind it does
+//!   not know ([`Kept::NewerKind`]), and one with an id that is taken or
+//!   cannot be used, a `name` or a `connect` of another shape, an `ssh`
+//!   value that does not pass, or, for a first runtime, a blank name of its
+//!   Workspace ([`Kept::Unreadable`]). A later version may write a value
+//!   this one refuses, and the owner's other Workspaces and runtimes must
+//!   not be lost for it. It is never connected or edited, and nothing of it
+//!   reaches `ssh`. A Workspace whose first runtime is kept is listed and
+//!   never opened; it may be renamed or removed. Nothing about a runtime
+//!   sets the file aside. An older SmithAgents that knows only `local` keeps
+//!   an `ssh` entry the same way.
 //! - A key this version does not know, at the top of the file, on an entry
-//!   of a known kind or inside its `runtime`, is kept and written back in its
-//!   place: a newer app, or the owner by hand, may have put it there. An
-//!   object's keys keep the order they were read in (serde_json's
+//!   or inside a runtime object it can use, is kept and written back in its
+//!   place: a newer app, or the owner by hand, may have put it there. A
+//!   `more_runtimes` that is not a list of at least one item is such a key.
+//!   An object's keys keep the order they were read in (serde_json's
 //!   `preserve_order`); a key this version writes that the file lacked goes
-//!   at the end of its object. Such a key is never logged.
+//!   at the end of its object, and one of its own that it no longer writes
+//!   is taken out. Such a key is never logged.
 //! - `last_opened` is the Workspace opened at launch
 //!   ([`WorkspaceList::at_launch`]). Launching writes nothing.
 //! - The file is the owner's. One that was read and could not be
@@ -65,7 +92,7 @@
 //! The file is written atomically with mode 0600 (see
 //! [`crate::atomic_file::write_private`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::{self, DirBuilder};
 use std::io;
@@ -81,7 +108,7 @@ use smithagents_client::remote::{
 use uuid::Uuid;
 
 /// The name `local` gets when the list starts over or the file lacks it.
-pub const LOCAL_NAME: &str = "Local";
+pub const BUILT_IN_NAME: &str = "Main";
 /// The list's file, in the app home.
 pub const WORKSPACES_FILE: &str = "app-workspaces.json";
 /// Where a file that cannot be read is set aside, in the app home.
@@ -95,22 +122,25 @@ pub const LIST_READ_ONLY_TEXT: &str = "SmithAgents is already open on this compu
      Changes to the list of Workspaces are not saved in this window.";
 /// The longest name, in `char`s after trimming.
 pub const MAX_NAME_CHARS: usize = 60;
-/// Where the daemon of a new Workspace on another machine keeps its home there.
+/// Where the daemon of a new runtime on another machine keeps its home there.
 pub const DEFAULT_REMOTE_HOME: &str = "~/.smithagents";
-/// The port of a new Workspace's HTTPS listener on the other machine.
+/// The port of a new runtime's HTTPS listener on the other machine.
 pub const DEFAULT_HTTPS_PORT: u16 = 7443;
-/// The address a new Workspace's HTTPS listener binds on the other machine.
+/// The address a new runtime's HTTPS listener binds on the other machine.
 pub const DEFAULT_HTTPS_LISTEN: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
 
 const VERSION: u64 = 1;
 const LOCAL_ID: &str = "local";
 const LOCAL_KIND: &str = "local";
 const SSH_KIND: &str = "ssh";
-/// The keys this version reads and writes: of the file, of an entry of a
-/// known kind and of its `runtime` (of each kind). Any other is kept
-/// ([`Unknown`]).
+/// The keys this version reads and writes: of the file, of an entry and of
+/// a runtime object (those of its kind, and [`RUNTIME_ID`], [`RUNTIME_NAME`]
+/// and [`RUNTIME_CONNECT`] of every kind). Any other is kept ([`Unknown`]).
 const FILE_KEYS: [&str; 3] = ["version", "last_opened", "workspaces"];
 const ENTRY_KEYS: [&str; 3] = ["id", "name", "runtime"];
+/// An entry's runtimes after the first: this version's key when it is a
+/// list of at least one item, else a key it does not know.
+const MORE_RUNTIMES: &str = "more_runtimes";
 const RUNTIME_KEYS: [&str; 1] = ["kind"];
 const SSH_RUNTIME_KEYS: [&str; 8] = [
     "kind",
@@ -122,6 +152,13 @@ const SSH_RUNTIME_KEYS: [&str; 8] = [
     "https_listen",
     "https_address",
 ];
+const RUNTIME_ID: &str = "id";
+const RUNTIME_NAME: &str = "name";
+const RUNTIME_CONNECT: &str = "connect";
+/// Why a runtime is kept, as the log says it: never a value of the file.
+const ID_CANNOT_BE_USED: &str = "its id cannot be used";
+const ID_TAKEN: &str = "its id is taken";
+const NAME_OR_CONNECT: &str = "its name or connect cannot be read";
 /// The folder, in the app home, that holds every Workspace's folder but `local`'s.
 const WORKSPACES_FOLDER: &str = "app-workspaces";
 
@@ -184,27 +221,63 @@ impl From<WorkspaceId> for String {
     }
 }
 
-/// Where a Workspace's daemon runs.
+/// A runtime's id: a UUID in lower case with hyphens, or the id of the
+/// Workspace whose first runtime carries none (`local` for the built-in
+/// one). Unique across the list. It keys the app's own state for that
+/// runtime; it is never a folder's name and never sent to a daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RuntimeId(String);
+
+impl RuntimeId {
+    /// A new UUID v4.
+    pub fn random() -> Self {
+        Self(Uuid::new_v4().hyphenated().to_string())
+    }
+
+    /// The id of Workspace `id`'s first runtime when that carries none.
+    pub fn of_workspace(id: &WorkspaceId) -> Self {
+        Self(id.as_str().to_owned())
+    }
+
+    /// A UUID written exactly as [`RuntimeId::random`] writes one; anything
+    /// else (`local`, upper case, braces, no hyphens) is `None`.
+    pub fn parse(text: &str) -> Option<Self> {
+        let uuid = Uuid::parse_str(text).ok()?;
+        (uuid.hyphenated().to_string() == text).then(|| Self(text.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for RuntimeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Where a runtime's daemon is.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Runtime {
-    /// On this computer, with the Workspace's folder as its home.
-    Local,
-    /// On another machine, reached with `ssh`.
+pub enum Place {
+    /// This computer, with the Workspace's folder as the daemon's home.
+    ThisComputer,
+    /// Another machine, reached with `ssh`.
     Ssh(SshRuntime),
 }
 
-impl Runtime {
-    /// Whether `other` runs in the same kind of place: a Workspace never
-    /// moves from one to the other.
-    fn same_kind(&self, other: &Runtime) -> bool {
+impl Place {
+    /// Whether `other` is the same kind of place: a runtime never moves from
+    /// one to the other.
+    fn same_kind(&self, other: &Place) -> bool {
         matches!(
             (self, other),
-            (Runtime::Local, Runtime::Local) | (Runtime::Ssh(_), Runtime::Ssh(_))
+            (Place::ThisComputer, Place::ThisComputer) | (Place::Ssh(_), Place::Ssh(_))
         )
     }
 }
 
-/// How the app reaches the daemon of an SSH Workspace.
+/// How the app reaches the daemon of a runtime on another machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataPathChoice {
     /// HTTPS to the daemon's own port, pinned to the certificate read over
@@ -233,7 +306,7 @@ impl DataPathChoice {
     }
 }
 
-/// A Workspace on another machine: what the owner typed in the form, and
+/// A runtime on another machine: what the owner typed in the form, and
 /// all that is kept of it. No token and no fingerprint: both are read over
 /// SSH at each connect.
 ///
@@ -308,83 +381,183 @@ impl SshRuntime {
     }
 }
 
-/// A Workspace this version opens.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A runtime this version can use.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Runtime {
+    pub id: RuntimeId,
+    /// The name its owner gave it; `None`: it has none.
+    pub name: Option<String>,
+    /// Whether the app connects to it; written only when false. It is read
+    /// and written back, and nothing acts on it yet.
+    pub connect: bool,
+    pub place: Place,
+}
+
+/// Its id and its kind, never its name or a value of its place: a `Debug`
+/// line may reach a log, and a name is what its owner typed.
+impl fmt::Debug for Runtime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self.place {
+            Place::ThisComputer => LOCAL_KIND,
+            Place::Ssh(_) => SSH_KIND,
+        };
+        f.debug_struct("Runtime")
+            .field("id", &self.id)
+            .field("kind", &kind)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Runtime {
+    /// The first runtime of Workspace `workspace`: its id, no name,
+    /// connected.
+    pub fn first_of(workspace: &WorkspaceId, place: Place) -> Self {
+        Self {
+            id: RuntimeId::of_workspace(workspace),
+            name: None,
+            connect: true,
+            place,
+        }
+    }
+}
+
+/// Which of the two lines a kept runtime shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kept {
+    /// A kind this version does not know.
+    NewerKind,
+    /// A kind it knows with a value it refuses, or an id, a `name` or a
+    /// `connect` it cannot use.
+    Unreadable,
+}
+
+/// One runtime of a Workspace.
+#[derive(Clone, PartialEq)]
+pub enum RuntimeEntry {
+    Known(Runtime),
+    /// Kept exactly as read and written back so. Found by its place; `id` is
+    /// the one it took (one whose id, `name` and `connect` can be used takes
+    /// its id, also when its kind keeps it), if any; `name` is its `name`
+    /// when that is a text.
+    Kept {
+        why: Kept,
+        id: Option<RuntimeId>,
+        name: Option<String>,
+        raw: Value,
+    },
+}
+
+/// A known runtime as its own `Debug` says it; a kept one by why it is kept
+/// and the id it took, never its name or a value it holds, which may be
+/// anything a newer SmithAgents or a hand wrote.
+impl fmt::Debug for RuntimeEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            RuntimeEntry::Known(runtime) => f.debug_tuple("Known").field(runtime).finish(),
+            RuntimeEntry::Kept { why, id, .. } => f
+                .debug_struct("Kept")
+                .field("why", why)
+                .field("id", id)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+impl RuntimeEntry {
+    pub fn id(&self) -> Option<&RuntimeId> {
+        match self {
+            RuntimeEntry::Known(runtime) => Some(&runtime.id),
+            RuntimeEntry::Kept { id, .. } => id.as_ref(),
+        }
+    }
+
+    /// The runtime, when this version can use it.
+    pub fn known(&self) -> Option<&Runtime> {
+        match self {
+            RuntimeEntry::Known(runtime) => Some(runtime),
+            RuntimeEntry::Kept { .. } => None,
+        }
+    }
+}
+
+/// A Workspace of the list: its name and its runtimes.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Workspace {
     pub id: WorkspaceId,
     pub name: String,
-    pub runtime: Runtime,
+    /// Never empty, and in the file's order: `runtime`, then
+    /// `more_runtimes`. Private, so that nothing can leave a Workspace with
+    /// none.
+    runtimes: Vec<RuntimeEntry>,
 }
 
 impl Workspace {
-    /// `local` as the list starts it: named [`LOCAL_NAME`], on this computer.
-    pub fn local() -> Self {
+    /// Workspace `id`, named `name`, with `first` as its one runtime.
+    pub fn new(id: WorkspaceId, name: String, first: Runtime) -> Self {
         Self {
-            id: WorkspaceId::local(),
-            name: LOCAL_NAME.to_owned(),
-            runtime: Runtime::Local,
-        }
-    }
-}
-
-/// One entry of the list.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Entry {
-    Known(Workspace),
-    /// A kind this version does not know, kept exactly as read.
-    Newer {
-        id: WorkspaceId,
-        name: String,
-        raw: Value,
-    },
-    /// A Workspace on another machine whose values this version cannot read
-    /// (or whose name is blank), kept exactly as read, as a newer kind is.
-    Unreadable {
-        id: WorkspaceId,
-        name: String,
-        raw: Value,
-    },
-}
-
-impl Entry {
-    pub fn id(&self) -> &WorkspaceId {
-        match self {
-            Entry::Known(workspace) => &workspace.id,
-            Entry::Newer { id, .. } | Entry::Unreadable { id, .. } => id,
+            id,
+            name,
+            runtimes: vec![RuntimeEntry::Known(first)],
         }
     }
 
-    pub fn name(&self) -> &str {
-        match self {
-            Entry::Known(workspace) => &workspace.name,
-            Entry::Newer { name, .. } | Entry::Unreadable { name, .. } => name,
-        }
+    /// The built-in Workspace as a list that starts over has it: `local`,
+    /// named [`BUILT_IN_NAME`], its one runtime this computer of id `local`.
+    pub fn local() -> Self {
+        let id = WorkspaceId::local();
+        let first = Runtime::first_of(&id, Place::ThisComputer);
+        Self::new(id, BUILT_IN_NAME.to_owned(), first)
+    }
+
+    /// Its runtimes, the first first.
+    pub fn runtimes(&self) -> &[RuntimeEntry] {
+        &self.runtimes
+    }
+
+    pub fn first(&self) -> &RuntimeEntry {
+        &self.runtimes[0]
+    }
+
+    /// The runtime this version uses: the first, when it can use it.
+    /// `None`: the Workspace is listed and never opened.
+    pub fn runtime(&self) -> Option<&Runtime> {
+        self.first().known()
     }
 }
 
-/// The Workspaces the app knows, in order. It always holds `local`, of a
-/// local runtime; ids are unique; `last_opened` names an entry or is `None`.
+/// The Workspaces the app knows, in order. It always holds `local`, whose
+/// first runtime is this computer; a Workspace's id is unique in the list,
+/// and so is a runtime's; `last_opened` names a Workspace or is `None`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkspaceList {
     last_opened: Option<WorkspaceId>,
-    entries: Vec<Entry>,
+    workspaces: Vec<Workspace>,
     /// What the file held that this version does not know.
     unknown: Unknown,
 }
 
 /// The keys a file held that this version does not know, to be written back
-/// in their places: those of the file's object, and those of each entry of a
-/// known kind and of its `runtime`. An object is kept only when it holds
-/// such a key, whole, with the keys this version writes set to `null` to
-/// mark their places; an entry's `runtime` is kept inside it the same way.
-/// An entry of a newer kind is kept whole in [`Entry::Newer`] instead, and
-/// one this version cannot read in [`Entry::Unreadable`].
+/// in their places: the layout ([`Layout`]) of the file's object, that of
+/// each entry by its Workspace's id, and that of each usable runtime's
+/// object by the runtime's id. A layout is kept only when its object holds
+/// such a key; an entry's also when its `runtime` holds one or is kept, so
+/// that the entry keeps its keys' order. A runtime this version cannot use
+/// is kept whole instead ([`RuntimeEntry::Kept`]).
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Unknown {
-    /// The file's object.
-    file: Option<Map<String, Value>>,
-    /// The object of each entry of a known kind, by its id.
-    entries: HashMap<WorkspaceId, Map<String, Value>>,
+    file: Option<Layout>,
+    entries: HashMap<WorkspaceId, Layout>,
+    runtimes: HashMap<RuntimeId, Layout>,
+}
+
+/// An object as read: its keys in their order, those this version read as
+/// its own (`own`) with `null` to mark their places, the others with their
+/// values. A `null` alone does not say which: the built-in Workspace's
+/// `"id": null` inside its `runtime` is a key this version does not know.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Layout {
+    object: Map<String, Value>,
+    own: Vec<&'static str>,
 }
 
 impl WorkspaceList {
@@ -392,21 +565,24 @@ impl WorkspaceList {
     pub fn local_only() -> Self {
         Self {
             last_opened: None,
-            entries: vec![Entry::Known(Workspace::local())],
+            workspaces: vec![Workspace::local()],
             unknown: Unknown::default(),
         }
     }
 
-    pub fn entries(&self) -> &[Entry] {
-        &self.entries
+    pub fn workspaces(&self) -> &[Workspace] {
+        &self.workspaces
     }
 
-    /// A Workspace this version opens.
+    /// Any listed Workspace, also one this version does not open.
+    pub fn get(&self, id: &WorkspaceId) -> Option<&Workspace> {
+        self.workspaces.iter().find(|workspace| &workspace.id == id)
+    }
+
+    /// A Workspace this version opens: one whose first runtime it can use.
     pub fn workspace(&self, id: &WorkspaceId) -> Option<&Workspace> {
-        self.entries.iter().find_map(|entry| match entry {
-            Entry::Known(workspace) if &workspace.id == id => Some(workspace),
-            _ => None,
-        })
+        self.get(id)
+            .filter(|workspace| workspace.runtime().is_some())
     }
 
     /// `last_opened` when it is a Workspace this version opens, else local.
@@ -415,7 +591,7 @@ impl WorkspaceList {
             .as_ref()
             .and_then(|id| self.workspace(id))
             .or_else(|| self.workspace(&WorkspaceId::local()))
-            .expect("the list always holds local, of a local runtime")
+            .expect("the list always holds local, whose first runtime is this computer")
     }
 
     /// Makes `id` the Workspace opened at launch, when it is one this
@@ -426,47 +602,34 @@ impl WorkspaceList {
         }
     }
 
-    /// Appends a Workspace with a new id; `name` as given (the form trims it).
-    pub fn add(&mut self, name: String, runtime: Runtime) -> WorkspaceId {
+    /// Appends a Workspace with a new id, `name` as given (the form trims
+    /// it); its one runtime takes that id, and `runtime_name`.
+    pub fn add(&mut self, name: String, runtime_name: Option<String>, place: Place) -> WorkspaceId {
         let id = WorkspaceId::random();
-        self.entries.push(Entry::Known(Workspace {
-            id: id.clone(),
-            name,
-            runtime,
-        }));
+        let first = Runtime {
+            name: runtime_name,
+            ..Runtime::first_of(&id, place)
+        };
+        self.workspaces
+            .push(Workspace::new(id.clone(), name, first));
         id
     }
 
-    /// [`WorkspaceList::add`] of a Workspace on this computer.
+    /// [`WorkspaceList::add`] of a Workspace whose one runtime is this
+    /// computer, with no name.
     pub fn add_local(&mut self, name: String) -> WorkspaceId {
-        self.add(name, Runtime::Local)
+        self.add(name, None, Place::ThisComputer)
     }
 
-    /// Gives Workspace `id` `name` and `runtime`. Known entries only, and
-    /// never from one kind of runtime to the other: false, and nothing
-    /// changes, otherwise.
-    pub fn update(&mut self, id: &WorkspaceId, name: String, runtime: Runtime) -> bool {
-        let workspace = self.entries.iter_mut().find_map(|entry| match entry {
-            Entry::Known(workspace) if &workspace.id == id => Some(workspace),
-            _ => None,
-        });
-        match workspace {
-            Some(workspace) if workspace.runtime.same_kind(&runtime) => {
-                workspace.name = name;
-                workspace.runtime = runtime;
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// Known entries only; false otherwise.
+    /// Any listed Workspace, also one whose first runtime this version
+    /// cannot use, whose runtimes are written back as they were read; false
+    /// when it is not listed.
     pub fn rename(&mut self, id: &WorkspaceId, name: String) -> bool {
-        let workspace = self.entries.iter_mut().find_map(|entry| match entry {
-            Entry::Known(workspace) if &workspace.id == id => Some(workspace),
-            _ => None,
-        });
-        match workspace {
+        match self
+            .workspaces
+            .iter_mut()
+            .find(|workspace| &workspace.id == id)
+        {
             Some(workspace) => {
                 workspace.name = name;
                 true
@@ -475,18 +638,55 @@ impl WorkspaceList {
         }
     }
 
-    /// Never `local`; false when it was not removed. Removes the entry from
-    /// the list only (its folder is not touched); when it was `last_opened`,
-    /// local is opened at launch again.
+    /// A usable runtime `runtime` of Workspace `workspace` gets `name` and
+    /// `place`, never from one kind of place to the other; false, and
+    /// nothing changes, otherwise.
+    pub fn update_runtime(
+        &mut self,
+        workspace: &WorkspaceId,
+        runtime: &RuntimeId,
+        name: Option<String>,
+        place: Place,
+    ) -> bool {
+        let found = self
+            .workspaces
+            .iter_mut()
+            .find(|listed| &listed.id == workspace)
+            .and_then(|listed| {
+                listed.runtimes.iter_mut().find_map(|entry| match entry {
+                    RuntimeEntry::Known(known) if &known.id == runtime => Some(known),
+                    _ => None,
+                })
+            });
+        match found {
+            Some(known) if known.place.same_kind(&place) => {
+                known.name = name;
+                known.place = place;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Never `local`; false when it was not removed. Removes the Workspace,
+    /// with all its runtimes, from the list only (its folder is not
+    /// touched); when it was `last_opened`, local is opened at launch again.
     pub fn remove(&mut self, id: &WorkspaceId) -> bool {
         if id.is_local() {
             return false;
         }
-        let Some(index) = self.entries.iter().position(|entry| entry.id() == id) else {
+        let Some(index) = self
+            .workspaces
+            .iter()
+            .position(|workspace| &workspace.id == id)
+        else {
             return false;
         };
-        self.entries.remove(index);
+        let removed = self.workspaces.remove(index);
         self.unknown.entries.remove(id);
+        for runtime in removed.runtimes.iter().filter_map(RuntimeEntry::id) {
+            self.unknown.runtimes.remove(runtime);
+        }
         if self.last_opened.as_ref() == Some(id) {
             self.last_opened = None;
         }
@@ -822,6 +1022,11 @@ impl Disk for RealDisk {
 
 /// Reads the file's bytes; the error says why they are not a list.
 ///
+/// The file's own rules come first, for every entry ([`parse_entry`]): only
+/// they set the file aside. Then the runtimes of each entry are read, in the
+/// file's order ([`RuntimeReader`]): a runtime this version cannot use is
+/// kept as read, and said in the log once the list is known to be kept.
+///
 /// The error is logged, so it names an entry by its place and its id text,
 /// never by what else it holds: an entry may say how to reach another machine.
 fn parse_list(bytes: &[u8]) -> Result<WorkspaceList, String> {
@@ -840,59 +1045,73 @@ fn parse_list(bytes: &[u8]) -> Result<WorkspaceList, String> {
     let Some(Value::Array(items)) = file.get("workspaces") else {
         return Err("it has no list of workspaces".to_owned());
     };
-    let mut entries: Vec<Entry> = Vec::with_capacity(items.len() + 1);
-    // Why each entry this version cannot read is kept, said once the list
-    // is known to be kept.
-    let mut kept = Vec::new();
-    let mut unknown = Unknown {
-        file: kept_layout(&file, &FILE_KEYS),
-        entries: HashMap::new(),
-    };
+    let mut entries: Vec<ReadEntry> = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
-        let place = format!("workspaces[{index}]");
-        let entry = parse_entry(&place, item, &mut kept)?;
-        if entries.iter().any(|seen| seen.id() == entry.id()) {
+        let entry = parse_entry(format!("workspaces[{index}]"), item)?;
+        if entries.iter().any(|seen| seen.id == entry.id) {
             return Err(format!(
-                "{place} has the id {} of an earlier entry",
-                entry.id()
+                "{} has the id {} of an earlier entry",
+                entry.place, entry.id
             ));
-        }
-        if let (Entry::Known(workspace), Value::Object(fields)) = (&entry, item) {
-            if let Some(layout) = entry_layout(fields, runtime_keys(&workspace.runtime)) {
-                unknown.entries.insert(workspace.id.clone(), layout);
-            }
         }
         entries.push(entry);
     }
-    if !entries.iter().any(|entry| entry.id().is_local()) {
-        entries.insert(0, Entry::Known(Workspace::local()));
+    let mut reader = RuntimeReader {
+        reserved: entries.iter().map(|entry| entry.id.as_str()).collect(),
+        taken: HashSet::new(),
+        kept: Vec::new(),
+        layouts: HashMap::new(),
+    };
+    let mut unknown = Unknown {
+        file: kept_layout(&file, FILE_KEYS.to_vec()),
+        ..Unknown::default()
+    };
+    let mut workspaces = Vec::with_capacity(entries.len() + 1);
+    for entry in &entries {
+        let (workspace, layout) = reader.workspace(entry);
+        if let Some(layout) = layout {
+            unknown.entries.insert(workspace.id.clone(), layout);
+        }
+        workspaces.push(workspace);
     }
-    // One that names no entry is dropped.
+    unknown.runtimes = reader.layouts;
+    if !workspaces.iter().any(|workspace| workspace.id.is_local()) {
+        workspaces.insert(0, Workspace::local());
+    }
+    // One that names no Workspace is dropped.
     let last_opened = last_opened.and_then(|text| {
-        entries
+        workspaces
             .iter()
-            .map(Entry::id)
+            .map(|workspace| &workspace.id)
             .find(|id| id.as_str() == text)
             .cloned()
     });
-    for why in kept {
-        tracing::warn!("{why}: it is kept as it is in the list of Workspaces and not opened");
+    for why in reader.kept {
+        tracing::warn!("{why}; it is kept as it is in the list of Workspaces and not used");
     }
     Ok(WorkspaceList {
         last_opened,
-        entries,
+        workspaces,
         unknown,
     })
 }
 
-/// One entry, at `place` in the file: of kind `local` with a non-blank name;
-/// of kind `ssh` with a non-blank name and every value valid
-/// ([`parse_ssh`]), else with any string name kept whole as read
-/// ([`Entry::Unreadable`], why pushed to `kept` by its place, its id and the
-/// key, for [`parse_list`] to log once the list is kept); or of a
-/// kind this version does not know with any string name (kept whole, as
-/// read). Like [`parse_list`]'s, the error holds only `place` and the id.
-fn parse_entry(place: &str, item: &Value, kept: &mut Vec<String>) -> Result<Entry, String> {
+/// An entry that passed the file's own rules ([`parse_entry`]).
+struct ReadEntry<'a> {
+    /// Where it is in the file: `workspaces[<n>]`.
+    place: String,
+    id: WorkspaceId,
+    name: String,
+    fields: &'a Map<String, Value>,
+}
+
+/// One entry, at `place` in the file, by the file's own rules: an object
+/// with a Workspace id and a `runtime` whose `kind` is a text; of kind
+/// `local` with a non-blank name, and of any other kind with any name in
+/// text; `local` itself of kind `local`. What its runtimes hold is read
+/// afterwards ([`RuntimeReader`]) and never sets the file aside. Like
+/// [`parse_list`]'s, the error holds only `place` and the id.
+fn parse_entry(place: String, item: &Value) -> Result<ReadEntry<'_>, String> {
     let Value::Object(fields) = item else {
         return Err(format!("{place} is not a JSON object"));
     };
@@ -907,53 +1126,245 @@ fn parse_entry(place: &str, item: &Value, kept: &mut Vec<String>) -> Result<Entr
         .and_then(Value::as_str)
         .ok_or_else(|| format!("{place} ({id}) has no runtime kind"))?;
     let name = fields.get("name").and_then(Value::as_str);
-    let known_name = || {
+    let name = if kind == LOCAL_KIND {
         name.filter(|name| !name.trim().is_empty())
-            .map(str::to_owned)
-            .ok_or_else(|| format!("{place} ({id}) has no name"))
-    };
-    if kind == LOCAL_KIND {
-        Ok(Entry::Known(Workspace {
-            name: known_name()?,
-            id,
-            runtime: Runtime::Local,
-        }))
     } else if id.is_local() {
-        Err(format!("{place} ({id}) does not run on this computer"))
-    } else if kind == SSH_KIND {
-        let any_name = name.ok_or_else(|| format!("{place} ({id}) has no name"))?;
-        let ssh = fields
-            .get("runtime")
-            .and_then(Value::as_object)
-            // Never: its kind was read from it.
-            .ok_or("kind")
-            .and_then(parse_ssh);
-        match (ssh, known_name()) {
-            (Ok(ssh), Ok(name)) => Ok(Entry::Known(Workspace {
-                name,
-                id,
-                runtime: Runtime::Ssh(ssh),
-            })),
-            (ssh, _) => {
-                let why = match ssh {
-                    Err(key) => format!("no valid runtime.{key}"),
-                    Ok(_) => "a blank name".to_owned(),
-                };
-                kept.push(format!("{place} ({id}) has {why}"));
-                Ok(Entry::Unreadable {
-                    id,
-                    name: any_name.to_owned(),
-                    raw: item.clone(),
-                })
-            }
-        }
+        return Err(format!(
+            "{place} ({id}) has a runtime that is not this computer"
+        ));
     } else {
-        let name = name.ok_or_else(|| format!("{place} ({id}) has no name"))?;
-        Ok(Entry::Newer {
+        name
+    };
+    let name = name
+        .ok_or_else(|| format!("{place} ({id}) has no name"))?
+        .to_owned();
+    Ok(ReadEntry {
+        place,
+        id,
+        name,
+        fields,
+    })
+}
+
+/// Where a runtime object stands in its entry: how its id is read, and how
+/// the log names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    /// The `runtime` of the entry `local`.
+    BuiltIn,
+    /// The `runtime` of any other entry.
+    First,
+    /// `more_runtimes[<n>]`.
+    Item(usize),
+}
+
+impl fmt::Display for Slot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Slot::BuiltIn | Slot::First => f.write_str("runtime"),
+            Slot::Item(n) => write!(f, "more_runtimes[{n}]"),
+        }
+    }
+}
+
+/// Reads the runtimes of the file's entries, entry after entry in the
+/// file's order, each entry's `runtime` first and then the items of its
+/// `more_runtimes`. Nothing it reads sets the file aside: a runtime this
+/// version cannot use is kept as read ([`RuntimeEntry::Kept`]).
+///
+/// A runtime id is unique across the file: every Workspace's id is kept for
+/// its own first runtime (`reserved`), wherever its entry stands, and a
+/// runtime takes an id no runtime before it took (`taken`), so of two that
+/// say one id the first in the file's order keeps it.
+struct RuntimeReader<'a> {
+    /// The id of every entry of the file.
+    reserved: HashSet<&'a str>,
+    /// The ids the runtimes read so far took.
+    taken: HashSet<RuntimeId>,
+    /// Why each runtime is kept: the entry's place, the Workspace's id, the
+    /// runtime's place and a reason, never a value of the file.
+    kept: Vec<String>,
+    /// The layout of each usable runtime whose object holds a key this
+    /// version does not know, by its id.
+    layouts: HashMap<RuntimeId, Layout>,
+}
+
+impl RuntimeReader<'_> {
+    /// The Workspace of `entry`, with its runtimes: its `runtime`, and the
+    /// items of its `more_runtimes` when that is a list of at least one item
+    /// (anything else there is a key this version does not know). Its layout
+    /// when the entry holds a key this version does not know, and, so that
+    /// the entry keeps its keys' order as it was read, when its `runtime`
+    /// holds one or is kept.
+    fn workspace(&mut self, entry: &ReadEntry<'_>) -> (Workspace, Option<Layout>) {
+        let slot = if entry.id.is_local() {
+            Slot::BuiltIn
+        } else {
+            Slot::First
+        };
+        // The file's rules found a `kind` in it, so it is there.
+        let first = self.read(entry, slot, &entry.fields["runtime"]);
+        let first_holds_unknown = first.id().is_some_and(|id| self.layouts.contains_key(id));
+        let first_kept = first.known().is_none();
+        let more = match entry.fields.get(MORE_RUNTIMES) {
+            Some(Value::Array(items)) if !items.is_empty() => items.as_slice(),
+            _ => &[],
+        };
+        let mut runtimes = Vec::with_capacity(1 + more.len());
+        runtimes.push(first);
+        for (n, item) in more.iter().enumerate() {
+            runtimes.push(self.read(entry, Slot::Item(n), item));
+        }
+        let mut own = ENTRY_KEYS.to_vec();
+        if !more.is_empty() {
+            own.push(MORE_RUNTIMES);
+        }
+        let layout = match kept_layout(entry.fields, own.clone()) {
+            None if first_holds_unknown || first_kept => Some(layout(entry.fields, own)),
+            kept => kept,
+        };
+        let workspace = Workspace {
+            id: entry.id.clone(),
+            name: entry.name.clone(),
+            runtimes,
+        };
+        (workspace, layout)
+    }
+
+    /// The runtime object `value`, at `slot` of `entry`.
+    ///
+    /// Its id: for the built-in Workspace's first runtime `local`, whatever
+    /// its `id` says; for another first runtime its Workspace's id when `id`
+    /// is absent, `null` or that id. Else, and always for an item of
+    /// `more_runtimes`, `id` is a UUID in lower case with hyphens that is no
+    /// Workspace's id and that no runtime before it took. Its `name` is
+    /// absent, `null` or a text, and its `connect` absent, true or false;
+    /// the built-in Workspace's first runtime reads another value as absent
+    /// and keeps it as a key this version does not know. A runtime that
+    /// passes these takes its id; one that does not is kept and takes none.
+    /// Then its kind: `local` is this computer; `ssh` needs every value valid
+    /// ([`parse_ssh`]) and, for a first runtime, a Workspace whose name is
+    /// not blank; any other kind, and no kind in text, is kept.
+    fn read(&mut self, entry: &ReadEntry<'_>, slot: Slot, value: &Value) -> RuntimeEntry {
+        let Value::Object(object) = value else {
+            let reason = "it is not a JSON object";
+            return self.keep(entry, slot, (Kept::Unreadable, None), value, reason);
+        };
+        let id = match self.id(&entry.id, slot, object) {
+            Ok(id) => id,
+            Err(reason) => return self.keep(entry, slot, (Kept::Unreadable, None), value, reason),
+        };
+        let name = match object.get(RUNTIME_NAME) {
+            None | Some(Value::Null) => Some(None),
+            Some(Value::String(name)) => Some(Some(name.clone())),
+            Some(_) => None,
+        };
+        let connect = match object.get(RUNTIME_CONNECT) {
+            None => Some(true),
+            Some(Value::Bool(connect)) => Some(*connect),
+            Some(_) => None,
+        };
+        let (name, connect) = match (name, connect) {
+            (Some(name), Some(connect)) => (name, connect),
+            (name, connect) if slot == Slot::BuiltIn => (name.flatten(), connect.unwrap_or(true)),
+            _ => {
+                let reason = NAME_OR_CONNECT;
+                return self.keep(entry, slot, (Kept::Unreadable, None), value, reason);
+            }
+        };
+        self.taken.insert(id.clone());
+        let place = match object.get("kind").and_then(Value::as_str) {
+            Some(LOCAL_KIND) => Place::ThisComputer,
+            Some(SSH_KIND) => match parse_ssh(object) {
+                Ok(_) if slot == Slot::First && entry.name.trim().is_empty() => {
+                    let reason = "a blank name";
+                    return self.keep(entry, slot, (Kept::Unreadable, Some(id)), value, reason);
+                }
+                Ok(ssh) => Place::Ssh(ssh),
+                Err(key) => {
+                    let reason = format!("no valid {slot}.{key}");
+                    return self.keep(entry, slot, (Kept::Unreadable, Some(id)), value, &reason);
+                }
+            },
+            Some(_) => {
+                let reason = "a kind this version does not know";
+                return self.keep(entry, slot, (Kept::NewerKind, Some(id)), value, reason);
+            }
+            None => {
+                let reason = format!("no valid {slot}.kind");
+                return self.keep(entry, slot, (Kept::Unreadable, Some(id)), value, &reason);
+            }
+        };
+        // Its keys that this version read as its own.
+        let mut own = place_keys(&place).to_vec();
+        if slot != Slot::BuiltIn && object.contains_key(RUNTIME_ID) {
+            own.push(RUNTIME_ID);
+        }
+        if matches!(
+            object.get(RUNTIME_NAME),
+            Some(Value::Null | Value::String(_))
+        ) {
+            own.push(RUNTIME_NAME);
+        }
+        if matches!(object.get(RUNTIME_CONNECT), Some(Value::Bool(_))) {
+            own.push(RUNTIME_CONNECT);
+        }
+        if let Some(layout) = kept_layout(object, own) {
+            self.layouts.insert(id.clone(), layout);
+        }
+        RuntimeEntry::Known(Runtime {
             id,
-            name: name.to_owned(),
-            raw: item.clone(),
+            name,
+            connect,
+            place,
         })
+    }
+
+    /// The id the runtime object `object`, at `slot` of Workspace
+    /// `workspace`, takes ([`RuntimeReader::read`]), or why it takes none.
+    fn id(
+        &self,
+        workspace: &WorkspaceId,
+        slot: Slot,
+        object: &Map<String, Value>,
+    ) -> Result<RuntimeId, &'static str> {
+        let its_own = || RuntimeId::of_workspace(workspace);
+        match (slot, object.get(RUNTIME_ID)) {
+            (Slot::BuiltIn, _) | (Slot::First, None | Some(Value::Null)) => Ok(its_own()),
+            (Slot::First, Some(Value::String(text))) if text == workspace.as_str() => Ok(its_own()),
+            (_, Some(Value::String(text))) => {
+                let id = RuntimeId::parse(text).ok_or(ID_CANNOT_BE_USED)?;
+                if self.reserved.contains(text.as_str()) || self.taken.contains(&id) {
+                    Err(ID_TAKEN)
+                } else {
+                    Ok(id)
+                }
+            }
+            _ => Err(ID_CANNOT_BE_USED),
+        }
+    }
+
+    /// `raw`, at `slot` of `entry`, kept exactly as read: `why` it is kept
+    /// and the id it took, if any. `reason` is said once the list is kept.
+    fn keep(
+        &mut self,
+        entry: &ReadEntry<'_>,
+        slot: Slot,
+        (why, id): (Kept, Option<RuntimeId>),
+        raw: &Value,
+        reason: &str,
+    ) -> RuntimeEntry {
+        self.kept
+            .push(format!("{} ({}), {slot}: {reason}", entry.place, entry.id));
+        RuntimeEntry::Kept {
+            why,
+            id,
+            name: raw
+                .get(RUNTIME_NAME)
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            raw: raw.clone(),
+        }
     }
 }
 
@@ -1004,19 +1415,20 @@ fn parse_ssh(runtime: &Map<String, Value>) -> Result<SshRuntime, &'static str> {
     })
 }
 
-/// The keys of `runtime`'s object that this version reads and writes.
-fn runtime_keys(runtime: &Runtime) -> &'static [&'static str] {
-    match runtime {
-        Runtime::Local => &RUNTIME_KEYS,
-        Runtime::Ssh(_) => &SSH_RUNTIME_KEYS,
+/// The keys of a runtime object of `place`'s kind that this version reads
+/// and writes.
+fn place_keys(place: &Place) -> &'static [&'static str] {
+    match place {
+        Place::ThisComputer => &RUNTIME_KEYS,
+        Place::Ssh(_) => &SSH_RUNTIME_KEYS,
     }
 }
 
-/// `runtime` as the file has it, in the order of the module's example.
-fn runtime_values(runtime: &Runtime) -> Vec<(&'static str, Value)> {
-    match runtime {
-        Runtime::Local => vec![("kind", LOCAL_KIND.into())],
-        Runtime::Ssh(ssh) => vec![
+/// `place` as a runtime object has it, in the order of the module's example.
+fn place_values(place: &Place) -> Vec<(&'static str, Value)> {
+    match place {
+        Place::ThisComputer => vec![("kind", LOCAL_KIND.into())],
+        Place::Ssh(ssh) => vec![
             ("kind", SSH_KIND.into()),
             ("destination", ssh.destination.as_str().into()),
             ("port", ssh.port.map_or(Value::Null, Value::from)),
@@ -1034,84 +1446,86 @@ fn runtime_values(runtime: &Runtime) -> Vec<(&'static str, Value)> {
     }
 }
 
-/// `object` with the values of its `known` keys set to `null`, when it holds
-/// another key; else `None`, as nothing of it need be kept.
-fn kept_layout(object: &Map<String, Value>, known: &[&str]) -> Option<Map<String, Value>> {
-    let has_unknown = object.keys().any(|key| !known.contains(&key.as_str()));
-    has_unknown.then(|| layout(object, known))
+/// `object`'s layout when it holds a key that is not in `own`; else `None`,
+/// as nothing of it need be kept.
+fn kept_layout(object: &Map<String, Value>, own: Vec<&'static str>) -> Option<Layout> {
+    let holds_unknown = object.keys().any(|key| !is_own(&own, key));
+    holds_unknown.then(|| layout(object, own))
 }
 
-/// `object` with the values of its `known` keys set to `null`, which marks
-/// where they go when it is written back.
-fn layout(object: &Map<String, Value>, known: &[&str]) -> Map<String, Value> {
-    object
+/// `object`'s layout: the values of its keys in `own` set to `null`, which
+/// marks where they go when it is written back.
+fn layout(object: &Map<String, Value>, own: Vec<&'static str>) -> Layout {
+    let object = object
         .iter()
         .map(|(key, value)| {
-            let value = if known.contains(&key.as_str()) {
+            let value = if is_own(&own, key) {
                 Value::Null
             } else {
                 value.clone()
             };
             (key.clone(), value)
         })
-        .collect()
+        .collect();
+    Layout { object, own }
 }
 
-/// What to keep of an entry of a known kind, read as `fields`, whose
-/// runtime's keys this version knows are `runtime_keys`: its layout, with
-/// its `runtime`'s inside it, when either holds a key this version does not
-/// know; else `None`.
-fn entry_layout(fields: &Map<String, Value>, runtime_keys: &[&str]) -> Option<Map<String, Value>> {
-    let runtime = match fields.get("runtime") {
-        Some(Value::Object(runtime)) => kept_layout(runtime, runtime_keys),
-        _ => None,
-    };
-    let entry = kept_layout(fields, &ENTRY_KEYS);
-    if entry.is_none() && runtime.is_none() {
-        return None;
-    }
-    let mut entry = entry.unwrap_or_else(|| layout(fields, &ENTRY_KEYS));
-    if let Some(runtime) = runtime {
-        entry.insert("runtime".to_owned(), Value::Object(runtime));
-    }
-    Some(entry)
+/// Whether `key` is one of `own`.
+fn is_own(own: &[&str], key: &str) -> bool {
+    own.contains(&key)
 }
 
 /// The object `kept` (a layout, or a new object when nothing was kept) with
-/// `values` set: each in its place when `kept` has its key, else at the end,
-/// in the order given.
-fn filled(kept: Option<&Map<String, Value>>, values: Vec<(&str, Value)>) -> Value {
-    let mut object = kept.cloned().unwrap_or_default();
+/// `values` set: each in its place when `kept` has its key, else at the
+/// end, in the order given. A key without a value is not written: taken
+/// out of `kept` when it read it as this version's own (never left as
+/// `null`, and the other keys keep their order), and left with its value
+/// when it is a key this version does not know.
+fn filled(kept: Option<&Layout>, values: Vec<(&str, Option<Value>)>) -> Value {
+    let mut object = kept.map(|kept| kept.object.clone()).unwrap_or_default();
     for (key, value) in values {
-        object.insert(key.to_owned(), value);
+        match value {
+            Some(value) => {
+                object.insert(key.to_owned(), value);
+            }
+            None if kept.is_some_and(|kept| is_own(&kept.own, key)) => {
+                object.shift_remove(key);
+            }
+            None => {}
+        }
     }
     Value::Object(object)
 }
 
 /// The file as written: the keys this version knows in the order of the
 /// module's example, and those it does not know in their places as read.
+/// Each entry has `id`, `name` and `runtime`, then `more_runtimes` only when
+/// its Workspace has more than one runtime.
 fn list_file(list: &WorkspaceList) -> Value {
     let workspaces = list
-        .entries
+        .workspaces
         .iter()
-        .map(|entry| match entry {
-            Entry::Known(workspace) => {
-                let kept = list.unknown.entries.get(&workspace.id);
-                let kept_runtime = kept
-                    .and_then(|kept| kept.get("runtime"))
-                    .and_then(Value::as_object);
-                let runtime = filled(kept_runtime, runtime_values(&workspace.runtime));
-                filled(
-                    kept,
-                    vec![
-                        ("id", Value::from(workspace.id.as_str())),
-                        ("name", Value::from(workspace.name.as_str())),
-                        ("runtime", runtime),
-                    ],
-                )
-            }
-            // Written back exactly as read.
-            Entry::Newer { raw, .. } | Entry::Unreadable { raw, .. } => raw.clone(),
+        .map(|workspace| {
+            let (first, more) = workspace
+                .runtimes
+                .split_first()
+                .expect("a Workspace has a runtime");
+            let runtime = runtime_value(&list.unknown, &workspace.id, first, true);
+            let more = (!more.is_empty()).then(|| {
+                more.iter()
+                    .map(|entry| runtime_value(&list.unknown, &workspace.id, entry, false))
+                    .collect::<Vec<_>>()
+                    .into()
+            });
+            filled(
+                list.unknown.entries.get(&workspace.id),
+                vec![
+                    ("id", Some(workspace.id.as_str().into())),
+                    ("name", Some(workspace.name.as_str().into())),
+                    ("runtime", Some(runtime)),
+                    (MORE_RUNTIMES, more),
+                ],
+            )
         })
         .collect();
     let last_opened = list
@@ -1121,11 +1535,53 @@ fn list_file(list: &WorkspaceList) -> Value {
     filled(
         list.unknown.file.as_ref(),
         vec![
-            ("version", Value::from(VERSION)),
-            ("last_opened", last_opened),
-            ("workspaces", Value::Array(workspaces)),
+            ("version", Some(Value::from(VERSION))),
+            ("last_opened", Some(last_opened)),
+            ("workspaces", Some(Value::Array(workspaces))),
         ],
     )
+}
+
+/// A runtime of Workspace `workspace` as the file has it: one this version
+/// cannot use exactly as read; a usable one in its layout, when one was
+/// kept, with its kind's keys, then `id`, `name` when it has one and
+/// `connect` when it is false. As `runtime` (`first`) its `id` is written
+/// only when it is not the Workspace's, so never for `local`'s; an item of
+/// `more_runtimes` always has one and begins with `id` and `name`, as the
+/// module's example does.
+fn runtime_value(
+    unknown: &Unknown,
+    workspace: &WorkspaceId,
+    entry: &RuntimeEntry,
+    first: bool,
+) -> Value {
+    let runtime = match entry {
+        RuntimeEntry::Known(runtime) => runtime,
+        RuntimeEntry::Kept { raw, .. } => return raw.clone(),
+    };
+    let id = (!first || runtime.id.as_str() != workspace.as_str())
+        .then(|| Value::from(runtime.id.as_str()));
+    let name = runtime.name.as_deref().map(Value::from);
+    let connect = (!runtime.connect).then_some(Value::Bool(false));
+    let place = place_values(&runtime.place)
+        .into_iter()
+        .map(|(key, value)| (key, Some(value)));
+    let values = if first {
+        place
+            .chain([
+                (RUNTIME_ID, id),
+                (RUNTIME_NAME, name),
+                (RUNTIME_CONNECT, connect),
+            ])
+            .collect()
+    } else {
+        [(RUNTIME_ID, id), (RUNTIME_NAME, name)]
+            .into_iter()
+            .chain(place)
+            .chain([(RUNTIME_CONNECT, connect)])
+            .collect()
+    };
+    filled(unknown.runtimes.get(&runtime.id), values)
 }
 
 #[cfg(test)]

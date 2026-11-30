@@ -7,7 +7,9 @@ mod embedded;
 mod manager;
 mod settings;
 
-pub use agents::{AgentProvider, ADAPTERS};
+pub use agents::{
+    guard_program_lookup, AgentProvider, ADAPTERS, AGENT_PROGRAM_COMMANDS, NO_PROGRAM_LOOKUP,
+};
 pub use discovery::{
     builtin_plugins_dir, discover, load_runtime, Discovered, LoadedIcon, Origin, Rejected,
 };

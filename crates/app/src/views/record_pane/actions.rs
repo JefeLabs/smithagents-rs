@@ -619,7 +619,7 @@ impl RecordPanel {
         let asked = {
             let state = self.state.read(cx);
             let plugins = state.model().plugins();
-            let place = start_place(state.workspace_name(), state.workspace_is_remote());
+            let place = start_place(state.runtime_name(), state.workspace_is_remote());
             state.selected_record().and_then(|record| {
                 let resource = plugins.resource(&record.plugin_id, &record.resource)?;
                 let shape = resource.shape.as_deref()?;

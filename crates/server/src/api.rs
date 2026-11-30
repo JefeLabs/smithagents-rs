@@ -4,7 +4,9 @@
 //! behind one bearer-token middleware. Mutating service calls run in a spawned
 //! task that is awaited: hyper cancels a handler future when the client
 //! disconnects, which would otherwise abort the call midway and leave partial
-//! state (a created worktree without an agent, a message without a turn).
+//! state (a created worktree without an agent, a message without a turn). The
+//! three plugin reads run the same way, so that a caller that gives up does not
+//! end a command's version check before its answer is kept.
 
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -545,16 +547,24 @@ const ICON_CONTENT_TYPE: &str = "image/svg+xml; charset=utf-8";
 /// as a document: it gets no origin and no scripts.
 const ICON_POLICY: &str = "default-src 'none'; sandbox";
 
-async fn list_plugins(State(s): State<AppState>) -> Json<Vec<PluginStatus>> {
-    Json(s.plugins.list().await)
+/// Detached: a client that gives up must not end the version checks before
+/// their answer is kept.
+async fn list_plugins(State(s): State<AppState>) -> Result<Json<Vec<PluginStatus>>, ApiError> {
+    detached(async move { Ok::<_, ApiError>(s.plugins.list().await) })
+        .await
+        .map(Json)
 }
 
 async fn list_tools(State(s): State<AppState>) -> Json<Vec<ToolInfo>> {
     Json(s.plugins.tools().await)
 }
 
-async fn catalog(State(s): State<AppState>) -> Json<Catalog> {
-    Json(s.plugins.catalog().await)
+/// Detached: a client that gives up must not end the version checks before
+/// their answer is kept.
+async fn catalog(State(s): State<AppState>) -> Result<Json<Catalog>, ApiError> {
+    detached(async move { Ok::<_, ApiError>(s.plugins.catalog().await) })
+        .await
+        .map(Json)
 }
 
 async fn plugin_icon(
@@ -584,15 +594,15 @@ fn icon_response(icon: LoadedIcon) -> Response {
     (headers, icon.bytes.to_vec()).into_response()
 }
 
+/// Detached: a client that gives up must not end the version checks before
+/// their answer is kept.
 async fn get_plugin(
     State(s): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<PluginStatus>, ApiError> {
-    s.plugins
-        .get(&id)
+    detached(async move { s.plugins.get(&id).await.ok_or(ManagerError::UnknownPlugin) })
         .await
         .map(Json)
-        .ok_or_else(|| ManagerError::UnknownPlugin.into())
 }
 
 async fn enable_plugin(
@@ -1080,7 +1090,7 @@ struct RepoMatchQuery {
 /// twice): fixed, since a parser's message can quote what it read.
 const MATCH_QUERY: &str = "the query must be repository=<identity>&branch=<name>";
 
-/// Whether a source repository of this Workspace is the record's
+/// Whether a source repository of this daemon is the record's
 /// `repository` (its identity, compared in lower case as an intent from a
 /// record compares it) and has the record's `branch` as a local branch
 /// ([`crate::repo_identity::repo_match`]). Both values come from a record a

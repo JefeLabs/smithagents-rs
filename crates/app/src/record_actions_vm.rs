@@ -188,24 +188,29 @@ pub fn create_intent_question(
     format!("{ticket} comes from {plugin} and may have been written by someone else. {starts}")
 }
 
-/// Where the checkout and the agent's commands of a start happen: the
+/// Where the checkout and the agent's commands of a start happen: the open
 /// Workspace's runtime, this computer or another machine. A Workspace is the
-/// grouping made in the app, never a machine, so the question names none.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// grouping made in the app, never a machine, so the question names the
+/// runtime and never the Workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartPlace {
     /// The runtime is this computer.
     ThisComputer,
-    /// The runtime is another machine.
-    AnotherMachine,
+    /// The runtime is another machine, named `runtime` in a sentence.
+    AnotherMachine { runtime: String },
 }
 
-/// The [`StartPlace`] of a Workspace whose runtime is another machine when
-/// `remote`, else this computer. The Workspace's name (`_workspace`, what
-/// the pane holds) is not said: the question names the runtime, never the
-/// Workspace as if it were the machine.
-pub fn start_place(_workspace: &str, remote: bool) -> StartPlace {
+/// The [`StartPlace`] of the open runtime: another machine, named
+/// `runtime`, when `remote`, else this computer. `runtime` is the open
+/// runtime's name in a sentence ([`ShellState::runtime_name`]), as the
+/// banner says it.
+///
+/// [`ShellState::runtime_name`]: crate::shell_state::ShellState::runtime_name
+pub fn start_place(runtime: &str, remote: bool) -> StartPlace {
     if remote {
-        StartPlace::AnotherMachine
+        StartPlace::AnotherMachine {
+            runtime: runtime.to_owned(),
+        }
     } else {
         StartPlace::ThisComputer
     }
@@ -220,8 +225,9 @@ pub fn start_place(_workspace: &str, remote: bool) -> StartPlace {
 /// (nothing fetched), that its files may be someone else's, what the
 /// checkout runs and does not, and what a message to the agent then allows:
 /// "your local branch …, on this computer" on this computer, and "the
-/// branch of that name in the repository on this Workspace's runtime
-/// (another machine) …, on that machine" on another. Of the record
+/// branch of that name in the repository on <runtime>, as it is there now
+/// …, on that machine" on another, `<runtime>` being the runtime's name in
+/// a sentence ([`StartPlace::AnotherMachine`]). Of the record
 /// it holds only its reference, by [`create_intent_question`]'s short-token
 /// rule. `<subject>` is, for a record of shape `branch`, "Branch
 /// <reference>", else "This branch"; for any other shape, "The branch of
@@ -254,12 +260,15 @@ pub fn start_agent_question(
     };
     let (checks_out, there) = match place {
         StartPlace::ThisComputer => (
-            "your local branch of that name, as it is now, into a new worktree on this computer",
+            "your local branch of that name, as it is now, into a new worktree on this computer"
+                .to_owned(),
             "on this computer",
         ),
-        StartPlace::AnotherMachine => (
-            "the branch of that name in the repository on this Workspace's runtime (another \
-             machine), as it is there now, into a new worktree on that machine",
+        StartPlace::AnotherMachine { runtime } => (
+            format!(
+                "the branch of that name in the repository on {runtime}, as it is there now, \
+                 into a new worktree on that machine"
+            ),
             "on that machine",
         ),
     };

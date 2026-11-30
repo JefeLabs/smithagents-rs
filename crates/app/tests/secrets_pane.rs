@@ -1099,7 +1099,7 @@ fn open_settings_secrets_opens_the_closed_dock_on_the_section_and_asks_once(
 }
 
 #[gpui_kit::test]
-fn a_workspace_on_another_machine_shows_its_daemon_s_section_the_same_way(cx: &mut TestAppContext) {
+fn a_runtime_on_another_machine_shows_its_daemon_s_section_the_same_way(cx: &mut TestAppContext) {
     let opened = open_with(cx, Some(design_overview()), true, true);
     assert!(opened
         .state
