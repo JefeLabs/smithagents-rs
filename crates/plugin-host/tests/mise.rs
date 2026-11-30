@@ -156,11 +156,16 @@ async fn a_missing_mise_is_downloaded_checked_placed_and_proved() {
         "--version\n",
         "proved, nothing else run"
     );
-    assert_eq!(
-        std::fs::read_to_string(work.path().join("mise.log.env")).unwrap(),
-        "1\n",
-        "the proof runs with MISE_DISABLE_UPDATE_WARNING=1"
-    );
+    let seen = std::fs::read_to_string(work.path().join("mise.log.env")).unwrap();
+    let seen: Vec<&str> = seen.lines().collect();
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    for (line, want) in seen.into_iter().zip([
+        "MISE_NOT_FOUND_AUTO_INSTALL=false",
+        "MISE_DISABLE_UPDATE_WARNING=1",
+        "MISE_STATE_DIR=/dev/null/mise",
+    ]) {
+        assert_eq!(line, want, "the proof runs as every check runs");
+    }
 }
 
 #[tokio::test]

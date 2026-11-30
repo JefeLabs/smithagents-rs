@@ -382,6 +382,11 @@ async fn an_install_that_runs_for_ten_minutes_is_stopped() {
     // The paused clock moved the ten minutes; the test did not wait them.
     assert!(virtual_start.elapsed() >= Duration::from_secs(600));
     assert!(
+        virtual_start.elapsed() < Duration::from_secs(601),
+        "{:?}",
+        virtual_start.elapsed()
+    );
+    assert!(
         started.elapsed() < Duration::from_secs(60),
         "{:?}",
         started.elapsed()
@@ -2440,6 +2445,11 @@ async fn a_node_install_that_runs_ten_minutes_is_stopped() {
     );
     assert!(virtual_start.elapsed() >= Duration::from_secs(600));
     assert!(
+        virtual_start.elapsed() < Duration::from_secs(601),
+        "{:?}",
+        virtual_start.elapsed()
+    );
+    assert!(
         started.elapsed() < Duration::from_secs(60),
         "{:?}",
         started.elapsed()
@@ -2560,4 +2570,222 @@ async fn mise_then_node_then_the_program_in_one_install() {
         "--version\nuse\n--global\nnode@lts\n"
     );
     assert!(home.path().join(".local/bin/mise").is_file(), "mise stays");
+}
+
+// ---------------------------------------------------------------- the review of Node.js first
+
+// Both runs of `mise use`, Node.js's and the command's, are installs, not
+// checks: neither is given the three variables a check gives.
+#[tokio::test]
+async fn both_runs_of_mise_use_are_given_none_of_the_check_s_three() {
+    let dir = TempDir::new().unwrap();
+    fake_node(dir.path(), "v16.20.0");
+    let seen = dir.path().join("mise.seen");
+    fake_mise(
+        dir.path(),
+        &format!(
+            "printf '%s %s %s %s\\n' \"$3\" \"${{MISE_NOT_FOUND_AUTO_INSTALL-unset}}\" \
+             \"${{MISE_DISABLE_UPDATE_WARNING-unset}}\" \"${{MISE_STATE_DIR-unset}}\" >> '{}'",
+            seen.display()
+        ),
+    );
+    let done = finder(&dir)
+        .install_all(&npm(), &[], &MiseInstaller::none())
+        .await
+        .unwrap();
+    assert_eq!(
+        done.installed,
+        [
+            InstallItem::node("node@lts"),
+            InstallItem::command("GitHub CLI", "npm:example-cli")
+        ]
+    );
+    let inherited = mise_variables_inherited();
+    assert_eq!(
+        fs::read_to_string(&seen).unwrap(),
+        format!("node@lts {inherited}npm:example-cli {inherited}")
+    );
+}
+
+#[tokio::test]
+async fn npm_alone_names_no_package_and_gets_no_node() {
+    let dir = TempDir::new().unwrap();
+    fake_mise(dir.path(), "exit 0");
+    fake_node(dir.path(), "v16.20.0");
+    let done = finder(&dir)
+        .install_all(
+            &decl("example-cli", None, &[("mise", "npm:")]),
+            &[],
+            &MiseInstaller::none(),
+        )
+        .await
+        .unwrap();
+    assert!(!dir.path().join("node.log").exists(), "node ran");
+    assert_eq!(
+        mise_args(dir.path()).as_deref(),
+        Some("use\n--global\nnpm:\n")
+    );
+    assert_eq!(done.installed, [InstallItem::command("GitHub CLI", "npm:")]);
+}
+
+#[tokio::test]
+async fn a_spec_that_fails_after_node_js_was_installed_names_it() {
+    let fails = "case \"$3\" in npm:example-cli) exit 3 ;; esac";
+    let dir = TempDir::new().unwrap();
+    fake_mise(dir.path(), fails);
+    let err = finder(&dir)
+        .install_all(&npm(), &[], &MiseInstaller::none())
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        InstallError::AfterInstalling {
+            installed: vec![InstallItem::node("node@lts")],
+            error: Box::new(InstallError::Failed { status: Some(3) }),
+        }
+    );
+    assert_eq!(
+        err.to_string(),
+        "mise failed (exit status 3). Installed before it failed: Node.js."
+    );
+    assert_eq!(
+        mise_args(dir.path()).as_deref(),
+        Some("use\n--global\nnode@lts\nuse\n--global\nnpm:example-cli\n")
+    );
+
+    // With mise installed by the same install: the two, in order.
+    let (dir, home, work) = (
+        TempDir::new().unwrap(),
+        TempDir::new().unwrap(),
+        TempDir::new().unwrap(),
+    );
+    let log = work.path().join("mise.log");
+    let (_stand, mise) = serving(served_mise(&log, MISE_VERSION, fails), home.path()).await;
+    let err = finder(&dir)
+        .install_all(&npm(), &[], &mise)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        InstallError::AfterInstalling {
+            installed: vec![
+                InstallItem::mise(MISE_VERSION, MISE_PLACE),
+                InstallItem::node("node@lts")
+            ],
+            error: Box::new(InstallError::Failed { status: Some(3) }),
+        }
+    );
+    assert_eq!(
+        err.to_string(),
+        "mise failed (exit status 3). Installed before it failed: mise 2026.11.9, Node.js."
+    );
+    assert!(home.path().join(".local/bin/mise").is_file(), "mise stays");
+}
+
+#[tokio::test]
+async fn a_node_that_prints_a_new_version_but_fails_is_not_there() {
+    let dir = TempDir::new().unwrap();
+    fake_mise(dir.path(), "exit 0");
+    let log = dir.path().join("node.log");
+    script(
+        dir.path(),
+        "node",
+        &format!("echo \"$*\" >> '{}'\necho v22.11.0\nexit 1", log.display()),
+    );
+    let done = finder(&dir)
+        .install_all(&npm(), &[], &MiseInstaller::none())
+        .await
+        .unwrap();
+    assert_eq!(fs::read_to_string(&log).unwrap(), "--version\n");
+    assert_eq!(
+        mise_args(dir.path()).as_deref(),
+        Some("use\n--global\nnode@lts\nuse\n--global\nnpm:example-cli\n")
+    );
+    assert_eq!(
+        done.installed,
+        [
+            InstallItem::node("node@lts"),
+            InstallItem::command("GitHub CLI", "npm:example-cli")
+        ]
+    );
+}
+
+// A `node --version` that never ends is cut at the check's own 10 seconds
+// and counts as not there: Node.js's install comes next (here one that runs
+// past its 10 minutes, so the answer says which step it was).
+#[tokio::test(start_paused = true)]
+async fn a_node_whose_version_never_ends_is_not_there_after_the_check_s_limit() {
+    let dir = TempDir::new().unwrap();
+    // `exec`, so the processes that are killed are the ones sleeping.
+    script(dir.path(), "node", "exec sleep 600");
+    fake_mise(
+        dir.path(),
+        "case \"$3\" in node@lts) exec sleep 600 ;; esac",
+    );
+    let started = std::time::Instant::now();
+    let virtual_start = tokio::time::Instant::now();
+
+    let err = finder(&dir)
+        .install_all(&npm(), &[], &MiseInstaller::none())
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        err,
+        InstallError::NodeTimeout {
+            label: "GitHub CLI".into()
+        }
+    );
+    // The check's 10 seconds, then Node.js's 10 minutes.
+    let elapsed = virtual_start.elapsed();
+    assert!(
+        elapsed >= Duration::from_secs(610) && elapsed < Duration::from_secs(611),
+        "{elapsed:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(60),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+// The log tells a `mise use` that could not start for Node.js from one for
+// the command.
+#[tokio::test]
+async fn a_mise_use_that_cannot_start_is_logged_with_its_step() {
+    let logs = logs();
+    let dir = TempDir::new().unwrap();
+    // Executable, but its interpreter does not exist: exec fails.
+    let mise = dir.path().join("mise");
+    fs::write(&mise, "#!/nonexistent/smithagents-no-shell\n").unwrap();
+    set_mode(&mise, 0o755);
+
+    let node = finder(&dir)
+        .install_all(&npm(), &[], &MiseInstaller::none())
+        .await
+        .unwrap_err();
+    let command = finder(&dir)
+        .install_all(&gh(), &[], &MiseInstaller::none())
+        .await
+        .unwrap_err();
+
+    assert_eq!(
+        node,
+        InstallError::NodeFailed {
+            label: "GitHub CLI".into(),
+            status: None
+        }
+    );
+    assert_eq!(command, InstallError::Failed { status: None });
+    let text = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+    for step in ["step=node", "step=command"] {
+        assert!(
+            text.lines().any(
+                |line| line.contains("mise could not be started or followed")
+                    && line.contains(step)
+                    && line.contains("kind=NotFound")
+            ),
+            "{step}: {text}"
+        );
+    }
 }

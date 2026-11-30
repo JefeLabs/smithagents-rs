@@ -147,16 +147,20 @@ async fn answer(mut stream: TcpStream, reply: Reply) -> Option<TcpStream> {
 }
 
 /// A fake mise's bytes: every run appends its arguments, one per line, to
-/// `log`; then `--version` writes `MISE_DISABLE_UPDATE_WARNING`'s value (or
-/// `unset`) and a line break to `<log>.env` (`mise.log.env`) and prints
-/// `version_line`, and any other run runs `then`.
+/// `log`; then `--version` writes `MISE_NOT_FOUND_AUTO_INSTALL`'s,
+/// `MISE_DISABLE_UPDATE_WARNING`'s and `MISE_STATE_DIR`'s values (each
+/// `unset` when it has none), one `NAME=value` line each, to `<log>.env`
+/// (`mise.log.env`) and prints `version_line`, and any other run runs
+/// `then`.
 pub fn served_mise(log: &Path, version_line: &str, then: &str) -> Vec<u8> {
     let log = log.display();
     format!(
         "#!/bin/sh\n\
          for arg in \"$@\"; do printf '%s\\n' \"$arg\" >> '{log}'; done\n\
          if [ \"$1\" = --version ]; then\n\
-         printf '%s\\n' \"${{MISE_DISABLE_UPDATE_WARNING-unset}}\" > '{log}.env'\n\
+         printf 'MISE_NOT_FOUND_AUTO_INSTALL=%s\\nMISE_DISABLE_UPDATE_WARNING=%s\\nMISE_STATE_DIR=%s\\n' \
+         \"${{MISE_NOT_FOUND_AUTO_INSTALL-unset}}\" \"${{MISE_DISABLE_UPDATE_WARNING-unset}}\" \
+         \"${{MISE_STATE_DIR-unset}}\" > '{log}.env'\n\
          printf '%s\\n' '{version_line}'\n\
          exit 0\n\
          fi\n\

@@ -506,11 +506,11 @@ impl CommandFinder {
     /// machine, `MiseInstall` when it fails; on `MiseInstall(Write(NotOurs))`
     /// it looks mise up again and goes on with the one it now finds,
     /// installing nothing, else answers that error); then, for a spec that
-    /// starts with `npm:`, `mise use --global node@lts` unless a `node` of
-    /// 18.0.0 or newer is found (run as the next step is; `NodeFailed`,
-    /// `NodeTimeout`), so that the program can run; then `mise use --global
-    /// <spec>` with the found or installed mise (10 minutes, output
-    /// discarded, no variable of `env`); then `check_with(decl, env)`. A
+    /// is `npm:` and something after it, `mise use --global node@lts` unless
+    /// a `node` of 18.0.0 or newer is found (run as the next step is;
+    /// `NodeFailed`, `NodeTimeout`), so that the program can run; then `mise
+    /// use --global <spec>` with the found or installed mise (10 minutes,
+    /// output discarded, no variable of `env`); then `check_with(decl, env)`. A
     /// failure after mise or Node.js was installed is `AfterInstalling`,
     /// which names them: they stay. Run only when a person asks.
     pub async fn install_all(
@@ -553,70 +553,22 @@ impl CommandFinder {
         };
         // The program an `npm:` package installs runs on `node`, which
         // mise's shims supply once Node.js is in the global configuration.
-        if spec.starts_with("npm:") && !self.node_is_there().await {
-            let args = [
-                "use".to_string(),
-                "--global".to_string(),
-                NODE_SPEC.to_string(),
-            ];
-            let node = run_command(
-                command_at(&program, &args),
-                &[],
-                &[],
-                INSTALL_TIMEOUT,
-                Discard,
-            )
-            .await;
-            if let Err(e) = node {
+        if needs_node(spec) && !self.node_is_there().await {
+            if let Err(failed) = mise_use(&program, NODE_SPEC, "node").await {
                 let label = decl.label.clone();
-                let error = match e {
-                    RunError::Status(status) => InstallError::NodeFailed {
-                        label,
-                        status: status.code(),
-                    },
-                    RunError::Spawn(e) | RunError::Lost(e) => {
-                        // The kind only: the system's message may name paths.
-                        tracing::warn!(kind = ?e.kind(), "mise could not be started or followed");
-                        InstallError::NodeFailed {
-                            label,
-                            status: None,
-                        }
-                    }
-                    RunError::Timeout => InstallError::NodeTimeout { label },
-                    // Its output is not read.
-                    RunError::TooMuchOutput => InstallError::NodeFailed {
-                        label,
-                        status: None,
-                    },
+                let error = match failed {
+                    UseFailed::Status(status) => InstallError::NodeFailed { label, status },
+                    UseFailed::Timeout => InstallError::NodeTimeout { label },
                 };
                 return Err(after_installing(installed, error));
             }
             installed.push(InstallItem::node(NODE_SPEC));
         }
-        let args = ["use".to_string(), "--global".to_string(), spec.clone()];
-        let used = match run_command(
-            command_at(&program, &args),
-            &[],
-            &[],
-            INSTALL_TIMEOUT,
-            Discard,
-        )
-        .await
-        {
-            Ok(()) => Ok(()),
-            Err(RunError::Status(status)) => Err(InstallError::Failed {
-                status: status.code(),
-            }),
-            Err(RunError::Spawn(e) | RunError::Lost(e)) => {
-                // The kind only: the system's message may name paths.
-                tracing::warn!(kind = ?e.kind(), "mise could not be started or followed");
-                Err(InstallError::Failed { status: None })
-            }
-            Err(RunError::Timeout) => Err(InstallError::Timeout),
-            // Its output is not read.
-            Err(RunError::TooMuchOutput) => Err(InstallError::Failed { status: None }),
-        };
-        if let Err(error) = used {
+        if let Err(failed) = mise_use(&program, spec, "command").await {
+            let error = match failed {
+                UseFailed::Status(status) => InstallError::Failed { status },
+                UseFailed::Timeout => InstallError::Timeout,
+            };
             return Err(after_installing(installed, error));
         }
         installed.push(InstallItem::command(&decl.label, spec));
@@ -805,6 +757,51 @@ pub(crate) fn command_at(path: &Path, args: &[String]) -> tokio::process::Comman
     #[cfg(unix)]
     cmd.current_dir("/");
     cmd
+}
+
+/// Whether `spec` is an npm package, whose program runs on `node`: `npm:`
+/// and something after it (`npm:` alone names no package).
+fn needs_node(spec: &str) -> bool {
+    spec.strip_prefix("npm:")
+        .is_some_and(|package| !package.is_empty())
+}
+
+/// Why [`mise_use`] did not install.
+enum UseFailed {
+    /// mise's exit code; `None` when it could not be started or followed,
+    /// was ended by a signal, or printed more than 64 KiB.
+    Status(Option<i32>),
+    /// It did not finish within 10 minutes.
+    Timeout,
+}
+
+/// `<mise> use --global <spec>`, the one place an install runs it: from `/`,
+/// for at most 10 minutes, its output discarded, given no variable (an
+/// install is no check, so not [`CHECK_ENV`] either). A start or a follow
+/// that failed is logged with `step` (`node` or `command`) and the error's
+/// kind; each caller says what the failure means.
+async fn mise_use(program: &Path, spec: &str, step: &'static str) -> Result<(), UseFailed> {
+    let args = ["use".to_string(), "--global".to_string(), spec.to_string()];
+    match run_command(
+        command_at(program, &args),
+        &[],
+        &[],
+        INSTALL_TIMEOUT,
+        Discard,
+    )
+    .await
+    {
+        Ok(()) => Ok(()),
+        Err(RunError::Status(status)) => Err(UseFailed::Status(status.code())),
+        Err(RunError::Spawn(e) | RunError::Lost(e)) => {
+            // The kind only: the system's message may name paths.
+            tracing::warn!(step = %step, kind = ?e.kind(), "mise could not be started or followed");
+            Err(UseFailed::Status(None))
+        }
+        Err(RunError::Timeout) => Err(UseFailed::Timeout),
+        // Its output is not read.
+        Err(RunError::TooMuchOutput) => Err(UseFailed::Status(None)),
+    }
 }
 
 /// `<path> --version` as every check runs it, the one place each goes
