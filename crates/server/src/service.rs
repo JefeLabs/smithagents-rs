@@ -763,7 +763,9 @@ impl AgentService {
     /// say none would (2.54 and later run hooks from configuration), it is
     /// `CheckoutNotSafe`. A partial clone that lacks some of the branch's
     /// files is `BranchNotFetched`, told before anything is made. After
-    /// any failure, nothing of the agent is left in the repository. What
+    /// any failure, what was made is taken back; only a daemon stopped in
+    /// the middle, or a lock git holds, can leave the agent's folder and
+    /// branch, and nothing of them has run. What
     /// still runs on the content is the repository's own filters (each
     /// given a file's content) and git's own conversions; making the
     /// worktree can run a `reference-transaction` hook of the owner's in

@@ -298,7 +298,7 @@ and `/usage` run has `--gemini_dir <home>/agy-home` and `--log-file <file>`
 | **Model** | `--model <name>` | `--model <slug>`, always passed (the default slug when none is set); the slug carries the effort (`gemini-3.8-flash-low`, `-medium`, `-high`; `agy models` lists them) | `-m <name>` |
 | **Effort** | `--effort low\|medium\|high\|xhigh\|max` | in the model's slug; `--effort` exists but is not passed (how it combines with a slug's effort [unconfirmed]) | `-c model_reasoning_effort="<level>"` |
 | **System-prompt append** | `--append-system-prompt <text>`, every turn | cannot: the append opens the session's first message (below) | `-c developer_instructions=<TOML string>`, every turn |
-| **Structured answer (polish)** | `-p --output-format json --json-schema <schema> --dangerously-skip-permissions --no-session-persistence --strict-mcp-config --tools Read,Grep,Glob`; `structured_output` | the turn's command line and stdin line without `--dangerously-skip-permissions`, with `--json-schema <path>` (a file the daemon writes for the run; the inline form [unconfirmed], not used) and `--settings` holding a read-only deny list; `result.structured_output` | `codex exec --json --ephemeral --sandbox read-only --ignore-user-config --skip-git-repo-check -C <repo> --output-schema <file> -`; the last `agent_message`'s text parsed as JSON |
+| **Structured answer (polish)** | `-p --output-format json --json-schema <schema> --restricted --permission-mode dontAsk --permission-prompts none --settings {"permissions":{"blockReadsOutsideWorkingDirectories":true}} --no-session-persistence --strict-mcp-config --tools Read,Grep,Glob` (as built by the plugin plan, `harness/claude.rs`: no `--dangerously-skip-permissions`, no `--add-dir`), needing Claude Code 2.1.259 or later (`MIN_STRUCTURED_VERSION`); it reads only inside the working folder (shown by real runs of 2.1.332); `structured_output` | NOT YET SHOWN to keep reads inside the working folder: the turn's command line and stdin line without `--dangerously-skip-permissions`, with `--json-schema <path>` (a file the daemon writes for the run; the inline form [unconfirmed], not used) and `--settings` holding a deny list of the tools that write or run; `result.structured_output` | NOT YET SHOWN to keep reads inside the working folder: `codex exec --json --ephemeral --sandbox read-only --ignore-user-config --skip-git-repo-check -C <repo> --output-schema <file> -`; the last `agent_message`'s text parsed as JSON |
 | **Tokens and cost** | `result.usage`, `total_cost_usd` | the sum of the `usage` of the turn's `DONE` `agent_response` steps (`input_tokens`, `output_tokens`, `cache_read_tokens`); no cost; `result.usage` is the conversation's running total, not used | `turn.completed.usage`: `input_tokens` less `cached_input_tokens`, `cached_input_tokens`, `output_tokens`; no cost |
 | **Plan or account limits** | `rate_limit_event` | not in its stream; read from a run of its own, `agy --gemini_dir <home>/agy-home -p /usage`: the percent left per model group and window, with its reset, and no model turn ("Limits per program") | cannot in `exec` (the experimental app-server's `account/rateLimits/read` has them: later); no reading |
 | **Version; minimum** | `claude --version` (`2.1.332 (Claude Code)`); minimum `2.1.331`, the version the committed recordings came from | `agy --version` (not in `--help`) prints `1.5.18`; minimum `1.5.18`, the version of the recordings | `codex --version` (`codex-cli 0.151.0`); minimum: the version of the recordings (expected `0.151.0`) |
@@ -727,6 +727,14 @@ pub struct Agent {
   Codex would mean changing the default and back.
 - **The polish passes run under the default program** when a pass
   starts [my call]: they are the daemon's own runs, not an agent's.
+  Decided on 2026-11-30 (the coordinator's ruling, from the plugin plan's
+  whole-branch review): a polish pass runs only under a program that can
+  be held to the working folder (a structured run reads only inside it,
+  "The seam"). Under one that cannot, or has not been shown to (agy and
+  Codex today), the pass fails with a sentence that names the program;
+  whether another program may polish instead is a setting the
+  agent-programs plans decide. Cost if wrong: a Workspace whose only
+  program cannot be held to the folder gets no polish until it can.
 
 `AgentDefaults` gains:
 
@@ -817,11 +825,13 @@ pub struct StructuredRequest {
 }
 ```
 
-- `StructuredRequest` loses `allowed_tools`: a structured run is read-only by
-  definition (its only users are the polish passes), and each harness makes it
-  read-only its own way (the table's polish row). The polish prompt's opening
-  stops naming tools: "You may read the repository with read-only tools; you
-  cannot change anything."
+- `StructuredRequest` loses `allowed_tools`: a structured run reads only
+  inside the working folder by definition (its only users are the polish
+  passes, and that is the contract the plugin plan built), and each harness
+  holds it there its own way (the table's polish row), or answers that its
+  program cannot be, and is then given no structured run ("The program of
+  an agent"). The polish prompt's opening stops naming tools: "You may read
+  the repository with read-only tools; you cannot change anything."
 - **`Programs`**, a harness of its own (`harness/programs.rs`), holds one
   harness per program and passes each request to the one its `program` names.
   `AgentService` and `IntentService` keep their one `Arc<dyn Harness>`; the
@@ -2590,7 +2600,10 @@ Its machine check should show git, mise and the programs (not made here):
    default program is Claude Code until changed. (Amended on 2026-11-29:
    the default is the runtime's, kept by its daemon, not the Workspace's.)
 4. An intent may name its program (`null`: the default when its agent is
-   made); the polish passes run under the default program.
+   made); the polish passes run under the default program. (Decided on
+   2026-11-30: only under a program that can be held to the working
+   folder; under any other the pass fails with a sentence naming the
+   program, "The program of an agent".)
 5. One model and one effort per program per runtime, read at each turn;
    models typed, not listed; `SMITHAGENTS_POLISH_MODEL` stays Claude Code's.
    (Decided on 2026-11-29: agy's effort is in its model's slug, and agy is
@@ -2600,7 +2613,8 @@ Its machine check should show git, mise and the programs (not made here):
    `artifactReviewPolicy: always-proceed` for turns; a deny list for polish;
    `WAITING` is a completed turn.
 7. No sandbox for any program's turns (each would stop pushes or commits);
-   Codex's read-only sandbox for its polish passes.
+   Codex's read-only sandbox for its polish passes, not yet shown to keep
+   reads inside the working folder.
 8. Minimum versions are the recorded ones; an older program is refused with a
    sentence, a newer one runs; a version that cannot be read runs, with a
    warning (`unknown_version`). (Kept by the coordinator on 2026-11-29: a
