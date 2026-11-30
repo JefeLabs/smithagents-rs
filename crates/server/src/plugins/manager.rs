@@ -696,13 +696,18 @@ impl PluginManager {
         Ok(PluginManager { inner })
     }
 
-    /// Every plugin, sorted by id.
+    /// Every plugin, sorted by id. Their statuses are read together, so the
+    /// version checks of several commands (each agent program's among them)
+    /// take about as long as the slowest, not their sum. A status read holds
+    /// no lock of the manager's across an `.await`.
     pub async fn list(&self) -> Vec<PluginStatus> {
-        let mut out = Vec::with_capacity(self.inner.plugins.len());
-        for plugin in self.inner.plugins.values() {
-            out.push(status::status(&self.inner, plugin).await);
-        }
-        out
+        futures::future::join_all(
+            self.inner
+                .plugins
+                .values()
+                .map(|plugin| status::status(&self.inner, plugin)),
+        )
+        .await
     }
 
     pub async fn get(&self, id: &str) -> Option<PluginStatus> {
@@ -916,7 +921,9 @@ impl PluginManager {
     /// Refused for an installed plugin (`NotAllowed`), a command the plugin
     /// does not declare (`UnknownCommand`), and, as [`Self::run_command`] is,
     /// while the plugin is disabled or cannot run (`Disabled`): a command that
-    /// may not run is not reported ready.
+    /// may not run is not reported ready. The command an agent provider's
+    /// binding names is checked with the binding's `fixed_env`; the state is
+    /// answered as found, `UnknownVersion` included.
     pub async fn command_state(
         &self,
         id: &str,
@@ -925,7 +932,11 @@ impl PluginManager {
         let plugin = self.inner.plugin(id)?;
         let decl = commands::builtin_command(plugin, command)?;
         self.inner.commands_usable(plugin)?;
-        Ok(self.inner.commands.check(decl).await)
+        Ok(self
+            .inner
+            .commands
+            .check_with(decl, &commands::fixed_env(&plugin.manifest, decl))
+            .await)
     }
 
     /// Runs the command `command` that the built-in plugin `id` declares, for

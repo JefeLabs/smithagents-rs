@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use smithagents_core::plugin::MissingCommand;
 use smithagents_plugin_host::{CommandState, MissingReason};
-use smithagents_plugin_protocol::{CommandDecl, Manifest};
+use smithagents_plugin_protocol::{AgentCommand, CommandDecl, Manifest};
 use tokio::time::Instant;
 
 use super::{clean_message, Inner, Managed, ManagerError, Problem};
@@ -72,12 +72,22 @@ pub(super) async fn missing_commands(inner: &Inner, plugin: &Managed) -> Vec<Mis
 }
 
 /// Checks every command of the plugin now and keeps the result, unless the
-/// last check was forgotten while this one ran.
+/// last check was forgotten while this one ran. Each is checked with its
+/// [`fixed_env`]; the command an agent provider's binding names is not
+/// missing when its version cannot be read ([`is_agent_command`]).
 async fn check_now(inner: &Inner, plugin: &Managed) -> Vec<MissingCommand> {
     let epoch = plugin.live().command_checks.epoch;
     let mut missing = Vec::new();
     for decl in &plugin.manifest.commands {
-        let state = inner.commands.check(decl).await;
+        let state = inner
+            .commands
+            .check_with(decl, &fixed_env(&plugin.manifest, decl))
+            .await;
+        if matches!(state, CommandState::UnknownVersion { .. })
+            && is_agent_command(&plugin.manifest, decl)
+        {
+            continue;
+        }
         missing.extend(missing_command(decl, &state));
     }
     let mut live = plugin.live();
@@ -88,6 +98,39 @@ async fn check_now(inner: &Inner, plugin: &Managed) -> Vec<MissingCommand> {
         });
     }
     missing
+}
+
+/// The manifest's `[provides.agent.command]` binding, when it names `decl`.
+fn agent_binding<'a>(manifest: &'a Manifest, decl: &CommandDecl) -> Option<&'a AgentCommand> {
+    manifest
+        .provides
+        .agent
+        .as_ref()
+        .and_then(|role| role.command.as_ref())
+        .filter(|binding| binding.command == decl.name)
+}
+
+/// What the daemon sets when it checks or installs `decl`: the agent
+/// binding's `fixed_env` when the binding names `decl`, else nothing. The
+/// only variables the manager passes to a check or an install:
+/// [`Manifest::parse`] has checked each name and value, and none comes from
+/// the daemon's own environment or its secrets.
+pub(super) fn fixed_env<'a>(manifest: &'a Manifest, decl: &CommandDecl) -> Vec<(&'a str, &'a str)> {
+    agent_binding(manifest, decl)
+        .map(|binding| {
+            binding
+                .fixed_env
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether `decl` is the command an agent provider's binding names: a
+/// version it cannot read is then no reason to set it up.
+fn is_agent_command(manifest: &Manifest, decl: &CommandDecl) -> bool {
+    agent_binding(manifest, decl).is_some()
 }
 
 /// What the user is told about a command that cannot be used, with the
@@ -200,8 +243,12 @@ pub(super) async fn install(
     let decl = builtin_command(plugin, name)?;
     let _installing =
         Installing::begin(&inner.installing).ok_or(ManagerError::InstallInProgress)?;
-    tracing::info!(plugin = %plugin.id, command = %decl.name, "installing a command-line program with mise");
-    if let Err(e) = inner.commands.install(decl).await {
+    tracing::info!(plugin = %plugin.id, command = %decl.name, "an install of a command-line program was asked for");
+    if let Err(e) = inner
+        .commands
+        .install_with(decl, &fixed_env(&plugin.manifest, decl))
+        .await
+    {
         // The error carries an exit status at most, never mise's output.
         tracing::warn!(plugin = %plugin.id, command = %decl.name, "the command was not installed: {e}");
         return Err(ManagerError::Install(e));

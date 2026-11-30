@@ -6,12 +6,14 @@
 //! `agy`, `codex`, `mise` or other installed program is found or run.
 #![cfg(unix)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use smithagents_core::plugin::PluginStatus;
-use smithagents_plugin_host::{CallError, CallHandle, CommandFinder, PluginRuntime, StaticSecrets};
+use smithagents_core::plugin::{PluginState, PluginStatus};
+use smithagents_plugin_host::{
+    CallError, CallHandle, CommandFinder, CommandState, PluginRuntime, StaticSecrets,
+};
 use smithagents_plugin_protocol::{HostMode, Manifest, SyncPage, SyncRequest};
 use smithagents_server::events::EventBus;
 use smithagents_server::plugins::{LoadedPlugin, ManagerConfig, Origin, PluginManager};
@@ -138,6 +140,15 @@ fn logs() -> &'static Logs {
         tracing::subscriber::set_global_default(subscriber).expect("the only global subscriber");
         logs
     })
+}
+
+/// Writes an executable `#!/bin/sh` script `name` running `body` into `dir`.
+fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
 }
 
 // ---------------------------------------------------------------------------
@@ -352,4 +363,188 @@ async fn an_installed_plugin_never_provides_an_agent_program() {
             && line.contains("plugin.toml is not valid here: an installed plugin cannot provide agent programs until approving a third party's commands is built")),
         "{logged}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// An agent provider's command
+
+#[tokio::test]
+async fn an_unreadable_version_holds_back_any_plugin_but_an_agent_provider() {
+    let bin = TempDir::new().unwrap();
+    script(bin.path(), "speechless", "exit 0"); // prints no version
+                                                // Its command, with min_version 1.0.0.
+    let provider =
+        agent("talker", "codex", &["TALKER_KEY"], None).replace("talker-cli", "speechless");
+    let plain = "id = \"plain\"\nname = \"Plain\"\nversion = \"0.1.0\"\ncontract = 1\nhost = \"in-process\"\n\
+                 [[commands]]\nname = \"speechless\"\nlabel = \"Speechless\"\nmin_version = \"1.0.0\"\n";
+    let m = start(vec![builtin(&provider), builtin(plain)], bin.path()).await;
+    assert_eq!(status(&m, "talker").await.state, PluginState::Ready);
+    assert!(matches!(status(&m, "plain").await.state,
+        PluginState::NeedsSetup { ref commands, .. } if commands[0].reason == "could not read its version"));
+    assert_eq!(
+        m.command_state("talker", "speechless").await.unwrap(),
+        CommandState::UnknownVersion {
+            path: bin.path().join("speechless")
+        }
+    );
+    // Too old is still too old.
+    script(bin.path(), "speechless", "echo speechless 0.9.0");
+    let m = start(vec![builtin(&provider)], bin.path()).await;
+    assert!(matches!(status(&m, "talker").await.state,
+        PluginState::NeedsSetup { ref commands, .. } if commands[0].reason == "older than the required version 1.0.0"));
+}
+
+#[tokio::test]
+async fn an_agent_provider_s_command_is_checked_and_installed_with_its_fixed_env() {
+    let bin = TempDir::new().unwrap();
+    // `--version` writes the one variable the test names, then 1.0.0.
+    let records = |name: &str| {
+        script(
+            bin.path(),
+            name,
+            &format!("printf '%s\\n' \"${{T6_FIXED-unset}}\" > \"$(dirname \"$0\")/{name}.seen\"; echo 1.0.0"),
+        )
+    };
+    records("fixed-cli");
+    records("other-cli");
+    let provider = agent("fixed", "codex", &["FIXED_KEY"], None)
+        .replace(
+            "command = \"fixed-cli\"\n",
+            "command = \"fixed-cli\"\nfixed_env = { T6_FIXED = \"on\" }\n",
+        )
+        .replace(
+            "label = \"fixed CLI\"",
+            "label = \"fixed CLI\"\ninstall = { mise = \"fixed-cli\" }",
+        );
+    let other = "id = \"other\"\nname = \"Other\"\nversion = \"0.1.0\"\ncontract = 1\nhost = \"in-process\"\n\
+                 [[commands]]\nname = \"other-cli\"\nlabel = \"Other\"\nmin_version = \"1.0.0\"\n";
+    let m = start(vec![builtin(&provider), builtin(other)], bin.path()).await;
+    let seen =
+        |name: &str| std::fs::read_to_string(bin.path().join(format!("{name}.seen"))).unwrap();
+    assert_eq!(status(&m, "fixed").await.state, PluginState::Ready);
+    assert_eq!(seen("fixed-cli"), "on\n");
+    assert_eq!(status(&m, "other").await.state, PluginState::Ready);
+    assert_eq!(
+        seen("other-cli"),
+        "unset\n",
+        "only the binding's command gets it"
+    );
+    std::fs::remove_file(bin.path().join("fixed-cli.seen")).unwrap();
+    m.command_state("fixed", "fixed-cli").await.unwrap();
+    assert_eq!(seen("fixed-cli"), "on\n");
+    // An install: mise gets none of it, the check after it does.
+    script(
+        bin.path(),
+        "mise",
+        "printf '%s\\n' \"${T6_FIXED-unset}\" > \"$(dirname \"$0\")/mise.seen\"; exit 0",
+    );
+    std::fs::remove_file(bin.path().join("fixed-cli.seen")).unwrap();
+    m.install_command("fixed", "fixed-cli").await.unwrap();
+    assert_eq!(seen("mise"), "unset\n");
+    assert_eq!(seen("fixed-cli"), "on\n");
+}
+
+#[tokio::test]
+async fn another_command_of_an_agent_provider_keeps_the_old_reading() {
+    let bin = TempDir::new().unwrap();
+    // Each writes the one variable the test names, and prints no version.
+    for name in ["bound-cli", "helper-cli"] {
+        script(
+            bin.path(),
+            name,
+            &format!(
+                "printf '%s\\n' \"${{T6_FIXED-unset}}\" > \"$(dirname \"$0\")/{name}.seen\"; exit 0"
+            ),
+        );
+    }
+    let provider = agent("bound", "codex", &["BOUND_KEY"], None)
+        .replace(
+            "[provides.agent]\n",
+            "[[commands]]\nname = \"helper-cli\"\nlabel = \"Helper\"\nmin_version = \"1.0.0\"\n\n\
+             [provides.agent]\n",
+        )
+        .replace(
+            "command = \"bound-cli\"\n",
+            "command = \"bound-cli\"\nfixed_env = { T6_FIXED = \"on\" }\n",
+        );
+    let m = start(vec![builtin(&provider)], bin.path()).await;
+    let state = status(&m, "bound").await.state;
+    let PluginState::NeedsSetup { commands, .. } = &state else {
+        panic!("{state:?}");
+    };
+    let missing: Vec<(&str, &str)> = commands
+        .iter()
+        .map(|c| (c.name.as_str(), c.reason.as_str()))
+        .collect();
+    assert_eq!(missing, [("helper-cli", "could not read its version")]);
+    let seen =
+        |name: &str| std::fs::read_to_string(bin.path().join(format!("{name}.seen"))).unwrap();
+    assert_eq!(seen("bound-cli"), "on\n");
+    assert_eq!(seen("helper-cli"), "unset\n");
+}
+
+const THREE: [(&str, &str); 3] = [("one", "claude_code"), ("two", "agy"), ("three", "codex")];
+
+fn three_providers() -> Vec<LoadedPlugin> {
+    THREE
+        .iter()
+        .map(|(id, adapter)| {
+            builtin(&agent(
+                id,
+                adapter,
+                &[format!("{}_KEY", id.to_uppercase()).as_str()],
+                None,
+            ))
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn reading_the_rail_checks_no_command_of_a_plugin_without_tools() {
+    let bin = TempDir::new().unwrap();
+    for (id, _) in THREE {
+        script(
+            bin.path(),
+            &format!("{id}-cli"),
+            "touch \"$0.ran\"; echo 1.0.0",
+        );
+    }
+    let ran = |id: &str| bin.path().join(format!("{id}-cli.ran")).exists();
+    let m = start(three_providers(), bin.path()).await;
+    assert!(m.tools().await.is_empty());
+    assert!(
+        THREE.iter().all(|(id, _)| !ran(id)),
+        "no version was asked for"
+    );
+    m.list().await;
+    assert!(
+        THREE.iter().all(|(id, _)| ran(id)),
+        "the listing does check"
+    );
+}
+
+// Not a clock: each stand-in waits (up to 5 s) until all three have started,
+// and says a version too old when they did not. Checked one after another,
+// the first would wait alone and print 0.0.1.
+#[tokio::test]
+async fn listing_the_plugins_checks_their_commands_together() {
+    let (bin, marks) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let marks = marks.path().display().to_string();
+    for (id, _) in THREE {
+        script(
+            bin.path(),
+            &format!("{id}-cli"),
+            &format!(
+                "touch '{marks}/{id}'\ni=0\n\
+                 while [ \"$(ls '{marks}' | wc -l | tr -d ' ')\" -lt 3 ] && [ \"$i\" -lt 50 ]; do sleep 0.1; i=$((i+1)); done\n\
+                 if [ \"$i\" -lt 50 ]; then echo 1.0.0; else echo 0.0.1; fi"
+            ),
+        );
+    }
+    let m = start(three_providers(), bin.path()).await;
+    let listed = m.list().await;
+    for (id, _) in THREE {
+        let s = listed.iter().find(|s| s.id == id).unwrap();
+        assert_eq!(s.state, PluginState::Ready, "{id}: {s:?}");
+    }
 }

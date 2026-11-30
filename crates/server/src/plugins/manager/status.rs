@@ -234,7 +234,12 @@ fn provides(manifest: &Manifest) -> Vec<String> {
 }
 
 /// The plugin's tools, each with the plugin's state as its status shows it.
+/// A plugin that declares no tools answers none before its state is read,
+/// so reading the rail checks none of its commands.
 pub(super) async fn tools(inner: &Inner, plugin: &Managed) -> Vec<ToolInfo> {
+    if plugin.manifest.tools.is_empty() {
+        return Vec::new();
+    }
     let state = raw_state(plugin, &plugin.live());
     let state = settle_state(inner, plugin, state).await;
     tool_infos(plugin, &state)
