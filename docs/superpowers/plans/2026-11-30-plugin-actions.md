@@ -535,7 +535,7 @@ The declaration, its checks and the placeholder rule, in the contract crate. No 
   | `checked-note` | `GET` `url` first; `source_version` its body as text (lossy, first 64 characters); then as `note` | as `note` |
   | `two-notes` | two `POST`s, to `url` and to `url` followed by `/second`, each as `note`'s | as `note` |
   | `slow-note` | sleeps `ms` milliseconds, then as `note` | as `note` |
-  | `loud` | summary `"Add\u{202e} a note\nnow"`, one detail `"zero\u{200b}width"`, one `POST` to `url` with the header `X-Fixture: "a\u{200b}b"` and the body `"a\u{200b}b"` followed by 9 KiB of `"x"`, and an outcome message of 10 KiB of `"x\u{1b}[31m"` | that message |
+  | `loud` | summary `"Add\u{202e} a note\nnow"`, one detail `"zero\u{200b}width"`, one `POST` to `url` with the header `X-Fixture: "a\tb"` (a tab: the one hidden character an HTTP header's value may hold; it is shown as `a b` and the request is marked as having hidden characters) and the body `"a\u{200b}b"` followed by 9 KiB of `"x"`, and an outcome message of 10 KiB of `"x\u{1b}[31m"` | that message |
   | `refuse` | `Err(Refused { "the fixture refuses" })` | — |
   | `conflict` | as `note` | `Err(Conflict { "the fixture saw a conflict" })` |
   | `write-in-plan` | asks the host for a `POST` to `url`, then answers `Err(Other)` with the host's refusal | — |
