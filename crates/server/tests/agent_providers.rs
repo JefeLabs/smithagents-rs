@@ -6,18 +6,23 @@
 //! `agy`, `codex`, `mise` or other installed program is found or run.
 #![cfg(unix)]
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use smithagents_core::plugin::{PluginState, PluginStatus, AGENT_COMMAND_LOOKED_UP};
+use smithagents_core::secrets::{CLAUDE_CODE_SIGN_IN, CLAUDE_CODE_SIGN_IN_VARIABLES};
 use smithagents_plugin_host::{
     CallError, CallHandle, CommandFinder, CommandOverride, CommandState, OverrideTo, PluginRuntime,
     StaticSecrets,
 };
-use smithagents_plugin_protocol::{HostMode, Manifest, SyncPage, SyncRequest};
+use smithagents_plugin_protocol::{HostMode, Manifest, PlanWindows, SyncPage, SyncRequest};
 use smithagents_server::events::EventBus;
-use smithagents_server::plugins::{LoadedPlugin, ManagerConfig, Origin, PluginManager};
+use smithagents_server::plugins::{
+    embedded_plugins, LoadedPlugin, ManagerConfig, Origin, PluginManager, AGY_PLUGIN_ID,
+    CLAUDE_CODE_PLUGIN_ID, CODEX_PLUGIN_ID, FEEDBACK_PLUGIN_ID,
+};
 use smithagents_server::store::Store;
 use tempfile::TempDir;
 
@@ -651,4 +656,183 @@ async fn a_flag_s_file_is_named_by_no_refusal_and_no_log_line() {
     );
     let at = file.display().to_string();
     assert!(!logged.contains(&at), "the file is never logged: {logged}");
+}
+
+// ---------------------------------------------------------------------------
+// The built-in agent providers
+
+#[test]
+fn the_three_agent_providers_are_embedded_as_the_design_gives_them() {
+    let plugins = embedded_plugins();
+    let ids: Vec<&str> = plugins.iter().map(|p| p.manifest.id.as_ref()).collect();
+    assert_eq!(ids, ["feedback", "claude-code", "agy", "codex"]);
+    let get = |id: &str| {
+        plugins
+            .iter()
+            .find(|p| p.manifest.id.as_ref() == id)
+            .unwrap()
+    };
+    for (id, name, command, label, min, url, mise) in [
+        (
+            CLAUDE_CODE_PLUGIN_ID,
+            "Claude Code",
+            "claude",
+            "Claude Code",
+            "2.1.331",
+            "https://code.claude.com/docs/en/setup",
+            Some("npm:@anthropic-ai/claude-code"),
+        ),
+        (
+            AGY_PLUGIN_ID,
+            "agy",
+            "agy",
+            "agy",
+            "1.5.18",
+            "https://antigravity.google/docs/cli/install",
+            None,
+        ),
+        (
+            CODEX_PLUGIN_ID,
+            "Codex",
+            "codex",
+            "Codex",
+            "0.151.0",
+            "https://github.com/openai/codex",
+            Some("npm:@openai/codex"),
+        ),
+    ] {
+        let p = get(id);
+        let m = &p.manifest;
+        assert_eq!(p.origin, Origin::Builtin);
+        assert_eq!(
+            (
+                m.name.as_str(),
+                m.version.to_string().as_str(),
+                m.contract,
+                m.host
+            ),
+            (name, "0.1.0", 1, HostMode::InProcess)
+        );
+        assert!(
+            m.resources.is_empty()
+                && m.tools.is_empty()
+                && m.hosts.is_empty()
+                && m.secrets.is_empty()
+                && m.settings.is_empty()
+                && m.provides.secrets.is_none()
+        );
+        assert_eq!(m.commands.len(), 1);
+        let c = &m.commands[0];
+        assert_eq!((c.name.as_str(), c.label.as_str()), (command, label));
+        assert_eq!(
+            c.min_version.as_ref().map(ToString::to_string).as_deref(),
+            Some(min)
+        );
+        assert_eq!(c.install_url.as_deref(), Some(url));
+        assert_eq!(c.install.get("mise").map(String::as_str), mise);
+        assert_eq!(c.install.len(), usize::from(mise.is_some()));
+        assert!(c.env.is_empty());
+        let b = m.provides.agent.as_ref().unwrap().command.as_ref().unwrap();
+        assert_eq!(b.command, command);
+    }
+    let role = |id: &str| get(id).manifest.provides.agent.clone().unwrap();
+    let claude = role(CLAUDE_CODE_PLUGIN_ID);
+    assert_eq!(
+        claude.sign_in_variables, CLAUDE_CODE_SIGN_IN_VARIABLES,
+        "in its order"
+    );
+    assert_eq!(claude.sign_in_folder.as_deref(), CLAUDE_CODE_SIGN_IN.folder);
+    assert_eq!(
+        (claude.default_model.as_deref(), claude.windows()),
+        (None, PlanWindows::InTurn)
+    );
+    let b = claude.command.unwrap();
+    assert_eq!(
+        (b.adapter.as_str(), b.plan_windows_args, b.fixed_env.len()),
+        ("claude_code", None, 0)
+    );
+    let agy = role(AGY_PLUGIN_ID);
+    assert_eq!(
+        agy.sign_in_variables,
+        ["AGY_ADC_AUTH", "GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL"]
+    );
+    assert_eq!(agy.sign_in_folder, None);
+    assert_eq!(
+        (agy.default_model.as_deref(), agy.windows()),
+        (Some("gemini-3.8-flash-medium"), PlanWindows::OwnRun)
+    );
+    let b = agy.command.unwrap();
+    assert_eq!(b.adapter, "agy");
+    assert_eq!(
+        b.plan_windows_args,
+        Some(vec!["-p".to_owned(), "/usage".to_owned()])
+    );
+    assert_eq!(
+        b.fixed_env,
+        BTreeMap::from([("AGY_CLI_DISABLE_AUTO_UPDATE".to_owned(), "true".to_owned())])
+    );
+    let codex = role(CODEX_PLUGIN_ID);
+    assert_eq!(
+        codex.sign_in_variables,
+        [
+            "CODEX_API_KEY",
+            "OPENAI_API_KEY",
+            "CODEX_ACCESS_TOKEN",
+            "OPENAI_BASE_URL"
+        ]
+    );
+    assert_eq!(codex.sign_in_folder.as_deref(), Some("CODEX_HOME"));
+    assert_eq!(
+        (codex.default_model.as_deref(), codex.windows()),
+        (None, PlanWindows::NotRead)
+    );
+    let b = codex.command.unwrap();
+    assert_eq!(
+        (b.adapter.as_str(), b.plan_windows_args, b.fixed_env.len()),
+        ("codex", None, 0)
+    );
+}
+
+#[test]
+fn no_variable_is_in_two_agent_providers_rules() {
+    let mut seen = std::collections::BTreeSet::new();
+    for p in embedded_plugins() {
+        if let Some(role) = &p.manifest.provides.agent {
+            for name in role.sign_in_names() {
+                assert!(seen.insert(name.to_owned()), "{name} twice");
+            }
+        }
+    }
+    assert_eq!(seen.len(), 20 + 3 + 5);
+}
+
+#[tokio::test]
+async fn the_daemon_honours_its_three_agent_providers() {
+    let bin = TempDir::new().unwrap(); // none of the three programs is there
+    let m = start(embedded_plugins(), bin.path()).await;
+    let honoured: Vec<(String, String)> = m
+        .agent_providers()
+        .iter()
+        .map(|p| (p.plugin_id.clone(), p.adapter().to_owned()))
+        .collect();
+    assert_eq!(
+        honoured,
+        [
+            ("claude-code".into(), "claude_code".into()),
+            ("agy".into(), "agy".into()),
+            ("codex".into(), "codex".into())
+        ]
+    );
+    for id in [CLAUDE_CODE_PLUGIN_ID, AGY_PLUGIN_ID, CODEX_PLUGIN_ID] {
+        let s = status(&m, id).await;
+        assert!(s.builtin && s.enabled && s.not_honoured.is_empty(), "{s:?}");
+        assert_eq!(s.provides, ["agent"]);
+        assert!(
+            matches!(&s.state, PluginState::NeedsSetup { commands, .. } if commands[0].reason == "not installed")
+        );
+    }
+    assert_eq!(
+        status(&m, FEEDBACK_PLUGIN_ID).await.provides,
+        Vec::<String>::new()
+    );
 }

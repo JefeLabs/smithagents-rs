@@ -822,3 +822,19 @@ fn an_installed_plugin_may_not_provide_an_agent_program_and_a_built_in_one_may()
     assert!(rejected.is_empty(), "{rejected:?}");
     assert_eq!(found[0].manifest().id.as_ref(), "my-agent");
 }
+
+#[test]
+fn no_plugin_folder_may_take_an_agent_provider_s_id() {
+    for id in ["claude-code", "agy", "codex"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = plain_plugin(tmp.path(), id, "");
+        assert_eq!(
+            reason_for(tmp.path(), &dir),
+            "a built-in plugin has this id",
+            "{id}"
+        );
+        let (found, rejected) = discover(Some(tmp.path()), Path::new("/nonexistent"));
+        assert!(found.is_empty(), "{id}");
+        assert_eq!(rejected[0].reason, "a built-in plugin has this id", "{id}");
+    }
+}

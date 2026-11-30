@@ -272,20 +272,45 @@ async fn the_real_daemon_runs_packed_native_plugins_and_survives_a_panic() {
     .await;
     let client = &daemon.client;
 
-    // Both are built-ins running as native libraries, beside the plugin
-    // compiled into the daemon, which has no resources.
+    // Both are built-ins running as native libraries, beside the plugins
+    // compiled into the daemon, which have no resources.
     let all = client.plugins().await.unwrap();
     let ids: Vec<_> = all.iter().map(|p| p.id.as_str()).collect();
-    assert_eq!(ids, ["feedback", "fixture-dylib", "github"], "{all:?}");
+    assert_eq!(
+        ids,
+        [
+            "agy",
+            "claude-code",
+            "codex",
+            "feedback",
+            "fixture-dylib",
+            "github"
+        ],
+        "{all:?}"
+    );
     for plugin in &all {
         assert!(plugin.builtin && plugin.enabled, "{plugin:?}");
         let host = match plugin.id.as_str() {
-            "feedback" => "in-process",
+            "feedback" | "claude-code" | "agy" | "codex" => "in-process",
             _ => "dylib",
         };
         assert_eq!(plugin.host, host, "{plugin:?}");
     }
-    assert_eq!(all[0].resources, [], "{:?}", all[0]);
+    let feedback = all.iter().find(|p| p.id == "feedback").unwrap();
+    assert_eq!(feedback.resources, [], "{feedback:?}");
+    for id in ["claude-code", "agy", "codex"] {
+        let p = all.iter().find(|p| p.id == id).unwrap();
+        assert_eq!(p.provides, ["agent"], "{p:?}");
+        // Given a path that does not exist (Task 7): nothing on this machine was found.
+        assert!(
+            matches!(&p.state, PluginState::NeedsSetup { commands, .. } if commands[0].reason == "not installed"),
+            "{p:?}"
+        );
+    }
+    assert_eq!(
+        all.iter().find(|p| p.id == "github").unwrap().provides,
+        ["context"]
+    );
 
     // GitHub has no repositories configured: it waits for settings and runs
     // nothing (no command, no request).

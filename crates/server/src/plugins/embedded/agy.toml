@@ -1,0 +1,24 @@
+id = "agy"
+name = "agy"
+version = "0.1.0"
+contract = 1
+host = "in-process"
+
+[[commands]]
+name = "agy"
+label = "agy"
+min_version = "1.5.18"
+install_url = "https://antigravity.google/docs/cli/install"
+                                         # no install.mise: none is documented
+
+[provides.agent]
+sign_in_variables = ["AGY_ADC_AUTH", "GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL"]
+                                         # no sign_in_folder: agy keeps its login in the keyring
+default_model = "gemini-3.8-flash-medium"
+plan_windows = "own_run"
+
+[provides.agent.command]
+adapter = "agy"
+command = "agy"
+plan_windows_args = ["-p", "/usage"]     # the adapter adds --gemini_dir and --log-file
+fixed_env = { AGY_CLI_DISABLE_AUTO_UPDATE = "true" }
