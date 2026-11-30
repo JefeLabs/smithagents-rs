@@ -67,7 +67,10 @@
 //!   of the file it runs, cut to 15 characters), read with `read -r` where
 //!   that file can be read: busybox's `ps` has no `-p`. Elsewhere `ps -p
 //!   <pid> -o comm=` prints the path a process was started by (macOS). A
-//!   daemon is `smithagentsd` or ends in `/smithagentsd`. A `read` whose
+//!   daemon is `smithagentsd` or ends in `/smithagentsd`, and is not in
+//!   state `Z` (ended, not reaped): the third word of `/proc/<pid>/stat`,
+//!   else the first letter of `ps -p <pid> -o stat=` (macOS prints `Z`
+//!   and blanks, and `<defunct>` for the name). A `read` whose
 //!   file went away keeps its complaint inside `{ …; } 2>/dev/null`, which
 //!   zsh needs: it prints a failed redirection's error past a `2>` of the
 //!   same command.
@@ -130,21 +133,36 @@ macro_rules! digits {
 }
 
 /// `r=1` when the process `p` (digits alone, more than 1, alive) is named
-/// `smithagentsd`; `r` is left as it was otherwise. The name is the one
-/// line of `/proc/<pid>/comm` where that can be read (Linux, busybox's
-/// included, whose `ps` has no `-p`), else what `ps -p <pid> -o comm=`
-/// prints (macOS).
+/// `smithagentsd` and has not ended; `r` is left as it was otherwise. The
+/// name is the one line of `/proc/<pid>/comm` where that can be read
+/// (Linux, busybox's included, whose `ps` has no `-p`), else what `ps -p
+/// <pid> -o comm=` prints (macOS).
+///
+/// A process in state `Z` has ended and waits to be reaped: `kill -0`
+/// still finds it and Linux still gives its name, but it is no daemon. Its
+/// state is read first, and its name only when it is not `Z`: on Linux the
+/// third word of `/proc/<pid>/stat` (`<pid> (<name>) <state> …`; a name
+/// with a blank in it shifts the words, and is no daemon's anyway), else
+/// the first letter of what `ps -p <pid> -o stat=` prints. A state that
+/// cannot be read is not `Z`. Where the first process of a machine never
+/// reaps (a container whose command is `sleep infinity`), a daemon that
+/// ended stays so until that machine stops: without this, every stop of it
+/// would wait its whole limit, and a lockfile it left would name a
+/// "running" daemon to every start.
 macro_rules! named {
     () => {
-        "c=; if [ -r \"/proc/$p/comm\" ]; then { read -r c < \"/proc/$p/comm\"; } 2>/dev/null; \
-         else c=\"$(ps -p \"$p\" -o comm= 2>/dev/null)\"; fi; \
+        "c=; zs=; if [ -r \"/proc/$p/comm\" ]; then \
+         { read -r zp zp zs zp < \"/proc/$p/stat\"; } 2>/dev/null; \
+         case \"$zs\" in Z*) ;; *) { read -r c < \"/proc/$p/comm\"; } 2>/dev/null;; esac; \
+         else zs=\"$(ps -p \"$p\" -o stat= 2>/dev/null)\"; \
+         case \"$zs\" in Z*) ;; *) c=\"$(ps -p \"$p\" -o comm= 2>/dev/null)\";; esac; fi; \
          case \"$c\" in smithagentsd|*/smithagentsd) r=1;; esac; "
     };
 }
 
 /// `r=1`, and the lockfile's one line in `l`, when the lockfile in `h` names
-/// a process that is alive (`kill -0`, which sends it nothing) and named
-/// `smithagentsd` (`named!`); else `r=0`. A pid another program has now is
+/// a process that is alive (`kill -0`, which sends it nothing), has not
+/// ended and is named `smithagentsd` (`named!`); else `r=0`. A pid another program has now is
 /// never taken for the daemon. At most 4 KiB of the file are read, and a
 /// file longer than that is no daemon's lockfile. The pid must be digits
 /// alone (see `digits!`) before anything reads it as a number.
@@ -170,7 +188,8 @@ macro_rules! running {
 /// and 2 s more. The process is watched by its pid alone, never by a job:
 /// each look asks again that it is alive and named `smithagentsd`
 /// (`named!`), so a pid that went to another program meanwhile is neither
-/// waited for nor sent the SIGKILL. It prints `stopped=1` (also when
+/// waited for nor sent the SIGKILL, and one that ended at the SIGTERM is
+/// stopped at the next look even where nothing reaps it. It prints `stopped=1` (also when
 /// nothing ran) or `stopped=0`, and leaves `r=1` only when the daemon is
 /// still there. The lockfile is never printed.
 macro_rules! stop {
@@ -931,7 +950,8 @@ mod tests {
 
         /// `ps -p <pid> -o comm=` answers, for `pid` only, as `ps` says a
         /// process started as `started_as`; for any other pid, nothing and
-        /// exit 1, as for a pid that is gone. Any other arguments fail.
+        /// exit 1, as for a pid that is gone. `ps -p <pid> -o stat=` is this
+        /// machine's own answer ([`PS_STAT`]). Any other arguments fail.
         fn ps_says(&self, pid: u32, started_as: &str, ps: Ps) {
             std::fs::write(self.path("started-as"), started_as).unwrap();
             let answer = match ps {
@@ -941,7 +961,8 @@ mod tests {
             script(
                 &self.path("bin").join("ps"),
                 &format!(
-                    "[ \"$1\" = -p ] && [ \"$3\" = -o ] && [ \"$4\" = comm= ] && [ $# = 4 ] \
+                    "{PS_STAT}\n\
+                     [ \"$1\" = -p ] && [ \"$3\" = -o ] && [ \"$4\" = comm= ] && [ $# = 4 ] \
                      || {{ echo \"fake ps: $*\" >&2; exit 2; }}\n\
                      [ \"$2\" = {pid} ] || exit 1\n\
                      s=$(cat {})\n{answer}",
@@ -1474,13 +1495,16 @@ mod tests {
         /// process was started by for each pid a stand-in of
         /// [`Machine::own_stand_in_at`] wrote to `daemons` (a line `<pid>
         /// <path>` each); for any other pid, nothing and exit 1, as for a
-        /// pid that is gone. Any other arguments fail.
+        /// pid that is gone. `ps -p <pid> -o stat=` is this machine's own
+        /// answer ([`PS_STAT`]): a stand-in that ended and was not reaped
+        /// is `Z` there. Any other arguments fail.
         fn ps_knows_the_daemons(&self) {
             let daemons = quoted(self.path("daemons"));
             script(
                 &self.path("bin").join("ps"),
                 &format!(
-                    "[ \"$1\" = -p ] && [ \"$3\" = -o ] && [ \"$4\" = comm= ] && [ $# = 4 ] \
+                    "{PS_STAT}\n\
+                     [ \"$1\" = -p ] && [ \"$3\" = -o ] && [ \"$4\" = comm= ] && [ $# = 4 ] \
                      || {{ echo \"fake ps: $*\" >&2; exit 2; }}\n\
                      [ -f {daemons} ] || exit 1\n\
                      while read -r pid path; do \
@@ -1570,9 +1594,9 @@ mod tests {
 
         /// The stand-in of `<home>/bin` started by this test itself, with a
         /// start's arguments, once it wrote its lockfile: a child of this
-        /// process, which no one reaps until the test does. Once a stop has
-        /// ended it, it is a zombie, which `kill -0` still finds: a daemon
-        /// that does not stop.
+        /// process, which no one reaps until the test does. Once a signal
+        /// has ended it, it is in state `Z` until then, which `kill -0`
+        /// still finds: a daemon that ended where nothing reaps it.
         fn own_child(&self, home: &Path) -> Reaped {
             std::fs::create_dir_all(home.join("run")).unwrap();
             let lock = home.join("run").join("daemon.json");
@@ -1612,7 +1636,10 @@ mod tests {
         /// as in [`Machine::jobs_prints`]. A stop's 85 ticks then cost what
         /// its looks cost. While the file `whole` is there, it refuses `0.2`
         /// as a `sleep` without fractions does
-        /// ([`Machine::whole_seconds_only`]).
+        /// ([`Machine::whole_seconds_only`]). A `kill` function beside it
+        /// sends nothing while the file `deaf` is there
+        /// ([`Machine::deaf_to_signals`]), and is the shell's own `kill`
+        /// otherwise and for `kill -0` always.
         fn quick_sleep(&self) {
             script(
                 &self.path("bin").join("sh"),
@@ -1620,10 +1647,13 @@ mod tests {
                     "[ \"$1\" = -c ] || {{ echo \"stand-in sh: $*\" >&2; exit 2; }}\n\
                      s=\"$2\"; shift 2\n\
                      exec {} -c \"sleep() {{ printf \\\"%s\\\\n\\\" \\\"\\$1\\\" >> {slept}; \
-                     [ -f {whole} ] || return 0; [ \\\"\\$1\\\" = 1 ]; }}; $s\" \"$@\"",
+                     [ -f {whole} ] || return 0; [ \\\"\\$1\\\" = 1 ]; }}; \
+                     kill() {{ if [ -f {deaf} ] && [ \\\"\\$1\\\" = -s ]; then return 0; fi; \
+                     command kill \\\"\\$@\\\"; }}; $s\" \"$@\"",
                     self.shell,
                     slept = quoted(self.path("slept")),
                     whole = quoted(self.path("whole")),
+                    deaf = quoted(self.path("deaf")),
                 ),
             );
         }
@@ -1631,6 +1661,19 @@ mod tests {
         /// From now on the quick `sleep` refuses `0.2`.
         fn whole_seconds_only(&self) {
             std::fs::write(self.path("whole"), "").unwrap();
+        }
+
+        /// From now on (`true`) the scripts' `kill -s TERM` and `kill -s
+        /// KILL` send nothing, and `kill -0` still answers whether the
+        /// process is there: a daemon that does not stop, which this test
+        /// can still end. With `false`, `kill` is the shell's own again.
+        /// Needs [`Machine::quick_sleep`], whose `sh` defines that `kill`.
+        fn deaf_to_signals(&self, deaf: bool) {
+            if deaf {
+                std::fs::write(self.path("deaf"), "").unwrap();
+            } else {
+                std::fs::remove_file(self.path("deaf")).unwrap();
+            }
         }
 
         /// What the quick `sleep` was asked since the last look, and
@@ -1936,6 +1979,13 @@ mod tests {
     /// The version line the tests' stand-in daemons say.
     const STAND_IN_LINE: &str = "smithagentsd 0.1.0 protocol 2";
 
+    /// The first line of a fake `ps` that knows processes: `ps -p <pid> -o
+    /// stat=` is answered by this machine's own `ps`, so a process of a
+    /// test that ended and was not reaped is in state `Z` (macOS prints `Z`
+    /// and blanks), and any other is not.
+    const PS_STAT: &str = "if [ $# = 4 ] && [ \"$1\" = -p ] && [ \"$3 $4\" = \"-o stat=\" ]; then \
+         exec /bin/ps -p \"$2\" -o stat=; fi";
+
     /// Each tool the tools' check looks for, and the line its stand-in
     /// ([`Machine::tools`]) says for `--version`, in the check's order.
     const TOOL_LINES: [(&str, &str); 5] = [
@@ -1990,6 +2040,22 @@ mod tests {
     impl Reaped {
         fn pid(&self) -> u32 {
             self.0.id()
+        }
+
+        /// Sends the child SIGTERM and waits, up to 10 s, until it has
+        /// ended and waits to be reaped (state `Z`, see [`running`]): its
+        /// pid.
+        fn ended_unreaped(&self) -> String {
+            let pid = self.pid().to_string();
+            let raw = rustix::process::Pid::from_raw(self.pid().try_into().unwrap()).unwrap();
+            rustix::process::kill_process(raw, rustix::process::Signal::TERM).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while running(&pid) {
+                assert!(std::time::Instant::now() < deadline, "{pid} did not end");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(alive(&pid), "{pid} was reaped");
+            pid
         }
     }
 
@@ -3010,9 +3076,10 @@ mod tests {
                 );
                 text.replace(from, &format!("\"{}/", proc.display()))
             };
-            let check = at(CHECK_SCRIPT.as_str(), 2);
-            let start = at(START_SCRIPT.as_str(), 4);
+            let check = at(CHECK_SCRIPT.as_str(), 3);
+            let start = at(START_SCRIPT.as_str(), 6);
             let comm = proc.join(pid.to_string()).join("comm");
+            let stat = proc.join(pid.to_string()).join("stat");
             std::fs::create_dir_all(comm.parent().unwrap()).unwrap();
             m.lockfile(&home, &lockfile_of(pid));
             for (name, running) in [
@@ -3027,6 +3094,23 @@ mod tests {
                 let found = parse_check(&out).unwrap().running;
                 assert_eq!(found.is_some(), running, "{shell} {name:?}: {out}");
             }
+            // Its state, the third word of its stat: one that ended and was
+            // not reaped (Z) is no daemon, whatever its name says; one whose
+            // state cannot be read is known by its name.
+            std::fs::write(&comm, "smithagentsd\n").unwrap();
+            for (state, running) in [
+                (format!("{pid} (smithagentsd) S 1 1 1 0 -1"), true),
+                (format!("{pid} (smithagentsd) R 1 1 1 0 -1"), true),
+                (format!("{pid} (smithagentsd) Z 1 1 1 0 -1"), false),
+                (format!("{pid} (smithagentsd) Z"), false),
+                (String::new(), true),
+            ] {
+                std::fs::write(&stat, &state).unwrap();
+                let out = m.run_text(&check, &["~/.smithagents"]);
+                let found = parse_check(&out).unwrap().running;
+                assert_eq!(found.is_some(), running, "{shell} {state:?}: {out}");
+            }
+            std::fs::remove_file(&stat).unwrap();
             // No comm file for that pid: ps is asked, and refuses.
             std::fs::remove_file(&comm).unwrap();
             let out = m.run_text(&check, &["~/.smithagents"]);
@@ -3047,7 +3131,7 @@ mod tests {
     }
 
     /// The start at 152a769, before its body was a fragment: the same text,
-    /// byte for byte.
+    /// byte for byte, but for `named!`.
     #[test]
     fn the_start_is_the_same_text() {
         const AT_152A769: &str = concat!(
@@ -3099,8 +3183,22 @@ mod tests {
             r#"done; echo started=0; echo exit=; echo log_begin=1; "#,
             r#"tail -c 8192 "$g" | tail -n 20"#,
         );
-        assert_eq!(START_SCRIPT.as_str(), AT_152A769);
+        // Since then, one change: a process in state Z is not the daemon
+        // (`named!`, in each of its two looks).
+        assert_eq!(AT_152A769.matches(NAMED_AT_5286173).count(), 2);
+        assert_eq!(
+            START_SCRIPT.as_str(),
+            AT_152A769.replace(NAMED_AT_5286173, named!())
+        );
     }
+
+    /// `named!` at 5286173, before a process in state Z was told from the
+    /// daemon: the text the pinned scripts held.
+    const NAMED_AT_5286173: &str = concat!(
+        r#"c=; if [ -r "/proc/$p/comm" ]; then { read -r c < "/proc/$p/comm"; } "#,
+        r#"2>/dev/null; else c="$(ps -p "$p" -o comm= 2>/dev/null)"; fi; case "$c" in "#,
+        r#"smithagentsd|*/smithagentsd) r=1;; esac; "#,
+    );
 
     /// Activate's launch is the start's code path, the same bytes: the
     /// tests of a question that hangs written for the start
@@ -3739,6 +3837,30 @@ mod tests {
         );
         drop(sleep);
 
+        // A daemon that ended and was not reaped (state Z, which `kill -0`
+        // still finds), its lockfile left naming it, as a SIGKILL leaves
+        // one: nothing runs there. The check says so, and a start starts
+        // the daemon of `bin` rather than answer with that lockfile.
+        m.on_term(OnTerm::Ends);
+        let unreaped = m.own_child(&home);
+        let ended = unreaped.ended_unreaped();
+        m.lockfile(&home, &lockfile_of(unreaped.pid()));
+        let check = parse_check(&m.check("~/.smithagents")).unwrap();
+        assert_eq!(check.running, None, "{shell}");
+        let launched = m.launches(&home);
+        let out = m.start("~/.smithagents", "");
+        let started = m.started_pid(&home);
+        assert_ne!(started, ended, "{shell}");
+        assert_eq!(
+            parse_start(&out, None).map(|info| info.pid.to_string()),
+            Ok(started.clone()),
+            "{shell}: {out}"
+        );
+        assert_eq!(m.launches(&home), launched + 1, "{shell}");
+        assert_eq!(stop(), "stopped=1\n", "{shell}");
+        assert!(!alive(&started), "{shell}");
+        drop(unreaped);
+
         // From here the ticks are counted, not timed.
         m.quick_sleep();
 
@@ -3772,11 +3894,30 @@ mod tests {
         );
         drop(other);
 
-        // One that is still there after its SIGKILL (a zombie this test has
-        // not reaped): 15 s, SIGKILL, 2 s more, then stopped=0. An
-        // activation then moves nothing, and starts nothing.
+        // One that ends at its SIGTERM where nothing reaps it (a machine
+        // whose first process never reaps, as a container's `sleep
+        // infinity`): ended, it is in state Z, which `kill -0` still finds.
+        // It is stopped at a look, long before the SIGKILL.
         m.on_term(OnTerm::Ends);
-        let zombie = m.own_child(&home);
+        let unreaped = m.own_child(&home);
+        let pid = unreaped.pid().to_string();
+        m.ticks();
+        assert_eq!(stop(), "stopped=1\n", "{shell}");
+        let ticks = m.ticks();
+        assert!(ticks.len() < 75, "{shell}: {} ticks", ticks.len());
+        assert!(alive(&pid) && !running(&pid), "{shell}: not ended unreaped");
+        // Its lockfile left naming it: the first look finds nothing running,
+        // so nothing is signalled and no tick is waited.
+        m.lockfile(&home, &lockfile_of(unreaped.pid()));
+        assert_eq!(stop(), "stopped=1\n", "{shell}");
+        assert_eq!(m.ticks(), Vec::<String>::new(), "{shell}");
+        drop(unreaped);
+
+        // One that is still there after its SIGKILL (here the machine's
+        // `kill -s` sends nothing): 15 s, SIGKILL, 2 s more, then
+        // stopped=0. An activation then moves nothing, and starts nothing.
+        let deaf = m.own_child(&home);
+        m.deaf_to_signals(true);
         let (bin, new) = (home.join("bin"), home.join("bin.new"));
         let launched = m.launches(&home);
         m.ticks();
@@ -3792,16 +3933,16 @@ mod tests {
         );
         assert!(!home.join("bin.old").exists(), "{shell}");
         assert_eq!(m.launches(&home), launched, "{shell}");
-        drop(zombie);
+        assert!(running(&deaf.pid().to_string()), "{shell}");
 
         // The stop of one, where `sleep` refuses 0.2: each `sleep 1` is five
         // ticks.
         m.whole_seconds_only();
-        let zombie = m.own_child(&home);
         m.ticks();
         assert_eq!(stop(), "stopped=0\n", "{shell}");
         assert_eq!(m.ticks(), ["0.2", "1"].repeat(17), "{shell}");
-        drop(zombie);
+        m.deaf_to_signals(false);
+        drop(deaf);
     }
 
     /// The copied daemon's `--version` is asked through the machine's
@@ -3882,7 +4023,7 @@ mod tests {
     }
 
     /// The link's check at 5286173, before it was a fragment: the same
-    /// text, byte for byte. The machine check runs it whole, then its own
+    /// text, byte for byte, but for `named!`. The machine check runs it whole, then its own
     /// lines; the tools' check takes `PATH` as the start does; and the
     /// usable-`timeout` test is the one `lingers!` runs.
     #[test]
@@ -3906,7 +4047,14 @@ mod tests {
             r#"smithagentsd|*/smithagentsd) r=1;; esac; fi; fi; echo "running=$r"; "#,
             r#"if [ "$r" = 1 ]; then printf "lock=%s" "$l"; echo; fi"#,
         );
-        assert_eq!(CHECK_SCRIPT.as_str(), CHECK_AT_5286173);
+        // Since then, one change: a process in state Z is not the daemon
+        // (`named!`), so that the check, the start, the stop and the
+        // activation agree.
+        assert_eq!(CHECK_AT_5286173.matches(NAMED_AT_5286173).count(), 1);
+        assert_eq!(
+            CHECK_SCRIPT.as_str(),
+            CHECK_AT_5286173.replace(NAMED_AT_5286173, named!())
+        );
         assert_eq!(CHECK_SCRIPT.as_str(), check_body!());
         assert!(MACHINE_SCRIPT.as_str().starts_with(check_body!()));
         for script in [START_SCRIPT, ACTIVATE_SCRIPT, TOOLS_SCRIPT] {
@@ -4004,7 +4152,7 @@ mod tests {
         let from = "\"/proc/";
         assert_eq!(
             MACHINE_SCRIPT.as_str().matches(from).count(),
-            5,
+            6,
             "it reads /proc so"
         );
         let script = MACHINE_SCRIPT
