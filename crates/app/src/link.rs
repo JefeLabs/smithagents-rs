@@ -416,7 +416,9 @@ impl DaemonLink {
     /// (`PluginsLoaded` while the plugins are not known) and each
     /// `secrets_updated` by `SecretsLoaded` when that read succeeds, with
     /// `LimitsLoaded` again [`LinkConfig::limits_first`] after
-    /// connecting and then every [`LinkConfig::limits_interval`]; after a
+    /// connecting and then every [`LinkConfig::limits_interval`] (each
+    /// followed by a read of the overview while the connect's read has not
+    /// been answered by one since); after a
     /// loss `ConnectionChanged(Reconnecting)` and the same loads again. After
     /// a failure it does not retry ([`LinkFailure::Stopped`]) the link sends
     /// `ConnectionChanged(Reconnecting)` and waits until it is dropped.
@@ -1465,6 +1467,7 @@ async fn connect_and_forward(
     send_limits_at_connect(tx, limits).await?;
     let plugins_known = matches!(plugins, Action::PluginsLoaded { .. });
     send(tx, plugins).await?;
+    let secrets_known = matches!(secrets, Action::SecretsLoaded(_));
     send(tx, secrets).await?;
     send(tx, Action::DaemonHostLoaded(host)).await?;
     send(tx, Action::DataPathChanged(path)).await?;
@@ -1507,6 +1510,7 @@ async fn connect_and_forward(
             reread,
             reread_secrets,
             tx,
+            secrets_known,
         ) => forwarded,
         () = lost_connection => {
             tracing::debug!("a request found its connection to the daemon lost; reconnecting");
@@ -1561,7 +1565,12 @@ async fn send_limits_at_connect(
 /// `reread_secrets` answers (the overview again), if anything, within
 /// [`LIMITS_READ_TIMEOUT`]: the event says only that something changed. The
 /// events wait for it as for the other reads, so a daemon that publishes
-/// many in a row makes one read after another, never two at once.
+/// many in a row makes one read after another, never two at once. While
+/// the overview is not known (`secrets_known` until a reread answers
+/// `Action::SecretsLoaded`: false when the connect's read failed or did not
+/// answer), each read of the status is followed by `reread_secrets` too,
+/// once per tick: the section would otherwise say the daemon has not said
+/// yet until an event, a check or a reconnect.
 #[allow(clippy::too_many_arguments)]
 async fn forward<R, Fut, P, PFut, S, SFut>(
     mut events: impl Stream<Item = Event> + Unpin,
@@ -1572,6 +1581,7 @@ async fn forward<R, Fut, P, PFut, S, SFut>(
     mut reread: P,
     mut reread_secrets: S,
     tx: &mpsc::Sender<Action>,
+    mut secrets_known: bool,
 ) -> Result<(), Exit>
 where
     R: FnMut() -> Fut,
@@ -1596,7 +1606,7 @@ where
                         plugins_known |= send_reread(reread(plugins_known), tx).await?;
                     }
                     if secrets {
-                        send_secrets_reread(reread_secrets(), tx).await?;
+                        secrets_known |= send_secrets_reread(reread_secrets(), tx).await?;
                     }
                 }
                 None => return Ok(()),
@@ -1611,6 +1621,9 @@ where
                 }
                 if !plugins_known {
                     plugins_known = send_reread(reread(false), tx).await?;
+                }
+                if !secrets_known {
+                    secrets_known = send_secrets_reread(reread_secrets(), tx).await?;
                 }
             }
         }
@@ -1638,17 +1651,22 @@ async fn send_reread(
 }
 
 /// Sends what the reread of the secrets overview `read` answers within
-/// [`LIMITS_READ_TIMEOUT`], if anything.
+/// [`LIMITS_READ_TIMEOUT`], if anything; whether that was
+/// `Action::SecretsLoaded`.
 async fn send_secrets_reread(
     read: impl Future<Output = Option<Action>>,
     tx: &mpsc::Sender<Action>,
-) -> Result<(), Exit> {
+) -> Result<bool, Exit> {
     match tokio::time::timeout(LIMITS_READ_TIMEOUT, read).await {
-        Ok(Some(action)) => send(tx, action).await,
-        Ok(None) => Ok(()),
+        Ok(Some(action)) => {
+            let loaded = matches!(action, Action::SecretsLoaded(_));
+            send(tx, action).await?;
+            Ok(loaded)
+        }
+        Ok(None) => Ok(false),
         Err(_) => {
             tracing::debug!("the secrets overview did not come in {LIMITS_READ_TIMEOUT:?}");
-            Ok(())
+            Ok(false)
         }
     }
 }
@@ -1833,7 +1851,8 @@ mod tests {
                     true,
                     |_| async { None },
                     || async { None },
-                    &tx
+                    &tx,
+                    true
                 ),
                 ui
             )
@@ -1931,7 +1950,8 @@ mod tests {
                     true,
                     |_| async { None },
                     || async { None },
-                    &tx
+                    &tx,
+                    true
                 ),
                 ui
             )
@@ -2038,6 +2058,7 @@ mod tests {
             reread,
             reread_secrets,
             &tx,
+            true,
         );
         let forwarded = tokio::time::timeout(Duration::from_secs(10), forwarding)
             .await
@@ -2132,7 +2153,8 @@ mod tests {
                     false,
                     reread,
                     || async { None },
-                    &tx
+                    &tx,
+                    true
                 ),
                 ui
             )
@@ -2235,5 +2257,146 @@ mod tests {
         );
         let seen: Vec<String> = sent.iter().map(short).collect();
         assert_eq!(seen, ["event 1", "event 2"], "the event after it passes");
+    }
+
+    /// Forwards no event, the overview known or not, with the status read
+    /// every 10 ms and `reread_secrets` after each read while the overview is
+    /// not known, until the UI has seen `statuses` statuses; returns every
+    /// action sent, in order, and how many times the status was read.
+    async fn ticked<S, SFut>(
+        statuses: usize,
+        secrets_known: bool,
+        reread_secrets: S,
+    ) -> (Vec<Action>, usize)
+    where
+        S: FnMut() -> SFut,
+        SFut: Future<Output = Option<Action>>,
+    {
+        let reads = Rc::new(std::cell::Cell::new(0));
+        let read = {
+            let reads = reads.clone();
+            move || {
+                reads.set(reads.get() + 1);
+                async { Ok(status(1.0)) }
+            }
+        };
+        let (tx, mut rx) = mpsc::channel(16);
+        let (events_tx, events) = futures::channel::mpsc::unbounded::<Event>();
+        let ui = async {
+            let mut seen = Vec::new();
+            while seen
+                .iter()
+                .filter(|action| matches!(action, Action::LimitsLoaded(_)))
+                .count()
+                < statuses
+            {
+                seen.push(rx.recv().await.expect("the link goes on"));
+            }
+            drop(events_tx);
+            seen
+        };
+        let every = Duration::from_millis(10);
+        let both = async {
+            tokio::join!(
+                forward(
+                    events,
+                    every,
+                    every,
+                    read,
+                    true,
+                    |_| async { None },
+                    reread_secrets,
+                    &tx,
+                    secrets_known
+                ),
+                ui
+            )
+        };
+        let (forwarded, mut seen) = tokio::time::timeout(Duration::from_secs(10), both)
+            .await
+            .expect("the ticks sent the statuses");
+        assert!(matches!(forwarded, Ok(())));
+        // A tick that ran as the stream ended sent its actions too.
+        while let Ok(action) = rx.try_recv() {
+            seen.push(action);
+        }
+        (seen, reads.get())
+    }
+
+    #[tokio::test]
+    async fn an_overview_the_connect_could_not_read_is_read_again_with_the_status() {
+        use crate::model::ShellModel;
+
+        // The read at connect fails: the link connects without the overview.
+        let refused = async {
+            Err(ClientError::Api {
+                status: 500,
+                code: "internal".into(),
+                message: "the store failed".into(),
+            })
+        };
+        let at_connect = secrets::overview_at_connect(Duration::from_millis(20), refused).await;
+        assert_eq!(at_connect, Action::SecretsUnknown);
+        let known = matches!(at_connect, Action::SecretsLoaded(_));
+
+        // The next tick reads it again after the status, and the model has
+        // it; from then on it is known, and a tick reads the status alone.
+        let calls = Rc::new(std::cell::Cell::new(0));
+        let reread_secrets = {
+            let calls = calls.clone();
+            move || {
+                calls.set(calls.get() + 1);
+                std::future::ready(Some(Action::SecretsLoaded(empty_overview())))
+            }
+        };
+        let (sent, _) = ticked(3, known, reread_secrets).await;
+        let seen: Vec<String> = sent.iter().map(short).collect();
+        assert_eq!(
+            seen[..4],
+            ["status 1", "secrets", "status 1", "status 1"],
+            "{seen:?}"
+        );
+        assert_eq!(calls.get(), 1, "read again once: {seen:?}");
+        let mut model = ShellModel::new();
+        model.apply(Action::Snapshot {
+            agents: Vec::new(),
+            repos: Vec::new(),
+            latest_seq: 0,
+        });
+        model.apply(at_connect);
+        assert_eq!(model.secrets(), None);
+        for action in sent {
+            model.apply(action);
+        }
+        assert_eq!(model.secrets(), Some(&empty_overview()));
+
+        // A daemon whose overview keeps failing is asked once per tick, and
+        // never more: each read of the status is followed by one read of the
+        // overview, one at a time.
+        let calls = Rc::new(std::cell::Cell::new(0));
+        let reread_secrets = {
+            let calls = calls.clone();
+            move || {
+                calls.set(calls.get() + 1);
+                std::future::ready(None)
+            }
+        };
+        let (sent, reads) = ticked(3, false, reread_secrets).await;
+        assert!(reads >= 3, "{reads}");
+        assert_eq!(calls.get(), reads, "one read of the overview per tick");
+        let seen: Vec<String> = sent.iter().map(short).collect();
+        assert!(seen.iter().all(|action| action == "status 1"), "{seen:?}");
+
+        // A known overview is never read on a tick.
+        let calls = Rc::new(std::cell::Cell::new(0));
+        let reread_secrets = {
+            let calls = calls.clone();
+            move || {
+                calls.set(calls.get() + 1);
+                std::future::ready(None)
+            }
+        };
+        ticked(3, true, reread_secrets).await;
+        assert_eq!(calls.get(), 0);
     }
 }

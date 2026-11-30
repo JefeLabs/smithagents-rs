@@ -4,7 +4,7 @@
 //! Settings pane's Secrets section sends: the overview read again, Check
 //! now, and a pointer set or removed.
 //!
-//! Everything of the overview is another party's text (for a Workspace on
+//! Everything of the overview is another party's text (for a runtime on
 //! another machine, that machine's daemon's): it is data in the model, and
 //! no log line here holds any of it. A failure is logged by
 //! [`logged_client_error`] alone.
@@ -177,15 +177,17 @@ pub(super) async fn overview_at_connect(
     Action::SecretsUnknown
 }
 
-/// The read after a `secrets_updated` event: the overview again
-/// (`Action::SecretsLoaded`). A read that fails is logged at debug by its
-/// kind and answers nothing: what the model holds stays.
+/// The read after a `secrets_updated` event, and after each read of the
+/// limits status while the overview is not known (the connect's read
+/// failed): the overview again (`Action::SecretsLoaded`). A read that fails
+/// is logged at debug by its kind and answers nothing: what the model holds
+/// stays.
 pub(super) async fn reread_overview(client: Client) -> Option<Action> {
     match client.secrets().await {
         Ok(overview) => Some(Action::SecretsLoaded(overview)),
         Err(e) => {
             tracing::debug!(
-                "cannot read the secrets overview after a secrets event: {}",
+                "cannot read the secrets overview again: {}",
                 logged_client_error(&e)
             );
             None
@@ -489,7 +491,8 @@ mod tests {
         })
         .await;
 
-        // The read after a secrets event.
+        // The read after a secrets event, or after a tick while the
+        // overview is not known.
         assert_eq!(reread_overview(client.clone()).await, None);
         // The read after an edit: the edit's success stands.
         let (tx, mut rx) = mpsc::channel(4);
@@ -505,7 +508,7 @@ mod tests {
         server.abort();
 
         let lines = log.take();
-        for after in ["after a secrets event", "after a change"] {
+        for after in ["overview again", "after a change"] {
             assert!(
                 lines.iter().any(|l| l.contains("DEBUG")
                     && l.contains(after)
