@@ -18,7 +18,9 @@
 //! What goes back to the daemon (a row's [`RowTarget`], the pointer its form
 //! starts from, [`SecretRowVm::prefill`]) is the daemon's text as it came;
 //! a pointer whose text the cleaner would change is not filled in, so the
-//! form never sends back a changed copy of it.
+//! form never sends back a changed copy of it. By the same rule, a pointer
+//! typed that the cleaner would change is not sent ([`pointer_problem`]), so
+//! nothing is saved that a row would then show otherwise than it was typed.
 //!
 //! Nothing here holds a secret's value: the overview carries none, and the
 //! form's one field is a pointer, a variable's name or a provider's
@@ -31,6 +33,7 @@ use smithagents_core::secrets::{
     CLAUDE_CODE_SIGN_IN,
 };
 
+use crate::feedback::text::LINK_STOPPED_TEXT;
 use crate::link::LinkError;
 use crate::tools_vm::{shown_text, MAX_SHOWN_LABEL_CHARS, MAX_SHOWN_MESSAGE_CHARS};
 use crate::view_models::{DAEMON_UNREACHABLE_TEXT, FILE_UNREADABLE_TEXT, NOT_CONNECTED_TEXT};
@@ -108,6 +111,10 @@ pub const REMOTE_VARIABLE_NOTE: &str = "This daemon runs on another machine: the
 pub const SAVE_LABEL: &str = "Save";
 /// The form's button that closes it.
 pub const CANCEL_LABEL: &str = "Cancel";
+/// Shown under the field while its text could not be shown as typed.
+pub const POINTER_NOT_AS_TYPED: &str =
+    "That text cannot be shown as typed: it holds a line break, \
+    a hidden character or repeated spaces, or it is too long. Type it again.";
 
 /// The file's sentence when the daemon gives none to show.
 const FILE_UNUSABLE_TEXT: &str = "secrets.toml cannot be used";
@@ -435,7 +442,8 @@ fn provider_line(provider: &ProviderInfo) -> String {
 
 /// `secrets.toml has entries nothing uses: TABLE.KEY, TABLE.KEY.`, each
 /// part cleaned and the list cut at [`MAX_SHOWN_MESSAGE_CHARS`]; none
-/// without an entry.
+/// without an entry. A cut list ends with `…` and the line still ends with
+/// its period, `….`, so it reads as a sentence.
 fn unused_line(unused: &[UnusedEntry]) -> Option<String> {
     if unused.is_empty() {
         return None;
@@ -482,11 +490,36 @@ pub fn points_to_choices(
     choices
 }
 
-/// The field's label and placeholder for `choice` (cleaned); a provider no
-/// longer listed reads as the variable.
-pub fn field_label(choice: &PointsTo, overview: &SecretsOverview) -> (String, Option<String>) {
-    let listed = match choice {
-        PointsTo::Provider { plugin_id } => find_provider(&overview.providers, plugin_id),
+/// The choice in effect: `choice`, or the variable when its provider is no longer listed
+/// or providers are not allowed for this row.
+///
+/// The one rule for what the field asks for and what Save sends (decision 6:
+/// a chosen provider no longer listed falls back to the variable, keeping the
+/// field's text). [`field_label`] reads its choice through it; the form calls
+/// it before [`pointer_of`], and to mark the selected choice among
+/// [`points_to_choices`]. `providers_allowed` is the row's
+/// ([`SecretRowVm::providers_allowed`]), and true for a new variable.
+pub fn chosen(choice: &PointsTo, overview: &SecretsOverview, providers_allowed: bool) -> PointsTo {
+    match choice {
+        PointsTo::Provider { plugin_id }
+            if providers_allowed && find_provider(&overview.providers, plugin_id).is_some() =>
+        {
+            choice.clone()
+        }
+        PointsTo::Provider { .. } | PointsTo::Variable => PointsTo::Variable,
+    }
+}
+
+/// The field's label and placeholder for `choice` (cleaned), read through
+/// [`chosen`]: a provider no longer listed, or not allowed for the row, reads
+/// as the variable, as [`pointer_of`] then sends it.
+pub fn field_label(
+    choice: &PointsTo,
+    overview: &SecretsOverview,
+    providers_allowed: bool,
+) -> (String, Option<String>) {
+    let listed = match chosen(choice, overview, providers_allowed) {
+        PointsTo::Provider { plugin_id } => find_provider(&overview.providers, &plugin_id),
         PointsTo::Variable => None,
     };
     match listed {
@@ -526,10 +559,29 @@ pub fn form_start(
     }
 }
 
+/// `Some(POINTER_NOT_AS_TYPED)` while the trimmed field is not what the cleaner would show
+/// (the bound a reference is shown at); `None` for an empty field and for a text shown as typed.
+///
+/// The rule [`SecretRowVm::prefill`] uses, for what is typed: a row shows a
+/// pointer cleaned, so a pointer the cleaner would change (a line break, a
+/// hidden character such as a zero-width space pasted with it, two spaces in
+/// a row, more than [`MAX_SHOWN_MESSAGE_CHARS`] characters) would be saved
+/// and then never shown as it was typed. It is not sent; the form shows this
+/// sentence under its field. Cost: a reference that really holds two spaces
+/// in a row cannot be saved from the app; it can still be written in
+/// `secrets.toml` by hand.
+pub fn pointer_problem(field: &str) -> Option<&'static str> {
+    (!unchanged(field.trim(), MAX_SHOWN_MESSAGE_CHARS)).then_some(POINTER_NOT_AS_TYPED)
+}
+
 /// The pointer the form sends: the field trimmed; `None` while it is empty.
+///
+/// Also `None` while [`pointer_problem`] finds one (Save stays off). `choice`
+/// is the choice in effect: the form passes its choice through [`chosen`]
+/// first, so what is sent is what the field's label asked for.
 pub fn pointer_of(choice: &PointsTo, field: &str) -> Option<PointerInput> {
     let text = field.trim();
-    if text.is_empty() {
+    if text.is_empty() || pointer_problem(text).is_some() {
         return None;
     }
     Some(match choice {
@@ -563,10 +615,11 @@ pub fn new_variable_name(text: &str) -> Option<String> {
 pub fn secret_error_text(error: &LinkError) -> String {
     match error {
         LinkError::NotConnected => NOT_CONNECTED_TEXT.to_owned(),
-        LinkError::Stopped => "The daemon link has stopped".to_owned(),
+        LinkError::Stopped => LINK_STOPPED_TEXT.to_owned(),
         LinkError::Client(ClientError::Http(_) | ClientError::Ws(_)) => {
             DAEMON_UNREACHABLE_TEXT.to_owned()
         }
+        // A secrets command never uploads a file, so this cannot occur.
         LinkError::Client(ClientError::File { .. }) => FILE_UNREADABLE_TEXT.to_owned(),
         LinkError::Client(ClientError::Api { code, message, .. }) => {
             if code.starts_with("http_") {

@@ -81,6 +81,11 @@ fn the_section_s_texts_are_the_design_s_word_for_word() {
         ),
         (SAVE_LABEL, "Save"),
         (CANCEL_LABEL, "Cancel"),
+        (
+            POINTER_NOT_AS_TYPED,
+            "That text cannot be shown as typed: it holds a line break, a hidden character or \
+             repeated spaces, or it is too long. Type it again.",
+        ),
     ] {
         assert_eq!(text, design);
     }
@@ -113,6 +118,7 @@ fn every_origin_and_state_reads_as_the_design_says() {
         (plugin_command("gh", "GitHub CLI"), "GitHub CLI (gh)"),
         // What the daemon says is cleaned: a hidden character is a space.
         (prov("fake-vault", "team/\u{202e}x"), "Fake Vault: team/ x"),
+        (command("/bin/\u{200b}x", 1), "Command /bin/ x (1 argument)"),
     ] {
         assert_eq!(origin_text(&origin, &providers), text, "{origin:?}");
     }
@@ -236,6 +242,28 @@ fn the_section_s_rows_and_lines_come_from_the_overview() {
         vm.unused_line.as_deref(),
         Some("secrets.toml has entries nothing uses: gihub.token, jira.tokn.")
     );
+    // A provider that cannot be used and says nothing.
+    o.providers[0].message = None;
+    assert_eq!(secrets_vm(&o).providers, ["Fake Vault: not ready"]);
+    // Entries whose list is longer than a line shows: the list is cut at
+    // 1024 characters (1023 and `…`), and the line still ends with its
+    // period, so it ends `….`. Each entry is 102 characters and 2 more part
+    // it from the next: nine entries and 87 characters of the tenth are kept.
+    o.unused = (0..10)
+        .map(|_| UnusedEntry {
+            table: "a".repeat(100),
+            key: "k".into(),
+        })
+        .collect();
+    let entries = vec![format!("{}.k", "a".repeat(100)); 10].join(", ");
+    assert_eq!(
+        secrets_vm(&o).unused_line,
+        Some(format!(
+            "secrets.toml has entries nothing uses: {}….",
+            &entries[..1023]
+        ))
+    );
+    assert!(entries[..1023].ends_with(&"a".repeat(87)));
 
     // An overview with no plugin and no variable: empty lists, NO_VARIABLES_TEXT.
     let mut o = design_overview();
@@ -264,6 +292,14 @@ fn the_daemon_s_warning_is_shown_as_it_says_it_and_is_not_a_state() {
         .iter()
         .filter(|row| row.title != "GATEWAY_URL")
         .all(|row| row.warning.is_none()));
+
+    // A sentence and a warning with nothing left once cleaned draw no line.
+    let mut o = warned_overview();
+    o.agent_env[0].message = Some(" \n ".into());
+    o.agent_env[0].warning = Some("\u{200b}".into());
+    let row = &secrets_vm(&o).variables[0];
+    assert_eq!(row.title, "GATEWAY_URL");
+    assert_eq!((row.message.clone(), row.warning.clone()), (None, None));
 }
 
 #[test]
@@ -285,6 +321,16 @@ fn a_file_that_cannot_be_used_is_said_and_no_variable_is_claimed() {
         Some(FILE_SENTENCE)
     );
     assert_eq!(vm.plugins[2].rows[0].state, "Not checked");
+    // The daemon gives no sentence, or one with nothing left once cleaned.
+    let mut o = unusable_overview();
+    for message in [None, Some(" \u{202e} ")] {
+        o.file.message = message.map(Into::into);
+        assert_eq!(
+            secrets_vm(&o).file_line.as_deref(),
+            Some("secrets.toml cannot be used. Nothing resolves until it is fixed."),
+            "{message:?}"
+        );
+    }
 
     // A missing file: file_line None, NO_VARIABLES_TEXT.
     let mut o = design_overview();
@@ -347,16 +393,20 @@ fn the_form_offers_what_the_daemon_accepts() {
         [(PointsTo::Variable, "A variable of the daemon".to_owned())]
     );
     assert_eq!(
-        field_label(&PointsTo::Variable, &o),
+        field_label(&PointsTo::Variable, &o, true),
         (
             "Variable name".to_owned(),
             Some("SMITHAGENTS_SECRET_WORK_NPM".to_owned())
         )
     );
     assert_eq!(
-        field_label(&vault, &o),
+        field_label(&vault, &o, true),
         ("Path".to_owned(), Some("team/github-token".to_owned()))
     );
+    // A provider that gives no example has no placeholder.
+    let mut bare = design_overview();
+    bare.providers[0].reference_example = None;
+    assert_eq!(field_label(&vault, &bare, true), ("Path".to_owned(), None));
     let gh = secrets_vm(&o).variables[0].clone();
     assert_eq!(
         form_start(gh.prefill.as_ref(), &o, true),
@@ -406,19 +456,135 @@ fn the_form_offers_what_the_daemon_accepts() {
         (PointsTo::Variable, String::new())
     );
 
-    // A provider that is no longer listed: the form starts on the variable,
-    // and a choice of it reads as the variable.
+    // A provider that is no longer listed: the form starts on the variable.
     let mut gone = design_overview();
     gone.providers.clear();
     assert_eq!(
         form_start(gh.prefill.as_ref(), &gone, true),
         (PointsTo::Variable, String::new())
     );
-    assert_eq!(
-        field_label(&vault, &gone),
-        field_label(&PointsTo::Variable, &gone)
-    );
     assert_eq!(points_to_choices(&gone, true).len(), 1);
+}
+
+/// One rule decides the choice in effect, for the field's label and for
+/// what Save sends: a provider no longer listed, or one a row may not
+/// offer, is the variable for both.
+#[test]
+fn the_label_and_the_pointer_follow_the_same_choice() {
+    let o = design_overview();
+    let vault = PointsTo::Provider {
+        plugin_id: "fake-vault".into(),
+    };
+    let variable_label = (
+        "Variable name".to_owned(),
+        Some("SMITHAGENTS_SECRET_WORK_NPM".to_owned()),
+    );
+    let env_pointer = Some(PointerInput::Env {
+        name: "SMITHAGENTS_SECRET_A1_X".into(),
+    });
+
+    // Listed and allowed: both are the provider's.
+    assert_eq!(chosen(&vault, &o, true), vault);
+    assert_eq!(
+        field_label(&vault, &o, true),
+        ("Path".to_owned(), Some("team/github-token".to_owned()))
+    );
+    assert_eq!(
+        pointer_of(&chosen(&vault, &o, true), "team/a1"),
+        Some(PointerInput::Provider {
+            provider: "fake-vault".into(),
+            reference: "team/a1".into()
+        })
+    );
+
+    // Gone from the overview while the form is open: both are the
+    // variable's, the field's text kept.
+    let mut gone = design_overview();
+    gone.providers.clear();
+    assert_eq!(chosen(&vault, &gone, true), PointsTo::Variable);
+    assert_eq!(field_label(&vault, &gone, true), variable_label);
+    assert_eq!(
+        pointer_of(&chosen(&vault, &gone, true), "SMITHAGENTS_SECRET_A1_X"),
+        env_pointer
+    );
+
+    // Not allowed for the row (a provider's own secret): the variable.
+    assert_eq!(chosen(&vault, &o, false), PointsTo::Variable);
+    assert_eq!(field_label(&vault, &o, false), variable_label);
+    assert_eq!(
+        pointer_of(&chosen(&vault, &o, false), "SMITHAGENTS_SECRET_A1_X"),
+        env_pointer
+    );
+
+    // The variable is always itself.
+    for (overview, allowed) in [(&o, true), (&o, false), (&gone, true)] {
+        assert_eq!(
+            chosen(&PointsTo::Variable, overview, allowed),
+            PointsTo::Variable
+        );
+    }
+}
+
+/// A pointer is sent only as it will be shown: one the cleaner would show
+/// otherwise is not sent, and the field says why.
+#[test]
+fn a_pointer_that_cannot_be_shown_as_typed_is_not_sent() {
+    let vault = PointsTo::Provider {
+        plugin_id: "fake-vault".into(),
+    };
+    let over = "x".repeat(1025);
+    for field in [
+        "team/a\u{200b}b",
+        "team/a\u{202e}b",
+        "team/a\nb",
+        "team/a  b",
+        over.as_str(),
+    ] {
+        assert_eq!(
+            pointer_problem(field),
+            Some(POINTER_NOT_AS_TYPED),
+            "{field:?}"
+        );
+        assert_eq!(pointer_of(&vault, field), None, "{field:?}");
+        assert_eq!(pointer_of(&PointsTo::Variable, field), None, "{field:?}");
+    }
+
+    // An ordinary name, an ordinary reference with one inner space, and a
+    // reference at the bound are sent, trimmed.
+    let at_bound = "x".repeat(1024);
+    for (choice, field, pointer) in [
+        (
+            PointsTo::Variable,
+            " SMITHAGENTS_SECRET_A1_X\n",
+            PointerInput::Env {
+                name: "SMITHAGENTS_SECRET_A1_X".into(),
+            },
+        ),
+        (
+            vault.clone(),
+            "team/a b",
+            PointerInput::Provider {
+                provider: "fake-vault".into(),
+                reference: "team/a b".into(),
+            },
+        ),
+        (
+            vault.clone(),
+            at_bound.as_str(),
+            PointerInput::Provider {
+                provider: "fake-vault".into(),
+                reference: at_bound.clone(),
+            },
+        ),
+    ] {
+        assert_eq!(pointer_problem(field), None, "{field:?}");
+        assert_eq!(pointer_of(&choice, field), Some(pointer), "{field:?}");
+    }
+    // An empty field has no problem, and no pointer.
+    for field in ["", " \t "] {
+        assert_eq!(pointer_problem(field), None);
+        assert_eq!(pointer_of(&vault, field), None);
+    }
 }
 
 /// A name and a reference that hold a line break, a right-to-left override
