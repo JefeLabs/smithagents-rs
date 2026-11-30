@@ -1,52 +1,59 @@
 //! The Workspace card, at the top of the left pane ([`WorkspaceCard`]): the
-//! open Workspace, its runtime and how its connection is, a popover with
+//! open Workspace and how its connection is, its runtime, a popover with
 //! what its runtime reads, and a menu to open another Workspace or the start
 //! page.
 //!
-//! Expanded, the card is a button with the dot, the name and, under it, the
-//! runtime's line ([`CARD_RUNTIME_ID`]): an element of its own, reading
-//! <line> ([`CardVm::line`], without the word the popover and the names put
-//! before it) and named "Runtime: <line>" ([`CardVm::runtime_a11y_label`]),
-//! that names the Workspace's runtime and, for one on another machine while
-//! connected, how it is reached (HTTPS or an SSH port-forward). Too long for
-//! the card, it is cut with an ellipsis. The name carries the card's tooltip
-//! ([`CARD_NAME_ID`], [`CardVm::tooltip`]). Compact, the card is a
-//! marker with the name's initial and the dot ([`CARD_MARKER_ID`]), which
-//! is its one keyboard stop and its button for assistive technology. In both
-//! the accessible label says the name, the line and the connection
-//! ([`CardVm::a11y_label`]). The dot and the line follow the connection and
-//! the path the link took
+//! Expanded, the card is two elements. The Workspace's button ([`CARD_ID`])
+//! holds the dot, the name and the caret; a press anywhere on it opens the
+//! Workspace's menu, and it is named "Workspace <name>, <connected |
+//! connecting | not connected>" ([`CardVm::a11y_label`]). The name carries
+//! the card's tooltip ([`CARD_NAME_ID`], [`CardVm::tooltip`]), the
+//! Workspace's name and its runtime's line, each whole. Under the button,
+//! outside it, is the runtime's line ([`CARD_RUNTIME_ID`]): "Runtime: <shown
+//! name>" ([`CardVm::runtime_line`]), on one line, named "Runtime: <shown
+//! name>, <state>" ([`CardVm::runtime_a11y_label`]). The name and the line,
+//! too long for the card, are cut with an ellipsis and never wrap. How
+//! another machine is reached is the popover's to say, not the line's.
+//! Compact, the card is a marker with the name's initial and the dot
+//! ([`CARD_MARKER_ID`]), which is its one keyboard stop and its one node for
+//! assistive technology, named "Workspace <name>, Runtime: <shown name>,
+//! <state>" ([`CardVm::compact_a11y_label`]). The dot and the popover follow
+//! the connection and the path the link took
 //! ([`ShellModel::data_path`](crate::model::ShellModel::data_path)): the
 //! card observes the shell's state.
 //!
-//! **The runtime's popover** ([`RUNTIME_INFO_ID`]) says what the runtime
-//! reads, under the card: the line; on an SSH port-forward, why (and, on the
-//! port-forward the Workspace always uses, that its daemon still listens for
-//! HTTPS when it was started so); then,
-//! connected, a held queue's sentence in `status-warn` and the machine's
-//! readings ([`ShellState::runtime_info`]), or [`NO_READINGS_TEXT`] before
-//! the daemon's status is known; not connected, the connection's word. The
-//! compact card's popover names the Workspace first. It is built from the
-//! shell's state at each frame, so what it shows follows the state while it
-//! is open. It shows while the pointer rests on the runtime's line (the
-//! compact card itself), after [`OPEN_DELAY`], and until [`CLOSE_DELAY`]
-//! after the pointer has left the line and the popover; and while the line
-//! (the compact card) has the keyboard's focus. It takes no focus and holds
-//! nothing that does. Escape closes it while it shows, wherever the focus
-//! is, and does nothing else. It never shows over the card's menu, the
-//! start page or the feedback annotator. Its text is also the line's (the compact card's) accessible
-//! description, so a screen reader hears it with the line.
+//! **The runtime's popover** ([`RUNTIME_INFO_ID`]) says, under the card, top
+//! to bottom: the runtime's line, and a named runtime's default under it;
+//! the connection's lines ([`CardVm::connection`]: connected, how another
+//! machine is reached, on an SSH port-forward why, and on the port-forward
+//! the runtime always uses that its daemon still listens for HTTPS when it
+//! was started so; not connected, the connection's word and the banner's
+//! sentence); then, connected, the daemon's version ([`CardVm::version`]),
+//! a held queue's sentence in `status-warn` and the machine's readings
+//! ([`ShellState::runtime_info`]), or [`NO_READINGS_TEXT`] before the
+//! daemon's status is known. The compact card's popover names the
+//! Workspace first. It is built from the shell's state at each frame, so
+//! what it shows follows the state while it is open. It shows while the
+//! pointer rests on the runtime's line (the compact card itself), after
+//! [`OPEN_DELAY`], and until [`CLOSE_DELAY`] after the pointer has left the
+//! line and the popover; and while the line (the compact card) has the
+//! keyboard's focus. It takes no focus and holds nothing that does. Escape
+//! closes it while it shows, wherever the focus is, and does nothing else.
+//! It never shows over the card's menu, the start page or the feedback
+//! annotator. Its lines after the runtime's line (in the compact card,
+//! after the Workspace's name) are also the line's (the marker's)
+//! accessible description, each ended with a full stop, so a screen reader
+//! hears them with it.
 //!
-//! The runtime's line is a keyboard stop of its own inside the card's
-//! button: Tab reaches the card, then its line; a `Group` named and
+//! The runtime's line is a keyboard stop of its own, outside the button:
+//! Tab reaches the Workspace's button, then the line; a `Group` named and
 //! described, so a screen reader hears it when the focus comes to it. A
-//! press on it opens the card's menu, as a press anywhere on the card does,
-//! and takes no focus; Enter and Space on it open the menu too (the menu's
-//! own keys), and the focus comes back to it when the menu closes.
+//! press, Enter or Space on it opens nothing, and a press takes no focus.
 //!
 //! While the runtime's queue is held the card carries a dot in
 //! `status-warn` ([`CARD_RUNTIME_MARK_ID`]): at the end of the line, or at
-//! the compact card's top right; its names end with ", queue held".
+//! the compact card's top right; the runtime's names end with ", queue
+//! held".
 //!
 //! A click opens the menu: every Workspace this version opens, by name, the
 //! open one checked ([`card_choices`]), then [`NEW_WORKSPACE_ITEM`] and
@@ -89,12 +96,13 @@ use crate::theme_adapter::{region_paint, token_paint, Region};
 use crate::view_models::LeftPaneMode;
 use crate::views::agents::status_dot;
 use crate::workspace_vm::{
-    card_choices, card_dot, card_status_of, card_status_text, card_vm_with, CardChoiceVm,
-    CardStatus, CardVm, NEW_WORKSPACE_ITEM, WORKSPACES_ITEM,
+    card_choices, card_dot, card_vm, CardChoiceVm, CardStatus, CardVm, NEW_WORKSPACE_ITEM,
+    WORKSPACES_ITEM,
 };
 use crate::workspaces::{Workspace, WorkspaceId};
 
-/// Element id of the card: the button that opens its menu, in both modes.
+/// Element id of the card's Workspace button, which opens its menu, in both
+/// modes.
 pub const CARD_ID: &str = "workspace-card";
 /// Element id of the card's dot.
 pub const CARD_DOT_ID: &str = "workspace-dot";
@@ -102,7 +110,7 @@ pub const CARD_DOT_ID: &str = "workspace-dot";
 /// tooltip.
 pub const CARD_NAME_ID: &str = "workspace-card-name";
 /// Element id of the expanded card's runtime line, under the Workspace's
-/// name: it reads <line>, and its accessible name is "Runtime: <line>".
+/// button and outside it: it reads "Runtime: <shown name>".
 pub const CARD_RUNTIME_ID: &str = "workspace-card-runtime";
 /// Element id of the compact card's square, its keyboard stop.
 pub const CARD_MARKER_ID: &str = "workspace-marker";
@@ -328,14 +336,15 @@ impl Render for WorkspaceCard {
         };
         let (vm, info, mode, native) = {
             let state = state.read(cx);
-            let status = card_status_of(state.banner().as_ref());
+            let banner = state.banner();
             let info = state.runtime_info();
             let held = info.as_ref().is_some_and(|info| info.held.is_some());
             (
-                card_vm_with(
+                card_vm(
                     &self.workspace,
                     state.runtime_name(),
-                    status,
+                    &state.model().connection(),
+                    banner.as_ref(),
                     state.model().data_path(),
                     held,
                 ),
@@ -380,19 +389,17 @@ impl Render for WorkspaceCard {
         self.info.shown_in = open.then(|| window.window_handle());
 
         let is_compact = mode == LeftPaneMode::Compact;
-        let description = info_description(&vm, info.as_ref());
+        let lines = info_lines(&vm, info.as_ref());
+        // The line is described by the popover's lines after its own; the
+        // compact marker by every line after the Workspace's name.
+        let description = info_description(if is_compact { &lines } else { &lines[1..] });
         let popover = open.then(|| {
-            let mut lines = Vec::new();
-            if is_compact {
-                lines.push(InfoLine::title(vm.name.clone()));
-            }
-            lines.push(InfoLine::plain(vm.shown_line()));
-            lines.extend(info_lines(&vm, info.as_ref()));
+            let title = is_compact.then(|| InfoLine::title(vm.name.clone()));
             let room = window.viewport_size().height
                 - self.card_bottom.get()
                 - px(INFO_GAP + INFO_WINDOW_MARGIN);
             info_popover(
-                lines,
+                title.into_iter().chain(lines).collect(),
                 description.clone(),
                 room.max(px(INFO_MIN_HEIGHT)),
                 &paint,
@@ -419,9 +426,13 @@ impl Render for WorkspaceCard {
         let card = match mode {
             LeftPaneMode::Expanded => {
                 let line = runtime_line(&vm, description, &self.info_focus, &paint, window, cx);
-                expanded(vm, line, &paint)
+                let button = expanded(vm, &paint)
                     .dropdown_menu_with_anchor(Anchor::TopLeft, menu)
-                    .on_open_change(menu_listener)
+                    .on_open_change(menu_listener);
+                v_flex()
+                    .w_full()
+                    .child(button)
+                    .child(line)
                     .into_any_element()
             }
             LeftPaneMode::Compact => compact(
@@ -448,7 +459,7 @@ impl Render for WorkspaceCard {
             .left_0(),
         );
         // The popover hangs from the whole card, so it never covers the
-        // name or the card's menu button.
+        // Workspace's button or the runtime's line.
         let host = Popup::new(INFO_HOST_ID, card)
             .anchor(Anchor::TopLeft)
             .offset(px(INFO_GAP))
@@ -466,9 +477,8 @@ impl Render for WorkspaceCard {
     }
 }
 
-/// The expanded card's button: the dot, then the name over the runtime's
-/// `line`.
-fn expanded(vm: CardVm, line: impl IntoElement, paint: &Paint) -> Button {
+/// The expanded card's Workspace button: the dot, then the name.
+fn expanded(vm: CardVm, paint: &Paint) -> Button {
     Button::new(CARD_ID)
         .ghost()
         .w_full()
@@ -489,30 +499,29 @@ fn expanded(vm: CardVm, line: impl IntoElement, paint: &Paint) -> Button {
                         .test_support(),
                 )
                 .child(
-                    v_flex()
+                    div()
+                        .id(CARD_NAME_ID)
+                        .test_support()
                         .flex_1()
                         .min_w_0()
+                        .tooltip(tooltip_of(vm.tooltip))
                         .child(
-                            div()
-                                .id(CARD_NAME_ID)
-                                .test_support()
-                                .tooltip(tooltip_of(vm.tooltip))
-                                .child(
-                                    Label::new(vm.name)
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(paint.foreground)
-                                        .truncate(),
-                                ),
-                        )
-                        .child(line),
+                            Label::new(vm.name)
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(paint.foreground)
+                                .truncate(),
+                        ),
                 ),
         )
 }
 
-/// The runtime's line of the expanded card: an element of its own, apart
-/// from the name, and a keyboard stop; the held queue's mark at its end.
-/// It shows the popover while the pointer rests on it or it has the focus.
+/// The runtime's line of the expanded card, under the Workspace's button
+/// and outside it: "Runtime: <shown name>" on one line, where the name
+/// starts, cut with an ellipsis, the held queue's mark at its end. A
+/// keyboard stop of its own, which shows the popover while the pointer
+/// rests on it or it has the focus; a press, Enter or Space on it opens
+/// nothing.
 fn runtime_line(
     vm: &CardVm,
     description: String,
@@ -530,23 +539,32 @@ fn runtime_line(
         .aria_label(vm.runtime_a11y_label.clone())
         .aria_description(description)
         .on_hover(cx.listener(|card, hovered: &bool, _, cx| card.trigger_hovered(*hovered, cx)))
-        // A press opens the card's menu, as anywhere on the card, and does
-        // not take the focus.
+        // A press does not take the focus.
         .on_any_mouse_down(|_, window, _| window.prevent_default())
         .relative()
+        .w_full()
         .min_w_0()
-        .gap_1()
+        .px_2()
+        .pb_1p5()
+        .gap_2()
         .items_center()
+        // As wide as the button's dot, so the line starts under the name.
+        .child(div().flex_none().w(px(CARD_DOT)))
         .child(
-            // The line alone: the card is narrow, and its names, tooltip
-            // and popover say whose line it is.
-            Label::new(vm.line.clone())
-                .text_xs()
-                .text_color(paint.muted_foreground)
+            h_flex()
+                .flex_1()
                 .min_w_0()
-                .truncate(),
+                .gap_1()
+                .items_center()
+                .child(
+                    Label::new(vm.runtime_line.clone())
+                        .text_xs()
+                        .text_color(paint.muted_foreground)
+                        .min_w_0()
+                        .truncate(),
+                )
+                .when(vm.held, |line| line.child(mark(paint.warn))),
         )
-        .when(vm.held, |line| line.child(mark(paint.warn)))
         .when(focused, |line| line.focus_ring_style(window, cx))
 }
 
@@ -574,8 +592,9 @@ fn tooltip_of(text: String) -> impl Fn(&mut Window, &mut App) -> AnyView + 'stat
 /// held queue's mark at its top right.
 ///
 /// The square ([`CARD_MARKER_ID`]) is the card's keyboard stop and its node
-/// for assistive technology: a button named as the card and described by
-/// `description`, the runtime's popover's text. The kit's button around it
+/// for assistive technology: a button named as the compact card and
+/// described by `description`, the runtime's popover's lines after the
+/// Workspace's name. The kit's button around it
 /// opens the menu and is left out of the tree, and out of the Tab order: it
 /// takes a description only with a tooltip of its own, which would show
 /// beside the popover.
@@ -596,7 +615,7 @@ fn compact(
         .role(Role::Button)
         .test_support()
         .track_focus(focus)
-        .aria_label(vm.a11y_label.clone())
+        .aria_label(vm.compact_a11y_label.clone())
         .aria_description(description)
         .on_hover(cx.listener(|card, hovered: &bool, _, cx| card.trigger_hovered(*hovered, cx)))
         // A press opens the card's menu and does not take the focus.
@@ -653,7 +672,7 @@ fn compact(
         .p(px(MARKER_INSET))
         .role(RoleOverride::Presentational)
         .tab_stop(false)
-        .accessibility_label(vm.a11y_label)
+        .accessibility_label(vm.compact_a11y_label)
         .child(marker)
         .dropdown_menu_with_anchor(Anchor::TopLeft, menu)
         .on_open_change(menu_listener)
@@ -693,20 +712,19 @@ impl InfoLine {
     }
 }
 
-/// What the popover says under the runtime's line: on an SSH port-forward,
-/// why, and under it that a daemon still listens for HTTPS when it does;
-/// then, connected, the hold and the readings, or [`NO_READINGS_TEXT`]
-/// when there are none yet; not connected, the connection's word.
+/// What the runtime's popover says, top to bottom, under the compact card's
+/// Workspace name: the runtime's line and a named runtime's default; the
+/// connection's lines; then, connected, the daemon's version, the hold and
+/// the readings, or [`NO_READINGS_TEXT`] when there are none yet.
 fn info_lines(vm: &CardVm, info: Option<&RuntimeInfoVm>) -> Vec<InfoLine> {
-    let mut lines: Vec<InfoLine> = vm
-        .reason
-        .iter()
-        .chain(&vm.still_listens)
+    let mut lines: Vec<InfoLine> = std::iter::once(&vm.runtime_line)
+        .chain(&vm.default_name)
+        .chain(&vm.connection)
+        .chain(&vm.version)
         .cloned()
         .map(InfoLine::plain)
         .collect();
     if vm.status != CardStatus::Connected {
-        lines.push(InfoLine::plain(card_status_text(vm.status).to_owned()));
         return lines;
     }
     match info.filter(|info| info.held.is_some() || !info.readings.is_empty()) {
@@ -719,18 +737,19 @@ fn info_lines(vm: &CardVm, info: Option<&RuntimeInfoVm>) -> Vec<InfoLine> {
     lines
 }
 
-/// [`info_lines`] on one line for a screen reader: the line's (the compact
-/// card's) accessible description, and the popover's name.
-fn info_description(vm: &CardVm, info: Option<&RuntimeInfoVm>) -> String {
-    let mut parts: Vec<String> = vm.reason.iter().chain(&vm.still_listens).cloned().collect();
-    parts.push(if vm.status != CardStatus::Connected {
-        card_status_text(vm.status).to_owned()
-    } else {
-        info.map(RuntimeInfoVm::text)
-            .filter(|text| !text.is_empty())
-            .unwrap_or_else(|| NO_READINGS_TEXT.to_owned())
-    });
-    parts.join(" ")
+/// `lines` on one line for a screen reader: each as drawn, ended with a full
+/// stop when it ends with neither a full stop nor an ellipsis, joined by a
+/// space. The runtime line's (the compact marker's) accessible description,
+/// and the popover's name.
+fn info_description(lines: &[InfoLine]) -> String {
+    lines
+        .iter()
+        .map(|line| match line.text.as_str() {
+            text if text.ends_with('.') || text.ends_with('…') => text.to_owned(),
+            text => format!("{text}."),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The runtime's popover: `lines`, top to bottom, on the kit's popover

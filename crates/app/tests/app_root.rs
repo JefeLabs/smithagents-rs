@@ -118,6 +118,7 @@ use smithagents_core::ids::RepoId;
 use smithagents_core::intent::{IntentState, Phase};
 use smithagents_core::limits::LimitsStatus;
 use smithagents_core::plugin::ResourceItem;
+use smithagents_core::{PROTOCOL, VERSION};
 use smithagents_theme::state::{AppearanceSettings, ThemeChoice};
 use smithagents_theme::tokens::Appearance;
 
@@ -852,10 +853,13 @@ fn a_switch_drops_the_limits_status_of_the_workspace_it_leaves(cx: &mut TestAppC
     shell_state(cx, &root).update(cx, |state, cx| {
         state.dispatch(Action::LimitsLoaded(status), cx)
     });
+    let version = version_line();
     assert_eq!(
         rested_popover(cx, window, CARD_RUNTIME_ID),
         [
             "Runtime: This computer",
+            "Connected",
+            version.as_str(),
             "CPU 12%",
             "Memory 6.1 GB free",
             "Disk 120 GB free"
@@ -868,7 +872,12 @@ fn a_switch_drops_the_limits_status_of_the_workspace_it_leaves(cx: &mut TestAppC
     assert_eq!(open_id(cx, &root), studio());
     assert_eq!(
         rested_popover(cx, window, CARD_RUNTIME_ID),
-        ["Runtime: This computer", NO_READINGS_TEXT],
+        [
+            "Runtime: This computer",
+            "Connected",
+            version.as_str(),
+            NO_READINGS_TEXT
+        ],
         "Studio's daemon has said nothing yet"
     );
     assert!(shell_state(cx, &root).read_with(cx, |state, _| state.runtime_info().is_none()));
@@ -4012,21 +4021,115 @@ fn the_card_sits_above_the_agents(cx: &mut TestAppContext) {
     let home = tempfile::tempdir().unwrap();
     let Opened { window, .. } = open(cx, home.path(), vec![agent("Mercury")]);
 
+    assert_eq!(card_label(cx, window), "Workspace Main, connected");
+    assert_eq!(texts_in(cx, window, CARD_ID), ["Main"]);
     assert_eq!(
-        card_label(cx, window),
-        "Workspace Main, Runtime: This computer, connected"
+        texts_in(cx, window, CARD_RUNTIME_ID),
+        ["Runtime: This computer"]
     );
-    assert_eq!(texts_in(cx, window, CARD_ID), ["Main", "This computer"]);
     let card = bounds(cx, window, CARD_ID);
+    let line = bounds(cx, window, CARD_RUNTIME_ID);
     let left = bounds(cx, window, LEFT_PANE_ID);
-    assert!(card.bottom() <= bounds(cx, window, EXPANDED_TITLE_ID).top());
-    assert!(
-        card.top() >= left.top() && card.left() >= left.left() && card.right() <= left.right(),
-        "in the left pane: {card:?} in {left:?}"
-    );
+    let agents = bounds(cx, window, EXPANDED_TITLE_ID);
+    for element in [card, line] {
+        assert!(
+            element.bottom() <= agents.top(),
+            "{element:?} above {agents:?}"
+        );
+        assert!(
+            element.top() >= left.top()
+                && element.left() >= left.left()
+                && element.right() <= left.right(),
+            "in the left pane: {element:?} in {left:?}"
+        );
+    }
     // The dot, inside the card.
     let dot = bounds(cx, window, CARD_DOT_ID);
     assert!(card.contains(&dot.center()), "{dot:?} in {card:?}");
+}
+
+#[gpui_kit::test]
+fn the_runtimes_line_is_its_own_element_under_the_workspaces_button(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list(&home, json!(STUDIO));
+    let TwoOpened { window, root, .. } = open_listed(cx, &home);
+    assert_eq!(open_id(cx, &root), studio());
+
+    // The Workspace's button holds its name; the runtime's line is drawn
+    // apart from it.
+    assert_eq!(texts_in(cx, window, CARD_ID), ["Studio"]);
+    assert_eq!(
+        texts_in(cx, window, CARD_RUNTIME_ID),
+        ["Runtime: This computer"]
+    );
+    // Under the button and not inside it; in the card, above the agents.
+    let (button, line) = (
+        bounds(cx, window, CARD_ID),
+        bounds(cx, window, CARD_RUNTIME_ID),
+    );
+    assert!(line.top() >= button.bottom(), "{line:?} under {button:?}");
+    assert!(
+        !button.contains(&line.center()),
+        "{line:?} out of {button:?}"
+    );
+    let left = bounds(cx, window, LEFT_PANE_ID);
+    assert!(
+        line.left() >= left.left() && line.right() <= left.right(),
+        "{line:?} in {left:?}"
+    );
+    assert!(line.bottom() <= bounds(cx, window, EXPANDED_TITLE_ID).top());
+
+    // Each has its own name, and each says the connection.
+    assert_eq!(card_label(cx, window), "Workspace Studio, connected");
+    let node_of_line = node(cx, window, CARD_RUNTIME_ID);
+    assert_eq!(node_of_line.role(), Some(Role::Group));
+    assert_eq!(
+        node_of_line.label(),
+        Some("Runtime: This computer, connected")
+    );
+    let version = format!("Daemon {VERSION}, protocol {PROTOCOL}");
+    assert_eq!(
+        node_of_line.description(),
+        Some(format!("Connected. {version}. {NO_READINGS_TEXT}").as_str())
+    );
+    assert_eq!(
+        rested_popover(cx, window, CARD_RUNTIME_ID),
+        [
+            "Runtime: This computer",
+            "Connected",
+            version.as_str(),
+            NO_READINGS_TEXT
+        ]
+    );
+
+    // A click on the line opens nothing, and takes no focus.
+    click(cx, window, CARD_RUNTIME_ID);
+    assert!(!menu_open(cx, window), "a click on the line");
+    assert!(!line_has_focus(cx, window));
+    assert!(!page_shown(cx, &root));
+    point_at(cx, window, STATUS_BAR_ID);
+    wait(cx, window, CLOSE_DELAY);
+
+    // Tab reaches the button, then the line; Enter and Space on the line
+    // open nothing either.
+    tab_to(cx, window, CARD_ID);
+    assert!(card_has_focus(cx, window));
+    press(cx, window, "tab");
+    assert!(line_has_focus(cx, window), "then the line");
+    for key in ["enter", "space"] {
+        press(cx, window, key);
+        assert!(!menu_open(cx, window), "{key} on the line");
+        assert!(!page_shown(cx, &root), "{key}");
+        assert!(line_has_focus(cx, window), "{key}: the focus stays");
+    }
+
+    // A click on the button opens the Workspace's menu.
+    open_card_menu(cx, window);
+    assert_eq!(
+        card_menu(cx, window),
+        ["Local", "✓ Studio", "---", "New Workspace…", "Workspaces…"]
+    );
 }
 
 #[gpui_kit::test]
@@ -4062,10 +4165,7 @@ fn the_card_menu_lists_the_workspaces_and_opens_the_one_chosen(cx: &mut TestAppC
     click(cx, window, workspace_choice_id(&studio()));
 
     assert_eq!(open_id(cx, &root), studio());
-    assert_eq!(
-        card_label(cx, window),
-        "Workspace Studio, Runtime: This computer, connected"
-    );
+    assert_eq!(card_label(cx, window), "Workspace Studio, connected");
     assert!(!menu_open(cx, window));
     assert!(!page_shown(cx, &root));
     assert!(shell_has_focus(cx, window), "the new Workspace's shell");
@@ -4164,9 +4264,16 @@ fn a_compact_card_is_the_initial_with_its_dot(cx: &mut TestAppContext) {
     // The runtime's popover is on the card itself, and names the Workspace
     // first: the compact card shows only its initial.
     assert_eq!(popover(cx, window), None, "nothing before hovering");
+    let version = version_line();
     assert_eq!(
         rested_popover(cx, window, CARD_ID),
-        ["Main", "Runtime: This computer", NO_READINGS_TEXT]
+        [
+            "Main",
+            "Runtime: This computer",
+            "Connected",
+            version.as_str(),
+            NO_READINGS_TEXT
+        ]
     );
 
     // Its menu is the same.
@@ -4225,14 +4332,30 @@ fn the_dot_follows_the_connection(cx: &mut TestAppContext) {
         });
         frame(cx, window);
     };
-    assert!(card_label(cx, window).ends_with(", connected"));
+    // What the dot shows is said in words: in the Workspace's button's name
+    // and in the runtime's line's.
+    let names =
+        |cx: &mut TestAppContext| [card_label(cx, window), label(cx, window, CARD_RUNTIME_ID)];
+    assert_eq!(
+        names(cx),
+        [
+            "Workspace Main, connected",
+            "Runtime: This computer, connected"
+        ]
+    );
     assert_eq!(
         dot_paint(cx, window),
         token_background(&native, "status-ok")
     );
 
     connection(cx, Connection::Reconnecting);
-    assert!(card_label(cx, window).ends_with(", connecting"));
+    assert_eq!(
+        names(cx),
+        [
+            "Workspace Main, connecting",
+            "Runtime: This computer, connecting"
+        ]
+    );
     assert_eq!(
         dot_paint(cx, window),
         token_background(&native, "status-warn")
@@ -4242,7 +4365,13 @@ fn the_dot_follows_the_connection(cx: &mut TestAppContext) {
     // get over by itself.
     mismatch.set(true);
     connection(cx, Connection::Reconnecting);
-    assert!(card_label(cx, window).ends_with(", not connected"));
+    assert_eq!(
+        names(cx),
+        [
+            "Workspace Main, not connected",
+            "Runtime: This computer, not connected"
+        ]
+    );
     assert_eq!(
         dot_paint(cx, window),
         token_background(&native, "status-error")
@@ -4250,7 +4379,13 @@ fn the_dot_follows_the_connection(cx: &mut TestAppContext) {
 
     mismatch.set(false);
     connection(cx, Connection::Connected);
-    assert!(card_label(cx, window).ends_with(", connected"));
+    assert_eq!(
+        names(cx),
+        [
+            "Workspace Main, connected",
+            "Runtime: This computer, connected"
+        ]
+    );
     assert_eq!(
         dot_paint(cx, window),
         token_background(&native, "status-ok")
@@ -4598,13 +4733,15 @@ fn a_hand_edited_name_keeps_the_card_on_two_lines(cx: &mut TestAppContext) {
 
     assert_eq!(
         card_label(cx, window),
-        format!("Workspace {shown}, Runtime: This computer, connected")
+        format!("Workspace {shown}, connected")
     );
+    assert_eq!(texts_in(cx, window, CARD_ID), [shown.as_str()]);
     assert_eq!(
-        texts_in(cx, window, CARD_ID),
-        [shown.as_str(), "This computer"]
+        texts_in(cx, window, CARD_RUNTIME_ID),
+        ["Runtime: This computer"]
     );
     let long = bounds(cx, window, CARD_ID);
+    let long_line = bounds(cx, window, CARD_RUNTIME_ID);
     let left = bounds(cx, window, LEFT_PANE_ID);
     assert!(long.right() <= left.right(), "{long:?} in {left:?}");
     // The name is cut to the card's width, not drawn past it.
@@ -4624,8 +4761,11 @@ fn a_hand_edited_name_keeps_the_card_on_two_lines(cx: &mut TestAppContext) {
     click(cx, window, workspace_choice_id(&WorkspaceId::local()));
 
     assert_eq!(open_id(cx, &root), WorkspaceId::local());
+    // The button and the line under it, one line each either way.
     let short = bounds(cx, window, CARD_ID);
-    assert_eq!(long.size.height, short.size.height, "two lines either way");
+    assert_eq!(long.size.height, short.size.height, "the button");
+    let short_line = bounds(cx, window, CARD_RUNTIME_ID);
+    assert_eq!(long_line.size.height, short_line.size.height, "the line");
 }
 
 // ---- Another tool's files in the app home ---------------------------------
@@ -6213,15 +6353,17 @@ fn the_card_of_a_remote_workspace_follows_its_path(cx: &mut TestAppContext) {
         shell_state(cx, &root).update(cx, |state, cx| state.dispatch(action, cx));
         frame(cx, window);
     };
+    // The runtime's line as drawn, and its name, which says the connection.
+    let line = |cx: &mut TestAppContext| texts_in(cx, window, CARD_RUNTIME_ID);
     let runtime = |cx: &mut TestAppContext| label(cx, window, CARD_RUNTIME_ID);
+    let version = version_line();
+    const LINE: &str = "Runtime: dev@build.example";
 
     // Connected (the offline shell) before the link said its path: the
-    // destination alone.
-    assert_eq!(
-        card_label(cx, window),
-        "Workspace build box, Runtime: dev@build.example, connected"
-    );
-    assert_eq!(runtime(cx), "Runtime: dev@build.example");
+    // word alone.
+    assert_eq!(card_label(cx, window), "Workspace build box, connected");
+    assert_eq!(runtime(cx), "Runtime: dev@build.example, connected");
+    assert_eq!(line(cx), [LINE]);
 
     // A connect's last actions, in the link's order.
     dispatch(
@@ -6239,35 +6381,33 @@ fn the_card_of_a_remote_workspace_follows_its_path(cx: &mut TestAppContext) {
         }))),
     );
     dispatch(cx, Action::ConnectionChanged(Connection::Connected));
-    assert_eq!(
-        card_label(cx, window),
-        "Workspace build box, Runtime: dev@build.example · SSH port-forward, connected"
-    );
-    assert_eq!(runtime(cx), "Runtime: dev@build.example · SSH port-forward");
-    // Its own element, under the name, in the card.
-    assert_eq!(
-        texts_in(cx, window, CARD_ID),
-        ["build box", "dev@build.example · SSH port-forward"]
-    );
-    assert_eq!(
-        texts_in(cx, window, CARD_RUNTIME_ID),
-        ["dev@build.example · SSH port-forward"]
-    );
-    let (card, line) = (
+    assert_eq!(card_label(cx, window), "Workspace build box, connected");
+    assert_eq!(runtime(cx), "Runtime: dev@build.example, connected");
+    // Its own element, under the Workspace's button and out of it, in the
+    // card; it says the runtime, not the path.
+    assert_eq!(texts_in(cx, window, CARD_ID), ["build box"]);
+    assert_eq!(line(cx), [LINE]);
+    let (card, line_bounds) = (
         bounds(cx, window, CARD_ID),
         bounds(cx, window, CARD_RUNTIME_ID),
     );
-    assert!(card.contains(&line.center()), "{line:?} in {card:?}");
+    assert!(
+        line_bounds.top() >= card.bottom(),
+        "{line_bounds:?} under {card:?}"
+    );
     assert_eq!(
         card_tooltip(cx, window, "build box"),
-        ["build box\nRuntime: dev@build.example · SSH port-forward"]
+        ["build box\nRuntime: dev@build.example"]
     );
-    // Why the port-forward: said once, by the runtime's popover.
+    // The path and why the port-forward: said once, by the runtime's
+    // popover.
     assert_eq!(
         rested_popover(cx, window, CARD_RUNTIME_ID),
         [
-            "Runtime: dev@build.example · SSH port-forward",
+            LINE,
+            "Connected through an SSH port-forward",
             "This runtime always uses an SSH port-forward.",
+            version.as_str(),
             NO_READINGS_TEXT
         ]
     );
@@ -6284,22 +6424,27 @@ fn the_card_of_a_remote_workspace_follows_its_path(cx: &mut TestAppContext) {
     assert_eq!(
         rested_popover(cx, window, CARD_RUNTIME_ID),
         [
-            "Runtime: dev@build.example · SSH port-forward",
+            LINE,
+            "Connected through an SSH port-forward",
             "This runtime always uses an SSH port-forward.",
             listens,
+            version.as_str(),
             NO_READINGS_TEXT
         ]
     );
     assert_eq!(
         node(cx, window, CARD_RUNTIME_ID).description(),
         Some(
-            format!("This runtime always uses an SSH port-forward. {listens} {NO_READINGS_TEXT}")
-                .as_str()
+            format!(
+                "Connected through an SSH port-forward. This runtime always uses an SSH \
+                 port-forward. {listens} {version}. {NO_READINGS_TEXT}"
+            )
+            .as_str()
         )
     );
-    assert_eq!(runtime(cx), "Runtime: dev@build.example · SSH port-forward");
+    assert_eq!(line(cx), [LINE]);
 
-    // HTTPS comes back: the line follows at once, and says no reason.
+    // HTTPS comes back: the popover follows at once, and says no reason.
     dispatch(
         cx,
         Action::DataPathChanged(Some(PathInUse::Https {
@@ -6307,34 +6452,36 @@ fn the_card_of_a_remote_workspace_follows_its_path(cx: &mut TestAppContext) {
             port: 7443,
         })),
     );
-    assert_eq!(runtime(cx), "Runtime: dev@build.example · HTTPS");
-    assert_eq!(
-        card_label(cx, window),
-        "Workspace build box, Runtime: dev@build.example · HTTPS, connected"
-    );
-    assert_eq!(
-        card_tooltip(cx, window, "build box"),
-        ["build box\nRuntime: dev@build.example · HTTPS"]
-    );
-    assert_eq!(
-        rested_popover(cx, window, CARD_RUNTIME_ID),
-        ["Runtime: dev@build.example · HTTPS", NO_READINGS_TEXT]
-    );
-
-    // The link drops: the path it had may be gone, so only the destination.
-    dispatch(cx, Action::ConnectionChanged(Connection::Reconnecting));
-    assert_eq!(runtime(cx), "Runtime: dev@build.example");
-    assert_eq!(
-        card_label(cx, window),
-        "Workspace build box, Runtime: dev@build.example, connecting"
-    );
+    assert_eq!(line(cx), [LINE]);
+    assert_eq!(runtime(cx), "Runtime: dev@build.example, connected");
+    assert_eq!(card_label(cx, window), "Workspace build box, connected");
     assert_eq!(
         card_tooltip(cx, window, "build box"),
         ["build box\nRuntime: dev@build.example"]
     );
     assert_eq!(
         rested_popover(cx, window, CARD_RUNTIME_ID),
-        ["Runtime: dev@build.example", "connecting"]
+        [
+            LINE,
+            "Connected over HTTPS, port 7443",
+            version.as_str(),
+            NO_READINGS_TEXT
+        ]
+    );
+
+    // The link drops: the path it had may be gone, so only the
+    // connection's word.
+    dispatch(cx, Action::ConnectionChanged(Connection::Reconnecting));
+    assert_eq!(line(cx), [LINE]);
+    assert_eq!(runtime(cx), "Runtime: dev@build.example, connecting");
+    assert_eq!(card_label(cx, window), "Workspace build box, connecting");
+    assert_eq!(
+        card_tooltip(cx, window, "build box"),
+        ["build box\nRuntime: dev@build.example"]
+    );
+    assert_eq!(
+        rested_popover(cx, window, CARD_RUNTIME_ID),
+        [LINE, "Reconnecting…"]
     );
     // It connects again over the port-forward: said from the connect on.
     dispatch(
@@ -6345,55 +6492,55 @@ fn the_card_of_a_remote_workspace_follows_its_path(cx: &mut TestAppContext) {
         }))),
     );
     assert_eq!(
-        runtime(cx),
-        "Runtime: dev@build.example",
+        rested_popover(cx, window, CARD_RUNTIME_ID),
+        [LINE, "Reconnecting…"],
         "not connected yet"
     );
     dispatch(cx, Action::ConnectionChanged(Connection::Connected));
-    assert_eq!(runtime(cx), "Runtime: dev@build.example · SSH port-forward");
-    assert_eq!(
-        card_tooltip(cx, window, "build box"),
-        ["build box\nRuntime: dev@build.example · SSH port-forward"]
-    );
-    assert_eq!(
-        rested_popover(cx, window, CARD_RUNTIME_ID),
-        [
-            "Runtime: dev@build.example · SSH port-forward",
-            "Port 7443 on build.example cannot be reached from this computer.",
-            NO_READINGS_TEXT
-        ]
-    );
-
-    // The link stops: nothing of the path is said.
-    stopped.set(true);
-    dispatch(cx, Action::ConnectionChanged(Connection::Reconnecting));
-    assert_eq!(
-        card_label(cx, window),
-        "Workspace build box, Runtime: dev@build.example, not connected"
-    );
-    assert_eq!(runtime(cx), "Runtime: dev@build.example");
-    assert_eq!(
-        texts_in(cx, window, CARD_ID),
-        ["build box", "dev@build.example"]
-    );
+    assert_eq!(line(cx), [LINE]);
+    assert_eq!(runtime(cx), "Runtime: dev@build.example, connected");
     assert_eq!(
         card_tooltip(cx, window, "build box"),
         ["build box\nRuntime: dev@build.example"]
     );
     assert_eq!(
         rested_popover(cx, window, CARD_RUNTIME_ID),
-        ["Runtime: dev@build.example", "not connected"]
+        [
+            LINE,
+            "Connected through an SSH port-forward",
+            "Port 7443 on build.example cannot be reached from this computer.",
+            version.as_str(),
+            NO_READINGS_TEXT
+        ]
+    );
+
+    // The link stops: nothing of the path is said; the failure is.
+    stopped.set(true);
+    dispatch(cx, Action::ConnectionChanged(Connection::Reconnecting));
+    assert_eq!(card_label(cx, window), "Workspace build box, not connected");
+    assert_eq!(runtime(cx), "Runtime: dev@build.example, not connected");
+    assert_eq!(texts_in(cx, window, CARD_ID), ["build box"]);
+    assert_eq!(line(cx), [LINE]);
+    assert_eq!(
+        card_tooltip(cx, window, "build box"),
+        ["build box\nRuntime: dev@build.example"]
+    );
+    assert_eq!(
+        rested_popover(cx, window, CARD_RUNTIME_ID),
+        [
+            LINE,
+            "Not connected",
+            "SmithAgents is not installed on build box."
+        ]
     );
 
     // A switch: nothing of build box's path or machine is drawn, or kept,
     // for the Workspace opened.
     let left = shell_state(cx, &root).downgrade();
     open_workspace(cx, window, &root, &WorkspaceId::local());
-    assert_eq!(
-        card_label(cx, window),
-        "Workspace Local, Runtime: This computer, connected"
-    );
-    assert_eq!(runtime(cx), "Runtime: This computer");
+    assert_eq!(card_label(cx, window), "Workspace Local, connected");
+    assert_eq!(runtime(cx), "Runtime: This computer, connected");
+    assert_eq!(line(cx), ["Runtime: This computer"]);
     let drawn = drawn_texts(cx, window);
     assert!(
         drawn.iter().all(|text| !text.contains("build.example")
@@ -6413,10 +6560,13 @@ fn the_card_of_a_remote_workspace_follows_its_path(cx: &mut TestAppContext) {
     // Back to build box: a new shell, whose link has said nothing yet.
     stopped.set(false);
     open_workspace(cx, window, &root, &far());
-    assert_eq!(runtime(cx), "Runtime: dev@build.example");
+    assert_eq!(line(cx), [LINE]);
+    assert_eq!(runtime(cx), "Runtime: dev@build.example, connected");
+    assert_eq!(card_label(cx, window), "Workspace build box, connected");
     assert_eq!(
-        card_label(cx, window),
-        "Workspace build box, Runtime: dev@build.example, connected"
+        rested_popover(cx, window, CARD_RUNTIME_ID),
+        [LINE, "Connected", version.as_str(), NO_READINGS_TEXT],
+        "no path said yet"
     );
     shell_state(cx, &root).read_with(cx, |state, _| {
         assert!(state.workspace_is_remote());
@@ -6429,11 +6579,15 @@ fn the_card_of_a_remote_workspace_follows_its_path(cx: &mut TestAppContext) {
     });
 }
 
+/// The id of `gpu box`, a second Workspace on another machine in
+/// [`a_long_runtime_line_is_cut_to_the_card`]'s list.
+const GPU_BOX: &str = "6b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e";
+
 #[gpui_kit::test]
 fn a_long_runtime_line_is_cut_to_the_card(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_owned();
-    // The longest destination the file reads: 255 characters.
+    // The longest destination the file reads: 255 characters, build box's.
     let destination = format!("dev@{}.example", "b".repeat(243));
     write_list_with_far(
         &home,
@@ -6442,40 +6596,71 @@ fn a_long_runtime_line_is_cut_to_the_card(cx: &mut TestAppContext) {
                "https_listen": "0.0.0.0", "https_address": null}),
         json!(FAR),
     );
+    // The longest name a runtime has: 60 characters, gpu box's.
+    let name = "w".repeat(60);
+    let mut list = read_json(&home.join(WORKSPACES_FILE));
+    list["workspaces"].as_array_mut().unwrap().push(json!({
+        "id": GPU_BOX, "name": "gpu box",
+        "runtime": {"kind": "ssh", "destination": "dev@gpu.example", "port": null,
+                    "home": "~/.smithagents", "data_path": "auto", "https_port": 7443,
+                    "https_listen": "0.0.0.0", "https_address": null, "name": name}}));
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
     let TwoOpened { window, root, .. } = open_listed(cx, &home);
     assert_eq!(open_id(cx, &root), far());
-    shell_state(cx, &root).update(cx, |state, cx| {
-        state.dispatch(
-            Action::DataPathChanged(Some(PathInUse::PortForward(ForwardReason::Always {
-                still_listens: None,
-            }))),
-            cx,
-        )
-    });
-    let line = format!("{destination} · SSH port-forward");
-    assert_eq!(
-        label(cx, window, CARD_RUNTIME_ID),
-        format!("Runtime: {line}")
-    );
-    let long = bounds(cx, window, CARD_ID);
-    let left = bounds(cx, window, LEFT_PANE_ID);
-    assert!(long.right() <= left.right(), "{long:?} in {left:?}");
-    // The line is cut to the card's width, not drawn past it.
-    let mut drawn = Bounds::default();
-    cx.update_window(window.into(), |_, window, cx| {
-        window.render_frame(cx);
-        drawn = test_support::texts(window)
-            .iter()
-            .find(|text| text.text() == line)
-            .expect("the line is drawn")
-            .bounds();
-    })
-    .unwrap();
-    assert!(drawn.right() <= long.right(), "{drawn:?} in {long:?}");
 
+    let left = bounds(cx, window, LEFT_PANE_ID);
+    let mut heights = Vec::new();
+    for (workspace, shown) in [("build box", &destination), ("gpu box", &name)] {
+        if workspace == "gpu box" {
+            open_workspace(cx, window, &root, &WorkspaceId::parse(GPU_BOX).unwrap());
+        }
+        let line = format!("Runtime: {shown}");
+        // (a) The whole text is in the line's name.
+        assert_eq!(
+            label(cx, window, CARD_RUNTIME_ID),
+            format!("{line}, connected"),
+            "{workspace}"
+        );
+        // (b) The line is cut to the card's width, not drawn past it.
+        let (button, runtime) = (
+            bounds(cx, window, CARD_ID),
+            bounds(cx, window, CARD_RUNTIME_ID),
+        );
+        for element in [button, runtime] {
+            assert!(element.right() <= left.right(), "{element:?} in {left:?}");
+        }
+        let mut drawn = Bounds::default();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            drawn = test_support::texts(window)
+                .iter()
+                .find(|text| text.text() == line)
+                .expect("the line is drawn")
+                .bounds();
+        })
+        .unwrap();
+        assert!(drawn.right() <= left.right(), "{drawn:?} in {left:?}");
+        assert!(drawn.right() <= runtime.right(), "{drawn:?} in {runtime:?}");
+        heights.push((button.size.height, runtime.size.height));
+        // (d) The tooltip and the popover's first line say it whole.
+        assert_eq!(
+            card_tooltip(cx, window, workspace),
+            [format!("{workspace}\n{line}")]
+        );
+        assert_eq!(rested_popover(cx, window, CARD_RUNTIME_ID)[0], line);
+    }
+
+    // (c) One line either way: as high as a short line, and the button too.
     open_workspace(cx, window, &root, &WorkspaceId::local());
-    let short = bounds(cx, window, CARD_ID);
-    assert_eq!(long.size.height, short.size.height, "two lines either way");
+    assert_eq!(
+        texts_in(cx, window, CARD_RUNTIME_ID),
+        ["Runtime: This computer"]
+    );
+    let short = (
+        bounds(cx, window, CARD_ID).size.height,
+        bounds(cx, window, CARD_RUNTIME_ID).size.height,
+    );
+    assert_eq!(heights, [short, short], "one line either way");
 }
 
 // ---- The runtime's popover ----------------------------------------------------
@@ -6608,13 +6793,12 @@ fn tab_to(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str)
     panic!("Tab never reached {id}");
 }
 
-/// Whether the runtime's line holds the focus itself; the card holds it
-/// while its line does, the line being inside it.
+/// Whether the runtime's line holds the focus.
 fn line_has_focus(cx: &mut TestAppContext, window: WindowHandle<Root>) -> bool {
     has_focus(cx, window, CARD_RUNTIME_ID)
 }
 
-/// Whether the card holds the focus and not its line.
+/// Whether the Workspace's button holds the focus, and not the line.
 fn card_has_focus(cx: &mut TestAppContext, window: WindowHandle<Root>) -> bool {
     has_focus(cx, window, CARD_ID) && !line_has_focus(cx, window)
 }
@@ -6628,12 +6812,7 @@ fn a_runtimes_readings_show_in_a_popover_on_its_line(cx: &mut TestAppContext) {
         frame(cx, window);
     };
     dispatch(cx, Action::LimitsLoaded(machine_status(42.0, json!([]))));
-    let readings = [
-        "Runtime: This computer",
-        "CPU 42%",
-        "Memory 6.1 GB free",
-        "Disk 120 GB free",
-    ];
+    let readings = readings_now(42);
     let focus_before = shell_has_focus(cx, window);
 
     // Nothing until the pointer has rested on the line for the kit's delay.
@@ -6658,14 +6837,20 @@ fn a_runtimes_readings_show_in_a_popover_on_its_line(cx: &mut TestAppContext) {
     assert!(info.top() >= card.bottom(), "{info:?} under {card:?}");
 
     // What assistive technology is given: the line's name, and what the
-    // popover adds as its description; the popover is a tooltip that says
-    // the same.
+    // popover adds as its description, each line said as drawn and ended
+    // with a full stop; the popover is a tooltip that says the same.
     let line = node(cx, window, CARD_RUNTIME_ID);
     assert_eq!(line.role(), Some(Role::Group));
-    assert_eq!(line.label(), Some("Runtime: This computer"));
+    assert_eq!(line.label(), Some("Runtime: This computer, connected"));
     assert_eq!(
         line.description(),
-        Some("CPU 42%, Memory 6.1 GB free, Disk 120 GB free")
+        Some(
+            format!(
+                "Connected. Daemon {VERSION}, protocol {PROTOCOL}. CPU 42%. Memory 6.1 GB free. \
+                 Disk 120 GB free."
+            )
+            .as_str()
+        )
     );
     let tip = node(cx, window, RUNTIME_INFO_ID);
     assert_eq!(tip.role(), Some(Role::Tooltip));
@@ -6673,15 +6858,7 @@ fn a_runtimes_readings_show_in_a_popover_on_its_line(cx: &mut TestAppContext) {
 
     // While it is open it says what the daemon says now.
     dispatch(cx, Action::LimitsLoaded(machine_status(57.0, json!([]))));
-    assert_eq!(
-        popover(cx, window).unwrap(),
-        [
-            "Runtime: This computer",
-            "CPU 57%",
-            "Memory 6.1 GB free",
-            "Disk 120 GB free"
-        ]
-    );
+    assert_eq!(popover(cx, window).unwrap(), readings_now(57));
 
     // The pointer crosses the gap into the popover: it stays.
     let line = bounds(cx, window, CARD_RUNTIME_ID);
@@ -6716,25 +6893,40 @@ fn a_runtimes_readings_show_in_a_popover_on_its_line(cx: &mut TestAppContext) {
     point_at(cx, window, STATUS_BAR_ID);
     wait(cx, window, CLOSE_DELAY);
 
-    // Tab reaches the card, then its runtime's line: the popover shows at
-    // once and the focus stays on the line; Escape closes it.
+    // Tab reaches the Workspace's button, then the runtime's line: the
+    // popover shows at once and the focus stays on the line; Escape closes
+    // it.
     tab_to(cx, window, CARD_ID);
-    assert!(card_has_focus(cx, window), "the card first");
-    assert_eq!(popover(cx, window), None, "the card's own stop shows none");
+    assert!(card_has_focus(cx, window), "the button first");
+    assert_eq!(
+        popover(cx, window),
+        None,
+        "the button's own stop shows none"
+    );
     press(cx, window, "tab");
-    assert!(line_has_focus(cx, window), "then its line");
+    assert!(line_has_focus(cx, window), "then the line");
     assert_eq!(popover(cx, window).unwrap(), readings_now(57));
     press(cx, window, "escape");
     assert_eq!(popover(cx, window), None);
     assert!(line_has_focus(cx, window), "the focus stays on the line");
 
-    assert_eq!(label(cx, window, CARD_RUNTIME_ID), "Runtime: This computer");
+    assert_eq!(
+        label(cx, window, CARD_RUNTIME_ID),
+        "Runtime: This computer, connected"
+    );
+}
+
+/// The daemon's line of the runtime's popover while connected.
+fn version_line() -> String {
+    format!("Daemon {VERSION}, protocol {PROTOCOL}")
 }
 
 /// The local popover of [`machine_status`] at `cpu` percent.
 fn readings_now(cpu: u32) -> Vec<String> {
     vec![
         "Runtime: This computer".to_owned(),
+        "Connected".to_owned(),
+        version_line(),
         format!("CPU {cpu}%"),
         "Memory 6.1 GB free".to_owned(),
         "Disk 120 GB free".to_owned(),
@@ -6750,13 +6942,19 @@ fn the_runtimes_line_is_a_keyboard_stop_inside_the_card(cx: &mut TestAppContext)
     });
     frame(cx, window);
 
-    // A click on the line opens the card's menu, as a click anywhere on the
-    // card does, and takes no focus.
+    // A click on the line opens nothing, and takes no focus.
     click(cx, window, CARD_RUNTIME_ID);
-    assert!(menu_open(cx, window), "the card's menu is open");
-    assert!(!line_has_focus(cx, window));
-    // The pointer rests on the line while the menu is open: nothing shows
-    // over the menu.
+    assert!(!menu_open(cx, window), "a click on the line opens no menu");
+    assert!(
+        !line_has_focus(cx, window),
+        "the press gave the line no focus"
+    );
+    point_at(cx, window, STATUS_BAR_ID);
+    wait(cx, window, CLOSE_DELAY);
+    // A click on the Workspace's button opens its menu; the pointer then
+    // rests on the line while the menu is open: nothing shows over the
+    // menu.
+    open_card_menu(cx, window);
     point_at(cx, window, CARD_NAME_ID);
     point_at(cx, window, CARD_RUNTIME_ID);
     wait(cx, window, Duration::from_secs(1));
@@ -6764,30 +6962,24 @@ fn the_runtimes_line_is_a_keyboard_stop_inside_the_card(cx: &mut TestAppContext)
     assert_eq!(popover(cx, window), None, "nothing over the menu");
     press(cx, window, "escape");
     assert!(!menu_open(cx, window));
-    assert!(
-        !line_has_focus(cx, window),
-        "the press gave the line no focus"
-    );
+    assert!(!line_has_focus(cx, window));
     point_at(cx, window, STATUS_BAR_ID);
     wait(cx, window, CLOSE_DELAY);
 
-    // The card, then its line.
+    // The Workspace's button, then the line.
     tab_to(cx, window, CARD_ID);
     assert!(card_has_focus(cx, window));
     press(cx, window, "tab");
     assert!(line_has_focus(cx, window));
     assert_eq!(popover(cx, window).unwrap(), readings_now(42));
 
-    // Enter and Space on the line open the card's menu; nothing shows over
-    // it, and when it closes the focus is back on the line, with the
-    // popover.
+    // Enter and Space on the line open nothing: no menu, and the focus and
+    // the popover stay.
     for key in ["enter", "space"] {
         press(cx, window, key);
-        assert!(menu_open(cx, window), "{key} opens the card's menu");
-        assert_eq!(popover(cx, window), None, "{key}: nothing over the menu");
-        press(cx, window, "escape");
-        assert!(!menu_open(cx, window), "{key}");
-        assert!(line_has_focus(cx, window), "{key}: back on the line");
+        assert!(!menu_open(cx, window), "{key} opens no menu");
+        assert!(!page_shown(cx, &root), "{key}");
+        assert!(line_has_focus(cx, window), "{key}: still on the line");
         assert_eq!(popover(cx, window).unwrap(), readings_now(42), "{key}");
     }
 
@@ -6800,8 +6992,8 @@ fn the_runtimes_line_is_a_keyboard_stop_inside_the_card(cx: &mut TestAppContext)
     assert!(!menu_open(cx, window));
     assert!(!page_shown(cx, &root));
 
-    // Shift-Tab goes back to the card, which shows no popover; Tab comes
-    // back to the line, and the popover with it.
+    // Shift-Tab goes back to the Workspace's button, which shows no
+    // popover; Tab comes back to the line, and the popover with it.
     press(cx, window, "shift-tab");
     assert!(card_has_focus(cx, window));
     assert_eq!(popover(cx, window), None);
@@ -6812,7 +7004,7 @@ fn the_runtimes_line_is_a_keyboard_stop_inside_the_card(cx: &mut TestAppContext)
     // The next Tab leaves the card: the popover goes.
     press(cx, window, "tab");
     assert!(
-        !has_focus(cx, window, CARD_ID),
+        !has_focus(cx, window, CARD_ID) && !line_has_focus(cx, window),
         "the next stop is out of the card"
     );
     assert_eq!(popover(cx, window), None);
@@ -6834,7 +7026,8 @@ fn a_held_queue_marks_the_runtimes_line(cx: &mut TestAppContext) {
     dispatch(cx, Action::LimitsLoaded(machine_status(91.3, cpu_hold())));
 
     // Seen without any hover: a dot in status-warn at the line's end, and
-    // the word in the line's name and the card's.
+    // the words in the line's name; the Workspace's button says the
+    // Workspace, whose runtime's queue it is not.
     assert_eq!(popover(cx, window), None);
     let (mark, line) = (
         bounds(cx, window, CARD_RUNTIME_MARK_ID),
@@ -6851,22 +7044,28 @@ fn a_held_queue_marks_the_runtimes_line(cx: &mut TestAppContext) {
     assert_eq!(paint.unwrap(), token_background(&native, "status-warn"));
     assert_eq!(
         label(cx, window, CARD_RUNTIME_ID),
-        "Runtime: This computer, queue held"
+        "Runtime: This computer, connected, queue held"
     );
-    assert_eq!(
-        card_label(cx, window),
-        "Workspace Main, Runtime: This computer, connected, queue held"
-    );
+    assert_eq!(card_label(cx, window), "Workspace Main, connected");
+    let version = version_line();
     assert_eq!(
         node(cx, window, CARD_RUNTIME_ID).description(),
-        Some("Queue held: CPU use is at 91%, CPU 91%, Memory 6.1 GB free, Disk 120 GB free")
+        Some(
+            format!(
+                "Connected. {version}. Queue held: CPU use is at 91%. CPU 91%. Memory 6.1 GB \
+                 free. Disk 120 GB free."
+            )
+            .as_str()
+        )
     );
 
-    // The popover's second line is the hold's sentence.
+    // The hold's sentence comes after the daemon's line.
     assert_eq!(
         rested_popover(cx, window, CARD_RUNTIME_ID),
         [
             "Runtime: This computer",
+            "Connected",
+            version.as_str(),
             "Queue held: CPU use is at 91%",
             "CPU 91%",
             "Memory 6.1 GB free",
@@ -6877,11 +7076,11 @@ fn a_held_queue_marks_the_runtimes_line(cx: &mut TestAppContext) {
     // The hold ends: no mark.
     dispatch(cx, Action::LimitsLoaded(machine_status(40.0, json!([]))));
     assert!(!drawn(cx, window, CARD_RUNTIME_MARK_ID));
-    assert_eq!(label(cx, window, CARD_RUNTIME_ID), "Runtime: This computer");
     assert_eq!(
-        card_label(cx, window),
-        "Workspace Main, Runtime: This computer, connected"
+        label(cx, window, CARD_RUNTIME_ID),
+        "Runtime: This computer, connected"
     );
+    assert_eq!(card_label(cx, window), "Workspace Main, connected");
     // A hold with nothing queued holds nothing yet: no mark either.
     dispatch(cx, Action::IntentsLoaded(vec![]));
     dispatch(cx, Action::LimitsLoaded(machine_status(91.3, cpu_hold())));
@@ -6935,15 +7134,24 @@ fn the_compact_card_carries_the_popover_and_the_mark(cx: &mut TestAppContext) {
     );
     assert_eq!(
         marker.description(),
-        Some("Queue held: CPU use is at 91%, CPU 91%, Memory 6.1 GB free, Disk 120 GB free")
+        Some(
+            format!(
+                "Runtime: This computer. Connected. Daemon {VERSION}, protocol {PROTOCOL}. \
+                 Queue held: CPU use is at 91%. CPU 91%. Memory 6.1 GB free. Disk 120 GB free."
+            )
+            .as_str()
+        )
     );
     assert_eq!(node(cx, window, CARD_ID).role(), None);
 
     // The popover is on the card itself, under it, and names the Workspace
     // first.
+    let version = version_line();
     let lines = [
         "Main",
         "Runtime: This computer",
+        "Connected",
+        version.as_str(),
         "Queue held: CPU use is at 91%",
         "CPU 91%",
         "Memory 6.1 GB free",
@@ -7049,8 +7257,11 @@ fn the_open_popover_says_what_is_true_now(cx: &mut TestAppContext) {
             port: 7443,
         })))
     };
-    const FORWARD: &str = "Runtime: dev@build.example · SSH port-forward";
+    const LINE: &str = "Runtime: dev@build.example";
+    const FORWARD: &str = "Connected through an SSH port-forward";
     const WHY: &str = "Port 7443 on build.example cannot be reached from this computer.";
+    let version = version_line();
+    let version = version.as_str();
     dispatch(cx, unreachable());
     dispatch(cx, Action::ConnectionChanged(Connection::Connected));
     dispatch(cx, Action::LimitsLoaded(machine_status(42.0, json!([]))));
@@ -7067,24 +7278,26 @@ fn the_open_popover_says_what_is_true_now(cx: &mut TestAppContext) {
     assert_eq!(
         popover(cx, window).unwrap(),
         [
+            LINE,
             FORWARD,
             WHY,
+            version,
             "CPU 42%",
             "Memory 6.1 GB free",
             "Disk 120 GB free"
         ]
     );
     assert_eq!(
-        description(cx).as_deref(),
-        Some(
-            "Port 7443 on build.example cannot be reached from this computer. CPU 42%, Memory \
-             6.1 GB free, Disk 120 GB free"
-        )
+        description(cx),
+        Some(format!(
+            "{FORWARD}. Port 7443 on build.example cannot be reached from this computer. \
+             {version}. CPU 42%. Memory 6.1 GB free. Disk 120 GB free."
+        ))
     );
 
     // New readings, then a hold: shown at once.
     dispatch(cx, Action::LimitsLoaded(machine_status(57.0, json!([]))));
-    assert_eq!(popover(cx, window).unwrap()[2], "CPU 57%");
+    assert_eq!(popover(cx, window).unwrap()[4], "CPU 57%");
     dispatch(
         cx,
         Action::IntentsLoaded(vec![intent("me", IntentState::Queued, Phase::Review)]),
@@ -7093,8 +7306,10 @@ fn the_open_popover_says_what_is_true_now(cx: &mut TestAppContext) {
     assert_eq!(
         popover(cx, window).unwrap(),
         [
+            LINE,
             FORWARD,
             WHY,
+            version,
             "Queue held: CPU use is at 91%",
             "CPU 91%",
             "Memory 6.1 GB free",
@@ -7114,7 +7329,9 @@ fn the_open_popover_says_what_is_true_now(cx: &mut TestAppContext) {
     assert_eq!(
         popover(cx, window).unwrap(),
         [
-            "Runtime: dev@build.example · HTTPS",
+            LINE,
+            "Connected over HTTPS, port 7443",
+            version,
             "Queue held: CPU use is at 91%",
             "CPU 91%",
             "Memory 6.1 GB free",
@@ -7122,13 +7339,11 @@ fn the_open_popover_says_what_is_true_now(cx: &mut TestAppContext) {
         ]
     );
 
-    // The link drops: nothing of the machine, the hold or the path.
+    // The link drops: nothing of the machine, the hold, the daemon or the
+    // path.
     dispatch(cx, Action::ConnectionChanged(Connection::Reconnecting));
-    assert_eq!(
-        popover(cx, window).unwrap(),
-        ["Runtime: dev@build.example", "connecting"]
-    );
-    assert_eq!(description(cx).as_deref(), Some("connecting"));
+    assert_eq!(popover(cx, window).unwrap(), [LINE, "Reconnecting…"]);
+    assert_eq!(description(cx).as_deref(), Some("Reconnecting…"));
     assert!(!drawn(cx, window, CARD_RUNTIME_MARK_ID));
     // It connects again over the forward, before any reading.
     dispatch(cx, unreachable());
@@ -7136,11 +7351,14 @@ fn the_open_popover_says_what_is_true_now(cx: &mut TestAppContext) {
     dispatch(cx, Action::ConnectionChanged(Connection::Connected));
     assert_eq!(
         popover(cx, window).unwrap(),
-        [FORWARD, WHY, NO_READINGS_TEXT]
+        [LINE, FORWARD, WHY, version, NO_READINGS_TEXT]
     );
     assert_eq!(
-        description(cx).as_deref(),
-        Some("Port 7443 on build.example cannot be reached from this computer. No readings yet.")
+        description(cx),
+        Some(format!(
+            "{FORWARD}. Port 7443 on build.example cannot be reached from this computer. \
+             {version}. No readings yet."
+        ))
     );
 
     // The link stops.
@@ -7148,7 +7366,15 @@ fn the_open_popover_says_what_is_true_now(cx: &mut TestAppContext) {
     dispatch(cx, Action::ConnectionChanged(Connection::Reconnecting));
     assert_eq!(
         popover(cx, window).unwrap(),
-        ["Runtime: dev@build.example", "not connected"]
+        [
+            LINE,
+            "Not connected",
+            "SmithAgents is not installed on build box."
+        ]
+    );
+    assert_eq!(
+        description(cx).as_deref(),
+        Some("Not connected. SmithAgents is not installed on build box.")
     );
     assert!(line_has_focus(cx, window), "held open all along");
 
@@ -7213,13 +7439,16 @@ fn the_popover_stays_in_the_smallest_window_under_the_card(cx: &mut TestAppConte
 
     point_at(cx, window, CARD_RUNTIME_ID);
     wait(cx, window, OPEN_DELAY);
-    let line = format!("Runtime: {destination} · SSH port-forward");
+    let line = format!("Runtime: {destination}");
+    let version = version_line();
     assert_eq!(
         popover(cx, window).unwrap(),
         [
             line.as_str(),
+            "Connected through an SSH port-forward",
             "Port 7443 on build.example is answered by something other than this runtime's \
              daemon.",
+            version.as_str(),
             "Queue held: CPU use is at 91%",
             "CPU 91%",
             "Memory 6.1 GB free",
@@ -7273,7 +7502,7 @@ fn the_popover_stays_in_the_smallest_window_under_the_card(cx: &mut TestAppConte
     });
     frame(cx, window);
     assert_eq!(
-        popover(cx, window).unwrap()[1],
+        popover(cx, window).unwrap()[2],
         format!(
             "{far_host} is reached through another machine, so this runtime uses an SSH \
              port-forward."

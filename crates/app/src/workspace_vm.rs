@@ -313,10 +313,9 @@ pub fn runtime_default_name(place: &Place) -> String {
 }
 
 /// A Workspace's runtime said in full (a row of the page, the Edit form,
-/// the card's popover, tooltip and accessible names): "Runtime: {line}",
-/// `line` being what is said of it ([`runtime_shown_name`], with the card's
-/// path, or the Edit form's choice), as it is. The card's own line, which is
-/// narrow, draws `line` alone ([`CardVm::line`]).
+/// the card's runtime line, popover, tooltip and accessible names):
+/// "Runtime: {line}", `line` being what is said of it
+/// ([`runtime_shown_name`], or the Edit form's choice), as it is.
 pub fn shown_runtime_line(line: &str) -> String {
     format!("{RUNTIME_LABEL}: {line}")
 }
@@ -662,131 +661,165 @@ pub fn card_dot(status: CardStatus) -> DotStyle {
     }
 }
 
-/// What the card shows for the open Workspace.
+/// What the card shows for the open Workspace: its button (the dot, the
+/// name, the menu) and, under it, its runtime's line, whose popover says,
+/// top to bottom, [`Self::runtime_line`], [`Self::default_name`],
+/// [`Self::connection`], [`Self::version`], then what the runtime reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CardVm {
     /// Its name as shown ([`shown_name_or_id`]): one line, at most
     /// [`MAX_NAME_CHARS`] characters.
     pub name: String,
-    /// What the runtime's line says of it ([`runtime_shown_name`]) and, for
-    /// a Workspace on another machine while connected, how it is reached:
-    /// "{shown name} · HTTPS" or "{shown name} · SSH port-forward". The
-    /// card's line draws it as it is; its popover says it after
-    /// [`shown_runtime_line`]'s word ([`Self::shown_line`]), and so do the
-    /// tooltip and the accessible names.
-    pub line: String,
     /// What the compact card shows: [`agent_initial`] of the name.
     pub initial: String,
     pub status: CardStatus,
-    /// On an SSH port-forward while connected, why
-    /// ([`forward_reason_text`]): the runtime's popover and its line's
-    /// description say it, and nothing else does.
-    pub reason: Option<String>,
-    /// On the port-forward the Workspace always uses, while its daemon was
-    /// started with HTTPS and still listens there: [`still_listens_text`],
-    /// said under [`Self::reason`] by the same two.
-    pub still_listens: Option<String>,
-    /// The runtime's queue is held: the card carries a mark, and its names
-    /// say so.
+    /// The runtime's queue is held: the card carries a mark, and the
+    /// runtime's names say so.
     pub held: bool,
-    /// The tooltip on the name: "{name}\nRuntime: {line}".
+    /// The runtime's line, drawn as it is: "Runtime: <shown name>"
+    /// ([`shown_runtime_line`] of [`runtime_shown_name`]).
+    pub runtime_line: String,
+    /// A named runtime's default ([`runtime_default_name`]), under its line
+    /// in the popover.
+    pub default_name: Option<String>,
+    /// D28's item 2: the connection's lines, top to bottom. Connected:
+    /// [`connected_text`] and, on an SSH port-forward, why
+    /// ([`forward_reason_text`]) and, on the one the runtime always uses
+    /// while its daemon still listens for HTTPS, [`still_listens_text`].
+    /// Not connected: [`CONNECTING_TEXT`] or [`RECONNECTING_TEXT`] then the
+    /// banner's lines after its headline, while it is a warning;
+    /// [`CARD_NOT_CONNECTED_TEXT`] then the banner's lines, while it is an
+    /// error.
+    pub connection: Vec<String>,
+    /// While connected, [`daemon_version_text`].
+    pub version: Option<String>,
+    /// The tooltip on the name: "{name}\nRuntime: {shown name}".
     pub tooltip: String,
-    /// "Workspace {name}, Runtime: {line}, {connected | connecting | not
-    /// connected}", and ", queue held" while [`Self::held`].
+    /// The expanded card's button: "Workspace {name}, {connected |
+    /// connecting | not connected}".
     pub a11y_label: String,
-    /// The runtime's line's own accessible name: "Runtime: {line}", and ",
-    /// queue held" while [`Self::held`].
+    /// The expanded card's runtime line: "Runtime: {shown name}, {state}",
+    /// and ", queue held" while [`Self::held`].
     pub runtime_a11y_label: String,
+    /// The compact card, whose one node is its marker (no runtime line
+    /// beside it): "Workspace {name}, Runtime: {shown name}, {state}", and
+    /// ", queue held" while [`Self::held`].
+    pub compact_a11y_label: String,
 }
 
-impl CardVm {
-    /// The runtime's line as the card's popover shows it:
-    /// [`shown_runtime_line`] of [`Self::line`].
-    pub fn shown_line(&self) -> String {
-        shown_runtime_line(&self.line)
+/// The connection's first line while connected to a daemon on this
+/// computer, or on another machine before the link has said its path.
+pub const CONNECTED_TEXT: &str = "Connected";
+/// The connection's first line while connected through an SSH
+/// port-forward.
+pub const FORWARD_CONNECTED_TEXT: &str = "Connected through an SSH port-forward";
+/// The connection's first line while the link connects for the first time.
+pub const CONNECTING_TEXT: &str = "Connecting…";
+/// The connection's first line while the link connects again.
+pub const RECONNECTING_TEXT: &str = "Reconnecting…";
+/// The connection's first line while the link has stopped on something
+/// that needs the owner. (`view_models::NOT_CONNECTED_TEXT`, a command's
+/// sentence, is another text.)
+pub const CARD_NOT_CONNECTED_TEXT: &str = "Not connected";
+
+/// The connection's first line while connected, `path` being the path the
+/// link took at its last connect to a daemon on another machine (`None` for
+/// this computer): [`CONNECTED_TEXT`], "Connected over HTTPS, port {port}"
+/// or [`FORWARD_CONNECTED_TEXT`].
+pub fn connected_text(path: Option<&PathInUse>) -> String {
+    match path {
+        None => CONNECTED_TEXT.to_owned(),
+        Some(PathInUse::Https { port, .. }) => format!("Connected over HTTPS, port {port}"),
+        Some(PathInUse::PortForward(_)) => FORWARD_CONNECTED_TEXT.to_owned(),
     }
 }
 
-/// How the runtime's line names the path to a daemon on another machine.
-const HTTPS_PATH: &str = "HTTPS";
-const FORWARD_PATH: &str = "SSH port-forward";
+/// The daemon's line while connected: the app's own version and protocol,
+/// since a link accepts no other.
+pub fn daemon_version_text() -> String {
+    format!(
+        "Daemon {}, protocol {}",
+        smithagents_core::VERSION,
+        smithagents_core::PROTOCOL
+    )
+}
 
 /// The card of `workspace`, the name in a sentence its link started with
 /// being `runtime` ([`runtime_in_sentence`]), its connection `connection`,
-/// the link's last failure `failure`, the path the link took at its last
-/// connect `path` ([`ShellModel::data_path`](crate::model::ShellModel::data_path)),
-/// and whether its runtime's queue is `held`
+/// the banner the shell shows `banner` (`None` while connected), the path
+/// the link took at its last connect `path`
+/// ([`ShellModel::data_path`](crate::model::ShellModel::data_path)), and
+/// whether its runtime's queue is `held`
 /// ([`RuntimeInfoVm::held`](crate::limits_vm::RuntimeInfoVm::held)).
 ///
-/// The line of a Workspace on another machine says the path only while
-/// connected, "{shown name} · HTTPS" or "{shown name} · SSH port-forward",
-/// and on the forward [`CardVm::reason`] says why, naming `runtime`. While
-/// not connected it is the shown name alone: the path of the last connect
-/// may be gone, and the next connect says its own before it is connected. A
-/// Workspace on this computer has no path to say.
+/// The shown name and the default come from the Workspace's runtime;
+/// `runtime` names it only in the port-forward's reason. The path is said
+/// only for a runtime on another machine while connected: the path of the
+/// last connect may be gone, and the next connect says its own before it is
+/// connected. A runtime on this computer has no path to say.
 pub fn card_vm(
     workspace: &Workspace,
     runtime: &str,
     connection: &Connection,
-    failure: Option<&LinkFailure>,
-    path: Option<&PathInUse>,
-    held: bool,
-) -> CardVm {
-    card_vm_with(
-        workspace,
-        runtime,
-        card_status(connection, failure),
-        path,
-        held,
-    )
-}
-
-/// [`card_vm`] for a status already known ([`card_status_of`]).
-pub fn card_vm_with(
-    workspace: &Workspace,
-    runtime: &str,
-    status: CardStatus,
+    banner: Option<&BannerVm>,
     path: Option<&PathInUse>,
     held: bool,
 ) -> CardVm {
     let name = shown_name_or_id(&workspace.name, &workspace.id);
+    let status = card_status_of(banner);
     // The card's Workspace is the open one, which this version opens: its
     // first runtime is one it can use.
     let first = workspace.runtime();
-    let place = first.map(|first| &first.place);
-    let mut line = first.map(runtime_shown_name).unwrap_or_default();
-    let mut reason = None;
-    let mut still_listens = None;
-    let path = path.filter(|_| status == CardStatus::Connected);
-    if let (Some(Place::Ssh(_)), Some(path)) = (place, path) {
-        match path {
-            PathInUse::Https { .. } => line = format!("{line} · {HTTPS_PATH}"),
-            PathInUse::PortForward(why) => {
-                line = format!("{line} · {FORWARD_PATH}");
-                reason = Some(forward_reason_text(runtime, why));
+    let runtime_line = shown_runtime_line(&first.map(runtime_shown_name).unwrap_or_default());
+    let default_name = first
+        .filter(|first| own_shown_name(first.name.as_deref()).is_some())
+        .map(|first| runtime_default_name(&first.place));
+    let connection = match banner {
+        None => {
+            let remote = first.is_some_and(|first| matches!(first.place, Place::Ssh(_)));
+            let path = path.filter(|_| remote);
+            let mut lines = vec![connected_text(path)];
+            if let Some(PathInUse::PortForward(why)) = path {
+                lines.push(forward_reason_text(runtime, why));
                 if let ForwardReason::Always {
                     still_listens: Some(port),
                 } = why
                 {
-                    still_listens = Some(still_listens_text(*port));
+                    lines.push(still_listens_text(*port));
                 }
             }
+            lines
         }
-    }
+        Some(banner) => {
+            // A warning's first line is its headline, which the word
+            // stands for; an error's text is all its own.
+            let (word, headline) = match (banner.severity, connection) {
+                (BannerSeverity::Warning, Connection::Reconnecting) => (RECONNECTING_TEXT, 1),
+                (BannerSeverity::Warning, _) => (CONNECTING_TEXT, 1),
+                (BannerSeverity::Error, _) => (CARD_NOT_CONNECTED_TEXT, 0),
+            };
+            let lines = banner.text.lines().skip(headline);
+            std::iter::once(word)
+                .chain(lines.filter(|line| !line.trim().is_empty()))
+                .map(str::to_owned)
+                .collect()
+        }
+    };
     let state = card_status_text(status);
     let held_text = if held { HELD_TEXT } else { "" };
-    let shown = shown_runtime_line(&line);
     CardVm {
         initial: agent_initial(&name),
-        tooltip: format!("{name}\n{shown}"),
-        a11y_label: format!("Workspace {name}, {shown}, {state}{held_text}"),
-        runtime_a11y_label: format!("{shown}{held_text}"),
+        tooltip: format!("{name}\n{runtime_line}"),
+        a11y_label: format!("Workspace {name}, {state}"),
+        runtime_a11y_label: format!("{runtime_line}, {state}{held_text}"),
+        compact_a11y_label: format!("Workspace {name}, {runtime_line}, {state}{held_text}"),
+        version: (status == CardStatus::Connected).then(daemon_version_text),
         name,
-        line,
         status,
-        reason,
-        still_listens,
         held,
+        runtime_line,
+        default_name,
+        connection,
     }
 }
 

@@ -14,6 +14,9 @@ use std::path::Path;
 use serde_json::{json, Value};
 use smithagents_app::link::{LinkErrorKind, LinkFailure};
 use smithagents_app::model::Connection;
+use smithagents_app::view_models::{
+    connection_banner, BannerSeverity, BannerVm, NOT_CONNECTED_TEXT,
+};
 use smithagents_app::views::settings::REPO_PATH_LABEL;
 use smithagents_app::workspace_vm::{
     back_label, card_choices, card_dot, card_status, card_status_text, card_vm, edit_title,
@@ -35,6 +38,10 @@ use smithagents_app::workspace_vm::{
     RUNTIMES_CAPTION, RUNTIME_LABEL, RUNTIME_NAME_LABEL, SAVE_LABEL, SSH_PORT_LABEL, THIS_COMPUTER,
     THIS_COMPUTER_IN_SENTENCE, UNREADABLE_TEXT, WORKSPACES_ITEM,
 };
+use smithagents_app::workspace_vm::{
+    connected_text, daemon_version_text, CardVm, CARD_NOT_CONNECTED_TEXT, CONNECTED_TEXT,
+    CONNECTING_TEXT, FORWARD_CONNECTED_TEXT, RECONNECTING_TEXT,
+};
 use smithagents_app::workspace_vm::{forward_reason_text, repo_path_label};
 use smithagents_app::workspaces::{
     workspace_folder, Place, Runtime, SshRuntime, Workspace, WorkspaceId, WorkspaceList,
@@ -42,6 +49,7 @@ use smithagents_app::workspaces::{
 };
 use smithagents_client::remote::{Destination, ForwardReason, PathInUse, RemoteError, RemoteHome};
 use smithagents_core::daemon::DaemonVersion;
+use smithagents_core::{PROTOCOL, VERSION};
 
 const STUDIO: &str = "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11";
 const NEWER: &str = "3b2f1a9e-5c4d-4e6f-8a7b-9c0d1e2f3a4b";
@@ -220,7 +228,8 @@ fn the_rows_say_which_workspace_is_open_and_which_cannot_be() {
             "Runtime: Laptop · This computer"
         ]
     );
-    // The card shows a named first runtime by its name too.
+    // The card shows a named first runtime by its name too, its default
+    // under it in the popover.
     let vm = card_vm(
         &list.workspaces()[3],
         "Laptop",
@@ -230,8 +239,8 @@ fn the_rows_say_which_workspace_is_open_and_which_cannot_be() {
         false,
     );
     assert_eq!(
-        (vm.line.as_str(), vm.shown_line().as_str()),
-        ("Laptop", "Runtime: Laptop")
+        (vm.runtime_line.as_str(), vm.default_name.as_deref()),
+        ("Runtime: Laptop", Some("This computer"))
     );
     assert_eq!(back_label("build box"), "Back to build box");
 }
@@ -742,7 +751,7 @@ fn failed(message: &str) -> LinkFailure {
 }
 
 #[test]
-fn the_card_says_where_the_workspace_runs_and_how_it_is() {
+fn the_card_says_the_workspace_its_runtime_and_how_it_is() {
     let vm = card_vm(
         &Workspace::local(),
         THIS_COMPUTER_IN_SENTENCE,
@@ -752,15 +761,23 @@ fn the_card_says_where_the_workspace_runs_and_how_it_is() {
         false,
     );
     assert_eq!(
-        (vm.name.as_str(), vm.line.as_str(), vm.initial.as_str()),
-        ("Main", "This computer", "M")
+        (
+            vm.name.as_str(),
+            vm.runtime_line.as_str(),
+            vm.initial.as_str()
+        ),
+        ("Main", "Runtime: This computer", "M")
     );
-    assert_eq!(vm.shown_line(), "Runtime: This computer");
+    assert_eq!(vm.default_name, None);
     assert_eq!(vm.tooltip, "Main\nRuntime: This computer");
+    assert_eq!(vm.a11y_label, "Workspace Main, connected");
+    assert_eq!(vm.runtime_a11y_label, "Runtime: This computer, connected");
     assert_eq!(
-        vm.a11y_label,
+        vm.compact_a11y_label,
         "Workspace Main, Runtime: This computer, connected"
     );
+    assert_eq!(vm.connection, [CONNECTED_TEXT]);
+    assert_eq!(vm.version, Some(daemon_version_text()));
     assert_eq!(vm.status, CardStatus::Connected);
     assert_eq!(
         card_status(&Connection::Reconnecting, Some(&failed("refused"))),
@@ -798,14 +815,19 @@ fn a_held_queue_is_said_in_the_cards_names() {
     );
     assert!(vm.held);
     assert_eq!(
-        vm.a11y_label,
+        vm.compact_a11y_label,
         "Workspace Main, Runtime: This computer, connected, queue held"
     );
-    assert_eq!(vm.runtime_a11y_label, "Runtime: This computer, queue held");
+    assert_eq!(
+        vm.runtime_a11y_label,
+        "Runtime: This computer, connected, queue held"
+    );
+    // The Workspace's button says the Workspace: the hold is its runtime's.
+    assert_eq!(vm.a11y_label, "Workspace Main, connected");
     // The line and the tooltip are as they were.
     assert_eq!(
-        (vm.line.as_str(), vm.tooltip.as_str()),
-        ("This computer", "Main\nRuntime: This computer")
+        (vm.runtime_line.as_str(), vm.tooltip.as_str()),
+        ("Runtime: This computer", "Main\nRuntime: This computer")
     );
     let vm = card_vm(
         &Workspace::local(),
@@ -816,7 +838,11 @@ fn a_held_queue_is_said_in_the_cards_names() {
         false,
     );
     assert!(!vm.held);
-    assert_eq!(vm.runtime_a11y_label, "Runtime: This computer");
+    assert_eq!(vm.runtime_a11y_label, "Runtime: This computer, connected");
+    assert_eq!(
+        vm.compact_a11y_label,
+        "Workspace Main, Runtime: This computer, connected"
+    );
     // Each state's own word, as the card's name says it.
     assert_eq!(
         [
@@ -834,29 +860,63 @@ fn the_card_says_each_state_of_the_connection() {
         running: "0.0.9".into(),
         expected: "0.1.0".into(),
     };
-    let label = |connection: Connection, failure: Option<&LinkFailure>| {
+    // The card of the banner the shell shows for `connection` and `failure`.
+    let card = |connection: Connection, failure: Option<&LinkFailure>| {
+        let banner = connection_banner(THIS_COMPUTER_IN_SENTENCE, &connection, failure);
         card_vm(
             &Workspace::local(),
             THIS_COMPUTER_IN_SENTENCE,
             &connection,
-            failure,
+            banner.as_ref(),
             None,
             false,
         )
-        .a11y_label
     };
+    let names = |vm: &CardVm| {
+        [
+            vm.a11y_label.clone(),
+            vm.runtime_a11y_label.clone(),
+            vm.compact_a11y_label.clone(),
+        ]
+    };
+    let vm = card(Connection::Connecting, None);
     assert_eq!(
-        label(Connection::Connecting, None),
-        "Workspace Main, Runtime: This computer, connecting"
+        names(&vm),
+        [
+            "Workspace Main, connecting",
+            "Runtime: This computer, connecting",
+            "Workspace Main, Runtime: This computer, connecting"
+        ]
+    );
+    assert_eq!(vm.connection, ["Connecting…"]);
+    let vm = card(Connection::Reconnecting, Some(&failed("refused")));
+    assert_eq!(
+        names(&vm),
+        [
+            "Workspace Main, connecting",
+            "Runtime: This computer, connecting",
+            "Workspace Main, Runtime: This computer, connecting"
+        ]
+    );
+    assert_eq!(vm.connection, ["Reconnecting…", "refused"]);
+    let vm = card(Connection::Reconnecting, Some(&mismatch));
+    assert_eq!(
+        names(&vm),
+        [
+            "Workspace Main, not connected",
+            "Runtime: This computer, not connected",
+            "Workspace Main, Runtime: This computer, not connected"
+        ]
     );
     assert_eq!(
-        label(Connection::Reconnecting, Some(&failed("refused"))),
-        "Workspace Main, Runtime: This computer, connecting"
+        vm.connection,
+        [
+            "Not connected",
+            "A different SmithAgents daemon version is running (0.0.9; this app needs 0.1.0). \
+             Quit it to continue."
+        ]
     );
-    assert_eq!(
-        label(Connection::Reconnecting, Some(&mismatch)),
-        "Workspace Main, Runtime: This computer, not connected"
-    );
+    assert_eq!(vm.version, None);
     // Connected, a failure left over from before says nothing.
     assert_eq!(
         card_status(&Connection::Connected, Some(&mismatch)),
@@ -891,8 +951,9 @@ fn the_card_shows_a_hand_edited_name_on_one_line() {
     assert_eq!(vm.name, shown);
     assert_eq!(vm.initial, "S");
     assert_eq!(vm.tooltip, format!("{shown}\nRuntime: This computer"));
+    assert_eq!(vm.a11y_label, format!("Workspace {shown}, connected"));
     assert_eq!(
-        vm.a11y_label,
+        vm.compact_a11y_label,
         format!("Workspace {shown}, Runtime: This computer, connected")
     );
     // Nothing of the name left: the id, as everywhere else.
@@ -1284,7 +1345,8 @@ fn an_ssh_workspace_is_listed_by_its_destination() {
         None,
         false,
     );
-    assert_eq!(vm.line, "dev@build.example");
+    assert_eq!(vm.runtime_line, "Runtime: dev@build.example");
+    assert_eq!(vm.default_name, None);
     assert_eq!(vm.tooltip, "build box\nRuntime: dev@build.example");
 }
 
@@ -1347,14 +1409,24 @@ fn the_card_says_how_a_remote_workspace_is_reached() {
         Some(&https),
         false,
     );
-    assert_eq!(vm.line, "dev@build.example · HTTPS");
-    assert_eq!(vm.tooltip, "build box\nRuntime: dev@build.example · HTTPS");
-    assert_eq!(vm.reason, None, "HTTPS needs no reason");
+    // The line, the tooltip and the names say the runtime; how it is
+    // reached is the popover's connection to say.
+    assert_eq!(vm.runtime_line, "Runtime: dev@build.example");
+    assert_eq!(vm.tooltip, "build box\nRuntime: dev@build.example");
     assert_eq!(
-        vm.a11y_label,
-        "Workspace build box, Runtime: dev@build.example · HTTPS, connected"
+        vm.connection,
+        ["Connected over HTTPS, port 7443"],
+        "HTTPS needs no reason"
     );
-    assert_eq!(vm.runtime_a11y_label, "Runtime: dev@build.example · HTTPS");
+    assert_eq!(vm.a11y_label, "Workspace build box, connected");
+    assert_eq!(
+        vm.runtime_a11y_label,
+        "Runtime: dev@build.example, connected"
+    );
+    assert_eq!(
+        vm.compact_a11y_label,
+        "Workspace build box, Runtime: dev@build.example, connected"
+    );
 
     let fwd = PathInUse::PortForward(ForwardReason::Unreachable {
         host: "build.example".into(),
@@ -1368,67 +1440,64 @@ fn the_card_says_how_a_remote_workspace_is_reached() {
         Some(&fwd),
         false,
     );
-    assert_eq!(vm.line, "dev@build.example · SSH port-forward");
     // The reason is said once, by the runtime's popover and its line's
     // description: not by the tooltip on the name.
+    assert_eq!(vm.tooltip, "build box\nRuntime: dev@build.example");
     assert_eq!(
-        vm.tooltip,
-        "build box\nRuntime: dev@build.example · SSH port-forward"
+        vm.connection,
+        [
+            "Connected through an SSH port-forward",
+            "Port 7443 on build.example cannot be reached from this computer."
+        ]
     );
-    assert_eq!(
-        vm.reason.as_deref(),
-        Some("Port 7443 on build.example cannot be reached from this computer.")
-    );
-    assert_eq!(
-        vm.a11y_label,
-        "Workspace build box, Runtime: dev@build.example · SSH port-forward, connected"
-    );
+    assert_eq!(vm.a11y_label, "Workspace build box, connected");
     assert_eq!(
         vm.runtime_a11y_label,
-        "Runtime: dev@build.example · SSH port-forward"
+        "Runtime: dev@build.example, connected"
     );
 
-    // Not connected: only the destination, and no reason of a path that
-    // may be gone.
-    for (connection, failure) in [
-        (Connection::Reconnecting, None),
-        (Connection::Connecting, None),
+    // Not connected: the connection's word and the banner's sentence, and
+    // nothing of a path that may be gone.
+    for (connection, failure, said) in [
+        (Connection::Reconnecting, None, vec!["Reconnecting…"]),
+        (Connection::Connecting, None, vec!["Connecting…"]),
         (
             Connection::Reconnecting,
             Some(LinkFailure::Stopped {
                 message: "SmithAgents is not installed on build box.".into(),
                 kind: LinkErrorKind::NotInstalled,
             }),
+            vec![
+                "Not connected",
+                "SmithAgents is not installed on build box.",
+            ],
         ),
     ] {
+        let banner = connection_banner("dev@build.example", &connection, failure.as_ref());
         for path in [Some(&https), Some(&fwd), None] {
             let vm = card_vm(
                 &ssh_ws,
                 "dev@build.example",
                 &connection,
-                failure.as_ref(),
+                banner.as_ref(),
                 path,
                 false,
             );
-            assert_eq!(vm.line, "dev@build.example", "{connection:?} {path:?}");
+            assert_eq!(
+                vm.runtime_line, "Runtime: dev@build.example",
+                "{connection:?} {path:?}"
+            );
             assert_eq!(vm.tooltip, "build box\nRuntime: dev@build.example");
-            assert_eq!(vm.reason, None, "{connection:?} {path:?}");
-            assert_eq!(vm.runtime_a11y_label, "Runtime: dev@build.example");
+            assert_eq!(vm.connection, said, "{connection:?} {path:?}");
+            assert_eq!(vm.version, None, "{connection:?} {path:?}");
+            let state = card_status_text(vm.status);
+            assert_eq!(
+                vm.runtime_a11y_label,
+                format!("Runtime: dev@build.example, {state}")
+            );
         }
     }
-    assert_eq!(
-        card_vm(
-            &ssh_ws,
-            "dev@build.example",
-            &Connection::Reconnecting,
-            None,
-            Some(&https),
-            false
-        )
-        .line,
-        "dev@build.example"
-    );
-    // Connected before the link has said its path: the destination.
+    // Connected before the link has said its path: the word alone.
     assert_eq!(
         card_vm(
             &ssh_ws,
@@ -1438,10 +1507,10 @@ fn the_card_says_how_a_remote_workspace_is_reached() {
             None,
             false
         )
-        .line,
-        "dev@build.example"
+        .connection,
+        [CONNECTED_TEXT]
     );
-    // A Workspace on this computer has no path to say.
+    // A runtime on this computer has no path to say.
     let vm = card_vm(
         &Workspace::local(),
         THIS_COMPUTER_IN_SENTENCE,
@@ -1451,11 +1520,11 @@ fn the_card_says_how_a_remote_workspace_is_reached() {
         false,
     );
     assert_eq!(
-        (vm.line.as_str(), vm.tooltip.as_str()),
-        ("This computer", "Main\nRuntime: This computer")
+        (vm.runtime_line.as_str(), vm.tooltip.as_str()),
+        ("Runtime: This computer", "Main\nRuntime: This computer")
     );
-    assert_eq!(vm.reason, None);
-    assert_eq!(vm.runtime_a11y_label, "Runtime: This computer");
+    assert_eq!(vm.connection, [CONNECTED_TEXT]);
+    assert_eq!(vm.runtime_a11y_label, "Runtime: This computer, connected");
 
     assert_eq!(
         forward_reason_text(
@@ -1476,7 +1545,7 @@ fn the_card_says_how_a_remote_workspace_is_reached() {
         ),
         "This runtime always uses an SSH port-forward."
     );
-    // The Workspace always uses the forward while its daemon, started with
+    // The runtime always uses the forward while its daemon, started with
     // HTTPS, still listens there: said under the reason, with the port read
     // over SSH and nothing else of that machine.
     for (still_listens, said) in [
@@ -1498,22 +1567,24 @@ fn the_card_says_how_a_remote_workspace_is_reached() {
             Some(&always),
             false,
         );
-        assert_eq!(
-            vm.reason.as_deref(),
-            Some("This runtime always uses an SSH port-forward.")
-        );
-        assert_eq!(vm.still_listens.as_deref(), said);
-        assert_eq!(vm.line, "dev@build.example · SSH port-forward");
+        let mut expected = vec![
+            "Connected through an SSH port-forward",
+            "This runtime always uses an SSH port-forward.",
+        ];
+        expected.extend(said);
+        assert_eq!(vm.connection, expected);
+        assert_eq!(vm.runtime_line, "Runtime: dev@build.example");
         // Not connected: neither.
+        let reconnecting = connection_banner("dev@build.example", &Connection::Reconnecting, None);
         let vm = card_vm(
             &ssh_ws,
             "dev@build.example",
             &Connection::Reconnecting,
-            None,
+            reconnecting.as_ref(),
             Some(&always),
             false,
         );
-        assert_eq!((vm.reason, vm.still_listens), (None, None));
+        assert_eq!(vm.connection, [RECONNECTING_TEXT]);
     }
     // No other path says it.
     for path in [&https, &fwd] {
@@ -1525,7 +1596,13 @@ fn the_card_says_how_a_remote_workspace_is_reached() {
             Some(path),
             false,
         );
-        assert_eq!(vm.still_listens, None, "{path:?}");
+        assert!(
+            vm.connection
+                .iter()
+                .all(|line| !line.contains("still listens")),
+            "{path:?}: {:?}",
+            vm.connection
+        );
     }
     assert_eq!(
         forward_reason_text(
@@ -1564,12 +1641,12 @@ fn the_card_says_how_a_remote_workspace_is_reached() {
             Some(&no_https),
             false
         )
-        .reason
-        .as_deref(),
-        Some(
+        .connection,
+        [
+            "Connected through an SSH port-forward",
             "The daemon on dev@build.example was started without HTTPS. It uses HTTPS after its \
              next start."
-        )
+        ]
     );
 
     assert_eq!(
@@ -1578,6 +1655,243 @@ fn the_card_says_how_a_remote_workspace_is_reached() {
     );
     assert_eq!(repo_path_label("Local", false), "Repository path");
     assert_eq!(repo_path_label("Local", false), REPO_PATH_LABEL);
+}
+
+/// [`build_box`], whose runtime is named "gpu box".
+fn build_box_named_gpu_box() -> Workspace {
+    Workspace::new(
+        id(STUDIO),
+        "build box".into(),
+        Runtime {
+            name: Some("gpu box".into()),
+            ..Runtime::first_of(&id(STUDIO), Place::Ssh(build_example()))
+        },
+    )
+}
+
+/// A banner of `severity` reading `text`.
+fn banner(text: &str, severity: BannerSeverity) -> BannerVm {
+    BannerVm {
+        text: text.into(),
+        severity,
+    }
+}
+
+#[test]
+fn the_card_says_the_workspace_and_its_runtime_apart() {
+    let ws = build_box_named_gpu_box();
+    let forward_always = PathInUse::PortForward(ForwardReason::Always {
+        still_listens: None,
+    });
+    let vm = card_vm(
+        &ws,
+        "gpu box",
+        &Connection::Connected,
+        None,
+        Some(&forward_always),
+        false,
+    );
+    assert_eq!(vm.runtime_line, "Runtime: gpu box");
+    assert_eq!(vm.default_name.as_deref(), Some("dev@build.example"));
+    assert_eq!(
+        vm.connection,
+        [
+            "Connected through an SSH port-forward",
+            "This runtime always uses an SSH port-forward."
+        ]
+    );
+    assert_eq!(
+        vm.version,
+        Some(format!("Daemon {}, protocol {}", VERSION, PROTOCOL))
+    );
+    assert_eq!(vm.version, Some(daemon_version_text()));
+    assert_eq!(vm.a11y_label, "Workspace build box, connected");
+    assert_eq!(vm.runtime_a11y_label, "Runtime: gpu box, connected");
+    assert_eq!(
+        vm.compact_a11y_label,
+        "Workspace build box, Runtime: gpu box, connected"
+    );
+    assert_eq!(vm.tooltip, "build box\nRuntime: gpu box");
+    assert_eq!(
+        (vm.name.as_str(), vm.initial.as_str(), vm.status, vm.held),
+        ("build box", "B", CardStatus::Connected, false)
+    );
+
+    // HTTPS: the port the daemon is reached on.
+    let https = PathInUse::Https {
+        host: "build.example".into(),
+        port: 7443,
+    };
+    let vm = card_vm(
+        &ws,
+        "gpu box",
+        &Connection::Connected,
+        None,
+        Some(&https),
+        false,
+    );
+    assert_eq!(vm.connection, ["Connected over HTTPS, port 7443"]);
+    // This computer: the word alone, and no default for a runtime with no
+    // name of its own.
+    let vm = card_vm(
+        &Workspace::local(),
+        THIS_COMPUTER_IN_SENTENCE,
+        &Connection::Connected,
+        None,
+        None,
+        false,
+    );
+    assert_eq!(vm.connection, ["Connected"]);
+    assert_eq!(vm.default_name, None);
+    assert_eq!(vm.runtime_line, "Runtime: This computer");
+
+    // Reconnecting, under a warning banner: the connection's word, then the
+    // banner's lines after its headline; no version.
+    let warning = banner(
+        "Reconnecting to the daemon on gpu box…\nno answer",
+        BannerSeverity::Warning,
+    );
+    let vm = card_vm(
+        &ws,
+        "gpu box",
+        &Connection::Reconnecting,
+        Some(&warning),
+        Some(&forward_always),
+        false,
+    );
+    assert_eq!(vm.connection, ["Reconnecting…", "no answer"]);
+    assert_eq!(vm.version, None);
+    assert_eq!(vm.status, CardStatus::Connecting);
+    assert_eq!(vm.a11y_label, "Workspace build box, connecting");
+    assert_eq!(vm.runtime_a11y_label, "Runtime: gpu box, connecting");
+    assert_eq!(
+        vm.compact_a11y_label,
+        "Workspace build box, Runtime: gpu box, connecting"
+    );
+    // The runtime is the same: its line, its default and the tooltip are.
+    assert_eq!(
+        (
+            vm.runtime_line.as_str(),
+            vm.default_name.as_deref(),
+            vm.tooltip.as_str()
+        ),
+        (
+            "Runtime: gpu box",
+            Some("dev@build.example"),
+            "build box\nRuntime: gpu box"
+        )
+    );
+    let connecting = banner(
+        "Connecting to the daemon on gpu box…",
+        BannerSeverity::Warning,
+    );
+    let vm = card_vm(
+        &ws,
+        "gpu box",
+        &Connection::Connecting,
+        Some(&connecting),
+        None,
+        false,
+    );
+    assert_eq!(vm.connection, ["Connecting…"]);
+
+    // Under an error banner: "Not connected", then the banner's text, one
+    // line each.
+    let error = banner(
+        "SmithAgents is not installed on gpu box.",
+        BannerSeverity::Error,
+    );
+    let vm = card_vm(
+        &ws,
+        "gpu box",
+        &Connection::Reconnecting,
+        Some(&error),
+        Some(&https),
+        false,
+    );
+    assert_eq!(
+        vm.connection,
+        ["Not connected", "SmithAgents is not installed on gpu box."]
+    );
+    assert_eq!(vm.version, None);
+    assert_eq!(vm.status, CardStatus::Failed);
+    assert_eq!(vm.a11y_label, "Workspace build box, not connected");
+    assert_eq!(vm.runtime_a11y_label, "Runtime: gpu box, not connected");
+    assert_eq!(
+        vm.compact_a11y_label,
+        "Workspace build box, Runtime: gpu box, not connected"
+    );
+    let two_lines = banner(
+        "The daemon did not start on gpu box.\nsmithagentsd: no room left",
+        BannerSeverity::Error,
+    );
+    assert_eq!(
+        card_vm(
+            &ws,
+            "gpu box",
+            &Connection::Reconnecting,
+            Some(&two_lines),
+            None,
+            false
+        )
+        .connection,
+        [
+            "Not connected",
+            "The daemon did not start on gpu box.",
+            "smithagentsd: no room left"
+        ]
+    );
+
+    // Held: the runtime's names say so; the Workspace's button's does not.
+    let vm = card_vm(
+        &ws,
+        "gpu box",
+        &Connection::Connected,
+        None,
+        Some(&forward_always),
+        true,
+    );
+    assert!(vm.held);
+    assert_eq!(
+        vm.runtime_a11y_label,
+        "Runtime: gpu box, connected, queue held"
+    );
+    assert_eq!(
+        vm.compact_a11y_label,
+        "Workspace build box, Runtime: gpu box, connected, queue held"
+    );
+    assert_eq!(vm.a11y_label, "Workspace build box, connected");
+
+    // The texts, word for word.
+    assert_eq!(
+        (
+            CONNECTED_TEXT,
+            FORWARD_CONNECTED_TEXT,
+            CONNECTING_TEXT,
+            RECONNECTING_TEXT,
+            CARD_NOT_CONNECTED_TEXT
+        ),
+        (
+            "Connected",
+            "Connected through an SSH port-forward",
+            "Connecting…",
+            "Reconnecting…",
+            "Not connected"
+        )
+    );
+    assert_eq!(connected_text(None), "Connected");
+    assert_eq!(
+        connected_text(Some(&https)),
+        "Connected over HTTPS, port 7443"
+    );
+    assert_eq!(
+        connected_text(Some(&forward_always)),
+        FORWARD_CONNECTED_TEXT
+    );
+    assert_eq!(
+        NOT_CONNECTED_TEXT, "Not connected to the daemon",
+        "another text, as it is"
+    );
 }
 
 // ---- A runtime's shown name --------------------------------------------------
