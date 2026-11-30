@@ -550,16 +550,28 @@ async fn assert_gone(pid: u32, what: &str) {
     }
 }
 
+/// Runs a call through the whole chain once: the scratch `ssh` wrapper,
+/// fake-ssh and the fake remote's login shell. The first run of a program
+/// just written waits for the system's check of it, which on a busy machine
+/// took seconds; a call timed against a short limit is made only after it.
+/// Its own limit is patience.
+async fn run_each_program_once(s: &Setup) {
+    within("the first call", s.ssh.run(&script("true"), &[], secs(20)))
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn a_call_that_does_not_answer_is_given_up_and_killed() {
     let s = setup();
+    run_each_program_once(&s).await;
     s.fake.hang();
     // This test needs, within the 2 s limit, the `sh` wrapper to exec
     // fake-ssh and fake-ssh to record and read its call and write hang.pid:
     // the call is killed at the limit, and a fake-ssh killed before it wrote
-    // its pid leaves nothing to check. That takes milliseconds; 2 s leaves
-    // room for a stalled machine. Longer would only make the test slower,
-    // since it always waits the whole limit.
+    // its pid leaves nothing to check. Once each has run once, that takes
+    // milliseconds; 2 s leaves room for a stalled machine. Longer would only
+    // make the test slower, since it always waits the whole limit.
     let started = Instant::now();
     let err = within("the call", s.ssh.run(&script("true"), &[], secs(2)))
         .await
@@ -615,9 +627,10 @@ async fn a_call_given_up_leaves_nothing_behind() {
     // This test needs, within the 2 s limit, the `sh` wrapper to exec
     // fake-ssh, fake-ssh to start `/bin/sh`, and that one to start `sleep`
     // and write child.pid: the call is killed at the limit, and killed before
-    // that it leaves nothing to check. That takes milliseconds; 2 s leaves
-    // room for a stalled machine. Longer would only make the test slower,
-    // since it always waits the whole limit.
+    // that it leaves nothing to check. Once each has run once, that takes
+    // milliseconds; 2 s leaves room for a stalled machine. Longer would only
+    // make the test slower, since it always waits the whole limit.
+    run_each_program_once(&s).await;
     let waits = script("sleep 60 & jobs -p > child.pid; wait");
     let err = within("the call", s.ssh.run(&waits, &[], secs(2)))
         .await

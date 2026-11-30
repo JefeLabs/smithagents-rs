@@ -23,7 +23,9 @@ use axum::http::{header, Method, Request, StatusCode};
 use chrono::{DateTime, Utc};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
-use smithagents_client::{ensure_daemon_with, Client, PluginItemsParams, SpawnOptions};
+use smithagents_client::{
+    ensure_daemon_with, Client, EnsureError, PluginItemsParams, SpawnOptions,
+};
 use smithagents_core::daemon::read_lockfile;
 use smithagents_core::event::Event;
 use smithagents_core::plugin::{PluginState, PluginStatus};
@@ -119,9 +121,33 @@ impl Daemon {
                 .map(|(k, v)| ((*k).into(), (*v).into()))
                 .collect(),
         };
-        let started =
-            tokio::time::timeout(PATIENCE, ensure_daemon_with(&home, &bin, VERSION, &options))
-                .await;
+        // `ensure_daemon_with` gives up after a deadline of its own, and
+        // leaves the daemon it started to finish starting, for a later call
+        // to find. A daemon just copied, which loads libraries just copied
+        // before it is ready, can take longer than that on a busy machine:
+        // the test then waits, up to its patience, for that daemon's
+        // lockfile, and asks again. How long that took is printed, so a
+        // slow start still shows in the test's output.
+        let begun = Instant::now();
+        let deadline = begun + PATIENCE;
+        let mut asked_again = false;
+        let started = loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let attempt =
+                tokio::time::timeout(left, ensure_daemon_with(&home, &bin, VERSION, &options))
+                    .await;
+            let gave_up = matches!(attempt, Ok(Err(EnsureError::StartTimeout { .. })));
+            if !gave_up || !lockfile_written(&home, deadline).await {
+                break attempt;
+            }
+            asked_again = true;
+        };
+        if asked_again {
+            eprintln!(
+                "slow daemon start: the client gave up at its own deadline; {:?} in all",
+                begun.elapsed()
+            );
+        }
         let client = match started {
             Ok(Ok(client)) => client,
             other => {
@@ -171,6 +197,20 @@ impl Daemon {
 impl Drop for Daemon {
     fn drop(&mut self) {
         stop_daemon(&self.home());
+    }
+}
+
+/// Whether a daemon of `home` has written its lockfile by `deadline`: it
+/// writes it once it is ready to answer.
+async fn lockfile_written(home: &Path, deadline: Instant) -> bool {
+    loop {
+        if read_lockfile(home).ok().flatten().is_some() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
