@@ -53,15 +53,17 @@ In this plan: the shared test helpers; the link's backoff for the forward, its p
 
 | Call | Limit |
 | --- | --- |
-| check (the link's, as built) | 20 s |
-| start (as built) | 20 s |
-| machine (the check and the machine's readings) | 20 s; each `busctl` inside it `--timeout=2` |
-| tools | 35 s; each program's `--version` 5 s |
+| check (the link's, as built: `CHECK_LIMIT`) | 20 s |
+| start (as built since Task 4's fix round: `START_LIMIT`) | 30 s: `ssh`'s connection (`ConnectTimeout=10`), the two questions (each up to 4 s, about 7 s together), the 10 s wait for the lockfile, and the owner's login script (no limit of its own) |
+| machine (the check and the machine's readings, Task 6) | 30 s: the connection, the check's own reads, and logind's and the user manager's questions, each through `timeout -k 1 3` where the machine has a usable `timeout` (about 10 s together at most) |
+| tools (Task 6) | 45 s: the connection, the owner's login script, and five `--version`s, each 5 s by `timeout -k 1 5` (6 s with its SIGKILL), else by `perl`'s alarm, else by this call's limit alone (decision 13) |
 | a connection of its own | 20 s |
 | copy | no total; fails after 60 s without a byte taken, and 60 s after the last byte for its answer |
-| activate | 45 s |
-| stop | 25 s (SIGTERM, 15 s, SIGKILL) |
+| activate | 60 s: the connection, stop's 17 s, the moves, and all of start's body (decision 29) |
+| stop | 30 s: the connection, SIGTERM, 15 s, SIGKILL, 2 s (decision 29) |
 | log | 20 s |
+
+Every question the scripts ask the other machine that might never answer (logind, the user's service manager, `systemd-run`'s probe, a program's `--version`) is asked through a bound the script gets from that machine's own programs (`timeout -k`, else `perl`'s alarm where decision 13 allows it), never through a watcher of the script's own (decision 13 is withdrawn); a question with no bound to ask it through is not asked, or is bounded by its call's limit, as each task says.
 
 ### Text from the other machine
 
@@ -136,7 +138,7 @@ Other branches change `crates/app/src/link.rs`, `shell.rs`, `shell_state.rs`, `m
 1. **A working daemon stopped or replaced by a copy that is not right**: a copy that fails halfway, a bundle built for another machine or of another protocol. The running daemon stays and `bin` is untouched; a copy that ran there and was refused removes `bin.new`, and one killed in the middle leaves it for the next copy to remove (decision 28). Pinned in Task 5 (`a_wrong_bundle_is_removed_there_and_the_running_daemon_is_untouched`) and Task 7 (`an_upgrade_whose_copy_fails_leaves_the_old_daemon_running`).
 2. **A signal to a process that is not the daemon**: a lockfile whose pid now belongs to another program. Stop and activate send nothing to it. Pinned in Task 5 (`stop_signals_only_the_daemon`).
 3. **A newer daemon replaced by this app's older one.** No kind of run copies or stops anything; the banner offers nothing. Pinned in Task 7 (`a_newer_daemon_is_never_replaced`) and Task 10 (`a_newer_daemon_offers_nothing`).
-4. **A check that changes the machine it checks**, or one that hangs on a program that never answers. Nothing on the fake remote differs after "Check the machine", and a `--version` that never ends costs 5 s, not the check. Pinned in Task 6 (`the_machine_check_changes_nothing_there`, `a_program_that_never_answers_its_version_costs_five_seconds`).
+4. **A check that changes the machine it checks**, or one that hangs on a program that never answers. Nothing on the fake remote differs after "Check the machine", and a `--version` that never ends costs 5 s (6 s with `timeout`'s SIGKILL) where the machine has a usable `timeout` or `perl`, never the whole check. Pinned in Task 6 (`the_machine_check_changes_nothing_there`, `a_program_that_never_answers_its_version_costs_five_seconds`).
 5. **A secret or hostile text from the other machine where a person reads it**: a token-shaped run in `daemon.log`, control characters in a tool's version line or a daemon's error body. Hidden or cleaned before it is shown, and never logged. Pinned in Task 5 (`the_install_puts_no_token_in_an_argument_or_a_log_line`, `a_token_in_the_log_is_never_shown`), Task 6 (`what_the_machine_prints_is_cleaned_and_bounded`) and Task 2 (`a_remote_daemons_error_body_is_one_bounded_line`).
 
 ## Decisions made while planning
@@ -146,15 +148,24 @@ Other branches change `crates/app/src/link.rs`, `shell.rs`, `shell_state.rs`, `m
 3. **"Try again" runs every step again from the first**: the check is cheap, and the machine may have changed meanwhile.
 4. **After an install, upgrade, reinstall or restart of the open Workspace, `AppRoot` reopens it** (a new shell and link): a link that stopped on "not installed" does not retry by itself, and a restarted daemon has a new token.
 5. **The banner's "Edit…" opens the Edit form of the open Workspace**, and saving it reopens the Workspace. Today `AppRoot::edit_workspace` refuses the open Workspace (`OPEN_ANOTHER_FIRST`); Task 10 lets it through while that Workspace's link has stopped (nothing is connected to get out of step). The row menu keeps Edit disabled on the open one. Cost if wrong: one condition.
-6. **The scripts share their shell by the fragments plan 2 built** (`home!`, `digits!`, `running!` in `scripts.rs`, joined with `concat!`), not a prelude joined at run time: Task 4 adds `lingers!` and `launch!`, Task 5 `stop!` and `start_body!` (all of start after the home, which start and activate both run, so activate re-types none of it), Task 6 `check_body!` (the link's check and the machine check share it, and `CHECK_SCRIPT` stays the same text) and `login_path!` (carved out of `start_body!`: start's `PATH` from the login shell, now also the tools' lookup). Cost if wrong: none (a compile-time join).
+6. **The scripts share their shell by the fragments plan 2 built** (`home!`, `digits!`, `running!` in `scripts.rs`, joined with `concat!`), not a prelude joined at run time: Task 4 added `lingers!` and `launch!` (as built: Task 4's Interfaces), Task 5 `stop!` and `start_body!` (all of start after the home, which start and activate both run, so activate re-types none of it), Task 6 `check_body!` (the link's check and the machine check share it, and `CHECK_SCRIPT` stays the same text), `login_path!` (carved out of `start_body!`: start's `PATH` from the login shell, now also the tools' lookup), and `find_timeout!` and `timeout_works!` (carved out of `lingers!`: the usable-`timeout` test, which the tools reuse; `lingers!`, and with it `START_SCRIPT` and `ACTIVATE_SCRIPT`, keep their exact text). Cost if wrong: none (a compile-time join).
 7. **Sizes are decimal megabytes**, rounded to the nearest whole, at least 1 (`48 MB`, `31 of 48 MB`); from 1000 MB on, whole gigabytes (`12 GB`).
 8. **The app's own bundle** is the folder of `AppConfig::daemon_bin`: only its `smithagentsd` and `plugins/` are taken, never anything else in that folder (the app bundle's `Contents/MacOS` also holds the app).
 9. **One dev-only crate of test helpers, first** (`tools/test-support`, package `smithagents-test-support`, found by the Cargo workspace's `tools/*`). Both crates' `tests/common` keep their own helpers and re-export the moved ones, so no test file changes but where two copies' signatures differed. Integration tests only (a unit test of the client would see a second copy of its types). Cost if wrong: an import line per test file.
-10. **"Check the machine" is three SSH calls, one implementation** (`Remote::check_machine`, used by the start page and by the install's "Check the machine" step): the link's check with the machine's readings (20 s), the tools (35 s), and a connection of its own (20 s). The link's own check at every connect stays `CHECK_SCRIPT`, unchanged, so a connect costs nothing more. A failure of the first call ends the check; the other two keep their own failure. Cost if wrong: one SSH sign-in more per check than one call would take.
+10. **"Check the machine" is three SSH calls, one implementation** (`Remote::check_machine`, used by the start page and by the install's "Check the machine" step): the link's check with the machine's readings (30 s), the tools (45 s), and a connection of its own (20 s). The link's own check at every connect stays `CHECK_SCRIPT`, unchanged, so a connect costs nothing more. A failure of the first call ends the check; the other two keep their own failure. Cost if wrong: one SSH sign-in more per check than one call would take.
 11. **A blocker is what would stop an install, and nothing in the check stops Create.** A line is a blocker when its error is one of `install_stops` (Task 7), or when SSH itself fails; the rest are fine or warnings. Create saves the Workspace whatever the check said and runs its steps, which stop at the first blocker with "Try again", as the design has a failed step retried from the row ("a machine can be set up afterwards"). Ruled so by the coordinator: nothing in the check refuses Create, a blocker included, since the check is optional and refusing Create after one would punish checking.
 12. **Whether a program is signed in is "not checked" for all three.** Claude Code's `claude auth status` has no verified exit codes yet (the sign-in part, A2, verifies and uses them), and a status command may refresh a stored login, which writes on the machine; agy's only status is its plan run, which needs its own folder there and writes logs; Codex's `login status` prints part of a key and has no recordings (decision 65). So each found program's line ends `· sign-in not checked`, and the install's note says how to sign in. Cost if wrong: a line says "not checked" where a check was possible; A2 fills it.
-13. **Each program's `--version` gets 5 s without writing a file and without `$!`** (which holds a `!`): inside the command substitution that reads its output, a background job is watched with `kill -0 %%` and ended with `kill %%` then `kill -s KILL %%` after 5 s. Where a shell cannot do that, the program is bounded by the tools call's 35 s only, which then fails alone ("The tools there could not be checked: …"), never the machine's or the daemon's lines. Cost if wrong: on such a shell a hanging program hides the other tools' versions.
-14. **The daemon is started outside the SSH session's scope where the machine allows it.** On a systemd machine where this user lingers (logind's `Linger` for `user/_<uid>` reads `b true`) and `systemd-run --user --scope --quiet -- true` succeeds, start and activate run the daemon's command line as built after `systemd-run --user --scope --quiet --`: it then lives in a scope of the user's own service manager, which outlives the session (lingering keeps that manager), whether or not logind ends a session's processes at logout. Everywhere else it is started as today, inside the session, which survives logout wherever logind does not end a session's processes (most distributions' default). Where logind ends them (`KillUserProcesses` reads `b true`) and the user does not linger, nothing without root keeps it: the check's line says so and names `loginctl enable-linger` (which may ask for an administrator), which SmithAgents never runs. No root, no service installed, no setting changed. Cost if wrong: where the user lingers, the daemon lives and ends with that user's service manager (it ends when lingering is turned off and the last session closes, or by `systemctl --user` there), and a probe that fails falls back to today's way; the readings are `busctl` property reads, unverified on a real systemd machine (the acceptance container has no systemd).
+13. **Withdrawn at Task 4: the job-control watchdog.** It said a program's `--version` would be watched as a background job with `kill -0 %%` and ended with `kill %%`, then `kill -s KILL %%`, after 5 s, writing no file and using no `$!`. Task 4's implementer measured that pattern in the four shells of `shells()` without a terminal, as under `ssh -T` (the table is in Task 4's report): in dash, the `/bin/sh` of Debian and Ubuntu, `kill %%` signals a process group that a job has none of without job control, so it bounds nothing and `wait %%` then waits without limit; in zsh, `%%` does not reach a job inside `$( )` or `( )`; in bash 3.2 a quick answer in `$( )` always pays the full limit and a subshell's job loses its status; only ksh93 behaves. No script uses it. **Replaced by** (ruled after Task 4): a program's `--version` on the other machine (Task 6, the only user) is asked
+    1. as `"$tm" -k 1 5 <program> --version` where the machine has a usable `timeout` (Task 4's own test, `find_timeout!` and `timeout_works!`: `command -v timeout` finds one and `timeout -k 1 3 true` succeeds);
+    2. else, where a usable `perl` is found (`command -v perl` finds one and `perl -e "exit 0"` succeeds), as `"$pl" -e "alarm shift; exec @ARGV" 5 <program> --version`: the alarm survives the `exec`, and its SIGALRM ends a program that does not handle it (macOS has no `timeout` and has `perl`; the script holds no single quote, so the Perl text is in double quotes, and it has no `$` in it);
+    3. else with no limit of its own, bounded by the tools call's own 45 s, which then fails alone ("The tools there could not be checked: …"), never the machine's or the daemon's lines. A program that ignores `perl`'s alarm is bounded the same way.
+
+    A version ended by its limit (124 or 137 from `timeout`, 142 from the alarm) reads as one that cannot be read (`version_line` None): its line counts only when the bounded call exited 0. Cost if wrong: on a machine with neither a usable `timeout` nor `perl`, a hanging program hides the other tools' versions. Task 4's own questions (logind, the probe) are bounded the same way, by `timeout -k 1 3` alone, and not asked without it (decision 14).
+14. **The daemon is started outside the SSH session's scope where the machine allows it** (built in Task 4, then run for real). On a systemd machine where this user lingers (logind's `Linger` for `user/_<uid>` reads `b true`), the machine has a usable `timeout` and `systemd-run --user --scope --quiet -- true` succeeds through `timeout -k 1 3`, start (and, from Task 5, activate) run the daemon's command line as built after `systemd-run --user --scope --quiet --`: it then lives in a scope of the user's own service manager, which lingering keeps after the last session ends. Everywhere else it is started as before, inside the session, which it outlives wherever logind does not end a session's processes (logind's documented behaviour with `KillUserProcesses` off, most distributions' default; not part of the run below). Where logind ends them and the user does not linger, the daemon ends with the session.
+
+    **Measured** by the coordinator over real SSH, outside every test, on a second scratch machine (Debian 12, systemd 252 as init, logind `KillUserProcesses=yes`, polkit, `/bin/sh` dash; the client at 37aeb2b): the user not lingering, the daemon was gone 3 s after the start's SSH session ended; `loginctl enable-linger`, run by the user themselves over SSH with no root, worked under polkit's default policy (`Linger=yes`, and `busctl` then read `b true`), and with polkit not available the same command was refused; the user lingering, the start put the daemon in `user@<uid>.service/app.slice/run-….scope`, the pid it reported was the daemon's, the daemon was alive after the last session ended (no session left), only its scope was listed (the probe's was gone), and a second start, the check and a connect over HTTPS all found it. So the sentences a later task shows or writes say: on most machines `loginctl enable-linger` needs no administrator; where it is refused, an administrator has to run it. None says "needs root" or "needs an administrator" as a fact, and none says more than was measured. SmithAgents never runs `loginctl` and changes no setting; nothing needs root or installs a service. Each question goes through `timeout -k 1 3` (ruled at Task 4: a manager that never answers cannot stop a start; one cut is "no"); a machine without a usable `timeout` is asked neither, and there the daemon starts inside the session.
+
+    Cost if wrong: where the user lingers, the daemon lives and ends with that user's service manager (it ends when lingering is turned off and the last session closes, or by `systemctl --user` there); on a systemd machine without a usable `timeout`, a lingering user's daemon starts inside the session and, where logind ends a session's processes, ends with it. Still not settled: whether `busctl`'s own `--timeout=2` bounds `get-property` (the outer `timeout` does).
 15. **A refused sign-in of the port-forward itself backs off like a refused key** (30 s doubling to 10 minutes): `permission_failure()` and `host_key_failure()` read `ForwardFailed` as they read `SshFailed`, and its sentence gains the same hints, the permission one naming the forward's own test (`ssh -o ControlMaster=no -o ControlPath=none <destination> true`). Cost if wrong: such a failure waits longer before the next try, as the check's already does.
 16. **A remote daemon's error bodies are cleaned and bounded in the client, for a remote daemon only** (`Client::from_another_machine`, used by the Connector): a local daemon's texts reach the app as on `main`. Cost if wrong: a local daemon's error with a control character shows it, as today.
 17. **A remote link whose session ends soon after its connect waits longer each time.** The backoff is reset only by a session that stayed connected for `LinkConfig::steady` (30 s for a remote link; zero, which always resets, for a local one, as on `main`); a shorter one leaves it doubling, as a failed connect does. Cost if wrong: a remote daemon that drops its stream every 20 s is asked again more slowly.
@@ -169,6 +180,7 @@ Other branches change `crates/app/src/link.rs`, `shell.rs`, `shell_state.rs`, `m
 26. **The acceptance run is a Cargo workspace member binary** (`tools/remote-acceptance`, so the gate compiles it against the code) **with a shell script and an image definition**, run by a person on purpose (`run.sh`): never a test, never part of the gate, never run by an implementer or a reviewer.
 27. **The fake remote's default login `PATH` ends in `/usr/bin:/bin`**, so a tool a test leaves out of `remote-bin` is looked up there too. Rather than trust that no real `claude`, `agy`, `codex` or `mise` lives there, the support crate checks before any check through a `FakeRemote` and panics, naming the program and the folder, when one does (Task 6). Cost: on a machine that has one of them in `/usr/bin` or `/bin` (a distribution's package, say), every test that checks the machine through a `FakeRemote` fails, loudly, until the stand-in machine gets a lookup path of its own (a login `PATH` of the test's folders only, with what the login shell itself needs); the gate's machine has none there.
 28. **A copy killed in the middle leaves `bin.new` there** (a stall, an input error, a dropped connection: nothing on the other machine runs to remove it); the next copy removes it before anything else, and `bin` and the running daemon are never touched by it. Review Focus 1's halfway copy is pinned by a copy that runs there and is refused (Task 7).
+29. **Every call's limit counts `ssh`'s own connection and the worst of what its script waits for** (found while correcting the plan after Task 4, which raised the start's from 20 s to 30 s for that reason): the machine call 30 s (was 20 s: the connection's 10 s and logind's and the user manager's questions, about 10 s at most, left nothing for the check's own reads); the tools 45 s (was 35 s: five `--version`s of up to 6 s each and the connection make 40 s); stop 30 s (was the design's 25 s: the connection, 15 s for SIGTERM and 2 s after SIGKILL make 27 s); activate 60 s (was the design's 45 s: the connection, stop's 17 s, and start's body, about 7 s of questions and the 10 s wait, make 44 s before the owner's login script). Each constant's doc names what it can spend, as `START_LIMIT`'s does. Cost if wrong: a machine that never answers takes longer to say so (at most 60 s, for activate).
 
 ---
 
@@ -476,20 +488,32 @@ Tests: unit and integration tests in `crates/client` on temporary folders (no SS
 
 ### Task 4: The daemon starts outside the SSH session where it can
 
-Tests: the scripts' unit tests in `crates/client/src/remote/scripts.rs` (its fake machine, every `sh` of `shells()` and every login shell installed); tokio tests in `crates/client/tests/remote.rs`.
+**Built and reviewed** (3b1f67d, 37aeb2b, 152a769: the task, then both questions bounded by the machine's `timeout` as ruled after decision 13 was withdrawn, then fix round 1). What follows is what later tasks consume, as built; the steps are done. Two small items of its review are left for the branch's final pass ("After the last task").
+
+Tests: the scripts' unit tests in `crates/client/src/remote/scripts.rs` (its fake machine, every `sh` of `shells()` and every login shell of `login_shells()`); tokio tests in `crates/client/tests/remote.rs`.
 
 **Files:**
-- Modify: `crates/client/src/remote/scripts.rs` (fragments `lingers!` and `launch!`; `START_SCRIPT` launches through `launch!`; its doc comment; the tests' `Machine` gains `systemd(..)` and its stand-in daemon writes `smithagentsd.pid`)
-- Test: `crates/client/src/remote/scripts.rs` (tests), `crates/client/tests/remote.rs`
+- Modified: `crates/client/src/remote/scripts.rs` (fragments `lingers!` and `launch!`; `START_SCRIPT` runs `lingers!` then `launch!` after its `set --` line; its doc comment and the module's shell notes; the tests' `Machine` helpers below), `crates/client/src/remote/ops.rs` (`START_LIMIT` 30 s and its doc), `crates/client/tests/remote.rs`
 
-**Interfaces:**
+**Interfaces, as built:**
 - Consumes: plan 2's `START_SCRIPT`, `home!`, `digits!`, `running!`, `parse_start`.
-- Produces (fragments, for Tasks 5 and 6):
-  - `lingers!`: `lg=1` when `busctl --timeout=2 get-property org.freedesktop.login1 /org/freedesktop/login1/user/_<id -u> org.freedesktop.login1.User Linger` prints `b true`, `lg=0` for `b false`, else empty (no `busctl`, no answer, anything else).
-  - `launch!`: with `p` (the login shell's `PATH`), `h`, `g`, `lg` (`START_SCRIPT` runs `lingers!` before it) and the arguments set as `START_SCRIPT` sets them: when `lg=1`, `sr="$(command -v systemd-run)"` is not empty and `"$sr" --user --scope --quiet -- true </dev/null >/dev/null 2>&1` succeeds, runs `PATH="$p" "$sr" --user --scope --quiet -- nohup "$h/bin/smithagentsd" --home "$h" --no-idle-exit "$@" </dev/null >>"$g" 2>&1 &`; else the same command line without `"$sr" --user --scope --quiet --`, as built. `systemd-run --scope` execs the command in its own process, so `jobs -p` still gives the daemon's pid and `running!` its name.
-- `START_SCRIPT`'s answer is unchanged (`parse_start` is not touched). The busctl and systemd-run command lines are from systemd's `busctl(1)`, `systemd-run(1)` and `org.freedesktop.login1(5)`; no test runs a real one (stand-ins on the fake machine's `PATH`; the gate's machine has neither program), and the acceptance container has no systemd. On a Linux machine with systemd where the test user lingers, a fake remote's start would go through that machine's real `systemd-run --user --scope`: harmless (the fixture still stops the daemon by its pid), and said in the test module's comment.
+- Produces (fragments, for Tasks 5 and 6), each a fixed text of `scripts.rs`:
+  - `lingers!`: `lg=; tm="$(command -v timeout)"; if [ -n "$tm" ] && "$tm" -k 1 3 true </dev/null >/dev/null 2>&1; then la="$("$tm" -k 1 3 busctl --timeout=2 get-property org.freedesktop.login1 "/org/freedesktop/login1/user/_$(id -u 2>/dev/null)" org.freedesktop.login1.User Linger </dev/null 2>/dev/null)" && case "$la" in "b true") lg=1;; "b false") lg=0;; esac; fi; `. **A usable `timeout`** is one `command -v timeout` finds for which `timeout -k 1 3 true` succeeds (an older one that refuses `-k` counts as none). It leaves set: `lg` (`1`, `0`, or empty: no usable `timeout`, no `busctl`, no answer within `timeout -k 1 3`, a non-zero exit, any other answer); `tm` (the path `command -v timeout` printed, also when that `timeout` is not usable: it is used only once `lg` is set, which implies usable); `la` (the answer, read only by its `case`). It only reads: nothing on the machine changes, and no file is written.
+  - `launch!`: with `p` (the login shell's `PATH`), `h`, `g`, `lg`, `tm` and the arguments after `--no-idle-exit` set: `sr=; if [ "$lg" = 1 ]; then sr="$(command -v systemd-run)"; fi; if [ -n "$sr" ] && "$tm" -k 1 3 "$sr" --user --scope --quiet -- true </dev/null >/dev/null 2>&1; then PATH="$p" "$sr" --user --scope --quiet -- nohup "$h/bin/smithagentsd" --home "$h" --no-idle-exit "$@" </dev/null >>"$g" 2>&1 & else PATH="$p" nohup "$h/bin/smithagentsd" --home "$h" --no-idle-exit "$@" </dev/null >>"$g" 2>&1 & fi; `. The `else` line is plan 2's launch line byte for byte. It leaves set `sr` (the path, or empty) and one background job, the daemon's (`systemd-run --scope` execs it in its own process, so `jobs -p` gives the daemon's pid either way and `running!` its name). The launch itself is not under `timeout`: a manager that stops answering between the probe and the launch leaves that `systemd-run` waiting inside the session, the start answers "still starting", and the next start's probe is cut and launches directly.
+  - Both questions together hold a start up for about 7 s at most, not 8: when the first is cut the second is not asked.
+- `ops.rs`: `START_LIMIT` is **30 s** (was 20 s). Its doc names what a start can spend: `ssh`'s own connection (`ConnectTimeout=10`); the two questions, each up to 4 s and about 7 s together; the script's wait of up to 10 s for the lockfile; and the owner's own login script, read for its `PATH`, which has no limit. `CHECK_LIMIT` stays 20 s.
+- `START_SCRIPT`'s answer is unchanged (`parse_start` is not touched). Its doc says where the daemon goes (decision 14, in the words measured there), that nothing here runs `loginctl`, needs root, installs a service or changes a setting, and that a machine without a usable `timeout` is asked neither question (there, with systemd, a lingering user's daemon starts inside the session).
+- The tests' helpers on the fake machine (`mod tests` of `scripts.rs`), which Tasks 5 and 6 reuse by these names:
+  - `Machine::systemd(linger: Option<bool>, scope_works: bool)`: the stand-in `timeout` (`Machine::timeout_stand_in`), and stand-in `busctl` (answers only the exact `Machine::linger_question()` arguments, `b true`/`b false`/exit 1) and `systemd-run` (records every call, wants `--user --scope --quiet --`, exits 1 unless `scope_works`, else writes its `$$` to `systemd-run.pid` and execs the rest), first on the fake machine's `PATH`.
+  - `Machine::timeout_stand_in()`: a `timeout` that takes `-k 1 3` alone (anything else 125), runs its command with a watcher that really sleeps (`/bin/sleep 3`, SIGTERM, `/bin/sleep 1`, SIGKILL), exits 124 or 137 when the time ran out, else the command's status, and writes its own pid, its watcher's and the watcher's sleeps' to `timeout.pids`.
+  - `Machine::no_timeout()`, `Machine::timeout_refuses_k()`, `Machine::busctl_hangs()` (prints `b true`, ignores SIGTERM, writes `hung.pid`), `Machine::probe_hangs()` (writes `hung.pid`), `Machine::left_running()` (the pids of `hung.pid` and `timeout.pids` that `kill -0` still finds), `Machine::systemd_run_pid()`, `Machine::started_pid(home)`, `Machine::calls(name)`, `Machine::stand_in_program(name, body)` (a stand-in that records its arguments to `<name>.calls`).
+  - **The warm-up**: `script(path, body)` writes every stand-in with a first line that ends it when `STAND_IN_WARM_UP` is set (the fake machine's environment is cleared, so no start ever sees it); `warm(path)` runs one once that way; `Machine::warm_questions()` warms `bin/busctl` and `bin/systemd-run` just before the fake machine runs anything (`run_command`), and `Machine::timed_start(home, listen)` warms everything a start runs and times it. macOS checks a just-written program at its first run (measured on the gate's machine: up to 2.5 s, and 4.6 s under load), which is longer than the 3 s a question gets, so every stand-in that a bounded call runs is warmed first.
+  - `system_timeout()`: the test machine's own `/usr/bin/timeout` or `/bin/timeout`. Where there is one (Linux), the "no `timeout`" case of `a_question_that_hangs_or_no_usable_timeout_starts_the_daemon_as_before` is skipped, saying so with `eprintln!`; "a `timeout` that refuses `-k`" still runs everywhere. On the gate's machine (macOS) nothing is skipped.
+  - `login_shells()`: the login shells installed here, `/bin/sh` among them.
+- Tests, as built: `the_daemon_is_started_outside_the_session_where_the_user_lingers` (the scope launch, with and without `--listen`; `systemd-run.pid == smithagentsd.pid`; the profile `PATH` carried; `timeout`'s three calls and `busctl`'s one, in order), `without_lingering_or_a_user_manager_it_starts_as_before` (seven rows on threads, one per shell), `a_question_that_hangs_or_no_usable_timeout_starts_the_daemon_as_before` (a `busctl` that hangs, a probe that hangs, no `timeout`, a `timeout` that refuses `-k`: started as before within 12 s, at least 3 s for a hang, `left_running()` empty), `the_scripts_arrive_whole_through_every_login_shell`, `the_scope_launch_arrives_whole_through_every_login_shell`, and in `tests/remote.rs` `a_machine_without_systemd_starts_the_daemon_as_before`. On a Linux test machine the row "lingering and no systemd-run" finds the real `/usr/bin/systemd-run`, whose probe fails there (no `XDG_RUNTIME_DIR` in the cleared environment), so on Linux it tests "a probe that fails"; on the gate's machine it tests what it names.
+- No test runs a real `busctl`, `systemd-run`, `timeout` or `loginctl` on the gate's machine (it has none). On a Linux machine with systemd where the test user lingers, a start with no stand-ins would ask that machine's real `busctl` through its real `timeout`, and its real `systemd-run --user` probe would fail for the same missing `XDG_RUNTIME_DIR`: the start goes on as before, which is harmless (both test modules say so).
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests** (as first planned; as built, see the list above)
 
   ```rust
   // scripts.rs tests: Machine gains systemd(linger: Option<bool>, scope_works: bool): stand-ins
@@ -530,13 +554,13 @@ Tests: the scripts' unit tests in `crates/client/src/remote/scripts.rs` (its fak
   }
   ```
 
-- [ ] **Step 2: Run them and see them fail** — `cargo test -p smithagents-client --lib scripts::tests::the_daemon_is_started_outside 2>&1 | tail -20`.
+- [x] **Step 2: Run them and see them fail.**
 
-- [ ] **Step 3: Implement** the two fragments and `START_SCRIPT`'s launch through `launch!`; update the script's doc comment (it says why `nohup` is not what keeps the daemon, and now how it leaves the session).
+- [x] **Step 3: Implement** the two fragments and `START_SCRIPT`'s launch through `launch!`; the questions through the machine's `timeout` (as ruled); `START_LIMIT` 30 s.
 
-- [ ] **Step 4: Run the gate.** Expected: clean, no test daemon left.
+- [x] **Step 4: Run the gate.** Clean at each of the three commits.
 
-- [ ] **Step 5: Commit** — `feat(client): the daemon is started outside the SSH session where the user lingers`.
+- [x] **Step 5: Commit** — 3b1f67d, 37aeb2b, 152a769.
 
 ---
 
@@ -545,13 +569,13 @@ Tests: the scripts' unit tests in `crates/client/src/remote/scripts.rs` (its fak
 Tests: unit tests of the parsers and the scripts (`scripts.rs`'s fake machine, every shell); tokio tests in `crates/client/tests/{ssh,remote}.rs` with `FakeRemote` and the wrapper of the real daemon; `fake-ssh`'s own unit tests; pure tests in `crates/app/tests/workspace_vm.rs`.
 
 **Files:**
-- Modify: `crates/client/src/remote/ssh.rs` (`run_with_input`; `ShellWord`'s `From<u16>` comes in Task 6), `crates/client/src/remote/scripts.rs` (`stop!`; `start_body!`, carved out of `START_SCRIPT`, which keeps the same text; `COPY_SCRIPT`, `ACTIVATE_SCRIPT`, `STOP_SCRIPT`, `LOG_SCRIPT`), `crates/client/src/remote/ops.rs` (the trait's four methods; `SshRemote`'s; `parse_copy`, `parse_activate`, `parse_stop`, `parse_log`; `DaemonLog`), `crates/client/src/remote/error.rs` (three variants), `crates/client/src/remote/mod.rs` (exports), `tools/fake-ssh/src/main.rs` (`Compression=yes`), `tools/test-support/src/remote.rs` (`ScriptedRemote`'s answers; `FakeRemote::bundle_of_this_daemon`, `bundle_script`, `bundle_with_file`; and, limited to this, `FakeRemote::without_daemon()` puts `daemon_home()` among the homes its `Drop` stops, so a daemon that copy and activate start there is stopped too: `stop_daemon` does nothing where there is no lockfile), `crates/app/src/workspace_vm.rs` (`remote_failure_text`'s three arms)
+- Modify: `crates/client/src/remote/ssh.rs` (`run_with_input`; `ShellWord`'s `From<u16>` comes in Task 6), `crates/client/src/remote/scripts.rs` (`stop!`; `start_body!`, carved out of `START_SCRIPT`, which keeps the same text; `COPY_SCRIPT`, `ACTIVATE_SCRIPT`, `STOP_SCRIPT`, `LOG_SCRIPT`), `crates/client/src/remote/ops.rs` (the trait's four methods; `SshRemote`'s; `parse_copy`, `parse_activate`, `parse_stop`, `parse_log`; `DaemonLog`; `ACTIVATE_LIMIT` 60 s, `STOP_LIMIT` 30 s and `LOG_LIMIT` 20 s, each with a doc that names what it can spend, as `START_LIMIT`'s does: decision 29), `crates/client/src/remote/error.rs` (three variants), `crates/client/src/remote/mod.rs` (exports), `tools/fake-ssh/src/main.rs` (`Compression=yes`), `tools/test-support/src/remote.rs` (`ScriptedRemote`'s answers; `FakeRemote::bundle_of_this_daemon`, `bundle_script`, `bundle_with_file`; and, limited to this, `FakeRemote::without_daemon()` puts `daemon_home()` among the homes its `Drop` stops, so a daemon that copy and activate start there is stopped too: `stop_daemon` does nothing where there is no lockfile), `crates/app/src/workspace_vm.rs` (`remote_failure_text`'s three arms)
 - Modify, to keep compiling: `crates/app/tests/link.rs` (`FailingChecks`: the four methods `unreachable!`), `crates/client/tests/connect.rs` (`GatedChecks`: the four delegate to `inner`)
 - Create: `crates/client/tests/install_secrets.rs` (the token test alone in its binary, as `connect_secrets.rs` is: `log_capture` captures only there)
 - Test: as above
 
 **Interfaces:**
-- Consumes: Task 3's `Bundle`, `write_tar`, `tar_len`; Task 4's `launch!`, `lingers!`; plan 2's `Remote`, `Ssh::run`, `Ssh::args`, `RUN_OPTIONS`, `clean`, `parse_start`, `running!`, `RemoteError`, `DaemonVersion::line`.
+- Consumes: Task 3's `Bundle`, `write_tar`, `tar_len`; Task 4's `lingers!` and `launch!` as built (their text and the variables they leave: Task 4's Interfaces), `START_LIMIT` (30 s) and the tests' `Machine` helpers (`systemd`, `timeout_stand_in`, `busctl_hangs`, `probe_hangs`, `left_running`, `systemd_run_pid`, `started_pid`, `calls`, `warm_questions`, `timed_start`); plan 2's `Remote`, `Ssh::run`, `Ssh::args`, `RUN_OPTIONS`, `clean`, `parse_start`, `running!`, `RemoteError`, `DaemonVersion::line`.
 - Produces:
   ```rust
   // ssh.rs
@@ -573,11 +597,13 @@ Tests: unit tests of the parsers and the scripts (`scripts.rs`'s fake machine, e
   /// Into <home>/bin.new, checked against `expected`'s line (stall 60 s, finish 60 s).
   fn copy<'a>(&'a self, bundle: &'a Bundle, expected: &'a DaemonVersion,
       progress: &'a (dyn Fn(u64) + Send + Sync)) -> BoxFuture<'a, Result<(), RemoteError>>;
-  /// Stops the daemon there, puts bin.new in bin's place, starts the daemon as start does (45 s).
+  /// Stops the daemon there, puts bin.new in bin's place, starts the daemon as start does
+  /// (ACTIVATE_LIMIT, 60 s; its doc names what it can spend: the connection, stop's 17 s, the
+  /// moves, the two questions' 7 s, the 10 s wait, the owner's login script).
   fn activate(&self) -> BoxFuture<'_, Result<DaemonInfo, RemoteError>>;
-  /// 25 s.
+  /// STOP_LIMIT, 30 s (the connection, 15 s for SIGTERM, 2 s after SIGKILL).
   fn stop(&self) -> BoxFuture<'_, Result<(), RemoteError>>;
-  /// 20 s.
+  /// LOG_LIMIT, 20 s.
   fn log(&self) -> BoxFuture<'_, Result<DaemonLog, RemoteError>>;
 
   /// The end of run/daemon.log there.
@@ -598,8 +624,8 @@ Tests: unit tests of the parsers and the scripts (`scripts.rs`'s fake machine, e
 - Scripts (POSIX `sh`, `Script` constants, `printf "key=%s" "$v"; echo` for every value):
   - **Copy** (`$1` home, `$2` the expected line `ShellWord::new(&expected.line())`): a home that is not absolute once `~/` is expanded prints `copied=0` and `failed=the folder is not an absolute path there`; else makes the home when missing (`mkdir -p`, then 0700 when it made it), removes `bin.new`, makes it (0700), `tar -x -f - -C <home>/bin.new` from standard input; a failure of `mkdir` or `tar` removes `bin.new` and prints `copied=0` and `failed=<its last stderr line>`. Then `[ -f bin.new/smithagentsd ]` and `bin.new/smithagentsd --version </dev/null 2>/dev/null`, its first line of the first 4 KiB: the exact `$2` prints `copied=1`; anything else removes `bin.new` and prints `copied=0` and `got=<that line, or empty>`.
   - **Stop** (`$1` home), fragment `stop!`: when `running!` says the lockfile's pid is the daemon, SIGTERM, `kill -0` every 0.2 s for up to 15 s, then SIGKILL and 2 s more; prints `stopped=1` (also when nothing ran) or `stopped=0`.
-  - **Start**, fragment `start_body!`: `START_SCRIPT` from `a="$2"` to its end (the `running!` answer, `run/`, the log's move, `login_path`'s text, `lingers!`, `launch!`, the wait), the same text; `START_SCRIPT` becomes `concat!(home!(), start_body!())`, byte for byte what it was (a test compares it with the text at the end of Task 4).
-  - **Activate** (`$1` home, `$2` listen or empty): no `bin.new` prints `moved=0` and `failed=nothing was copied there` and stops nothing. Else `stop!` (`stopped=0` ends it there, nothing moved); then `bin.old` removed, `bin`, when there (a first install has none), moved to `bin.old`, `bin.new` to `bin`, `bin.old` removed when there, `moved=1`; a move that fails puts `bin.old`, when there, back as `bin` and prints `moved=0` and `failed=<its last line>`. Then, once the daemon was stopped, `start_body!`, so the daemon in `bin` (the new one, or the old one put back) runs, and its answer as start prints it. ACTIVATE re-types none of START's text.
+  - **Start**, fragment `start_body!`: `START_SCRIPT` as Task 4 left it from `a="$2"` to its end (the `running!` answer, `run/`, the log's move, `login_path`'s text, the `set --` line, `lingers!`, `launch!`, `jobs -p`, the wait and the answers), the same text; `START_SCRIPT` becomes `concat!(home!(), start_body!())`, byte for byte what it was at 152a769 (a test compares it with that text, copied into the test).
+  - **Activate** (`$1` home, `$2` listen or empty): no `bin.new` prints `moved=0` and `failed=nothing was copied there` and stops nothing. Else `stop!` (`stopped=0` ends it there, nothing moved); then `bin.old` removed, `bin`, when there (a first install has none), moved to `bin.old`, `bin.new` to `bin`, `bin.old` removed when there, `moved=1`; a move that fails puts `bin.old`, when there, back as `bin` and prints `moved=0` and `failed=<its last line>`. Then, once the daemon was stopped, `start_body!`, so the daemon in `bin` (the new one, or the old one put back) runs, and its answer as start prints it. ACTIVATE re-types none of START's text: **it launches through `launch!` exactly as start does**, after the same `lingers!` and through the same `timeout -k 1 3` questions, so where the user lingers the new daemon goes into the user manager's scope too, and a hung question costs activate what it costs start (about 7 s at most).
   - **Log** (`$1` home): `log_bytes=<the size of run/daemon.log, digits>` (`0` when there is none), `log_begin=1`, then `tail -c 262144 run/daemon.log | tail -n 200`. It reads nothing else.
 - `SshRemote::copy`: `copied=1` is Ok; `got=` is `WrongBundle { folder: bundle.folder, got: (non-empty).then(clean), needed: expected }`; `failed=` is `CopyFailed { last_line: clean(..) }`; a runner error is `CopyFailed` with ssh's last line, `no answer in time` for `SshTimedOut` (a stall, or no answer once all was sent: the runner does not tell them apart), or the input's error. A copy that is killed (a stall, an input error) can leave `bin.new` there; the next copy removes it before anything else. `stop`: `stopped=0` is DidNotStop. `activate`: `stopped=0` is DidNotStop; `moved=0` is `CopyFailed`; then `parse_start` on the rest (PortInUse, DidNotStart as built).
 - `fake-ssh`: `Compression=yes` joins `KNOWN_OPTIONS`, allowed on a command only (refused on a forward and on `-G`). A command's standard input already reaches the fake remote's `sh` as it is (`run` inherits it): nothing else to learn for the stream. `hang` reads none of it, so a writer stalls once the pipe is full; `fail` exits before reading, so the writer meets a broken pipe.
@@ -656,7 +682,7 @@ Tests: unit tests of the parsers and the scripts (`scripts.rs`'s fake machine, e
   #[tokio::test]
   async fn stop_signals_only_the_daemon() {
       // a lockfile naming the pid of a `sleep 30` the test started: stop() answers Ok, the sleep is alive
-      // a running daemon: stop() ends it within 25 s, and its lockfile is gone
+      // a running daemon: stop() ends it within its 30 s, and its lockfile is gone
   }
 
   #[tokio::test]
@@ -699,7 +725,14 @@ Tests: unit tests of the parsers and the scripts (`scripts.rs`'s fake machine, e
   }
   ```
 
-  The scripts' unit tests add `copy_activate_stop_and_log_read_the_same_in_every_shell` (each script under every `sh` of `shells()`, on the fake machine, with a stand-in daemon; activate with and without a `bin` there) and `the_start_is_the_same_text` (`START_SCRIPT` against the text Task 4 left), and the scripts' `Script` check (`the_scripts_travel_in_single_quotes`) covers the four new constants.
+  The scripts' unit tests add:
+  - `copy_activate_stop_and_log_read_the_same_in_every_shell` (each script under every `sh` of `shells()`, on the fake machine, with a stand-in daemon; activate with and without a `bin` there);
+  - `the_start_is_the_same_text` (`START_SCRIPT` against its text at 152a769);
+  - `activate_runs_the_starts_body_as_it_is`: `ACTIVATE_SCRIPT.as_str()` ends with `start_body!()`'s text and `START_SCRIPT.as_str() == concat!(home!(), start_body!())`, so activate's launch is start's code path, the same bytes: every test of a hung question written for start (`a_question_that_hangs_or_no_usable_timeout_starts_the_daemon_as_before`, `without_lingering_or_a_user_manager_it_starts_as_before`) covers activate's launch too, and is not repeated for it;
+  - `activate_launches_through_the_scope_where_the_user_lingers`: one activate, under every `sh` of `shells()`, on `m.systemd(Some(true), true)` with a `bin.new` holding the stand-in daemon: `systemd-run.calls` ends with the launch line, `systemd_run_pid() == Some(started_pid(..))`, and the answer is the new daemon's lockfile (what activate sets before `start_body!` is right, not only the shared text);
+  - and the scripts' `Script` check (`the_scripts_travel_in_single_quotes`) covers the four new constants.
+
+  Every stand-in these tests run under a bounded question is warmed first, as Task 4's are (`Machine::warm_questions`, `Machine::timed_start`).
 
 - [ ] **Step 2: Run them and see them fail** — `cargo test -p smithagents-client --test remote copied 2>&1 | head -20`.
 
@@ -717,12 +750,12 @@ Tests: unit tests of the parsers and the scripts (`scripts.rs`'s fake machine, e
 
 **Files:**
 - Create: `crates/client/src/remote/machine.rs` (the types and the parsers)
-- Modify: `crates/client/src/remote/scripts.rs` (`check_body!`, `login_path!`; `MACHINE_SCRIPT`, `TOOLS_SCRIPT`, `OWN_CONNECTION_SCRIPT`; `CHECK_SCRIPT` and `START_SCRIPT` built from the fragments, the same text), `crates/client/src/remote/ssh.rs` (`run_on_own_connection`; `impl From<u16> for ShellWord`), `crates/client/src/remote/ops.rs` (`Remote::check_machine`; `SshRemote`'s), `crates/client/src/remote/mod.rs`, `tools/fake-ssh/src/main.rs` (a command's own connection), `tools/test-support/src/remote.rs` (`Asked::CheckMachine`, `ScriptedRemote::answer_machine_checks`, `machine_check(...)`; `FakeRemote::with_tools`, `login_path`)
+- Modify: `crates/client/src/remote/scripts.rs` (`check_body!`, `login_path!`, `find_timeout!`, `timeout_works!`; `MACHINE_SCRIPT`, `TOOLS_SCRIPT`, `OWN_CONNECTION_SCRIPT`; `CHECK_SCRIPT`, `START_SCRIPT` and `ACTIVATE_SCRIPT` built from the fragments, each the same text; the tests' `Machine` gains `Machine::timeout_stand_in` taking `-k 1 5` too, `Machine::perl_stand_in`, `Machine::perl_refuses`, and `Machine::warm_questions` warming the tools' stand-ins and `perl`), `crates/client/src/remote/ssh.rs` (`run_on_own_connection`; `impl From<u16> for ShellWord`), `crates/client/src/remote/ops.rs` (`Remote::check_machine`; `SshRemote`'s; `MACHINE_LIMIT` 30 s, `TOOLS_LIMIT` 45 s, `OWN_CONNECTION_LIMIT` 20 s, each with a doc that names what it can spend: decision 29), `crates/client/src/remote/mod.rs`, `tools/fake-ssh/src/main.rs` (a command's own connection), `tools/test-support/src/remote.rs` (`Asked::CheckMachine`, `ScriptedRemote::answer_machine_checks`, `machine_check(...)`; `FakeRemote::with_tools`, `login_path`; the support crate's own warm-up of the stand-ins it writes)
 - Modify, to keep compiling: `crates/app/tests/link.rs` (`FailingChecks`), `crates/client/tests/connect.rs` (`GatedChecks`)
 - Test: as above
 
 **Interfaces:**
-- Consumes: Task 4's `lingers!`; Task 5's `start_body!`; plan 2's `CHECK_SCRIPT`, `parse_check`, `CheckReport`, `Ssh::args`, `clean`.
+- Consumes: Task 4's `lingers!` as built (it leaves `lg` and `tm`), its usable-`timeout` test, its `Machine` helpers (`systemd`, `timeout_stand_in`, `no_timeout`, `timeout_refuses_k`, `stand_in_program`, `calls`, `left_running`, `warm_questions`) and `system_timeout()`; Task 5's `start_body!`; plan 2's `CHECK_SCRIPT`, `parse_check`, `CheckReport`, `Ssh::args`, `clean`.
 - Produces:
   ```rust
   // machine.rs
@@ -749,11 +782,16 @@ Tests: unit tests of the parsers and the scripts (`scripts.rs`'s fake machine, e
       pub writable: Option<bool>,
       /// Free bytes where the home is or would be (df -Pk); None when not read.
       pub free_bytes: Option<u64>,
-      /// logind's KillUserProcesses (b true / b false); None where it cannot be read.
+      /// The machine has a usable `timeout` (Task 4's test). Without one, logind and the user
+      /// manager are not asked (the three readings below are None), and the start launches the
+      /// daemon inside the session.
+      pub usable_timeout: bool,
+      /// logind's KillUserProcesses (b true / b false); None where it cannot be read or is not asked.
       pub ends_processes_at_logout: Option<bool>,
-      /// This user's Linger; None where it cannot be read.
+      /// This user's Linger (`lingers!`); None where it cannot be read or is not asked.
       pub lingers: Option<bool>,
-      /// The user's own service manager answers (busctl --user, the systemd Manager's Version).
+      /// The user's own service manager answers (busctl --user, the systemd Manager's Version);
+      /// asked only when the user lingers, else None.
       pub user_manager: Option<bool>,
       /// Something listens on the Workspace's HTTPS port (/proc/net/tcp and tcp6, state 0A); None
       /// where it cannot be read, or the Workspace has no HTTPS.
@@ -773,7 +811,9 @@ Tests: unit tests of the parsers and the scripts (`scripts.rs`'s fake machine, e
   pub struct ToolFound {
       /// Where command -v found it under the login shell's PATH (text::line, 1024): never shown or logged here.
       pub path: String,
-      /// The first line its --version printed within 5 s (text::line, 200); None: nothing in time.
+      /// The first line its --version printed (text::line, 200), when that bounded call exited 0
+      /// (decision 13: 5 s by `timeout -k 1 5`, else `perl`'s alarm, else the call's own limit);
+      /// None: nothing, a failure, or one ended by its limit.
       pub version_line: Option<String>,
   }
   impl ToolFound {
@@ -799,18 +839,24 @@ Tests: unit tests of the parsers and the scripts (`scripts.rs`'s fake machine, e
   impl From<u16> for ShellWord;
 
   // ops.rs: Remote gains
-  /// MACHINE_SCRIPT (home, the HTTPS port or empty; 20 s), then TOOLS_SCRIPT (35 s), then
-  /// OWN_CONNECTION_SCRIPT on a connection of its own (20 s). Err: the first call's failure
-  /// (SSH, NoCheck, BadAnswer), and nothing more is run.
+  /// MACHINE_SCRIPT (home, the HTTPS port or empty; MACHINE_LIMIT 30 s), then TOOLS_SCRIPT
+  /// (TOOLS_LIMIT 45 s), then OWN_CONNECTION_SCRIPT on a connection of its own
+  /// (OWN_CONNECTION_LIMIT 20 s). Err: the first call's failure (SSH, NoCheck, BadAnswer), and
+  /// nothing more is run.
   fn check_machine(&self) -> BoxFuture<'_, Result<MachineCheck, RemoteError>>;
   ```
 - Scripts:
   - `check_body!` is `CHECK_SCRIPT`'s whole text; `CHECK_SCRIPT = checked(check_body!())` is the same text as at 5286173 (a test compares it). `login_path!` is carved out of Task 5's `start_body!`: start's `PATH` from the login shell (`p=…`), so `START_SCRIPT` and `ACTIVATE_SCRIPT` keep the same text (Task 5's `the_start_is_the_same_text` still passes).
-  - **Machine** (`$1` home, `$2` port or empty): `check_body!`, then `smithagents_machine=1` and, one line each: `login_shell=$SHELL`; `tar=1|0` (`command -v tar`); `home_exists=1|0`; `writable=1|0|` (`test -w` of the home or its nearest existing folder above; empty when none); `free_kb=<digits>|` (the fourth field of `df -Pk <that folder>`'s second line); `logout_kill=1|0|` (`busctl --timeout=2 get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager KillUserProcesses`); `linger=1|0|` (`lingers!`); `user_manager=1|0|` (`busctl --user --timeout=2 get-property org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager Version` answers); `port_listening=1|0|` (with `$2`: a line of `/proc/net/tcp` or `/proc/net/tcp6` whose local address ends in `:<$2 as four hex digits>` and whose state is `0A`, read by `while read -r`; empty without `/proc/net/tcp` or without `$2`). It writes nothing, starts nothing that stays, and reads no lockfile but `running!`'s.
-  - **Tools** (no argument): `login_path!`, then `smithagents_tools=1` and, for each of `git`, `mise`, `claude`, `agy`, `codex` in that order, `<name>=<command -v <name> under PATH="$p">` and `<name>_version=<the first line of its --version, at most 4 KiB read, within 5 s>` (both empty when not found; `agy`'s with `AGY_CLI_DISABLE_AUTO_UPDATE=true`), the 5 s by decision 13.
+  - **The usable-`timeout` test, carved out of `lingers!`**: `find_timeout!` (`tm="$(command -v timeout)"; `) and `timeout_works!` (the condition `[ -n "$tm" ] && "$tm" -k 1 3 true </dev/null >/dev/null 2>&1`), so that `lingers!` is `concat!("lg=; ", find_timeout!(), "if ", timeout_works!(), "; then la=…")`, byte for byte the text Task 4 built (Task 5's `the_start_is_the_same_text` still passes unchanged). Nothing else re-types that test.
+  - **Machine** (`$1` home, `$2` port or empty): `check_body!`, then `smithagents_machine=1` and, one line each: `login_shell=$SHELL`; `tar=1|0` (`command -v tar`); `home_exists=1|0`; `writable=1|0|` (`test -w` of the home or its nearest existing folder above; empty when none); `free_kb=<digits>|` (the fourth field of `df -Pk <that folder>`'s second line); `timeout=1|0` (`find_timeout!` and `timeout_works!`: whether the machine has a usable `timeout`); `linger=1|0|` (`lingers!`, which asks nothing without a usable `timeout`); `logout_kill=1|0|` (`"$tm" -k 1 3 busctl --timeout=2 get-property org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager KillUserProcesses`, asked only when `lg` is `0` or `1`, that is when the machine has a usable `timeout` and logind answered the Linger question: a logind that did not answer that one is not asked again; read as `lingers!` reads its answer, only on exit 0, `b true` or `b false`); `user_manager=1|0|` (`"$tm" -k 1 3 busctl --user --timeout=2 get-property org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager Version` exits 0, asked only when `lg=1`, the one case a check line reads it); `port_listening=1|0|` (with `$2`: a line of `/proc/net/tcp` or `/proc/net/tcp6` whose local address ends in `:<$2 as four hex digits>` and whose state is `0A`, read by `while read -r`; empty without `/proc/net/tcp` or without `$2`). Without a usable `timeout` none of logind's or the user manager's questions is asked and each reads as "cannot be read" (`None`), with Task 8's line for it. It writes nothing, starts nothing that stays, and reads no lockfile but `running!`'s.
+    **Its worst case**, against `MACHINE_LIMIT` (30 s): `ssh`'s connection (`ConnectTimeout=10`); the check's own reads (`uname`, the daemon's `--version`, the lockfile: milliseconds, though the daemon's `--version` has no limit of its own, as in the link's check); the usable-`timeout` test, twice (it runs `true`, which ends at once); the logind questions, about 7 s at most together (an answer counts only inside 3 s, and a cut one is followed by nothing more from logind); the user manager's, up to 4 s (asked only after two answers, so about 10 s at most for all three); `df` and the `/proc` read (milliseconds; `df` on a folder that does not answer, such as a hung network mount, has no limit of its own). So about 20 s before `df`, within the 30 s.
+  - **Tools** (no argument): `login_path!`, then `find_timeout!` and `timeout_works!` (`tu=1` when usable), then, only without a usable `timeout`, `pl="$(command -v perl)"` kept only when `"$pl" -e "exit 0"` succeeds; then `smithagents_tools=1` and, for each of `git`, `mise`, `claude`, `agy`, `codex` in that order, `<name>=<command -v <name> under PATH="$p">` and `<name>_version=<the first line of its --version, at most 4 KiB read>` (both empty when not found; `agy`'s with `AGY_CLI_DISABLE_AUTO_UPDATE=true`, which passes through `timeout` and `perl`'s `exec`). Each `--version` is asked by decision 13's three rules: `"$tm" -k 1 5 "$b" --version`, else `"$pl" -e "alarm shift; exec @ARGV" 5 "$b" --version`, else `"$b" --version` alone; standard input from `/dev/null`, standard error away. Its line counts only when that call exited 0 (one ended by its limit, 124, 137 or 142, is no version): the script keeps the call's status through the pipe that bounds what it reads, for example by printing the status on a line of its own after the output and reading both through one `dd ibs=1 count=4096`, a status cut off by the 4 KiB being no version either. It writes nothing.
+    **Its worst case**, against `TOOLS_LIMIT` (45 s): the connection (10 s); the owner's login script, read for its `PATH`, which has no limit (as for the start); the usable-`timeout` test; five `--version`s of up to 6 s each with `timeout` (SIGTERM at 5 s, SIGKILL 1 s later), or 5 s each by the alarm: 40 s at most, within the 45 s. Without either, each `--version` has no limit of its own and one that hangs makes this call fail at its 45 s; the check then has the machine's and the daemon's lines, and the tools' one line "The tools there could not be checked: …".
   - **Own connection**: `echo smithagents_alone=1`; Ok when the line came back, else BadAnswer.
 - `fake-ssh`: on a command, `ControlMaster=no` and `ControlPath=none` may be given together (a connection of its own) or not at all; one alone is refused; a forward must still have both; `-G` neither.
-- Support crate: `machine_check(daemon: DaemonFound, running: Option<DaemonInfo>) -> MachineCheck` (a Linux x86_64 machine, its `CheckReport` built here with `os: "linux"`, `arch: "x86_64"`, not through `check_report`, which gives this computer's kind; with tar, a writable home, 50 GB free, no logind readings, git and Claude Code found, both connections fine); `FakeRemote::with_tools(&self, tools: &[Tool])` (the stand-ins of the Global Constraints in `<scratch>/remote-bin`), `FakeRemote::login_path(&self, dirs: &[&Path])` (the fake remote's login shell gives its commands `PATH` of these folders; by default `<scratch>/remote-bin:/usr/bin:/bin`).
+- Support crate: `machine_check(daemon: DaemonFound, running: Option<DaemonInfo>) -> MachineCheck` (a Linux x86_64 machine, its `CheckReport` built here with `os: "linux"`, `arch: "x86_64"`, not through `check_report`, which gives this computer's kind; with tar, a writable home, 50 GB free, a usable `timeout`, no logind readings, git and Claude Code found, both connections fine); `FakeRemote::with_tools(&self, tools: &[Tool])` (the stand-ins of the Global Constraints in `<scratch>/remote-bin`, each warmed as it is written: run once with `STAND_IN_WARM_UP=1`, its first line then ending it, as `scripts.rs`'s `script` and `warm` do, since a fresh stand-in's first run can take seconds on macOS, against its 5 s bound), `FakeRemote::login_path(&self, dirs: &[&Path])` (the fake remote's login shell gives its commands `PATH` of these folders; by default `<scratch>/remote-bin:/usr/bin:/bin`).
+- **The tests' bounds on the fake machine** (`scripts.rs`): `Machine::timeout_stand_in` takes `-k 1 5` as well as `-k 1 3` (its watcher then sleeps 5 s, then 1 s), still refusing anything else; `Machine::perl_stand_in()` is a `perl` that takes exactly `-e "exit 0"` (exit 0) and `-e "alarm shift; exec @ARGV" <n> <command…>` (runs the command, sends it SIGALRM after a real `<n>` s, exits its status, 142 when the alarm ended it, and writes its pids to `perl.pids` as the stand-in `timeout` writes `timeout.pids`, so `Machine::left_running` covers it too), refusing anything else; `Machine::perl_refuses()` is a `perl` that fails `-e "exit 0"` (no usable `perl`). `Machine::warm_questions` warms the five tools' stand-ins and `perl` too. A case "no usable `timeout`" is skipped, saying so, where `system_timeout()` finds the test machine's own (as Task 4's is); a case "no usable `perl`" uses `perl_refuses` and runs everywhere (macOS's `/usr/bin/perl` is on the fake machine's `PATH`).
+- Through `fake-ssh` (`crates/client/tests/remote.rs`) the fake remote's `PATH` is `/usr/bin:/bin`: on the gate's machine (macOS) that has no `timeout` and has `/usr/bin/perl`, so those tests take decision 13's second rule with the system's real `perl`; on Linux they take the first with its real `timeout`. Both are system programs, which a test may run (neither is a tool the rules forbid).
 - **No test reaches a real agent program or mise through that default `PATH`**: before any check through a `FakeRemote`, the support crate looks in `/usr/bin` and `/bin` for `claude`, `agy`, `codex` and `mise`, and panics, naming the program and the folder, when one is there (decision 27). On the gate's machine none is.
 
 - [ ] **Step 1: Write the failing tests**
@@ -820,10 +866,11 @@ Tests: unit tests of the parsers and the scripts (`scripts.rs`'s fake machine, e
   #[test]
   fn the_machine_says_what_it_has() {
       // a check answer, then "smithagents_machine=1", "login_shell=/bin/zsh", "tar=0", "home_exists=0",
-      // "writable=1", "free_kb=48828125", "logout_kill=1", "linger=", "user_manager=0", "port_listening=":
+      // "writable=1", "free_kb=48828125", "timeout=1", "logout_kill=1", "linger=", "user_manager=0",
+      // "port_listening=":
       // Machine { login_shell: Some("/bin/zsh"), tar: false, home_exists: false, writable: Some(true),
-      //   free_bytes: Some(50_000_000_000), ends_processes_at_logout: Some(true), lingers: None,
-      //   user_manager: Some(false), port_listening: None }
+      //   free_bytes: Some(50_000_000_000), usable_timeout: true, ends_processes_at_logout: Some(true),
+      //   lingers: None, user_manager: Some(false), port_listening: None }
       // no "smithagents_machine=1": BadAnswer; "free_kb=12x": free_bytes None
   }
 
@@ -847,10 +894,30 @@ Tests: unit tests of the parsers and the scripts (`scripts.rs`'s fake machine, e
 
   #[test]
   fn the_machine_and_tools_scripts_read_the_same_in_every_shell() {
-      // every sh of shells(): a stand-in busctl ("b true" for KillUserProcesses, "b false" for
-      // Linger, an answer for the user manager), df answering one line, the fake machine's /proc
-      // replaced by a folder whose net/tcp lists :1D13 in state 0A: logout_kill=1, linger=0,
-      // user_manager=1, port_listening=1 for port 7443 and 0 for 7444
+      // every sh of shells(), with m.timeout_stand_in(): a stand-in busctl ("b true" for
+      // KillUserProcesses, "b true" for Linger, an answer for the user manager), df answering one
+      // line, the fake machine's /proc replaced by a folder whose net/tcp lists :1D13 in state 0A:
+      // timeout=1, logout_kill=1, linger=1, user_manager=1, port_listening=1 for port 7443 and 0
+      // for 7444; with busctl "b false" for Linger: user_manager empty (not asked)
+      // m.calls("timeout") holds "-k 1 3" for each question and "-k 1 5" for each tool found
+  }
+
+  #[test]
+  fn without_a_usable_timeout_logind_is_not_asked() {
+      // every sh of shells(); no_timeout() (skipped, saying so, where system_timeout() finds one)
+      // and timeout_refuses_k(): timeout=0, linger, logout_kill and user_manager empty, and
+      // m.calls("busctl") is empty
+  }
+
+  #[test]
+  fn each_version_is_bounded_by_timeout_else_perl_else_the_call() {
+      // every sh of shells(); a stand-in agy that execs a 60 s sleep on --version, the others answering:
+      // with m.timeout_stand_in(): agy_version empty within 12 s, the others read, left_running() empty;
+      // with timeout_refuses_k() and perl_stand_in(): the same through perl's alarm (calls("perl")
+      // holds "-e alarm shift; exec @ARGV 5 <path>/agy --version"), within 12 s;
+      // with timeout_refuses_k() and perl_refuses() and an agy that answers at once: every version
+      // read, with no bound asked (calls("timeout") holds only the "-k 1 3 true" test)
+      // a tool whose bounded call printed "1.0" and was then ended by its limit: its version empty
   }
   ```
 
@@ -872,8 +939,9 @@ Tests: unit tests of the parsers and the scripts (`scripts.rs`'s fake machine, e
 
   #[tokio::test]
   async fn a_program_that_never_answers_its_version_costs_five_seconds() {
-      // remote-bin/agy execs a 60 s sleep on --version (exec: without job control, kill %% signals the
-      // job's own process only, and a sleep run as its child would hold the pipe): check_machine()
+      // remote-bin/agy execs a 60 s sleep on --version (exec: perl's alarm reaches only the process it
+      // was set in, and a sleep run as a child would hold the pipe): through fake-ssh, on the gate's
+      // machine the real perl's alarm bounds it and on Linux the real timeout does; check_machine()
       // returns within 15 s, agy found with version_line None, the other tools' lines read; no
       // stand-in process is left alive
   }
@@ -1164,10 +1232,11 @@ Tests: pure (`crates/app/tests/check_vm.rs`, `tests/workspace_vm.rs`) and headle
 | The machine | `writable` None | Warning | `Whether <home> can be written could not be checked.` |
 | The machine | free read: at least 1 GB / under that / `NoRoom` | Fine / Warning / Blocker | `<size> free there.` / `Only <size> free there; agents' worktrees need room.` / its sentence |
 | The machine | tar there / `NoTar` | Fine / Blocker (Warning when no copy is needed) | `tar is there.` / its sentence |
-| The machine | logind keeps processes | Fine | `This machine keeps a user's processes after logout, so the daemon keeps running.` |
-| The machine | it ends them, lingering on, the user manager answers | Fine | `This machine ends a user's processes at logout. Lingering is on, so SmithAgents starts the daemon outside the SSH session where "systemd-run --user" works there, and it keeps running.` (the start's own probe decides, decision 14: the line does not promise more) |
-| The machine | it ends them, lingering on, no user manager | Warning | `This machine ends a user's processes at logout, and your user's service manager does not answer over SSH there, so the daemon stops when the SSH session that started it closes. The next connect starts it again.` |
-| The machine | it ends them, no lingering | Warning | `This machine ends a user's processes at logout, so the daemon stops when the SSH session that started it closes. The next connect starts it again. To keep it running, run "loginctl enable-linger" on that machine once (it may ask for an administrator): SmithAgents then starts the daemon outside the SSH session. SmithAgents never changes that setting itself.` |
+| The machine | logind does not end a user's processes at logout (`KillUserProcesses` reads `b false`) | Fine | `This machine does not end a user's processes at logout.` |
+| The machine | it ends them, the user lingers, the user manager answers | Fine | `This machine ends a user's processes at logout. Lingering is on, so SmithAgents starts the daemon outside the SSH session where "systemd-run --user" works there, and it keeps running after the session ends.` (the start's own probe decides, decision 14: the line does not promise more) |
+| The machine | it ends them, the user lingers, the user manager does not answer | Warning | `This machine ends a user's processes at logout, and your user's service manager does not answer over SSH there, so the daemon is started inside the SSH session and stops when that session closes. The next connect starts it again.` |
+| The machine | it ends them, the user does not linger (or that could not be read) | Warning | `This machine ends a user's processes at logout, so the daemon stops when the SSH session that started it closes; the next connect starts it again. To keep it running, run "loginctl enable-linger" there once, as that user: on most machines it needs no administrator; where it is refused, an administrator has to run it. From the next start, SmithAgents then starts the daemon outside the SSH session where "systemd-run --user" works there. SmithAgents never runs it and never changes that setting itself.` |
+| The machine | a Linux machine without a usable `timeout` (`usable_timeout` false), so logind was not asked | Fine | `Whether this machine ends a user's processes at logout was not checked: it has no "timeout" that takes "-k". Without one, SmithAgents starts the daemon inside the SSH session, so where the machine ends a user's processes at logout, the daemon stops when that session closes.` |
 | Tools | a tool found with a version | Fine | `<tool> <version>`; an agent program's ends ` · sign-in not checked` |
 | Tools | found, no version | Warning | `<tool> is there, but did not say its version within 5 seconds.` (an agent program's adds ` It is used anyway.`) |
 | Tools | git missing | Warning | `git_missing_text`: `git is not installed on <name>, so agents there can work only in plain folders until it is installed.` |
@@ -1180,7 +1249,7 @@ Tests: pure (`crates/app/tests/check_vm.rs`, `tests/workspace_vm.rs`) and headle
 | SmithAgents there | newer | Blocker | Newer's sentence |
 | SmithAgents there | with HTTPS and the port read: free / this Workspace's daemon's / another's | Fine / Fine / Warning | `Port <port> is free there.` / `Port <port> is this Workspace's daemon's.` / PortInUse's sentence |
 
-  A line with nothing read (no logind, no `/proc`, no free space) is left out.
+  A line with nothing read (no logind, no `/proc`, no free space) is left out, but for the line of a Linux machine without a usable `timeout`, which says that logind was not asked. Every line about logout and lingering says no more than decision 14's run measured: none says "needs root" or "needs an administrator" as a fact.
 - The New form, for "Another machine, over SSH", has the button `Check the machine` beside `Create Workspace`: it checks the fields as Create does (a refusal shows under its field and nothing runs), then the list shows under the fields, `Checking <destination>…` while it runs; a change to any field clears it. A row of an SSH Workspace has the item `Check the machine`, enabled on the open Workspace too, which shows the list in the page with `Check again` and the page's way back. The check runs only on a press, never while typing; while any operation of the page runs, the form's button and the row items that start one are disabled under `ONE_OPERATION_TEXT`. Each line's accessible name begins `Fine: `, `Warning: ` or `Blocker: `.
 - `AppRoot` owns one `RemoteRunner`; results reach GPUI through a channel a foreground task drains, as the link's actions do. Test support: `no_remote(scratch: &Path) -> RemoteOptions` in `tests/common/root.rs` (a factory whose Remote answers every call `SshMissing` and runs nothing; `BundleRoots { own: None, daemons_dir: <scratch>/daemons }`).
 
@@ -1221,8 +1290,12 @@ Tests: pure (`crates/app/tests/check_vm.rs`, `tests/workspace_vm.rs`) and headle
 
   #[test]
   fn the_logout_lines_say_what_keeps_the_daemon() {
-      // (kill Some(true), linger Some(false)): the "loginctl enable-linger" Warning;
-      // (Some(true), Some(true), user manager Some(true)): Fine; (Some(false), ..): Fine; (None, ..): no line
+      // (kill Some(true), linger Some(false)): the "loginctl enable-linger" Warning, which holds
+      // "on most machines it needs no administrator" and neither "needs root" nor "needs an administrator";
+      // (Some(true), Some(true), user manager Some(true)): Fine; (Some(true), Some(true), Some(false)): Warning;
+      // (Some(false), ..): Fine "This machine does not end a user's processes at logout.";
+      // (None, ..) with a usable timeout: no line; a Linux machine with usable_timeout false: the
+      // Fine "was not checked" line; a macOS one with usable_timeout false: no line
   }
 
   // crates/app/tests/workspace_vm.rs
@@ -1643,14 +1716,14 @@ Tests: none of their own; the gate compiles the acceptance tool (a Cargo workspa
 - Modify: `Cargo.lock` (limited to the new package's entry; no other line changes)
 
 **The guide** (`docs/workspaces.md`, in its voice, nothing personal: `dev@build.example`, `/path/to/...`). Check each sentence against the code before writing it:
-- **Before the first connect** becomes **What that machine needs**: an SSH server you reach without a prompt (`ssh dev@build.example` works in a terminal; a key with a passphrase is in the agent), also on a connection of its own (item 3 as built, now with "Check the machine" testing it); a POSIX `sh` (not Windows) and the login shells the design lists; `tar`; free space; an agent program (Claude Code, agy or Codex) and `git` on the login shell's `PATH`, installed and signed in there by you (`ssh dev@build.example`, then `claude`, `agy` or `codex`); the logout item rewritten: where logind ends a user's processes at logout, `loginctl enable-linger` once (it may ask for an administrator) makes SmithAgents start the daemon outside the SSH session, so it keeps running; without lingering it ends with the SSH session that started it, and the next connect starts it again. Your own forwards: item 5 as built.
+- **Before the first connect** becomes **What that machine needs**: an SSH server you reach without a prompt (`ssh dev@build.example` works in a terminal; a key with a passphrase is in the agent), also on a connection of its own (item 3 as built, now with "Check the machine" testing it); a POSIX `sh` (not Windows) and the login shells the design lists; `tar`; free space; an agent program (Claude Code, agy or Codex) and `git` on the login shell's `PATH`, installed and signed in there by you (`ssh dev@build.example`, then `claude`, `agy` or `codex`); the logout item rewritten from decision 14's run, saying no more than it measured: where logind ends a user's processes at logout and you do not linger, the daemon ends with the SSH session that started it, and the next connect starts it again; run `loginctl enable-linger` there once, as that user (on most machines it needs no administrator: systemd's default policy lets a user turn it on for themselves; where it is refused, an administrator has to run it), and from the next start SmithAgents starts the daemon outside the SSH session, in your user's own service manager, where that machine has a `timeout` that takes `-k` and `systemd-run --user` works there, and it keeps running after you log out. SmithAgents never runs `loginctl` and changes no setting. Your own forwards: item 5 as built.
 - **Check the machine**: from the New form and a row; what each section says; that it changes nothing there and signs in twice (the second as the port-forward does); that a blocker is what stops an install, and that Create still saves the Workspace.
 - **Where the daemon comes from**: the three places in order, `SMITHAGENTS_DAEMONS_DIR`, the folder names (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `macos-x86_64`), and what a bundle holds (`smithagentsd`, `plugins/`). Making one for Linux: build on a Linux machine (that machine itself will do, with Rust, a C compiler and a few gigabytes of memory) with `cargo build --release -p smithagents-server --bin smithagentsd` and `cargo plugins pack --release`, then leave `target/release/smithagentsd` and `target/release/plugins/` in `<folder>/bin/` there, or copy them into `<daemons folder>/linux-x86_64/` here; or cross-compile on this computer with a tool you install yourself. SmithAgents builds and downloads nothing.
 - **Install, upgrade, reinstall, restart, the log**: the steps and what each says; Create installs; an upgrade, a reinstall and a restart ask first and cut off working agents; a newer daemon is never replaced ("Update this app"); there is no automatic way back; Show daemon log reads the end of `run/daemon.log` (decision 19) and hides token-shaped text; the banner's four buttons.
 - **When something is wrong**: the design's recovery table, in prose, with the sentences the app shows.
 - **Opening it**: a refused sign-in of the port-forward itself now waits 30 s doubling to 10 minutes too (the sentence that says it is retried every 30 s at most goes).
 - **A new Workspace**: the first repository and `Check the machine`.
-- **Not built / known gaps**: no Windows; the logout limit without lingering; no automatic way back after an upgrade; whether a program is signed in is not checked; an agent program is installed by hand there until the agent-programs part; the remove and Restart items' questions.
+- **Not built / known gaps**: no Windows; the logout limit: on a machine whose logind ends a user's processes at logout, the daemon ends with the SSH session that started it while you do not linger, or where the machine has no `timeout` that takes `-k` (the next connect starts it again); no automatic way back after an upgrade; whether a program is signed in is not checked; an agent program is installed by hand there until the agent-programs part; the remove and Restart items' questions.
 
 **The acceptance run** (`tools/remote-acceptance/`), the coordinator's scratch run made a tool of the repository:
 - `main.rs` drives the client's real code: `SshRemote` with the `ssh` program it is given, `check_machine`, `run_install` with `BundleRoots { own: None, daemons_dir }`, the `Connector` (two connects, health through the relay), `stop`, `log`, and prints one line per step (what it answered, in lines of its own as `machine_text` writes them: the kind of machine and each tool's version, never a tool's path, never a `Debug` of a whole report; a token or a fingerprint never: the types hide them, and the tool prints no `DaemonInfo` field but the pid). Its arguments: `--ssh <program> --destination <dest> --home <home> --https <port|none> --daemons <dir> <steps…>`; `--https <port>` makes the daemon listen on `0.0.0.0:<port>` there (`HttpsListen { ip: 0.0.0.0, port }`), so the container's published port reaches it; steps `check-machine`, `install`, `upgrade`, `reinstall`, `connect`, `restart`, `log`, `stop`. It has no default `ssh` program: without `--ssh` it refuses to run, so it can never use the owner's own SSH configuration by accident.
@@ -1671,7 +1744,7 @@ Tests: none of their own; the gate compiles the acceptance tool (a Cargo workspa
   EXPOSE 22 7443
   CMD ["/usr/sbin/sshd", "-D", "-e"]
   ```
-- `README.md`: how to run it, what it needs (Docker; nothing is installed), what it leaves (the image, unless removed), and what it proves that the tests cannot: the real OpenSSH client and server (option parsing, `-G`, `ClearAllForwardings`, `ControlMaster=no`, `Compression`, the Unix-socket forward and its peer check), a real login shell of each kind, a real Linux with its own `tar`, `dd`, `ps` and `/proc`, the daemon built for Linux with its plugins folder rules, the copy through a real `ssh` and a real GNU `tar`, and HTTPS through a published port. What it cannot: systemd-logind (the container runs no systemd, so decision 14's path is not shown there), real agent programs, another processor than the container's. It is never a test and never part of the gate.
+- `README.md`: how to run it, what it needs (Docker; nothing is installed), what it leaves (the image, unless removed), and what it proves that the tests cannot: the real OpenSSH client and server (option parsing, `-G`, `ClearAllForwardings`, `ControlMaster=no`, `Compression`, the Unix-socket forward and its peer check), a real login shell of each kind, a real Linux with its own `tar`, `dd`, `ps` and `/proc`, the daemon built for Linux with its plugins folder rules, the copy through a real `ssh` and a real GNU `tar`, and HTTPS through a published port. What it cannot: systemd-logind (the container runs no systemd, so decision 14's path is not shown there: it was run by hand on a second scratch machine with systemd as init, as decision 14 says), real agent programs, another processor than the container's. It is never a test and never part of the gate.
 
 - [ ] **Step 1: Write the guide's parts**, as above.
 
@@ -1688,6 +1761,7 @@ Tests: none of their own; the gate compiles the acceptance tool (a Cargo workspa
 ## After the last task
 
 - The whole-branch review reads the diff against the design's "Worth a test" list (the wrong bundle, the upgrade whose copy fails, the newer daemon, stop and a reused pid, the token in no argument or log) and the Review Focus above, then the three plans' branch as a whole against the design's "Calls made for the owner".
-- The coordinator runs `tools/remote-acceptance/run.sh` once against its container, after the review: install, connect over both paths, restart, the log and stop through the real `ssh`.
+- The coordinator's acceptance, after the review, outside every test, on its two scratch machines: `tools/remote-acceptance/run.sh` against the one **without systemd** (`smithagents-linux-host`: Debian 12, coreutils `timeout`, `perl`, the login shells and `/bin/sh`s the design lists): "Check the machine", install, connect over both paths, restart, the log and stop through the real `ssh`; and, by hand as at Task 4, the one **with systemd 252 as init** (`smithagents-linux-systemd`: logind `KillUserProcesses=yes`, polkit, `/bin/sh` dash), where the scope path was run for real at Task 4: there an install, then a restart and an upgrade with the user lingering (the new daemon in the scope, alive after the last session ends), and "Check the machine" with the user lingering and not (its logout lines). Still untried on a real machine at that point, and to be said so in the coordinator's record: a macOS machine as the other machine (no `timeout`: decision 13's `perl` rule; launchd); a machine without either `timeout` or `perl` (decision 13's third rule); a systemd machine without a usable `timeout` (an older or busybox `timeout` without `-k`); a user's service manager that does not answer; logind with `KillUserProcesses` off on a real systemd machine (the start inside the session outliving logout); whether `busctl`'s own `--timeout=2` bounds `get-property`; real agent programs', `git`'s and `mise`'s `--version` (the tests have stand-ins only); a processor other than the containers'.
+- The branch's final pass also does two items Task 4's review left: in `a_question_that_hangs_or_no_usable_timeout_starts_the_daemon_as_before`, `assert!(m.path("hung.pid").exists(), "{what}")` beside the `timeout.pids` assertion in the two hang cases (`left_running` reads a missing `hung.pid` as empty, so they no longer require the hung process to have run); and the row "lingering and no systemd-run" of `without_lingering_or_a_user_manager_it_starts_as_before`, which on a Linux test machine finds the real `/usr/bin/systemd-run` and there tests "a probe that fails" rather than "no `systemd-run`": its comment says so, or the row removes the system folders from its `PATH` for `systemd-run` alone.
 - An owner can check a machine, create a Workspace on it from the start page, see it installed step by step, upgrade, reinstall and restart its daemon, read its log, and recover from the banner.
 - Nothing is pushed and no pull request is opened.
