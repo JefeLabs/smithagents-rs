@@ -75,8 +75,8 @@ use smithagents_app::views::title_bar::{TITLE_BAR_ID, TITLE_TEXT_ID};
 use smithagents_app::views::tool_table::TOOL_TABLE_ID;
 use smithagents_app::views::tool_view::{ToolView, TOOL_TITLE_ID};
 use smithagents_app::views::workspaces::{
-    runtime_menu_id, runtime_row_id, ROW_NOTE_ID, RUNTIMES_CAPTION_ID, RUNTIME_NAME_ERROR_ID,
-    RUNTIME_NAME_INPUT_ID,
+    runtime_menu_id, runtime_row_id, PageEvent, ROW_NOTE_ID, RUNTIMES_CAPTION_ID,
+    RUNTIME_NAME_ERROR_ID, RUNTIME_NAME_INPUT_ID,
 };
 use smithagents_app::views::workspaces::{
     workspace_choice_id, workspace_menu_id, workspace_open_id, workspace_row_id, BACK_ID,
@@ -2294,7 +2294,8 @@ fn workspace_name(cx: &mut TestAppContext, root: &Entity<AppRoot>) -> String {
 }
 
 /// Whether the element `id` is drawn, on a fresh frame.
-fn drawn(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) -> bool {
+fn drawn(cx: &mut TestAppContext, window: WindowHandle<Root>, id: impl Into<ElementId>) -> bool {
+    let id = id.into();
     let mut found = false;
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -2304,12 +2305,17 @@ fn drawn(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) 
     found
 }
 
-/// The name field on a fresh frame: its text, and whether it has the focus.
-fn name_field(cx: &mut TestAppContext, window: WindowHandle<Root>) -> (String, bool) {
+/// The name field `id` (a Workspace's or a runtime's) on a fresh frame: its
+/// text, and whether it has the focus.
+fn name_field(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: &'static str,
+) -> (String, bool) {
     let mut field = (String::new(), false);
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
-        let input = window.find(NAME_INPUT_ID);
+        let input = window.find(id);
         field = (
             input.value().unwrap_or_default().to_owned(),
             input.focused() == Some(true),
@@ -2457,7 +2463,11 @@ fn a_name_longer_than_60_characters_is_refused_under_the_field(cx: &mut TestAppC
     );
     assert!(!home.join(WORKSPACES_FILE).exists());
     assert_eq!(open_id(cx, &root), WorkspaceId::local());
-    assert_eq!(name_field(cx, window), ("é".repeat(61), true), "kept");
+    assert_eq!(
+        name_field(cx, window, NAME_INPUT_ID),
+        ("é".repeat(61), true),
+        "kept"
+    );
 }
 
 #[gpui_kit::test]
@@ -2495,7 +2505,7 @@ fn a_list_that_cannot_be_saved_opens_nothing(cx: &mut TestAppContext) {
     assert!(home.join(WORKSPACES_FILE).join("kept").is_file());
     // The page and the form stay, with what was typed.
     assert!(page_shown(cx, &root));
-    assert_eq!(name_field(cx, window).0, "Studio");
+    assert_eq!(name_field(cx, window, NAME_INPUT_ID).0, "Studio");
     assert_eq!(
         row_texts(cx, window, &WorkspaceId::local()),
         ["Main", "Back to it", "Runtime: This computer"]
@@ -2573,7 +2583,7 @@ fn a_folder_that_cannot_be_made_creates_nothing(cx: &mut TestAppContext) {
     assert_eq!(folders.borrow().len(), 1, "nothing opened");
     // The page and the form stay, with what was typed, and no new row.
     assert!(page_shown(cx, &root));
-    assert_eq!(name_field(cx, window).0, "Studio");
+    assert_eq!(name_field(cx, window, NAME_INPUT_ID).0, "Studio");
     assert_eq!(
         row_texts(cx, window, &WorkspaceId::local()),
         ["Main", "Back to it", "Runtime: This computer"]
@@ -2628,7 +2638,7 @@ fn cancel_closes_the_form_and_forgets_the_name(cx: &mut TestAppContext) {
     assert!(page_shown(cx, &root));
     assert!(!home.join(WORKSPACES_FILE).exists());
     click(cx, window, NEW_WORKSPACE_ID);
-    assert_eq!(name_field(cx, window), (String::new(), true));
+    assert_eq!(name_field(cx, window, NAME_INPUT_ID), (String::new(), true));
 }
 
 #[gpui_kit::test]
@@ -2644,12 +2654,15 @@ fn the_name_field_takes_what_is_typed(cx: &mut TestAppContext) {
     .unwrap();
     frame(cx, window);
     assert!(page_shown(cx, &root));
-    assert_eq!(name_field(cx, window), (String::new(), true));
+    assert_eq!(name_field(cx, window, NAME_INPUT_ID), (String::new(), true));
 
     type_text(cx, window, "Studio b");
     press(cx, window, "backspace");
     type_text(cx, window, "B");
-    assert_eq!(name_field(cx, window), ("Studio B".to_owned(), true));
+    assert_eq!(
+        name_field(cx, window, NAME_INPUT_ID),
+        ("Studio B".to_owned(), true)
+    );
     assert!(!shell_has_focus(cx, window));
 }
 
@@ -2662,9 +2675,15 @@ fn cmd_shift_o_keeps_the_form_and_what_was_typed(cx: &mut TestAppContext) {
     press(cx, window, "cmd-shift-o");
 
     assert!(page_shown(cx, &root));
-    assert_eq!(name_field(cx, window), ("Stu".to_owned(), true));
+    assert_eq!(
+        name_field(cx, window, NAME_INPUT_ID),
+        ("Stu".to_owned(), true)
+    );
     type_text(cx, window, "dio");
-    assert_eq!(name_field(cx, window), ("Studio".to_owned(), true));
+    assert_eq!(
+        name_field(cx, window, NAME_INPUT_ID),
+        ("Studio".to_owned(), true)
+    );
 }
 
 #[gpui_kit::test]
@@ -2768,7 +2787,10 @@ fn the_guards_give_the_focus_back_to_the_open_form(cx: &mut TestAppContext) {
 
     // The focus enters the shell's area: the title bar is the shell's.
     click(cx, window, TITLE_TEXT_ID);
-    assert_eq!(name_field(cx, window), ("Stu".to_owned(), true));
+    assert_eq!(
+        name_field(cx, window, NAME_INPUT_ID),
+        ("Stu".to_owned(), true)
+    );
 
     // The focus is lost: a dialog over the page closes on Enter.
     cx.update_window(window.into(), |_, window, cx| {
@@ -2784,7 +2806,10 @@ fn the_guards_give_the_focus_back_to_the_open_form(cx: &mut TestAppContext) {
     assert!(dialog_open(cx, window));
     press_alone(cx, window, "enter");
     assert!(!shell_has_keys_now(cx, window));
-    assert_eq!(name_field(cx, window), ("Stu".to_owned(), true));
+    assert_eq!(
+        name_field(cx, window, NAME_INPUT_ID),
+        ("Stu".to_owned(), true)
+    );
 
     // Escape closes the form only.
     press(cx, window, "escape");
@@ -2965,35 +2990,6 @@ fn edit(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &WorkspaceId) {
     assert!(drawn(cx, window, FORM_ID), "the form is open");
 }
 
-/// The runtime name field on a fresh frame: its text, and whether it has
-/// the focus.
-fn runtime_name_field(cx: &mut TestAppContext, window: WindowHandle<Root>) -> (String, bool) {
-    let mut field = (String::new(), false);
-    cx.update_window(window.into(), |_, window, cx| {
-        window.render_frame(cx);
-        let input = window.find(RUNTIME_NAME_INPUT_ID);
-        field = (
-            input.value().unwrap_or_default().to_owned(),
-            input.focused() == Some(true),
-        );
-    })
-    .unwrap();
-    field
-}
-
-/// Whether the element `id` is drawn, on a fresh frame: [`drawn`] for an
-/// id that is made.
-fn is_drawn(cx: &mut TestAppContext, window: WindowHandle<Root>, id: impl Into<ElementId>) -> bool {
-    let id = id.into();
-    let mut found = false;
-    cx.update_window(window.into(), |_, window, cx| {
-        window.render_frame(cx);
-        found = window.try_find(id).is_some();
-    })
-    .unwrap();
-    found
-}
-
 /// The id of the first runtime of Workspace `id`, in the root's list.
 fn first_runtime(cx: &mut TestAppContext, root: &Entity<AppRoot>, id: &WorkspaceId) -> RuntimeId {
     root.read_with(cx, |root, _| {
@@ -3005,7 +3001,12 @@ fn first_runtime(cx: &mut TestAppContext, root: &Entity<AppRoot>, id: &Workspace
 }
 
 /// Whether the element `id` has the focus, on a fresh frame.
-fn has_focus(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) -> bool {
+fn has_focus(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: impl Into<ElementId>,
+) -> bool {
+    let id = id.into();
     let mut focused = false;
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -3281,7 +3282,10 @@ fn renaming_checks_the_name_and_saves(cx: &mut TestAppContext) {
 
     rename(cx, window, &studio());
     assert_eq!(label(cx, window, FORM_TITLE_ID), "Rename Studio");
-    assert_eq!(name_field(cx, window), ("Studio".to_owned(), true));
+    assert_eq!(
+        name_field(cx, window, NAME_INPUT_ID),
+        ("Studio".to_owned(), true)
+    );
     assert_eq!(label(cx, window, SAVE_ID), "Save");
     assert_eq!(label(cx, window, CANCEL_FORM_ID), "Cancel");
     // A rename says nothing of a runtime: neither its line nor its fields.
@@ -3308,7 +3312,10 @@ fn renaming_checks_the_name_and_saves(cx: &mut TestAppContext) {
 
     // ⇧⌘O keeps the form and what was typed.
     press(cx, window, "cmd-shift-o");
-    assert_eq!(name_field(cx, window), ("   ".to_owned(), true));
+    assert_eq!(
+        name_field(cx, window, NAME_INPUT_ID),
+        ("   ".to_owned(), true)
+    );
 
     press(cx, window, "cmd-a");
     type_text(cx, window, " Lab ");
@@ -3388,7 +3395,7 @@ fn the_rename_form_of_a_name_shown_as_its_id_starts_empty(cx: &mut TestAppContex
 
     assert_eq!(label(cx, window, FORM_TITLE_ID), format!("Rename {STUDIO}"));
     assert_eq!(
-        name_field(cx, window),
+        name_field(cx, window, NAME_INPUT_ID),
         (String::new(), true),
         "the id is not a name"
     );
@@ -3411,26 +3418,44 @@ fn edit_on_the_row_being_edited_keeps_its_form_and_what_was_typed(cx: &mut TestA
     rename(cx, window, &studio());
 
     assert_eq!(label(cx, window, FORM_TITLE_ID), "Rename Studio");
-    assert_eq!(name_field(cx, window), ("Lab".to_owned(), true));
+    assert_eq!(
+        name_field(cx, window, NAME_INPUT_ID),
+        ("Lab".to_owned(), true)
+    );
     type_text(cx, window, "s");
-    assert_eq!(name_field(cx, window), ("Labs".to_owned(), true));
+    assert_eq!(
+        name_field(cx, window, NAME_INPUT_ID),
+        ("Labs".to_owned(), true)
+    );
 
     // The runtime's Edit… takes the Rename form's place; chosen again on
     // the runtime being edited, it keeps its form and what was typed.
     edit(cx, window, &studio());
     assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit This computer");
-    assert_eq!(runtime_name_field(cx, window), (String::new(), true));
+    assert_eq!(
+        name_field(cx, window, RUNTIME_NAME_INPUT_ID),
+        (String::new(), true)
+    );
     type_text(cx, window, "Laptop");
     edit(cx, window, &studio());
     assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit This computer");
-    assert_eq!(runtime_name_field(cx, window), ("Laptop".to_owned(), true));
+    assert_eq!(
+        name_field(cx, window, RUNTIME_NAME_INPUT_ID),
+        ("Laptop".to_owned(), true)
+    );
     type_text(cx, window, "s");
-    assert_eq!(runtime_name_field(cx, window), ("Laptops".to_owned(), true));
+    assert_eq!(
+        name_field(cx, window, RUNTIME_NAME_INPUT_ID),
+        ("Laptops".to_owned(), true)
+    );
 
     // Rename… takes the Edit form's place, with nothing of before.
     rename(cx, window, &studio());
     assert_eq!(label(cx, window, FORM_TITLE_ID), "Rename Studio");
-    assert_eq!(name_field(cx, window), ("Studio".to_owned(), true));
+    assert_eq!(
+        name_field(cx, window, NAME_INPUT_ID),
+        ("Studio".to_owned(), true)
+    );
     assert!(!drawn(cx, window, RUNTIME_NAME_INPUT_ID));
     assert_eq!(
         listed_names(cx, &root),
@@ -3466,7 +3491,7 @@ fn edit_over_the_new_form_takes_its_place(cx: &mut TestAppContext) {
         // What was typed in the New form is gone with it.
         click(cx, window, CANCEL_FORM_ID);
         click(cx, window, NEW_WORKSPACE_ID);
-        assert_eq!(name_field(cx, window), (String::new(), true));
+        assert_eq!(name_field(cx, window, NAME_INPUT_ID), (String::new(), true));
     }
 }
 
@@ -3493,7 +3518,7 @@ fn new_workspace_over_an_edit_form_takes_its_place(cx: &mut TestAppContext) {
 
         assert_eq!(label(cx, window, FORM_TITLE_ID), "New Workspace");
         assert_eq!(chosen(cx, window, WHERE_ID), "This computer");
-        assert_eq!(name_field(cx, window), (String::new(), true));
+        assert_eq!(name_field(cx, window, NAME_INPUT_ID), (String::new(), true));
         assert_eq!(
             listed_names(cx, &root),
             ["Local", "Studio"],
@@ -3524,7 +3549,7 @@ fn the_edit_form_and_the_question_name_a_workspace_as_its_row_does(cx: &mut Test
 
     rename(cx, window, &studio());
     assert_eq!(label(cx, window, FORM_TITLE_ID), "Rename Studio north");
-    assert_eq!(name_field(cx, window).0, "Studio north");
+    assert_eq!(name_field(cx, window, NAME_INPUT_ID).0, "Studio north");
     ask_to_remove(cx, window, &studio());
     assert_eq!(
         label(cx, window, REMOVE_TITLE_ID),
@@ -3587,7 +3612,7 @@ fn an_entry_of_a_newer_kind_can_be_renamed_and_removed(cx: &mut TestAppContext) 
         "no Open"
     );
     assert!(
-        !is_drawn(cx, window, runtime_menu_id(&newer, 0)),
+        !drawn(cx, window, runtime_menu_id(&newer, 0)),
         "its runtime has no menu"
     );
 
@@ -3649,7 +3674,7 @@ fn an_entry_of_a_newer_kind_can_be_renamed_and_removed(cx: &mut TestAppContext) 
     // Renamed, from its menu: the name, and nothing else, changes.
     rename(cx, window, &blank);
     assert_eq!(label(cx, window, FORM_TITLE_ID), format!("Rename {BLANK}"));
-    assert_eq!(name_field(cx, window), (String::new(), true));
+    assert_eq!(name_field(cx, window, NAME_INPUT_ID), (String::new(), true));
     type_text(cx, window, "Annex");
     click(cx, window, SAVE_ID);
     let mut renamed = blank_entry.clone();
@@ -3674,12 +3699,20 @@ fn the_remove_question_gives_the_focus_back_to_the_open_form(cx: &mut TestAppCon
         ask_to_remove(cx, window, &studio());
         press_alone(cx, window, key);
         assert!(!shell_has_keys_now(cx, window), "{key}");
-        assert_eq!(name_field(cx, window), ("Stu".to_owned(), true), "{key}");
+        assert_eq!(
+            name_field(cx, window, NAME_INPUT_ID),
+            ("Stu".to_owned(), true),
+            "{key}"
+        );
     }
     ask_to_remove(cx, window, &studio());
     click(cx, window, REMOVE_CONFIRM_ID);
     assert_eq!(listed_names(cx, &root), ["Local"]);
-    assert_eq!(name_field(cx, window), ("Stu".to_owned(), true), "removed");
+    assert_eq!(
+        name_field(cx, window, NAME_INPUT_ID),
+        ("Stu".to_owned(), true),
+        "removed"
+    );
 
     // Escape closes the form only.
     press(cx, window, "escape");
@@ -3691,17 +3724,73 @@ fn the_remove_question_gives_the_focus_back_to_the_open_form(cx: &mut TestAppCon
 fn removing_the_workspace_being_edited_closes_its_form(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_owned();
-    let TwoOpened { window, root, .. } = open_two(cx, &home);
+    // local, Studio and Lab, each on this computer.
+    write_list(&home, Value::Null);
+    let mut list = read_json(&home.join(WORKSPACES_FILE));
+    list["workspaces"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": LAB, "name": "Lab", "runtime": {"kind": "local"}}));
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+    let lab = WorkspaceId::parse(LAB).unwrap();
+    let TwoOpened { window, root, .. } = open_listed(cx, &home);
     activate(cx, window);
     press(cx, window, "cmd-shift-o");
-    edit(cx, window, &studio());
+    let page = root.read_with(cx, |root, _| root.page().clone());
+    let lab_runtime = first_runtime(cx, &root, &lab);
 
-    ask_to_remove(cx, window, &studio());
-    click(cx, window, REMOVE_CONFIRM_ID);
+    // Studio's Rename form, then the Edit form of Lab's runtime, each with
+    // something typed, and what its Save says.
+    let forms: [(OpenForm, WorkspaceId, PageEvent, &[&str]); 2] = [
+        (
+            rename,
+            studio(),
+            PageEvent::Rename {
+                id: studio(),
+                name: "Studios".into(),
+            },
+            &["Local", "Lab"],
+        ),
+        (
+            edit,
+            lab.clone(),
+            PageEvent::EditRuntime {
+                workspace: lab.clone(),
+                runtime: lab_runtime,
+                name: Some("Laptop".into()),
+                place: Place::ThisComputer,
+            },
+            &["Local"],
+        ),
+    ];
+    for (open, id, save, left) in forms {
+        open(cx, window, &id);
+        type_text(cx, window, "s");
 
-    assert_eq!(listed_names(cx, &root), ["Local"]);
-    assert!(!drawn(cx, window, FORM_ID), "nothing left to edit");
-    assert!(page_shown(cx, &root));
+        // Removed through the root: its list changes, and the page with it.
+        ask_to_remove(cx, window, &id);
+        click(cx, window, REMOVE_CONFIRM_ID);
+
+        assert_eq!(listed_names(cx, &root), left);
+        assert!(!drawn(cx, window, FORM_ID), "nothing left to edit");
+        assert!(page_shown(cx, &root));
+
+        // A Save after the entry has gone: Enter, the form's primary button
+        // in its fields, then what its Save says, reaching the root. Nothing
+        // is saved, to that entry or another, and nothing panics. That the
+        // root refuses an id no longer listed is pinned by
+        // `an_edit_refused_changes_nothing_in_the_list`.
+        let written = fs::read(home.join(WORKSPACES_FILE)).unwrap();
+        let listed = root.read_with(cx, |root, _| root.list().clone());
+        press(cx, window, "enter");
+        page.update(cx, |_, cx| cx.emit(save));
+        frame(cx, window);
+        assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), written);
+        assert_eq!(root.read_with(cx, |root, _| root.list().clone()), listed);
+        assert!(!drawn(cx, window, FORM_ID));
+        assert!(!drawn(cx, window, FORM_ERROR_ID));
+        assert!(page_shown(cx, &root));
+    }
     press(cx, window, "escape");
     assert!(!page_shown(cx, &root), "the page has the keys");
 }
@@ -3731,7 +3820,7 @@ fn a_rename_that_cannot_be_saved_is_taken_back(cx: &mut TestAppContext) {
     assert_eq!(row_texts(cx, window, &studio())[0], "Studio");
     assert!(home.join(WORKSPACES_FILE).join("kept").is_file());
     // The form stays, with what was typed.
-    assert_eq!(name_field(cx, window).0, "Lab");
+    assert_eq!(name_field(cx, window, NAME_INPUT_ID).0, "Lab");
     assert!(page_shown(cx, &root));
 
     // A runtime's edit, the same: taken back in memory too.
@@ -3748,7 +3837,10 @@ fn a_rename_that_cannot_be_saved_is_taken_back(cx: &mut TestAppContext) {
         row_texts(cx, window, &studio()),
         ["Studio", "Open", "Runtime: This computer"]
     );
-    assert_eq!(runtime_name_field(cx, window), ("Laptop".to_owned(), true));
+    assert_eq!(
+        name_field(cx, window, RUNTIME_NAME_INPUT_ID),
+        ("Laptop".to_owned(), true)
+    );
     assert!(home.join(WORKSPACES_FILE).join("kept").is_file());
 }
 
@@ -4031,7 +4123,7 @@ fn new_workspace_and_workspaces_open_the_page(cx: &mut TestAppContext) {
     click(cx, window, NEW_WORKSPACE_ITEM_ID);
     assert!(page_shown(cx, &root));
     assert!(drawn(cx, window, FORM_ID));
-    assert_eq!(name_field(cx, window), (String::new(), true));
+    assert_eq!(name_field(cx, window, NAME_INPUT_ID), (String::new(), true));
     assert!(!menu_open(cx, window));
 
     press(cx, window, "escape");
@@ -4324,9 +4416,15 @@ fn new_workspace_keeps_a_new_form_already_open(cx: &mut TestAppContext) {
     click(cx, window, NEW_WORKSPACE_ITEM_ID);
 
     assert!(page_shown(cx, &root));
-    assert_eq!(name_field(cx, window), ("Stu".to_owned(), true));
+    assert_eq!(
+        name_field(cx, window, NAME_INPUT_ID),
+        ("Stu".to_owned(), true)
+    );
     type_text(cx, window, "dio");
-    assert_eq!(name_field(cx, window), ("Studio".to_owned(), true));
+    assert_eq!(
+        name_field(cx, window, NAME_INPUT_ID),
+        ("Studio".to_owned(), true)
+    );
 }
 
 #[gpui_kit::test]
@@ -4376,7 +4474,11 @@ fn a_workspace_removed_on_the_page_is_not_opened_from_a_menu_left_over_it(cx: &m
 
     assert!(page_shown(cx, &root), "the page stays");
     assert!(drawn(cx, window, FORM_ID), "and its form");
-    assert_eq!(name_field(cx, window).0, "Stu", "with what was typed");
+    assert_eq!(
+        name_field(cx, window, NAME_INPUT_ID).0,
+        "Stu",
+        "with what was typed"
+    );
     assert!(!shell_has_focus(cx, window));
     assert_eq!(open_id(cx, &root), WorkspaceId::local());
     assert_eq!(folders.borrow().len(), 1, "nothing opened");
@@ -4420,7 +4522,7 @@ fn new_workspace_in_a_second_app_process_opens_the_form_and_the_create_is_refuse
     // As the page's own New Workspace does there.
     click(cx, window, NEW_WORKSPACE_ITEM_ID);
     assert!(page_shown(cx, &root));
-    assert_eq!(name_field(cx, window), (String::new(), true));
+    assert_eq!(name_field(cx, window, NAME_INPUT_ID), (String::new(), true));
     type_text(cx, window, "Annex");
     click(cx, window, CREATE_ID);
 
@@ -4459,7 +4561,7 @@ fn a_held_list_lists_local_in_the_card_menu_and_new_workspace_creates_nothing(
     // As the page's own New Workspace does there.
     click(cx, window, NEW_WORKSPACE_ITEM_ID);
     assert!(page_shown(cx, &root));
-    assert_eq!(name_field(cx, window), (String::new(), true));
+    assert_eq!(name_field(cx, window, NAME_INPUT_ID), (String::new(), true));
     type_text(cx, window, "Studio");
     click(cx, window, CREATE_ID);
 
@@ -7123,20 +7225,6 @@ fn write_list_with_runtimes(home: &Path, first: Value, more: Value) {
     fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
 }
 
-/// Whether the element `id` has the focus, on a fresh frame.
-fn focus_on(cx: &mut TestAppContext, window: WindowHandle<Root>, id: impl Into<ElementId>) -> bool {
-    let id = id.into();
-    let mut focused = false;
-    cx.update_window(window.into(), |_, window, cx| {
-        window.render_frame(cx);
-        focused = window
-            .try_find(id)
-            .is_some_and(|element| element.focused() == Some(true));
-    })
-    .unwrap();
-    focused
-}
-
 #[gpui_kit::test]
 fn a_workspace_on_the_page_has_its_runtimes_rows_and_two_menus(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -7207,9 +7295,9 @@ fn a_workspace_on_the_page_has_its_runtimes_rows_and_two_menus(cx: &mut TestAppC
         tops.windows(2).all(|pair| pair[0] < pair[1]),
         "top to bottom: {tops:?}"
     );
-    assert!(is_drawn(cx, window, runtime_menu_id(&lab, 0)));
-    assert!(!is_drawn(cx, window, runtime_menu_id(&lab, 1)));
-    assert!(!is_drawn(cx, window, runtime_menu_id(&lab, 2)));
+    assert!(drawn(cx, window, runtime_menu_id(&lab, 0)));
+    assert!(!drawn(cx, window, runtime_menu_id(&lab, 1)));
+    assert!(!drawn(cx, window, runtime_menu_id(&lab, 2)));
     open_runtime_menu(cx, window, &lab);
     assert_eq!(menu_lines(cx, window), ["Edit…"]);
     choose_in_menu(cx, window, EDIT_LABEL);
@@ -7238,24 +7326,24 @@ fn the_keyboard_goes_through_a_card_open_then_its_menu_then_its_runtimes(cx: &mu
     ];
     for stop in &stops {
         press(cx, window, "tab");
-        assert!(focus_on(cx, window, stop.clone()), "Tab to {stop:?}");
+        assert!(has_focus(cx, window, stop.clone()), "Tab to {stop:?}");
     }
     for stop in stops.iter().rev().skip(1) {
         press(cx, window, "shift-tab");
-        assert!(focus_on(cx, window, stop.clone()), "Shift-Tab to {stop:?}");
+        assert!(has_focus(cx, window, stop.clone()), "Shift-Tab to {stop:?}");
     }
     // Enter on the runtime's menu button opens its menu; Escape gives the
     // focus back to the button.
     for _ in 0..4 {
         press(cx, window, "tab");
     }
-    assert!(focus_on(cx, window, runtime_menu_id(&local, 0)));
+    assert!(has_focus(cx, window, runtime_menu_id(&local, 0)));
     press(cx, window, "enter");
     assert!(menu_open(cx, window));
     assert_eq!(menu_lines(cx, window), [OPEN_ANOTHER_FIRST, "Edit…"]);
     press(cx, window, "escape");
     assert!(!menu_open(cx, window));
-    assert!(focus_on(cx, window, runtime_menu_id(&local, 0)));
+    assert!(has_focus(cx, window, runtime_menu_id(&local, 0)));
 }
 
 #[gpui_kit::test]
@@ -7286,7 +7374,10 @@ fn rename_saves_the_name_and_nothing_else(cx: &mut TestAppContext) {
 
     rename(cx, window, &studio());
     assert_eq!(label(cx, window, FORM_TITLE_ID), "Rename Studio");
-    assert_eq!(name_field(cx, window), ("Studio".to_owned(), true));
+    assert_eq!(
+        name_field(cx, window, NAME_INPUT_ID),
+        ("Studio".to_owned(), true)
+    );
     press(cx, window, "cmd-a");
     type_text(cx, window, " Lab ");
     click(cx, window, SAVE_ID);
@@ -7302,6 +7393,73 @@ fn rename_saves_the_name_and_nothing_else(cx: &mut TestAppContext) {
     );
     assert!(!drawn(cx, window, FORM_ID));
     assert_eq!(listed_names(cx, &root), ["Local", "Lab", "build box"]);
+}
+
+#[gpui_kit::test]
+fn an_edit_saves_the_runtime_and_nothing_else(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // Studio with a key this version does not know on its entry and in its
+    // runtime, and a runtime it cannot use after its first.
+    let list = json!({"version": 1, "last_opened": null, "pinned": [STUDIO],
+        "workspaces": [{"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+                       {"name": "Studio", "id": STUDIO, "colour": "teal",
+                        "runtime": {"kind": "local", "nice": 1},
+                        "more_runtimes": [{"id": ORBITAL_RUNTIME, "kind": "orbital", "zone": 1}]},
+                       {"id": FAR, "name": "build box", "runtime": far_runtime()}]});
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+    let TwoOpened { window, root, .. } = open_listed(cx, &home);
+    activate(cx, window);
+    // The app writes the list once in its own way, changing nothing: build
+    // box keeps its name.
+    root.update(cx, |root, cx| {
+        root.rename_workspace(&far(), "build box".into(), cx)
+    })
+    .unwrap();
+    let before = fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap();
+    let nice = "\"nice\": 1\n";
+    assert_eq!(before.matches(nice).count(), 1);
+    assert_eq!(read_json(&home.join(WORKSPACES_FILE)), list);
+    press(cx, window, "cmd-shift-o");
+
+    edit(cx, window, &studio());
+    assert_eq!(label(cx, window, FORM_TITLE_ID), "Edit This computer");
+    type_text(cx, window, " Laptop ");
+    click(cx, window, SAVE_ID);
+
+    // The name, trimmed, after the runtime's own keys, and not one other
+    // byte: the key it does not know, its kept runtime and every other
+    // entry are as they were.
+    assert_eq!(
+        fs::read_to_string(home.join(WORKSPACES_FILE)).unwrap(),
+        before.replace(nice, "\"nice\": 1,\n        \"name\": \"Laptop\"\n")
+    );
+    assert_eq!(
+        row_texts(cx, window, &studio()),
+        [
+            "Studio",
+            "Open",
+            "Laptop · This computer",
+            "Runtime 2",
+            NEWER_KIND_TEXT
+        ]
+    );
+    assert!(!drawn(cx, window, FORM_ID));
+    // The keys are with the page: Escape closes it.
+    press(cx, window, "escape");
+    assert!(!page_shown(cx, &root));
+
+    // Cancel saves nothing, and leaves the keys with the page too.
+    let saved = fs::read(home.join(WORKSPACES_FILE)).unwrap();
+    press(cx, window, "cmd-shift-o");
+    edit(cx, window, &studio());
+    press(cx, window, "cmd-a");
+    type_text(cx, window, "Lab");
+    click(cx, window, CANCEL_FORM_ID);
+    assert!(!drawn(cx, window, FORM_ID));
+    assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), saved);
+    press(cx, window, "escape");
+    assert!(!page_shown(cx, &root));
 }
 
 #[gpui_kit::test]
@@ -7475,7 +7633,7 @@ fn a_workspace_whose_first_runtime_cannot_be_used_can_be_renamed_and_never_opens
         (newer.clone(), "Far away", NEWER_KIND_TEXT),
     ] {
         assert_eq!(row_texts(cx, window, &id), [name, line], "no Open");
-        assert!(!is_drawn(cx, window, runtime_menu_id(&id, 0)), "{name}");
+        assert!(!drawn(cx, window, runtime_menu_id(&id, 0)), "{name}");
         open_row_menu(cx, window, &id);
         assert_eq!(menu_lines(cx, window), ["Rename…", "Remove…"], "{name}");
         press(cx, window, "escape");
@@ -7580,7 +7738,10 @@ fn a_form_whose_workspace_or_runtime_leaves_the_list_closes(cx: &mut TestAppCont
     let mut renamed = build_box_runtime();
     renamed["name"] = json!("Laptop");
     give(cx, studio_with(&laptop, json!([renamed])));
-    assert_eq!(runtime_name_field(cx, window), ("laptop".to_owned(), true));
+    assert_eq!(
+        name_field(cx, window, RUNTIME_NAME_INPUT_ID),
+        ("laptop".to_owned(), true)
+    );
     click(cx, window, SAVE_ID);
     assert_eq!(
         label(cx, window, RUNTIME_NAME_ERROR_ID),

@@ -635,6 +635,47 @@ fn a_workspace_is_listed_with_one_row_per_runtime() {
 }
 
 #[test]
+fn a_workspace_whose_first_runtime_cannot_be_used_uses_none_of_the_others() {
+    // The ids of gpu box's runtime and of this computer, after the first.
+    const GPU_BOX_RUNTIME: &str = "1e2f3a4b-5c6d-4e7f-8a9b-0c1d2e3f4a5b";
+    const LAPTOP_RUNTIME: &str = "5b1c2d3e-4f5a-4b6c-8d7e-9f0a1b2c3d4e";
+    // Far away: its first runtime of a kind this version does not know, then
+    // gpu box on dev@gpu.example and this computer, which it could use.
+    let mut gpu_box = ssh_runtime("dev@gpu.example");
+    gpu_box["id"] = json!(GPU_BOX_RUNTIME);
+    gpu_box["name"] = json!("gpu box");
+    let list = list_of(json!([
+        {"id": "local", "name": "Main", "runtime": {"kind": "local"}},
+        {"id": NEWER, "name": "Far away", "runtime": {"kind": "orbital"},
+            "more_runtimes": [gpu_box, {"id": LAPTOP_RUNTIME, "kind": "local"}]},
+    ]));
+    let rows = workspace_rows(&list, &WorkspaceId::local(), Path::new(HOME));
+    let far = &rows[1];
+
+    // No Open; each usable runtime is said to be not used, and none has a
+    // menu or carries its runtime for an Edit form.
+    assert_eq!((far.open_label, far.is_open), (None, false));
+    assert_eq!(far.runtimes_caption, Some(RUNTIMES_CAPTION));
+    let lines: Vec<_> = far
+        .runtimes
+        .iter()
+        .map(|r| (r.line.as_str(), r.note))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            ("Runtime 1", Some(NEWER_KIND_TEXT)),
+            ("gpu box · dev@gpu.example", Some(NOT_USED_TEXT)),
+            ("This computer", Some(NOT_USED_TEXT)),
+        ]
+    );
+    assert!(far.runtimes.iter().all(|r| r.menu.is_none()));
+    assert!(far.runtimes.iter().all(|r| r.runtime.is_none()));
+    // Its own menu renames and removes it.
+    assert_eq!(far.menu, menu(true, Some(true), None));
+}
+
+#[test]
 fn the_remove_question_names_each_runtime_when_there_are_several() {
     let mut gpu = ssh_runtime("dev@gpu.example");
     gpu["id"] = json!(BUILD_BOX_RUNTIME);
