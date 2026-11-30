@@ -30,8 +30,9 @@
 - Only the file's own rules (as on `main`) set the file aside. Nothing about a runtime does: a runtime this version cannot read is kept exactly as read, listed, never connected, never edited, never handed to `ssh`.
 - The built-in Workspace (`local`) always exists, is never removed, and its first runtime is always this computer, of id `local`, with the app home as its daemon's folder.
 - `last_opened` stays a Workspace's id.
-- Nothing in the file is a secret: no token, fingerprint, password or key. A value of the file is never logged: a log line names an entry by its place and its id.
+- Nothing in the file is a secret: no token, fingerprint, password or key. What the list's store, reader and writer log never holds a value of the file: a log line names an entry by its place and its id, and a runtime by its place. The link's existing debug lines (`link.rs`, which log a failure's sentence) stay as on `main`; no task adds a log line that holds a runtime's name or a destination.
 - The older reader is frozen as a test fixture (`crates/app/tests/older_app/`), never in the shipped crate, and never edited to follow the app.
+- `app-state.json` is read and written as built: this plan is, for that file, the design's D51 "older app", and honouring D51 (the top-level `last_repo_id` and `bottom_tool` belong to the runtime whose id is its Workspace's id) is the second plan's. Cost, as the pre-flight scan states it: a Workspace whose first runtime has an id of its own (a newer app removed the first) is offered, once, a remembered repository or tool of another daemon, which is ignored when it names nothing there.
 
 **Texts:** every text a person reads is quoted exactly from the design, or, where the design gives none, written in the app's voice inside section 1's table; each lives in one constant or one function (`workspace_vm.rs`, `view_models.rs`, the daemon's own constants). A runtime's **shown name** is its own name, else "This computer" for this computer and its SSH destination for another machine; inside a sentence an unnamed this computer reads "this computer".
 
@@ -47,12 +48,13 @@
 **Other builds touching the same files** (not merged; never read them as built):
 
 - `feat/secrets-service` changes `crates/app/src/views/settings/`, `view_models.rs` (`SettingsSection`), `shell.rs` and `shell_state.rs` (small, at the ends), `views/intents/`, `tools_vm.rs`, `views/tool_view.rs`. `feat/remote-runtimes` changes `workspace_vm.rs` (`remote_failure_text`), `link.rs`, `crates/client/src/remote/`, and moves the tests' common helpers into `tools/test-support`.
-- So, in a shared file: new members go at the end of what they extend (the struct, the group of accessors named in the task); nothing around them is reordered, renamed or reformatted; a task edits only the items it names.
+- So, in a shared file: new members go at the end of what they extend (the struct, the group of accessors named in the task), except `use` lists, which follow rustfmt; nothing around them is reordered, renamed or reformatted; a task edits only the items it names.
 - When one of those builds merges into `main` during this plan, the coordinator merges `main` into this branch between two tasks (never during one), and the next task is built on the merged code.
+- A textual conflict with `feat/secrets-service` at the appended ends of `shell.rs` (`ShellOptions`, `Shell::new`'s destructuring and the state's setup) and `shell_state.rs` (`ShellState`'s struct and its `Self { … }`) is expected at the next merge of `main`, and is resolved by keeping both sides' additions.
 
 **Hard rules:** work only in this worktree, on `feat/workspace-runtimes`. Never push, open a pull request, run `gh`, merge, force, amend, `git reset --hard` or bare `git stash`. Never install anything. The owner's app and its daemon run on this computer: never launch, quit or signal the app or a process you did not start, and never read or write `~/.smithagents`. `unsafe` stays forbidden. Plain English in comments, docs and messages, in the voice of the surrounding code.
 
-**The full check**, the last step before each task's commit, from the worktree's root, in the foreground with the longest timeout: `bash ../../.superpowers/roadmap/gate.sh "$PWD"`. It runs `cargo test --workspace --no-fail-fast`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all --check`, `cargo themegen check`, and checks that no test `smithagentsd` is left running. Judge it by `cargo test`'s exit 0 and the three other exits, never by pass counts. `GATE BUSY` (exit 75): run the very same command again. No test is known to be flaky on `main`: an unclean gate is the task's to fix.
+**The full check**, the last step before each task's commit, from the worktree's root, in the foreground with the longest timeout: `bash ../../.superpowers/roadmap/gate.sh "$PWD"`. It runs `cargo test --workspace --no-fail-fast`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo fmt --all --check`, `cargo themegen check`, and checks that no test `smithagentsd` is left running. Judge it by `cargo test`'s exit 0 and the three other exits, never by pass counts. `GATE BUSY` (exit 75): run the very same command again. No test is known to be flaky on `main` (this binds over any older list of flakes): `main` is merged into this branch between tasks when another build merges, and a failure is real until shown otherwise; an unclean gate is the task's to fix.
 
 **Commits:** one per task, in the style of `git log` (`feat(app): …`, `fix(server): …`, `docs: …`), with a body that says what changed and why and lists the test files whose expectations changed, ending with the co-author trailer your own session's instructions give.
 
@@ -74,7 +76,7 @@ The fix on `main` (`fix/workspace-wording`) put "Runtime: …" (`shown_runtime_l
 | The Edit form's line | builds on it: a runtime's Edit form shows its kind as "Runtime: This computer" or "Runtime: Another machine, over SSH" (Task 5) |
 | The card's tooltip | builds on it: "<Workspace name>\nRuntime: <shown name>" (Task 7) |
 | The card's popover line | builds on it: its first line is "Runtime: <shown name>", a named runtime's default under it (Task 7) |
-| The card's accessible names | replaced: the card's is "Workspace <name>, connected", the runtime's line's "Runtime: <shown name>, connected" (Task 7) |
+| The card's accessible names | replaced: the expanded card's is "Workspace <name>, connected", the runtime's line's "Runtime: <shown name>, connected"; kept in the compact card, whose marker is its one node: "Workspace <name>, Runtime: <shown name>, connected" (Task 7) |
 | The card's drawn line | replaced: it reads "Runtime: <shown name>" and no longer says how another machine is reached (Task 7) |
 | The New form's "Runtime" label | kept: the label over the choice, in the runtime's group (Task 6) |
 
@@ -87,10 +89,10 @@ The plugin tools' start question (`record_actions_vm.rs`, `StartPlace`) names th
 The app's list holds each Workspace's runtimes, read and written by the design's rules; everything else behaves as on `main` (the page, the card and the forms still show and edit the first runtime as today). The older app's reader and writer are frozen in the test tree.
 
 **Files:**
-- Modify: `crates/app/src/workspaces.rs` (the types, the reader, the writer, the list's operations; the module's doc and its example become the design's D8 example)
-- Modify, callers only, no text changes: `crates/app/src/workspace_vm.rs` (`runtime_line`, `row_menu`, `workspace_rows`, `card_vm`, `card_vm_with`, `card_choices`, `remove_ssh_text`), `crates/app/src/app_root.rs` (`create_workspace`, `edit_workspace`, `open_workspace`, `open_from_card`, `build_shell`, `runtime_refused`), `crates/app/src/lib.rs` (`shell_options`), `crates/app/src/views/workspaces/mod.rs` (`PageEvent`, `row_menu_button`), `crates/app/src/views/workspaces/form.rs` (`WorkspaceForm::edit`, `read`), `crates/app/src/views/workspaces/card.rs` (`WorkspaceCard`)
+- Modify: `crates/app/src/workspaces.rs` (the types, the reader, the writer, the list's operations; the module's doc and its example become the design's D8 example, with the built-in Workspace named "Local" as `LOCAL_NAME` still is: Task 2 makes it "Main")
+- Modify, callers only, no text changes: `crates/app/src/workspace_vm.rs` (`runtime_line`, `row_menu`, `workspace_rows`, `card_vm`, `card_vm_with`, `card_choices`), `crates/app/src/app_root.rs` (`create_workspace`, `edit_workspace`, `open_workspace`, `open_from_card`, `build_shell`, `runtime_refused`), `crates/app/src/lib.rs` (`shell_options`), `crates/app/src/views/workspaces/mod.rs` (`PageEvent`, `row_menu_button`), `crates/app/src/views/workspaces/form.rs` (`WorkspaceForm::edit`, `read`), `crates/app/src/views/workspaces/card.rs` (`WorkspaceCard`)
 - Create: `crates/app/tests/older_app/mod.rs` (the frozen fixture), `crates/app/tests/workspaces_older_app.rs`, `crates/app/tests/workspace_runtimes.rs`, `crates/app/tests/workspaces_runtimes_log.rs`
-- Modify, to the new types with behaviour unchanged: `crates/app/tests/workspaces.rs`, `workspace_vm.rs`, `app_root.rs`, `workspaces_keys_log.rs`, and any other test the compiler names
+- Modify, to the new types with behaviour unchanged: `crates/app/tests/workspaces.rs`, `workspace_vm.rs`, `app_root.rs` (which also gains `an_edit_refused_changes_nothing_in_the_list`), `workspaces_keys_log.rs`, and any other test the compiler names
 
 **Interfaces:**
 - Produces (`crates/app/src/workspaces.rs`; `WorkspaceId`, `SshRuntime`, `DataPathChoice`, the store and the folder functions are unchanged):
@@ -169,7 +171,7 @@ The app's list holds each Workspace's runtimes, read and written by the design's
       pub fn remove(&mut self, id: &WorkspaceId) -> bool;                  // as before
   }
   ```
-  `Entry` and `WorkspaceList::{entries, update}` are removed. `card_choices` lists Workspaces that open; `workspace_rows` shows each Workspace from its first runtime exactly as `main` shows an entry (a kept first runtime reads `NEWER_KIND_TEXT` or `UNREADABLE_TEXT`, as `Entry::Newer` and `Entry::Unreadable` did). `PageEvent::{Create, Edit}` carry `runtime: Place`. `AppRoot::create_workspace(name, place, window, cx)` adds with no runtime name; `AppRoot::edit_workspace(id, name, place, cx)` keeps its refusals and is `rename` plus `update_runtime` of the first runtime (its current name kept) under one save. `shell_options` builds the link from `workspace.runtime()`; `None` (never: the root opens only a Workspace this version opens) builds no link.
+  `Entry` and `WorkspaceList::{entries, update}` are removed. `card_choices` lists Workspaces that open; `workspace_rows` shows each Workspace from its first runtime exactly as `main` shows an entry (a kept first runtime reads `NEWER_KIND_TEXT` or `UNREADABLE_TEXT`, as `Entry::Newer` and `Entry::Unreadable` did). `PageEvent::{Create, Edit}` carry `runtime: Place`. `AppRoot::create_workspace(name, place, window, cx)` adds with no runtime name; `AppRoot::edit_workspace(id, name, place, cx)` keeps its refusals and is `update_runtime` of the first runtime (its current name kept), then `rename`, under one save: it refuses first a Workspace whose first runtime cannot be used (`NEWER_KIND_TEXT`, `UNREADABLE_TEXT`), and on any refusal it puts the list it cloned (`before`) back, so nothing in the list changes unless both calls succeed. `shell_options` builds the link from `workspace.runtime()`; `None` (never: the root opens only a Workspace this version opens) builds no link.
 
 **The reader** runs after the file's own rules, which are unchanged (the same files are set aside as on `main`). D50 in code:
 
@@ -198,9 +200,9 @@ for each entry, in the file's order:
                    no kind, or not a text (an item) -> Kept { Unreadable, Some(id), .. }
 ```
 
-A `more_runtimes` that is not a list of at least one item (`[]`, `null`, an object, a text) is a key this version does not know: kept with its value in its place, and the Workspace has its first runtime only. A blank name of a Workspace whose first runtime is `ssh` keeps that runtime unreadable, as `main` keeps such an entry; a rename repairs it (decision 5). Each kept runtime is logged once the list is kept, by the entry's place, the Workspace's id and the runtime's place (`runtime` or `more_runtimes[<n>]`) and a reason that holds no value ("its id cannot be used", "its id is taken", "its name or connect cannot be read", "no valid <key>", "a kind this version does not know").
+A `more_runtimes` that is not a list of at least one item (`[]`, `null`, an object, a text) is a key this version does not know: kept with its value in its place, and the Workspace has its first runtime only. A blank name of a Workspace whose first runtime is `ssh` keeps that runtime unreadable, as `main` keeps such an entry; a rename repairs it (decision 5). Each kept runtime is logged once the list is kept, by the entry's place, the Workspace's id and the runtime's place (`runtime` or `more_runtimes[<n>]`) and a reason that holds no value ("its id cannot be used", "its id is taken", "its name or connect cannot be read", "no valid <key>", "a blank name", "a kind this version does not know").
 
-**The writer** (`list_file`): the file as on `main`; each entry with `id`, `name`, `runtime`, then `more_runtimes` only when the Workspace has more than one runtime. A usable runtime is written with its kind's keys as on `main`, then `id` (always for an item of `more_runtimes`; for a first runtime only when it differs from the Workspace's id; never for `local`'s), `name` when it has one, `connect` only when false. A runtime object the file had that holds a key this version does not know keeps, as an entry does on `main`, its layout (its keys' order, the unknown keys with their values), by its runtime id; a new item is written `id`, `name`, `kind` and its keys, `connect`, as the design's D8 example. Where the file had `id`, `name` or `connect` as this version's key and the writer leaves it out, the key is taken out (`Map::shift_remove`, which keeps the order of the others), never left as `null`. A kept runtime is written back as its `raw`, in its place. `connect` is read and written back; nothing in this plan acts on it (the third plan does).
+**The writer** (`list_file`): the file as on `main`; each entry with `id`, `name`, `runtime`, then `more_runtimes` only when the Workspace has more than one runtime. An entry's layout is kept as on `main` (when it holds a key this version does not know), and always when its first runtime is kept, so such an entry keeps its keys' order as `main` kept a whole `raw` entry. A usable runtime is written with its kind's keys as on `main`, then `id` (always for an item of `more_runtimes`; for a first runtime only when it differs from the Workspace's id; never for `local`'s), `name` when it has one, `connect` only when false. A runtime object the file had that holds a key this version does not know keeps, as an entry does on `main`, its layout (its keys' order, the unknown keys with their values), by its runtime id; a new item is written `id`, `name`, `kind` and its keys, `connect`, as the design's D8 example. The kept runtime layout records which of `id`, `name` and `connect` it read as this version's own keys (a `null` in the layout does not say so: `local`'s `"id": null` is an unknown key, kept). Where the file had one of the three as this version's key and the writer leaves it out, the key is taken out (`Map::shift_remove`, which keeps the order of the others), never left as `null`. A kept runtime is written back as its `raw`, in its place. `connect` is read and written back; nothing in this plan acts on it (the third plan does).
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -299,10 +301,31 @@ A `more_runtimes` that is not a list of at least one item (`[]`, `null`, an obje
 
   #[test]
   fn rename_and_update_runtime_keep_every_other_key() {
-      // Studio with an unknown key on the entry, one inside its runtime, and a kept item:
+      // Studio with an unknown key on the entry, one inside its runtime, a usable item of
+      // more_runtimes with an unknown key inside it, and a kept item:
       // rename and update_runtime (first runtime, name Some("Laptop")) then save:
-      // every unknown key in place, the kept item byte for byte, "name": "Laptop" in `runtime`
+      // every unknown key in place (the usable item's too), the kept item byte for byte,
+      // "name": "Laptop" in `runtime`
       // update_runtime to the other kind of place, of a kept runtime, or of an id not listed: false
+  }
+
+  #[test]
+  fn a_workspace_whose_first_runtime_is_kept_keeps_its_entrys_order() {
+      // an entry written {"name": "far", "runtime": {"kind": "orbital"}, "id": <B>} (no key
+      // this version does not know on it): rename another Workspace, save; the entry's keys
+      // are still ["name", "runtime", "id"]
+  }
+  ```
+
+  In `crates/app/tests/app_root.rs`:
+
+  ```rust
+  #[gpui_kit::test]
+  fn an_edit_refused_changes_nothing_in_the_list(cx: &mut TestAppContext) {
+      // newer (first runtime of kind "orbital"), not open:
+      // root.edit_workspace(&newer, "Lab".into(), Place::ThisComputer, cx) -> Err(NEWER_KIND_TEXT)
+      // listed_names still holds newer's own name; a create that saves afterwards writes newer's
+      // entry exactly as it was read (the refused rename is not in memory either)
   }
   ```
 
@@ -323,13 +346,20 @@ A `more_runtimes` that is not a list of at least one item (`[]`, `null`, an obje
       // One table of files, each loaded by the new store, a Workspace renamed, and saved.
       // Each holds local, Studio (STUDIO) and build box (BUILD_BOX, its first runtime a usable
       // ssh one) and, in Studio, one of: several runtimes; a named first runtime; a runtime
-      // of an unknown kind; a first runtime whose id is its own UUID (the first was removed);
-      // `"connect": false`; and each case of D50 as an item of Studio's more_runtimes: an id
-      // twice in one Workspace, its own Workspace's id, another Workspace's id, `local`, no
-      // id, an id that is not text, a `name` and a `connect` of another shape.
+      // of an unknown kind, as an item of Studio's more_runtimes (a FIRST runtime of an
+      // unknown kind is Step 8's `an_entry_of_a_newer_kind_is_kept_as_it_is`: the older app
+      // reads such an entry as `Entry::Newer` and cannot rename it); a first runtime whose id
+      // is its own UUID (the first was removed); `"connect": false`; and each case of D50 as
+      // an item of Studio's more_runtimes: an id twice in one Workspace, its own Workspace's
+      // id, another Workspace's id, `local`, no id, an id that is not text, a `name` and a
+      // `connect` of another shape. Every file also has a key this version does not know on
+      // Studio's entry, one inside Studio's first runtime, and one inside a usable item of
+      // Studio's more_runtimes.
       // kept_items(file): the items of every more_runtimes the new reader keeps, as JSON.
       for (case, file) in table {
-          let written = fs::read(store.path()).unwrap();
+          let written = fs::read(store.path()).unwrap();                    // the new writer's bytes N
+          // read whole: before any edit, the older app writes N back byte for byte
+          assert_eq!(older_app::write(&older_app::read(&written).expect(case)), written, "{case}");
           let mut older = older_app::read(&written).expect(case);           // nothing set aside
           assert!(older.rename(&older_id(STUDIO), "Lab".into()), "{case}");
           assert!(older.update(&older_id(BUILD_BOX), "build box".into(), edited_ssh()), "{case}");
@@ -350,10 +380,10 @@ A `more_runtimes` that is not a list of at least one item (`[]`, `null`, an obje
   ```rust
   #[test]
   fn a_kept_runtime_is_logged_by_its_place_and_ids_only() {
-      // Studio's more_runtimes: an item with id R1 twice, one with "name": 5, and one with a
+      // Studio's more_runtimes: [0] and [1] both with id R1, [2] with "name": 5, and [3] with a
       // "destination" of "dev@logged-host.example" and "name" "logged name" but no id
-      // the log has A, "more_runtimes[1]", "more_runtimes[2]"; never "logged-host",
-      // "logged name", "build.example" or "~/.smithagents"
+      // the log has A, "more_runtimes[1]", "more_runtimes[2]" and "more_runtimes[3]"; never
+      // "logged-host", "logged name", "build.example" or "~/.smithagents"
   }
   ```
 
@@ -365,9 +395,9 @@ A `more_runtimes` that is not a list of at least one item (`[]`, `null`, an obje
 
 - [ ] **Step 5: The writer**, by the rules above. `list_file` and the module's doc example say the design's D8 shape.
 
-- [ ] **Step 6: The callers**, behaviour unchanged, as under Interfaces; `remove_ssh_text` and the page's remove question read the first runtime's place. `build_shell` sets `workspace_is_remote` from `workspace.runtime()`.
+- [ ] **Step 6: The callers**, behaviour unchanged, as under Interfaces; the page's remove question reads the first runtime's place. `build_shell` sets `workspace_is_remote` from `workspace.runtime()`. `edit_workspace` keeps the list unchanged on every refusal (`an_edit_refused_changes_nothing_in_the_list`).
 
-- [ ] **Step 7: The frozen older reader.** `crates/app/tests/older_app/mod.rs` is a copy of `crates/app/src/workspaces.rs` at commit `11c18e6` (`git show 11c18e6:crates/app/src/workspaces.rs`): the items `WorkspaceId` (with `InvalidWorkspaceId` and its conversions), `Runtime` with `same_kind`, `DataPathChoice`, `SshRuntime` (fields and `new`; its `Debug` may be derived; `remote_config` left out), `Workspace`, `Entry`, `WorkspaceList` with `entries`, `workspace`, `rename` and `update`, `Unknown`, the constants they use, and the functions `parse_list`, `parse_entry`, `parse_ssh`, `runtime_keys`, `runtime_values`, `kept_layout`, `layout`, `entry_layout`, `filled` and `list_file`. Allowed changes: visibility, `use` lines, and `tracing` calls left out. Its first lines say: "Frozen: the reader and writer of `app-workspaces.json` as an older SmithAgents has them (commit 11c18e6). Never edit it to follow the app." Below a line `// ---- Not part of the copy ----`: `pub fn read(bytes: &[u8]) -> Result<WorkspaceList, String>` (`parse_list`) and `pub fn write(list: &WorkspaceList) -> Vec<u8>` (`serde_json::to_vec_pretty(&list_file(list))`).
+- [ ] **Step 7: The frozen older reader.** `crates/app/tests/older_app/mod.rs` is a copy of `crates/app/src/workspaces.rs` at commit `11c18e6` (`git show 11c18e6:crates/app/src/workspaces.rs`): the items `WorkspaceId` (with `InvalidWorkspaceId` and its conversions), `Runtime` with `same_kind`, `DataPathChoice`, `SshRuntime` (fields and `new`; its `Debug` may be derived; `remote_config` left out), `Workspace`, `Entry`, `WorkspaceList` with `entries`, `workspace`, `rename` and `update`, `Unknown`, the constants they use, and the functions `parse_list`, `parse_entry`, `parse_ssh`, `runtime_keys`, `runtime_values`, `kept_layout`, `layout`, `entry_layout`, `filled` and `list_file`. Allowed changes: visibility, `use` lines, and `tracing` calls left out. Its first lines say: "Frozen: the reader and writer of `app-workspaces.json` as an older SmithAgents has them (commit 11c18e6). Never edit it to follow the app. Its value checks are the client's as built (`Destination::parse`, `RemoteHome::parse`, `parse_address`), not frozen copies." Below a line `// ---- Not part of the copy ----`: `pub fn read(bytes: &[u8]) -> Result<WorkspaceList, String>` (`parse_list`) and `pub fn write(list: &WorkspaceList) -> Vec<u8>` (`serde_json::to_vec_pretty(&list_file(list))`).
 
 - [ ] **Step 8: Update the existing tests to the new types**, their expectations unchanged except `an_entry_of_a_newer_kind_is_kept_as_it_is` in `workspaces.rs`: such a Workspace can now be renamed (`list.rename` is true), and its `runtime` is written back exactly as read. List every test file changed in the commit's body.
 
@@ -380,7 +410,7 @@ A `more_runtimes` that is not a list of at least one item (`[]`, `null`, an obje
 ### Task 2: A runtime's shown name, and "Main" for a new home
 
 **Files:**
-- Modify: `crates/app/src/workspaces.rs` (`LOCAL_NAME` becomes `BUILT_IN_NAME`), `crates/app/src/workspace_vm.rs` (the functions below; `runtime_line` is replaced by `runtime_default_name`; `workspace_rows` and `card_vm_with` show `runtime_shown_name`), `crates/app/src/shell.rs` and `crates/app/src/shell_state.rs` (the constant's new name, in their doc and default only)
+- Modify: `crates/app/src/workspaces.rs` (`LOCAL_NAME` becomes `BUILT_IN_NAME`; the module doc's example names the built-in Workspace "Main", as the design's D8 example does), `crates/app/src/workspace_vm.rs` (the functions below; `runtime_line` is replaced by `runtime_default_name`; `workspace_rows` and `card_vm_with` show `runtime_shown_name`), `crates/app/src/shell.rs` and `crates/app/src/shell_state.rs` (the constant's new name, in their doc and default only)
 - Test: `crates/app/tests/workspace_vm.rs`, `crates/app/tests/workspaces.rs`, and every test that expects "Local" from a list that starts over (`workspaces.rs`, `app_root.rs`, `view_models.rs`, `shell_ui.rs`, `status_bar.rs`, as the compiler and the run name them)
 
 **Interfaces:**
@@ -570,7 +600,7 @@ The link is given its runtime's name in a sentence when it starts (D48), and eve
 
 - [ ] **Step 2: Run them and see them fail** — `cargo test -p smithagents-app --test view_models the_banner 2>&1 | head -20`.
 
-- [ ] **Step 3: The link** carries the runtime's name, as under Interfaces; its doc says it is the name of the runtime at the link's start (D48).
+- [ ] **Step 3: The link** carries the runtime's name, as under Interfaces; its doc says it is the name of the runtime at the link's start (D48). The link's existing debug lines (which log a failure's sentence, and so now its runtime's name) stay as on `main`; this task adds no log line that holds a runtime's name or a destination (`DaemonPlace`'s `Debug` keeps printing its field, renamed `runtime`, as it printed `workspace`).
 
 - [ ] **Step 4: The sentences**, as the table says, and the shell's state and options as under Interfaces. `card_vm_with` gives `forward_reason_text` its `runtime`.
 
@@ -585,7 +615,7 @@ The link is given its runtime's name in a sentence when it starts (D48), and eve
 ### Task 4: The daemon speaks of itself
 
 **Files:**
-- Modify: `crates/server/src/secrets/agent_env.rs` (`TOO_MANY_VARIABLES`, `INHERITED_POINTER`), `crates/server/src/secrets/mod.rs` (the unit test that pins `INHERITED_POINTER`, line ~1352), `crates/server/src/service.rs` (`RepoOverlaps`'s message, line ~78; the test comment, line ~1760), `crates/server/src/record_intent.rs` (`NO_REPOSITORY`), `crates/server/src/api.rs` (the doc comment of `repo_match`, line ~1081), `crates/server/src/bin/smithagentsd.rs` (the comment, line ~192), `crates/app/src/view_models.rs` (`repo_code_text`'s `repo_overlaps` only), `docs/plugins.md` (its quotations of those sentences, lines ~1455, ~1465 and ~2134)
+- Modify: `crates/server/src/secrets/agent_env.rs` (`TOO_MANY_VARIABLES`, `INHERITED_POINTER`), `crates/server/src/secrets/mod.rs` (the unit test that pins `INHERITED_POINTER`, line ~1352), `crates/server/src/service.rs` (`RepoOverlaps`'s message, line ~78; the test comment, line ~1760), `crates/server/src/record_intent.rs` (`NO_REPOSITORY`), `crates/server/src/api.rs` (the doc comment of `repo_match`, line ~1081), `crates/server/src/bin/smithagentsd.rs` (the comment, line ~192), `crates/app/src/view_models.rs` (`repo_code_text`'s `repo_overlaps` only), `docs/plugins.md`: every quotation of those sentences, found by their words and not by line number (`A Workspace's agents are given at most 64 variables.`, `Agents of every Workspace started from the same environment`, and `the record's repository is not a source repository of this Workspace`, which is quoted twice: in the section **In the app** under "An intent from a ticket", where the quotation breaks across two lines before "of this Workspace", and in **An intent from a ticket** under the API), and the API table's row of `GET /v1/repos/match`, whose "Which source repository of this Workspace a record's repository is" becomes "Which source repository of this daemon a record's repository is"
 - Create: `crates/server/tests/vocabulary.rs`
 - Test: `crates/server/tests/secrets_api.rs`, `crates/server/tests/secrets.rs`, `crates/server/tests/plugin_e2e.rs`, `crates/app/tests/view_models.rs`
 
@@ -622,7 +652,7 @@ The link is given its runtime's name in a sentence when it starts (D48), and eve
 
 - [ ] **Step 2: Run it and see it fail** — `cargo test -p smithagents-server --test vocabulary 2>&1 | tail -20`. Expected: the eight lines above.
 
-- [ ] **Step 3: Reword** the sentences and comments, the tests that pin them, and `docs/plugins.md`'s quotations, as the table says.
+- [ ] **Step 3: Reword** the sentences and comments, the tests that pin them, and `docs/plugins.md`'s quotations and its `GET /v1/repos/match` row, as the table and the files list say. Then `grep -n -i "of this workspace" docs/plugins.md` finds no quotation of a daemon's sentence: its one hit left is in the paragraph **Start an agent from this branch…**, which Task 10 rewords.
 
 - [ ] **Step 4: Run the full check.** Expected: clean.
 
@@ -635,11 +665,11 @@ The link is given its runtime's name in a sentence when it starts (D48), and eve
 A Workspace on the page is a card: its name, **Open** (or **Back to it**) and its menu, and under them one row per runtime, each with its own line and, for the runtime this version uses, its own menu. **Rename…** changes a Workspace's name; a runtime's **Edit…** changes its name and how it is reached. On the open Workspace both stay disabled until Task 8.
 
 **Files:**
-- Modify: `crates/app/src/workspace_vm.rs` (`PAGE_INTRO`, `UNREADABLE_TEXT`, the row view models, the two menus, `rename_title`, `remove_text`; `row_menu` and `RowMenuVm` are replaced), `crates/app/src/views/workspaces/mod.rs` (the Workspace's card and its runtime rows, the two menus, `PageEvent`, `open_rename`, `open_edit_runtime`), `crates/app/src/views/workspaces/form.rs` (`FormKind::{New, Rename, EditRuntime}`, the "Runtime name" field), `crates/app/src/views/workspaces/remove.rs` (the question's text is the row's), `crates/app/src/app_root.rs` (`rename_workspace`, `edit_runtime`, `SAME_RUNTIME_TEXT`; `edit_workspace` is removed; `list_on_page` passes the app home)
+- Modify: `crates/app/src/workspace_vm.rs` (`PAGE_INTRO`, `UNREADABLE_TEXT`, the row view models, the two menus, `rename_title`, `remove_text`; `row_menu` and `RowMenuVm` are replaced), `crates/app/src/views/workspaces/mod.rs` (the Workspace's card and its runtime rows, the two menus, `PageEvent`, `open_rename`, `open_edit_runtime`), `crates/app/src/views/workspaces/form.rs` (`FormKind::{New, Rename, EditRuntime}`, the "Runtime name" field), `crates/app/src/views/workspaces/remove.rs` (the question's text is the row's), `crates/app/src/app_root.rs` (`rename_workspace`, `edit_runtime`, `SAME_RUNTIME_TEXT`, a new private `RUNTIME_NOT_LISTED_TEXT` beside `NOT_LISTED_TEXT`; `edit_workspace` is removed; `list_on_page` passes the app home)
 - Test: `crates/app/tests/workspace_vm.rs`, `crates/app/tests/app_root.rs` (every test of the page's rows, menus, Edit form and remove question; the helpers `row_texts`, `edit`, `listed_names`)
 
 **Interfaces:**
-- Consumes: Task 1's list operations; Task 2's shown names, `validate_runtime_name`, `other_shown_names`, `runtime_name_taken`, `runtime_default_name`.
+- Consumes: Task 1's list operations; Task 2's shown names (`runtime_shown_name`, `entry_shown_name`, `kept_shown_name`), `validate_runtime_name`, `other_shown_names`, `runtime_name_taken`, `runtime_default_name`.
 - Produces:
   ```rust
   // workspace_vm
@@ -704,13 +734,14 @@ A Workspace on the page is a card: its name, **Open** (or **Back to it**) and it
   - One runtime: its row's `line` is `Runtime: <shown>` and, for a named usable runtime, ` · <default>` after it ("Runtime: build box · dev@build.example"); a runtime that cannot be used has its note as its line ("Needs a newer SmithAgents", "This version of SmithAgents cannot read this runtime."), as on `main`, and no note.
   - Two or more: the caption "Runtimes", then each row's `line` is `<shown>` (with ` · <default>` for a named usable one); its `note` is `None` for the first usable runtime, `NOT_USED_TEXT` for every other usable one, `NEWER_KIND_TEXT` or `UNREADABLE_TEXT` for one that cannot be used.
   - Open: `Open`, or `Back to it` on the open one; none when the first runtime cannot be used (whatever the others are).
-  - The Workspace's menu: `Rename…` always (disabled on the open one in this task); `Remove…` on every Workspace but `local` (disabled on the open one); the line `Open another Workspace first.` above them on the open one.
+  - The Workspace's menu: `Rename…` always (disabled on the open one in this task); `Remove…` on every Workspace but `local` (disabled on the open one); the line `Open another Workspace first.` above them on the open one. A menu's `reason` is set only when the menu shows a disabled item.
   - A runtime's menu, on the row of the runtime this version uses only: `Edit…` (disabled on the open Workspace, under `Open another Workspace first.`). No other row has a menu in this plan: a runtime's `Remove…` comes with the second plan.
 - The forms (one open at a time; choosing the form already open keeps it, any other replaces it, as on `main`):
   - Rename: title `Rename <name>`, the `Name` field filled in, `Save` and `Cancel`.
-  - A runtime's Edit: title `Edit <shown name>`; `Runtime name` (filled with its name as shown, empty when it has none, the default in grey as its placeholder); its kind as a line, `Runtime: This computer` or `Runtime: Another machine, over SSH`; for another machine the SSH fields filled in; `Save` and `Cancel`. Saving checks the name with `validate_runtime_name`, then `runtime_name_taken(&row.others, <the shown name it would have with the place the fields make>)`, whose sentence shows under the name field; the root checks both again.
+  - A runtime's Edit: title `Edit <shown name>`; `Runtime name` (filled with its name as shown, empty when it has none, with the placeholder below); its kind as a line, `Runtime: This computer` or `Runtime: Another machine, over SSH`; for another machine the SSH fields filled in; `Save` and `Cancel`. Saving checks the name with `validate_runtime_name`, then `runtime_name_taken(&row.others, <the shown name it would have with the place the fields make>)`, whose sentence shows under the name field; the root checks both again.
+  - The runtime name's placeholder, one rule for this form and the New form (Task 6): the default the runtime would have with what the form holds now, `This computer` for this computer, and for another machine the SSH destination as typed and trimmed, with no placeholder while that is blank (decision 12). It is set with `InputState::set_placeholder(text, window, cx)`, which needs the window: `field_changed` takes `window: &mut Window` (the inputs' subscription has it) and sets the placeholder again at each change of the SSH destination; the form sets it when it opens.
   - The remove question (D36): `remove_text` is today's sentence for the one runtime (`remove_local_text` of the Workspace's folder, `remove_ssh_text`, or `NEWER_REMOVE_TEXT` for one that cannot be used); with several runtimes, one line per runtime, `<shown>: <its sentence>`, joined by a line break.
-- The root's refusals, each changing nothing: read-only (`LIST_READ_ONLY_TEXT`); the open Workspace (`OPEN_ANOTHER_FIRST`, until Task 8); a name the checks refuse (its sentence); a runtime not listed (`That runtime is no longer in the list.`), one this version cannot use (`NEWER_KIND_TEXT`, `UNREADABLE_TEXT`); another kind of place (`SAME_RUNTIME_TEXT`); a shown name taken (Task 2's sentence); a port or address the file would not read back (`runtime_refused`). A save that fails takes the change back and answers `save_failed_text`.
+- The root's refusals, each changing nothing: read-only (`LIST_READ_ONLY_TEXT`); the open Workspace (`OPEN_ANOTHER_FIRST`, until Task 8); a name the checks refuse (its sentence); a runtime not listed (`RUNTIME_NOT_LISTED_TEXT`: `That runtime is no longer in the list.`), one this version cannot use (`NEWER_KIND_TEXT`, `UNREADABLE_TEXT`); another kind of place (`SAME_RUNTIME_TEXT`); a shown name taken (Task 2's sentence); a port or address the file would not read back (`runtime_refused`). A save that fails takes the change back and answers `save_failed_text`.
 - Exact texts:
   - `PAGE_INTRO`: `A Workspace groups repositories, agents, a queue and routines in this app. Its agents run on its runtime: this computer, or another machine.`
   - `UNREADABLE_TEXT`: `This version of SmithAgents cannot read this runtime.`
@@ -745,8 +776,8 @@ A Workspace on the page is a card: its name, **Open** (or **Back to it**) and it
   #[test]
   fn the_workspace_menu_and_the_runtime_menu() {
       // open Studio: rename disabled, remove disabled, reason OPEN_ANOTHER_FIRST; its runtime's
-      // Edit… disabled under the same reason; local: rename enabled, no remove; build box
-      // (not open): both enabled, Edit… enabled
+      // Edit… disabled under the same reason; local (not open): rename enabled, no remove, no
+      // reason; build box (not open): both enabled, no reason, Edit… enabled, no reason
   }
 
   #[test]
@@ -778,6 +809,8 @@ A Workspace on the page is a card: its name, **Open** (or **Back to it**) and it
   fn editing_a_runtime_changes_its_name_and_how_it_is_reached(cx: &mut TestAppContext) {
       // build box (ssh, not open): Edit… -> title "Edit dev@build.example", the kind line
       // "Runtime: Another machine, over SSH", Runtime name empty with "dev@build.example" in grey
+      // (its placeholder); the SSH destination changed to "dev@gpu.example" makes the
+      // placeholder "dev@gpu.example", and cleared, none; the destination put back,
       // type "gpu box", HTTPS port 8443, Save: runtime {"name": "gpu box", "https_port": 8443}
       // in the file; the Workspace's name is unchanged; the row reads
       // "Runtime: gpu box · dev@build.example"
@@ -826,7 +859,7 @@ A Workspace on the page is a card: its name, **Open** (or **Back to it**) and it
 ### Task 6: The New form's runtime group
 
 **Files:**
-- Modify: `crates/app/src/views/workspaces/form.rs` (the New form shows `Runtime name` above `Runtime`; its placeholder follows the choice and the destination), `crates/app/src/views/workspaces/mod.rs` (`PageEvent::Create`), `crates/app/src/app_root.rs` (`create_workspace`), `crates/app/src/workspace_vm.rs` (`HTTPS_HELP`)
+- Modify: `crates/app/src/views/workspaces/form.rs` (the New form shows `Runtime name` above `Runtime`; its placeholder follows the choice and the destination; `choose_where` and `step_choice` pass the window through), `crates/app/src/views/workspaces/mod.rs` (`PageEvent::Create`), `crates/app/src/app_root.rs` (`create_workspace`), `crates/app/src/workspace_vm.rs` (`HTTPS_HELP`)
 - Test: `crates/app/tests/app_root.rs`, `crates/app/tests/workspace_vm.rs`
 
 **Interfaces:**
@@ -837,7 +870,7 @@ A Workspace on the page is a card: its name, **Open** (or **Back to it**) and it
   pub fn create_workspace(&mut self, name: String, runtime_name: Option<String>, place: Place,
                           window: &mut Window, cx: &mut Context<Self>) -> Result<WorkspaceId, String>;
   ```
-- The New form (D32): `Name`; then the runtime's fields as one group, with no caption in this plan: `Runtime name` (optional), `Runtime` (the choice, `This computer` chosen, or `Another machine, over SSH`), and for the second the SSH fields as built. The runtime name's placeholder is the default it would have: `This computer`, or the SSH destination as typed and trimmed, and none while that is blank (`InputState::set_placeholder`, on each change of the choice and of the destination). A runtime name the checks refuse shows under its field and nothing is created.
+- The New form (D32): `Name`; then the runtime's fields as one group, with no caption in this plan: `Runtime name` (optional), `Runtime` (the choice, `This computer` chosen, or `Another machine, over SSH`), and for the second the SSH fields as built. The runtime name's placeholder follows Task 5's one rule for both forms: the default the runtime would have with what the form holds now, `This computer` for this computer, and for another machine the SSH destination as typed and trimmed, with no placeholder while that is blank. It is set with `InputState::set_placeholder(text, window, cx)`, which needs the window: besides `field_changed` (Task 5), `choose_where` takes `window: &mut Window`, passed from the radios' `on_change` and from `step_choice`, and sets it again at each change of the choice. A runtime name the checks refuse shows under its field and nothing is created.
 - Exact text: `HTTPS_HELP`: `The daemon listens on this port on every network address of that machine (0.0.0.0) unless you change Listen address. It answers nothing without its daemon's token.`
 
 - [ ] **Step 1: Write the failing tests**
@@ -903,24 +936,29 @@ The card at the top of the left pane is two elements: the Workspace's button (it
       /// While connected, daemon_version_text().
       pub version: Option<String>,
       pub tooltip: String,                  // "{name}\nRuntime: {shown name}"
-      pub a11y_label: String,               // "Workspace {name}, {state}"
-      pub runtime_a11y_label: String,       // "Runtime: {shown name}, {state}", and ", queue held" while held
+      /// The expanded card's button: "Workspace {name}, {state}".
+      pub a11y_label: String,
+      /// The expanded card's runtime line: "Runtime: {shown name}, {state}", and ", queue held" while held.
+      pub runtime_a11y_label: String,
+      /// The compact card, whose one node is its marker (no runtime line beside it):
+      /// "Workspace {name}, Runtime: {shown name}, {state}", and ", queue held" while held.
+      pub compact_a11y_label: String,
   }
   pub fn card_vm(workspace: &Workspace, runtime: &str, connection: &Connection,
                  banner: Option<&BannerVm>, path: Option<&PathInUse>, held: bool) -> CardVm;
   pub fn connected_text(path: Option<&PathInUse>) -> String;
   pub fn daemon_version_text() -> String;     // format!("Daemon {VERSION}, protocol {PROTOCOL}")
   ```
-  `card_vm_with` is removed; `card_status_of`, `card_status_text`, `card_dot` stay. `runtime` is the link's sentence name (Task 3), for the reasons; the shown name and the default come from `workspace.runtime()`.
+  `card_vm_with` is removed; `card_status`, `card_status_of`, `card_status_text`, `card_dot` stay. `runtime` is the link's sentence name (Task 3), for the reasons; the shown name and the default come from `workspace.runtime()`.
 - The popover, top to bottom (in the compact pane after the Workspace's name, as on `main`):
   1. `Runtime: <shown name>`; for a named runtime, its default under it (`dev@build.example`, `This computer`).
   2. Connected: `connected_text(path)` (`Connected`; for another machine `Connected over HTTPS, port <port>` or `Connected through an SSH port-forward`), then on the forward its reason and the "still listens" sentence as built. Not connected: `Connecting…` or `Reconnecting…` (from the model's connection) while the banner is a warning, then the banner's lines after its headline; `Not connected` while it is an error, then the banner's text.
   3. Connected: `Daemon <VERSION>, protocol <PROTOCOL>`.
   4. Connected: a held queue, in `status-warn`, as built.
   5. Connected: the machine's readings as built, or `No readings yet.`
-  The runtime line's (the compact card's) accessible description is every line after the first, joined by a space.
-- The elements: `CARD_ID` is the Workspace's button: its dot, its name (with `CARD_NAME_ID`'s tooltip) and its caret; a press anywhere on it opens the Workspace's menu, as built. `CARD_RUNTIME_ID` is under the button, outside it, inside the card's frame: a `Group` and a keyboard stop (Tab reaches the button, then the line), reading `Runtime: <shown name>` cut with an ellipsis, with the held queue's mark at its end; the popover shows while the pointer rests on it or it has the focus, as built. A press, Enter or Space on it opens nothing. The compact card is as built, its names the new ones.
-- Exact texts: `CONNECTED_TEXT` `Connected`; `Connected over HTTPS, port <port>`; `FORWARD_CONNECTED_TEXT` `Connected through an SSH port-forward`; `CONNECTING_TEXT` `Connecting…`; `RECONNECTING_TEXT` `Reconnecting…`; `NOT_CONNECTED_TEXT` `Not connected`; the version line `Daemon <VERSION>, protocol <PROTOCOL>`.
+  The accessible description of the expanded runtime line is every popover line after its first; that of the compact card's marker is every popover line after the Workspace's title, so it starts with `Runtime: <shown name>`. In both, each line is said as drawn, ended with a `.` when it ends with neither `.` nor `…`, and the lines are joined by a space. For this computer, connected, with three readings, the expanded line's description is "Connected. Daemon 0.1.0, protocol 7. CPU 42%. Memory 6.1 GB free. Disk 120 GB free." (`0.1.0` and `7` being `VERSION` and `PROTOCOL`), and the compact marker's is the same after "Runtime: This computer. ".
+- The elements: `CARD_ID` is the Workspace's button: its dot, its name (with `CARD_NAME_ID`'s tooltip) and its caret; a press anywhere on it opens the Workspace's menu, as built; expanded, its accessible name is `a11y_label`. `CARD_RUNTIME_ID` is under the button, outside it, inside the card's frame: a `Group` and a keyboard stop (Tab reaches the button, then the line), named `runtime_a11y_label`, reading `Runtime: <shown name>` on one line, cut with an ellipsis and never wrapped, with the held queue's mark at its end; the popover shows while the pointer rests on it or it has the focus, as built. A press, Enter or Space on it opens nothing. The compact card is as built: its marker (`CARD_MARKER_ID`) and the presentational button around it are both named `compact_a11y_label`, and the marker is described as above.
+- Exact texts: `CONNECTED_TEXT` `Connected`; `Connected over HTTPS, port <port>`; `FORWARD_CONNECTED_TEXT` `Connected through an SSH port-forward`; `CONNECTING_TEXT` `Connecting…`; `RECONNECTING_TEXT` `Reconnecting…`; `CARD_NOT_CONNECTED_TEXT` `Not connected` (`view_models::NOT_CONNECTED_TEXT`, "Not connected to the daemon", is another text and stays as it is); the version line `Daemon <VERSION>, protocol <PROTOCOL>`.
 
 - [ ] **Step 1: Write the failing tests**
 
@@ -937,13 +975,16 @@ The card at the top of the left pane is two elements: the Workspace's button (it
       assert_eq!(vm.version, Some(format!("Daemon {}, protocol {}", VERSION, PROTOCOL)));
       assert_eq!(vm.a11y_label, "Workspace build box, connected");
       assert_eq!(vm.runtime_a11y_label, "Runtime: gpu box, connected");
+      assert_eq!(vm.compact_a11y_label, "Workspace build box, Runtime: gpu box, connected");
       assert_eq!(vm.tooltip, "build box\nRuntime: gpu box");
       // HTTPS: ["Connected over HTTPS, port 7443"]; this computer: ["Connected"], no default
       // reconnecting with a warning banner "Reconnecting to the daemon on gpu box…\nno answer":
       //   connection ["Reconnecting…", "no answer"], version None, a11y "… connecting"
       // an error banner "SmithAgents is not installed on gpu box.":
       //   ["Not connected", "SmithAgents is not installed on gpu box."], "… not connected"
-      // held: runtime_a11y_label "Runtime: gpu box, connected, queue held"
+      // held: runtime_a11y_label "Runtime: gpu box, connected, queue held" and
+      //   compact_a11y_label "Workspace build box, Runtime: gpu box, connected, queue held";
+      //   a11y_label stays "Workspace build box, connected"
   }
 
   // crates/app/tests/app_root.rs
@@ -961,6 +1002,19 @@ The card at the top of the left pane is two elements: the Workspace's button (it
   ```
 
   `the_card_of_a_remote_workspace_follows_its_path` is rewritten to the new texts and keeps every step: the line stays `Runtime: dev@build.example` through every path; the popover says the path, its reason and the "still listens" sentence while connected, the connection's word and the failure's sentence while not.
+
+  `the_compact_card_carries_the_popover_and_the_mark` keeps every assertion, in the new words (its Workspace is the built-in one of a new home, "Main" since Task 2):
+  - `card_label` and the marker's label stay `"Workspace Main, Runtime: This computer, connected, queue held"` (now `compact_a11y_label`, the same text);
+  - the marker's description is `format!("Runtime: This computer. Connected. Daemon {VERSION}, protocol {PROTOCOL}. Queue held: CPU use is at 91%. CPU 91%. Memory 6.1 GB free. Disk 120 GB free.")`, compared with `assert_eq!` as before;
+  - the popover's lines are `["Main", "Runtime: This computer", "Connected", <the version line>, "Queue held: CPU use is at 91%", "CPU 91%", "Memory 6.1 GB free", "Disk 120 GB free"]`, by the pointer and by the keyboard;
+  - the mark's place and paint, the marker's role, `CARD_ID`'s absent role, the popover under the card, the one keyboard stop, Escape, Enter and Space opening the menu and the focus coming back, and the Tab that leaves: unchanged.
+
+  `a_long_runtime_line_is_cut_to_the_card` (a 255-character destination, the longest the file reads) asserts, in place of today's checks on `CARD_ID` (which the line has left):
+  - (a) the whole text in the label: `label(CARD_RUNTIME_ID)` is `format!("Runtime: {destination}, connected")`;
+  - (b) the drawn text (`test_support::texts`, the one reading `format!("Runtime: {destination}")`) has its right edge inside the left pane's frame (`bounds(LEFT_PANE_ID)`), and so has `CARD_RUNTIME_ID`;
+  - (c) `CARD_RUNTIME_ID`'s height equals that of a short runtime line (`Runtime: This computer`, after opening the built-in Workspace): one line, cut with an ellipsis, never wrapped;
+  - (d) `card_tooltip` (on `CARD_NAME_ID`) is `[format!("build box\nRuntime: {destination}")]`, and the rested popover's first line is `format!("Runtime: {destination}")`, both whole;
+  - (e) the same four checks for a runtime named with 60 characters (`"w".repeat(60)`, the longest name), its line `Runtime: <the name>`.
 
 - [ ] **Step 2: Run them and see them fail** — `cargo test -p smithagents-app --test workspace_vm the_card_says 2>&1 | head -20`.
 
@@ -993,8 +1047,8 @@ A name is a label (D4, D34, D48): **Rename…** works on the open Workspace, and
   card: WeakEntity<WorkspaceCard>,          // the open shell's card, set by build_shell
   fn open_workspace_changed(&mut self, cx: &mut Context<Self>);
   ```
-  `open_workspace_changed` gives the card the open Workspace as the list holds it now and the shell's state its shown name (`ShellState::set_workspace_name`, then a notify); `save_change` calls it after a saved change to the open Workspace. Nothing else changes in the shell: no link is stopped or started, and `ShellState::runtime_name` is never set again.
-- The menus on the open Workspace: the Workspace's `Rename…` enabled, `Remove…` disabled, the line `Open another Workspace first.` above them; its runtime's `Edit…` enabled, with no line.
+  `open_workspace_changed` gives the card the open Workspace as the list holds it now and the shell's state its shown name (`ShellState::set_workspace_name`, then a notify); `save_change` calls it after a saved change to the open Workspace. Nothing else changes in the shell: no link is stopped or started, and `ShellState::runtime_name` is never set again. After Tasks 3 and 10 nothing in `crates/app/src` reads `ShellState::workspace_name`: it is kept current all the same, for the later plans of the design (decision 14), and this task's test pins it.
+- The menus on the open Workspace: the Workspace's `Rename…` enabled, `Remove…` disabled, the line `Open another Workspace first.` above them; its runtime's `Edit…` enabled, with no line. As in Task 5, a menu's `reason` is set only when the menu shows a disabled item: the open built-in Workspace's menu (`Rename…` only, enabled) has no line.
 - `edit_runtime` on the open Workspace takes the name and refuses any other change of the place with `OPEN_ANOTHER_FIRST` (D46); the form sends the place it opened with.
 
 - [ ] **Step 1: Write the failing tests**
@@ -1020,6 +1074,13 @@ A name is a label (D4, D34, D48): **Rename…** works on the open Workspace, and
       // banner and status: still "…on dev@build.example…"; state.runtime_name() unchanged
       // no new shell and no link restarted: the factory was asked for no shell since, and the
       // shell's state is the same entity
+      //
+      // The stopped case, the design's own: the same steps with build box's link stopped on
+      // LinkFailure::Stopped { message: "SmithAgents is not installed on dev@build.example.",
+      // kind: NotInstalled } (an error banner). After the rename to "gpu box": the card's line
+      // and the popover's first lines say "gpu box"; the banner and the popover's failure line
+      // still read "SmithAgents is not installed on dev@build.example.", the sentence made
+      // before the rename
   }
 
   #[gpui_kit::test]
@@ -1028,6 +1089,10 @@ A name is a label (D4, D34, D48): **Rename…** works on the open Workspace, and
       // and the file is unchanged; with the same place it is Ok and only the name changes
       // Remove… on the open Workspace is still refused
   }
+
+  // crates/app/tests/workspace_vm.rs: Task 5's the_workspace_menu_and_the_runtime_menu, updated
+  // open Studio: rename enabled, remove disabled, reason OPEN_ANOTHER_FIRST; its runtime's
+  // Edit… enabled, no reason; the built-in Workspace open: rename enabled, no remove, no reason
   ```
 
   `the_open_workspace_cannot_be_edited_or_removed_and_local_is_never_removed` becomes `the_open_workspace_can_be_renamed_but_not_removed_and_local_is_never_removed`, with the same checks of what stays refused.
@@ -1045,17 +1110,17 @@ A name is a label (D4, D34, D48): **Rename…** works on the open Workspace, and
 ### Task 9: The guides and the design documents
 
 **Files:**
-- Modify: `docs/workspaces.md` (rewritten in section 1's words), `docs/limits.md` (lines ~7, ~34–36, ~65, ~113–118, ~145, ~232–236), `docs/plugins.md` (lines ~1521, ~1753, ~1947, ~1969), `docs/superpowers/specs/2026-11-23-smithagents-architecture-design.md` (the glossary's sentence at ~786–789, the roadmap's heading "Chain B  where a Workspace runs" at ~842, the open question at ~903–909), `docs/superpowers/specs/2026-11-28-workspaces-and-remote-runtimes-design.md` (its sentence "One daemon home is one Workspace")
+- Modify: `docs/workspaces.md` (rewritten in section 1's words), `docs/limits.md` (lines ~7, ~34–36, ~65, ~113–118, ~145, ~232–236), `docs/plugins.md` (the opening paragraph of **In the app**, and lines ~1521, ~1753, ~1947, ~1969; not the paragraph **Start an agent from this branch…**, which Task 10 rewords), `docs/superpowers/specs/2026-11-23-smithagents-architecture-design.md` (the glossary's sentence at ~786–789, the roadmap's heading "Chain B  where a Workspace runs" at ~842, the open question at ~903–909), `docs/superpowers/specs/2026-11-28-workspaces-and-remote-runtimes-design.md` (its sentence "One daemon home is one Workspace")
 - Test: none of its own (Task 10's test reads `docs/*.md`); every quoted text is the code's, so check each against its constant
 
 **What the guides say** (each text quoted as the code has it after Tasks 1 to 8):
 
 - `docs/workspaces.md`, in this order. **What a Workspace is**: the grouping you make in this app, a name and its runtimes, and with them their repositories, agents, intents, queues and routines; a **runtime** is a destination where a daemon runs and manages its agents: this computer, or another machine reached with `ssh`; this version uses a Workspace's first runtime only, and lists others a newer SmithAgents wrote as not used. **The built-in Workspace**: always there, never removed, its runtime this computer, whose daemon's folder is the app home; a new home names it "Main", and a home that had it named "Local" keeps that name. **The card and the start page**: the card's two elements (the Workspace's button, the runtime's line "Runtime: <shown name>"), the popover's lines in Task 7's order with each text, the names for assistive technology; the page's sentence (`PAGE_INTRO`), a Workspace's card with its runtimes' rows and its two menus as Task 5 and Task 8 have them, "Runtimes", "Not used: this version of SmithAgents uses a Workspace's first runtime only.", "Needs a newer SmithAgents", "This version of SmithAgents cannot read this runtime."; Rename… and a runtime's Edit…, and on the open Workspace what can and cannot change. **A runtime's name**: optional, 1 to 60 characters, shown by default as "This computer" or its SSH destination, unique among a Workspace's runtimes (the sentence), and a rename shows where the name is a label while the banner and a failure keep the name the connection started with until the Workspace is opened again. **A new Workspace**: Name, then Runtime name, Runtime and the SSH fields. **A runtime on another machine** (the chapter "A Workspace on another machine", reworded): every sentence of the banner and of a failure as Task 3's table has it, the reasons for a port-forward, "Repository path on <runtime>", `HTTPS_HELP`. **What a new runtime's daemon starts without**, **a sign-in per runtime** (was "per Workspace": each daemon reads its own `secrets.toml`), **limits** (each runtime's daemon owns its limits; never shared or added up), **switching and quitting** ("Connecting to the daemon on <runtime>…"), **removing a Workspace** (the question, with a line per runtime when there are several), **where the files are**, and **the list's file**: the design's D8 example with "Main", `runtime` and `more_runtimes`, a runtime's `id`, `name` and `connect`, what is kept as read and why, what an older SmithAgents does with the file (it opens each Workspace with its first runtime and keeps the rest), and that launching writes nothing. **When the list cannot be read**, **a second app process**, **another tool's files**, **not built / known gaps** (several runtimes in use: the second plan).
-- `docs/limits.md`: "With several Workspaces" becomes "With several runtimes": each runtime's daemon keeps its own limits, token counts, plan readings and **Agents working at once**; two runtimes on this computer read the same machine; nothing is added up across them. The popover paragraph says Task 7's lines. `<home>` is a runtime's daemon folder: the app home for the built-in Workspace's runtime, `~/.smithagents/app-workspaces/<id>/` for another Workspace's on this computer. "(the daemon of a Workspace on another machine, with HTTPS)" becomes "(a daemon on another machine, with HTTPS)".
-- `docs/plugins.md`: "Those decide which code a process loads or where it runs" becomes "Those decide which code a process loads, or where it finds its programs and its home"; "another Workspace's token variable" becomes "another runtime's token variable"; "the daemon of a Workspace on another machine" becomes "a daemon on another machine"; "on the machine the Workspace's daemon runs on" becomes "on the machine its daemon runs on".
+- `docs/limits.md`: "With several Workspaces" becomes "With several runtimes": each runtime's daemon keeps its own limits, token counts, plan readings and **Agents working at once**; two runtimes on this computer read the same machine; nothing is added up across them. The popover paragraph says Task 7's lines. `<home>` is a runtime's daemon folder: the app home for the built-in Workspace's runtime, and `~/.smithagents/app-workspaces/<id>/` for the runtime on this computer of any other Workspace. "(the daemon of a Workspace on another machine, with HTTPS)" becomes "(a daemon on another machine, with HTTPS)".
+- `docs/plugins.md`: in the opening paragraph of **In the app**, "What the desktop app shows of a plugin comes from the open Workspace's daemon" becomes "What the desktop app shows of a plugin comes from the daemon on the open Workspace's runtime"; "Those decide which code a process loads or where it runs" becomes "Those decide which code a process loads, or where it finds its programs and its home"; "another Workspace's token variable" becomes "another runtime's token variable"; "the daemon of a Workspace on another machine" becomes "a daemon on another machine"; "on the machine the Workspace's daemon runs on" becomes "on the daemon's machine".
 - The architecture design's glossary: "A Workspace has one or more runtimes. Each has its own daemon, with its own home and its own limits. The app's list holds a Workspace's runtimes in their order; until the second plan of 'A Workspace and its runtimes' the app uses the first only." The roadmap's heading: "Chain B  a Workspace's runtimes". The open question: marked resolved by `2026-11-30-workspace-runtimes-design.md` (peers put together in the app; the home-and-workers pick replaced). The older design's sentence: "A daemon's folder is one runtime of one Workspace."
 
-- [ ] **Step 1: Write the guides**, as above. Run `cargo test -p smithagents-app --test workspace_vm` to make sure no quoted constant was changed by mistake (the guides change no code).
+- [ ] **Step 1: Write the guides**, as above. Then run Task 10's phrase list over `docs/*.md` (not `docs/superpowers/`), by Task 10's rule: each file's lines joined (trimmed, joined by one space, runs of white space made one), any case, a phrase counting only where the next character is not a letter or the text ends. The phrases: `Where it runs`, `Workspace on another machine`, `Workspace on this computer`, `Workspaces on this computer`, `Workspace runs`, `Workspace is on`, `remote Workspace`, `local Workspace`, `SSH Workspace`, `Workspace's daemon`, `Workspace's token`, `Workspace's machine`, `this Workspace on`, `Workspace's banner`. Expected: none found, so the guides leave Task 10 nothing.
 
 - [ ] **Step 2: Check every quoted text against its constant or function** (`grep` each in `crates/app/src` and `crates/server/src`), and the guides' links and anchors (`#a-runtime-on-another-machine` and the other renamed headings, from every guide that links to them).
 
@@ -1069,7 +1134,7 @@ A name is a label (D4, D34, D48): **Rename…** works on the open Workspace, and
 
 **Files:**
 - Create: `crates/app/tests/vocabulary.rs`
-- Modify: `crates/app/src/record_actions_vm.rs` (`StartPlace`, `start_place`, `start_agent_question`), `crates/app/src/views/record_pane/actions.rs` (its one call of `start_place`, line ~622), and every comment and doc the test finds in `crates/app/src` and `crates/client/src` (on `main` today: `shell.rs`, `lib.rs`, `workspace_vm.rs`, `link.rs`, `app_state.rs`, `shell_state.rs`, `workspaces.rs`, `app_root.rs`, `views/record_pane.rs`, `views/settings/repositories.rs`, `views/workspaces/{mod.rs,form.rs}`, `crates/client/src/remote/{connect.rs,error.rs}`, `crates/client/src/api.rs`, less what earlier tasks reworded)
+- Modify: `crates/app/src/record_actions_vm.rs` (`StartPlace`, `start_place`, `start_agent_question`), `crates/app/src/views/record_pane/actions.rs` (its one call of `start_place`, line ~622), `docs/plugins.md` (the paragraph **Start an agent from this branch…** under **In the app**, which quotes the question: below), and every comment and doc the test finds in `crates/app/src` and `crates/client/src` (on `main` today, in the app: `shell.rs`, `lib.rs`, `workspace_vm.rs`, `link.rs`, `app_state.rs`, `shell_state.rs`, `workspaces.rs`, `app_root.rs`, `views/record_pane.rs`, `views/settings/repositories.rs`, `views/workspaces/{mod.rs,form.rs}`, less what earlier tasks reworded). In the client, only what the test names: on `main` today that is the one doc comment of `ForwardReason::Impostor` in `crates/client/src/remote/connect.rs` ("this Workspace's daemon"); nothing else of the client is reworded, since `feat/remote-runtimes` changes it
 - Test: `crates/app/tests/record_actions_vm.rs`, `crates/app/tests/record_pane.rs`
 
 **Interfaces:**
@@ -1080,6 +1145,7 @@ A name is a label (D4, D34, D48): **Rename…** works on the open Workspace, and
   pub fn start_place(runtime: &str, remote: bool) -> StartPlace;
   ```
 - Exact text (decision 9): for another machine, `<checks_out>` is `the branch of that name in the repository on <runtime>, as it is there now, into a new worktree on that machine`; everything else of the question is unchanged.
+- `docs/plugins.md`, the paragraph **Start an agent from this branch…**: "once the daemon has said, for that record, that a source repository of this Workspace whose `origin` names" becomes "once the daemon has said, for that record, that one of its source repositories whose `origin` names"; "The match, the checkout and the agent's commands all happen on the Workspace's runtime (this computer, or another machine); the question says which ("on this computer", or "on this Workspace's runtime (another machine)" and then "on that machine")." becomes "The match, the checkout and the agent's commands all happen on the open Workspace's runtime (this computer, or another machine); the question says which: "on this computer", or "in the repository on <runtime>", the runtime's name as the banner says it, and then "on that machine"." Nothing else of the paragraph changes.
 - The test's phrases, whatever the case (D3 and D47): `Where it runs`, `Workspace on another machine`, `Workspace on this computer`, `Workspaces on this computer`, `Workspace runs`, `Workspace is on`, `remote Workspace`, `local Workspace`, `SSH Workspace`, `Workspace's daemon`, `Workspace's token`, `Workspace's machine`, `this Workspace on`, `Workspace's banner`.
 - If `main` brought the install over SSH's sentences into this branch (Global Constraints), they are reworded here by the design's second table: "The folder of this Workspace on <name> cannot be written, so the daemon cannot be put there. Choose another folder with Edit…, or make it writable there." becomes "The daemon's folder on <runtime> cannot be written, so the daemon cannot be put there. Choose another folder with Edit…, or make it writable there."; "Port <port> is this Workspace's daemon's." becomes "Port <port> is this runtime's daemon's."; "… Upgrade… on the Workspace's banner replaces it, after asking." becomes "… Upgrade… on this runtime's row replaces it, after asking."; every `<name>` there is the runtime's shown name. A sentence another merged build added is reworded in the app's voice inside section 1's table.
 
@@ -1097,9 +1163,19 @@ A name is a label (D4, D34, D48): **Rename…** works on the open Workspace, and
       // line trimmed, a leading `//!`, `///`, `//` or `*` taken off, a trailing `\` taken off,
       // joined by one space, runs of white space made one space, lower-cased; so a phrase
       // broken across lines of a comment, a string or a paragraph is found
-      // each phrase, lower-cased, must not occur
+      // each phrase, lower-cased, must not occur: an occurrence counts only when the next
+      // character is not a letter, or the phrase ends the text (`occurs(text, phrase)`)
       assert!(found.is_empty(), "these files say a Workspace runs somewhere:\n{}", found.join("\n"));
       // `found`: "<path>: <phrase>: …<40 characters around it>…"
+  }
+
+  #[test]
+  fn a_phrase_counts_only_as_a_whole_word_at_its_end() {
+      assert!(!occurs("a workspace is only ever shown", "workspace is on"));
+      assert!(!occurs("the workspace is one of them", "workspace is on"));
+      assert!(occurs("a workspace is on build box", "workspace is on"));
+      assert!(occurs("a workspace is on", "workspace is on"));
+      assert!(occurs("where it runs.", "where it runs"));
   }
 
   // crates/app/tests/record_actions_vm.rs
@@ -1113,7 +1189,7 @@ A name is a label (D4, D34, D48): **Rename…** works on the open Workspace, and
 
 - [ ] **Step 2: Run them and see them fail** — `cargo test -p smithagents-app --test vocabulary 2>&1 | tail -40`. Expected: the files and phrases left.
 
-- [ ] **Step 3: Reword** `StartPlace`'s question and every comment and doc the test names, each in section 1's words (a comment that said "a Workspace on another machine" says "a runtime on another machine", "the Workspace's daemon" says "the runtime's daemon", and so on).
+- [ ] **Step 3: Reword** `StartPlace`'s question, the guide's paragraph that quotes it (as above), and every comment and doc the test names (in the client, those only), each in section 1's words (a comment that said "a Workspace on another machine" says "a runtime on another machine", "the Workspace's daemon" says "the runtime's daemon", and so on).
 
 - [ ] **Step 4: Run the full check.** Expected: clean.
 
@@ -1123,7 +1199,7 @@ A name is a label (D4, D34, D48): **Rename…** works on the open Workspace, and
 
 ## Decisions made while planning
 
-1. **A daemon sentence the design did not list.** `NO_REPOSITORY` in `crates/server/src/record_intent.rs` (plugin tools' second plan, merged after the design was written) says "…not a source repository of this Workspace", and two comments (`api.rs`, `service.rs`) name a Workspace. Task 4 rewords them by D49's pattern ("…of this daemon"); the vocabulary test would refuse them otherwise. Cost if wrong: one constant and its two tests.
+1. **A daemon sentence the design did not list.** `NO_REPOSITORY` in `crates/server/src/record_intent.rs` (plugin tools' second plan, merged after the design was written) says "…not a source repository of this Workspace", and two comments (`api.rs`, `service.rs`) name a Workspace. Task 4 rewords them by D49's pattern ("…of this daemon"), with the guide's quotations of the sentence and its row of `GET /v1/repos/match`; the vocabulary test would refuse them otherwise. Cost if wrong: one constant, its two tests and two places of `docs/plugins.md`.
 2. **The model's shape.** `Workspace { id, name, runtimes }` with `runtimes` private and never empty; today's `Runtime` enum becomes `Place`, and `Runtime` is the design's struct. `Entry` goes: a Workspace whose first runtime this version cannot use is a `Workspace` whose first entry is `Kept`. Why: the design's types, and one place for "never empty". Cost if wrong: names.
 3. **`more_runtimes` that is not a list of runtimes** (`[]`, `null`, a value of another type) is a key this version does not know, kept with its value; the writer writes `more_runtimes` only when a Workspace has more than one runtime. Why: a placeholder `null` for an empty list would change what the file holds. Cost if wrong: the second plan, which adds runtimes, writes over such a value at the same place.
 4. **A key the writer leaves out is taken out** (`shift_remove`), never written as `null`: a first runtime read as `{"kind": "local", "id": "<its Workspace's id>", "nice": 1, "name": null, "connect": true}` is written `{"kind": "local", "nice": 1}`. Why: D8's "left out". Cost if wrong: a hand-written `null` or `true` does not survive a save; both mean what absence means.
@@ -1134,9 +1210,9 @@ A name is a label (D4, D34, D48): **Rename…** works on the open Workspace, and
 9. **The plugin tools' start question names the runtime** on another machine ("…in the repository on <runtime>, as it is there now…"), with the link's sentence name. Why: it is a safety question, and naming the machine is more exact than "this Workspace's runtime (another machine)"; with several runtimes (the fourth plan) it must name one anyway. Cost if wrong: one sentence.
 10. **Rename… and a runtime's Edit… stay disabled on the open Workspace until Task 8**, which brings the path that shows a new name at once, so no task leaves a label that lags behind the list.
 11. **The card gets a new name through a weak handle the root keeps** on the open shell's card (`AppRoot::card`), and the shell's state through `set_workspace_name`; the root still keeps no strong handle on either. Why: one explicit path (D4's cost), testable without a link.
-12. **The New form's runtime name has no placeholder while the SSH destination is blank.** Why: "user@host" there would read as a name to type. Cost if wrong: one condition.
-13. **The vocabulary test joins each file's lines** (comment markers and a string's trailing `\` taken off) before it looks, so a phrase broken across two lines is found. Cost if wrong: a rare false finding, reworded where it is.
-14. **`ShellOptions.workspace_name` and `workspace_is_remote` keep their names and places**, and `runtime_name` is added at the end, so `feat/secrets-service`'s additions at the ends of `shell.rs` and `shell_state.rs` meet no rename. `ShellState::workspace_name` stays the open Workspace's name as shown, a label.
+12. **The runtime name's placeholder follows what the form holds, in the New form and the Edit form alike, and there is none while the SSH destination is blank.** Why: "user@host" there would read as a name to type. Cost if wrong: one condition.
+13. **The vocabulary test joins each file's lines** (comment markers and a string's trailing `\` taken off) before it looks, so a phrase broken across two lines is found, and a phrase counts only when the next character is not a letter or it ends the text ("a Workspace is only" is not "a Workspace is on"). Cost if wrong: a rare false finding, reworded where it is.
+14. **`ShellOptions.workspace_name` and `workspace_is_remote` keep their names and places**, and `runtime_name` is added at the end, so `feat/secrets-service`'s additions at the ends of `shell.rs` and `shell_state.rs` meet no rename (a textual conflict where both append is still expected, and both are kept). `ShellState::workspace_name` stays the open Workspace's name as shown, a label nothing reads after Task 10, kept current for the later plans.
 15. **`Rename…` is offered for every Workspace**, also one whose first runtime this version cannot use (D45's table); on `main` such an entry could only be removed. Its runtime is written back exactly as read.
 16. **The frozen older reader lives in `crates/app/tests/older_app/`**, a module of one test binary, so it is never compiled into the app.
 
