@@ -497,6 +497,49 @@ fn a_plan_is_checked_against_the_contracts_limits() {
         with(&|p| p.source_version = Some("v".repeat(4097))).unwrap_err(),
         ContractError::SourceVersionTooLong
     );
+    // Each request's headers: at most 32, of at most 8 KiB, names and
+    // values together.
+    assert_eq!((MAX_PLAN_HEADERS, MAX_PLAN_HEADER_BYTES), (32, 8192));
+    let headers = |n: usize| -> Vec<(String, String)> {
+        (0..n)
+            .map(|k| (format!("x-fixture-{k}"), "v".into()))
+            .collect()
+    };
+    assert!(with(&|p| p.requests[1].headers = headers(32)).is_ok());
+    assert_eq!(
+        with(&|p| p.requests[1].headers = headers(33)).unwrap_err(),
+        ContractError::TooManyPlanHeaders(33)
+    );
+    let sized = |bytes: usize| -> Vec<(String, String)> {
+        let name = "x-fixture";
+        vec![
+            ("accept".into(), "text/plain".into()),
+            (
+                name.into(),
+                "v".repeat(bytes - name.len() - "accepttext/plain".len()),
+            ),
+        ]
+    };
+    assert!(with(&|p| p.requests[1].headers = sized(8192)).is_ok());
+    assert_eq!(
+        with(&|p| p.requests[1].headers = sized(8193)).unwrap_err(),
+        ContractError::PlanHeadersTooLarge
+    );
+    // A request's headers are its own: two at the limit pass together.
+    assert!(with(&|p| p.requests.iter_mut().for_each(|r| r.headers = sized(8192))).is_ok());
+    // Counted before any is read: 33 too large ones are too many.
+    assert_eq!(
+        with(&|p| p.requests[0].headers = vec![("x".into(), "v".repeat(8192)); 33]).unwrap_err(),
+        ContractError::TooManyPlanHeaders(33)
+    );
+    assert_eq!(
+        ContractError::TooManyPlanHeaders(33).to_string(),
+        "a planned request has too many headers: 33 (at most 32)"
+    );
+    assert_eq!(
+        ContractError::PlanHeadersTooLarge.to_string(),
+        "a planned request's headers are larger than 8 KiB, names and values together"
+    );
 }
 
 /// One change to a plan, and its name.

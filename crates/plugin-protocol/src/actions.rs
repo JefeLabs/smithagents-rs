@@ -20,7 +20,7 @@ use serde_json::{Map, Number, Value};
 use crate::fields::{EnumValue, FieldDecl, FieldType, BUILT_IN_FIELDS, MAX_TAGS, MAX_TAG_CHARS};
 use crate::manifest::{check_text, Manifest, ManifestError, MAX_LABEL_CHARS};
 use crate::text::hidden;
-use crate::types::{is_web_url, Item, MAX_URL_BYTES};
+use crate::types::{is_blank_text, is_web_url, Item, MAX_URL_BYTES};
 
 /// The most actions a plugin declares.
 pub const MAX_ACTIONS: usize = 32;
@@ -68,7 +68,7 @@ const MAX_INPUTS_BYTES: usize = 256 * 1024;
 const MAX_ARGS: usize = max_args!();
 const MAX_ARG_CHARS: usize = max_arg_chars!();
 /// The most characters of a literal `cwd`.
-const MAX_CWD_CHARS: usize = 1024;
+pub(crate) const MAX_CWD_CHARS: usize = 1024;
 /// The exit codes a command binding may give the meaning "refused": any
 /// but 0, which is success.
 const REFUSED_EXIT_CODES: RangeInclusive<i32> = 1..=255;
@@ -190,8 +190,9 @@ pub struct InputDecl {
     /// A `text` that may hold line breaks; only a `text` may be multiline.
     #[serde(default)]
     pub multiline: bool,
-    /// A run is refused without a value: absent, null, a text that is empty
-    /// or only white space, or an empty list.
+    /// A run is refused without a value: absent, null, a text that is
+    /// blank (empty, or only white space and hidden characters), or an
+    /// empty list.
     #[serde(default)]
     pub required: bool,
     /// An `enum` input's values, which it needs: 1 to 64, each once, with
@@ -328,7 +329,8 @@ impl ActionDecl {
     ///
     /// [`InputError`] when `inputs` is not an object; holds a key the
     /// action does not declare; lacks a required input (absent, null, a
-    /// text that is empty or only white space, or an empty list); or holds
+    /// blank text, which is empty or only white space and
+    /// [hidden](crate::text::hidden) characters, or an empty list); or holds
     /// a value that does not fit: a `text` is a string of at most 65,536
     /// bytes, with no line break (`\n`, `\r`, U+0085, U+2028, U+2029)
     /// unless it is multiline; a `number` is finite; a `bool` true or
@@ -371,13 +373,14 @@ impl ActionDecl {
     }
 }
 
-/// No value for a required input: null, a text that is empty or only white
-/// space, or an empty list. A text with content is kept as given, its
-/// spaces included.
+/// No value for a required input: null, a text that is blank by a plan
+/// summary's rule (empty, or only white space and hidden characters), or
+/// an empty list. A text with content is kept as given, its spaces
+/// included.
 fn is_blank(value: &Value) -> bool {
     match value {
         Value::Null => true,
-        Value::String(s) => s.trim().is_empty(),
+        Value::String(s) => is_blank_text(s),
         Value::Array(a) => a.is_empty(),
         _ => false,
     }
@@ -882,6 +885,69 @@ fn check_placeholder(p: Placeholder<'_>, a: &ActionDecl, m: &Manifest) -> Result
                 Ok(())
             } else {
                 Err(INPUT_PLACEHOLDER)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The numbers `ManifestError`'s action sentences write out are their
+    /// constants': a constant changed alone fails here.
+    #[test]
+    fn the_sentences_restate_their_constants() {
+        fn from_to<T: std::fmt::Display>(r: &RangeInclusive<T>) -> String {
+            format!("{} to {}", r.start(), r.end())
+        }
+        let action = || "finish".to_string();
+        for (e, rule, shown) in [
+            (
+                ManifestError::TooManyActions,
+                format!("more than {MAX_ACTIONS} actions"),
+                None,
+            ),
+            (
+                ManifestError::ActionResources { action: action() },
+                format!("more than {MAX_APPLIES_TO},"),
+                Some(format!("1 to {MAX_APPLIES_TO} of")),
+            ),
+            (
+                ManifestError::TooManyInputs { action: action() },
+                format!("more than {MAX_INPUTS} inputs"),
+                None,
+            ),
+            (
+                ManifestError::ActionNeedsContract { action: action() },
+                format!("needs contract {ACTIONS_CONTRACT}"),
+                None,
+            ),
+            (
+                ManifestError::BadActionCwd { action: action() },
+                format!("at most {MAX_CWD_CHARS} characters"),
+                None,
+            ),
+            (
+                ManifestError::ActionTimeout {
+                    action: action(),
+                    secs: 0,
+                },
+                format!("outside {} seconds", from_to(&ACTION_TIMEOUT_SECS)),
+                None,
+            ),
+            (
+                ManifestError::ActionExitCodes { action: action() },
+                format!("must be {}, each once", from_to(&REFUSED_EXIT_CODES)),
+                Some(format!(
+                    "must be {}, each listed once",
+                    from_to(&REFUSED_EXIT_CODES)
+                )),
+            ),
+        ] {
+            assert!(e.rule().contains(&rule), "{}: {rule}", e.rule());
+            if let Some(shown) = shown {
+                assert!(e.to_string().contains(&shown), "{e}: {shown}");
             }
         }
     }

@@ -11,10 +11,9 @@
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::Value;
 
-use crate::types::{ActionOutcome, ActionPlan, ActionRequest};
 use crate::types::{
-    Auth, HostApi, HttpError, HttpMethod, HttpRequest, HttpResponse, Item, LogLevel, Plugin,
-    PluginError, SyncPage, SyncRequest,
+    ActionOutcome, ActionPlan, ActionRequest, Auth, HostApi, HttpError, HttpMethod, HttpRequest,
+    HttpResponse, Item, LogLevel, Plugin, PluginError, SyncPage, SyncRequest,
 };
 
 #[doc(hidden)]

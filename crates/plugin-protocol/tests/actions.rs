@@ -230,18 +230,39 @@ fn an_action_is_read_with_its_command_binding() {
 
 #[test]
 fn a_binding_takes_no_key_it_does_not_know_and_an_action_needs_its_effect() {
+    // The 1-based line of `needle`'s first place in `text`.
+    let line_of = |text: &str, needle: &str| {
+        let at = text.find(needle).expect("the needle is in the text");
+        Some(text[..at].matches('\n').count() + 1)
+    };
     // A binding cannot be given a shell or variables of its own: an
-    // unknown key in `[actions.command]` is not a manifest.
-    for to in [
-        "output = \"json\"\nshell = true\n",
-        "output = \"json\"\n\n[actions.command.env]\nTOKEN = \"token\"\n",
+    // unknown key in `[actions.command]` is not a manifest, and the error
+    // points at that key.
+    for (to, key) in [
+        ("output = \"json\"\nshell = true\n", "shell = true"),
+        (
+            "output = \"json\"\n\n[actions.command.env]\nTOKEN = \"token\"\n",
+            "[actions.command.env]",
+        ),
     ] {
-        let err = parse(&change(&work_finish(), "output = \"json\"\n", to)).unwrap_err();
-        assert!(matches!(err, ManifestError::Toml { .. }), "{to}: {err:?}");
+        let text = change(&work_finish(), "output = \"json\"\n", to);
+        assert_eq!(
+            parse(&text).unwrap_err(),
+            ManifestError::Toml {
+                line: line_of(&text, key)
+            },
+            "{to}"
+        );
     }
-    // Nor is an action that does not say what it changes: none is assumed.
-    let err = parse(&change(&work_finish(), "effect = \"local\"\n", "")).unwrap_err();
-    assert!(matches!(err, ManifestError::Toml { .. }), "{err:?}");
+    // Nor is an action that does not say what it changes: none is assumed,
+    // and the error points at the action that lacks it.
+    let text = change(&work_finish(), "effect = \"local\"\n", "");
+    assert_eq!(
+        parse(&text).unwrap_err(),
+        ManifestError::Toml {
+            line: line_of(&text, "[[actions]]")
+        }
+    );
 }
 
 #[test]
@@ -858,7 +879,7 @@ fn each_refusal_has_a_rule_that_quotes_nothing() {
         ),
         (
             ManifestError::BadActionCwd { action: action() },
-            "an action's command directory is neither an absolute path nor one placeholder",
+            "an action's command directory is neither one placeholder the action can fill nor a plain absolute path of at most 1024 characters",
         ),
         (
             ManifestError::ActionTimeout {
@@ -881,6 +902,11 @@ fn each_refusal_has_a_rule_that_quotes_nothing() {
             "{shown}"
         );
     }
+    // The directory's full message says what a usable one is.
+    assert_eq!(
+        ManifestError::BadActionCwd { action: action() }.to_string(),
+        "action \"finish\": [actions.command] cwd must be exactly one placeholder the action can fill, or a plain absolute path of at most 1024 characters"
+    );
 }
 
 #[test]
@@ -1328,7 +1354,16 @@ fn for_no_value_an_optional_input_is_left_out_or_null() {
 #[test]
 fn a_required_text_of_only_white_space_is_missing_and_one_with_content_is_kept_as_given() {
     let a = comment();
-    for body in [" ", "   ", " \t\n\r\n ", "\u{a0}\u{3000}"] {
+    // Blank by a plan summary's rule: white space and hidden characters
+    // only, a lone zero-width space included.
+    for body in [
+        " ",
+        "   ",
+        " \t\n\r\n ",
+        "\u{a0}\u{3000}",
+        "\u{200b}",
+        " \u{200b}\u{202e} ",
+    ] {
         assert_eq!(
             a.check_inputs(&json!({ "body": body })).unwrap_err(),
             InputError::Missing("body".into()),

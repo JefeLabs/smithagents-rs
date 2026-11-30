@@ -74,8 +74,8 @@ pub use manifest::{
 pub use tools::{IconDecl, Placement, ToolDecl};
 pub use types::{
     ActionOutcome, ActionPlan, ActionRequest, MAX_PLAN_BODY_BYTES, MAX_PLAN_DETAILS,
-    MAX_PLAN_REQUESTS, MAX_PLAN_TEXT_BYTES, MAX_PLAN_URL_BYTES, MAX_SOURCE_VERSION_BYTES,
-    NO_ACTIONS,
+    MAX_PLAN_HEADERS, MAX_PLAN_HEADER_BYTES, MAX_PLAN_REQUESTS, MAX_PLAN_TEXT_BYTES,
+    MAX_PLAN_URL_BYTES, MAX_SOURCE_VERSION_BYTES, NO_ACTIONS,
 };
 pub use types::{
     Auth, ContractError, HostApi, HttpError, HttpMethod, HttpRequest, HttpResponse, Item, LogLevel,

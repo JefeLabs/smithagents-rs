@@ -27,6 +27,11 @@ pub const MAX_PLAN_BODY_BYTES: usize = 1024 * 1024;
 pub const MAX_PLAN_URL_BYTES: usize = 4096;
 /// The most bytes of a plan's `source_version`.
 pub const MAX_SOURCE_VERSION_BYTES: usize = 4096;
+/// The most headers of each planned request.
+pub const MAX_PLAN_HEADERS: usize = 32;
+/// The most bytes of each planned request's headers, names and values
+/// together.
+pub const MAX_PLAN_HEADER_BYTES: usize = 8 * 1024;
 
 /// One sync call: which resource to fetch, from which cursor, with which settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -132,6 +137,10 @@ pub enum ContractError {
     PlanUrlTooLong,
     #[error("the plan's source_version is longer than {} KiB", MAX_SOURCE_VERSION_BYTES / 1024)]
     SourceVersionTooLong,
+    #[error("a planned request has too many headers: {0} (at most {max})", max = MAX_PLAN_HEADERS)]
+    TooManyPlanHeaders(usize),
+    #[error("a planned request's headers are larger than {} KiB, names and values together", MAX_PLAN_HEADER_BYTES / 1024)]
+    PlanHeadersTooLarge,
 }
 
 /// An absolute `http` or `https` URL with a host, written out plainly: no
@@ -143,6 +152,13 @@ pub(crate) fn is_web_url(raw: &str) -> bool {
     url::Url::parse(raw).is_ok_and(|u| {
         matches!(u.scheme(), "http" | "https") && u.host_str().is_some_and(|h| !h.is_empty())
     })
+}
+
+/// Blank: nothing is left once white space and [hidden](crate::text::hidden)
+/// characters are set aside. The one rule for a plan's summary and a
+/// required text input.
+pub(crate) fn is_blank_text(text: &str) -> bool {
+    text.chars().all(|c| c.is_whitespace() || hidden(c))
 }
 
 fn check_id(id: &str) -> Result<(), ContractError> {
@@ -518,9 +534,15 @@ pub struct ActionPlan {
     /// most 4 KiB.
     pub details: Vec<String>,
     /// What the daemon sends, in order, once the run is approved: 1 to 10,
-    /// each URL at most 4 KiB, the bodies at most 1 MiB together. A
-    /// request names its secret by key ([`HttpRequest::auth`]); the host
-    /// adds the value only as it sends.
+    /// each URL at most 4 KiB, each with at most 32 headers of at most
+    /// 8 KiB together, the bodies at most 1 MiB together. A request names
+    /// its secret by key ([`HttpRequest::auth`]); the host adds the value
+    /// only as it sends.
+    ///
+    /// Each request must also pass the rules a sync's request does (a host
+    /// the manifest declares, `https` on port 443, no header a plugin may
+    /// not set); a later build refuses a plan whose request breaks them,
+    /// and sends nothing.
     pub requests: Vec<HttpRequest>,
     /// What the plugin saw of the target when it planned, such as its
     /// `updated_at`; at most 4 KiB. A plan asked for again with another
@@ -535,11 +557,12 @@ impl ActionPlan {
     ///
     /// The first rule the plan breaks, counts and sizes first so that no
     /// more is read than the limits allow: fewer than 1 or more than 10
-    /// requests; more than 20 details; a summary or detail over 4 KiB; a
-    /// summary that is blank (white space and
-    /// [hidden](crate::text::hidden) characters only); request bodies over
-    /// 1 MiB together; a request URL over 4 KiB; a `source_version` over
-    /// 4 KiB.
+    /// requests; more than 20 details; a request with more than 32
+    /// headers, or with headers over 8 KiB, names and values together; a
+    /// summary or detail over 4 KiB; a summary that is blank (white space
+    /// and [hidden](crate::text::hidden) characters only); request bodies
+    /// over 1 MiB together; a request URL over 4 KiB; a `source_version`
+    /// over 4 KiB.
     pub fn validate(&self) -> Result<(), ContractError> {
         if !(1..=MAX_PLAN_REQUESTS).contains(&self.requests.len()) {
             return Err(ContractError::PlanRequests(self.requests.len()));
@@ -547,13 +570,29 @@ impl ActionPlan {
         if self.details.len() > MAX_PLAN_DETAILS {
             return Err(ContractError::TooManyPlanDetails(self.details.len()));
         }
+        if let Some(r) = self
+            .requests
+            .iter()
+            .find(|r| r.headers.len() > MAX_PLAN_HEADERS)
+        {
+            return Err(ContractError::TooManyPlanHeaders(r.headers.len()));
+        }
+        if self.requests.iter().any(|r| {
+            r.headers
+                .iter()
+                .map(|(name, value)| name.len() + value.len())
+                .sum::<usize>()
+                > MAX_PLAN_HEADER_BYTES
+        }) {
+            return Err(ContractError::PlanHeadersTooLarge);
+        }
         if std::iter::once(&self.summary)
             .chain(&self.details)
             .any(|text| text.len() > MAX_PLAN_TEXT_BYTES)
         {
             return Err(ContractError::PlanTextTooLong);
         }
-        if self.summary.chars().all(|c| c.is_whitespace() || hidden(c)) {
+        if is_blank_text(&self.summary) {
             return Err(ContractError::NoPlanSummary);
         }
         let bodies: usize = self

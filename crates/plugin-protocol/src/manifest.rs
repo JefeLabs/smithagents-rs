@@ -1007,7 +1007,7 @@ pub enum ManifestError {
     /// `why` is a fixed sentence that quotes nothing from the file.
     #[error("action {action:?}: [actions.command] args: {why}")]
     BadActionArgs { action: String, why: &'static str },
-    #[error("action {action:?}: [actions.command] cwd must be an absolute path or exactly one placeholder")]
+    #[error("action {action:?}: [actions.command] cwd must be exactly one placeholder the action can fill, or a plain absolute path of at most {max} characters", max = actions::MAX_CWD_CHARS)]
     BadActionCwd { action: String },
     #[error("action {action:?}: [actions.command] timeout_secs {secs} is outside 1 to {max}", max = actions::ACTION_TIMEOUT_SECS.end())]
     ActionTimeout { action: String, secs: u32 },
@@ -1191,7 +1191,7 @@ impl ManifestError {
             }
             ManifestError::BadActionArgs { .. } => "an action's command arguments are not valid",
             ManifestError::BadActionCwd { .. } => {
-                "an action's command directory is neither an absolute path nor one placeholder"
+                "an action's command directory is neither one placeholder the action can fill nor a plain absolute path of at most 1024 characters"
             }
             ManifestError::ActionTimeout { .. } => {
                 "an action's command timeout is outside 1 to 1800 seconds"

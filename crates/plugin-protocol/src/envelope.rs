@@ -2,9 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::{ActionOutcome, ActionPlan, ActionRequest};
 use crate::types::{
-    HttpError, HttpRequest, HttpResponse, LogLevel, PluginError, SyncPage, SyncRequest,
+    ActionOutcome, ActionPlan, ActionRequest, HttpError, HttpRequest, HttpResponse, LogLevel,
+    PluginError, SyncPage, SyncRequest,
 };
 
 /// Host to plugin.

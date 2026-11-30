@@ -34,8 +34,8 @@ for the resource's `interval_secs` before the next run.
 A resource may declare its items' fields with types, so that the daemon can
 check them, sort and filter by them, and a plugin may put **tools** on the
 app's icon rail, each opening a **view** of one resource. All of this is
-declared in the manifest and read by the daemon only: the contract stays at
-version 1, and a plugin's code returns the same `Item`s as before.
+declared in the manifest and read by the daemon only: a plugin of contract 1
+can declare it, and its code returns the same `Item`s as before.
 
 A plugin never touches the network, the disk or a secret directly. Its only
 line to the world is the host's `http` function. The host checks every request
@@ -112,8 +112,9 @@ stops its runs until settings change or a manual sync), `RateLimited { retry_aft
 of that time and the resource's interval), `Settings` (the settings are wrong;
 the plugin waits for new ones), `Http` and `Other` (the run fails and is
 retried with a back-off that starts at 30 seconds, doubles, and stops at 30
-minutes). `Refused` and `Conflict` are an action's (below); from a sync they
-are retried like `Other`.
+minutes).
+`Refused` and `Conflict` are an action's (below); from a sync they are
+retried like `Other`.
 
 A plugin that panics or does not answer within 60 seconds is stopped; see
 [host modes](#host-modes-and-discovery) for what that means in each mode.
@@ -131,14 +132,19 @@ these calls yet: carrying out a run comes with a later build.
   against the action's declarations) and `settings` (as a sync gets them).
   It answers an `ActionPlan`: a `summary` a person approves (not blank, at
   most 4 KiB), `details` (at most 20, each at most 4 KiB), the `requests`
-  to send once the run is approved (1 to 10, each URL at most 4 KiB, their
-  bodies at most 1 MiB together, each naming its secret by key as during a
-  sync), and a `source_version` (at most 4 KiB) for what the plugin saw of
-  the target. A plan that breaks a limit is refused
-  (`ActionPlan::validate`). Two plans send the same when their requests
-  (method, URL, headers, body, `auth`) and `source_version` are equal; a
-  summary or a detail alone does not change that
-  (`ActionPlan::sends_the_same`).
+  to send once the run is approved (1 to 10, each URL at most 4 KiB, each
+  with at most 32 headers of at most 8 KiB together, names and values,
+  their bodies at most 1 MiB together, each naming its secret by key as
+  during a sync), and a `source_version` (at most 4 KiB) for what the
+  plugin saw of the target. A plan that breaks a limit is refused
+  (`ActionPlan::validate`). Each request must also pass the rules a sync's
+  request does (a host the manifest declares, `https` on port 443, no
+  header a plugin may not set); a later build refuses a plan whose request
+  breaks them, and sends nothing. Two plans send the same when their
+  requests (method, URL, headers, body, `auth`) and `source_version` are
+  equal; headers are compared in order, so a plugin that builds them from
+  a map should give them in a fixed order. A summary or a detail alone
+  does not change that (`ActionPlan::sends_the_same`).
 - `complete_action` gets the request, the plan and the answers to the
   plan's requests, in order. It answers an `ActionOutcome`: a `message`, a
   `url` that is shown only when it is an absolute `http` or `https` address
@@ -575,7 +581,8 @@ inputs = [
   to draw as it draws settings. Each has a `key` in a field key's form
   (`^[a-z][a-z0-9_]{0,63}$`, once in the action), a `label` and a field
   `type` other than `ref`. `required = true` refuses a run without a value
-  (absent, null, a text that is empty or only white space, or an empty
+  (absent, null, a text of nothing but white space and
+  [hidden characters](#the-manifest), as a plan's summary, or an empty
   list); a text with content is kept as given, its spaces included. A
   `text` input is one line unless `multiline = true`, which only a `text`
   may have. An `enum` input lists its `values`, 1 to 64, each value and
@@ -1364,7 +1371,7 @@ runs `fake-vault get team/jira-token`.
   `needs_setup`, as any installed plugin with commands does; it is never
   listed in `providers`, and an entry that points at it resolves to
   `no plugin named ID provides secrets`.
-- **The contract stays 1.** The role and its binding are declarations the
+- **No newer contract is needed.** The role and its binding are declarations the
   host reads; no function and no type on the wire is added. A provider
   fulfilled by the plugin's own code needs a function in the contract, and
   so waits for a later contract version.
@@ -2889,6 +2896,8 @@ Do not paste it into a bug report; it is not in the daemon's log by design.
 | An action's inputs together, as compact JSON | 256 KiB |
 | An action's command: arguments (each member of a group counts as one); one word or group member; a literal `cwd` | 64; 1 to 512 characters; 1 to 1024 characters |
 | An action's command: `timeout_secs`; `refused_exit` codes | 1 to 1800 seconds (60 when left out); 1 to 255, each once |
+| Headers of each request of an action's plan | 32 |
+| Bytes of each planned request's headers, names and values together | 8 KiB |
 
 The feedback sentences print sizes as "MB" (`10 MB`, `100 MB`); they are
 binary megabytes, as in this table.
