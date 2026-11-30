@@ -1,7 +1,9 @@
 //! GPUI-free shell state: the agent list, open tabs, selection, the
 //! connection, the intents, the agent defaults, the limits status, the
-//! plugins and their tools ([`PluginsModel`]), and the daemon's machine and
-//! the path to it, driven by [`Action`]s.
+//! plugins and their tools ([`PluginsModel`]), the daemon's machine and the
+//! path to it, and the daemon's secrets overview (where each secret and
+//! each variable of the agent's environment points, never a value), driven
+//! by [`Action`]s.
 //! Applying one returns the [`Effect`]s the view layer must carry out. Chat
 //! content is not kept here; it belongs to the web tab.
 
@@ -16,6 +18,7 @@ use smithagents_core::ids::{AgentId, IntentId};
 use smithagents_core::intent::{AgentDefaults, Intent};
 use smithagents_core::limits::LimitsStatus;
 use smithagents_core::plugin::{PluginStatus, ToolInfo};
+use smithagents_core::secrets::SecretsOverview;
 
 use crate::plugins_model::PluginsModel;
 
@@ -97,6 +100,15 @@ pub enum Action {
     /// The tools, as the link reads them again after a plugin event:
     /// replaces the tools; ignored while the plugins are not known.
     ToolsLoaded(Vec<ToolInfo>),
+    /// The daemon's secrets overview, as the link reads it at connect, after
+    /// each `secrets_updated` event and after each secrets command: replaces
+    /// the overview.
+    SecretsLoaded(SecretsOverview),
+    /// The overview could not be read at connect, and this is sent in the
+    /// place of `SecretsLoaded`: drops the overview, which may be from a
+    /// daemon that has restarted since. A read that fails while connected
+    /// sends nothing, and the last overview stays.
+    SecretsUnknown,
 }
 
 /// Work for the view layer after an action.
@@ -127,6 +139,7 @@ pub struct ShellModel {
     daemon_host: Option<HostInfo>,
     data_path: Option<PathInUse>,
     plugins: PluginsModel,
+    secrets: Option<SecretsOverview>,
     /// Counts the changes to what the shell draws from the model.
     revision: u64,
 }
@@ -229,13 +242,21 @@ impl ShellModel {
         &self.plugins
     }
 
+    /// The daemon's secrets overview, once loaded; kept across a reconnect
+    /// until the read at the next connect answers, and gone when that read
+    /// fails ([`Action::SecretsUnknown`]).
+    pub fn secrets(&self) -> Option<&SecretsOverview> {
+        self.secrets.as_ref()
+    }
+
     /// Counts the changes to what the shell draws from the model: the agents,
     /// the repositories, the selection, the tabs, the connection, the intents,
     /// the agent defaults, the limits status, the plugins, their tools and
-    /// their records' data revisions, the daemon's host and the path. An
-    /// action that leaves it unchanged (a streamed chunk, a replayed event,
-    /// an older copy of an intent, a limits status that differs only in its
-    /// time, chat content the web tab shows) needs no redraw.
+    /// their records' data revisions, the daemon's host, the path and the
+    /// secrets overview. An action that leaves it unchanged (a streamed
+    /// chunk, a replayed event, an older copy of an intent, a limits status
+    /// that differs only in its time, an overview read again unchanged, chat
+    /// content the web tab shows) needs no redraw.
     pub fn revision(&self) -> u64 {
         self.revision
     }
@@ -333,6 +354,12 @@ impl ShellModel {
             Action::DataPathChanged(path) => {
                 std::mem::replace(&mut self.data_path, path) != self.data_path
             }
+            Action::SecretsLoaded(overview) => {
+                let changed = self.secrets.as_ref() != Some(&overview);
+                self.secrets = Some(overview);
+                changed
+            }
+            Action::SecretsUnknown => self.secrets.take().is_some(),
         };
         if changed {
             self.revision += 1;

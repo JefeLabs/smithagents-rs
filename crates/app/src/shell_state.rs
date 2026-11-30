@@ -38,7 +38,8 @@ use crate::appearance::AppearanceRuntime;
 use crate::layout_store::{LeftPaneLayout, MAX_LEFT_PANE_WIDTH, MIN_LEFT_PANE_WIDTH};
 use crate::limits_vm::{runtime_info, LocalZone, RuntimeInfoVm};
 use crate::link::{
-    AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkFailure, ToolCommands,
+    AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkFailure, SecretCommands,
+    ToolCommands,
 };
 use crate::model::{Action, Connection, Effect, ShellModel};
 use crate::tabs::{PlaceholderHost, TabError, TabManager, DEFAULT_PAGE_ORIGIN};
@@ -183,6 +184,8 @@ pub struct ShellState {
     feedback_commands: Option<Rc<dyn FeedbackCommands>>,
     /// Replaces the link for tool commands (headless tests).
     tool_commands: Option<Rc<dyn ToolCommands>>,
+    /// Replaces the link for the secrets commands (headless tests).
+    secret_commands: Option<Rc<dyn SecretCommands>>,
     /// What this Workspace's tools draw (see [`IconCache`]).
     tool_icons: IconCache,
     /// The right-placed tool the right dock shows in place of its entry,
@@ -273,6 +276,7 @@ impl ShellState {
             intent_commands: None,
             feedback_commands: None,
             tool_commands: None,
+            secret_commands: None,
             tool_icons: IconCache::default(),
             right_tool: None,
             selected_record: None,
@@ -446,6 +450,20 @@ impl ShellState {
     /// Replaces the link for tool commands.
     pub(crate) fn set_tool_commands(&mut self, commands: Rc<dyn ToolCommands>) {
         self.tool_commands = Some(commands);
+    }
+
+    /// Where the Secrets section's commands go: the injected commands if
+    /// any, else the link; `None` when the shell runs offline.
+    pub fn secret_commands(&self) -> Option<&dyn SecretCommands> {
+        match &self.secret_commands {
+            Some(commands) => Some(commands.as_ref()),
+            None => self.link.as_ref().map(|link| link as &dyn SecretCommands),
+        }
+    }
+
+    /// Replaces the link for the secrets commands.
+    pub(crate) fn set_secret_commands(&mut self, commands: Rc<dyn SecretCommands>) {
+        self.secret_commands = Some(commands);
     }
 
     /// What decides the tools' icons.

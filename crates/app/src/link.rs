@@ -44,8 +44,10 @@ use tokio::time::{Instant, MissedTickBehavior};
 use crate::model::{Action, Connection};
 use crate::workspace_vm::remote_failure_text;
 
+mod secrets;
 mod tools;
 
+pub use secrets::{SecretAnswer, SecretCommands};
 pub use tools::ToolCommands;
 
 /// Actions buffered between the link and the UI.
@@ -54,9 +56,14 @@ const CHANNEL_CAPACITY: usize = 256;
 /// How long a read of the limits status while connected may take before it
 /// counts as failed. The events wait while it runs, and the daemon closes a
 /// subscriber that falls too far behind, so a read that hangs must not hold
-/// them long. The reads at connect the connect does not need (the limits
-/// status, the plugins, the tools) run at once, each with this limit too.
+/// them long; the reads after a plugin event and after a secrets event have
+/// this limit too. The reads at connect the connect does not need (the
+/// limits status, the plugins, the tools, the secrets overview) run at once,
+/// each with this limit too.
 const LIMITS_READ_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The most characters of a daemon's error code a log line holds.
+const MAX_LOGGED_CODE_CHARS: usize = 64;
 
 /// How long after a connect the limits status is first read again: a daemon
 /// that has just started has no CPU figure in its first sample, and has one
@@ -241,6 +248,39 @@ pub enum LinkError {
     Client(#[from] ClientError),
 }
 
+impl LinkError {
+    /// The failure as the app's log gives it: "not connected", "the link has
+    /// stopped", or [`logged_client_error`]'s line. Never a daemon's message
+    /// or a request's address: its `Display` holds both.
+    pub fn logged(&self) -> String {
+        match self {
+            LinkError::NotConnected => "not connected".to_owned(),
+            LinkError::Stopped => "the link has stopped".to_owned(),
+            LinkError::Client(error) => logged_client_error(error),
+        }
+    }
+}
+
+/// A client's failure as the app's log gives it: "daemon answered STATUS
+/// CODE" (the code cleaned, at most 64 characters) for an answer; "the
+/// request timed out", "the connection could not be made" or "the request
+/// failed" for a transport failure; "the event stream failed"; "a file could
+/// not be opened". Never the daemon's message, which can name a variable or
+/// a reference, nor the request's address, which can hold a variable's name.
+pub(crate) fn logged_client_error(error: &ClientError) -> String {
+    match error {
+        ClientError::Api { status, code, .. } => format!(
+            "daemon answered {status} {}",
+            smithagents_core::text::line(code, MAX_LOGGED_CODE_CHARS)
+        ),
+        ClientError::Http(e) if e.is_timeout() => "the request timed out".to_owned(),
+        ClientError::Http(e) if e.is_connect() => "the connection could not be made".to_owned(),
+        ClientError::Http(_) => "the request failed".to_owned(),
+        ClientError::Ws(_) => "the event stream failed".to_owned(),
+        ClientError::File { .. } => "a file could not be opened".to_owned(),
+    }
+}
+
 /// What kind of failure `last_error` describes, so the UI can react (for
 /// example offer a restart on a version mismatch).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -369,11 +409,13 @@ impl DaemonLink {
     /// `Snapshot`, `IntentsLoaded`, `AgentDefaultsLoaded`, `FeedbackSettingsLoaded`,
     /// `LimitsLoaded` (`LimitsUnknown` when the limits status cannot be read),
     /// `PluginsLoaded` (`PluginsUnknown` when the plugins or their tools
-    /// cannot be read), `DaemonHostLoaded`, `DataPathChanged` (`None` for a
-    /// daemon on this computer), `ConnectionChanged(Connected)`, then daemon
-    /// events, each `plugin_updated` followed by `ToolsLoaded`
-    /// (`PluginsLoaded` while the plugins are not known) when that read
-    /// succeeds, with `LimitsLoaded` again [`LinkConfig::limits_first`] after
+    /// cannot be read), `SecretsLoaded` (`SecretsUnknown` when the secrets
+    /// overview cannot be read), `DaemonHostLoaded`, `DataPathChanged`
+    /// (`None` for a daemon on this computer), `ConnectionChanged(Connected)`,
+    /// then daemon events, each `plugin_updated` followed by `ToolsLoaded`
+    /// (`PluginsLoaded` while the plugins are not known) and each
+    /// `secrets_updated` by `SecretsLoaded` when that read succeeds, with
+    /// `LimitsLoaded` again [`LinkConfig::limits_first`] after
     /// connecting and then every [`LinkConfig::limits_interval`]; after a
     /// loss `ConnectionChanged(Reconnecting)` and the same loads again. After
     /// a failure it does not retry ([`LinkFailure::Stopped`]) the link sends
@@ -1349,9 +1391,9 @@ async fn connect_and_forward(
     // subscription is replayed rather than missed; the model drops duplicates.
     // A 410 on subscribing (events too old, or a restarted daemon) is a
     // failure like any other: the next round takes a fresh snapshot. The
-    // limits status, the plugins and the tools alone are kept as they came:
-    // the connect does not need them, so they are read at once, and each
-    // read counts as failed after 3 s.
+    // limits status, the plugins, the tools and the secrets overview alone
+    // are kept as they came: the connect does not need them, so they are
+    // read at once, and each read counts as failed after 3 s.
     let fetch = async {
         let health = client.health().await?;
         let latest_seq = health.latest_seq;
@@ -1360,13 +1402,15 @@ async fn connect_and_forward(
         let intents = client.list_intents(IntentFilter::default()).await?;
         let defaults = client.agent_defaults().await?;
         let feedback = client.feedback_settings().await?;
-        let (limits, plugins) = tools::optional_reads_at_connect(
-            LIMITS_READ_TIMEOUT,
-            client.limits(),
-            client.plugins(),
-            client.tools(),
-        )
-        .await;
+        let ((limits, plugins), secrets) = tokio::join!(
+            tools::optional_reads_at_connect(
+                LIMITS_READ_TIMEOUT,
+                client.limits(),
+                client.plugins(),
+                client.tools(),
+            ),
+            secrets::overview_at_connect(LIMITS_READ_TIMEOUT, client.secrets()),
+        );
         let events = if remote {
             client
                 .events_until_silent(Some(latest_seq), config.events_silence)
@@ -1385,14 +1429,26 @@ async fn connect_and_forward(
             feedback,
             limits,
             plugins,
+            secrets,
             events,
         ))
     };
-    let (host, latest_seq, repos, agents, intents, defaults, feedback, limits, plugins, events) =
-        match tokio::time::timeout(config.snapshot_timeout, fetch).await {
-            Ok(fetched) => fetched.map_err(unreachable)?,
-            Err(_) => return Err(unreachable("the daemon did not answer in time")),
-        };
+    let (
+        host,
+        latest_seq,
+        repos,
+        agents,
+        intents,
+        defaults,
+        feedback,
+        limits,
+        plugins,
+        secrets,
+        events,
+    ) = match tokio::time::timeout(config.snapshot_timeout, fetch).await {
+        Ok(fetched) => fetched.map_err(unreachable)?,
+        Err(_) => return Err(unreachable("the daemon did not answer in time")),
+    };
 
     send(
         tx,
@@ -1409,6 +1465,7 @@ async fn connect_and_forward(
     send_limits_at_connect(tx, limits).await?;
     let plugins_known = matches!(plugins, Action::PluginsLoaded { .. });
     send(tx, plugins).await?;
+    send(tx, secrets).await?;
     send(tx, Action::DaemonHostLoaded(host)).await?;
     send(tx, Action::DataPathChanged(path)).await?;
     // Commands work from here on; the UI sees `Connected` after this.
@@ -1433,6 +1490,7 @@ async fn connect_and_forward(
         }
     };
     let reread = |known| tools::reread(client.clone(), known);
+    let reread_secrets = || secrets::reread_overview(client.clone());
     let lost_connection = async {
         match &lost {
             Some(lost) => lost.notified().await,
@@ -1447,6 +1505,7 @@ async fn connect_and_forward(
             read_limits,
             plugins_known,
             reread,
+            reread_secrets,
             tx,
         ) => forwarded,
         () = lost_connection => {
@@ -1497,13 +1556,21 @@ async fn send_limits_at_connect(
 /// no event, and the tools would otherwise wait for one until a reconnect.
 /// The events wait for a reread too, so one runs at a time, and one that
 /// takes longer than [`LIMITS_READ_TIMEOUT`] sends nothing.
-async fn forward<R, Fut, P, PFut>(
+///
+/// After each `secrets_updated` event it sends, it sends what
+/// `reread_secrets` answers (the overview again), if anything, within
+/// [`LIMITS_READ_TIMEOUT`]: the event says only that something changed. The
+/// events wait for it as for the other reads, so a daemon that publishes
+/// many in a row makes one read after another, never two at once.
+#[allow(clippy::too_many_arguments)]
+async fn forward<R, Fut, P, PFut, S, SFut>(
     mut events: impl Stream<Item = Event> + Unpin,
     first: Duration,
     every: Duration,
     mut read: R,
     mut plugins_known: bool,
     mut reread: P,
+    mut reread_secrets: S,
     tx: &mpsc::Sender<Action>,
 ) -> Result<(), Exit>
 where
@@ -1511,6 +1578,8 @@ where
     Fut: Future<Output = Result<LimitsStatus, ClientError>>,
     P: FnMut(bool) -> PFut,
     PFut: Future<Output = Option<Action>>,
+    S: FnMut() -> SFut,
+    SFut: Future<Output = Option<Action>>,
 {
     let shortest = Duration::from_millis(1);
     let (first, every) = (first.max(shortest), every.max(shortest));
@@ -1521,9 +1590,13 @@ where
             event = events.next() => match event {
                 Some(event) => {
                     let plugin = matches!(event.kind, EventKind::PluginUpdated(_));
+                    let secrets = matches!(event.kind, EventKind::SecretsUpdated {});
                     send(tx, Action::Event(event)).await?;
                     if plugin {
                         plugins_known |= send_reread(reread(plugins_known), tx).await?;
+                    }
+                    if secrets {
+                        send_secrets_reread(reread_secrets(), tx).await?;
                     }
                 }
                 None => return Ok(()),
@@ -1560,6 +1633,22 @@ async fn send_reread(
         Err(_) => {
             tracing::debug!("the tools did not come in {LIMITS_READ_TIMEOUT:?}");
             Ok(false)
+        }
+    }
+}
+
+/// Sends what the reread of the secrets overview `read` answers within
+/// [`LIMITS_READ_TIMEOUT`], if anything.
+async fn send_secrets_reread(
+    read: impl Future<Output = Option<Action>>,
+    tx: &mpsc::Sender<Action>,
+) -> Result<(), Exit> {
+    match tokio::time::timeout(LIMITS_READ_TIMEOUT, read).await {
+        Ok(Some(action)) => send(tx, action).await,
+        Ok(None) => Ok(()),
+        Err(_) => {
+            tracing::debug!("the secrets overview did not come in {LIMITS_READ_TIMEOUT:?}");
+            Ok(())
         }
     }
 }
@@ -1647,6 +1736,7 @@ mod tests {
             Action::PluginsLoaded { plugins, tools } => {
                 format!("plugins {}, tools {}", plugins.len(), tools.len())
             }
+            Action::SecretsLoaded(_) => "secrets".to_owned(),
             other => panic!("forward sent {other:?}"),
         }
     }
@@ -1735,7 +1825,16 @@ mod tests {
         // ever.
         let both = async {
             tokio::join!(
-                forward(events, first, every, read, true, |_| async { None }, &tx),
+                forward(
+                    events,
+                    first,
+                    every,
+                    read,
+                    true,
+                    |_| async { None },
+                    || async { None },
+                    &tx
+                ),
                 ui
             )
         };
@@ -1824,7 +1923,16 @@ mod tests {
         let (soon, hour) = (Duration::from_millis(10), Duration::from_secs(3600));
         let both = async {
             tokio::join!(
-                forward(events, soon, hour, read, true, |_| async { None }, &tx),
+                forward(
+                    events,
+                    soon,
+                    hour,
+                    read,
+                    true,
+                    |_| async { None },
+                    || async { None },
+                    &tx
+                ),
                 ui
             )
         };
@@ -1890,24 +1998,33 @@ mod tests {
 
     /// Forwards `events`, the plugins known or not and `reread` after each
     /// plugin event, with no limits read (the first would come an hour
-    /// later); returns what reached the UI, in order, once the stream ended.
+    /// later) and no secrets read; returns what reached the UI, in order,
+    /// once the stream ended.
     async fn forwarded<P, Fut>(events: Vec<Event>, known: bool, reread: P) -> Vec<String>
     where
         P: FnMut(bool) -> Fut,
         Fut: Future<Output = Option<Action>>,
     {
-        forwarded_actions(events, known, reread)
+        forwarded_actions(events, known, reread, || async { None })
             .await
             .iter()
             .map(short)
             .collect()
     }
 
-    /// [`forwarded`], the actions as they were sent.
-    async fn forwarded_actions<P, Fut>(events: Vec<Event>, known: bool, reread: P) -> Vec<Action>
+    /// [`forwarded`], with `reread_secrets` after each secrets event, the
+    /// actions as they were sent.
+    async fn forwarded_actions<P, Fut, S, SFut>(
+        events: Vec<Event>,
+        known: bool,
+        reread: P,
+        reread_secrets: S,
+    ) -> Vec<Action>
     where
         P: FnMut(bool) -> Fut,
         Fut: Future<Output = Option<Action>>,
+        S: FnMut() -> SFut,
+        SFut: Future<Output = Option<Action>>,
     {
         let (tx, mut rx) = mpsc::channel(16);
         let hour = Duration::from_secs(3600);
@@ -1919,6 +2036,7 @@ mod tests {
             read,
             known,
             reread,
+            reread_secrets,
             &tx,
         );
         let forwarded = tokio::time::timeout(Duration::from_secs(10), forwarding)
@@ -2004,8 +2122,21 @@ mod tests {
             seen
         };
         let every = Duration::from_millis(10);
-        let both =
-            async { tokio::join!(forward(events, every, every, read, false, reread, &tx), ui) };
+        let both = async {
+            tokio::join!(
+                forward(
+                    events,
+                    every,
+                    every,
+                    read,
+                    false,
+                    reread,
+                    || async { None },
+                    &tx
+                ),
+                ui
+            )
+        };
         let (forwarded, seen) = tokio::time::timeout(Duration::from_secs(10), both)
             .await
             .expect("the ticks sent the status and the plugins");
@@ -2020,7 +2151,10 @@ mod tests {
 
         let start = Instant::now();
         let reread = |_| std::future::pending::<Option<Action>>();
-        let sent = forwarded_actions(vec![plugin_event(1), event(2)], true, reread).await;
+        let sent = forwarded_actions(vec![plugin_event(1), event(2)], true, reread, || async {
+            None
+        })
+        .await;
         assert!(
             start.elapsed() >= LIMITS_READ_TIMEOUT,
             "given up on after {:?}",
@@ -2044,5 +2178,62 @@ mod tests {
             model.apply(action);
         }
         assert_eq!(model.plugins().tools(), [issues_tool()]);
+    }
+
+    /// A `secrets_updated` event.
+    fn secrets_event(seq: u64) -> Event {
+        Event {
+            seq,
+            at: "2026-11-29T10:00:00Z".parse().unwrap(),
+            kind: EventKind::SecretsUpdated {},
+        }
+    }
+
+    /// An overview with nothing in it.
+    fn empty_overview() -> smithagents_core::secrets::SecretsOverview {
+        serde_json::from_value(serde_json::json!({
+            "file": {"state": "missing", "message": null},
+            "providers": [], "plugins": [], "agent_env": [], "unused": []
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_secrets_event_is_followed_by_the_overview_the_reread_answers() {
+        let calls = Rc::new(std::cell::Cell::new(0));
+        // The first read answers; the second fails, and sends nothing.
+        let reread_secrets = {
+            let calls = calls.clone();
+            move || {
+                calls.set(calls.get() + 1);
+                std::future::ready(
+                    (calls.get() == 1).then(|| Action::SecretsLoaded(empty_overview())),
+                )
+            }
+        };
+        let events = vec![secrets_event(1), event(2), secrets_event(3)];
+        let sent = forwarded_actions(events, true, |_| async { None }, reread_secrets).await;
+        let seen: Vec<String> = sent.iter().map(short).collect();
+        assert_eq!(seen, ["event 1", "secrets", "event 2", "event 3"]);
+        assert_eq!(calls.get(), 2, "one read per secrets event");
+
+        // A read that never answers is given up on, and the next event
+        // passes.
+        let start = Instant::now();
+        let reread_secrets = || std::future::pending::<Option<Action>>();
+        let sent = forwarded_actions(
+            vec![secrets_event(1), event(2)],
+            true,
+            |_| async { None },
+            reread_secrets,
+        )
+        .await;
+        assert!(
+            start.elapsed() >= LIMITS_READ_TIMEOUT,
+            "given up on after {:?}",
+            start.elapsed()
+        );
+        let seen: Vec<String> = sent.iter().map(short).collect();
+        assert_eq!(seen, ["event 1", "event 2"], "the event after it passes");
     }
 }

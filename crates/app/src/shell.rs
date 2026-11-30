@@ -82,7 +82,8 @@ use crate::layout_store::{
     SavedWindow, DEFAULT_RIGHT_DOCK_SIZE, LAYOUT_VERSION, MIN_BOTTOM_PANE_HEIGHT, MIN_DOCK_SIZE,
 };
 use crate::link::{
-    AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkConfig, ToolCommands,
+    AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkConfig, SecretCommands,
+    ToolCommands,
 };
 use crate::model::{Action, ShellModel};
 use crate::settings::AppSettingsStore;
@@ -316,6 +317,10 @@ pub struct ShellOptions {
     /// Replaces the daemon link for the tools' commands (a page of records,
     /// a filter's values, an icon file); `None` sends them through the link.
     pub tool_commands: Option<Rc<dyn ToolCommands>>,
+    /// Replaces the daemon link for the Secrets section's commands (the
+    /// overview read again, Check now, a pointer set or removed); `None`
+    /// sends them through the link.
+    pub secret_commands: Option<Rc<dyn SecretCommands>>,
     /// The clock the views read ([`ShellState::now`]); `None` is the local
     /// clock. Headless tests inject a fixed one.
     pub clock: Option<Clock>,
@@ -423,6 +428,7 @@ impl Shell {
             intent_commands,
             feedback_commands,
             tool_commands,
+            secret_commands,
             clock,
             feedback,
             workspace_name,
@@ -495,6 +501,9 @@ impl Shell {
             }
             if let Some(commands) = tool_commands {
                 state.set_tool_commands(commands);
+            }
+            if let Some(commands) = secret_commands {
+                state.set_secret_commands(commands);
             }
             if let Some(clock) = clock {
                 state.set_clock(clock);
