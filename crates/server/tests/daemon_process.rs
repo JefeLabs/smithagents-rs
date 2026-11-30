@@ -2602,10 +2602,15 @@ async fn the_program_flags_give_the_agent_providers_their_files() {
             no_codex.to_str().unwrap(),
         ],
         None,
-        &[(
-            "FAKE_CLAUDE_VERSION",
-            Some(OsStr::new("2.1.330 (Claude Code)")),
-        )],
+        &[
+            (
+                "FAKE_CLAUDE_VERSION",
+                Some(OsStr::new("2.1.330 (Claude Code)")),
+            ),
+            // The daemon starts without it, so what the stand-in sees is the
+            // manifest's, never the shell's that runs the tests.
+            ("AGY_CLI_DISABLE_AUTO_UPDATE", None),
+        ],
     );
     let client = smithagents_client::Client::new(&daemon.wait_for_lockfile(&home).await);
     let reason = |p: &PluginStatus| match &p.state {

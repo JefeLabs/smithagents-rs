@@ -301,7 +301,8 @@ async fn the_real_daemon_runs_packed_native_plugins_and_survives_a_panic() {
     for id in ["claude-code", "agy", "codex"] {
         let p = all.iter().find(|p| p.id == id).unwrap();
         assert_eq!(p.provides, ["agent"], "{p:?}");
-        // Given a path that does not exist (Task 7): nothing on this machine was found.
+        // The daemon was started with --claude-bin, --agy-bin and --codex-bin
+        // at files that do not exist: nothing on this machine was found.
         assert!(
             matches!(&p.state, PluginState::NeedsSetup { commands, .. } if commands[0].reason == "not installed"),
             "{p:?}"
