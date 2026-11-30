@@ -5,6 +5,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::actions::{self, ActionDecl, ACTIONS_CONTRACT, MAX_ACTIONS};
 use crate::fields::{FieldDecl, FieldType, BUILT_IN_FIELDS};
 use crate::filter::{FilterError, MAX_FILTER_BYTES};
 use crate::tools::{self, IconDecl, ToolDecl, MAX_TOOLS};
@@ -693,6 +694,10 @@ pub struct Manifest {
     /// The roles the plugin fills.
     #[serde(default)]
     pub provides: Provides,
+    /// What the plugin can do to its records, or of its own, each declared
+    /// apart from what fulfils it.
+    #[serde(default)]
+    pub actions: Vec<ActionDecl>,
     /// What loaded but is not honoured, filled by [`Manifest::parse`]. Never
     /// read from the file.
     #[serde(skip)]
@@ -974,6 +979,40 @@ pub enum ManifestError {
     AgentPlanWindowsArgs,
     #[error("[provides.agent.command] fixed_env holds a name or a value that is not allowed")]
     AgentFixedEnv,
+    #[error("action id {0:?}: use a lower-case letter, then up to 31 lower-case letters, digits, '-' or '_'")]
+    BadActionId(String),
+    #[error("duplicate action id {0:?}")]
+    DuplicateAction(String),
+    #[error("the manifest declares more than {max} actions", max = MAX_ACTIONS)]
+    TooManyActions,
+    #[error(
+        "action {action:?}: applies_to must name 1 to 16 of the manifest's resources, each once"
+    )]
+    ActionResources { action: String },
+    #[error("action {action:?} takes more than {max} inputs", max = actions::MAX_INPUTS)]
+    TooManyInputs { action: String },
+    /// `why` is a fixed sentence that quotes nothing from the file.
+    #[error("action {action:?}: input {input:?}: {why}")]
+    BadInput {
+        action: String,
+        input: String,
+        why: &'static str,
+    },
+    #[error("action {action:?} is local, so it must be fulfilled by a command")]
+    LocalNeedsCommand { action: String },
+    #[error("action {action:?} is fulfilled by the plugin's code, which needs contract {contract}", contract = ACTIONS_CONTRACT)]
+    ActionNeedsContract { action: String },
+    #[error("action {action:?}: [actions.command] names a command the manifest does not declare")]
+    ActionUnknownCommand { action: String },
+    /// `why` is a fixed sentence that quotes nothing from the file.
+    #[error("action {action:?}: [actions.command] args: {why}")]
+    BadActionArgs { action: String, why: &'static str },
+    #[error("action {action:?}: [actions.command] cwd must be an absolute path or exactly one placeholder")]
+    BadActionCwd { action: String },
+    #[error("action {action:?}: [actions.command] timeout_secs {secs} is outside 1 to {max}", max = actions::ACTION_TIMEOUT_SECS.end())]
+    ActionTimeout { action: String, secs: u32 },
+    #[error("action {action:?}: [actions.command] refused_exit codes must be 1 to 255, each listed once")]
+    ActionExitCodes { action: String },
 }
 
 impl ManifestError {
@@ -1132,6 +1171,33 @@ impl ManifestError {
             }
             ManifestError::AgentFixedEnv => {
                 "[provides.agent.command] fixed_env holds a name or a value that is not allowed"
+            }
+            ManifestError::BadActionId(_) => "an action id is not valid",
+            ManifestError::DuplicateAction(_) => "an action id is declared twice",
+            ManifestError::TooManyActions => "the plugin declares more than 32 actions",
+            ManifestError::ActionResources { .. } => {
+                "an action's applies_to names no resource, one twice, more than 16, or one the plugin does not declare"
+            }
+            ManifestError::TooManyInputs { .. } => "an action takes more than 16 inputs",
+            ManifestError::BadInput { .. } => "an action's input is not valid",
+            ManifestError::LocalNeedsCommand { .. } => {
+                "a local action must be fulfilled by a command"
+            }
+            ManifestError::ActionNeedsContract { .. } => {
+                "an action fulfilled by the plugin's code needs contract 2"
+            }
+            ManifestError::ActionUnknownCommand { .. } => {
+                "an action names a command the plugin does not declare"
+            }
+            ManifestError::BadActionArgs { .. } => "an action's command arguments are not valid",
+            ManifestError::BadActionCwd { .. } => {
+                "an action's command directory is neither an absolute path nor one placeholder"
+            }
+            ManifestError::ActionTimeout { .. } => {
+                "an action's command timeout is outside 1 to 1800 seconds"
+            }
+            ManifestError::ActionExitCodes { .. } => {
+                "an action's refused exit codes must be 1 to 255, each once"
             }
         }
     }
@@ -1376,6 +1442,7 @@ impl Manifest {
                 }
             }
         }
+        actions::check_actions(&m)?;
         Ok(m)
     }
 
@@ -1847,6 +1914,20 @@ mod tests {
                 *PROVIDER_TIMEOUT_SECS.end() as usize,
             ),
             (ManifestError::AgentPlanWindowsArgs, MAX_PLAN_WINDOWS_ARGS),
+            (ManifestError::TooManyActions, MAX_ACTIONS),
+            (
+                ManifestError::TooManyInputs {
+                    action: String::new(),
+                },
+                actions::MAX_INPUTS,
+            ),
+            (
+                ManifestError::ActionTimeout {
+                    action: String::new(),
+                    secs: 0,
+                },
+                *actions::ACTION_TIMEOUT_SECS.end() as usize,
+            ),
         ] {
             let rule = e.rule();
             assert!(rule.contains(&format!(" {limit} ")), "{rule}");

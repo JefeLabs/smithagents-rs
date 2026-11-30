@@ -494,6 +494,132 @@ filterable: sent for the GitHub plugin's `issue`, they answer 400
 - In a manifest the same filter is written in TOML:
   `where = { status = ["open"], updated_at = { newer_than = "30d" } }`.
 
+## Actions
+
+An action is something a plugin can do beyond listing records: to one
+record, to several, to a resource as a whole, or of its own. Its
+declaration says what it does, what it applies to and what it takes,
+whatever fulfils it:
+
+```toml
+[[actions]]
+id = "comment"                # ^[a-z][a-z0-9_-]{0,31}$; its full address is "github:comment"
+label = "Comment"
+effect = "remote"             # or "local"
+applies_to = { resource = "issue", scope = "row" }
+inputs = [
+  { key = "body", label = "Comment", type = "text", multiline = true, required = true },
+]
+```
+
+- **`effect`**: `remote` changes something outside this computer, in a
+  service; `local` changes this computer only, such as a worktree or a
+  process.
+- **`applies_to`**: `resource` is a resource kind of the manifest, or a
+  list of them (`resource = ["issue", "pull_request"]`, for an action that
+  works the same on both), 1 to 16, each once. `scope` is `row` (one
+  record at a time), `selection` (1 to 50 records at once, each a run of
+  its own) or `resource` (the list as a whole, no record). An action
+  without `applies_to` is the plugin's own, offered in its tools' toolbar.
+- **`inputs`** are what a person gives the action, at most 16, drawn as
+  settings are. Each has a `key` in a field key's form
+  (`^[a-z][a-z0-9_]{0,63}$`, once in the action), a `label` and a field
+  `type` other than `ref`. `required = true` refuses a run without a value
+  (absent, null, an empty text or an empty list). A `text` input is one
+  line unless `multiline = true`, which only a `text` may have. An `enum`
+  input lists its `values`, 1 to 64, each value and label as a field's and
+  once, with no `tone` or `category`. A `text` input may take its choices
+  from the records of a resource of the manifest:
+  `options_from = { resource = "area" }`. The records an action applies
+  to reach it without being inputs.
+- A plugin declares at most 32 actions. An action's full address is
+  `<plugin id>:<action id>`, so never change an action's id once it has
+  shipped.
+
+**What a run is given** is checked against the inputs: only declared
+keys; each required one with a value; a `text` at most 65,536 bytes, with
+no line break (`\n`, `\r`, U+0085, U+2028 or U+2029) unless it is
+multiline; a `number` finite; a `bool` true or false; a `datetime` an
+RFC 3339 string; an `enum` one of its listed values; `tags` at most 50 of
+at most 128 characters; a `link` an absolute `http` or `https` URL of at
+most 4 KiB, as an item's `url`; all of them together at most 256 KiB as
+compact JSON. A refusal names a declared input at most
+(`input "body" is required`), never a value or a key the caller sent
+(`an input is not one this action takes`).
+
+**What fulfils it.** The plugin's own code, or one of its commands:
+
+- *Its code*: an action without a binding. Two calls join the contract for
+  it (`plan_action` and `complete_action`) in contract 2: under contract 1,
+  such an action refuses the manifest.
+- *A command* (built-in plugins only): `[actions.command]` binds the
+  action to one of the manifest's `[[commands]]`, under contract 1 too. A
+  `local` action must be fulfilled this way, since plugin code has no way
+  to touch this computer.
+
+```toml
+[actions.command]
+name = "work"                 # one of the manifest's [[commands]]
+args = ["finish", "--area", "{row.area}", ["--task", "{row.task}"], "--json"]
+cwd = "{row.project_root}"    # an absolute path, or one placeholder; else the daemon's home
+timeout_secs = 600            # 1 to 1800; 60 when left out
+refused_exit = [2]            # exit codes that mean "refused", not "failed"
+output = "json"               # or "none", the default
+```
+
+- **Placeholders** are `{row.id}`, `{row.title}`, `{row.url}`,
+  `{row.updated_at}` (RFC 3339 in seconds, with `Z`), `{row.<key>}` of a
+  field every resource the action applies to declares, not a `tags` one,
+  and `{input.<key>}` of an input that is neither `tags` nor multiline: a
+  multiline value would refuse the run at its first line break. A `{row.…}`
+  placeholder needs a record, so an action of scope `row` or `selection`.
+- **A placeholder is always a whole argument**, replaced by exactly one
+  value: no shell, no splitting, no joining. An argument holding `{` or `}`
+  must be exactly one placeholder, so `"--area={row.area}"` is refused:
+  write `"--area", "{row.area}"`. A text value is given as it is, a number
+  as its JSON text (`7`, `1.5`), a bool as `true` or `false`; an empty
+  text, null, a list, an object or a member the record or the inputs do not
+  have is no value.
+- **A group**, an inner list, is left out whole when any placeholder in it
+  has no value. Outside a group, a placeholder without a value refuses the
+  run.
+- **Three refusals**, before anything runs, each naming the placeholder
+  and never its value: `{row.area} has no value`, `{row.area} begins with
+  "-", so it could be read as an option`, and `{row.area} holds a NUL or a
+  line break`.
+- **`cwd`** is an absolute path, or exactly one placeholder (of the same
+  kinds) whose value is one. Without `cwd`, with a placeholder that has no
+  value, or with a relative path, the command runs in the daemon's home; a
+  value holding a NUL or a line break refuses the run.
+- **`args`** are at most 64, a group counted as one; each word and each
+  group member is 1 to 512 characters with no
+  [hidden character](#the-manifest); no group is empty.
+- **`timeout_secs`** is 1 to 1800 seconds. **`refused_exit`** lists the
+  exit codes, each 1 to 255 and once, that mean the action was refused:
+  exit 0 is done, and any other code is failed. With **`output = "json"`**
+  the command's output is read as one JSON document, whose string
+  `message` is shown.
+
+**Refusals.** Each rule above is checked when the manifest is read, and a
+manifest that breaks one is refused, as every other broken rule is
+([what refuses a manifest](#the-manifest)): the daemon's log names the
+rule (`plugin.toml is not valid: a local action must be fulfilled by a
+command`) and quotes nothing of the file. That covers an action id that is
+not valid or is declared twice; more than 32 actions; a label that is
+blank, too long or holds a hidden character; an `applies_to` that names no
+resource, one twice, more than 16 or one the manifest does not declare;
+more than 16 inputs; an input that is not valid; a local action without a
+command; an action fulfilled by its plugin's code under contract 1; a
+command that is not one of `[[commands]]`; and arguments, a directory, a
+timeout or exit codes that break the rules above.
+
+A daemon built before actions refuses any manifest with `[[actions]]`, a
+contract-1 one included, as `plugin.toml is not valid TOML for a plugin
+manifest (line <n>)` (an unknown key), not by its contract.
+
+This build reads and checks the declaration; carrying out a run is
+[not built yet](#not-built-yet).
+
 ## Icons
 
 A plugin may have an icon, and each tool one of its own, in two forms:
@@ -2693,6 +2819,13 @@ Do not paste it into a bug report; it is not in the daemon's log by design.
 | Feedback: a push | 120 seconds |
 | Feedback: one `gh` call; `gh auth status` and `gh repo view` | 60 seconds; 5 seconds |
 | Feedback: a local git command | 60 seconds |
+| Actions per plugin; resources one action applies to; inputs of an action | 32; 1 to 16; 16 |
+| Records of one run request of a `selection` action | 1 to 50 |
+| Values of an `enum` input; one value or label | 64; 128 characters |
+| A `text` input; a `tags` input; a `link` input | 65,536 bytes; 50 tags, each at most 128 characters; 4 KiB |
+| An action's inputs together, as compact JSON | 256 KiB |
+| An action's command: arguments (a group counts as one); one word or group member | 64; 1 to 512 characters |
+| An action's command: `timeout_secs`; `refused_exit` codes | 1 to 1800 seconds (60 when left out); 1 to 255, each once |
 
 The feedback sentences print sizes as "MB" (`10 MB`, `100 MB`); they are
 binary megabytes, as in this table.

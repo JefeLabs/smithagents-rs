@@ -14,13 +14,15 @@
 //!   [`CommandSource`], [`SettingDecl`], [`ResourceDecl`], [`FieldDecl`],
 //!   [`EnumValue`], [`ToolDecl`], [`ViewDecl`], [`SortDecl`],
 //!   [`ChildrenDecl`], [`Provides`], [`SecretsRole`], [`SecretsCommand`],
-//!   [`AgentRole`], [`AgentCommand`])
+//!   [`AgentRole`], [`AgentCommand`], [`ActionDecl`], [`AppliesTo`],
+//!   [`InputDecl`], [`OptionsFrom`], [`ActionCommand`])
 //!   and what checking an item gives ([`FieldError`],
 //!   [`IndexValue`]) can gain fields, and [`SettingKind`], [`FieldType`],
 //!   [`Placement`], [`IconDecl`], [`PlanWindows`], the vocabulary ([`Role`], [`Shape`],
 //!   [`Category`], [`Tone`]), a filter's [`Condition`], [`ManifestNote`],
 //!   [`ManifestError`], [`FilterError`], [`SettingsError`] and
-//!   [`ContractError`] can gain variants. They are
+//!   [`ContractError`], and an action's [`Effect`], [`Scope`],
+//!   [`CommandOutput`], [`InputError`] and [`ArgError`], can gain variants. They are
 //!   `#[non_exhaustive]`: code outside this crate gets a manifest (or a
 //!   [`Filter`]) by parsing one, and matches the enums with a wildcard arm.
 //!   Where every variant needs an answer, the answer is a method here
@@ -35,6 +37,7 @@
 
 #![warn(missing_debug_implementations)]
 
+mod actions;
 #[cfg(feature = "dylib")]
 pub mod dylib;
 mod envelope;
@@ -50,6 +53,10 @@ mod vocabulary;
 #[doc(hidden)]
 pub mod wasm_guest;
 
+pub use actions::{
+    ActionCommand, ActionDecl, AppliesTo, ArgError, CommandArg, CommandOutput, Effect, InputDecl,
+    InputError, OptionsFrom, Scope, ACTIONS_CONTRACT, MAX_ACTIONS, MAX_SELECTION,
+};
 pub use envelope::{HostCall, HostReply, PluginCall, PluginReply};
 pub use fields::{
     unix_secs, EnumValue, FieldDecl, FieldError, FieldType, IndexValue, BUILT_IN_FIELDS,
