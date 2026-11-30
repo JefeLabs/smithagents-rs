@@ -240,6 +240,47 @@ impl HostServices {
         }
     }
 
+    /// [`Self::auth_header`] for the daemon's send alone: the same checks
+    /// in the same order, the same header, and with it the [`Masks`] of
+    /// what the host added, made from the very values it sends.
+    async fn sent_auth_header(
+        &self,
+        auth: &Auth,
+        host: Option<&str>,
+        rules: Rules,
+    ) -> Result<(HeaderName, HeaderValue, Masks), HttpError> {
+        match auth {
+            Auth::Bearer { secret } => {
+                self.check_secret(secret, host)?;
+                let value = self.secret(secret).await?;
+                let header = sensitive(format!("Bearer {}", value.expose()), secret)?;
+                let masks = Masks::of(&header, true, &[&value]);
+                Ok((AUTHORIZATION, header, masks))
+            }
+            Auth::Basic {
+                user_secret,
+                password_secret,
+            } => {
+                self.check_secret(user_secret, host)?;
+                self.check_secret(password_secret, host)?;
+                let user = self.secret(user_secret).await?;
+                let password = self.secret(password_secret).await?;
+                let pair = format!("{}:{}", user.expose(), password.expose());
+                let header = sensitive(format!("Basic {}", STANDARD.encode(pair)), user_secret)?;
+                let masks = Masks::of(&header, true, &[&user, &password]);
+                Ok((AUTHORIZATION, header, masks))
+            }
+            Auth::Header { name, secret } => {
+                let name = http::auth_header_name(name, rules)?;
+                self.check_secret(secret, host)?;
+                let value = self.secret(secret).await?;
+                let header = sensitive(value.expose().to_string(), secret)?;
+                let masks = Masks::of(&header, false, &[&value]);
+                Ok((name, header, masks))
+            }
+        }
+    }
+
     /// Every check the daemon's send ([`SendHandle::http`]) makes of a
     /// request before it is handed to the HTTP client, without resolving a
     /// secret or sending anything: where it goes (scheme, host and port),
@@ -325,6 +366,88 @@ impl fmt::Debug for HostServices {
     }
 }
 
+/// The shortest value masked on its own in an answer to the daemon's send,
+/// in bytes: a shorter one is too likely to be ordinary text. The same
+/// number, for the same reason, as the daemon's masker of what an agent
+/// prints (`MIN_MASKED_BYTES` in the server's `secrets::mask`), which this
+/// crate cannot reach: the server depends on it, not it on the server.
+const MIN_MASKED_BYTES: usize = 8;
+
+/// What the daemon's send replaces in an answer ([`SendHandle::http`]):
+/// the values the host added for the credential, longest first. It holds
+/// secret values, so it has no `Debug` and is never logged.
+#[derive(Default)]
+struct Masks(Vec<Vec<u8>>);
+
+/// What a mask is replaced with.
+const MASK: &[u8] = b"[secret]";
+
+impl Masks {
+    /// The masks of `header`, the credential's header as the host added it:
+    /// its whole value; with `scheme` (`Bearer`, `Basic`), the value after
+    /// its first blank, at least [`MIN_MASKED_BYTES`]; and each of
+    /// `secrets` of at least [`MIN_MASKED_BYTES`].
+    fn of(header: &HeaderValue, scheme: bool, secrets: &[&Secret]) -> Masks {
+        let whole = header.as_bytes();
+        let after_scheme = scheme
+            .then(|| whole.iter().position(|b| *b == b' '))
+            .flatten()
+            .map(|blank| &whole[blank + 1..])
+            .filter(|rest| rest.len() >= MIN_MASKED_BYTES);
+        let own = secrets
+            .iter()
+            .map(|secret| secret.expose().as_bytes())
+            .filter(|value| value.len() >= MIN_MASKED_BYTES);
+        let mut masks: Vec<Vec<u8>> = std::iter::once(whole)
+            .chain(after_scheme)
+            .chain(own)
+            .filter(|value| !value.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect();
+        // Longest first, so that a value inside another is not cut out of it.
+        masks.sort_by_key(|value| std::cmp::Reverse(value.len()));
+        masks.dedup();
+        Masks(masks)
+    }
+
+    /// `answer` with each mask replaced in its body and in every header's
+    /// value; its status as it came.
+    fn applied(&self, mut answer: HttpResponse) -> HttpResponse {
+        if self.0.is_empty() {
+            return answer;
+        }
+        answer.body = self.masked(&answer.body);
+        for (_, value) in &mut answer.headers {
+            let masked = self.masked(value.as_bytes());
+            // A whole mask of UTF-8 in UTF-8 begins and ends on a character
+            // boundary, and the mark is ASCII: the text stays UTF-8.
+            *value = String::from_utf8_lossy(&masked).into_owned();
+        }
+        answer
+    }
+
+    /// `bytes` read from the start: where a mask begins, the longest that
+    /// does is replaced and the reading goes on after it.
+    fn masked(&self, bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut at = 0;
+        while at < bytes.len() {
+            let rest = &bytes[at..];
+            match self.0.iter().find(|mask| rest.starts_with(mask)) {
+                Some(mask) => {
+                    out.extend_from_slice(MASK);
+                    at += mask.len();
+                }
+                None => {
+                    out.push(bytes[at]);
+                    at += 1;
+                }
+            }
+        }
+        out
+    }
+}
+
 /// A header value holding a secret. The error names the key, never the value.
 fn sensitive(text: String, key: &str) -> Result<HeaderValue, HttpError> {
     let mut value = HeaderValue::try_from(text)
@@ -380,6 +503,39 @@ impl Call {
         }
         http::send(&services.client, policy, method, target.url, headers, body).await
     }
+
+    /// The daemon's send ([`SendHandle::http`]): every step of
+    /// [`Self::http`], in its order, and then the answer masked
+    /// ([`Masks`]) before anything else is given it.
+    async fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let services = &*self.services;
+        let policy = &services.policy;
+
+        let count = self.requests.fetch_add(1, Ordering::Relaxed) + 1;
+        if count > u64::from(policy.max_requests_per_call) {
+            return Err(denied(format!(
+                "more than {} requests in one call",
+                policy.max_requests_per_call
+            )));
+        }
+        let Checked {
+            target,
+            method,
+            mut headers,
+        } = services.check(&req, self.rules)?;
+        // An empty body is no body.
+        let body = req.body.filter(|b| !b.is_empty());
+        let mut masks = Masks::default();
+        if let Some(auth) = &req.auth {
+            let host = target.host.as_deref();
+            let (name, value, added) = services.sent_auth_header(auth, host, self.rules).await?;
+            headers.insert(name, value);
+            masks = added;
+        }
+        let answer =
+            http::send(&services.client, policy, method, target.url, headers, body).await?;
+        Ok(masks.applied(answer))
+    }
 }
 
 impl SendHandle {
@@ -387,8 +543,30 @@ impl SendHandle {
     /// [`HostServices::check_request`] makes, the budget, and the public
     /// address of the host's name as it is resolved; then the secret `auth`
     /// names is added and the request sent.
+    ///
+    /// The answer comes back with what the host added for the credential
+    /// masked, so that nothing given the answer (the daemon, the plugin's
+    /// completion, a run's error or outcome, an event, the log) ever holds
+    /// it, whatever the service echoes: each exact occurrence, the longest
+    /// first, in the body (as bytes, UTF-8 or not) and in every header's
+    /// value, becomes `[secret]`, of
+    ///
+    /// - the whole value of the header the host added (`Bearer <token>`,
+    ///   `Basic <base64>`, or a named header's value);
+    /// - that value without its scheme word, for `Bearer` and `Basic` (the
+    ///   token alone, or the base64 alone), when it is 8 bytes or more;
+    /// - each secret's own value the credential used, when it is 8 bytes
+    ///   or more (a shorter one is too likely to be ordinary text).
+    ///
+    /// The status and the rest of the answer are left as they came. What it
+    /// does not do: a value shorter than 8 bytes is masked only inside the
+    /// whole header value; a value the service gives back transformed (in
+    /// another encoding, or only a part of it) is not recognised; and a
+    /// secret's value a plugin is given by another road is not this code's
+    /// concern. A plugin's own call ([`CallHandle::http`]) adds no mask to
+    /// its answers.
     pub async fn http(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
-        self.0.http(req).await
+        self.0.send(req).await
     }
 }
 
@@ -485,6 +663,30 @@ mod tests {
             "a\\u{200b}b\\u{61c}c\\u{e0041}"
         );
         assert_eq!(log_text("é \u{2065}", 100), "é \\u{2065}");
+    }
+
+    #[test]
+    fn masks_are_replaced_longest_first_in_bytes_that_need_not_be_utf8() {
+        let header = HeaderValue::from_static("Bearer t0ken-5ecret");
+        let token = Secret::new("t0ken-5ecret");
+        let masks = Masks::of(&header, true, &[&token]);
+        let mut body = vec![0xff];
+        body.extend_from_slice(b"a Bearer t0ken-5ecret b t0ken-5ecret c Bearer x");
+        body.push(0xfe);
+        let mut want = vec![0xff];
+        want.extend_from_slice(b"a [secret] b [secret] c Bearer x");
+        want.push(0xfe);
+        assert_eq!(masks.masked(&body), want);
+        // Nothing to mask: the bytes as they came.
+        assert_eq!(Masks::default().masked(&body), body);
+        // Seven bytes: only inside the whole header value.
+        let header = HeaderValue::from_static("Bearer 7-bytes");
+        let short = Secret::new("7-bytes");
+        let masks = Masks::of(&header, true, &[&short]);
+        assert_eq!(
+            masks.masked(b"Bearer 7-bytes and 7-bytes"),
+            b"[secret] and 7-bytes"
+        );
     }
 
     #[test]

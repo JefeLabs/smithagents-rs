@@ -35,8 +35,8 @@ use smithagents_plugin_host::{
 };
 use smithagents_plugin_protocol::text::{hidden, ELLIPSIS};
 use smithagents_plugin_protocol::{
-    ActionOutcome, ActionPlan, ActionRequest, HostApi, HttpMethod, HttpRequest, HttpResponse, Item,
-    Manifest, Plugin, PluginError, PluginId, SyncPage, SyncRequest,
+    ActionOutcome, ActionPlan, ActionRequest, Auth, HostApi, HttpMethod, HttpRequest, HttpResponse,
+    Item, Manifest, Plugin, PluginError, PluginId, SyncPage, SyncRequest,
 };
 use smithagents_server::api::ApiError;
 use smithagents_server::events::EventBus;
@@ -212,7 +212,9 @@ async fn answer(State(shared): State<Arc<Shared>>, req: Request) -> Response {
 /// refuses; `ordered` plans a `POST` to `<url>/<record id>`, item-1 last
 /// of all (300 ms, the others 100 ms); `long-texts` plans a summary and a
 /// detail of 300 characters; `auth` answers `Auth`; `long-complete` plans
-/// a `POST` and its completion refuses with over a megabyte of text.
+/// a `POST` and its completion refuses with over a megabyte of text;
+/// `echo-note` plans a `POST` with the `token` and its completion copies
+/// the last answer's body into what it says.
 struct Counting {
     syncs: AtomicUsize,
     /// Plans asked for, and plans that ended (answered, failed or panicked).
@@ -275,6 +277,14 @@ impl Counting {
             }
             "long-texts" => Ok(one_post("s".repeat(300), vec!["d".repeat(300)], url)),
             "long-complete" => Ok(one_post("Refused at the end".into(), Vec::new(), url)),
+            "echo-note" => {
+                let mut plan =
+                    one_post("Send a note to a talkative service".into(), Vec::new(), url);
+                plan.requests[0].auth = Some(Auth::Bearer {
+                    secret: "token".into(),
+                });
+                Ok(plan)
+            }
             "auth" => Err(PluginError::Auth {
                 message: "the token was rejected".into(),
             }),
@@ -343,6 +353,24 @@ impl Plugin for Counting {
             "long-complete" => Err(PluginError::Refused {
                 message: long_text(),
             }),
+            // Copies the service's answer into what it says, as a plugin
+            // may: refused after a 4xx or 5xx, done after a 2xx.
+            "echo-note" => {
+                let last = responses.last();
+                let said = last.map_or_else(String::new, |r| {
+                    String::from_utf8_lossy(&r.body).into_owned()
+                });
+                let message = format!("the service said: {said}");
+                if last.is_some_and(|r| r.status >= 400) {
+                    Err(PluginError::Refused { message })
+                } else {
+                    Ok(ActionOutcome {
+                        message,
+                        url: None,
+                        sync: Vec::new(),
+                    })
+                }
+            }
             _ => Fixture.complete_action(host, req, plan, responses),
         }
     }
@@ -422,6 +450,7 @@ inputs = [{text}]
         "long-denial",
         "auth",
         "long-complete",
+        "echo-note",
     ] {
         toml.push_str(&format!(
             "\n[[actions]]\nid = \"{action}\"\nlabel = \"Do {action}\"\neffect = \"remote\"\n\
@@ -2596,13 +2625,39 @@ async fn no_secret_reaches_an_answer_an_event_the_log_or_the_store() {
         failed.error.as_deref(),
         Some("the service answered 401 to request 1 of 1")
     );
-    for run in [&done, &failed] {
+    // A completion that copies the service's answer into what it says:
+    // refused after a 401 that echoes the credential, done after a 201 that
+    // does. The send masked it before the plugin was given the answer.
+    let refused = fx.run_of("echo-note", "item-3").await;
+    answers.push(format!("{:?}", fx.approve(&refused).await.unwrap()));
+    fx.manager.settle_runs().await;
+    let refused = read(&fx, &refused).await;
+    assert_eq!(
+        (refused.state, refused.error.as_deref()),
+        (
+            RunState::Refused,
+            Some("the service said: you sent [secret]")
+        )
+    );
+    fx.server
+        .answer_with("POST", "/note", Answer::EchoAuthorization(201));
+    let echoed = fx.run_of("echo-note", "item-4").await;
+    answers.push(format!("{:?}", fx.approve(&echoed).await.unwrap()));
+    fx.manager.settle_runs().await;
+    let echoed = read(&fx, &echoed).await;
+    assert_eq!(echoed.state, RunState::Done);
+    assert_eq!(
+        echoed.outcome.as_ref().unwrap().message.as_deref(),
+        Some("the service said: you sent [secret]")
+    );
+    for run in [&done, &failed, &refused, &echoed] {
         let read = read(&fx, run).await;
         answers.push(format!("{read:?}"));
         answers.push(serde_json::to_string(&read).unwrap());
     }
     answers.push(format!("{:?}", fx.runs().await));
     let events = format!("{:?}", fx.events());
+    assert!(events.contains("[secret]"), "the masked text was announced");
     let mut conn = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
         .await
         .unwrap();
@@ -2611,7 +2666,7 @@ async fn no_secret_reaches_an_answer_an_event_the_log_or_the_store() {
         .await
         .unwrap();
     conn.close().await.unwrap();
-    assert_eq!(stored.len(), 2);
+    assert_eq!(stored.len(), 4);
     for text in answers
         .iter()
         .chain([&events, &logged()])
@@ -2621,7 +2676,7 @@ async fn no_secret_reaches_an_answer_an_event_the_log_or_the_store() {
     }
     // While the service did receive it, each time.
     let posts = fx.server.posts();
-    assert_eq!(posts.len(), 2);
+    assert_eq!(posts.len(), 4);
     assert!(posts
         .iter()
         .all(|(_, _, auth)| *auth == Some(format!("Bearer {TOKEN}"))));

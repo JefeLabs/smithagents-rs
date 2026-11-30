@@ -904,7 +904,16 @@ open = proposed, running, or conflict that awaits a decision
   fails it with its text. Every error and message is one line of at most
   1 KiB. What a service answered reaches the run only as the plugin's
   completion words it: the daemon's own sentences name a status, never an
-  answer's body.
+  answer's body. And before anything is given an answer to the send, the
+  host replaces in its body and in each of its headers' values what it
+  added for the credential with `[secret]`: the header's whole value, the
+  token or the base64 alone without `Bearer` or `Basic`, and each secret's
+  own value of 8 bytes or more. So a service that echoes the credential
+  cannot put it in a run, an event or the log, even through a completion
+  that quotes the answer. A shorter value is masked only inside the whole
+  header value, and a value the service gives back transformed (in another
+  encoding, or a part of it) is not recognised. A plugin's own calls (a
+  sync, a plan, a completion) are given their answers as they came.
 - **Syncs asked for.** After any run that handed a request to the service,
   whatever its ending, a sync of the run's resource is asked for; after
   `done`, also of each resource the outcome's `sync` names that the plugin
