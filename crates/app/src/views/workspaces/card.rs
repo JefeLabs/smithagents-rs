@@ -1,14 +1,16 @@
 //! The Workspace card, at the top of the left pane ([`WorkspaceCard`]): the
-//! open Workspace, where it runs and how its connection is, a popover with
+//! open Workspace, its runtime and how its connection is, a popover with
 //! what its runtime reads, and a menu to open another Workspace or the start
 //! page.
 //!
 //! Expanded, the card is a button with the dot, the name and, under it, the
-//! runtime's line ([`CARD_RUNTIME_ID`]): an element of its own, named
-//! "Runtime: <line>" ([`CardVm::runtime_a11y_label`]), that says where the
-//! Workspace runs and, for one on another machine while connected, how it is
-//! reached (HTTPS or an SSH port-forward). The name carries the card's
-//! tooltip ([`CARD_NAME_ID`], [`CardVm::tooltip`]). Compact, the card is a
+//! runtime's line ([`CARD_RUNTIME_ID`]): an element of its own, reading and
+//! named "Runtime: <line>" ([`CardVm::shown_line`],
+//! [`CardVm::runtime_a11y_label`]), that names the Workspace's runtime and,
+//! for one on another machine while connected, how it is reached (HTTPS or
+//! an SSH port-forward). Too long for the card, it is cut with an ellipsis.
+//! The name carries the card's tooltip ([`CARD_NAME_ID`],
+//! [`CardVm::tooltip`]). Compact, the card is a
 //! marker with the name's initial and the dot ([`CARD_MARKER_ID`]), which
 //! is its one keyboard stop and its button for assistive technology. In both
 //! the accessible label says the name, the line and the connection
@@ -100,7 +102,7 @@ pub const CARD_DOT_ID: &str = "workspace-dot";
 /// tooltip.
 pub const CARD_NAME_ID: &str = "workspace-card-name";
 /// Element id of the expanded card's runtime line, under the Workspace's
-/// name: its accessible name is "Runtime: <line>".
+/// name: it reads, and its accessible name is, "Runtime: <line>".
 pub const CARD_RUNTIME_ID: &str = "workspace-card-runtime";
 /// Element id of the compact card's square, its keyboard stop.
 pub const CARD_MARKER_ID: &str = "workspace-marker";
@@ -378,7 +380,7 @@ impl Render for WorkspaceCard {
             if is_compact {
                 lines.push(InfoLine::title(vm.name.clone()));
             }
-            lines.push(InfoLine::plain(vm.line.clone()));
+            lines.push(InfoLine::plain(vm.shown_line()));
             lines.extend(info_lines(&vm, info.as_ref()));
             let room = window.viewport_size().height
                 - self.card_bottom.get()
@@ -530,7 +532,7 @@ fn runtime_line(
         .gap_1()
         .items_center()
         .child(
-            Label::new(vm.line.clone())
+            Label::new(vm.shown_line())
                 .text_xs()
                 .text_color(paint.muted_foreground)
                 .min_w_0()
