@@ -2768,6 +2768,12 @@ async fn under_the_switch_an_install_runs_no_mise_and_installs_none() {
     use smithagents_core::plugin::MISE_INSTALL_STARTED;
     use std::os::unix::fs::PermissionsExt;
 
+    assert_eq!(
+        std::env::var_os("SMITHAGENTS_NO_MISE_INSTALL").as_deref(),
+        Some(OsStr::new("1")),
+        "SMITHAGENTS_NO_MISE_INSTALL is 1 in every program cargo runs here \
+         (.cargo/config.toml): run the tests through cargo"
+    );
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
     let bin = tmp.path().join("bin");
@@ -2781,6 +2787,13 @@ async fn under_the_switch_an_install_runs_no_mise_and_installs_none() {
     let mise = bin.join("mise");
     std::fs::write(&mise, format!("#!/bin/sh\n: > '{marker_text}'\n")).unwrap();
     std::fs::set_permissions(&mise, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // The daemon's look-up keeps it (its folder and file pass the trust
+    // rule), so it, not a mise further down the daemon's search path, is the
+    // one found should the look-up not be taken away.
+    assert_eq!(
+        smithagents_plugin_host::CommandFinder::new(vec![bin.clone()]).find("mise"),
+        Some(mise.clone())
+    );
     let path =
         std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
     let no_home = tmp.path().join("no-user-home");
@@ -2821,7 +2834,11 @@ async fn under_the_switch_an_install_runs_no_mise_and_installs_none() {
                 )
             );
         }
-        other => panic!("{other:?}; log:\n{}", daemon.log_text()),
+        other => panic!(
+            "{other:?}; the stand-in named mise ran: {}; log:\n{}",
+            marker.exists(),
+            daemon.log_text()
+        ),
     }
     let log = daemon.log_text();
     assert!(!marker.exists(), "the stand-in named mise ran; log:\n{log}");
