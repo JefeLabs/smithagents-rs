@@ -14,17 +14,23 @@
 //! One background task ([`Scheduler`]) makes those decisions in passes. A pass
 //! runs at startup, on [`SchedulerHandle::kick`] (or a [`Kicker`] clone), and
 //! after `AgentUpdated` bus events, since an agent leaving `Working`/`Quiet`
-//! frees a slot and the folder its turn held, and `AgentClosed` events, since
+//! frees a slot and the folder its turn held, `AgentClosed` events, since
 //! closing an agent left attached to an intent lets that intent start, and
-//! closing the agent of a sent intent frees its folder. A pass tells the
-//! limits monitor how many intents a limit kept waiting (a pass that fails,
-//! that it failed); while any do, the monitor kicks the scheduler after each
-//! sample, so an intent starts within a sample of its hold's end with no
-//! other call. Triggers that arrive while a pass runs coalesce into one more
-//! pass after it, so none is lost and passes never overlap. Each pass also
-//! holds the intent service's start lock, which `IntentService::send` takes
-//! too, so the limit is checked and used atomically by both. A pass that
-//! panics is logged and the scheduler keeps running.
+//! closing the agent of a sent intent frees its folder, and `SecretsUpdated`
+//! events, since a start that failed because the agent's environment did
+//! not resolve succeeds once a check, a write or a changed file finds it
+//! resolving. A start that fails again for it finds the variables as they
+//! were found before, so the secrets service publishes nothing and no pass
+//! is woken: a queued intent whose environment does not resolve is tried
+//! once a pass, never in a loop. A pass tells the limits monitor how many
+//! intents a limit kept waiting (a pass that fails, that it failed); while
+//! any do, the monitor kicks the scheduler after each sample, so an intent
+//! starts within a sample of its hold's end with no other call. Triggers
+//! that arrive while a pass runs coalesce into one more pass after it, so
+//! none is lost and passes never overlap. Each pass also holds the intent
+//! service's start lock, which `IntentService::send` takes too, so the
+//! limit is checked and used atomically by both. A pass that panics is
+//! logged, as a fixed text, and the scheduler keeps running.
 //!
 //! The slot rule (spec: "Agents working at once"): `running` counts every
 //! agent with a turn in flight (`Working` or `Quiet`), whatever started it:
@@ -44,7 +50,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::events::EventBus;
-use crate::intents::{panic_text, IntentError, IntentService};
+use crate::intents::{IntentError, IntentService};
 use crate::service::AgentService;
 use crate::store::{Store, StoreError};
 
@@ -157,8 +163,9 @@ impl SchedulerHandle {
         let _ = self.kicker.tx.send(Msg::Shutdown);
         if let Some(task) = self.task.take() {
             if let Err(e) = task.await {
+                // A panic's message can hold anything the task held.
                 if e.is_panic() {
-                    tracing::error!("queue scheduler panicked: {e}");
+                    tracing::error!("queue scheduler panicked");
                 }
             }
         }
@@ -177,6 +184,7 @@ impl Drop for SchedulerHandle {
 /// What woke the scheduler.
 enum Wake {
     Msg(Option<Msg>),
+    /// An agent was updated or closed, or the secrets changed.
     AgentChanged,
     BusClosed,
 }
@@ -274,9 +282,11 @@ impl Scheduler {
         }
     }
 
-    /// One pass; errors are logged, and the next trigger tries again. A panic
-    /// (in a start, say) is caught and logged too, so it cannot end the
-    /// scheduler task; the locks the pass held are released as it unwinds.
+    /// One pass; errors are logged ([`IntentError::logged`]), and the next
+    /// trigger tries again. A panic (in a start, say) is caught and logged
+    /// too, so it cannot end the scheduler task; the locks the pass held are
+    /// released as it unwinds. A panic is logged as a fixed text: its
+    /// message can hold anything the start held.
     /// A run of failed passes is logged once, at its first (the others at
     /// `debug`), and once when a pass succeeds again: while a limit is on,
     /// each sample runs the pass again. A pass that fails tells the limits
@@ -293,16 +303,14 @@ impl Scheduler {
                 }
                 return;
             }
-            Ok(Err(e)) if was_failing => tracing::debug!("queue pass failed: {e}"),
+            Ok(Err(e)) if was_failing => tracing::debug!("queue pass failed: {}", e.logged()),
             Ok(Err(e)) => tracing::warn!(
-                "queue pass failed: {e}; until a pass succeeds, failures are logged at debug"
+                "queue pass failed: {}; until a pass succeeds, failures are logged at debug",
+                e.logged()
             ),
-            Err(panic) if was_failing => {
-                tracing::debug!("queue pass panicked: {}", panic_text(&*panic));
-            }
-            Err(panic) => tracing::error!(
-                "queue pass panicked: {}; until a pass succeeds, failures are logged at debug",
-                panic_text(&*panic)
+            Err(_panic) if was_failing => tracing::debug!("queue pass panicked"),
+            Err(_panic) => tracing::error!(
+                "queue pass panicked; until a pass succeeds, failures are logged at debug"
             ),
         }
         if let Some(limits) = self.agents.limits() {
@@ -339,12 +347,12 @@ impl Scheduler {
                 Err(failure) if failure.recorded => tracing::debug!(
                     intent_id = %id,
                     "could not start a queued intent: {}",
-                    failure.error
+                    failure.error.logged()
                 ),
                 Err(failure) => tracing::warn!(
                     intent_id = %id,
                     "could not start a queued intent: {}",
-                    failure.error
+                    failure.error.logged()
                 ),
             }
         }
@@ -360,8 +368,8 @@ impl Scheduler {
     }
 }
 
-/// Waits for an `AgentUpdated` or `AgentClosed` event (or a lag, which may
-/// have hidden one).
+/// Waits for an `AgentUpdated`, `AgentClosed` or `SecretsUpdated` event (or
+/// a lag, which may have hidden one).
 async fn next_agent_update(events: Option<&mut broadcast::Receiver<Event>>) -> Wake {
     let Some(live) = events else {
         return std::future::pending().await;
@@ -369,7 +377,10 @@ async fn next_agent_update(events: Option<&mut broadcast::Receiver<Event>>) -> W
     loop {
         match live.recv().await {
             Ok(Event {
-                kind: EventKind::AgentUpdated(_) | EventKind::AgentClosed { .. },
+                kind:
+                    EventKind::AgentUpdated(_)
+                    | EventKind::AgentClosed { .. }
+                    | EventKind::SecretsUpdated {},
                 ..
             }) => return Wake::AgentChanged,
             Ok(_) => {}

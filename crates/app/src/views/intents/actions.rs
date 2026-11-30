@@ -28,33 +28,31 @@
 //! an existing pull request's address still is.
 //!
 //! The start error ("The agent could not start: …") is drawn in every state
-//! while the daemon keeps it. A Send the daemon refuses with that same error
-//! shows only this line, not the screen's error line too. The bar's parts sit
-//! in one row that wraps. Every command runs through [`IntentsPane::run`], so
-//! nothing changes on screen before the daemon's copy reaches the model, and
-//! a second press while one is in flight sends nothing.
+//! while the daemon keeps it, cleaned and cut. When the daemon's raw error
+//! ends with its words for the agent's environment ("See Settings,
+//! Secrets."), "Open Settings, Secrets" under it shows that section. A Send
+//! the daemon refuses with that same error shows only this line, not the
+//! screen's error line too. The bar's parts sit in one row that wraps. Every
+//! command runs through [`IntentsPane::run`], so nothing changes on screen
+//! before the daemon's copy reaches the model, and a second press while one
+//! is in flight sends nothing.
 //!
 //! Enter never sends, resolves or opens a pull request: no key binding
 //! dispatches them, and the pane never moves the focus onto them (a button
 //! the user tabbed to still takes Enter, as every button does). A
 //! confirmation opens with the focus on Cancel, and Enter there, which
 //! gpui-base binds to the dialog's `Confirm` (running `on_ok`), dismisses it
-//! like Cancel. Only its confirm button goes ahead.
-
-use std::cell::Cell;
-use std::rc::Rc;
+//! like Cancel. Only its confirm button goes ahead. Both rules are the
+//! shared question's ([`crate::views::question`]).
 
 use chrono::Utc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::label::Label;
-use gpui_kit::component::{
-    h_flex, v_flex, ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
-};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, AnyElement, App, ClipboardItem, Context, InteractiveElement as _, IntoElement,
+    div, AnyElement, App, ClipboardItem, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
     TestSupportExt as _, WeakEntity, Window,
 };
@@ -73,7 +71,11 @@ use crate::intent_vm::{
 };
 use crate::link::{FeedbackCommands, IntentAnswer};
 use crate::model::Action;
+use crate::secrets_vm::sends_to_secrets;
+use crate::shell_state::ShellState;
 use crate::view_models::NOT_CONNECTED_TEXT;
+use crate::views::question::{self, Question};
+use crate::views::settings::open_secrets_button;
 
 /// Element id of the Send button.
 pub const SEND_ID: &str = "intent-send";
@@ -90,6 +92,9 @@ pub const RESOLVE_CANCEL_ID: &str = "intent-resolve-cancel";
 pub const RESOLVE_CONFIRM_ID: &str = "intent-resolve-confirm";
 /// Element id of "The agent could not start: …" (a status).
 pub const START_ERROR_ID: &str = "intent-start-error";
+/// Element id of the "Open Settings, Secrets" button under a start error
+/// that is the daemon's refusal for the agent's environment.
+pub const START_ERROR_SECRETS_ID: &str = "intent-start-error-secrets";
 /// The confirmation's text.
 pub const RESOLVE_DESCRIPTION: &str =
     "This means the work has landed on the default branch, so intents that depend on it can start.";
@@ -126,7 +131,6 @@ const AGENT_CLOSED_TEXT: &str = "The agent was closed";
 const RESOLVE_LABEL: &str = "Mark resolved…";
 const RESOLVE_TITLE: &str = "Mark as resolved?";
 const RESOLVE_CONFIRM_LABEL: &str = "Mark resolved";
-const CANCEL_LABEL: &str = "Cancel";
 
 impl IntentsPane {
     /// The start error, then the bar; `None` when there is neither.
@@ -139,11 +143,10 @@ impl IntentsPane {
         let start_error = intent
             .last_start_error
             .as_deref()
-            .map(|error| start_error_line(error, paint));
+            .map(|error| start_error_line(error, paint, &self.state));
         let idea = self.idea_shown(intent, cx);
         let not_done = intent
-            .origin
-            .as_ref()
+            .feedback_origin()
             .and_then(|origin| origin.idea.as_ref())
             .and_then(|idea| idea.not_done.as_deref())
             .filter(|_| idea)
@@ -179,8 +182,7 @@ impl IntentsPane {
     /// only be refused, so only an address that exists is shown.
     fn idea_parts(&self, intent: &Intent, cx: &Context<Self>) -> Vec<AnyElement> {
         let Some(idea) = intent
-            .origin
-            .as_ref()
+            .feedback_origin()
             .and_then(|origin| origin.idea.as_ref())
             .filter(|_| self.idea_shown(intent, cx))
         else {
@@ -479,24 +481,37 @@ impl IntentsPane {
 }
 
 /// "The agent could not start: …" ([`start_error_text`]), a status in
-/// `destructive`.
-fn start_error_line(error: &str, paint: &Paint) -> impl IntoElement {
+/// `destructive`; under it "Open Settings, Secrets" when the daemon's raw
+/// error is its refusal for the agent's environment ([`sends_to_secrets`]).
+fn start_error_line(error: &str, paint: &Paint, state: &Entity<ShellState>) -> impl IntoElement {
     let text = start_error_text(error);
-    div()
-        .id(START_ERROR_ID)
-        .role(Role::Status)
-        .test_support()
-        .aria_label(text.clone())
+    let secrets = sends_to_secrets(error).then(|| {
+        h_flex()
+            .px_3()
+            .pb_2()
+            .child(open_secrets_button(START_ERROR_SECRETS_ID, state))
+    });
+    v_flex()
         .w_full()
-        // A long path has no space to break at: it wraps where it reaches
-        // the edge instead of widening the pane.
         .min_w_0()
-        .whitespace_normal()
-        .px_3()
-        .pb_2()
-        .text_xs()
-        .text_color(paint.destructive)
-        .child(text)
+        .child(
+            div()
+                .id(START_ERROR_ID)
+                .role(Role::Status)
+                .test_support()
+                .aria_label(text.clone())
+                .w_full()
+                // A long path has no space to break at: it wraps where it
+                // reaches the edge instead of widening the pane.
+                .min_w_0()
+                .whitespace_normal()
+                .px_3()
+                .pb_2()
+                .text_xs()
+                .text_color(paint.destructive)
+                .child(text),
+        )
+        .children(secrets)
 }
 
 /// Open chat for `agent`, the intent's agent while the model has it;
@@ -627,8 +642,9 @@ const IMPLEMENT_CONFIRMATION: Confirmation = Confirmation {
     confirm: IMPLEMENT_CONFIRM_LABEL,
 };
 
-/// Asks first: `what`'s title and text, with Cancel (focused, and what
-/// Enter does) and its confirm button, the only way to `go_ahead`.
+/// Asks first ([`question::ask`], which holds the question's rules):
+/// `what`'s title and text, with Cancel (focused, and what Enter does) and
+/// its confirm button, the only way to `go_ahead`.
 fn confirm(
     pane: WeakEntity<IntentsPane>,
     what: &'static Confirmation,
@@ -636,49 +652,21 @@ fn confirm(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let go_ahead = Rc::new(go_ahead);
-    let cancel_focus = cx.focus_handle();
-    // The builder runs again whenever the dialog layer rebuilds; focus only
-    // on the first run, so a rebuild never steals the focus back.
-    let first_build = Rc::new(Cell::new(true));
-    window.open_alert_dialog(cx, move |alert, window, cx| {
-        if first_build.replace(false) {
-            cancel_focus.focus(window, cx);
-        }
-        let pane = pane.clone();
-        let go_ahead = go_ahead.clone();
-        alert
-            .title(
-                Label::new(what.title)
-                    .id(what.title_id)
-                    .text_color(cx.theme().popover_foreground),
-            )
-            .description(
-                Label::new(what.description)
-                    .id(what.description_id)
-                    .text_color(cx.theme().muted_foreground),
-            )
-            // Enter dispatches the dialog's `Confirm`, which runs this: here it
-            // dismisses, like Cancel. Returning `true` closes the dialog.
-            .on_ok(|_, _, _| true)
-            .footer(
-                DialogFooter::new()
-                    .child(
-                        Button::new(what.cancel_id)
-                            .label(CANCEL_LABEL)
-                            .outline()
-                            .track_focus(&cancel_focus)
-                            .on_click(|_, window, cx| window.close_dialog(cx)),
-                    )
-                    .child(
-                        Button::new(what.confirm_id)
-                            .label(what.confirm)
-                            .primary()
-                            .on_click(move |_, window, cx| {
-                                let _ = pane.update(cx, |pane, cx| go_ahead(pane, window, cx));
-                                window.close_dialog(cx);
-                            }),
-                    ),
-            )
-    });
+    let asked = Question {
+        title_id: what.title_id,
+        title: what.title.into(),
+        description_id: what.description_id,
+        description: what.description.into(),
+        cancel_id: what.cancel_id,
+        confirm_id: what.confirm_id,
+        confirm: what.confirm.into(),
+    };
+    question::ask(
+        asked,
+        move |window, cx| {
+            let _ = pane.update(cx, |pane, cx| go_ahead(pane, window, cx));
+        },
+        window,
+        cx,
+    );
 }

@@ -1,11 +1,13 @@
 //! Secrets through the client, against the real `smithagentsd`: the four
-//! calls on the installed wasm fixture's `token`, the process-level proof
-//! that no secret's value reaches the daemon's log, an answer or an event,
+//! calls on the installed wasm fixture's `token`, the three on a variable of
+//! the agent's environment, the process-level proof that no secret's value
+//! (nor a variable's name) reaches the daemon's log, an answer or an event,
 //! and that a check alone brings back a plugin held for a missing secret
 //! (which needs the daemon to connect its secrets service to its manager).
 //!
 //! Every program the daemon runs here is a script the test wrote. A check is
-//! only ever asked for the fixture, never of everything (`{}`): a built-in
+//! only ever asked for the fixture or the agent's environment, never of
+//! everything (`{}`): a built-in
 //! plugin beside the daemon binary could have a `from_command` naming a
 //! program of the machine's. The fixture is installed, so no command of its
 //! own is run for it, and every command pointer names a script in the test's
@@ -60,8 +62,11 @@ const PASTED_PROVIDER: &str = "fake-5ecret-vault";
 const PASTED_REFERENCE: &str = "team/ref-5ecret0000000000000000000000000";
 
 const POINTER_BODY: &str = r#"the body must be {"kind": "env", "name": ...} or {"kind": "provider", "provider": ..., "reference": ...}"#;
-const CHECK_BODY: &str = r#"the body must be {} or {"plugin_id": "<id>"}"#;
+const CHECK_BODY: &str = r#"the body must be {}, {"plugin_id": "<id>"} or {"agent_env": true}"#;
 const BAD_NAME: &str = "A variable's name is a letter or _, then up to 127 letters, digits or _.";
+const RESERVED: &str = "The names SMITHAGENTS_*, LD_*, DYLD_*, PATH and HOME are the daemon's: \
+                        an agent's variable cannot have one.";
+const NO_VARIABLE: &str = "no variable of that name";
 const BAD_REFERENCE: &str =
     "A reference is 1 to 1024 characters, holds no control character and does not begin with -.";
 const BAD_PROVIDER: &str = "A provider is named by its plugin id.";
@@ -447,6 +452,107 @@ async fn a_client_reads_checks_sets_and_removes_a_pointer_and_the_daemon_logs_no
 }
 
 #[tokio::test]
+async fn a_client_sets_checks_and_removes_an_agent_variable() {
+    let mut d = Daemon::start(&[("A1_CLIENT_AGENT_VAR", "agent-5ecret")]).await;
+    let client = d.client.clone();
+
+    let v = client
+        .set_agent_variable("NPM_TOKEN", &env("A1_CLIENT_AGENT_VAR"))
+        .await
+        .unwrap();
+    d.keep(&v);
+    assert_eq!(
+        (v.name.as_str(), &v.origin, v.state, v.message.as_deref()),
+        (
+            "NPM_TOKEN",
+            &SecretOrigin::Env {
+                name: "A1_CLIENT_AGENT_VAR".into()
+            },
+            SecretState::Ok,
+            None
+        )
+    );
+    assert!(v.checked_at.is_some(), "{v:?}");
+    let written =
+        format!("{HEADER}\n\n[agent_env]\nNPM_TOKEN = {{ env = \"A1_CLIENT_AGENT_VAR\" }}\n");
+    assert_eq!(d.file_text(), written);
+
+    // The agent's environment only, never everything: see the file's doc.
+    let o = client.check_agent_env().await.unwrap();
+    d.keep(&o);
+    let found: Vec<_> = o
+        .agent_env
+        .iter()
+        .map(|v| (v.name.as_str(), v.state))
+        .collect();
+    assert_eq!(found, [("NPM_TOKEN", SecretState::Ok)]);
+    assert_eq!(
+        token(&o).state,
+        SecretState::Unchecked,
+        "no plugin's secret"
+    );
+
+    // Each refusal has its code and sentence, and writes nothing.
+    for (name, pointer, code, message) in [
+        ("PATH", env("X"), "invalid_variable", RESERVED),
+        ("NPM-TOKEN", env("X"), "invalid_variable", BAD_NAME),
+        ("NPM_TOKEN", env("1X"), "invalid_pointer", BAD_NAME),
+        (
+            "NPM_TOKEN",
+            provider("fake-vault", "team/x"),
+            "unknown_provider",
+            NO_PROVIDER,
+        ),
+    ] {
+        let err = client.set_agent_variable(name, &pointer).await.unwrap_err();
+        d.keep(&err);
+        assert_api(&err, 400, code, message);
+    }
+    assert_eq!(d.file_text(), written, "a refusal writes nothing");
+
+    client.remove_agent_variable("NPM_TOKEN").await.unwrap();
+    // Its last variable gone, the table goes; the comment line stays.
+    assert_eq!(d.file_text(), format!("{HEADER}\n\n"));
+    let err = client.remove_agent_variable("NPM_TOKEN").await.unwrap_err();
+    d.keep(&err);
+    assert_api(&err, 404, "variable_not_found", NO_VARIABLE);
+
+    // A name names no other route: unencoded, `a/b`, `a?b` and `a#b` would,
+    // and `a%b` would be read as another name. Each reaches the route and
+    // gets its refusal; one a URL cannot carry is not found here.
+    for odd in ["a/b", "a%b", "a?b", "a#b"] {
+        let err = client
+            .set_agent_variable(odd, &env("A1_CLIENT_AGENT_VAR"))
+            .await
+            .unwrap_err();
+        d.keep(&err);
+        assert_api(&err, 400, "invalid_variable", BAD_NAME);
+        let err = client.remove_agent_variable(odd).await.unwrap_err();
+        d.keep(&err);
+        assert_api(&err, 404, "variable_not_found", NO_VARIABLE);
+    }
+    for odd in ["..", ".", ""] {
+        let err = client.remove_agent_variable(odd).await.unwrap_err();
+        assert!(
+            matches!(&err, ClientError::Api { status: 404, .. }),
+            "{odd:?}: {err:?}"
+        );
+        let err = client
+            .set_agent_variable(odd, &env("A1_CLIENT_AGENT_VAR"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, ClientError::Api { status: 404, .. }),
+            "{odd:?}: {err:?}"
+        );
+    }
+    assert_eq!(d.file_text(), format!("{HEADER}\n\n"));
+    let o = d.overview().await;
+    assert!(o.agent_env.is_empty(), "{:?}", o.agent_env);
+    d.holds_no_value(&[]);
+}
+
+#[tokio::test]
 async fn no_value_reaches_the_daemon_s_log_an_answer_or_an_event() {
     let mut d = Daemon::start(&[("A1_CLIENT_LEAK_VAR", "variable-5ecret")]).await;
     let client = d.client.clone();
@@ -699,9 +805,10 @@ async fn no_value_reaches_the_daemon_s_log_an_answer_or_an_event() {
         d.keep(&err);
         assert_api(&err, 409, "secrets_file_unusable", shape);
     }
-    // A token pasted as a key, then as a table: the sentence names it, as
-    // the owner wrote it; the log gives the reason's class only (see
-    // `holds_no_value`).
+    // A token pasted as a key, then as a table, then as a key of
+    // `[agent_env]` (a variable's name each, after a reserved prefix or with
+    // a `-`): the sentence names it, as the owner wrote it; the log gives the
+    // reason's class only (see `holds_no_value`).
     for (text, reason) in [
         (
             format!("[fixture-wasm]\n{PASTED_NAME} = \"x\"\n"),
@@ -713,6 +820,20 @@ async fn no_value_reaches_the_daemon_s_log_an_answer_or_an_event() {
         (
             format!("[{PASTED_NAME}]\ntoken = \"x\"\n"),
             format!("[{PASTED_NAME}] is not a plugin id"),
+        ),
+        (
+            format!("[agent_env]\nLD_{PASTED_NAME} = {{ env = \"X\" }}\n"),
+            format!(
+                "agent_env.LD_{PASTED_NAME}: the name is reserved (SMITHAGENTS_*, LD_*, DYLD_*, \
+                 PATH and HOME)"
+            ),
+        ),
+        (
+            format!("[agent_env]\n{PASTED_PROVIDER} = {{ env = \"X\" }}\n"),
+            format!(
+                "agent_env.{PASTED_PROVIDER}: this name is not a variable's name (a letter or _, \
+                 then up to 127 letters, digits or _)"
+            ),
         ),
     ] {
         d.write_file(&text);
@@ -775,6 +896,48 @@ async fn no_value_reaches_the_daemon_s_log_an_answer_or_an_event() {
     let o = d.overview().await;
     assert_eq!(o.file.state, FileState::Ok);
 
+    // A token pasted where a variable's name belongs, through the agent
+    // variable calls: a name by the rule, set (to the daemon's variable,
+    // then to one that is not set, whose failure is logged), checked and
+    // removed; then in names the daemon refuses. The answers name it to the
+    // owner's app; the log holds neither it nor the path of any of these
+    // requests (see `holds_no_value`).
+    for (pointer, state) in [
+        ("A1_CLIENT_LEAK_VAR", SecretState::Ok),
+        (PASTED_NAME, SecretState::Empty),
+    ] {
+        let v = client
+            .set_agent_variable(PASTED_NAME, &env(pointer))
+            .await
+            .unwrap();
+        d.keep(&v);
+        assert_eq!((v.name.as_str(), v.state), (PASTED_NAME, state));
+    }
+    let o = client.check_agent_env().await.unwrap();
+    d.keep(&o);
+    let not_set = format!("the variable {PASTED_NAME} is not set");
+    assert_eq!(o.agent_env[0].message.as_deref(), Some(not_set.as_str()));
+    client.remove_agent_variable(PASTED_NAME).await.unwrap();
+    let err = client.remove_agent_variable(PASTED_NAME).await.unwrap_err();
+    d.keep(&err);
+    assert_api(&err, 404, "variable_not_found", NO_VARIABLE);
+    for (name, message) in [
+        (format!("LD_{PASTED_NAME}"), RESERVED),
+        (PASTED_PROVIDER.to_owned(), BAD_NAME),
+        (format!("{PASTED_NAME}/{PASTED_PROVIDER}"), BAD_NAME),
+    ] {
+        let err = client
+            .set_agent_variable(&name, &env("A1_CLIENT_LEAK_VAR"))
+            .await
+            .unwrap_err();
+        d.keep(&err);
+        assert_api(&err, 400, "invalid_variable", message);
+        let err = client.remove_agent_variable(&name).await.unwrap_err();
+        d.keep(&err);
+        assert_api(&err, 404, "variable_not_found", NO_VARIABLE);
+    }
+    assert!(!d.file_text().contains("agent_env"), "{}", d.file_text());
+
     let events = d.events().await;
     for kind in ["secrets_updated", "plugin_updated"] {
         assert!(
@@ -788,6 +951,9 @@ async fn no_value_reaches_the_daemon_s_log_an_answer_or_an_event() {
         "a secret did not resolve: its command failed (exit status 3)",
         "a secret did not resolve: secrets.toml cannot be used: an entry has the wrong shape",
         "a secret did not resolve: secrets.toml cannot be used: a table is not a plugin id",
+        "a secret did not resolve: secrets.toml cannot be used: an agent variable's name is reserved",
+        "a secret did not resolve: secrets.toml cannot be used: an agent variable's name is not valid",
         "a secret did not resolve: secrets.toml cannot be used: it is not valid TOML (line 2)",
+        "a variable of the agent's environment did not resolve: its entry's variable is not set",
     ]);
 }

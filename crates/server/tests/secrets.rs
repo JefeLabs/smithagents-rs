@@ -19,16 +19,17 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use smithagents_core::event::EventKind;
 use smithagents_core::secrets::{
-    FileState, FileStatus, PointerInput, SecretOrigin, SecretState, SecretStatus, SecretsOverview,
-    UnusedEntry,
+    AgentVariable, FileState, FileStatus, PointerInput, SecretOrigin, SecretState, SecretStatus,
+    SecretsOverview, UnusedEntry,
 };
 use smithagents_plugin_host::{CommandFinder, SecretSource, Unresolved};
 use smithagents_plugin_protocol::{Manifest, PluginId};
 use smithagents_server::events::EventBus;
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{LoadedPlugin, Origin};
-use smithagents_server::secrets::{CheckScope, SecretsError, SecretsService};
+use smithagents_server::secrets::{AgentEnvSource, CheckScope, SecretsError, SecretsService};
 use tempfile::TempDir;
+use tracing::Instrument;
 
 const HEADER: &str = "# Where SmithAgents finds secrets. Pointers only: never put a value here.";
 
@@ -268,7 +269,34 @@ fn variant(err: &SecretsError) -> &'static str {
         SecretsError::UnknownProvider => "UnknownProvider",
         SecretsError::FileUnusable(_) => "FileUnusable",
         SecretsError::Io => "Io",
+        SecretsError::InvalidVariable(_) => "InvalidVariable",
+        SecretsError::VariableNotFound => "VariableNotFound",
     }
+}
+
+/// What the check warns of an `env` pointer whose variable every agent
+/// inherits.
+const INHERITED_POINTER: &str = "Agents of every Workspace started from the same environment can \
+                                 read the variable this points at. Point at a variable named \
+                                 SMITHAGENTS_SECRET_…, a command or a provider.";
+
+/// A variable of `[agent_env]` as the overview lists it before anything
+/// resolved it. Every `env` pointer of these tests reads an `A1_…` variable,
+/// which agents inherit: it is warned of.
+fn unchecked(name: &str, origin: SecretOrigin) -> AgentVariable {
+    let warning = matches!(origin, SecretOrigin::Env { .. }).then(|| INHERITED_POINTER.to_owned());
+    AgentVariable {
+        name: name.into(),
+        origin,
+        state: SecretState::Unchecked,
+        message: None,
+        checked_at: None,
+        warning,
+    }
+}
+
+fn env_origin(name: &str) -> SecretOrigin {
+    SecretOrigin::Env { name: name.into() }
 }
 
 /// Captured log output.
@@ -701,6 +729,7 @@ async fn the_overview_lists_the_first_plugin_of_an_id_and_only_those_with_secret
         ]
     );
     assert_eq!(o.plugins[1].name, "Plugin plain-plug");
+    assert!(o.agent_env.is_empty());
     assert_eq!(
         o.unused,
         [
@@ -726,6 +755,626 @@ async fn the_overview_lists_the_first_plugin_of_an_id_and_only_those_with_secret
         .check(CheckScope::Plugin("no-secrets".into()))
         .await
         .is_ok());
+}
+
+// `[agent_env]` is no plugin's table: none of its entries is unused, even
+// one whose name a plugin id could be mistaken for. A table named
+// `agent-env` is a plugin's (a plugin id), and no plugin of that id is
+// loaded. The variables are listed in `agent_env` instead.
+#[tokio::test]
+async fn an_agent_environment_entry_is_never_unused() {
+    let fx = Fixture::new(&[]);
+    fx.gh("echo gh-5ecret");
+    let (agent, runs) = (fx.scratch.join("agent.sh"), fx.scratch.join("agent.log"));
+    script(
+        &agent,
+        &format!("echo run >> '{}'\necho agent-5ecret", runs.display()),
+    );
+    fx.write(
+        &format!(
+            "[agent_env]\nGH_TOKEN = {{ env = \"A1_SVC_AGENT_ENV_V1\" }}\n\
+             token = {{ command = [\"sh\", \"{}\"] }}\n\
+             [gihub]\ntoken = {{ env = \"X\" }}\n\
+             [agent-env]\nGH_TOKEN = {{ env = \"X\" }}\n",
+            agent.display()
+        ),
+        0o600,
+    );
+    let o = fx.svc.overview().await;
+    assert_eq!(
+        o.file,
+        FileStatus {
+            state: FileState::Ok,
+            message: None
+        }
+    );
+    let unused = |table: &str, key: &str| UnusedEntry {
+        table: table.into(),
+        key: key.into(),
+    };
+    assert_eq!(
+        o.unused,
+        [unused("agent-env", "GH_TOKEN"), unused("gihub", "token")]
+    );
+    let command = SecretOrigin::Command {
+        program: "sh".into(),
+        args: 1,
+    };
+    assert_eq!(
+        o.agent_env,
+        [
+            unchecked("GH_TOKEN", env_origin("A1_SVC_AGENT_ENV_V1")),
+            unchecked("token", command.clone())
+        ]
+    );
+    assert_eq!(
+        lines(&runs),
+        Vec::<String>::new(),
+        "the overview runs nothing"
+    );
+    // A check of everything resolves the plugins' secrets and the variables
+    // of `[agent_env]`, and lists none of them as unused.
+    let o = fx.svc.check(CheckScope::All).await.unwrap();
+    assert_eq!(secret(&o, "fixture-gh", "token").state, SecretState::Ok);
+    assert_eq!(fx.gh_runs(), ["auth token"]);
+    assert_eq!(lines(&runs), ["run"]);
+    let found: Vec<(&str, SecretState)> = o
+        .agent_env
+        .iter()
+        .map(|v| (v.name.as_str(), v.state))
+        .collect();
+    assert_eq!(
+        found,
+        [("GH_TOKEN", SecretState::Empty), ("token", SecretState::Ok)]
+    );
+    assert_eq!(
+        o.unused,
+        [unused("agent-env", "GH_TOKEN"), unused("gihub", "token")]
+    );
+    assert!(!format!("{o:?}").contains("5ecret"));
+}
+
+#[tokio::test]
+async fn the_agent_environment_is_every_variable_resolved_or_why_not() {
+    let fx = Fixture::new(&[]);
+    let _unset = set_var("A1_AGENT_ENV_V1", "one-5ecret");
+    assert!(
+        fx.svc.agent_env().await.unwrap().is_empty(),
+        "no file: no variables"
+    );
+    fx.write(
+        "[plain-plug]\ntoken = { env = \"A1_AGENT_ENV_V1\" }\n",
+        0o600,
+    );
+    assert!(
+        fx.svc.agent_env().await.unwrap().is_empty(),
+        "no table: no variables, and no plugin's secret"
+    );
+    fx.write(
+        "[agent_env]\nB_TWO = { command = [\"sh\", \"-c\", \"echo two-5ecret\"] }\n\
+         A_ONE = { env = \"A1_AGENT_ENV_V1\" }\n",
+        0o600,
+    );
+    let env = fx.svc.agent_env().await.unwrap();
+    assert_eq!(env.names().collect::<Vec<_>>(), ["A_ONE", "B_TWO"]);
+    assert_eq!(env.get("A_ONE").unwrap().expose(), "one-5ecret");
+    assert_eq!(env.get("B_TWO").unwrap().expose(), "two-5ecret");
+    assert!(env.get("C_THREE").is_none());
+    assert_eq!(format!("{env:?}"), r#"AgentEnv(["A_ONE", "B_TWO"])"#);
+    assert!(!format!("{env:#?}").contains("5ecret"));
+
+    // Every variable that does not resolve is named, by name, with its
+    // sentence; one that resolves is not.
+    fx.write(
+        "[agent_env]\nB_TWO = { command = [\"sh\", \"-c\", \"exit 3\"] }\n\
+         A_ONE = { env = \"A1_AGENT_ENV_UNSET_V1\" }\n",
+        0o600,
+    );
+    assert_eq!(
+        fx.svc.agent_env().await.unwrap_err(),
+        "the agent's environment could not be put together: A_ONE (the variable \
+         A1_AGENT_ENV_UNSET_V1 is not set); B_TWO (its command failed (exit status 3)). \
+         See Settings, Secrets."
+    );
+    fx.write(
+        "[agent_env]\nA_ONE = { env = \"A1_AGENT_ENV_V1\" }\n\
+         B_TWO = { command = [\"sh\", \"-c\", \"exit 3\"] }\n",
+        0o600,
+    );
+    assert_eq!(
+        fx.svc.agent_env().await.unwrap_err(),
+        "the agent's environment could not be put together: B_TWO (its command failed \
+         (exit status 3)). See Settings, Secrets."
+    );
+
+    // While the file cannot be used, nothing resolves: the file's sentence.
+    fx.write("[agent_env]\nA_ONE = { env = \"X\" }\n", 0o666);
+    assert_eq!(
+        fx.svc.agent_env().await.unwrap_err(),
+        "the agent's environment could not be put together: secrets.toml cannot be used: \
+         it is writable by group or others. See Settings, Secrets."
+    );
+    // A key that is not a variable's name says so, apart from an entry
+    // whose `env` names no variable.
+    fx.write("[agent_env]\nGH-TOKEN = { env = \"X\" }\n", 0o600);
+    assert_eq!(
+        fx.svc.agent_env().await.unwrap_err(),
+        "the agent's environment could not be put together: secrets.toml cannot be used: \
+         agent_env.GH-TOKEN: this name is not a variable's name (a letter or _, then up to \
+         127 letters, digits or _). See Settings, Secrets."
+    );
+    fx.write("[agent_env]\nGH_TOKEN = { env = \"GH-TOKEN\" }\n", 0o600);
+    assert_eq!(
+        fx.svc.agent_env().await.unwrap_err(),
+        "the agent's environment could not be put together: secrets.toml cannot be used: \
+         agent_env.GH_TOKEN: a variable's name is a letter or _, then up to 127 letters, \
+         digits or _. See Settings, Secrets."
+    );
+}
+
+#[tokio::test]
+async fn the_overview_and_a_check_cover_the_variables() {
+    let fx = Fixture::new(&[]);
+    fx.gh("echo gh-5ecret");
+    let (agent, runs) = (fx.scratch.join("agent.sh"), fx.scratch.join("agent.log"));
+    script(
+        &agent,
+        &format!("echo run >> '{}'\necho two-5ecret", runs.display()),
+    );
+    // Written out of order: the overview lists them by name.
+    let file = |a_one: &str| {
+        format!(
+            "[agent_env]\nB_TWO = {{ command = [\"sh\", \"{}\"] }}\n\
+             A_ONE = {{ env = \"{a_one}\" }}\n",
+            agent.display()
+        )
+    };
+    fx.write(&file("A1_AGENT_CHECK_UNSET_V2"), 0o600);
+    let command = SecretOrigin::Command {
+        program: "sh".into(),
+        args: 1,
+    };
+    let o = fx.svc.overview().await;
+    assert_eq!(
+        o.agent_env,
+        [
+            unchecked("A_ONE", env_origin("A1_AGENT_CHECK_UNSET_V2")),
+            unchecked("B_TWO", command.clone())
+        ]
+    );
+    assert_eq!(lines(&runs).len(), 0, "the overview runs nothing");
+    let updates = fx.updates();
+
+    let before = Utc::now();
+    let o = fx.svc.check(CheckScope::AgentEnv).await.unwrap();
+    let after = Utc::now();
+    let [a, b] = &o.agent_env[..] else {
+        panic!("two variables: {:?}", o.agent_env)
+    };
+    assert_eq!(
+        (a.name.as_str(), &a.origin, a.state, a.message.as_deref()),
+        (
+            "A_ONE",
+            &env_origin("A1_AGENT_CHECK_UNSET_V2"),
+            SecretState::Empty,
+            Some("the variable A1_AGENT_CHECK_UNSET_V2 is not set")
+        )
+    );
+    assert_eq!(
+        (b.name.as_str(), &b.origin, b.state, b.message.as_deref()),
+        ("B_TWO", &command, SecretState::Ok, None)
+    );
+    for v in [a, b] {
+        let at = v.checked_at.expect("checked");
+        assert!(before <= at && at <= after, "{}: {at}", v.name);
+    }
+    assert_eq!(lines(&runs).len(), 1, "the command ran once");
+    assert_eq!(fx.updates(), updates + 2, "two states changed");
+    // It resolves no plugin's secret.
+    assert_eq!(
+        secret(&o, "fixture-gh", "token").state,
+        SecretState::Unchecked
+    );
+    assert!(fx.gh_runs().is_empty());
+    assert_eq!(fx.svc.overview().await.agent_env, o.agent_env);
+    assert!(!serde_json::to_string(&o).unwrap().contains("5ecret"));
+    assert!(!format!("{o:?}").contains("5ecret"));
+
+    // A check of one plugin runs no command of `[agent_env]`.
+    fx.svc
+        .check(CheckScope::Plugin("fixture-gh".into()))
+        .await
+        .unwrap();
+    assert_eq!(fx.gh_runs(), ["auth token"]);
+    assert_eq!(lines(&runs).len(), 1);
+    // A use takes the command's remembered answer; a check of the agent's
+    // environment drops it and runs the command again. No state changed:
+    // nothing is published.
+    let updates = fx.updates();
+    fx.svc.agent_env().await.unwrap_err();
+    assert_eq!(lines(&runs).len(), 1);
+    fx.svc.check(CheckScope::AgentEnv).await.unwrap();
+    assert_eq!(lines(&runs).len(), 2);
+    assert_eq!(fx.updates(), updates, "no state changed");
+    // A check of everything runs it again, beside every plugin's secret.
+    let o = fx.svc.check(CheckScope::All).await.unwrap();
+    assert_eq!(lines(&runs).len(), 3);
+    assert_eq!(fx.gh_runs().len(), 2);
+    assert_eq!(secret(&o, "plain-plug", "token").state, SecretState::NotSet);
+    assert_eq!(o.agent_env[1].state, SecretState::Ok);
+
+    // A pointer changed by hand: its variable is unchecked until it is
+    // found again; the other keeps what was found.
+    fx.write(&file("A1_AGENT_CHECK_OTHER_V2"), 0o600);
+    let o = fx.svc.overview().await;
+    assert_eq!(
+        o.agent_env[0],
+        unchecked("A_ONE", env_origin("A1_AGENT_CHECK_OTHER_V2"))
+    );
+    assert_eq!(o.agent_env[1].state, SecretState::Ok);
+    // While the file cannot be used, no variable is listed, and a check
+    // finds none to resolve.
+    fx.chmod_file(0o620);
+    let o = fx.svc.check(CheckScope::AgentEnv).await.unwrap();
+    assert_eq!(o.file.state, FileState::Unusable);
+    assert!(o.agent_env.is_empty(), "{:?}", o.agent_env);
+    assert_eq!(lines(&runs).len(), 3);
+}
+
+/// `set_variable(name, input)` is refused as the variant `want` with
+/// `message`, and writes nothing.
+async fn refused(fx: &Fixture, name: &str, input: PointerInput, want: &str, message: &str) {
+    let before = fx.read();
+    let err = fx.svc.set_variable(name, &input).await.expect_err(want);
+    assert_eq!(
+        (variant(&err), err.to_string().as_str()),
+        (want, message),
+        "{name:?}"
+    );
+    assert_eq!(fx.read(), before, "{name:?}: nothing written");
+}
+
+#[tokio::test]
+async fn a_variable_is_set_and_removed_and_each_refusal_has_its_sentence() {
+    let fx = Fixture::new(&[]);
+    let _unset = Unset("A1_AGENT_SET_V3");
+    assert!(matches!(
+        fx.svc.remove_variable("GH_TOKEN").await,
+        Err(SecretsError::VariableNotFound)
+    ));
+    assert!(!fx.file().exists(), "nothing to remove: nothing written");
+
+    let v = fx
+        .svc
+        .set_variable("GH_TOKEN", &env_in("A1_AGENT_SET_V3"))
+        .await
+        .unwrap();
+    assert_eq!(
+        (v.name.as_str(), &v.origin, v.state, v.message.as_deref()),
+        (
+            "GH_TOKEN",
+            &env_origin("A1_AGENT_SET_V3"),
+            SecretState::Empty,
+            Some("the variable A1_AGENT_SET_V3 is not set")
+        )
+    );
+    assert!(v.checked_at.is_some());
+    let text = fx.read();
+    assert!(text.starts_with(&format!("{HEADER}\n\n")), "{text}");
+    assert!(
+        text.contains("[agent_env]") && text.contains("GH_TOKEN = { env = \"A1_AGENT_SET_V3\" }"),
+        "{text}"
+    );
+    assert!(fx.events().contains(&EventKind::SecretsUpdated {}));
+    assert_eq!(fx.svc.overview().await.agent_env, [v]);
+    std::env::set_var("A1_AGENT_SET_V3", "set-5ecret");
+    let v = fx
+        .svc
+        .set_variable("GH_TOKEN", &env_in("A1_AGENT_SET_V3"))
+        .await
+        .unwrap();
+    assert_eq!((v.state, v.message), (SecretState::Ok, None));
+    assert!(!fx.read().contains("5ecret"));
+
+    let not_a_name = "A variable's name is a letter or _, then up to 127 letters, digits or _.";
+    let reserved = "The names SMITHAGENTS_*, LD_*, DYLD_*, PATH and HOME are the daemon's: \
+                    an agent's variable cannot have one.";
+    let too_many = "A Workspace's agents are given at most 64 variables.";
+    let long = "A".repeat(129);
+    for name in ["1X", "GH-TOKEN", "", long.as_str()] {
+        refused(&fx, name, env_in("X"), "InvalidVariable", not_a_name).await;
+    }
+    for name in [
+        "PATH",
+        "HOME",
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+        "SMITHAGENTS_HOME",
+    ] {
+        refused(&fx, name, env_in("X"), "InvalidVariable", reserved).await;
+    }
+    // The name first, then the pointer, then its provider.
+    refused(&fx, "PATH", env_in("1X"), "InvalidVariable", reserved).await;
+    refused(&fx, "NPM_TOKEN", env_in("1X"), "InvalidPointer", not_a_name).await;
+    refused(
+        &fx,
+        "NPM_TOKEN",
+        provider_in("Fake_Vault", "team/x"),
+        "InvalidPointer",
+        "A provider is named by its plugin id.",
+    )
+    .await;
+    refused(
+        &fx,
+        "NPM_TOKEN",
+        provider_in("fake-vault", "team/x"),
+        "UnknownProvider",
+        "no plugin by that name provides secrets",
+    )
+    .await;
+
+    // 64 in all: a 65th new name is refused, after its pointer and its
+    // provider are; one of the 64 is replaced.
+    for n in 0..63 {
+        fx.svc
+            .set_variable(&format!("V{n:02}"), &env_in("X"))
+            .await
+            .unwrap();
+    }
+    assert_eq!(fx.svc.overview().await.agent_env.len(), 64);
+    refused(&fx, "V63", env_in("X"), "InvalidVariable", too_many).await;
+    refused(&fx, "V63", env_in("1X"), "InvalidPointer", not_a_name).await;
+    refused(
+        &fx,
+        "V63",
+        provider_in("fake-vault", "team/x"),
+        "UnknownProvider",
+        "no plugin by that name provides secrets",
+    )
+    .await;
+    fx.svc.set_variable("V00", &env_in("Y")).await.unwrap();
+    assert!(fx.read().contains("V00 = { env = \"Y\" }"));
+
+    fx.svc.remove_variable("GH_TOKEN").await.unwrap();
+    assert!(!fx.read().contains("GH_TOKEN"));
+    assert!(matches!(
+        fx.svc.remove_variable("GH_TOKEN").await,
+        Err(SecretsError::VariableNotFound)
+    ));
+    assert_eq!(
+        SecretsError::VariableNotFound.to_string(),
+        "no variable of that name"
+    );
+    assert!(!fx
+        .svc
+        .overview()
+        .await
+        .agent_env
+        .iter()
+        .any(|v| v.name == "GH_TOKEN"));
+    // There is room again.
+    fx.svc.set_variable("V63", &env_in("X")).await.unwrap();
+
+    // A file that cannot be used is never written.
+    fx.chmod_file(0o620);
+    let before = fx.read();
+    let unusable = "secrets.toml cannot be used: it is writable by group or others";
+    assert!(matches!(
+        fx.svc.set_variable("NEW_ONE", &env_in("X")).await,
+        Err(SecretsError::FileUnusable(s)) if s == unusable
+    ));
+    assert!(matches!(
+        fx.svc.remove_variable("V00").await,
+        Err(SecretsError::FileUnusable(s)) if s == unusable
+    ));
+    assert_eq!(fx.read(), before);
+}
+
+// Decision 7: a failure found again for the same variable or the same
+// plugin's secret is a debug line; a new state or sentence is a warning. The
+// lines counted are this test's: it runs inside a span of its own, which the
+// log prints on every line logged under it, and on a current-thread runtime.
+// The log searched for what the file holds is the whole log, every test's
+// and every thread's, at every level.
+#[tokio::test(flavor = "current_thread")]
+async fn a_repeated_failure_is_logged_at_warn_once() {
+    let logs = logs();
+    let fx = Fixture::new(&["warn-once-plug"]);
+    let _unset = Unset("A1_AGENT_LOG_V4");
+    const SPAN: &str = "a1_agent_env_warn_once";
+    let mine = |level: &str, said: &str| {
+        logs.text()
+            .lines()
+            .filter(|line| {
+                line.contains(SPAN) && line.contains(&format!("{level} ")) && line.contains(said)
+            })
+            .count()
+    };
+    let variable = "a variable of the agent's environment did not resolve: \
+                    its entry's variable is not set state=empty";
+    async {
+        fx.write(
+            "[agent_env]\nA_ONE = { env = \"A1_AGENT_LOG_V4\" }\n",
+            0o600,
+        );
+        for _ in 0..3 {
+            fx.svc.agent_env().await.unwrap_err();
+        }
+        assert_eq!((mine("WARN", variable), mine("DEBUG", variable)), (1, 2));
+        // Found resolving, then failing again: a warning again.
+        std::env::set_var("A1_AGENT_LOG_V4", "log-5ecret");
+        fx.svc.agent_env().await.unwrap();
+        std::env::remove_var("A1_AGENT_LOG_V4");
+        fx.svc.agent_env().await.unwrap_err();
+        assert_eq!((mine("WARN", variable), mine("DEBUG", variable)), (2, 2));
+
+        // A plugin's secret alike.
+        fx.gh("exit 1");
+        for _ in 0..2 {
+            fx.svc
+                .resolve(&id("warn-once-plug"), "token")
+                .await
+                .unwrap_err();
+        }
+        let secret = "a secret did not resolve: GitHub CLI is not signed in. Run: gh auth login \
+                      plugin=warn-once-plug key=token state=signed_out";
+        assert_eq!((mine("WARN", secret), mine("DEBUG", secret)), (1, 1));
+
+        // A token pasted as a variable's name, and where its variable's
+        // name belongs: the sentence names both, the log neither.
+        let pasted = "ghp_fake5ecret0000000000000000000000000000";
+        fx.write(
+            &format!("[agent_env]\n{pasted} = {{ env = \"{pasted}_POINTED\" }}\n"),
+            0o600,
+        );
+        let sentence = fx.svc.agent_env().await.unwrap_err();
+        assert!(
+            sentence.starts_with(&format!(
+                "the agent's environment could not be put together: {pasted} (the variable \
+                 {pasted}_POINTED is not set)"
+            )),
+            "{sentence}"
+        );
+        assert_eq!(mine("WARN", variable), 3, "a new consumer's failure");
+
+        // The file cannot be used: its reason's class, once at warn. A
+        // token pasted as a key that is no variable's name is not logged
+        // either.
+        fx.write("[agent_env]\nA_ONE = { env = \"X\" }\n", 0o666);
+        for _ in 0..2 {
+            fx.svc.agent_env().await.unwrap_err();
+        }
+        let file = "the agent's environment could not be put together: secrets.toml cannot be \
+                    used: it is writable by group or others";
+        assert_eq!((mine("WARN", file), mine("DEBUG", file)), (1, 1));
+        let pasted_key = "ghp-fake5ecret0000000000000000000000000000";
+        fx.write(
+            &format!("[agent_env]\n{pasted_key} = {{ env = \"X\" }}\n"),
+            0o600,
+        );
+        let sentence = fx.svc.agent_env().await.unwrap_err();
+        assert!(sentence.contains(pasted_key), "{sentence}");
+        let class = "the agent's environment could not be put together: secrets.toml cannot be \
+                     used: an agent variable's name is not valid";
+        assert_eq!(mine("WARN", class), 1);
+    }
+    .instrument(tracing::info_span!(SPAN))
+    .await;
+
+    let text = logs.text();
+    for held in ["5ecret", "ghp", "A_ONE", "A1_AGENT_LOG_V4"] {
+        assert!(!text.contains(held), "{held:?} is in the log: {text}");
+    }
+}
+
+// A variable removed forgets what was found for it: added back by hand with
+// the same pointer, it is unchecked, and its next failure is a warning
+// again, not a repeat. Counted as `a_repeated_failure_is_logged_at_warn_once`
+// counts, in a span of its own on a current-thread runtime.
+#[tokio::test(flavor = "current_thread")]
+async fn a_removed_variable_forgets_what_was_found_for_it() {
+    let logs = logs();
+    let fx = Fixture::new(&[]);
+    let _unset = Unset("A1_AGENT_FORGET_V5");
+    const SPAN: &str = "a1_agent_env_forget";
+    let failed = "a variable of the agent's environment did not resolve: \
+                  its entry's variable is not set state=empty";
+    let mine = |level: &str| {
+        logs.text()
+            .lines()
+            .filter(|line| {
+                line.contains(SPAN) && line.contains(&format!("{level} ")) && line.contains(failed)
+            })
+            .count()
+    };
+    async {
+        let v = fx
+            .svc
+            .set_variable("GH_TOKEN", &env_in("A1_AGENT_FORGET_V5"))
+            .await
+            .unwrap();
+        assert_eq!(
+            (v.state, v.checked_at.is_some()),
+            (SecretState::Empty, true)
+        );
+        fx.svc.agent_env().await.unwrap_err();
+        assert_eq!((mine("WARN"), mine("DEBUG")), (1, 1));
+        let entry = fx.read();
+        fx.svc.remove_variable("GH_TOKEN").await.unwrap();
+
+        fx.write(&entry, 0o600);
+        assert_eq!(
+            fx.svc.overview().await.agent_env,
+            [unchecked("GH_TOKEN", env_origin("A1_AGENT_FORGET_V5"))]
+        );
+        fx.svc.agent_env().await.unwrap_err();
+        assert_eq!((mine("WARN"), mine("DEBUG")), (2, 1), "a warning again");
+        let o = fx.svc.overview().await;
+        assert_eq!(o.agent_env[0].state, SecretState::Empty);
+    }
+    .instrument(tracing::info_span!(SPAN))
+    .await;
+}
+
+// A file of the owner's whose `[agent_env]` breaks a rule of its own (a
+// 65th variable; a reserved name): the service neither sets nor removes a
+// variable in it, and each answers the file's sentence.
+#[tokio::test]
+async fn a_hand_made_agent_env_that_breaks_a_rule_is_never_written() {
+    let fx = Fixture::new(&[]);
+    let full: String = (0..65)
+        .map(|n| format!("V{n:02} = {{ env = \"X\" }}\n"))
+        .collect();
+    for (text, reason) in [
+        (
+            format!("[agent_env]\n{full}"),
+            "agent_env has more than 64 variables",
+        ),
+        (
+            "[agent_env]\nV00 = { env = \"X\" }\nLD_PRELOAD = { env = \"X\" }\n".to_owned(),
+            "agent_env.LD_PRELOAD: the name is reserved (SMITHAGENTS_*, LD_*, DYLD_*, PATH \
+             and HOME)",
+        ),
+    ] {
+        fx.write(&text, 0o600);
+        let sentence = format!("secrets.toml cannot be used: {reason}");
+        // A name the file holds and a new one alike.
+        for name in ["V00", "NEW_ONE"] {
+            match fx.svc.set_variable(name, &env_in("Y")).await {
+                Err(SecretsError::FileUnusable(s)) => assert_eq!(s, sentence, "{name}"),
+                other => panic!("{name}: {other:?}"),
+            }
+        }
+        match fx.svc.remove_variable("V00").await {
+            Err(SecretsError::FileUnusable(s)) => assert_eq!(s, sentence),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(fx.read(), text, "nothing written");
+    }
+}
+
+// Its last variable removed, `[agent_env]` goes; the rest of the file stays
+// as the owner wrote it.
+#[tokio::test]
+async fn removing_the_last_variable_removes_the_table() {
+    let fx = Fixture::new(&[]);
+    let plugin = "# The owner's note.\n[plain-plug]\ntoken = { env = \"X\" }\n";
+    fx.write(
+        &format!(
+            "{plugin}\n[agent_env]\nGH_TOKEN = {{ env = \"X\" }}\nNPM_TOKEN = {{ env = \"Y\" }}\n"
+        ),
+        0o600,
+    );
+    fx.svc.remove_variable("NPM_TOKEN").await.unwrap();
+    assert_eq!(
+        fx.read(),
+        format!("{plugin}\n[agent_env]\nGH_TOKEN = {{ env = \"X\" }}\n"),
+        "a variable is left: the table stays"
+    );
+    fx.svc.remove_variable("GH_TOKEN").await.unwrap();
+    // The blank line the owner left before the table stays.
+    assert_eq!(fx.read(), format!("{plugin}\n"));
+    assert!(fx.svc.overview().await.agent_env.is_empty());
 }
 
 // The wire spellings of the overview: one plugin, one secret in each state
@@ -770,7 +1419,7 @@ async fn the_overview_s_json_is_pinned_for_each_state() {
             r#"{"key":"f-unavailable","label":"Unavailable","help":null,"origin":{"kind":"none"},"state":"unchecked","message":null,"checked_at":null},"#,
             r#"{"key":"g-failed","label":"Failed","help":null,"origin":{"kind":"none"},"state":"unchecked","message":null,"checked_at":null},"#,
             r#"{"key":"h-daemon","label":"Daemon","help":null,"origin":{"kind":"daemon_variable","name":"SMITHAGENTS_SECRET_STATES_PLUG__H_DAEMON"},"state":"unchecked","message":null,"checked_at":null}"#,
-            r#"]}],"unused":[]}"#
+            r#"]}],"agent_env":[],"unused":[]}"#
         )
     );
 
@@ -817,7 +1466,7 @@ async fn the_overview_s_json_is_pinned_for_each_state() {
             r#"{"key":"f-unavailable","label":"Unavailable","help":null,"origin":{"kind":"provider","provider":"fake-vault","reference":"team/x"},"state":"unavailable","message":"no plugin named fake-vault provides secrets","checked_at":"2026-11-28T10:15:00Z"},"#,
             r#"{"key":"g-failed","label":"Failed","help":null,"origin":{"kind":"command","program":"sh","args":2},"state":"failed","message":"its command failed (exit status 3)","checked_at":"2026-11-28T10:15:00Z"},"#,
             r#"{"key":"h-daemon","label":"Daemon","help":null,"origin":{"kind":"daemon_variable","name":"SMITHAGENTS_SECRET_STATES_PLUG__H_DAEMON"},"state":"ok","message":null,"checked_at":"2026-11-28T10:15:00Z"}"#,
-            r#"]}],"unused":[{"table":"gihub","key":"token"}]}"#
+            r#"]}],"agent_env":[],"unused":[{"table":"gihub","key":"token"}]}"#
         )
     );
 
@@ -1575,6 +2224,10 @@ fn the_service_s_futures_can_be_sent() {
     sendable(fx.svc.check(CheckScope::All));
     sendable(fx.svc.set_pointer("plain-plug", "token", &input));
     sendable(fx.svc.remove_pointer("plain-plug", "token"));
+    sendable(fx.svc.check(CheckScope::AgentEnv));
+    sendable(fx.svc.agent_env());
+    sendable(fx.svc.set_variable("GH_TOKEN", &input));
+    sendable(fx.svc.remove_variable("GH_TOKEN"));
     sendable(fx.svc.clone());
 }
 
@@ -1595,17 +2248,24 @@ async fn until_lines<T>(log: &Path, n: usize, task: &tokio::task::JoinHandle<T>)
 async fn a_resolution_that_began_before_a_newer_one_does_not_overwrite_its_state() {
     let fx = Fixture::new(&[]);
     let (go, first) = (fx.scratch.join("go"), fx.scratch.join("first"));
+    let waiting = fx.scratch.join("waiting.log");
     // Only the first run (the one that makes `first`) waits, and is signed
-    // out; every later one is signed in.
+    // out; every later one is signed in. The run that made `first` says so
+    // in `waiting.log`.
     fx.gh(&format!(
         "if mkdir '{first}' 2>/dev/null; then\n\
+         echo waiting >> '{waiting}'\n\
          until [ -e '{go}' ]; do sleep 0.02; done\nexit 1\nfi\necho gh-5ecret",
         first = first.display(),
+        waiting = waiting.display(),
         go = go.display()
     ));
     let svc = fx.svc.clone();
     let old = tokio::spawn(async move { svc.resolve(&id("fixture-gh"), "token").await });
-    until_lines(&fx.scratch.join("gh.log"), 1, &old).await;
+    // Once the old run is the one that waits: its line in `gh.log` comes
+    // before its `mkdir`, and a check started at that line could make
+    // `first` itself and wait until its command's limit.
+    until_lines(&waiting, 1, &old).await;
 
     let o = fx
         .svc
@@ -1733,4 +2393,47 @@ async fn a_check_resolves_four_secrets_at_a_time() {
     for key in keys {
         assert_eq!(secret(&o, "five-keys", key).state, SecretState::Ok, "{key}");
     }
+}
+
+// Decision 8: the agent's environment is resolved four at a time, as a check
+// resolves, and in the order of its names. Each step waits on what the
+// commands logged, never on time passing.
+#[tokio::test]
+async fn the_agent_environment_is_resolved_four_at_a_time() {
+    let names = ["V1", "V2", "V3", "V4", "V5"];
+    let fx = Fixture::new(&[]);
+    let log = fx.scratch.join("starts.log");
+    let go = |name: &str| fx.scratch.join(format!("go-{name}"));
+    let mut text = String::from("[agent_env]\n");
+    for name in names {
+        text.push_str(&format!(
+            "{name} = {{ command = [\"sh\", \"-c\", \"echo start-{name} >> '{log}'; \
+             until [ -e '{go}' ]; do sleep 0.02; done; echo end-{name} >> '{log}'; echo {name}-5ecret\"] }}\n",
+            log = log.display(),
+            go = go(name).display()
+        ));
+    }
+    fx.write(&text, 0o600);
+    let svc = fx.svc.clone();
+    let env = tokio::spawn(async move { svc.agent_env().await });
+
+    until_lines(&log, 4, &env).await;
+    let started = lines(&log);
+    assert_eq!(started.len(), 4, "{started:?}");
+    let released = started[0].trim_start_matches("start-").to_string();
+    fs::write(go(&released), "").unwrap();
+    until_lines(&log, 6, &env).await;
+    let logged = lines(&log);
+    assert_eq!(
+        logged[4..],
+        [format!("end-{released}"), "start-V5".to_string()],
+        "the fifth starts when one of the four has ended: {logged:?}"
+    );
+
+    for name in names {
+        fs::write(go(name), "").unwrap();
+    }
+    let env = env.await.unwrap().unwrap();
+    assert_eq!(env.names().collect::<Vec<_>>(), names);
+    assert_eq!(env.get("V5").unwrap().expose(), "V5-5ecret");
 }

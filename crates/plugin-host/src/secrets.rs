@@ -459,6 +459,10 @@ mod tests {
             text.lines().any(|l| l == "K6_DECLARED_OK=kept"),
             "{names:?}"
         );
+        // On macOS this cannot fail for DYLD_K6_DECLARED: the system removes
+        // every DYLD_* variable before a protected program such as
+        // /usr/bin/env runs, whatever the layer set. Its row proves the layer
+        // on Linux only; the other rows prove it on both.
         for dropped in [
             "LD_K6_DECLARED",
             "DYLD_K6_DECLARED",

@@ -8,7 +8,7 @@
 
 mod common;
 
-use common::ui::{agent, open_shell, open_shell_options};
+use common::ui::{agent, open_shell_options};
 use gpui_kit::base::Root;
 use gpui_kit::component::dock::DockPlacement;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
@@ -82,7 +82,15 @@ fn headings(cx: &mut TestAppContext, window: WindowHandle<Root>) -> (bool, bool)
 }
 
 fn open(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<Shell>) {
-    let (window, shell) = open_shell(cx, ShellModel::new());
+    let (window, shell) = open_shell_options(
+        cx,
+        ShellOptions {
+            model: ShellModel::new(),
+            ..Default::default()
+        },
+        // Tall enough for Source repositories' path field below Secrets.
+        (1200., 1100.),
+    );
     frame(cx, window);
     (window, shell)
 }
@@ -240,7 +248,15 @@ fn open_with_an_agent(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<Sh
         latest_seq: 1,
     });
     model.apply(Action::ConnectionChanged(Connection::Connected));
-    let (window, shell) = open_shell(cx, model);
+    let (window, shell) = open_shell_options(
+        cx,
+        ShellOptions {
+            model,
+            ..Default::default()
+        },
+        // Tall enough for Source repositories' path field below Secrets.
+        (1200., 1100.),
+    );
     frame(cx, window);
     (window, shell, mercury.id)
 }

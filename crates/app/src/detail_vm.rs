@@ -15,7 +15,8 @@
 //!   every other hidden character (the one rule of
 //!   [`smithagents_core::text::hidden`]) becomes a space, as the rail's
 //!   cleaning makes them, so none can reorder or hide the app's words around
-//!   it. The texts of one record together are at most
+//!   it ([`smithagents_core::text::keep_lines`], which the daemon's seed of
+//!   a ticket uses too). The texts of one record together are at most
 //!   [`MAX_DETAIL_TEXT_CHARS`] characters and [`MAX_DETAIL_LINES`] lines; a
 //!   text past what is left of either is cut, and the line `… (N more
 //!   characters)` follows it. The address is at most [`MAX_CELL_CHARS`], the most a link
@@ -27,8 +28,9 @@
 //!   own bound on a resource's fields, plus `URL` and `Updated`; any others
 //!   are under "Other fields".
 //! - **"Other fields"** is the plugin's JSON written again, two spaces to a
-//!   level, at most [`MAX_OTHER_CHARS`] characters and then the same
-//!   `… (N more characters)` line, with a container nested [`MAX_OTHER_DEPTH`]
+//!   level, at most [`MAX_OTHER_CHARS`] characters and [`MAX_DETAIL_LINES`]
+//!   lines, whichever ends first, and then the same `… (N more characters)`
+//!   line, with a container nested [`MAX_OTHER_DEPTH`]
 //!   deep written as `{…}` or `[…]`. JSON's escaping leaves most hidden
 //!   characters as they are, so in a key or a string each hidden character,
 //!   and each white-space character other than a plain space, is written as
@@ -44,7 +46,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, FixedOffset, Utc};
 use serde_json::{Map, Value};
 use smithagents_core::plugin::{FieldInfo, ResourceItem};
-use smithagents_core::text::hidden;
+use smithagents_core::text::{hidden, keep_lines};
 
 use crate::intent_vm::created_text;
 use crate::table_vm::{cell, cell_link, columns, Cell, CellKind, ColumnVm, MAX_CELL_CHARS};
@@ -59,8 +61,9 @@ pub const MAX_DETAIL_FIELDS: usize = 64;
 /// together. The daemon holds a record's `fields` to 64 KiB of JSON, so the
 /// texts of a record it accepted are drawn whole.
 pub const MAX_DETAIL_TEXT_CHARS: usize = 65_536;
-/// The most lines of a record's texts a detail draws, all of them together:
-/// the pane lays out each line, and is not virtualized.
+/// The most lines of a record's texts a detail draws, all of them together,
+/// and the most of "Other fields": the pane lays out each line, and is not
+/// virtualized.
 pub const MAX_DETAIL_LINES: usize = 2_000;
 /// The most characters of "Other fields" drawn.
 pub const MAX_OTHER_CHARS: usize = 65_536;
@@ -315,19 +318,7 @@ struct Budget {
 /// whichever ends first; it takes what it keeps from `budget`, and all of
 /// it once cut. `None` when nothing of it is left to show.
 fn shown_lines(text: &str, budget: &mut Budget) -> Option<String> {
-    let mut cleaned = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\r' => {
-                chars.next_if_eq(&'\n');
-                cleaned.push('\n');
-            }
-            '\n' | '\u{2028}' | '\u{2029}' => cleaned.push('\n'),
-            c if hidden(c) => cleaned.push(' '),
-            c => cleaned.push(c),
-        }
-    }
+    let cleaned = keep_lines(text);
     let cleaned = cleaned.trim();
     if cleaned.is_empty() {
         return None;
@@ -385,20 +376,28 @@ fn pretty(value: &Value) -> String {
     json.finish()
 }
 
-/// Writes JSON as the detail draws it: two spaces to a level, the first
-/// [`MAX_OTHER_CHARS`] characters kept and the rest counted.
+/// Writes JSON as the detail draws it: two spaces to a level, kept up to
+/// [`MAX_OTHER_CHARS`] characters or [`MAX_DETAIL_LINES`] lines, whichever
+/// ends first, and the rest counted.
 #[derive(Default)]
 struct Json {
     out: String,
     kept: usize,
+    /// The line breaks in `out`.
+    breaks: usize,
     left: usize,
 }
 
 impl Json {
     fn push(&mut self, c: char) {
-        if self.kept < MAX_OTHER_CHARS {
+        // Once one character is not kept, none after it is.
+        let fits = self.left == 0
+            && self.kept < MAX_OTHER_CHARS
+            && (c != '\n' || self.breaks + 1 < MAX_DETAIL_LINES);
+        if fits {
             self.out.push(c);
             self.kept += 1;
+            self.breaks += usize::from(c == '\n');
         } else {
             self.left += 1;
         }

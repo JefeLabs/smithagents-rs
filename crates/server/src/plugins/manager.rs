@@ -48,8 +48,8 @@ use smithagents_plugin_host::{
     InstallError, PluginRuntime, Secret, SecretSource, ServicesError, Unresolved,
 };
 use smithagents_plugin_protocol::{
-    CommandDecl, FieldType, Filter, FilterError, IconDecl, Manifest, ResourceDecl, SortDecl,
-    SortDir, ToolDecl, BUILT_IN_FIELDS, FILTER_GRAMMAR,
+    CommandDecl, FieldType, Filter, FilterError, IconDecl, Manifest, ResourceDecl, Role, Shape,
+    SortDecl, SortDir, ToolDecl, BUILT_IN_FIELDS, FILTER_GRAMMAR,
 };
 use tokio::sync::{watch, Notify, Semaphore};
 use tokio::task::JoinHandle;
@@ -167,6 +167,13 @@ pub enum ManagerError {
     /// that the resource's declared fields do not allow.
     #[error(transparent)]
     InvalidFilter(FilterError),
+    /// A record of a resource whose shape is not `ticket`: another shape,
+    /// none, or one this build does not know.
+    #[error("only a ticket's record can become an intent")]
+    NotATicket,
+    /// The resource has no stored record of that id.
+    #[error("the plugin has no stored record with that id")]
+    UnknownRecord,
     #[error(transparent)]
     Store(#[from] StoreError),
 }
@@ -196,6 +203,8 @@ impl fmt::Debug for ManagerError {
                 .finish_non_exhaustive(),
             ManagerError::InvalidSort(by) => f.debug_tuple("InvalidSort").field(by).finish(),
             ManagerError::InvalidFilter(e) => f.debug_tuple("InvalidFilter").field(e).finish(),
+            ManagerError::NotATicket => f.write_str("NotATicket"),
+            ManagerError::UnknownRecord => f.write_str("UnknownRecord"),
             ManagerError::Store(e) => f.debug_tuple("Store").field(e).finish(),
         }
     }
@@ -218,6 +227,27 @@ pub struct ItemsRequest {
     pub filter: Option<Value>,
     /// A record id: only the records whose parent field names it.
     pub parent: Option<String>,
+}
+
+/// What a ticket gives an intent, read by its fields' roles; a role field
+/// whose value is not a non-empty string is `None`.
+///
+/// Every member is the plugin's text as it stored it, which for many
+/// plugins strangers wrote (anyone can open an issue): neither bounded nor
+/// cleaned here. [`crate::record_intent::ticket_seed`] cleans and bounds what
+/// it uses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ticket {
+    pub title: String,
+    /// The `reference` role's: what people call the record (`#7`).
+    pub reference: Option<String>,
+    /// The `body` role's: the long description.
+    pub body: Option<String>,
+    /// The record's own `url`.
+    pub url: Option<String>,
+    /// The `repository` role's: a repository's identity,
+    /// `<host>/<owner>/<name>` in lower case.
+    pub repository: Option<String>,
 }
 
 /// Where the manager reads the time it stores and publishes.
@@ -1073,6 +1103,48 @@ impl PluginManager {
             .store
             .distinct_values(id, &decl.kind, &f.key, MAX_VALUES)
             .await?)
+    }
+
+    /// What the stored record `item` of `resource` gives an intent (see
+    /// [`Ticket`]): `UnknownPlugin`, `UnknownResource`, `NotATicket` when the
+    /// resource's shape is not `ticket` (another shape, none, or one this
+    /// build does not know), `UnknownRecord` when no stored record of the
+    /// resource has exactly that id ([`Store::get_item`]). As a listing
+    /// does, it reads what is stored, whatever the plugin's state now.
+    pub async fn ticket(
+        &self,
+        id: &str,
+        resource: &str,
+        item: &str,
+    ) -> Result<Ticket, ManagerError> {
+        let plugin = self.inner.plugin(id)?;
+        let decl = plugin
+            .manifest
+            .resource(resource)
+            .ok_or(ManagerError::UnknownResource)?;
+        if decl.shape.as_deref().and_then(Shape::parse) != Some(Shape::Ticket) {
+            return Err(ManagerError::NotATicket);
+        }
+        let stored = self
+            .inner
+            .store
+            .get_item(id, &decl.kind, item)
+            .await?
+            .ok_or(ManagerError::UnknownRecord)?;
+        let role = |role: Role| {
+            decl.role_field(role)
+                .and_then(|field| stored.fields.get(&field.key))
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        };
+        Ok(Ticket {
+            reference: role(Role::Reference),
+            body: role(Role::Body),
+            repository: role(Role::Repository),
+            title: stored.title,
+            url: stored.url,
+        })
     }
 
     /// Stops scheduling and waits up to 5 s for runs in flight. A call still

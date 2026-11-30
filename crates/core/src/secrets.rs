@@ -129,6 +129,25 @@ pub struct PluginSecrets {
     pub secrets: Vec<SecretStatus>,
 }
 
+/// A variable of `[agent_env]`: where it points and how it was last found.
+/// Never its value.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentVariable {
+    /// The variable's name, the entry's key.
+    pub name: String,
+    pub origin: SecretOrigin,
+    pub state: SecretState,
+    pub message: Option<String>,
+    /// When the resolution that found `state` ended, as
+    /// [`SecretStatus::checked_at`]; `None` while `unchecked`.
+    pub checked_at: Option<DateTime<Utc>>,
+    /// What the owner should know about the entry, as one fixed sentence
+    /// that names nothing; `None` when there is nothing. Today it is set for
+    /// an `env` pointer whose variable every agent inherits. Always on the
+    /// wire, `null` when there is none.
+    pub warning: Option<String>,
+}
+
 /// An entry of `secrets.toml` that no plugin declares (a typo, most likely).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UnusedEntry {
@@ -142,16 +161,96 @@ pub struct SecretsOverview {
     pub file: FileStatus,
     pub providers: Vec<ProviderInfo>,
     pub plugins: Vec<PluginSecrets>,
+    /// The variables every agent's process is given (`[agent_env]`), sorted
+    /// by name.
+    pub agent_env: Vec<AgentVariable>,
     pub unused: Vec<UnusedEntry>,
 }
 
-/// The body of `POST /v1/secrets/check`: one plugin's secrets, or all of them
-/// when `plugin_id` is absent.
+/// The body of `POST /v1/secrets/check`: one plugin's secrets
+/// (`plugin_id`), the agent's environment (`agent_env`), or everything when
+/// neither is asked for.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CheckRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin_id: Option<String>,
+    /// The variables of `[agent_env]`; `false` is the same as absent.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_env: bool,
+}
+
+/// The sign-in rule of one agent program: the variables that pick its
+/// account or where its requests go, and the variable that names its own
+/// folder.
+///
+/// A rule is data, one constant per agent program, handed to the code that
+/// builds an agent's process; that code knows no program, so another
+/// program's rule is another constant, not new code. Only Claude Code's
+/// ([`CLAUDE_CODE_SIGN_IN`]) is built yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SignInRule {
+    pub variables: &'static [&'static str],
+    pub folder: Option<&'static str>,
+}
+
+/// The variables that decide which account Claude Code signs in with, or
+/// where its requests go: the one place to change Claude Code's list.
+///
+/// Taken from Claude Code's documentation pages on authentication,
+/// environment variables, Amazon Bedrock, Google Vertex AI and Microsoft
+/// Foundry, as fetched on 2026-11-29. Three groups:
+///
+/// 1. the provider switches, which send requests to a cloud provider's
+///    credentials instead;
+/// 2. the credentials, which Claude Code ranks above its stored login;
+/// 3. where requests go: an inherited gateway address or header would
+///    otherwise receive the assigned credential.
+///
+/// Left inherited on purpose: the provider-specific addresses, regions and
+/// skip-auth switches (`ANTHROPIC_BEDROCK_BASE_URL`, `CLOUD_ML_REGION`,
+/// `CLAUDE_CODE_SKIP_BEDROCK_AUTH` and their kin), which do nothing without a
+/// provider switch; and `GOOGLE_APPLICATION_CREDENTIALS` and the general
+/// `AWS_*` variables, which an agent's own tools use.
+pub const CLAUDE_CODE_SIGN_IN_VARIABLES: [&str; 19] = [
+    // Provider switches.
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_MANTLE",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+    // Credentials.
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "ANTHROPIC_AWS_API_KEY",
+    "ANTHROPIC_FOUNDRY_API_KEY",
+    "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+    "ANTHROPIC_IDENTITY_TOKEN_FILE",
+    "ANTHROPIC_PROFILE",
+    "ANTHROPIC_FEDERATION_RULE_ID",
+    // Where requests go: an inherited gateway would receive the assigned
+    // credential.
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_CUSTOM_HEADERS",
+];
+
+/// Claude Code's sign-in rule: [`CLAUDE_CODE_SIGN_IN_VARIABLES`], and its
+/// folder variable, which picks its stored login (and holds its settings,
+/// history and plugins).
+pub const CLAUDE_CODE_SIGN_IN: SignInRule = SignInRule {
+    variables: &CLAUDE_CODE_SIGN_IN_VARIABLES,
+    folder: Some("CLAUDE_CONFIG_DIR"),
+};
+
+/// Whether naming `name` in `[agent_env]` assigns the program of `rule` a
+/// sign-in: `name` is one of `rule.variables`, or `rule.folder`. Compared
+/// byte for byte, as variable names are.
+pub fn assigns_sign_in(rule: &SignInRule, name: &str) -> bool {
+    rule.variables.contains(&name) || rule.folder == Some(name)
 }
 
 #[cfg(test)]
@@ -160,7 +259,7 @@ mod tests {
 
     use super::*;
 
-    const OVERVIEW_JSON: &str = r#"{"file":{"state":"ok","message":null},"providers":[{"plugin_id":"fake-vault","name":"Fake Vault","usable":true,"message":null,"reference_label":"Path","reference_example":"team/github-token"}],"plugins":[{"plugin_id":"github","name":"GitHub","secrets":[{"key":"token","label":"GitHub sign-in","help":"Run: gh auth login","origin":{"kind":"plugin_command","command":"gh","label":"GitHub CLI"},"state":"ok","message":null,"checked_at":"2026-11-28T10:15:00Z"}]}],"unused":[{"table":"gihub","key":"token"}]}"#;
+    const OVERVIEW_JSON: &str = r#"{"file":{"state":"ok","message":null},"providers":[{"plugin_id":"fake-vault","name":"Fake Vault","usable":true,"message":null,"reference_label":"Path","reference_example":"team/github-token"}],"plugins":[{"plugin_id":"github","name":"GitHub","secrets":[{"key":"token","label":"GitHub sign-in","help":"Run: gh auth login","origin":{"kind":"plugin_command","command":"gh","label":"GitHub CLI"},"state":"ok","message":null,"checked_at":"2026-11-28T10:15:00Z"}]}],"agent_env":[{"name":"GH_TOKEN","origin":{"kind":"provider","provider":"fake-vault","reference":"team/github-token"},"state":"signed_out","message":"Fake Vault is not signed in","checked_at":"2026-11-28T10:15:00Z","warning":null}],"unused":[{"table":"gihub","key":"token"}]}"#;
 
     fn env(name: &str) -> SecretOrigin {
         SecretOrigin::Env { name: name.into() }
@@ -218,6 +317,14 @@ mod tests {
                     checked_at: Some("2026-11-28T10:15:00Z".parse().unwrap()),
                 }],
             }],
+            agent_env: vec![AgentVariable {
+                name: "GH_TOKEN".into(),
+                origin: provider("fake-vault", "team/github-token"),
+                state: SecretState::SignedOut,
+                message: Some("Fake Vault is not signed in".into()),
+                checked_at: Some("2026-11-28T10:15:00Z".parse().unwrap()),
+                warning: None,
+            }],
             unused: vec![UnusedEntry {
                 table: "gihub".into(),
                 key: "token".into(),
@@ -232,6 +339,43 @@ mod tests {
             serde_json::from_str::<SecretsOverview>(OVERVIEW_JSON).unwrap(),
             overview()
         );
+    }
+
+    // `agent_env` is a required member, a change a peer relies on, and the
+    // reason for protocol 6: an older daemon's overview, which has none, is
+    // not read as one with no variables.
+    #[test]
+    fn an_overview_without_the_agent_environment_is_refused() {
+        let mut older: serde_json::Value = serde_json::from_str(OVERVIEW_JSON).unwrap();
+        older
+            .as_object_mut()
+            .unwrap()
+            .remove("agent_env")
+            .expect("the pinned overview has agent_env");
+        let err = serde_json::from_value::<SecretsOverview>(older).unwrap_err();
+        assert!(
+            err.to_string().contains("missing field `agent_env`"),
+            "{err}"
+        );
+    }
+
+    // The check's warning has its place on the wire under protocol 6:
+    // always there, `null` when there is none, a sentence when there is.
+    #[test]
+    fn a_variable_s_warning_is_always_on_the_wire() {
+        let mut warned = overview().agent_env.remove(0);
+        warned.origin = env("WORK_NPM_TOKEN");
+        warned.warning = Some("A fixed sentence.".into());
+        let json = serde_json::to_value(&warned).unwrap();
+        assert_eq!(json["warning"], "A fixed sentence.");
+        assert_eq!(
+            serde_json::from_value::<AgentVariable>(json).unwrap(),
+            warned
+        );
+        warned.warning = None;
+        let json = serde_json::to_value(&warned).unwrap();
+        assert!(json.as_object().unwrap().contains_key("warning"), "{json}");
+        assert_eq!(json["warning"], serde_json::Value::Null);
     }
 
     #[test]
@@ -298,22 +442,113 @@ mod tests {
         ));
         assert!(read(r#"{"kind":"command","program":"sh","args":0}"#).is_err());
         assert!(read(r#"{"kind":"env","name":"X","value":"v"}"#).is_err());
-        assert!(serde_json::from_str::<CheckRequest>(r#"{"agent_env":true}"#).is_err());
         assert_eq!(
-            serde_json::from_str::<CheckRequest>("{}")
-                .unwrap()
-                .plugin_id,
-            None
+            serde_json::from_str::<CheckRequest>("{}").unwrap(),
+            CheckRequest {
+                plugin_id: None,
+                agent_env: false
+            }
         );
+        for other in [
+            r#"{"agent_env":"yes"}"#,
+            r#"{"agent_env":1}"#,
+            r#"{"plugin_id":"github","token":"x"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<CheckRequest>(other).is_err(),
+                "{other}"
+            );
+        }
         // A check of everything is sent as `{}`: the route refuses
         // `{"plugin_id": null}`.
         let check = |plugin_id: Option<&str>| {
             serde_json::to_string(&CheckRequest {
                 plugin_id: plugin_id.map(Into::into),
+                agent_env: false,
             })
             .unwrap()
         };
         assert_eq!(check(None), "{}");
         assert_eq!(check(Some("github")), r#"{"plugin_id":"github"}"#);
+    }
+
+    #[test]
+    fn the_check_body_names_the_agent_environment_and_the_sign_in_variables_are_known() {
+        assert!(
+            serde_json::from_str::<CheckRequest>(r#"{"agent_env":true}"#)
+                .unwrap()
+                .agent_env
+        );
+        assert!(
+            !serde_json::from_str::<CheckRequest>(r#"{"agent_env":false}"#)
+                .unwrap()
+                .agent_env
+        );
+        assert_eq!(
+            serde_json::to_string(&CheckRequest {
+                plugin_id: None,
+                agent_env: false
+            })
+            .unwrap(),
+            "{}"
+        );
+        assert_eq!(
+            serde_json::to_string(&CheckRequest {
+                plugin_id: None,
+                agent_env: true
+            })
+            .unwrap(),
+            r#"{"agent_env":true}"#
+        );
+        assert_eq!(CLAUDE_CODE_SIGN_IN_VARIABLES.len(), 19);
+        let distinct: std::collections::BTreeSet<&str> =
+            CLAUDE_CODE_SIGN_IN_VARIABLES.into_iter().collect();
+        assert_eq!(distinct.len(), 19, "each name once");
+        assert!(!distinct.contains("CLAUDE_CONFIG_DIR"), "the folder apart");
+        assert_eq!(
+            CLAUDE_CODE_SIGN_IN.variables,
+            &CLAUDE_CODE_SIGN_IN_VARIABLES[..]
+        );
+        assert_eq!(CLAUDE_CODE_SIGN_IN.folder, Some("CLAUDE_CONFIG_DIR"));
+        for name in [
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_CUSTOM_HEADERS",
+            "CLAUDE_CONFIG_DIR",
+        ] {
+            assert!(assigns_sign_in(&CLAUDE_CODE_SIGN_IN, name), "{name}");
+        }
+        // Every name of the list assigns a sign-in, compared byte for byte.
+        for name in CLAUDE_CODE_SIGN_IN_VARIABLES {
+            assert!(assigns_sign_in(&CLAUDE_CODE_SIGN_IN, name), "{name}");
+            assert!(
+                !assigns_sign_in(&CLAUDE_CODE_SIGN_IN, &name.to_ascii_lowercase()),
+                "{name}"
+            );
+        }
+        // Left inherited on purpose.
+        for name in [
+            "GH_TOKEN",
+            "NPM_TOKEN",
+            "AWS_REGION",
+            "AWS_ACCESS_KEY_ID",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "ANTHROPIC_BEDROCK_BASE_URL",
+            "CLOUD_ML_REGION",
+            "CLAUDE_CODE_SKIP_BEDROCK_AUTH",
+            "",
+        ] {
+            assert!(!assigns_sign_in(&CLAUDE_CODE_SIGN_IN, name), "{name}");
+        }
+        // A rule is data: another program's is another constant.
+        let other = SignInRule {
+            variables: &["OTHER_API_KEY"],
+            folder: None,
+        };
+        assert!(assigns_sign_in(&other, "OTHER_API_KEY"));
+        assert!(!assigns_sign_in(&other, "CLAUDE_CODE_OAUTH_TOKEN"));
+        assert!(!assigns_sign_in(&other, "CLAUDE_CONFIG_DIR"));
     }
 }

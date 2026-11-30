@@ -568,7 +568,7 @@ fn each_manifest_error_has_its_own_plain_sentence() {
         ),
         (
             "[[resources]]\nkind = \"items\"\nlabel = \"a\\u001b[2Jb\"\ninterval_secs = 60\n",
-            "plugin.toml is not valid: a name, label, value or help text is empty, too long or holds control characters",
+            "plugin.toml is not valid: a name, label, value or help text is empty, too long or holds hidden characters",
         ),
     ];
     for (extra, expected) in cases {

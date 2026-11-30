@@ -1,8 +1,9 @@
 //! What the rail and a tool's pane say of the plugins' tools, from the
 //! shell's model: the rail's entries ([`rail_tools`]), where a tool opens
 //! ([`placement`]), the mark a plugin that is not ready puts on its tools
-//! ([`state_mark`]), and the sentences its pane shows
-//! ([`plugin_state_text`], [`sync_error_text`]).
+//! ([`state_mark`]), the sentences its pane shows ([`plugin_state_text`],
+//! [`sync_error_text`]), and whether its plugin waits for a secret
+//! ([`waits_for_a_secret`]).
 //!
 //! Everything a plugin says is drawn as text the app does not control: a
 //! tool's label, a plugin's name, the message in its state and a resource's
@@ -188,6 +189,14 @@ pub fn plugin_state_text(plugin_name: &str, state: &PluginState) -> Option<Strin
         PluginState::LoadFailed { message: m } => format!("{name} did not load: {}", message(m)),
     };
     Some(text.trim_end().to_owned())
+}
+
+/// The plugin waits for a secret: `needs_auth` naming a key (`missing` not
+/// empty). Its tool's pane offers "Open Settings, Secrets"; a plugin whose
+/// own call was refused (`missing` empty) does not, since no pointer there
+/// would change it.
+pub fn waits_for_a_secret(state: &PluginState) -> bool {
+    matches!(state, PluginState::NeedsAuth { missing, .. } if !missing.is_empty())
 }
 
 /// What a tool's pane says when its resource's last sync failed; `None`

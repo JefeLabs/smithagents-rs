@@ -25,7 +25,9 @@ use gpui_kit::{
 use smithagents_theme::state::AppearanceSettings;
 
 use super::repositories::{ADD_CHOICES_ID, ADD_CHOICES_LABEL};
+use super::secrets::POINTS_TO_ID;
 use super::{caption, Paint, SettingsPane};
+use crate::secrets_vm::POINTS_TO_LABEL;
 use crate::view_models::{
     font_options, stepped_text_scale, text_scale_label, text_scale_steps, theme_options,
     ADD_CHOICES,
@@ -79,13 +81,14 @@ pub fn init(cx: &mut App) {
     ]);
 }
 
-/// The pane's radio groups: this section's two, and the add form's source
-/// control.
+/// The pane's radio groups: this section's two, the add form's source
+/// control, and the Secrets form's "Points to".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Choice {
     Theme,
     Font,
     AddSourceControl,
+    PointsTo,
 }
 
 impl Choice {
@@ -94,6 +97,7 @@ impl Choice {
             Choice::Theme => THEME_OPTIONS_ID,
             Choice::Font => FONT_OPTIONS_ID,
             Choice::AddSourceControl => ADD_CHOICES_ID,
+            Choice::PointsTo => POINTS_TO_ID,
         }
     }
 
@@ -102,6 +106,7 @@ impl Choice {
             Choice::Theme => THEME_LABEL,
             Choice::Font => FONT_LABEL,
             Choice::AddSourceControl => ADD_CHOICES_LABEL,
+            Choice::PointsTo => POINTS_TO_LABEL,
         }
     }
 }
@@ -114,14 +119,17 @@ pub(super) struct OptionVm {
 
 impl SettingsPane {
     /// Keeps one focus handle per option of each radio group (the theme and
-    /// font lists come from the token set, so they only grow with it).
+    /// font lists come from the token set, so they only grow with it; the
+    /// Secrets form's choices are its overview's, none without a form).
     pub(super) fn sync_radio_focus(&mut self, cx: &mut Context<Self>) {
         let set = self.state.read(cx).theme_set();
         let (themes, fonts) = (set.themes.len() + 1, set.base.fonts.len());
+        let points_to = self.points_to_count(cx);
         for (handles, count) in [
             (&mut self.theme_focus, themes),
             (&mut self.font_focus, fonts),
             (&mut self.add_choice_focus, ADD_CHOICES.len()),
+            (&mut self.points_to_focus, points_to),
         ] {
             handles.truncate(count);
             while handles.len() < count {
@@ -135,12 +143,15 @@ impl SettingsPane {
             Choice::Theme => &self.theme_focus,
             Choice::Font => &self.font_focus,
             Choice::AddSourceControl => &self.add_choice_focus,
+            Choice::PointsTo => &self.points_to_focus,
         }
     }
 
-    /// Whether `choice`'s radios wait: the add form's while an add runs.
+    /// Whether `choice`'s radios wait: the add form's while an add runs,
+    /// the Secrets form's while a secrets command runs (a Save among them).
     pub(super) fn choice_disabled(&self, choice: Choice) -> bool {
-        choice == Choice::AddSourceControl && self.adding.is_some()
+        (choice == Choice::AddSourceControl && self.adding.is_some())
+            || (choice == Choice::PointsTo && self.secrets_busy.is_some())
     }
 
     /// The settings now, changed by `change`, handed to the shell state.
@@ -160,6 +171,7 @@ impl SettingsPane {
             Choice::Theme => self.choose_theme(ix, cx),
             Choice::Font => self.choose_font(ix, cx),
             Choice::AddSourceControl => self.choose_add_choice(ix, cx),
+            Choice::PointsTo => self.choose_points_to(ix, cx),
         }
     }
 

@@ -217,21 +217,24 @@ impl FeedbackCommands for FakeFeedback {
 pub fn idea_intent(state: IntentState, pr_url: Option<&str>) -> Intent {
     let mut idea = super::intents::intent("fix-zoom", state, Phase::Review);
     idea.base_branch = Some("idea/fix-zoom".to_owned());
-    idea.origin = Some(FeedbackOrigin {
-        folder: FOLDER.to_owned(),
-        branch: "idea/fix-zoom".to_owned(),
-        commit: COMMIT.to_owned(),
-        idea: Some(IdeaPackage {
-            explainer: true,
-            diagrams: true,
-            demo_video: false,
-            pr_url: pr_url.map(str::to_owned),
-            not_done: None,
-            implementation_intent_id: None,
-            pr_commit: None,
-            pr_pushed: false,
-        }),
-    });
+    idea.origin = Some(
+        FeedbackOrigin {
+            folder: FOLDER.to_owned(),
+            branch: "idea/fix-zoom".to_owned(),
+            commit: COMMIT.to_owned(),
+            idea: Some(IdeaPackage {
+                explainer: true,
+                diagrams: true,
+                demo_video: false,
+                pr_url: pr_url.map(str::to_owned),
+                not_done: None,
+                implementation_intent_id: None,
+                pr_commit: None,
+                pr_pushed: false,
+            }),
+        }
+        .into(),
+    );
     idea
 }
 

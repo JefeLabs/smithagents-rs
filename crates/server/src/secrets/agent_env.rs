@@ -1,0 +1,296 @@
+//! The agent's environment: the variables of `[agent_env]` every agent's
+//! process is given, each resolved to its value, and the one sentence that
+//! says why they could not be.
+//!
+//! The sentence names each variable that did not resolve, by the name the
+//! owner gave it (a key of `secrets.toml`), with that variable's own
+//! sentence; or the file's sentence while it cannot be used. It is for the
+//! holder of the daemon's token only, as every sentence that names what the
+//! file holds: the daemon's log never holds it.
+
+use std::fmt;
+
+use async_trait::async_trait;
+use smithagents_core::secrets::SecretOrigin;
+use smithagents_plugin_host::Secret;
+
+/// The route's sentence for a variable's name that is one of the daemon's
+/// ([`CommandDecl::is_reserved_env_name`](smithagents_plugin_protocol::CommandDecl::is_reserved_env_name)).
+pub(crate) const RESERVED_VARIABLE: &str = "The names SMITHAGENTS_*, LD_*, DYLD_*, PATH and HOME \
+                                            are the daemon's: an agent's variable cannot have one.";
+/// The route's sentence for a new variable beyond the 64 `[agent_env]` holds.
+pub(crate) const TOO_MANY_VARIABLES: &str = "A Workspace's agents are given at most 64 variables.";
+
+/// The warning of a variable whose `env` pointer reads a variable every
+/// agent inherits ([`pointer_warning`]): fixed, and naming nothing. It is
+/// for the overview and the `PUT`'s answer; nothing logs it.
+pub(crate) const INHERITED_POINTER: &str = "Agents of every Workspace started from the same \
+                                            environment can read the variable this points at. \
+                                            Point at a variable named SMITHAGENTS_SECRET_…, a \
+                                            command or a provider.";
+/// How the variables begin that no agent inherits (`child_env` removes
+/// them from every process the daemon starts).
+const NOT_INHERITED: &str = "SMITHAGENTS_SECRET_";
+
+/// The warning for the variable `name` of `[agent_env]` whose entry points
+/// at `origin`: [`INHERITED_POINTER`] for an `env` pointer that reads a
+/// variable agents inherit, one not named `SMITHAGENTS_SECRET_…`, unless it
+/// is `name` itself (`ANTHROPIC_BASE_URL = { env = "ANTHROPIC_BASE_URL" }`
+/// sets again what agents inherit anyway); else none.
+pub(crate) fn pointer_warning(name: &str, origin: &SecretOrigin) -> Option<String> {
+    match origin {
+        SecretOrigin::Env { name: read } if !read.starts_with(NOT_INHERITED) && read != name => {
+            Some(INHERITED_POINTER.to_owned())
+        }
+        SecretOrigin::Env { .. }
+        | SecretOrigin::None
+        | SecretOrigin::Command { .. }
+        | SecretOrigin::Provider { .. }
+        | SecretOrigin::DaemonVariable { .. }
+        | SecretOrigin::PluginCommand { .. } => None,
+    }
+}
+
+/// How every sentence of the agent's environment begins, and the line the
+/// daemon's log gives while the file cannot be used; alone, what the agent
+/// service's log gives for a message refused for it.
+pub(crate) const COULD_NOT: &str = "the agent's environment could not be put together";
+/// Where the owner sees what to fix.
+const SEE: &str = "See Settings, Secrets.";
+
+/// The variables an agent's process is given, each with its value, sorted by
+/// name. `Debug` prints the names only: `AgentEnv(["GH_TOKEN", "NPM_TOKEN"])`.
+#[derive(Clone, Default)]
+pub struct AgentEnv {
+    /// Sorted by name, each name once.
+    vars: Vec<(String, Secret)>,
+}
+
+impl AgentEnv {
+    /// The variables, sorted by name; of a name given twice, the later value.
+    pub fn new(vars: Vec<(String, Secret)>) -> AgentEnv {
+        vars.into_iter()
+            .fold(AgentEnv::default(), |env, (name, value)| {
+                env.with(name, value)
+            })
+    }
+
+    /// The same variables with `name` set to `value`: added in its place by
+    /// name, or its value replaced.
+    pub fn with(mut self, name: impl Into<String>, value: Secret) -> AgentEnv {
+        let name = name.into();
+        match self.find(&name) {
+            Ok(at) => self.vars[at].1 = value,
+            Err(at) => self.vars.insert(at, (name, value)),
+        }
+        self
+    }
+
+    /// The names, sorted.
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.iter().map(|(name, _)| name)
+    }
+
+    pub fn get(&self, name: &str) -> Option<&Secret> {
+        self.find(name).ok().map(|at| &self.vars[at].1)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.vars.is_empty()
+    }
+
+    /// Each name and its value, sorted by name: for the builder of an
+    /// agent's process, which alone takes a value's text.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &Secret)> {
+        self.vars.iter().map(|(name, value)| (name.as_str(), value))
+    }
+
+    /// Where `name` is, or where it would go.
+    fn find(&self, name: &str) -> Result<usize, usize> {
+        self.vars
+            .binary_search_by(|(have, _)| have.as_str().cmp(name))
+    }
+}
+
+impl fmt::Debug for AgentEnv {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("AgentEnv")
+            .field(&self.names().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+/// Where the agent's environment comes from: the daemon's secrets service
+/// ([`SecretsService`](super::SecretsService)), or a test's own.
+///
+/// What a source answers is everything an agent's process is given beyond
+/// what it inherits from the daemon. A source may add variables of its own
+/// to what it answers ([`AgentEnv::with`]); nothing else adds any: the daemon
+/// sets no variable of its own in an agent's process.
+///
+/// A source answers within a bounded time, and keeps to a bound of its own:
+/// nothing around the call stops it, and what asked waits meanwhile. A
+/// message holds its agent, and a plain folder's agent its folder, while it
+/// asks (another message to that agent, or to an agent of that folder, is
+/// refused); an intent's start holds the intent service's start lock, which
+/// Send and every pass of the queue take, so every other start waits; a
+/// polish pass's intent stays polishing.
+///
+/// The secrets service's bound, as its code has it: at most 64 variables,
+/// four at a time, so at most 16 times what the slowest variable can take.
+/// An `env` pointer is read at once; a command runs for at most 10
+/// seconds; a provider's reference for at most its `timeout_secs` (1 to 60),
+/// after the provider's version check and its own secrets (at most 16, each
+/// a command of at most 10 seconds) and, before the service is connected, a
+/// wait of at most 10 seconds. So about 16 minutes when every variable is a
+/// reference of a provider that allows 60 seconds, and 64 minutes at the
+/// very most.
+#[async_trait]
+pub trait AgentEnvSource: Send + Sync {
+    /// Every variable of `[agent_env]`, resolved now (four at a time), or the
+    /// sentence that says why not:
+    /// `the agent's environment could not be put together: NAME (SENTENCE); NAME (SENTENCE). See Settings, Secrets.`
+    /// for each variable that did not resolve, by name, or
+    /// `the agent's environment could not be put together: secrets.toml cannot be used: REASON. See Settings, Secrets.`
+    /// No file, or no table: an empty `AgentEnv`.
+    async fn agent_env(&self) -> Result<AgentEnv, String>;
+}
+
+/// The sentence for the variables of `failed` that did not resolve, each
+/// with its own sentence: one `NAME (SENTENCE)` each, sorted by name.
+pub(crate) fn unresolved(mut failed: Vec<(String, String)>) -> String {
+    failed.sort();
+    let each: Vec<String> = failed
+        .iter()
+        .map(|(name, sentence)| format!("{name} ({sentence})"))
+        .collect();
+    format!("{COULD_NOT}: {}. {SEE}", each.join("; "))
+}
+
+/// The sentence while the file cannot be used, from the file's own
+/// (`secrets.toml cannot be used: REASON`).
+pub(crate) fn file_unusable(sentence: &str) -> String {
+    format!("{COULD_NOT}: {sentence}. {SEE}")
+}
+
+/// What the daemon's log says while the file cannot be used, from what it
+/// says of the file (`secrets.toml cannot be used: CLASS`).
+pub(crate) fn file_unusable_logged(logged: &str) -> String {
+    format!("{COULD_NOT}: {logged}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn secret(value: &str) -> Secret {
+        Secret::new(value)
+    }
+
+    fn values(env: &AgentEnv) -> Vec<(&str, &str)> {
+        env.iter()
+            .map(|(name, value)| (name, value.expose()))
+            .collect()
+    }
+
+    #[test]
+    fn a_variable_is_added_or_replaced_and_the_names_stay_sorted() {
+        let env = AgentEnv::default();
+        assert!(env.is_empty());
+        let env = env
+            .with("NPM_TOKEN", secret("npm-5ecret"))
+            .with("GH_TOKEN", secret("gh-5ecret"))
+            .with(String::from("Z_LAST"), secret("z-5ecret"));
+        assert!(!env.is_empty());
+        assert_eq!(
+            values(&env),
+            [
+                ("GH_TOKEN", "gh-5ecret"),
+                ("NPM_TOKEN", "npm-5ecret"),
+                ("Z_LAST", "z-5ecret")
+            ]
+        );
+        // Replaced in its place.
+        let env = env.with("NPM_TOKEN", secret("other-5ecret"));
+        assert_eq!(
+            values(&env),
+            [
+                ("GH_TOKEN", "gh-5ecret"),
+                ("NPM_TOKEN", "other-5ecret"),
+                ("Z_LAST", "z-5ecret")
+            ]
+        );
+        assert_eq!(
+            env.get("NPM_TOKEN").map(Secret::expose),
+            Some("other-5ecret")
+        );
+        assert!(
+            env.get("npm_token").is_none(),
+            "names are compared byte for byte"
+        );
+        assert_eq!(
+            env.names().collect::<Vec<_>>(),
+            ["GH_TOKEN", "NPM_TOKEN", "Z_LAST"]
+        );
+        // Byte order: upper case before `_`, before lower case.
+        let env = env.with("_U", secret("u")).with("a", secret("a"));
+        assert_eq!(
+            env.names().collect::<Vec<_>>(),
+            ["GH_TOKEN", "NPM_TOKEN", "Z_LAST", "_U", "a"]
+        );
+    }
+
+    #[test]
+    fn made_from_a_list_the_names_are_sorted_and_the_later_of_two_wins() {
+        let env = AgentEnv::new(vec![
+            ("B_TWO".into(), secret("b-5ecret")),
+            ("A_ONE".into(), secret("first-5ecret")),
+            ("A_ONE".into(), secret("later-5ecret")),
+        ]);
+        assert_eq!(
+            values(&env),
+            [("A_ONE", "later-5ecret"), ("B_TWO", "b-5ecret")]
+        );
+        assert!(AgentEnv::new(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn an_agent_env_prints_its_names_and_never_a_value() {
+        let env = AgentEnv::new(vec![
+            ("NPM_TOKEN".into(), secret("npm-5ecret")),
+            ("GH_TOKEN".into(), secret("gh-5ecret")),
+        ]);
+        assert_eq!(format!("{env:?}"), r#"AgentEnv(["GH_TOKEN", "NPM_TOKEN"])"#);
+        assert!(!format!("{env:#?}").contains("5ecret"));
+        assert_eq!(format!("{:?}", AgentEnv::default()), "AgentEnv([])");
+        // A clone is the same variables.
+        assert_eq!(values(&env.clone()), values(&env));
+    }
+
+    #[test]
+    fn the_sentence_names_each_variable_that_did_not_resolve_by_name() {
+        assert_eq!(
+            unresolved(vec![
+                ("B_TWO".into(), "its command failed (exit status 3)".into()),
+                ("A_ONE".into(), "the variable X is not set".into()),
+            ]),
+            "the agent's environment could not be put together: A_ONE (the variable X is not \
+             set); B_TWO (its command failed (exit status 3)). See Settings, Secrets."
+        );
+        assert_eq!(
+            unresolved(vec![("A_ONE".into(), "Fake Vault is turned off".into())]),
+            "the agent's environment could not be put together: A_ONE (Fake Vault is turned \
+             off). See Settings, Secrets."
+        );
+        assert_eq!(
+            file_unusable("secrets.toml cannot be used: it is writable by group or others"),
+            "the agent's environment could not be put together: secrets.toml cannot be used: \
+             it is writable by group or others. See Settings, Secrets."
+        );
+        assert_eq!(
+            file_unusable_logged("secrets.toml cannot be used: a table is not a plugin id"),
+            "the agent's environment could not be put together: secrets.toml cannot be used: \
+             a table is not a plugin id"
+        );
+    }
+}

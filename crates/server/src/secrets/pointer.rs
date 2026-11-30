@@ -23,7 +23,9 @@ pub(crate) const PROVIDER_OWN_SECRET: &str = "A provider's own secret cannot poi
 /// Where a secret's value is found: one entry of `secrets.toml`, or what the
 /// app asked for. A command's arguments may hold a pasted token, so they are
 /// counted wherever a pointer is shown, never printed; a reference is shown
-/// only on the wire, never in a `Debug` print.
+/// only on the wire, never in a `Debug` print. Never log one, nor its
+/// `Debug`: it names a variable, a program or a provider as the owner wrote
+/// it in `secrets.toml`.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Pointer {
     /// A variable of the daemon's environment, by name.

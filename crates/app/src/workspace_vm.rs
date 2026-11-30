@@ -33,8 +33,8 @@ use crate::workspaces::{
 /// The page's heading.
 pub const PAGE_TITLE: &str = "Workspaces";
 /// The sentence under the heading.
-pub const PAGE_INTRO: &str =
-    "A Workspace groups repositories, agents, a queue and routines with the runtime they run on.";
+pub const PAGE_INTRO: &str = "A Workspace groups repositories, agents, a queue and routines. \
+     Its agents run on its runtime: this computer, or another machine.";
 /// A row's button, on every Workspace this version opens but the open one.
 pub const OPEN_LABEL: &str = "Open";
 /// The open Workspace's button: it closes the page and changes nothing else.
@@ -51,10 +51,11 @@ pub const UNREADABLE_TEXT: &str = "This version of SmithAgents cannot read this 
 pub const NEW_WORKSPACE_LABEL: &str = "New Workspace";
 /// The form's name field.
 pub const NAME_LABEL: &str = "Name";
-/// The New form's choice of where the Workspace runs ([`THIS_COMPUTER`] or
-/// [`ANOTHER_MACHINE`]); the Edit form's line that says it.
-pub const WHERE_LABEL: &str = "Where it runs";
-/// Where it runs: on another machine, reached with `ssh`.
+/// The New form's choice of the Workspace's runtime ([`THIS_COMPUTER`] or
+/// [`ANOTHER_MACHINE`]) and its radio group's name; the word that begins a
+/// runtime's line where it is said in full ([`shown_runtime_line`]).
+pub const RUNTIME_LABEL: &str = "Runtime";
+/// The other runtime: another machine, reached with `ssh`.
 pub const ANOTHER_MACHINE: &str = "Another machine, over SSH";
 /// The SSH destination field, its placeholder and the text under it.
 pub const DESTINATION_LABEL: &str = "SSH destination";
@@ -275,13 +276,22 @@ pub fn back_label(name: &str) -> String {
     format!("Back to {name}")
 }
 
-/// The line under a Workspace's name that says where it runs: "This
-/// computer", or the destination.
+/// What a Workspace's line says of its runtime: "This computer", or the
+/// destination. [`shown_runtime_line`] puts the word before it.
 pub fn runtime_line(runtime: &Runtime) -> String {
     match runtime {
         Runtime::Local => THIS_COMPUTER.to_owned(),
         Runtime::Ssh(ssh) => ssh.destination.as_str().to_owned(),
     }
+}
+
+/// A Workspace's runtime said in full (a row of the page, the Edit form,
+/// the card's popover, tooltip and accessible names): "Runtime: {line}",
+/// `line` being what is said of it ([`runtime_line`], with the card's path,
+/// or the Edit form's choice), as it is. The card's own line, which is
+/// narrow, draws `line` alone ([`CardVm::line`]).
+pub fn shown_runtime_line(line: &str) -> String {
+    format!("{RUNTIME_LABEL}: {line}")
 }
 
 /// The items of a row's menu: `None`, not in the menu; `Some(enabled)`.
@@ -328,15 +338,29 @@ pub struct WorkspaceRowVm {
     /// ([`shown_name`]), empty when nothing of it is left, so that Save
     /// never stores the id as a name.
     pub edit_name: String,
-    /// Where it runs, or [`NEWER_KIND_TEXT`].
+    /// What its line says of its runtime ([`runtime_line`]), or
+    /// [`NEWER_KIND_TEXT`] or [`UNREADABLE_TEXT`]; the row shows
+    /// [`Self::shown_line`].
     pub line: String,
-    /// Where it runs; `None` for an entry of a newer kind.
+    /// Its runtime; `None` for an entry this version cannot read.
     pub runtime: Option<Runtime>,
     pub is_open: bool,
     /// OPEN_LABEL, BACK_TO_IT_LABEL on the open one, None for a newer kind.
     pub open_label: Option<&'static str>,
     /// Its menu ([`row_menu`]).
     pub menu: RowMenuVm,
+}
+
+impl WorkspaceRowVm {
+    /// What the row shows under the name: [`shown_runtime_line`] of
+    /// [`Self::line`]; for an entry this version cannot read, its line
+    /// alone.
+    pub fn shown_line(&self) -> String {
+        match self.runtime {
+            Some(_) => shown_runtime_line(&self.line),
+            None => self.line.clone(),
+        }
+    }
 }
 
 /// One row per entry of `list`, in its order; `open` is the open Workspace.
@@ -437,9 +461,12 @@ pub struct CardVm {
     /// Its name as shown ([`shown_name_or_id`]): one line, at most
     /// [`MAX_NAME_CHARS`] characters.
     pub name: String,
-    /// The runtime's line: where it runs ([`runtime_line`]) and, for a
+    /// What the runtime's line says of it ([`runtime_line`]) and, for a
     /// Workspace on another machine while connected, how it is reached:
-    /// "{destination} · HTTPS" or "{destination} · SSH port-forward".
+    /// "{destination} · HTTPS" or "{destination} · SSH port-forward". The
+    /// card's line draws it as it is; its popover says it after
+    /// [`shown_runtime_line`]'s word ([`Self::shown_line`]), and so do the
+    /// tooltip and the accessible names.
     pub line: String,
     /// What the compact card shows: [`agent_initial`] of the name.
     pub initial: String,
@@ -455,14 +482,22 @@ pub struct CardVm {
     /// The runtime's queue is held: the card carries a mark, and its names
     /// say so.
     pub held: bool,
-    /// The tooltip on the name: "{name}\n{line}".
+    /// The tooltip on the name: "{name}\nRuntime: {line}".
     pub tooltip: String,
-    /// "Workspace {name}, {line}, {connected | connecting | not
+    /// "Workspace {name}, Runtime: {line}, {connected | connecting | not
     /// connected}", and ", queue held" while [`Self::held`].
     pub a11y_label: String,
     /// The runtime's line's own accessible name: "Runtime: {line}", and ",
     /// queue held" while [`Self::held`].
     pub runtime_a11y_label: String,
+}
+
+impl CardVm {
+    /// The runtime's line as the card's popover shows it:
+    /// [`shown_runtime_line`] of [`Self::line`].
+    pub fn shown_line(&self) -> String {
+        shown_runtime_line(&self.line)
+    }
 }
 
 /// How the runtime's line names the path to a daemon on another machine.
@@ -520,11 +555,12 @@ pub fn card_vm_with(
     }
     let state = card_status_text(status);
     let held_text = if held { HELD_TEXT } else { "" };
+    let shown = shown_runtime_line(&line);
     CardVm {
         initial: agent_initial(&name),
-        tooltip: format!("{name}\n{line}"),
-        a11y_label: format!("Workspace {name}, {line}, {state}{held_text}"),
-        runtime_a11y_label: format!("Runtime: {line}{held_text}"),
+        tooltip: format!("{name}\n{shown}"),
+        a11y_label: format!("Workspace {name}, {shown}, {state}{held_text}"),
+        runtime_a11y_label: format!("{shown}{held_text}"),
         name,
         line,
         status,

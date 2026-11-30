@@ -19,8 +19,9 @@ use smithagents_core::agent::{AddSourceControl, AgentState, Role};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::intent::{
     Answer, AnswerInput, CreateIntentRequest, Intent, IntentFilter, IntentKind, IntentState, Patch,
-    Phase, SeedInput,
+    Phase, RecordIntentRequest, SeedInput,
 };
+use smithagents_core::plugin::RecordRef;
 
 use common::{
     claude_fixture, daemon_bin, ensure_ready, fake_claude, init_repo, pid_alive, TestHome,
@@ -367,6 +368,56 @@ async fn polish_model_env_reaches_the_cli() {
     assert_eq!(args[at + 1], "haiku", "{args:?}");
 }
 
+#[tokio::test]
+async fn an_ordinary_intents_polish_runs_inside_its_repository_through_the_stand_in() {
+    // Every intent's polish changes, not only a ticket's: one the owner typed
+    // still reaches its questions, on the confined command line, in its
+    // repository's folder.
+    let files = tempfile::tempdir().unwrap();
+    let (args_path, cwd_path) = (files.path().join("args"), files.path().join("cwd"));
+    let fx = start_with(&[
+        ("FAKE_CLAUDE_ARGS_FILE", args_path.to_str().unwrap()),
+        ("FAKE_CLAUDE_CWD_FILE", cwd_path.to_str().unwrap()),
+    ])
+    .await;
+    let repo_dir = fx.home.scratch().join("repo");
+    init_repo(&repo_dir);
+    let repo = fx
+        .client
+        .add_repo(&repo_dir, AddSourceControl::Git)
+        .await
+        .unwrap();
+    let mut events = fx.client.events(None).await.unwrap();
+    let created = fx
+        .client
+        .create_intent(CreateIntentRequest {
+            kind: None,
+            repo_id: Some(repo.id),
+            seed: SeedInput::Text("add dark mode".into()),
+        })
+        .await
+        .unwrap();
+    let at_questions = next_intent(&mut events, |i| {
+        i.id == created.id && i.phase == Phase::Questions
+    })
+    .await;
+    assert_eq!(at_questions.content.title, "Add dark mode");
+    let args: Vec<String> = std::fs::read_to_string(&args_path)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(args.iter().any(|a| a == "--restricted"), "{args:?}");
+    assert!(
+        !args.iter().any(|a| a == "--dangerously-skip-permissions"),
+        "{args:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&cwd_path).unwrap().trim_end(),
+        std::fs::canonicalize(&repo_dir).unwrap().to_str().unwrap()
+    );
+}
+
 /// Crashes the daemon (SIGKILL, so nothing shuts down cleanly).
 fn kill_daemon(home: &Path) {
     use rustix::process::{kill_process, Pid, Signal};
@@ -520,6 +571,49 @@ async fn limits_say_nothing_is_held_and_nothing_used_yet() {
     assert_eq!((s.usage.day.runs, s.usage.week.runs), (0, 0));
     assert!(s.usage.day.from <= s.at && s.at < s.usage.day.to, "{s:?}");
     assert_eq!(s.machine.disks[0].repo_id, None);
+}
+
+/// The route and its body: a plugin the daemon does not have. The GitHub
+/// end-to-end tests of the server make a real one.
+#[tokio::test]
+async fn an_intent_from_a_record_of_a_plugin_the_daemon_does_not_have_is_refused() {
+    let fx = start().await;
+    let req = RecordIntentRequest {
+        record: RecordRef {
+            plugin_id: "nope".into(),
+            resource: "issue".into(),
+            id: "github.com/octo/alpha#1".into(),
+        },
+        repo_id: None,
+    };
+    let err = fx.client.create_intent_from_record(&req).await.unwrap_err();
+    match err {
+        ClientError::Api {
+            status,
+            code,
+            message,
+        } => {
+            assert_eq!((status, code.as_str()), (404, "plugin_not_found"));
+            assert_eq!(message, "no such plugin");
+        }
+        other => panic!("expected an API error, got {other:?}"),
+    }
+    // An address the daemon refuses before looking anything up.
+    let bad = RecordIntentRequest {
+        record: RecordRef {
+            plugin_id: "Nope".into(),
+            ..req.record.clone()
+        },
+        ..req.clone()
+    };
+    let err = fx.client.create_intent_from_record(&bad).await.unwrap_err();
+    assert_eq!(api_code(err), (400, "invalid".to_owned()));
+    assert!(fx
+        .client
+        .list_intents(IntentFilter::default())
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]

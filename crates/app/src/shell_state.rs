@@ -38,7 +38,8 @@ use crate::appearance::AppearanceRuntime;
 use crate::layout_store::{LeftPaneLayout, MAX_LEFT_PANE_WIDTH, MIN_LEFT_PANE_WIDTH};
 use crate::limits_vm::{runtime_info, LocalZone, RuntimeInfoVm};
 use crate::link::{
-    AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkFailure, ToolCommands,
+    AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkFailure, SecretCommands,
+    ToolCommands,
 };
 use crate::model::{Action, Connection, Effect, ShellModel};
 use crate::tabs::{PlaceholderHost, TabError, TabManager, DEFAULT_PAGE_ORIGIN};
@@ -136,9 +137,9 @@ pub enum ShellEvent {
     Reveal(RailEntry),
     /// Bring a Settings section into view (it is already expanded): the
     /// Settings view scrolls toward it, as far as the content below it
-    /// allows, and, for Source repositories, focuses the path field (the
-    /// only section that asks for this). Emitted after
-    /// `ShellEvent::Reveal(RailEntry::Settings)`.
+    /// allows, and puts the focus in it: Source repositories' path field, or
+    /// the Secrets section's header (the two sections ever asked for).
+    /// Emitted after `ShellEvent::Reveal(RailEntry::Settings)`.
     FocusSettings(SettingsSection),
     /// The theme in effect changed: [`ShellState::theme_state`] and
     /// [`ShellState::native_theme`] hold the new one. Emitted once per change,
@@ -183,6 +184,8 @@ pub struct ShellState {
     feedback_commands: Option<Rc<dyn FeedbackCommands>>,
     /// Replaces the link for tool commands (headless tests).
     tool_commands: Option<Rc<dyn ToolCommands>>,
+    /// Replaces the link for the secrets commands (headless tests).
+    secret_commands: Option<Rc<dyn SecretCommands>>,
     /// What this Workspace's tools draw (see [`IconCache`]).
     tool_icons: IconCache,
     /// The right-placed tool the right dock shows in place of its entry,
@@ -230,6 +233,9 @@ pub struct ShellState {
     update: UpdateState,
     /// The running update check or install (one at a time).
     update_task: Option<Task<()>>,
+    /// Whether the right dock is open, as the shell last said
+    /// ([`ShellState::set_right_dock_open`]); open until it says otherwise.
+    right_dock_open: bool,
 }
 
 impl ShellState {
@@ -273,6 +279,7 @@ impl ShellState {
             intent_commands: None,
             feedback_commands: None,
             tool_commands: None,
+            secret_commands: None,
             tool_icons: IconCache::default(),
             right_tool: None,
             selected_record: None,
@@ -298,6 +305,7 @@ impl ShellState {
             updater: Rc::new(NoUpdater),
             update: UpdateState::UpToDate,
             update_task: None,
+            right_dock_open: true,
         };
         state.link_error = state.current_link_error();
         state.sync_error_watch(cx);
@@ -448,6 +456,20 @@ impl ShellState {
         self.tool_commands = Some(commands);
     }
 
+    /// Where the Secrets section's commands go: the injected commands if
+    /// any, else the link; `None` when the shell runs offline.
+    pub fn secret_commands(&self) -> Option<&dyn SecretCommands> {
+        match &self.secret_commands {
+            Some(commands) => Some(commands.as_ref()),
+            None => self.link.as_ref().map(|link| link as &dyn SecretCommands),
+        }
+    }
+
+    /// Replaces the link for the secrets commands.
+    pub(crate) fn set_secret_commands(&mut self, commands: Rc<dyn SecretCommands>) {
+        self.secret_commands = Some(commands);
+    }
+
     /// What decides the tools' icons.
     pub fn tool_icons(&self) -> &IconCache {
         &self.tool_icons
@@ -544,8 +566,9 @@ impl ShellState {
     }
 
     /// Shows the Settings view with `section` expanded, scrolled into view
-    /// and its first field focused (the New agent button, when there is no
-    /// repository, asks for Source repositories).
+    /// and the focus in it: Source repositories' path field (the New agent
+    /// button, when there is no repository, asks for it), or the Secrets
+    /// section's header ("Open Settings, Secrets" asks for it).
     pub fn request_settings_focus(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
         tracing::debug!(?section, "settings focus requested");
         self.set_settings_section_expanded(section, true, cx);
@@ -1266,6 +1289,24 @@ impl ShellState {
             }
             _ => {}
         }
+    }
+
+    /// Whether the right dock is open: [`ShellState::right_view`] is on
+    /// screen only while it is.
+    pub fn right_dock_open(&self) -> bool {
+        self.right_dock_open
+    }
+
+    /// Records whether the right dock is open; the views observing the
+    /// state hear of a change. Only the shell calls this, each time the dock
+    /// opens or closes.
+    pub(crate) fn set_right_dock_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.right_dock_open == open {
+            return;
+        }
+        tracing::debug!(open, "right dock");
+        self.right_dock_open = open;
+        cx.notify();
     }
 }
 

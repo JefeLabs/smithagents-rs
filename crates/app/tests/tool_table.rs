@@ -1,10 +1,11 @@
 //! Headless checks of a plugin tool's table: its first page and its cells,
 //! a sort the daemon applies, the next page as it is scrolled, a refresh
-//! when the records may have changed, a row that expands to its children
-//! (from the keyboard too), where the table stands and what it has selected
-//! after its rows change, what it says when it is empty, failed or full, and
-//! what becomes of a read whose answer never comes or comes after its view
-//! is gone.
+//! when the records may have changed, a row that expands to its children,
+//! where the table stands and what it has selected after its rows change
+//! (a collapse that removes a selected child selects its parent), the keys
+//! on its rows (Right and Left as in a tree; the table one tab stop), what
+//! it says when it is empty, failed or full, and what becomes of a read
+//! whose answer never comes or comes after its view is gone.
 //!
 //! Every shell here is offline, its tool commands a [`FakeTools`] and its
 //! clock fixed at [`NOW`]; the GitHub plugin's records were changed at
@@ -25,7 +26,9 @@ use common::tools::{
 use common::ui::{dark_native, open_shell_options, painted_at, token_background};
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{point, px, AppContext as _, ElementId, Entity, TestAppContext, WindowHandle};
+use gpui_kit::{
+    point, px, AppContext as _, ElementId, Entity, Focusable as _, TestAppContext, WindowHandle,
+};
 use serde_json::json;
 use smithagents_app::link::LinkError;
 use smithagents_app::model::{Action, Connection};
@@ -33,6 +36,7 @@ use smithagents_app::shell::{Shell, ShellOptions};
 use smithagents_app::shell_state::{Clock, ShellState};
 use smithagents_app::table_vm::{cell, columns, Cell};
 use smithagents_app::tools_vm::{plugin_state_text, tool_button_id};
+use smithagents_app::views::filter_bar::SORT_BUTTON_ID;
 use smithagents_app::views::tool_table::{
     disclosure_id, TOOL_FIGURE_ID, TOOL_NOTE_ID, TOOL_TABLE_ID, TOOL_TRY_AGAIN_ID,
 };
@@ -1160,30 +1164,466 @@ fn numbers_are_drawn_on_the_right_of_their_column(cx: &mut TestAppContext) {
     });
 }
 
+/// The branch `name` of `octo/<repo>`, as the table lists it under its
+/// repository.
+fn branch(repo: &str, name: &str) -> ResourceItem {
+    item(
+        &format!("github.com/octo/{repo}@{name}"),
+        name,
+        json!({"repository": format!("github.com/octo/{repo}"), "branch": name, "commit": "abc1234"}),
+    )
+}
+
+/// Whether the table has the keyboard focus.
+fn table_focused(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    view: &Entity<ToolView>,
+) -> bool {
+    let table = view.read_with(cx, |view, _| view.table().clone());
+    with_window(cx, window, |window, cx| {
+        table.read(cx).focus_handle(cx).is_focused(window)
+    })
+}
+
+/// Tab until the table has the keyboard focus.
+fn tab_to_table(cx: &mut TestAppContext, window: WindowHandle<Root>, view: &Entity<ToolView>) {
+    for _ in 0..80 {
+        if table_focused(cx, window, view) {
+            return;
+        }
+        press(cx, window, "tab");
+    }
+    panic!("Tab never reached the table");
+}
+
+/// The resource and the title of the shell's selected record.
+fn shown(cx: &mut TestAppContext, opened: &Opened) -> Option<(String, String)> {
+    opened.state.read_with(cx, |state, _| {
+        state
+            .selected_record()
+            .map(|record| (record.resource.clone(), record.item.title.clone()))
+    })
+}
+
+/// Whether the disclosure of record `n` is expanded, and its name.
+fn disclosure(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    n: usize,
+) -> (Option<bool>, Option<String>) {
+    with_window(cx, window, |window, _| {
+        let disclosure = window.find(disclosure_id(n));
+        (disclosure.expanded(), disclosure.label().map(str::to_owned))
+    })
+}
+
+/// Whether every read sent so far is a read of records (the rail's icons
+/// aside): no key read anything else.
+fn only_records_read(tools: &FakeTools) -> bool {
+    tools
+        .calls
+        .borrow()
+        .iter()
+        .all(|call| matches!(call, ToolCall::Items { .. } | ToolCall::Icon { .. }))
+}
+
 #[gpui_kit::test]
-fn a_rows_disclosure_works_from_the_keyboard(cx: &mut TestAppContext) {
+fn right_and_left_move_through_the_rows_as_in_a_tree(cx: &mut TestAppContext) {
     let (opened, view) = github_tool(cx, "github:repos");
     let (window, tools) = (opened.window, &opened.tools);
-    tools.answer_items(Ok(page(vec![repository("alpha")], None)));
+    tools.answer_items(Ok(page(
+        vec![repository("alpha"), repository("beta")],
+        None,
+    )));
     frame(cx, window);
     with_window(cx, window, |window, _| window.activate_window());
     frame(cx, window);
+    let record = |resource: &str, title: &str| Some((resource.to_owned(), title.to_owned()));
 
-    tab_to(cx, window, disclosure_id(0));
-    press(cx, window, "enter");
-    assert_eq!(tools.items_params().len(), 2, "Enter expands it");
-    assert_eq!(dump(cx, &view).1.len(), 2);
+    // In the table with nothing selected, the keys do nothing.
+    tab_to_table(cx, window, &view);
+    press(cx, window, "right");
+    press(cx, window, "left");
+    assert_eq!(selected_row(cx, &view), None);
+    assert_eq!(tools.items_params().len(), 1);
+
+    // Down selects alpha; Right expands it: its branches are asked as its
+    // disclosure asks them, and the selection stays.
+    press(cx, window, "down");
+    assert_eq!(selected_row(cx, &view), Some(0));
+    assert_eq!(shown(cx, &opened), record("repository", "octo/alpha"));
+    press(cx, window, "right");
+    let asked = tools.items_params();
+    assert_eq!(asked.len(), 2);
     assert_eq!(
-        label_of(cx, window, disclosure_id(0)).as_deref(),
-        Some("Collapse octo/alpha")
+        asked[1],
+        (
+            "branch".to_owned(),
+            PluginItemsParams {
+                limit: Some(200),
+                sort: Some("updated_at:desc".into()),
+                parent: Some("github.com/octo/alpha".into()),
+                ..Default::default()
+            }
+        )
     );
-    press(cx, window, "space");
-    assert_eq!(dump(cx, &view).1.len(), 1, "Space collapses it");
-    assert_eq!(selected_row(cx, &view), None, "the keys do not select");
     assert_eq!(
-        with_window(cx, window, |window, _| window
-            .find(disclosure_id(0))
-            .focused()),
-        Some(true)
+        disclosure(cx, window, 0),
+        (Some(true), Some("Collapse octo/alpha".into()))
     );
+    assert_eq!(selected_row(cx, &view), Some(0));
+    assert_eq!(shown(cx, &opened), record("repository", "octo/alpha"));
+
+    // Right while they are read, a Loading… note under it: nothing.
+    press(cx, window, "right");
+    assert_eq!(titles(cx, &view, 0)[1], "Loading…");
+    assert_eq!(selected_row(cx, &view), Some(0));
+    assert_eq!(tools.items_params().len(), 2);
+
+    // Answered: Right moves into its first child, main, which the detail
+    // shows; Right on a child does nothing.
+    tools.answer_items(Ok(page(
+        vec![branch("alpha", "main"), branch("alpha", "feat/x")],
+        None,
+    )));
+    frame(cx, window);
+    press(cx, window, "right");
+    assert_eq!(selected_row(cx, &view), Some(1));
+    assert_eq!(shown(cx, &opened), record("branch", "main"));
+    press(cx, window, "right");
+    assert_eq!(selected_row(cx, &view), Some(1));
+    assert_eq!(shown(cx, &opened), record("branch", "main"));
+
+    // Left on main goes back to alpha, which the detail shows; Left again
+    // collapses it, asking nothing; and on a collapsed top-level row Left
+    // does nothing.
+    press(cx, window, "left");
+    assert_eq!(selected_row(cx, &view), Some(0));
+    assert_eq!(shown(cx, &opened), record("repository", "octo/alpha"));
+    press(cx, window, "left");
+    assert_eq!(
+        disclosure(cx, window, 0),
+        (Some(false), Some("Expand octo/alpha".into()))
+    );
+    assert_eq!(titles(cx, &view, 0), ["octo/alpha", "octo/beta"]);
+    assert_eq!(selected_row(cx, &view), Some(0));
+    press(cx, window, "left");
+    assert_eq!(selected_row(cx, &view), Some(0));
+    assert_eq!(titles(cx, &view, 0).len(), 2);
+    assert_eq!(tools.items_params().len(), 2, "only the expansion read");
+    assert!(
+        table_focused(cx, window, &view),
+        "the focus stays in the table"
+    );
+
+    // A click on beta's disclosure still expands it, and does not select it.
+    click(cx, window, disclosure_id(1));
+    assert_eq!(tools.items_params().len(), 3);
+    assert_eq!(
+        tools.items_params()[2].1.parent.as_deref(),
+        Some("github.com/octo/beta")
+    );
+    assert_eq!(
+        disclosure(cx, window, 1),
+        (Some(true), Some("Collapse octo/beta".into()))
+    );
+    assert_eq!(selected_row(cx, &view), Some(0));
+    // Left on a children note moves to its parent too.
+    tab_to_table(cx, window, &view);
+    press(cx, window, "down");
+    press(cx, window, "down");
+    assert_eq!(selected_row(cx, &view), Some(2));
+    assert_eq!(titles(cx, &view, 0)[2], "Loading…");
+    press(cx, window, "left");
+    assert_eq!(selected_row(cx, &view), Some(1));
+    assert_eq!(shown(cx, &opened), record("repository", "octo/beta"));
+    assert_eq!(tools.items_params().len(), 3);
+    assert!(only_records_read(tools), "no key read anything else");
+    tools.answer_items(Ok(page(vec![], None)));
+    frame(cx, window);
+
+    // In a view without children, Right and Left ask nothing and change
+    // nothing.
+    let issues = open_tool(cx, &opened, "github:issues");
+    tools.answer_items(Ok(page(vec![issue7(), issue8()], None)));
+    frame(cx, window);
+    click(cx, window, "table-cell-1:1");
+    assert_eq!(shown(cx, &opened), record("issue", "Slow start"));
+    let asked = tools.items_params().len();
+    press(cx, window, "right");
+    press(cx, window, "left");
+    assert_eq!(selected_row(cx, &issues), Some(1));
+    assert_eq!(shown(cx, &opened), record("issue", "Slow start"));
+    assert_eq!(tools.items_params().len(), asked);
+    assert!(table_focused(cx, window, &issues));
+}
+
+#[gpui_kit::test]
+fn a_collapse_that_removes_the_selected_child_selects_its_parent(cx: &mut TestAppContext) {
+    let (opened, view) = github_tool(cx, "github:repos");
+    let (window, tools) = (opened.window, &opened.tools);
+    let names: Vec<String> = (0..21).map(|n| format!("repo{n:02}")).collect();
+    tools.answer_items(Ok(page(
+        names.iter().map(|name| repository(name)).collect(),
+        None,
+    )));
+    frame(cx, window);
+    let repo00 = || Some(("repository".to_owned(), "octo/repo00".to_owned()));
+    let main = || Some(("branch".to_owned(), "main".to_owned()));
+
+    // repo00 expanded, its branch main answered, and main selected.
+    click(cx, window, disclosure_id(0));
+    tools.answer_items(Ok(page(vec![branch("repo00", "main")], None)));
+    frame(cx, window);
+    click(cx, window, "table-cell-1:0");
+    assert_eq!(selected_row(cx, &view), Some(1));
+    assert_eq!(shown(cx, &opened), main());
+
+    // Twenty more expanded by their disclosures, each followed by its
+    // "Loading…": record `n` is row `2n`. The twenty-first collapses
+    // repo00, expanded longest ago: the selection is repo00's row, and the
+    // detail shows it.
+    for n in 1..21 {
+        scroll_to_row(cx, &opened, &view, 2 * n);
+        click(cx, window, disclosure_id(n));
+        if n < 20 {
+            assert_eq!(selected_row(cx, &view), Some(1), "main, after {n}");
+        }
+    }
+    assert_eq!(titles(cx, &view, 0)[1], "octo/repo01", "repo00 collapsed");
+    assert_eq!(selected_row(cx, &view), Some(0));
+    assert_eq!(shown(cx, &opened), repo00());
+
+    // Their branches answered, none; repo00 expanded again (which
+    // collapses repo01) with main, and main selected: a click on repo00's
+    // disclosure collapses it, and repo00 is selected.
+    for _ in 1..21 {
+        tools.answer_items(Ok(page(vec![], None)));
+    }
+    frame(cx, window);
+    scroll_to_row(cx, &opened, &view, 0);
+    click(cx, window, disclosure_id(0));
+    tools.answer_items(Ok(page(vec![branch("repo00", "main")], None)));
+    frame(cx, window);
+    click(cx, window, "table-cell-1:0");
+    assert_eq!(shown(cx, &opened), main());
+    click(cx, window, disclosure_id(0));
+    assert_eq!(titles(cx, &view, 0)[1], "octo/repo01");
+    assert_eq!(selected_row(cx, &view), Some(0));
+    assert_eq!(shown(cx, &opened), repo00());
+
+    // A child a refresh no longer lists, under a parent still expanded, is
+    // no longer selected, as before; the detail keeps it.
+    click(cx, window, disclosure_id(0));
+    tools.answer_items(Ok(page(vec![branch("repo00", "main")], None)));
+    frame(cx, window);
+    click(cx, window, "table-cell-1:0");
+    assert_eq!(selected_row(cx, &view), Some(1));
+    let asked = tools.items_params().len();
+    event(
+        cx,
+        &opened,
+        2,
+        EventKind::ResourceSynced {
+            plugin_id: "github".into(),
+            resource: "branch".into(),
+            upserted: 0,
+            deleted: 1,
+            at: at("2026-11-29T11:30:00Z"),
+        },
+    );
+    let refreshed = tools.items_params();
+    assert!(refreshed.len() > asked, "the expanded rows read again");
+    assert_eq!(
+        refreshed[asked].1.parent.as_deref(),
+        Some("github.com/octo/repo00")
+    );
+    tools.answer_items(Ok(page(vec![], None)));
+    frame(cx, window);
+    assert_eq!(titles(cx, &view, 0)[1], "None.");
+    assert_eq!(selected_row(cx, &view), None);
+    assert_eq!(shown(cx, &opened), main());
+}
+
+// Right on a row whose expansion is the twenty-first: it expands through
+// the disclosure's own toggle, so the oldest expansion collapses, and the
+// selection stays on the row, a row higher.
+#[gpui_kit::test]
+fn right_on_a_twenty_first_row_collapses_the_oldest_expansion(cx: &mut TestAppContext) {
+    let (opened, view) = github_tool(cx, "github:repos");
+    let (window, tools) = (opened.window, &opened.tools);
+    let names: Vec<String> = (0..21).map(|n| format!("repo{n:02}")).collect();
+    tools.answer_items(Ok(page(
+        names.iter().map(|name| repository(name)).collect(),
+        None,
+    )));
+    frame(cx, window);
+    with_window(cx, window, |window, _| window.activate_window());
+    // Twenty rows expanded by their disclosures, each followed by its
+    // "Loading…": record `n` is row `2n`, and repo20 row 40.
+    for n in 0..20 {
+        scroll_to_row(cx, &opened, &view, 2 * n);
+        click(cx, window, disclosure_id(n));
+    }
+    scroll_to_row(cx, &opened, &view, 40);
+    click(cx, window, "table-cell-40:1");
+    assert_eq!(selected_row(cx, &view), Some(40));
+    let asked = tools.items_params().len();
+
+    press(cx, window, "right");
+    let params = tools.items_params();
+    assert_eq!(params.len(), asked + 1, "the expansion's one read");
+    assert_eq!(
+        params[asked].1.parent.as_deref(),
+        Some("github.com/octo/repo20")
+    );
+    assert_eq!(titles(cx, &view, 0)[1], "octo/repo01", "repo00 collapsed");
+    assert_eq!(selected_row(cx, &view), Some(39));
+    assert_eq!(titles(cx, &view, 0)[39], "octo/repo20");
+    assert_eq!(titles(cx, &view, 0)[40], "Loading…");
+    assert_eq!(
+        shown(cx, &opened),
+        Some(("repository".to_owned(), "octo/repo20".to_owned()))
+    );
+}
+
+// A collapse that removes the selected children note selects its parent's
+// row, as one that removes a selected child row does.
+#[gpui_kit::test]
+fn a_collapse_that_removes_a_selected_children_note_selects_its_parent(cx: &mut TestAppContext) {
+    let (opened, view) = github_tool(cx, "github:repos");
+    let (window, tools) = (opened.window, &opened.tools);
+    tools.answer_items(Ok(page(
+        vec![repository("alpha"), repository("beta")],
+        None,
+    )));
+    frame(cx, window);
+    click(cx, window, "table-cell-0:1");
+    click(cx, window, disclosure_id(0));
+    for answer in [None, Some(page(vec![], None))] {
+        // While read ("Loading…"), and once answered with none ("None.").
+        if let Some(answer) = answer {
+            tools.answer_items(Ok(answer));
+            frame(cx, window);
+            click(cx, window, disclosure_id(0));
+        }
+        let note = titles(cx, &view, 0)[1].clone();
+        click(cx, window, "table-cell-1:0");
+        assert_eq!(selected_row(cx, &view), Some(1), "{note}");
+        click(cx, window, disclosure_id(0));
+        assert_eq!(titles(cx, &view, 0), ["octo/alpha", "octo/beta"], "{note}");
+        assert_eq!(selected_row(cx, &view), Some(0), "{note}");
+        assert_eq!(
+            shown(cx, &opened),
+            Some(("repository".to_owned(), "octo/alpha".to_owned())),
+            "{note}"
+        );
+    }
+}
+
+// Right into a child below the bottom of the table's view brings it in at
+// the bottom, so its parent's row stays in view above it.
+#[gpui_kit::test]
+fn right_into_a_child_below_the_view_brings_it_in_at_the_bottom(cx: &mut TestAppContext) {
+    let (opened, view) = github_tool(cx, "github:repos");
+    let (window, tools) = (opened.window, &opened.tools);
+    let names: Vec<String> = (0..60).map(|n| format!("repo{n:02}")).collect();
+    tools.answer_items(Ok(page(
+        names.iter().map(|name| repository(name)).collect(),
+        None,
+    )));
+    frame(cx, window);
+    with_window(cx, window, |window, _| window.activate_window());
+    let shown_rows = |cx: &mut TestAppContext| -> Vec<usize> {
+        with_window(cx, window, |window, _| {
+            let table = window.find(TOOL_TABLE_ID).bounds();
+            (0..61)
+                .filter(|row| {
+                    window
+                        .try_find(format!("table-cell-{row}:1"))
+                        .is_some_and(|cell| {
+                            let cell = cell.bounds();
+                            cell.top() >= table.top() && cell.bottom() <= table.bottom()
+                        })
+                })
+                .collect()
+        })
+    };
+    let last = *shown_rows(cx).last().expect("rows in view");
+    assert!(last < 59, "the table scrolls: {last}");
+    click(cx, window, format!("table-cell-{last}:1"));
+    assert_eq!(selected_row(cx, &view), Some(last));
+    let last = *shown_rows(cx).last().unwrap();
+    assert_eq!(
+        selected_row(cx, &view),
+        Some(last),
+        "the selection is the last row in view"
+    );
+
+    press(cx, window, "right");
+    tools.answer_items(Ok(page(
+        vec![branch(&format!("repo{last:02}"), "main")],
+        None,
+    )));
+    frame(cx, window);
+    press(cx, window, "right");
+    assert_eq!(selected_row(cx, &view), Some(last + 1));
+    let rows = shown_rows(cx);
+    assert!(rows.contains(&(last + 1)), "the child is in view: {rows:?}");
+    assert!(rows.contains(&last), "its parent stays in view: {rows:?}");
+}
+
+#[gpui_kit::test]
+fn tab_crosses_the_table_in_one_stop(cx: &mut TestAppContext) {
+    let (opened, view) = github_tool(cx, "github:repos");
+    let window = opened.window;
+    let names: Vec<String> = (0..30).map(|n| format!("repo{n:02}")).collect();
+    opened.tools.answer_items(Ok(page(
+        names.iter().map(|name| repository(name)).collect(),
+        None,
+    )));
+    frame(cx, window);
+    with_window(cx, window, |window, _| window.activate_window());
+    frame(cx, window);
+    let a_disclosure_focused = |cx: &mut TestAppContext| {
+        with_window(cx, window, |window, _| {
+            (0..30).any(|n| {
+                window
+                    .try_find(disclosure_id(n))
+                    .and_then(|disclosure| disclosure.focused())
+                    == Some(true)
+            })
+        })
+    };
+    assert!(
+        drawn(cx, window, disclosure_id(0)),
+        "the disclosures are drawn"
+    );
+
+    // From Sort, one Tab focuses the table and the next leaves it.
+    tab_to(cx, window, SORT_BUTTON_ID.into());
+    press(cx, window, "tab");
+    assert!(table_focused(cx, window, &view));
+    press(cx, window, "tab");
+    assert!(!table_focused(cx, window, &view));
+    assert!(!a_disclosure_focused(cx));
+
+    // Round the window back to Sort: no disclosure is ever focused, and the
+    // table is a stop once.
+    let mut table_stops = 0;
+    for _ in 0..200 {
+        let on_sort = with_window(cx, window, |window, _| {
+            window.find(SORT_BUTTON_ID).focused() == Some(true)
+        });
+        if on_sort {
+            break;
+        }
+        assert!(!a_disclosure_focused(cx));
+        table_stops += usize::from(table_focused(cx, window, &view));
+        press(cx, window, "tab");
+    }
+    assert_eq!(table_stops, 0, "not again before Sort");
+    press(cx, window, "tab");
+    assert!(table_focused(cx, window, &view));
 }

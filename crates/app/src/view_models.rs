@@ -537,6 +537,9 @@ pub enum SettingsSection {
     /// Workspace scope: the limit on agents working at once. The limits, in
     /// the same record, have a section of their own.
     AgentDefaults,
+    /// Workspace scope: where the daemon's secrets point and whether each
+    /// resolves (never a value).
+    Secrets,
     /// Workspace scope: the daemon's source repositories.
     Repositories,
     /// Workspace scope: the limits that hold the queue, and what the daemon
@@ -546,9 +549,10 @@ pub enum SettingsSection {
 
 impl SettingsSection {
     /// Every section, in the pane's order (the order is the scroll index).
-    pub const ALL: [SettingsSection; 4] = [
+    pub const ALL: [SettingsSection; 5] = [
         SettingsSection::Appearance,
         SettingsSection::AgentDefaults,
+        SettingsSection::Secrets,
         SettingsSection::Repositories,
         SettingsSection::Limits,
     ];
@@ -558,6 +562,7 @@ impl SettingsSection {
         match self {
             SettingsSection::Appearance => "Appearance",
             SettingsSection::AgentDefaults => "Agent defaults",
+            SettingsSection::Secrets => "Secrets",
             SettingsSection::Repositories => "Source repositories",
             SettingsSection::Limits => "Limits",
         }
@@ -568,6 +573,7 @@ impl SettingsSection {
         match self {
             SettingsSection::Appearance => "appearance",
             SettingsSection::AgentDefaults => "agent_defaults",
+            SettingsSection::Secrets => "secrets",
             SettingsSection::Repositories => "repositories",
             SettingsSection::Limits => "limits",
         }

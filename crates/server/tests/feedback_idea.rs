@@ -484,7 +484,10 @@ impl Fx {
     /// The idea package the store has for `id`.
     async fn idea_of(&self, id: IntentId) -> IdeaPackage {
         let intent = self.state.intents.get(id).await.unwrap();
-        intent.origin.and_then(|o| o.idea).expect("an idea intent")
+        intent
+            .feedback_origin()
+            .and_then(|o| o.idea.clone())
+            .expect("an idea intent")
     }
 }
 
@@ -739,7 +742,7 @@ async fn an_idea_submission_makes_an_idea_intent() {
     );
     let created: Intent = serde_json::from_value(out["intent"].clone()).unwrap();
     assert_eq!(created.base_branch.as_deref(), Some(BRANCH));
-    let origin = created.origin.clone().expect("an origin");
+    let origin = created.feedback_origin().cloned().expect("an origin");
     assert_eq!(
         (origin.folder.as_str(), origin.branch.as_str()),
         (FOLDER, BRANCH)
@@ -903,8 +906,8 @@ async fn a_failed_idea_intent_step_can_be_retried() {
         fixed_accepted(&[CRITERION_DIAGRAMS, CRITERION_SCOPE])
     );
     assert!(intent
-        .origin
-        .and_then(|o| o.idea)
+        .feedback_origin()
+        .and_then(|o| o.idea.as_ref())
         .is_some_and(|i| i.diagrams));
     assert_eq!(intent.base_branch.as_deref(), Some(BRANCH));
     assert_eq!(
@@ -1221,7 +1224,7 @@ async fn a_pull_request_pushes_the_agents_branch_as_the_idea_branch() {
 
     assert_eq!(status, StatusCode::OK, "{body}");
     let answer: Intent = serde_json::from_value(body).unwrap();
-    let package = answer.origin.clone().unwrap().idea.unwrap();
+    let package = answer.feedback_origin().cloned().unwrap().idea.unwrap();
     assert_eq!(package.pr_url.as_deref(), Some(PR_URL));
     assert_eq!(package.not_done.as_deref(), Some(NOT_DONE));
     assert_eq!(
@@ -1283,7 +1286,7 @@ async fn a_pull_request_pushes_the_agents_branch_as_the_idea_branch() {
     assert!(
         published.iter().any(|e| matches!(&e.kind,
             EventKind::IntentUpdated(i) if i.id == idea.id
-                && i.origin.as_ref().and_then(|o| o.idea.as_ref()).and_then(|p| p.pr_url.as_deref()) == Some(PR_URL))),
+                && i.feedback_origin().and_then(|o| o.idea.as_ref()).and_then(|p| p.pr_url.as_deref()) == Some(PR_URL))),
         "{published:?}"
     );
 }
@@ -1348,7 +1351,7 @@ async fn an_existing_pull_request_is_reused() {
     let (status, body) = fx.open_pr(idea.id).await;
 
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["origin"]["idea"]["pr_url"], existing);
+    assert_eq!(body["origin"]["feedback"]["idea"]["pr_url"], existing);
     assert!(fx.calls_starting("pr create").is_empty());
 }
 
@@ -1378,7 +1381,7 @@ async fn a_pull_request_for_another_commit_is_never_taken() {
 
         assert_eq!(status, StatusCode::OK, "{listed}: {body}");
         assert_eq!(
-            body["origin"]["idea"]["pr_url"], PR_URL,
+            body["origin"]["feedback"]["idea"]["pr_url"], PR_URL,
             "{listed}: a new one"
         );
         assert_eq!(
@@ -1435,7 +1438,7 @@ async fn an_open_pull_request_whose_branch_moved_on_github_is_not_taken() {
         .set("pr-list", &pr_list(&[(OTHER_HEAD, "CLOSED", 5)]));
     let (status, body) = fx.open_pr(idea.id).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["origin"]["idea"]["pr_url"], PR_URL);
+    assert_eq!(body["origin"]["feedback"]["idea"]["pr_url"], PR_URL);
     assert_eq!(fx.calls_starting("pr create").len(), 1);
 }
 
@@ -1602,7 +1605,7 @@ async fn a_failed_push_or_gh_changes_nothing() {
     let (status, text) = fx.open_pr_text(idea.id).await;
     assert_eq!(status, StatusCode::OK, "{text}");
     let body: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(body["origin"]["idea"]["pr_url"], PR_URL);
+    assert_eq!(body["origin"]["feedback"]["idea"]["pr_url"], PR_URL);
     bodies.push(text);
     assert_eq!(fx.calls_starting("pr create").len(), 2);
     assert_eq!(reflog_size(&bare, BRANCH), 1, "pushed once");
@@ -1657,7 +1660,7 @@ async fn a_chosen_commit_that_is_gone_is_chosen_again() {
     let (idea, _, head) = fx.sent_idea(&repo).await;
     // Chosen at an earlier press and never pushed, then pruned.
     let mut stored = fx.state.intents.get(idea.id).await.unwrap();
-    let package = stored.origin.as_mut().unwrap().idea.as_mut().unwrap();
+    let package = stored.feedback_origin_mut().unwrap().idea.as_mut().unwrap();
     package.pr_commit = Some("0123456789abcdef0123456789abcdef01234567".into());
     fx.state.store.save_intent(&stored).await.unwrap();
 
@@ -1825,7 +1828,7 @@ async fn two_presses_at_once_open_one_pull_request() {
     let (status, body) = second.await.unwrap();
 
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["origin"]["idea"]["pr_url"], PR_URL);
+    assert_eq!(body["origin"]["feedback"]["idea"]["pr_url"], PR_URL);
     assert_eq!(fx.calls_starting("pr create").len(), 1);
     assert_eq!(fx.idea_of(id).await.pr_url.as_deref(), Some(PR_URL));
     until("nothing runs any more", || {
@@ -1868,7 +1871,7 @@ async fn an_unconfirmed_pull_request_is_not_opened_again_for_a_minute() {
     fx.minutes.store(2, Ordering::SeqCst);
     let (status, body) = fx.open_pr(idea.id).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["origin"]["idea"]["pr_url"], PR_URL);
+    assert_eq!(body["origin"]["feedback"]["idea"]["pr_url"], PR_URL);
     assert_eq!(fx.calls_starting("pr create").len(), 2);
 }
 
@@ -1937,7 +1940,7 @@ async fn an_implementation_intent_depends_on_the_idea_and_starts_from_its_branch
     assert_eq!(created.repo_id, repo.id);
     assert_eq!(created.base_branch, agent.branch);
     assert_eq!(created.content.kind, idea.content.kind);
-    let origin = created.origin.clone().expect("an origin");
+    let origin = created.feedback_origin().cloned().expect("an origin");
     assert_eq!(
         (
             origin.folder.as_str(),
@@ -2035,8 +2038,7 @@ async fn an_implementation_intent_is_made_once() {
     // that depends on the idea is found, not made again.
     let mut stored = fx.state.intents.get(idea.id).await.unwrap();
     stored
-        .origin
-        .as_mut()
+        .feedback_origin_mut()
         .unwrap()
         .idea
         .as_mut()
@@ -2075,13 +2077,13 @@ async fn a_pull_request_whose_record_cannot_be_saved_is_not_opened_again() {
 
     assert_eq!(status, StatusCode::OK, "{first}");
     assert_eq!(
-        first["origin"]["idea"]["pr_url"], PR_URL,
+        first["origin"]["feedback"]["idea"]["pr_url"], PR_URL,
         "the answer has it"
     );
     assert_eq!(fx.idea_of(idea.id).await.pr_url, None, "not stored");
     let (status, second) = fx.open_pr(idea.id).await;
     assert_eq!(status, StatusCode::OK, "{second}");
-    assert_eq!(second["origin"]["idea"]["pr_url"], PR_URL);
+    assert_eq!(second["origin"]["feedback"]["idea"]["pr_url"], PR_URL);
     assert_eq!(fx.idea_of(idea.id).await.pr_url.as_deref(), Some(PR_URL));
     assert_eq!(fx.calls_starting("pr create").len(), 1);
     assert_eq!(fx.calls_starting("pr list").len(), 1, "not even looked for");
@@ -2170,7 +2172,7 @@ async fn unpushed_default_branch_commits_never_go_out_with_an_idea() {
     common::git(&repo.path, &["fetch", "-q", "origin"]);
     let (status, body) = fx.open_pr(idea.id).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["origin"]["idea"]["pr_url"], PR_URL);
+    assert_eq!(body["origin"]["feedback"]["idea"]["pr_url"], PR_URL);
     assert_eq!(git_out(&bare, &["rev-parse", BRANCH]), head);
 }
 
@@ -2357,7 +2359,7 @@ async fn an_idea_branch_origin_already_has_says_how_to_get_out() {
     );
     let (status, body) = fx.open_pr(idea.id).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["origin"]["idea"]["pr_url"], PR_URL);
+    assert_eq!(body["origin"]["feedback"]["idea"]["pr_url"], PR_URL);
     assert_eq!(git_out(&bare, &["rev-parse", BRANCH]), amended);
     assert_eq!(fx.calls_starting("pr create").len(), creates + 1);
     let pr_body = fx.fake.read("pr-body.md").unwrap();
@@ -2438,8 +2440,7 @@ async fn a_commit_chosen_earlier_is_checked_for_git_lfs_again() {
     // and not pushed.
     let mut stored = fx.state.intents.get(idea.id).await.unwrap();
     stored
-        .origin
-        .as_mut()
+        .feedback_origin_mut()
         .unwrap()
         .idea
         .as_mut()
@@ -2624,7 +2625,7 @@ async fn lasting_conditions_have_codes_of_their_own() {
     let (repo, bare) = fx.github_repo("r2").await;
     let (idea, _, _) = fx.sent_idea(&repo).await;
     let mut stored = fx.state.intents.get(idea.id).await.unwrap();
-    stored.origin.as_mut().unwrap().branch = "main".into();
+    stored.feedback_origin_mut().unwrap().branch = "main".into();
     fx.state.store.save_intent(&stored).await.unwrap();
     let (status, body) = fx.open_pr(idea.id).await;
     assert_eq!(
@@ -2713,7 +2714,7 @@ async fn a_pull_request_in_a_public_repository_needs_the_acknowledgement() {
     // Acknowledged: opened.
     let (status, answer) = fx.open_pr(idea.id).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
-    assert_eq!(answer["origin"]["idea"]["pr_url"], PR_URL);
+    assert_eq!(answer["origin"]["feedback"]["idea"]["pr_url"], PR_URL);
     assert_eq!(git_out(&bare, &["rev-parse", BRANCH]), head);
 
     // gh cannot tell: it may be public. (The same GitHub repository: past
@@ -2747,7 +2748,7 @@ async fn a_pull_request_in_a_private_repository_needs_no_acknowledgement() {
     let (status, answer) = fx.open_pr_raw(idea.id, None).await;
 
     assert_eq!(status, StatusCode::OK, "{answer}");
-    assert_eq!(answer["origin"]["idea"]["pr_url"], PR_URL);
+    assert_eq!(answer["origin"]["feedback"]["idea"]["pr_url"], PR_URL);
     assert_eq!(git_out(&bare, &["rev-parse", BRANCH]), head);
     assert_eq!(fx.calls_starting("repo view").len(), 1);
 }

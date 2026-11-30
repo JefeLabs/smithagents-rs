@@ -98,6 +98,23 @@ impl Agent {
     }
 }
 
+/// The most bytes of a `repository` (a record's identity of its repository)
+/// the daemon's match route reads.
+pub const MAX_REPOSITORY_BYTES: usize = 4096;
+/// The most bytes of a branch name the daemon reads from a record: the match
+/// route's `branch`, and the local branch an agent is started from.
+pub const MAX_BRANCH_BYTES: usize = 1024;
+
+/// What `GET /v1/repos/match` answers: which source repository a record's
+/// repository is, and whether it has the record's branch here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoMatch {
+    /// The source repository whose `origin` names the identity (Decision 4).
+    pub repo_id: Option<RepoId>,
+    /// It has `refs/heads/<branch>`, a valid branch name.
+    pub branch_exists: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
@@ -257,6 +274,32 @@ mod tests {
         assert_eq!(json["branch"], Value::Null);
         assert_eq!(serde_json::from_value::<Agent>(json).unwrap().branch, None);
         assert!(agent(None).works_in_place() && !agent(Some("agent/x")).works_in_place());
+    }
+
+    #[test]
+    fn a_match_names_its_repository_and_says_whether_the_branch_is_there() {
+        let id = RepoId::new();
+        let found = RepoMatch {
+            repo_id: Some(id),
+            branch_exists: true,
+        };
+        let none = RepoMatch {
+            repo_id: None,
+            branch_exists: false,
+        };
+        assert_eq!(
+            serde_json::to_value(&found).unwrap(),
+            json!({"repo_id": id, "branch_exists": true})
+        );
+        assert_eq!(
+            serde_json::to_value(&none).unwrap(),
+            json!({"repo_id": null, "branch_exists": false})
+        );
+        for m in [found, none] {
+            let back: RepoMatch =
+                serde_json::from_value(serde_json::to_value(&m).unwrap()).unwrap();
+            assert_eq!(back, m);
+        }
     }
 
     #[test]

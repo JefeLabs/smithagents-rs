@@ -11,9 +11,9 @@
 //! the sentence that says what a Workspace is, with `New Workspace` beside
 //! them; what loading the list at launch found (when there is something to
 //! say: it was set aside, or its changes are not saved); the New or Edit form while one is open; why the last remove
-//! failed (when it did); then one row per Workspace: its name, where it
-//! runs, `Open` (`Back to it` on the open one, no button on an entry of a
-//! newer kind), and its menu ([`row_menu`](crate::workspace_vm::row_menu)):
+//! failed (when it did); then one row per Workspace: its name, its
+//! runtime's line, `Open` (`Back to it` on the open one, no button on an
+//! entry of a newer kind), and its menu ([`row_menu`](crate::workspace_vm::row_menu)):
 //! `Edit…`, which opens the Edit form, and `Remove…`, which asks first
 //! ([`remove`]): what stays of a Workspace on this computer is its folder,
 //! of one on another machine its daemon and its home there.
@@ -191,7 +191,7 @@ impl WorkspacesPage {
 
     /// The Edit form of Workspace `id`, which runs where `runtime` says: the
     /// title "Edit <title_name>", the name field filled in with `value` and
-    /// focused, where it runs as a line, the SSH fields filled in for
+    /// focused, its runtime as a line, the SSH fields filled in for
     /// another machine, "Save" and "Cancel". `title_name` is the
     /// Workspace's name as its row shows it (its id when nothing of the
     /// name is left); `value` is the name as shown, empty then. It takes the
@@ -373,7 +373,7 @@ impl WorkspacesPage {
                             .truncate(),
                     )
                     .child(
-                        Label::new(row.line.clone())
+                        Label::new(row.shown_line())
                             .id(ROW_LINE_ID)
                             .text_xs()
                             .text_color(theme.muted_foreground)

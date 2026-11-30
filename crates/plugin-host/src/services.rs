@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use reqwest::header::{HeaderName, HeaderValue, AUTHORIZATION};
+use smithagents_plugin_protocol::text::hidden;
 use smithagents_plugin_protocol::{
     Auth, HttpError, HttpRequest, HttpResponse, LogLevel, Manifest, PluginId,
 };
@@ -269,17 +270,18 @@ impl fmt::Debug for CallHandle {
     }
 }
 
-/// Plugin text made safe to log: control characters, line and paragraph
-/// separators and bidi embedding, override and isolate marks become `\u{..}`
-/// escapes (`\n` and the like for the common ones), so a plugin cannot forge
-/// log lines, send terminal escapes or reorder what a reader sees. The escaped
-/// text is cut to at most `max` bytes, never inside a character or an escape.
+/// Plugin text made safe to log: each [`hidden`] character (control
+/// characters, line and paragraph separators, bidi marks, and those that
+/// draw nothing) becomes a `\u{..}` escape (`\n` and the like for the common
+/// ones), so a plugin cannot forge log lines, send terminal escapes, reorder
+/// what a reader sees or hide a part of it. The escaped text is cut to at
+/// most `max` bytes, never inside a character or an escape.
 fn log_text(message: &str, max: usize) -> String {
     let mut out = String::new();
     let mut piece = String::new();
     for c in message.chars() {
         piece.clear();
-        if c.is_control() || is_separator_or_bidi(c) {
+        if hidden(c) {
             piece.extend(c.escape_default());
         } else {
             piece.push(c);
@@ -290,15 +292,6 @@ fn log_text(message: &str, max: usize) -> String {
         out.push_str(&piece);
     }
     out
-}
-
-/// U+2028 and U+2029 (line and paragraph separators), U+202A to U+202E (bidi
-/// embeddings and overrides) and U+2066 to U+2069 (bidi isolates).
-fn is_separator_or_bidi(c: char) -> bool {
-    matches!(
-        c,
-        '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-    )
 }
 
 #[cfg(test)]
@@ -312,7 +305,12 @@ mod tests {
             log_text("\u{2028}\u{2029}\u{202a}\u{202e}\u{2066}\u{2069}", 100),
             "\\u{2028}\\u{2029}\\u{202a}\\u{202e}\\u{2066}\\u{2069}"
         );
-        assert_eq!(log_text("é \u{2065}", 100), "é \u{2065}");
+        // A zero-width space, the Arabic letter mark and a tag character.
+        assert_eq!(
+            log_text("a\u{200b}b\u{61c}c\u{e0041}", 100),
+            "a\\u{200b}b\\u{61c}c\\u{e0041}"
+        );
+        assert_eq!(log_text("é \u{2065}", 100), "é \\u{2065}");
     }
 
     #[test]

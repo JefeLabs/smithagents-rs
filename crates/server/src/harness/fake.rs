@@ -109,6 +109,7 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+    use crate::secrets::AgentEnv;
 
     fn req(prompt: &str) -> TurnRequest {
         TurnRequest {
@@ -117,6 +118,7 @@ mod tests {
             resume_session_id: None,
             model: None,
             system_prompt_append: None,
+            env: AgentEnv::default(),
         }
     }
 
@@ -150,6 +152,7 @@ mod tests {
             system_prompt_append: None,
             allowed_tools: vec![],
             timeout: Duration::from_secs(1),
+            env: AgentEnv::default(),
         };
         assert_eq!(
             h.run_structured(sreq()).await.unwrap().value,
@@ -177,6 +180,7 @@ mod tests {
             system_prompt_append: None,
             allowed_tools: vec![],
             timeout: Duration::from_secs(1),
+            env: AgentEnv::default(),
         };
         let usage = TurnUsage {
             output_tokens: 7,

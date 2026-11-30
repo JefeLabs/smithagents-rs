@@ -256,6 +256,82 @@ fn a_pull_requests_status_covers_draft_open_merged_and_closed() {
     }
 }
 
+/// A pull request of `octo/alpha` numbered `n` whose head is `head`.
+fn pull_with_head(n: u64, head: serde_json::Value) -> serde_json::Value {
+    json!({
+        "number": n, "title": format!("pull {n}"),
+        "html_url": format!("https://github.com/octo/alpha/pull/{n}"),
+        "state": "open", "draft": false, "user": {"login": "dev-a"},
+        "labels": [], "assignees": [], "requested_reviewers": [],
+        "head": head,
+        "base": {"label": "octo:main", "ref": "main", "repo": {"full_name": "octo/alpha"}},
+        "created_at": "2026-02-05T09:00:00Z", "updated_at": "2026-02-08T09:00:00Z",
+        "closed_at": null, "merged_at": null,
+    })
+}
+
+// A record's `branch` names a branch of the record's `repository` only when
+// the head is in that same repository. A fork's head (whatever its branch is
+// called, `main` too) or a head whose repository is gone is GitHub's label,
+// `owner:ref`, which is no branch name: the daemon's match finds no such
+// local branch, and the app offers no start, so no agent is cut from the
+// owner's own branch of that name.
+#[test]
+fn only_a_head_in_the_same_repository_gives_its_branch() {
+    let url = "https://api.github.com/repos/octo/alpha/pulls?state=all&sort=updated&direction=desc&per_page=100";
+    let entries = json!([
+        pull_with_head(
+            1,
+            json!({
+                "label": "octo:fix/splash", "ref": "fix/splash",
+                "repo": {"full_name": "Octo/Alpha"},
+            })
+        ),
+        pull_with_head(
+            2,
+            json!({
+                "label": "stranger-x:main", "ref": "main",
+                "repo": {"full_name": "stranger-x/alpha"},
+            })
+        ),
+        pull_with_head(
+            3,
+            json!({"label": "ghost-y:feature", "ref": "feature", "repo": null})
+        ),
+        pull_with_head(4, json!({"label": "ghost-z:feature", "ref": "feature"})),
+        pull_with_head(
+            5,
+            json!({"ref": "main", "repo": {"full_name": "stranger-x/alpha"}})
+        ),
+    ]);
+    let host = Scripted::new().ok(url, serde_json::to_vec(&entries).unwrap());
+    let page = sync(&host, "pull_request", None, settings(&["octo/alpha"])).unwrap();
+    let branch: HashMap<u64, Option<&str>> = page
+        .upserts
+        .iter()
+        .map(|i| {
+            (
+                i.fields["number"].as_u64().unwrap(),
+                i.fields.get("branch").and_then(|b| b.as_str()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        branch[&1],
+        Some("fix/splash"),
+        "same repository, case ignored"
+    );
+    assert_eq!(branch[&2], Some("stranger-x:main"), "a fork's head");
+    assert_eq!(branch[&3], Some("ghost-y:feature"), "a deleted fork");
+    assert_eq!(branch[&4], Some("ghost-z:feature"), "no head repository");
+    assert_eq!(branch[&5], None, "a fork's head with no label");
+    // The base is always the base's own branch.
+    for item in &page.upserts {
+        assert_eq!(item.fields["base_branch"], "main");
+        assert_eq!(item.fields["repository"], "github.com/octo/alpha");
+    }
+}
+
 #[test]
 fn without_a_date_the_mark_does_not_move_but_items_are_kept() {
     let host = Scripted::new().on_raw(FIRST, 200, &[], fixture("pulls_widgets.json"));

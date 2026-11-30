@@ -903,7 +903,8 @@ fn an_offline_shell_says_it_is_not_connected(cx: &mut TestAppContext) {
             system_appearance: Some(FakeAppearance::new(Appearance::Dark)),
             ..Default::default()
         },
-        (1200., 800.),
+        // Tall enough for Source repositories' path field below Secrets.
+        (1200., 1100.),
     );
     frame(cx, window);
     type_path(cx, window, "/src/app");
@@ -1326,9 +1327,12 @@ fn new_agent_without_a_repository_opens_settings_on_the_path_field(cx: &mut Test
     let open = |cx: &mut TestAppContext| {
         dock.read_with(cx, |dock, _| dock.is_dock_open(DockPlacement::Right))
     };
-    // Collapse Source repositories, then hide the dock.
+    // Collapse Source repositories (its header is below the fold, under
+    // Secrets), then hide the dock.
     let header = section_header_id(SettingsSection::Repositories);
-    with_window(cx, window, |window, cx| window.click(header.clone(), cx));
+    state.update(cx, |state, cx| {
+        state.set_settings_section_expanded(SettingsSection::Repositories, false, cx)
+    });
     frame(cx, window);
     with_window(cx, window, |window, cx| {
         assert_eq!(window.find(header.clone()).expanded(), Some(false));

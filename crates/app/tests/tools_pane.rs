@@ -36,14 +36,16 @@ use smithagents_app::layout_store::{
     MIN_BOTTOM_PANE_HEIGHT, MIN_CENTER_HEIGHT,
 };
 use smithagents_app::model::Action;
-use smithagents_app::shell::{Shell, ShellOptions, LEFT_PANE_ID, TOOL_PANEL};
+use smithagents_app::secrets_vm::OPEN_SECRETS_LABEL;
+use smithagents_app::shell::{Shell, ShellOptions, LEFT_PANE_ID, SETTINGS_PANEL, TOOL_PANEL};
 use smithagents_app::shell_state::{RightView, ShellState};
-use smithagents_app::tools_vm::{plugin_state_text, tool_button_id};
+use smithagents_app::tools_vm::{plugin_state_text, tool_button_id, waits_for_a_secret};
+use smithagents_app::view_models::SettingsSection;
 use smithagents_app::views::bottom_pane::{BOTTOM_PANE_ID, BOTTOM_PANE_RESIZE_ID};
 use smithagents_app::views::rail::{RailEntry, RAIL_ID};
 use smithagents_app::views::settings::SETTINGS_TITLE_ID;
 use smithagents_app::views::tool_view::{
-    TOOL_CLOSE_ID, TOOL_STATE_ID, TOOL_SYNC_ERROR_ID, TOOL_TITLE_ID, TOOL_VIEW_ID,
+    TOOL_CLOSE_ID, TOOL_SECRETS_ID, TOOL_STATE_ID, TOOL_SYNC_ERROR_ID, TOOL_TITLE_ID, TOOL_VIEW_ID,
 };
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::plugin::{PluginState, PluginStatus, ToolInfo};
@@ -313,6 +315,108 @@ fn a_tool_whose_plugin_is_not_ready_is_marked_and_says_why(cx: &mut TestAppConte
         label_of(cx, window, tool_button_id("github:issues")).as_deref(),
         Some("Issues (GitHub)")
     );
+}
+
+/// Whether the right dock shows Settings with the Secrets section expanded.
+fn on_settings_secrets(cx: &mut TestAppContext, opened: &Opened) -> bool {
+    opened.state.read_with(cx, |state, _| {
+        state.right_view() == RightView::Entry(RailEntry::Settings)
+            && state.right_dock_open()
+            && state.settings_section_expanded(SettingsSection::Secrets)
+    })
+}
+
+#[gpui_kit::test]
+fn a_tool_waiting_for_a_secret_opens_settings_secrets(cx: &mut TestAppContext) {
+    assert!(waits_for_a_secret(&needs_auth()));
+    for state in [
+        auth_rejected(),
+        PluginState::Ready,
+        PluginState::Disabled,
+        PluginState::NeedsSettings {
+            message: "token: missing".into(),
+        },
+        PluginState::Failed {
+            message: "token: missing".into(),
+        },
+    ] {
+        assert!(!waits_for_a_secret(&state), "{state:?}");
+    }
+
+    let opened = open(cx);
+    let (window, shell) = (opened.window, opened.shell.clone());
+    load(cx, &opened, vec![with_state(github_status(), needs_auth())]);
+    click(cx, window, RailEntry::Intents.element_id());
+    click(cx, window, tool_button_id("github:issues"));
+    assert!(bottom_shown(cx, &shell));
+    with_window(cx, window, |window, _| {
+        let state = window.find(TOOL_STATE_ID).bounds();
+        let button = window.find(TOOL_SECRETS_ID);
+        assert_eq!(button.role(), Some(Role::Button));
+        assert_eq!(button.label(), Some(OPEN_SECRETS_LABEL));
+        assert!(
+            button.bounds().top() >= state.bottom(),
+            "{:?} is under the state line {state:?}",
+            button.bounds()
+        );
+    });
+    assert!(!on_settings_secrets(cx, &opened));
+
+    // A click routes; the bottom pane stays.
+    click(cx, window, TOOL_SECRETS_ID);
+    assert!(on_settings_secrets(cx, &opened));
+    assert!(bottom_shown(cx, &shell));
+    // The keyboard reaches it, and the focus lands in Settings.
+    click(cx, window, RailEntry::Intents.element_id());
+    with_window(cx, window, |window, _| window.activate_window());
+    frame(cx, window);
+    tab_to(cx, window, TOOL_SECRETS_ID.into());
+    press(cx, window, "enter");
+    assert!(on_settings_secrets(cx, &opened));
+    assert_eq!(
+        with_window(cx, window, |window, _| window
+            .find(SETTINGS_PANEL)
+            .focused()),
+        Some(true)
+    );
+
+    // In the right dock too (the bottom pane closed, so one view is
+    // drawn): it gives the dock to Settings.
+    click(cx, window, TOOL_CLOSE_ID);
+    load(
+        cx,
+        &opened,
+        vec![
+            with_state(github_status(), needs_auth()),
+            with_state(right_tool_status(), needs_auth()),
+        ],
+    );
+    click(cx, window, tool_button_id("notes:recent"));
+    assert_eq!(
+        opened.state.read_with(cx, |state, _| state.right_view()),
+        RightView::Tool("notes:recent".into())
+    );
+    click(cx, window, TOOL_SECRETS_ID);
+    assert!(on_settings_secrets(cx, &opened));
+
+    // The plugin's own sign-in refused, or ready: no button.
+    click(cx, window, tool_button_id("github:issues"));
+    for state in [auth_rejected(), PluginState::Ready] {
+        load(
+            cx,
+            &opened,
+            vec![with_state(github_status(), state.clone())],
+        );
+        assert!(bottom_shown(cx, &shell));
+        assert!(!with_window(cx, window, |window, _| window
+            .try_find(TOOL_SECRETS_ID)
+            .is_some()));
+        if state == PluginState::Ready {
+            assert_eq!(label_of(cx, window, TOOL_STATE_ID), None);
+        } else {
+            assert!(label_of(cx, window, TOOL_STATE_ID).is_some(), "{state:?}");
+        }
+    }
 }
 
 /// The GitHub plugin and the notes plugin needing settings, with `message`,

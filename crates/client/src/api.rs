@@ -16,6 +16,7 @@ use reqwest::RequestBuilder;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use smithagents_core::agent::RepoMatch;
 use smithagents_core::agent::{AddSourceControl, Agent, ChatMessage, Repo};
 use smithagents_core::daemon::{DaemonInfo, DaemonToken, HostInfo};
 use smithagents_core::event::{Event, EventKind};
@@ -24,12 +25,15 @@ use smithagents_core::feedback::{
 };
 use smithagents_core::icon::MAX_ICON_BYTES;
 use smithagents_core::ids::{AgentId, IntentId, ItemId, QuestionId, RepoId};
+use smithagents_core::intent::RecordIntentRequest;
 use smithagents_core::intent::{
     AgentDefaults, AnswerInput, CreateIntentRequest, Intent, IntentFilter, IntentVersion, Patch,
 };
 use smithagents_core::limits::LimitsStatus;
 use smithagents_core::plugin::{Catalog, ItemsPage, PluginStatus, ToolInfo, ValuesPage};
-use smithagents_core::secrets::{CheckRequest, PointerInput, SecretStatus, SecretsOverview};
+use smithagents_core::secrets::{
+    AgentVariable, CheckRequest, PointerInput, SecretStatus, SecretsOverview,
+};
 use smithagents_core::text;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
@@ -279,8 +283,46 @@ impl Client {
         self.fetch(self.http.get(self.url("/v1/repos"))).await
     }
 
+    /// Which source repository has the `origin` the identity `repository`
+    /// (`<host>/<owner>/<name>`) names, and whether it has the local branch
+    /// `branch`. It only reads: nothing is fetched. Fails with code
+    /// `bad_request` when either is empty or too long.
+    pub async fn repo_match(
+        &self,
+        repository: &str,
+        branch: &str,
+    ) -> Result<RepoMatch, ClientError> {
+        // An address of the form `http://127.0.0.1:<port>/<path>` always parses.
+        let mut url =
+            reqwest::Url::parse(&self.url("/v1/repos/match")).expect("the daemon's URL parses");
+        url.query_pairs_mut()
+            .append_pair("repository", repository)
+            .append_pair("branch", branch);
+        self.fetch(self.http.get(url)).await
+    }
+
     pub async fn create_agent(&self, repo_id: RepoId) -> Result<Agent, ClientError> {
         let body = json!({ "repo_id": repo_id });
+        self.fetch(self.http.post(self.url("/v1/agents")).json(&body))
+            .await
+    }
+
+    /// An idle agent on a new branch cut from the local branch `base` of
+    /// repository `repo_id`, as that branch is now, in a new worktree on the
+    /// machine the daemon runs on: nothing is fetched, no hook runs on the
+    /// branch's files, and nothing is sent to the agent. Fails with code
+    /// `invalid_branch`, `branch_not_found` (the repository has no local
+    /// branch of that name), `needs_source_control` (a plain folder),
+    /// `branch_not_fetched` (some of the branch's files are not in the
+    /// repository, a partial clone, and nothing is downloaded for a start)
+    /// or `checkout_not_safe` (the daemon could not make sure that no git
+    /// hook would run on the branch's files, so nothing was checked out).
+    pub async fn create_agent_from_branch(
+        &self,
+        repo_id: RepoId,
+        base: &str,
+    ) -> Result<Agent, ClientError> {
+        let body = json!({ "repo_id": repo_id, "base": base });
         self.fetch(self.http.post(self.url("/v1/agents")).json(&body))
             .await
     }
@@ -333,6 +375,22 @@ impl Client {
     pub async fn create_intent(&self, req: CreateIntentRequest) -> Result<Intent, ClientError> {
         self.fetch(self.http.post(self.url("/v1/intents")).json(&req))
             .await
+    }
+
+    /// An intent made from a plugin's ticket record. The daemon reads the
+    /// seed from the record it stores; the request names only the record and
+    /// the repository to use when none of this Workspace's source
+    /// repositories is the record's own.
+    pub async fn create_intent_from_record(
+        &self,
+        req: &RecordIntentRequest,
+    ) -> Result<Intent, ClientError> {
+        self.fetch(
+            self.http
+                .post(self.url("/v1/intents/from-record"))
+                .json(req),
+        )
+        .await
     }
 
     /// Intents matching `filter`; an absent field matches everything.
@@ -571,6 +629,17 @@ impl Client {
         )
     }
 
+    /// `/v1/secrets/agent-env/<name>`, the name one segment, built as
+    /// [`Self::plugin_url`] builds its paths.
+    fn agent_variable_url(&self, name: &str) -> Result<reqwest::Url, ClientError> {
+        self.segments_url(
+            "/v1/secrets/agent-env",
+            &[name],
+            &[],
+            "no variable of that name",
+        )
+    }
+
     /// `<base>/<segments>?<params>`, each segment percent-encoded; an empty,
     /// `.` or `..` segment is answered here as not found, with `not_found`.
     fn segments_url(
@@ -797,6 +866,7 @@ impl Client {
     ) -> Result<SecretsOverview, ClientError> {
         let body = CheckRequest {
             plugin_id: plugin_id.map(str::to_owned),
+            agent_env: false,
         };
         self.fetch(self.http.post(self.url("/v1/secrets/check")).json(&body))
             .await
@@ -830,6 +900,46 @@ impl Client {
     ) -> Result<SecretStatus, ClientError> {
         let url = self.plugin_secret_url(plugin_id, key)?;
         self.fetch(self.http.delete(url)).await
+    }
+
+    /// Resolves every variable of the daemon's `[agent_env]` now, the
+    /// variables every agent's process is given, and answers the overview.
+    /// Runs no plugin's secret.
+    pub async fn check_agent_env(&self) -> Result<SecretsOverview, ClientError> {
+        let body = CheckRequest {
+            plugin_id: None,
+            agent_env: true,
+        };
+        self.fetch(self.http.post(self.url("/v1/secrets/check")).json(&body))
+            .await
+    }
+
+    /// Adds the variable `name` to the daemon's `[agent_env]`, or points it
+    /// elsewhere, at a variable of the daemon or a provider's reference,
+    /// and answers its status after one resolution. Fails with
+    /// `invalid_variable` (a name that is no variable's, one of the
+    /// daemon's, or a 65th variable), `invalid_pointer`, `unknown_provider`,
+    /// `secrets_file_unusable` (the message is the file's sentence) or
+    /// `io_error`. The name is one path segment, whatever it holds; an
+    /// empty, `.` or `..` name, which a URL cannot carry, is answered here,
+    /// 404 `not_found`.
+    pub async fn set_agent_variable(
+        &self,
+        name: &str,
+        pointer: &PointerInput,
+    ) -> Result<AgentVariable, ClientError> {
+        let url = self.agent_variable_url(name)?;
+        self.fetch(self.http.put(url).json(pointer)).await
+    }
+
+    /// Removes the variable `name` from the daemon's `[agent_env]`. Fails
+    /// with `variable_not_found` when there is none of that name,
+    /// `secrets_file_unusable` (the message is the file's sentence) or
+    /// `io_error`. The name is one path segment, as for
+    /// [`Self::set_agent_variable`].
+    pub async fn remove_agent_variable(&self, name: &str) -> Result<(), ClientError> {
+        let url = self.agent_variable_url(name)?;
+        self.send(self.http.delete(url)).await.map(drop)
     }
 
     /// Subscribes to the daemon's events: with `since`, the retained events

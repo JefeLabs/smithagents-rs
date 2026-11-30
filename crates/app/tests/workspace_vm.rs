@@ -26,8 +26,8 @@ use smithagents_app::workspace_vm::{
     HOME_LABEL, HOME_TOO_LONG, HTTPS_CHOICE, HTTPS_HELP, HTTPS_PORT_LABEL, LISTEN_INVALID,
     LISTEN_LABEL, NAME_LABEL, NAME_REQUIRED, NAME_TOO_LONG, NEWER_KIND_TEXT, NEWER_REMOVE_TEXT,
     NEW_WORKSPACE_ITEM, NEW_WORKSPACE_LABEL, OPEN_ANOTHER_FIRST, OPEN_LABEL, PAGE_INTRO,
-    PAGE_TITLE, PORT_INVALID, REMOVE_BUTTON, REMOVE_LABEL, SAVE_LABEL, SSH_PORT_LABEL,
-    THIS_COMPUTER, UNREADABLE_TEXT, WHERE_LABEL, WORKSPACES_ITEM,
+    PAGE_TITLE, PORT_INVALID, REMOVE_BUTTON, REMOVE_LABEL, RUNTIME_LABEL, SAVE_LABEL,
+    SSH_PORT_LABEL, THIS_COMPUTER, UNREADABLE_TEXT, WORKSPACES_ITEM,
 };
 use smithagents_app::workspace_vm::{
     forward_reason_text, machine_kind_text, repo_path_label, size_text,
@@ -120,6 +120,13 @@ fn the_rows_say_which_workspace_is_open_and_which_cannot_be() {
             ),
         ]
     );
+    // A row shows its runtime's line after the word; an entry of a newer
+    // kind, its own sentence alone.
+    let rows = workspace_rows(&list, &studio);
+    assert_eq!(
+        [rows[0].shown_line(), rows[2].shown_line()],
+        ["Runtime: This computer", "Needs a newer SmithAgents"]
+    );
     assert_eq!(back_label("build box"), "Back to build box");
 }
 
@@ -128,7 +135,8 @@ fn the_page_says_what_a_workspace_is() {
     assert_eq!(PAGE_TITLE, "Workspaces");
     assert_eq!(
         PAGE_INTRO,
-        "A Workspace groups repositories, agents, a queue and routines with the runtime they run on."
+        "A Workspace groups repositories, agents, a queue and routines. Its agents run on its \
+         runtime: this computer, or another machine."
     );
     assert_eq!(
         (OPEN_LABEL, BACK_TO_IT_LABEL, NEWER_KIND_TEXT),
@@ -208,8 +216,8 @@ fn a_name_is_one_line() {
 #[test]
 fn the_form_says_what_the_plan_says() {
     assert_eq!(
-        (NEW_WORKSPACE_LABEL, NAME_LABEL, WHERE_LABEL),
-        ("New Workspace", "Name", "Where it runs")
+        (NEW_WORKSPACE_LABEL, NAME_LABEL, RUNTIME_LABEL),
+        ("New Workspace", "Name", "Runtime")
     );
     assert_eq!((CREATE_LABEL, CANCEL_LABEL), ("Create Workspace", "Cancel"));
     assert_eq!(
@@ -337,8 +345,12 @@ fn the_card_says_where_the_workspace_runs_and_how_it_is() {
         (vm.name.as_str(), vm.line.as_str(), vm.initial.as_str()),
         ("Local", "This computer", "L")
     );
-    assert_eq!(vm.tooltip, "Local\nThis computer");
-    assert_eq!(vm.a11y_label, "Workspace Local, This computer, connected");
+    assert_eq!(vm.shown_line(), "Runtime: This computer");
+    assert_eq!(vm.tooltip, "Local\nRuntime: This computer");
+    assert_eq!(
+        vm.a11y_label,
+        "Workspace Local, Runtime: This computer, connected"
+    );
     assert_eq!(vm.status, CardStatus::Connected);
     assert_eq!(
         card_status(&Connection::Reconnecting, Some(&failed("refused"))),
@@ -376,13 +388,13 @@ fn a_held_queue_is_said_in_the_cards_names() {
     assert!(vm.held);
     assert_eq!(
         vm.a11y_label,
-        "Workspace Local, This computer, connected, queue held"
+        "Workspace Local, Runtime: This computer, connected, queue held"
     );
     assert_eq!(vm.runtime_a11y_label, "Runtime: This computer, queue held");
     // The line and the tooltip are as they were.
     assert_eq!(
         (vm.line.as_str(), vm.tooltip.as_str()),
-        ("This computer", "Local\nThis computer")
+        ("This computer", "Local\nRuntime: This computer")
     );
     let vm = card_vm(
         &Workspace::local(),
@@ -415,15 +427,15 @@ fn the_card_says_each_state_of_the_connection() {
     };
     assert_eq!(
         label(Connection::Connecting, None),
-        "Workspace Local, This computer, connecting"
+        "Workspace Local, Runtime: This computer, connecting"
     );
     assert_eq!(
         label(Connection::Reconnecting, Some(&failed("refused"))),
-        "Workspace Local, This computer, connecting"
+        "Workspace Local, Runtime: This computer, connecting"
     );
     assert_eq!(
         label(Connection::Reconnecting, Some(&mismatch)),
-        "Workspace Local, This computer, not connected"
+        "Workspace Local, Runtime: This computer, not connected"
     );
     // Connected, a failure left over from before says nothing.
     assert_eq!(
@@ -451,10 +463,10 @@ fn the_card_shows_a_hand_edited_name_on_one_line() {
     let shown = format!("Studio north {}", "é".repeat(47));
     assert_eq!(vm.name, shown);
     assert_eq!(vm.initial, "S");
-    assert_eq!(vm.tooltip, format!("{shown}\nThis computer"));
+    assert_eq!(vm.tooltip, format!("{shown}\nRuntime: This computer"));
     assert_eq!(
         vm.a11y_label,
-        format!("Workspace {shown}, This computer, connected")
+        format!("Workspace {shown}, Runtime: This computer, connected")
     );
     // Nothing of the name left: the id, as everywhere else.
     let blank = Workspace {
@@ -1038,7 +1050,7 @@ fn the_ssh_fields_refuse_with_the_designs_sentences() {
 
 #[test]
 fn the_form_has_the_designs_labels_and_texts() {
-    assert_eq!(WHERE_LABEL, "Where it runs");
+    assert_eq!(RUNTIME_LABEL, "Runtime");
     assert_eq!(
         (THIS_COMPUTER, ANOTHER_MACHINE),
         ("This computer", "Another machine, over SSH")
@@ -1114,7 +1126,7 @@ fn an_ssh_workspace_is_listed_by_its_destination() {
     };
     let vm = card_vm(&workspace, &Connection::Connected, None, None, false);
     assert_eq!(vm.line, "dev@build.example");
-    assert_eq!(vm.tooltip, "build box\ndev@build.example");
+    assert_eq!(vm.tooltip, "build box\nRuntime: dev@build.example");
 }
 
 #[test]
@@ -1169,11 +1181,11 @@ fn the_card_says_how_a_remote_workspace_is_reached() {
     };
     let vm = card_vm(&ssh_ws, &Connection::Connected, None, Some(&https), false);
     assert_eq!(vm.line, "dev@build.example · HTTPS");
-    assert_eq!(vm.tooltip, "build box\ndev@build.example · HTTPS");
+    assert_eq!(vm.tooltip, "build box\nRuntime: dev@build.example · HTTPS");
     assert_eq!(vm.reason, None, "HTTPS needs no reason");
     assert_eq!(
         vm.a11y_label,
-        "Workspace build box, dev@build.example · HTTPS, connected"
+        "Workspace build box, Runtime: dev@build.example · HTTPS, connected"
     );
     assert_eq!(vm.runtime_a11y_label, "Runtime: dev@build.example · HTTPS");
 
@@ -1187,7 +1199,7 @@ fn the_card_says_how_a_remote_workspace_is_reached() {
     // description: not by the tooltip on the name.
     assert_eq!(
         vm.tooltip,
-        "build box\ndev@build.example · SSH port-forward"
+        "build box\nRuntime: dev@build.example · SSH port-forward"
     );
     assert_eq!(
         vm.reason.as_deref(),
@@ -1195,7 +1207,7 @@ fn the_card_says_how_a_remote_workspace_is_reached() {
     );
     assert_eq!(
         vm.a11y_label,
-        "Workspace build box, dev@build.example · SSH port-forward, connected"
+        "Workspace build box, Runtime: dev@build.example · SSH port-forward, connected"
     );
     assert_eq!(
         vm.runtime_a11y_label,
@@ -1218,7 +1230,7 @@ fn the_card_says_how_a_remote_workspace_is_reached() {
         for path in [Some(&https), Some(&fwd), None] {
             let vm = card_vm(&ssh_ws, &connection, failure.as_ref(), path, false);
             assert_eq!(vm.line, "dev@build.example", "{connection:?} {path:?}");
-            assert_eq!(vm.tooltip, "build box\ndev@build.example");
+            assert_eq!(vm.tooltip, "build box\nRuntime: dev@build.example");
             assert_eq!(vm.reason, None, "{connection:?} {path:?}");
             assert_eq!(vm.runtime_a11y_label, "Runtime: dev@build.example");
         }
@@ -1249,7 +1261,7 @@ fn the_card_says_how_a_remote_workspace_is_reached() {
     );
     assert_eq!(
         (vm.line.as_str(), vm.tooltip.as_str()),
-        ("This computer", "Local\nThis computer")
+        ("This computer", "Local\nRuntime: This computer")
     );
     assert_eq!(vm.reason, None);
     assert_eq!(vm.runtime_a11y_label, "Runtime: This computer");

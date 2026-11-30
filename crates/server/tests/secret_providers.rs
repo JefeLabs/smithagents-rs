@@ -34,7 +34,7 @@ use smithagents_plugin_protocol::{
 use smithagents_server::events::EventBus;
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{LoadedPlugin, ManagerConfig, Origin, PluginManager};
-use smithagents_server::secrets::{CheckScope, SecretsError, SecretsService};
+use smithagents_server::secrets::{AgentEnvSource, CheckScope, SecretsError, SecretsService};
 use smithagents_server::store::{PluginConfig, Store};
 use tempfile::TempDir;
 
@@ -564,6 +564,110 @@ async fn a_reference_is_resolved_by_the_provider_s_command() {
         "the vault's own secret was resolved as any is"
     );
     assert_eq!(o.providers, [vault_info(true, None)]);
+}
+
+// A variable of `[agent_env]` may point at a provider: it is no provider's
+// own secret.
+#[tokio::test]
+async fn an_agent_variable_is_resolved_by_the_provider_s_command() {
+    let fx = Fx::new(&format!("{CONFIG}[agent_env]\nGH_TOKEN = {TEAM_JIRA}\n")).await;
+    fx.vault.set("value", "vault-5ecret\n");
+    let env = fx.svc.agent_env().await.unwrap();
+    assert_eq!(
+        env.get("GH_TOKEN").map(|value| value.expose()),
+        Some("vault-5ecret")
+    );
+    assert_eq!(fx.vault.calls(), ["get team/jira-token"]);
+
+    let v = fx
+        .svc
+        .set_variable("NPM_TOKEN", &provider_in("fake-vault", "team/npm-token"))
+        .await
+        .unwrap();
+    assert_eq!(
+        (v.state, v.origin),
+        (
+            SecretState::Ok,
+            SecretOrigin::Provider {
+                provider: "fake-vault".into(),
+                reference: "team/npm-token".into()
+            }
+        )
+    );
+    assert_eq!(fx.vault.calls()[1..], ["get team/npm-token"]);
+    // A provider must be a loaded built-in plugin that provides secrets.
+    let before = fx.read();
+    for provider in ["no-vault", "installed-vault"] {
+        assert!(
+            matches!(
+                fx.svc
+                    .set_variable("NPM_TOKEN", &provider_in(provider, "team/x"))
+                    .await,
+                Err(SecretsError::UnknownProvider)
+            ),
+            "{provider}"
+        );
+    }
+    assert_eq!(fx.read(), before);
+
+    // Turned off: each variable says so, by name.
+    fx.m.set_enabled("fake-vault", false).await.unwrap();
+    assert_eq!(
+        fx.svc.agent_env().await.unwrap_err(),
+        format!(
+            "the agent's environment could not be put together: GH_TOKEN ({TURNED_OFF}); \
+             NPM_TOKEN ({TURNED_OFF}). See Settings, Secrets."
+        )
+    );
+    let o = fx.svc.check(CheckScope::AgentEnv).await.unwrap();
+    let states: Vec<_> = o
+        .agent_env
+        .iter()
+        .map(|v| (v.name.as_str(), v.state))
+        .collect();
+    assert_eq!(
+        states,
+        [("GH_TOKEN", Unavailable), ("NPM_TOKEN", Unavailable)]
+    );
+    assert_eq!(
+        fx.vault.calls().len(),
+        2,
+        "a provider turned off runs nothing"
+    );
+}
+
+// Two variables pointing at one reference: the vault runs once for both, in
+// the agent's environment and in a check of it.
+#[tokio::test]
+async fn two_variables_with_one_reference_run_the_vault_once() {
+    let fx = Fx::new(&format!(
+        "{CONFIG}[agent_env]\nGH_TOKEN = {TEAM_JIRA}\nJIRA_TOKEN = {TEAM_JIRA}\n"
+    ))
+    .await;
+    fx.vault.set("value", "vault-5ecret\n");
+    let env = fx.svc.agent_env().await.unwrap();
+    let values: Vec<_> = env
+        .names()
+        .map(|name| (name, env.get(name).map(|value| value.expose())))
+        .collect();
+    assert_eq!(
+        values,
+        [
+            ("GH_TOKEN", Some("vault-5ecret")),
+            ("JIRA_TOKEN", Some("vault-5ecret"))
+        ]
+    );
+    assert_eq!(fx.vault.calls(), ["get team/jira-token"]);
+    let o = fx.svc.check(CheckScope::AgentEnv).await.unwrap();
+    assert!(
+        o.agent_env.iter().all(|v| v.state == SecretState::Ok),
+        "{:?}",
+        o.agent_env
+    );
+    assert_eq!(
+        fx.vault.calls(),
+        ["get team/jira-token", "get team/jira-token"]
+    );
 }
 
 #[tokio::test]

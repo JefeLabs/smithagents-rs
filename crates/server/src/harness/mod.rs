@@ -13,14 +13,20 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 use smithagents_core::limits::{RateLimitReading, TurnUsage};
 
-/// Everything needed to run a single turn.
-#[derive(Debug, Clone, PartialEq, Eq)]
+use crate::secrets::AgentEnv;
+
+/// Everything needed to run a single turn. Its `Debug` shows the names of
+/// `env`, never a value.
+#[derive(Debug, Clone)]
 pub struct TurnRequest {
     pub prompt: String,
     pub cwd: PathBuf,
     pub resume_session_id: Option<String>,
     pub model: Option<String>,
     pub system_prompt_append: Option<String>,
+    /// The variables the agent's process is given, over what it inherits
+    /// from the daemon (`child_env::agent_process_env` says what that is).
+    pub env: AgentEnv,
 }
 
 /// Normalized event emitted while a turn runs.
@@ -71,9 +77,48 @@ pub enum HarnessError {
     Failed(String),
     #[error("invalid harness output: {0}")]
     InvalidOutput(String),
+    /// The program refused `option`, an option of its command line, as
+    /// unknown, and its version is older than `needs`: it must be updated,
+    /// and retrying cannot help. `option` is the daemon's own name for it;
+    /// nothing the program printed is kept.
+    #[error("{program} is older than this daemon needs ({needs} or later): it refused {option}")]
+    ProgramTooOld {
+        program: &'static str,
+        needs: &'static str,
+        option: &'static str,
+    },
+    /// The program refused `option` as unknown, and its version is not
+    /// older than the daemon needs, or could not be read: this version of
+    /// it lacks the option (a newer program can drop one), and retrying
+    /// cannot help. As for [`HarnessError::ProgramTooOld`], `option` is the
+    /// daemon's own name for it.
+    #[error("this version of {program} lacks an option this daemon needs: {option}")]
+    ProgramLacksOption {
+        program: &'static str,
+        option: &'static str,
+    },
 }
 
-/// A single non-streaming run whose answer must match a JSON schema.
+/// A single non-streaming run whose answer must match a JSON schema. Its
+/// `Debug` shows the names of `env`, never a value.
+///
+/// A structured run reads only inside `cwd`: the program's tools refuse a
+/// path outside that folder at once, without asking, whatever the prompt or
+/// a file it read says; it has no tool but `allowed_tools` and no folder but
+/// `cwd`. Every harness meets this, whatever its program; a program that
+/// cannot be held to it is given no structured run.
+///
+/// What real runs showed, and what nobody has tried. Real runs of Claude
+/// Code 2.1.332 under [`claude`]'s structured command line showed: a read
+/// outside the working folder is refused at once (a file outside it, a
+/// search of a folder outside it, and a plain file of the program's own
+/// configuration folder); the run ends by itself with its structured
+/// answer; the program's stored login works; and only the program's
+/// built-in plugins, skills and agents load, and no MCP server. Not tried:
+/// a symbolic link inside the working folder that points outside it; the
+/// files the program's documentation lists as its own (its skills,
+/// plugins, rules, agents and commands, and the configuration folder's
+/// `CLAUDE.md`); and a sign-in the daemon assigns (`env` holding one).
 #[derive(Debug, Clone)]
 pub struct StructuredRequest {
     pub prompt: String,
@@ -83,6 +128,8 @@ pub struct StructuredRequest {
     pub system_prompt_append: Option<String>,
     pub allowed_tools: Vec<String>,
     pub timeout: Duration,
+    /// As [`TurnRequest::env`].
+    pub env: AgentEnv,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -99,6 +146,7 @@ pub trait Harness: Send + Sync {
         req: TurnRequest,
     ) -> Result<BoxStream<'static, HarnessEvent>, HarnessError>;
 
+    /// One structured run, within [`StructuredRequest`]'s limit.
     async fn run_structured(
         &self,
         req: StructuredRequest,

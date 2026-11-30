@@ -22,11 +22,21 @@
 //! provider's own secrets never point at a provider. Through the same view,
 //! a check renews each plugin of its scope that it finds resolving again.
 //!
-//! What the last resolution of each secret found (its origin, state and
-//! sentence) is kept in memory for the overview, and a change of it is
-//! published as `secrets_updated`, which carries nothing.
+//! The service also resolves the agent's environment
+//! ([`AgentEnvSource`]): each variable of `[agent_env]` by its entry alone,
+//! four at a time. A variable that does not resolve is named in the
+//! environment's sentence; the log names none, since each is a key of the
+//! file.
+//!
+//! What the last resolution of each consumer (a plugin's secret, or a
+//! variable) found, its origin, state and sentence, is kept in memory for
+//! the overview, and a change of it is published as `secrets_updated`, which
+//! carries nothing. A failure is logged at `warn` when its state or sentence
+//! is new for its consumer, else at `debug`.
 
+mod agent_env;
 mod file;
+mod mask;
 mod pointer;
 mod provider;
 mod resolve;
@@ -38,23 +48,32 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use futures::future::Either;
 use futures::stream::{self, StreamExt};
 use smithagents_core::event::EventKind;
 use smithagents_core::secrets::{
-    PluginSecrets, PointerInput, SecretOrigin, SecretState, SecretStatus, SecretsOverview,
-    UnusedEntry,
+    AgentVariable, PluginSecrets, PointerInput, SecretOrigin, SecretState, SecretStatus,
+    SecretsOverview, UnusedEntry,
 };
 use smithagents_plugin_host::{
     CommandFinder, Secret, SecretError, SecretSource, Unresolved, NOTHING_CONFIGURED,
 };
-use smithagents_plugin_protocol::{Manifest, PluginId, SecretDecl};
+use smithagents_plugin_protocol::{CommandDecl, Manifest, PluginId, SecretDecl};
 use tokio::sync::watch;
 
-use self::file::{shown, write_entry, Edit, Entries, FileRead, SecretsFile, Unusable, WriteError};
+/// What the daemon's log gives for an agent environment that could not be
+/// put together: a class that names no variable.
+pub(crate) use self::agent_env::COULD_NOT as AGENT_ENV_CLASS;
+pub use self::agent_env::{AgentEnv, AgentEnvSource};
+use self::file::{
+    shown, write_entry, Edit, Entries, FileRead, SecretsFile, Unusable, WriteError, AGENT_ENV,
+    MAX_AGENT_VARIABLES,
+};
+pub(crate) use self::mask::{masked_events, Masker};
 /// The `PUT` route's `invalid_pointer` sentence for a command pointer, which
 /// the app never sets.
 pub(crate) use self::pointer::COMMAND_BY_HAND;
-use self::pointer::{Pointer, PROVIDER_OWN_SECRET};
+use self::pointer::{is_variable_name, Pointer, BAD_VARIABLE_NAME, PROVIDER_OWN_SECRET};
 use self::provider::Provider;
 use self::resolve::{Memory, Outcome, Source};
 use crate::events::EventBus;
@@ -67,10 +86,13 @@ const CHECKED_AT_ONCE: usize = 4;
 /// What a check resolves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckScope {
-    /// Every secret every loaded plugin declares.
+    /// Every secret every loaded plugin declares, and every variable of
+    /// `[agent_env]`.
     All,
     /// The secrets the plugin with this id declares.
     Plugin(String),
+    /// Every variable of `[agent_env]`.
+    AgentEnv,
 }
 
 /// Why the service did not do what it was asked. Each message is a fixed
@@ -101,11 +123,18 @@ pub enum SecretsError {
     /// the daemon cannot read. The error's kind was logged.
     #[error("secrets.toml could not be written.")]
     Io,
+    /// A variable of `[agent_env]` cannot be set by that name, or `[agent_env]`
+    /// has no room for another: the route's sentence for it.
+    #[error("{0}")]
+    InvalidVariable(&'static str),
+    /// `[agent_env]` has no variable of that name.
+    #[error("no variable of that name")]
+    VariableNotFound,
 }
 
 /// The daemon's secrets: what each plugin declares, where each points, its
-/// last state, and the edits the app asks for. Cheap to clone; every clone
-/// is the same service.
+/// last state, the agent's environment, and the edits the app asks for.
+/// Cheap to clone; every clone is the same service.
 #[derive(Clone)]
 pub struct SecretsService {
     inner: Arc<Inner>,
@@ -128,9 +157,12 @@ struct Inner {
     file: Mutex<SecretsFile>,
     /// What commands answered, per source.
     memory: Memory,
-    /// What the last resolution of each `(plugin, key)` found. Never held
-    /// across an `.await`.
-    found: Mutex<HashMap<(String, String), Found>>,
+    /// What the last resolution of each consumer found. Never held across an
+    /// `.await`.
+    found: Mutex<HashMap<Consumer, Found>>,
+    /// The file's sentence the agent's environment last failed for; none
+    /// since it was last asked for while the file could be used.
+    env_unusable: Mutex<Option<String>>,
     /// The next resolution's ticket, taken under the file's lock when its
     /// plan is made: the order the resolutions began in.
     tickets: AtomicU64,
@@ -166,7 +198,36 @@ struct Declared {
     command: Option<Source>,
 }
 
-/// What the last resolution of a plugin's secret found, and when.
+/// Who a resolution is for. What the last one found is kept per consumer.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Consumer {
+    /// A plugin's declared secret: the plugin's id and the secret's key.
+    Secret { plugin: String, key: String },
+    /// A variable of `[agent_env]`, by name: a key of the file, which the log
+    /// never names.
+    Variable(String),
+}
+
+/// A variable of `[agent_env]` as the file was read, to be resolved.
+struct Variable {
+    name: String,
+    /// Its entry: a variable has its entry and nothing else (no daemon
+    /// variable, no plugin's command).
+    source: Source,
+    /// When its resolution began ([`Inner::tickets`]): when the file was read.
+    ticket: u64,
+}
+
+/// What one resolution found, before it is recorded.
+struct Settled {
+    found: Found,
+    answer: Result<Secret, Unresolved>,
+    /// What the log says of a failure ([`resolve::logged`]); none for a
+    /// value.
+    logged: Option<String>,
+}
+
+/// What the last resolution of a consumer found, and when.
 struct Found {
     /// When the resolution began, in the order of [`Inner::tickets`]: a
     /// record is replaced only by one that began later.
@@ -197,7 +258,8 @@ impl Found {
     }
 }
 
-/// How a plugin's secret is resolved under the file as it was read.
+/// How a plugin's secret is resolved under the file as it was read. A
+/// variable of `[agent_env]` is always followed to its entry.
 enum Plan {
     /// The file cannot be used: its sentence and what the log says of it,
     /// and the source the secret is shown as taken from, as if the file had
@@ -240,6 +302,7 @@ impl SecretsService {
                 file: Mutex::new(SecretsFile::new(paths.secrets_path())),
                 memory: Memory::new(finder),
                 found: Mutex::default(),
+                env_unusable: Mutex::default(),
                 tickets: AtomicU64::new(0),
                 bus,
                 checking: tokio::sync::Mutex::new(()),
@@ -278,6 +341,12 @@ impl SecretsService {
     /// ([`PluginsView::renew_held`]): one held in `needs_auth` because a
     /// secret did not resolve runs again at once; any other is left as it is.
     /// A merged check renews nothing: the check that did its work did.
+    ///
+    /// The variables of `[agent_env]` (of a check of everything, or of the
+    /// agent's environment) are those of the file as it is once the check's
+    /// turn comes; none while it cannot be used. A check of the agent's
+    /// environment drops what their sources answered, and is merged with
+    /// nothing.
     pub async fn check(&self, scope: CheckScope) -> Result<SecretsOverview, SecretsError> {
         let inner = &*self.inner;
         let plugins: Vec<&Plugin> = match &scope {
@@ -285,10 +354,11 @@ impl SecretsService {
             CheckScope::Plugin(id) => {
                 vec![inner.plugins.get(id).ok_or(SecretsError::UnknownPlugin)?]
             }
+            CheckScope::AgentEnv => Vec::new(),
         };
         let asked = inner.checks_begun.load(Ordering::SeqCst);
         let turn = inner.checking.lock().await;
-        match scope {
+        match &scope {
             CheckScope::All => {
                 if inner.checks_begun.load(Ordering::SeqCst) != asked {
                     return Ok(inner.overview());
@@ -297,25 +367,40 @@ impl SecretsService {
                 inner.memory.drop_all();
             }
             CheckScope::Plugin(_) => plugins.iter().for_each(|plugin| inner.forget(&plugin.id)),
+            // Its variables are known once the file is read, below.
+            CheckScope::AgentEnv => {}
+        }
+        let variables = match &scope {
+            CheckScope::All | CheckScope::AgentEnv => inner.variables().unwrap_or_default(),
+            CheckScope::Plugin(_) => Vec::new(),
+        };
+        if scope == CheckScope::AgentEnv {
+            for variable in &variables {
+                inner.memory.drop_source(&variable.source);
+            }
         }
         // Made here, run below: a future does nothing until it is polled.
-        // Each answers its plugin's place in `plugins` and whether the
-        // secret resolved; the value is dropped at once.
+        // Each answers its plugin's place in `plugins` (none for a variable)
+        // and whether it resolved; the value is dropped at once.
         let shared = &self.inner;
-        let resolutions: Vec<_> = plugins
-            .iter()
-            .enumerate()
-            .flat_map(|(at, plugin)| {
-                plugin.secrets.iter().map(move |decl| async move {
-                    (at, shared.resolve(plugin, decl).await.1.is_ok())
-                })
+        let secrets = plugins.iter().enumerate().flat_map(|(at, plugin)| {
+            plugin.secrets.iter().map(move |decl| {
+                Either::Left(
+                    async move { (Some(at), shared.resolve(plugin, decl).await.1.is_ok()) },
+                )
             })
-            .collect();
+        });
+        let env = variables.into_iter().map(move |variable| {
+            Either::Right(async move { (None, shared.resolve_variable(variable).await.1.is_ok()) })
+        });
+        let resolutions: Vec<_> = secrets.chain(env).collect();
         let mut resolved = vec![true; plugins.len()];
         stream::iter(resolutions)
             .buffer_unordered(CHECKED_AT_ONCE)
             .for_each(|(at, ok)| {
-                resolved[at] &= ok;
+                if let Some(at) = at {
+                    resolved[at] &= ok;
+                }
                 std::future::ready(())
             })
             .await;
@@ -366,6 +451,93 @@ impl SecretsService {
         let (known, decl) = self.inner.declared(plugin, key)?;
         self.inner.write(plugin, key, Change::Remove).await?;
         Ok(self.inner.resolve(known, decl).await.0)
+    }
+
+    /// Adds or replaces the variable `name` of `[agent_env]`, resolves it
+    /// once, answers its status. Checks, in this order, and writes nothing
+    /// when one fails: the name is a variable's (`InvalidVariable`) and none
+    /// of the daemon's (`InvalidVariable`); the pointer's rules
+    /// (`InvalidPointer`); a provider pointer names a loaded built-in plugin
+    /// that provides secrets (`UnknownProvider`); a new name finds
+    /// `[agent_env]` with room for it (`InvalidVariable`), counted under the
+    /// write's lock. A variable may point at a provider: it is no provider's
+    /// own secret.
+    pub async fn set_variable(
+        &self,
+        name: &str,
+        input: &PointerInput,
+    ) -> Result<AgentVariable, SecretsError> {
+        if !is_variable_name(name) {
+            return Err(SecretsError::InvalidVariable(BAD_VARIABLE_NAME));
+        }
+        if CommandDecl::is_reserved_env_name(name) {
+            return Err(SecretsError::InvalidVariable(agent_env::RESERVED_VARIABLE));
+        }
+        let pointer = Pointer::from_input(input).map_err(SecretsError::InvalidPointer)?;
+        if let Pointer::Provider { provider, .. } = &pointer {
+            if self.inner.provider(provider).is_none() {
+                return Err(SecretsError::UnknownProvider);
+            }
+        }
+        let source = Source::File(pointer.clone());
+        let room = |read: &FileRead| {
+            if has_room(read, name) {
+                Ok(())
+            } else {
+                Err(SecretsError::InvalidVariable(agent_env::TOO_MANY_VARIABLES))
+            }
+        };
+        self.inner
+            .write_if(AGENT_ENV, name, Change::Set(pointer), room)
+            .await?;
+        // What was written is resolved, also when the owner has changed the
+        // file by hand since: the overview shows it only while the entry
+        // still points there.
+        let ticket = self.inner.with_file(|_| self.inner.ticket());
+        let variable = Variable {
+            name: name.to_owned(),
+            source,
+            ticket,
+        };
+        Ok(self.inner.resolve_variable(variable).await.0)
+    }
+
+    /// Removes the variable `name` of `[agent_env]`, and the table with its
+    /// last variable. `VariableNotFound`, and nothing written, when the file
+    /// has no such entry.
+    ///
+    /// What was found for the variable is forgotten, so that one of that
+    /// name added again (by hand, with the same pointer) is `unchecked`, and
+    /// its first failure is a warning. What a resolution that began after
+    /// the removal's turn came (a set of the same name) found is kept.
+    pub async fn remove_variable(&self, name: &str) -> Result<(), SecretsError> {
+        // Taken under the write's lock, before the write.
+        let mut removed_at = 0;
+        let turn = |_: &FileRead| {
+            removed_at = self.inner.ticket();
+            Ok(())
+        };
+        if !self
+            .inner
+            .write_if(AGENT_ENV, name, Change::Remove, turn)
+            .await?
+        {
+            return Err(SecretsError::VariableNotFound);
+        }
+        self.inner.forget_variable(name, removed_at);
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl AgentEnvSource for SecretsService {
+    /// Each variable by its entry alone, never the daemon's own variable or
+    /// a plugin's command. A failure of the file is logged as its reason's
+    /// class; each variable's, by its state and what [`resolve::logged`]
+    /// gives, never by its name. Each at `warn` when it is new, else at
+    /// `debug`.
+    async fn agent_env(&self) -> Result<AgentEnv, String> {
+        self.inner.agent_env().await
     }
 }
 
@@ -516,51 +688,76 @@ impl Inner {
         self.bus.publish(EventKind::SecretsUpdated {});
     }
 
+    /// The next resolution's ticket. Taken under the file's lock, when the
+    /// resolution's plan is made.
+    fn ticket(&self) -> u64 {
+        self.tickets.fetch_add(1, Ordering::Relaxed)
+    }
+
     /// Resolves a declared secret by the order, records what it found, and
-    /// answers its status and its value or sentence. A failure is logged by
-    /// plugin, key, state and what [`resolve::logged`] gives, which never
-    /// holds text from `secrets.toml` (while the file cannot be used, its
-    /// reason's class). Takes the service's own handle, which a provider's
+    /// answers its status and its value or sentence (see [`Inner::finish`]
+    /// for the log). Takes the service's own handle, which a provider's
     /// resolution resolves the provider's own secrets with.
     async fn resolve(
         self: &Arc<Self>,
         plugin: &Plugin,
         decl: &Declared,
     ) -> (SecretStatus, Result<Secret, Unresolved>) {
-        let (ticket, plan) = self.with_file(|file| {
-            let ticket = self.tickets.fetch_add(1, Ordering::Relaxed);
-            (ticket, plan(file.current(), plugin, decl))
-        });
+        let (ticket, plan) =
+            self.with_file(|file| (self.ticket(), plan(file.current(), plugin, decl)));
+        let settled = self.settle(ticket, plan, plugin.provider.is_some()).await;
+        let found = &settled.found;
+        let status = decl.status(origin_of(found.source.as_ref()), Some(found));
+        let consumer = Consumer::Secret {
+            plugin: plugin.id.to_string(),
+            key: decl.key.clone(),
+        };
+        (status, self.finish(&consumer, settled))
+    }
+
+    /// Resolves a variable of `[agent_env]` by its entry, records what it
+    /// found, and answers its status and its value or sentence (see
+    /// [`Inner::finish`] for the log).
+    async fn resolve_variable(
+        self: &Arc<Self>,
+        variable: Variable,
+    ) -> (AgentVariable, Result<Secret, Unresolved>) {
+        let Variable {
+            name,
+            source,
+            ticket,
+        } = variable;
+        let settled = self.settle(ticket, Plan::Follow(source), false).await;
+        let found = &settled.found;
+        let status = variable_status(&name, origin_of(found.source.as_ref()), Some(found));
+        (status, self.finish(&Consumer::Variable(name), settled))
+    }
+
+    /// What `plan` comes to, for a provider's own secret when
+    /// `providers_own`, in a resolution that began at `ticket`.
+    async fn settle(self: &Arc<Self>, ticket: u64, plan: Plan, providers_own: bool) -> Settled {
         let by_the_file = matches!(plan, Plan::Unusable { .. });
         let (source, outcome) = match plan {
-            Plan::Unusable { source, unusable } => (
-                source,
-                Outcome::logged_as(SecretState::Failed, unusable.sentence, unusable.logged),
-            ),
+            Plan::Unusable { source, unusable } => (source, Outcome::unusable(&unusable)),
             Plan::Nothing => (
                 None,
                 Outcome::missing(SecretState::NotSet, NOTHING_CONFIGURED),
             ),
             Plan::Follow(source) => {
-                let outcome = self.follow(plugin, &source).await;
+                let outcome = self.follow(providers_own, &source).await;
                 (Some(source), outcome)
             }
         };
-        let (state, answer) = match outcome {
-            Outcome::Value(secret) => (SecretState::Ok, Ok(secret)),
+        let (state, answer, logged) = match outcome {
+            Outcome::Value(secret) => (SecretState::Ok, Ok(secret), None),
             Outcome::Missing {
                 state,
                 sentence,
                 log,
             } => {
                 let logged = resolve::logged(source.as_ref(), state, &sentence, log.as_deref());
-                tracing::warn!(
-                    plugin = %plugin.id,
-                    key = %decl.key,
-                    state = %state.name(),
-                    "a secret did not resolve: {logged}"
-                );
-                (state, Err(Unresolved(sentence)))
+                let logged = logged.to_owned();
+                (state, Err(Unresolved(sentence)), Some(logged))
             }
         };
         let found = Found {
@@ -574,14 +771,127 @@ impl Inner {
             by_the_file,
             at: Utc::now(),
         };
-        let status = decl.status(origin_of(found.source.as_ref()), Some(&found));
-        self.record(plugin, decl, found);
-        (status, answer)
+        Settled {
+            found,
+            answer,
+            logged,
+        }
     }
 
-    /// The outcome of `source`, from which `plugin`'s secret is taken. A
-    /// variable or a command is the memory's to follow. A provider pointer
-    /// is followed here:
+    /// Records what `settled` found for `consumer`, logs a failure, and
+    /// answers the value or the sentence. The log never holds text from
+    /// `secrets.toml`: a plugin's secret is named by its plugin and key (the
+    /// manifest's), a variable not at all (its name is a key of the file);
+    /// then the state, and what [`resolve::logged`] gives (while the file
+    /// cannot be used, its reason's class). At `warn` when the state or the
+    /// sentence is not what was last found for the consumer, else at `debug`:
+    /// a queued intent asks at every pass of the queue.
+    fn finish(&self, consumer: &Consumer, settled: Settled) -> Result<Secret, Unresolved> {
+        let Settled {
+            found,
+            answer,
+            logged,
+        } = settled;
+        let state = found.state.name();
+        let new = self.record(consumer, found);
+        let Some(logged) = logged else {
+            return answer;
+        };
+        match consumer {
+            Consumer::Secret { plugin, key } if new => tracing::warn!(
+                plugin = %plugin,
+                key = %key,
+                state = %state,
+                "a secret did not resolve: {logged}"
+            ),
+            Consumer::Secret { plugin, key } => tracing::debug!(
+                plugin = %plugin,
+                key = %key,
+                state = %state,
+                "a secret did not resolve: {logged}"
+            ),
+            Consumer::Variable(_) if new => tracing::warn!(
+                state = %state,
+                "a variable of the agent's environment did not resolve: {logged}"
+            ),
+            Consumer::Variable(_) => tracing::debug!(
+                state = %state,
+                "a variable of the agent's environment did not resolve: {logged}"
+            ),
+        }
+        answer
+    }
+
+    /// The variables of `[agent_env]` in the file as it is now, by name, each
+    /// with the ticket of its resolution; or why the file cannot be used.
+    fn variables(&self) -> Result<Vec<Variable>, Unusable> {
+        self.with_file(|file| match file.current() {
+            FileRead::Missing => Ok(Vec::new()),
+            FileRead::Unusable(unusable) => Err(unusable.clone()),
+            FileRead::Read(entries) => Ok(agent_env_entries(entries)
+                .map(|(name, pointer)| Variable {
+                    name: name.to_owned(),
+                    source: Source::File(pointer.clone()),
+                    ticket: self.ticket(),
+                })
+                .collect()),
+        })
+    }
+
+    /// Every variable of `[agent_env]`, resolved four at a time, or the
+    /// sentence that names each that did not resolve, or the file's.
+    async fn agent_env(self: &Arc<Self>) -> Result<AgentEnv, String> {
+        let variables = self.variables();
+        self.env_by_the_file(variables.as_ref().err());
+        let variables =
+            variables.map_err(|unusable| agent_env::file_unusable(unusable.sentence()))?;
+        let resolved: Vec<(String, Result<Secret, Unresolved>)> = stream::iter(variables)
+            .map(move |variable| async move {
+                let name = variable.name.clone();
+                (name, self.resolve_variable(variable).await.1)
+            })
+            .buffer_unordered(CHECKED_AT_ONCE)
+            .collect()
+            .await;
+        let (mut values, mut failed) = (Vec::new(), Vec::new());
+        for (name, answer) in resolved {
+            match answer {
+                Ok(value) => values.push((name, value)),
+                Err(Unresolved(sentence)) => failed.push((name, sentence)),
+            }
+        }
+        if failed.is_empty() {
+            Ok(AgentEnv::new(values))
+        } else {
+            Err(agent_env::unresolved(failed))
+        }
+    }
+
+    /// Logs that the agent's environment failed for the file (`Some`): its
+    /// reason's class, at `warn` when the file's sentence is not the one it
+    /// last failed for, else at `debug`. `None`: the file could be used.
+    fn env_by_the_file(&self, unusable: Option<&Unusable>) {
+        let sentence = unusable.map(|unusable| unusable.sentence().to_owned());
+        let new = {
+            let mut last = lock(&self.env_unusable);
+            let new = *last != sentence;
+            *last = sentence;
+            new
+        };
+        let Some(unusable) = unusable else {
+            return;
+        };
+        let logged = agent_env::file_unusable_logged(unusable.logged());
+        if new {
+            tracing::warn!("{logged}");
+        } else {
+            tracing::debug!("{logged}");
+        }
+    }
+
+    /// The outcome of `source`, from which a secret (a provider's own when
+    /// `providers_own`) or a variable is taken. A variable or a command is
+    /// the memory's to follow. A provider pointer is followed here:
     ///
     /// - for a provider's own secret it is refused, so a chain of pointers
     ///   has one provider in it at most and nothing waits on itself;
@@ -597,7 +907,7 @@ impl Inner {
     /// A provider comes back on only by being enabled or given settings,
     /// which forget what its references answered; so nothing it answered
     /// before a turn-off outlives it.
-    async fn follow(self: &Arc<Self>, plugin: &Plugin, source: &Source) -> Outcome {
+    async fn follow(self: &Arc<Self>, providers_own: bool, source: &Source) -> Outcome {
         let Source::File(Pointer::Provider {
             provider,
             reference,
@@ -605,7 +915,7 @@ impl Inner {
         else {
             return self.memory.follow(source).await;
         };
-        if plugin.provider.is_some() {
+        if providers_own {
             return provider::own_secret();
         }
         let Some((known, _)) = self.provider(provider) else {
@@ -627,18 +937,23 @@ impl Inner {
             .await
     }
 
-    /// Keeps `found` as the secret's last state, unless a resolution that
+    /// Keeps `found` as the consumer's last state, unless a resolution that
     /// began later has recorded already (one that took a memory before a
     /// drop can end after a newer one), and publishes when the state or the
     /// sentence the overview showed for its source changed: what was found
     /// under another source showed as `unchecked`, which no resolution finds.
-    fn record(&self, plugin: &Plugin, decl: &Declared, found: Found) {
-        let changed = {
+    ///
+    /// True when `found`'s state or sentence is not the one last found for
+    /// the consumer, under any source (also when nothing was found yet): what
+    /// the log warns of.
+    fn record(&self, consumer: &Consumer, found: Found) -> bool {
+        let (changed, new) = {
             let mut all = lock(&self.found);
-            let key = (plugin.id.to_string(), decl.key.clone());
-            let was = all.get(&key);
+            let was = all.get(consumer);
+            let new =
+                !was.is_some_and(|was| was.state == found.state && was.sentence == found.sentence);
             if was.is_some_and(|was| was.ticket > found.ticket) {
-                return;
+                return new;
             }
             let same = was.is_some_and(|was| {
                 was.source == found.source
@@ -646,11 +961,25 @@ impl Inner {
                     && was.sentence == found.sentence
                     && was.by_the_file == found.by_the_file
             });
-            all.insert(key, found);
-            !same
+            all.insert(consumer.clone(), found);
+            (!same, new)
         };
         if changed {
             self.publish();
+        }
+        new
+    }
+
+    /// Forgets what was last found for the variable `name`, when the
+    /// resolution that found it began before `ticket`.
+    fn forget_variable(&self, name: &str, ticket: u64) {
+        let consumer = Consumer::Variable(name.to_owned());
+        let mut all = lock(&self.found);
+        if all
+            .get(&consumer)
+            .is_some_and(|found| found.ticket < ticket)
+        {
+            all.remove(&consumer);
         }
     }
 
@@ -694,11 +1023,11 @@ impl Inner {
     }
 
     fn overview(&self) -> SecretsOverview {
-        let (file, unusable, sources, unused) = self.with_file(|file| {
+        let (file, unusable, sources, variables, unused) = self.with_file(|file| {
             let read = file.current();
             // The file's sentence while it cannot be used.
             let unusable = match read {
-                FileRead::Unusable(unusable) => Some(unusable.sentence.clone()),
+                FileRead::Unusable(unusable) => Some(unusable.sentence().to_owned()),
                 FileRead::Missing | FileRead::Read(_) => None,
             };
             let sources: Vec<Vec<Option<Source>>> = self
@@ -712,7 +1041,20 @@ impl Inner {
                         .collect()
                 })
                 .collect();
-            (file.status(), unusable, sources, self.unused(read))
+            // By name: the entries are sorted by table, then key.
+            let variables: Vec<(String, Source)> = match read {
+                FileRead::Read(entries) => agent_env_entries(entries)
+                    .map(|(name, pointer)| (name.to_owned(), Source::File(pointer.clone())))
+                    .collect(),
+                FileRead::Missing | FileRead::Unusable(_) => Vec::new(),
+            };
+            (
+                file.status(),
+                unusable,
+                sources,
+                variables,
+                self.unused(read),
+            )
         });
         // Asks the manager, holding none of the service's locks.
         let providers = self
@@ -734,26 +1076,40 @@ impl Inner {
                     .iter()
                     .zip(sources)
                     .map(|(decl, source)| {
-                        let key = (plugin.id.to_string(), decl.key.clone());
+                        let consumer = Consumer::Secret {
+                            plugin: plugin.id.to_string(),
+                            key: decl.key.clone(),
+                        };
                         let shown = found
-                            .get(&key)
+                            .get(&consumer)
                             .filter(|found| found.shown(source.as_ref(), unusable.as_deref()));
                         decl.status(origin_of(source.as_ref()), shown)
                     })
                     .collect(),
             })
             .collect();
+        let agent_env = variables
+            .into_iter()
+            .map(|(name, source)| {
+                let shown = found
+                    .get(&Consumer::Variable(name.clone()))
+                    .filter(|found| found.shown(Some(&source), unusable.as_deref()));
+                variable_status(&name, source.origin(), shown)
+            })
+            .collect();
         SecretsOverview {
             file,
             providers,
             plugins,
+            agent_env,
             unused,
         }
     }
 
     /// The file's entries whose table is no loaded plugin or whose key that
     /// plugin does not declare, by name as a sentence shows it. None while
-    /// the file cannot be used.
+    /// the file cannot be used. `[agent_env]` is no plugin's table: its
+    /// entries are the agent's environment, never unused.
     fn unused(&self, read: &FileRead) -> Vec<UnusedEntry> {
         let FileRead::Read(entries) = read else {
             return Vec::new();
@@ -761,10 +1117,11 @@ impl Inner {
         let mut unused: Vec<UnusedEntry> = entries
             .keys()
             .filter(|(table, key)| {
-                !self
-                    .plugins
-                    .get(table)
-                    .is_some_and(|plugin| plugin.declares(key))
+                table != AGENT_ENV
+                    && !self
+                        .plugins
+                        .get(table)
+                        .is_some_and(|plugin| plugin.declares(key))
             })
             .map(|(table, key)| UnusedEntry {
                 table: shown(table),
@@ -776,10 +1133,26 @@ impl Inner {
     }
 
     /// Applies `change` to `table.key` under the one write lock, on a
-    /// blocking thread, then reads the file again. A refusal names the file's
-    /// sentence, or logs the error's kind only.
-    async fn write(&self, table: &str, key: &str, change: Change) -> Result<(), SecretsError> {
+    /// blocking thread, then reads the file again. True when the file
+    /// changed; false when there was nothing to change (removing what is not
+    /// there). A refusal names the file's sentence, or logs the error's kind
+    /// only.
+    async fn write(&self, table: &str, key: &str, change: Change) -> Result<bool, SecretsError> {
+        self.write_if(table, key, change, |_| Ok(())).await
+    }
+
+    /// [`Inner::write`], once `allowed` agrees with the file as it is when
+    /// the write's turn has come: no other write of the service's comes
+    /// between the two. A refusal of `allowed` writes nothing.
+    async fn write_if(
+        &self,
+        table: &str,
+        key: &str,
+        change: Change,
+        allowed: impl FnOnce(&FileRead) -> Result<(), SecretsError>,
+    ) -> Result<bool, SecretsError> {
         let turn = self.writing.clone().lock_owned().await;
+        self.with_file(|file| allowed(file.current()))?;
         let (path, table, key) = (self.path.clone(), table.to_owned(), key.to_owned());
         let written = tokio::task::spawn_blocking(move || {
             // Held until the write ends, also when its caller stops waiting.
@@ -801,9 +1174,9 @@ impl Inner {
         match written {
             Ok(Ok(true)) => {
                 self.written();
-                Ok(())
+                Ok(true)
             }
-            Ok(Ok(false)) => Ok(()),
+            Ok(Ok(false)) => Ok(false),
             Ok(Err(WriteError::Unusable(sentence))) => Err(SecretsError::FileUnusable(sentence)),
             Ok(Err(WriteError::Io(e))) => {
                 tracing::warn!(kind = ?e.kind(), "secrets.toml could not be written");
@@ -845,6 +1218,37 @@ fn source_now(read: &FileRead, plugin: &Plugin, decl: &Declared) -> Option<Sourc
 /// A source as the wire shows it.
 fn origin_of(source: Option<&Source>) -> SecretOrigin {
     source.map_or(SecretOrigin::None, Source::origin)
+}
+
+/// The entries of `[agent_env]`: each variable's name and pointer, by name.
+fn agent_env_entries(entries: &Entries) -> impl Iterator<Item = (&str, &Pointer)> {
+    entries
+        .iter()
+        .filter(|((table, _), _)| table == AGENT_ENV)
+        .map(|((_, name), pointer)| (name.as_str(), pointer))
+}
+
+/// Whether `[agent_env]`, as `read`, has the variable `name` already or
+/// room for one more. A file that cannot be used is the write's to refuse.
+fn has_room(read: &FileRead, name: &str) -> bool {
+    let FileRead::Read(entries) = read else {
+        return true;
+    };
+    entries.contains_key(&(AGENT_ENV.to_owned(), name.to_owned()))
+        || agent_env_entries(entries).count() < MAX_AGENT_VARIABLES
+}
+
+/// A variable's status under `origin`: what `shown` says, else `unchecked`;
+/// and its warning ([`agent_env::pointer_warning`]).
+fn variable_status(name: &str, origin: SecretOrigin, shown: Option<&Found>) -> AgentVariable {
+    AgentVariable {
+        name: name.to_owned(),
+        warning: agent_env::pointer_warning(name, &origin),
+        origin,
+        state: shown.map_or(SecretState::Unchecked, |found| found.state),
+        message: shown.and_then(|found| found.sentence.clone()),
+        checked_at: shown.map(|found| found.at),
+    }
 }
 
 /// The source of a plugin's secret, by the order: its entry in `entries`,
@@ -902,5 +1306,52 @@ mod tests {
         for bad in ["a.b", "a b", "API", "a--b", "a-", "", "a_b"] {
             assert_eq!(daemon_variable(&id("my-plug"), bad), None, "{bad:?}");
         }
+    }
+
+    // The check warns of an `env` pointer whose variable every agent
+    // inherits: one that is not `SMITHAGENTS_SECRET_…` and not the variable
+    // the entry sets again.
+    #[test]
+    fn a_variable_is_warned_of_when_its_env_pointer_reads_a_variable_agents_inherit() {
+        let env = |name: &str| SecretOrigin::Env { name: name.into() };
+        let warned = Some(agent_env::INHERITED_POINTER.to_owned());
+        for (name, origin, warning) in [
+            ("NPM_TOKEN", env("WORK_NPM_TOKEN"), warned.clone()),
+            ("CLAUDE_CODE_OAUTH_TOKEN", env("WORK_TOKEN"), warned.clone()),
+            // A name that only looks like the prefix is inherited.
+            ("NPM_TOKEN", env("SMITHAGENTS_SECRETS_NPM"), warned.clone()),
+            ("NPM_TOKEN", env("smithagents_secret_npm"), warned.clone()),
+            ("NPM_TOKEN", env("SMITHAGENTS_SECRET_WORK_NPM"), None),
+            // Set again from the daemon's own variable of its name.
+            ("ANTHROPIC_BASE_URL", env("ANTHROPIC_BASE_URL"), None),
+            ("anthropic_base_url", env("ANTHROPIC_BASE_URL"), warned),
+            (
+                "NPM_TOKEN",
+                SecretOrigin::Command {
+                    program: "sh".into(),
+                    args: 1,
+                },
+                None,
+            ),
+            (
+                "GH_TOKEN",
+                SecretOrigin::Provider {
+                    provider: "fake-vault".into(),
+                    reference: "team/github-token".into(),
+                },
+                None,
+            ),
+            ("GH_TOKEN", SecretOrigin::None, None),
+        ] {
+            let status = variable_status(name, origin.clone(), None);
+            assert_eq!(status.warning, warning, "{name} {origin:?}");
+            assert_eq!(status.origin, origin);
+        }
+        assert_eq!(
+            agent_env::INHERITED_POINTER,
+            "Agents of every Workspace started from the same environment can read the variable \
+             this points at. Point at a variable named SMITHAGENTS_SECRET_…, a command or a \
+             provider."
+        );
     }
 }

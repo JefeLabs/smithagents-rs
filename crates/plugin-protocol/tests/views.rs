@@ -899,7 +899,8 @@ fn each_rule_refuses_with_its_own_error() {
         "where = { status = [\"open\"], updated_at = { newer_than = \"3d\" } }",
     )));
     // A preset's text may be shown, as a label is: none blank, and none
-    // with a control, line separator or direction character.
+    // with a hidden character (`text::hidden`: a control, a line separator,
+    // a direction character, one that draws nothing, and the rest).
     for (resource, preset) in [
         ("issue", r#"where = { status = ["open\u0007"] }"#),
         ("issue", r#"where = { labels = ["ui", "b\u202Eug"] }"#),
