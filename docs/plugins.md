@@ -2014,8 +2014,12 @@ HTTPS through the host.
   its default, `claude`), runs no `claude` for an agent's turn or a polish
   pass either; the repository's tests set it. A daemon started with
   `SMITHAGENTS_NO_MISE_INSTALL` set to `1` never installs mise and never
-  looks `mise` up, so an install that needs mise answers `mise_missing`
-  and runs nothing; the repository's tests set it too.
+  looks `mise` up, so an install that needs mise runs nothing and answers
+  `mise_missing` with `mise is not looked up or installed here: this daemon
+  was started with SMITHAGENTS_NO_MISE_INSTALL=1 (the repository sets that
+  variable for everything cargo runs). Start it with
+  SMITHAGENTS_NO_MISE_INSTALL=0 to install mise.`; the repository's tests
+  set it too.
 - **Version.** With `min_version`, the daemon runs `<command> --version` and
   compares the first version in the first line. Without `min_version` the
   command is not run to check it. An agent provider's command is run with

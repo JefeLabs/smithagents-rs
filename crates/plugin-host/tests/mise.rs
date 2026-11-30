@@ -18,7 +18,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use common::stand_in::{names_in, release_of, served_mise, Reply, StandIn};
 use smithagents_core::plugin::MISE_INSTALL_STARTED;
-use smithagents_plugin_host::{MiseInstallError, MiseInstaller, WriteReason, MISE_VERSION};
+use smithagents_plugin_host::{
+    MiseFolder, MiseInstallError, MiseInstaller, Unproved, WriteReason, MISE_VERSION,
+};
 use tempfile::TempDir;
 
 /// The fake mise's `--version` line, as mise prints its own.
@@ -500,7 +502,10 @@ async fn a_folder_others_can_write_is_refused() {
 
     let err = wide.mise.install().await.unwrap_err();
 
-    assert_eq!(err, MiseInstallError::Write(WriteReason::OthersCanWrite));
+    assert_eq!(
+        err,
+        MiseInstallError::Write(WriteReason::OthersCanWrite(MiseFolder::Bin))
+    );
     assert_eq!(
         err.to_string(),
         "mise could not be written to ~/.local/bin (other users can write ~/.local/bin); nothing was installed"
@@ -556,6 +561,7 @@ async fn a_home_that_is_not_there_is_no_home() {
 
 #[tokio::test]
 async fn a_mise_that_does_not_prove_itself_is_removed() {
+    let logs = logs();
     // Its `--version` names another version.
     let work = TempDir::new().unwrap();
     let log = work.path().join("mise.log");
@@ -574,7 +580,7 @@ async fn a_mise_that_does_not_prove_itself_is_removed() {
 
         let err = mise.install().await.unwrap_err();
 
-        assert_eq!(err, MiseInstallError::Proof { removed: true });
+        assert_eq!(err, MiseInstallError::Proof(Unproved::Removed));
         assert_eq!(
             err.to_string(),
             "mise 2026.11.9 was written to ~/.local/bin but does not run on this runtime, so it was removed; nothing was installed"
@@ -588,6 +594,7 @@ async fn a_mise_that_does_not_prove_itself_is_removed() {
             );
         }
     }
+    assert!(logs.text().contains("proof=removed"), "{}", logs.text());
 }
 
 #[tokio::test]
@@ -693,35 +700,29 @@ async fn a_part_file_replaced_during_the_download_is_never_named_mise() {
 // connection, so a download that did not look at it would wait for the body
 // and end at the time limit instead (`TimedOut`). The clock is paused, and
 // it does not move while a blocking task runs (tokio's documented rule): one
-// holds it still until the stand-in has answered and two seconds after, so
-// what the download made of the head decides; only then may the clock skip
-// ahead.
+// holds it still until the install has returned, so what the download made of
+// the head decides however loaded the machine is. Only a download still
+// waiting for a body after a minute would see the clock skip to the limit.
 #[tokio::test(start_paused = true)]
 async fn a_length_over_the_published_size_is_refused_before_the_body() {
     let (home, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let bytes = served_mise(&work.path().join("mise.log"), VERSION_LINE, "exit 0");
-    let (answered, answer_seen) = std::sync::mpsc::channel::<()>();
     let (done, ended) = std::sync::mpsc::channel::<()>();
     let hold = tokio::task::spawn_blocking(move || {
-        let _ = answer_seen.recv_timeout(Duration::from_secs(60));
-        let _ = ended.recv_timeout(Duration::from_secs(2));
+        let _ = ended.recv_timeout(Duration::from_secs(60));
     });
     let stall = Mutex::new(Some(Reply::Stall {
         length: bytes.len() as u64 + 1,
         sent: Vec::new(),
     }));
-    let stand = StandIn::start(move |_| {
-        let _ = answered.send(());
-        stall.lock().unwrap().take().unwrap()
-    })
-    .await;
+    let stand = StandIn::start(move |_| stall.lock().unwrap().take().unwrap()).await;
     let mise = MiseInstaller::loopback(stand.port, vec![release_of(&bytes)], home.path().into());
 
     let err = mise.install().await.unwrap_err();
+    drop(done);
 
     assert_eq!(err, MiseInstallError::TooLarge);
     assert_eq!(names_in(&bin(home.path())), Vec::<String>::new());
-    drop(done);
     hold.await.unwrap();
 }
 
@@ -771,10 +772,13 @@ async fn a_home_others_can_write_is_refused() {
 
     let err = served.mise.install().await.unwrap_err();
 
-    assert_eq!(err, MiseInstallError::Write(WriteReason::OthersCanWrite));
+    assert_eq!(
+        err,
+        MiseInstallError::Write(WriteReason::OthersCanWrite(MiseFolder::Home))
+    );
     assert_eq!(
         err.to_string(),
-        "mise could not be written to ~/.local/bin (other users can write ~/.local/bin); nothing was installed"
+        "mise could not be written to ~/.local/bin (other users can write the home folder); nothing was installed"
     );
     assert_eq!(names_in(home.path()), Vec::<String>::new(), "nothing made");
     assert_eq!(mode(home.path()), 0o777);
@@ -792,7 +796,14 @@ async fn a_local_folder_others_can_write_is_refused() {
 
     let err = served.mise.install().await.unwrap_err();
 
-    assert_eq!(err, MiseInstallError::Write(WriteReason::OthersCanWrite));
+    assert_eq!(
+        err,
+        MiseInstallError::Write(WriteReason::OthersCanWrite(MiseFolder::Local))
+    );
+    assert_eq!(
+        err.to_string(),
+        "mise could not be written to ~/.local/bin (other users can write ~/.local); nothing was installed"
+    );
     assert_eq!(names_in(&local), Vec::<String>::new(), "no bin made");
     assert_eq!(mode(&local), 0o777);
     assert_eq!(served.stand.paths(), Vec::<String>::new());
@@ -805,6 +816,7 @@ async fn a_local_folder_others_can_write_is_refused() {
 // only.
 #[tokio::test]
 async fn a_mise_replaced_before_its_proof_failed_is_left_and_not_called_removed() {
+    let logs = logs();
     let (home, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let (started, go) = (work.path().join("started"), work.path().join("go"));
     let bytes = format!(
@@ -831,15 +843,67 @@ async fn a_mise_replaced_before_its_proof_failed_is_left_and_not_called_removed(
 
     let err = install.await.unwrap().unwrap_err();
 
-    assert_eq!(err, MiseInstallError::Proof { removed: false });
+    assert_eq!(err, MiseInstallError::Proof(Unproved::Replaced));
     assert_eq!(
         err.to_string(),
-        "mise 2026.11.9 does not run on this runtime; nothing was installed"
+        "mise 2026.11.9 was written to ~/.local/bin, but the file there now is not the one SmithAgents placed, so it was left as it is; nothing was installed"
     );
+    assert!(logs.text().contains("proof=replaced"), "{}", logs.text());
     assert_eq!(
         std::fs::read_to_string(&placed).unwrap(),
         "#!/bin/sh\necho the person's own\n"
     );
     assert_eq!(names_in(&bin(home.path())), ["mise"]);
+    drop(stand);
+}
+
+// A mise that does not run in a `~/.local/bin` made read-only while its
+// proof ran: it cannot be removed, and the sentence says to remove it. The
+// served script waits, with `sh`'s own commands only, until the test has
+// changed the folder's mode.
+#[tokio::test]
+async fn a_mise_that_does_not_run_and_cannot_be_removed_says_so() {
+    if is_root() {
+        // Root removes a file from a read-only folder: there is no refusal to see.
+        return;
+    }
+    let logs = logs();
+    let (home, work) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let (started, go) = (work.path().join("started"), work.path().join("go"));
+    let bytes = format!(
+        "#!/bin/sh\n: > '{}'\nwhile [ ! -e '{}' ]; do :; done\necho 9.9.9 other\n",
+        started.display(),
+        go.display()
+    )
+    .into_bytes();
+    let file = bytes.clone();
+    let stand = StandIn::start(move |_| Reply::File(file.clone())).await;
+    let mise = MiseInstaller::loopback(stand.port, vec![release_of(&bytes)], home.path().into());
+    let install = tokio::spawn(async move { mise.install().await });
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !started.exists() {
+        assert!(Instant::now() < deadline, "the proof never ran");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let folder = bin(home.path());
+    set_mode(&folder, 0o555);
+    std::fs::write(&go, "").unwrap();
+
+    let err = install.await.unwrap().unwrap_err();
+    // So that the TempDir can be removed.
+    set_mode(&folder, 0o755);
+
+    assert_eq!(err, MiseInstallError::Proof(Unproved::NotRemoved));
+    assert_eq!(
+        err.to_string(),
+        "mise 2026.11.9 was written to ~/.local/bin but does not run on this runtime, and it could not be removed; remove ~/.local/bin/mise before installing again"
+    );
+    assert_eq!(
+        std::fs::read(folder.join("mise")).unwrap(),
+        bytes,
+        "still there"
+    );
+    assert_eq!(names_in(&folder), ["mise"]);
+    assert!(logs.text().contains("proof=not_removed"), "{}", logs.text());
     drop(stand);
 }

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use smithagents_core::plugin::{MissingCommand, AGENT_COMMAND_LOOKED_UP};
-use smithagents_plugin_host::{CommandState, MissingReason};
+use smithagents_plugin_host::{CommandState, InstallError, MissingReason};
 use smithagents_plugin_protocol::{AgentCommand, CommandDecl, Manifest};
 use tokio::time::Instant;
 
@@ -264,9 +264,18 @@ pub(super) async fn install(
         .install_all(decl, &fixed_env(&plugin.manifest, decl), &inner.mise)
         .await
     {
+        // A finder that never looks mise up is the daemon's under
+        // SMITHAGENTS_NO_MISE_INSTALL=1: the answer says so, not that this
+        // kind of machine has no mise.
+        let e = match e {
+            InstallError::MiseMissing { .. } if !inner.commands.looks_up("mise") => {
+                ManagerError::MiseTakenAway
+            }
+            e => ManagerError::Install(e),
+        };
         // The error carries an exit status at most, never mise's output.
         tracing::warn!(plugin = %plugin.id, command = %decl.name, "the command was not installed: {e}");
-        return Err(ManagerError::Install(e));
+        return Err(e);
     }
     // A check that began before the install must not store its answer.
     plugin.live().command_checks.forget();

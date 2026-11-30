@@ -419,6 +419,11 @@ impl From<ManagerError> for ApiError {
                 tracing::error!("plugin request failed: {e}");
                 Self::new(S::INTERNAL_SERVER_ERROR, "internal", "internal error")
             }
+            // The daemon was started with SMITHAGENTS_NO_MISE_INSTALL=1: its
+            // sentence says so, and how to install mise.
+            ManagerError::MiseTakenAway => {
+                Self::new(S::CONFLICT, "mise_missing", crate::plugins::MISE_TAKEN_AWAY)
+            }
         }
     }
 }
@@ -750,7 +755,8 @@ async fn sync_plugin_resource(
             | ManagerError::InvalidFilter(_)
             | ManagerError::NotATicket
             | ManagerError::UnknownRecord
-            | ManagerError::Store(_)),
+            | ManagerError::Store(_)
+            | ManagerError::MiseTakenAway),
         ) => Err(e.into()),
     }
 }

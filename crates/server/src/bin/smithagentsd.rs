@@ -39,6 +39,7 @@ use smithagents_server::plugins::{
     builtin_plugins_dir, discover, embedded_first, guard_program_lookup, load_runtime,
     LoadedPlugin, ManagerConfig, PluginManager, NO_PROGRAM_LOOKUP,
 };
+use smithagents_server::plugins::{guard_mise_lookup, mise_install_taken_away, NO_MISE_INSTALL};
 use smithagents_server::queue::Scheduler;
 use smithagents_server::secrets::SecretsService;
 use smithagents_server::service::AgentService;
@@ -324,6 +325,9 @@ async fn run(
     // Read once, for both: under the switch the daemon installs no mise and
     // looks none of this computer's up.
     let no_mise_install = std::env::var_os(NO_MISE_INSTALL);
+    if let Some(line) = mise_notice(no_mise_install.as_deref()) {
+        tracing::info!("{line}");
+    }
     let commands = guard_mise_lookup(commands, no_mise_install.as_deref());
     let mise = mise_installer(no_mise_install, std::env::var_os("HOME"));
     let harness: Arc<dyn Harness> = match harness_program(opts.claude_bin, no_lookup.as_deref()) {
@@ -522,19 +526,15 @@ fn guard_notice(no_lookup: Option<&OsStr>) -> Option<&'static str> {
     (no_lookup == Some(OsStr::new("1"))).then_some(GUARD_NOTICE)
 }
 
-/// Set to exactly `1` (unset, empty or any other value leaves it off), the
-/// daemon never installs mise: its installer is `MiseInstaller::none()`,
-/// and its finder never looks `mise` up ([`guard_mise_lookup`]), so an
-/// install that needs mise answers `mise_missing` and runs nothing of this
-/// computer. The repository's `.cargo/config.toml` sets it for every
-/// program cargo runs. It only takes installing away: no variable says
-/// where mise comes from.
-const NO_MISE_INSTALL: &str = "SMITHAGENTS_NO_MISE_INSTALL";
+/// What a daemon under [`NO_MISE_INSTALL`] logs once, at `info`, when it
+/// starts: the variable and what follows from it.
+const MISE_NOTICE: &str =
+    "SMITHAGENTS_NO_MISE_INSTALL is 1: mise is neither looked up nor installed";
 
-/// Whether `value`, the value of [`NO_MISE_INSTALL`], takes installing mise
-/// away: when it is exactly `1`.
-fn no_mise_install(value: Option<&OsStr>) -> bool {
-    value == Some(OsStr::new("1"))
+/// [`MISE_NOTICE`] when `no_install`, the value of [`NO_MISE_INSTALL`], is
+/// exactly `1`; else nothing is logged.
+fn mise_notice(no_install: Option<&OsStr>) -> Option<&'static str> {
+    mise_install_taken_away(no_install).then_some(MISE_NOTICE)
 }
 
 /// The home of the user the daemon runs as: `HOME`, when it is set, not
@@ -544,24 +544,13 @@ fn user_home(home: Option<OsString>) -> Option<PathBuf> {
 }
 
 /// `MiseInstaller::none()` when `no_install`, the value of
-/// [`NO_MISE_INSTALL`], is exactly `1`; else
-/// `MiseInstaller::published(user_home(home))`.
+/// [`NO_MISE_INSTALL`], is exactly `1` (its finder is then guarded too:
+/// [`guard_mise_lookup`]); else `MiseInstaller::published(user_home(home))`.
 fn mise_installer(no_install: Option<OsString>, home: Option<OsString>) -> MiseInstaller {
-    if no_mise_install(no_install.as_deref()) {
+    if mise_install_taken_away(no_install.as_deref()) {
         return MiseInstaller::none();
     }
     MiseInstaller::published(user_home(home))
-}
-
-/// `finder`, with `mise` never looked up ([`CommandFinder::never_looked_up`],
-/// as the program guard does for the agent programs) when `no_install`, the
-/// value of [`NO_MISE_INSTALL`], is exactly `1`; else `finder` as it is.
-fn guard_mise_lookup(finder: CommandFinder, no_install: Option<&OsStr>) -> CommandFinder {
-    if no_mise_install(no_install) {
-        finder.never_looked_up("mise")
-    } else {
-        finder
-    }
 }
 
 /// Finds the plugins, builds a runtime for each and starts the manager with
@@ -1062,9 +1051,9 @@ mod tests {
     fn the_variable_takes_installing_mise_away_only_when_it_is_1() {
         let home = || Some(OsString::from("/path/to/home"));
         let published = MiseInstaller::published(Some("/path/to/home".into()));
-        // Unset, `0`, empty and any other value leave installing on, and
-        // mise is looked up.
-        for value in [None, Some("0"), Some(""), Some("true")] {
+        // Unset, `0`, empty, ` 1` and any other value leave installing on,
+        // and mise is looked up.
+        for value in [None, Some("0"), Some(""), Some(" 1"), Some("true")] {
             let i = mise_installer(value.map(OsString::from), home());
             assert_eq!(
                 (i.release(), i.destination(), i.url()),
@@ -1087,5 +1076,18 @@ mod tests {
         assert!(!finder.looks_up("mise"));
         assert!(finder.looks_up("gh"), "only mise");
         assert_eq!(NO_MISE_INSTALL, "SMITHAGENTS_NO_MISE_INSTALL");
+    }
+
+    #[test]
+    fn a_daemon_under_the_mise_switch_says_so_once_at_its_start() {
+        assert_eq!(mise_notice(Some(OsStr::new("1"))), Some(MISE_NOTICE));
+        for off in [None, Some("0"), Some(""), Some(" 1")] {
+            assert_eq!(mise_notice(off.map(OsStr::new)), None, "{off:?}");
+        }
+        assert_eq!(
+            MISE_NOTICE,
+            "SMITHAGENTS_NO_MISE_INSTALL is 1: mise is neither looked up nor installed"
+        );
+        assert!(MISE_NOTICE.starts_with(NO_MISE_INSTALL));
     }
 }

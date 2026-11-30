@@ -70,13 +70,48 @@ pub fn guard_program_lookup(finder: CommandFinder, value: Option<&OsStr>) -> Com
 }
 
 /// [`CommandFinder::default`], guarded as this process's
-/// [`NO_PROGRAM_LOOKUP`] says ([`guard_program_lookup`]): the finder of
+/// [`NO_PROGRAM_LOOKUP`] says ([`guard_program_lookup`]) and as its
+/// [`NO_MISE_INSTALL`] says ([`guard_mise_lookup`]): the finder of
 /// [`ManagerConfig::default`](super::ManagerConfig).
 pub(crate) fn default_finder() -> CommandFinder {
-    guard_program_lookup(
+    let finder = guard_program_lookup(
         CommandFinder::default(),
         std::env::var_os(NO_PROGRAM_LOOKUP).as_deref(),
-    )
+    );
+    guard_mise_lookup(finder, std::env::var_os(NO_MISE_INSTALL).as_deref())
+}
+
+/// The variable that, set to exactly `1` (unset, empty or any other value
+/// leaves it off), takes installing mise away from the daemon: its
+/// installer is `MiseInstaller::none()` and its finder never looks `mise`
+/// up ([`guard_mise_lookup`]), so an install that needs mise answers
+/// [`MISE_TAKEN_AWAY`] and runs nothing of this computer. The repository's
+/// `.cargo/config.toml` sets it for every program cargo runs. It only takes
+/// installing away: no variable says where mise comes from.
+pub const NO_MISE_INSTALL: &str = "SMITHAGENTS_NO_MISE_INSTALL";
+
+/// What an install that needs mise answers (409 `mise_missing`) from a
+/// daemon under [`NO_MISE_INSTALL`]: why it found and installed none.
+pub const MISE_TAKEN_AWAY: &str = "mise is not looked up or installed here: this daemon was \
+                                   started with SMITHAGENTS_NO_MISE_INSTALL=1 (the repository \
+                                   sets that variable for everything cargo runs). Start it with \
+                                   SMITHAGENTS_NO_MISE_INSTALL=0 to install mise.";
+
+/// Whether `value`, [`NO_MISE_INSTALL`]'s, takes installing mise away: when
+/// it is exactly `1`.
+pub fn mise_install_taken_away(value: Option<&OsStr>) -> bool {
+    value == Some(OsStr::new("1"))
+}
+
+/// `finder`, with `mise` never looked up ([`CommandFinder::never_looked_up`],
+/// as [`guard_program_lookup`] does for the agent programs) when `value`,
+/// [`NO_MISE_INSTALL`]'s, is exactly `1`; else `finder` as it is.
+pub fn guard_mise_lookup(finder: CommandFinder, value: Option<&OsStr>) -> CommandFinder {
+    if mise_install_taken_away(value) {
+        finder.never_looked_up("mise")
+    } else {
+        finder
+    }
 }
 
 /// The providers among `plugins` the daemon honours, in their order, and,
@@ -216,5 +251,35 @@ mod tests {
             assert!(!finder.looks_up(command), "{command}");
         }
         assert!(finder.looks_up("gh"), "only the agent programs");
+    }
+
+    #[test]
+    fn the_mise_switch_is_on_only_when_its_variable_is_1() {
+        // Unset, `0`, empty, ` 1` and any other value leave it off.
+        for value in [None, Some("0"), Some(""), Some(" 1"), Some("true")] {
+            let value = value.map(OsStr::new);
+            assert!(!mise_install_taken_away(value), "{value:?}");
+            let finder = guard_mise_lookup(CommandFinder::new(Vec::new()), value);
+            assert!(finder.looks_up("mise"), "{value:?}");
+        }
+        let on = Some(OsStr::new("1"));
+        assert!(mise_install_taken_away(on));
+        let finder = guard_mise_lookup(CommandFinder::new(Vec::new()), on);
+        assert!(!finder.looks_up("mise"));
+        assert!(finder.looks_up("gh"), "only mise");
+        assert_eq!(NO_MISE_INSTALL, "SMITHAGENTS_NO_MISE_INSTALL");
+        assert!(MISE_TAKEN_AWAY.contains("SMITHAGENTS_NO_MISE_INSTALL=1"));
+    }
+
+    #[test]
+    fn under_the_mise_switch_the_default_manager_looks_no_mise_up() {
+        assert_eq!(
+            std::env::var_os(NO_MISE_INSTALL).as_deref(),
+            Some(OsStr::new("1")),
+            "{NO_MISE_INSTALL} is 1 in every program cargo runs here \
+             (.cargo/config.toml): run the tests through cargo"
+        );
+        let finder = crate::plugins::ManagerConfig::default().commands;
+        assert!(!finder.looks_up("mise"));
     }
 }

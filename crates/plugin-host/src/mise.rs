@@ -99,11 +99,47 @@ pub enum WriteReason {
     NoHome,
     #[error("a file named mise is there that the daemon does not run")]
     NotOurs,
-    /// A folder the lookup's folder rule refuses, or one another user owns.
-    #[error("other users can write ~/.local/bin")]
-    OthersCanWrite,
+    /// A folder on the way to mise that the lookup's folder rule refuses,
+    /// or one another user owns: which one.
+    #[error("other users can write {0}")]
+    OthersCanWrite(MiseFolder),
     #[error("a file system error")]
     FileSystem,
+}
+
+/// A folder on the way to mise, as a sentence names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum MiseFolder {
+    #[error("the home folder")]
+    Home,
+    #[error("~/.local")]
+    Local,
+    #[error("~/.local/bin")]
+    Bin,
+}
+
+/// What became of a placed file that did not prove itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unproved {
+    /// This install removed it (or it was gone already).
+    Removed,
+    /// The file at the name is no longer the one this install placed (the
+    /// check before the proof, the one before the retry, or the one before
+    /// the removal said so): it was left as it is.
+    Replaced,
+    /// It does not run, and removing it failed: it is still there.
+    NotRemoved,
+}
+
+impl Unproved {
+    /// The word the install's log line names it by.
+    fn word(self) -> &'static str {
+        match self {
+            Unproved::Removed => "removed",
+            Unproved::Replaced => "replaced",
+            Unproved::NotRemoved => "not_removed",
+        }
+    }
 }
 
 /// Why mise was not installed. Each `Display` is a fixed sentence of the
@@ -122,12 +158,9 @@ pub enum MiseInstallError {
     TooLarge,
     Checksum,
     Write(WriteReason),
-    /// The placed file did not prove itself. `removed`: whether this install
-    /// removed it (only while it was still the file it placed), which its
+    /// The placed file did not prove itself; what became of it, which its
     /// sentence says.
-    Proof {
-        removed: bool,
-    },
+    Proof(Unproved),
 }
 
 impl fmt::Display for MiseInstallError {
@@ -164,13 +197,17 @@ impl fmt::Display for MiseInstallError {
                 f,
                 "mise could not be written to ~/.local/bin ({reason}); nothing was installed"
             ),
-            MiseInstallError::Proof { removed: true } => write!(
+            MiseInstallError::Proof(Unproved::Removed) => write!(
                 f,
                 "mise {v} was written to ~/.local/bin but does not run on this runtime, so it was removed; nothing was installed"
             ),
-            MiseInstallError::Proof { removed: false } => write!(
+            MiseInstallError::Proof(Unproved::Replaced) => write!(
                 f,
-                "mise {v} does not run on this runtime; nothing was installed"
+                "mise {v} was written to ~/.local/bin, but the file there now is not the one SmithAgents placed, so it was left as it is; nothing was installed"
+            ),
+            MiseInstallError::Proof(Unproved::NotRemoved) => write!(
+                f,
+                "mise {v} was written to ~/.local/bin but does not run on this runtime, and it could not be removed; remove ~/.local/bin/mise before installing again"
             ),
         }
     }
@@ -316,9 +353,15 @@ impl MiseInstaller {
                 Ok(mise)
             }
             Err(failure) => {
+                // A failed proof's line names what became of the file by a word.
+                let proof = match failure.error {
+                    MiseInstallError::Proof(form) => Some(form.word()),
+                    _ => None,
+                };
                 tracing::warn!(
                     step = %failure.step,
                     kind = failure.kind.map(tracing::field::debug),
+                    proof = proof.map(tracing::field::display),
                     "mise could not be installed into ~/.local/bin"
                 );
                 Err(failure.error)
@@ -347,10 +390,10 @@ impl MiseInstaller {
 
         // Each folder on the way to mise, the home's own among them: another
         // user who could write one could swap what is in it.
-        check_folder(home)?;
-        for dir in [&local, &folder] {
+        check_folder(home, MiseFolder::Home)?;
+        for (dir, which) in [(&local, MiseFolder::Local), (&folder, MiseFolder::Bin)] {
             make_folder(dir).map_err(|e| Failure::io(&e, "folder"))?;
-            check_folder(dir)?;
+            check_folder(dir, which)?;
         }
 
         let (file, mut part) = PartFile::create(&folder)
@@ -389,8 +432,8 @@ impl MiseInstaller {
         let ours = || placed_is_ours(&mise, &part.id, effective_uid());
         #[cfg(not(unix))]
         let ours = || placed_is_ours(&mise, &part.id);
-        let unproved = |removed, kind| Failure {
-            error: MiseInstallError::Proof { removed },
+        let unproved = |form, kind| Failure {
+            error: MiseInstallError::Proof(form),
             step: "proof",
             kind,
         };
@@ -400,16 +443,33 @@ impl MiseInstaller {
         // still swap `mise` in the moment between this last check and the
         // proof's run of it by its name. Closing that would need running the
         // file through its handle, which the built runner does not do.
+        // `CommandFinder::install_all` runs this path once more, as `mise
+        // use`, with no check in between: the same remaining risk.
         if !ours() {
-            return Err(unproved(false, None));
+            return Err(unproved(Unproved::Replaced, None));
         }
-        if let Err(kind) = prove(&mise, &ours).await {
-            // Its own file only: the next lookup must not find a mise that
-            // does not run.
-            let removed = ours() && std::fs::remove_file(&mise).is_ok();
-            return Err(unproved(removed, kind));
+        match prove(&mise, &ours).await {
+            Ok(()) => Ok(mise),
+            Err(Unrun::Replaced) => Err(unproved(Unproved::Replaced, None)),
+            Err(Unrun::Failed(kind)) => {
+                // Its own file only: the next lookup must not find a mise
+                // that does not run.
+                let form = if !ours() {
+                    if gone(&mise) {
+                        Unproved::Removed
+                    } else {
+                        Unproved::Replaced
+                    }
+                } else {
+                    match std::fs::remove_file(&mise) {
+                        Ok(()) => Unproved::Removed,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => Unproved::Removed,
+                        Err(_) => Unproved::NotRemoved,
+                    }
+                };
+                Err(unproved(form, kind))
+            }
         }
-        Ok(mise)
     }
 
     /// The download into `file`, its SHA-256, then its mode through the same
@@ -587,13 +647,13 @@ fn set_folder_mode(_: &Path) -> io::Result<()> {
 /// A folder on the way to mise (the home, `~/.local`, `~/.local/bin`),
 /// links followed, must be a folder (else `FileSystem`: a file, a dangling
 /// link) that the daemon's user or root owns and the lookup's folder rule
-/// accepts (else `OthersCanWrite`): writable by no other user, and by its
-/// group only when the user or root owns it. So no other user can swap what
+/// accepts (else `OthersCanWrite`, naming `which`): writable by no other
+/// user, and by its group only when the user or root owns it. So no other user can swap what
 /// is placed in it, and the next lookup finds it. What the rule does not
 /// close: a folder its group can write is accepted when the user or root
 /// owns it (a private group and umask 002), so a member of that group can
 /// still swap what is in it (the window written beside the proof).
-fn check_folder(folder: &Path) -> Result<(), Failure> {
+fn check_folder(folder: &Path, which: MiseFolder) -> Result<(), Failure> {
     let no_folder = MiseInstallError::Write(WriteReason::FileSystem);
     let meta = match std::fs::metadata(folder) {
         Ok(meta) if meta.is_dir() => meta,
@@ -618,7 +678,7 @@ fn check_folder(folder: &Path) -> Result<(), Failure> {
     };
     if !owned || !is_trusted_dir(folder) {
         return Err(Failure::new(
-            MiseInstallError::Write(WriteReason::OthersCanWrite),
+            MiseInstallError::Write(WriteReason::OthersCanWrite(which)),
             "folder",
         ));
     }
@@ -782,7 +842,7 @@ fn placed_is_ours(path: &Path, placed: &Placed) -> bool {
 /// be `MISE_VERSION`. Else `Err`, with an I/O error's kind when it could not
 /// start or be followed. `ours` is asked again before it is tried once more
 /// ([`proved`]).
-async fn prove(mise: &Path, ours: impl Fn() -> bool) -> Result<(), Option<io::ErrorKind>> {
+async fn prove(mise: &Path, ours: impl Fn() -> bool) -> Result<(), Unrun> {
     let run = || {
         run_command(
             command_at(mise, &["--version".to_string()]),
@@ -795,11 +855,22 @@ async fn prove(mise: &Path, ours: impl Fn() -> bool) -> Result<(), Option<io::Er
     proved(run, ours).await
 }
 
+/// Why the proof did not pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unrun {
+    /// It did not prove itself: an I/O error's kind when it could not start
+    /// or be followed.
+    Failed(Option<io::ErrorKind>),
+    /// Before its retry, the file at the name was no longer the one this
+    /// install placed: it was not run again.
+    Replaced,
+}
+
 /// The proof's rule, given its run: tried once more only after "text file
 /// busy" ([`proof_retries`]), after a pause and only while `ours()` still
 /// holds (the file at the name is still the one this install placed); else
-/// `Err(None)`, and it is not run again.
-async fn proved<R, F>(mut run: R, ours: impl Fn() -> bool) -> Result<(), Option<io::ErrorKind>>
+/// `Unrun::Replaced`, and it is not run again.
+async fn proved<R, F>(mut run: R, ours: impl Fn() -> bool) -> Result<(), Unrun>
 where
     R: FnMut() -> F,
     F: std::future::Future<Output = Result<Option<String>, RunError>>,
@@ -808,7 +879,7 @@ where
     if answer.as_ref().is_err_and(proof_retries) {
         tokio::time::sleep(PROOF_RETRY).await;
         if !ours() {
-            return Err(None);
+            return Err(Unrun::Replaced);
         }
         answer = run().await;
     }
@@ -816,9 +887,16 @@ where
         Ok(Some(line)) if first_version(&line).is_some_and(|v| v.to_string() == MISE_VERSION) => {
             Ok(())
         }
-        Err(RunError::Spawn(e) | RunError::Lost(e)) => Err(Some(e.kind())),
-        Ok(_) | Err(RunError::Timeout | RunError::TooMuchOutput | RunError::Status(_)) => Err(None),
+        Err(RunError::Spawn(e) | RunError::Lost(e)) => Err(Unrun::Failed(Some(e.kind()))),
+        Ok(_) | Err(RunError::Timeout | RunError::TooMuchOutput | RunError::Status(_)) => {
+            Err(Unrun::Failed(None))
+        }
     }
+}
+
+/// Whether the name `path` itself is gone (a link is not followed).
+fn gone(path: &Path) -> bool {
+    matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
 }
 
 /// Whether a proof that could not start is tried once more: only after
@@ -1234,7 +1312,7 @@ mod tests {
                 }
             }
         };
-        assert_eq!(proved(run, || false).await, Err(None));
+        assert_eq!(proved(run, || false).await, Err(Unrun::Replaced));
         assert_eq!(runs.load(Ordering::SeqCst), 1, "not run again");
         runs.store(0, Ordering::SeqCst);
         assert_eq!(proved(run, || true).await, Ok(()));

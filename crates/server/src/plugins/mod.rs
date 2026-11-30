@@ -7,6 +7,7 @@ mod embedded;
 mod manager;
 mod settings;
 
+pub use agents::{guard_mise_lookup, mise_install_taken_away, MISE_TAKEN_AWAY, NO_MISE_INSTALL};
 pub use agents::{
     guard_program_lookup, AgentProvider, ADAPTERS, AGENT_PROGRAM_COMMANDS, NO_PROGRAM_LOOKUP,
 };

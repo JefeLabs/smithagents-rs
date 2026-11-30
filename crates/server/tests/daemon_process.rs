@@ -2209,7 +2209,8 @@ async fn the_first_pass_starts_a_queued_intent_under_the_assigned_sign_in() {
 #[cfg(unix)]
 impl Daemon {
     /// Starts `smithagentsd --home <home> --claude-bin <fake-claude> <extra>`
-    /// with `env` as its whole environment, logging to `<dir>/<name>.log`.
+    /// with `env` as its whole environment, and both switches, logging to
+    /// `<dir>/<name>.log`.
     fn spawn_in_env(
         dir: &Path,
         name: &str,
@@ -2227,6 +2228,13 @@ impl Daemon {
             .args(extra)
             .env_clear()
             .envs(env.iter().map(|(name, value)| (*name, value)))
+            // Cleared above, so cargo's `[env]` does not reach this daemon:
+            // both switches are set here, after the test's own pairs, so no
+            // list takes them away. Without them its finder would look up
+            // this computer's mise and agent programs, and its installer
+            // would be the published one for a home that exists.
+            .env("SMITHAGENTS_NO_PROGRAM_LOOKUP", "1")
+            .env("SMITHAGENTS_NO_MISE_INSTALL", "1")
             .stdin(Stdio::null())
             .stdout(out)
             .stderr(err)
@@ -2755,10 +2763,94 @@ fn every_test_has_installing_mise_taken_away() {
     );
 }
 
+// Every program a test starts inherits cargo's `[env]`, both switches among
+// them (SMITHAGENTS_NO_PROGRAM_LOOKUP and SMITHAGENTS_NO_MISE_INSTALL),
+// unless its environment is cleared. Each file that clears one is named here
+// with, in a word, how the switches still reach a daemon it starts, so that
+// the next one is not missed.
+#[test]
+fn every_cleared_environment_keeps_both_switches() {
+    const KEPT: [(&str, &str); 6] = [
+        (
+            "crates/server/tests/daemon_process.rs",
+            "spawn_in_env sets them",
+        ),
+        (
+            "crates/server/src/child_env.rs",
+            "an agent's process, no daemon",
+        ),
+        (
+            "crates/plugin-host/src/secrets.rs",
+            "a plugin's command, no daemon",
+        ),
+        (
+            "crates/client/src/remote/scripts.rs",
+            "the fake remote's wrapper exports them",
+        ),
+        (
+            "tools/fake-ssh/src/main.rs",
+            "the fake remote's wrapper exports them",
+        ),
+        (
+            "tools/test-support/src/remote.rs",
+            "its wrapper exports them",
+        ),
+    ];
+    fn rust_files(dir: &Path, into: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                rust_files(&path, into);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                into.push(path);
+            }
+        }
+    }
+    let root = std::fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
+    let mut files = Vec::new();
+    for (group, parts) in [("crates", &["src", "tests"][..]), ("tools", &["src"][..])] {
+        for member in std::fs::read_dir(root.join(group)).unwrap() {
+            let member = member.unwrap().path();
+            for part in parts {
+                rust_files(&member.join(part), &mut files);
+            }
+        }
+    }
+    assert!(
+        files.len() > 100,
+        "the sources were not found under {}",
+        root.display()
+    );
+    let mut unlisted: Vec<String> = files
+        .iter()
+        .filter(|file| {
+            std::fs::read_to_string(file)
+                .unwrap()
+                .contains(concat!("env_clear", "("))
+        })
+        .map(|file| {
+            file.strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|file| !KEPT.iter().any(|(kept, _)| kept == file))
+        .collect();
+    unlisted.sort();
+    assert!(
+        unlisted.is_empty(),
+        "these files clear an environment, so cargo's [env] does not reach what they start: \
+         give a daemon they start both switches, then name each here with how: {unlisted:?}"
+    );
+}
+
 // Under the switch a daemon never installs mise and never looks this
 // computer's own mise up: an install of the feedback plugin's `gh` (its
 // manifest's mise spec is `gh`, and no flag gives its file) answers
-// `mise_missing`. A stand-in named `mise`, first on the daemon's `PATH`
+// `mise_missing`, saying why. A stand-in named `mise`, first on the daemon's `PATH`
 // (then only `/usr/bin` and `/bin`), only writes a marker: were the look-up
 // not taken away, it would run there, never this computer's own mise. The
 // daemon's `HOME` is a folder that is not there: were installing not taken
@@ -2778,6 +2870,8 @@ async fn under_the_switch_an_install_runs_no_mise_and_installs_none() {
     let home = tmp.path().join("home");
     let bin = tmp.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
+    // Whatever the umask: a folder others could write would fail the trust rule.
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     let marker = tmp.path().join("mise.ran");
     let marker_text = marker.to_str().unwrap();
     assert!(
@@ -2826,12 +2920,9 @@ async fn under_the_switch_an_install_runs_no_mise_and_installs_none() {
             assert_eq!(code, "mise_missing");
             assert_eq!(
                 message,
-                format!(
-                    "mise is not installed, and SmithAgents has no mise for this kind of machine \
-                     ({} {}); install it from https://mise.jdx.dev, then try again",
-                    std::env::consts::OS,
-                    std::env::consts::ARCH
-                )
+                "mise is not looked up or installed here: this daemon was started with \
+                 SMITHAGENTS_NO_MISE_INSTALL=1 (the repository sets that variable for everything \
+                 cargo runs). Start it with SMITHAGENTS_NO_MISE_INSTALL=0 to install mise."
             );
         }
         other => panic!(
@@ -2843,6 +2934,18 @@ async fn under_the_switch_an_install_runs_no_mise_and_installs_none() {
     let log = daemon.log_text();
     assert!(!marker.exists(), "the stand-in named mise ran; log:\n{log}");
     assert!(!log.contains(MISE_INSTALL_STARTED), "{log}");
+    let said: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("SMITHAGENTS_NO_MISE_INSTALL is 1"))
+        .collect();
+    assert_eq!(said.len(), 1, "once, at the start:\n{log}");
+    assert!(
+        said[0].contains(
+            "INFO smithagentsd: SMITHAGENTS_NO_MISE_INSTALL is 1: mise is neither looked up nor \
+             installed"
+        ),
+        "{log}"
+    );
     assert!(!no_home.exists(), "nothing was written for a home");
     assert!(daemon.exited().is_none(), "log:\n{log}");
 }

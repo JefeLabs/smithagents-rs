@@ -26,8 +26,8 @@ pub use dylib::{builtin_plugins_dir, DylibRuntime};
 pub use http::HttpPolicy;
 pub use linked::LinkedRuntime;
 pub use mise::{
-    build_target, MiseInstallError, MiseInstaller, MiseRelease, WriteReason, MISE_DOWNLOAD_BASE,
-    MISE_PLACE, MISE_RELEASES, MISE_VERSION,
+    build_target, MiseFolder, MiseInstallError, MiseInstaller, MiseRelease, Unproved, WriteReason,
+    MISE_DOWNLOAD_BASE, MISE_PLACE, MISE_RELEASES, MISE_VERSION,
 };
 pub use runtime::{CallError, LoadError, PluginRuntime};
 pub use secrets::{

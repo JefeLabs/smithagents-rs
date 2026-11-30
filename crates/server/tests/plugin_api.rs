@@ -811,8 +811,9 @@ enum MiseReply {
     File(Vec<u8>),
     /// This status, with no body.
     Status(u16),
-    /// No answer: the connection is held open.
-    Stall,
+    /// No answer: the connection is held open until the channel says
+    /// `true`, then closed.
+    Stall(tokio::sync::watch::Receiver<bool>),
 }
 
 /// A loopback stand-in for mise's release host, written by hand (as the
@@ -827,7 +828,6 @@ async fn mise_host(reply: MiseReply) -> (u16, Arc<AtomicUsize>) {
     let requests = Arc::new(AtomicUsize::new(0));
     let seen = requests.clone();
     tokio::spawn(async move {
-        let mut held = Vec::new();
         while let Ok((mut stream, _)) = listener.accept().await {
             let mut head = Vec::new();
             let mut buf = [0u8; 1024];
@@ -852,8 +852,12 @@ async fn mise_host(reply: MiseReply) -> (u16, Arc<AtomicUsize>) {
                     "HTTP/1.1 {code} Refused\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 )
                 .into_bytes(),
-                MiseReply::Stall => {
-                    held.push(stream);
+                MiseReply::Stall(release) => {
+                    let mut release = release.clone();
+                    tokio::spawn(async move {
+                        let _ = release.wait_for(|go| *go).await;
+                        drop(stream);
+                    });
                     continue;
                 }
             };
@@ -1348,7 +1352,8 @@ async fn a_failure_after_mise_was_installed_says_that_mise_stays() {
 async fn a_second_install_is_refused_while_mise_downloads() {
     let (dir, home) = (TempDir::new().unwrap(), TempDir::new().unwrap());
     let bytes = served_mise(dir.path());
-    let (port, requests) = mise_host(MiseReply::Stall).await;
+    let (release, held) = tokio::sync::watch::channel(false);
+    let (port, requests) = mise_host(MiseReply::Stall(held)).await;
     let fx = mise_app(dir.path(), port, &bytes, home.path()).await;
     assert!(!fx.state.plugins.installing(), "nothing installs yet");
 
@@ -1365,7 +1370,13 @@ async fn a_second_install_is_refused_while_mise_downloads() {
     let (status, body) = fx.post("/v1/plugins/failing/commands/fail/install").await;
     assert_error(status, &body, StatusCode::CONFLICT, "install_in_progress");
     assert_eq!(mise_log(dir.path(), "fail"), "", "a second mise ran");
-    first.abort();
+
+    // The stand-in closes the connection: the install ends, and with it the
+    // activity the idle monitor counts.
+    release.send(true).unwrap();
+    let response = first.await.unwrap().unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert!(!fx.state.plugins.installing(), "the install ended");
 }
 
 #[tokio::test]

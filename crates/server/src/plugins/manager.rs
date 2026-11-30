@@ -182,6 +182,12 @@ pub enum ManagerError {
     UnknownRecord,
     #[error(transparent)]
     Store(#[from] StoreError),
+    /// An install found no mise with a finder that never looks `mise` up:
+    /// the daemon's under SMITHAGENTS_NO_MISE_INSTALL=1
+    /// ([`agents::guard_mise_lookup`]), whose installer installs none either.
+    /// Its text is [`agents::MISE_TAKEN_AWAY`].
+    #[error("{}", agents::MISE_TAKEN_AWAY)]
+    MiseTakenAway,
 }
 
 /// As derived, except `CommandSecret { key: "token", .. }`: its sentence is
@@ -212,6 +218,7 @@ impl fmt::Debug for ManagerError {
             ManagerError::NotATicket => f.write_str("NotATicket"),
             ManagerError::UnknownRecord => f.write_str("UnknownRecord"),
             ManagerError::Store(e) => f.debug_tuple("Store").field(e).finish(),
+            ManagerError::MiseTakenAway => f.write_str("MiseTakenAway"),
         }
     }
 }
