@@ -244,8 +244,9 @@ impl HostServices {
     /// request before it is handed to the HTTP client, without resolving a
     /// secret or sending anything: where it goes (scheme, host and port),
     /// its method, its headers, its body's size, and the secrets its `auth`
-    /// names, each declared and allowed for its host. Two checks of the
-    /// send are not made: the handle's request budget, and the one made as
+    /// names, each declared and allowed for its host. Three checks of the
+    /// send are not made: the handle's request budget, the resolved secret
+    /// (that it is found and is a valid header value), and the one made as
     /// the host's name is resolved (that every address it has is public),
     /// since nothing is resolved here.
     ///
@@ -432,10 +433,13 @@ impl CallHandle {
 
 impl fmt::Debug for CallHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CallHandle")
-            .field("plugin", &self.0.services.plugin)
-            .field("purpose", &self.0.rules)
-            .field("requests", &self.0.requests.load(Ordering::Relaxed))
+        let mut out = f.debug_struct("CallHandle");
+        out.field("plugin", &self.0.services.plugin);
+        // `begin_call` makes every call handle, always with a call's rules.
+        if let Rules::Call(purpose) = self.0.rules {
+            out.field("purpose", &purpose);
+        }
+        out.field("requests", &self.0.requests.load(Ordering::Relaxed))
             .finish()
     }
 }

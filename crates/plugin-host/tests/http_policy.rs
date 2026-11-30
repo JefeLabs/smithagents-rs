@@ -1152,3 +1152,10 @@ fn check_request_names_host_and_path_and_refuses_what_a_send_would() {
     );
     assert_eq!(asked.0.load(Ordering::SeqCst), 0, "a secret was resolved");
 }
+
+#[test]
+fn a_call_handle_shows_its_purpose_alone() {
+    let call = services(loopback()).begin_call(CallPurpose::Plan);
+    let shown = format!("{call:?}");
+    assert!(shown.contains("purpose: Plan,"), "{shown}");
+}

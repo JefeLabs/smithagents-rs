@@ -1179,8 +1179,9 @@ sync's lines are (100 lines of at most 2 KiB).
 secret and sending nothing, and answers where the request goes as a person
 is to be shown it: the host, with its port when that is not the scheme's
 default, and the path with its query. A refused request is
-`HttpError::Denied` with the send's reason. Two checks of the send it
-cannot make: the request budget, and the check made as the host's name is
+`HttpError::Denied` with the send's reason. Three checks of the send are
+not made: the handle's request budget, the resolved secret (that it is
+found and is a valid header value), and the one made as the host's name is
 resolved, that every address it has is public.
 
 ## Secrets
