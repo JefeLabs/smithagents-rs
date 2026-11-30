@@ -10,7 +10,7 @@
 //! `--version` prints the version line and exits 0 before any of that.
 
 use std::error::Error;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::future::{Future, IntoFuture as _};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -35,8 +35,8 @@ use smithagents_server::lifecycle::{
 use smithagents_server::limits::{LimitsMonitor, SysinfoProbe, SystemClock};
 use smithagents_server::paths::{ensure_private_real_dir, Paths};
 use smithagents_server::plugins::{
-    builtin_plugins_dir, discover, embedded_first, load_runtime, LoadedPlugin, ManagerConfig,
-    PluginManager,
+    builtin_plugins_dir, discover, embedded_first, guard_program_lookup, load_runtime,
+    LoadedPlugin, ManagerConfig, PluginManager, NO_PROGRAM_LOOKUP,
 };
 use smithagents_server::queue::Scheduler;
 use smithagents_server::secrets::SecretsService;
@@ -315,7 +315,7 @@ async fn run(
 
     let bus = EventBus::new(EVENT_BUFFER);
     // Before `--claude-bin` goes to the harness, which runs it as given.
-    let commands = program_finder(&opts);
+    let commands = program_finder(&opts, std::env::var_os(NO_PROGRAM_LOOKUP).as_deref());
     let harness = Arc::new(ClaudeCodeHarness {
         bin: opts.claude_bin,
     });
@@ -450,8 +450,11 @@ async fn run(
 
 /// `CommandFinder::default()` with the overrides the three flags make:
 /// `--claude-bin` for `claude`, `--agy-bin` for `agy`, `--codex-bin` for `codex`.
-fn program_finder(opts: &Options) -> CommandFinder {
-    [
+/// When `no_lookup`, the value of SMITHAGENTS_NO_PROGRAM_LOOKUP, is exactly
+/// `1`, each of the three that no flag overrides is never looked up
+/// ([`guard_program_lookup`]).
+fn program_finder(opts: &Options, no_lookup: Option<&OsStr>) -> CommandFinder {
+    let finder = [
         ("--claude-bin", &opts.claude_bin, "claude"),
         ("--agy-bin", &opts.agy_bin, "agy"),
         ("--codex-bin", &opts.codex_bin, "codex"),
@@ -463,7 +466,8 @@ fn program_finder(opts: &Options) -> CommandFinder {
             Some(over) => finder.with_override(command, over),
             None => finder,
         },
-    )
+    );
+    guard_program_lookup(finder, no_lookup)
 }
 
 /// Finds the plugins, builds a runtime for each and starts the manager with
@@ -828,16 +832,14 @@ mod tests {
             Ok(Invocation::Run(o)) => o,
             other => panic!("{other:?}"),
         };
-        let none = program_finder(&opts(&[]));
+        let none = program_finder(&opts(&[]), None);
         for command in ["claude", "agy", "codex"] {
             assert_eq!(none.overridden(command), None, "{command}");
         }
-        let given = program_finder(&opts(&[
-            "--claude-bin",
-            "/bin/fake",
-            "--agy-bin",
-            "agy-dev",
-        ]));
+        let given = program_finder(
+            &opts(&["--claude-bin", "/bin/fake", "--agy-bin", "agy-dev"]),
+            None,
+        );
         assert_eq!(
             given.overridden("claude").map(|o| (o.flag.as_str(), &o.to)),
             Some(("--claude-bin", &OverrideTo::Path("/bin/fake".into())))
@@ -848,5 +850,33 @@ mod tests {
         );
         assert_eq!(given.overridden("codex"), None);
         assert!(USAGE.contains("[--claude-bin <path>] [--agy-bin <path>] [--codex-bin <path>]"));
+    }
+
+    #[test]
+    fn the_guard_is_on_only_when_its_variable_is_1_and_never_for_a_flag_s_command() {
+        use smithagents_server::plugins::AGENT_PROGRAM_COMMANDS;
+
+        let opts = |args: &[&str]| match parse(args) {
+            Ok(Invocation::Run(o)) => o,
+            other => panic!("{other:?}"),
+        };
+        // Unset, `0` and empty leave it off: every command is looked up.
+        for value in [None, Some("0"), Some("")] {
+            let finder = program_finder(&opts(&[]), value.map(OsStr::new));
+            for command in AGENT_PROGRAM_COMMANDS {
+                assert!(finder.looks_up(command), "{value:?}: {command}");
+            }
+        }
+        let on = program_finder(&opts(&[]), Some(OsStr::new("1")));
+        for command in AGENT_PROGRAM_COMMANDS {
+            assert!(!on.looks_up(command), "{command}");
+        }
+        assert!(on.looks_up("gh"), "only the three");
+        // A flag's command keeps its override, and is not guarded.
+        let flagged = program_finder(&opts(&["--claude-bin", "/bin/fake"]), Some(OsStr::new("1")));
+        assert!(flagged.overridden("claude").is_some());
+        assert!(flagged.looks_up("claude"));
+        assert!(!flagged.looks_up("agy"));
+        assert!(!flagged.looks_up("codex"));
     }
 }

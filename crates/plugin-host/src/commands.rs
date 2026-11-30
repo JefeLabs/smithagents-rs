@@ -11,7 +11,7 @@
 //! [`run_command`]: stdin closed, stderr discarded, a timeout, and only the
 //! exit status in errors.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -211,7 +211,8 @@ impl CommandOverride {
 }
 
 /// Finds commands in a fixed list of directories, each command unless an
-/// override gives its file or another name ([`CommandFinder::with_override`]).
+/// override gives its file or another name ([`CommandFinder::with_override`]),
+/// or it is never looked up ([`CommandFinder::never_looked_up`]).
 /// The daemon uses [`CommandFinder::default`]; tests give their own
 /// directories.
 #[derive(Debug, Clone)]
@@ -219,6 +220,8 @@ pub struct CommandFinder {
     dirs: Vec<PathBuf>,
     /// By the command's name.
     overrides: BTreeMap<String, CommandOverride>,
+    /// The commands found only through an override.
+    never: BTreeSet<String>,
 }
 
 impl Default for CommandFinder {
@@ -273,6 +276,7 @@ impl CommandFinder {
         CommandFinder {
             dirs: kept,
             overrides: BTreeMap::new(),
+            never: BTreeSet::new(),
         }
     }
 
@@ -287,6 +291,21 @@ impl CommandFinder {
     /// The override of `command`, if a flag gave one.
     pub fn overridden(&self, command: &str) -> Option<&CommandOverride> {
         self.overrides.get(command)
+    }
+
+    /// This finder, with `command` never looked up in the directories:
+    /// [`Self::find`] finds it only through an override, which still
+    /// answers first ([`Self::with_override`]: a flag always wins). The
+    /// daemon's guard for the programs a test must never run.
+    pub fn never_looked_up(mut self, command: &str) -> CommandFinder {
+        self.never.insert(command.to_owned());
+        self
+    }
+
+    /// Whether [`Self::find`] looks `command` up in the directories when no
+    /// override names it: false once [`Self::never_looked_up`] named it.
+    pub fn looks_up(&self, command: &str) -> bool {
+        !self.never.contains(command)
     }
 
     /// The directories searched, in order.
@@ -305,7 +324,8 @@ impl CommandFinder {
     /// owns it and whoever can write it, and otherwise `name` is not found:
     /// the directories are never searched in its place. Its name is looked
     /// up in the directories as `name` would be, and must itself be a bare
-    /// command name.
+    /// command name. Without an override, a name [`Self::never_looked_up`]
+    /// gave is not found.
     pub fn find(&self, name: &str) -> Option<PathBuf> {
         if !CommandDecl::is_valid_name(name) {
             return None;
@@ -313,6 +333,7 @@ impl CommandFinder {
         match self.overrides.get(name).map(|over| &over.to) {
             Some(OverrideTo::Path(path)) => is_executable_file(path).then(|| path.clone()),
             Some(OverrideTo::Name(other)) => self.look_up(other),
+            None if self.never.contains(name) => None,
             None => self.look_up(name),
         }
     }

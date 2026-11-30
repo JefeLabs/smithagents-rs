@@ -1796,3 +1796,61 @@ fn a_finder_s_debug_never_prints_an_override_s_file() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_command_never_looked_up_is_not_found_in_the_folders_and_never_runs() {
+    let dir = TempDir::new().unwrap();
+    // A stand-in that marks each run.
+    let ran = dir.path().join("ran");
+    let claude = script(
+        dir.path(),
+        "claude",
+        &format!("touch '{}'\necho 9.9.9", ran.display()),
+    );
+    let agy = script(dir.path(), "agy", "echo 9.9.9");
+    assert_eq!(finder(&dir).find("claude"), Some(claude));
+    let guarded = finder(&dir).never_looked_up("claude");
+    assert!(!guarded.looks_up("claude"));
+    assert_eq!(guarded.find("claude"), None);
+    assert_eq!(
+        guarded.check(&decl("claude", Some("1.0.0"), &[])).await,
+        CommandState::Missing {
+            reason: MissingReason::NotFound
+        }
+    );
+    assert!(!ran.exists(), "the stand-in never ran");
+    // Every other command is looked up as before.
+    assert!(guarded.looks_up("agy"));
+    assert_eq!(guarded.find("agy"), Some(agy));
+}
+
+#[test]
+fn an_override_still_answers_for_a_command_never_looked_up() {
+    let (dir, elsewhere) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    script(dir.path(), "claude", "exit 0"); // in the folders: never used
+    let given = script(elsewhere.path(), "my-claude", "exit 0");
+    let dev = script(dir.path(), "claude-dev", "exit 0");
+    let file = CommandOverride {
+        flag: "--claude-bin".into(),
+        to: OverrideTo::Path(given.clone()),
+    };
+    let name = CommandOverride {
+        flag: "--claude-bin".into(),
+        to: OverrideTo::Name("claude-dev".into()),
+    };
+    // Whichever is said first.
+    for f in [
+        finder(&dir)
+            .never_looked_up("claude")
+            .with_override("claude", file.clone()),
+        finder(&dir)
+            .with_override("claude", file)
+            .never_looked_up("claude"),
+    ] {
+        assert_eq!(f.find("claude"), Some(given.clone()));
+    }
+    let named = finder(&dir)
+        .never_looked_up("claude")
+        .with_override("claude", name);
+    assert_eq!(named.find("claude"), Some(dev));
+}
