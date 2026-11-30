@@ -22,6 +22,7 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 #[cfg(unix)]
 use crate::commands::effective_uid;
+use crate::commands::CHECK_ENV;
 use crate::commands::{command_at, first_version, is_trusted_dir};
 use crate::http::USER_AGENT;
 use crate::secrets::{run_command, FirstLine, RunError, COMMAND_TIMEOUT};
@@ -126,6 +127,7 @@ pub enum Unproved {
     /// The file at the name is no longer the one this install placed (the
     /// check before the proof, the one before the retry, or the one before
     /// the removal said so): it was left as it is.
+    /// A file gone before the proof ran is answered with this form too.
     Replaced,
     /// It does not run, and removing it failed: it is still there.
     NotRemoved,
@@ -648,11 +650,12 @@ fn set_folder_mode(_: &Path) -> io::Result<()> {
 /// links followed, must be a folder (else `FileSystem`: a file, a dangling
 /// link) that the daemon's user or root owns and the lookup's folder rule
 /// accepts (else `OthersCanWrite`, naming `which`): writable by no other
-/// user, and by its group only when the user or root owns it. So no other user can swap what
-/// is placed in it, and the next lookup finds it. What the rule does not
-/// close: a folder its group can write is accepted when the user or root
-/// owns it (a private group and umask 002), so a member of that group can
-/// still swap what is in it (the window written beside the proof).
+/// user, and by its group only when the user or root owns it. So no other
+/// user can swap what is placed in it, and the next lookup finds it. What
+/// the rule does not close: a folder its group can write is accepted when
+/// the user or root owns it (a private group and umask 002), so a member of
+/// that group can still swap what is in it (the window written beside the
+/// proof).
 fn check_folder(folder: &Path, which: MiseFolder) -> Result<(), Failure> {
     let no_folder = MiseInstallError::Write(WriteReason::FileSystem);
     let meta = match std::fs::metadata(folder) {
@@ -838,7 +841,8 @@ fn placed_is_ours(path: &Path, placed: &Placed) -> bool {
 
 /// `mise --version` of the placed file, with `MISE_DISABLE_UPDATE_WARNING=1`
 /// (so it neither asks the network for its releases nor prints update
-/// warnings), its standard output's first line only: its first version must
+/// warnings) and the other variables every check gives ([`CHECK_ENV`]),
+/// its standard output's first line only: its first version must
 /// be `MISE_VERSION`. Else `Err`, with an I/O error's kind when it could not
 /// start or be followed. `ours` is asked again before it is tried once more
 /// ([`proved`]).
@@ -847,7 +851,7 @@ async fn prove(mise: &Path, ours: impl Fn() -> bool) -> Result<(), Unrun> {
         run_command(
             command_at(mise, &["--version".to_string()]),
             &[],
-            &[("MISE_DISABLE_UPDATE_WARNING", "1")],
+            &CHECK_ENV,
             COMMAND_TIMEOUT,
             FirstLine,
         )

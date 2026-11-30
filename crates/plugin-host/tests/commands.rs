@@ -2152,3 +2152,116 @@ async fn a_mise_never_looked_up_is_never_run() {
     );
     assert_eq!(mise_args(dir.path()), None, "mise ran");
 }
+
+// ---------------------------------------------------------------- a check never makes mise install
+//
+// A command found through mise's shims is mise itself: a shim whose pinned
+// version is not installed begins an install when it is run, also with
+// `--version`, unless `MISE_NOT_FOUND_AUTO_INSTALL` is `false`.
+
+/// The shell that writes the three variables every check gives a command,
+/// on one line (`unset` for each it was not given), to `<dir>/<name>.seen`.
+fn writes_mise_variables(dir: &Path, name: &str) -> String {
+    format!(
+        "printf '%s %s %s\\n' \"${{MISE_NOT_FOUND_AUTO_INSTALL-unset}}\" \
+         \"${{MISE_DISABLE_UPDATE_WARNING-unset}}\" \"${{MISE_STATE_DIR-unset}}\" > '{}'",
+        dir.join(format!("{name}.seen")).display()
+    )
+}
+
+/// What a stand-in wrote of the three.
+fn mise_variables_seen(dir: &Path, name: &str) -> String {
+    fs::read_to_string(dir.join(format!("{name}.seen"))).unwrap()
+}
+
+/// The three as a program the host gives none of them sees them: the test
+/// process's own values, `unset` for each it does not have.
+fn mise_variables_inherited() -> String {
+    let names = [
+        "MISE_NOT_FOUND_AUTO_INSTALL",
+        "MISE_DISABLE_UPDATE_WARNING",
+        "MISE_STATE_DIR",
+    ];
+    let values = names.map(|name| std::env::var(name).unwrap_or_else(|_| "unset".into()));
+    format!("{}\n", values.join(" "))
+}
+
+#[tokio::test]
+async fn a_version_check_gives_mise_s_three_variables() {
+    let dir = TempDir::new().unwrap();
+    script(
+        dir.path(),
+        "example-cli",
+        &format!(
+            "{}\necho example-cli 1.2.3",
+            writes_mise_variables(dir.path(), "example-cli")
+        ),
+    );
+    let state = finder(&dir)
+        .check(&decl("example-cli", Some("1.0.0"), &[]))
+        .await;
+    assert!(
+        matches!(&state, CommandState::Ready { version: Some(v), .. } if *v == semver::Version::new(1, 2, 3)),
+        "{state:?}"
+    );
+    assert_eq!(
+        mise_variables_seen(dir.path(), "example-cli"),
+        "false 1 /dev/null/mise\n"
+    );
+}
+
+#[tokio::test]
+async fn a_caller_s_variable_does_not_win_over_the_check_s_three() {
+    let dir = TempDir::new().unwrap();
+    script(
+        dir.path(),
+        "example-cli",
+        &format!(
+            "{}\nprintf '%s\\n' \"${{T5_KEPT-unset}}\" >> '{}'\necho example-cli 1.2.3",
+            writes_mise_variables(dir.path(), "example-cli"),
+            dir.path().join("example-cli.seen").display()
+        ),
+    );
+    finder(&dir)
+        .check_with(
+            &decl("example-cli", Some("1.0.0"), &[]),
+            &[
+                ("MISE_NOT_FOUND_AUTO_INSTALL", "true"),
+                ("MISE_STATE_DIR", "/path/to/state"),
+                ("T5_KEPT", "kept"),
+            ],
+        )
+        .await;
+    assert_eq!(
+        mise_variables_seen(dir.path(), "example-cli"),
+        "false 1 /dev/null/mise\nkept\n",
+        "the caller's other variables still reach it"
+    );
+}
+
+#[tokio::test]
+async fn an_install_s_mise_use_is_no_check_and_is_given_none_of_them() {
+    let dir = TempDir::new().unwrap();
+    // `gh` is there already: the check after the install runs it.
+    script(
+        dir.path(),
+        "gh",
+        &format!(
+            "{}\necho gh version 2.41.0",
+            writes_mise_variables(dir.path(), "gh")
+        ),
+    );
+    fake_mise(dir.path(), &writes_mise_variables(dir.path(), "mise"));
+    let state = finder(&dir).install(&gh()).await.unwrap();
+    assert!(matches!(state, CommandState::Ready { .. }), "{state:?}");
+    assert_eq!(
+        mise_variables_seen(dir.path(), "mise"),
+        mise_variables_inherited(),
+        "mise use --global is run as built"
+    );
+    assert_eq!(
+        mise_variables_seen(dir.path(), "gh"),
+        "false 1 /dev/null/mise\n",
+        "the check after it is a check"
+    );
+}

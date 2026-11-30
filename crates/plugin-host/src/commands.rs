@@ -30,6 +30,20 @@ use crate::secrets::{
 pub const MISE_INSTALL_URL: &str = "https://mise.jdx.dev";
 /// The longest `mise use` may run.
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// What every `--version` the host runs to check a command is given, over
+/// the caller's variables ([`version_line`]). A command found through
+/// mise's shims is mise itself, and a shim whose pinned version is not
+/// installed begins an install when it is run, also with `--version`,
+/// unless `MISE_NOT_FOUND_AUTO_INSTALL` is `false`. With these three, mise
+/// installs nothing, writes nothing (its state goes to a path that cannot
+/// exist) and asks the network nothing, and a shim still prints its
+/// program's version. An install's `mise use` is no check, and is not given
+/// them.
+pub(crate) const CHECK_ENV: [(&str, &str); 3] = [
+    ("MISE_NOT_FOUND_AUTO_INSTALL", "false"),
+    ("MISE_DISABLE_UPDATE_WARNING", "1"),
+    ("MISE_STATE_DIR", "/dev/null/mise"),
+];
 
 /// What a check found.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -415,6 +429,15 @@ impl CommandFinder {
     /// always). Every other name is passed as given, a reserved one (`PATH`,
     /// `HOME`, `LD_*`, `DYLD_*`) too, so a caller passes only variables the
     /// manifest's rule has already checked (an agent provider's `fixed_env`).
+    ///
+    /// A check never makes mise install: the command may be a mise shim,
+    /// which begins an install of its pinned version when that version is
+    /// missing, also when it is only asked for its version. So
+    /// `<command> --version` is also given `MISE_NOT_FOUND_AUTO_INSTALL=false`,
+    /// `MISE_DISABLE_UPDATE_WARNING=1` and `MISE_STATE_DIR=/dev/null/mise`
+    /// ([`CHECK_ENV`]), which a caller's variable of the same name does not
+    /// replace: mise then installs nothing, writes nothing and asks the
+    /// network nothing, and the shim still prints the version.
     pub async fn check_with(&self, decl: &CommandDecl, env: &[(&str, &str)]) -> CommandState {
         let Some(path) = self.find(&decl.name) else {
             return CommandState::Missing {
@@ -429,17 +452,7 @@ impl CommandFinder {
         };
         // Never given the command's secrets: its version is read without
         // them, with the caller's variables only.
-        let args = ["--version".to_string()];
-        let line = run_command(
-            command_at(&path, &args),
-            &[],
-            env,
-            COMMAND_TIMEOUT,
-            FirstLine,
-        )
-        .await
-        .ok()
-        .flatten();
+        let line = version_line(&path, env).await;
         match line.as_deref().and_then(first_version) {
             None => CommandState::UnknownVersion { path },
             Some(found) if found < *min => CommandState::TooOld { found },
@@ -721,6 +734,25 @@ pub(crate) fn command_at(path: &Path, args: &[String]) -> tokio::process::Comman
     #[cfg(unix)]
     cmd.current_dir("/");
     cmd
+}
+
+/// `<path> --version` as every check runs it, the one place each goes
+/// through: from `/`, for at most 10 s, with no secret, given `env` and then
+/// [`CHECK_ENV`], which wins over a variable of `env` of the same name. The
+/// first line it printed, trimmed; `None` when it printed none or failed.
+async fn version_line(path: &Path, env: &[(&str, &str)]) -> Option<String> {
+    let args = ["--version".to_string()];
+    let own: Vec<(&str, &str)> = env.iter().copied().chain(CHECK_ENV).collect();
+    run_command(
+        command_at(path, &args),
+        &[],
+        &own,
+        COMMAND_TIMEOUT,
+        FirstLine,
+    )
+    .await
+    .ok()
+    .flatten()
 }
 
 // What the daemon runs must not be something another user could have put

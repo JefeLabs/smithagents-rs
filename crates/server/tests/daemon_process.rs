@@ -2785,7 +2785,7 @@ fn every_cleared_environment_keeps_both_switches() {
         ),
         (
             "crates/client/src/remote/scripts.rs",
-            "the fake remote's wrapper exports them",
+            "its own tests' shell stand-ins, no daemon of the build",
         ),
         (
             "tools/fake-ssh/src/main.rs",
@@ -2797,8 +2797,12 @@ fn every_cleared_environment_keeps_both_switches() {
         ),
     ];
     fn rust_files(dir: &Path, into: &mut Vec<PathBuf>) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            // A member without `src` or `tests`: only a folder that is not
+            // there is skipped.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => panic!("{} could not be read: {e}", dir.display()),
         };
         for entry in entries {
             let path = entry.unwrap().path();
@@ -2844,6 +2848,21 @@ fn every_cleared_environment_keeps_both_switches() {
         unlisted.is_empty(),
         "these files clear an environment, so cargo's [env] does not reach what they start: \
          give a daemon they start both switches, then name each here with how: {unlisted:?}"
+    );
+    // A listed file that clears no environment any more (or is gone) is a
+    // stale entry: its note would exempt the next file of that name.
+    let stale: Vec<&str> = KEPT
+        .iter()
+        .map(|(kept, _)| *kept)
+        .filter(|kept| match std::fs::read_to_string(root.join(kept)) {
+            Ok(text) => !text.contains(concat!("env_clear", "(")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(e) => panic!("{kept} could not be read: {e}"),
+        })
+        .collect();
+    assert!(
+        stale.is_empty(),
+        "these listed files no longer clear an environment: take them off the list: {stale:?}"
     );
 }
 
