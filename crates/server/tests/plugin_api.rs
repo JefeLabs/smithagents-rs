@@ -276,6 +276,30 @@ impl Fx {
         out
     }
 
+    /// Reads the bus until `pred` holds for everything read so far, and
+    /// returns all of it. Store and publish are two steps, so a state the API
+    /// shows can be a moment ahead of its event; gives up after `PATIENCE`
+    /// and prints what it did read.
+    async fn events_until(
+        &self,
+        what: &str,
+        pred: impl Fn(&[EventKind]) -> bool,
+    ) -> Vec<EventKind> {
+        let deadline = Instant::now() + PATIENCE;
+        let mut all = vec![];
+        loop {
+            all.extend(self.drain());
+            if pred(&all) {
+                return all;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "gave up waiting for {what}; read: {all:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     /// Polls `GET /v1/plugins/{id}` until `pred` holds.
     async fn until(&self, id: &str, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
         let deadline = Instant::now() + PATIENCE;
@@ -412,21 +436,18 @@ async fn enable_syncs_and_publishes_events_then_disable() {
         .await;
     assert_eq!(done["state"], json!({"kind": "ready"}));
 
-    let events = fx.drain();
-    assert!(
-        events.iter().any(|e| matches!(
+    let synced = |e: &EventKind| {
+        matches!(
             e,
             EventKind::ResourceSynced { plugin_id, resource, upserted: 6, deleted: 0, .. }
                 if plugin_id == "fixture" && resource == "items"
-        )),
-        "{events:?}"
-    );
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, EventKind::PluginUpdated(s) if s.id == "fixture")),
-        "{events:?}"
-    );
+        )
+    };
+    let updated = |e: &EventKind| matches!(e, EventKind::PluginUpdated(s) if s.id == "fixture");
+    fx.events_until("the synced and updated events", |events| {
+        events.iter().any(synced) && events.iter().any(updated)
+    })
+    .await;
 
     // A manual sync is accepted and runs again.
     let before = done["resources"][0]["last_run_at"].clone();
@@ -734,10 +755,12 @@ async fn a_client_that_drops_an_enable_request_does_not_cancel_it() {
         p["enabled"] == true && item_count(p) == 6
     })
     .await;
-    assert!(fx
-        .drain()
-        .iter()
-        .any(|e| matches!(e, EventKind::PluginUpdated(s) if s.id == "fixture" && s.enabled)));
+    fx.events_until("the enabled plugin's update", |events| {
+        events
+            .iter()
+            .any(|e| matches!(e, EventKind::PluginUpdated(s) if s.id == "fixture" && s.enabled))
+    })
+    .await;
 }
 
 // ------------------------------------------------------------------ commands
@@ -1469,7 +1492,23 @@ async fn what_is_not_honoured_is_cleaned_and_capped() {
 async fn an_events_status_leaves_out_what_the_plugin_declares() {
     let fx = typed_fixture().await;
     fx.post("/v1/plugins/typed/disable").await;
-    let events = fx.drain();
+    // The syncs' updates are published a step after the counts show.
+    let events = fx
+        .events_until("the syncs' and the disable's updates", |events| {
+            events
+                .iter()
+                .filter(|e| matches!(e, EventKind::PluginUpdated(s) if s.id == "typed"))
+                .count()
+                >= 2
+                && matches!(
+                    events.iter().rev().find_map(|e| match e {
+                        EventKind::PluginUpdated(s) if s.id == "typed" => Some(s),
+                        _ => None,
+                    }),
+                    Some(s) if !s.enabled
+                )
+        })
+        .await;
     let updates: Vec<&PluginStatus> = events
         .iter()
         .filter_map(|e| match e {
