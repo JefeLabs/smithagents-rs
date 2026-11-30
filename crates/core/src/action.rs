@@ -14,6 +14,15 @@ use serde::{Deserialize, Serialize};
 use crate::ids::{ActionBatchId, ActionRunId};
 use crate::plugin::EnumValueInfo;
 
+/// The most bytes a command's arguments may hold together, as the daemon
+/// runs them (each whole, not as shown): 256 KiB, well under what a system
+/// lets one program be given.
+pub const MAX_COMMAND_LINE_BYTES: usize = 256 * 1024;
+
+/// The most bytes of the working folder a command runs in, as the daemon
+/// runs it: 4 KiB, the longest path Linux takes (`PATH_MAX`).
+pub const MAX_COMMAND_CWD_BYTES: usize = 4096;
+
 /// An action a plugin declares, as its status and the catalog show it, in
 /// the manifest's order.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -278,10 +287,11 @@ impl ActionRun {
         self.is_open() && self.state != RunState::Running
     }
 
-    /// Open and awaiting a decision: the one place the rule "what may be
-    /// approved" is written.
+    /// Awaiting a decision: a proposed run not yet approved, or a conflict
+    /// that holds a new plan with nothing sent. The one place the rule
+    /// "what may be approved" is written.
     pub fn approvable(&self) -> bool {
-        self.is_open() && self.awaits_decision
+        self.awaits_decision && matches!(self.state, RunState::Proposed | RunState::Conflict)
     }
 }
 
@@ -525,8 +535,8 @@ mod tests {
             (RunState::Cancelled, false, false, false, false),
             // Members that contradict each other, which no run should hold:
             // `is_open` answers these by the state alone, and `approvable`
-            // reads both.
-            (RunState::Running, true, true, false, true),
+            // names the two states that may await a decision.
+            (RunState::Running, true, true, false, false),
             (RunState::Done, true, false, false, false),
         ] {
             let run = run_in(state, awaits);

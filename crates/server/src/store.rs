@@ -50,6 +50,10 @@ pub enum StoreError {
     Corrupt(String),
     #[error("database file: {0}")]
     Io(#[from] std::io::Error),
+    /// An action run with a member over the bound the plan gives what is
+    /// stored about a run, named; nothing of it was written.
+    #[error("an action run's {0} is over its bound, so it is not stored")]
+    OverBound(&'static str),
 }
 
 fn corrupt(e: impl std::fmt::Display) -> StoreError {

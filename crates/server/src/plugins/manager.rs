@@ -1594,4 +1594,13 @@ mod tests {
         let text = far.to_rfc3339();
         assert_eq!(DateTime::parse_from_rfc3339(&text).unwrap(), far, "{text}");
     }
+
+    #[test]
+    fn a_run_over_its_bound_is_no_unreadable_row() {
+        // A run the store refused to write is a slip of the daemon's, not
+        // a stored value that cannot be decoded: no plugin is left
+        // `LoadFailed` for it.
+        assert!(!is_unreadable_row(&StoreError::OverBound("error")));
+        assert!(is_unreadable_row(&StoreError::Corrupt("bad".into())));
+    }
 }
