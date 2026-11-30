@@ -63,7 +63,7 @@ use crate::link::LinkConfig;
 use crate::settings::AppSettingsStore;
 use crate::shell::{ShellOptions, TabHostFactory};
 use crate::tabs::{page_origin_from, PAGE_ORIGIN_ENV};
-use crate::workspace_vm::shown_name_or_id;
+use crate::workspace_vm::runtime_in_sentence;
 use crate::workspaces::{Place, Workspace};
 
 /// The main window's title.
@@ -98,8 +98,8 @@ pub struct AppConfig {
 /// `LinkConfig::new(folder, daemon_bin, version)`: `folder` is its daemon's
 /// home. That of a Workspace on another machine is
 /// `LinkConfig::remote(SshRemote::new(runtime.remote_config(ssh_program)),
-/// <its name as shown>, version)`: its daemon's home is on that machine,
-/// and its app files are in `folder` all the same. Building it runs
+/// runtime_in_sentence(runtime), version)`: its daemon's home is on that
+/// machine, and its app files are in `folder` all the same. Building it runs
 /// nothing: the link's thread does, once the shell starts it. The link goes
 /// to the runtime the Workspace uses ([`Workspace::runtime`]); one whose
 /// first runtime this version cannot use, which the root never opens, has
@@ -117,7 +117,7 @@ pub fn shell_options(app: &AppConfig, workspace: &Workspace, folder: &Path) -> S
         ),
         Place::Ssh(ssh) => LinkConfig::remote(
             Arc::new(SshRemote::new(ssh.remote_config(&app.ssh_program))),
-            shown_name_or_id(&workspace.name, &workspace.id),
+            runtime_in_sentence(runtime),
             app.version.clone(),
         ),
     });

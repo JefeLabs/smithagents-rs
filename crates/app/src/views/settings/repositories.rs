@@ -520,7 +520,7 @@ impl SettingsPane {
         let (path_label, remote) = {
             let state = self.state.read(cx);
             (
-                repo_path_label(state.workspace_name(), state.workspace_is_remote()),
+                repo_path_label(state.runtime_name(), state.workspace_is_remote()),
                 state.workspace_is_remote(),
             )
         };

@@ -143,11 +143,13 @@ pub enum DaemonPlace {
         daemon_bin: PathBuf,
         spawn: SpawnOptions,
     },
-    /// On another machine, reached through `remote`. `workspace` is the
-    /// Workspace's name, for the sentences.
+    /// On another machine, reached through `remote`. `runtime` is the
+    /// runtime's name in a sentence as the link starts with it
+    /// ([`runtime_in_sentence`](crate::workspace_vm::runtime_in_sentence)),
+    /// for the sentences: a name changed later never reaches them.
     Remote {
         remote: Arc<dyn Remote>,
-        workspace: String,
+        runtime: String,
     },
 }
 
@@ -166,10 +168,10 @@ impl fmt::Debug for DaemonPlace {
                 .field("daemon_bin", daemon_bin)
                 .field("spawn", spawn)
                 .finish(),
-            DaemonPlace::Remote { remote, workspace } => f
+            DaemonPlace::Remote { remote, runtime } => f
                 .debug_struct("Remote")
                 .field("destination", &remote.config().destination.as_str())
-                .field("workspace", workspace)
+                .field("runtime", runtime)
                 .finish(),
         }
     }
@@ -188,15 +190,16 @@ impl LinkConfig {
         Self::with_defaults(daemon, version)
     }
 
-    /// A daemon on another machine, reached through `remote`; `workspace` is
-    /// the Workspace's name, for the sentences. The defaults of
+    /// A daemon on another machine, reached through `remote`; `runtime` is
+    /// the runtime's name in a sentence at the link's start, for the
+    /// sentences ([`DaemonPlace::Remote`]). The defaults of
     /// [`LinkConfig::new`], but the backoff goes from 0.5 s to 30 s: a
     /// reconnect costs one SSH call (the check) on a port-forward, and none
     /// over pinned HTTPS while the same daemon answers. An events stream
     /// silent for 45 s counts as dropped, and a daemon still starting is
     /// asked again for up to 60 s.
-    pub fn remote(remote: Arc<dyn Remote>, workspace: String, version: String) -> Self {
-        let daemon = DaemonPlace::Remote { remote, workspace };
+    pub fn remote(remote: Arc<dyn Remote>, runtime: String, version: String) -> Self {
+        let daemon = DaemonPlace::Remote { remote, runtime };
         Self {
             backoff_max: REMOTE_BACKOFF_MAX,
             ..Self::with_defaults(daemon, version)
@@ -1165,7 +1168,7 @@ impl Source {
                 daemon_bin: daemon_bin.clone(),
                 spawn: spawn.clone(),
             }),
-            DaemonPlace::Remote { remote, workspace } => {
+            DaemonPlace::Remote { remote, runtime } => {
                 let expected = DaemonVersion {
                     version: config.version.clone(),
                     protocol: smithagents_core::PROTOCOL,
@@ -1178,7 +1181,7 @@ impl Source {
                     })?;
                 Ok(Source::Remote(Box::new(RemoteSource {
                     connector,
-                    workspace: workspace.clone(),
+                    runtime: runtime.clone(),
                     destination: remote.config().destination.as_str().to_owned(),
                     starting: None,
                 })))
@@ -1222,8 +1225,9 @@ impl Source {
 /// A daemon on another machine.
 struct RemoteSource {
     connector: Connector,
-    /// The Workspace's name and the destination, for the sentences.
-    workspace: String,
+    /// The runtime's name in a sentence at the link's start
+    /// ([`DaemonPlace::Remote`]) and the destination, for the sentences.
+    runtime: String,
     destination: String,
     /// The first of the start's answers, in a row, that the daemon is still
     /// starting: when it came, and its log's last line.
@@ -1293,12 +1297,12 @@ impl RemoteSource {
     fn sentence(&self, error: &RemoteError) -> LinkFailure {
         if error.retried() {
             return LinkFailure::Other {
-                message: remote_failure_text(&self.workspace, &self.destination, error),
+                message: remote_failure_text(&self.runtime, &self.destination, error),
                 kind: LinkErrorKind::Unreachable,
             };
         }
         LinkFailure::Stopped {
-            message: remote_failure_text(&self.workspace, &self.destination, error),
+            message: remote_failure_text(&self.runtime, &self.destination, error),
             kind: stopped_kind(error),
         }
     }

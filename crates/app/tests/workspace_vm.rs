@@ -148,6 +148,7 @@ fn the_rows_say_which_workspace_is_open_and_which_cannot_be() {
     // The card shows a named first runtime by its name too.
     let vm = card_vm(
         &list.workspaces()[3],
+        "Laptop",
         &Connection::Connected,
         None,
         None,
@@ -366,6 +367,7 @@ fn failed(message: &str) -> LinkFailure {
 fn the_card_says_where_the_workspace_runs_and_how_it_is() {
     let vm = card_vm(
         &Workspace::local(),
+        THIS_COMPUTER_IN_SENTENCE,
         &Connection::Connected,
         None,
         None,
@@ -410,6 +412,7 @@ fn the_card_says_where_the_workspace_runs_and_how_it_is() {
 fn a_held_queue_is_said_in_the_cards_names() {
     let vm = card_vm(
         &Workspace::local(),
+        THIS_COMPUTER_IN_SENTENCE,
         &Connection::Connected,
         None,
         None,
@@ -428,6 +431,7 @@ fn a_held_queue_is_said_in_the_cards_names() {
     );
     let vm = card_vm(
         &Workspace::local(),
+        THIS_COMPUTER_IN_SENTENCE,
         &Connection::Connected,
         None,
         None,
@@ -453,7 +457,15 @@ fn the_card_says_each_state_of_the_connection() {
         expected: "0.1.0".into(),
     };
     let label = |connection: Connection, failure: Option<&LinkFailure>| {
-        card_vm(&Workspace::local(), &connection, failure, None, false).a11y_label
+        card_vm(
+            &Workspace::local(),
+            THIS_COMPUTER_IN_SENTENCE,
+            &connection,
+            failure,
+            None,
+            false,
+        )
+        .a11y_label
     };
     assert_eq!(
         label(Connection::Connecting, None),
@@ -489,7 +501,14 @@ fn the_card_shows_a_hand_edited_name_on_one_line() {
         format!("  Studio\nnorth {}  ", "é".repeat(300)),
         Runtime::first_of(&id(STUDIO), Place::ThisComputer),
     );
-    let vm = card_vm(&studio, &Connection::Connected, None, None, false);
+    let vm = card_vm(
+        &studio,
+        THIS_COMPUTER_IN_SENTENCE,
+        &Connection::Connected,
+        None,
+        None,
+        false,
+    );
     let shown = format!("Studio north {}", "é".repeat(47));
     assert_eq!(vm.name, shown);
     assert_eq!(vm.initial, "S");
@@ -501,7 +520,14 @@ fn the_card_shows_a_hand_edited_name_on_one_line() {
     // Nothing of the name left: the id, as everywhere else.
     let mut blank = studio;
     blank.name = "\u{7}".into();
-    let vm = card_vm(&blank, &Connection::Connected, None, None, false);
+    let vm = card_vm(
+        &blank,
+        THIS_COMPUTER_IN_SENTENCE,
+        &Connection::Connected,
+        None,
+        None,
+        false,
+    );
     assert_eq!((vm.name.as_str(), vm.initial.as_str()), (STUDIO, "7"));
 }
 
@@ -606,7 +632,7 @@ fn every_remote_failure_has_its_sentence() {
             running: v("0.1.0", 4),
             needed: v("0.1.0", 3)
         }),
-        "build box runs a newer SmithAgents daemon (0.1.0, protocol 4; this app has 0.1.0, protocol 3). Update this app to open it."
+        "build box runs a newer SmithAgents daemon (0.1.0, protocol 4; this app has 0.1.0, protocol 3). Update this app to use it."
     );
     // The daemon's log's last line on a second line; none, no second line.
     let did_not_start = |exit, log: &[&str]| RemoteError::DidNotStart {
@@ -627,7 +653,7 @@ fn every_remote_failure_has_its_sentence() {
     );
     assert_eq!(
         t(RemoteError::PortInUse { port: 7443 }),
-        "Port 7443 is already in use on build box. Choose another HTTPS port for this Workspace."
+        "Port 7443 is already in use on build box. Choose another HTTPS port for this runtime."
     );
     // Exit 4 for another reason: the port from the daemon's own line, which
     // follows on a second line.
@@ -636,7 +662,7 @@ fn every_remote_failure_has_its_sentence() {
         t(did_not_start(Some(4), &["earlier", cannot])),
         format!(
             "The daemon on build box could not listen on port 7443. Choose another HTTPS port \
-             for this Workspace.\n{cannot}"
+             for this runtime.\n{cannot}"
         )
     );
     let cannot_v6 = "smithagentsd: could not listen on [::]:8443: Permission denied (os error 13)";
@@ -644,7 +670,7 @@ fn every_remote_failure_has_its_sentence() {
         t(did_not_start(Some(4), &[cannot_v6])),
         format!(
             "The daemon on build box could not listen on port 8443. Choose another HTTPS port \
-             for this Workspace.\n{cannot_v6}"
+             for this runtime.\n{cannot_v6}"
         )
     );
     // Exit 4 without the daemon's line: it did not start.
@@ -866,7 +892,14 @@ fn an_ssh_workspace_is_listed_by_its_destination() {
         "build box".into(),
         Runtime::first_of(&id(STUDIO), Place::Ssh(ssh)),
     );
-    let vm = card_vm(&workspace, &Connection::Connected, None, None, false);
+    let vm = card_vm(
+        &workspace,
+        "dev@build.example",
+        &Connection::Connected,
+        None,
+        None,
+        false,
+    );
     assert_eq!(vm.line, "dev@build.example");
     assert_eq!(vm.tooltip, "build box\nRuntime: dev@build.example");
 }
@@ -921,7 +954,14 @@ fn the_card_says_how_a_remote_workspace_is_reached() {
         host: "build.example".into(),
         port: 7443,
     };
-    let vm = card_vm(&ssh_ws, &Connection::Connected, None, Some(&https), false);
+    let vm = card_vm(
+        &ssh_ws,
+        "dev@build.example",
+        &Connection::Connected,
+        None,
+        Some(&https),
+        false,
+    );
     assert_eq!(vm.line, "dev@build.example · HTTPS");
     assert_eq!(vm.tooltip, "build box\nRuntime: dev@build.example · HTTPS");
     assert_eq!(vm.reason, None, "HTTPS needs no reason");
@@ -935,7 +975,14 @@ fn the_card_says_how_a_remote_workspace_is_reached() {
         host: "build.example".into(),
         port: 7443,
     });
-    let vm = card_vm(&ssh_ws, &Connection::Connected, None, Some(&fwd), false);
+    let vm = card_vm(
+        &ssh_ws,
+        "dev@build.example",
+        &Connection::Connected,
+        None,
+        Some(&fwd),
+        false,
+    );
     assert_eq!(vm.line, "dev@build.example · SSH port-forward");
     // The reason is said once, by the runtime's popover and its line's
     // description: not by the tooltip on the name.
@@ -970,7 +1017,14 @@ fn the_card_says_how_a_remote_workspace_is_reached() {
         ),
     ] {
         for path in [Some(&https), Some(&fwd), None] {
-            let vm = card_vm(&ssh_ws, &connection, failure.as_ref(), path, false);
+            let vm = card_vm(
+                &ssh_ws,
+                "dev@build.example",
+                &connection,
+                failure.as_ref(),
+                path,
+                false,
+            );
             assert_eq!(vm.line, "dev@build.example", "{connection:?} {path:?}");
             assert_eq!(vm.tooltip, "build box\nRuntime: dev@build.example");
             assert_eq!(vm.reason, None, "{connection:?} {path:?}");
@@ -980,6 +1034,7 @@ fn the_card_says_how_a_remote_workspace_is_reached() {
     assert_eq!(
         card_vm(
             &ssh_ws,
+            "dev@build.example",
             &Connection::Reconnecting,
             None,
             Some(&https),
@@ -990,12 +1045,21 @@ fn the_card_says_how_a_remote_workspace_is_reached() {
     );
     // Connected before the link has said its path: the destination.
     assert_eq!(
-        card_vm(&ssh_ws, &Connection::Connected, None, None, false).line,
+        card_vm(
+            &ssh_ws,
+            "dev@build.example",
+            &Connection::Connected,
+            None,
+            None,
+            false
+        )
+        .line,
         "dev@build.example"
     );
     // A Workspace on this computer has no path to say.
     let vm = card_vm(
         &Workspace::local(),
+        THIS_COMPUTER_IN_SENTENCE,
         &Connection::Connected,
         None,
         Some(&fwd),
@@ -1016,7 +1080,7 @@ fn the_card_says_how_a_remote_workspace_is_reached() {
                 port: 7443
             }
         ),
-        "Port 7443 on build.example is answered by something other than this Workspace's daemon."
+        "Port 7443 on build.example is answered by something other than this runtime's daemon."
     );
     assert_eq!(
         forward_reason_text(
@@ -1025,7 +1089,7 @@ fn the_card_says_how_a_remote_workspace_is_reached() {
                 still_listens: None
             }
         ),
-        "This Workspace always uses an SSH port-forward."
+        "This runtime always uses an SSH port-forward."
     );
     // The Workspace always uses the forward while its daemon, started with
     // HTTPS, still listens there: said under the reason, with the port read
@@ -1041,16 +1105,24 @@ fn the_card_says_how_a_remote_workspace_is_reached() {
         (None, None),
     ] {
         let always = PathInUse::PortForward(ForwardReason::Always { still_listens });
-        let vm = card_vm(&ssh_ws, &Connection::Connected, None, Some(&always), false);
+        let vm = card_vm(
+            &ssh_ws,
+            "dev@build.example",
+            &Connection::Connected,
+            None,
+            Some(&always),
+            false,
+        );
         assert_eq!(
             vm.reason.as_deref(),
-            Some("This Workspace always uses an SSH port-forward.")
+            Some("This runtime always uses an SSH port-forward.")
         );
         assert_eq!(vm.still_listens.as_deref(), said);
         assert_eq!(vm.line, "dev@build.example · SSH port-forward");
         // Not connected: neither.
         let vm = card_vm(
             &ssh_ws,
+            "dev@build.example",
             &Connection::Reconnecting,
             None,
             Some(&always),
@@ -1060,7 +1132,14 @@ fn the_card_says_how_a_remote_workspace_is_reached() {
     }
     // No other path says it.
     for path in [&https, &fwd] {
-        let vm = card_vm(&ssh_ws, &Connection::Connected, None, Some(path), false);
+        let vm = card_vm(
+            &ssh_ws,
+            "dev@build.example",
+            &Connection::Connected,
+            None,
+            Some(path),
+            false,
+        );
         assert_eq!(vm.still_listens, None, "{path:?}");
     }
     assert_eq!(
@@ -1080,20 +1159,21 @@ fn the_card_says_how_a_remote_workspace_is_reached() {
                 host: "build.example".into()
             }
         ),
-        "build.example is reached through another machine, so this Workspace uses an SSH \
+        "build.example is reached through another machine, so this runtime uses an SSH \
          port-forward."
     );
     assert_eq!(
         forward_reason_text("build box", &ForwardReason::NoHttps),
         "The daemon on build box was started without HTTPS. It uses HTTPS after its next start."
     );
-    // The reason names the Workspace as shown.
+    // The reason names the runtime it is given, never the Workspace.
     let mut renamed = build_box();
     renamed.name = " north\nbox ".into();
     let no_https = PathInUse::PortForward(ForwardReason::NoHttps);
     assert_eq!(
         card_vm(
             &renamed,
+            "dev@build.example",
             &Connection::Connected,
             None,
             Some(&no_https),
@@ -1102,8 +1182,8 @@ fn the_card_says_how_a_remote_workspace_is_reached() {
         .reason
         .as_deref(),
         Some(
-            "The daemon on north box was started without HTTPS. It uses HTTPS after its next \
-             start."
+            "The daemon on dev@build.example was started without HTTPS. It uses HTTPS after its \
+             next start."
         )
     );
 

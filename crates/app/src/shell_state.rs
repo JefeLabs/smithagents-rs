@@ -52,6 +52,7 @@ use crate::view_models::{
     LeftPaneMode, SettingsSection, StatusKind, StatusMessage, OPEN_CHAT_FAILED,
 };
 use crate::views::rail::RailEntry;
+use crate::workspace_vm::THIS_COMPUTER_IN_SENTENCE;
 use crate::workspaces::BUILT_IN_NAME;
 
 /// How often the link's last error is re-read while the link is not
@@ -161,7 +162,7 @@ pub enum ShellEvent {
 
 pub struct ShellState {
     model: ShellModel,
-    /// The open Workspace's name, which the banner and the status bar say.
+    /// The open Workspace's name as shown.
     workspace_name: String,
     /// The open Workspace runs on another machine.
     workspace_is_remote: bool,
@@ -236,6 +237,9 @@ pub struct ShellState {
     /// Whether the right dock is open, as the shell last said
     /// ([`ShellState::set_right_dock_open`]); open until it says otherwise.
     right_dock_open: bool,
+    /// The open runtime's name in a sentence, as its link started with it,
+    /// which the banner and the status bar say.
+    runtime_name: String,
 }
 
 impl ShellState {
@@ -306,6 +310,7 @@ impl ShellState {
             update: UpdateState::UpToDate,
             update_task: None,
             right_dock_open: true,
+            runtime_name: THIS_COMPUTER_IN_SENTENCE.to_owned(),
         };
         state.link_error = state.current_link_error();
         state.sync_error_watch(cx);
@@ -335,6 +340,19 @@ impl ShellState {
     /// Says where the open Workspace runs (while the shell is built).
     pub(crate) fn set_workspace_is_remote(&mut self, remote: bool) {
         self.workspace_is_remote = remote;
+    }
+
+    /// The open runtime's name in a sentence, as its link started with it
+    /// ([`THIS_COMPUTER_IN_SENTENCE`] unless set): the banner and the status
+    /// bar say it.
+    pub fn runtime_name(&self) -> &str {
+        &self.runtime_name
+    }
+
+    /// Names the open runtime as its link starts with it (while the shell
+    /// is built).
+    pub(crate) fn set_runtime_name(&mut self, name: String) {
+        self.runtime_name = name;
     }
 
     /// What `~` means in the repository path: the daemon's `host.user_home`
@@ -987,7 +1005,7 @@ impl ShellState {
     /// The connection banner, or `None` while connected.
     pub fn banner(&self) -> Option<BannerVm> {
         connection_banner(
-            &self.workspace_name,
+            &self.runtime_name,
             &self.model.connection(),
             self.link_error.as_ref(),
         )
@@ -997,7 +1015,7 @@ impl ShellState {
     /// connected, else the transient message.
     pub fn status_message(&self) -> Option<StatusMessage> {
         status_to_show(
-            &self.workspace_name,
+            &self.runtime_name,
             &self.model.connection(),
             self.link_error.as_ref(),
             self.status.as_ref(),

@@ -1179,16 +1179,13 @@ fn an_ssh_workspace_gets_a_remote_link_and_keeps_its_app_files_here() {
     let link = options.link.as_ref().expect("a link");
     assert_eq!(link.home(), None, "no daemon home on this computer");
     assert_eq!(link.version, "0.1.0");
-    let DaemonPlace::Remote {
-        remote,
-        workspace: name,
-    } = &link.daemon
-    else {
+    let DaemonPlace::Remote { remote, runtime } = &link.daemon else {
         panic!("not a remote daemon: {:?}", link.daemon);
     };
     let config = ssh.remote_config(Path::new("/path/to/fake-ssh"));
     assert_eq!(remote.config(), &config);
-    assert_eq!(name, "build box");
+    // The runtime's name in a sentence: the Workspace is named "build box".
+    assert_eq!(runtime, "dev@build.example");
     assert_eq!(config.ssh_program, PathBuf::from("/path/to/fake-ssh"));
     assert_eq!(config.destination, build_example());
     assert_eq!(config.ssh_port, Some(2222));

@@ -194,8 +194,8 @@ impl Setup {
                 system_appearance: Some(self.system.clone()),
                 commands: Some(self.commands.clone()),
                 command_timeout: self.command_timeout,
-                workspace_name: self.remote.then(|| "build box".to_owned()),
                 workspace_is_remote: self.remote,
+                runtime_name: self.remote.then(|| "build box".to_owned()),
                 ..Default::default()
             },
             self.size,

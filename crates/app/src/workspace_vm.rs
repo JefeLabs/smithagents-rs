@@ -583,31 +583,40 @@ impl CardVm {
 const HTTPS_PATH: &str = "HTTPS";
 const FORWARD_PATH: &str = "SSH port-forward";
 
-/// The card of `workspace`, its connection being `connection`, the link's
-/// last failure `failure`, the path the link took at its last connect
-/// `path` ([`ShellModel::data_path`](crate::model::ShellModel::data_path)),
+/// The card of `workspace`, the name in a sentence its link started with
+/// being `runtime` ([`runtime_in_sentence`]), its connection `connection`,
+/// the link's last failure `failure`, the path the link took at its last
+/// connect `path` ([`ShellModel::data_path`](crate::model::ShellModel::data_path)),
 /// and whether its runtime's queue is `held`
 /// ([`RuntimeInfoVm::held`](crate::limits_vm::RuntimeInfoVm::held)).
 ///
 /// The line of a Workspace on another machine says the path only while
 /// connected, "{shown name} · HTTPS" or "{shown name} · SSH port-forward",
-/// and on the forward [`CardVm::reason`] says why. While not connected it is
-/// the shown name alone: the path of the last connect may be gone, and the
-/// next connect says its own before it is connected. A Workspace on this
-/// computer has no path to say.
+/// and on the forward [`CardVm::reason`] says why, naming `runtime`. While
+/// not connected it is the shown name alone: the path of the last connect
+/// may be gone, and the next connect says its own before it is connected. A
+/// Workspace on this computer has no path to say.
 pub fn card_vm(
     workspace: &Workspace,
+    runtime: &str,
     connection: &Connection,
     failure: Option<&LinkFailure>,
     path: Option<&PathInUse>,
     held: bool,
 ) -> CardVm {
-    card_vm_with(workspace, card_status(connection, failure), path, held)
+    card_vm_with(
+        workspace,
+        runtime,
+        card_status(connection, failure),
+        path,
+        held,
+    )
 }
 
 /// [`card_vm`] for a status already known ([`card_status_of`]).
 pub fn card_vm_with(
     workspace: &Workspace,
+    runtime: &str,
     status: CardStatus,
     path: Option<&PathInUse>,
     held: bool,
@@ -615,9 +624,9 @@ pub fn card_vm_with(
     let name = shown_name_or_id(&workspace.name, &workspace.id);
     // The card's Workspace is the open one, which this version opens: its
     // first runtime is one it can use.
-    let runtime = workspace.runtime();
-    let place = runtime.map(|runtime| &runtime.place);
-    let mut line = runtime.map(runtime_shown_name).unwrap_or_default();
+    let first = workspace.runtime();
+    let place = first.map(|first| &first.place);
+    let mut line = first.map(runtime_shown_name).unwrap_or_default();
     let mut reason = None;
     let mut still_listens = None;
     let path = path.filter(|_| status == CardStatus::Connected);
@@ -626,7 +635,7 @@ pub fn card_vm_with(
             PathInUse::Https { .. } => line = format!("{line} · {HTTPS_PATH}"),
             PathInUse::PortForward(why) => {
                 line = format!("{line} · {FORWARD_PATH}");
-                reason = Some(forward_reason_text(&name, why));
+                reason = Some(forward_reason_text(runtime, why));
                 if let ForwardReason::Always {
                     still_listens: Some(port),
                 } = why
@@ -666,34 +675,33 @@ pub fn card_status_text(status: CardStatus) -> &'static str {
     }
 }
 
-/// Why the link of the Workspace named `workspace` (as shown) reaches its
-/// daemon by an SSH port-forward, for the runtime's popover.
+/// Why the link to the runtime named `runtime` (its name in a sentence at
+/// the link's start) reaches its daemon by an SSH port-forward, for the
+/// runtime's popover.
 ///
 /// A host here is this computer's, never the other machine's: the
-/// Workspace's own address, or the host `ssh -G` reads from this
+/// runtime's own address, or the host `ssh -G` reads from this
 /// computer's SSH configuration. Both were checked when they were read: an
 /// address by [`parse_address`] (1 to 255 of `A-Z a-z 0-9 . _ : % [ ] -`),
 /// and the host of a machine reached through another one cleaned as the
 /// last line `ssh` prints is (no control, direction or zero-width
 /// character, at most 256 characters).
-pub fn forward_reason_text(workspace: &str, reason: &ForwardReason) -> String {
+pub fn forward_reason_text(runtime: &str, reason: &ForwardReason) -> String {
     match reason {
-        ForwardReason::Always { .. } => {
-            "This Workspace always uses an SSH port-forward.".to_owned()
-        }
+        ForwardReason::Always { .. } => "This runtime always uses an SSH port-forward.".to_owned(),
         ForwardReason::NoHttps => format!(
-            "The daemon on {workspace} was started without HTTPS. It uses HTTPS after its next \
+            "The daemon on {runtime} was started without HTTPS. It uses HTTPS after its next \
              start."
         ),
         ForwardReason::Proxied { host } => format!(
-            "{host} is reached through another machine, so this Workspace uses an SSH \
+            "{host} is reached through another machine, so this runtime uses an SSH \
              port-forward."
         ),
         ForwardReason::Unreachable { host, port } => {
             format!("Port {port} on {host} cannot be reached from this computer.")
         }
         ForwardReason::Impostor { host, port } => format!(
-            "Port {port} on {host} is answered by something other than this Workspace's daemon."
+            "Port {port} on {host} is answered by something other than this runtime's daemon."
         ),
     }
 }
@@ -711,11 +719,12 @@ pub fn still_listens_text(port: u16) -> String {
 }
 
 /// The label and accessible name of the repository path in Settings:
-/// "Repository path", or "Repository path on {workspace}" for a Workspace
-/// on another machine, where the path is one on that machine.
-pub fn repo_path_label(workspace: &str, remote: bool) -> String {
+/// "Repository path", or "Repository path on {runtime}" for a runtime on
+/// another machine, named as its link started with it, where the path is
+/// one on that machine.
+pub fn repo_path_label(runtime: &str, remote: bool) -> String {
     if remote {
-        format!("Repository path on {workspace}")
+        format!("Repository path on {runtime}")
     } else {
         "Repository path".to_owned()
     }
@@ -753,12 +762,13 @@ pub fn card_choices(list: &WorkspaceList, open: &WorkspaceId) -> Vec<CardChoiceV
 /// address: `smithagentsd: could not listen on <ip>:<port>: <reason>`.
 const CANNOT_LISTEN: &str = "smithagentsd: could not listen on ";
 
-/// The sentence for `error` on the way to the daemon of the Workspace named
-/// `workspace` at `destination`; empty for NotAnswering with `in_a_row`
-/// below 3 (the banner then shows its headline alone). What came from the
-/// other machine (the last line `ssh` printed, the daemon's log) was cleaned
-/// and cut by the runner already, and only that is shown of it.
-pub fn remote_failure_text(workspace: &str, destination: &str, error: &RemoteError) -> String {
+/// The sentence for `error` on the way to the daemon on the runtime named
+/// `runtime` (its name in a sentence at the link's start) at `destination`;
+/// empty for NotAnswering with `in_a_row` below 3 (the banner then shows its
+/// headline alone). What came from the other machine (the last line `ssh`
+/// printed, the daemon's log) was cleaned and cut by the runner already, and
+/// only that is shown of it.
+pub fn remote_failure_text(runtime: &str, destination: &str, error: &RemoteError) -> String {
     match error {
         RemoteError::SshMissing => "The ssh program was not found on this computer.".to_owned(),
         RemoteError::SshFailed { last_line } => {
@@ -781,18 +791,18 @@ pub fn remote_failure_text(workspace: &str, destination: &str, error: &RemoteErr
             "{destination} answered, but SmithAgents could not run its check there. It needs a \
              POSIX sh on that machine."
         ),
-        RemoteError::NotInstalled => format!("SmithAgents is not installed on {workspace}."),
+        RemoteError::NotInstalled => format!("SmithAgents is not installed on {runtime}."),
         RemoteError::Unusable => {
-            format!("The SmithAgents daemon on {workspace} cannot be used by this app.")
+            format!("The SmithAgents daemon on {runtime} cannot be used by this app.")
         }
         RemoteError::Older { running, needed } => format!(
-            "{workspace} runs an older SmithAgents daemon ({}, protocol {}; this app needs {}, \
+            "{runtime} runs an older SmithAgents daemon ({}, protocol {}; this app needs {}, \
              protocol {}).",
             running.version, running.protocol, needed.version, needed.protocol
         ),
         RemoteError::Newer { running, needed } => format!(
-            "{workspace} runs a newer SmithAgents daemon ({}, protocol {}; this app has {}, \
-             protocol {}). Update this app to open it.",
+            "{runtime} runs a newer SmithAgents daemon ({}, protocol {}; this app has {}, \
+             protocol {}). Update this app to use it.",
             running.version, running.protocol, needed.version, needed.protocol
         ),
         RemoteError::DidNotStart { exit, log } => {
@@ -802,10 +812,10 @@ pub fn remote_failure_text(workspace: &str, destination: &str, error: &RemoteErr
                 .and_then(|line| cannot_listen_on(line));
             let sentence = match port {
                 Some(port) => format!(
-                    "The daemon on {workspace} could not listen on port {port}. Choose another \
-                     HTTPS port for this Workspace."
+                    "The daemon on {runtime} could not listen on port {port}. Choose another \
+                     HTTPS port for this runtime."
                 ),
-                None => format!("The daemon did not start on {workspace}."),
+                None => format!("The daemon did not start on {runtime}."),
             };
             match last {
                 Some(line) => format!("{sentence}\n{line}"),
@@ -813,12 +823,12 @@ pub fn remote_failure_text(workspace: &str, destination: &str, error: &RemoteErr
             }
         }
         RemoteError::PortInUse { port } => format!(
-            "Port {port} is already in use on {workspace}. Choose another HTTPS port for this \
-             Workspace."
+            "Port {port} is already in use on {runtime}. Choose another HTTPS port for this \
+             runtime."
         ),
         RemoteError::NotAnswering { in_a_row } if *in_a_row < 3 => String::new(),
         RemoteError::NotAnswering { .. } => {
-            format!("The daemon on {workspace} is not answering.")
+            format!("The daemon on {runtime} is not answering.")
         }
         RemoteError::ForwardFailed { last_line } => {
             format!("The SSH port-forward to {destination} failed: {last_line}")

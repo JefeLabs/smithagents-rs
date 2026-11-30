@@ -332,7 +332,13 @@ impl Render for WorkspaceCard {
             let info = state.runtime_info();
             let held = info.as_ref().is_some_and(|info| info.held.is_some());
             (
-                card_vm_with(&self.workspace, status, state.model().data_path(), held),
+                card_vm_with(
+                    &self.workspace,
+                    state.runtime_name(),
+                    status,
+                    state.model().data_path(),
+                    held,
+                ),
                 info,
                 state.left_pane_mode(),
                 state.shared_native_theme(),

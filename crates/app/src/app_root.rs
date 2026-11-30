@@ -83,8 +83,9 @@ use crate::tabs::PlaceholderHost;
 use crate::view_models::StatusMessage;
 use crate::views::workspaces::{CloseForm, PageEvent, WorkspaceCard, WorkspacesPage};
 use crate::workspace_vm::{
-    folder_failed_text, save_failed_text, shown_name_or_id, validate_name, workspace_rows,
-    ADDRESS_INVALID, NEWER_KIND_TEXT, OPEN_ANOTHER_FIRST, PORT_INVALID, UNREADABLE_TEXT,
+    folder_failed_text, runtime_in_sentence, save_failed_text, shown_name_or_id, validate_name,
+    workspace_rows, ADDRESS_INVALID, NEWER_KIND_TEXT, OPEN_ANOTHER_FIRST, PORT_INVALID,
+    UNREADABLE_TEXT,
 };
 use crate::workspaces::{
     make_workspace_folder, save_for_switch, workspace_folder, Kept, LoadedList, Place,
@@ -152,7 +153,8 @@ pub struct AppRootOptions {
     /// Builds the shell's options; the root puts the shell on its engine
     /// (it replaces their `tab_host`), names the Workspace (their
     /// `workspace_name`) and says whether it runs on another machine (their
-    /// `workspace_is_remote`, from its runtime).
+    /// `workspace_is_remote`, from its runtime) and what its runtime is
+    /// called in a sentence (their `runtime_name`).
     pub shells: ShellFactory,
     /// Another app process holds the app home's lock (`run` takes it, see
     /// [`crate::app_lock`]): the list is read and shown as always but never
@@ -754,9 +756,10 @@ impl AppRoot {
 }
 
 /// The shell of `workspace`: its options from `shells` for it and its
-/// folder, on its own host on `engine`, with its name as shown and whether
-/// it runs on another machine, and its Workspace card, which only the shell
-/// holds. It takes the focus.
+/// folder, on its own host on `engine`, with its name as shown, whether it
+/// runs on another machine and its runtime's name in a sentence, which its
+/// link starts with, and its Workspace card, which only the shell holds. It
+/// takes the focus.
 fn build_shell(
     shells: &mut ShellFactory,
     engine: &Engine,
@@ -771,6 +774,7 @@ fn build_shell(
         workspace.runtime().map(|runtime| &runtime.place),
         Some(Place::Ssh(_))
     );
+    options.runtime_name = workspace.runtime().map(runtime_in_sentence);
     let shell_host = engine.shell_host();
     options.tab_host = Some(Box::new(move |_: &mut App| {
         Box::new(shell_host) as Box<dyn CenterTabHost>

@@ -532,7 +532,7 @@ fn the_app_opens_the_workspace_it_had_open_last(cx: &mut TestAppContext) {
         cx.executor().advance_clock(Duration::from_secs(2));
         cx.run_until_parked();
         let label = banner_text(cx, window);
-        if label.starts_with("Reconnecting to Studio…\ncould not start ") {
+        if label.starts_with("Reconnecting to the daemon on this computer…\ncould not start ") {
             assert!(label.contains("smithagentsd"), "{label}");
             break;
         }
@@ -648,7 +648,10 @@ fn a_list_that_cannot_be_set_aside_is_said_once_connected_and_kept(cx: &mut Test
             list_read_only: false,
         },
     );
-    assert_eq!(status_text(cx, window), "Connecting to Main…");
+    assert_eq!(
+        status_text(cx, window),
+        "Connecting to the daemon on this computer…"
+    );
 
     shell_state(cx, &root).update(cx, |state, cx| {
         state.dispatch(Action::ConnectionChanged(Connection::Connected), cx)
@@ -1524,7 +1527,10 @@ fn a_list_that_cannot_be_saved_still_switches_and_says_so(cx: &mut TestAppContex
     open_workspace(cx, window, &root, &studio());
 
     assert_eq!(open_id(cx, &root), studio());
-    assert_eq!(status_text(cx, window), "Connecting to Studio…");
+    assert_eq!(
+        status_text(cx, window),
+        "Connecting to the daemon on this computer…"
+    );
     shell_state(cx, &root).update(cx, |state, cx| {
         state.dispatch(Action::ConnectionChanged(Connection::Connected), cx)
     });
@@ -2733,7 +2739,10 @@ fn a_name_of_only_control_characters_shows_the_id_everywhere(cx: &mut TestAppCon
 
     assert_eq!(open_id(cx, &root), studio());
     assert_eq!(workspace_name(cx, &root), STUDIO);
-    assert_eq!(status_text(cx, window), format!("Connecting to {STUDIO}…"));
+    assert_eq!(
+        status_text(cx, window),
+        "Connecting to the daemon on this computer…"
+    );
     press(cx, window, "cmd-shift-o");
     assert_eq!(label(cx, window, BACK_ID), format!("Back to {STUDIO}"));
     assert_eq!(row_texts(cx, window, &studio())[0], STUDIO);
@@ -4495,6 +4504,67 @@ fn top(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) ->
     top
 }
 
+/// Lab's id in the list of [`the_banner_names_the_runtime_and_never_the_workspace`].
+const LAB: &str = "8c3d4e5f-6a7b-4c8d-9e0f-1a2b3c4d5e6f";
+
+#[gpui_kit::test]
+fn the_banner_names_the_runtime_and_never_the_workspace(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // No Workspace is named as its runtime is shown: Studio is on this
+    // computer, Lab on this computer named "Laptop", build box on
+    // dev@build.example, unnamed.
+    let list = json!({"version": 1, "last_opened": STUDIO,
+        "workspaces": [{"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+                       {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local"}},
+                       {"id": LAB, "name": "Lab", "runtime": {"kind": "local", "name": "Laptop"}},
+                       {"id": FAR, "name": "build box", "runtime": far_runtime()}]});
+    fs::write(home.join(WORKSPACES_FILE), list.to_string()).unwrap();
+    // Shells that stay connecting: no link ever connects them.
+    let (mut offline, _) = offline_shells(&home, |_| vec![]);
+    let shells: ShellFactory = Box::new(move |workspace: &Workspace, folder: &Path| ShellOptions {
+        model: ShellModel::new(),
+        ..offline(workspace, folder)
+    });
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.clone(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+        },
+    );
+    frame(cx, window);
+    assert_eq!(open_id(cx, &root), studio());
+
+    let lab = WorkspaceId::parse(LAB).unwrap();
+    for (opened, runtime) in [
+        (None, "this computer"),
+        (Some(lab), "Laptop"),
+        (Some(far()), "dev@build.example"),
+    ] {
+        if let Some(id) = opened {
+            open_workspace(cx, window, &root, &id);
+            assert_eq!(open_id(cx, &root), id);
+        }
+        assert_eq!(
+            shell_state(cx, &root).read_with(cx, |state, _| state.runtime_name().to_owned()),
+            runtime
+        );
+        let headline = format!("Connecting to the daemon on {runtime}…");
+        let (banner, status) = (banner_text(cx, window), status_text(cx, window));
+        assert_eq!((banner.as_str(), status.as_str()), (&*headline, &*headline));
+        for workspace in ["Studio", "Lab", "build box"] {
+            assert!(
+                !banner.contains(workspace) && !status.contains(workspace),
+                "{banner:?} {status:?}"
+            );
+        }
+    }
+}
+
 #[gpui_kit::test]
 fn a_new_ssh_workspace_is_saved_then_opened(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
@@ -5645,7 +5715,7 @@ fn the_card_of_a_remote_workspace_follows_its_path(cx: &mut TestAppContext) {
         rested_popover(cx, window, CARD_RUNTIME_ID),
         [
             "Runtime: dev@build.example · SSH port-forward",
-            "This Workspace always uses an SSH port-forward.",
+            "This runtime always uses an SSH port-forward.",
             NO_READINGS_TEXT
         ]
     );
@@ -5663,7 +5733,7 @@ fn the_card_of_a_remote_workspace_follows_its_path(cx: &mut TestAppContext) {
         rested_popover(cx, window, CARD_RUNTIME_ID),
         [
             "Runtime: dev@build.example · SSH port-forward",
-            "This Workspace always uses an SSH port-forward.",
+            "This runtime always uses an SSH port-forward.",
             listens,
             NO_READINGS_TEXT
         ]
@@ -5671,7 +5741,7 @@ fn the_card_of_a_remote_workspace_follows_its_path(cx: &mut TestAppContext) {
     assert_eq!(
         node(cx, window, CARD_RUNTIME_ID).description(),
         Some(
-            format!("This Workspace always uses an SSH port-forward. {listens} {NO_READINGS_TEXT}")
+            format!("This runtime always uses an SSH port-forward. {listens} {NO_READINGS_TEXT}")
                 .as_str()
         )
     );
@@ -6596,7 +6666,7 @@ fn the_popover_stays_in_the_smallest_window_under_the_card(cx: &mut TestAppConte
         popover(cx, window).unwrap(),
         [
             line.as_str(),
-            "Port 7443 on build.example is answered by something other than this Workspace's \
+            "Port 7443 on build.example is answered by something other than this runtime's \
              daemon.",
             "Queue held: CPU use is at 91%",
             "CPU 91%",
@@ -6653,7 +6723,7 @@ fn the_popover_stays_in_the_smallest_window_under_the_card(cx: &mut TestAppConte
     assert_eq!(
         popover(cx, window).unwrap()[1],
         format!(
-            "{far_host} is reached through another machine, so this Workspace uses an SSH \
+            "{far_host} is reached through another machine, so this runtime uses an SSH \
              port-forward."
         )
     );

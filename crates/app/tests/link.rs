@@ -1373,7 +1373,7 @@ async fn final_failures_stop_the_link_and_transient_ones_retry() {
             not_running(),
             Some(Err(RemoteError::PortInUse { port: 7443 })),
             "Port 7443 is already in use on build box. Choose another HTTPS port for this \
-             Workspace."
+             runtime."
                 .into(),
             LinkErrorKind::StartFailed,
             vec![Asked::Check, Asked::Start],
@@ -1528,7 +1528,7 @@ async fn a_daemon_still_starting_is_asked_again_then_the_link_stops() {
             link.last_failure().as_ref()
         )
         .as_deref(),
-        Some("Reconnecting to build box…")
+        Some("Reconnecting to the daemon on build box…")
     );
     drop_promptly(link).await;
 
