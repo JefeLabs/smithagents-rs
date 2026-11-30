@@ -4,7 +4,9 @@
 //! behind one bearer-token middleware. Mutating service calls run in a spawned
 //! task that is awaited: hyper cancels a handler future when the client
 //! disconnects, which would otherwise abort the call midway and leave partial
-//! state (a created worktree without an agent, a message without a turn).
+//! state (a created worktree without an agent, a message without a turn). The
+//! three plugin reads run the same way, so that a caller that gives up does not
+//! end a command's version check before its answer is kept.
 
 use std::borrow::Cow;
 use std::collections::VecDeque;

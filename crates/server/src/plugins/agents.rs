@@ -28,7 +28,8 @@ pub const AGENT_PROGRAM_COMMANDS: [&str; 3] = ["claude", "agy", "codex"];
 /// up: each is found only where a flag gives it
 /// ([`guard_program_lookup`]). The repository's `.cargo/config.toml` sets
 /// it for every program cargo runs, so a test's daemon that forgot a flag
-/// runs none of this computer's programs.
+/// never runs one of them to read its plugins (an agent's turn still runs
+/// `--claude-bin` as given, and an install still runs mise).
 pub const NO_PROGRAM_LOOKUP: &str = "SMITHAGENTS_NO_PROGRAM_LOOKUP";
 
 /// An agent provider the daemon honours.
