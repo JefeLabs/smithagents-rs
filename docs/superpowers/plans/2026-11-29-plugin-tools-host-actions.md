@@ -51,10 +51,12 @@ Not in this plan: "Open agent" and "Open intent" on a linked record, and links f
 - The design's roles: `repository` is a repository's identity, `<host>/<owner>/<name>` in lower case with no scheme and no `.git` (the GitHub plugin's repository ids and parent refs are in that form: `github.com/octo/alpha`); `branch` a branch name; `reference` what people call the record (`#7`); `body` the long description.
 
 **Texts a person reads** (the design names the actions; the labels are this plan's)
-- Buttons, in this order, in a row under the fields and `Other fields`: `Create an intent from this…`, `Start an agent from this branch`. Opening the record's address is the `URL` link the detail already draws: there is no button for it.
-- A failed create: a notification `Could not create the intent` with `intent_error_text` of the error, or `Could not create the agent` with `command_error_text`, each through `shown_text(.., MAX_SHOWN_MESSAGE_CHARS)`, bounded as a message is (a daemon's message can quote a record's id or branch; `command_error_text` and `view_models.rs` are unchanged); a command that is not answered in the shell's command timeout says `The daemon did not answer` (`view_models::DAEMON_SILENT_TEXT`).
+- Buttons, in this order, in a row under the fields and `Other fields`: `Create an intent from this…`, `Start an agent from this branch…`. Each asks first. Opening the record's address is the `URL` link the detail already draws: there is no button for it.
+- A failed create: a notification `Could not create the intent` with `intent_error_text` of the error (Task 4); a failed start: `Could not start the agent` with `start_agent_error_text` of it (Task 6's table). Each text goes through `shown_text(.., MAX_SHOWN_MESSAGE_CHARS)`, bounded as a message is (a daemon's message can quote a record's id or branch; `view_models.rs` is unchanged). A command not answered in the shell's command timeout, or whose connection drops while it waits, says that it may still have happened: `The daemon did not answer in time. The intent may still be created: look in the Intents list before you try again.` (`CREATE_INTENT_SILENT_TEXT`, Task 4) or `The daemon did not answer in time. The agent may still be created: look in the Agents list before you try again.` (`START_AGENT_SILENT_TEXT`, Task 6).
+- Done while the pane no longer shows the record it was asked for: a notification `Intent created` over `It is in the Intents list.` (Task 4), or `Agent created` over `It is in the Agents list.` (Task 6).
 - An agent created: the status `Agent <name> created`, as "New agent" says it (`views/agents/new_agent.rs:116`).
-- What `Create an intent from this…` asks before it sends anything (Task 4): the title `Create an intent from this ticket?`; the text `<ticket> was written by its author on <plugin>, not by you. Creating the intent starts polishing: a model reads the ticket's title and body, and the repository, to draft it. Nothing else starts: no agent runs until you start one.`, where `<ticket>` is `Ticket <reference>` (the record's `reference` field through `shown_text(.., MAX_SHOWN_LABEL_CHARS)`) or, when the record has none, `This ticket`, and `<plugin>` is the plugin's name as `tools_vm::plugin_name` shows it; the buttons `Cancel` (focused, and what Enter does) and `Create intent`.
+- What `Create an intent from this…` asks before it sends anything (Task 4): the title `Create an intent from this ticket?`; the text `<ticket> was written by its author on <plugin>, not by you. Creating the intent starts polishing: a model reads the ticket's title and body, and the repository, to draft it. Nothing else starts: no agent runs until you start one.`, where `<ticket>` is `Ticket <reference>` (the record's `reference` field through `shown_text(.., MAX_SHOWN_LABEL_CHARS)`, kept only when it is then a short token: at most 32 characters, no white space; Task 4's fix round) or else `This ticket`, and `<plugin>` is the plugin's name as `tools_vm::plugin_name` shows it; the buttons `Cancel` (focused, and what Enter does) and `Create intent`.
+- What `Start an agent from this branch…` asks before it sends anything (Task 6): the title `Start an agent from this branch?`; the text `<subject> was written by its author on <plugin>, not by you. Starting checks the branch's files out into a new worktree on this computer. No git hook runs on them. Git LFS files stay as pointers. No agent runs until you send it a message. Once you do, the branch's own files can instruct the agent and run commands on this computer.`, `<subject>` by Task 6's rule (`The branch of pull request #7`, `This branch`, holding only the record's reference by the same short-token rule); the buttons `Cancel` (focused, and what Enter does) and `Start agent`.
 - The daemon's refusals (code, status, message):
 
   | Code | Status | Message |
@@ -64,8 +66,12 @@ Not in this plan: "Open agent" and "Open intent" on a linked record, and links f
   | `invalid` | 400 | `a repository is required: the record's repository is not a source repository of this Workspace` |
   | `invalid_branch` | 400 | `that is not a valid branch name` |
   | `branch_not_found` | 409 | `the repository has no local branch of that name` |
+  | `needs_source_control` | 409 | `this repository has no source control` |
   | `branch_not_fetched` | 409 | `the branch's files are not all on this computer: fetch the branch in that repository, then try again` |
   | `checkout_not_safe` | 409 | `this computer's git would run a hook on that branch's files: update git, or start the agent from the branch by hand` |
+  | `git_error` | 500 | `git: git command failed: the agent's worktree could not be made from that branch` (a start from a branch: any other failure of its checkout) |
+
+  The app's notifications for a start say these in its own words (Task 6's table).
 
 - A ticket's seed, each part only when the record has it, parts separated by one blank line: `<reference>: <title>` (or the title alone), then the body, then the URL. For the GitHub fixture's issue 1:
 
@@ -84,10 +90,11 @@ Not in this plan: "Open agent" and "Open intent" on a linked record, and links f
 1. **A feedback intent after the migration.** Every feedback flow (the brief's feedback paragraph, the idea actions, the refusal to move a feedback intent to another repository or to start it on a plain folder, the hold on turning source control off) still treats it as feedback, and an intent made from a record is never taken for one (Task 2, `a_database_from_0007_keeps_its_feedback_origins`, `an_intent_from_a_record_is_not_a_feedback_intent`).
 2. **An address from outside.** Only what `table_vm::web_address` accepts opens: an absolute `http` or `https` address read exactly as written. `javascript:`, `file:`, the app's own scheme, `mailto:`, a relative path or nothing are never handed to the system. The first plan built and holds this (`table_vm.rs` `only_an_absolute_web_address_opens`, `record_pane.rs` `a_link_opens_only_the_web_address_it_shows`); this plan adds no way to open anything, and the source scan still finds one opener (Task 1, Task 4).
 3. **A remote of any spelling.** `git@host:owner/name.git`, `ssh://user@host:22/…`, `https://user:token@host/…`, upper case, a trailing slash or `.git` all name the same repository as the record's id, and a password in a remote never reaches an answer or a log (Task 3, `a_remote_names_its_repository_the_way_records_do`).
-4. **A branch that is not here.** A record whose repository is not a source repository of this Workspace, or whose branch is not local, offers no agent, and the daemon fetches nothing and refuses a start from it (Task 5, `an_agent_starts_on_a_new_branch_cut_from_a_local_one`; Task 6, `a_branch_record_offers_an_agent_only_where_the_branch_is_local`).
+4. **A branch that is not here.** A record whose repository is not a source repository of this Workspace, or whose branch is not local, offers no agent, and the daemon fetches nothing and refuses a start from it (Task 5, `an_agent_starts_on_a_new_branch_cut_from_a_local_one`, `a_start_from_a_partial_clones_branch_fetches_nothing`; Task 6, `a_branch_record_offers_an_agent_only_where_the_branch_is_local`). A match answer is used only for the record, repository and branch it answered (Task 6, `a_match_is_used_only_for_the_record_it_answered`).
 5. **A stranger's ticket.** The seed is cut to its limit on a character boundary, the record's text is read by the daemon from what the plugin stored, and the intent goes through polish and the user's review: nothing starts an agent (Task 3, `a_long_ticket_is_cut_on_a_character_boundary`). The polish passes read only the repository, both of their prompts say outside the fence that the request is an outside author's, and the brief of the agent started later says its text was derived from that ticket, while the seed and its fence keep their bytes (Task 8, `the_polish_prompts_say_a_tickets_text_is_an_outside_authors`, `an_intent_from_a_record_says_its_text_is_an_outside_authors`). The app asks before it makes one (Task 4, `creating_an_intent_from_a_ticket_asks_first`).
 6. **Sorting and rows by the keyboard.** A Sort menu choice and a header click end in one path (`sort_to`: the same read, the same headers after), exactly one entry is checked, Right and Left move as in a tree and a collapse never leaves a selected child behind, the disclosures still expand on a click and keep their names, and no key reads the daemon unless it expands a row (Task 7).
 7. **What a polish pass reads.** Every structured run's command line holds the three refusals of Task 8 and no bypass, its folder is the intent's repository's, no other command line is ever tried when the program refuses this one, and a program too old for it is told to be updated, not to retry. A chat turn's command line is unchanged, and an intent the owner typed still polishes through the stand-in (Task 8: `a_structured_run_reads_only_inside_its_working_folder`, `a_program_that_refuses_an_option_is_too_old_for_structured_runs`, `an_ordinary_intents_polish_runs_inside_its_repository_through_the_stand_in`). The tests pin only the command line. The sign-in under it and the refusal itself are the program's, shown by Task 8's last step, the coordinator's real runs, before the plan merges.
+8. **A stranger's branch.** The start asks first and its question says, holding only the record's reference and the plugin's name, whose branch it is, what the checkout runs and does not, and what a message to the agent then allows; it sends the request for what it named, one per wait; a refusal is a sentence a person can act on, and no answer says the agent may still exist (Task 6, `starting_an_agent_asks_first_and_sends_what_it_named`, `the_start_question_says_whose_branch_it_is_and_what_a_message_allows`, `a_refused_start_says_what_to_do`, `a_start_that_fails_or_gets_no_answer_says_what_to_do`). The guide's "Host actions" says what a start runs, checked against Task 5's code.
 
 ## Decisions made while planning
 
@@ -95,10 +102,10 @@ Not in this plan: "Open agent" and "Open intent" on a linked record, and links f
 2. **The daemon composes a ticket's seed from the record it stores**, by the fields' roles (`reference`, `body`) and the item's `title` and `url`; the app sends only the record's address (`RecordRef`), so what becomes the seed is what the plugin stored, never text the app holds. A resource whose shape is not `ticket` (or not known) is refused.
 3. **The repository of an intent from a ticket**: the source repository whose `origin` names the record's `repository` value, when one does; else the one the app sends (the create screen's default: the last used, else the oldest, `intent_vm::default_repo`); else the request is refused. The intent can be moved to another repository in its detail while it is a draft, as any intent that is not a feedback intent.
 4. **A repository's identity is read from its `origin` remote** (`git config`, as Feedback reads it): the host and the path, in lower case, without the scheme, the user and password, the port, `.git` and a trailing slash; every path part is kept (`gitlab.example.com/group/sub/name`), at least two. A local path or `file:` remote has none. The oldest repository with source control that matches is used. Cost if wrong: which repository a record maps to when two share a remote.
-5. **"Start an agent from this branch" is offered after a check, and asks nothing more.** When a record with `repository` and `branch` is shown, the app asks `GET /v1/repos/match`; the button shows only when a source repository matches and has that local branch. Pressing it creates an idle agent on a new branch (`agent/<name>-<id>`, as "New agent" names it) cut from `refs/heads/<branch>`, never the branch itself, and opens its chat; nothing is fetched and no message is sent, so no paid run starts. The agent is created as "New agent" creates one, so it runs on the agent program a new agent gets (Global Constraints): this action names none. The design asks no approval beyond the click for host actions, so there is no confirmation.
+5. **"Start an agent from this branch…" is offered after a check, and asks first** (the coordinator's ruling, once Task 5 showed what a start does; it replaces this decision's first form, which asked nothing). When a record with `repository` and `branch` is shown, the app asks `GET /v1/repos/match` for that record; the button shows only once a source repository matches and has that local branch, for the record as shown. Pressing it asks, in the app's own words, whose branch it is, what the checkout does and does not run, and that a message to the agent lets the branch's own files instruct it and run commands (Task 6). Confirming creates an idle agent on a new branch (`agent/<name>-<id>`, as "New agent" names it) cut from the branch's commit, never the branch itself, in a checkout that runs no git hook on its files and fetches nothing (Task 5), and opens its chat; no message is sent, so no paid run starts. The request is for what the question named: the record, its repository's id as the match answered for it, and its branch, taken at the press. The agent is created as "New agent" creates one, so it runs on the agent program a new agent gets (Global Constraints): this action names none. Cost if wrong: one more click per agent started from a branch.
 6. **Opening a record's address is the first plan's link, not a button.** The detail's `URL` (and a `link` field) opens through `detail_link`, `web_address` and `open_link`, the rule the first plan built, which is stricter than an intent body's `body_link_opens`: it also refuses a host the URL parser would rewrite, a user or a password, and anything not shown exactly as it opens. This plan adds no second rule and no second way to open an address. (This plan was written before the first was built, with an `Open in browser` button under its own rule; Task 1 records that it is not built and why.)
 7. **The create buttons are disabled while their command is in flight**, one command per detail at a time; a refusal or a timeout is a notification, and the detail stays.
-8. **The texts under Global Constraints are this plan's.** The button labels follow the design's own phrases ("Create an intent from it", "Start an agent from this branch"); `Create an intent from this…` ends with `…` because it asks first, as the app's other buttons that ask do (`Mark resolved…`, `Create implementation intent…`). The design gives no refusal sentences, no seed layout and no Sort menu.
+8. **The texts under Global Constraints are this plan's.** The button labels follow the design's own phrases ("Create an intent from it", "Start an agent from this branch"); `Create an intent from this…` and `Start an agent from this branch…` end with `…` because they ask first, as the app's other buttons that ask do (`Mark resolved…`, `Create implementation intent…`). The design gives no refusal sentences, no seed layout and no Sort menu.
 9. **A polish pass reads only its intent's repository folder, for every intent** (the coordinator's ruling, the roadmap's decision 75; Task 8). It is a property of every structured run, which each agent program's adapter meets; Claude Code's is a command line of documented flags that refuse such a read at once, without asking.
    - A program too old for those flags polishes nothing: the pass fails and says that the program must be updated (no "retry"), and no other command line is tried. This plan adds no version check: another part of the roadmap gives every agent program a minimum-version check, and its minimum for Claude Code must be at least 2.1.259 (`harness::claude::MIN_STRUCTURED_VERSION`).
    - A pass loads none of the owner's settings files (accepted: it fails closed). A sign-in that depends on an `apiKeyHelper` or an `env` block of the owner's settings file does not reach it, and a `model` set there does not apply to it.
@@ -106,7 +113,7 @@ Not in this plan: "Open agent" and "Open intent" on a linked record, and links f
    - The plan does not merge until the coordinator's real runs (Task 8's Step 8) have shown that a restricted run signs in and completes with the owner's stored login, and that a read outside the folder is refused.
    - The program's own configuration folder (Step 8's run 3, separate): not probed yet. Its result, readable or not, is written here.
    - Cost if wrong: a pass that needed a file outside its repository writes a poorer draft.
-10. **An outside author's text is marked, and making an intent from it asks first.** For an intent whose origin is a record, both polish passes' prompts say in the daemon's own words, outside the fence, that the request is an outside author's ticket, and the brief of its agent says that its text was derived from that ticket (Task 8); the app's `Create an intent from this…` asks once per press, naming the ticket and its service, before it sends anything (Task 4). The seed itself is unchanged: a sentence in it would sit inside the fence, on the author's side. Decision 5 (no confirmation) is about starting an agent from a branch and is unchanged. Cost if wrong: one more click per intent made from a ticket.
+10. **An outside author's text is marked, and making an intent from it asks first.** For an intent whose origin is a record, both polish passes' prompts say in the daemon's own words, outside the fence, that the request is an outside author's ticket, and the brief of its agent says that its text was derived from that ticket (Task 8); the app's `Create an intent from this…` asks once per press, naming the ticket and its service, before it sends anything (Task 4). The seed itself is unchanged: a sentence in it would sit inside the fence, on the author's side. Starting an agent from a branch asks first too (Decision 5). Cost if wrong: one more click per intent made from a ticket.
 
 **Order of building.** 1, 2, 3, 8, 4, 5, 6, 7: build Task 8 before Task 4. Task 8 was added after Tasks 1 to 3 were built and keeps its number, so no task is renumbered; it sits after Task 3 in this document.
 
@@ -991,24 +998,70 @@ The first action of the record's detail: this task makes `record_actions_vm.rs` 
 
 ---
 
-### Task 6: "Start an agent from this branch", and the guide
+### Task 6: "Start an agent from this branch…", and the guide
+
+Amended after Tasks 4 and 5 were built, by four rulings of the coordinator: the start asks first, the request is for what the question named, the daemon's refusals become sentences a person can act on, and the guide says what a start really does. Read first: Task 5 as built (`.superpowers/sdd/2026-11-29-plugin-tools-host-actions/task-5-report.md` and its four fix rounds; `task-5-rereview-3.md` for what the checkout runs on each git), and Task 4 as built (`task-4-report.md` with its `# Fix round 1`: `views/question.rs`, the record captured at the press, the drawn record's key, the two notifications).
+
+**What a start does, as Task 5 built it** (`AgentService::create_agent_from_branch`, `service.rs`; `git::Checkout::Untrusted`). What the question and the guide say rests on this:
+- The branch is read once, as `refs/heads/<branch>` spelled exactly so (`git::local_branch_commit`): another case, a tag, a remote-tracking branch or a commit id is not it (`branch_not_found`). A name that no branch can have, or one over 1,024 bytes, is `invalid_branch`; a plain folder is `needs_source_control`, before any git runs.
+- The agent's branch `agent/<name>-<id>` is cut from that commit, in a new worktree under the daemon's home; the record's branch does not move and is checked out nowhere.
+- Nothing is fetched: no git transport runs, `GIT_NO_LAZY_FETCH=1`, and a partial clone that lacks some of the branch's files is refused before anything is made (`branch_not_fetched`).
+- The worktree is made with no files, then git is asked which hooks would run when it is filled; it is filled only when none would (from the hooks folder, or from git's configuration, which git 2.54 and later run), else the start is refused (`checkout_not_safe`), as it is when git's version cannot be read. No file-system monitor starts. On git 2.54 and later, making the agent's branch, and taking it back after a failure, can run a `reference-transaction` hook of the owner's in the repository, given only the new branch's name and commit ids, with no file of the branch present.
+- Git LFS downloads nothing (`GIT_LFS_SKIP_SMUDGE=1`): its files stay pointers until someone runs `git lfs pull`. The owner's other filters that the branch's `.gitattributes` selects still run, each given a file's content, and so do git's own conversions.
+- After a failure past the empty worktree, the worktree, its registration and the new branch are taken back. One case is left (Task 5's re-review, N2, open): when git cannot make even the empty worktree (a folder it may not write), the new `agent/<name>-<id>` branch stays.
+- Any other failure of the checkout is 500 `git_error` with one fixed sentence (`git: git command failed: the agent's worktree could not be made from that branch`); git's own words go to one cleaned line of the log, at debug.
+- No message is sent. Once the owner sends one, the agent program runs in that worktree as for every agent: for Claude Code, with `--dangerously-skip-permissions` (`harness/claude.rs`, `build_args`), and it reads the project's own files, which the branch's author wrote. Claude Code's documentation (https://code.claude.com/docs/en/headless, "Start faster with bare mode"): "Without `--bare`, a `-p` session runs the hooks in a project's `.claude/settings.json` and connects the servers in its `.mcp.json`, even in a folder you've never trusted."
+
+**The rulings, as this task builds them:**
+1. **It asks first**, as `Create an intent from this…` does: the label is `Start an agent from this branch…`, and the question is `views::question::ask` (Task 4's shared one: `Cancel` focused first, Enter dismisses), with its own title, text, confirm label and four element ids. Its text is the app's own sentences, holding only the record's reference (by Task 4's short-token rule) and the plugin's name.
+2. **The request is for what the question named.** The record, its repository and its branch, and the `repo_id` the match answered for that record, are taken when the button is pressed, and only when the selected record is still the one the button was drawn for (Task 4's F3). A match answer is never used for another record, or for a newer copy whose repository or branch changed: the button is drawn only once the match for the record shown, as shown, has answered. One request per wait. A started agent the pane no longer shows is said in a notification, as Task 4's `Intent created` is; a start that got no answer says that the agent may still be created.
+3. **The daemon's refusals are sentences a person can act on** (the table below).
+4. **The guide's "Host actions" section says what a start really does** (Step 7).
+
+Task 6 is two commits: Step 1's pure move, then Step 9's.
 
 **Files:**
-- Modify: `crates/app/src/record_actions_vm.rs` (`HostAction::StartAgent`), `crates/app/src/views/record_pane.rs` (the match on showing a record; the button; creating; opening the chat), `crates/app/src/link/tools.rs` (`repo_match`, `create_agent_from_branch` and the link's), `crates/app/tests/common/tools.rs` (`FakeTools`), `docs/plugins.md`
+- Create: `crates/app/src/views/record_pane/actions.rs` (Step 1: the create-intent flow, moved; then the start)
+- Modify: `crates/app/src/views/record_pane.rs` (Step 1: `mod actions;`, the move; then the module doc, the new ids), `crates/app/src/record_actions_vm.rs` (`HostAction::StartAgent`, the question, the texts), `crates/app/src/link/tools.rs` (`repo_match`, `create_agent_from_branch` and the link's; the module's doc), `crates/app/tests/common/tools.rs` (`FakeTools`), `crates/app/tests/tool_icons.rs` (`PLAN_FILES` gains `views/record_pane/actions.rs`), `docs/plugins.md`
 - Test: `crates/app/tests/record_actions_vm.rs`, `crates/app/tests/record_pane.rs`
 
 **Interfaces:**
-- Consumes: Task 4's `record_actions_vm`, actions row and notification; Task 5's `RepoMatch` and client methods; `view_models::command_error_text`; `ShellState::set_status` (with `StatusMessage::info`); `Action::OpenTab`; `ShellModel::agents()`.
+- Consumes: Task 4's `record_actions_vm` (`reference`'s short-token rule, `MAX_REFERENCE_TOKEN_CHARS`), actions row, `views::question::{ask, Question}`, `RecordKey`, `shows`, `notify` and the one wait per pane (`Creating`); Task 5's `RepoMatch`, `MAX_REPOSITORY_BYTES`, `MAX_BRANCH_BYTES` (`smithagents_core::agent`) and `Client::{repo_match, create_agent_from_branch}`; `intent_vm::intent_error_text`; `tools_vm::{shown_text, plugin_name, MAX_SHOWN_MESSAGE_CHARS}`; `ShellState::set_status` (with `StatusMessage::info`); `Action::OpenTab`; `ShellModel::agents()`.
 - Produces:
   ```rust
-  // record_actions_vm
-  pub const START_AGENT_LABEL: &str = "Start an agent from this branch";
+  // smithagents_app::record_actions_vm
+  /// It ends with "…" because it asks first.
+  pub const START_AGENT_LABEL: &str = "Start an agent from this branch…";
+  pub const START_AGENT_TITLE: &str = "Start an agent from this branch?";
+  pub const START_AGENT_CONFIRM_LABEL: &str = "Start agent";
+  /// The agent was created, but the pane no longer shows the record it was asked for, so
+  /// its chat is not opened: the notification's title and text.
+  pub const AGENT_STARTED_TITLE: &str = "Agent created";
+  pub const AGENT_STARTED_TEXT: &str = "It is in the Agents list.";
+  /// No answer in the command timeout, or the connection dropped while the start waited.
+  pub const START_AGENT_SILENT_TEXT: &str = "The daemon did not answer in time. The agent may still be created: look in the Agents list before you try again.";
+  /// The failure notification's title.
+  pub const START_FAILED_TITLE: &str = "Could not start the agent";
   pub enum HostAction { CreateIntent,
-                        /// From the fields with the roles `repository` and `branch`, both non-empty
-                        /// strings within the match route's bounds (4096 and 1024 bytes).
+                        /// From the fields with the roles `repository` and `branch`, both
+                        /// non-empty strings, within MAX_REPOSITORY_BYTES and MAX_BRANCH_BYTES.
                         StartAgent { repository: String, branch: String } }   // last
+  /// The question's text (Global Constraints), of `item`, a record of a resource of `shape`
+  /// with `fields`; `plugin` is the plugin's name as `plugin_name` shows it, used as given.
+  /// Of the record it holds only its reference, by `reference`'s short-token rule.
+  pub fn start_agent_question(item: &ResourceItem, shape: &str, fields: &[FieldInfo], plugin: &str) -> String;
+  /// What a failed start's notification says (the table below), through
+  /// shown_text(.., MAX_SHOWN_MESSAGE_CHARS).
+  pub fn start_agent_error_text(error: &LinkError) -> String;
+  // host_action_id(StartAgent) is "record-start-agent"
 
-  // link::tools
+  // smithagents_app::views::record_pane (declared here, as Task 4's ids are)
+  pub const START_AGENT_TITLE_ID: &str = "record-start-agent-title";
+  pub const START_AGENT_DESCRIPTION_ID: &str = "record-start-agent-description";
+  pub const START_AGENT_CANCEL_ID: &str = "record-start-agent-cancel";
+  pub const START_AGENT_CONFIRM_ID: &str = "record-start-agent-confirm";
+
+  // smithagents_app::link::tools
   pub trait ToolCommands { /* … */
       /// Reads only.
       fn repo_match(&self, repository: &str, branch: &str) -> LocalBoxFuture<'static, Result<RepoMatch, LinkError>>;
@@ -1016,12 +1069,37 @@ The first action of the record's detail: this task makes `record_actions_vm.rs` 
       fn create_agent_from_branch(&self, repo_id: RepoId, base: &str) -> LocalBoxFuture<'static, Result<Agent, LinkError>>;
   }
   // FakeTools: ToolCall::RepoMatch { repository, branch }, ToolCall::AgentFromBranch { repo_id, base };
-  // answer_match(Result<RepoMatch, LinkError>), answer_agent(Result<Agent, LinkError>)
+  // answer_match(Result<RepoMatch, LinkError>), answer_agent(Result<Agent, LinkError>), each
+  // answering the oldest waiting call, as answer_items does; agent_starts() -> Vec<(RepoId, String)>,
+  // the starts sent, as record_intents() lists the creates
   ```
-- When the pane shows a record whose actions hold `StartAgent`, it asks `repo_match` once for that record (by plugin, resource and id; again only when a newer copy changes the repository or the branch); the button is drawn only after an answer with a `repo_id` and `branch_exists`. Pressing creates the agent (the button disabled meanwhile); an answer sets the status `Agent <name> created` and, as soon as the model has the agent (its event may come before or after the answer), dispatches `Action::OpenTab(agent.id)`; a refusal or no answer is a notification (Global Constraints).
-- `docs/plugins.md`: a section "Host actions" under "In the app" (what each does and when it is offered: opening the record's address is the detail's link of **What opens**; the seed, the repository rule and the record origin `{"record": …}`; that starting an agent sends it nothing and the agent runs on the program a new agent gets), the API table's `GET /v1/repos/match` and `POST /v1/agents`'s `base`, and "Not built yet" without the host's own actions on records of a shape (links to agents and intents stay there).
+- **The question's text.** `<subject> was written by its author on <plugin>, not by you. Starting checks the branch's files out into a new worktree on this computer. No git hook runs on them. Git LFS files stay as pointers. No agent runs until you send it a message. Once you do, the branch's own files can instruct the agent and run commands on this computer.` `<subject>` is, for a record of shape `branch`, `Branch <reference>`, else `This branch`; for any other shape, `The branch of <record>`, where `<record>` is `<word> <reference>`, else `this <word>`, and `<word>` is `pull request` for shape `change` and the shape's own name for any other (`ticket`, `repository`, `monitor`). `<reference>` is the record's `reference` field when Task 4's rule keeps it (cleaned at 128 characters, then at most 32 and no white space). For the fixture's pull request #7 on GitHub the text is: `The branch of pull request #7 was written by its author on GitHub, not by you. Starting checks the branch's files out into a new worktree on this computer. No git hook runs on them. Git LFS files stay as pointers. No agent runs until you send it a message. Once you do, the branch's own files can instruct the agent and run commands on this computer.`
+- **What a failed start's notification says** (title `Could not start the agent`; each text then through `shown_text(.., MAX_SHOWN_MESSAGE_CHARS)`):
 
-- [ ] **Step 1: Write the failing tests**
+  | The daemon's answer | The notification's text |
+  |---|---|
+  | 409 `branch_not_found` | `The repository no longer has that local branch.` |
+  | 400 `invalid_branch` | `That is not a valid branch name.` |
+  | 409 `needs_source_control` | `That repository has no source control now, so an agent cannot start from its branch.` |
+  | 409 `branch_not_fetched` | `The branch's files are not all on this computer. Fetch the branch in that repository, then try again.` |
+  | 409 `checkout_not_safe` | `This computer's git could run a hook on the branch's files, so no agent was started. Update git, then try again.` |
+  | 500 `git_error` (the checkout's fixed sentence, or any git failure of the start) | `Git could not check the branch out for the agent.` |
+  | 404 `repo_not_found` | `That repository no longer exists.` (`intent_error_text`'s sentence) |
+  | anything else | `intent_error_text` of it: the daemon's message on one line, capitalized and cut, or the app's sentence for a lost link (`Not connected to the daemon`) |
+
+  The app's own sentences replace the daemon's fixed messages, which are lower-case fragments and end with advice the app cannot follow for the owner ("start the agent from the branch by hand"). The daemon's messages are unchanged.
+- **The pane** (all of it in `views/record_pane/actions.rs`):
+  - **The match.** The pane keeps at most one match: for the record shown, by its `RecordKey` and its `repository` and `branch` as `host_actions` gives them. When the record drawn is another record, or a newer copy whose `repository` or `branch` differs, the kept match is dropped, its wait with it (an answer that comes after is never used), and `repo_match` is asked anew; when the selection moves away, it is dropped too, so a record selected again is asked again. One ask per record as shown; a failure, no answer within the command timeout, `repo_id: None` or `branch_exists: false` draws no button, and is not asked again until the record is shown anew or changes. An issue's detail (no `StartAgent`) asks nothing.
+  - **The button** is drawn only once the kept match is for exactly the record drawn and answered `repo_id: Some(r)` with `branch_exists: true`. Its listener captures the drawn `RecordKey`, the `repository`, the `branch` and `r`. While a create or a start waits, every host action's button is disabled (one command per pane at a time, Decision 7), the waiting one loading.
+  - **The press** asks nothing unless the selected record is still the drawn key and the kept match is still that one, answered `r` (a debug line otherwise, as Task 4's). It then asks the question (`question::ask` with `START_AGENT_TITLE`, `start_agent_question(..)`, `START_AGENT_CONFIRM_LABEL` and the four ids), the focus on the button first, as Task 4's.
+  - **`Start agent`** sends `create_agent_from_branch(r, branch)` for what was captured at the press, whatever is selected by then, and waits at most the command timeout, raced against the pane's give-up when the connection drops (Task 4's `Creating`, which now says which command it waits for). A second press, a double click or Enter held down sends nothing more.
+  - **The answer.** `Ok(agent)`: the status `Agent <name> created` (as New agent says it). While the pane still shows the record the start was asked for (`shows`, and rendered), its chat opens: as soon as the model has the agent (its event may come before or after the answer), `Action::OpenTab(agent.id)`. Else a notification `AGENT_STARTED_TITLE` over `AGENT_STARTED_TEXT`, `NotificationType::Success`, through `notify`. `Err(e)`: `START_FAILED_TITLE` over `start_agent_error_text(&e)`, logged with its status and code only. No answer: `START_FAILED_TITLE` over `START_AGENT_SILENT_TEXT`.
+- `record_pane.rs`'s module doc ("What it offers") says what the start asks, sends and opens, as it says it of the create.
+- **The guide** (`docs/plugins.md`): a section "Host actions" under "In the app" (Step 7), the API table's `GET /v1/repos/match` and `POST /v1/agents`'s `base` with their codes, and "Not built yet" without the host's own actions on records of a shape (links to agents and intents stay there).
+
+- [ ] **Step 1: One pure move, a commit of its own.** Task 4's review asked for it when a second action came. The create-intent flow leaves `record_pane.rs` for `views/record_pane/actions.rs` (`mod actions;` in `record_pane.rs`; a child module sees the pane's private fields and items): `Creating`, `RecordPanel::{ask_to_create_intent, create_intent, finish_create, shows, actions_row, create_intent_button}` (an `impl RecordPanel` block there), `confirm_create_intent`, `RecordNotice`, `notify_failure`, `notify` and `CREATE_FAILED_TITLE`. The panel, its fields, `new`, `on_state_changed`, `detail`, `render`, the field rows, `open_link`, the module doc and every `pub const` id stay in `record_pane.rs`, so no test changes an import. No behaviour changes, no test changes, and no doc changes but `actions.rs`'s own short module doc and one line of `record_pane.rs`'s pointing to it. The one test file touched is `tool_icons.rs`: `PLAN_FILES` gains `views/record_pane/actions.rs`, so the one-opener and no-image scan still covers the moved code (an entry of its list, no assertion changed). Run the full check (expected: clean, every test as before), then commit — `refactor(app): the record pane's actions in a module of their own`.
+
+- [ ] **Step 2: Write the failing tests**
 
   ```rust
   // crates/app/tests/record_actions_vm.rs
@@ -1035,33 +1113,138 @@ The first action of the record's detail: this task makes `record_actions_vm.rs` 
       assert_eq!(host_actions(&issue7(), Some("ticket"), &issue_fields()), [HostAction::CreateIntent]);
   }
 
+  /// What the start's question says after `<subject>`: the same for every record.
+  const AFTER_SUBJECT: &str = " was written by its author on GitHub, not by you. Starting checks the \
+       branch's files out into a new worktree on this computer. No git hook runs on them. Git LFS \
+       files stay as pointers. No agent runs until you send it a message. Once you do, the \
+       branch's own files can instruct the agent and run commands on this computer.";
+
+  #[test]
+  fn the_start_question_says_whose_branch_it_is_and_what_a_message_allows() {
+      let asked = |item: &ResourceItem, shape: &str, fields: &[FieldInfo]|
+          start_agent_question(item, shape, fields, "GitHub");
+      assert_eq!(asked(&pull7(), "change", &pull_fields()),
+                 format!("The branch of pull request #7{AFTER_SUBJECT}"));
+      assert_eq!(asked(&branch_item("github.com/octo/alpha", "feat/x"), "branch", &branch_fields()),
+                 format!("This branch{AFTER_SUBJECT}"));
+      // pull7 with a reference that is no short token ("#7 (approved by your team)", 33
+      // characters, a bidi control): "The branch of this pull request…"
+      // a record of shape "ticket" with #7 and a branch field: "The branch of ticket #7…"
+      // nothing of the record's title, body or branch name is in any of them
+      assert!(!asked(&pull7(), "change", &pull_fields()).contains("fix-save"));
+  }
+
+  #[test]
+  fn a_refused_start_says_what_to_do() {
+      let api = |status, code: &str, message: &str| LinkError::Client(ClientError::Api {
+          status, code: code.into(), message: message.into() });
+      for (error, text) in [
+          (api(409, "branch_not_found", "the repository has no local branch of that name"),
+           "The repository no longer has that local branch."),
+          (api(400, "invalid_branch", "that is not a valid branch name"), "That is not a valid branch name."),
+          (api(409, "needs_source_control", "this repository has no source control"),
+           "That repository has no source control now, so an agent cannot start from its branch."),
+          (api(409, "branch_not_fetched", "the branch's files are not all on this computer: fetch the branch in that repository, then try again"),
+           "The branch's files are not all on this computer. Fetch the branch in that repository, then try again."),
+          (api(409, "checkout_not_safe", "this computer's git would run a hook on that branch's files: update git, or start the agent from the branch by hand"),
+           "This computer's git could run a hook on the branch's files, so no agent was started. Update git, then try again."),
+          (api(500, "git_error", "git: git command failed: the agent's worktree could not be made from that branch"),
+           "Git could not check the branch out for the agent."),
+          (api(404, "repo_not_found", "repo not found"), "That repository no longer exists."),
+          (LinkError::NotConnected, "Not connected to the daemon"),
+      ] {
+          assert_eq!(start_agent_error_text(&error), text);
+      }
+  }
+  // the_words_are_the_apps_own gains every constant above
+
   // crates/app/tests/record_pane.rs
   #[gpui_kit::test]
   fn a_branch_record_offers_an_agent_only_where_the_branch_is_local(cx: &mut TestAppContext) {
       // github:repos, alpha expanded, its branch feat/x clicked: one RepoMatch call
       // ("github.com/octo/alpha", "feat/x") and no button yet
-      // answered { repo_id: Some(r), branch_exists: true }: "Start an agent from this branch"
-      // the same record with { repo_id: None, .. }, with { branch_exists: false }, or a failure: no button
+      // answered { repo_id: Some(r), branch_exists: true }: "Start an agent from this branch…"
+      // the same record with { repo_id: None, .. }, with { branch_exists: false }, a failure or
+      // no answer within the command timeout: no button
       // an issue's detail asks no match
+  }
+
+  #[gpui_kit::test]
+  fn starting_an_agent_asks_first_and_sends_what_it_named(cx: &mut TestAppContext) {
+      // github:pulls, #7 (branch fix-save) selected, its match answered Some(r), true; pressed:
+      assert!(dialog_open(cx, window));
+      assert_eq!(label_of(cx, window, START_AGENT_TITLE_ID).as_deref(), Some("Start an agent from this branch?"));
+      assert_eq!(label_of(cx, window, START_AGENT_DESCRIPTION_ID).as_deref(), Some(
+          "The branch of pull request #7 was written by its author on GitHub, not by you. Starting \
+           checks the branch's files out into a new worktree on this computer. No git hook runs on \
+           them. Git LFS files stay as pointers. No agent runs until you send it a message. Once you \
+           do, the branch's own files can instruct the agent and run commands on this computer."));
+      assert_eq!(label_of(cx, window, START_AGENT_CANCEL_ID).as_deref(), Some("Cancel"));
+      assert_eq!(label_of(cx, window, START_AGENT_CONFIRM_ID).as_deref(), Some("Start agent"));
+      assert!(is_focused(cx, window, START_AGENT_CANCEL_ID), "Cancel is the default");
+      // Enter (also after Tab to Start agent) and Cancel close it: no AgentFromBranch call
+      // pressed again; while it is open a newer copy of #7 arrives whose branch is "other" and
+      // the selection moves to #8: Start agent sends exactly one call, for what it named
+      assert_eq!(tools.agent_starts(), [(r, "fix-save".to_owned())]);
+      // a second press while it waits asks nothing (disabled); a double click on Start agent,
+      // or Enter held down after it, sends one
+  }
+
+  #[gpui_kit::test]
+  fn a_match_is_used_only_for_the_record_it_answered(cx: &mut TestAppContext) {
+      // #7's match asked; before it is answered a newer copy of #7 arrives with branch
+      // "fix-save-2": a second RepoMatch ("github.com/octo/alpha", "fix-save-2"); the first is
+      // answered Some(r1), true: no button; the second Some(r2), true: the button, and the
+      // start sends r2 with "fix-save-2"
+      // the selection moves to #8 and back to #7: #7 is asked again, and no button is drawn
+      // until that answer
+      // a press on a button drawn for #7 after the selection moved on before a frame: nothing
+      // asked (the drawn key)
   }
 
   #[gpui_kit::test]
   fn starting_an_agent_creates_it_on_the_branch_and_opens_its_chat(cx: &mut TestAppContext) {
       // ShellOptions::connection_info is common::ui::fake_connection(), as agents_pane.rs opens a chat
-      // pressed: ToolCall::AgentFromBranch { repo_id: r, base: "feat/x" }; disabled until answered
+      // pressed, then Start agent: ToolCall::AgentFromBranch { repo_id: r, base: "feat/x" };
+      // disabled until answered
       // answered Ok(Mercury): the status reads "Agent Mercury created"; the test dispatches
       // AgentCreated(Mercury): its chat tab opens (the model's tabs hold it, active) and it is selected
-      // a refusal (409 branch_not_found): a notification "Could not create the agent"
+      // the same with the selection moved to #8 while it waited: no tab opens, the status is
+      // set, and the notice reads "It is in the Agents list."
+  }
+
+  #[gpui_kit::test]
+  fn a_start_that_fails_or_gets_no_answer_says_what_to_do(cx: &mut TestAppContext) {
+      // refused 409 branch_not_fetched: the notice (RECORD_NOTICE_ID) reads "The branch's files
+      // are not all on this computer. Fetch the branch in that repository, then try again."
+      // refused 409 checkout_not_safe: "This computer's git could run a hook on the branch's
+      // files, so no agent was started. Update git, then try again."
+      // no answer within the command timeout, and the connection dropping while it waits: "The
+      // daemon did not answer in time. The agent may still be created: look in the Agents list
+      // before you try again."; a late answer then says nothing more
+      // after each, the button is enabled and the detail stays
   }
   ```
 
-- [ ] **Step 2: Run them and see them fail** — `cargo test -p smithagents-app --test record_actions_vm agent 2>&1 | tail -20`. Expected: no variant `StartAgent`.
+  Every test of Task 4 (`record_pane.rs`, `record_actions_vm.rs`) keeps passing unchanged.
 
-- [ ] **Step 3: The action, the commands, the button and the guide** as under Interfaces.
+- [ ] **Step 3: Run them and see them fail** — `cargo test -p smithagents-app --test record_actions_vm agent 2>&1 | tail -20`. Expected: no variant `StartAgent`.
 
-- [ ] **Step 4: Run the full check.** Expected: clean.
+- [ ] **Step 4: The view model, the commands and the fake** as under Interfaces: `HostAction::StartAgent`, `start_agent_question` (sharing `reference` with the create's question), `start_agent_error_text` and the texts in `record_actions_vm.rs`; `repo_match` and `create_agent_from_branch` on `ToolCommands` and `DaemonLink`; `FakeTools`.
 
-- [ ] **Step 5: Commit** — `feat(app): start an agent from a record's branch`.
+- [ ] **Step 5: The pane** in `views/record_pane/actions.rs`, as under The pane: the match, the button, the question, the start, its answers; the new ids and the module doc in `record_pane.rs`.
+
+- [ ] **Step 6: Run the tests** — `cargo test -p smithagents-app --test record_actions_vm --test record_pane --test tool_icons`. Expected: all pass.
+
+- [ ] **Step 7: The guide.** A section "Host actions" under "In the app", after **What opens**: what each action does and when it is offered (opening the record's address is the detail's link of **What opens**; `Create an intent from this…`, its question, the seed, the repository rule and the record origin `{"record": …}`, pointing to **An intent from a ticket**; each asks first, and `Cancel` is what Enter does). Its paragraph on the start, checked against the code as built (the facts above), says exactly:
+
+  > **Start an agent from this branch…** A record with a `repository` and a `branch`, such as a pull request or a branch, offers it once the daemon has said, for that record, that a source repository of this Workspace whose `origin` names the record's repository has a local branch of exactly that name: `refs/heads/<name>` spelled exactly so, never another case, a tag, a remote-tracking branch or a commit id. It asks first. Starting makes an idle agent on a new branch, `agent/<name>-<id>`, cut from that branch's commit in a new worktree on this computer; the branch itself does not move. Nothing is fetched: a partial clone that lacks some of the branch's files is refused, and you fetch the branch yourself. The checkout runs no git hook on the branch's files, from the hooks folder or from git's configuration, and starts no file-system monitor; when the daemon cannot be sure that no hook would run, the start is refused, and updating git is the remedy. (On git 2.54 and later, making the agent's branch, or taking it back after a failure, can run a `reference-transaction` hook of yours in the repository, given only that branch's name and commit ids, with none of the branch's files present.) Git LFS files stay pointers until you or the agent run `git lfs pull`. Your other git filters that the branch's `.gitattributes` selects still run on its files, each given a file's content, and so do git's own conversions. A start that is refused or fails leaves nothing of the agent behind: no agent, no worktree and no new branch, except when git cannot make even the empty worktree (a folder it may not write, say), when the new branch stays. No message is sent, so the agent program does not run and nothing is spent. Once you send the agent a message, the agent program runs in that checkout with its permissions bypassed, as every agent's does, and reads the branch's own instruction and settings files, which the branch's author wrote: with Claude Code, its `CLAUDE.md` files, and its `.claude/settings.json`, whose hooks run commands, and `.mcp.json`, whose servers it starts. The agent runs on the program a new agent gets.
+
+  The API table gains `GET /v1/repos/match?repository=<identity>&branch=<name>` (`{"repo_id": <id or null>, "branch_exists": <bool>}`; 400 `bad_request` for a missing, empty, repeated or over-long value: 4,096 and 1,024 bytes) and `POST /v1/agents` with `{"repo_id", "base"}` (an idle agent cut from the local branch `base`: 400 `invalid_branch`, 404 `repo_not_found`, 409 `needs_source_control`, `branch_not_found`, `branch_not_fetched`, `checkout_not_safe`, and 500 `git_error` with its one fixed sentence, each message the daemon's fixed one, quoting nothing of the branch). "Not built yet" loses "and the host's own actions on records of a shape"; links from records to agents and intents stay there.
+
+- [ ] **Step 8: Run the full check.** Expected: clean.
+
+- [ ] **Step 9: Commit** — `feat(app): start an agent from a record's branch`, the body naming the four rulings.
 
 ---
 
