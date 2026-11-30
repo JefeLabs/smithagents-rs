@@ -102,7 +102,7 @@ pub enum ForwardReason {
     /// its handshake ended (a daemon's listener that is full closes one at
     /// accept), or silent through it.
     Unreachable { host: String, port: u16 },
-    /// The HTTPS port is answered by something other than this Workspace's
+    /// The HTTPS port is answered by something other than this runtime's
     /// daemon: another certificate, or no TLS 1.3.
     Impostor { host: String, port: u16 },
 }

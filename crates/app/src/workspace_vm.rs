@@ -4,10 +4,10 @@
 //! uses with a menu of its own ([`workspace_rows`]), the texts of its New,
 //! Rename and Edit forms and of the question before a remove
 //! ([`remove_text`]), how a name is checked ([`validate_name`]) and shown
-//! ([`shown_name`]), and how the fields of a Workspace on another machine
+//! ([`shown_name`]), and how the fields of a runtime on another machine
 //! are checked ([`validate_destination`], [`validate_port`],
 //! [`validate_remote_home`], [`validate_listen`], [`validate_address`]). Also the Workspace card at the top of the left pane
-//! ([`card_vm`], with how a Workspace on another machine is reached and why
+//! ([`card_vm`], with how a runtime on another machine is reached and why
 //! by an SSH port-forward, [`forward_reason_text`], and whether its
 //! runtime's queue is held) and its menu
 //! ([`card_choices`]), the sentence of each failure on the way to a daemon
@@ -39,7 +39,7 @@ pub const PAGE_INTRO: &str = "A Workspace groups repositories, agents, a queue a
 pub const OPEN_LABEL: &str = "Open";
 /// The open Workspace's button: it closes the page and changes nothing else.
 pub const BACK_TO_IT_LABEL: &str = "Back to it";
-/// The runtime line of a Workspace on this computer.
+/// The runtime line's name of a runtime on this computer that has no name.
 pub const THIS_COMPUTER: &str = "This computer";
 /// What is said of a runtime of a kind this version does not know.
 pub const NEWER_KIND_TEXT: &str = "Needs a newer SmithAgents";
@@ -174,8 +174,9 @@ pub fn remove_title(name: &str) -> String {
     format!("Remove {name} from this app?")
 }
 
-/// The question's text for a Workspace on another machine: nothing there is
-/// touched, and its daemon, started never to stop by itself, keeps running.
+/// The question's text for a Workspace whose runtime is on another machine:
+/// nothing there is touched, and the daemon, started never to stop by
+/// itself, keeps running.
 /// One function, so a later part can add its sentence after it.
 pub fn remove_ssh_text(ssh: &SshRuntime) -> String {
     format!(
@@ -186,9 +187,9 @@ pub fn remove_ssh_text(ssh: &SshRuntime) -> String {
     )
 }
 
-/// The question's text for a Workspace on this computer: its folder stays,
-/// and so does its daemon, which works through what it has queued: the app
-/// does not stop it (it stops by itself once idle).
+/// The question's text for a Workspace whose runtime is this computer: its
+/// folder stays, and so does the daemon there, which works through what it
+/// has queued: the app does not stop it (it stops by itself once idle).
 pub fn remove_local_text(folder: &Path) -> String {
     format!(
         "Its folder, {}, stays on disk with its intents and chats. \
@@ -922,7 +923,7 @@ pub fn card_choices(list: &WorkspaceList, open: &WorkspaceId) -> Vec<CardChoiceV
         .collect()
 }
 
-// ---- A Workspace on another machine -------------------------------------------
+// ---- A runtime on another machine ---------------------------------------------
 
 /// How the daemon's line begins when it cannot listen on its `--listen`
 /// address: `smithagentsd: could not listen on <ip>:<port>: <reason>`.

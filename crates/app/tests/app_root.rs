@@ -2735,7 +2735,7 @@ fn a_hand_edited_name_is_shown_on_one_line_and_cut_and_its_file_kept(cx: &mut Te
     activate(cx, window);
     let shown = format!("Studio north {}", "é".repeat(47));
 
-    assert_eq!(workspace_name(cx, &root), shown, "the banner's name");
+    assert_eq!(workspace_name(cx, &root), shown, "the Workspace's name");
     press(cx, window, "cmd-shift-o");
     assert_eq!(label(cx, window, BACK_ID), format!("Back to {shown}"));
     assert_eq!(row_texts(cx, window, &studio())[0], shown);

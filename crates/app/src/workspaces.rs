@@ -122,11 +122,11 @@ pub const LIST_READ_ONLY_TEXT: &str = "SmithAgents is already open on this compu
      Changes to the list of Workspaces are not saved in this window.";
 /// The longest name, in `char`s after trimming.
 pub const MAX_NAME_CHARS: usize = 60;
-/// Where the daemon of a new Workspace on another machine keeps its home there.
+/// Where the daemon of a new runtime on another machine keeps its home there.
 pub const DEFAULT_REMOTE_HOME: &str = "~/.smithagents";
-/// The port of a new Workspace's HTTPS listener on the other machine.
+/// The port of a new runtime's HTTPS listener on the other machine.
 pub const DEFAULT_HTTPS_PORT: u16 = 7443;
-/// The address a new Workspace's HTTPS listener binds on the other machine.
+/// The address a new runtime's HTTPS listener binds on the other machine.
 pub const DEFAULT_HTTPS_LISTEN: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
 
 const VERSION: u64 = 1;
@@ -277,7 +277,7 @@ impl Place {
     }
 }
 
-/// How the app reaches the daemon of an SSH Workspace.
+/// How the app reaches the daemon of a runtime on another machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataPathChoice {
     /// HTTPS to the daemon's own port, pinned to the certificate read over
@@ -306,7 +306,7 @@ impl DataPathChoice {
     }
 }
 
-/// A Workspace on another machine: what the owner typed in the form, and
+/// A runtime on another machine: what the owner typed in the form, and
 /// all that is kept of it. No token and no fingerprint: both are read over
 /// SSH at each connect.
 ///

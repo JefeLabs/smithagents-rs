@@ -3,7 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
-fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+/// Every file under `dir`, at any depth, in a stable order.
+fn files_under(dir: &Path, out: &mut Vec<PathBuf>) {
     let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()))
         .map(|entry| entry.expect("a directory entry").path())
@@ -11,8 +12,8 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     entries.sort();
     for path in entries {
         if path.is_dir() {
-            rust_files(&path, out);
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            files_under(&path, out);
+        } else {
             out.push(path);
         }
     }
@@ -22,8 +23,8 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 fn the_daemon_and_the_core_never_name_a_workspace() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut files = Vec::new();
-    rust_files(&manifest.join("src"), &mut files);
-    rust_files(&manifest.join("../core/src"), &mut files);
+    files_under(&manifest.join("src"), &mut files);
+    files_under(&manifest.join("../core/src"), &mut files);
     assert!(!files.is_empty(), "no source file was found");
 
     let mut found = Vec::new();

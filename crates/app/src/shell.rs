@@ -330,7 +330,7 @@ pub struct ShellOptions {
     /// The open Workspace's name; `None` is
     /// [`BUILT_IN_NAME`](crate::workspaces::BUILT_IN_NAME).
     pub workspace_name: Option<String>,
-    /// The open Workspace runs on another machine: Settings reads a
+    /// The open Workspace's runtime is on another machine: Settings reads a
     /// repository's path as one on that machine
     /// ([`ShellState::repo_path_home`]).
     pub workspace_is_remote: bool,

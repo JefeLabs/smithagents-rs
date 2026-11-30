@@ -37,9 +37,9 @@
 //! root as a [`PageEvent`], after the page's own update and outside any
 //! update of the shell, so a switch from it can drop the shell.
 //!
-//! The page's New form creates a Workspace on this computer or on another
-//! machine ([`AppRoot::create_workspace`]): its folder on this computer is
-//! made, then the list is saved with it, then it opens.
+//! The page's New form creates a Workspace whose runtime is this computer or
+//! another machine ([`AppRoot::create_workspace`]): its folder on this
+//! computer is made, then the list is saved with it, then it opens.
 //!
 //! A Workspace's menu renames it ([`AppRoot::rename_workspace`]) or removes
 //! it ([`AppRoot::remove_workspace`]) from the list; a runtime's menu edits
@@ -162,9 +162,9 @@ pub struct AppRootOptions {
     pub tab_host: Option<TabHostFactory>,
     /// Builds the shell's options; the root puts the shell on its engine
     /// (it replaces their `tab_host`), names the Workspace (their
-    /// `workspace_name`) and says whether it runs on another machine (their
-    /// `workspace_is_remote`, from its runtime) and what its runtime is
-    /// called in a sentence (their `runtime_name`).
+    /// `workspace_name`) and says whether its runtime is on another machine
+    /// (their `workspace_is_remote`) and what its runtime is called in a
+    /// sentence (their `runtime_name`).
     pub shells: ShellFactory,
     /// Another app process holds the app home's lock (`run` takes it, see
     /// [`crate::app_lock`]): the list is read and shown as always but never
@@ -555,9 +555,9 @@ impl AppRoot {
         let here = matches!(place, Place::ThisComputer);
         let id = self.list.add(name, runtime_name, place);
         if here {
-            tracing::info!(workspace = %id, "creating a Workspace on this computer");
+            tracing::info!(workspace = %id, "creating a Workspace with a runtime on this computer");
         } else {
-            tracing::info!(workspace = %id, "creating a Workspace on another machine");
+            tracing::info!(workspace = %id, "creating a Workspace with a runtime on another machine");
         }
         let made = match make_workspace_folder(&self.app_home, &id) {
             Ok(made) => made,
@@ -906,9 +906,9 @@ impl AppRoot {
 }
 
 /// The shell of `workspace`: its options from `shells` for it and its
-/// folder, on its own host on `engine`, with its name as shown, whether it
-/// runs on another machine and its runtime's name in a sentence, which its
-/// link starts with, and its Workspace card, which only the shell holds
+/// folder, on its own host on `engine`, with its name as shown, whether its
+/// runtime is on another machine and its runtime's name in a sentence, which
+/// its link starts with, and its Workspace card, which only the shell holds
 /// (the root keeps the weak handle returned with it). It takes the focus.
 fn build_shell(
     shells: &mut ShellFactory,

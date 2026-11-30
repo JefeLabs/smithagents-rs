@@ -133,7 +133,8 @@ pub struct LinkConfig {
     pub still_starting: Duration,
 }
 
-/// Where a Workspace's daemon runs.
+/// Where the daemon runs: on the runtime the link goes to, this computer or
+/// another machine.
 #[derive(Clone)]
 pub enum DaemonPlace {
     /// On this computer: the daemon of `home`, started from `daemon_bin`

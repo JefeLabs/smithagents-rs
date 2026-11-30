@@ -164,7 +164,7 @@ pub struct ShellState {
     model: ShellModel,
     /// The open Workspace's name as shown.
     workspace_name: String,
-    /// The open Workspace runs on another machine.
+    /// The open Workspace's runtime is on another machine.
     workspace_is_remote: bool,
     /// The left pane is never hidden: expanded or compact.
     left_pane: LeftPaneLayout,
@@ -332,13 +332,13 @@ impl ShellState {
         self.workspace_name = name;
     }
 
-    /// Whether the open Workspace runs on another machine (false unless
-    /// set): a repository's path is then a path on that machine.
+    /// Whether the open Workspace's runtime is on another machine (false
+    /// unless set): a repository's path is then a path on that machine.
     pub fn workspace_is_remote(&self) -> bool {
         self.workspace_is_remote
     }
 
-    /// Says where the open Workspace runs (while the shell is built).
+    /// Says where the open Workspace's runtime is (while the shell is built).
     pub(crate) fn set_workspace_is_remote(&mut self, remote: bool) {
         self.workspace_is_remote = remote;
     }
@@ -357,9 +357,9 @@ impl ShellState {
     }
 
     /// What `~` means in the repository path: the daemon's `host.user_home`
-    /// when the health answer had one; else this computer's home for a local
-    /// Workspace, and None for a remote one (`~` is then refused: this
-    /// computer's home is no path on that machine).
+    /// when the health answer had one; else this computer's home for a
+    /// runtime on this computer, and None for one on another machine (`~` is
+    /// then refused: this computer's home is no path on that machine).
     pub fn repo_path_home(&self) -> Option<PathBuf> {
         let said = self
             .model

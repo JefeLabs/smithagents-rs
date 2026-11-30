@@ -744,13 +744,14 @@ new intent, and then the question names it: "…, and the repository
 
 **Start an agent from this branch…** A record with a `repository` and a
 `branch`, such as a pull request or a branch, offers it once the daemon has
-said, for that record, that a source repository of this Workspace whose
+said, for that record, that one of its source repositories whose
 `origin` names the record's repository has a local branch of exactly that
 name: `refs/heads/<name>` spelled exactly so, never another case, a tag, a
 remote-tracking branch or a commit id. The match, the checkout and the
-agent's commands all happen on the Workspace's runtime (this computer, or
-another machine); the question says which ("on this computer", or "on this
-Workspace's runtime (another machine)" and then "on that machine"). It asks
+agent's commands all happen on the open Workspace's runtime (this computer,
+or another machine); the question says which: "on this computer", or "in
+the repository on \<runtime\>", the runtime's name as the banner says it,
+and then "on that machine". It asks
 first. What is checked out is the branch of that name in that repository,
 as it is there now, not the pull request: nothing is fetched, so it may not
 be the latest, and it may hold files someone else wrote. Starting makes an idle agent on a new branch, `agent/<name>-<id>`,
