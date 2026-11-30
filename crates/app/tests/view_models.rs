@@ -1279,7 +1279,7 @@ mod settings_pane {
             (
                 409,
                 "repo_overlaps",
-                "That folder overlaps another repository of this Workspace, or SmithAgents' own folder.",
+                "That folder overlaps another repository of this runtime, or SmithAgents' own folder.",
             ),
             (
                 409,

@@ -276,7 +276,7 @@ fn variant(err: &SecretsError) -> &'static str {
 
 /// What the check warns of an `env` pointer whose variable every agent
 /// inherits.
-const INHERITED_POINTER: &str = "Agents of every Workspace started from the same environment can \
+const INHERITED_POINTER: &str = "Agents of every daemon started from the same environment can \
                                  read the variable this points at. Point at a variable named \
                                  SMITHAGENTS_SECRET_…, a command or a provider.";
 
@@ -1079,7 +1079,7 @@ async fn a_variable_is_set_and_removed_and_each_refusal_has_its_sentence() {
     let not_a_name = "A variable's name is a letter or _, then up to 127 letters, digits or _.";
     let reserved = "The names SMITHAGENTS_*, LD_*, DYLD_*, PATH and HOME are the daemon's: \
                     an agent's variable cannot have one.";
-    let too_many = "A Workspace's agents are given at most 64 variables.";
+    let too_many = "This daemon's agents are given at most 64 variables.";
     let long = "A".repeat(129);
     for name in ["1X", "GH-TOKEN", "", long.as_str()] {
         refused(&fx, name, env_in("X"), "InvalidVariable", not_a_name).await;

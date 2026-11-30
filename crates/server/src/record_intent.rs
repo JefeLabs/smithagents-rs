@@ -84,7 +84,7 @@ pub const MAX_URL_CHARS: usize = 4096;
 /// The refusal of a request that names no repository when no source
 /// repository is the record's own.
 pub const NO_REPOSITORY: &str =
-    "a repository is required: the record's repository is not a source repository of this Workspace";
+    "a repository is required: the record's repository is not a source repository of this daemon";
 /// The refusals of a record's address. Fixed: none quotes what it refuses.
 pub const PLUGIN_ID_SENTENCE: &str = "record.plugin_id is not a plugin id";
 pub const RESOURCE_SENTENCE: &str = "record.resource is not a resource kind";

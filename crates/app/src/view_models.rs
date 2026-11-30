@@ -854,7 +854,7 @@ fn repo_code_text(code: &str) -> Option<&'static str> {
         "folder_busy" => FOLDER_BUSY_TEXT,
         "repo_in_use" => "Close this repository's agents first.",
         "repo_overlaps" => {
-            "That folder overlaps another repository of this Workspace, or SmithAgents' own folder."
+            "That folder overlaps another repository of this runtime, or SmithAgents' own folder."
         }
         "repo_has_feedback_intents" => "Resolve this repository's feedback intents first.",
         "needs_source_control" => "That needs a repository with source control.",

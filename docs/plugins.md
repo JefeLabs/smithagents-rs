@@ -737,7 +737,7 @@ its body and its address, and its `origin` is
 repository goes to the source repository whose `origin` names it, or
 nowhere: the app sends no repository, and the daemon refuses (`a
 repository is required: the record's repository is not a source repository
-of this Workspace`) until that repository is added. Only a ticket that
+of this daemon`) until that repository is added. Only a ticket that
 names no repository goes to the repository the app would preselect for a
 new intent, and then the question names it: "…, and the repository
 <name>, to draft it."
@@ -1458,7 +1458,7 @@ The overview:
   for an `env` pointer that reads a variable every agent inherits (one not
   named `SMITHAGENTS_SECRET_…`, and not the variable the entry sets, which
   it only sets again): then
-  `Agents of every Workspace started from the same environment can read the variable this points at. Point at a variable named SMITHAGENTS_SECRET_…, a command or a provider.`
+  `Agents of every daemon started from the same environment can read the variable this points at. Point at a variable named SMITHAGENTS_SECRET_…, a command or a provider.`
   It names nothing, and the log never holds it. The list is empty while
   the file is missing or cannot be used.
 - `unused` lists the file's entries that no loaded plugin declares, most often
@@ -1468,7 +1468,7 @@ The overview:
 | Status | Code | Message |
 | --- | --- | --- |
 | 400 | `bad_request` | `PUT`: `the body must be {"kind": "env", "name": ...} or {"kind": "provider", "provider": ..., "reference": ...}`; a check: `the body must be {}, {"plugin_id": "<id>"} or {"agent_env": true}`, also for a `null` member and for a body that names two scopes. Fixed: a parser's own message could quote a value pasted into the wrong field. |
-| 400 | `invalid_variable` | A variable's `PUT`: `A variable's name is a letter or _, then up to 127 letters, digits or _.`, `The names SMITHAGENTS_*, LD_*, DYLD_*, PATH and HOME are the daemon's: an agent's variable cannot have one.` or `A Workspace's agents are given at most 64 variables.` (a new name, with 64 already there). The name is not repeated. |
+| 400 | `invalid_variable` | A variable's `PUT`: `A variable's name is a letter or _, then up to 127 letters, digits or _.`, `The names SMITHAGENTS_*, LD_*, DYLD_*, PATH and HOME are the daemon's: an agent's variable cannot have one.` or `This daemon's agents are given at most 64 variables.` (a new name, with 64 already there). The name is not repeated. |
 | 400 | `invalid_pointer` | `A command pointer is written in secrets.toml on the daemon's machine.`, `A variable's name is a letter or _, then up to 127 letters, digits or _.`, `A reference is 1 to 1024 characters, holds no control character and does not begin with -.`, `A provider is named by its plugin id.` or `A provider's own secret cannot point at a provider.` |
 | 400 | `unknown_provider` | `no plugin by that name provides secrets`: no loaded built-in plugin of that id provides secrets. The id is not repeated. |
 | 401 | `unauthorized` | `missing or invalid bearer token` |
@@ -2078,7 +2078,7 @@ the header `Authorization: Bearer <daemon token>`. Errors are JSON:
 | `GET /v1/plugins/{id}/resources/{kind}/values?field=` | The distinct values of a filterable `text`, `enum`, `tags`, `link` or `ref` field, for a filter's menu: `{"values": [...], "more": <bool>}`, at most 200, ordered by their lower-cased text; a `tags` field gives each tag once. |
 | `POST /v1/plugins/{id}/commands/{name}/install` | Installs a built-in plugin's command with mise (see above). |
 | `POST /v1/intents/from-record` | Makes an intent from a stored record of a resource whose shape is `ticket`: `{"record": {"plugin_id", "resource", "id"}, "repo_id": <optional>}`. 201 and the intent (below). |
-| `GET /v1/repos/match?repository=<identity>&branch=<name>` | Which source repository of this Workspace a record's repository is, and whether it has that local branch: `{"repo_id": <id or null>, "branch_exists": <bool>}`. The repository is the one whose `origin` names the identity, compared in lower case, as for **An intent from a ticket** (below); the branch is `refs/heads/<name>` spelled exactly so. It only reads, and fetches nothing. 400 `bad_request` for a missing, empty, repeated or over-long value: 4,096 and 1,024 bytes. |
+| `GET /v1/repos/match?repository=<identity>&branch=<name>` | Which source repository of this daemon a record's repository is, and whether it has that local branch: `{"repo_id": <id or null>, "branch_exists": <bool>}`. The repository is the one whose `origin` names the identity, compared in lower case, as for **An intent from a ticket** (below); the branch is `refs/heads/<name>` spelled exactly so. It only reads, and fetches nothing. 400 `bad_request` for a missing, empty, repeated or over-long value: 4,096 and 1,024 bytes. |
 | `POST /v1/agents` with `{"repo_id", "base"}` | An idle agent cut from the local branch `base` as it is now (nothing is fetched), in a new worktree on the machine the Workspace's daemon runs on, as **Start an agent from this branch…** under [in the app](#in-the-app) says; 200 and the agent. Its refusals: 400 `invalid_branch`, 404 `repo_not_found`, 409 `needs_source_control`, `branch_not_found`, `branch_not_fetched` (`some of the branch's files are not in the repository (a partial clone), and nothing is downloaded for a start`), `checkout_not_safe` (`the daemon could not make sure that no git hook would run on that branch's files, so nothing was checked out`), and 500 `git_error` with its one fixed sentence, each message the daemon's fixed one, quoting nothing of the branch. A refused or failed start takes back what it made; a folder under the daemon's home and a branch `agent/<name>-<id>` can remain only when the daemon is stopped in the middle or git holds a lock, and nothing of them has run. |
 
 **Listing items.** The items route takes:
@@ -2244,7 +2244,7 @@ Its refusals: `bad_request` (400, a body that is not the request, with one
 fixed sentence); `invalid` (400, an address member that breaks its rule,
 `record.plugin_id is not a plugin id`, `record.resource is not a resource
 kind` or `record.id must be 1 to 4096 bytes`; `a repository is required:
-the record's repository is not a source repository of this Workspace`; or
+the record's repository is not a source repository of this daemon`; or
 `seed text is empty`, a ticket with nothing left to show once cleaned);
 `plugin_not_found`, `resource_not_found`, `record_not_found` (`the plugin
 has no stored record with that id`) and `repo_not_found` (404);
