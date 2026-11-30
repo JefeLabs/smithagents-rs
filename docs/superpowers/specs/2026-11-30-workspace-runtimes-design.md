@@ -69,6 +69,12 @@ These bind the design. Where a line below is a reading, it says so.
   workspace is logically oriented where the client app is installed. and
   runtime are are defined on this(where client is install) or runtime times
   are added running on different locations".
+- 2026-11-30, later, in answer to two sentences the coordinator put to the
+  owner as guesses: "both guesses are right, continue". The two sentences:
+  creating a Workspace asks for a name and its first runtime, with this
+  computer as the default; and a Workspace's card lists its runtimes,
+  instead of showing one place. Both are the owner's decisions from then on
+  (D32 and D45).
 
 Rules the owner set earlier that bind it too: each daemon owns its limits,
 never shared or summed across runtimes; an agent's isolation has three
@@ -356,9 +362,10 @@ but "where new work goes" (section 6) changes.
 
 **D6 [designer]. A Workspace has an ordered list of one or more runtimes,
 never none.** The order is the order they were added in. Why: the glossary
-says "one or more"; and an entry without a `runtime` makes an older app set
-the whole file aside. Cost if wrong: a Workspace cannot be kept as an empty
-shell to fill later; it is created with its first runtime instead.
+says "one or more"; the owner confirmed that a Workspace is created with
+its first runtime (D32); and an entry without a `runtime` makes an older app
+set the whole file aside. Cost if wrong: a Workspace cannot be kept as an
+empty shell to fill later, and its last runtime cannot be removed (D35).
 
 **D7 [designer]. A runtime has an id of its own.** A UUID in lower case with
 hyphens, made when the runtime is added, unique in the file. A first runtime
@@ -870,11 +877,16 @@ owner is working on a runtime that is. Cost if wrong: texts.
 
 ### 5. Making and changing
 
-**The Workspaces page.** Each Workspace is a block: its name, "Open" (or
-"Back to it"), and its menu; under it its runtimes, one row each. A row
-shows the runtime's shown name (and its default, D2), and has its own menu.
-With one runtime the row reads "Runtime: This computer"; with several they
-stand under the caption "Runtimes".
+**D45. A Workspace's card lists its runtimes, instead of showing one
+place** **[owner, 2026-11-30]**. That holds wherever a Workspace is shown as
+a card: on the Workspaces page, here, and at the top of the left pane,
+where the Runtime selector is that list (D23). The details on the page are
+**[designer]**: a Workspace's card has its name, "Open" (or "Back to it")
+and its menu, and under them its runtimes, one row each, in their order. A
+row shows the runtime's shown name (and its default, D2) and has a menu of
+its own. With one runtime the row reads "Runtime: This computer"; with
+several they stand under the caption "Runtimes". What a person does to the
+Workspace and what to one of its runtimes are therefore two menus:
 
 | Menu | Items |
 |---|---|
@@ -882,17 +894,23 @@ stand under the caption "Runtimes".
 | A runtime | "Edit…"; "Remove…" (second plan; never for the built-in Workspace's this computer, D9; disabled on a Workspace's last runtime, D35); "Stop connecting" or "Connect again" (third plan); for another machine, the install over SSH's items: "Check the machine", "Restart daemon…", "Reinstall daemon…", "Show daemon log" |
 | A runtime this version cannot use (D10) | "Remove…" only |
 
-**D32 [designer]. Creating a Workspace asks for its name and its first
-runtime, this computer by default.** The form is today's New form: "Name",
-then the runtime's fields as one group, which "Add runtime…" uses too:
-"Runtime name" (optional; in grey, the default it would have), the choice
-"This computer" or "Another machine, over SSH", and for the second the SSH
-fields exactly as built (and, from the install over SSH, "Check the
-machine" and "First repository"). "Create Workspace" makes the Workspace's
-folder, saves the entry and opens it, as built.
+Why the details: a runtime that has a row of its own can be edited, checked
+and removed by itself, which the later plans and the install over SSH need.
+Cost if wrong: a layout; the two menus can be folded into one with
+sub-items.
 
-Why: D6, and one group of fields so that a runtime is described the same
-way wherever it is made. Cost if wrong: a layout.
+**D32. Creating a Workspace asks for a name and its first runtime, with
+this computer as the default** **[owner, 2026-11-30]**. The form's details
+are **[designer]**: it is today's New form, "Name", then the runtime's
+fields as one group, which "Add runtime…" uses too: "Runtime name"
+(optional; in grey, the default it would have), the choice "This computer"
+or "Another machine, over SSH", and for the second the SSH fields exactly as
+built (and, from the install over SSH, "Check the machine" and "First
+repository"). "Create Workspace" makes the Workspace's folder, saves the
+entry and opens it, as built.
+
+Why the details: one group of fields, so that a runtime is described the
+same way wherever it is made. Cost if wrong: a layout.
 
 **D33 [designer]. Adding a runtime never disturbs the others, and is
 allowed on the open Workspace.** "Add runtime…" opens "Add a runtime to
@@ -1207,7 +1225,7 @@ Four, in this order. Each leaves working software.
    version of SmithAgents uses a Workspace's first runtime only."; the
    frozen older reader); runtime names and the built-in name (D2, D4); the
    link, the banner and every failure name the runtime (D3); the page's
-   blocks with a runtime's own row and menu; the forms (New with the
+   cards with a runtime's own row and menu (D45); the forms (New with the
    runtime's group, Rename, a runtime's Edit); renaming the open Workspace;
    the card's two elements and the popover's connection and version lines;
    the remaining texts and the vocabulary test; the guides
@@ -1250,7 +1268,7 @@ the shell follow D25 and D44 when they are written.
 
 - The names of the types and functions, and where the sessions live between
   `AppRoot`, `Shell` and `ShellState`.
-- The layout of a Workspace's block and a runtime's row on the page, of the
+- The layout of a Workspace's card and a runtime's row on the page, of the
   selector, its rows and its compact marker, and of the mark on a row,
   within the texts given.
 - Whether the kit's menu can show a popover beside its highlighted row. If
@@ -1339,7 +1357,9 @@ Made by the first plan unless said:
     one stays.
 30. D30 (its detail): a status message names its runtime.
 31. D31: the banner speaks of the runtimes the selector shows.
-32. D32: a new Workspace is a name and a first runtime; one group of fields.
+32. D32 (its details; that a new Workspace is a name and a first runtime,
+    this computer by default, is the owner's): the runtime's fields are one
+    group, shared with "Add runtime…", with an optional runtime name.
 33. D33: adding a runtime is allowed on the open Workspace.
 34. D34: renaming always; an edit reconnects one runtime; a runtime never
     changes kind.
@@ -1354,7 +1374,10 @@ Made by the first plan unless said:
 43. D43: a provider's machine is a runtime's entry; what this leaves B2.
 44. D44: what is one daemon's shows in the popover and in Settings, per
     runtime.
-45. The split into four plans.
+45. D45 (its details; that a Workspace's card lists its runtimes is the
+    owner's): one row per runtime on the Workspaces page, each with a menu
+    of its own beside the Workspace's.
+46. The split into four plans.
 
 ## Questions for the owner
 
