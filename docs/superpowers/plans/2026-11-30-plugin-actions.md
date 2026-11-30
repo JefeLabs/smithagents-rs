@@ -207,7 +207,7 @@ The declaration, its checks and the placeholder rule, in the contract crate. No 
   | `ActionNeedsContract { action }` | `an action fulfilled by the plugin's code needs contract 2` |
   | `ActionUnknownCommand { action }` | `an action names a command the plugin does not declare` |
   | `BadActionArgs { action, why: &'static str }` | `an action's command arguments are not valid` |
-  | `BadActionCwd { action }` | `an action's command directory is neither an absolute path nor one placeholder` |
+  | `BadActionCwd { action }` | `an action's command directory is neither one placeholder the action can fill nor a plain absolute path of at most 1024 characters` |
   | `ActionTimeout { action, secs }` | `an action's command timeout is outside 1 to 1800 seconds` |
   | `ActionExitCodes { action }` | `an action's refused exit codes must be 1 to 255, each once` |
 
