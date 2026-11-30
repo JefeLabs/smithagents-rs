@@ -85,9 +85,15 @@
 //!   same in a `{ …; }` on the left of a pipe, which is a subshell too.
 //! - A program's exit status leaves a pipe it writes into on a line of its
 //!   own, printed after its output by the group that ran it (`{ …; x="$?";
-//!   echo; printf "smithagents_exit=%s" "$x"; } | dd …`): there is no
-//!   `pipefail`. ksh93 gives a program ended by a signal the status 256
-//!   plus the signal, the others 128 plus it; only 0 counts here.
+//!   echo; printf "smithagents_exit=%s" "$x"; echo; …; } | dd … | { while
+//!   read …; }`): there is no `pipefail`. The reader stops at that line, so
+//!   a process the program left holding the pipe open is not waited for.
+//!   ksh93 gives a program ended by a signal the status 256 plus the
+//!   signal, the others 128 plus it; only 0 counts here.
+//! - No `case` pattern stands inside a command substitution: bash 3.2 (the
+//!   `/bin/sh` of macOS) ends `$( … )` at a pattern's `)`. A prefix is
+//!   tested with `[ "${l#prefix}" = "$l" ]` there instead (no `!=`: the
+//!   scripts hold no `!`).
 //! - `while read -r …; do …; done < "$f"` runs in the script's own shell
 //!   in all four (a variable it sets is set after it).
 
@@ -329,7 +335,10 @@ pub const CHECK_SCRIPT: Script = checked(check_body!());
 ///   found (a home that is not an absolute path);
 /// - `free_kb=`: the fourth field of the second line `df -Pk` prints for
 ///   that folder, the KiB free there, as `df` printed it (the reader takes
-///   digits alone); empty when it printed none;
+///   digits alone), kept only when the fifth field is the capacity (it
+///   ends in `%`): a file system whose name holds a space shifts the
+///   fields, and the used figure would stand where the free one is.
+///   Empty when it printed none, or such a line;
 /// - `timeout=1|0`: whether the machine has a usable `timeout`
 ///   (`find_timeout!`, `timeout_works!`);
 /// - `linger=1|0|`: whether logind says this user lingers (`lingers!`);
@@ -366,7 +375,8 @@ pub const MACHINE_SCRIPT: Script = checked(concat!(
     "w=; if [ -n \"$d\" ]; then if [ -w \"$d\" ]; then w=1; else w=0; fi; fi; ",
     "printf \"writable=%s\" \"$w\"; echo; ",
     "k=; if [ -n \"$d\" ]; then k=\"$(df -Pk \"$d\" 2>/dev/null ",
-    "| { read -r x; read -r x x x k x; printf \"%s\" \"$k\"; })\"; fi; ",
+    "| { read -r x; read -r x x x k y x; printf \"%s %s\" \"$k\" \"$y\"; })\"; ",
+    "y=\"${k#* }\"; k=\"${k%% *}\"; case \"$y\" in *%) ;; *) k=;; esac; fi; ",
     "printf \"free_kb=%s\" \"$k\"; echo; ",
     find_timeout!(),
     "if ",
@@ -393,6 +403,33 @@ pub const MACHINE_SCRIPT: Script = checked(concat!(
     "printf \"port_listening=%s\" \"$o\"; echo",
 ));
 
+/// The `perl` program that bounds a tool's `--version` where the machine
+/// has no usable `timeout` (`"$pl" -e "<this>" <seconds> <program>
+/// --version`), as coreutils' `timeout -k 1 <seconds>` bounds one: the
+/// program runs in a process group of its own, and when it is still there
+/// after `<seconds>` the whole group gets SIGTERM, then SIGKILL 1 s later
+/// (or as soon as the group is empty), so a process it started is ended
+/// with it, and so is one that ignores SIGTERM. The program is `perl`'s
+/// own process, `exec`'d after a watcher was forked: its exit status is
+/// the program's (143 or 137 when the bound ended it, 271 under ksh93),
+/// and the watcher closes the three descriptors it was given, so it holds
+/// no output open. The watcher reads the program's pid (`getppid`) before
+/// `perl` may `exec`, through a pipe whose end `perl` waits on. It looks
+/// every 0.1 s, and ends as soon as the program has. The text travels
+/// inside the script's double quotes, so it has no `$` (an array slice
+/// `@t[0]` stands for an element), no single quote, no backslash and no
+/// `!`.
+macro_rules! perl_watch {
+    () => {
+        "@n = splice @ARGV, 0, 1; pipe RD, WR; @w = fork; exit 126 if grep { not defined } @w; \
+         if (@w[0]) { close WR; @x = <RD>; close RD; setpgrp; exec @ARGV; exit 127 } \
+         @t = getppid; close RD; close WR; close STDIN; close STDOUT; close STDERR; \
+         for (1 .. 10 * @n[0]) { exit unless kill 0, @t; select undef, undef, undef, 0.1 } \
+         kill -15, @t; for (1 .. 10) { exit unless kill 0, -@t[0]; select undef, undef, undef, 0.1 } \
+         kill -9, @t"
+    };
+}
+
 /// "Check the machine", its second call, with no argument: the tools
 /// there, as the owner's login shell finds them (`login_path!`).
 ///
@@ -406,19 +443,38 @@ pub const MACHINE_SCRIPT: Script = checked(concat!(
 /// login shell's `PATH`, standard input from `/dev/null` and standard error
 /// thrown away, and `agy` with `AGY_CLI_DISABLE_AUTO_UPDATE=true` too.
 ///
-/// Each `--version` is another party's program, which may never end. Where
-/// the machine has a usable `timeout` (`find_timeout!`, `timeout_works!`)
-/// it is asked as `timeout -k 1 5 <path> --version` (SIGTERM after 5 s,
-/// SIGKILL 1 s later); else, where a usable `perl` is found (`command -v
-/// perl`, and `perl -e "exit 0"` succeeds), as `perl -e "alarm shift; exec
-/// @ARGV" 5 <path> --version` (the alarm survives the `exec`, and SIGALRM
-/// ends a program that does not handle it); else with no bound of its own,
-/// and the call's limit on this side is its bound. A program ended by its
-/// bound (124 or 137 from `timeout`, 142 from the alarm) printed no version,
-/// whatever it printed first: the call's status is printed after its
-/// output, on a line of its own, and both are read through the one `dd`
-/// that bounds what is read, so a status cut off by the 4 KiB is no
-/// version either. It writes nothing.
+/// Each `--version` is another party's program, which may never end, or
+/// may start a process that outlives it (a wrapper script runs its real
+/// program as a child). Where the machine has a usable `timeout`
+/// (`find_timeout!`, `timeout_works!`) it is asked as `timeout -k 1 5
+/// <path> --version` (SIGTERM after 5 s, SIGKILL 1 s later); else, where a
+/// usable `perl` is found (`command -v perl`, and `perl -e "exit 0"`
+/// succeeds), through the `perl` watch (`perl_watch!`: the same bound, on
+/// the program's whole process group); else with no bound of its own, and
+/// the call's limit on this side is its bound. coreutils' `timeout` and
+/// the `perl` watch end what the program started with it. busybox's
+/// `timeout` (Alpine's, and the one a busybox `sh` runs) ends the
+/// program's own process alone: a process that program started, when it
+/// is still there after the bound, stays on that machine, as one does
+/// where there is no bound and the program itself ended.
+///
+/// What a program prints is read through `dd bs=1 count=4096` (its first
+/// 4 KiB at most) by a `read` loop that stops at the status line the
+/// script prints once that bounded call has ended (`smithagents_exit=` and
+/// the status, on a line of its own after the output), and keeps the first
+/// line. It never waits for the end of the output: a process the program
+/// started that still holds the output open costs nothing more. After the
+/// status line the script writes 4 KiB of spaces, so `dd` comes to its
+/// count, or to a reader that has gone, and ends. Only status 0 counts: a
+/// program ended by its bound (124 or 137 from `timeout`, 143 or 137 from
+/// the `perl` watch, 271 under ksh93) printed no version, whatever it
+/// printed first, and a status line not among the first 4 KiB (a program
+/// that printed more) is no version either. A line the program printed
+/// that begins as the status line ends the reading too, as the status
+/// line itself would (it is believed only when it reads `0`, as the
+/// program's own status could). A `case` pattern is never used inside the
+/// command substitution: bash 3.2 ends the substitution at its `)`. It
+/// writes nothing.
 pub const TOOLS_SCRIPT: Script = checked(concat!(
     newline!(),
     login_path!(),
@@ -426,22 +482,25 @@ pub const TOOLS_SCRIPT: Script = checked(concat!(
     "tu=; if ",
     timeout_works!(),
     "; then tu=1; fi; ",
-    "pl=; if [ -z \"$tu\" ]; then pl=\"$(command -v perl)\"; ",
-    "if [ -n \"$pl\" ] && \"$pl\" -e \"exit 0\" </dev/null >/dev/null 2>&1; then :; ",
-    "else pl=; fi; fi; ",
+    "pl=; pp=; if [ -z \"$tu\" ]; then pl=\"$(command -v perl)\"; ",
+    "if [ -n \"$pl\" ] && \"$pl\" -e \"exit 0\" </dev/null >/dev/null 2>&1; then ",
+    "pp=\"",
+    perl_watch!(),
+    "\"; else pl=; fi; fi; ",
     "echo smithagents_tools=1; ",
     "for c in git mise claude agy codex; do ",
     "b=\"$(PATH=\"$p\"; command -v \"$c\" 2>/dev/null)\"; ",
     "case \"$b\" in *\"$n\"*) b=;; /*) ;; *) b=;; esac; ",
-    "v=; if [ -n \"$b\" ]; then o=\"$({ PATH=\"$p\"; export PATH; ",
+    "v=; if [ -n \"$b\" ]; then v=\"$({ PATH=\"$p\"; export PATH; ",
     "if [ \"$c\" = agy ]; then AGY_CLI_DISABLE_AUTO_UPDATE=true; ",
     "export AGY_CLI_DISABLE_AUTO_UPDATE; fi; ",
     "if [ -n \"$tu\" ]; then \"$tm\" -k 1 5 \"$b\" --version; ",
-    "elif [ -n \"$pl\" ]; then \"$pl\" -e \"alarm shift; exec @ARGV\" 5 \"$b\" --version; ",
+    "elif [ -n \"$pl\" ]; then \"$pl\" -e \"$pp\" 5 \"$b\" --version; ",
     "else \"$b\" --version; fi </dev/null 2>/dev/null; ",
-    "x=\"$?\"; echo; printf \"smithagents_exit=%s\" \"$x\"; } ",
-    "| dd ibs=1 count=4096 2>/dev/null)\"; ",
-    "case \"$o\" in *\"$n\"smithagents_exit=0) v=\"${o%%\"$n\"*}\";; esac; fi; ",
+    "x=\"$?\"; echo; printf \"smithagents_exit=%s\" \"$x\"; echo; printf \"%4096s\" \"\"; ",
+    "} 2>/dev/null | dd bs=1 count=4096 2>/dev/null | { f=; i=; while IFS= read -r l; do ",
+    "if [ \"${l#smithagents_exit=}\" = \"$l\" ]; then [ -n \"$i\" ] || f=\"$l\"; i=1; ",
+    "else [ \"$l\" = smithagents_exit=0 ] && printf \"%s\" \"$f\"; break; fi; done; })\"; fi; ",
     "printf \"%s=%s\" \"$c\" \"$b\"; echo; ",
     "printf \"%s_version=%s\" \"$c\" \"$v\"; echo; done",
 ));
@@ -983,50 +1042,90 @@ mod tests {
             )
         }
 
-        /// A `timeout` that takes `-k 1 3` alone, as coreutils' `timeout
-        /// -k 1 3` runs its command: SIGTERM after 3 s, SIGKILL 1 s later
-        /// if it is still there, exit 124 when the time ran out (137 when
-        /// SIGKILL ended it), else the command's own status. This machine
-        /// has no `timeout` to exec, so the stand-in does the wait itself:
-        /// a watcher sleeps the real 3 s (`/bin/sleep 3`, then `1`, waited
-        /// for so that a SIGTERM to the watcher ends its sleep too) and
-        /// signals the command. Once the command has ended, the watcher is
-        /// ended and waited for, so the stand-in leaves no process behind.
-        /// The tests time each start and look for the hung process
-        /// afterwards, so the bound they see is a real one. The stand-in
-        /// writes its own pid, its watcher's and each of the watcher's
-        /// sleeps' to `timeout.pids`, one a line, so a test can see that
-        /// none of them outlived the start ([`Machine::left_running`]).
-        /// `-k 1 5` (the copied daemon's `--version`, and each tool's) is
-        /// the same with 5 s. Anything but `-k 1 3` and `-k 1 5` is refused
-        /// as a usage error (125).
-        fn timeout_stand_in(&self) {
-            let ended = quoted(self.path("timeout.ended"));
-            let pids = quoted(self.path("timeout.pids"));
-            self.stand_in_program(
-                "timeout",
+        /// `name` on the fake machine's `PATH`: a bound of the command it
+        /// is given, as `timeout -k 1 <t>` runs one. `usage` checks the
+        /// arguments, sets `t` to the seconds and leaves the command in
+        /// `"$@"`. When the command is still there after `t` s, it gets
+        /// SIGTERM, and SIGKILL 1 s later if it is still there; `ends` says
+        /// whether those reach the command's process alone (busybox's
+        /// `timeout`, and coreutils' run with `--foreground`) or its whole
+        /// process group (coreutils' `timeout`, and the tools' `perl`
+        /// watch). It exits the command's status, or, with
+        /// `as_timeout`, 124 when the time ran out (137 when SIGKILL ended
+        /// it), as `timeout` does.
+        ///
+        /// This machine may have no `timeout` to exec, so the stand-in does
+        /// the wait itself: a watcher sleeps the real `t` s, then 1 s, and
+        /// signals the command. It runs under bash, whose `set -m` gives
+        /// each job a process group of its own without a terminal (dash's
+        /// cannot): the command's group is what `ends` reaches, and the
+        /// watcher's is how it is ended, sleep and all, once the command
+        /// has ended, so no sleep of it is ever left behind. That group is
+        /// sent SIGKILL twice, before and after the watcher is reaped: a
+        /// sleep the watcher is forking when the first lands escapes it
+        /// (macOS does not hold a fork back for a signal to its group;
+        /// measured: 53 of 100 runs of `true` left one), but it is in the
+        /// group by the second, and it starts nothing itself. Its own pid,
+        /// its watcher's and each sleep's (each sleep writes its own) go to
+        /// `<name>.pids`, one a line, so a test can see that none of them
+        /// outlived the run ([`Machine::left_running`]). The tests time
+        /// each run and look for the hung process afterwards, so the bound
+        /// they see is a real one.
+        fn bound_stand_in(&self, name: &str, usage: &str, ends: Ends, as_timeout: bool) {
+            let ended = quoted(self.path(&format!("{name}.ended")));
+            let pids = quoted(self.path(&format!("{name}.pids")));
+            let target = match ends {
+                Ends::OneProcess => "\"$c\"",
+                Ends::Group => "-- \"-$c\"",
+            };
+            let status = if as_timeout {
+                "[ \"$s\" = 137 ] || s=124"
+            } else {
+                ":"
+            };
+            script(
+                &self.path("bin").join(name),
                 &format!(
-                    "case \"$1 $2 $3\" in \"-k 1 3\"|\"-k 1 5\") ;; \
-                     *) echo \"fake timeout: $*\" >&2; exit 125;; esac\n\
-                     t=$3; shift 3\n\
+                    "[ -n \"$BASH_VERSION\" ] || exec /bin/bash \"$0\" \"$@\"\n\
+                     printf \"%s\\n\" \"$*\" >> {}\n\
+                     {usage}\n\
+                     set -m\n\
                      printf \"%s\\n\" \"$$\" >> {pids}\n\
                      \"$@\" &\n\
                      c=$!\n\
                      f={ended}.$$\n\
-                     (trap 'kill \"$z\" 2>/dev/null; wait \"$z\"; exit 0' TERM\n\
-                     /bin/sleep \"$t\" & z=$!; printf \"%s\\n\" \"$z\" >> {pids}; wait \"$z\"\n\
-                     kill -s TERM \"$c\" 2>/dev/null || exit 0\n\
+                     (nap() {{ /bin/sh -c 'printf \"%s\\n\" \"$$\" >> \"$1\"; \
+                     exec /bin/sleep \"$2\"' sh {pids} \"$1\"; }}\n\
+                     nap \"$t\"\n\
+                     kill -s TERM {target} 2>/dev/null || exit 0\n\
                      : > \"$f\"\n\
-                     /bin/sleep 1 & z=$!; printf \"%s\\n\" \"$z\" >> {pids}; wait \"$z\"\n\
-                     kill -s KILL \"$c\" 2>/dev/null) </dev/null >/dev/null 2>&1 &\n\
+                     nap 1\n\
+                     kill -s KILL {target} 2>/dev/null) </dev/null >/dev/null 2>&1 &\n\
                      w=$!\n\
                      printf \"%s\\n\" \"$w\" >> {pids}\n\
                      wait \"$c\"; s=$?\n\
-                     kill \"$w\" 2>/dev/null; wait \"$w\"\n\
-                     if [ -e \"$f\" ]; then rm -f \"$f\"; [ \"$s\" = 137 ] || s=124; fi\n\
-                     exit \"$s\""
+                     kill -s KILL -- \"-$w\" 2>/dev/null; wait \"$w\"\n\
+                     kill -s KILL -- \"-$w\" 2>/dev/null\n\
+                     if [ -e \"$f\" ]; then rm -f \"$f\"; {status}; fi\n\
+                     exit \"$s\"",
+                    quoted(self.path(&format!("{name}.calls")))
                 ),
             );
+        }
+
+        /// A `timeout` that takes `-k 1 3` and `-k 1 5` alone (the
+        /// questions, the copied daemon's `--version` and each tool's) and
+        /// signals the command's process alone, as busybox's does
+        /// ([`Machine::bound_stand_in`]). Anything else is refused as a
+        /// usage error (125).
+        fn timeout_stand_in(&self) {
+            self.bound_stand_in("timeout", TIMEOUT_USAGE, Ends::OneProcess, true);
+        }
+
+        /// [`Machine::timeout_stand_in`] that signals the command's whole
+        /// process group, as coreutils' does.
+        fn timeout_group_stand_in(&self) {
+            self.bound_stand_in("timeout", TIMEOUT_USAGE, Ends::Group, true);
         }
 
         /// No `timeout` on the machine.
@@ -1046,37 +1145,23 @@ mod tests {
         }
 
         /// A `perl` that takes exactly what the tools' check asks of one:
-        /// `-e "exit 0"` (exit 0), and `-e "alarm shift; exec @ARGV" <n>
-        /// <command…>`, which runs the command and sends it SIGALRM after a
-        /// real `<n>` s, as the alarm a real `perl` sets survives its `exec`
-        /// and reaches the program. It exits the command's status, 142 when
-        /// the alarm ended it. As in [`Machine::timeout_stand_in`], a
-        /// watcher does the wait and is ended once the command has, and the
-        /// stand-in writes its own pid, its watcher's and the watcher's
-        /// sleep's to `perl.pids` ([`Machine::left_running`]). Anything else
-        /// is refused (exit 2).
+        /// `-e "exit 0"` (exit 0), and `-e "<perl_watch!()>" <n>
+        /// <command…>`, which it runs as that program does: the command in
+        /// a process group of its own, and after a real `<n>` s SIGTERM to
+        /// the group, then SIGKILL 1 s later ([`Machine::bound_stand_in`];
+        /// a stand-in in `sh` cannot prove a group is ended:
+        /// `the_perl_watch_ends_a_real_tools_whole_group` runs the real
+        /// program). It exits the command's status. Anything else is
+        /// refused (exit 2).
         fn perl_stand_in(&self) {
-            let pids = quoted(self.path("perl.pids"));
-            self.stand_in_program(
-                "perl",
-                &format!(
-                    "if [ $# = 2 ] && [ \"$1\" = -e ] && [ \"$2\" = \"exit 0\" ]; then exit 0; fi\n\
-                     [ \"$1\" = -e ] && [ \"$2\" = \"alarm shift; exec @ARGV\" ] && [ $# -ge 4 ] \
-                     || {{ echo \"fake perl: $*\" >&2; exit 2; }}\n\
-                     t=$3; shift 3\n\
-                     printf \"%s\\n\" \"$$\" >> {pids}\n\
-                     \"$@\" &\n\
-                     c=$!\n\
-                     (trap 'kill \"$z\" 2>/dev/null; wait \"$z\"; exit 0' TERM\n\
-                     /bin/sleep \"$t\" & z=$!; printf \"%s\\n\" \"$z\" >> {pids}; wait \"$z\"\n\
-                     kill -s ALRM \"$c\" 2>/dev/null) </dev/null >/dev/null 2>&1 &\n\
-                     w=$!\n\
-                     printf \"%s\\n\" \"$w\" >> {pids}\n\
-                     wait \"$c\"; s=$?\n\
-                     kill \"$w\" 2>/dev/null; wait \"$w\"\n\
-                     exit \"$s\""
-                ),
+            let usage = format!(
+                "if [ $# = 2 ] && [ \"$1\" = -e ] && [ \"$2\" = \"exit 0\" ]; then exit 0; fi\n\
+                 [ \"$1\" = -e ] && [ \"$2\" = {} ] && [ $# -ge 4 ] \
+                 || {{ echo \"fake perl: $*\" >&2; exit 2; }}\n\
+                 t=$3; shift 3",
+                quoted(perl_watch!())
             );
+            self.bound_stand_in("perl", &usage, Ends::Group, false);
         }
 
         /// A `perl` that fails even `-e "exit 0"`: the machine has no usable
@@ -1164,34 +1249,82 @@ mod tests {
             }
         }
 
-        /// The stand-in `agy` prints `prints` for its `--version` and then
-        /// becomes a 60 s sleep (`exec`: an alarm reaches only the process
-        /// it was set in, and a sleep of its own would hold the pipe), having
-        /// written its pid to `hung.pid`. It does so only when it was given
+        /// The stand-in `agy` prints `prints` for its `--version`, then runs
+        /// a 30 s sleep as a child and waits for it, as a wrapper script
+        /// runs its real program: the sleep holds the output open for as
+        /// long as it lives, whatever ends the wrapper. It writes its own
+        /// pid to `hung.pid` and the sleep writes its own to `hung.child`.
+        /// With `ignores_term`, both ignore SIGTERM, and only SIGKILL ends
+        /// them. It does all this only when it was given
         /// `AGY_CLI_DISABLE_AUTO_UPDATE=true`; else it exits 3 at once.
-        fn agy_hangs(&self, prints: &str) {
+        fn agy_hangs_in_a_child(&self, prints: &str, ignores_term: bool) {
+            let ignore = if ignores_term { "trap \"\" TERM" } else { ":" };
             self.stand_in_program(
                 "agy",
                 &format!(
                     "[ \"$AGY_CLI_DISABLE_AUTO_UPDATE\" = true ] || exit 3\n\
-                     printf \"%s\" \"$$\" > {}\nprintf \"%s\" {}\nexec /bin/sleep 60",
+                     {ignore}\n\
+                     printf \"%s\" \"$$\" > {}\nprintf \"%s\" {}\n\
+                     /bin/sh -c 'printf \"%s\" \"$$\" > \"$1\"; exec /bin/sleep 30' sh {}",
                     quoted(self.path("hung.pid")),
-                    quoted(prints)
+                    quoted(prints),
+                    quoted(self.path("hung.child")),
                 ),
             );
         }
 
-        /// `df -Pk <folder>` prints its header and one line whose fourth
-        /// field, the free KiB, is `free_kb`.
-        fn df_answers(&self, free_kb: &str) {
+        /// The stand-in `agy` prints its line and ends at once with exit
+        /// 0, leaving a 30 s sleep it started in the background, which
+        /// holds the output open for as long as it lives (its pid in
+        /// `hung.child`). It does so only when it was given
+        /// `AGY_CLI_DISABLE_AUTO_UPDATE=true`; else it exits 3 at once.
+        fn agy_leaves_a_child(&self) {
             self.stand_in_program(
-                "df",
+                "agy",
                 &format!(
-                    "[ $# = 2 ] && [ \"$1\" = -Pk ] || exit 2\n\
-                     echo \"Filesystem 1024-blocks Used Available Capacity Mounted on\"\n\
-                     echo \"/dev/sda1 102400000 40000000 {free_kb} 41% /\""
+                    "[ \"$AGY_CLI_DISABLE_AUTO_UPDATE\" = true ] || exit 3\n\
+                     printf \"%s\\n\" 1.5.18\n\
+                     /bin/sleep 30 &\nprintf \"%s\" \"$!\" > {}\nexit 0",
+                    quoted(self.path("hung.child")),
                 ),
             );
+        }
+
+        /// The process `hung.child` names, which a bound that ends one
+        /// process leaves behind, is ended by the test itself, and gone
+        /// within 10 s (launchd or init reaps it).
+        fn end_the_child(&self) {
+            let pid = std::fs::read_to_string(self.path("hung.child")).unwrap();
+            let pid = rustix::process::Pid::from_raw(pid.trim().parse().unwrap()).unwrap();
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while rustix::process::test_kill_process(pid).is_ok() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the child is still there"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+
+        /// `df -Pk <folder>` prints its header and then `line`. The line is
+        /// a file it reads (`df.line`), and the stand-in itself is written
+        /// only when `bin/df` is not it already, as in
+        /// [`Machine::busctl_answers`].
+        fn df_answers(&self, line: &str) {
+            std::fs::write(self.path("df.line"), format!("{line}\n")).unwrap();
+            let body = format!(
+                "printf \"%s\\n\" \"$*\" >> {}\n\
+                 [ $# = 2 ] && [ \"$1\" = -Pk ] || exit 2\n\
+                 echo \"Filesystem 1024-blocks Used Available Capacity Mounted on\"\n\
+                 cat {}",
+                quoted(self.path("df.calls")),
+                quoted(self.path("df.line"))
+            );
+            let df = self.path("bin").join("df");
+            if std::fs::read_to_string(&df).ok() != Some(script_text(&body)) {
+                script(&df, &body);
+            }
         }
 
         /// `busctl` prints `b true` and then never ends, ignoring SIGTERM:
@@ -1219,17 +1352,18 @@ mod tests {
             );
         }
 
-        /// The pids still there of the process that wrote `hung.pid` and of
-        /// every process the stand-in `timeout` wrote to `timeout.pids` and
-        /// the stand-in `perl` to `perl.pids` (`kill -0`, which sends
-        /// nothing).
+        /// The pids still there of the processes that wrote `hung.pid` and
+        /// `hung.child` and of every process the stand-in `timeout` wrote to
+        /// `timeout.pids` and the stand-in `perl` to `perl.pids` (`kill -0`,
+        /// which sends nothing).
         fn left_running(&self) -> Vec<String> {
             let text = |name: &str| std::fs::read_to_string(self.path(name)).unwrap_or_default();
-            let (hung, started) = (text("hung.pid"), text("timeout.pids"));
-            let alarmed = text("perl.pids");
+            let (hung, child) = (text("hung.pid"), text("hung.child"));
+            let (started, watched) = (text("timeout.pids"), text("perl.pids"));
             hung.lines()
+                .chain(child.lines())
                 .chain(started.lines())
-                .chain(alarmed.lines())
+                .chain(watched.lines())
                 .filter(|line| {
                     let pid = rustix::process::Pid::from_raw(line.trim().parse().unwrap());
                     rustix::process::test_kill_process(pid.unwrap()).is_ok()
@@ -1766,6 +1900,21 @@ mod tests {
         ("agy", "1.5.18"),
         ("codex", "codex-cli 0.151.0"),
     ];
+
+    /// What the stand-in `timeout`s take: `-k 1 3` or `-k 1 5`, then the
+    /// command ([`Machine::bound_stand_in`]).
+    const TIMEOUT_USAGE: &str = "case \"$1 $2 $3\" in \"-k 1 3\"|\"-k 1 5\") ;; \
+         *) echo \"fake timeout: $*\" >&2; exit 125;; esac\nt=$3; shift 3";
+
+    /// What a stand-in bound's SIGTERM and SIGKILL reach.
+    #[derive(Debug, Clone, Copy)]
+    enum Ends {
+        /// The command's process alone (busybox's `timeout`).
+        OneProcess,
+        /// The command's whole process group (coreutils' `timeout`, the
+        /// tools' `perl` watch).
+        Group,
+    }
 
     /// The arguments of `busctl` that ask logind whether it ends a user's
     /// processes at logout.
@@ -3757,7 +3906,7 @@ mod tests {
         ));
         m.timeout_stand_in();
         m.busctl_answers(Some(true), Some(true), true);
-        m.df_answers("48828125");
+        m.df_answers("/dev/sda1 102400000 40000000 48828125 41% /");
         m.tools();
         let proc = m.path("proc");
         std::fs::create_dir_all(proc.join("net")).unwrap();
@@ -3852,6 +4001,25 @@ mod tests {
             "{shell}"
         );
         assert_eq!(read("~/.smithagents", "").1.port_listening, None, "{shell}");
+
+        // A file system whose name holds a space shifts the fields: the
+        // used figure would stand where the free one is. Only a line whose
+        // fifth field is the capacity (it ends in %) is read; else the free
+        // space is not known.
+        for line in [
+            "dev@host:/my share 1000000 900000 100000 90% /mnt",
+            "/dev/sda1 102400000 40000000 48828125 41 /",
+            "/dev/sda1 102400000 40000000",
+            "",
+        ] {
+            m.df_answers(line);
+            assert_eq!(
+                read("~/.smithagents", "").1.free_bytes,
+                None,
+                "{shell} {line:?}"
+            );
+        }
+        m.df_answers("/dev/sda1 102400000 40000000 48828125 41% /");
 
         // The home there, and a home under a folder no one may write in.
         std::fs::create_dir(home.join(".smithagents")).unwrap();
@@ -4011,95 +4179,192 @@ mod tests {
         });
     }
 
+    /// The bound of a tool's `--version` (5 s), and a margin for a busy
+    /// machine.
+    const BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+    const MARGIN: std::time::Duration = std::time::Duration::from_secs(7);
+
+    /// `<bin>/<name>` of the fake machine.
+    fn bin_path(m: &Machine, name: &str) -> String {
+        m.path("bin").join(name).display().to_string()
+    }
+
+    /// The tools' check on `m` ([`Machine::timed_tools`]), taking at
+    /// least `least` and less than `least` plus [`MARGIN`]: every tool
+    /// found, each but `agy` with its line, `agy` (which hung) with none.
+    fn bounded_tools(m: &Machine, what: &str, least: std::time::Duration) {
+        let (out, took) = m.timed_tools();
+        assert!(took >= least && took < least + MARGIN, "{what}: {took:?}");
+        let tools = parse_tools(&out).unwrap();
+        for (tool, (name, line)) in Tool::ALL.into_iter().zip(TOOL_LINES) {
+            let found = tools
+                .get(tool)
+                .unwrap_or_else(|| panic!("{what}: no {name}"));
+            let expected = (name != "agy").then_some(line);
+            assert_eq!(found.version_line.as_deref(), expected, "{what}");
+        }
+        assert!(m.path("hung.pid").exists(), "{what}");
+    }
+
     /// Each tool's `--version` is asked through the machine's usable
-    /// `timeout -k 1 5`; else through a usable `perl`'s alarm of 5 s; else
-    /// with no bound of its own, which the tools' call's own limit then is.
-    /// An `agy` that never ends costs 5 s, reads as no version (also when it
-    /// printed a line before its bound ended it), leaves nothing running,
-    /// and the other tools are read all the same. `agy` gets
-    /// `AGY_CLI_DISABLE_AUTO_UPDATE=true` through each of the three (its
-    /// stand-ins end at once without it). Each shell and each of the two
-    /// bounds runs on a thread of its own: the bounds are mostly waiting.
+    /// `timeout -k 1 5`; else through a usable `perl`'s watch of 5 s; else
+    /// with no bound of its own. The `agy` here hangs as real tools do: a
+    /// wrapper that runs its program as a child, which holds the output
+    /// open for as long as it lives. Its line is read for no longer than
+    /// its bound, whatever still holds its output: the script stops at its
+    /// own status line. A bound that ends the whole process group (as
+    /// coreutils' `timeout` and the `perl` watch do) leaves nothing
+    /// running; one that ends one process (busybox's `timeout`) leaves the
+    /// child, which the test then ends itself; with no bound, a tool that
+    /// returned at once and left a child holding its output is read at
+    /// once, the child left. Every other tool's line is read each time.
+    /// `agy` gets `AGY_CLI_DISABLE_AUTO_UPDATE=true` through each (its
+    /// stand-ins end at once without it). Each shell and each bound runs on
+    /// a thread of its own: the bounds are mostly waiting.
     #[test]
     fn each_version_is_bounded_by_timeout_else_perl_else_the_call() {
-        /// The bound, 5 s, and a margin for a busy machine.
-        const LEAST: std::time::Duration = std::time::Duration::from_secs(5);
-        const LIMIT: std::time::Duration = std::time::Duration::from_secs(12);
-
-        /// `<bin>/<name>` of the fake machine.
-        fn path(m: &Machine, name: &str) -> String {
-            m.path("bin").join(name).display().to_string()
+        /// Through a timeout that ends the tool's whole group: a line
+        /// printed before the bound ended it is no version.
+        fn through_a_timeout_that_ends_its_group(shell: &'static str) {
+            let m = Machine::new(shell);
+            m.timeout_group_stand_in();
+            m.tools();
+            m.agy_hangs_in_a_child("1.0", false);
+            let what = format!("{shell} through a timeout that ends its group");
+            bounded_tools(&m, &what, BOUND);
+            let agy = format!("-k 1 5 {} --version", bin_path(&m, "agy"));
+            assert!(m.calls("timeout").contains(&agy), "{what}");
+            m.assert_nothing_left(&what);
         }
 
-        /// The tools' check on `m`, within the bound and its margin: every
-        /// tool found, each but `agy` with its line, `agy` with none, and
-        /// nothing left running.
-        fn bounded(m: &Machine, what: &str) {
-            let (out, took) = m.timed_tools();
-            assert!(took >= LEAST && took < LIMIT, "{what}: {took:?}");
-            let tools = parse_tools(&out).unwrap();
-            for (tool, (name, line)) in Tool::ALL.into_iter().zip(TOOL_LINES) {
-                let found = tools
-                    .get(tool)
-                    .unwrap_or_else(|| panic!("{what}: no {name}"));
-                let expected = (name != "agy").then_some(line);
-                assert_eq!(found.version_line.as_deref(), expected, "{what}");
-            }
-            assert!(m.path("hung.pid").exists(), "{what}");
-            m.assert_nothing_left(what);
-        }
-
-        /// Through the usable timeout: a line printed before the bound
-        /// ended it is no version.
-        fn through_timeout(shell: &'static str) {
+        /// Through a timeout that ends one process: the child is left, and
+        /// the call goes on all the same.
+        fn through_a_timeout_that_ends_one_process(shell: &'static str) {
             let m = Machine::new(shell);
             m.timeout_stand_in();
             m.tools();
-            m.agy_hangs("1.0");
-            let what = format!("{shell} through timeout");
-            bounded(&m, &what);
-            let agy = format!("-k 1 5 {} --version", path(&m, "agy"));
-            assert!(m.calls("timeout").contains(&agy), "{what}");
+            m.agy_hangs_in_a_child("", false);
+            let what = format!("{shell} through a timeout that ends one process");
+            bounded_tools(&m, &what, BOUND);
+            let child = std::fs::read_to_string(m.path("hung.child")).unwrap();
+            assert_eq!(m.left_running(), [child], "{what}");
+            m.end_the_child();
+            m.assert_nothing_left(&what);
         }
 
-        /// Through perl's alarm, where timeout does not take -k; then, on
+        /// Through perl's watch, where timeout does not take -k; then, on
         /// the same machine (one new program for macOS to look at, not a
-        /// machine's), with neither: asked with no bound of its own.
+        /// machine's), with neither: a tool that returned at once and left
+        /// a child holding its output is read at once.
         fn through_perl_then_unbounded(shell: &'static str) {
             let m = Machine::new(shell);
             m.timeout_refuses_k();
             m.perl_stand_in();
             m.tools();
-            m.agy_hangs("");
+            m.agy_hangs_in_a_child("", false);
             let what = format!("{shell} through perl");
-            bounded(&m, &what);
-            let mut alarmed = vec!["-e exit 0".to_owned()];
-            alarmed.extend(TOOL_LINES.map(|(name, _)| {
-                format!("-e alarm shift; exec @ARGV 5 {} --version", path(&m, name))
+            bounded_tools(&m, &what, BOUND);
+            let mut watched = vec!["-e exit 0".to_owned()];
+            watched.extend(TOOL_LINES.map(|(name, _)| {
+                format!("-e {} 5 {} --version", perl_watch!(), bin_path(&m, name))
             }));
-            assert_eq!(m.calls("perl"), alarmed, "{what}");
+            assert_eq!(m.calls("perl"), watched, "{what}");
             assert_eq!(m.calls("timeout"), ["-k 1 3 true"], "{what}");
+            m.assert_nothing_left(&what);
 
             m.perl_refuses();
             m.tools();
+            m.agy_leaves_a_child();
             for name in ["timeout", "perl"] {
                 std::fs::remove_file(m.path(&format!("{name}.calls"))).unwrap();
             }
             let what = format!("{shell} unbounded");
-            let tools = parse_tools(&m.run(TOOLS_SCRIPT, &[])).unwrap();
+            let (out, took) = m.timed_tools();
+            let tools = parse_tools(&out).unwrap();
+            assert!(took < BOUND, "{what}: {took:?}");
             for (tool, (_, line)) in Tool::ALL.into_iter().zip(TOOL_LINES) {
                 let found = tools.get(tool).unwrap();
                 assert_eq!(found.version_line.as_deref(), Some(line), "{what}");
             }
             assert_eq!(m.calls("timeout"), ["-k 1 3 true"], "{what}");
             assert_eq!(m.calls("perl"), ["-e exit 0"], "{what}");
+            let child = std::fs::read_to_string(m.path("hung.child")).unwrap();
+            assert_eq!(m.left_running(), [child], "{what}");
+            m.end_the_child();
+            m.assert_nothing_left(&what);
         }
 
+        type Check = fn(&'static str);
+        let checks: [Check; 3] = [
+            through_a_timeout_that_ends_its_group,
+            through_a_timeout_that_ends_one_process,
+            through_perl_then_unbounded,
+        ];
         std::thread::scope(|threads| {
             for shell in shells() {
-                for check in [through_timeout, through_perl_then_unbounded] {
+                for check in checks {
                     threads.spawn(move || check(shell));
                 }
+            }
+        });
+    }
+
+    /// The `perl` watch run by this machine's own `/usr/bin/perl` (the
+    /// fake machine then has no stand-in `perl`, and a `timeout` that
+    /// refuses `-k`), under every shell: a stand-in in `sh` cannot prove
+    /// that a process group is ended. The `agy` that hangs in a child is
+    /// ended with its child at 5 s; under `/bin/sh`, one that ignores
+    /// SIGTERM (its child too) is ended by the SIGKILL 1 s later. Nothing
+    /// is left: neither the tool, its child nor the watch.
+    #[test]
+    fn the_perl_watch_ends_a_real_tools_whole_group() {
+        let perl = Path::new("/usr/bin/perl");
+        if !perl.exists() {
+            eprintln!("skipped: this machine has no /usr/bin/perl");
+            return;
+        }
+        /// Nothing the run started is still there: `hung.pid`, `hung.child`,
+        /// and no process (the watch) that names the machine's `agy`, a
+        /// little after the run (the watch looks every 0.1 s).
+        fn none_left(m: &Machine, what: &str) {
+            let agy = bin_path(m, "agy");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                let ps = Command::new("/bin/ps")
+                    .args(["-Ao", "pid=,command="])
+                    .output()
+                    .unwrap();
+                let ps = String::from_utf8_lossy(&ps.stdout).into_owned();
+                let named: Vec<&str> = ps.lines().filter(|l| l.contains(&agy)).collect();
+                if named.is_empty() && m.left_running().is_empty() {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{what}: {named:?} {:?}",
+                    m.left_running()
+                );
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        std::thread::scope(|threads| {
+            for shell in shells() {
+                threads.spawn(move || {
+                    let m = Machine::new(shell);
+                    m.timeout_refuses_k();
+                    m.tools();
+                    m.agy_hangs_in_a_child("1.0", false);
+                    let what = format!("{shell} through the real perl");
+                    bounded_tools(&m, &what, BOUND);
+                    none_left(&m, &what);
+                    assert_eq!(m.calls("timeout"), ["-k 1 3 true"], "{what}");
+                    if shell == "/bin/sh" {
+                        m.agy_hangs_in_a_child("", true);
+                        let what = format!("{shell} through the real perl, SIGTERM ignored");
+                        bounded_tools(&m, &what, BOUND + std::time::Duration::from_secs(1));
+                        none_left(&m, &what);
+                    }
+                });
             }
         });
     }

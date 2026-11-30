@@ -38,6 +38,15 @@ fn workspace_root() -> &'static Path {
         .expect("tools/test-support sits two levels below the workspace root")
 }
 
+/// The Cargo workspace's target folder, where the tests' own builds go.
+/// A relative `CARGO_TARGET_DIR` is relative to where cargo ran: the root.
+pub(crate) fn target_dir() -> PathBuf {
+    let root = workspace_root();
+    std::env::var_os("CARGO_TARGET_DIR")
+        .map(|dir| root.join(dir))
+        .unwrap_or_else(|| root.join("target"))
+}
+
 /// Builds `smithagentsd` once per test process and returns its path.
 ///
 /// `CARGO_BIN_EXE_*` only exists for binaries of the package under test, and
@@ -64,11 +73,7 @@ pub fn daemon_bin() -> &'static Path {
             "building smithagentsd failed:\n{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        // A relative CARGO_TARGET_DIR is relative to where cargo ran: the root.
-        let target = std::env::var_os("CARGO_TARGET_DIR")
-            .map(|dir| root.join(dir))
-            .unwrap_or_else(|| root.join("target"));
-        let bin = target
+        let bin = target_dir()
             .join("debug")
             .join(format!("smithagentsd{}", std::env::consts::EXE_SUFFIX));
         assert!(bin.is_file(), "no daemon binary at {}", bin.display());
@@ -93,10 +98,7 @@ pub fn fake_ssh_bin() -> &'static Path {
             "building fake-ssh failed:\n{}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let target = std::env::var_os("CARGO_TARGET_DIR")
-            .map(|dir| root.join(dir))
-            .unwrap_or_else(|| root.join("target"));
-        let bin = target
+        let bin = target_dir()
             .join("debug")
             .join(format!("fake-ssh{}", std::env::consts::EXE_SUFFIX));
         assert!(bin.is_file(), "no fake-ssh binary at {}", bin.display());

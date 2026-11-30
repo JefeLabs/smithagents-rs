@@ -20,8 +20,9 @@
 //! in its `remote-bin`, first on its login shell's `PATH`; a tool a test
 //! leaves out is looked up in `/usr/bin` and `/bin` too, where the support
 //! crate makes sure no agent program or `mise` is. Each `--version` there
-//! is bounded by this machine's own programs: the real `perl`'s alarm on
-//! macOS (no `timeout`), the real `timeout` on Linux.
+//! is bounded by this machine's own programs: the real `perl` watch on
+//! macOS (no `timeout`), the real `timeout` on Linux, each of which ends
+//! the tool's whole process group.
 
 mod common;
 
@@ -891,12 +892,32 @@ async fn the_machine_check_changes_nothing_there() {
     assert_eq!(fake.ssh().calls().len(), 3);
 }
 
+/// A check through a fake remote a test gave no tools finds git's
+/// stand-in, before the system folders on its login `PATH`: never this
+/// machine's own git there (on a Mac without the command line tools,
+/// running that opens a dialog).
+#[tokio::test]
+async fn a_fake_remote_has_gits_stand_in_from_the_start() {
+    let fake = FakeRemote::new();
+    let check = SshRemote::new(fake.config(None))
+        .check_machine()
+        .await
+        .unwrap();
+    let tools = check.tools.unwrap();
+    let git = tools.get(Tool::Git).unwrap();
+    for system in ["/usr/bin/", "/bin/"] {
+        assert!(!git.path.starts_with(system), "{git:?}");
+    }
+    assert_eq!(git.version_line.as_deref(), Some(stand_in_line(Tool::Git)));
+}
+
 #[tokio::test]
 async fn the_tools_are_found_on_the_login_shells_path_only() {
     let fake = FakeRemote::new();
     fake.with_tools(&[Tool::ClaudeCode]);
-    // The login shell's own `printenv`, and nothing of the system's
-    // folders: git, which this machine has there, is not found.
+    // The login shell's own `printenv`, and neither the shared tools
+    // folder (git's stand-in) nor the system's folders (this machine's
+    // git): no git there.
     let own = fake.scratch().join("login-bin");
     std::fs::create_dir(&own).unwrap();
     std::os::unix::fs::symlink("/usr/bin/printenv", own.join("printenv")).unwrap();
@@ -924,14 +945,20 @@ async fn the_tools_are_found_on_the_login_shells_path_only() {
 async fn a_program_that_never_answers_its_version_costs_five_seconds() {
     let fake = FakeRemote::new();
     fake.with_tools(&Tool::ALL);
-    // It becomes the sleep (exec): an alarm reaches only the process it was
-    // set in, and a sleep of its own would hold the pipe.
-    let pid_file = fake.scratch().join("agy.pid");
+    // A wrapper that runs its program as a child and waits for it, as real
+    // tools are often installed: the child holds the output open for as
+    // long as it lives. Each writes its own pid.
+    let (pid_file, child_file) = (
+        fake.scratch().join("agy.pid"),
+        fake.scratch().join("agy.child"),
+    );
     fake.stand_in_tool(
         "agy",
         &format!(
-            "printf \"%s\" \"$$\" > {}\nexec /bin/sleep 60",
-            quote(text(&pid_file)).unwrap()
+            "printf \"%s\" \"$$\" > {}\n\
+             /bin/sh -c 'printf \"%s\" \"$$\" > \"$1\"; exec /bin/sleep 60' sh {}",
+            quote(text(&pid_file)).unwrap(),
+            quote(text(&child_file)).unwrap()
         ),
     );
     let began = Instant::now();
@@ -953,8 +980,11 @@ async fn a_program_that_never_answers_its_version_costs_five_seconds() {
             "{tool:?}"
         );
     }
-    let pid = std::fs::read_to_string(&pid_file).unwrap();
-    assert!(!pid_alive(pid.trim().parse().unwrap()), "the sleep is left");
+    // The bound ended the wrapper and its child together.
+    for file in [&pid_file, &child_file] {
+        let pid = std::fs::read_to_string(file).unwrap();
+        assert!(!pid_alive(pid.trim().parse().unwrap()), "{file:?} is left");
+    }
 }
 
 #[tokio::test]

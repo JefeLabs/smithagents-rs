@@ -31,19 +31,29 @@ const CHECK_LIMIT: Duration = Duration::from_secs(20);
 /// 1 s later), and about 10 s together, since an answer counts only inside
 /// 3 s and one cut is followed by no other (7 s when the second is cut, 10 s
 /// when two answer and the third is cut); and `df` and the read of
-/// `/proc`, milliseconds (`df` of a folder that does not answer, a hung
-/// network mount, has no limit of its own). About 20 s before `df`.
+/// `/proc`. Those take milliseconds on most machines, but `df` of a folder
+/// that does not answer (a hung network mount) has no limit of its own,
+/// and the `/proc/net/tcp` read is a `read` loop, which `dash` does one
+/// byte per system call: a host with tens of thousands of sockets takes
+/// seconds there. About 20 s before `df` and that read.
 const MACHINE_LIMIT: Duration = Duration::from_secs(30);
 /// How long the tools' call gets, `ssh` included. It can spend: `ssh`'s own
 /// connection (`ConnectTimeout=10`); the owner's own login script, read for
 /// its `PATH`, which has no limit; the usable-`timeout` test, or `perl -e
 /// "exit 0"`, which end at once; and five `--version`s, each up to 6 s
-/// through `timeout -k 1 5` (SIGTERM at 5 s, SIGKILL 1 s later) or 5 s by
-/// `perl`'s alarm, 30 s together. 40 s at most before the login script.
-/// Where the machine has neither, a `--version` has no limit of its own;
-/// one that never ends there (or ignores the alarm, or leaves a process
-/// that holds its output) makes this call fail at its 45 s, and the check
-/// keeps the machine's and the daemon's lines.
+/// through `timeout -k 1 5` or the `perl` watch (SIGTERM at 5 s, SIGKILL 1
+/// s later), 30 s together. 40 s at most before the login script.
+///
+/// A tool's line is read up to the status line the script prints once
+/// that tool's bounded call ended, never to the end of its output: a
+/// process the tool started that still holds its output open costs the
+/// call nothing more, and the other tools are read all the same. Such a
+/// process stays on that machine where the bound ends one process alone
+/// (busybox's `timeout`); coreutils' `timeout` and the `perl` watch end
+/// it with the tool. Where the machine has neither a usable `timeout` nor
+/// `perl`, a `--version` has no limit of its own: one that never ends
+/// there makes this call fail at its 45 s, and the check keeps the
+/// machine's and the daemon's lines.
 const TOOLS_LIMIT: Duration = Duration::from_secs(45);
 /// How long the check of a connection of its own gets, `ssh` included: a
 /// new connection (`ConnectTimeout=10`) and its sign-in, which shares

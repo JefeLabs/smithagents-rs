@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use futures::future::BoxFuture;
@@ -176,13 +176,16 @@ impl FakeSsh {
 ///
 /// Its login shell (`SHELL` there, reading no profile) gives its commands
 /// the `PATH` [`FakeRemote::login_path`] names, by default
-/// `<scratch>/remote-bin:/usr/bin:/bin`: the tools the machine's check
-/// looks for are stand-ins a test puts in `remote-bin`
-/// ([`FakeRemote::with_tools`]), and one it leaves out is looked up in the
-/// system folders too. So that no test reaches a real agent program or
-/// `mise` there, making a fake remote panics, naming the program and the
-/// folder, when `claude`, `agy`, `codex` or `mise` is in `/usr/bin` or
-/// `/bin`.
+/// `<scratch>/remote-bin:<shared tools>:/usr/bin:/bin`: the tools the
+/// machine's check looks for are stand-ins a test puts in `remote-bin`
+/// ([`FakeRemote::with_tools`]), the shared tools folder holds git's
+/// stand-in (so this machine's own git is never run), and a tool left out
+/// of both is looked up in the system folders too. So that no test reaches
+/// a real agent program or `mise` there, making a fake remote panics,
+/// naming the program and the folder, when `claude`, `agy`, `codex` or
+/// `mise` is in `/usr/bin` or `/bin`. The login shell and git's stand-in
+/// are files every fake remote shares ([`shared_stand_ins`]): making one
+/// writes no program.
 ///
 /// Dropping it stops the daemon of each home it put a program in, and of
 /// `~/.smithagents` (where a copy and an activation put one), and one still
@@ -226,23 +229,14 @@ impl FakeRemote {
             scratch,
         };
         std::fs::create_dir(remote.remote_bin()).unwrap();
-        let login = remote.scratch().join("remote-login-sh");
+        let shared = shared_stand_ins();
         remote.login_path(&[
             &remote.remote_bin(),
+            &shared.join("tools"),
             Path::new("/usr/bin"),
             Path::new("/bin"),
         ]);
-        stand_in_script(
-            &login,
-            &format!(
-                "if [ \"$1\" = -l ]; then shift; fi\n\
-                 if [ \"$1\" = -lc ]; then shift; set -- -c \"$@\"; fi\n\
-                 IFS= read -r PATH < {}\nexport PATH\n\
-                 exec /bin/sh \"$@\"",
-                in_quotes(&remote.login_path_file())
-            ),
-        );
-        remote.ssh.login_shell(&login);
+        remote.ssh.login_shell(&shared.join("login-sh"));
         remote
     }
 
@@ -257,22 +251,15 @@ impl FakeRemote {
     /// git `git version 2.43.0`, mise `2026.10.19 macos-arm64
     /// (2026-10-19)`, Claude Code `2.1.332 (Claude Code)`, agy `1.5.18`,
     /// Codex `codex-cli 0.151.0`. A tool left out is not there, but where
-    /// the login `PATH`'s system folders have one (git, on most machines).
+    /// the default login `PATH` has one after `remote-bin`: git's stand-in
+    /// in the shared tools folder, which every fake remote has from the
+    /// start, so this machine's own git (in the system folders after it) is
+    /// never run. A test that wants no git there gives the login shell a
+    /// `PATH` without the shared tools folder and the system folders
+    /// ([`FakeRemote::login_path`]).
     pub fn with_tools(&self, tools: &[Tool]) {
         for tool in tools {
-            let line = match tool {
-                Tool::Git => "git version 2.43.0",
-                Tool::Mise => "2026.10.19 macos-arm64 (2026-10-19)",
-                Tool::ClaudeCode => "2.1.332 (Claude Code)",
-                Tool::Agy => "1.5.18",
-                Tool::Codex => "codex-cli 0.151.0",
-            };
-            self.stand_in_tool(
-                tool.command(),
-                &format!(
-                    "if [ \"$*\" = --version ]; then printf \"%s\\n\" '{line}'; exit 0; fi\nexit 1"
-                ),
-            );
+            self.stand_in_tool(tool.command(), &tool_body(*tool));
         }
     }
 
@@ -457,25 +444,79 @@ fn no_agent_program_or_mise_in_the_system_folders() {
     }
 }
 
-/// `path` in single quotes, for a script of a test.
-fn in_quotes(path: &Path) -> String {
-    let text = path.to_str().unwrap();
-    assert!(!text.contains('\''), "a path with a quote: {text}");
-    format!("'{text}'")
+/// The stand-in of `tool`: it answers `--version` alone with the tool's
+/// line and exit 0; anything else exits 1.
+fn tool_body(tool: Tool) -> String {
+    let line = match tool {
+        Tool::Git => "git version 2.43.0",
+        Tool::Mise => "2026.10.19 macos-arm64 (2026-10-19)",
+        Tool::ClaudeCode => "2.1.332 (Claude Code)",
+        Tool::Agy => "1.5.18",
+        Tool::Codex => "codex-cli 0.151.0",
+    };
+    format!("if [ \"$*\" = --version ]; then printf \"%s\\n\" '{line}'; exit 0; fi\nexit 1")
 }
 
-/// Writes an executable `sh` script, `body` after a first line that ends it
-/// at once when `STAND_IN_WARM_UP` is set, and runs it once so, with the
-/// environment cleared otherwise. macOS looks at a program the first time
-/// it runs, which took seconds while tests ran (as `scripts.rs`'s `warm`
-/// says), and a tool's stand-in has 5 s to answer: its second run takes
-/// milliseconds. Nothing the fake remote runs has that variable, since
-/// `fake-ssh` clears its environment.
+/// The fake remotes' login shell: it drops `-l`, reads `PATH` from the
+/// fake remote's `login-path` (beside its `HOME`, which `fake-ssh` sets),
+/// and runs `/bin/sh` with the rest.
+const LOGIN_SHELL: &str = "if [ \"$1\" = -l ]; then shift; fi\n\
+     if [ \"$1\" = -lc ]; then shift; set -- -c \"$@\"; fi\n\
+     IFS= read -r PATH < \"$HOME/../login-path\"\nexport PATH\n\
+     exec /bin/sh \"$@\"";
+
+/// The folder of the programs every fake remote shares, `test-support` in
+/// the Cargo workspace's target folder: `login-sh` ([`LOGIN_SHELL`]) and
+/// `tools/git` (git's stand-in). Each is written when it is not there with
+/// this text already (through a file of this process's own, renamed into
+/// place, so another test process never runs half of one), and run once by
+/// each test process ([`warm`]). macOS looks at each new program the first
+/// time it runs, one at a time across the whole machine: a program each
+/// fake remote wrote for itself made every test that makes one slower (the
+/// client's `remote` tests by more than a third).
+fn shared_stand_ins() -> &'static Path {
+    static FOLDER: OnceLock<PathBuf> = OnceLock::new();
+    FOLDER.get_or_init(|| {
+        let folder = crate::target_dir().join("test-support");
+        std::fs::create_dir_all(folder.join("tools")).unwrap();
+        for (path, body) in [
+            (folder.join("login-sh"), LOGIN_SHELL.to_owned()),
+            (folder.join("tools").join("git"), tool_body(Tool::Git)),
+        ] {
+            let text = stand_in_text(&body);
+            if std::fs::read_to_string(&path).ok() != Some(text.clone()) {
+                let own = folder.join(format!(".written-by-{}", std::process::id()));
+                std::fs::write(&own, &text).unwrap();
+                crate::chmod(&own, 0o755);
+                std::fs::rename(&own, &path).unwrap();
+            }
+            warm(&path);
+        }
+        folder
+    })
+}
+
+/// A stand-in's whole text: `body` after a first line that ends it at once
+/// when `STAND_IN_WARM_UP` is set ([`warm`]).
+fn stand_in_text(body: &str) -> String {
+    format!("#!/bin/sh\n[ -z \"$STAND_IN_WARM_UP\" ] || exit 0\n{body}\n")
+}
+
+/// Writes an executable stand-in at `path` ([`stand_in_text`]) and runs it
+/// once ([`warm`]).
 fn stand_in_script(path: &Path, body: &str) {
-    shell_script(
-        path,
-        &format!("[ -z \"$STAND_IN_WARM_UP\" ] || exit 0\n{body}"),
-    );
+    std::fs::write(path, stand_in_text(body)).unwrap();
+    crate::chmod(path, 0o755);
+    warm(path);
+}
+
+/// Runs the stand-in at `path` once, with `STAND_IN_WARM_UP` set and the
+/// environment cleared otherwise, so it ends at its first line. macOS looks
+/// at a program the first time it runs, which took seconds while tests ran
+/// (as `scripts.rs`'s `warm` says), and a tool's stand-in has 5 s to
+/// answer: its second run takes milliseconds. Nothing the fake remote runs
+/// has that variable, since `fake-ssh` clears its environment.
+fn warm(path: &Path) {
     let warmed = std::process::Command::new(path)
         .env_clear()
         .env("STAND_IN_WARM_UP", "1")

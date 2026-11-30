@@ -65,7 +65,8 @@ pub struct Machine {
     /// daemon inside the session.
     pub usable_timeout: bool,
     /// logind's KillUserProcesses (b true / b false); None where it cannot be read or is not
-    /// asked.
+    /// asked. logind's KillExcludeUsers (root by default) and KillOnlyUsers also decide, and are
+    /// not read, so this reading errs towards "ends them".
     pub ends_processes_at_logout: Option<bool>,
     /// This user's Linger (`lingers!`); None where it cannot be read or is not asked.
     pub lingers: Option<bool>,
@@ -133,8 +134,8 @@ pub struct ToolFound {
     /// logged here.
     pub path: String,
     /// The first line its --version printed (text::line, 200), when that bounded call exited 0
-    /// (decision 13: 5 s by `timeout -k 1 5`, else `perl`'s alarm, else the call's own limit);
-    /// None: nothing, a failure, or one ended by its limit.
+    /// (decision 13: 5 s by `timeout -k 1 5`, else the `perl` watch of its process group, else
+    /// the call's own limit); None: nothing, a failure, or one ended by its limit.
     pub version_line: Option<String>,
 }
 
