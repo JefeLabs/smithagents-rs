@@ -18,8 +18,11 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// from a local branch (`base` on `POST /v1/agents`). Two branches each
 /// raised 5 to 6, so git merged the line as one edit and left 6: when two
 /// branches meet, the number is one more than the higher of theirs.
-pub const PROTOCOL: u32 = 7;
+/// 8: plugin actions: their routes, a plugin's actions in its status and
+/// the catalog, and the event action_run_updated.
+pub const PROTOCOL: u32 = 8;
 
+pub mod action;
 pub mod agent;
 pub mod daemon;
 pub mod event;

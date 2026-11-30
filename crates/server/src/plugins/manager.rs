@@ -753,6 +753,7 @@ impl PluginManager {
                 state: status.state,
                 resources: status.resources,
                 views: status.views,
+                actions: status.actions,
             });
         }
         Catalog {

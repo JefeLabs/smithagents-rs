@@ -8,6 +8,8 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::action::ActionInfo;
+
 /// Where a plugin stands. On the wire: `{"kind": "<snake_case state>", ...}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -206,6 +208,10 @@ pub struct CatalogPlugin {
     pub resources: Vec<ResourceStatus>,
     /// The views it declares.
     pub views: Vec<ViewInfo>,
+    /// The actions it declares, in the manifest's order. An older client
+    /// ignores them.
+    #[serde(default)]
+    pub actions: Vec<ActionInfo>,
 }
 
 /// Everything that can be composed: `GET /v1/catalog`.
@@ -228,8 +234,8 @@ pub struct SettingField {
 /// A plugin as `GET /v1/plugins/{id}` shows it. A `plugin_updated` event
 /// carries one without what the plugin declares ([`Self::for_event`]): no
 /// resource's `fields` or `shape`, and no `tools`, `views`,
-/// `not_honoured` or `provides`. Read the status route for those, and
-/// merge an event into it with [`Self::apply_event`].
+/// `not_honoured`, `provides` or `actions`. Read the status route for
+/// those, and merge an event into it with [`Self::apply_event`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PluginStatus {
     pub id: String,
@@ -264,14 +270,19 @@ pub struct PluginStatus {
     /// runs, so `plugin_updated` leaves it out. An older client ignores it.
     #[serde(default)]
     pub provides: Vec<String>,
+    /// The actions it declares, in the manifest's order. Never changes
+    /// while the daemon runs, so `plugin_updated` leaves it out. An older
+    /// client ignores it.
+    #[serde(default)]
+    pub actions: Vec<ActionInfo>,
 }
 
 impl PluginStatus {
     /// The status as a `plugin_updated` event carries it: without what the
     /// plugin declares and never changes while the daemon runs, which is
     /// many times the rest (each resource's `fields` and `shape`, and the
-    /// plugin's `tools`, `views`, `not_honoured` and `provides`). Its state,
-    /// counts, syncs, errors and icon stay.
+    /// plugin's `tools`, `views`, `not_honoured`, `provides` and
+    /// `actions`). Its state, counts, syncs, errors and icon stay.
     pub fn for_event(mut self) -> PluginStatus {
         for resource in &mut self.resources {
             resource.shape = None;
@@ -281,6 +292,7 @@ impl PluginStatus {
         self.views = Vec::new();
         self.not_honoured = Vec::new();
         self.provides = Vec::new();
+        self.actions = Vec::new();
         self
     }
 
@@ -289,10 +301,11 @@ impl PluginStatus {
     /// Everything comes from `event` (state, counts, syncs, errors, icon and
     /// the rest) but what [`Self::for_event`] leaves out, which is kept from
     /// `self`: each resource's `shape` and `fields`, matched by kind, and
-    /// the plugin's `tools`, `views`, `not_honoured` and `provides`. A
-    /// resource `self` does not have is taken as the event gives it. Each
-    /// kept tool carries the plugin's state, so it takes the event's, as the
-    /// status route would give it; nothing else about a tool changes.
+    /// the plugin's `tools`, `views`, `not_honoured`, `provides` and
+    /// `actions`. A resource `self` does not have is taken as the event
+    /// gives it. Each kept tool carries the plugin's state, so it takes the
+    /// event's, as the status route would give it; nothing else about a
+    /// tool changes.
     pub fn apply_event(&mut self, event: PluginStatus) {
         let held = std::mem::replace(self, event);
         self.tools = held.tools;
@@ -302,6 +315,7 @@ impl PluginStatus {
         self.views = held.views;
         self.not_honoured = held.not_honoured;
         self.provides = held.provides;
+        self.actions = held.actions;
         let mut declared: BTreeMap<String, (Option<String>, Vec<FieldInfo>)> = held
             .resources
             .into_iter()
@@ -354,6 +368,7 @@ pub struct ItemsPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::action::{AppliesToInfo, InputInfo};
 
     #[test]
     fn needs_setup_on_the_wire() {
@@ -386,6 +401,7 @@ mod tests {
         assert!(status.provides.is_empty());
         assert_eq!(status.resources[0].shape, None);
         assert!(status.resources[0].fields.is_empty());
+        assert!(status.actions.is_empty());
 
         let json = serde_json::to_string(&status).unwrap();
         assert_eq!(serde_json::from_str::<PluginStatus>(&json).unwrap(), status);
@@ -446,6 +462,24 @@ mod tests {
             to: None,
             parent: false,
         }];
+        status.actions = vec![ActionInfo {
+            id: "comment".into(),
+            label: "Comment".into(),
+            effect: "remote".into(),
+            applies_to: Some(AppliesToInfo {
+                resources: vec!["issues".into()],
+                scope: "row".into(),
+            }),
+            inputs: vec![InputInfo {
+                key: "body".into(),
+                label: "Comment".into(),
+                ty: "text".into(),
+                multiline: true,
+                required: true,
+                values: Vec::new(),
+                options_from: None,
+            }],
+        }];
         status
     }
 
@@ -468,6 +502,11 @@ mod tests {
         assert_eq!(value["resources"][0]["fields"][0]["type"], "enum");
         assert_eq!(value["provides"], serde_json::json!(["context"]));
         assert_eq!(
+            value["actions"][0]["applies_to"],
+            serde_json::json!({"resources": ["issues"], "scope": "row"})
+        );
+        assert_eq!(value["actions"][0]["inputs"][0]["type"], "text");
+        assert_eq!(
             serde_json::from_value::<PluginStatus>(value).unwrap(),
             status
         );
@@ -482,6 +521,7 @@ mod tests {
         assert!(event.provides.is_empty());
         assert_eq!(event.resources[0].shape, None);
         assert!(event.resources[0].fields.is_empty());
+        assert!(event.actions.is_empty());
 
         // Everything else is the status's.
         let mut rest = status;
@@ -489,6 +529,7 @@ mod tests {
         rest.views.clear();
         rest.not_honoured.clear();
         rest.provides.clear();
+        rest.actions.clear();
         rest.resources[0].shape = None;
         rest.resources[0].fields.clear();
         assert_eq!(event, rest);
@@ -539,6 +580,7 @@ mod tests {
         assert_ne!(held.tools, full.tools);
         assert_eq!(held.views, full.views);
         assert_eq!(held.not_honoured, full.not_honoured);
+        assert_eq!(held.actions, full.actions);
     }
 
     #[test]
@@ -555,5 +597,18 @@ mod tests {
         assert_eq!(held.resources.len(), 2);
         assert_eq!(held.resources[0], full.resources[0]);
         assert_eq!(held.resources[1], added);
+    }
+
+    #[test]
+    fn a_catalogs_plugin_from_an_older_daemon_reads_with_no_actions() {
+        let older =
+            r#"{"id":"github","name":"GitHub","state":{"kind":"ready"},"resources":[],"views":[]}"#;
+        let plugin: CatalogPlugin = serde_json::from_str(older).unwrap();
+        assert!(plugin.actions.is_empty());
+        let json = serde_json::to_string(&plugin).unwrap();
+        assert_eq!(
+            serde_json::from_str::<CatalogPlugin>(&json).unwrap(),
+            plugin
+        );
     }
 }

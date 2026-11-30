@@ -2060,3 +2060,138 @@ async fn values_and_the_catalog() {
     assert_eq!(get(&fx, "/v1/catalog").await["plugins"], json!([]));
     assert_eq!(get(&fx, "/v1/tools").await, json!([]));
 }
+
+// ------------------------------------------------------------------- actions
+//
+// What a plugin declares it can do, in its status and the catalog; nothing
+// here starts a run. The manager's only search path is an empty folder, so
+// no command is found or run.
+
+/// The entry of a list of plugins (`GET /v1/plugins`, or a catalog's
+/// `plugins`) whose id is `id`.
+fn by_id<'v>(plugins: &'v Value, id: &str) -> &'v Value {
+    plugins
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == id)
+        .unwrap_or_else(|| panic!("no plugin {id}: {plugins}"))
+}
+
+#[tokio::test]
+async fn a_plugins_actions_are_in_its_status_and_the_catalog() {
+    let empty = TempDir::new().unwrap();
+    // Fulfilled by the fixture's own code, so contract 2.
+    let fixture = Manifest::parse(
+        "id = \"fixture\"\nname = \"Test fixture\"\nversion = \"1.0.0\"\ncontract = 2\n\
+         host = \"in-process\"\nhosts = [\"fixture.invalid\"]\n\
+         [[resources]]\nkind = \"items\"\nlabel = \"Items\"\ninterval_secs = 3600\n\
+         [[actions]]\nid = \"note\"\nlabel = \"Note\"\neffect = \"remote\"\n\
+         applies_to = { resource = \"items\", scope = \"row\" }\n\
+         [[actions.inputs]]\nkey = \"text\"\nlabel = \"Text\"\ntype = \"text\"\n\
+         multiline = true\nrequired = true\n\
+         [[actions]]\nid = \"tag\"\nlabel = \"Tag\"\neffect = \"remote\"\n\
+         applies_to = { resource = [\"items\"], scope = \"selection\" }\n\
+         [[actions.inputs]]\nkey = \"kind\"\nlabel = \"Kind\"\ntype = \"enum\"\n\
+         values = [{ value = \"bug\", label = \"Bug\" }, { value = \"idea\", label = \"Idea\" }]\n\
+         [[actions.inputs]]\nkey = \"related\"\nlabel = \"Related item\"\ntype = \"text\"\n\
+         options_from = { resource = \"items\" }\n",
+    )
+    .unwrap();
+    // A built-in plugin's own local action, bound to a command that is
+    // never found and has no minimum version, so nothing is ever run.
+    let chores = Manifest::parse(
+        "id = \"chores\"\nname = \"Test chores\"\nversion = \"1.0.0\"\ncontract = 1\n\
+         host = \"in-process\"\n\
+         [[commands]]\nname = \"no-such-command-k7\"\nlabel = \"No such command\"\n\
+         [[actions]]\nid = \"tidy\"\nlabel = \"Tidy\"\neffect = \"local\"\n\
+         [actions.command]\nname = \"no-such-command-k7\"\nargs = [\"tidy\"]\n",
+    )
+    .unwrap();
+    let fx = app(
+        |_gate| {
+            vec![
+                loaded(fixture, Arc::new(Fixture)),
+                builtin(chores, Arc::new(Fixture)),
+            ]
+        },
+        StaticSecrets(Default::default()),
+        ManagerConfig {
+            commands: CommandFinder::new(vec![empty.path().to_path_buf()]),
+            ..ManagerConfig::default()
+        },
+    )
+    .await;
+
+    let note = json!({"id": "note", "label": "Note", "effect": "remote",
+        "applies_to": {"resources": ["items"], "scope": "row"},
+        "inputs": [{"key": "text", "label": "Text", "type": "text", "multiline": true,
+                    "required": true, "values": [], "options_from": null}]});
+    // An `enum` input's values as a field's are shown.
+    let tag = json!({"id": "tag", "label": "Tag", "effect": "remote",
+        "applies_to": {"resources": ["items"], "scope": "selection"},
+        "inputs": [
+            {"key": "kind", "label": "Kind", "type": "enum", "multiline": false,
+             "required": false, "options_from": null,
+             "values": [{"value": "bug", "label": "Bug", "tone": null, "category": null},
+                        {"value": "idea", "label": "Idea", "tone": null, "category": null}]},
+            {"key": "related", "label": "Related item", "type": "text", "multiline": false,
+             "required": false, "values": [], "options_from": "items"}]});
+    let tidy = json!({"id": "tidy", "label": "Tidy", "effect": "local", "applies_to": null,
+        "inputs": []});
+
+    // In the manifest's order, enabled or not.
+    let status = get(&fx, "/v1/plugins/fixture").await;
+    assert_eq!(status["enabled"], false);
+    assert_eq!(status["actions"][0], note);
+    assert_eq!(status["actions"], json!([note, tag]));
+    let own = get(&fx, "/v1/plugins/chores").await;
+    assert_eq!(own["actions"], json!([tidy]));
+    assert_eq!(
+        own["state"]["kind"], "needs_setup",
+        "its command is not found"
+    );
+    let listed = get(&fx, "/v1/plugins").await;
+    assert_eq!(by_id(&listed, "fixture")["actions"], status["actions"]);
+    assert_eq!(by_id(&listed, "chores")["actions"], own["actions"]);
+
+    // The catalog holds the enabled plugins, each with its actions.
+    let catalog = get(&fx, "/v1/catalog").await;
+    assert_eq!(catalog["plugins"].as_array().unwrap().len(), 1, "{catalog}");
+    assert_eq!(
+        by_id(&catalog["plugins"], "chores")["actions"],
+        json!([tidy])
+    );
+    fx.post("/v1/plugins/fixture/enable").await;
+    fx.until("fixture", "six items", |p| item_count(p) == 6)
+        .await;
+    let catalog = get(&fx, "/v1/catalog").await;
+    assert_eq!(
+        by_id(&catalog["plugins"], "fixture")["actions"],
+        json!([note, tag])
+    );
+
+    // A `plugin_updated` event carries no actions; the route still does.
+    let events = fx
+        .events_until("the enabled fixture's update", |events| {
+            events
+                .iter()
+                .any(|e| matches!(e, EventKind::PluginUpdated(s) if s.id == "fixture" && s.enabled))
+        })
+        .await;
+    let updates: Vec<&PluginStatus> = events
+        .iter()
+        .filter_map(|e| match e {
+            EventKind::PluginUpdated(s) => Some(s),
+            _ => None,
+        })
+        .collect();
+    assert!(!updates.is_empty(), "{events:?}");
+    for update in updates {
+        assert!(update.actions.is_empty(), "{update:?}");
+    }
+    assert_eq!(
+        get(&fx, "/v1/plugins/fixture").await["actions"],
+        json!([note, tag])
+    );
+}
