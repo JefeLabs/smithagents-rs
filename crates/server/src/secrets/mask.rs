@@ -62,29 +62,42 @@
 //! - In a stderr tail that holds a value of several lines but not the whole
 //!   of it, a line of that value shorter than [`MIN_MASKED_BYTES`] shows (a
 //!   key's short last line can), and so does a line of it that the program
-//!   printed with other text on the same line. A tail that is only the
-//!   middle of a value of one line, whose end was never read (the program
-//!   stopped writing, or the harness stopped reading), shows that middle.
+//!   printed with other text on the same line, and the part of a line the
+//!   tail ends in. A whole key stored with `\r\n` and printed with `\n` is
+//!   masked line by line, so its lines shorter than [`MIN_MASKED_BYTES`]
+//!   show too. A tail that is only the middle of a value of one line, whose
+//!   end was never read (the program stopped writing, or the harness stopped
+//!   reading), shows that middle.
+//! - A value is matched as it is stored, but for the line break at its end:
+//!   one stored with a line break or white space at its start, or white
+//!   space at its end, is masked only where it is printed with it.
 //! - The mask `[NAME]` tells a reader which variable was printed. A
 //!   variable whose name holds a value is `[secret]`, which does not.
 //! - Where two values overlap in a text (the end of one is the start of the
 //!   other), the one that starts first is masked whole and what is left of
 //!   the other is left: `aaa-5ecret-zzz-5ecret-aaa`, with the values
 //!   `aaa-5ecret-zzz` and `zzz-5ecret-aaa`, shows the second one's last 11
-//!   bytes.
+//!   bytes. So it is where a line of a value masked in a stderr tail, or a
+//!   part of one masked at a cut, runs into another value: what is left of
+//!   the other shows.
 //! - The `[NAME]` put in is not read again: a value that a mask and the text
 //!   beside it would make up together is not masked.
 //! - In an answer, a number, a boolean and null are not text and are left
 //!   (the polish pass's schemas ask for strings only).
+//! - A value of several lines with a blank line in it, which an agent writes
+//!   as two text blocks split at that blank line, is not masked: the
+//!   masker reads the blocks as one text, with nothing between them, where
+//!   the value is not; the message the daemon keeps joins them with a blank
+//!   line, and so holds the value whole.
 //! - In the log, a value that overlaps a mark's bracket without holding the
 //!   whole mark breaks the mark, and what is left of it, a part of the name,
 //!   shows beside the value's `[secret]`.
 //!
 //! A value's bytes are read through one function, `matched`, the only call
 //! of `Secret::expose` here: [`Masker::new`] takes each value's length and
-//! first byte (and masks each name once), `Masker::next` compares a value with the text, and the stderr
-//! tail's rules (`Masker::line_at`, `Masker::end_at_cut`) compare a value's
-//! lines and ends with the tail. Nothing here logs, and no error carries
+//! first byte (and masks each name once), `Masker::next` compares a value
+//! with the text, and the stderr tail's rules (`Masker::line_at`,
+//! `Masker::end_at_cut`) compare a value's lines and ends with the tail. Nothing here logs, and no error carries
 //! text.
 
 use std::collections::{HashSet, VecDeque};
@@ -566,7 +579,9 @@ impl Mask {
 ///
 /// A tool's summary that ends with the mark of a cut, and a failure whose
 /// stderr tail begins with it, have the part of a value at the cut masked
-/// too (the module's doc says how).
+/// too; and in a failure's stderr tail, cut or not, each line that is a
+/// whole line of a value of several lines is masked (the module's doc says
+/// how).
 ///
 /// `masker` is given whole, or shared (an `Arc`): a turn's one `Masker` also
 /// masks the failures of the turn that do not come through its stream.
@@ -634,8 +649,8 @@ impl TurnMasking {
                 self.give_out(true);
             }
             // What an agent wrote, masked whole; the text before it ends. The
-            // summary may end with the mark of a cut; a failure's stderr tail
-            // may begin with one (`mask` finds it).
+            // summary may end with the mark of a cut, before which a part of
+            // a value is masked too (`masked` with `summary`).
             HarnessEvent::ToolUse { name, summary } => {
                 let event = HarnessEvent::ToolUse {
                     name: self.masker.mask(&name),
@@ -657,6 +672,9 @@ impl TurnMasking {
                 };
                 self.ends_text(event);
             }
+            // The harness's words and the program's stderr tail, masked
+            // whole: the tail may begin with the mark of a cut, and has the
+            // line rule (`mask` finds the tail and applies both).
             HarnessEvent::Failed { message } => {
                 let event = HarnessEvent::Failed {
                     message: self.masker.mask(&message),

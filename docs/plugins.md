@@ -1633,18 +1633,29 @@ masking cannot do, as the masking module
 - In a stderr tail that holds a value of several lines but not the whole
   of it, a line of that value shorter than 8 bytes shows (a key's short
   last line can), and so does a line of it that the program printed with
-  other text on the same line. A tail that is only the middle of a value of
-  one line, whose end was never read (the program stopped writing, or the
-  harness stopped reading), shows that middle.
+  other text on the same line, and the part of a line the tail ends in. A
+  whole key stored with `\r\n` and printed with `\n` is masked line by
+  line, so its lines shorter than 8 bytes show too. A tail that is only the
+  middle of a value of one line, whose end was never read (the program
+  stopped writing, or the harness stopped reading), shows that middle.
+- A value is matched as it is stored, but for the line break at its end:
+  one stored with a line break or white space at its start, or white space
+  at its end, is masked only where it is printed with it.
 - The mask `[NAME]` tells a reader which variable was printed. A
   variable whose name holds a value is `[secret]`, which does not.
 - Where two values overlap in a text (the end of one is the start of the
   other), the one that starts first is masked whole and what is left of
-  the other is left.
+  the other is left. So it is where a line of a value masked in a stderr
+  tail, or a part of one masked at a cut, runs into another value.
 - The `[NAME]` put in is not read again: a value that a mask and the text
   beside it would make up together is not masked.
 - In an answer, a number, a boolean and null are not text and are left
   (the polish pass's schemas ask for strings only).
+- A value of several lines with a blank line in it, which an agent writes
+  as two text blocks split at that blank line, is not masked: the masker
+  reads the blocks as one text, with nothing between them, where the value
+  is not; the kept message joins them with a blank line, and so holds the
+  value whole.
 - In the log, a value that overlaps a mark's bracket without holding the
   whole mark breaks the mark, and what is left of it, a part of the name,
   shows beside the value's `[secret]`.
