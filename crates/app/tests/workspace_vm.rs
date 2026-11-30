@@ -181,12 +181,12 @@ fn the_rows_say_which_workspace_is_open_and_which_cannot_be() {
                 &studio,
                 "Studio",
                 (true, Some("Back to it")),
-                menu(false, Some(false), Some(OPEN_ANOTHER_FIRST)),
+                menu(true, Some(false), Some(OPEN_ANOTHER_FIRST)),
                 in_use(
                     "This computer",
                     "Runtime: This computer",
                     here(&studio),
-                    (false, Some(OPEN_ANOTHER_FIRST))
+                    (true, None)
                 ),
                 stays_here(&studio)
             ),
@@ -422,11 +422,12 @@ fn the_workspace_menu_and_the_runtime_menu() {
     let (local_id, studio_id) = (WorkspaceId::local(), id(STUDIO));
     let home = Path::new(HOME);
 
-    // Studio open: Rename… and Remove… disabled, under the reason; its
-    // runtime's Edit… too.
+    // Studio open: Rename… enabled, a name being a label, and Remove…
+    // disabled, under the reason; its runtime's Edit… enabled, under no
+    // line.
     assert_eq!(
         workspace_menu(studio, &studio_id),
-        menu(false, Some(false), Some(OPEN_ANOTHER_FIRST))
+        menu(true, Some(false), Some(OPEN_ANOTHER_FIRST))
     );
     // local, not open: Rename…, and no Remove…; build box: both; a
     // Workspace whose first runtime this version cannot use: both.
@@ -445,7 +446,7 @@ fn the_workspace_menu_and_the_runtime_menu() {
         menus,
         [
             menu(true, None, None),
-            menu(false, Some(false), Some(OPEN_ANOTHER_FIRST)),
+            menu(true, Some(false), Some(OPEN_ANOTHER_FIRST)),
             menu(true, Some(true), None),
             menu(true, Some(true), None),
         ]
@@ -455,18 +456,15 @@ fn the_workspace_menu_and_the_runtime_menu() {
         runtime_menus,
         [
             runtime_menu(true, None),
-            runtime_menu(false, Some(OPEN_ANOTHER_FIRST)),
+            runtime_menu(true, None),
             runtime_menu(true, None),
             None,
         ]
     );
 
-    // local open: its Rename… disabled under the reason, and still no
-    // Remove…; Studio's both enabled.
-    assert_eq!(
-        workspace_menu(local, &local_id),
-        menu(false, None, Some(OPEN_ANOTHER_FIRST))
-    );
+    // local open: its Rename… enabled, and still no Remove…, so no item is
+    // disabled and no line says why; Studio's both enabled.
+    assert_eq!(workspace_menu(local, &local_id), menu(true, None, None));
     assert_eq!(
         workspace_menu(studio, &local_id),
         menu(true, Some(true), None)
@@ -478,10 +476,7 @@ fn the_workspace_menu_and_the_runtime_menu() {
     let rows = workspace_rows(&list, &local_id, home);
     assert_eq!(
         (rows[0].runtimes[0].menu, rows[1].runtimes[0].menu),
-        (
-            runtime_menu(false, Some(OPEN_ANOTHER_FIRST)),
-            runtime_menu(true, None)
-        )
+        (runtime_menu(true, None), runtime_menu(true, None))
     );
 
     // What the buttons are called by assistive technology.

@@ -133,7 +133,10 @@ pub const RENAME_LABEL: &str = "Rename…";
 pub const EDIT_LABEL: &str = "Edit…";
 /// A Workspace menu's item that asks before removing the Workspace.
 pub const REMOVE_LABEL: &str = "Remove…";
-/// The line above the open Workspace's menu items, which are disabled.
+/// The line above the open Workspace's menu items when one is disabled, and
+/// over its runtime's SSH fields, which are: a name is a label, but neither
+/// the Workspace nor how its runtime is reached can change while it is
+/// open.
 pub const OPEN_ANOTHER_FIRST: &str = "Open another Workspace first.";
 /// The Rename and Edit forms' primary button.
 pub const SAVE_LABEL: &str = "Save";
@@ -413,15 +416,17 @@ pub struct WorkspaceMenuVm {
 }
 
 /// The menu of `workspace`, `open` being the open Workspace: `Rename…` on
-/// every Workspace, also one whose first runtime this version cannot use;
-/// `Remove…` on every one but `local`. On the open one both are disabled,
-/// under [`OPEN_ANOTHER_FIRST`].
+/// every Workspace, enabled, also on the open one (a name is a label) and
+/// one whose first runtime this version cannot use; `Remove…` on every one
+/// but `local`, disabled on the open one, under [`OPEN_ANOTHER_FIRST`]. The
+/// open `local`'s menu has no disabled item, so no line.
 pub fn workspace_menu(workspace: &Workspace, open: &WorkspaceId) -> WorkspaceMenuVm {
     let is_open = &workspace.id == open;
+    let remove = (!workspace.id.is_local()).then_some(!is_open);
     WorkspaceMenuVm {
-        rename: !is_open,
-        remove: (!workspace.id.is_local()).then_some(!is_open),
-        reason: is_open.then_some(OPEN_ANOTHER_FIRST),
+        rename: true,
+        remove,
+        reason: (remove == Some(false)).then_some(OPEN_ANOTHER_FIRST),
     }
 }
 
@@ -509,7 +514,7 @@ pub fn workspace_rows(
                 .runtimes()
                 .iter()
                 .enumerate()
-                .map(|(index, entry)| runtime_row(workspace, index, entry, is_open, several))
+                .map(|(index, entry)| runtime_row(workspace, index, entry, several))
                 .collect();
             WorkspaceRowVm {
                 name: shown_name_or_id(&workspace.name, &id),
@@ -530,13 +535,12 @@ pub fn workspace_rows(
         .collect()
 }
 
-/// The row of `entry`, the runtime at `index` of `workspace`, which is the
-/// open one when `is_open` and has `several` runtimes when it does.
+/// The row of `entry`, the runtime at `index` of `workspace`, which has
+/// `several` runtimes when it does.
 fn runtime_row(
     workspace: &Workspace,
     index: usize,
     entry: &RuntimeEntry,
-    is_open: bool,
     several: bool,
 ) -> RuntimeRowVm {
     let shown = entry_shown_name(workspace, index);
@@ -558,9 +562,11 @@ fn runtime_row(
                 },
                 note: (!in_use).then_some(NOT_USED_TEXT),
                 runtime: in_use.then(|| runtime.clone()),
+                // Also on the open Workspace, whose runtime's Edit form
+                // changes its name and keeps how it is reached.
                 menu: in_use.then_some(RuntimeMenuVm {
-                    edit: !is_open,
-                    reason: is_open.then_some(OPEN_ANOTHER_FIRST),
+                    edit: true,
+                    reason: None,
                 }),
                 shown,
                 others,

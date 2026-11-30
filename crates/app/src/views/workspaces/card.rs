@@ -63,9 +63,11 @@
 //! outside any update of the shell: opening a Workspace drops the shell that
 //! draws this card.
 //!
-//! The shell owns its card and the root keeps no handle on it, so the card
-//! goes with its shell; it holds the shell's state weakly besides, so it
-//! never keeps the state of a shell a switch dropped.
+//! The shell owns its card and the root keeps only a weak handle on it, to
+//! give it the open Workspace anew after a rename
+//! ([`WorkspaceCard::set_workspace`]), so the card goes with its shell; it
+//! holds the shell's state weakly besides, so it never keeps the state of a
+//! shell a switch dropped.
 //!
 //! Every color comes from the theme: the left pane's surface and foreground
 //! ([`region_paint`]) and tokens ([`token_paint`]); the dot is the agents
@@ -309,6 +311,16 @@ impl WorkspaceCard {
             let open = *open;
             let _ = card.update(cx, |card, cx| card.menu_changed(open, cx));
         }
+    }
+
+    /// The card's Workspace is now `workspace`, as the list holds it after
+    /// a saved change: its name and its runtime's (the line, the tooltip,
+    /// the popover's first lines, the names said to assistive technology)
+    /// show on the next frame. The connection's sentences are made from the
+    /// shell's state, with the name the link was started with, and stay.
+    pub(crate) fn set_workspace(&mut self, workspace: Workspace, cx: &mut Context<Self>) {
+        self.workspace = workspace;
+        cx.notify();
     }
 }
 

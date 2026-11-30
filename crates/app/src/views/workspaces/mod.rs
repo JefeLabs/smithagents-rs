@@ -45,8 +45,8 @@ pub use form::{
     DESTINATION_INPUT_ID, FORM_ERROR_ID, FORM_ID, FORM_KEY_CONTEXT, FORM_TITLE_ID, FORWARD_HELP_ID,
     HOME_ERROR_ID, HOME_HELP_ID, HOME_INPUT_ID, HTTPS_HELP_ID, HTTPS_PORT_ERROR_ID,
     HTTPS_PORT_INPUT_ID, LISTEN_ERROR_ID, LISTEN_INPUT_ID, NAME_ERROR_ID, NAME_INPUT_ID,
-    RUNTIME_NAME_ERROR_ID, RUNTIME_NAME_INPUT_ID, SAVE_ID, SSH_PORT_ERROR_ID, SSH_PORT_INPUT_ID,
-    WHERE_ID, WHERE_LOCAL_ID, WHERE_SSH_ID,
+    RUNTIME_NAME_ERROR_ID, RUNTIME_NAME_INPUT_ID, SAVE_ID, SSH_FIELDS_REASON_ID, SSH_PORT_ERROR_ID,
+    SSH_PORT_INPUT_ID, WHERE_ID, WHERE_LOCAL_ID, WHERE_SSH_ID,
 };
 pub use remove::{REMOVE_CANCEL_ID, REMOVE_CONFIRM_ID, REMOVE_DESCRIPTION_ID, REMOVE_TITLE_ID};
 
@@ -257,7 +257,9 @@ impl WorkspacesPage {
     /// runtime's id, its kind, and the other runtimes' shown names. It takes
     /// the place of another form already open; the Edit form of that
     /// runtime already open stays, with what was typed in it, and takes the
-    /// focus. A row with no runtime this version uses opens nothing.
+    /// focus. A row with no runtime this version uses opens nothing. On the
+    /// open Workspace, as the cards last given say it is, the form changes
+    /// the name only: its SSH fields are drawn disabled.
     pub fn open_edit_runtime(
         &mut self,
         workspace: &WorkspaceId,
@@ -279,7 +281,11 @@ impl WorkspacesPage {
             return;
         }
         tracing::debug!(workspace = %workspace, "opening a runtime's Edit form");
-        let form = WorkspaceForm::edit_runtime(workspace.clone(), row, runtime, window, cx);
+        let open = self
+            .rows
+            .iter()
+            .any(|listed| &listed.id == workspace && listed.is_open);
+        let form = WorkspaceForm::edit_runtime(workspace.clone(), row, runtime, open, window, cx);
         self.show_form(form, window, cx);
     }
 
