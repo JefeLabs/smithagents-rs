@@ -28,7 +28,7 @@ use smithagents_client::{
 };
 use smithagents_core::daemon::read_lockfile;
 use smithagents_core::event::Event;
-use smithagents_core::plugin::{PluginState, PluginStatus};
+use smithagents_core::plugin::{PluginState, PluginStatus, AGENT_COMMAND_LOOKED_UP};
 use smithagents_core::VERSION;
 use smithagents_plugin_github::GitHub;
 use smithagents_plugin_host::{
@@ -114,8 +114,16 @@ impl Daemon {
             }
         }
         let home = tmp.path().join("home");
+        // No agent program is found, so none runs, not even for its version.
         let options = SpawnOptions {
-            args: vec![],
+            args: vec![
+                "--claude-bin".into(),
+                tmp.path().join("no-claude").into(),
+                "--agy-bin".into(),
+                tmp.path().join("no-agy").into(),
+                "--codex-bin".into(),
+                tmp.path().join("no-codex").into(),
+            ],
             env: env
                 .iter()
                 .map(|(k, v)| ((*k).into(), (*v).into()))
@@ -195,8 +203,20 @@ impl Daemon {
 }
 
 impl Drop for Daemon {
+    /// Stops the daemon, then fails if it looked an agent program up
+    /// because no flag gave its file (skipped while the thread panics).
     fn drop(&mut self) {
         stop_daemon(&self.home());
+        if !std::thread::panicking() {
+            let log = self.home().join("run").join("daemon.log");
+            let text = fs::read(&log).unwrap_or_default();
+            assert!(
+                !String::from_utf8_lossy(&text).contains(AGENT_COMMAND_LOOKED_UP),
+                "{} says \"{AGENT_COMMAND_LOOKED_UP}\": start this test's daemon with \
+                 --claude-bin, --agy-bin and --codex-bin",
+                log.display()
+            );
+        }
     }
 }
 

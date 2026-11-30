@@ -66,6 +66,8 @@ fn config_with_bin(home: &TestHome, bin: &std::path::Path) -> LinkConfig {
         ],
         env: Vec::new(),
     };
+    let spawn = config.spawn_mut().unwrap();
+    spawn.args.extend(common::no_agy_or_codex(home.path()));
     config.backoff_min = Duration::from_millis(50);
     config.backoff_max = Duration::from_millis(200);
     config

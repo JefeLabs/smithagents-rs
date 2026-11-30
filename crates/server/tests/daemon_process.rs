@@ -25,6 +25,7 @@ use smithagents_core::intent::{
 };
 use smithagents_core::limits::{PlanStatus, PlanWindow};
 use smithagents_core::palette::palette;
+use smithagents_core::plugin::AGENT_COMMAND_LOOKED_UP;
 use smithagents_server::paths::Paths;
 use smithagents_server::store::{RunKind, Store};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -146,9 +147,20 @@ impl Daemon {
 }
 
 impl Drop for Daemon {
+    /// Kills and reaps the daemon, then fails if it looked an agent program
+    /// up because no flag gave its file (skipped while the thread panics).
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if !std::thread::panicking() {
+            let text = std::fs::read(&self.log).unwrap_or_default();
+            assert!(
+                !String::from_utf8_lossy(&text).contains(AGENT_COMMAND_LOOKED_UP),
+                "{} says \"{AGENT_COMMAND_LOOKED_UP}\": start this test's daemon with \
+                 --claude-bin, --agy-bin and --codex-bin",
+                self.log.display()
+            );
+        }
     }
 }
 

@@ -16,12 +16,15 @@ pub mod secrets;
 pub mod tools;
 pub mod ui;
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use smithagents_core::daemon::read_lockfile;
+use smithagents_core::plugin::AGENT_COMMAND_LOOKED_UP;
 
 /// How long a stopped daemon gets to remove its lockfile before SIGKILL.
 const STOP_PATIENCE: Duration = Duration::from_secs(10);
@@ -76,19 +79,44 @@ pub fn fake_claude() -> PathBuf {
     workspace_root().join("crates/server/tests/bin/fake-claude")
 }
 
+/// `--agy-bin` and `--codex-bin` at `dir/no-agy` and `dir/no-codex`, which
+/// nothing makes: a daemon a test starts then finds neither program and
+/// runs neither, not even for its version, when the app lists its plugins.
+pub fn no_agy_or_codex(dir: &Path) -> Vec<OsString> {
+    vec![
+        "--agy-bin".into(),
+        dir.join("no-agy").into(),
+        "--codex-bin".into(),
+        dir.join("no-codex").into(),
+    ]
+}
+
 /// A unique temporary SmithAgents home. Dropping it stops the daemon its
 /// lockfile names before the directory is deleted, so a failing test never
-/// leaves a daemon running.
+/// leaves a daemon running, then fails if that daemon looked an agent
+/// program up ([`no_program_looked_up`]).
 pub struct TestHome {
     home: PathBuf,
     tmp: tempfile::TempDir,
+    /// [`TestHome::allow_program_lookup`].
+    lookup_allowed: AtomicBool,
 }
 
 impl TestHome {
     pub fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
-        Self { home, tmp }
+        Self {
+            home,
+            tmp,
+            lookup_allowed: AtomicBool::new(false),
+        }
+    }
+
+    /// This home's test means to exercise the look-up of an agent program:
+    /// its drop does not check the daemon's log for AGENT_COMMAND_LOOKED_UP.
+    pub fn allow_program_lookup(&self) {
+        self.lookup_allowed.store(true, Ordering::SeqCst);
     }
 
     /// The home directory (not created until a daemon starts).
@@ -110,7 +138,28 @@ impl TestHome {
 impl Drop for TestHome {
     fn drop(&mut self) {
         stop_daemon(&self.home);
+        if !self.lookup_allowed.load(Ordering::SeqCst) {
+            no_program_looked_up(&self.home.join("run").join("daemon.log"));
+        }
     }
+}
+
+/// Panics, naming `log`, when the daemon that wrote it looked an agent
+/// provider's command up because no flag gave its file: a test's daemon
+/// whose plugins are read is started with `--claude-bin`, `--agy-bin` and
+/// `--codex-bin`, or it could run this computer's own program. Called once
+/// the daemon has stopped; skipped while the thread panics.
+pub fn no_program_looked_up(log: &Path) {
+    if std::thread::panicking() {
+        return;
+    }
+    let text = std::fs::read(log).unwrap_or_default();
+    assert!(
+        !String::from_utf8_lossy(&text).contains(AGENT_COMMAND_LOOKED_UP),
+        "{} says \"{AGENT_COMMAND_LOOKED_UP}\": start this test's daemon with \
+         --claude-bin, --agy-bin and --codex-bin",
+        log.display()
+    );
 }
 
 /// Stops the daemon named by `home`'s lockfile: SIGTERM, wait for it to remove

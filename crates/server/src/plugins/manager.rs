@@ -370,6 +370,9 @@ struct Managed {
     /// Serialises writes of the plugin's sync rows (cursor and state), so the
     /// last write always carries the newest state.
     sync_writes: tokio::sync::Mutex<()>,
+    /// This run has looked its agent command up with no flag giving its
+    /// file, and logged so ([`commands::note_lookup`]).
+    looked_up: AtomicBool,
 }
 
 struct Loaded {
@@ -932,6 +935,7 @@ impl PluginManager {
         let plugin = self.inner.plugin(id)?;
         let decl = commands::builtin_command(plugin, command)?;
         self.inner.commands_usable(plugin)?;
+        commands::note_lookup(&self.inner, plugin, decl);
         Ok(self
             .inner
             .commands
@@ -1535,6 +1539,7 @@ async fn prepare(
         }),
         config_writes: tokio::sync::Mutex::new(()),
         sync_writes: tokio::sync::Mutex::new(()),
+        looked_up: AtomicBool::new(false),
         manifest,
     })
 }

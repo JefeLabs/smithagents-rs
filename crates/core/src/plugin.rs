@@ -315,6 +315,12 @@ impl PluginStatus {
     }
 }
 
+/// What a daemon logs, once per agent provider per run, when it looks that
+/// provider's command up because no flag gives its file. Every test home
+/// that owns a daemon's log fails when it is dropped if this is there.
+pub const AGENT_COMMAND_LOOKED_UP: &str =
+    "an agent provider's command is looked up: no flag gives its file";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResourceItem {
     pub id: String,

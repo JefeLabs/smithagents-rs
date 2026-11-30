@@ -12,7 +12,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use smithagents_core::plugin::MissingCommand;
+use smithagents_core::plugin::{MissingCommand, AGENT_COMMAND_LOOKED_UP};
 use smithagents_plugin_host::{CommandState, MissingReason};
 use smithagents_plugin_protocol::{AgentCommand, CommandDecl, Manifest};
 use tokio::time::Instant;
@@ -79,6 +79,7 @@ async fn check_now(inner: &Inner, plugin: &Managed) -> Vec<MissingCommand> {
     let epoch = plugin.live().command_checks.epoch;
     let mut missing = Vec::new();
     for decl in &plugin.manifest.commands {
+        note_lookup(inner, plugin, decl);
         let state = inner
             .commands
             .check_with(decl, &fixed_env(&plugin.manifest, decl))
@@ -131,6 +132,18 @@ pub(super) fn fixed_env<'a>(manifest: &'a Manifest, decl: &CommandDecl) -> Vec<(
 /// version it cannot read is then no reason to set it up.
 fn is_agent_command(manifest: &Manifest, decl: &CommandDecl) -> bool {
     agent_binding(manifest, decl).is_some()
+}
+
+/// Logs AGENT_COMMAND_LOOKED_UP at `info` with `plugin = <id>` (no path, no
+/// flag's value) the first time in this run that `decl` is the plugin's
+/// agent command ([`is_agent_command`]) and no override names it.
+pub(super) fn note_lookup(inner: &Inner, plugin: &Managed, decl: &CommandDecl) {
+    if is_agent_command(&plugin.manifest, decl)
+        && inner.commands.overridden(&decl.name).is_none()
+        && !plugin.looked_up.swap(true, Ordering::SeqCst)
+    {
+        tracing::info!(plugin = %plugin.id, "{AGENT_COMMAND_LOOKED_UP}");
+    }
 }
 
 /// What the user is told about a command that cannot be used, with the
@@ -244,6 +257,7 @@ pub(super) async fn install(
     let _installing =
         Installing::begin(&inner.installing).ok_or(ManagerError::InstallInProgress)?;
     tracing::info!(plugin = %plugin.id, command = %decl.name, "an install of a command-line program was asked for");
+    note_lookup(inner, plugin, decl);
     if let Err(e) = inner
         .commands
         .install_with(decl, &fixed_env(&plugin.manifest, decl))

@@ -10,9 +10,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use smithagents_core::plugin::{PluginState, PluginStatus};
+use smithagents_core::plugin::{PluginState, PluginStatus, AGENT_COMMAND_LOOKED_UP};
 use smithagents_plugin_host::{
-    CallError, CallHandle, CommandFinder, CommandState, PluginRuntime, StaticSecrets,
+    CallError, CallHandle, CommandFinder, CommandOverride, CommandState, OverrideTo, PluginRuntime,
+    StaticSecrets,
 };
 use smithagents_plugin_protocol::{HostMode, Manifest, SyncPage, SyncRequest};
 use smithagents_server::events::EventBus;
@@ -43,13 +44,18 @@ impl PluginRuntime for Refusing {
 /// A manager over `plugins`, with a fresh in-memory store, no secrets, and
 /// `bin` the only folder its commands are looked for in.
 async fn start(plugins: Vec<LoadedPlugin>, bin: &Path) -> PluginManager {
+    start_with(plugins, CommandFinder::new(vec![bin.to_path_buf()])).await
+}
+
+/// [`start`] with `commands` as the manager's finder.
+async fn start_with(plugins: Vec<LoadedPlugin>, commands: CommandFinder) -> PluginManager {
     PluginManager::start(
         Store::open_in_memory().await.unwrap(),
         EventBus::new(256),
         Arc::new(StaticSecrets(Default::default())),
         plugins,
         ManagerConfig {
-            commands: CommandFinder::new(vec![bin.to_path_buf()]),
+            commands,
             ..ManagerConfig::default()
         },
     )
@@ -553,4 +559,96 @@ async fn listing_the_plugins_checks_their_commands_together() {
         let s = listed.iter().find(|s| s.id == id).unwrap();
         assert_eq!(s.state, PluginState::Ready, "{id}: {s:?}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// The program flags
+
+#[tokio::test]
+async fn a_look_up_of_an_agent_provider_s_command_is_logged_once_and_never_under_a_flag() {
+    let logs = logs();
+    let bin = TempDir::new().unwrap();
+    script(bin.path(), "looked-cli", "echo 1.0.0");
+    let target = script(bin.path(), "flag-target", "echo 1.0.0");
+    let finder = CommandFinder::new(vec![bin.path().to_path_buf()]).with_override(
+        "flagged-cli",
+        CommandOverride {
+            flag: "--flagged-bin".into(),
+            to: OverrideTo::Path(target),
+        },
+    );
+    let m = start_with(
+        vec![
+            builtin(&agent("looked", "codex", &["LOOKED_KEY"], None)),
+            builtin(&agent("flagged", "agy", &["FLAGGED_KEY"], None)),
+        ],
+        finder,
+    )
+    .await;
+    for _ in 0..3 {
+        m.list().await;
+        m.command_state("looked", "looked-cli").await.unwrap();
+        m.command_state("flagged", "flagged-cli").await.unwrap();
+    }
+    let logged = logs.text();
+    let line = |id: &str| format!("{AGENT_COMMAND_LOOKED_UP} plugin={id}");
+    assert_eq!(
+        logged.matches(&line("looked")).count(),
+        1,
+        "once however often: {logged}"
+    );
+    assert_eq!(
+        logged.matches(&line("flagged")).count(),
+        0,
+        "never under a flag: {logged}"
+    );
+    let at = bin.path().display().to_string();
+    assert!(
+        !logged
+            .lines()
+            .any(|l| l.contains(AGENT_COMMAND_LOOKED_UP) && l.contains(&at)),
+        "no path"
+    );
+    assert_eq!(
+        AGENT_COMMAND_LOOKED_UP,
+        "an agent provider's command is looked up: no flag gives its file"
+    );
+}
+
+#[tokio::test]
+async fn a_flag_s_file_is_named_by_no_refusal_and_no_log_line() {
+    let logs = logs();
+    let bin = TempDir::new().unwrap();
+    // As the daemon makes it from its flag: a file no other test names,
+    // which nothing makes.
+    let file = bin.path().join("t7-made-up").join("guarded-cli");
+    let finder = CommandFinder::new(vec![bin.path().to_path_buf()]).with_override(
+        "guarded-cli",
+        CommandOverride::from_flag("--guarded-bin", &file, "guarded-cli").unwrap(),
+    );
+    let provider = agent("guarded", "codex", &["GUARDED_KEY"], None).replace(
+        "label = \"guarded CLI\"",
+        "label = \"guarded CLI\"\ninstall = { mise = \"guarded-cli\" }",
+    );
+    let m = start_with(vec![builtin(&provider)], finder).await;
+    assert!(matches!(status(&m, "guarded").await.state,
+        PluginState::NeedsSetup { ref commands, .. } if commands[0].reason == "not installed"));
+    let refused = m
+        .install_command("guarded", "guarded-cli")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        refused,
+        "this daemon was started with --guarded-bin, so it runs that file; an install would not change what runs"
+    );
+    let logged = logs.text();
+    assert!(
+        logged
+            .lines()
+            .any(|l| l.contains("plugin=guarded") && l.contains("--guarded-bin")),
+        "the refusal is logged, naming the flag: {logged}"
+    );
+    let at = file.display().to_string();
+    assert!(!logged.contains(&at), "the file is never logged: {logged}");
 }

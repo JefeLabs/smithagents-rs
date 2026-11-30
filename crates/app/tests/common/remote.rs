@@ -30,7 +30,10 @@ use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::watch;
 use tokio::task::{AbortHandle, JoinSet};
 
-use super::{daemon_bin, fake_claude, stop_daemon, workspace_root, TestHome};
+use super::{
+    daemon_bin, fake_claude, no_agy_or_codex, no_program_looked_up, stop_daemon, workspace_root,
+    TestHome,
+};
 
 /// How long a daemon still starting is waited for: only an upper bound,
 /// for a busy machine.
@@ -194,7 +197,8 @@ impl FakeSsh {
 /// A fake remote machine with a daemon put there by hand: a [`FakeSsh`]
 /// whose remote home holds `.smithagents/bin/smithagentsd`, a wrapper that
 /// exports fake-claude's fixture and execs the built daemon with
-/// `--claude-bin <fake-claude>` and its own arguments.
+/// `--claude-bin <fake-claude>`, `--agy-bin` and `--codex-bin` at paths
+/// beside it that nothing makes, and its own arguments.
 ///
 /// Dropping it stops the daemon of its home, and one still starting there,
 /// before its scratch folder goes, through the helpers that signal only a
@@ -204,6 +208,8 @@ pub struct FakeRemote {
     ssh: FakeSsh,
     with_daemon: bool,
     scratch: tempfile::TempDir,
+    /// [`FakeRemote::allow_program_lookup`].
+    lookup_allowed: AtomicBool,
 }
 
 impl FakeRemote {
@@ -221,6 +227,7 @@ impl FakeRemote {
             ssh: FakeSsh::new(scratch.path()),
             with_daemon: false,
             scratch,
+            lookup_allowed: AtomicBool::new(false),
         }
     }
 
@@ -260,6 +267,12 @@ impl FakeRemote {
         fs::read_to_string(self.daemon_home().join("run").join("daemon.log")).unwrap_or_default()
     }
 
+    /// This remote's test means to exercise the look-up of an agent program:
+    /// its drop does not check the daemon's log for AGENT_COMMAND_LOOKED_UP.
+    pub fn allow_program_lookup(&self) {
+        self.lookup_allowed.store(true, Ordering::SeqCst);
+    }
+
     /// Puts the wrapper of the built daemon in `~/.smithagents/bin`.
     fn install_daemon(&mut self) {
         let bin = self.daemon_home().join("bin");
@@ -268,7 +281,8 @@ impl FakeRemote {
             &bin.join("smithagentsd"),
             &format!(
                 "FAKE_CLAUDE_FIXTURE={}\nexport FAKE_CLAUDE_FIXTURE\n\
-                 exec {} --claude-bin {} \"$@\"",
+                 exec {} --claude-bin {} --agy-bin \"$(dirname \"$0\")/no-agy\" \
+                 --codex-bin \"$(dirname \"$0\")/no-codex\" \"$@\"",
                 quoted(&claude_fixture()),
                 quoted(daemon_bin()),
                 quoted(&fake_claude()),
@@ -284,6 +298,9 @@ impl Drop for FakeRemote {
             let home = self.daemon_home();
             stop_daemon(&home);
             stop_a_starting_daemon(&home);
+            if !self.lookup_allowed.load(Ordering::SeqCst) {
+                no_program_looked_up(&home.join("run").join("daemon.log"));
+            }
         }
     }
 }
@@ -324,10 +341,10 @@ pub fn pid_alive(pid: u32) -> bool {
 }
 
 /// The lockfile of a daemon started on this computer in `home`, with
-/// fake-claude, asked again while it is still starting, for up to 60 s. The
-/// home stops it on drop.
+/// fake-claude and no agy or Codex ([`no_agy_or_codex`]), asked again while
+/// it is still starting, for up to 60 s. The home stops it on drop.
 pub async fn local_daemon(home: &TestHome) -> DaemonInfo {
-    let options = SpawnOptions {
+    let mut options = SpawnOptions {
         args: vec![
             "--claude-bin".into(),
             fake_claude().into(),
@@ -336,6 +353,7 @@ pub async fn local_daemon(home: &TestHome) -> DaemonInfo {
         ],
         env: Vec::new(),
     };
+    options.args.extend(no_agy_or_codex(home.path()));
     let deadline = Instant::now() + READY_PATIENCE;
     loop {
         match ensure_daemon_with(home.path(), daemon_bin(), VERSION, &options).await {

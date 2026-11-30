@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use smithagents_core::daemon::{DaemonInfo, DaemonVersion, TlsEndpoint, LISTEN_IN_USE};
-use smithagents_plugin_host::WasmEngine;
+use smithagents_plugin_host::{CommandFinder, CommandOverride, WasmEngine};
 use smithagents_server::api::{https_router, router, AppState};
 use smithagents_server::events::EventBus;
 use smithagents_server::feedback::FeedbackService;
@@ -48,8 +48,9 @@ use smithagents_server::tls::{
 };
 use tokio::net::TcpListener;
 
-const USAGE: &str = "usage: smithagentsd [--home <dir>] [--claude-bin <path>] [--git-bin <path>] \
-                     [--idle-timeout-secs <n>] [--no-idle-exit] [--listen <ip>:<port>] [--version]";
+const USAGE: &str = "usage: smithagentsd [--home <dir>] [--claude-bin <path>] [--agy-bin <path>] \
+                     [--codex-bin <path>] [--git-bin <path>] [--idle-timeout-secs <n>] \
+                     [--no-idle-exit] [--listen <ip>:<port>] [--version]";
 const EXIT_USAGE: u8 = 2;
 const EXIT_ALREADY_RUNNING: u8 = 3;
 /// The `--listen` address could not be bound.
@@ -68,6 +69,11 @@ struct Options {
     /// `None` means `SMITHAGENTS_HOME`, else `~/.smithagents`.
     home: Option<PathBuf>,
     claude_bin: PathBuf,
+    /// `--agy-bin` and `--codex-bin`: with `--claude-bin`, what the commands
+    /// `agy`, `codex` and `claude` are ([`program_finder`]). Each defaults to
+    /// the command's own name, which overrides nothing.
+    agy_bin: PathBuf,
+    codex_bin: PathBuf,
     /// The git program; repositories without source control need none.
     git_bin: PathBuf,
     idle_timeout: Duration,
@@ -97,6 +103,8 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, St
     let mut opts = Options {
         home: None,
         claude_bin: PathBuf::from("claude"),
+        agy_bin: PathBuf::from("agy"),
+        codex_bin: PathBuf::from("codex"),
         git_bin: PathBuf::from("git"),
         idle_timeout: DEFAULT_IDLE_TIMEOUT,
         idle_exit: true,
@@ -111,6 +119,8 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, St
             "-h" | "--help" => return Ok(Invocation::Help),
             "--home" => opts.home = Some(flag_value(&mut args, flag)?.into()),
             "--claude-bin" => opts.claude_bin = flag_value(&mut args, flag)?.into(),
+            "--agy-bin" => opts.agy_bin = flag_value(&mut args, flag)?.into(),
+            "--codex-bin" => opts.codex_bin = flag_value(&mut args, flag)?.into(),
             "--git-bin" => opts.git_bin = flag_value(&mut args, flag)?.into(),
             "--idle-timeout-secs" => {
                 let raw = flag_value(&mut args, flag)?;
@@ -301,6 +311,8 @@ async fn run(
     };
 
     let bus = EventBus::new(EVENT_BUFFER);
+    // Before `--claude-bin` goes to the harness, which runs it as given.
+    let commands = program_finder(&opts);
     let harness = Arc::new(ClaudeCodeHarness {
         bin: opts.claude_bin,
     });
@@ -330,7 +342,7 @@ async fn run(
     // Connected before anything can start an agent or a polish pass, as the
     // limits monitor is: every turn, start and pass asks it for the agent's
     // environment, and the scheduler's first pass may start a queued intent.
-    let (plugins, secrets) = start_plugins(paths, &store, &bus).await?;
+    let (plugins, secrets) = start_plugins(paths, &store, &bus, commands).await?;
     service.set_agent_env(Arc::new(secrets.clone()));
     let intents = IntentService::new(
         store.clone(),
@@ -433,6 +445,24 @@ async fn run(
     Ok(served?)
 }
 
+/// `CommandFinder::default()` with the overrides the three flags make:
+/// `--claude-bin` for `claude`, `--agy-bin` for `agy`, `--codex-bin` for `codex`.
+fn program_finder(opts: &Options) -> CommandFinder {
+    [
+        ("--claude-bin", &opts.claude_bin, "claude"),
+        ("--agy-bin", &opts.agy_bin, "agy"),
+        ("--codex-bin", &opts.codex_bin, "codex"),
+    ]
+    .into_iter()
+    .fold(
+        CommandFinder::default(),
+        |finder, (flag, value, command)| match CommandOverride::from_flag(flag, value, command) {
+            Some(over) => finder.with_override(command, over),
+            None => finder,
+        },
+    )
+}
+
 /// Finds the plugins, builds a runtime for each and starts the manager with
 /// the secrets service, made from the same plugins. The plugins compiled
 /// into the daemon come first ([`embedded_first`]): discovery already
@@ -440,11 +470,13 @@ async fn run(
 /// service keep the first of two equal ids anyway. A plugin that cannot load
 /// stays listed with its failure; one that is rejected is only logged. Logs
 /// name directories and fixed reasons, never a manifest's text or a setting.
-/// `secrets.toml` is not read here.
+/// `secrets.toml` is not read here. `commands` finds every plugin's commands,
+/// with the flags' overrides ([`program_finder`]).
 async fn start_plugins(
     paths: &Paths,
     store: &Store,
     bus: &EventBus,
+    commands: CommandFinder,
 ) -> Result<(PluginManager, SecretsService), Box<dyn Error>> {
     let (found, rejected) = discover(builtin_plugins_dir().as_deref(), &paths.plugins_dir());
     for r in &rejected {
@@ -472,7 +504,10 @@ async fn start_plugins(
     // Of the same plugins, with the manager's own finder, so the two agree
     // on what a plugin declares and whether its command is installed. It
     // reads and runs nothing until a secret is asked for.
-    let cfg = ManagerConfig::default();
+    let cfg = ManagerConfig {
+        commands,
+        ..ManagerConfig::default()
+    };
     let secrets = SecretsService::new(paths, &plugins, cfg.commands.clone(), bus.clone());
     tracing::info!(count = plugins.len(), "plugins found");
     let manager = PluginManager::start(
@@ -643,6 +678,8 @@ mod tests {
             Ok(Invocation::Run(Options {
                 home: None,
                 claude_bin: PathBuf::from("claude"),
+                agy_bin: PathBuf::from("agy"),
+                codex_bin: PathBuf::from("codex"),
                 git_bin: PathBuf::from("git"),
                 idle_timeout: Duration::from_secs(600),
                 idle_exit: true,
@@ -662,11 +699,17 @@ mod tests {
                 "--claude-bin",
                 "/bin/fake",
                 "--git-bin",
-                "/opt/git/bin/git"
+                "/opt/git/bin/git",
+                "--agy-bin",
+                "/opt/agy/bin/agy",
+                "--codex-bin",
+                "codex-dev"
             ]),
             Ok(Invocation::Run(Options {
                 home: Some(PathBuf::from("/h")),
                 claude_bin: PathBuf::from("/bin/fake"),
+                agy_bin: PathBuf::from("/opt/agy/bin/agy"),
+                codex_bin: PathBuf::from("codex-dev"),
                 git_bin: PathBuf::from("/opt/git/bin/git"),
                 idle_timeout: Duration::from_secs(5),
                 idle_exit: true,
@@ -750,6 +793,8 @@ mod tests {
             (&["--home"][..], "--home needs a value"),
             (&["--claude-bin", ""][..], "--claude-bin needs a value"),
             (&["--git-bin"][..], "--git-bin needs a value"),
+            (&["--agy-bin"][..], "--agy-bin needs a value"),
+            (&["--codex-bin", ""][..], "--codex-bin needs a value"),
             (&["--idle-timeout-secs", "-1"][..], "expects whole seconds"),
             (&["--idle-timeout-secs", "10m"][..], "expects whole seconds"),
             (&["--listen"][..], "--listen needs a value"),
@@ -770,5 +815,35 @@ mod tests {
             let err = parse(args).unwrap_err();
             assert!(err.contains(expected), "{args:?}: {err}");
         }
+    }
+
+    #[test]
+    fn the_program_flags_are_the_commands_overrides() {
+        use smithagents_plugin_host::OverrideTo;
+
+        let opts = |args: &[&str]| match parse(args) {
+            Ok(Invocation::Run(o)) => o,
+            other => panic!("{other:?}"),
+        };
+        let none = program_finder(&opts(&[]));
+        for command in ["claude", "agy", "codex"] {
+            assert_eq!(none.overridden(command), None, "{command}");
+        }
+        let given = program_finder(&opts(&[
+            "--claude-bin",
+            "/bin/fake",
+            "--agy-bin",
+            "agy-dev",
+        ]));
+        assert_eq!(
+            given.overridden("claude").map(|o| (o.flag.as_str(), &o.to)),
+            Some(("--claude-bin", &OverrideTo::Path("/bin/fake".into())))
+        );
+        assert_eq!(
+            given.overridden("agy").map(|o| (o.flag.as_str(), &o.to)),
+            Some(("--agy-bin", &OverrideTo::Name("agy-dev".into())))
+        );
+        assert_eq!(given.overridden("codex"), None);
+        assert!(USAGE.contains("[--claude-bin <path>] [--agy-bin <path>] [--codex-bin <path>]"));
     }
 }
