@@ -1,6 +1,10 @@
 //! SQLite persistence for repos, agents, chat messages, intents, settings, plugin data, the
 //! usage runs reported and the plan's windows.
 
+mod action_runs;
+
+pub use action_runs::{PlanToSend, RunRecord};
+
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::str::FromStr;
