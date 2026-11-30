@@ -90,8 +90,8 @@ use smithagents_app::views::workspaces::{
     ADDRESS_ERROR_ID, ADDRESS_INPUT_ID, CONNECTION_FORWARD_ID, CONNECTION_HTTPS_ID, CONNECTION_ID,
     DESTINATION_ERROR_ID, DESTINATION_HELP_ID, DESTINATION_INPUT_ID, FORWARD_HELP_ID,
     HOME_ERROR_ID, HOME_HELP_ID, HOME_INPUT_ID, HTTPS_HELP_ID, HTTPS_PORT_ERROR_ID,
-    HTTPS_PORT_INPUT_ID, LISTEN_ERROR_ID, LISTEN_INPUT_ID, SSH_FIELDS_REASON_ID, SSH_PORT_ERROR_ID,
-    SSH_PORT_INPUT_ID, WHERE_LOCAL_ID, WHERE_SSH_ID,
+    HTTPS_PORT_INPUT_ID, LISTEN_ERROR_ID, LISTEN_INPUT_ID, SSH_FIELDS_ID, SSH_FIELDS_REASON_ID,
+    SSH_PORT_ERROR_ID, SSH_PORT_INPUT_ID, WHERE_LOCAL_ID, WHERE_SSH_ID,
 };
 use smithagents_app::views::workspaces::{
     CARD_MARKER_ID, CARD_NAME_ID, CARD_RUNTIME_ID, CARD_RUNTIME_MARK_ID, RUNTIME_INFO_ID,
@@ -110,7 +110,7 @@ use smithagents_app::workspaces::{
 use smithagents_app::workspaces::{RuntimeId, WorkspacesStore};
 use smithagents_app::{shell_options, AppConfig};
 use smithagents_center_host::{CenterTabHost, HostCall, PixelRect, RecordingHost, TabId};
-use smithagents_client::remote::{Destination, ForwardReason, PathInUse, Remote};
+use smithagents_client::remote::{Destination, ForwardReason, PathInUse, Remote, RemoteHome};
 use smithagents_core::agent::{Agent, Repo, SourceControl};
 use smithagents_core::daemon::HostInfo;
 use smithagents_core::feedback::FeedbackSettings;
@@ -3722,7 +3722,7 @@ fn the_remove_question_gives_the_focus_back_to_the_open_form(cx: &mut TestAppCon
 fn removing_the_workspace_being_edited_closes_its_form(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_owned();
-    // local, Studio and Lab, each on this computer.
+    // local, Studio and Lab, each with this computer as its runtime.
     write_list(&home, Value::Null);
     let mut list = read_json(&home.join(WORKSPACES_FILE));
     list["workspaces"]
@@ -4862,9 +4862,10 @@ fn another_tools_workspaces_file_and_folder_are_left_as_they_are(cx: &mut TestAp
     assert!(!home.join("workspaces.json.unreadable").exists());
 }
 
-// ---- A Workspace on another machine -------------------------------------------
+// ---- A runtime on another machine ---------------------------------------------
 
-/// The id of an SSH Workspace in the lists these tests write.
+/// The id of a Workspace whose runtime is another machine, in the lists
+/// these tests write.
 const FAR: &str = "5a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
 
 fn far() -> WorkspaceId {
@@ -4875,8 +4876,9 @@ fn build_example() -> Destination {
     Destination::parse("dev@build.example").unwrap()
 }
 
-/// The list local, Studio, then `build box` on another machine, with
-/// `runtime` as its runtime in the file; `last_opened` as given.
+/// The list local, Studio, then `build box`, whose runtime is another
+/// machine, with `runtime` as its runtime in the file; `last_opened` as
+/// given.
 fn write_list_with_far(home: &Path, runtime: Value, last_opened: Value) {
     write_list(home, last_opened);
     let mut list = read_json(&home.join(WORKSPACES_FILE));
@@ -4965,8 +4967,8 @@ const LAB: &str = "8c3d4e5f-6a7b-4c8d-9e0f-1a2b3c4d5e6f";
 fn the_banner_names_the_runtime_and_never_the_workspace(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_owned();
-    // No Workspace is named as its runtime is shown: Studio is on this
-    // computer, Lab on this computer named "Laptop", build box on
+    // No Workspace is named as its runtime is shown: Studio's runtime is
+    // this computer, Lab's this computer named "Laptop", build box's
     // dev@build.example, unnamed.
     let list = json!({"version": 1, "last_opened": STUDIO,
         "workspaces": [{"id": "local", "name": "Local", "runtime": {"kind": "local"}},
@@ -5020,7 +5022,7 @@ fn the_banner_names_the_runtime_and_never_the_workspace(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
-fn a_new_ssh_workspace_is_saved_then_opened(cx: &mut TestAppContext) {
+fn a_new_workspace_whose_runtime_is_another_machine_is_saved_then_opened(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_owned();
     let (window, root, asked) = open_tall(cx, &home);
@@ -5532,15 +5534,16 @@ fn editing_a_runtime_on_another_machine_keeps_its_kind(cx: &mut TestAppContext) 
     );
 }
 
-/// A second Workspace on the same machine as `build box`, for the reopen
-/// test: a switch from one SSH Workspace to another.
+/// A second Workspace whose runtime is on the same machine as `build
+/// box`'s, for the reopen test: a switch between two Workspaces whose
+/// runtimes are on another machine.
 const NEAR: &str = "6b2c3d4e-5f60-4b7c-9d8e-0f1a2b3c4d5e";
 
 #[gpui_kit::test]
 fn reopening_a_stopped_workspace_drops_its_old_link_first(cx: &mut TestAppContext) {
-    // Two Workspaces on the fake remote, over fake-ssh and the SSH
-    // port-forward (the daemon opens no network port), with the links the
-    // app builds for them; `build box` is opened at launch.
+    // Two Workspaces whose runtimes are on the fake remote, over fake-ssh
+    // and the SSH port-forward (the daemon opens no network port), with the
+    // links the app builds for them; `build box` is opened at launch.
     allow_link_threads(cx);
     let fake = FakeRemote::new();
     let dir = tempfile::tempdir().unwrap();
@@ -5649,8 +5652,9 @@ fn reopening_a_stopped_workspace_drops_its_old_link_first(cx: &mut TestAppContex
     );
     assert_eq!(alive(&remotes), 1);
 
-    // Away to the other Workspace on that machine: the old shell's link, its
-    // relay and its thread went before the next shell was asked for.
+    // Away to the other Workspace, whose runtime is on that machine: the old
+    // shell's link, its relay and its thread went before the next shell was
+    // asked for.
     open_workspace(cx, window, &root, &near);
     assert_eq!(open_id(cx, &root), near);
     assert_eq!(
@@ -5687,9 +5691,10 @@ fn reopening_a_stopped_workspace_drops_its_old_link_first(cx: &mut TestAppContex
 
 #[gpui_kit::test]
 fn ssh_entries_this_version_cannot_read_are_kept_and_never_reach_ssh(cx: &mut TestAppContext) {
-    // Local, a good Workspace on the fake remote (no daemon there: its link
-    // checks, then stops), and eight SSH entries this version cannot read,
-    // each marked with "bad" where a leak to ssh would show it.
+    // Local, a good Workspace whose runtime is on the fake remote (no daemon
+    // there: its link checks, then stops), and eight SSH entries this
+    // version cannot read, each marked with "bad" where a leak to ssh would
+    // show it.
     allow_link_threads(cx);
     let fake = FakeRemote::without_daemon();
     let dir = tempfile::tempdir().unwrap();
@@ -6197,8 +6202,6 @@ fn coming_back_to_the_window_leaves_the_page_where_it_was(cx: &mut TestAppContex
     VisualTestContext::from_window(window.into(), cx).deactivate_window();
     frame(cx, window);
     activate(cx, window);
-    // The test platform makes the window active when its tasks run.
-    cx.run_until_parked();
     frame(cx, window);
 
     assert_eq!(
@@ -6308,7 +6311,7 @@ fn card_tooltip(cx: &mut TestAppContext, window: WindowHandle<Root>, name: &str)
 }
 
 #[gpui_kit::test]
-fn the_card_of_a_remote_workspace_follows_its_path(cx: &mut TestAppContext) {
+fn the_card_follows_the_path_to_a_runtime_on_another_machine(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_owned();
     write_list_with_far(&home, far_runtime(), json!(FAR));
@@ -7657,7 +7660,8 @@ fn build_box_runtime() -> Value {
 }
 
 /// Writes local, then Studio, its first runtime `first` and its others
-/// `more`, then build box on dev@build.example; `last_opened` null.
+/// `more`, then build box, whose runtime is dev@build.example;
+/// `last_opened` null.
 fn write_list_with_runtimes(home: &Path, first: Value, more: Value) {
     let list = json!({"version": 1, "last_opened": null,
         "workspaces": [{"id": "local", "name": "Local", "runtime": {"kind": "local"}},
@@ -8281,6 +8285,16 @@ fn the_open_workspace_can_be_renamed_and_shows_it_at_once(cx: &mut TestAppContex
         ["Local", "✓ Lab", "---", "New Workspace…", "Workspaces…"]
     );
     press(cx, window, "escape");
+    // The compact card: its initial and its name.
+    state.update(cx, |state, cx| {
+        state.set_left_pane_mode(LeftPaneMode::Compact, cx)
+    });
+    frame(cx, window);
+    assert_eq!(texts_in(cx, window, CARD_ID), ["L"]);
+    assert_eq!(
+        card_label(cx, window),
+        "Workspace Lab, Runtime: This computer, connected"
+    );
 
     // Nothing else of the shell changed: no shell was built, and the one
     // shown keeps its state, which names the Workspace anew.
@@ -8526,6 +8540,15 @@ fn a_runtime_renamed_while_its_link_fails_shows_its_new_name_where_it_is_a_label
         assert_eq!(folders.borrow().len(), built, "no shell was built");
         assert_eq!(current_shell(cx, &root), shell);
         assert_eq!(shell_state(cx, &root), state);
+        // The compact card's name says the runtime's new name too.
+        state.update(cx, |state, cx| {
+            state.set_left_pane_mode(LeftPaneMode::Compact, cx)
+        });
+        frame(cx, window);
+        assert_eq!(
+            card_label(cx, window),
+            format!("Workspace build box, Runtime: gpu box, {said}")
+        );
     }
 }
 
@@ -8534,8 +8557,31 @@ fn the_open_workspaces_runtime_keeps_how_it_is_reached(cx: &mut TestAppContext) 
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_owned();
     write_list_with_far(&home, far_runtime(), json!(FAR));
-    let TwoOpened { root, .. } = open_listed(cx, &home);
+    let TwoOpened { window, root, .. } = open_listed(cx, &home);
+    activate(cx, window);
     assert_eq!(open_id(cx, &root), far());
+    // Connected over the port-forward, its daemon started without HTTPS:
+    // the reason names the runtime as the link was started with it.
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(
+            Action::DataPathChanged(Some(PathInUse::PortForward(ForwardReason::NoHttps))),
+            cx,
+        )
+    });
+    frame(cx, window);
+    let no_https = "The daemon on dev@build.example was started without HTTPS. It uses HTTPS \
+                    after its next start.";
+    let (version, connected) = (version_line(), "Connected through an SSH port-forward");
+    assert_eq!(
+        rested_popover(cx, window, CARD_RUNTIME_ID),
+        [
+            "Runtime: dev@build.example",
+            connected,
+            no_https,
+            version.as_str(),
+            NO_READINGS_TEXT
+        ]
+    );
     // The app writes the list once in its own way, changing nothing.
     root.update(cx, |root, cx| {
         root.rename_workspace(&studio(), "Studio".into(), cx)
@@ -8548,12 +8594,13 @@ fn the_open_workspaces_runtime_keeps_how_it_is_reached(cx: &mut TestAppContext) 
         (first.id, first.place)
     });
     let Place::Ssh(ssh) = place.clone() else {
-        panic!("build box is on another machine: {place:?}");
+        panic!("build box's runtime is another machine: {place:?}");
     };
 
     // Any other place, whatever a form sends, is refused, and nothing
-    // changes: another port, machine, folder or connection, a value the
-    // file would not read back, or this computer.
+    // changes: another port, machine, folder, connection, listen address or
+    // address this computer connects to, a value the file would not read
+    // back, or this computer.
     for other in [
         SshRuntime {
             https_port: 8443,
@@ -8568,7 +8615,19 @@ fn the_open_workspaces_runtime_keeps_how_it_is_reached(cx: &mut TestAppContext) 
             ..ssh.clone()
         },
         SshRuntime {
+            home: RemoteHome::parse("/path/to/smithagents").unwrap(),
+            ..ssh.clone()
+        },
+        SshRuntime {
             data_path: DataPathChoice::PortForward,
+            ..ssh.clone()
+        },
+        SshRuntime {
+            https_listen: "127.0.0.1".parse().unwrap(),
+            ..ssh.clone()
+        },
+        SshRuntime {
+            https_address: None,
             ..ssh.clone()
         },
         SshRuntime {
@@ -8605,6 +8664,19 @@ fn the_open_workspaces_runtime_keeps_how_it_is_reached(cx: &mut TestAppContext) 
             "\"https_address\": \"build.example\",\n        \"name\": \"gpu box\"\n"
         )
     );
+    // The popover's first lines say the new name; the reason, a sentence,
+    // still names the runtime as the link was started with it.
+    assert_eq!(
+        rested_popover(cx, window, CARD_RUNTIME_ID),
+        [
+            "Runtime: gpu box",
+            "dev@build.example",
+            connected,
+            no_https,
+            version.as_str(),
+            NO_READINGS_TEXT
+        ]
+    );
 
     // Remove… on the open Workspace is still refused.
     let saved = fs::read(home.join(WORKSPACES_FILE)).unwrap();
@@ -8614,4 +8686,45 @@ fn the_open_workspaces_runtime_keeps_how_it_is_reached(cx: &mut TestAppContext) 
     );
     assert_eq!(listed_names(cx, &root), ["Local", "Studio", "build box"]);
     assert_eq!(fs::read(home.join(WORKSPACES_FILE)).unwrap(), saved);
+}
+
+#[gpui_kit::test]
+fn the_ssh_fields_say_why_they_are_disabled_only_on_the_open_workspace(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list_with_far(&home, far_runtime(), Value::Null);
+    let (window, root, _) = open_tall(cx, &home);
+    // Whether the element `id` is drawn inside the SSH fields' group.
+    let in_group = |cx: &mut TestAppContext, id: &'static str| {
+        let group = node(cx, window, SSH_FIELDS_ID);
+        node(cx, window, id).path().starts_with(group.path())
+    };
+
+    // build box is not open: its SSH fields are a group that says nothing
+    // more, under no line.
+    edit(cx, window, &far());
+    let group = node(cx, window, SSH_FIELDS_ID);
+    assert_eq!(
+        (group.role(), group.description()),
+        (Some(Role::Group), None)
+    );
+    assert!(!drawn(cx, window, SSH_FIELDS_REASON_ID));
+    assert!(in_group(cx, DESTINATION_INPUT_ID));
+    click(cx, window, CANCEL_FORM_ID);
+    press(cx, window, "escape");
+    assert!(!page_shown(cx, &root));
+
+    // Open: entering the group says why its fields are disabled, as the
+    // line over them does.
+    open_workspace(cx, window, &root, &far());
+    press(cx, window, "cmd-shift-o");
+    edit(cx, window, &far());
+    let group = node(cx, window, SSH_FIELDS_ID);
+    assert_eq!(
+        (group.role(), group.description()),
+        (Some(Role::Group), Some(OPEN_ANOTHER_FIRST))
+    );
+    for id in [SSH_FIELDS_REASON_ID, DESTINATION_INPUT_ID, ADDRESS_INPUT_ID] {
+        assert!(in_group(cx, id), "{id} in the group");
+    }
 }

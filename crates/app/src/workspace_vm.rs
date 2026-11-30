@@ -134,9 +134,8 @@ pub const EDIT_LABEL: &str = "Edit…";
 /// A Workspace menu's item that asks before removing the Workspace.
 pub const REMOVE_LABEL: &str = "Remove…";
 /// The line above the open Workspace's menu items when one is disabled, and
-/// over its runtime's SSH fields, which are: a name is a label, but neither
-/// the Workspace nor how its runtime is reached can change while it is
-/// open.
+/// over its runtime's SSH fields, which are: a name is a label, but the open
+/// Workspace is not removed, and how its runtime is reached does not change.
 pub const OPEN_ANOTHER_FIRST: &str = "Open another Workspace first.";
 /// The Rename and Edit forms' primary button.
 pub const SAVE_LABEL: &str = "Save";

@@ -158,7 +158,8 @@ struct Setup {
     /// The window's size; by default tall enough for every section, Limits,
     /// the last and tallest, included.
     size: (f32, f32),
-    /// The open Workspace runs on another machine, and is named `build box`.
+    /// The open Workspace, named `build box`, has its runtime on another
+    /// machine.
     remote: bool,
 }
 
@@ -1594,7 +1595,7 @@ fn a_late_add_leaves_a_path_typed_since_alone(cx: &mut TestAppContext) {
     assert_eq!(path_error(cx, window), None);
 }
 
-// ---- Repositories of a Workspace on another machine --------------------------------
+// ---- Repositories of a runtime on another machine ----------------------------------
 
 /// The machine of a daemon whose user's home is `user_home`, as its health
 /// says it.
@@ -1645,7 +1646,7 @@ fn add_and_answer(
 }
 
 #[gpui_kit::test]
-fn a_remote_workspace_expands_tilde_on_its_machine_and_offers_no_browse(cx: &mut TestAppContext) {
+fn a_runtime_on_another_machine_expands_tilde_there_and_offers_no_browse(cx: &mut TestAppContext) {
     let setup = Setup {
         remote: true,
         ..Setup::new()
@@ -1746,7 +1747,7 @@ fn a_remote_workspace_expands_tilde_on_its_machine_and_offers_no_browse(cx: &mut
 }
 
 #[gpui_kit::test]
-fn a_local_workspace_uses_the_daemons_home_or_this_computers(cx: &mut TestAppContext) {
+fn a_runtime_on_this_computer_uses_the_daemons_home_or_this_computers(cx: &mut TestAppContext) {
     let setup = Setup::new();
     let (window, _, state) = setup.open(cx);
     let local = std::env::home_dir().expect("the test runs with a home directory");
@@ -1805,7 +1806,7 @@ fn give_up_an_add(cx: &mut TestAppContext, window: WindowHandle<Root>, typed: &s
 }
 
 #[gpui_kit::test]
-fn a_late_add_on_a_remote_workspace_is_matched_on_that_machine(cx: &mut TestAppContext) {
+fn a_late_add_on_a_runtime_on_another_machine_is_matched_there(cx: &mut TestAppContext) {
     let remote = Setup {
         remote: true,
         command_timeout: Some(Duration::from_secs(5)),

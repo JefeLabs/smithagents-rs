@@ -998,7 +998,7 @@ fn the_card_menu_lists_the_workspaces_this_version_opens() {
     );
 }
 
-// ---- A Workspace on another machine -----------------------------------------
+// ---- A runtime on another machine -------------------------------------------
 
 #[test]
 fn every_remote_failure_has_its_sentence() {
@@ -1135,7 +1135,7 @@ fn every_remote_failure_has_its_sentence() {
     );
 }
 
-// ---- A Workspace on another machine: the form and the page ---------------------
+// ---- A runtime on another machine: the form and the page -----------------------
 
 fn build_example() -> SshRuntime {
     SshRuntime::new(Destination::parse("dev@build.example").unwrap())
@@ -1296,7 +1296,7 @@ fn the_form_has_the_designs_labels_and_texts() {
 }
 
 #[test]
-fn an_ssh_workspace_is_listed_by_its_destination() {
+fn a_runtime_on_another_machine_is_listed_by_its_destination() {
     let list = list_of(json!([
         {"id": "local", "name": "Local", "runtime": {"kind": "local"}},
         {"id": STUDIO, "name": "build box", "runtime": {"kind": "ssh",
@@ -1380,7 +1380,7 @@ fn an_ssh_entry_this_version_cannot_read_has_its_own_line_rename_and_remove() {
     assert_eq!(choices, [WorkspaceId::local()], "neither is offered");
 }
 
-/// `build box`, a Workspace on `dev@build.example`.
+/// `build box`, a Workspace whose runtime is `dev@build.example`.
 fn build_box() -> Workspace {
     Workspace::new(
         id(STUDIO),
@@ -1390,7 +1390,7 @@ fn build_box() -> Workspace {
 }
 
 #[test]
-fn the_card_says_how_a_remote_workspace_is_reached() {
+fn the_card_says_how_a_runtime_on_another_machine_is_reached() {
     let ssh_ws = build_box();
     let https = PathInUse::Https {
         host: "build.example".into(),

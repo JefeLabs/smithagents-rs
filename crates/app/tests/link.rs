@@ -1088,9 +1088,9 @@ async fn a_local_command_that_loses_its_connection_fails_and_the_session_goes_on
     no_new_session(&mut rx);
 }
 
-// ---- A Workspace on another machine -----------------------------------------
+// ---- A runtime on another machine -------------------------------------------
 
-/// The link of a Workspace named build box on `remote`, with a backoff of
+/// The link to the runtime named build box on `remote`, with a backoff of
 /// 50 to 200 ms.
 fn remote_config(remote: Arc<dyn Remote>) -> LinkConfig {
     let mut config = LinkConfig::remote(remote, "build box".into(), VERSION.into());

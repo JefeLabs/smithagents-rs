@@ -326,7 +326,8 @@ impl ShellState {
         &self.workspace_name
     }
 
-    /// Names the open Workspace (while the shell is built).
+    /// Names the open Workspace (while the shell is built, and again after
+    /// the open Workspace is renamed).
     pub(crate) fn set_workspace_name(&mut self, name: String) {
         self.workspace_name = name;
     }

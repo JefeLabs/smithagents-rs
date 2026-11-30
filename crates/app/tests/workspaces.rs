@@ -1,5 +1,5 @@
 //! The list of Workspaces and `app-workspaces.json`. Every test passes a scratch
-//! app home; none touches the real one. A Workspace on another machine is
+//! app home; none touches the real one. A runtime on another machine is
 //! reached through `fake-ssh` only: no test runs the real `ssh`.
 
 mod common;
@@ -859,7 +859,7 @@ fn something_that_is_not_a_folder_is_never_taken_for_one() {
     assert_eq!(e.to_string(), "something that is not a folder is there");
 }
 
-// ---- A Workspace on another machine -------------------------------------------
+// ---- A runtime on another machine ---------------------------------------------
 
 /// An `ssh` runtime in the design's shape, with the form's defaults.
 fn ssh_runtime_json() -> Value {
@@ -869,7 +869,7 @@ fn ssh_runtime_json() -> Value {
 }
 
 #[test]
-fn an_ssh_workspace_round_trips_in_the_designs_shape() {
+fn a_runtime_on_another_machine_round_trips_in_the_designs_shape() {
     let home = tempfile::tempdir().unwrap();
     let mut store = WorkspacesStore::new(home.path());
     let mut list = WorkspaceList::local_only();
@@ -964,7 +964,7 @@ fn an_ssh_entry_keeps_the_keys_this_version_does_not_know() {
         .place
         .clone()
     else {
-        panic!("not an SSH Workspace");
+        panic!("build box's runtime is not another machine");
     };
     let ssh = SshRuntime {
         https_port: 8443,
@@ -1159,7 +1159,7 @@ fn an_ssh_entry_this_version_cannot_read_is_kept_as_read_and_never_opened() {
 }
 
 #[test]
-fn an_ssh_workspace_gets_a_remote_link_and_keeps_its_app_files_here() {
+fn a_workspace_whose_runtime_is_another_machine_gets_a_remote_link_and_keeps_its_app_files_here() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_owned();
     let app = app_config(&home);

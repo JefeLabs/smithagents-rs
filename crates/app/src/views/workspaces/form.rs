@@ -182,6 +182,9 @@ pub const FORM_ERROR_ID: &str = "workspace-form-error";
 /// Element id of the line over the SSH fields of the open Workspace's
 /// runtime, which says why they are disabled (absent on any other form).
 pub const SSH_FIELDS_REASON_ID: &str = "workspace-ssh-fields-reason";
+/// Element id of the group of the SSH fields, with that line: on the open
+/// Workspace's runtime its description says why they are disabled.
+pub const SSH_FIELDS_ID: &str = "workspace-ssh-fields";
 
 /// Which form is open.
 enum FormKind {
@@ -942,13 +945,19 @@ impl WorkspaceForm {
     }
 
     /// The SSH fields of a runtime on another machine, in the design's
-    /// order; on the open Workspace drawn disabled, under the line that says
-    /// why.
+    /// order, as a group ([`SSH_FIELDS_ID`]); on the open Workspace drawn
+    /// disabled, under the line that says why, which also describes the
+    /// group: the kit's text field does not tell assistive technology that
+    /// it is disabled, and here it is no Tab stop, so entering the group
+    /// says why.
     fn ssh_fields(&self, paint: &Paint, cx: &Context<WorkspacesPage>) -> impl IntoElement {
         v_flex()
+            .id(SSH_FIELDS_ID)
+            .role(Role::Group)
+            .test_support()
             .gap_3()
             .when(self.keeps_place(), |this| {
-                this.child(
+                this.aria_description(OPEN_ANOTHER_FIRST).child(
                     Label::new(OPEN_ANOTHER_FIRST)
                         .id(SSH_FIELDS_REASON_ID)
                         .text_sm()

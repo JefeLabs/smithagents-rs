@@ -1,4 +1,4 @@
-//! Helpers for the link of a Workspace on another machine: `fake-ssh` with a
+//! Helpers for the link to a runtime on another machine: `fake-ssh` with a
 //! fake remote machine in a scratch folder and the daemon put there by hand
 //! ([`FakeRemote`]), a scripted `Remote` whose answers a test queues
 //! ([`ScriptedRemote`]), a daemon the test starts on this computer for a

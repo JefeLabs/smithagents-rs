@@ -1,4 +1,4 @@
-//! What the link of a Workspace on another machine logs: never the
+//! What the link to a runtime on another machine logs: never the
 //! daemon's token, its certificate's fingerprint or its lockfile's line,
 //! through whole connects with `fake-ssh` and the daemon put by hand on a
 //! fake remote, over HTTPS and over the port-forward, with commands, a
