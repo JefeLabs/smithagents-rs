@@ -1168,7 +1168,7 @@ install mise"; the coordinator's rulings 7 to 9 and 11]
 
   | Program | `install.mise` | From |
   | --- | --- | --- |
-  | Claude Code | `claude` | mise's own registry name, `aqua:anthropics/claude-code`: a native program that runs and needs no Node.js (measured on 2026-11-30, "What was read, and when"). The npm package Claude Code's setup page names, `@anthropic-ai/claude-code`, installed by mise as `npm:@anthropic-ai/claude-code`, leaves a `claude` that does not run, so it is not used. |
+  | Claude Code | `claude` | mise's own registry name, `aqua:anthropics/claude-code`: a native program that runs and needs no Node.js (measured on 2026-11-30, "What was read, and when"). The npm package Claude Code's setup page names, `@anthropic-ai/claude-code`, installed by mise as `npm:@anthropic-ai/claude-code`, leaves a `claude` that does not run, so it is not used. That npm install needs Node.js 18 or newer [documented by Claude Code]: the Node.js minimum below. |
   | Codex | `codex` | mise's own registry name, `aqua:openai/codex` (Codex's GitHub Releases binaries): a native program that runs and needs no Node.js (measured on 2026-11-30). |
   | agy | `agy` | mise's own registry name, `aqua:google-antigravity/antigravity-cli`: a native program that runs and needs no Node.js (measured on 2026-11-30). Antigravity's own install page names an install script, Homebrew and winget, and no mise package. |
 
@@ -1758,9 +1758,9 @@ defaults, as its limits are), and gains, above "Agents working at once":
     Cancel the default); then
     the `POST`; while it runs, `Installing…`; when it ends, `Installed:
     mise VERSION, Claude Code.` from the answer's `installed`; a
-    refusal shows the route's message under the block. When it is not
-    installable: `Install PROGRAM by hand on this runtime: INSTALL_URL`, a
-    link.
+    refusal shows the route's message under the block. When its command
+    has no `install.mise` (none of the three today): `Install PROGRAM by
+    hand on this runtime: INSTALL_URL`, a link.
   - `Model`, a text field, placeholder `The program's default` (agy's:
     `gemini-3.8-flash-medium`, its manifest's `default_model`, used when the
     field is empty);

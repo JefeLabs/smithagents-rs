@@ -7,8 +7,9 @@ local API. This guide describes what is built today, how to write a plugin
 against it, and what is not built yet.
 
 A plugin may also provide an agent program, or secrets. What a plugin
-provides are its categories, read from what its manifest declares; no
-key names them:
+provides are its categories (not the `category` of a status value, under
+[typed fields](#typed-fields-roles-and-shapes)), read from what its
+manifest declares; no key names them:
 
 | Category | Its word | A plugin is in it when its manifest declares | Example |
 | --- | --- | --- | --- |
@@ -215,7 +216,7 @@ where = { status = ["open"] }                # optional: a preset filter
 # label = "Example CLI"
 #
 # [provides.agent]                          # the declaration: what is provided
-# sign_in_variables = ["EXAMPLE_API_KEY"]   # what picks its account or where its requests go
+# sign_in_variables = ["EXAMPLE_API_KEY"]   # optional (none by default): what picks its account or where its requests go
 # sign_in_folder = "EXAMPLE_HOME"           # optional: the variable that names its own folder
 # default_model = "example-1.5-fast"        # optional
 # plan_windows = "none"                     # "in_turn", "own_run" or "none" (the default)
@@ -1993,9 +1994,10 @@ HTTPS through the host.
   `/opt/homebrew/bin`, `/usr/local/bin` and `~/.local/bin`. A candidate counts
   only if it is a regular executable file owned by root or the current user
   and not writable by its group or by others. Symbolic links are followed (a
-  Homebrew or mise command is a link); their target must pass. An
-  [agent provider](#agent-providers)'s command can be given by a daemon
-  flag instead: `--claude-bin` for `claude`, `--agy-bin` for `agy`,
+  Homebrew or mise command is a link); their target must pass. The
+  commands `claude`, `agy` and `codex` (the
+  [agent providers](#agent-providers)') can be given by a daemon flag
+  instead: `--claude-bin` for `claude`, `--agy-bin` for `agy`,
   `--codex-bin` for `codex`. A value that holds a `/` is a file, made
   absolute against the daemon's working directory when it starts: the
   command is that file, with no lookup and no check of who owns it or who
@@ -2026,9 +2028,10 @@ HTTPS through the host.
   `PATH` as well). mise is never installed by the daemon; if it is missing the
   answer is `mise_missing` with the page to install it from. One install runs
   at a time, for at most 10 minutes. Only built-in plugins' commands can be
-  installed. While a daemon flag gives an agent provider's command (its
-  file, or another name), its install is refused with `command_overridden`
-  before mise is looked for: `this daemon was started with FLAG, so it runs
+  installed. While a daemon flag gives the command `claude`, `agy` or
+  `codex` (its file, or another name), whichever plugin declares it, its
+  install is refused with `command_overridden` before mise is looked for:
+  `this daemon was started with FLAG, so it runs
   that file; an install would not change what runs`, `FLAG` being the flag
   as typed; neither the answer nor the log names the file.
 - **Environment.** Declared commands and `secrets.toml` commands run with
@@ -2077,8 +2080,8 @@ This is the form of `[provides.secrets]` and its
 only binding built. The keys (their rules are under
 [the manifest](#the-manifest)):
 
-- `sign_in_variables`: the variables that pick the program's account or
-  where its requests go.
+- `sign_in_variables`, optional (none by default): the variables that
+  pick the program's account or where its requests go.
 - `sign_in_folder`, optional: the variable that names the program's own
   folder of sign-in and settings.
 - `default_model`, optional: the model the program is given when none is
@@ -2172,10 +2175,27 @@ is refused with `command_overridden`, naming the flag and never the file.
 **What is built today**, plainly: the three plugins declare the programs,
 and each one's state says whether its command is there and new enough
 (`ready`, or `needs_setup` naming the command; advice, as for every plugin
-without resources). Every agent still runs Claude Code from `--claude-bin`,
-as before, so disabling `claude-code` (or `agy` or `codex`) changes nothing
-yet. Nothing reads the manifests' sign-in rules, default models or plan
-windows yet: the sign-in variables of Claude Code's manifest are the 19 the
+without resources). Reading the plugins runs the three programs
+(`<command> --version`) unless a check of the last 60 seconds is kept; a
+list (`GET /v1/plugins`) checks them at once, so it can take as long as the
+slowest of them, at most 10 seconds. A check ended at those 10 seconds, or
+one that prints more than 64 KiB, counts as a version line that cannot be
+read, so an agent provider whose program hangs reads `ready`; and when no
+flag gives a provider's command, the daemon logs `an agent provider's
+command is looked up: no flag gives its file` once per provider in each
+run, so its log holds up to three such lines after every start. Every
+agent still runs Claude Code from `--claude-bin`, as before, so disabling
+`claude-code` (or `agy` or `codex`) changes nothing yet. The state and what
+runs can differ today, too: `claude-code`'s state comes from the lookup
+under [commands](#commands) (or the flag's file, made absolute when the
+daemon starts), while an agent runs `--claude-bin` as given (by default the
+first `claude` on the daemon's `PATH`, whatever its modes; a relative value
+from the agent's folder), so it can read `not installed` while agents run,
+or `ready` while they do not start; running an agent through its
+provider's program, which is planned, makes the two one. Nothing applies
+the manifests' sign-in rules, default models or plan windows to an agent
+yet (the daemon reads the sign-in variables only to keep one out of two
+providers): the sign-in variables of Claude Code's manifest are the 19 the
 agent's environment uses (see [the agent's
 environment](#the-agents-environment), under [secrets](#secrets)), held
 equal by a test. An Install through the route
