@@ -355,92 +355,163 @@ macro_rules! only_digits {
     };
 }
 
+/// `oh`: a backslash, which the script's text cannot hold, made from what
+/// a program prints: the one `od -c` prints for a line break (POSIX writes
+/// it `\n`), else what `awk` prints for `printf` of `%c` and 92. Either is
+/// kept only when it is one character and `printf %b` reads it and `0101`
+/// as `A`; else `oh` is empty. Neither reads the script's standard input
+/// (the copy's is its tar stream). Needs `oq` (`line_break!`).
+macro_rules! backslash {
+    () => {
+        concat!(
+            "oh=\"$(printf \"%s\" \"$oq\" | od -c 2>/dev/null)\"; oh=\"${oh%%n*}\"; ",
+            "oh=\"${oh#\"${oh%?}\"}\"; ",
+            "if [ \"${#oh}\" = 1 ] && [ \"$(printf \"%b\" \"${oh}0101\")\" = A ]; then :; ",
+            "else oh=\"$(awk -v f=%c \"BEGIN{printf f,92}\" </dev/null 2>/dev/null)\"; ",
+            "if [ \"${#oh}\" = 1 ] && [ \"$(printf \"%b\" \"${oh}0101\")\" = A ]; then :; ",
+            "else oh=; fi; fi; "
+        )
+    };
+}
+
 /// `op`: the physical path of the folder `od` (`cd -P`, `pwd -P`), when the
 /// mount table `ot` names (an argument of the script, used only inside
-/// double quotes) can be read and its escapes can be written; else empty.
-/// The table writes a blank, a tab, a line break and a backslash of a mount
-/// point as a backslash and three octal digits. The script's text holds no
-/// backslash, so `oh` is the one `od -c` prints for a line break (POSIX
-/// writes it `\n`), kept only when `printf %b` reads it and `0101` as `A`;
-/// `oj` is a tab, `printf %b` of it and `0011`. Needs `oq` (`line_break!`).
+/// double quotes) can be read and a backslash made (`backslash!`; `oj` a
+/// tab, `printf %b` of it and `0011`); else empty. The table writes a
+/// blank, a tab, a line break and a backslash of a mount point as a
+/// backslash and three octal digits.
 macro_rules! table_ready {
     () => {
         concat!(
-            "op=; oh=; if [ -n \"$ot\" ] && [ -r \"$ot\" ]; then ",
-            "oh=\"$(printf \"%s\" \"$oq\" | od -c 2>/dev/null)\"; oh=\"${oh%%n*}\"; ",
-            "oh=\"${oh#\"${oh%?}\"}\"; ",
-            "if [ -n \"$oh\" ] && [ \"$(printf \"%b\" \"${oh}0101\")\" = A ]; then ",
-            "oj=\"$(printf \"%b\" \"${oh}0011\")\"; ",
+            "op=; oh=; if [ -r \"$ot\" ]; then ",
+            backslash!(),
+            "if [ -n \"$oh\" ]; then oj=\"$(printf \"%b\" \"${oh}0011\")\"; ",
             "op=\"$(CDPATH= cd -P \"$od\" 2>/dev/null >/dev/null && pwd -P)\"; fi; fi; "
         )
     };
 }
 
-/// `os=1` when a mount point the table `ot` lists is `op` or lies below it,
-/// and `ov` emptied (the table could tell); after `table_ready!`, with `op`
-/// set. The path is written as the table writes its mount points, `oz`
-/// (the four characters escaped) and `o2` (a `#` too, which newer kernels
-/// escape as well), and each line's fifth field, read with `read -r`, is
-/// compared with both as it is. The table is not unescaped with `printf
-/// %b`: that reads `\040` followed by an octal digit (a blank then `1`, say)
-/// as one number. A line is a hit when its mount point is the path, or
-/// begins with it and a `/`, never another folder whose name only begins
-/// the same (`bin/pluginsX`).
+/// After `table_ready!`, with `op` set: `os=1` when a mount point the
+/// table `ot` lists is `op` or lies below it; `ov` emptied when the table
+/// can tell, that is when a line was a hit or names `/` or a folder above
+/// the path (a table that names nothing the path lies in, an empty one or
+/// a read cut short, says nothing). The path is written as the table
+/// writes its mount points, `oz` (the four characters escaped) and `o2`
+/// (a `#` as `\043` too: both forms are compared, since a table may write
+/// it either way, and neither can make a false hit, a real `\043` in a
+/// name being written `\134043`); each line's fifth field, read with
+/// `read -r`, is compared with both as it is. The table is not unescaped
+/// with `printf %b`: that reads `\040` followed by an octal digit (a blank
+/// then `1`, say) as one number. A line is a hit when its mount point is
+/// the path, or begins with it and a `/` (the read stops at the first);
+/// never a folder beside it whose
+/// name only begins as the path's last does (`binX`, `bin.new` beside
+/// `bin`). A step of the path's loop that takes nothing off it (a byte a
+/// shell's `?` would not match) ends the loop, with `op` emptied: nothing
+/// can then be told, and the loop never spins.
 macro_rules! table_says {
     () => {
         concat!(
-            "oz=; o2=; or=\"$op\"; while [ -n \"$or\" ]; do ou=\"${or%\"${or#?}\"}\"; or=\"${or#?}\"; ",
+            "oz=; o2=; or=\"$op\"; while [ -n \"$or\" ]; do ou=\"${or%\"${or#?}\"}\"; o3=\"${or#?}\"; ",
+            "if [ \"$o3\" = \"$or\" ]; then op=; break; fi; or=\"$o3\"; ",
             "if [ \"$ou\" = \" \" ]; then ou=\"${oh}040\"; elif [ \"$ou\" = \"$oj\" ]; then ",
             "ou=\"${oh}011\"; elif [ \"$ou\" = \"$oq\" ]; then ou=\"${oh}012\"; ",
             "elif [ \"$ou\" = \"$oh\" ]; then ou=\"${oh}134\"; fi; oz=\"$oz$ou\"; ",
             "if [ \"$ou\" = \"#\" ]; then ou=\"${oh}043\"; fi; o2=\"$o2$ou\"; done; ",
-            "ov=; while read -r oy oy oy oy oy ou; do case \"$oy\" in ",
-            "\"$oz\"|\"$oz\"/*|\"$o2\"|\"$o2\"/*) os=1;; esac; done < \"$ot\"; "
+            "if [ -n \"$op\" ]; then while read -r oy oy oy oy oy ou; do if [ -n \"$oy\" ]; then ",
+            "case \"$oy\" in \"$oz\"|\"$oz\"/*|\"$o2\"|\"$o2\"/*) os=1; ov=; break;; /) ov=;; esac; ",
+            "case \"$oz\" in \"$oy\"/*) ov=;; esac; case \"$o2\" in \"$oy\"/*) ov=;; esac; ",
+            "fi; done < \"$ot\"; fi; "
+        )
+    };
+}
+
+/// An answer of `file_system_at!` as it is read: nothing to check (see
+/// `only_digits!`, which `device_of!`'s answers need).
+macro_rules! as_read {
+    ($var:literal) => {
+        ""
+    };
+}
+
+/// The `df` way, or the `stat` way, of `mounts!`: `$read` (`file_system_at!`
+/// or `device_of!`) of `od`, of its parent (`$od/..`) and of each folder
+/// directly in it (not a link), each answer checked by `$check` (`as_read!`
+/// or `only_digits!`). `os=1` when the folder's answer is not its parent's
+/// or a child's; `ov` emptied when the folder's and its parent's answers
+/// could be read, and set again when a child's could not (this way then
+/// cannot tell).
+macro_rules! compare_with {
+    ($read:ident, $check:ident) => {
+        concat!(
+            "of=\"",
+            $read!("\"$od\""),
+            "\"; ",
+            $check!("of"),
+            "og=\"",
+            $read!("\"$od/..\""),
+            "\"; ",
+            $check!("og"),
+            "if [ -n \"$of\" ] && [ -n \"$og\" ]; then ov=; ",
+            "if [ \"$og\" = \"$of\" ]; then :; else os=1; fi; for oe in \"$od\"/* \"$od\"/.*; do ",
+            "case \"${oe##*/}\" in .|..) ;; *) if [ -h \"$oe\" ]; then :; elif [ -d \"$oe\" ]; then og=\"",
+            $read!("\"$oe\""),
+            "\"; ",
+            $check!("og"),
+            "if [ -z \"$og\" ]; then ov=1; elif [ \"$og\" = \"$of\" ]; then :; else os=1; fi; ",
+            "fi;; esac; done; fi; "
         )
     };
 }
 
 /// `om=1` when something is mounted at the folder `od` or anywhere below
-/// it, `om=0` when nothing is, `om` empty when nothing can tell, by the
-/// first of these that can:
-/// 1. its mount table (`table_ready!`, `table_says!`);
-/// 2. else `df -P` of `od` and of each folder directly in it (not a link):
-///    a mount there shows another file system or another mount point
-///    (`file_system_at!`); one answer that cannot be read is "cannot tell
-///    by this way";
-/// 3. else the device numbers of the same folders (`device_of!`, digits
-///    alone, else "cannot tell by this way").
+/// it, `om=0` when nothing is, `om` empty when nothing can tell.
 ///
-/// `df` and `stat` see a mount only where it is a folder directly in `od`;
-/// and `stat` does not see a folder of the same file system bound there,
-/// which the table does, and GNU's `df` by its mount point. Its variables
-/// are `os`, `ov`, `op`, `oh`, `oj`, `oz`, `o2`, `or`, `oy`, `ou`, `of`,
-/// `og` and `oe`.
+/// Where the mount table `ot` is there (`[ -e ]`), it alone answers
+/// (`table_ready!`, `table_says!`): when it cannot (no backslash can be
+/// made, `cd -P` fails, the table cannot be read, or it names nothing the
+/// path lies in), nothing can tell. A weaker way never stands in for a
+/// table that is there.
+///
+/// Where there is no table (macOS, the BSDs), the first of these that can:
+/// 1. `df -P` of `od`, of its parent and of each folder directly in it (not
+///    a link): a mount at the folder or in it shows another file system or
+///    another mount point (`file_system_at!`);
+/// 2. else the device numbers of the same folders (`device_of!`);
+///
+/// and then, where one said nothing is mounted, the whole tree is asked:
+/// the entries `find -xdev` lists (it does not go into another file system)
+/// against those `find` lists, the second cut at one more than the first,
+/// so a large file system mounted there is not walked; they differ when a
+/// file system with anything in it is mounted at any depth. An answer that
+/// cannot be read (a `df` line, a device number, `find` failing) is
+/// "cannot tell by this way"; where neither way can, or `find` cannot,
+/// nothing can tell. These ways still cannot see a folder of the same file
+/// system bound there (`stat` never can, and a `df` that does not report a
+/// bind's own mount point, such as busybox's, cannot), nor an empty file
+/// system mounted more than one level down, whose removal then fails
+/// without loss: that is why a machine with a table never uses them.
+///
+/// Its variables are `os`, `ov`, `op`, `oh`, `oj`, `oz`, `o2`, `o3`, `or`,
+/// `oy`, `ou`, `of`, `og` and `oe`.
 macro_rules! mounts {
     () => {
         concat!(
-            "os=; ov=1; ",
+            "os=; ov=1; if [ -n \"$ot\" ] && [ -e \"$ot\" ]; then ",
             table_ready!(),
             "if [ -n \"$op\" ]; then ",
             table_says!(),
-            "fi; if [ -z \"$os\" ] && [ -n \"$ov\" ]; then of=\"",
-            file_system_at!("\"$od\""),
-            "\"; if [ -n \"$of\" ]; then ov=; for oe in \"$od\"/* \"$od\"/.*; do ",
-            "case \"${oe##*/}\" in .|..) ;; *) if [ -h \"$oe\" ]; then :; elif [ -d \"$oe\" ]; then og=\"",
-            file_system_at!("\"$oe\""),
-            "\"; if [ -z \"$og\" ]; then ov=1; elif [ \"$og\" = \"$of\" ]; then :; else os=1; fi; ",
-            "fi;; esac; done; fi; fi; ",
-            "if [ -z \"$os\" ] && [ -n \"$ov\" ]; then of=\"",
-            device_of!("\"$od\""),
-            "\"; ",
+            "fi; else ",
+            compare_with!(file_system_at, as_read),
+            "if [ -z \"$os\" ] && [ -n \"$ov\" ]; then ",
+            compare_with!(device_of, only_digits),
+            "fi; if [ -z \"$os\" ] && [ -z \"$ov\" ]; then ",
+            "if find \"$od\" -xdev >/dev/null 2>&1; then ",
+            "of=\"$(find \"$od\" -xdev 2>/dev/null | wc -l | tr -d \" \")\"; ",
             only_digits!("of"),
-            "if [ -n \"$of\" ]; then ov=; for oe in \"$od\"/* \"$od\"/.*; do ",
-            "case \"${oe##*/}\" in .|..) ;; *) if [ -h \"$oe\" ]; then :; elif [ -d \"$oe\" ]; then og=\"",
-            device_of!("\"$oe\""),
-            "\"; ",
-            only_digits!("og"),
-            "if [ -z \"$og\" ]; then ov=1; elif [ \"$og\" = \"$of\" ]; then :; else os=1; fi; ",
-            "fi;; esac; done; fi; fi; ",
+            "if [ -n \"$of\" ]; then ",
+            "og=\"$(find \"$od\" 2>/dev/null | head -n \"$((of+1))\" | wc -l | tr -d \" \")\"; ",
+            "if [ \"$og\" = \"$of\" ]; then :; else os=1; fi; else ov=1; fi; else ov=1; fi; fi; fi; ",
             "om=; if [ -n \"$os\" ]; then om=1; elif [ -z \"$ov\" ]; then om=0; fi; "
         )
     };
@@ -489,8 +560,9 @@ macro_rules! mounts {
 /// whose sentence tells the owner to choose another folder, never to
 /// remove what is there). The mount table is `ot`, the path each script
 /// takes as its last argument (`/proc/self/mountinfo`, the client's
-/// `MOUNT_TABLE`): no table, no `df` and no `stat` that can tell is what
-/// the machine check's `mounts=unknown` says before any copy.
+/// `MOUNT_TABLE`): where it is there it alone answers (`mounts!`), and a
+/// machine where nothing can tell is what the machine check's
+/// `mounts=unknown` says before any copy.
 ///
 /// It also leaves what the machine check names: `ol=1` when `od` is a real
 /// folder that could be listed (else empty), `ob=1` when the daemon's
@@ -637,13 +709,15 @@ pub const CHECK_SCRIPT: Script = checked(check_body!());
 ///   own;
 /// - last, `mounts=known|unknown`: whether what is mounted in the daemon's
 ///   folder can be told at all, at the home or the nearest folder above it
-///   that exists (where `writable=` is read): its mount table can be read
-///   and its escapes written (`table_ready!`), else `df -P` prints an
-///   answer that can be read for it (`file_system_at!`), else `stat` a
-///   device number (`device_of!`). `unknown` where none can, or where no
-///   such folder was found: the copy and the activation would then read
-///   every folder there as not SmithAgents' own (`ours!`), the copy's own
-///   `bin.new` too, so the run stops before the copy.
+///   that exists (where `writable=` is read), as `mounts!` would: where the
+///   mount table (`$3`) is there, only when it can be read, a backslash
+///   made, the folder's path found and the table names a folder it lies in
+///   (`table_ready!`, `table_says!`); where there is none, when `df -P`
+///   prints an answer that can be read for it (`file_system_at!`), else
+///   `stat` a device number (`device_of!`). `unknown` where it cannot, or
+///   where no such folder was found: the copy and the activation would then
+///   read every folder there as not SmithAgents' own (`ours!`), the copy's
+///   own `bin.new` too, so the run stops before the copy.
 ///
 /// Without a usable `timeout`, neither logind nor the user's service
 /// manager is asked anything, and their three lines are empty. Each
@@ -697,9 +771,11 @@ pub const MACHINE_SCRIPT: Script = checked(concat!(
     "printf \"port_listening=%s\" \"$o\"; echo; ",
     "if [ -z \"$ok\" ] && [ -n \"$ol\" ]; then printf \"bin_daemon=%s\" \"$ob\"; echo; ",
     "printf \"bin_others=%s\" \"$oc\"; echo; printf \"%s\" \"$ow\"; fi; ",
-    "ov=1; if [ -n \"$d\" ]; then od=\"$d\"; ",
+    "ov=1; if [ -n \"$d\" ]; then od=\"$d\"; if [ -n \"$ot\" ] && [ -e \"$ot\" ]; then ",
     table_ready!(),
-    "if [ -n \"$op\" ]; then ov=; else of=\"",
+    "if [ -n \"$op\" ]; then ",
+    table_says!(),
+    "fi; else of=\"",
     file_system_at!("\"$od\""),
     "\"; if [ -n \"$of\" ]; then ov=; else of=\"",
     device_of!("\"$od\""),
@@ -832,9 +908,9 @@ macro_rules! trusted {
 /// them.
 ///
 /// It prints `smithagents_tools=1`, then, for each of `git`, `mise`,
-/// `claude`, `agy` and `codex` in that order, `<name>=` with the path
-/// `command -v <name>` prints (empty when none is found, and when what it
-/// prints is not an absolute path or holds a line break), and
+/// `claude`, `agy` and `codex` in that order, `<name>=` with the path the
+/// program was found at, as said below (empty when none is found, and when
+/// that is not an absolute path or holds a line break), and
 /// `<name>_version=` with the first line of what that program printed for
 /// `--version`, of the first 4 KiB, when it exited 0 (else, and for a tool
 /// not found, empty). `git` is looked up under the login shell's `PATH`
@@ -870,10 +946,12 @@ macro_rules! trusted {
 /// Each `--version` is another party's program, which may never end, or
 /// may start a process that outlives it (a wrapper script runs its real
 /// program as a child). Where the machine has a usable `timeout`
-/// (`find_timeout!`, `timeout_works!`) it is asked as `timeout -k 1 5
-/// <path> --version` (SIGTERM after 5 s, SIGKILL 1 s later); else, where a
-/// usable `perl` is found (`command -v perl`, and `perl -e "exit 0"`
-/// succeeds), through the `perl` watch (`perl_watch!`: the same bound, on
+/// (`find_timeout!`, `timeout_works!`, at an absolute path: the program
+/// runs in `/`, where a relative one would name another) it is asked as
+/// `timeout -k 1 5 <path> --version` (SIGTERM after 5 s, SIGKILL 1 s
+/// later); else, where a usable `perl` is found (`command -v perl`, at an
+/// absolute path, and `perl -e "exit 0"` succeeds), through the `perl`
+/// watch (`perl_watch!`: the same bound, on
 /// the program's whole process group); else with no bound of its own, and
 /// the call's limit on this side is its bound.
 ///
@@ -918,10 +996,11 @@ pub const TOOLS_SCRIPT: Script = checked(concat!(
     login_path!(),
     finder_path!(),
     find_timeout!(),
-    "tu=; if ",
+    "case \"$tm\" in /*) ;; *) tm=;; esac; tu=; if ",
     timeout_works!(),
     "; then tu=1; fi; ",
     "pl=; pp=; if [ -z \"$tu\" ]; then pl=\"$(command -v perl)\"; ",
+    "case \"$pl\" in /*) ;; *) pl=;; esac; ",
     "if [ -n \"$pl\" ] && \"$pl\" -e \"exit 0\" </dev/null >/dev/null 2>&1; then ",
     "pp=\"",
     perl_watch!(),
@@ -1081,8 +1160,8 @@ macro_rules! copy_failed {
 /// `copied=0` and `failed=the folder is not an absolute path there`, and a
 /// count that is not digits alone (`digits!`) `copied=0` and `failed=the
 /// number of entries sent is not a number`: nothing is made. So is a
-/// `bin`, `bin.part` or `bin.new` there that is not SmithAgents' own
-/// (`ours!`, which reads a folder with something mounted at it or below
+/// `bin`, `bin.part`, `bin.new` or `bin.old` there that is not SmithAgents'
+/// own (`ours!`, which reads a folder with something mounted at it or below
 /// it, or one where nothing can tell, and a folder whose `ls -A` lists
 /// another number of entries than the shell saw, as not):
 /// it prints `copied=0` and `not_ours=` with that name, which
@@ -1092,7 +1171,9 @@ macro_rules! copy_failed {
 /// folder the activation would refuse. Otherwise it makes the home when it
 /// is missing (`mkdir -p`, then mode 0700, only when it made it) and
 /// removes `<home>/bin.part` and `<home>/bin.new` with all they hold (what
-/// a copy cut short left there). When either is still there
+/// a copy cut short left there), its own test of them the last thing before
+/// the removal but for that `mkdir`: what remains is the moment between the
+/// test and `rm`. When either is still there
 /// after that (a file, a folder or a link, a dangling one too), it prints
 /// `copied=0` and `failed=an earlier copy could not be removed there` and
 /// unpacks nothing: the last `mv` would otherwise put this copy inside the
@@ -1140,7 +1221,7 @@ pub const COPY_SCRIPT: Script = checked(concat!(
     digits!(),
     "if [ -n \"$t\" ]; then :; else echo copied=0; ",
     "echo \"failed=the number of entries sent is not a number\"; exit 0; fi; ",
-    "for od in \"$h/bin\" \"$k\" \"$n\"; do ",
+    "for od in \"$h/bin\" \"$k\" \"$n\" \"$h/bin.old\"; do ",
     ours!(),
     "if [ -z \"$ok\" ]; then echo copied=0; printf \"not_ours=%s\" \"${od##*/}\"; echo; exit 0; ",
     "fi; done; ",
@@ -1202,6 +1283,21 @@ pub const COPY_SCRIPT: Script = checked(concat!(
 /// and `failed=` with its last line, or `the new daemon could not be put
 /// in place` when it printed none.
 ///
+/// The test of "ours" is a function of the script (`isours`, `ours!`),
+/// and it is asked again of the very folder immediately before each
+/// removal and each move of these steps, since the stop between the loop's
+/// test and them can take 17 s: `bin.old` before it is removed, `bin`
+/// before it is moved to `bin.old`, `bin.new` before it is moved to `bin`,
+/// and `bin.old` (the `bin` this run moved there) before the last removal.
+/// A folder that is no longer SmithAgents' own (something was mounted in
+/// it meanwhile) is left as it is: before or at a move, the step fails as
+/// a failed move does (`bin` put back where this run moved it), and it
+/// prints `moved=0` and `not_ours=` with its name; at the last removal the
+/// new daemon is in place already, so `bin.old` is only left there, the
+/// activation reads as done, and the next copy refuses that `bin.old`
+/// before anything is sent. What remains is the moment between each test
+/// and its `rm` or `mv`, with nothing run between them.
+///
 /// Then, the daemon having been stopped either way, the start's whole body
 /// runs (`start_body!`, the same text as [`START_SCRIPT`] after the home):
 /// the daemon in `bin`, the new one or the old one put back, is started
@@ -1210,29 +1306,31 @@ pub const COPY_SCRIPT: Script = checked(concat!(
 /// lockfile's line on standard output only.
 pub const ACTIVATE_SCRIPT: Script = checked(concat!(
     home!(),
-    "ot=\"$3\"; b=\"$h/bin\"; o=\"$h/bin.old\"; n=\"$h/bin.new\"; ",
-    "if [ -e \"$b\" ] || [ -h \"$b\" ]; then :; elif [ -e \"$o\" ] || [ -h \"$o\" ]; then ",
-    "od=\"$o\"; ",
+    "ot=\"$3\"; b=\"$h/bin\"; o=\"$h/bin.old\"; n=\"$h/bin.new\"; isours() { ",
     ours!(),
-    "if [ -n \"$ok\" ]; then mv \"$o\" \"$b\" 2>/dev/null; fi; fi; ",
+    "}; if [ -e \"$b\" ] || [ -h \"$b\" ]; then :; elif [ -e \"$o\" ] || [ -h \"$o\" ]; then ",
+    "od=\"$o\"; isours; if [ -n \"$ok\" ]; then mv \"$o\" \"$b\" 2>/dev/null; fi; fi; ",
     "if [ -f \"$n/smithagentsd\" ]; then :; else ",
     "echo moved=0; echo \"failed=nothing was copied there\"; exit 0; fi; ",
-    "for od in \"$b\" \"$n\" \"$o\"; do ",
-    ours!(),
+    "for od in \"$b\" \"$n\" \"$o\"; do isours; ",
     "if [ -z \"$ok\" ]; then echo moved=0; printf \"not_ours=%s\" \"${od##*/}\"; echo; exit 0; ",
     "fi; done; ",
     stop!(),
     "if [ \"$r\" = 1 ]; then exit 0; fi; ",
-    "m=1; y=; e=\"$(rm -rf \"$o\" 2>&1)\"; ",
+    "m=1; y=; nm=; od=\"$o\"; isours; ",
+    "if [ -n \"$ok\" ]; then e=\"$(rm -rf \"$o\" 2>&1)\"; else m=0; nm=bin.old; fi; ",
     "if [ -e \"$o\" ] || [ -h \"$o\" ]; then m=0; fi; ",
-    "if [ \"$m\" = 1 ] && { [ -e \"$b\" ] || [ -h \"$b\" ]; }; then ",
-    "e=\"$(mv \"$b\" \"$o\" 2>&1)\" && y=1 || m=0; fi; ",
+    "if [ \"$m\" = 1 ] && { [ -e \"$b\" ] || [ -h \"$b\" ]; }; then od=\"$b\"; isours; ",
+    "if [ -n \"$ok\" ]; then e=\"$(mv \"$b\" \"$o\" 2>&1)\" && y=1 || m=0; else m=0; nm=bin; fi; fi; ",
     "if [ \"$m\" = 1 ]; then if [ -e \"$b\" ] || [ -h \"$b\" ]; then m=0; e=; ",
-    "else e=\"$(mv \"$n\" \"$b\" 2>&1)\" || { m=0; ",
-    "if [ -e \"$b\" ] || [ -h \"$b\" ]; then :; elif [ -n \"$y\" ]; then ",
-    "mv \"$o\" \"$b\" 2>/dev/null; fi; }; fi; fi; ",
-    "if [ \"$m\" = 1 ]; then if [ -n \"$y\" ]; then rm -rf \"$o\" 2>/dev/null; fi; ",
-    "echo moved=1; else echo moved=0; ",
+    "else od=\"$n\"; isours; ",
+    "if [ -n \"$ok\" ]; then e=\"$(mv \"$n\" \"$b\" 2>&1)\" || m=0; else m=0; nm=bin.new; fi; ",
+    "if [ \"$m\" = 0 ]; then if [ -e \"$b\" ] || [ -h \"$b\" ]; then :; elif [ -n \"$y\" ]; then ",
+    "mv \"$o\" \"$b\" 2>/dev/null; fi; fi; fi; fi; ",
+    "if [ \"$m\" = 1 ]; then if [ -n \"$y\" ]; then od=\"$o\"; isours; ",
+    "if [ -n \"$ok\" ]; then rm -rf \"$o\" 2>/dev/null; fi; fi; ",
+    "echo moved=1; elif [ -n \"$nm\" ]; then echo moved=0; printf \"not_ours=%s\" \"$nm\"; echo; ",
+    "else echo moved=0; ",
     "printf \"failed=%s\" \"$(printf \"%s\" \"${e:-the new daemon could not be put in place}\" ",
     "| tail -n 1)\"; echo; fi; ",
     start_body!(),
@@ -1879,26 +1977,31 @@ mod tests {
 
         /// `df -P <folder>` (and `df -Pk`, the free space's) prints its
         /// header and then `plugins` for a folder named `plugins`, `other`
-        /// for any other: a stand-in for a folder mounted from another file
-        /// system, which a test cannot make. The lines are files it reads
-        /// (`df.plugins`, `df.other`), as in [`Machine::df_answers`]; it
-        /// appends its arguments to `df.calls`. With `fails`, it prints the
-        /// same and then exits 1.
+        /// for any other, the parent `<folder>/..` included unless
+        /// [`Machine::df_parent`] said otherwise since: a stand-in for a
+        /// folder mounted from another file system, which a test cannot
+        /// make. The lines are files it reads (`df.plugins`, `df.other`,
+        /// `df.parent`), as in [`Machine::df_answers`]; it appends its
+        /// arguments to `df.calls`. With `fails`, it prints the same and
+        /// then exits 1.
         fn df_lines(&self, other: &str, plugins: &str, fails: bool) {
             std::fs::write(self.path("df.other"), format!("{other}\n")).unwrap();
             std::fs::write(self.path("df.plugins"), format!("{plugins}\n")).unwrap();
             std::fs::write(self.path("df.status"), if fails { "1\n" } else { "0\n" }).unwrap();
+            let _ = std::fs::remove_file(self.path("df.parent"));
             let body = format!(
                 "printf \"%s\\n\" \"$*\" >> {}\n\
                  [ $# = 2 ] || exit 2\n\
                  case \"$1\" in -P|-Pk) ;; *) exit 2;; esac\n\
                  echo \"Filesystem 1024-blocks Used Available Capacity Mounted on\"\n\
-                 case \"$2\" in */plugins) cat {};; *) cat {};; esac\n\
-                 read -r s < {}\nexit \"$s\"",
+                 case \"$2\" in */..) f={parent};; */plugins) f={plugins};; *) f={other};; esac\n\
+                 [ -f \"$f\" ] || f={other}\ncat \"$f\"\n\
+                 read -r s < {status}\nexit \"$s\"",
                 quoted(self.path("df.calls")),
-                quoted(self.path("df.plugins")),
-                quoted(self.path("df.other")),
-                quoted(self.path("df.status"))
+                parent = quoted(self.path("df.parent")),
+                plugins = quoted(self.path("df.plugins")),
+                other = quoted(self.path("df.other")),
+                status = quoted(self.path("df.status"))
             );
             let df = self.path("bin").join("df");
             if std::fs::read_to_string(&df).ok() != Some(script_text(&body)) {
@@ -1939,19 +2042,42 @@ mod tests {
             );
         }
 
-        /// `stat -c %d <folder>` prints `plugins` for a folder named
-        /// `plugins`, `other` for any other, as GNU's and busybox's print a
-        /// device number; anything else fails.
-        fn stat_says(&self, other: &str, plugins: &str) {
+        /// `stat -c %d <folder>` prints `parent` for a folder's parent
+        /// (`<folder>/..`), `plugins` for a folder named `plugins`, `other`
+        /// for any other, as GNU's and busybox's print a device number;
+        /// anything else fails.
+        fn stat_says(&self, parent: &str, other: &str, plugins: &str) {
             self.stand_in_program(
                 "stat",
                 &format!(
                     "[ $# = 3 ] && [ \"$1 $2\" = \"-c %d\" ] || exit 1\n\
-                     case \"$3\" in */plugins) printf \"%s\\n\" {};; *) printf \"%s\\n\" {};; esac",
+                     case \"$3\" in */..) printf \"%s\\n\" {};; \
+                     */plugins) printf \"%s\\n\" {};; *) printf \"%s\\n\" {};; esac",
+                    quoted(parent),
                     quoted(plugins),
                     quoted(other)
                 ),
             );
+        }
+
+        /// From now on `df -P <folder>/..` prints `line` (see
+        /// [`Machine::df_lines`]).
+        fn df_parent(&self, line: &str) {
+            std::fs::write(self.path("df.parent"), format!("{line}\n")).unwrap();
+        }
+
+        /// `find <folder>` (without `-xdev`) lists one entry more than this
+        /// machine's `find` does, as where a file system with something in
+        /// it is mounted deep in the folder; with `fails`, every `find`
+        /// exits 1 and lists nothing. Any other `find` is this machine's.
+        fn find_says(&self, fails: bool) {
+            let body = if fails {
+                "exit 1"
+            } else {
+                "if [ $# = 1 ]; then /usr/bin/find \"$1\"; echo \"$1/plugins/deep/x\"; exit 0; fi\n\
+                 exec /usr/bin/find \"$@\""
+            };
+            self.stand_in_program("find", body);
         }
 
         /// `busctl` prints `b true` and then never ends, ignoring SIGTERM:
@@ -2106,6 +2232,7 @@ mod tests {
                 OnTerm::Ends => "ends",
                 OnTerm::Ignores => "ignores",
                 OnTerm::BecomesAnother => "another",
+                OnTerm::WritesTheTable => "table",
             };
             std::fs::write(self.path("on-term"), word).unwrap();
         }
@@ -2158,6 +2285,7 @@ mod tests {
                      echo launched >> \"$r.launches\"\n\
                      t=ends; [ -f {on_term} ] && read -r t < {on_term}\n\
                      case \"$t\" in ignores) trap \"\" TERM;; another) trap \": > {daemons}\" TERM;; \
+                     table) trap \"cat {next} > {table}; rm -f \\\"\\$2/run/daemon.json\\\"; exit 0\" TERM;; \
                      *) trap \"rm -f \\\"\\$2/run/daemon.json\\\"; exit 0\" TERM;; esac\n\
                      printf \"%s %s\\n\" \"$$\" \"$0\" >> {daemons}\n\
                      printf {} \"$$\" > \"$2/run/daemon.json\"\n\
@@ -2165,6 +2293,8 @@ mod tests {
                     quoted(lockfile),
                     quoted(self.path("hold")),
                     on_term = quoted(self.path("on-term")),
+                    next = quoted(self.path("mountinfo.next")),
+                    table = quoted(self.path("mountinfo")),
                 ),
             );
         }
@@ -2623,6 +2753,10 @@ mod tests {
         /// It goes on, and from then on `ps` knows no daemon by its pid, as
         /// when the pid went to another program meanwhile.
         BecomesAnother,
+        /// As [`OnTerm::Ends`], having first put `mountinfo.next` in the
+        /// place of the machine's `mountinfo`: a mount made while the
+        /// activation's stop waits.
+        WritesTheTable,
     }
 
     /// A child of this test's process, killed and reaped when dropped, so
@@ -5220,7 +5354,9 @@ mod tests {
     }
 
     /// A leftover that is not SmithAgents' own: a `bin.part` or `bin.new`
-    /// that is a link or holds a file of its own is not removed by a copy,
+    /// that is a link or holds a file of its own is not removed by a copy
+    /// (nor is a copy sent where such a `bin.old` is, which the activation
+    /// would refuse),
     /// nor a `bin.new` moved, nor a `bin.old` put back or removed by an
     /// activation; each refuses with its name, before it makes, stops or
     /// moves anything.
@@ -5252,8 +5388,9 @@ mod tests {
         std::fs::create_dir_all(&elsewhere).unwrap();
         std::fs::write(elsewhere.join("notes"), "the owner's\n").unwrap();
 
-        // The copy, before it removes what an earlier one left.
-        for (left, name) in [(&part, "bin.part"), (&new, "bin.new")] {
+        // The copy, before it removes what an earlier one left, and before
+        // anything is sent where the activation would refuse a bin.old.
+        for (left, name) in [(&part, "bin.part"), (&new, "bin.new"), (&old, "bin.old")] {
             for link in [false, true] {
                 let what = format!("{shell} {name} link={link}");
                 if link {
@@ -5643,7 +5780,9 @@ mod tests {
     ///   too), at `bin` itself; each with a `#` written as it is and
     ///   escaped;
     /// - all of it again in a home whose path holds a blank then a digit
-    ///   (`\0401`, which `printf %b` would read as one number) and a `#`;
+    ///   (`\0401`, which `printf %b` would read as one number) and a `#`,
+    ///   and in one whose real path holds a tab, a backslash and a line
+    ///   break;
     /// - thousands of lines, with the mount last, then without it.
     ///
     /// Then with no table: a stand-in `df` (one device and mount point;
@@ -5679,9 +5818,17 @@ mod tests {
                 false,
             );
 
+            // A home whose real path holds a tab, a backslash and a line
+            // break, the three other characters the table escapes: a home
+            // as typed cannot hold the last two, so `~/odd` is a link to it
+            // (`cd -P` finds the real path).
+            let odd = m.home().join("a\tb\\c\nd");
+            std::fs::create_dir_all(&odd).unwrap();
+            std::os::unix::fs::symlink(&odd, m.home().join("odd")).unwrap();
             for (typed, name) in [
                 ("~/.smithagents", ".smithagents"),
                 ("~/my 1st #home", "my 1st #home"),
+                ("~/odd", "odd"),
             ] {
                 let bin = m.home().join(name).join("bin");
                 m.place_stand_in(&bin);
@@ -5718,8 +5865,8 @@ mod tests {
             let bin = m.daemon_home().join("bin");
             let real = std::fs::canonicalize(&bin).unwrap();
             let typed = "~/.smithagents";
-            let mut many: Vec<String> = (0..4000)
-                .map(|i| format!("/var/lib/volumes/{i}/merged"))
+            let mut many: Vec<String> = std::iter::once("/".to_owned())
+                .chain((0..4000).map(|i| format!("/var/lib/volumes/{i}/merged")))
                 .collect();
             many.push(mangled(&real.join("plugins"), false));
             mount_table(&table, &many);
@@ -5773,9 +5920,9 @@ mod tests {
                 assert_eq!(read(typed, &no_table, what), ours, "{shell} {what}");
             }
             m.without_programs(&["df"]);
-            m.stat_says("41", "41");
+            m.stat_says("41", "41", "41");
             assert_eq!(read(typed, &no_table, "one device"), ours, "{shell}");
-            m.stat_says("41", "42");
+            m.stat_says("41", "41", "42");
             assert_eq!(read(typed, &no_table, "two devices"), mounted, "{shell}");
             // A df it cannot read for plugins and no stat: nothing can tell
             // for bin, so it is not ours (the home's own answer reads, so
@@ -5794,6 +5941,281 @@ mod tests {
             m.without_programs(&["df", "stat"]);
             assert_eq!(read(typed, &no_table, "nothing"), unknown, "{shell}");
         }
+    }
+
+    /// A home with `bin` (the daemon's program and `plugins/`) and the
+    /// leftovers a copy and an activation look at (`bin.part`, `bin.new`
+    /// and `bin.old`, each holding the daemon's program), every one of
+    /// them SmithAgents' own by kind; and the bundle's stream of
+    /// [`Machine::bundle_stream`]. Each `<folder>/smithagentsd` is the
+    /// shared stand-in, never started here.
+    fn a_home_with_every_folder(m: &Machine, name: &str) -> (PathBuf, Vec<u8>) {
+        let home = m.home().join(name);
+        for folder in ["bin", "bin.part", "bin.new", "bin.old"] {
+            m.place_stand_in(&home.join(folder));
+        }
+        std::fs::create_dir(home.join("bin").join("plugins")).unwrap();
+        (
+            home,
+            m.bundle_stream(&format!("{name}-bundle"), STAND_IN_LINE),
+        )
+    }
+
+    /// Where the mount table is there (`[ -e ]` of the path given), it
+    /// alone answers, and a table that cannot answer is "cannot tell",
+    /// never `df` or `stat`: one that is empty, one whose lines name only
+    /// other trees (no `/` and nothing the folder lies in), one that cannot
+    /// be read, and no backslash to write the path with (no `od` and no
+    /// `awk`). Each reads not SmithAgents' own and `mounts=unknown`, and a
+    /// copy and an activation there change nothing. With `od` missing,
+    /// `awk` gives the backslash: the table answers, both ways. A stand-in
+    /// `df` that names one file system and mount point for every folder
+    /// (as busybox's does for a folder bound there) changes none of it.
+    /// The shells in turn.
+    #[test]
+    fn a_mount_table_that_cannot_answer_is_cannot_tell() {
+        for shell in shells() {
+            let m = Machine::new(shell);
+            let root = std::fs::metadata(m.scratch.path()).unwrap().uid() == 0;
+            let table = m.path("mountinfo");
+            let name = "every";
+            let typed = "~/every";
+            let (home, stream) = a_home_with_every_folder(&m, name);
+            let bin = std::fs::canonicalize(home.join("bin")).unwrap();
+            let read = |what: &str| {
+                let out = m.run(MACHINE_SCRIPT, &[typed, "", table.to_str().unwrap()]);
+                let (_, machine) =
+                    parse_machine(&out).unwrap_or_else(|e| panic!("{shell} {what}: {e:?}: {out}"));
+                (machine.bin, machine.bin_refusal(), machine.mounts_known)
+            };
+            let ours = (Some(BinFolder::Ours), None, true);
+            let mounted = (
+                Some(BinFolder::NotOurs),
+                Some(RemoteError::ForeignBin),
+                true,
+            );
+            let unknown = (
+                Some(BinFolder::NotOurs),
+                Some(RemoteError::ForeignBin),
+                false,
+            );
+            // The table names / and nothing else: it answers.
+            mount_table(&table, &["/".to_owned()]);
+            assert_eq!(read("/ alone"), ours, "{shell}");
+            // A busybox-like df: one file system and mount point for all.
+            m.df_lines(
+                "/dev/sda1 102400000 40000000 48828125 41% /",
+                "/dev/sda1 102400000 40000000 48828125 41% /",
+                false,
+            );
+            mount_table(
+                &table,
+                &["/".to_owned(), mangled(&bin.join("plugins"), false)],
+            );
+            assert_eq!(read("a bind, df blind"), mounted, "{shell}");
+
+            let before = contents(&home);
+            let cannot = |what: &str| {
+                assert_eq!(read(what), unknown, "{shell} {what}");
+                let out = m.run_fed(
+                    COPY_SCRIPT,
+                    &[
+                        typed,
+                        STAND_IN_LINE,
+                        &entries(&stream),
+                        table.to_str().unwrap(),
+                    ],
+                    &stream,
+                );
+                assert_eq!(out, "copied=0\nnot_ours=bin\n", "{shell} {what}");
+                let out = m.run(ACTIVATE_SCRIPT, &[typed, "", table.to_str().unwrap()]);
+                assert_eq!(out, "moved=0\nnot_ours=bin\n", "{shell} {what}");
+                assert_eq!(contents(&home), before, "{shell} {what}");
+            };
+            mount_table(&table, &[]);
+            cannot("an empty table");
+            mount_table(
+                &table,
+                &["/var/lib/a".to_owned(), "/opt/b/merged".to_owned()],
+            );
+            cannot("a table of other trees");
+            mount_table(&table, &["/".to_owned()]);
+            if root {
+                eprintln!("skipped a table that cannot be read: these tests run as root");
+            } else {
+                std::fs::set_permissions(&table, std::fs::Permissions::from_mode(0o000)).unwrap();
+                cannot("a table that cannot be read");
+                std::fs::set_permissions(&table, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            // The backslash: from awk where there is no od; from neither.
+            m.without_programs(&["od"]);
+            assert_eq!(read("no od, awk"), ours, "{shell}");
+            mount_table(
+                &table,
+                &["/".to_owned(), mangled(&bin.join("plugins"), false)],
+            );
+            assert_eq!(read("no od, awk, a mount"), mounted, "{shell}");
+            mount_table(&table, &["/".to_owned()]);
+            m.without_programs(&["od", "awk"]);
+            m.df_lines(
+                "/dev/sda1 102400000 40000000 48828125 41% /",
+                "/dev/sda1 102400000 40000000 48828125 41% /",
+                false,
+            );
+            cannot("no backslash at all");
+        }
+    }
+
+    /// Where there is no mount table, `df` and `stat` compare the folder
+    /// with its parent as well as with each folder in it, so a folder that
+    /// is itself a mount point is not ours; and a whole-tree question
+    /// (`find -xdev` against `find`) sees a file system with something in
+    /// it mounted at any depth. An answer `find` cannot give is "cannot
+    /// tell". Stand-in `df`, `stat` and `find`; the shells in turn.
+    #[test]
+    fn without_a_table_the_parent_and_the_whole_tree_are_asked() {
+        for shell in shells() {
+            let m = Machine::new(shell);
+            let no_table = m.path("no-mountinfo");
+            let typed = "~/.smithagents";
+            let bin = m.daemon_home().join("bin");
+            m.place_stand_in(&bin);
+            std::fs::create_dir_all(bin.join("plugins").join("x")).unwrap();
+            let read = |what: &str| {
+                let out = m.run(MACHINE_SCRIPT, &[typed, "", no_table.to_str().unwrap()]);
+                let (_, machine) =
+                    parse_machine(&out).unwrap_or_else(|e| panic!("{shell} {what}: {e:?}: {out}"));
+                (machine.bin, machine.bin_refusal(), machine.mounts_known)
+            };
+            let ours = (Some(BinFolder::Ours), None, true);
+            let mounted = (
+                Some(BinFolder::NotOurs),
+                Some(RemoteError::ForeignBin),
+                true,
+            );
+            let line = |point: &str| format!("/dev/sda1 102400000 40000000 48828125 41% {point}");
+            let real = std::fs::canonicalize(&bin).unwrap();
+            let at_bin = real.to_str().unwrap();
+
+            m.df_lines(&line("/"), &line("/"), false);
+            assert_eq!(read("one df"), ours, "{shell}");
+            assert!(
+                m.calls("df").contains(&format!("-P {}/..", bin.display())),
+                "{shell}: {:?}",
+                m.calls("df")
+            );
+            // bin itself a mount point: its own mount point is not its
+            // parent's.
+            m.df_lines(&line(at_bin), &line(at_bin), false);
+            m.df_parent(&line("/"));
+            assert_eq!(read("df, a mount at bin"), mounted, "{shell}");
+            // A mount deep in it: the whole tree says so; a find that
+            // cannot answer is cannot tell (the home's own df reads).
+            m.df_lines(&line("/"), &line("/"), false);
+            m.find_says(false);
+            assert_eq!(read("a deep mount"), mounted, "{shell}");
+            m.find_says(true);
+            assert_eq!(read("find fails"), mounted, "{shell}");
+            std::fs::remove_file(m.path("bin").join("find")).unwrap();
+            // stat: the parent's device too.
+            m.without_programs(&["df"]);
+            m.stat_says("41", "41", "41");
+            assert_eq!(read("one device"), ours, "{shell}");
+            m.stat_says("40", "41", "41");
+            assert_eq!(read("stat, a mount at bin"), mounted, "{shell}");
+        }
+    }
+
+    /// What is removed is asked again just before it is removed: the stop
+    /// between the activation's test and its removals can take 17 s. Here
+    /// the daemon's SIGTERM puts a mount table that names a mount in
+    /// `bin.old` in the place of one that names none (a test mounts
+    /// nothing). With a `bin.old` there before: it is not removed, the
+    /// activation answers `not_ours=bin.old`, nothing was moved, and the
+    /// daemon of `bin` is started again. With none: the `bin` this run moved
+    /// to `bin.old` is not removed at the end, and the new daemon is in
+    /// place and started. The shells in turn.
+    #[test]
+    fn what_is_removed_is_asked_again_just_before() {
+        for shell in shells() {
+            let m = Machine::new(shell);
+            m.ps_knows_the_daemons();
+            let table = m.path("mountinfo");
+            let next = m.path("mountinfo.next");
+            for (name, old_there) in [("before", true), ("at-the-end", false)] {
+                let what = format!("{shell} {name}");
+                let typed = format!("~/{name}");
+                let home = m.home().join(name);
+                let (bin, new, old) =
+                    (home.join("bin"), home.join("bin.new"), home.join("bin.old"));
+                m.own_stand_in(&home, OnTerm::WritesTheTable);
+                m.place_stand_in(&new);
+                mark(&new, "new");
+                if old_there {
+                    m.place_stand_in(&old);
+                    mark(&old, "old");
+                }
+                let real = std::fs::canonicalize(&home).unwrap();
+                mount_table(&table, &["/".to_owned()]);
+                mount_table(
+                    &next,
+                    &[
+                        "/".to_owned(),
+                        mangled(&real.join("bin.old").join("plugins"), false),
+                    ],
+                );
+                assert!(parse_start(&m.start(&typed, ""), None).is_ok(), "{what}");
+                let kept = if old_there {
+                    contents(&old)
+                } else {
+                    contents(&bin)
+                };
+                let out = m.run(ACTIVATE_SCRIPT, &[&typed, "", table.to_str().unwrap()]);
+                assert_eq!(
+                    std::fs::read(&table).unwrap(),
+                    std::fs::read(&next).unwrap(),
+                    "{what}"
+                );
+                if old_there {
+                    assert!(
+                        out.starts_with("stopped=1\nmoved=0\nnot_ours=bin.old\nstarted=1\n"),
+                        "{what}: {out}"
+                    );
+                    assert_eq!(
+                        parse_activate(&out, None),
+                        Err(left_as_it_is("bin.old")),
+                        "{what}"
+                    );
+                    assert_eq!(contents(&old), kept, "{what}");
+                    assert!(marked(&new, "new") && !marked(&bin, "new"), "{what}");
+                } else {
+                    assert!(
+                        out.starts_with("stopped=1\nmoved=1\nstarted=1\n"),
+                        "{what}: {out}"
+                    );
+                    assert_eq!(contents(&old), kept_as(&kept, &bin, &old), "{what}");
+                    assert!(marked(&bin, "new") && !new.exists(), "{what}");
+                }
+                m.on_term(OnTerm::Ends);
+                assert_eq!(m.run(STOP_SCRIPT, &[&typed]), "stopped=1\n", "{what}");
+            }
+        }
+    }
+
+    /// `contents` of the folder `from` as they read at `to`: the same
+    /// files, each path moved from `from` to `to`.
+    fn kept_as(kept: &[(PathBuf, String)], from: &Path, to: &Path) -> Vec<(PathBuf, String)> {
+        kept.iter()
+            .map(|(path, what)| {
+                let rest = path.strip_prefix(from).unwrap();
+                let moved = if rest.as_os_str().is_empty() {
+                    to.to_path_buf()
+                } else {
+                    to.join(rest)
+                };
+                (moved, what.clone())
+            })
+            .collect()
     }
 
     /// The link's check at 5286173, before it was a fragment: the same
@@ -6192,6 +6614,45 @@ mod tests {
                     name == "agy",
                     "{what}: {env}"
                 );
+            }
+        }
+    }
+
+    /// A `timeout` or a `perl` the script's `PATH` finds at a relative path
+    /// is not used: each `--version` runs in `/`, where that path would name
+    /// another program or none. Either way every tool's line is read, with
+    /// no bound of its own. The shells in turn.
+    #[test]
+    fn a_timeout_or_perl_at_a_relative_path_is_not_used() {
+        for shell in shells() {
+            let m = Machine::new(shell);
+            m.tools();
+            m.perl_refuses();
+            let rel = m.home().join("rel");
+            std::fs::create_dir(&rel).unwrap();
+            let path = format!("rel:{}:/usr/bin:/bin", m.path("bin").display());
+            for (timeout, perl) in [
+                ("[ \"$1\" = -k ] || exit 125\nshift 3\nexec \"$@\"", None),
+                (
+                    "case \"$1\" in -k*) exit 125;; esac\nshift\nexec \"$@\"",
+                    Some("if [ \"$2\" = \"exit 0\" ]; then exit 0; fi\nshift 3\nexec \"$@\""),
+                ),
+            ] {
+                script(&rel.join("timeout"), timeout);
+                if let Some(perl) = perl {
+                    script(&rel.join("perl"), perl);
+                }
+                let out = m.run_tools(&[("PATH", path.as_str())]);
+                let tools = parse_tools(&out).unwrap_or_else(|e| panic!("{shell}: {e:?}"));
+                for (tool, (name, line)) in Tool::ALL.into_iter().zip(TOOL_LINES) {
+                    let found = tools.get(tool).unwrap_or_else(|| panic!("{shell} {name}"));
+                    assert_eq!(
+                        found.version_line.as_deref(),
+                        Some(line),
+                        "{shell} {name} perl: {}",
+                        perl.is_some()
+                    );
+                }
             }
         }
     }
