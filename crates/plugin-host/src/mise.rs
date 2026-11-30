@@ -122,7 +122,12 @@ pub enum MiseInstallError {
     TooLarge,
     Checksum,
     Write(WriteReason),
-    Proof,
+    /// The placed file did not prove itself. `removed`: whether this install
+    /// removed it (only while it was still the file it placed), which its
+    /// sentence says.
+    Proof {
+        removed: bool,
+    },
 }
 
 impl fmt::Display for MiseInstallError {
@@ -159,9 +164,13 @@ impl fmt::Display for MiseInstallError {
                 f,
                 "mise could not be written to ~/.local/bin ({reason}); nothing was installed"
             ),
-            MiseInstallError::Proof => write!(
+            MiseInstallError::Proof { removed: true } => write!(
                 f,
                 "mise {v} was written to ~/.local/bin but does not run on this runtime, so it was removed; nothing was installed"
+            ),
+            MiseInstallError::Proof { removed: false } => write!(
+                f,
+                "mise {v} does not run on this runtime; nothing was installed"
             ),
         }
     }
@@ -258,9 +267,9 @@ impl MiseInstaller {
         Some(format!("{base}/v{MISE_VERSION}/{}", release.file))
     }
 
-    /// The home's check, step 3 of [`Self::install`]: a home given, a
-    /// folder, owned by the daemon's effective user; else `Write(NoHome)`.
-    /// Reads metadata only.
+    /// The home's check, step 3 of [`Self::install`]: a home given, an
+    /// absolute path, a folder, owned by the daemon's effective user; else
+    /// `Write(NoHome)`. Reads metadata only.
     pub fn check_home(&self) -> Result<(), MiseInstallError> {
         match self.checked_home() {
             Some(_) => Ok(()),
@@ -270,7 +279,8 @@ impl MiseInstaller {
 
     /// The home, when [`Self::check_home`] passes.
     fn checked_home(&self) -> Option<&Path> {
-        let home = self.home.as_deref()?;
+        // A relative one would be read against the daemon's working folder.
+        let home = self.home.as_deref().filter(|home| home.is_absolute())?;
         #[cfg(unix)]
         let ours = own_home(home, effective_uid());
         #[cfg(not(unix))]
@@ -284,10 +294,12 @@ impl MiseInstaller {
     /// In this order: this machine's release (else `NoRelease`, and nothing
     /// is logged); the published installer's `MISE_INSTALL_STARTED`; the
     /// home; anything named `mise` already there (left exactly as it is);
-    /// the folders; the folder's rule; the `.part` file; the download, its
-    /// SHA-256 and its mode; its name, by a hard link that never replaces
-    /// anything; the proof. Everything that can fail without the network
-    /// comes before the download, so a blocked destination costs none.
+    /// the folder's rule for the home, then `~/.local` and `~/.local/bin`,
+    /// each made when missing and held to the same rule; the `.part` file;
+    /// the download, its SHA-256 and its mode; its name, by a hard link that
+    /// never replaces anything; the proof. Everything that can fail without
+    /// the network comes before the download, so a blocked destination costs
+    /// none.
     /// A failure is logged at `warn` with its step (and an I/O error's
     /// kind), a success at `info`: never a path but `~/.local/bin`, an
     /// address, or anything the server sent or mise printed.
@@ -333,10 +345,13 @@ impl MiseInstaller {
             Err(e) => return Err(Failure::io(&e, "write")),
         }
 
+        // Each folder on the way to mise, the home's own among them: another
+        // user who could write one could swap what is in it.
+        check_folder(home)?;
         for dir in [&local, &folder] {
             make_folder(dir).map_err(|e| Failure::io(&e, "folder"))?;
+            check_folder(dir)?;
         }
-        check_folder(&folder)?;
 
         let (file, mut part) = PartFile::create(&folder)
             .await
@@ -374,21 +389,25 @@ impl MiseInstaller {
         let ours = || placed_is_ours(&mise, &part.id, effective_uid());
         #[cfg(not(unix))]
         let ours = || placed_is_ours(&mise, &part.id);
-        let unproved = |kind| Failure {
-            error: MiseInstallError::Proof,
+        let unproved = |removed, kind| Failure {
+            error: MiseInstallError::Proof { removed },
             step: "proof",
             kind,
         };
+        // What remains (the plan's Decision 9): in a `~/.local/bin` its group
+        // can write, which the folder rule accepts when the user or root owns
+        // it (a private group and umask 002), a member of that group can
+        // still swap `mise` in the moment between this last check and the
+        // proof's run of it by its name. Closing that would need running the
+        // file through its handle, which the built runner does not do.
         if !ours() {
-            return Err(unproved(None));
+            return Err(unproved(false, None));
         }
-        if let Err(kind) = prove(&mise).await {
-            if ours() {
-                // Its own file: the next lookup must not find a mise that
-                // does not run.
-                let _ = std::fs::remove_file(&mise);
-            }
-            return Err(unproved(kind));
+        if let Err(kind) = prove(&mise, &ours).await {
+            // Its own file only: the next lookup must not find a mise that
+            // does not run.
+            let removed = ours() && std::fs::remove_file(&mise).is_ok();
+            return Err(unproved(removed, kind));
         }
         Ok(mise)
     }
@@ -523,30 +542,57 @@ fn own_home(home: &Path, uid: u32) -> bool {
 
 /// One of `~/.local` and `~/.local/bin`: made with mode 0755 when missing,
 /// then set to 0755 (to undo a stricter umask; made at 0755, it is never
-/// wider for a moment). One already there, a link to a folder among them,
+/// wider for a moment) through a handle that follows no link
+/// ([`set_folder_mode`]). One already there, a link to a folder among them,
 /// is left exactly as it is.
 fn make_folder(dir: &Path) -> io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o755);
-    match builder.create(dir) {
-        Ok(()) => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))?;
-            }
-            Ok(())
-        }
+    let made = {
+        let mut builder = std::fs::DirBuilder::new();
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o755);
+        builder.create(dir)
+    };
+    #[cfg(not(unix))]
+    let made = std::fs::DirBuilder::new().create(dir);
+    match made {
+        Ok(()) => set_folder_mode(dir),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) => Err(e),
     }
 }
 
-/// `~/.local/bin`, links followed, must be a folder (else `FileSystem`: a
-/// file, a dangling link) that the daemon's user or root owns and the
-/// lookup's folder rule accepts (else `OthersCanWrite`): no other user can
-/// then swap what is placed in it, and the next lookup finds it.
+/// Mode 0755 for the folder this install just made at `dir`, set through a
+/// handle opened on that name without following a link (`O_DIRECTORY |
+/// O_NOFOLLOW`), never by path: should another user have swapped the folder
+/// for a link meanwhile, the open fails and nothing the link names is
+/// changed.
+#[cfg(unix)]
+fn set_folder_mode(dir: &Path) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    let folder = rustix::fs::open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    rustix::fs::fchmod(&folder, Mode::from_raw_mode(0o755))?;
+    Ok(())
+}
+
+/// No modes here.
+#[cfg(not(unix))]
+fn set_folder_mode(_: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// A folder on the way to mise (the home, `~/.local`, `~/.local/bin`),
+/// links followed, must be a folder (else `FileSystem`: a file, a dangling
+/// link) that the daemon's user or root owns and the lookup's folder rule
+/// accepts (else `OthersCanWrite`): writable by no other user, and by its
+/// group only when the user or root owns it. So no other user can swap what
+/// is placed in it, and the next lookup finds it. What the rule does not
+/// close: a folder its group can write is accepted when the user or root
+/// owns it (a private group and umask 002), so a member of that group can
+/// still swap what is in it (the window written beside the proof).
 fn check_folder(folder: &Path) -> Result<(), Failure> {
     let no_folder = MiseInstallError::Write(WriteReason::FileSystem);
     let meta = match std::fs::metadata(folder) {
@@ -734,8 +780,9 @@ fn placed_is_ours(path: &Path, placed: &Placed) -> bool {
 /// (so it neither asks the network for its releases nor prints update
 /// warnings), its standard output's first line only: its first version must
 /// be `MISE_VERSION`. Else `Err`, with an I/O error's kind when it could not
-/// start or be followed.
-async fn prove(mise: &Path) -> Result<(), Option<io::ErrorKind>> {
+/// start or be followed. `ours` is asked again before it is tried once more
+/// ([`proved`]).
+async fn prove(mise: &Path, ours: impl Fn() -> bool) -> Result<(), Option<io::ErrorKind>> {
     let run = || {
         run_command(
             command_at(mise, &["--version".to_string()]),
@@ -745,9 +792,24 @@ async fn prove(mise: &Path) -> Result<(), Option<io::ErrorKind>> {
             FirstLine,
         )
     };
+    proved(run, ours).await
+}
+
+/// The proof's rule, given its run: tried once more only after "text file
+/// busy" ([`proof_retries`]), after a pause and only while `ours()` still
+/// holds (the file at the name is still the one this install placed); else
+/// `Err(None)`, and it is not run again.
+async fn proved<R, F>(mut run: R, ours: impl Fn() -> bool) -> Result<(), Option<io::ErrorKind>>
+where
+    R: FnMut() -> F,
+    F: std::future::Future<Output = Result<Option<String>, RunError>>,
+{
     let mut answer = run().await;
     if answer.as_ref().is_err_and(proof_retries) {
         tokio::time::sleep(PROOF_RETRY).await;
+        if !ours() {
+            return Err(None);
+        }
         answer = run().await;
     }
     match answer {
@@ -900,6 +962,7 @@ mod tests {
     }
 
     /// A release for this build's machine that no test serves.
+    #[cfg(unix)]
     fn this_machine() -> Vec<MiseRelease> {
         vec![MiseRelease {
             target: build_target().leak(),
@@ -1153,6 +1216,77 @@ mod tests {
         ] {
             assert!(!proof_retries(&other), "{other:?}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_proof_is_tried_again_only_while_the_file_is_still_the_one_placed() {
+        use std::io::{Error, ErrorKind as K};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Busy at first, then the pinned version.
+        let runs = AtomicUsize::new(0);
+        let run = || {
+            let n = runs.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if n == 0 {
+                    Err(RunError::Spawn(Error::from(K::ExecutableFileBusy)))
+                } else {
+                    Ok(Some(format!("{MISE_VERSION} macos-arm64 (2026-11-16)")))
+                }
+            }
+        };
+        assert_eq!(proved(run, || false).await, Err(None));
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "not run again");
+        runs.store(0, Ordering::SeqCst);
+        assert_eq!(proved(run, || true).await, Ok(()));
+        assert_eq!(runs.load(Ordering::SeqCst), 2, "run again");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_made_folder_s_mode_is_set_through_a_handle_that_follows_no_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| {
+            std::fs::symlink_metadata(path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777
+        };
+        let dir = tempfile::TempDir::new().unwrap();
+        let private = dir.path().join("private");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // A link put where the made folder was: refused, its target unchanged.
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&private, &link).unwrap();
+        assert!(set_folder_mode(&link).is_err());
+        assert_eq!(mode(&private), 0o700);
+        let file = dir.path().join("a-file");
+        std::fs::write(&file, "").unwrap();
+        assert!(set_folder_mode(&file).is_err());
+        // The folder itself: 0755, whatever the umask made it.
+        set_folder_mode(&private).unwrap();
+        assert_eq!(mode(&private), 0o755);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_relative_home_is_no_home() {
+        // A relative path to a folder the user owns: refused for being relative.
+        let dir = tempfile::TempDir::new().unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let mut relative = PathBuf::new();
+        for _ in cwd.components().skip(1) {
+            relative.push("..");
+        }
+        let relative = relative.join(dir.path().strip_prefix("/").unwrap());
+        assert!(relative.is_relative() && relative.is_dir());
+        let at = |home: &Path| MiseInstaller::loopback(1, Vec::new(), home.into()).check_home();
+        assert_eq!(at(dir.path()), Ok(()));
+        assert_eq!(
+            at(&relative),
+            Err(MiseInstallError::Write(WriteReason::NoHome))
+        );
     }
 
     #[cfg(unix)]
