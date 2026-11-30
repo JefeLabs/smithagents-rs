@@ -92,6 +92,11 @@ pub struct Machine {
     /// that is not a link, can be listed and is not SmithAgents' own (`BinFolder::NotOurs`);
     /// None otherwise, or when the answer had no such lines.
     pub bin_others: Option<BinOthers>,
+    /// Whether what is mounted in the daemon's folder there can be told at all (`mounts=`): by
+    /// its mount table, else `df`, else `stat`. False only for `mounts=unknown`: a copy would
+    /// then be refused, so the run stops before it (`RemoteError::CannotTellMounts`). An answer
+    /// without the line (an older script's) reads as true.
+    pub mounts_known: bool,
 }
 
 impl Machine {
@@ -135,19 +140,22 @@ pub enum BinFolder {
     Absent,
     /// A folder that is SmithAgents' own (`bin=ours`): a real folder, not a link, that could be
     /// listed and is empty or holds, hidden entries included, nothing but the daemon's program as
-    /// a plain file that is not a link and the plugins' folder as a folder that is not a link, on
-    /// the file system of `bin` itself (`df -P`). The kind counts, not only the name: a folder or
-    /// a link named as the program, a file or a link named as the plugins' folder, is not. An
-    /// install may replace it.
+    /// a plain file that is not a link and the plugins' folder as a folder that is not a link,
+    /// with nothing mounted at it or anywhere below it, as the first of these that can tell says:
+    /// the mount table there, else `df -P` of it and of each folder in it (the file system and
+    /// the mount point), else `stat`'s device numbers. The kind counts, not only the name: a
+    /// folder or a link named as the program, a file or a link named as the plugins' folder, is
+    /// not. An install may replace it.
     Ours,
     /// Anything else (`bin=other`): a folder that holds other files (the `bin` of `~/.local` or
     /// `/usr/local`), a hidden one included, or an entry of another kind than its name says, a
-    /// plugins' folder mounted from another file system (or one whose file system cannot be
-    /// told: no `df`, one that fails), a folder that cannot be listed or whose `ls -A` lists
-    /// another number of entries than the shell saw, a link, a file. No copy or activation
-    /// touches it. Where `bin` holds the daemon's program, a plugins' folder on another file
-    /// system is named as an entry that is not SmithAgents' own (`StrayInBin`); a listing that
-    /// does not agree names nothing (`ForeignBin`).
+    /// folder with something mounted at it or below it (another file system, or a folder of the
+    /// same one bound there), or one where nothing can tell, a folder that cannot be listed or
+    /// whose `ls -A` lists another number of entries than the shell saw, a link, a file. No copy
+    /// or activation touches it: an upgrade would remove what is mounted there with `bin.old`.
+    /// A mount, and a listing that does not agree, name nothing (`ForeignBin`, whose sentence
+    /// says to choose another folder: removing a mount point's contents is the harm this
+    /// prevents).
     NotOurs,
 }
 
@@ -282,7 +290,8 @@ impl Tools {
 /// digits alone, else not known; `login_shell` is `text::line`'d to 200
 /// characters, None when nothing is left of it. With `bin=other` only,
 /// `bin_daemon`, `bin_others` and the `bin_other` lines are read
-/// ([`BinOthers`]).
+/// ([`BinOthers`]). `mounts=unknown` alone makes `mounts_known` false: any
+/// other value, or no such line (an older script's), reads as known.
 pub fn parse_machine(stdout: &str) -> Result<(CheckReport, Machine), RemoteError> {
     let check = parse_check(stdout)?;
     let keys = Keys::after(stdout, MACHINE_MARKER).ok_or_else(|| {
@@ -317,6 +326,7 @@ pub fn parse_machine(stdout: &str) -> Result<(CheckReport, Machine), RemoteError
             Some(BinFolder::NotOurs) => bin_others(&keys),
             _ => None,
         },
+        mounts_known: keys.get("mounts") != Some("unknown"),
     };
     Ok((check, machine))
 }
@@ -525,6 +535,7 @@ mod tests {
                 user_manager: Some(false),
                 port_listening: None,
                 bin_others: None,
+                mounts_known: true,
             }
         );
         let machine = |changes: &[&str]| {
@@ -560,6 +571,7 @@ mod tests {
                 user_manager: Some(true),
                 port_listening: Some(true),
                 bin_others: None,
+                mounts_known: true,
             }
         );
         // A number is digits alone, and one too large to be bytes is none.
@@ -585,6 +597,18 @@ mod tests {
             parse_machine(&machine_answer(&without_bin)).unwrap().1.bin,
             None
         );
+        // What is mounted in the daemon's folder: not known only when the
+        // script says so; an older script's answer, without the line,
+        // reads as known.
+        assert!(!machine(&["mounts=unknown"]).mounts_known);
+        for mounts in [
+            "mounts=known",
+            "mounts=",
+            "mounts=Unknown",
+            "mounts=unknown ",
+        ] {
+            assert!(machine(&[mounts]).mounts_known, "{mounts}");
+        }
         // A reading that is neither 1 nor 0 is none.
         let odd = machine(&[
             "writable=yes",

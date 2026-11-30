@@ -15,8 +15,8 @@
 //! fragments joined when they are compiled (`home!`, `running!`, `stop!`,
 //! `start_body!`, `check_body!`, `login_path!` and the rest). What varies
 //! (the home, the listen address, the HTTPS port, the version line a copy
-//! needs, the number of entries it is sent, and the two fixed folders the
-//! tools' check searches) reaches a script only as a
+//! needs, the number of entries it is sent, the two fixed folders the
+//! tools' check searches, and the mount table's path) reaches a script only as a
 //! positional argument, used only inside double quotes: never through
 //! `eval`, never unquoted, never as a command's name. A line is printed
 //! with `printf "key=%s" "$v"; echo`, so no value is ever read as a format.
@@ -295,22 +295,153 @@ macro_rules! newline {
     };
 }
 
-/// The name of the file system the folder `$path` is on (a quoted word of
-/// the script, such as `"$od"`), as a command substitution: the first field
-/// of the second line `df -P` prints for it, printed only when `df` exited
-/// 0 and printed exactly two lines, the second's fifth field being the
-/// capacity (it ends in `%`); else nothing. A file system whose name holds
-/// a blank shifts the fields, so its fifth is not the capacity: two names
-/// that share their first word are never read as one. Its variables are
-/// those of a subshell.
-macro_rules! file_system_of {
+/// `oq`: a line break, for a `case` pattern: as `newline!` makes `n`, which
+/// COPY and ACTIVATE use for another value.
+macro_rules! line_break {
+    () => {
+        "oq=\"$(printf x; echo; printf x)\"; oq=\"${oq#x}\"; oq=\"${oq%x}\"; "
+    };
+}
+
+/// The file system the folder `$path` is on and its mount point (a quoted
+/// word of the script, such as `"$od"`), as a command substitution: the
+/// first and the last field of the second line `df -P` prints for it, a
+/// blank between them, printed only when `df` exited 0 and printed exactly
+/// two lines, the second's fifth field being the capacity (it ends in `%`);
+/// else nothing, and nothing can be told by `df` there. A file system whose
+/// name holds a blank shifts the fields, so its fifth is not the capacity:
+/// two names that share their first word are never read as one. The mount
+/// point is the rest of the line, blanks and all. Its variables are those
+/// of a subshell.
+macro_rules! file_system_at {
     ($path:literal) => {
         concat!(
             "$({ df -P ",
             $path,
             " 2>/dev/null && echo smithagents_df=0; } ",
             "| { read -r x; read -r x y y y z y; read -r w; ",
-            "[ \"$w\" = smithagents_df=0 ] && [ \"${z%?}%\" = \"$z\" ] && printf \"%s\" \"$x\"; })"
+            "[ \"$w\" = smithagents_df=0 ] && [ \"${z%?}%\" = \"$z\" ] ",
+            "&& printf \"%s %s\" \"$x\" \"$y\"; })"
+        )
+    };
+}
+
+/// The device number of the folder `$path` (a quoted word of the script),
+/// as a command substitution: what `stat -c %d` prints (GNU, busybox), else
+/// `stat -f %d` (BSD, macOS). See `only_digits!`.
+macro_rules! device_of {
+    ($path:literal) => {
+        concat!(
+            "$(stat -c %d ",
+            $path,
+            " 2>/dev/null || stat -f %d ",
+            $path,
+            " 2>/dev/null)"
+        )
+    };
+}
+
+/// Empties the variable `$var` (a name) unless it is digits alone, read one
+/// character at a time with `case`, as `digits!` reads one; `ou` is used up.
+macro_rules! only_digits {
+    ($var:literal) => {
+        concat!(
+            "ou=\"$",
+            $var,
+            "\"; while [ -n \"$ou\" ]; do case \"$ou\" in [0123456789]*) ou=\"${ou#?}\";; *) ",
+            $var,
+            "=; ou=;; esac; done; "
+        )
+    };
+}
+
+/// `op`: the physical path of the folder `od` (`cd -P`, `pwd -P`), when the
+/// mount table `ot` names (an argument of the script, used only inside
+/// double quotes) can be read and its escapes can be written; else empty.
+/// The table writes a blank, a tab, a line break and a backslash of a mount
+/// point as a backslash and three octal digits. The script's text holds no
+/// backslash, so `oh` is the one `od -c` prints for a line break (POSIX
+/// writes it `\n`), kept only when `printf %b` reads it and `0101` as `A`;
+/// `oj` is a tab, `printf %b` of it and `0011`. Needs `oq` (`line_break!`).
+macro_rules! table_ready {
+    () => {
+        concat!(
+            "op=; oh=; if [ -n \"$ot\" ] && [ -r \"$ot\" ]; then ",
+            "oh=\"$(printf \"%s\" \"$oq\" | od -c 2>/dev/null)\"; oh=\"${oh%%n*}\"; ",
+            "oh=\"${oh#\"${oh%?}\"}\"; ",
+            "if [ -n \"$oh\" ] && [ \"$(printf \"%b\" \"${oh}0101\")\" = A ]; then ",
+            "oj=\"$(printf \"%b\" \"${oh}0011\")\"; ",
+            "op=\"$(CDPATH= cd -P \"$od\" 2>/dev/null >/dev/null && pwd -P)\"; fi; fi; "
+        )
+    };
+}
+
+/// `os=1` when a mount point the table `ot` lists is `op` or lies below it,
+/// and `ov` emptied (the table could tell); after `table_ready!`, with `op`
+/// set. The path is written as the table writes its mount points, `oz`
+/// (the four characters escaped) and `o2` (a `#` too, which newer kernels
+/// escape as well), and each line's fifth field, read with `read -r`, is
+/// compared with both as it is. The table is not unescaped with `printf
+/// %b`: that reads `\040` followed by an octal digit (a blank then `1`, say)
+/// as one number. A line is a hit when its mount point is the path, or
+/// begins with it and a `/`, never another folder whose name only begins
+/// the same (`bin/pluginsX`).
+macro_rules! table_says {
+    () => {
+        concat!(
+            "oz=; o2=; or=\"$op\"; while [ -n \"$or\" ]; do ou=\"${or%\"${or#?}\"}\"; or=\"${or#?}\"; ",
+            "if [ \"$ou\" = \" \" ]; then ou=\"${oh}040\"; elif [ \"$ou\" = \"$oj\" ]; then ",
+            "ou=\"${oh}011\"; elif [ \"$ou\" = \"$oq\" ]; then ou=\"${oh}012\"; ",
+            "elif [ \"$ou\" = \"$oh\" ]; then ou=\"${oh}134\"; fi; oz=\"$oz$ou\"; ",
+            "if [ \"$ou\" = \"#\" ]; then ou=\"${oh}043\"; fi; o2=\"$o2$ou\"; done; ",
+            "ov=; while read -r oy oy oy oy oy ou; do case \"$oy\" in ",
+            "\"$oz\"|\"$oz\"/*|\"$o2\"|\"$o2\"/*) os=1;; esac; done < \"$ot\"; "
+        )
+    };
+}
+
+/// `om=1` when something is mounted at the folder `od` or anywhere below
+/// it, `om=0` when nothing is, `om` empty when nothing can tell, by the
+/// first of these that can:
+/// 1. its mount table (`table_ready!`, `table_says!`);
+/// 2. else `df -P` of `od` and of each folder directly in it (not a link):
+///    a mount there shows another file system or another mount point
+///    (`file_system_at!`); one answer that cannot be read is "cannot tell
+///    by this way";
+/// 3. else the device numbers of the same folders (`device_of!`, digits
+///    alone, else "cannot tell by this way").
+///
+/// `df` and `stat` see a mount only where it is a folder directly in `od`;
+/// and `stat` does not see a folder of the same file system bound there,
+/// which the table does, and GNU's `df` by its mount point. Its variables
+/// are `os`, `ov`, `op`, `oh`, `oj`, `oz`, `o2`, `or`, `oy`, `ou`, `of`,
+/// `og` and `oe`.
+macro_rules! mounts {
+    () => {
+        concat!(
+            "os=; ov=1; ",
+            table_ready!(),
+            "if [ -n \"$op\" ]; then ",
+            table_says!(),
+            "fi; if [ -z \"$os\" ] && [ -n \"$ov\" ]; then of=\"",
+            file_system_at!("\"$od\""),
+            "\"; if [ -n \"$of\" ]; then ov=; for oe in \"$od\"/* \"$od\"/.*; do ",
+            "case \"${oe##*/}\" in .|..) ;; *) if [ -h \"$oe\" ]; then :; elif [ -d \"$oe\" ]; then og=\"",
+            file_system_at!("\"$oe\""),
+            "\"; if [ -z \"$og\" ]; then ov=1; elif [ \"$og\" = \"$of\" ]; then :; else os=1; fi; ",
+            "fi;; esac; done; fi; fi; ",
+            "if [ -z \"$os\" ] && [ -n \"$ov\" ]; then of=\"",
+            device_of!("\"$od\""),
+            "\"; ",
+            only_digits!("of"),
+            "if [ -n \"$of\" ]; then ov=; for oe in \"$od\"/* \"$od\"/.*; do ",
+            "case \"${oe##*/}\" in .|..) ;; *) if [ -h \"$oe\" ]; then :; elif [ -d \"$oe\" ]; then og=\"",
+            device_of!("\"$oe\""),
+            "\"; ",
+            only_digits!("og"),
+            "if [ -z \"$og\" ]; then ov=1; elif [ \"$og\" = \"$of\" ]; then :; else os=1; fi; ",
+            "fi;; esac; done; fi; fi; ",
+            "om=; if [ -n \"$os\" ]; then om=1; elif [ -z \"$ov\" ]; then om=0; fi; "
         )
     };
 }
@@ -321,17 +452,18 @@ macro_rules! file_system_of {
 /// entry of which, hidden ones included, is one a bundle's top level can
 /// hold, of its kind there: the daemon's program as a plain file that is
 /// not a link (`daemon_name!`), the plugins' folder as a folder that is not
-/// a link (`plugins_name!`), on the file system of `od` itself. An empty
-/// folder is one (nothing is lost). Anything else is not: a folder the
-/// owner keeps programs of their own in (the `bin` of `~/.local` or of
-/// `/usr/local`), one holding a hidden file (a `.DS_Store`), a folder or a
-/// link named as the daemon's program, a file or a link named as the
-/// plugins' folder, a plugins' folder mounted from another file system, a
-/// folder that cannot be listed, a link, a file. Every script tests so a
-/// folder it did not itself make in the same run before it removes,
-/// replaces or moves it, and touches nothing when one is not; it removes
-/// or moves without that test only what it made: a copy its own
-/// `bin.part`, an activation the `bin.old` it moved `bin` to.
+/// a link (`plugins_name!`); and nothing is mounted at it or anywhere below
+/// it (`mounts!`). An empty folder is one (nothing is lost). Anything else
+/// is not: a folder the owner keeps programs of their own in (the `bin` of
+/// `~/.local` or of `/usr/local`), one holding a hidden file (a
+/// `.DS_Store`), a folder or a link named as the daemon's program, a file
+/// or a link named as the plugins' folder, a folder with something mounted
+/// in it, one where nothing can tell, a folder that cannot be listed, a
+/// link, a file. Every script tests so a folder it did not itself make in
+/// the same run before it removes, replaces or moves it, and touches
+/// nothing when one is not; it removes or moves without that test only what
+/// it made: a copy its own `bin.part`, an activation the `bin.old` it moved
+/// `bin` to.
 ///
 /// A folder can be listed when its mode says so (`-r`, `-x`) and `ls -A`
 /// lists it: where the mode says yes and the listing fails (an ACL, a
@@ -340,56 +472,60 @@ macro_rules! file_system_of {
 /// of `"$od"/*` and `"$od"/.*` (`.` and `..` left out); a pattern that
 /// matched nothing stays as it is, and is told from a file of that name by
 /// `-e` and `-h`. A kind is tested with `-h` first, since `-f` and `-d`
-/// follow a link. What lies deeper (in `plugins/`) is not looked at. The
-/// entries the patterns gave are counted, and their number must be the
-/// number of lines `ls -A` prints for the folder, else it is not
-/// SmithAgents' own, and is read as a folder that could not be listed: an
-/// entry the patterns did not see is never passed over. A name that holds
-/// a line break makes `ls` print more lines than there are entries, so
-/// such a folder errs the same safe way (where `ls` prints it on one line,
-/// the name is one of those not SmithAgents' own anyway).
+/// follow a link. The entries the patterns gave are counted, and the number
+/// of lines `ls -A` prints must be that number, or that number and the
+/// line breaks in their names (an `ls` that prints a name as it is prints
+/// such a name on more than one line; one that prints it as `?` on one);
+/// else it is not SmithAgents' own, and reads as a folder that could not be
+/// listed: an entry the patterns did not see is never passed over.
 ///
-/// The plugins' folder must be on the file system of `od`
-/// (`file_system_of!` of each, both read, and the same name): a folder
-/// mounted there passes every test of its kind, and an upgrade would then
-/// remove what is mounted there with `bin.old` (GNU and busybox `rm -r`
-/// cross into a mounted file system). Where that cannot be told (no `df`,
-/// a `df` that fails, an answer that cannot be read), it is not
-/// SmithAgents' own. `df` names the file system a folder is on, so a
-/// folder of the same file system mounted there again (a bind mount) is
-/// not told apart.
+/// Something mounted at the folder or below it makes it not SmithAgents'
+/// own as a whole: a folder mounted there, from another file system or a
+/// folder of the same one bound there, passes every test of its kind, and
+/// an upgrade would then remove what is mounted there with `bin.old` (GNU
+/// and busybox `rm -r` cross into a mounted file system). Where nothing can
+/// tell, it is not either. Both read as a folder that could not be listed
+/// (`ol` empty): the machine check names nothing in it (`ForeignBin`,
+/// whose sentence tells the owner to choose another folder, never to
+/// remove what is there). The mount table is `ot`, the path each script
+/// takes as its last argument (`/proc/self/mountinfo`, the client's
+/// `MOUNT_TABLE`): no table, no `df` and no `stat` that can tell is what
+/// the machine check's `mounts=unknown` says before any copy.
 ///
 /// It also leaves what the machine check names: `ol=1` when `od` is a real
 /// folder that could be listed (else empty), `ob=1` when the daemon's
 /// program is there as a plain file that is not a link (else `0`), and in
 /// `oc` how many of its entries are not SmithAgents' own. For each of
 /// these, with `oe` its path, it runs `$each` (`ours!()`: nothing). Its
-/// other variables are `ox`, `on` (the entries counted), `of` and `og`
-/// (the two file systems' names).
+/// other variables are `ox`, `on` (the entries counted), `oa` (the line
+/// breaks in their names), `oq` (`line_break!`), `om` and those of
+/// `mounts!`.
 macro_rules! ours {
     () => {
         ours!("")
     };
     ($each:literal) => {
         concat!(
-            "ok=1; ol=; ob=0; oc=0; if [ -h \"$od\" ]; then ok=; elif [ -d \"$od\" ]; then ",
-            "if [ -r \"$od\" ] && [ -x \"$od\" ] && ls -A \"$od\" >/dev/null 2>&1; then ol=1; on=0; ",
+            "ok=1; ol=; ob=0; oc=0; ",
+            line_break!(),
+            "if [ -h \"$od\" ]; then ok=; elif [ -d \"$od\" ]; then ",
+            "if [ -r \"$od\" ] && [ -x \"$od\" ] && ls -A \"$od\" >/dev/null 2>&1; then ",
+            "ol=1; on=0; oa=0; ",
             "for oe in \"$od\"/* \"$od\"/.*; do ox=1; case \"${oe##*/}\" in .|..) ox=;; ",
             daemon_name!(),
             ") on=$((on+1)); if [ -h \"$oe\" ]; then :; elif [ -f \"$oe\" ]; then ox=; ob=1; fi;; ",
             plugins_name!(),
-            ") on=$((on+1)); if [ -h \"$oe\" ]; then :; elif [ -d \"$oe\" ]; then ",
-            "of=\"",
-            file_system_of!("\"$od\""),
-            "\"; og=\"",
-            file_system_of!("\"$oe\""),
-            "\"; if [ -n \"$of\" ] && [ \"$of\" = \"$og\" ]; then ox=; fi; fi;; ",
-            "*) if [ -e \"$oe\" ] || [ -h \"$oe\" ]; then on=$((on+1)); else ox=; fi;; esac; ",
+            ") on=$((on+1)); if [ -h \"$oe\" ]; then :; elif [ -d \"$oe\" ]; then ox=; fi;; ",
+            "*) if [ -e \"$oe\" ] || [ -h \"$oe\" ]; then on=$((on+1)); ou=\"${oe##*/}\"; ",
+            "while :; do case \"$ou\" in *\"$oq\"*) ou=\"${ou#*\"$oq\"}\"; oa=$((oa+1));; ",
+            "*) break;; esac; done; else ox=; fi;; esac; ",
             "if [ -n \"$ox\" ]; then ok=; oc=$((oc+1)); ",
             $each,
-            "fi; done; ",
-            "if [ \"$(ls -A \"$od\" 2>/dev/null | wc -l | tr -d \" \")\" = \"$on\" ]; then :; ",
-            "else ok=; ol=; fi; else ok=; fi; elif [ -e \"$od\" ]; then ok=; fi; "
+            "fi; done; ou=\"$(ls -A \"$od\" 2>/dev/null | wc -l | tr -d \" \")\"; ",
+            "if [ \"$ou\" = \"$on\" ] || [ \"$ou\" = \"$((on+oa))\" ]; then :; else ok=; ol=; fi; ",
+            mounts!(),
+            "if [ \"$om\" = 0 ]; then :; else ok=; ol=; fi; ",
+            "else ok=; fi; elif [ -e \"$od\" ]; then ok=; fi; "
         )
     };
 }
@@ -443,7 +579,8 @@ macro_rules! login_path {
 pub const CHECK_SCRIPT: Script = checked(check_body!());
 
 /// "Check the machine", its first call: the home as the owner typed it
-/// (`$1`) and the daemon's HTTPS port (`$2`, digits, or empty for none).
+/// (`$1`), the daemon's HTTPS port (`$2`, digits, or empty for none) and
+/// the mount table to read (`$3`, `/proc/self/mountinfo`: see `ours!`).
 ///
 /// It runs the check whole ([`CHECK_SCRIPT`]), then prints
 /// `smithagents_machine=1` and a line for each of these, each value on one
@@ -454,14 +591,13 @@ pub const CHECK_SCRIPT: Script = checked(check_body!());
 /// - `bin=none|ours|other`: what `bin` in the home is: nothing, a folder
 ///   that is SmithAgents' own (`ours!`: a real folder that could be listed,
 ///   empty, or holding the daemon's program as a plain file and the
-///   plugins' folder as a folder on the same file system, neither a link,
-///   and nothing else, hidden entries included: kinds, not only names), or
-///   anything else (a folder that holds other files or a hidden one, an
-///   entry of SmithAgents' name and another kind, a plugins' folder on
-///   another file system or one whose file system cannot be told, a folder
-///   that cannot be listed or whose listing holds an entry the shell did
-///   not see, a link, a file), which a copy and an activation refuse to
-///   touch;
+///   plugins' folder as a folder, neither a link, and nothing else, hidden
+///   entries included: kinds, not only names; and nothing mounted at it or
+///   below it), or anything else (a folder that holds other files or a
+///   hidden one, an entry of SmithAgents' name and another kind, a folder
+///   with something mounted in it or where nothing can tell, a folder that
+///   cannot be listed or whose listing holds an entry the shell did not
+///   see, a link, a file), which a copy and an activation refuse to touch;
 /// - `writable=1|0|`: `test -w` of the home, or of the nearest folder above
 ///   it that exists (where an install would make it); empty when none was
 ///   found (a home that is not an absolute path);
@@ -498,7 +634,16 @@ pub const CHECK_SCRIPT: Script = checked(check_body!());
 ///   each, for the first five whose names hold no line break, in the order
 ///   the shell listed them. A name with a line break is counted and not
 ///   printed, so nothing it holds can be read as a line, or a key, of its
-///   own.
+///   own;
+/// - last, `mounts=known|unknown`: whether what is mounted in the daemon's
+///   folder can be told at all, at the home or the nearest folder above it
+///   that exists (where `writable=` is read): its mount table can be read
+///   and its escapes written (`table_ready!`), else `df -P` prints an
+///   answer that can be read for it (`file_system_at!`), else `stat` a
+///   device number (`device_of!`). `unknown` where none can, or where no
+///   such folder was found: the copy and the activation would then read
+///   every folder there as not SmithAgents' own (`ours!`), the copy's own
+///   `bin.new` too, so the run stops before the copy.
 ///
 /// Without a usable `timeout`, neither logind nor the user's service
 /// manager is asked anything, and their three lines are empty. Each
@@ -508,7 +653,7 @@ pub const CHECK_SCRIPT: Script = checked(check_body!());
 /// mode, starts nothing that stays, and reads no lockfile but the check's.
 pub const MACHINE_SCRIPT: Script = checked(concat!(
     check_body!(),
-    "; echo smithagents_machine=1; ",
+    "; ot=\"$3\"; echo smithagents_machine=1; ",
     "s=\"${SHELL%%\"$n\"*}\"; printf \"login_shell=%s\" \"$s\"; echo; ",
     "if command -v tar >/dev/null 2>&1; then echo tar=1; else echo tar=0; fi; ",
     "if [ -d \"$h\" ]; then echo home_exists=1; else echo home_exists=0; fi; ",
@@ -551,7 +696,17 @@ pub const MACHINE_SCRIPT: Script = checked(concat!(
     "if [ \"$st\" = 0A ]; then o=1; fi;; esac; done < \"$f\"; fi; done; fi; ",
     "printf \"port_listening=%s\" \"$o\"; echo; ",
     "if [ -z \"$ok\" ] && [ -n \"$ol\" ]; then printf \"bin_daemon=%s\" \"$ob\"; echo; ",
-    "printf \"bin_others=%s\" \"$oc\"; echo; printf \"%s\" \"$ow\"; fi",
+    "printf \"bin_others=%s\" \"$oc\"; echo; printf \"%s\" \"$ow\"; fi; ",
+    "ov=1; if [ -n \"$d\" ]; then od=\"$d\"; ",
+    table_ready!(),
+    "if [ -n \"$op\" ]; then ov=; else of=\"",
+    file_system_at!("\"$od\""),
+    "\"; if [ -n \"$of\" ]; then ov=; else of=\"",
+    device_of!("\"$od\""),
+    "\"; ",
+    only_digits!("of"),
+    "[ -z \"$of\" ] || ov=; fi; fi; fi; ",
+    "if [ -n \"$ov\" ]; then echo mounts=unknown; else echo mounts=known; fi",
 ));
 
 /// The `perl` program that bounds a tool's `--version` where the machine
@@ -610,7 +765,10 @@ macro_rules! perl_watch {
 /// it out, and so is one that holds a `:`, which a `PATH` cannot hold. The
 /// daemon reads `HOME`, `MISE_DATA_DIR` and `XDG_DATA_HOME` from the same
 /// kind of session as this script's, so it finds the same shims folder.
-/// Its other variables are `fr`, `fd`, `fm`, `fs` and `fh`.
+/// Of these folders, in this order, the finder takes the first program it
+/// trusts (`CommandFinder::find`, `is_trusted_dir`, `is_trusted_executable`
+/// there): the tools' check walks them and takes the same one
+/// (`trusted!`). Its other variables are `fr`, `fd`, `fm`, `fs` and `fh`.
 macro_rules! finder_path {
     () => {
         concat!(
@@ -627,6 +785,47 @@ macro_rules! finder_path {
     };
 }
 
+/// `fo`: the mode `ls -lndL` prints for `$path` (a quoted word of the
+/// script), a link followed (`-L`), as the finder's `metadata` follows it;
+/// `fw`: its owner's number (`-n`). Both empty where `ls` prints nothing.
+macro_rules! mode_and_owner {
+    ($path:literal) => {
+        concat!(
+            "fo=\"$(ls -lndL ",
+            $path,
+            " 2>/dev/null | { read -r w x z x; printf \"%s %s\" \"$w\" \"$z\"; })\"; ",
+            "fw=\"${fo#* }\"; fo=\"${fo%% *}\"; "
+        )
+    };
+}
+
+/// `fk=1` when the daemon's finder would take the program `$fd/$c` (see
+/// `finder_path!`), else `fk` empty, as `is_trusted_dir` and
+/// `is_trusted_executable` in `crates/plugin-host/src/commands.rs` judge
+/// it: the folder `$fd` is a folder (a link followed) that others cannot
+/// write, and that its group can write only when root or this user (`fu`,
+/// `id -u`) owns it (`dir_mode_ok`); the program is a regular file (a link
+/// followed, as a mise shim is: it is still found at its own path), owned
+/// by root or this user, with an execute bit (`x`, or `s` or `t` over one),
+/// that neither its group nor others can write (`exe_mode_ok`). The mode is
+/// read by its letters with `case`: the type first, the group's write bit
+/// the sixth, others' the ninth.
+macro_rules! trusted {
+    () => {
+        concat!(
+            "fk=; ",
+            mode_and_owner!("\"$fd\""),
+            "case \"$fo\" in d*) fk=1;; esac; case \"$fo\" in ????????w*) fk=;; ",
+            "?????w*) [ \"$fw\" = 0 ] || [ \"$fw\" = \"$fu\" ] || fk=;; esac; ",
+            "if [ -n \"$fk\" ]; then fk=; ",
+            mode_and_owner!("\"$fd/$c\""),
+            "case \"$fo\" in -*) fk=1;; esac; case \"$fo\" in ?????w*|????????w*) fk=;; esac; ",
+            "[ \"$fw\" = 0 ] || [ \"$fw\" = \"$fu\" ] || fk=; ",
+            "case \"$fo\" in ???[xs]*|??????[xs]*|?????????[xt]*) ;; *) fk=;; esac; fi; "
+        )
+    };
+}
+
 /// "Check the machine", its second call, with the two fixed folders the
 /// daemon's finder searches as its arguments (`$1` and `$2`, the client's
 /// `FINDER_FIXED_DIRS`): the tools there, as the daemon there will find
@@ -639,22 +838,32 @@ macro_rules! finder_path {
 /// `<name>_version=` with the first line of what that program printed for
 /// `--version`, of the first 4 KiB, when it exited 0 (else, and for a tool
 /// not found, empty). `git` is looked up under the login shell's `PATH`
-/// (`login_path!`), as built; the four others under the folders the daemon
-/// there searches, in its order (`finder_path!`): that `PATH`, then mise's
-/// shims, the two arguments and `~/.local/bin`, so a program installed
-/// with mise or by an installer that writes to `~/.local/bin` is found
-/// where the login shell's `PATH` does not reach it.
+/// (`login_path!`, `command -v`), as built; the four others as the daemon
+/// there will find them: the first program its finder would take, walking
+/// the folders it searches in its order (`finder_path!`: that `PATH`, then
+/// mise's shims, the two arguments and `~/.local/bin`) and passing over
+/// what it would not trust (`trusted!`: a folder others can write, a
+/// program another user owns or its group can write). So a program
+/// installed with mise or by an installer that writes to `~/.local/bin` is
+/// found where the login shell's `PATH` does not reach it, and one the
+/// daemon would refuse is never said to be there.
 ///
-/// Each program runs with `PATH` the list it was found in, standard input
-/// from `/dev/null` and standard error thrown away, and with
-/// `MISE_DISABLE_UPDATE_WARNING=1`, `MISE_STATE_DIR=/dev/null/mise` and
-/// `CODEX_HOME=/dev/null/codex`; `agy` with `AGY_CLI_DISABLE_AUTO_UPDATE=true`
-/// too. Measured (decision 97): without these, `mise --version` and `codex
-/// --version` write on that machine and call out to the network; with
-/// them, each prints its version, exits 0, writes nothing and asks the
-/// network nothing. `claude --version`, and `agy --version` with its
-/// setting, write nothing as they are. A program found
-/// through mise's shims runs mise, so every program gets mise's two.
+/// Each program runs in `/` (as the daemon's own version check runs one,
+/// where no project's mise configuration applies), with `PATH` the list it
+/// was found in, standard input from `/dev/null` and standard error thrown
+/// away, and with `MISE_DISABLE_UPDATE_WARNING=1`,
+/// `MISE_STATE_DIR=/dev/null/mise`, `MISE_NOT_FOUND_AUTO_INSTALL=false` and
+/// `CODEX_HOME=/dev/null/codex`; `agy` with
+/// `AGY_CLI_DISABLE_AUTO_UPDATE=true` too. Measured (decision 97): without
+/// these, `mise --version` and `codex --version` write on that machine and
+/// call out to the network; with them, each prints its version, exits 0,
+/// writes nothing and asks the network nothing. `claude --version`, and
+/// `agy --version` with its setting, write nothing as they are. A program
+/// found through mise's shims runs mise, so every program gets mise's
+/// settings: and where mise's configuration names a version that is not
+/// installed, a shim begins installing it (measured: it writes a lockfile
+/// and changes mise's installs) unless `MISE_NOT_FOUND_AUTO_INSTALL` is
+/// false, which leaves it printing no version and writing nothing.
 /// `MISE_OFFLINE`, `MISE_QUIET` and `MISE_NO_CONFIG` do not stop mise's
 /// writes, and are not used.
 ///
@@ -702,7 +911,8 @@ macro_rules! finder_path {
 /// or busybox's `timeout`, a program that handles SIGTERM by exiting 0. A
 /// `case` pattern is never used inside the command substitution: bash 3.2
 /// ends the substitution at its `)`. It writes nothing, and neither do the
-/// programs it runs, as they are asked.
+/// `--version`s it runs, as they are asked. (The owner's login shell, read
+/// for its `PATH`, runs their profile as it is.)
 pub const TOOLS_SCRIPT: Script = checked(concat!(
     newline!(),
     login_path!(),
@@ -716,14 +926,19 @@ pub const TOOLS_SCRIPT: Script = checked(concat!(
     "pp=\"",
     perl_watch!(),
     "\"; else pl=; fi; fi; ",
-    "echo smithagents_tools=1; ",
+    "fu=\"$(id -u 2>/dev/null)\"; echo smithagents_tools=1; ",
     "for c in git mise claude agy codex; do ",
-    "s=\"$fp\"; if [ \"$c\" = git ]; then s=\"$p\"; fi; ",
-    "b=\"$(PATH=\"$s\"; command -v \"$c\" 2>/dev/null)\"; ",
+    "s=\"$fp\"; b=; if [ \"$c\" = git ]; then s=\"$p\"; ",
+    "b=\"$(PATH=\"$p\"; command -v \"$c\" 2>/dev/null)\"; ",
+    "else fr=\"$fp:\"; while [ -n \"$fr\" ]; do fd=\"${fr%%:*}\"; fr=\"${fr#*:}\"; ",
+    "if [ -n \"$fd\" ] && [ -e \"$fd/$c\" ]; then ",
+    trusted!(),
+    "if [ -n \"$fk\" ]; then b=\"$fd/$c\"; fr=; fi; fi; done; fi; ",
     "case \"$b\" in *\"$n\"*) b=;; /*) ;; *) b=;; esac; ",
     "v=; if [ -n \"$b\" ]; then v=\"$({ PATH=\"$s\"; export PATH; ",
     "MISE_DISABLE_UPDATE_WARNING=1; MISE_STATE_DIR=/dev/null/mise; CODEX_HOME=/dev/null/codex; ",
-    "export MISE_DISABLE_UPDATE_WARNING MISE_STATE_DIR CODEX_HOME; ",
+    "MISE_NOT_FOUND_AUTO_INSTALL=false; export MISE_DISABLE_UPDATE_WARNING MISE_STATE_DIR ",
+    "CODEX_HOME MISE_NOT_FOUND_AUTO_INSTALL; cd /; ",
     "if [ \"$c\" = agy ]; then AGY_CLI_DISABLE_AUTO_UPDATE=true; ",
     "export AGY_CLI_DISABLE_AUTO_UPDATE; fi; ",
     "if [ -n \"$tu\" ]; then \"$tm\" -k 1 5 \"$b\" --version; ",
@@ -857,18 +1072,19 @@ macro_rules! copy_failed {
 }
 
 /// The copy: the home as typed (`$1`), the version line this app needs
-/// (`$2`, `smithagentsd <version> protocol <n>`) and how many entries the
-/// stream holds (`$3`, digits alone), with the bundle's tar stream
-/// ([`super::write_tar`]) on its standard input.
+/// (`$2`, `smithagentsd <version> protocol <n>`), how many entries the
+/// stream holds (`$3`, digits alone) and the mount table to read (`$4`: see
+/// `ours!`), with the bundle's tar stream ([`super::write_tar`]) on its
+/// standard input.
 ///
 /// A home that is not an absolute path once `~/` is expanded prints
 /// `copied=0` and `failed=the folder is not an absolute path there`, and a
 /// count that is not digits alone (`digits!`) `copied=0` and `failed=the
 /// number of entries sent is not a number`: nothing is made. So is a
 /// `bin`, `bin.part` or `bin.new` there that is not SmithAgents' own
-/// (`ours!`, which reads a `plugins` in it on another file system than the
-/// folder, or one whose file system cannot be told, and a folder whose
-/// `ls -A` lists another number of entries than the shell saw, as not):
+/// (`ours!`, which reads a folder with something mounted at it or below
+/// it, or one where nothing can tell, and a folder whose `ls -A` lists
+/// another number of entries than the shell saw, as not):
 /// it prints `copied=0` and `not_ours=` with that name, which
 /// [`super::ops`] reads as the line `the folder <name> there is not a
 /// SmithAgents daemon's, and was left as it is` (a script cannot hold its
@@ -917,7 +1133,7 @@ macro_rules! copy_failed {
 /// lockfile is neither read nor printed.
 pub const COPY_SCRIPT: Script = checked(concat!(
     home!(),
-    "v=\"$2\"; w=\"$3\"; n=\"$h/bin.new\"; k=\"$h/bin.part\"; ",
+    "v=\"$2\"; w=\"$3\"; ot=\"$4\"; n=\"$h/bin.new\"; k=\"$h/bin.part\"; ",
     "case \"$h\" in /*) ;; *) echo copied=0; ",
     "echo \"failed=the folder is not an absolute path there\"; exit 0;; esac; ",
     "q=\"$w\"; ",
@@ -957,7 +1173,8 @@ pub const COPY_SCRIPT: Script = checked(concat!(
 ));
 
 /// The activation of a copy: the home as typed (`$1`) and the listen
-/// address (`$2`, empty for none), as for [`START_SCRIPT`].
+/// address (`$2`, empty for none), as for [`START_SCRIPT`], and the mount
+/// table to read (`$3`: see `ours!`).
 ///
 /// First, before it looks at anything else: where `bin` is missing and
 /// `bin.old` is there (an activation that ended between its two moves),
@@ -969,9 +1186,9 @@ pub const COPY_SCRIPT: Script = checked(concat!(
 /// (`ours!`): one that is not prints `moved=0` and `not_ours=` with its
 /// name (read as the copy's is), and nothing is stopped, moved or
 /// removed: `bin` in a folder the owner chose may be theirs
-/// (`~/.local/bin`, `/usr/local/bin`), and a `plugins` in it on another
-/// file system than `bin` (one mounted there; or one whose file system
-/// cannot be told) would be removed with `bin.old`. Otherwise it stops
+/// (`~/.local/bin`, `/usr/local/bin`), and what is mounted in it (a
+/// `plugins` mounted or bound there), or a folder where nothing can tell,
+/// would be removed with `bin.old`. Otherwise it stops
 /// the daemon (`stop!`, which prints `stopped=`); one that did not stop
 /// ends it there, with nothing moved. Then `bin.old` is removed, `bin`
 /// (when there: a first install has none) moved to `bin.old` (`y=1` once
@@ -993,7 +1210,7 @@ pub const COPY_SCRIPT: Script = checked(concat!(
 /// lockfile's line on standard output only.
 pub const ACTIVATE_SCRIPT: Script = checked(concat!(
     home!(),
-    "b=\"$h/bin\"; o=\"$h/bin.old\"; n=\"$h/bin.new\"; ",
+    "ot=\"$3\"; b=\"$h/bin\"; o=\"$h/bin.old\"; n=\"$h/bin.new\"; ",
     "if [ -e \"$b\" ] || [ -h \"$b\" ]; then :; elif [ -e \"$o\" ] || [ -h \"$o\" ]; then ",
     "od=\"$o\"; ",
     ours!(),
@@ -1507,8 +1724,9 @@ mod tests {
 
         /// The five tools on the fake machine's `PATH`, each answering
         /// `--version` alone with its line of [`TOOL_LINES`], writing the
-        /// `PATH` it was given to `<name>.path` and the whole environment it
-        /// was run with to `<name>.env` (`/usr/bin/env`'s lines). `agy`
+        /// `PATH` it was given to `<name>.path`, the whole environment it
+        /// was run with to `<name>.env` (`/usr/bin/env`'s lines) and the
+        /// folder it was run in to `<name>.cwd`. `agy`
         /// answers only when it was given `AGY_CLI_DISABLE_AUTO_UPDATE=true`,
         /// and the others only when they were not. They are hard links to
         /// one script, which tells them apart by the name it was run by,
@@ -1541,6 +1759,7 @@ mod tests {
                          *) [ -z \"$a\" ] || exit 3;; esac\n\
                          printf \"%s\" \"$PATH\" > {scratch}/\"$n.path\"\n\
                          /usr/bin/env > {scratch}/\"$n.env\"\n\
+                         pwd -P > {scratch}/\"$n.cwd\"\n\
                          case \"$n\" in\n{lines}*) exit 4;;\nesac\n\
                          printf \"%s\\n\" \"$l\"",
                         scratch = quoted(self.scratch.path())
@@ -1687,20 +1906,24 @@ mod tests {
             }
         }
 
-        /// From now on the fake machine has no `name`: its `sh` runs the
-        /// shell under test with a `PATH` of the machine's own `bin` and
-        /// `<scratch>/system`, which holds a link to each program of
-        /// `/usr/bin` and `/bin` but `name` (the first of each name, as
-        /// `PATH` finds it). A stand-in `name` in `bin` is removed.
-        fn without_program(&self, name: &str) {
-            let _ = std::fs::remove_file(self.path("bin").join(name));
-            let system = self.path("system");
+        /// From now on the fake machine has none of `names`: its `sh` runs
+        /// the shell under test with a `PATH` of the machine's own `bin`
+        /// and `<scratch>/system-<names>`, which holds a link to each
+        /// program of `/usr/bin` and `/bin` but those (the first of each
+        /// name, as `PATH` finds it). A stand-in of one of them in `bin` is
+        /// removed; one put there later is found first.
+        fn without_programs(&self, names: &[&str]) {
+            for name in names {
+                let _ = std::fs::remove_file(self.path("bin").join(name));
+            }
+            let system = self.path(&format!("system-{}", names.join("-")));
             std::fs::create_dir_all(&system).unwrap();
             for folder in ["/usr/bin", "/bin"] {
                 for entry in std::fs::read_dir(folder).unwrap() {
                     let entry = entry.unwrap();
                     let link = system.join(entry.file_name());
-                    if entry.file_name() != name && std::fs::symlink_metadata(&link).is_err() {
+                    let left_out = names.iter().any(|name| entry.file_name() == **name);
+                    if !left_out && std::fs::symlink_metadata(&link).is_err() {
                         std::os::unix::fs::symlink(entry.path(), &link).unwrap();
                     }
                 }
@@ -1712,6 +1935,21 @@ mod tests {
                     quoted(self.path("bin")),
                     quoted(&system),
                     self.shell
+                ),
+            );
+        }
+
+        /// `stat -c %d <folder>` prints `plugins` for a folder named
+        /// `plugins`, `other` for any other, as GNU's and busybox's print a
+        /// device number; anything else fails.
+        fn stat_says(&self, other: &str, plugins: &str) {
+            self.stand_in_program(
+                "stat",
+                &format!(
+                    "[ $# = 3 ] && [ \"$1 $2\" = \"-c %d\" ] || exit 1\n\
+                     case \"$3\" in */plugins) printf \"%s\\n\" {};; *) printf \"%s\\n\" {};; esac",
+                    quoted(plugins),
+                    quoted(other)
                 ),
             );
         }
@@ -4581,10 +4819,14 @@ mod tests {
         /// The daemon's program and `plugins/`, with a stand-in `ls` that lists one entry more
         /// than this folder holds: an entry the shell's patterns did not see.
         ListedWithOneMore,
+        /// The daemon's program and `plugins/` holding a file, a folder of the same file system
+        /// bound there, as the coordinator's real run had it: `df` and `stat` see one file
+        /// system, and the stand-in mount table names the mount point.
+        PluginsBoundThere,
     }
 
     impl BinHolds {
-        const ALL: [BinHolds; 14] = [
+        const ALL: [BinHolds; 15] = [
             BinHolds::OtherFiles,
             BinHolds::TheDaemonAndAnother,
             BinHolds::ALink,
@@ -4599,6 +4841,7 @@ mod tests {
             BinHolds::AnUnlistableBin,
             BinHolds::PluginsOnAnotherFileSystem,
             BinHolds::ListedWithOneMore,
+            BinHolds::PluginsBoundThere,
         ];
 
         /// `bin/smithagentsd` runs the daemon's program (itself, or a link
@@ -4615,6 +4858,7 @@ mod tests {
                     | BinHolds::AnUnlistableBin
                     | BinHolds::PluginsOnAnotherFileSystem
                     | BinHolds::ListedWithOneMore
+                    | BinHolds::PluginsBoundThere
             )
         }
 
@@ -4643,7 +4887,9 @@ mod tests {
     /// A `bin` in the daemon's folder that is not SmithAgents' own (the
     /// folder the owner chose keeps programs of their own in its `bin`, a
     /// hidden file is there, an entry has SmithAgents' name and another
-    /// kind, or the folder cannot be listed) is never touched: the machine
+    /// kind, something is mounted in it, or the folder cannot be listed) is
+    /// never touched (each script given the mount table, `$3` or `$4`, that
+    /// a bound folder is listed in): the machine
     /// check reads it, `install_stops` stops a reinstall at it (naming the
     /// entries where the daemon's program is there), the copy refuses
     /// before it makes or removes anything, and an activation with a whole
@@ -4681,6 +4927,10 @@ mod tests {
         let (bin, new) = (home.join("bin"), home.join("bin.new"));
         std::fs::create_dir_all(&home).unwrap();
         let elsewhere = m.path(&format!("{name}-elsewhere"));
+        // The mount table each script is given: there only for the folder
+        // bound there.
+        let table = m.path("mountinfo");
+        let table = table.to_str().unwrap();
         match holds {
             BinHolds::OtherFiles => {
                 std::fs::create_dir(&bin).unwrap();
@@ -4769,6 +5019,16 @@ mod tests {
                     ),
                 );
             }
+            BinHolds::PluginsBoundThere => {
+                m.place_stand_in(&bin);
+                std::fs::create_dir(bin.join("plugins")).unwrap();
+                std::fs::write(bin.join("plugins").join("notes"), "bound there\n").unwrap();
+                let real = std::fs::canonicalize(&bin).unwrap();
+                mount_table(
+                    Path::new(table),
+                    &["/".to_owned(), mangled(&real.join("plugins"), false)],
+                );
+            }
         }
         // A daemon of this home runs: started from `bin` where it holds
         // one, else a stand-in of another folder given this home.
@@ -4799,7 +5059,7 @@ mod tests {
 
         // What the machine check reads: what is not SmithAgents' own is
         // named only where `bin` is a real folder that could be listed.
-        let (check, machine) = parse_machine(&m.run(MACHINE_SCRIPT, &[&typed, ""])).unwrap();
+        let (check, machine) = parse_machine(&m.run(MACHINE_SCRIPT, &[&typed, "", table])).unwrap();
         let reading = if ours {
             BinFolder::Ours
         } else {
@@ -4809,7 +5069,11 @@ mod tests {
         let listed = !ours
             && !matches!(
                 holds,
-                BinHolds::ALink | BinHolds::AnUnlistableBin | BinHolds::ListedWithOneMore
+                BinHolds::ALink
+                    | BinHolds::AnUnlistableBin
+                    | BinHolds::ListedWithOneMore
+                    | BinHolds::PluginsOnAnotherFileSystem
+                    | BinHolds::PluginsBoundThere
             );
         assert_eq!(machine.bin_others.is_some(), listed, "{what}");
 
@@ -4836,9 +5100,7 @@ mod tests {
             BinHolds::Nothing => vec![],
             BinHolds::TheDaemonAndAnother => vec![stray(&["tool"], 1)],
             BinHolds::TheDaemonPluginsAndHidden => vec![stray(&[".DS_Store"], 1)],
-            BinHolds::ALinkNamedPlugins | BinHolds::PluginsOnAnotherFileSystem => {
-                vec![stray(&["plugins"], 1)]
-            }
+            BinHolds::ALinkNamedPlugins => vec![stray(&["plugins"], 1)],
             // Five of the six, in the order that shell lists them.
             BinHolds::TheDaemonAndSixOthers => {
                 let named = match stops.as_slice() {
@@ -4865,7 +5127,9 @@ mod tests {
             | BinHolds::AFolderNamedTheDaemon
             | BinHolds::ALinkNamedTheDaemon
             | BinHolds::AnUnlistableBin
-            | BinHolds::ListedWithOneMore => vec![RemoteError::ForeignBin],
+            | BinHolds::ListedWithOneMore
+            | BinHolds::PluginsOnAnotherFileSystem
+            | BinHolds::PluginsBoundThere => vec![RemoteError::ForeignBin],
         };
         assert_eq!(stops, expected, "{what}");
 
@@ -4873,7 +5137,7 @@ mod tests {
         let stream = m.bundle_stream(&format!("{name}-bundle"), STAND_IN_LINE);
         let out = m.run_fed(
             COPY_SCRIPT,
-            &[&typed, STAND_IN_LINE, &entries(&stream)],
+            &[&typed, STAND_IN_LINE, &entries(&stream), table],
             &stream,
         );
         if ours {
@@ -4892,7 +5156,7 @@ mod tests {
         }
 
         // The activation.
-        let out = m.run(ACTIVATE_SCRIPT, &[&typed, ""]);
+        let out = m.run(ACTIVATE_SCRIPT, &[&typed, "", table]);
         if ours {
             let started = m.started_pid(&home);
             assert_eq!(
@@ -4949,6 +5213,7 @@ mod tests {
             BinHolds::PluginsOnAnotherFileSystem => {
                 std::fs::remove_file(m.path("bin").join("df")).unwrap();
             }
+            BinHolds::PluginsBoundThere => std::fs::remove_file(table).unwrap(),
             _ => {}
         }
         drop(child);
@@ -5228,17 +5493,17 @@ mod tests {
     /// The machine check names what a `bin` holds that is not SmithAgents'
     /// own, after its last line until now (R6): whether the daemon's program
     /// is there, how many entries in all, and up to five names, one a line.
-    /// A name that holds a line break makes `ls -A` print one line more than
-    /// there are entries, so the folder reads as one that could not be
-    /// listed and nothing is named; where `ls` prints it on one line, it is
-    /// counted and not printed. Either way no line it would print can be
-    /// read as a key of its own. The shells in turn, as in
+    /// A name that holds a line break is counted and not printed, whether
+    /// `ls -A` prints it as it is (its line breaks counted too) or on one
+    /// line; with the daemon's program there, the owner is told of it as one
+    /// more entry. No line it would print can be read as a key of its own.
+    /// The last line is `mounts=`. The shells in turn, as in
     /// [`a_copy_that_fails_removes_only_what_it_made`].
     #[test]
     fn the_machine_names_what_is_not_smithagents_own() {
         for shell in shells() {
             let m = Machine::new(shell);
-            // The lines after port_listening=, the last line until now.
+            // The lines after port_listening=, before the last (mounts=).
             let named = |typed: &str| {
                 let out = m.run(MACHINE_SCRIPT, &[typed, ""]);
                 let lines: Vec<String> = out.lines().map(str::to_owned).collect();
@@ -5247,8 +5512,9 @@ mod tests {
                     .position(|line| line.starts_with("port_listening="))
                     .unwrap_or_else(|| panic!("{shell}: {out}"));
                 assert!(lines.contains(&"bin=other".to_owned()), "{shell}: {out}");
+                assert_eq!(lines.last().unwrap(), "mounts=known", "{shell}: {out}");
                 let machine = parse_machine(&out).unwrap().1;
-                (lines[at + 1..].to_vec(), machine.bin_others)
+                (lines[at + 1..lines.len() - 1].to_vec(), machine.bin_others)
             };
 
             let six = m.home().join("six").join("bin");
@@ -5286,72 +5552,191 @@ mod tests {
             std::fs::write(forged.join("forged\nbin_daemon=1"), "the owner's\n").unwrap();
             std::fs::write(forged.join("notes"), "the owner's\n").unwrap();
             // This machine's `ls -A` prints the name as it is, on two
-            // lines: one more than the entries there, so the folder reads
-            // as one that could not be listed, and nothing is named.
-            let (lines, others) = named("~/forged");
-            assert_eq!(lines, Vec::<String>::new(), "{shell}");
-            assert_eq!(others, None, "{shell}");
-            // An `ls` that prints a character that draws nothing as `?`
-            // (`ls -q`) lists it on one line: the counts agree, and the
-            // name is counted and not printed.
-            m.stand_in_program(
-                "ls",
-                "if [ $# = 2 ] && [ \"$1\" = -A ]; then exec /bin/ls -A -q \"$2\"; fi\n\
-                 exec /bin/ls \"$@\"",
-            );
-            let (lines, others) = named("~/forged");
+            // lines; an `ls` that prints a character that draws nothing as
+            // `?` (`ls -q`) prints it on one. Either way the lines are the
+            // entries, their line breaks counted or not, and the name is
+            // counted and not printed.
+            for one_line in [false, true] {
+                if one_line {
+                    m.stand_in_program(
+                        "ls",
+                        "if [ $# = 2 ] && [ \"$1\" = -A ]; then exec /bin/ls -A -q \"$2\"; fi\n\
+                         exec /bin/ls \"$@\"",
+                    );
+                }
+                let (lines, others) = named("~/forged");
+                assert_eq!(
+                    lines,
+                    ["bin_daemon=0", "bin_others=2", "bin_other=notes"],
+                    "{shell} {one_line}"
+                );
+                assert_eq!(
+                    others,
+                    Some(machine::BinOthers {
+                        has_daemon: false,
+                        names: vec!["notes".into()],
+                        count: 2
+                    }),
+                    "{shell} {one_line}"
+                );
+            }
             std::fs::remove_file(m.path("bin").join("ls")).unwrap();
+            // With the daemon's program there, it is a stray entry the
+            // owner is told of, counted and unnamed: "notes" and 1 more.
+            m.place_stand_in(&forged);
+            let (lines, _) = named("~/forged");
             assert_eq!(
                 lines,
-                ["bin_daemon=0", "bin_others=2", "bin_other=notes"],
+                ["bin_daemon=1", "bin_others=2", "bin_other=notes"],
                 "{shell}"
             );
-            assert_eq!(
-                others,
-                Some(machine::BinOthers {
-                    has_daemon: false,
-                    names: vec!["notes".into()],
-                    count: 2
-                }),
-                "{shell}"
-            );
+            let machine = parse_machine(&m.run(MACHINE_SCRIPT, &["~/forged", ""]))
+                .unwrap()
+                .1;
+            assert_eq!(machine.bin_refusal(), Some(stray(&["notes"], 2)), "{shell}");
         }
     }
 
-    /// `plugins` is SmithAgents' own only on the file system of the folder
-    /// that holds it: a folder mounted there passes every test of its kind,
-    /// and an upgrade's `rm -rf` of `bin.old` would go into what is mounted
-    /// there. A stand-in `df` first on the fake machine's `PATH` stands for
-    /// another file system, which a test cannot mount. This machine's own
-    /// `df`, and one that names the same file system for both, read it as
-    /// ours; one that names two, two names that share their first word (a
-    /// name with a blank), a `df` that fails although it printed its lines,
-    /// and no `df` at all, as not: a `bin` holding the daemon's program then
-    /// stops a copy with the entry named. The shells in turn, as in
-    /// [`a_copy_that_fails_removes_only_what_it_made`].
+    /// A mount point as the mount table writes it: a blank, a tab, a line
+    /// break and a backslash as a backslash and three octal digits, and a
+    /// `#` too when `hash` (newer kernels escape it as well).
+    fn mangled(path: &Path, hash: bool) -> String {
+        path.to_str()
+            .unwrap()
+            .chars()
+            .map(|c| match c {
+                ' ' => "\\040".to_owned(),
+                '\t' => "\\011".to_owned(),
+                '\n' => "\\012".to_owned(),
+                '\\' => "\\134".to_owned(),
+                '#' if hash => "\\043".to_owned(),
+                c => c.to_string(),
+            })
+            .collect()
+    }
+
+    /// A stand-in mount table at `at`: a line in `/proc/self/mountinfo`'s
+    /// form for each of `points`, each as the table writes it ([`mangled`]).
+    fn mount_table(at: &Path, points: &[String]) {
+        let lines: String = points
+            .iter()
+            .enumerate()
+            .map(|(i, point)| {
+                format!(
+                    "{} 1 0:{} / {point} rw,relatime shared:{i} - tmpfs tmpfs rw\n",
+                    i + 20,
+                    i + 20
+                )
+            })
+            .collect();
+        std::fs::write(at, lines).unwrap();
+    }
+
+    /// What is mounted at the daemon's `bin` or anywhere below it is never
+    /// SmithAgents' own: the coordinator's real run had an upgrade remove a
+    /// bound folder's files with `bin.old`. The machine check reads a `bin`
+    /// holding the daemon's program and `plugins/x/`, given a stand-in mount
+    /// table (its `$3`):
+    /// - nothing mounted there (the home, `/`, and `binX` and `bin.new`
+    ///   beside `bin`, whose paths only begin as `bin`'s does, mounted); a
+    ///   mount at `bin/plugins`, below it, at `bin/pluginsX` (inside `bin`
+    ///   too), at `bin` itself; each with a `#` written as it is and
+    ///   escaped;
+    /// - all of it again in a home whose path holds a blank then a digit
+    ///   (`\0401`, which `printf %b` would read as one number) and a `#`;
+    /// - thousands of lines, with the mount last, then without it.
+    ///
+    /// Then with no table: a stand-in `df` (one device and mount point;
+    /// one device and another mount point, as GNU's `df` shows a bind;
+    /// another device), and answers it cannot read (a third line; two
+    /// names that share their first word; a `df` that fails), which `stat`
+    /// then decides; no usable `df` and a stand-in `stat` (one device;
+    /// two); a `df` it cannot read and no `stat`, and neither: nothing can
+    /// tell, which is not ours and also `mounts=unknown`. A mount, like
+    /// nothing that can tell, is `ForeignBin`, never an entry named for
+    /// the owner to remove. The shells in turn.
     #[test]
-    fn plugins_is_ours_only_on_the_file_system_of_its_bin() {
+    fn what_is_mounted_in_the_daemons_folder_is_never_ours() {
         for shell in shells() {
             let m = Machine::new(shell);
-            let bin = m.daemon_home().join("bin");
-            m.place_stand_in(&bin);
-            std::fs::create_dir(bin.join("plugins")).unwrap();
-            let read = |what: &str| {
-                let _ = std::fs::remove_file(m.path("df.calls"));
-                let out = m.run(MACHINE_SCRIPT, &["~/.smithagents", ""]);
-                let (_, machine) =
-                    parse_machine(&out).unwrap_or_else(|e| panic!("{shell} {what}: {e:?}"));
-                (machine.bin, machine.bin_refusal())
+            let table = m.path("mountinfo");
+            let no_table = m.path("no-mountinfo");
+            let read = |typed: &str, table: &Path, what: &str| {
+                let out = m.run(MACHINE_SCRIPT, &[typed, "", table.to_str().unwrap()]);
+                let (_, machine) = parse_machine(&out)
+                    .unwrap_or_else(|e| panic!("{shell} {typed} {what}: {e:?}: {out}"));
+                (machine.bin, machine.bin_refusal(), machine.mounts_known)
             };
-            let ours = (Some(BinFolder::Ours), None);
-            let not_ours = (Some(BinFolder::NotOurs), Some(stray(&["plugins"], 1)));
-            let line = |name: &str| format!("{name} 102400000 40000000 48828125 41% /");
+            let ours = (Some(BinFolder::Ours), None, true);
+            let mounted = (
+                Some(BinFolder::NotOurs),
+                Some(RemoteError::ForeignBin),
+                true,
+            );
+            let unknown = (
+                Some(BinFolder::NotOurs),
+                Some(RemoteError::ForeignBin),
+                false,
+            );
 
-            assert_eq!(read("this machine's df"), ours, "{shell}");
-            m.df_lines(&line("/dev/disk1"), &line("/dev/disk1"), false);
-            assert_eq!(read("one file system"), ours, "{shell}");
-            // Each folder asked of by itself: the plugins' and the one
-            // that holds it.
+            for (typed, name) in [
+                ("~/.smithagents", ".smithagents"),
+                ("~/my 1st #home", "my 1st #home"),
+            ] {
+                let bin = m.home().join(name).join("bin");
+                m.place_stand_in(&bin);
+                std::fs::create_dir_all(bin.join("plugins").join("x")).unwrap();
+                let real = std::fs::canonicalize(&bin).unwrap();
+                let unrelated = vec![
+                    "/".to_owned(),
+                    "/proc".to_owned(),
+                    mangled(real.parent().unwrap(), false),
+                    mangled(&real.with_file_name("binX"), false),
+                    mangled(&real.with_file_name("bin.new"), false),
+                ];
+                mount_table(&table, &unrelated);
+                assert_eq!(read(typed, &table, "nothing"), ours, "{shell} {typed}");
+                for (what, point) in [
+                    ("at plugins", real.join("plugins")),
+                    ("below plugins", real.join("plugins").join("x")),
+                    ("beside plugins, in bin", real.join("pluginsX")),
+                    ("at bin", real.clone()),
+                ] {
+                    for hash in [false, true] {
+                        let mut points = unrelated.clone();
+                        points.push(mangled(&point, hash));
+                        mount_table(&table, &points);
+                        assert_eq!(
+                            read(typed, &table, what),
+                            mounted,
+                            "{shell} {typed} {what}, # escaped: {hash}"
+                        );
+                    }
+                }
+            }
+
+            let bin = m.daemon_home().join("bin");
+            let real = std::fs::canonicalize(&bin).unwrap();
+            let typed = "~/.smithagents";
+            let mut many: Vec<String> = (0..4000)
+                .map(|i| format!("/var/lib/volumes/{i}/merged"))
+                .collect();
+            many.push(mangled(&real.join("plugins"), false));
+            mount_table(&table, &many);
+            assert_eq!(read(typed, &table, "many"), mounted, "{shell}");
+            many.pop();
+            mount_table(&table, &many);
+            assert_eq!(read(typed, &table, "many"), ours, "{shell}");
+
+            // No table: df, then stat.
+            let line = |device: &str, point: &str| {
+                format!("{device} 102400000 40000000 48828125 41% {point}")
+            };
+            let plugins = real.join("plugins");
+            let plugins = plugins.to_str().unwrap();
+            assert_eq!(read(typed, &no_table, "this machine's df"), ours, "{shell}");
+            m.df_lines(&line("/dev/sda1", "/"), &line("/dev/sda1", "/"), false);
+            assert_eq!(read(typed, &no_table, "one df"), ours, "{shell}");
             let asked = m.calls("df");
             for folder in [bin.clone(), bin.join("plugins")] {
                 assert!(
@@ -5359,18 +5744,55 @@ mod tests {
                     "{shell}: {asked:?}"
                 );
             }
-            m.df_lines(&line("/dev/disk1"), &line("/dev/disk2"), false);
-            assert_eq!(read("two file systems"), not_ours, "{shell}");
+            m.df_lines(&line("/dev/sda1", "/"), &line("/dev/sda1", plugins), false);
+            assert_eq!(read(typed, &no_table, "a bind"), mounted, "{shell}");
+            m.df_lines(&line("/dev/sda1", "/"), &line("/dev/sdb1", plugins), false);
+            assert_eq!(read(typed, &no_table, "two devices"), mounted, "{shell}");
+            // Answers that cannot be read: stat (this machine's) decides.
+            for (other, plugins, fails, what) in [
+                (
+                    line("/dev/sda1", "/"),
+                    format!("/dev/sdb1\n{}", line("", plugins)),
+                    false,
+                    "a third line",
+                ),
+                (
+                    "my share 1000000 900000 100000 90% /mnt/a".to_owned(),
+                    "my other 1000000 900000 100000 90% /mnt/b".to_owned(),
+                    false,
+                    "two names with a blank",
+                ),
+                (
+                    line("/dev/sda1", "/"),
+                    line("/dev/sdb1", plugins),
+                    true,
+                    "a df that fails",
+                ),
+            ] {
+                m.df_lines(&other, &plugins, fails);
+                assert_eq!(read(typed, &no_table, what), ours, "{shell} {what}");
+            }
+            m.without_programs(&["df"]);
+            m.stat_says("41", "41");
+            assert_eq!(read(typed, &no_table, "one device"), ours, "{shell}");
+            m.stat_says("41", "42");
+            assert_eq!(read(typed, &no_table, "two devices"), mounted, "{shell}");
+            // A df it cannot read for plugins and no stat: nothing can tell
+            // for bin, so it is not ours (the home's own answer reads, so
+            // the machine's mounts are known). Then neither df nor stat.
+            m.without_programs(&["stat"]);
             m.df_lines(
-                "my share 1000000 900000 100000 90% /mnt/a",
-                "my other 1000000 900000 100000 90% /mnt/b",
+                &line("/dev/sda1", "/"),
+                &format!("/dev/sdb1\n{}", line("", plugins)),
                 false,
             );
-            assert_eq!(read("two names with a blank"), not_ours, "{shell}");
-            m.df_lines(&line("/dev/disk1"), &line("/dev/disk1"), true);
-            assert_eq!(read("a df that fails"), not_ours, "{shell}");
-            m.without_program("df");
-            assert_eq!(read("no df"), not_ours, "{shell}");
+            assert_eq!(
+                read(typed, &no_table, "df unread, no stat"),
+                mounted,
+                "{shell}"
+            );
+            m.without_programs(&["df", "stat"]);
+            assert_eq!(read(typed, &no_table, "nothing"), unknown, "{shell}");
         }
     }
 
@@ -5545,6 +5967,7 @@ mod tests {
             user_manager: Some(true),
             port_listening: Some(true),
             bin_others: None,
+            mounts_known: true,
         };
         assert_eq!(found, everything, "{shell}");
         let asked = |question: &str| format!("-k 1 3 busctl {question}");
@@ -5559,10 +5982,15 @@ mod tests {
             ],
             "{shell}"
         );
-        // The home is not there: the free space where it would be made.
+        // The home is not there: the free space where it would be made,
+        // and whether `df` can be read there (this stand-in refuses `-P`,
+        // and this machine's `stat` says mounts can be told).
         assert_eq!(
             m.calls("df"),
-            [format!("-Pk {}", home.display())],
+            [
+                format!("-Pk {}", home.display()),
+                format!("-P {}", home.display())
+            ],
             "{shell}"
         );
 
@@ -5609,7 +6037,10 @@ mod tests {
         );
         assert_eq!(
             m.calls("df"),
-            [format!("-Pk {}/.smithagents", home.display())],
+            [
+                format!("-Pk {}/.smithagents", home.display()),
+                format!("-P {}/.smithagents", home.display())
+            ],
             "{shell}"
         );
         let locked = home.join("locked");
@@ -5625,7 +6056,10 @@ mod tests {
         }
         assert_eq!(
             m.calls("df"),
-            [format!("-Pk {}", locked.display())],
+            [
+                format!("-Pk {}", locked.display()),
+                format!("-P {}", locked.display())
+            ],
             "{shell}"
         );
 
@@ -5719,12 +6153,15 @@ mod tests {
         );
     }
 
-    /// Every `--version` the tools' check runs is given the three settings
-    /// that keep mise and Codex from writing anything there or asking the
-    /// network (measured, decision 97), and `agy` its own as well: each
-    /// stand-in records the environment it was run with. A program found
-    /// through mise's shims runs mise, so each of them gets mise's. The
-    /// shells in turn.
+    /// Every `--version` the tools' check runs is given the settings that
+    /// keep mise and Codex from writing anything there or asking the
+    /// network (measured, decision 97), mise's that keep a shim from
+    /// installing a version it does not have (measured), and `agy` its own
+    /// as well, and runs in `/`, as the daemon's own version check does
+    /// (where no project's mise configuration applies): each stand-in
+    /// records the environment and the folder it was run with. A program
+    /// found through mise's shims runs mise, so each of them gets mise's.
+    /// The shells in turn.
     #[test]
     fn a_version_request_writes_nothing_and_calls_nobody() {
         for shell in shells() {
@@ -5744,9 +6181,12 @@ mod tests {
                     "MISE_DISABLE_UPDATE_WARNING=1",
                     "MISE_STATE_DIR=/dev/null/mise",
                     "CODEX_HOME=/dev/null/codex",
+                    "MISE_NOT_FOUND_AUTO_INSTALL=false",
                 ] {
                     assert!(given.contains(&setting), "{what}: {env}");
                 }
+                let cwd = std::fs::read_to_string(m.path(&format!("{name}.cwd"))).unwrap();
+                assert_eq!(cwd, "/\n", "{what}");
                 assert_eq!(
                     given.contains(&"AGY_CLI_DISABLE_AUTO_UPDATE=true"),
                     name == "agy",
@@ -5848,13 +6288,121 @@ mod tests {
         }
     }
 
+    /// The check takes the first program the daemon's finder would take,
+    /// not merely the first `command -v` finds: a program its group or
+    /// others can write is passed over for a later one; so is a folder
+    /// anyone can write, and a program another user owns (a stand-in `ls`
+    /// says so: a test cannot make another user's file). A folder its group
+    /// can write is used when the user owns it, and a link is followed to
+    /// the program it names, which is found at the link's own path. git is
+    /// looked up on the login shell's `PATH` as it was: one there its group
+    /// can write is found. The shells in turn.
+    #[test]
+    fn the_check_takes_what_the_daemons_finder_trusts() {
+        for shell in shells() {
+            let m = Machine::new(shell);
+            m.timeout_refuses_k();
+            m.perl_refuses();
+            let me = std::fs::metadata(m.scratch.path()).unwrap().uid();
+            assert_ne!(me, 4242, "the stand-in owner must be another user");
+            let home = m.home();
+            let login = m.path("login-bin");
+            std::fs::create_dir(&login).unwrap();
+            std::os::unix::fs::symlink("/usr/bin/printenv", login.join("printenv")).unwrap();
+            m.login_shell(&format!(
+                "if [ \"$1\" = -lc ]; then shift; PATH={}; export PATH; \
+                 exec /bin/sh -c \"$@\"; fi\nexec /bin/sh \"$@\"",
+                quoted(&login)
+            ));
+            let [first, second] = m.fixed_args().map(PathBuf::from);
+            let shims = home.join(".local/share/mise/shims");
+            let local = home.join(".local").join("bin");
+            std::fs::create_dir_all(&shims).unwrap();
+            let found = |tool: Tool, what: &str| {
+                let out = m.run_tools(&[]);
+                let tools = parse_tools(&out).unwrap_or_else(|e| panic!("{shell} {what}: {e:?}"));
+                tools
+                    .get(tool)
+                    .map(|found| PathBuf::from(&found.path))
+                    .unwrap_or_else(|| panic!("{shell} {what}: {out}"))
+            };
+            let mode = |path: &Path, mode: u32| {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+
+            // A program its group, or others, can write: the next one.
+            let later = m.tool_in("claude", &first);
+            let refused = shims.join("claude");
+            script(&refused, "exit 9");
+            for writable in [0o775, 0o757] {
+                mode(&refused, writable);
+                assert_eq!(
+                    found(Tool::ClaudeCode, "a writable program"),
+                    later,
+                    "{shell} {writable:o}"
+                );
+            }
+            std::fs::remove_file(&refused).unwrap();
+            std::fs::remove_file(&later).unwrap();
+
+            // A folder anyone can write: passed over. One its group can
+            // write, of the user's own: used.
+            let in_shims = m.tool_in("claude", &shims);
+            let later = m.tool_in("claude", &second);
+            mode(&shims, 0o777);
+            assert_eq!(
+                found(Tool::ClaudeCode, "a folder anyone can write"),
+                later,
+                "{shell}"
+            );
+            mode(&shims, 0o775);
+            assert_eq!(
+                found(Tool::ClaudeCode, "a group's folder"),
+                in_shims,
+                "{shell}"
+            );
+            mode(&shims, 0o755);
+            std::fs::remove_file(&later).unwrap();
+
+            // A program another user owns: passed over.
+            let later = m.tool_in("claude", &local);
+            m.stand_in_program(
+                "ls",
+                &format!(
+                    "if [ $# = 2 ] && [ \"$1\" = -lndL ] && [ \"$2\" = {} ]; then \
+                     echo \"-rwxr-xr-x  1 4242  20  120 Nov 30 12:00 $2\"; exit 0; fi\n\
+                     exec /bin/ls \"$@\"",
+                    quoted(&in_shims)
+                ),
+            );
+            assert_eq!(found(Tool::ClaudeCode, "another user's"), later, "{shell}");
+            std::fs::remove_file(m.path("bin").join("ls")).unwrap();
+            for placed in [&later, &in_shims] {
+                std::fs::remove_file(placed).unwrap();
+            }
+
+            // A link, as a shim is: followed to the program, found as itself.
+            let link = shims.join("claude");
+            std::os::unix::fs::symlink(m.path("stand-in").join("tool"), &link).unwrap();
+            assert_eq!(found(Tool::ClaudeCode, "a link"), link, "{shell}");
+            std::fs::remove_file(&link).unwrap();
+
+            // git: the login shell's PATH, as it was.
+            let git = login.join("git");
+            std::fs::copy(m.path("stand-in").join("tool"), &git).unwrap();
+            mode(&git, 0o775);
+            assert_eq!(found(Tool::Git, "git"), git, "{shell}");
+        }
+    }
+
     /// `finder_path!` alone builds the folders the daemon's own finder
     /// searches, in its order (`CommandFinder::default` and `default_dirs`
     /// in `crates/plugin-host/src/commands.rs`, whose own test pins the same
     /// list): the login shell's `PATH`, mise's shims folder, the two
     /// arguments, `~/.local/bin`; an empty variable is read as unset, and a
     /// folder that is not an absolute path, or that holds a `:`, is left
-    /// out. The finder's text is read as well, so that neither changes
+    /// out. The finder's text is read as well, its order and the filter
+    /// `trusted!` mirrors, each item to its own end, so that neither changes
     /// without the other.
     #[test]
     fn the_tools_places_are_the_finders_in_its_order() {
@@ -5913,12 +6461,18 @@ mod tests {
 
         // The finder searches so: `PATH`, `HOME`, `MISE_DATA_DIR` and
         // `XDG_DATA_HOME`, each empty one read as unset; then, in its
-        // list, those folders in this order.
+        // list, those folders in this order; and takes a program only as
+        // `trusted!` does. Each item is read from its first line to its own
+        // closing brace, at the indentation it opens at.
         let finder = include_str!("../../../plugin-host/src/commands.rs");
         let body = |start: &str| {
             let at = finder.find(start).unwrap_or_else(|| panic!("no {start}"));
+            let indent = &finder[finder[..at].rfind('\n').map_or(0, |n| n + 1)..at];
             let rest = &finder[at..];
-            &rest[..rest.find("\n}\n").unwrap()]
+            let end = format!("\n{indent}}}\n");
+            &rest[..rest
+                .find(&end)
+                .unwrap_or_else(|| panic!("no end of {start}"))]
         };
         let in_order = |text: &str, marks: &[&str]| {
             let mut from = 0;
@@ -5955,6 +6509,26 @@ mod tests {
             ],
         );
         assert!(body("pub fn new(dirs").contains("dir.is_absolute()"));
+        in_order(
+            body("pub fn find(&self, name: &str)"),
+            &[
+                ".filter(|dir| is_trusted_dir(dir))",
+                ".map(|dir| dir.join(name))",
+                ".find(|path| is_trusted_executable(path))",
+            ],
+        );
+        in_order(
+            body("fn is_trusted_dir("),
+            &["std::fs::metadata(dir)", "meta.is_dir()", "dir_mode_ok("],
+        );
+        in_order(
+            body("fn is_trusted_executable("),
+            &["std::fs::metadata(path)", "meta.is_file()", "exe_mode_ok("],
+        );
+        assert!(body("fn dir_mode_ok(")
+            .contains("mode & 0o002 == 0 && (mode & 0o020 == 0 || owner == 0 || owner == me)"));
+        assert!(body("fn exe_mode_ok(")
+            .contains("(owner == 0 || owner == me) && mode & 0o111 != 0 && mode & 0o022 == 0"));
     }
 
     /// Without a usable `timeout` (none on the machine, or one that refuses

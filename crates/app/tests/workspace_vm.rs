@@ -1337,6 +1337,11 @@ fn every_install_stop_has_its_sentence() {
         "The daemon's folder on build box has a bin folder that is not SmithAgents' own, so the \
          daemon cannot be put there. Choose another folder with Edit…."
     );
+    assert_eq!(
+        t(RemoteError::CannotTellMounts),
+        "SmithAgents cannot tell what is mounted in the daemon's folder on build box, so it does \
+         not put a daemon there."
+    );
     // The other machine's words for its kind, bounded and cleaned.
     let hostile = format!("os\u{1b}[31m\u{202e}{}", "x".repeat(100));
     let text = t(no_bundle(&hostile, "arch\nnext", None));
@@ -1366,6 +1371,7 @@ fn every_install_stop_has_its_sentence() {
             names: vec!["logged-entry".into()],
             count: 1,
         },
+        RemoteError::CannotTellMounts,
     ] {
         let log = e.to_string();
         for word in ["/path", "plugins", "linux", "x86_64", "logged-entry"] {

@@ -38,7 +38,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use smithagents_client::remote::{
-    quote, tar_len, DaemonFound, DaemonLog, Remote, RemoteError, Ssh, SshRemote, Tool, START_SCRIPT,
+    quote, tar_len, DaemonFound, DaemonLog, Remote, RemoteError, Script, ShellWord, Ssh, SshRemote,
+    Tool, FINDER_FIXED_DIRS, START_SCRIPT,
 };
 use smithagents_core::daemon::{read_lockfile, DaemonInfo, DaemonVersion};
 
@@ -598,7 +599,8 @@ async fn a_bundle_is_copied_checked_and_activated() {
     // The home was made for it, the daemon's alone.
     assert_eq!(mode(&home), 0o700);
     assert!(!home.join("bin").exists());
-    // One call, compressed, with the home and the line this app needs.
+    // One call, compressed, with the home, the line this app needs, the
+    // number of entries and the mount table to read.
     let calls = fake.ssh().calls();
     assert_eq!(calls.len(), 1);
     assert!(calls[0].windows(2).any(|w| w == ["-o", "Compression=yes"]));
@@ -606,7 +608,7 @@ async fn a_bundle_is_copied_checked_and_activated() {
     let entries = bundle.files.len();
     assert!(
         calls[0].last().unwrap().ends_with(&format!(
-            "' smithagents '~/.smithagents' '{line}' '{entries}'"
+            "' smithagents '~/.smithagents' '{line}' '{entries}' '/proc/self/mountinfo'"
         )),
         "{:?}",
         calls[0].last()
@@ -970,6 +972,29 @@ async fn the_tools_are_found_on_the_login_shells_path_only() {
     }
 }
 
+/// `fake-ssh` gives a command the fake machine's folders in the place of
+/// both of the client's `FINDER_FIXED_DIRS`, quoted as the client quotes
+/// an argument: the tools' check run through it never looks in this
+/// computer's own. Nothing runs there but `printf` and `echo`.
+#[tokio::test]
+async fn the_fake_ssh_gives_its_own_folders_for_the_finders_fixed_ones() {
+    let fake = FakeRemote::without_daemon();
+    let script = Script::new("printf \"%s\" \"$1\"; echo; printf \"%s\" \"$2\"; echo").unwrap();
+    let words = FINDER_FIXED_DIRS.map(|dir| ShellWord::new(dir).unwrap());
+    let out = Ssh::new(&fake.config(None))
+        .run(&script, &words, PATIENCE)
+        .await
+        .unwrap();
+    assert_eq!(
+        out.stdout,
+        format!(
+            "{}\n{}\n",
+            text(&fake.ssh().fixed_dir(0)),
+            text(&fake.ssh().fixed_dir(1))
+        )
+    );
+}
+
 /// A tool the login shell's `PATH` does not reach, in the first of the two
 /// fixed folders the daemon's finder searches, is found there, as the
 /// daemon there would find it. The call holds the two folders as they were
@@ -1098,11 +1123,12 @@ async fn the_own_connection_check_never_rides_a_shared_one() {
             "{call:?}"
         );
     }
-    // The machine's call takes the home and the HTTPS port (a value only:
-    // nothing binds it); the tools' call the two fixed folders the daemon's
-    // finder searches; the last takes nothing.
+    // The machine's call takes the home, the HTTPS port (a value only:
+    // nothing binds it) and the mount table; the tools' call the two fixed
+    // folders the daemon's finder searches; the last takes nothing.
     assert!(
-        calls[0][calls[0].len() - 1].ends_with("' smithagents '~/.smithagents' '7443'"),
+        calls[0][calls[0].len() - 1]
+            .ends_with("' smithagents '~/.smithagents' '7443' '/proc/self/mountinfo'"),
         "{:?}",
         calls[0].last()
     );

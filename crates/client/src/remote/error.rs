@@ -113,10 +113,11 @@ pub enum RemoteError {
     NoRoom { free: u64, needed: u64 },
     /// The daemon's folder there has a `bin` that is not SmithAgents' own
     /// ([`super::BinFolder::NotOurs`]: a folder holding other files, a
-    /// link, a file), which a copy and an activation would replace: no
-    /// install goes there. A real folder that could be listed and holds the
-    /// daemon's program as a plain file is [`RemoteError::StrayInBin`]
-    /// instead ([`super::Machine::bin_refusal`]).
+    /// link, a file, a folder with something mounted at it or below it),
+    /// which a copy and an activation would replace: no install goes there.
+    /// A real folder that could be listed, has nothing mounted in it and
+    /// holds the daemon's program as a plain file is
+    /// [`RemoteError::StrayInBin`] instead ([`super::Machine::bin_refusal`]).
     #[error("the daemon's folder there has a bin folder that is not SmithAgents' own")]
     ForeignBin,
     /// The daemon's own `bin` there also holds entries that are not SmithAgents' own: `names` (up to
@@ -124,6 +125,13 @@ pub enum RemoteError {
     /// retried; the `Display` names none of them.
     #[error("the daemon's bin folder there holds entries that are not SmithAgents' own")]
     StrayInBin { names: Vec<String>, count: u64 },
+    /// What is mounted in the daemon's folder there cannot be told: neither its mount table,
+    /// nor `df`, nor `stat` there can say it (the machine check's `mounts=unknown`, read as
+    /// [`super::Machine::mounts_known`]). The copy and the activation would then read every
+    /// folder they meet there as not SmithAgents' own, so no copy is sent. Not retried; the
+    /// `Display` names no folder.
+    #[error("what is mounted in the daemon's folder there cannot be told")]
+    CannotTellMounts,
 }
 
 /// How the last line of `ssh` begins when the remote's host key is not the
@@ -338,6 +346,7 @@ mod tests {
                 names: vec![".DS_Store".into()],
                 count: 1,
             },
+            RemoteError::CannotTellMounts,
         ] {
             assert!(!e.retried(), "{e:?}");
         }
@@ -387,6 +396,7 @@ mod tests {
                 names: vec!["logged-entry".into()],
                 count: 1,
             },
+            RemoteError::CannotTellMounts,
         ] {
             let text = e.to_string();
             for word in ["/path", "plugins", "linux", "x86_64", "logged-entry"] {

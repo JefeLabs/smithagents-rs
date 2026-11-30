@@ -111,7 +111,10 @@ pub enum StepNote {
 /// no daemon (`NotInstalled`) or one that cannot be used (`Unusable`). Then
 /// the copy's, when one is needed (for a reinstall, or where the daemon is
 /// missing, cannot be used or is older, and never for a restart): no `tar`
-/// there (`NoTar`), a home that cannot be written (`NotWritable`), a `bin`
+/// there (`NoTar`), a home that cannot be written (`NotWritable`), a home
+/// where nothing can tell what is mounted (`CannotTellMounts`: the copy and
+/// the activation would refuse every folder there, the copy's own
+/// `bin.new` too, so it is said before 48 MB are copied), a `bin`
 /// in it that is not SmithAgents' own (`ForeignBin`, or `StrayInBin` naming
 /// what else it holds where it holds the daemon's program:
 /// [`super::Machine::bin_refusal`]; the copy and the activation would
@@ -384,6 +387,9 @@ fn plan(
     }
     if machine.writable == Some(false) {
         stops.push((Step::Copy, RemoteError::NotWritable));
+    }
+    if !machine.mounts_known {
+        stops.push((Step::Copy, RemoteError::CannotTellMounts));
     }
     if let Some(refusal) = machine.bin_refusal() {
         stops.push((Step::Copy, refusal));

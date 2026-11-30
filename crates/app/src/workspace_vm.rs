@@ -1140,6 +1140,10 @@ pub fn remote_failure_text(runtime: &str, destination: &str, error: &RemoteError
                  SmithAgents' own. Remove {pronoun} there, then try again."
             )
         }
+        RemoteError::CannotTellMounts => format!(
+            "SmithAgents cannot tell what is mounted in the daemon's folder on {runtime}, so it \
+             does not put a daemon there."
+        ),
     }
 }
 

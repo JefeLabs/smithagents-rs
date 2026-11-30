@@ -963,9 +963,10 @@ pub fn check_report(daemon: DaemonFound, running: Option<DaemonInfo>) -> CheckRe
 /// [`check_report`], which gives this computer's kind) with `daemon` in the
 /// home and `running` the lockfile of the one running there: tar, a home
 /// that is there and can be written, its `bin` none where no daemon is and
-/// SmithAgents' own where one is, 50 GB free, a usable `timeout`, no
-/// reading of logind's, git and Claude Code found with their versions, the
-/// tools' call and the connection of its own fine.
+/// SmithAgents' own where one is, what is mounted in the home known, 50 GB
+/// free, a usable `timeout`, no reading of logind's, git and Claude Code
+/// found with their versions, the tools' call and the connection of its own
+/// fine.
 pub fn machine_check(daemon: DaemonFound, running: Option<DaemonInfo>) -> MachineCheck {
     let found = |path: &str, line: &str| ToolFound {
         path: path.to_owned(),
@@ -997,6 +998,7 @@ pub fn machine_check(daemon: DaemonFound, running: Option<DaemonInfo>) -> Machin
             user_manager: None,
             port_listening: None,
             bin_others: None,
+            mounts_known: true,
         },
         tools: Ok(Tools::default()
             .with(Tool::Git, found("/usr/bin/git", "git version 2.43.0"))

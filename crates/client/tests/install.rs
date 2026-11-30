@@ -581,6 +581,25 @@ async fn install_stops_names_every_stop_in_order() {
         install_stops(&roomless, Install, &bundles, &this()),
         [RemoteError::ForeignBin]
     );
+    // Where nothing there can tell what is mounted in the home, the copy
+    // stops before a byte is sent, and before what bin is.
+    roomless.machine.bin_others = None;
+    roomless.machine.bin = Some(BinFolder::Ours);
+    roomless.machine.mounts_known = false;
+    assert_eq!(
+        install_stops(&roomless, Install, &bundles, &this()),
+        [RemoteError::CannotTellMounts]
+    );
+    let remote = remote_with(roomless.clone());
+    let (answer, events) = run(&*remote, Install, &bundles).await;
+    assert_eq!(answer, Err((Copy, RemoteError::CannotTellMounts)));
+    assert_told_in_order(&events, Install);
+    assert_eq!(remote.asked(), [Asked::CheckMachine]);
+    roomless.machine.bin = Some(BinFolder::NotOurs);
+    assert_eq!(
+        install_stops(&roomless, Install, &bundles, &this()),
+        [RemoteError::CannotTellMounts, RemoteError::ForeignBin]
+    );
 
     // In the order the steps meet them: the check's, then the copy's.
     let mut older_one = check.clone();

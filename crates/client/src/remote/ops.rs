@@ -24,6 +24,16 @@ use super::ssh::{clean, Forward, Route, ShellWord, Ssh};
 /// shims (`CommandFinder::default`), which the tools script is given as its two arguments.
 pub const FINDER_FIXED_DIRS: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
 
+/// The mount table the scripts that test a folder there as SmithAgents' own read (MACHINE,
+/// COPY and ACTIVATE take it as their last argument): the table of the shell `ssh` starts
+/// there, as the daemon there sees its folder.
+const MOUNT_TABLE: &str = "/proc/self/mountinfo";
+
+/// [`MOUNT_TABLE`] as an argument: an absolute path of plain characters, always a word.
+fn mount_table() -> ShellWord {
+    ShellWord::new(MOUNT_TABLE).expect("the mount table's path is a shell word")
+}
+
 /// How long the check gets, `ssh` included.
 const CHECK_LIMIT: Duration = Duration::from_secs(20);
 /// How long the machine check's first call gets, `ssh` included. It can
@@ -160,10 +170,10 @@ pub trait Remote: Send + Sync + 'static {
     fn stop(&self) -> BoxFuture<'_, Result<(), RemoteError>>;
     /// LOG_LIMIT, 20 s.
     fn log(&self) -> BoxFuture<'_, Result<DaemonLog, RemoteError>>;
-    /// MACHINE_SCRIPT (home, the HTTPS port or empty; MACHINE_LIMIT 30 s), then TOOLS_SCRIPT
-    /// (the two FINDER_FIXED_DIRS; TOOLS_LIMIT 45 s), then OWN_CONNECTION_SCRIPT on a connection
-    /// of its own (OWN_CONNECTION_LIMIT 20 s). Err: the first call's failure (SSH, NoCheck,
-    /// BadAnswer), and nothing more is run.
+    /// MACHINE_SCRIPT (home, the HTTPS port or empty, the mount table; MACHINE_LIMIT 30 s), then
+    /// TOOLS_SCRIPT (the two FINDER_FIXED_DIRS; TOOLS_LIMIT 45 s), then OWN_CONNECTION_SCRIPT on
+    /// a connection of its own (OWN_CONNECTION_LIMIT 20 s). Err: the first call's failure (SSH,
+    /// NoCheck, BadAnswer), and nothing more is run.
     fn check_machine(&self) -> BoxFuture<'_, Result<MachineCheck, RemoteError>>;
 }
 
@@ -197,6 +207,13 @@ impl SshRemote {
             ShellWord::from(SocketAddr::new(https.ip, https.port))
         });
         [ShellWord::from(&self.config.home), listen]
+    }
+
+    /// The start's arguments and the mount table ([`MOUNT_TABLE`]), as the
+    /// activation takes them.
+    fn activate_args(&self) -> [ShellWord; 3] {
+        let [home, listen] = self.start_args();
+        [home, listen, mount_table()]
     }
 }
 
@@ -236,8 +253,9 @@ impl Remote for SshRemote {
         Box::pin(self.ssh.forward(remote_port))
     }
 
-    /// [`COPY_SCRIPT`] with the home, `expected`'s line and how many entries
-    /// the bundle's tar stream holds, that stream as its standard input
+    /// [`COPY_SCRIPT`] with the home, `expected`'s line, how many entries
+    /// the bundle's tar stream holds and the mount table ([`MOUNT_TABLE`]),
+    /// that stream as its standard input
     /// ([`write_tar`]), compressed, each 64 KiB that `ssh` takes told to
     /// `progress`. `copied=1` is Ok; `got=` is WrongBundle (the bundle's
     /// folder, the line cleaned, None when it is empty); `failed=` is
@@ -266,7 +284,12 @@ impl Remote for SshRemote {
             // Digits: always a word.
             let entries =
                 ShellWord::new(&bundle.files.len().to_string()).expect("a number is a shell word");
-            let args = [ShellWord::from(&self.config.home), line, entries];
+            let args = [
+                ShellWord::from(&self.config.home),
+                line,
+                entries,
+                mount_table(),
+            ];
             let stream = bundle.clone();
             let out = self
                 .ssh
@@ -293,14 +316,15 @@ impl Remote for SshRemote {
         })
     }
 
-    /// [`ACTIVATE_SCRIPT`] with the home and the listen address, within
+    /// [`ACTIVATE_SCRIPT`] with the home, the listen address and the mount
+    /// table ([`MOUNT_TABLE`]), within
     /// [`ACTIVATE_LIMIT`]: `stopped=0` is DidNotStop, `moved=0` CopyFailed,
     /// and the rest is read as the start's answer ([`parse_start`]).
     fn activate(&self) -> BoxFuture<'_, Result<DaemonInfo, RemoteError>> {
         Box::pin(async move {
             let out = self
                 .ssh
-                .run(&ACTIVATE_SCRIPT, &self.start_args(), ACTIVATE_LIMIT)
+                .run(&ACTIVATE_SCRIPT, &self.activate_args(), ACTIVATE_LIMIT)
                 .await?;
             parse_activate(&out.stdout, self.config.https.map(|https| https.port))
         })
@@ -326,7 +350,8 @@ impl Remote for SshRemote {
         })
     }
 
-    /// [`MACHINE_SCRIPT`] with the home and the HTTPS port (empty for none),
+    /// [`MACHINE_SCRIPT`] with the home, the HTTPS port (empty for none) and
+    /// the mount table ([`MOUNT_TABLE`]),
     /// within [`MACHINE_LIMIT`]: its failure, or an answer that does not
     /// read ([`parse_machine`]), is the check's, and nothing more is run.
     /// Then [`TOOLS_SCRIPT`] with the two [`FINDER_FIXED_DIRS`] within
@@ -341,7 +366,7 @@ impl Remote for SshRemote {
                 .config
                 .https
                 .map_or_else(ShellWord::default, |https| ShellWord::from(https.port));
-            let args = [ShellWord::from(&self.config.home), port];
+            let args = [ShellWord::from(&self.config.home), port, mount_table()];
             let out = self.ssh.run(&MACHINE_SCRIPT, &args, MACHINE_LIMIT).await?;
             let (check, machine) = parse_machine(&out.stdout)?;
             // Absolute paths of plain characters: always words.
