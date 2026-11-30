@@ -1,0 +1,197 @@
+//! A temporary SmithAgents home that stops its daemon on drop, the stop
+//! itself (which signals only a process that is that home's daemon), and a
+//! daemon started on this computer for a test.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use smithagents_client::{ensure_daemon_with, EnsureError, SpawnOptions};
+use smithagents_core::daemon::{read_lockfile, DaemonInfo};
+use smithagents_core::VERSION;
+
+use crate::{daemon_bin, fake_claude};
+
+/// How long a stopped daemon gets to remove its lockfile before SIGKILL. Covers
+/// the daemon's 5 s shutdown grace.
+const STOP_PATIENCE: Duration = Duration::from_secs(10);
+/// How long a daemon that is still starting is waited for: asked again
+/// while it starts, and waited for by a home being dropped until it has
+/// finished starting. Only an upper bound, for a busy machine.
+pub const READY_PATIENCE: Duration = Duration::from_secs(60);
+
+/// A unique temporary SmithAgents home. Dropping it, however the test ends,
+/// stops the daemon its lockfile names before the directory is deleted, and
+/// one that is still starting (it holds the home's instance lock and has not
+/// yet written its lockfile) once it has, so a failing test never leaves a
+/// daemon running.
+pub struct TestHome {
+    home: PathBuf,
+    tmp: tempfile::TempDir,
+}
+
+impl TestHome {
+    #[expect(
+        clippy::new_without_default,
+        reason = "each home is a new scratch folder, which a default value would hide"
+    )]
+    pub fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        Self { home, tmp }
+    }
+
+    /// The home directory (not created until a daemon starts).
+    pub fn path(&self) -> &Path {
+        &self.home
+    }
+
+    /// Scratch space next to the home, for fixtures such as git repos.
+    pub fn scratch(&self) -> &Path {
+        self.tmp.path()
+    }
+
+    /// The daemon's stdout and stderr, as `ensure_daemon` redirects them.
+    pub fn log(&self) -> String {
+        std::fs::read_to_string(self.home.join("run").join("daemon.log")).unwrap_or_default()
+    }
+}
+
+impl Drop for TestHome {
+    fn drop(&mut self) {
+        stop_daemon(&self.home);
+        stop_a_starting_daemon(&self.home);
+    }
+}
+
+/// When a daemon holds `home`'s instance lock and no lockfile names it yet,
+/// it is still starting (a test gave up on it first): waits, up to 60 s,
+/// until it writes its lockfile, then stops it, or until it lets the lock go.
+pub fn stop_a_starting_daemon(home: &Path) {
+    let lock = home.join("run").join("daemon.lock");
+    let deadline = Instant::now() + READY_PATIENCE;
+    while Instant::now() < deadline && held_by_another(&lock) {
+        if matches!(read_lockfile(home), Ok(Some(_))) {
+            stop_daemon(home);
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Whether another process holds the lock on `path`: a daemon's instance
+/// lock. The look takes the lock for a moment when it is free.
+fn held_by_another(path: &Path) -> bool {
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock))
+}
+
+/// Stops the daemon named by `home`'s lockfile: SIGTERM, wait for it to remove
+/// its lockfile, SIGKILL if it does not. Only a process that is this home's
+/// daemon is ever signalled ([`runs_the_daemon_of`]): a lockfile left by a
+/// daemon that crashed can name a pid another program has by now, and a
+/// test may plant one naming any process.
+pub fn stop_daemon(home: &Path) {
+    use rustix::process::{kill_process, Pid, Signal};
+
+    let Ok(Some(info)) = read_lockfile(home) else {
+        return;
+    };
+    // A test may plant a lockfile naming this very process.
+    if info.pid == std::process::id() || !runs_the_daemon_of(info.pid, home) {
+        return;
+    }
+    let Some(pid) = i32::try_from(info.pid).ok().and_then(Pid::from_raw) else {
+        return;
+    };
+    if kill_process(pid, Signal::TERM).is_err() {
+        // Already gone (or a planted pid that never existed).
+        return;
+    }
+    let deadline = Instant::now() + STOP_PATIENCE;
+    while Instant::now() < deadline {
+        let current = read_lockfile(home).ok().flatten().map(|i| i.pid);
+        if current != Some(info.pid) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    // Asked again: in 10 s the daemon may have died and its pid gone to
+    // another program.
+    if runs_the_daemon_of(info.pid, home) {
+        let _ = kill_process(pid, Signal::KILL);
+    }
+}
+
+/// Whether `pid` is a `smithagentsd` started for `home`: its command line
+/// (`ps -p <pid> -o args=`, which reads and signals nothing) names
+/// `smithagentsd` and holds the home's path, up to its first character that
+/// is not printable ASCII (`ps` may show those otherwise). The path is a
+/// test's own scratch folder, which no other process names.
+pub fn runs_the_daemon_of(pid: u32, home: &Path) -> bool {
+    let Some(home) = home.to_str() else {
+        return false;
+    };
+    let printable: String = home
+        .chars()
+        .take_while(|c| c.is_ascii_graphic() || *c == ' ')
+        .collect();
+    let Ok(out) = Command::new("ps")
+        .args(["-p", &pid.to_string(), "-o", "args="])
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    let args = String::from_utf8_lossy(&out.stdout);
+    out.status.success() && args.contains("smithagentsd") && args.contains(&printable)
+}
+
+/// Whether a process with this pid exists, via `kill(pid, 0)` as the client
+/// crate checks it. A child of this process that exited but was not reaped yet
+/// (tokio reaps the daemons `ensure_daemon` started while the runtime runs)
+/// still counts as alive.
+pub fn pid_alive(pid: u32) -> bool {
+    use rustix::io::Errno;
+    use rustix::process::{test_kill_process, Pid};
+
+    let Some(pid) = i32::try_from(pid).ok().and_then(Pid::from_raw) else {
+        return false;
+    };
+    // EPERM means it exists but belongs to someone else.
+    !matches!(test_kill_process(pid), Err(Errno::SRCH))
+}
+
+/// The lockfile of a daemon started on this computer in `home`, with
+/// fake-claude, asked again while it is still starting, for up to 60 s. The
+/// home stops it on drop.
+pub async fn local_daemon(home: &TestHome) -> DaemonInfo {
+    let options = SpawnOptions {
+        args: vec![
+            "--claude-bin".into(),
+            fake_claude().into(),
+            "--idle-timeout-secs".into(),
+            "120".into(),
+        ],
+        env: Vec::new(),
+    };
+    let deadline = Instant::now() + READY_PATIENCE;
+    loop {
+        match ensure_daemon_with(home.path(), daemon_bin(), VERSION, &options).await {
+            Ok(_) => break,
+            Err(EnsureError::StartTimeout { .. }) if Instant::now() < deadline => {}
+            Err(e) => panic!(
+                "ensure_daemon_with failed: {e}; daemon log:\n{}",
+                home.log()
+            ),
+        }
+    }
+    read_lockfile(home.path())
+        .unwrap()
+        .expect("the daemon wrote its lockfile")
+}

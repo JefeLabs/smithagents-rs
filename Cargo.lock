@@ -7856,6 +7856,7 @@ dependencies = [
  "smithagents-center-host",
  "smithagents-client",
  "smithagents-core",
+ "smithagents-test-support",
  "smithagents-theme",
  "tempfile",
  "thiserror 2.0.21",
@@ -7908,6 +7909,7 @@ dependencies = [
  "serde_json",
  "smithagents-core",
  "smithagents-plugins-tool",
+ "smithagents-test-support",
  "socket2",
  "tempfile",
  "thiserror 2.0.21",
@@ -8096,6 +8098,20 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "smithagents-test-support"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "rustix 1.1.6",
+ "smithagents-client",
+ "smithagents-core",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

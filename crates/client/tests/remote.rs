@@ -11,28 +11,20 @@
 mod common;
 
 use std::fs::File;
-use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use smithagents_client::remote::{
-    quote, DaemonFound, HttpsListen, Remote, RemoteError, Ssh, SshRemote, START_SCRIPT,
+    quote, DaemonFound, Remote, RemoteError, Ssh, SshRemote, START_SCRIPT,
 };
 use smithagents_core::daemon::{read_lockfile, DaemonInfo, DaemonVersion};
 
-use common::{pid_alive, shell_script, FakeRemote};
+use common::{https_on, pid_alive, shell_script, FakeRemote};
 
 /// Bounds each wait: a hang is a failure, not a stuck run.
 const PATIENCE: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(25);
-
-fn https_on(port: u16) -> Option<HttpsListen> {
-    Some(HttpsListen {
-        ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        port,
-    })
-}
 
 fn text(path: &Path) -> &str {
     path.to_str().unwrap()

@@ -12,14 +12,13 @@
 mod common;
 
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use smithagents_client::remote::{
-    CheckReport, ConnectLimits, Connected, Connector, DaemonFound, ForwardReason, HttpsListen,
-    PathInUse, Remote, RemoteConfig, RemoteError, Route, SshRemote,
+    CheckReport, ConnectLimits, Connected, Connector, DaemonFound, ForwardReason, PathInUse,
+    Remote, RemoteConfig, RemoteError, Route, SshRemote,
 };
 use smithagents_client::{Client, ClientError, SpawnOptions};
 use smithagents_core::daemon::{
@@ -31,8 +30,8 @@ use tokio::net::TcpListener;
 
 use common::{
     an_agent_answers, check_report, connect_patiently, daemon_bin, echo, ensure_ready, fake_claude,
-    free_port, pid_alive, scripted_config, shell_script, stop_daemon, Answers, Asked, FakeRemote,
-    Forwards, ScriptedRemote, ServerStream, TestHome, TlsServer,
+    free_port, https_on, pid_alive, running, scripted_config, shell_script, stop_daemon, Answers,
+    Asked, FakeRemote, Forwards, ScriptedRemote, ServerStream, TestHome, TlsServer,
 };
 
 /// Bounds each wait: a hang is a failure, not a stuck run.
@@ -46,14 +45,6 @@ async fn within<T>(what: &str, fut: impl Future<Output = T>) -> T {
 
 fn localhost() -> String {
     "127.0.0.1".to_owned()
-}
-
-/// HTTPS on 127.0.0.1 at `port` (0: the system picks it).
-fn https_on(port: u16) -> Option<HttpsListen> {
-    Some(HttpsListen {
-        ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-        port,
-    })
 }
 
 /// The options of a daemon started by a test in a scratch home: fake-claude,
@@ -88,14 +79,6 @@ async fn daemon_in(home: &TestHome) -> DaemonInfo {
         .expect("the daemon wrote its lockfile");
     assert!(info.tls.is_some(), "the daemon serves no HTTPS");
     info
-}
-
-/// A check that finds this app's daemon running, with the lockfile `info`.
-fn running(info: &DaemonInfo) -> Result<CheckReport, RemoteError> {
-    Ok(check_report(
-        DaemonFound::Found(DaemonVersion::this_build()),
-        Some(info.clone()),
-    ))
 }
 
 /// `info` with its HTTPS listener at `port`, the fingerprint kept.

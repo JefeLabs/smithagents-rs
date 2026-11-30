@@ -906,7 +906,7 @@ struct FailingChecks {
 impl FailingChecks {
     fn new(error: RemoteError) -> Arc<Self> {
         Arc::new(Self {
-            config: scripted_config(None),
+            config: scripted_config(None, Some("127.0.0.1")),
             error,
             asked: std::sync::Mutex::new(Vec::new()),
         })
@@ -961,7 +961,7 @@ impl Remote for FailingChecks {
 /// short; only how long the link waited at least is asserted.
 #[tokio::test]
 async fn a_refused_key_or_an_unknown_host_key_is_asked_again_slowly() {
-    let remote = ScriptedRemote::new(scripted_config(None));
+    let remote = ScriptedRemote::new(scripted_config(None, Some("127.0.0.1")));
     let defaults = remote_config(remote);
     assert_eq!(
         (defaults.refused_backoff_min, defaults.refused_backoff_max),
@@ -1058,7 +1058,7 @@ async fn until_true(what: &str, ready: impl Fn() -> bool) {
 
 #[test]
 fn a_link_config_shows_where_the_daemon_is_and_no_more() {
-    let remote = ScriptedRemote::new(scripted_config(https_on(7443)));
+    let remote = ScriptedRemote::new(scripted_config(https_on(7443), Some("127.0.0.1")));
     let mut cfg = LinkConfig::remote(remote, "build box".into(), VERSION.into());
     assert_eq!(
         (cfg.backoff_min, cfg.backoff_max),
@@ -1176,7 +1176,7 @@ async fn final_failures_stop_the_link_and_transient_ones_retry() {
     ];
     let mut stopped = Vec::new();
     for (check, start, sentence, kind, asked) in finals {
-        let remote = ScriptedRemote::new(scripted_config(None));
+        let remote = ScriptedRemote::new(scripted_config(None, Some("127.0.0.1")));
         remote.answer_checks(vec![check]);
         if let Some(start) = start {
             remote.answer_starts(vec![start]);
@@ -1250,7 +1250,7 @@ async fn final_failures_stop_the_link_and_transient_ones_retry() {
         ),
     ];
     for (check, forwards, sentence) in transients {
-        let remote = ScriptedRemote::new(scripted_config(None));
+        let remote = ScriptedRemote::new(scripted_config(None, Some("127.0.0.1")));
         remote.answer_checks(vec![check]);
         remote.forward_as(forwards);
         let (link, mut rx) = DaemonLink::start(scripted_link(&remote));
@@ -1271,7 +1271,7 @@ async fn final_failures_stop_the_link_and_transient_ones_retry() {
 
     // A daemon that does not answer: nothing but the headline for the first
     // two in a row, then its sentence; asked again all the while.
-    let remote = ScriptedRemote::new(scripted_config(None));
+    let remote = ScriptedRemote::new(scripted_config(None, Some("127.0.0.1")));
     let nothing_there = DaemonInfo {
         port: free_port(),
         ..lockfile
@@ -1302,7 +1302,7 @@ async fn a_daemon_still_starting_is_asked_again_then_the_link_stops() {
     });
     // Within its patience: asked again and again, with nothing shown but
     // the headline.
-    let remote = ScriptedRemote::new(scripted_config(None));
+    let remote = ScriptedRemote::new(scripted_config(None, Some("127.0.0.1")));
     remote.answer_checks(vec![not_running()]);
     remote.answer_starts(vec![still.clone()]);
     let mut cfg = scripted_link(&remote);
@@ -1329,7 +1329,7 @@ async fn a_daemon_still_starting_is_asked_again_then_the_link_stops() {
 
     // Its patience spent: the sentence with the log's last line, and the
     // link asks nothing more.
-    let remote = ScriptedRemote::new(scripted_config(None));
+    let remote = ScriptedRemote::new(scripted_config(None, Some("127.0.0.1")));
     remote.answer_checks(vec![not_running()]);
     remote.answer_starts(vec![still]);
     let mut cfg = scripted_link(&remote);
@@ -1537,7 +1537,7 @@ async fn a_daemon_still_starting_shows_the_first_answers_log_line() {
     // Each start while the daemon is still starting launches another, which
     // exits and adds its own line to the log: the line shown is the one of
     // the first answer of the streak, the starting daemon's.
-    let remote = ScriptedRemote::new(scripted_config(None));
+    let remote = ScriptedRemote::new(scripted_config(None, Some("127.0.0.1")));
     remote.answer_checks(vec![not_running()]);
     let still = |log: &[&str]| {
         Err(RemoteError::DidNotStart {
@@ -1746,7 +1746,7 @@ async fn behind_a_switch() -> (TestHome, Switch, Arc<ScriptedRemote>, DaemonInfo
         port: switch.port,
         ..info
     };
-    let remote = ScriptedRemote::new(scripted_config(None));
+    let remote = ScriptedRemote::new(scripted_config(None, Some("127.0.0.1")));
     remote.answer_checks(vec![running(&lockfile)]);
     (home, switch, remote, lockfile)
 }
@@ -1842,7 +1842,7 @@ async fn a_link_dropped_during_a_connect_leaves_nothing_behind() {
     // Its forward takes the health's connection and answers nothing: each
     // connect waits there for the health's 5 s, with a backoff of 50 to
     // 200 ms between, so the link is dropped while a connect waits on it.
-    let remote = ScriptedRemote::new(scripted_config(None));
+    let remote = ScriptedRemote::new(scripted_config(None, Some("127.0.0.1")));
     remote.answer_checks(vec![running(&DaemonInfo {
         pid: 4242,
         port: free_port(),
