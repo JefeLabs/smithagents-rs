@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use reqwest::header::{HeaderName, HeaderValue, AUTHORIZATION};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION};
 use smithagents_plugin_protocol::text::hidden;
 use smithagents_plugin_protocol::{
     Auth, HttpError, HttpRequest, HttpResponse, LogLevel, Manifest, PluginId,
@@ -25,6 +25,67 @@ const MAX_LOG_LINES: u64 = 100;
 pub enum CallPurpose {
     /// Reading for a sync: GET and HEAD only.
     Sync,
+    /// Planning an action (contract 2): GET and HEAD only, and no body, as
+    /// for a sync. What changes anything goes in the plan.
+    Plan,
+    /// Reading the answers to an action's requests (contract 2): GET and
+    /// HEAD only, and no body, as for a sync.
+    Complete,
+    /// The daemon's own send of an approved plan, which no plugin code
+    /// runs under: every method, and a body up to the policy's limit. The
+    /// only purpose that may write.
+    Send,
+}
+
+impl CallPurpose {
+    /// Whether a request may use a method that writes, or carry a body.
+    pub(crate) fn may_write(self) -> bool {
+        self == CallPurpose::Send
+    }
+
+    /// When the request was made, as a refusal names it.
+    pub(crate) fn during(self) -> &'static str {
+        match self {
+            CallPurpose::Sync => "during a sync",
+            CallPurpose::Plan => "while planning an action",
+            CallPurpose::Complete => "while reading an action's answers",
+            CallPurpose::Send => "in the daemon's send",
+        }
+    }
+}
+
+/// Where a planned request goes, as a person approving it is shown:
+/// [`HostServices::check_request`]'s answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlannedTarget {
+    /// The host, with `:<port>` when the port is not its scheme's default
+    /// (443 for `https`, 80 for `http`).
+    pub host: String,
+    /// The path, with `?<query>` when it has one.
+    pub path: String,
+}
+
+impl PlannedTarget {
+    fn of(url: &reqwest::Url) -> PlannedTarget {
+        let host = url.host_str().unwrap_or_default();
+        let host = match url.port() {
+            Some(port) => format!("{host}:{port}"),
+            None => host.to_string(),
+        };
+        let path = match url.query() {
+            Some(query) => format!("{}?{query}", url.path()),
+            None => url.path().to_string(),
+        };
+        PlannedTarget { host, path }
+    }
+}
+
+/// A request that passed every check but its call's budget, with what a
+/// send needs from them.
+struct Checked {
+    target: http::Target,
+    method: reqwest::Method,
+    headers: HeaderMap,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -167,6 +228,76 @@ impl HostServices {
             }
         }
     }
+
+    /// Every check `CallHandle::http` makes of a request for
+    /// [`CallPurpose::Send`], without resolving a secret or sending
+    /// anything: where it goes (scheme, host and port), its method, its
+    /// headers, its body's size, and the secrets its `auth` names, each
+    /// declared and allowed for its host. The call's request budget is not
+    /// counted.
+    ///
+    /// # Errors
+    ///
+    /// [`HttpError::Denied`], as the send would answer.
+    pub fn check_request(&self, req: &HttpRequest) -> Result<PlannedTarget, HttpError> {
+        let checked = self.check(req, CallPurpose::Send)?;
+        Ok(PlannedTarget::of(&checked.target.url))
+    }
+
+    /// Every check of `req` for `purpose` but the call's budget, in the
+    /// order a request is checked; no secret is resolved.
+    fn check(&self, req: &HttpRequest, purpose: CallPurpose) -> Result<Checked, HttpError> {
+        let target = http::check_url(&req.url, &self.hosts, &self.policy)?;
+        let method = http::check_method(purpose, req.method)?;
+        let headers = http::plugin_headers(&req.headers, purpose)?;
+        // An empty body is no body.
+        if let Some(body) = req.body.as_ref().filter(|b| !b.is_empty()) {
+            if body.len() > self.policy.max_request_bytes {
+                return Err(denied(format!(
+                    "request body larger than {} bytes",
+                    self.policy.max_request_bytes
+                )));
+            }
+            if !purpose.may_write() {
+                return Err(denied(match purpose {
+                    CallPurpose::Sync => "a sync may not send a request body".to_string(),
+                    _ => format!("no request body may be sent {}", purpose.during()),
+                }));
+            }
+        }
+        if let Some(auth) = &req.auth {
+            self.check_auth(auth, target.host.as_deref(), purpose)?;
+        }
+        Ok(Checked {
+            target,
+            method,
+            headers,
+        })
+    }
+
+    /// The checks of `auth` that come before any secret is resolved: the
+    /// header it fills, and each secret it names.
+    fn check_auth(
+        &self,
+        auth: &Auth,
+        host: Option<&str>,
+        purpose: CallPurpose,
+    ) -> Result<(), HttpError> {
+        match auth {
+            Auth::Bearer { secret } => self.check_secret(secret, host),
+            Auth::Basic {
+                user_secret,
+                password_secret,
+            } => {
+                self.check_secret(user_secret, host)?;
+                self.check_secret(password_secret, host)
+            }
+            Auth::Header { name, secret } => {
+                http::auth_header_name(name, purpose)?;
+                self.check_secret(secret, host)
+            }
+        }
+    }
 }
 
 impl fmt::Debug for HostServices {
@@ -214,22 +345,13 @@ impl CallHandle {
                 policy.max_requests_per_call
             )));
         }
-        let target = http::check_url(&req.url, &services.hosts, policy)?;
-        let method = http::check_method(call.purpose, req.method)?;
-        let mut headers = http::plugin_headers(&req.headers, call.purpose)?;
+        let Checked {
+            target,
+            method,
+            mut headers,
+        } = services.check(&req, call.purpose)?;
         // An empty body is no body.
         let body = req.body.filter(|b| !b.is_empty());
-        if let Some(body) = &body {
-            if body.len() > policy.max_request_bytes {
-                return Err(denied(format!(
-                    "request body larger than {} bytes",
-                    policy.max_request_bytes
-                )));
-            }
-            if call.purpose == CallPurpose::Sync {
-                return Err(denied("a sync may not send a request body"));
-            }
-        }
         if let Some(auth) = &req.auth {
             let host = target.host.as_deref();
             let (name, value) = services.auth_header(auth, host, call.purpose).await?;

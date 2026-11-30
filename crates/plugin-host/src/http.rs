@@ -128,6 +128,17 @@ pub(crate) fn check_method(purpose: CallPurpose, method: HttpMethod) -> Result<M
         CallPurpose::Sync => Err(denied(format!(
             "{method} is not allowed during a sync; only GET and HEAD"
         ))),
+        // A plugin's own calls only read; only the daemon's send writes.
+        CallPurpose::Send => Ok(method),
+        CallPurpose::Plan | CallPurpose::Complete
+            if method == Method::GET || method == Method::HEAD =>
+        {
+            Ok(method)
+        }
+        CallPurpose::Plan | CallPurpose::Complete => Err(denied(format!(
+            "{method} is not allowed {}; only GET and HEAD",
+            purpose.during()
+        ))),
     }
 }
 
@@ -157,13 +168,27 @@ fn method_override(name: &HeaderName) -> bool {
     )
 }
 
+/// Headers asking a server to act on another path than the URL's, which
+/// would make the path a person approved not the one acted on.
+fn path_override(name: &HeaderName) -> bool {
+    matches!(name.as_str(), "x-original-url" | "x-rewrite-url")
+}
+
+/// The headers no request of `purpose` may carry, as a plugin's header or
+/// as the one `auth` fills: a method override in every call, since it would
+/// make the method checked or shown not the one done; and in the daemon's
+/// send, a path override too.
+fn overrides(name: &HeaderName, purpose: CallPurpose) -> bool {
+    method_override(name) || (purpose == CallPurpose::Send && path_override(name))
+}
+
 /// Headers a plugin may not set itself: credentials (`Authorization`,
-/// `Cookie`), routing and framing, `Keep-Alive`, and during a sync the
-/// method overrides.
+/// `Cookie`), routing and framing, `Keep-Alive`, and the
+/// [overrides](overrides) of the call's purpose.
 fn plugin_may_not_set(name: &HeaderName, purpose: CallPurpose) -> bool {
     routing_or_framing(name)
         || matches!(name.as_str(), "authorization" | "keep-alive")
-        || (purpose == CallPurpose::Sync && method_override(name))
+        || overrides(name, purpose)
 }
 
 pub(crate) fn plugin_headers(
@@ -186,11 +211,12 @@ pub(crate) fn plugin_headers(
 
 /// The header an `Auth::Header` fills: a valid header token that does not
 /// route or frame the request. `Authorization` is allowed, for schemes such as
-/// `Authorization: token <value>`. During a sync it may not be a method override.
+/// `Authorization: token <value>`. It may not be one of the
+/// [overrides](overrides) of the call's purpose.
 pub(crate) fn auth_header_name(name: &str, purpose: CallPurpose) -> Result<HeaderName, HttpError> {
     let parsed = HeaderName::from_bytes(name.as_bytes())
         .map_err(|_| denied(format!("invalid auth header name {name:?}")))?;
-    if routing_or_framing(&parsed) || (purpose == CallPurpose::Sync && method_override(&parsed)) {
+    if routing_or_framing(&parsed) || overrides(&parsed, purpose) {
         return Err(denied(format!("auth may not set the {parsed} header")));
     }
     Ok(parsed)

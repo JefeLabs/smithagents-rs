@@ -611,6 +611,8 @@ fn trust(meta: &fs::Metadata, what: &str) -> Result<(), String> {
 /// is not built in, and re-checks the directory and entry file it is about
 /// to load, since time has passed since `discover`. Without an `engine` only
 /// native plugins can load.
+/// A WebAssembly plugin is bound to the world its manifest's `contract`
+/// names: from contract 2 on, it plans actions too.
 pub async fn load_runtime(
     d: &Discovered,
     engine: Option<&WasmEngine>,
@@ -627,6 +629,12 @@ pub async fn load_runtime(
             let engine = engine.ok_or_else(|| LoadError::Refused {
                 message: "the WebAssembly engine could not start".into(),
             })?;
+            if d.manifest.contract >= smithagents_plugin_protocol::ACTIONS_CONTRACT {
+                return Ok(Arc::new(
+                    WasmRuntime::load_with_actions(engine, &d.entry_path, WasmLimits::default())
+                        .await?,
+                ));
+            }
             Ok(Arc::new(
                 WasmRuntime::load(engine, &d.entry_path, WasmLimits::default()).await?,
             ))

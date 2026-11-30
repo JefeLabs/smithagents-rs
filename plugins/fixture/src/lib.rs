@@ -3,10 +3,14 @@
 //!
 //! `spin`, `bloat` and `forever` are for the WebAssembly tests only: a native
 //! runtime cannot stop a thread that never returns.
+//!
+//! Its actions (contract 2), chosen by the action's id, are one per
+//! behaviour a host or the daemon must handle in an action's two calls.
 
 use serde_json::{json, Value};
 use smithagents_plugin_protocol::{
-    Auth, HostApi, HttpMethod, HttpRequest, Item, Plugin, PluginError, SyncPage, SyncRequest,
+    ActionOutcome, ActionPlan, ActionRequest, Auth, HostApi, HttpMethod, HttpRequest, HttpResponse,
+    Item, Plugin, PluginError, SyncPage, SyncRequest,
 };
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -159,4 +163,176 @@ impl Plugin for Fixture {
             }),
         }
     }
+
+    fn plan_action(
+        &self,
+        host: &dyn HostApi,
+        req: ActionRequest,
+    ) -> Result<ActionPlan, PluginError> {
+        if req.settings.get("refuse").and_then(Value::as_str) == Some("yes") {
+            return Err(refused());
+        }
+        let url = || setting_url(&req.settings);
+        match req.action.as_str() {
+            "note" | "conflict" => note_plan(&req, vec![url()?], None),
+            "checked-note" => {
+                let seen = host
+                    .http(request(HttpMethod::Get, url()?, Vec::new(), None))
+                    .map_err(|e| PluginError::Http {
+                        message: e.to_string(),
+                    })?;
+                let version = String::from_utf8_lossy(&seen.body)
+                    .chars()
+                    .take(64)
+                    .collect();
+                note_plan(&req, vec![url()?], Some(version))
+            }
+            "two-notes" => note_plan(&req, vec![url()?, format!("{}/second", url()?)], None),
+            "slow-note" => {
+                let ms = setting_ms(&req.settings)?;
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                note_plan(&req, vec![url()?], None)
+            }
+            "loud" => {
+                let mut body = "a\u{200b}b".as_bytes().to_vec();
+                body.extend_from_slice(&[b'x'; 9 * 1024]);
+                Ok(ActionPlan {
+                    summary: "Add\u{202e} a note\nnow".into(),
+                    details: vec!["zero\u{200b}width".into()],
+                    requests: vec![request(
+                        HttpMethod::Post,
+                        url()?,
+                        vec![("X-Fixture".into(), "a\u{200b}b".into())],
+                        Some(body),
+                    )],
+                    source_version: None,
+                })
+            }
+            "refuse" => Err(refused()),
+            "write-in-plan" => {
+                let answer = host.http(request(HttpMethod::Post, url()?, Vec::new(), None));
+                Err(PluginError::Other {
+                    message: match answer {
+                        Err(e) => e.to_string(),
+                        Ok(resp) => {
+                            format!("the host sent a write while planning ({})", resp.status)
+                        }
+                    },
+                })
+            }
+            "too-many" => Ok(ActionPlan {
+                summary: "Read eleven times".into(),
+                details: Vec::new(),
+                requests: (0..11)
+                    .map(|_| Ok(request(HttpMethod::Get, url()?, Vec::new(), None)))
+                    .collect::<Result<_, PluginError>>()?,
+                source_version: None,
+            }),
+            "panic" => panic!("fixture panic in a plan"),
+            other => Err(PluginError::Other {
+                message: format!("unknown action {other:?}"),
+            }),
+        }
+    }
+
+    fn complete_action(
+        &self,
+        _host: &dyn HostApi,
+        req: ActionRequest,
+        _plan: ActionPlan,
+        responses: Vec<HttpResponse>,
+    ) -> Result<ActionOutcome, PluginError> {
+        match req.action.as_str() {
+            "note" | "checked-note" | "two-notes" | "slow-note" => {
+                let last = responses
+                    .last()
+                    .map_or_else(|| "none".to_string(), |r| r.status.to_string());
+                Ok(ActionOutcome {
+                    message: format!("noted ({last})"),
+                    url: None,
+                    sync: vec!["items".into()],
+                })
+            }
+            "loud" => {
+                let unit = "x\u{1b}[31m";
+                let message = unit.repeat(LOUD_MESSAGE_BYTES.div_ceil(unit.len()));
+                Ok(ActionOutcome {
+                    message: message[..LOUD_MESSAGE_BYTES].to_string(),
+                    url: None,
+                    sync: Vec::new(),
+                })
+            }
+            "conflict" => Err(PluginError::Conflict {
+                message: "the fixture saw a conflict".into(),
+            }),
+            other => Err(PluginError::Other {
+                message: format!("the fixture completes no action {other:?}"),
+            }),
+        }
+    }
+}
+
+/// The bytes of the `loud` action's outcome message.
+const LOUD_MESSAGE_BYTES: usize = 10 * 1024;
+
+fn refused() -> PluginError {
+    PluginError::Refused {
+        message: "the fixture refuses".into(),
+    }
+}
+
+/// A request that names the secret `token`, as every one of the fixture's
+/// does.
+fn request(
+    method: HttpMethod,
+    url: String,
+    headers: Vec<(String, String)>,
+    body: Option<Vec<u8>>,
+) -> HttpRequest {
+    HttpRequest {
+        method,
+        url,
+        headers,
+        body,
+        auth: Some(Auth::Bearer {
+            secret: "token".into(),
+        }),
+    }
+}
+
+/// A `POST` of the `text` input to each of `urls`, as `note` plans it.
+fn note_plan(
+    req: &ActionRequest,
+    urls: Vec<String>,
+    source_version: Option<String>,
+) -> Result<ActionPlan, PluginError> {
+    let text = req
+        .inputs
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let summary = match &req.target {
+        Some(target) => format!("Add a note to {}", target.title),
+        None => "Add a note".to_string(),
+    };
+    let headers = vec![
+        ("Content-Type".to_string(), "text/plain".to_string()),
+        ("X-Fixture".to_string(), "note".to_string()),
+    ];
+    Ok(ActionPlan {
+        summary,
+        details: vec![format!("{} bytes", text.len())],
+        requests: urls
+            .into_iter()
+            .map(|url| {
+                request(
+                    HttpMethod::Post,
+                    url,
+                    headers.clone(),
+                    Some(text.as_bytes().to_vec()),
+                )
+            })
+            .collect(),
+        source_version,
+    })
 }

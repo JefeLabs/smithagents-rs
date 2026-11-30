@@ -22,7 +22,8 @@ use async_trait::async_trait;
 use smithagents_plugin_loader::LoadedPlugin;
 use smithagents_plugin_protocol::dylib::{boxed_host, DylibHost};
 use smithagents_plugin_protocol::{
-    HostCall, HostMode, HostReply, PluginCall, PluginReply, SyncPage, SyncRequest,
+    ActionOutcome, ActionPlan, ActionRequest, HostCall, HostMode, HostReply, HttpResponse,
+    PluginCall, PluginReply, SyncPage, SyncRequest,
 };
 use stabby::vec::Vec as StableVec;
 
@@ -67,24 +68,23 @@ impl DylibRuntime {
             stopped: AtomicBool::new(false),
         })
     }
-}
 
-#[async_trait]
-impl PluginRuntime for DylibRuntime {
-    fn mode(&self) -> HostMode {
-        HostMode::Dylib
-    }
-
-    async fn sync(&self, call: CallHandle, req: SyncRequest) -> Result<SyncPage, CallError> {
+    /// Sends the call `make` builds from its number and reads the reply,
+    /// within the call timeout: the one way every call into the plugin
+    /// runs. A call that times out stops the runtime. A reply that says the
+    /// plugin panicked or could not read the call is an error here; any
+    /// other reply is returned for the caller to match.
+    async fn run(
+        &self,
+        call: CallHandle,
+        make: impl FnOnce(u64) -> PluginCall + Send,
+    ) -> Result<PluginReply, CallError> {
         if self.stopped.load(Ordering::SeqCst) {
             return Err(crashed(STOPPED));
         }
         let number = self.next_call.fetch_add(1, Ordering::Relaxed);
-        let input = serde_json::to_vec(&PluginCall::Sync {
-            call: number,
-            request: req,
-        })
-        .map_err(|e| crashed(&format!("cannot encode the call: {e}")))?;
+        let input = serde_json::to_vec(&make(number))
+            .map_err(|e| crashed(&format!("cannot encode the call: {e}")))?;
 
         // The plugin reaches the services under `number` until the call ends,
         // on time or not: a stuck call's later requests are refused.
@@ -102,22 +102,82 @@ impl PluginRuntime for DylibRuntime {
         let reply = serde_json::from_slice(&output).map_err(|e| CallError::Contract {
             message: format!("the plugin's reply is not valid: {e}"),
         })?;
+        match reply {
+            PluginReply::Panicked { message } => Err(CallError::Crashed { message }),
+            PluginReply::BadCall { message } => Err(CallError::Contract {
+                message: format!("the plugin could not read the call: {message}"),
+            }),
+            reply => Ok(reply),
+        }
+    }
+}
+
+/// A reply to another call than the one made.
+fn wrong_reply(call: &str) -> CallError {
+    CallError::Contract {
+        message: format!("the plugin answered {call} with another call's reply"),
+    }
+}
+
+#[async_trait]
+impl PluginRuntime for DylibRuntime {
+    fn mode(&self) -> HostMode {
+        HostMode::Dylib
+    }
+
+    async fn sync(&self, call: CallHandle, req: SyncRequest) -> Result<SyncPage, CallError> {
+        let reply = self
+            .run(call, |number| PluginCall::Sync {
+                call: number,
+                request: req,
+            })
+            .await?;
         let page = match reply {
             PluginReply::Sync(result) => result.map_err(CallError::Plugin)?,
-            PluginReply::Panicked { message } => return Err(CallError::Crashed { message }),
-            PluginReply::BadCall { message } => {
-                return Err(CallError::Contract {
-                    message: format!("the plugin could not read the call: {message}"),
-                })
-            }
-            PluginReply::PlanAction(_) | PluginReply::CompleteAction(_) => {
-                return Err(CallError::Contract {
-                    message: "the plugin answered a sync with another call's reply".into(),
-                })
-            }
+            _ => return Err(wrong_reply("a sync")),
         };
         page.validate()?;
         Ok(page)
+    }
+
+    async fn plan_action(
+        &self,
+        call: CallHandle,
+        req: ActionRequest,
+    ) -> Result<ActionPlan, CallError> {
+        let reply = self
+            .run(call, |number| PluginCall::PlanAction {
+                call: number,
+                request: req,
+            })
+            .await?;
+        let plan = match reply {
+            PluginReply::PlanAction(result) => result.map_err(CallError::Plugin)?,
+            _ => return Err(wrong_reply("a plan")),
+        };
+        plan.validate()?;
+        Ok(plan)
+    }
+
+    async fn complete_action(
+        &self,
+        call: CallHandle,
+        req: ActionRequest,
+        plan: ActionPlan,
+        responses: Vec<HttpResponse>,
+    ) -> Result<ActionOutcome, CallError> {
+        let reply = self
+            .run(call, |number| PluginCall::CompleteAction {
+                call: number,
+                request: req,
+                plan,
+                responses,
+            })
+            .await?;
+        match reply {
+            PluginReply::CompleteAction(result) => result.map_err(CallError::Plugin),
+            _ => Err(wrong_reply("a completion")),
+        }
     }
 }
 

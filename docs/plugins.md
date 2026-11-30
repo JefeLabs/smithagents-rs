@@ -123,8 +123,10 @@ A plugin that panics or does not answer within 60 seconds is stopped; see
 command binding ([actions](#actions)) is fulfilled by the plugin's code,
 through two more calls. Contract 2 is needed only for such an action, and a
 plugin built for it declares `contract = 2`. The two methods have default
-bodies, so a plugin of contract 1 builds and syncs as before. No host makes
-these calls yet: carrying out a run comes with a later build.
+bodies, so a plugin of contract 1 builds and syncs as before. The host
+makes these calls in every mode ([host modes](#host-modes-and-discovery)),
+but nothing in the daemon starts an action yet: carrying out a run comes
+with a later build.
 
 - `plan_action` gets an `ActionRequest`: `action` (the action's id),
   `resource` (the kind its target belongs to, when it has one), `target`
@@ -615,8 +617,8 @@ value, so it is refused, and `[]` is a `tags` value.
 - *Its code*: an action without a binding, which needs contract 2: under
   contract 1, such an action refuses the manifest. The plugin's code plans
   it and reads its answers through contract 2's two calls (`plan_action`
-  and `complete_action`, see [the contract](#the-contract)), which no host
-  makes yet.
+  and `complete_action`, see [the contract](#the-contract)), which nothing
+  in the daemon asks for yet.
 - *A command* (built-in plugins only): `[actions.command]` binds the
   action to one of the manifest's `[[commands]]`, under contract 1 too. A
   `local` action must be fulfilled this way, since plugin code has no way
@@ -1068,6 +1070,37 @@ Auth::Header { name: "X-Api-Key".into(), secret: "key".into() }
 
 The host checks that the secret is declared in the manifest and that the
 request goes to one of the secret's `hosts`, before it resolves the value.
+
+**Four kinds of call.** Contract 2 adds three to the sync, and what a
+request may do depends on the call it is made in:
+
+| Call | Methods | Request body | Headers refused besides the ones above |
+| --- | --- | --- | --- |
+| A sync | `GET`, `HEAD` | none | the method overrides |
+| A plan (`plan_action`) | `GET`, `HEAD` | none | the method overrides |
+| A completion (`complete_action`) | `GET`, `HEAD` | none | the method overrides |
+| The daemon's send of an approved plan | any | at most 1 MiB | the method overrides, `X-Original-URL`, `X-Rewrite-URL` |
+
+A plugin's own calls only read: what changes anything goes in a plan, and
+only the daemon sends a plan, once a person has approved it (nothing in the
+daemon starts an action yet). The method overrides (`X-HTTP-Method-Override`,
+`X-HTTP-Method`, `X-Method-Override`) are refused in every call, since the
+method checked and shown would not be the one done. `X-Original-URL` and
+`X-Rewrite-URL`, which make some servers act on another path than the
+URL's, are refused in the send, so that the path a person approves is the
+one acted on. Each is refused as a plugin's header and as the header an
+`Auth::Header` fills, with the sentences the others have
+(`a plugin may not set the x-rewrite-url header`,
+`auth may not set the x-rewrite-url header`). Every other rule above holds
+in every call; the request budget (50) is per call, and so is the log's:
+what a plugin logs during an action's call is cleaned and bounded as a
+sync's lines are (100 lines of at most 2 KiB).
+
+`HostServices::check_request` makes every check of the send, resolving no
+secret and sending nothing, and answers where the request goes as a person
+is to be shown it: the host, with its port when that is not the scheme's
+default, and the path with its query. A refused request is
+`HttpError::Denied` with the send's reason.
 
 ## Secrets
 
@@ -2249,6 +2282,20 @@ built-in on, installed off) and its sync state is dropped, so it starts
 again from no cursor. Its stored items stay until its next complete listing
 reconciles them. Any other database error while reading a plugin's rows
 still stops the daemon at start.
+
+**A component's world.** A WebAssembly plugin is bound to the world its
+manifest's `contract` names: under `contract = 1` the world `plugin`,
+which only syncs; from `contract = 2` on the world `plugin-v2`, which also
+plans actions and reads their answers. A component loaded for contract 2
+must export `plan-action` and `complete-action` beside `sync`, or it is not
+loaded (state `load_failed`). A component built for contract 2 (with
+`export_wasm_plugin!`) still loads and syncs under a manifest of contract
+1, and any action call to it is then answered `this plugin carries out no
+actions` without calling it. A native plugin takes every call through the
+same entry symbol. An action call has a sync's limits and stop rules: the
+same call timeout and, for a component, the same CPU and memory budget;
+a native library whose call does not answer in time refuses every later
+call, sync or action, until the daemon restarts.
 
 ## The API
 

@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::io::Write;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,9 +16,12 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 mod common;
 
 use common::TestServer;
-use smithagents_plugin_host::{CallHandle, CallPurpose, HostServices, HttpPolicy, StaticSecrets};
+use smithagents_plugin_host::{
+    CallHandle, CallPurpose, HostServices, HttpPolicy, PlannedTarget, Secret, SecretError,
+    SecretSource, StaticSecrets,
+};
 use smithagents_plugin_protocol::{
-    Auth, HttpError, HttpMethod, HttpRequest, HttpResponse, LogLevel, Manifest,
+    Auth, HttpError, HttpMethod, HttpRequest, HttpResponse, LogLevel, Manifest, PluginId,
 };
 
 const TOKEN: &str = "tok-5ecret-value-1";
@@ -868,4 +872,241 @@ fn a_call_logs_at_most_100_lines_then_says_once_that_it_dropped_the_rest() {
         lines[100]
     );
     assert!(lines[101].contains("next call"), "{}", lines[101]);
+}
+
+// ---------------------------------------------------------------- purposes
+
+/// The methods that write.
+const WRITES: [HttpMethod; 4] = [
+    HttpMethod::Post,
+    HttpMethod::Put,
+    HttpMethod::Patch,
+    HttpMethod::Delete,
+];
+
+/// The headers that ask a server to treat a request as another method.
+const METHOD_OVERRIDES: [&str; 3] = [
+    "X-HTTP-Method-Override",
+    "X-HTTP-Method",
+    "X-Method-Override",
+];
+
+/// The headers that ask a server to act on another path than the URL's.
+const PATH_OVERRIDES: [&str; 2] = ["X-Original-URL", "X-Rewrite-URL"];
+
+#[tokio::test]
+async fn a_plan_or_a_completion_may_only_read() {
+    let server = TestServer::start().await;
+    let services = services(loopback());
+    let base = server.url("/ok");
+    for (purpose, during) in [
+        (CallPurpose::Plan, "while planning an action"),
+        (CallPurpose::Complete, "while reading an action's answers"),
+    ] {
+        let call = services.begin_call(purpose);
+        assert_eq!(ok(call.http(get(&base)).await).status, 200);
+        for method in WRITES {
+            let reason = denied(call.http(request(method, &base)).await, "only GET and HEAD");
+            assert!(reason.contains(during), "{reason}");
+        }
+        // A body, even on a read.
+        let mut req = get(&base);
+        req.body = Some(b"a note".to_vec());
+        let reason = denied(call.http(req).await, "no request body may be sent");
+        assert!(reason.contains(during), "{reason}");
+    }
+    assert_eq!(
+        server.methods(),
+        ["GET", "GET"],
+        "the server saw only the GETs"
+    );
+}
+
+#[tokio::test]
+async fn the_daemons_send_may_write_with_a_body_but_never_override_its_method_or_path() {
+    let server = TestServer::start().await;
+    let services = services(loopback());
+    let base = server.url("/ok");
+
+    // The send writes, with a body, and the host adds the credential.
+    let send = services.begin_call(CallPurpose::Send);
+    for method in WRITES {
+        let mut req = with_auth(
+            &base,
+            Auth::Bearer {
+                secret: "token".into(),
+            },
+        );
+        req.method = method;
+        req.body = Some(b"a note".to_vec());
+        assert_eq!(ok(send.http(req).await).status, 200);
+        let headers = server.last_headers();
+        assert_eq!(headers["authorization"], format!("Bearer {TOKEN}").as_str());
+        assert_eq!(headers["content-length"], "6");
+    }
+    assert_eq!(server.methods(), ["POST", "PUT", "PATCH", "DELETE"]);
+    // A body is still at most the policy's.
+    let mut req = request(HttpMethod::Post, &base);
+    req.body = Some(vec![0; MIB + 1]);
+    denied(send.http(req).await, "larger than");
+
+    // A method override, in every call, as a header or as the one `auth`
+    // fills: the method checked and shown would not be the one done.
+    for purpose in [
+        CallPurpose::Send,
+        CallPurpose::Plan,
+        CallPurpose::Complete,
+        CallPurpose::Sync,
+    ] {
+        let call = services.begin_call(purpose);
+        for name in METHOD_OVERRIDES {
+            let lower = name.to_ascii_lowercase();
+            let mut req = get(&base);
+            req.headers.push((name.into(), "DELETE".into()));
+            let reason = denied(call.http(req).await, "may not set");
+            assert_eq!(reason, format!("a plugin may not set the {lower} header"));
+            let auth = Auth::Header {
+                name: name.into(),
+                secret: "api-key".into(),
+            };
+            let reason = denied(call.http(with_auth(&base, auth)).await, "may not set");
+            assert_eq!(reason, format!("auth may not set the {lower} header"));
+        }
+    }
+
+    // A path override in the send, which writes, the same two ways: the
+    // path approved would not be the one acted on.
+    for name in PATH_OVERRIDES {
+        let lower = name.to_ascii_lowercase();
+        let mut req = request(HttpMethod::Post, &base);
+        req.headers.push((name.into(), "/elsewhere".into()));
+        let reason = denied(send.http(req).await, "may not set");
+        assert_eq!(reason, format!("a plugin may not set the {lower} header"));
+        let auth = Auth::Header {
+            name: name.into(),
+            secret: "api-key".into(),
+        };
+        let reason = denied(send.http(with_auth(&base, auth)).await, "may not set");
+        assert_eq!(reason, format!("auth may not set the {lower} header"));
+    }
+    assert_eq!(
+        server.requests(),
+        4,
+        "no refused request reached the server"
+    );
+}
+
+/// A secret source that counts what it is asked, and has nothing.
+#[derive(Default)]
+struct Counted(AtomicUsize);
+
+#[async_trait::async_trait]
+impl SecretSource for Counted {
+    async fn get(&self, _plugin: &PluginId, _key: &str) -> Result<Option<Secret>, SecretError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(None)
+    }
+}
+
+#[test]
+fn check_request_names_host_and_path_and_refuses_what_a_send_would() {
+    // `api.example.com` is declared, and `api-key` may be sent there;
+    // `token` may not.
+    let mut m = manifest();
+    m.hosts.push("api.example.com".into());
+    for secret in m.secrets.iter_mut().filter(|s| s.key == "api-key") {
+        secret.hosts.push("api.example.com".into());
+    }
+    let asked = Arc::new(Counted::default());
+    let services = HostServices::new(&m, asked.clone(), HttpPolicy::default()).unwrap();
+    let post = |url: &str| HttpRequest {
+        method: HttpMethod::Post,
+        url: url.into(),
+        headers: vec![("Content-Type".into(), "application/json".into())],
+        body: Some(b"{}".to_vec()),
+        auth: Some(Auth::Bearer {
+            secret: "api-key".into(),
+        }),
+    };
+
+    let target = |host: &str, path: &str| PlannedTarget {
+        host: host.into(),
+        path: path.into(),
+    };
+    assert_eq!(
+        services.check_request(&post("https://api.example.com/repos/x?y=1")),
+        Ok(target("api.example.com", "/repos/x?y=1"))
+    );
+    // The scheme's port is not shown; a path without a query has none.
+    assert_eq!(
+        services.check_request(&post("https://api.example.com:443/repos/x")),
+        Ok(target("api.example.com", "/repos/x"))
+    );
+
+    let with = |change: &dyn Fn(&mut HttpRequest)| {
+        let mut req = post("https://api.example.com/repos/x");
+        change(&mut req);
+        services.check_request(&req)
+    };
+    for (result, needle) in [
+        (
+            with(&|r| r.url = "https://elsewhere.invalid/x".into()),
+            "not declared",
+        ),
+        (
+            with(&|r| r.url = "http://api.example.com/x".into()),
+            "only https",
+        ),
+        (
+            with(&|r| r.url = "https://api.example.com:8443/x".into()),
+            "port 8443",
+        ),
+        (
+            with(&|r| r.headers.push(("Cookie".into(), "session=1".into()))),
+            "may not set the cookie header",
+        ),
+        (
+            with(&|r| r.headers.push(("X-Rewrite-URL".into(), "/other".into()))),
+            "may not set the x-rewrite-url header",
+        ),
+        (
+            with(&|r| {
+                r.headers
+                    .push(("X-HTTP-Method-Override".into(), "DELETE".into()))
+            }),
+            "may not set the x-http-method-override header",
+        ),
+        (
+            with(&|r| {
+                r.auth = Some(Auth::Bearer {
+                    secret: "token".into(),
+                })
+            }),
+            "not allowed for host",
+        ),
+        (with(&|r| r.body = Some(vec![0; MIB + 1])), "larger than"),
+    ] {
+        match result {
+            Err(HttpError::Denied { reason }) => {
+                assert!(
+                    reason.contains(needle),
+                    "{reason:?} does not say {needle:?}"
+                )
+            }
+            other => panic!("expected Denied saying {needle:?}, got {other:?}"),
+        }
+    }
+    // A body of exactly the policy's limit passes.
+    assert!(with(&|r| r.body = Some(vec![0; MIB])).is_ok());
+    // Nothing was resolved; nothing could be sent, since the check does
+    // not wait on anything.
+    assert_eq!(asked.0.load(Ordering::SeqCst), 0, "a secret was resolved");
+
+    // Under the loopback exemption a port that is not the scheme's is shown.
+    let loop_services = HostServices::new(&m, asked.clone(), loopback()).unwrap();
+    assert_eq!(
+        loop_services.check_request(&post("http://127.0.0.1:8080/a?b=1")),
+        Ok(target("127.0.0.1:8080", "/a?b=1"))
+    );
+    assert_eq!(asked.0.load(Ordering::SeqCst), 0, "a secret was resolved");
 }
