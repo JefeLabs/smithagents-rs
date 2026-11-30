@@ -3532,8 +3532,20 @@ mod agent_env {
     /// whose `secrets.toml` gives `name` what `cat` prints of the value
     /// file, which is empty.
     async fn env_fx(name: &str) -> EnvFx {
+        env_fx_with(name, false).await
+    }
+
+    /// [`env_fx`], with the store in the file `smithagents.db` of the
+    /// scratch folder, as the daemon keeps it, when `file_db`.
+    async fn env_fx_with(name: &str, file_db: bool) -> EnvFx {
         let tmp = TempDir::new().unwrap();
-        let store = Store::open_in_memory().await.unwrap();
+        let store = if file_db {
+            Store::open(&tmp.path().join("smithagents.db"))
+                .await
+                .unwrap()
+        } else {
+            Store::open_in_memory().await.unwrap()
+        };
         let bus = EventBus::new(4096);
         let paths = Paths {
             home: tmp.path().join("home"),
@@ -3996,6 +4008,94 @@ mod agent_env {
         );
         let text = logs.text();
         for held in ["5ecret", "GH_TOKEN"] {
+            assert!(!text.contains(held), "{held:?} is in the log");
+        }
+    }
+
+    // Pass 2's answer is masked before anything reads it: pass 1 asks no
+    // question, so pass 2 starts at once, and its answer holds the value in
+    // every text (an id that is no intent's among them, which is logged as
+    // dropped). The value reaches neither the intent nor its versions, an
+    // event, the database or the log.
+    #[tokio::test]
+    async fn polish_pass_2_s_answer_is_masked_before_it_is_kept_published_or_logged() {
+        let logs = logs();
+        let value = "ghx-a1-pass-two-5ecret";
+        let fx = env_fx_with("GH_TOKEN", true).await;
+        fx.write_value(&format!("{value}\n"));
+        fx.check().await;
+        let (repo, _dir) = fx.git_repo("r1").await;
+        fx.h.fake.script_structured(vec![
+            Ok(json!({
+                "title": "Hide the token",
+                "kind": "bug",
+                "current_behavior": "It is printed.",
+                "questions": [],
+            })),
+            Ok(json!({
+                "preconditions": [format!("{value} is set")],
+                "acceptance_criteria": [format!("{value} is gone")],
+                "stories": [format!("As an owner I never see {value}")],
+                "depends_on": [{"intent_id": value, "reason": format!("{value} first")}],
+            })),
+        ]);
+
+        let created = fx.intents.create(text_seed(&repo)).await.unwrap();
+        let reviewed = fx
+            .wait_intent(created.id, |i| i.phase == Phase::Review)
+            .await;
+
+        let calls = fx.h.fake.structured_calls();
+        assert_eq!(calls.len(), 2, "both passes ran");
+        assert_eq!(
+            calls[1].env.get("GH_TOKEN").map(Secret::expose),
+            Some(value)
+        );
+        let texts =
+            |items: &[Item]| -> Vec<String> { items.iter().map(|i| i.text.clone()).collect() };
+        let c = &reviewed.content;
+        assert_eq!(texts(&c.preconditions), ["[GH_TOKEN] is set"]);
+        assert_eq!(texts(&c.criteria), ["[GH_TOKEN] is gone"]);
+        assert_eq!(texts(&c.stories), ["As an owner I never see [GH_TOKEN]"]);
+        assert!(c.depends_on.is_empty(), "{:?}", c.depends_on);
+        let held = |text: &str| text.contains(value) || text.contains("5ecret");
+        let intent = serde_json::to_string(&fx.get(created.id).await).unwrap();
+        assert!(!held(&intent), "{intent}");
+        let versions = fx.intents.versions(created.id).await.unwrap();
+        assert_eq!(versions.last().unwrap().author, VersionAuthor::Polish2);
+        for version in &versions {
+            let saved = serde_json::to_string(version).unwrap();
+            assert!(!held(&saved), "{saved}");
+        }
+        // The events: pass 2's update is among them.
+        let backlog = fx.bus.subscribe(Some(0)).unwrap().backlog;
+        let events = serde_json::to_string(&backlog).unwrap();
+        assert!(events.contains("[GH_TOKEN] is gone"), "{events}");
+        assert!(!held(&events), "{events}");
+        // The database: its files exist, and hold what pass 2 kept.
+        let mut database = Vec::new();
+        for name in ["smithagents.db", "smithagents.db-wal"] {
+            match std::fs::read(fx.tmp.path().join(name)) {
+                Ok(bytes) => database.extend(bytes),
+                Err(e) if name.ends_with("-wal") && e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => panic!("{name}: {e}"),
+            }
+        }
+        let contains = |text: &str| database.windows(text.len()).any(|w| w == text.as_bytes());
+        assert!(
+            contains("[GH_TOKEN] is gone"),
+            "the database holds pass 2's result"
+        );
+        assert!(!contains(value) && !contains("5ecret"));
+        // The log: the dropped id's line was written, masked.
+        let line = logs.lines_with(&[
+            &format!("intent_id={}", created.id),
+            "candidate=[secret]",
+            "dropped a proposed dependency: invalid intent id",
+        ]);
+        assert_eq!(line.len(), 1, "{line:?}");
+        let text = logs.text();
+        for held in [value, "a1-pass-two", "5ecret", "GH_TOKEN"] {
             assert!(!text.contains(held), "{held:?} is in the log");
         }
     }

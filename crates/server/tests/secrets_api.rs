@@ -31,6 +31,7 @@ use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use smithagents_client::{Client, ClientError};
 use smithagents_core::daemon::{DaemonInfo, DaemonToken};
+use smithagents_core::event::EventKind;
 use smithagents_core::secrets::{PointerInput, SecretOrigin, SecretState, SecretStatus};
 use smithagents_plugin_host::{CallPurpose, CommandFinder, HostServices, HttpPolicy};
 use smithagents_plugin_protocol::{Auth, HttpMethod, HttpRequest, Manifest};
@@ -2512,7 +2513,28 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
     for request in &passes {
         assert_no_value(&format!("{request:?} {request:#?}"));
     }
-    assert!(fx.events().contains("[GH_TOKEN]"), "{}", fx.events());
+    // The turns' events are in the backlog searched below: each message
+    // kept was published, and the first turn's text streamed.
+    let backlog = fx.state.bus.subscribe(Some(0)).unwrap().backlog;
+    let appended: Vec<&str> = backlog
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::MessageAppended(m) if json!(m.agent_id) == agent => Some(m.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        appended,
+        kept.iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        backlog.iter().any(|e| matches!(&e.kind,
+            EventKind::TurnDelta { agent_id, text, .. }
+                if json!(agent_id) == agent && text.contains("[GH_TOKEN]"))),
+        "no turn's text streamed"
+    );
 
     let (_, body) = fx.send(Method::GET, "/v1/secrets", "").await;
     answers.push(body);
@@ -2530,13 +2552,17 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
         assert_no_value(&format!("{status:?}"));
     }
     assert_no_value(&serde_json::to_string(&fx.state.plugins.list().await).unwrap());
-    for name in ["smithagents.db", "smithagents.db-wal"] {
-        let bytes = fs::read(fx.tmp.path().join(name)).unwrap_or_default();
-        assert!(
-            !bytes.windows(b"5ecret".len()).any(|w| w == b"5ecret"),
-            "{name}"
-        );
+    // The database's file exists and is not empty, and with its log it
+    // holds the transcript: so the search reads where a value would be.
+    let mut database = fs::read(fx.tmp.path().join("smithagents.db")).unwrap();
+    assert!(!database.is_empty(), "the database's file is empty");
+    match fs::read(fx.tmp.path().join("smithagents.db-wal")) {
+        Ok(bytes) => database.extend(bytes),
+        Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}"),
     }
+    let holds = |text: &[u8]| database.windows(text.len()).any(|w| w == text);
+    assert!(holds(b"the token is [GH_TOKEN], as asked"));
+    assert!(!holds(b"5ecret"), "a value is in the database");
     // The whole log, with nothing taken out: none of the pasted texts is in
     // it, nor the vault's reference, nor anything the vault printed, nor the
     // agent variable's name or its pointer's.
@@ -2606,6 +2632,19 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
             "{sentence}: {log}"
         );
     }
+    // The routes refused the segment that is not UTF-8 before they ran:
+    // that refusal's lines are in the log searched above, naming the
+    // segment and never its text.
+    let refused: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("axum::rejection"))
+        .collect();
+    assert!(
+        refused
+            .iter()
+            .any(|line| line.contains("Invalid UTF-8 in `name`")),
+        "{log}"
+    );
     // The pasted name's own failure is logged, naming no variable.
     assert!(
         log.lines().any(|line| line.contains(

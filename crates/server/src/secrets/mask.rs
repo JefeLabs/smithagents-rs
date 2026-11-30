@@ -1107,14 +1107,14 @@ mod tests {
             .collect()
     }
 
-    /// `whole` masks to `want`, which holds no value; and so does `whole`
-    /// streamed cut anywhere once, anywhere twice, and one character at a
-    /// time.
+    /// `whole` masks to `want`, which holds no value (as each is matched:
+    /// without the line break at its end); and so does `whole` streamed cut
+    /// anywhere once, anywhere twice, and one character at a time.
     fn streams_as_whole(env: &AgentEnv, whole: &str, want: &str) {
         let m = Masker::new(env);
         assert_eq!(m.mask(whole), want);
         for (_, value) in env.iter() {
-            let value = value.expose();
+            let value = matched(value);
             if value.len() >= MIN_MASKED_BYTES {
                 assert!(!want.contains(value), "{want}");
             }
