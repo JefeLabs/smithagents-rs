@@ -1,13 +1,38 @@
-//! The pinned mise and the shape of the installer that places it.
+//! The pinned mise and the installer that places it.
 //!
 //! mise is what installs a plugin's commands. When an install finds none, the
 //! daemon installs this one release, whose size and SHA-256 are written here
 //! and reviewed: nothing is fetched at run time to decide what is trusted.
-//! This module only knows where mise would come from and where it would go;
-//! it downloads nothing and writes nothing.
+//! [`MiseInstaller::install`] downloads it, checks it, places it as one file,
+//! `~/.local/bin/mise` of the home it was given, and proves it runs. It never
+//! replaces, removes, lists or changes anything that is not its own.
 
 use std::fmt;
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use rand::rngs::SysRng;
+use rand::TryRng;
+use reqwest::redirect::Policy;
+use reqwest::Url;
+use sha2::{Digest, Sha256};
+use smithagents_core::plugin::MISE_INSTALL_STARTED;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
+
+#[cfg(unix)]
+use crate::commands::effective_uid;
+use crate::commands::{command_at, first_version, is_trusted_dir};
+use crate::http::USER_AGENT;
+use crate::secrets::{run_command, FirstLine, RunError, COMMAND_TIMEOUT};
+
+/// The longest the download may take: the request, its redirects and the
+/// body.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// The most redirects the download follows.
+const MAX_REDIRECTS: usize = 10;
+/// How long the proof waits before it is tried once more.
+const PROOF_RETRY: Duration = Duration::from_millis(100);
 
 /// The mise this daemon installs when none is found. Changing it is a
 /// change of these constants, reviewed: nothing is fetched at run time to
@@ -61,6 +86,85 @@ pub const MISE_RELEASES: [MiseRelease; 4] = [
 /// `<std::env::consts::OS>-<std::env::consts::ARCH>`: `macos-aarch64`.
 pub fn build_target() -> String {
     format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// Why mise could not be written to `~/.local/bin`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum WriteReason {
+    #[error("permission denied")]
+    PermissionDenied,
+    #[error("no space left")]
+    NoSpace,
+    #[error("the daemon has no home folder")]
+    NoHome,
+    #[error("a file named mise is there that the daemon does not run")]
+    NotOurs,
+    /// A folder the lookup's folder rule refuses, or one another user owns.
+    #[error("other users can write ~/.local/bin")]
+    OthersCanWrite,
+    #[error("a file system error")]
+    FileSystem,
+}
+
+/// Why mise was not installed. Each `Display` is a fixed sentence of the
+/// Global Constraints: nothing the server sent or mise printed, no path but
+/// `~/.local/bin`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum MiseInstallError {
+    /// This kind of machine has no row in the table. Never answered: the
+    /// finder turns it into `MiseMissing`.
+    NoRelease,
+    /// The download's answer was not a success (a redirect not followed
+    /// among them).
+    Status(u16),
+    Connection,
+    TimedOut,
+    TooLarge,
+    Checksum,
+    Write(WriteReason),
+    Proof,
+}
+
+impl fmt::Display for MiseInstallError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let v = MISE_VERSION;
+        match self {
+            MiseInstallError::NoRelease => write!(
+                f,
+                "SmithAgents has no mise for this kind of machine ({} {})",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            ),
+            MiseInstallError::Status(status) => write!(
+                f,
+                "mise {v} could not be downloaded (HTTP status {status}); nothing was installed"
+            ),
+            MiseInstallError::Connection => write!(
+                f,
+                "mise {v} could not be downloaded (the connection failed); nothing was installed"
+            ),
+            MiseInstallError::TimedOut => write!(
+                f,
+                "mise {v} could not be downloaded within 10 minutes; nothing was installed"
+            ),
+            MiseInstallError::TooLarge => write!(
+                f,
+                "mise {v} could not be downloaded: it was larger than the file mise published; nothing was installed"
+            ),
+            MiseInstallError::Checksum => write!(
+                f,
+                "the mise {v} that was downloaded is not the file mise published (its SHA-256 differs), so it was deleted; nothing was installed"
+            ),
+            MiseInstallError::Write(reason) => write!(
+                f,
+                "mise could not be written to ~/.local/bin ({reason}); nothing was installed"
+            ),
+            MiseInstallError::Proof => write!(
+                f,
+                "mise {v} was written to ~/.local/bin but does not run on this runtime, so it was removed; nothing was installed"
+            ),
+        }
+    }
 }
 
 /// Where mise comes from and the home it goes into. Its `Debug` names no
@@ -153,6 +257,513 @@ impl MiseInstaller {
         let release = self.release()?;
         Some(format!("{base}/v{MISE_VERSION}/{}", release.file))
     }
+
+    /// The home's check, step 3 of [`Self::install`]: a home given, a
+    /// folder, owned by the daemon's effective user; else `Write(NoHome)`.
+    /// Reads metadata only.
+    pub fn check_home(&self) -> Result<(), MiseInstallError> {
+        match self.checked_home() {
+            Some(_) => Ok(()),
+            None => Err(MiseInstallError::Write(WriteReason::NoHome)),
+        }
+    }
+
+    /// The home, when [`Self::check_home`] passes.
+    fn checked_home(&self) -> Option<&Path> {
+        let home = self.home.as_deref()?;
+        #[cfg(unix)]
+        let ours = own_home(home, effective_uid());
+        #[cfg(not(unix))]
+        let ours = home.is_dir();
+        ours.then_some(home)
+    }
+
+    /// Installs mise for the daemon's user and answers where it is
+    /// (`<home>/.local/bin/mise`). Run only when an install found no mise.
+    ///
+    /// In this order: this machine's release (else `NoRelease`, and nothing
+    /// is logged); the published installer's `MISE_INSTALL_STARTED`; the
+    /// home; anything named `mise` already there (left exactly as it is);
+    /// the folders; the folder's rule; the `.part` file; the download, its
+    /// SHA-256 and its mode; its name, by a hard link that never replaces
+    /// anything; the proof. Everything that can fail without the network
+    /// comes before the download, so a blocked destination costs none.
+    /// A failure is logged at `warn` with its step (and an I/O error's
+    /// kind), a success at `info`: never a path but `~/.local/bin`, an
+    /// address, or anything the server sent or mise printed.
+    pub async fn install(&self) -> Result<PathBuf, MiseInstallError> {
+        let Some(release) = self.release().copied() else {
+            return Err(MiseInstallError::NoRelease);
+        };
+        if self.announce {
+            tracing::info!("{MISE_INSTALL_STARTED}");
+        }
+        match self.place(&release).await {
+            Ok(mise) => {
+                tracing::info!("mise {MISE_VERSION} was installed into ~/.local/bin");
+                Ok(mise)
+            }
+            Err(failure) => {
+                tracing::warn!(
+                    step = %failure.step,
+                    kind = failure.kind.map(tracing::field::debug),
+                    "mise could not be installed into ~/.local/bin"
+                );
+                Err(failure.error)
+            }
+        }
+    }
+
+    /// The install's steps from the home on.
+    async fn place(&self, release: &MiseRelease) -> Result<PathBuf, Failure> {
+        let home = self.checked_home().ok_or(Failure::new(
+            MiseInstallError::Write(WriteReason::NoHome),
+            "home",
+        ))?;
+        let local = home.join(".local");
+        let folder = local.join("bin");
+        let mise = folder.join("mise");
+        let not_ours = MiseInstallError::Write(WriteReason::NotOurs);
+
+        // Anything named mise, whatever it is, is left exactly as it is.
+        // Nothing in the folder is read but that one name.
+        match std::fs::symlink_metadata(&mise) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Ok(_) => return Err(Failure::new(not_ours, "write")),
+            Err(e) => return Err(Failure::io(&e, "write")),
+        }
+
+        for dir in [&local, &folder] {
+            make_folder(dir).map_err(|e| Failure::io(&e, "folder"))?;
+        }
+        check_folder(&folder)?;
+
+        let (file, mut part) = PartFile::create(&folder)
+            .await
+            .map_err(|e| Failure::io(&e, "write"))?;
+        self.fetch(file, release).await?;
+
+        // The name, given only to the file that was verified: a link never
+        // replaces anything, so a mise that appeared meanwhile is left as it
+        // is.
+        if !part.id.is_at(&part.path) {
+            return Err(Failure::new(
+                MiseInstallError::Write(WriteReason::FileSystem),
+                "write",
+            ));
+        }
+        match std::fs::hard_link(&part.path, &mise) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(Failure {
+                    error: not_ours,
+                    step: "write",
+                    kind: Some(e.kind()),
+                })
+            }
+            Err(e) => return Err(Failure::io(&e, "write")),
+        }
+        // Should the `.part` name stay, the guard tries once more when it is
+        // dropped: that name is only a second name of the same file.
+        if part.remove() {
+            part.placed();
+        }
+
+        // What is run is the file that was verified, and only it is removed.
+        #[cfg(unix)]
+        let ours = || placed_is_ours(&mise, &part.id, effective_uid());
+        #[cfg(not(unix))]
+        let ours = || placed_is_ours(&mise, &part.id);
+        let unproved = |kind| Failure {
+            error: MiseInstallError::Proof,
+            step: "proof",
+            kind,
+        };
+        if !ours() {
+            return Err(unproved(None));
+        }
+        if let Err(kind) = prove(&mise).await {
+            if ours() {
+                // Its own file: the next lookup must not find a mise that
+                // does not run.
+                let _ = std::fs::remove_file(&mise);
+            }
+            return Err(unproved(kind));
+        }
+        Ok(mise)
+    }
+
+    /// The download into `file`, its SHA-256, then its mode through the same
+    /// handle (an `fchmod`: the mode goes to the file that was checked, not
+    /// to whatever its name holds). `file` is closed when this returns,
+    /// whatever the answer: Linux refuses to run a file still open for
+    /// writing.
+    async fn fetch(&self, mut file: tokio::fs::File, release: &MiseRelease) -> Result<(), Failure> {
+        let sha256 = tokio::time::timeout(DOWNLOAD_TIMEOUT, self.download(&mut file, release))
+            .await
+            .map_err(|_| Failure::new(MiseInstallError::TimedOut, "download"))??;
+        if sha256 != release.sha256 {
+            return Err(Failure::new(MiseInstallError::Checksum, "checksum"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o755))
+                .await
+                .map_err(|e| Failure::io(&e, "write"))?;
+        }
+        drop(file);
+        Ok(())
+    }
+
+    /// `GET <url>` with no credential, no cookie and no proxy, its redirects
+    /// followed as [`follows`] says; the body copied into `file` (at most
+    /// the release's size) and synced. Answers the body's SHA-256.
+    async fn download(
+        &self,
+        file: &mut tokio::fs::File,
+        release: &MiseRelease,
+    ) -> Result<String, Failure> {
+        // A request's error holds the address: it is never logged.
+        let failed = || Failure::new(MiseInstallError::Connection, "download");
+        let (Some(base), Some(url)) = (self.base.as_deref(), self.url()) else {
+            return Err(failed());
+        };
+        let base = Url::parse(base).map_err(|_| failed())?;
+        let client = reqwest::Client::builder()
+            .redirect(Policy::custom(move |attempt| {
+                // `previous` holds the first address, then each one followed.
+                let followed = attempt.previous().len().saturating_sub(1);
+                if follows(&base, attempt.url(), followed) {
+                    attempt.follow()
+                } else {
+                    attempt.stop()
+                }
+            }))
+            .no_proxy()
+            .user_agent(USER_AGENT)
+            .build()
+            .map_err(|_| failed())?;
+        let mut response = client.get(url).send().await.map_err(|_| failed())?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(Failure::new(
+                MiseInstallError::Status(status.as_u16()),
+                "download",
+            ));
+        }
+        if response
+            .content_length()
+            .is_some_and(|length| length > release.size)
+        {
+            return Err(Failure::new(MiseInstallError::TooLarge, "download"));
+        }
+        let sha256 = copy_checked(&mut response, file, release.size).await?;
+        file.sync_all()
+            .await
+            .map_err(|e| Failure::io(&e, "write"))?;
+        Ok(sha256)
+    }
+}
+
+/// A failed step of an install: its answer, and what its log line says.
+#[derive(Debug)]
+struct Failure {
+    error: MiseInstallError,
+    /// `home`, `folder`, `download`, `checksum`, `write` or `proof`.
+    step: &'static str,
+    /// An I/O error's kind: its message may name a path, so only the kind is
+    /// logged.
+    kind: Option<io::ErrorKind>,
+}
+
+impl Failure {
+    fn new(error: MiseInstallError, step: &'static str) -> Failure {
+        Failure {
+            error,
+            step,
+            kind: None,
+        }
+    }
+
+    /// A write that failed, said by its kind.
+    fn io(e: &io::Error, step: &'static str) -> Failure {
+        Failure {
+            error: MiseInstallError::Write(write_reason(e)),
+            step,
+            kind: Some(e.kind()),
+        }
+    }
+}
+
+/// Whether the download follows a redirect to `to` after `followed` others:
+/// at most 10, each to an `https` address or to the base's own origin (so a
+/// test's loopback stand-in may send it to itself).
+fn follows(base: &Url, to: &Url, followed: usize) -> bool {
+    followed < MAX_REDIRECTS && (to.scheme() == "https" || to.origin() == base.origin())
+}
+
+/// What a person is told of an I/O error.
+fn write_reason(e: &io::Error) -> WriteReason {
+    use io::ErrorKind as K;
+    match e.kind() {
+        K::PermissionDenied | K::ReadOnlyFilesystem => WriteReason::PermissionDenied,
+        K::StorageFull | K::QuotaExceeded | K::FileTooLarge => WriteReason::NoSpace,
+        _ => WriteReason::FileSystem,
+    }
+}
+
+/// Whether `home` (links followed) is a folder `uid` owns: a daemon run as
+/// root under another user's `HOME` writes nothing into that user's home.
+#[cfg(unix)]
+fn own_home(home: &Path, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(home).is_ok_and(|meta| meta.is_dir() && meta.uid() == uid)
+}
+
+/// One of `~/.local` and `~/.local/bin`: made with mode 0755 when missing,
+/// then set to 0755 (to undo a stricter umask; made at 0755, it is never
+/// wider for a moment). One already there, a link to a folder among them,
+/// is left exactly as it is.
+fn make_folder(dir: &Path) -> io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o755);
+    match builder.create(dir) {
+        Ok(()) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))?;
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// `~/.local/bin`, links followed, must be a folder (else `FileSystem`: a
+/// file, a dangling link) that the daemon's user or root owns and the
+/// lookup's folder rule accepts (else `OthersCanWrite`): no other user can
+/// then swap what is placed in it, and the next lookup finds it.
+fn check_folder(folder: &Path) -> Result<(), Failure> {
+    let no_folder = MiseInstallError::Write(WriteReason::FileSystem);
+    let meta = match std::fs::metadata(folder) {
+        Ok(meta) if meta.is_dir() => meta,
+        Ok(_) => return Err(Failure::new(no_folder, "folder")),
+        Err(e) => {
+            return Err(Failure {
+                error: no_folder,
+                step: "folder",
+                kind: Some(e.kind()),
+            })
+        }
+    };
+    #[cfg(unix)]
+    let owned = {
+        use std::os::unix::fs::MetadataExt;
+        meta.uid() == 0 || meta.uid() == effective_uid()
+    };
+    #[cfg(not(unix))]
+    let owned = {
+        let _ = meta;
+        true
+    };
+    if !owned || !is_trusted_dir(folder) {
+        return Err(Failure::new(
+            MiseInstallError::Write(WriteReason::OthersCanWrite),
+            "folder",
+        ));
+    }
+    Ok(())
+}
+
+/// A file as the system knows it, whatever its name: its device and inode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Placed {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl Placed {
+    #[cfg(unix)]
+    fn of(meta: &std::fs::Metadata) -> Placed {
+        use std::os::unix::fs::MetadataExt;
+        Placed {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn of(_: &std::fs::Metadata) -> Placed {
+        Placed {}
+    }
+
+    /// Whether the name `path` itself (a link is not followed) is this file.
+    fn is_at(&self, path: &Path) -> bool {
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|meta| meta.is_file() && Placed::of(&meta) == *self)
+    }
+}
+
+/// The guard of the `.part` file. It keeps only its name, device and inode:
+/// the file's handle is closed apart, before anything links or runs it.
+/// Dropped before it was placed, it removes the `.part` name, and only while
+/// that name is still the file it made.
+struct PartFile {
+    path: PathBuf,
+    id: Placed,
+    placed: bool,
+}
+
+impl PartFile {
+    /// `.mise-<16 lowercase hex digits>.part` in `folder` (eight bytes from
+    /// the operating system's CSPRNG), made new with mode 0600; its device
+    /// and inode read from its handle at once.
+    async fn create(folder: &Path) -> io::Result<(tokio::fs::File, PartFile)> {
+        let mut random = [0u8; 8];
+        SysRng
+            .try_fill_bytes(&mut random)
+            .map_err(io::Error::other)?;
+        let path = folder.join(format!(".mise-{}.part", hex(&random)));
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let file = options.open(&path).await?;
+        // Should the handle's own metadata fail, there is nothing to compare
+        // a name with, so the (empty) `.part` is left rather than removed by
+        // name.
+        let id = Placed::of(&file.metadata().await?);
+        let part = PartFile {
+            path,
+            id,
+            placed: false,
+        };
+        Ok((file, part))
+    }
+
+    /// The file has its name `mise`: the guard removes nothing any more.
+    fn placed(&mut self) {
+        self.placed = true;
+    }
+
+    /// Removes the `.part` name while it is still this file; whether it did.
+    fn remove(&self) -> bool {
+        self.id.is_at(&self.path) && std::fs::remove_file(&self.path).is_ok()
+    }
+}
+
+impl Drop for PartFile {
+    fn drop(&mut self) {
+        if !self.placed {
+            self.remove();
+        }
+    }
+}
+
+/// A body read piece by piece: the response in the daemon, a list of pieces
+/// in a unit test.
+trait Chunks {
+    /// The next piece; `None` at the body's end.
+    async fn next_chunk(&mut self) -> Result<Option<impl AsRef<[u8]>>, Failure>;
+}
+
+impl Chunks for reqwest::Response {
+    async fn next_chunk(&mut self) -> Result<Option<impl AsRef<[u8]>>, Failure> {
+        // Its error holds the address: it is never logged.
+        self.chunk()
+            .await
+            .map_err(|_| Failure::new(MiseInstallError::Connection, "download"))
+    }
+}
+
+/// Copies `body` into `out` and answers its SHA-256 in lowercase hex:
+/// `TooLarge` as soon as more than `size` bytes came, before they are
+/// written. `out` is flushed, so a write that failed is answered here.
+async fn copy_checked(
+    body: &mut impl Chunks,
+    out: &mut (impl AsyncWrite + Unpin),
+    size: u64,
+) -> Result<String, Failure> {
+    let mut sha256 = Sha256::new();
+    let mut copied: u64 = 0;
+    while let Some(chunk) = body.next_chunk().await? {
+        let chunk = chunk.as_ref();
+        copied = copied.saturating_add(chunk.len() as u64);
+        if copied > size {
+            return Err(Failure::new(MiseInstallError::TooLarge, "download"));
+        }
+        out.write_all(chunk)
+            .await
+            .map_err(|e| Failure::io(&e, "write"))?;
+        sha256.update(chunk);
+    }
+    out.flush().await.map_err(|e| Failure::io(&e, "write"))?;
+    Ok(hex(&sha256.finalize()))
+}
+
+/// Lowercase hex.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The name `path` itself is a regular file (not a link), the very file
+/// this install verified (`placed`), owned by `uid`, mode 0755.
+#[cfg(unix)]
+fn placed_is_ours(path: &Path, placed: &Placed, uid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path).is_ok_and(|meta| {
+        meta.is_file()
+            && Placed::of(&meta) == *placed
+            && meta.uid() == uid
+            && meta.mode() & 0o7777 == 0o755
+    })
+}
+
+#[cfg(not(unix))]
+fn placed_is_ours(path: &Path, placed: &Placed) -> bool {
+    placed.is_at(path)
+}
+
+/// `mise --version` of the placed file, with `MISE_DISABLE_UPDATE_WARNING=1`
+/// (so it neither asks the network for its releases nor prints update
+/// warnings), its standard output's first line only: its first version must
+/// be `MISE_VERSION`. Else `Err`, with an I/O error's kind when it could not
+/// start or be followed.
+async fn prove(mise: &Path) -> Result<(), Option<io::ErrorKind>> {
+    let run = || {
+        run_command(
+            command_at(mise, &["--version".to_string()]),
+            &[],
+            &[("MISE_DISABLE_UPDATE_WARNING", "1")],
+            COMMAND_TIMEOUT,
+            FirstLine,
+        )
+    };
+    let mut answer = run().await;
+    if answer.as_ref().is_err_and(proof_retries) {
+        tokio::time::sleep(PROOF_RETRY).await;
+        answer = run().await;
+    }
+    match answer {
+        Ok(Some(line)) if first_version(&line).is_some_and(|v| v.to_string() == MISE_VERSION) => {
+            Ok(())
+        }
+        Err(RunError::Spawn(e) | RunError::Lost(e)) => Err(Some(e.kind())),
+        Ok(_) | Err(RunError::Timeout | RunError::TooMuchOutput | RunError::Status(_)) => Err(None),
+    }
+}
+
+/// Whether a proof that could not start is tried once more: only after
+/// "text file busy", when a fork in another of the daemon's threads still
+/// held the file open for writing for a moment.
+fn proof_retries(err: &RunError) -> bool {
+    matches!(err, RunError::Spawn(e) if e.kind() == io::ErrorKind::ExecutableFileBusy)
 }
 
 #[cfg(test)]
@@ -281,8 +892,300 @@ mod tests {
         );
         assert_eq!(i.release(), table.first());
         assert_eq!(
-            MiseInstaller::loopback(4321, Vec::new(), "/path/to/home".into()).release(),
-            None
+            i.destination(),
+            Some(PathBuf::from("/path/to/home/.local/bin/mise"))
         );
+        let empty = MiseInstaller::loopback(4321, Vec::new(), "/path/to/home".into());
+        assert_eq!((empty.release(), empty.url()), (None, None));
+    }
+
+    /// A release for this build's machine that no test serves.
+    fn this_machine() -> Vec<MiseRelease> {
+        vec![MiseRelease {
+            target: build_target().leak(),
+            file: "mise-test",
+            size: 3,
+            sha256: TEST_SHA256,
+        }]
+    }
+
+    #[test]
+    fn a_redirect_is_followed_to_https_or_to_the_base_s_own_origin_ten_times_at_most() {
+        let url = |s: &str| reqwest::Url::parse(s).unwrap();
+        let github = url(MISE_DOWNLOAD_BASE);
+        // As measured: github.com sends the download on to release-assets.githubusercontent.com.
+        assert!(follows(
+            &github,
+            &url("https://release-assets.githubusercontent.com/x?sig=1"),
+            0
+        ));
+        assert!(follows(
+            &github,
+            &url("https://release-assets.githubusercontent.com/x"),
+            9
+        ));
+        assert!(
+            !follows(
+                &github,
+                &url("https://release-assets.githubusercontent.com/x"),
+                10
+            ),
+            "the eleventh"
+        );
+        assert!(!follows(
+            &github,
+            &url("http://release-assets.githubusercontent.com/x"),
+            0
+        ));
+        let test = url("http://127.0.0.1:4321");
+        assert!(follows(&test, &url("http://127.0.0.1:4321/moved"), 0));
+        assert!(!follows(&test, &url("http://127.0.0.1:4322/moved"), 0));
+        assert!(!follows(&test, &url("http://localhost:4321/moved"), 0));
+    }
+
+    #[test]
+    fn a_write_error_is_said_by_its_kind() {
+        use std::io::{Error, ErrorKind as K};
+        for (kind, reason) in [
+            (K::PermissionDenied, WriteReason::PermissionDenied),
+            (K::ReadOnlyFilesystem, WriteReason::PermissionDenied),
+            (K::StorageFull, WriteReason::NoSpace),
+            (K::QuotaExceeded, WriteReason::NoSpace),
+            (K::FileTooLarge, WriteReason::NoSpace),
+            (K::NotADirectory, WriteReason::FileSystem),
+            (K::Other, WriteReason::FileSystem),
+        ] {
+            assert_eq!(write_reason(&Error::from(kind)), reason, "{kind:?}");
+        }
+    }
+
+    /// A body given as a list of chunks.
+    struct Pieces(std::collections::VecDeque<Vec<u8>>);
+
+    impl Chunks for Pieces {
+        async fn next_chunk(&mut self) -> Result<Option<impl AsRef<[u8]>>, Failure> {
+            Ok(self.0.pop_front())
+        }
+    }
+
+    /// A writer whose disk is full after `0` bytes.
+    struct FullAfter(usize);
+
+    impl tokio::io::AsyncWrite for FullAfter {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            let me = self.get_mut();
+            if me.0 == 0 {
+                return std::task::Poll::Ready(Err(io::ErrorKind::StorageFull.into()));
+            }
+            let n = buf.len().min(me.0);
+            me.0 -= n;
+            std::task::Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_full_disk_stops_the_write_and_the_part_file_goes() {
+        let mut body = Pieces([b"abc".to_vec(), b"defgh".to_vec()].into());
+        let copied = copy_checked(&mut body, &mut FullAfter(4), 100)
+            .await
+            .map_err(|failure| failure.error);
+        assert_eq!(
+            copied.unwrap_err(),
+            MiseInstallError::Write(WriteReason::NoSpace)
+        );
+
+        // The `.part` guard, dropped before it was placed, removes its file;
+        // once placed, it does not.
+        let dir = tempfile::TempDir::new().unwrap();
+        let (file, part) = PartFile::create(dir.path()).await.unwrap();
+        let name = part
+            .path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            name.len() == ".mise-.part".len() + 16
+                && name.starts_with(".mise-")
+                && name.ends_with(".part")
+                && name[6..22]
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "{name}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&part.path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        drop(file);
+        drop(part);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        let (file, mut part) = PartFile::create(dir.path()).await.unwrap();
+        let path = part.path.clone();
+        drop(file);
+        part.placed();
+        drop(part);
+        assert!(path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_home_is_the_daemon_s_only_when_its_user_owns_it() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let uid = std::fs::metadata(dir.path()).unwrap().uid();
+        assert!(own_home(dir.path(), uid));
+        assert!(!own_home(dir.path(), uid + 1));
+        let file = dir.path().join("a-file");
+        std::fs::write(&file, "").unwrap();
+        assert!(!own_home(&file, uid));
+        assert!(!own_home(&dir.path().join("not-there"), uid));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_the_published_installer_announces_its_install() {
+        use tracing_subscriber::fmt::MakeWriter;
+
+        #[derive(Clone, Default)]
+        struct Logs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl io::Write for Logs {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> MakeWriter<'a> for Logs {
+            type Writer = Logs;
+            fn make_writer(&'a self) -> Logs {
+                self.clone()
+            }
+        }
+
+        let logs = Logs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish();
+        // This thread's only: the test's runtime polls the install here.
+        let _on = tracing::subscriber::set_default(subscriber);
+        let count = |text: &str| {
+            String::from_utf8_lossy(&logs.0.lock().unwrap())
+                .matches(text)
+                .count()
+        };
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let home = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(home.path().join(".local/bin/mise")).unwrap();
+        let loopback = || MiseInstaller::loopback(closed, this_machine(), home.path().into());
+        let refused = "mise could not be installed into ~/.local/bin";
+
+        let announcing = MiseInstaller {
+            announce: true,
+            ..loopback()
+        };
+        assert_eq!(
+            announcing.install().await,
+            Err(MiseInstallError::Write(WriteReason::NotOurs))
+        );
+        assert_eq!(count(refused), 1, "the capture works");
+        assert_eq!(count(MISE_INSTALL_STARTED), 1);
+
+        assert_eq!(
+            loopback().install().await,
+            Err(MiseInstallError::Write(WriteReason::NotOurs))
+        );
+        assert_eq!(count(refused), 2);
+        assert_eq!(count(MISE_INSTALL_STARTED), 1, "the loopback installer's");
+
+        let no_release = MiseInstaller {
+            announce: true,
+            releases: Vec::new(),
+            ..loopback()
+        };
+        assert_eq!(no_release.install().await, Err(MiseInstallError::NoRelease));
+        assert_eq!(count(refused), 2, "nothing logged: no install began");
+        assert_eq!(count(MISE_INSTALL_STARTED), 1);
+
+        assert!(
+            MiseInstaller::published(None).announce
+                && !MiseInstaller::loopback(1, Vec::new(), "/path/to/home".into()).announce
+        );
+    }
+
+    #[test]
+    fn the_proof_is_tried_again_only_after_text_file_busy() {
+        use std::io::{Error, ErrorKind as K};
+        assert!(proof_retries(&RunError::Spawn(Error::from(
+            K::ExecutableFileBusy
+        ))));
+        for other in [
+            RunError::Spawn(Error::from(K::NotFound)),
+            RunError::Timeout,
+            RunError::TooMuchOutput,
+        ] {
+            assert!(!proof_retries(&other), "{other:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_proof_runs_only_the_file_this_install_placed() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let set_mode = |path: &Path, mode: u32| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        let dir = tempfile::TempDir::new().unwrap();
+        // Written, made 0755 and linked as the install does.
+        let part = dir.path().join(".mise-0123456789abcdef.part");
+        std::fs::write(&part, "#!/bin/sh\n").unwrap();
+        set_mode(&part, 0o755);
+        let placed = Placed::of(&std::fs::metadata(&part).unwrap());
+        let mise = dir.path().join("mise");
+        std::fs::hard_link(&part, &mise).unwrap();
+        std::fs::remove_file(&part).unwrap();
+        let uid = std::fs::metadata(&mise).unwrap().uid();
+
+        assert!(placed_is_ours(&mise, &placed, uid));
+        set_mode(&mise, 0o775);
+        assert!(!placed_is_ours(&mise, &placed, uid), "group-writable");
+        set_mode(&mise, 0o755);
+        assert!(!placed_is_ours(&mise, &placed, uid + 1), "another user's");
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&mise, &link).unwrap();
+        assert!(!placed_is_ours(&link, &placed, uid), "a link to it");
+        assert!(placed_is_ours(&mise, &placed, uid));
+        let other = dir.path().join("other");
+        std::fs::write(&other, "#!/bin/sh\n").unwrap();
+        set_mode(&other, 0o755);
+        std::fs::rename(&other, &mise).unwrap();
+        assert!(!placed_is_ours(&mise, &placed, uid), "replaced");
     }
 }

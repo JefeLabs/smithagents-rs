@@ -19,6 +19,8 @@ chrono.workspace = true
 # workspace entry stays TLS-free for the loopback-only client.
 reqwest = { workspace = true, features = ["rustls"] }
 semver.workspace = true
+rand.workspace = true
+sha2.workspace = true
 serde_json.workspace = true
 stabby.workspace = true
 thiserror.workspace = true

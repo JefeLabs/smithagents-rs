@@ -636,12 +636,12 @@ fn exe_mode_ok(mode: u32, owner: u32, me: u32) -> bool {
 }
 
 #[cfg(unix)]
-fn effective_uid() -> u32 {
+pub(crate) fn effective_uid() -> u32 {
     rustix::process::geteuid().as_raw()
 }
 
 #[cfg(unix)]
-fn is_trusted_dir(dir: &Path) -> bool {
+pub(crate) fn is_trusted_dir(dir: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata(dir)
         .is_ok_and(|meta| meta.is_dir() && dir_mode_ok(meta.mode(), meta.uid(), effective_uid()))
@@ -657,7 +657,7 @@ fn is_trusted_executable(path: &Path) -> bool {
 }
 
 #[cfg(not(unix))]
-fn is_trusted_dir(dir: &Path) -> bool {
+pub(crate) fn is_trusted_dir(dir: &Path) -> bool {
     dir.is_dir()
 }
 
@@ -683,7 +683,7 @@ fn is_executable_file(path: &Path) -> bool {
 /// The first word of `line` that is a semantic version, with an optional
 /// leading `v` and surrounding punctuation ignored: `gh version 2.41.0
 /// (2024-01-09)` gives 2.41.0.
-fn first_version(line: &str) -> Option<semver::Version> {
+pub(crate) fn first_version(line: &str) -> Option<semver::Version> {
     line.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')'))
         .map(|word| word.strip_prefix('v').unwrap_or(word))
         .find_map(|word| semver::Version::parse(word).ok())
