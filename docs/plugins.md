@@ -1320,7 +1320,7 @@ percent-encoded path segment.
 | `POST /v1/secrets/check` | `{}` (every plugin's secrets and every variable of `[agent_env]`), `{"plugin_id": "<id>"}` or `{"agent_env": true}` (the variables of `[agent_env]` alone). `"agent_env": false` is the same as no `agent_env`. `{"plugin_id": null}`, `{"agent_env": null}` and a body with both `plugin_id` and `"agent_env": true` are refused | 200, the overview, after dropping what is remembered for that scope, resolving it now, four at a time, and renewing each plugin of the scope that waited in `needs_auth` for a secret and whose secrets all resolved (see **A check renews**). One check runs at a time; another waits for it. Checks of everything are merged: one that waited while a check of everything began after it was asked answers the overview that check left, without running again, so any number sent together run at most two. A check of one plugin, or of the agent's environment, is never merged. |
 | `PUT /v1/secrets/plugins/{plugin_id}/{key}` | a pointer: `{"kind": "env", "name": "WORK_NPM_TOKEN"}`, or `{"kind": "provider", "provider": "fake-vault", "reference": "team/jira-token"}` | 200, the secret's status after one resolution. The entry is written even when it does not resolve: the state says so. A provider pointer must name a loaded built-in plugin that provides secrets, and is refused for a provider's own secret. |
 | `DELETE /v1/secrets/plugins/{plugin_id}/{key}` | none | 200, the secret's status after one resolution, by whatever applies now: the daemon's variable, the plugin's own command or nothing. Nothing is written when there is no entry. |
-| `PUT /v1/secrets/agent-env/{name}` | a pointer, as for a plugin's secret | 200, the variable's status after one resolution, as `agent_env` in the overview lists it: `{"name", "origin", "state", "message", "checked_at"}`. The entry of `[agent_env]` is added, or pointed elsewhere, even when it does not resolve: the state says so. The answer is for the pointer the route wrote, also should the owner edit that entry by hand in the same instant. A provider pointer must name a loaded built-in plugin that provides secrets. |
+| `PUT /v1/secrets/agent-env/{name}` | a pointer, as for a plugin's secret | 200, the variable's status after one resolution, as `agent_env` in the overview lists it: `{"name", "origin", "state", "message", "checked_at", "warning"}`. The entry of `[agent_env]` is added, or pointed elsewhere, even when it does not resolve: the state says so. The answer is for the pointer the route wrote, also should the owner edit that entry by hand in the same instant. A provider pointer must name a loaded built-in plugin that provides secrets. |
 | `DELETE /v1/secrets/agent-env/{name}` | none | 204, with nothing. The table goes with its last variable. |
 
 The overview:
@@ -1366,8 +1366,13 @@ The overview:
   `null` while `unchecked`.
 - `agent_env` lists the variables of `[agent_env]`, sorted by name, each
   with its `origin`, `state`, `message` and `checked_at` as a secret has
-  them (`unchecked` until it is resolved); it is empty while the file is
-  missing or cannot be used.
+  them (`unchecked` until it is resolved), and its `warning`, `null` but
+  for an `env` pointer that reads a variable every agent inherits (one not
+  named `SMITHAGENTS_SECRET_…`, and not the variable the entry sets, which
+  it only sets again): then
+  `Agents of every Workspace started from the same environment can read the variable this points at. Point at a variable named SMITHAGENTS_SECRET_…, a command or a provider.`
+  It names nothing, and the log never holds it. The list is empty while
+  the file is missing or cannot be used.
 - `unused` lists the file's entries that no loaded plugin declares, most often
   a misspelt plugin id, named as a sentence names them; it is empty while the
   file cannot be used, and never holds an entry of `[agent_env]`.

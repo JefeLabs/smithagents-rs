@@ -141,6 +141,11 @@ pub struct AgentVariable {
     /// When the resolution that found `state` ended, as
     /// [`SecretStatus::checked_at`]; `None` while `unchecked`.
     pub checked_at: Option<DateTime<Utc>>,
+    /// What the owner should know about the entry, as one fixed sentence
+    /// that names nothing; `None` when there is nothing. Today it is set for
+    /// an `env` pointer whose variable every agent inherits. Always on the
+    /// wire, `null` when there is none.
+    pub warning: Option<String>,
 }
 
 /// An entry of `secrets.toml` that no plugin declares (a typo, most likely).
@@ -254,7 +259,7 @@ mod tests {
 
     use super::*;
 
-    const OVERVIEW_JSON: &str = r#"{"file":{"state":"ok","message":null},"providers":[{"plugin_id":"fake-vault","name":"Fake Vault","usable":true,"message":null,"reference_label":"Path","reference_example":"team/github-token"}],"plugins":[{"plugin_id":"github","name":"GitHub","secrets":[{"key":"token","label":"GitHub sign-in","help":"Run: gh auth login","origin":{"kind":"plugin_command","command":"gh","label":"GitHub CLI"},"state":"ok","message":null,"checked_at":"2026-11-28T10:15:00Z"}]}],"agent_env":[{"name":"GH_TOKEN","origin":{"kind":"provider","provider":"fake-vault","reference":"team/github-token"},"state":"signed_out","message":"Fake Vault is not signed in","checked_at":"2026-11-28T10:15:00Z"}],"unused":[{"table":"gihub","key":"token"}]}"#;
+    const OVERVIEW_JSON: &str = r#"{"file":{"state":"ok","message":null},"providers":[{"plugin_id":"fake-vault","name":"Fake Vault","usable":true,"message":null,"reference_label":"Path","reference_example":"team/github-token"}],"plugins":[{"plugin_id":"github","name":"GitHub","secrets":[{"key":"token","label":"GitHub sign-in","help":"Run: gh auth login","origin":{"kind":"plugin_command","command":"gh","label":"GitHub CLI"},"state":"ok","message":null,"checked_at":"2026-11-28T10:15:00Z"}]}],"agent_env":[{"name":"GH_TOKEN","origin":{"kind":"provider","provider":"fake-vault","reference":"team/github-token"},"state":"signed_out","message":"Fake Vault is not signed in","checked_at":"2026-11-28T10:15:00Z","warning":null}],"unused":[{"table":"gihub","key":"token"}]}"#;
 
     fn env(name: &str) -> SecretOrigin {
         SecretOrigin::Env { name: name.into() }
@@ -318,6 +323,7 @@ mod tests {
                 state: SecretState::SignedOut,
                 message: Some("Fake Vault is not signed in".into()),
                 checked_at: Some("2026-11-28T10:15:00Z".parse().unwrap()),
+                warning: None,
             }],
             unused: vec![UnusedEntry {
                 table: "gihub".into(),
@@ -351,6 +357,25 @@ mod tests {
             err.to_string().contains("missing field `agent_env`"),
             "{err}"
         );
+    }
+
+    // The check's warning has its place on the wire under protocol 6:
+    // always there, `null` when there is none, a sentence when there is.
+    #[test]
+    fn a_variable_s_warning_is_always_on_the_wire() {
+        let mut warned = overview().agent_env.remove(0);
+        warned.origin = env("WORK_NPM_TOKEN");
+        warned.warning = Some("A fixed sentence.".into());
+        let json = serde_json::to_value(&warned).unwrap();
+        assert_eq!(json["warning"], "A fixed sentence.");
+        assert_eq!(
+            serde_json::from_value::<AgentVariable>(json).unwrap(),
+            warned
+        );
+        warned.warning = None;
+        let json = serde_json::to_value(&warned).unwrap();
+        assert!(json.as_object().unwrap().contains_key("warning"), "{json}");
+        assert_eq!(json["warning"], serde_json::Value::Null);
     }
 
     #[test]

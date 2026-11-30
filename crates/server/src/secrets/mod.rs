@@ -1238,10 +1238,12 @@ fn has_room(read: &FileRead, name: &str) -> bool {
         || agent_env_entries(entries).count() < MAX_AGENT_VARIABLES
 }
 
-/// A variable's status under `origin`: what `shown` says, else `unchecked`.
+/// A variable's status under `origin`: what `shown` says, else `unchecked`;
+/// and its warning ([`agent_env::pointer_warning`]).
 fn variable_status(name: &str, origin: SecretOrigin, shown: Option<&Found>) -> AgentVariable {
     AgentVariable {
         name: name.to_owned(),
+        warning: agent_env::pointer_warning(name, &origin),
         origin,
         state: shown.map_or(SecretState::Unchecked, |found| found.state),
         message: shown.and_then(|found| found.sentence.clone()),
@@ -1304,5 +1306,52 @@ mod tests {
         for bad in ["a.b", "a b", "API", "a--b", "a-", "", "a_b"] {
             assert_eq!(daemon_variable(&id("my-plug"), bad), None, "{bad:?}");
         }
+    }
+
+    // The check warns of an `env` pointer whose variable every agent
+    // inherits: one that is not `SMITHAGENTS_SECRET_…` and not the variable
+    // the entry sets again.
+    #[test]
+    fn a_variable_is_warned_of_when_its_env_pointer_reads_a_variable_agents_inherit() {
+        let env = |name: &str| SecretOrigin::Env { name: name.into() };
+        let warned = Some(agent_env::INHERITED_POINTER.to_owned());
+        for (name, origin, warning) in [
+            ("NPM_TOKEN", env("WORK_NPM_TOKEN"), warned.clone()),
+            ("CLAUDE_CODE_OAUTH_TOKEN", env("WORK_TOKEN"), warned.clone()),
+            // A name that only looks like the prefix is inherited.
+            ("NPM_TOKEN", env("SMITHAGENTS_SECRETS_NPM"), warned.clone()),
+            ("NPM_TOKEN", env("smithagents_secret_npm"), warned.clone()),
+            ("NPM_TOKEN", env("SMITHAGENTS_SECRET_WORK_NPM"), None),
+            // Set again from the daemon's own variable of its name.
+            ("ANTHROPIC_BASE_URL", env("ANTHROPIC_BASE_URL"), None),
+            ("anthropic_base_url", env("ANTHROPIC_BASE_URL"), warned),
+            (
+                "NPM_TOKEN",
+                SecretOrigin::Command {
+                    program: "sh".into(),
+                    args: 1,
+                },
+                None,
+            ),
+            (
+                "GH_TOKEN",
+                SecretOrigin::Provider {
+                    provider: "fake-vault".into(),
+                    reference: "team/github-token".into(),
+                },
+                None,
+            ),
+            ("GH_TOKEN", SecretOrigin::None, None),
+        ] {
+            let status = variable_status(name, origin.clone(), None);
+            assert_eq!(status.warning, warning, "{name} {origin:?}");
+            assert_eq!(status.origin, origin);
+        }
+        assert_eq!(
+            agent_env::INHERITED_POINTER,
+            "Agents of every Workspace started from the same environment can read the variable \
+             this points at. Point at a variable named SMITHAGENTS_SECRET_…, a command or a \
+             provider."
+        );
     }
 }

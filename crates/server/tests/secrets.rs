@@ -274,15 +274,24 @@ fn variant(err: &SecretsError) -> &'static str {
     }
 }
 
+/// What the check warns of an `env` pointer whose variable every agent
+/// inherits.
+const INHERITED_POINTER: &str = "Agents of every Workspace started from the same environment can \
+                                 read the variable this points at. Point at a variable named \
+                                 SMITHAGENTS_SECRET_…, a command or a provider.";
+
 /// A variable of `[agent_env]` as the overview lists it before anything
-/// resolved it.
+/// resolved it. Every `env` pointer of these tests reads an `A1_…` variable,
+/// which agents inherit: it is warned of.
 fn unchecked(name: &str, origin: SecretOrigin) -> AgentVariable {
+    let warning = matches!(origin, SecretOrigin::Env { .. }).then(|| INHERITED_POINTER.to_owned());
     AgentVariable {
         name: name.into(),
         origin,
         state: SecretState::Unchecked,
         message: None,
         checked_at: None,
+        warning,
     }
 }
 

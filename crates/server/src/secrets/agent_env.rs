@@ -11,6 +11,7 @@
 use std::fmt;
 
 use async_trait::async_trait;
+use smithagents_core::secrets::SecretOrigin;
 use smithagents_plugin_host::Secret;
 
 /// The route's sentence for a variable's name that is one of the daemon's
@@ -19,6 +20,36 @@ pub(crate) const RESERVED_VARIABLE: &str = "The names SMITHAGENTS_*, LD_*, DYLD_
                                             are the daemon's: an agent's variable cannot have one.";
 /// The route's sentence for a new variable beyond the 64 `[agent_env]` holds.
 pub(crate) const TOO_MANY_VARIABLES: &str = "A Workspace's agents are given at most 64 variables.";
+
+/// The warning of a variable whose `env` pointer reads a variable every
+/// agent inherits ([`pointer_warning`]): fixed, and naming nothing. It is
+/// for the overview and the `PUT`'s answer; nothing logs it.
+pub(crate) const INHERITED_POINTER: &str = "Agents of every Workspace started from the same \
+                                            environment can read the variable this points at. \
+                                            Point at a variable named SMITHAGENTS_SECRET_…, a \
+                                            command or a provider.";
+/// How the variables begin that no agent inherits (`child_env` removes
+/// them from every process the daemon starts).
+const NOT_INHERITED: &str = "SMITHAGENTS_SECRET_";
+
+/// The warning for the variable `name` of `[agent_env]` whose entry points
+/// at `origin`: [`INHERITED_POINTER`] for an `env` pointer that reads a
+/// variable agents inherit, one not named `SMITHAGENTS_SECRET_…`, unless it
+/// is `name` itself (`ANTHROPIC_BASE_URL = { env = "ANTHROPIC_BASE_URL" }`
+/// sets again what agents inherit anyway); else none.
+pub(crate) fn pointer_warning(name: &str, origin: &SecretOrigin) -> Option<String> {
+    match origin {
+        SecretOrigin::Env { name: read } if !read.starts_with(NOT_INHERITED) && read != name => {
+            Some(INHERITED_POINTER.to_owned())
+        }
+        SecretOrigin::Env { .. }
+        | SecretOrigin::None
+        | SecretOrigin::Command { .. }
+        | SecretOrigin::Provider { .. }
+        | SecretOrigin::DaemonVariable { .. }
+        | SecretOrigin::PluginCommand { .. } => None,
+    }
+}
 
 /// How every sentence of the agent's environment begins, and the line the
 /// daemon's log gives while the file cannot be used; alone, what the agent

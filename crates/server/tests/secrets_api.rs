@@ -60,6 +60,11 @@ const PATIENCE: Duration = Duration::from_secs(60);
 const POINTER_BODY: &str = r#"the body must be {"kind": "env", "name": ...} or {"kind": "provider", "provider": ..., "reference": ...}"#;
 /// The check route's refusal of a body that is not a check request.
 const CHECK_BODY: &str = r#"the body must be {}, {"plugin_id": "<id>"} or {"agent_env": true}"#;
+/// What the check warns of an `env` pointer whose variable every agent
+/// inherits.
+const INHERITED_POINTER: &str = "Agents of every Workspace started from the same environment can \
+                                 read the variable this points at. Point at a variable named \
+                                 SMITHAGENTS_SECRET_…, a command or a provider.";
 const COMMAND_BY_HAND: &str =
     "A command pointer is written in secrets.toml on the daemon's machine.";
 const BAD_VARIABLE_NAME: &str =
@@ -921,7 +926,8 @@ async fn an_agent_variable_is_set_checked_and_removed_through_the_routes() {
             "origin": {"kind": "env", "name": "A1_API_AGENT_V1"},
             "state": "empty",
             "message": "the variable A1_API_AGENT_V1 is not set",
-            "checked_at": null
+            "checked_at": null,
+            "warning": INHERITED_POINTER
         })
     );
     assert_eq!(
@@ -939,6 +945,7 @@ async fn an_agent_variable_is_set_checked_and_removed_through_the_routes() {
         (status, &body["state"], &body["message"]),
         (StatusCode::OK, &json!("ok"), &json!(null))
     );
+    assert_eq!(body["warning"], INHERITED_POINTER);
     assert_no_value(&body.to_string());
     assert_eq!(
         fx.gh_runs(),
@@ -970,6 +977,22 @@ async fn an_agent_variable_is_set_checked_and_removed_through_the_routes() {
         variables_in(&o),
         ["GH_TOKEN empty", "NPM_TOKEN ok", "RUNS unchecked"]
     );
+    // The overview warns of each `env` pointer whose variable agents
+    // inherit, and of nothing else.
+    let warnings: Vec<&Value> = o["agent_env"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| &v["warning"])
+        .collect();
+    assert_eq!(
+        warnings,
+        [
+            &json!(INHERITED_POINTER),
+            &json!(INHERITED_POINTER),
+            &json!(null)
+        ]
+    );
     let all_found = ["GH_TOKEN empty", "NPM_TOKEN ok", "RUNS ok"];
     let o = checked(&fx, json!({"agent_env": true})).await;
     assert_eq!(variables_in(&o), all_found);
@@ -980,7 +1003,8 @@ async fn an_agent_variable_is_set_checked_and_removed_through_the_routes() {
             "origin": {"kind": "command", "program": "sh", "args": 1},
             "state": "ok",
             "message": null,
-            "checked_at": null
+            "checked_at": null,
+            "warning": null
         })
     );
     assert_eq!(secret_in(&o, "fixture-gh", "token")["state"], "unchecked");
