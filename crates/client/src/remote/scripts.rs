@@ -43,6 +43,14 @@
 //! - The daemon is started inside `if …; then … & else … & fi` (`launch!`):
 //!   an `if` is no subshell, so the job is the script's own shell's, as
 //!   `jobs -p` needs. No `;` follows a `&`, which some shells refuse.
+//! - `x="$(…)" && …` goes on only when the command succeeded: an
+//!   assignment with a command substitution has that command's status.
+//! - A question that might never answer is asked through the machine's own
+//!   `timeout`, never a watcher of the script's own: with no `$!`, a job is
+//!   reached only by `%%`. dash signals `%%` as a process group, which
+//!   there is none of without job control, so nothing is reached; zsh does
+//!   not reach a subshell's job by it either; and bash loses the status of
+//!   a subshell's job that has ended.
 //! - `dd ibs=1 count=4096` reads at most 4 KiB, one byte at a time, so a
 //!   pipe's short reads cannot cut it early (POSIX `head` has no `-c`).
 //! - `sleep 0.2` is not POSIX: when that `sleep` refuses it, `sleep 1`
@@ -116,32 +124,46 @@ macro_rules! running {
 
 /// `lg=1` when logind says this user lingers: `busctl` reads the `Linger`
 /// property of `user/_<uid>` (`id -u`'s answer, inside the object's path in
-/// double quotes) with its own limit of 2 s, and prints `b true`. `lg=0`
-/// when it prints `b false`; else `lg` is empty (no `busctl`, no answer,
-/// anything else). It only reads: nothing on the machine changes.
+/// double quotes), exits 0 and prints `b true`. `lg=0` when it prints `b
+/// false`; else `lg` is empty (no `busctl`, no answer, a failure, anything
+/// else). It only reads: nothing on the machine changes.
+///
+/// The question is asked through the machine's own `timeout`, as `timeout
+/// -k 1 3` (SIGTERM after 3 s, SIGKILL 1 s later), and one it ends is "no":
+/// `busctl`'s own `--timeout=2` bounds only its call on the bus. A machine
+/// has a usable `timeout` (`tm`, the path its `command -v` prints, used
+/// only inside double quotes) when `timeout -k 1 3 true` succeeds there; an
+/// older one that does not take `-k` counts as none. With none, `lg` stays
+/// empty and nothing is asked: on a machine with systemd but no usable
+/// `timeout`, a lingering user's daemon is started inside the session.
 macro_rules! lingers {
     () => {
-        "lg=; case \"$(busctl --timeout=2 get-property org.freedesktop.login1 \
+        "lg=; tm=\"$(command -v timeout)\"; \
+         if [ -n \"$tm\" ] && \"$tm\" -k 1 3 true </dev/null >/dev/null 2>&1; then \
+         la=\"$(\"$tm\" -k 1 3 busctl --timeout=2 get-property org.freedesktop.login1 \
          \"/org/freedesktop/login1/user/_$(id -u 2>/dev/null)\" org.freedesktop.login1.User \
-         Linger </dev/null 2>/dev/null)\" in \"b true\") lg=1;; \"b false\") lg=0;; esac; "
+         Linger </dev/null 2>/dev/null)\" && \
+         case \"$la\" in \"b true\") lg=1;; \"b false\") lg=0;; esac; fi; "
     };
 }
 
 /// The daemon's launch in the background, with `p` (the login shell's
-/// `PATH`), `h`, `g`, `lg` (see `lingers!`) and the arguments after
+/// `PATH`), `h`, `g`, `lg` and `tm` (see `lingers!`) and the arguments after
 /// `--no-idle-exit` set. Where this user lingers (`lg=1`), the machine has a
 /// `systemd-run` (`sr`, the path its own `command -v` prints, used only
 /// inside double quotes) and `systemd-run --user --scope --quiet -- true`
-/// succeeds, the daemon's command line runs after `"$sr" --user --scope
-/// --quiet --`: in a scope of the user's own service manager, which
-/// outlives the session. Anywhere else it is the command line as built,
-/// inside the session. `systemd-run --scope` execs the command in its own
-/// process, so `jobs -p` gives the daemon's pid either way and `running!`
-/// its name. The probe has no limit of its own: the start's call bounds it.
+/// succeeds through `timeout -k 1 3` (one that `timeout` ends is "no"), the
+/// daemon's command line runs after `"$sr" --user --scope --quiet --`: in a
+/// scope of the user's own service manager, which outlives the session.
+/// Anywhere else it is the command line as built, inside the session.
+/// `systemd-run --scope` execs the command in its own process, so `jobs -p`
+/// gives the daemon's pid either way and `running!` its name. The launch
+/// itself is never run through `timeout`.
 macro_rules! launch {
     () => {
         "sr=; if [ \"$lg\" = 1 ]; then sr=\"$(command -v systemd-run)\"; fi; \
-         if [ -n \"$sr\" ] && \"$sr\" --user --scope --quiet -- true </dev/null >/dev/null 2>&1; \
+         if [ -n \"$sr\" ] && \"$tm\" -k 1 3 \"$sr\" --user --scope --quiet -- true \
+         </dev/null >/dev/null 2>&1; \
          then PATH=\"$p\" \"$sr\" --user --scope --quiet -- \
          nohup \"$h/bin/smithagentsd\" --home \"$h\" --no-idle-exit \"$@\" \
          </dev/null >>\"$g\" 2>&1 & \
@@ -200,12 +222,17 @@ pub const CHECK_SCRIPT: Script = checked(concat!(
 /// ends a session's processes at logout. Anywhere else it runs inside the
 /// session, as it always did, which it outlives wherever logind does not end
 /// a session's processes (most distributions' default); where logind does
-/// and the user does not linger, nothing without root keeps it. Nothing here
-/// needs root, installs a service or changes a setting, and the answer is
-/// the same either way. It runs under `nohup`, but that is not what lets it
-/// outlive the session: the daemon sets its own handler for SIGHUP, which
-/// ends it in order, and it gets no SIGHUP because `ssh -T` gives the
-/// session no terminal. Nothing should rely on `nohup`.
+/// and the user does not linger, nothing without root keeps it. Both
+/// questions are asked through the machine's own `timeout -k 1 3`, so
+/// neither holds the start up for more than 4 s, and one that does not
+/// answer in time is "no". A machine without a usable `timeout` is asked
+/// neither: there, with systemd, a lingering user's daemon is started
+/// inside the session. Nothing here needs root, installs a service or
+/// changes a setting, and the answer is the same either way. It runs under
+/// `nohup`, but that is not what lets it outlive the session: the daemon
+/// sets its own handler for SIGHUP, which ends it in order, and it gets no
+/// SIGHUP because `ssh -T` gives the session no terminal. Nothing should
+/// rely on `nohup`.
 ///
 /// It then waits up to 10 s for a lockfile that names a running daemon and
 /// prints `started=1` and `lock=` with its line. When the daemon ends first
@@ -267,13 +294,13 @@ mod tests {
     //! only while the machine's `hold` file does (a minute at most), so none
     //! outlives its test.
     //!
-    //! `busctl` and `systemd-run` are stand-ins first on the fake machine's
-    //! `PATH` where a test says so ([`Machine::systemd`]); this machine has
-    //! neither. On a Linux machine with systemd where the test user lingers,
-    //! a start with no stand-ins would go through that machine's real
-    //! `systemd-run --user --scope`: harmless, since the stand-in daemon
-    //! keeps its pid there, which is all a test reads, and still ends with
-    //! its `hold` file.
+    //! `timeout`, `busctl` and `systemd-run` are stand-ins first on the fake
+    //! machine's `PATH` where a test says so ([`Machine::systemd`]); this
+    //! machine has none of them. On a Linux machine with systemd where the
+    //! test user lingers, a start with no stand-ins would go through that
+    //! machine's real `timeout`, `busctl` and `systemd-run --user --scope`:
+    //! harmless, since the stand-in daemon keeps its pid there, which is all
+    //! a test reads, and still ends with its `hold` file.
 
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
@@ -422,29 +449,32 @@ mod tests {
             self.fake_sleep("exit 0");
         }
 
-        /// A systemd machine, as far as the start asks one. A stand-in
-        /// `busctl` answers logind's `Linger` property of this user
-        /// (`user/_<uid>`, asked with `--timeout=2`) with `b true` or `b
-        /// false` as `linger` says, and exits 1, printing nothing, for
-        /// anything else or when `linger` is `None`. A stand-in
-        /// `systemd-run` appends its arguments to `systemd-run.calls` (one
-        /// line a call), wants `--user --scope --quiet --` first, then exits
-        /// 1 unless `scope_works`; else it writes its own pid to
-        /// `systemd-run.pid` and execs the rest, as `systemd-run --scope`
-        /// runs a command in its own process.
+        /// A systemd machine, as far as the start asks one. Each stand-in
+        /// first appends its arguments to `<its name>.calls` (one line a
+        /// call; see [`Machine::calls`]).
+        ///
+        /// - `timeout` bounds its child as coreutils' `timeout -k 1 3`
+        ///   does (see [`Machine::timeout_stand_in`]).
+        /// - `busctl` answers logind's `Linger` property of this user
+        ///   (`user/_<uid>`, asked with `--timeout=2`) with `b true` or `b
+        ///   false` as `linger` says, and exits 1, printing nothing, for
+        ///   anything else or when `linger` is `None`.
+        /// - `systemd-run` wants `--user --scope --quiet --` first, then
+        ///   exits 1 unless `scope_works`; else it writes its own pid to
+        ///   `systemd-run.pid` and execs the rest, as `systemd-run --scope`
+        ///   runs a command in its own process.
         fn systemd(&self, linger: Option<bool>, scope_works: bool) {
-            let uid = std::fs::metadata(self.scratch.path()).unwrap().uid();
+            self.timeout_stand_in();
             let answer = match linger {
                 Some(true) => "echo \"b true\"",
                 Some(false) => "echo \"b false\"",
                 None => "exit 1",
             };
-            script(
-                &self.path("bin").join("busctl"),
+            self.stand_in_program(
+                "busctl",
                 &format!(
-                    "[ $# = 6 ] && [ \"$*\" = \"--timeout=2 get-property org.freedesktop.login1 \
-                     /org/freedesktop/login1/user/_{uid} org.freedesktop.login1.User Linger\" ] \
-                     || exit 1\n{answer}"
+                    "[ $# = 6 ] && [ \"$*\" = {} ] || exit 1\n{answer}",
+                    quoted(self.linger_question())
                 ),
             );
             let runs = if scope_works {
@@ -455,22 +485,126 @@ mod tests {
             } else {
                 "exit 1".to_owned()
             };
+            self.stand_in_program(
+                "systemd-run",
+                &format!("[ \"$1 $2 $3 $4\" = \"--user --scope --quiet --\" ] || exit 2\n{runs}"),
+            );
+        }
+
+        /// The arguments of `busctl` that ask logind whether this user
+        /// lingers.
+        fn linger_question(&self) -> String {
+            let uid = std::fs::metadata(self.scratch.path()).unwrap().uid();
+            format!(
+                "--timeout=2 get-property org.freedesktop.login1 \
+                 /org/freedesktop/login1/user/_{uid} org.freedesktop.login1.User Linger"
+            )
+        }
+
+        /// `<name>` on the fake machine's `PATH`: a script that appends
+        /// its arguments to `<name>.calls`, then runs `body`.
+        fn stand_in_program(&self, name: &str, body: &str) {
             script(
-                &self.path("bin").join("systemd-run"),
+                &self.path("bin").join(name),
                 &format!(
-                    "printf \"%s\\n\" \"$*\" >> {}\n\
-                     [ \"$1 $2 $3 $4\" = \"--user --scope --quiet --\" ] || exit 2\n{runs}",
-                    quoted(self.path("systemd-run.calls"))
+                    "printf \"%s\\n\" \"$*\" >> {}\n{body}",
+                    quoted(self.path(&format!("{name}.calls")))
                 ),
             );
         }
 
-        /// What `systemd-run` was called with, a line a call, in order.
-        fn systemd_run_calls(&self) -> Vec<String> {
-            std::fs::read_to_string(self.path("systemd-run.calls")).map_or_else(
+        /// What the stand-in `name` was called with, a line a call, in
+        /// order.
+        fn calls(&self, name: &str) -> Vec<String> {
+            std::fs::read_to_string(self.path(&format!("{name}.calls"))).map_or_else(
                 |_| Vec::new(),
                 |text| text.lines().map(str::to_owned).collect(),
             )
+        }
+
+        /// A `timeout` that takes `-k 1 3` alone, as coreutils' `timeout
+        /// -k 1 3` runs its command: SIGTERM after 3 s, SIGKILL 1 s later
+        /// if it is still there, exit 124 when the time ran out (137 when
+        /// SIGKILL ended it), else the command's own status. This machine
+        /// has no `timeout` to exec, so the stand-in does the wait itself:
+        /// a watcher sleeps the real 3 s (`/bin/sleep 3`, then `1`, waited
+        /// for so that a SIGTERM to the watcher ends its sleep too) and
+        /// signals the command. Once the command has ended, the watcher is
+        /// ended and waited for, so the stand-in leaves no process behind.
+        /// The tests time each start and look for the hung process
+        /// afterwards, so the bound they see is a real one. Anything but `-k
+        /// 1 3` is refused as a usage error (125).
+        fn timeout_stand_in(&self) {
+            let ended = quoted(self.path("timeout.ended"));
+            self.stand_in_program(
+                "timeout",
+                &format!(
+                    "[ \"$1 $2 $3\" = \"-k 1 3\" ] || {{ echo \"fake timeout: $*\" >&2; exit 125; }}\n\
+                     shift 3\n\
+                     \"$@\" &\n\
+                     c=$!\n\
+                     f={ended}.$$\n\
+                     (trap 'kill \"$z\" 2>/dev/null; exit 0' TERM\n\
+                     /bin/sleep 3 & z=$!; wait \"$z\"\n\
+                     kill -s TERM \"$c\" 2>/dev/null || exit 0\n\
+                     : > \"$f\"\n\
+                     /bin/sleep 1 & z=$!; wait \"$z\"\n\
+                     kill -s KILL \"$c\" 2>/dev/null) </dev/null >/dev/null 2>&1 &\n\
+                     w=$!\n\
+                     wait \"$c\"; s=$?\n\
+                     kill \"$w\" 2>/dev/null; wait \"$w\"\n\
+                     if [ -e \"$f\" ]; then rm -f \"$f\"; [ \"$s\" = 137 ] || s=124; fi\n\
+                     exit \"$s\""
+                ),
+            );
+        }
+
+        /// No `timeout` on the machine.
+        fn no_timeout(&self) {
+            std::fs::remove_file(self.path("bin").join("timeout")).unwrap();
+        }
+
+        /// An older `timeout`, which does not take `-k`: it refuses it as
+        /// coreutils' did before it had it, and runs anything else
+        /// unbounded.
+        fn timeout_refuses_k(&self) {
+            self.stand_in_program(
+                "timeout",
+                "case \"$1\" in -k*) echo \"timeout: invalid option -- k\" >&2; exit 125;; esac\n\
+                 shift\nexec \"$@\"",
+            );
+        }
+
+        /// `busctl` prints `b true` and then never ends, ignoring SIGTERM:
+        /// only SIGKILL ends it, and what it printed must not count. It
+        /// writes its pid to `hung.pid`.
+        fn busctl_hangs(&self) {
+            self.stand_in_program(
+                "busctl",
+                &format!(
+                    "trap \"\" TERM\nprintf \"%s\" \"$$\" > {}\necho \"b true\"\nexec /bin/sleep 30",
+                    quoted(self.path("hung.pid"))
+                ),
+            );
+        }
+
+        /// `systemd-run`'s probe never ends (SIGTERM ends it). It writes
+        /// its pid to `hung.pid`.
+        fn probe_hangs(&self) {
+            self.stand_in_program(
+                "systemd-run",
+                &format!(
+                    "printf \"%s\" \"$$\" > {}\nexec /bin/sleep 30",
+                    quoted(self.path("hung.pid"))
+                ),
+            );
+        }
+
+        /// Whether the process that wrote `hung.pid` is still there.
+        fn hung_is_alive(&self) -> bool {
+            let text = std::fs::read_to_string(self.path("hung.pid")).unwrap();
+            let pid = rustix::process::Pid::from_raw(text.trim().parse().unwrap()).unwrap();
+            rustix::process::test_kill_process(pid).is_ok()
         }
 
         /// The pid `systemd-run` last ran a command in, if it ran one.
@@ -580,7 +714,15 @@ mod tests {
         /// `command` run by the login shell `login` with `-c`, as `sshd`
         /// runs one: its standard output.
         fn run_command(&self, login: &[&str], command: &str) -> String {
-            let out = Command::new(login[0])
+            let out = self.login(login, command).output().unwrap();
+            self.answer(login, out.status, &out.stdout, &out.stderr)
+        }
+
+        /// The login shell `login` set to run `command` with `-c`, with the
+        /// environment `fake-ssh` gives one.
+        fn login(&self, login: &[&str], command: &str) -> Command {
+            let mut shell = Command::new(login[0]);
+            shell
                 .args(&login[1..])
                 .arg("-c")
                 .arg(command)
@@ -593,17 +735,28 @@ mod tests {
                     format!("{}:/usr/bin:/bin", self.path("bin").display()),
                 )
                 .env("LC_ALL", "C")
-                .stdin(Stdio::null())
-                .output()
-                .unwrap();
-            let stderr = String::from_utf8_lossy(&out.stderr);
+                .stdin(Stdio::null());
+            shell
+        }
+
+        /// The standard output of a run of `login` that must have
+        /// succeeded with nothing of a stand-in's complaints on its
+        /// standard error.
+        fn answer(
+            &self,
+            login: &[&str],
+            status: std::process::ExitStatus,
+            stdout: &[u8],
+            stderr: &[u8],
+        ) -> String {
+            let stderr = String::from_utf8_lossy(stderr);
             let what = format!("{login:?} with sh as {}", self.shell);
-            assert!(out.status.success(), "{what}: {:?}: {stderr}", out.status);
+            assert!(status.success(), "{what}: {status:?}: {stderr}");
             assert!(
                 !stderr.contains("fake ps") && !stderr.contains("stand-in sh"),
                 "{what}: {stderr}"
             );
-            String::from_utf8(out.stdout).unwrap()
+            String::from_utf8(stdout.to_vec()).unwrap()
         }
 
         fn check(&self, home: &str) -> String {
@@ -612,6 +765,35 @@ mod tests {
 
         fn start(&self, home: &str, listen: &str) -> String {
             self.run(START_SCRIPT, &[home, listen])
+        }
+
+        /// [`Machine::start`], and how long it took, with its standard
+        /// output and error sent to files of the machine, not pipes: the
+        /// time is the login shell's own. On macOS a new pipe gets its
+        /// close-on-exec flag only after it is made, so a process another
+        /// test starts in between can inherit its write end, and
+        /// `Command::output` then waits for that process too. A file is
+        /// opened with the flag set.
+        fn timed_start(&self, home: &str, listen: &str) -> (String, std::time::Duration) {
+            let words = [
+                ShellWord::new(home).unwrap(),
+                ShellWord::new(listen).unwrap(),
+            ];
+            let command = remote_command(&START_SCRIPT, &words);
+            let (stdout, stderr) = (self.path("start.out"), self.path("start.err"));
+            let began = std::time::Instant::now();
+            let status = self
+                .login(&["/bin/sh"], &command)
+                .stdout(std::fs::File::create(&stdout).unwrap())
+                .stderr(std::fs::File::create(&stderr).unwrap())
+                .status()
+                .unwrap();
+            let took = began.elapsed();
+            let (stdout, stderr) = (
+                std::fs::read(stdout).unwrap(),
+                std::fs::read(stderr).unwrap(),
+            );
+            (self.answer(&["/bin/sh"], status, &stdout, &stderr), took)
         }
     }
 
@@ -628,9 +810,30 @@ mod tests {
         format!("'{text}'")
     }
 
+    /// `path` is a script of `body`, run once already. macOS checks a
+    /// program the first time it runs: on the gate's machine the first run
+    /// of a script just written took 0.15 s at the median and up to 2.5 s,
+    /// and up to 4.6 s while these tests ran, against a few milliseconds
+    /// for its second run. That is longer than the 3 s a question gets. So
+    /// each script is run here once, where nothing is timed, with
+    /// `STAND_IN_WARM_UP` set, which ends it at its first line. Nothing the
+    /// fake machine runs has that variable: its environment is cleared.
     fn script(path: &Path, body: &str) {
-        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::write(
+            path,
+            format!("#!/bin/sh\n[ -z \"$STAND_IN_WARM_UP\" ] || exit 0\n{body}\n"),
+        )
+        .unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let warmed = Command::new(path)
+            .env_clear()
+            .env("STAND_IN_WARM_UP", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(warmed.success(), "{}: {warmed:?}", path.display());
     }
 
     /// A lockfile naming `pid`, as the daemon writes it: one line.
@@ -1124,7 +1327,9 @@ mod tests {
     /// --scope --quiet --`, with the login shell's `PATH`. The daemon runs
     /// in the process `systemd-run` exec'd into (the probe writes
     /// `systemd-run.pid` first, the launch then writes it again), and the
-    /// answer is the same bytes as a start inside the session.
+    /// answer is the same bytes as a start inside the session. `timeout -k
+    /// 1 3` is tried on `true` first, then asks both questions, and runs
+    /// nothing else.
     #[test]
     fn the_daemon_is_started_outside_the_session_where_the_user_lingers() {
         let profile_path = "/path/to/profile/bin:/usr/bin:/bin";
@@ -1149,7 +1354,7 @@ mod tests {
                 );
                 let home_text = home.to_str().unwrap();
                 assert_eq!(
-                    m.systemd_run_calls(),
+                    m.calls("systemd-run"),
                     [
                         "--user --scope --quiet -- true".to_owned(),
                         format!(
@@ -1159,6 +1364,20 @@ mod tests {
                     ],
                     "{what}"
                 );
+                let systemd_run = m.path("bin").join("systemd-run");
+                assert_eq!(
+                    m.calls("timeout"),
+                    [
+                        "-k 1 3 true".to_owned(),
+                        format!("-k 1 3 busctl {}", m.linger_question()),
+                        format!(
+                            "-k 1 3 {} --user --scope --quiet -- true",
+                            systemd_run.display()
+                        ),
+                    ],
+                    "{what}"
+                );
+                assert_eq!(m.calls("busctl"), [m.linger_question()], "{what}");
                 assert_eq!(m.systemd_run_pid(), Some(m.started_pid(&home)), "{what}");
                 let mut args = vec!["--home", home_text, "--no-idle-exit"];
                 if !listen.is_empty() {
@@ -1183,10 +1402,7 @@ mod tests {
         let busctl_prints = |text: &'static str| {
             move |m: &Machine| {
                 m.systemd(Some(true), true);
-                script(
-                    &m.path("bin").join("busctl"),
-                    &format!("printf \"%s\" {}", quoted(text)),
-                );
+                m.stand_in_program("busctl", &format!("printf \"%s\" {}", quoted(text)));
             }
         };
         type Setup = Box<dyn Fn(&Machine)>;
@@ -1241,27 +1457,108 @@ mod tests {
                     format!("started=1\nlock={}\n", lockfile_of(std::process::id())),
                     "{what}"
                 );
+                // logind is asked wherever the machine has a timeout.
+                let asked = *name != "no systemd";
+                assert_eq!(m.calls("busctl").len(), usize::from(asked), "{what}");
                 let probe = ["--user --scope --quiet -- true"];
                 assert_eq!(
-                    m.systemd_run_calls(),
+                    m.calls("systemd-run"),
                     probe[..usize::from(*probed)],
                     "{what}"
                 );
                 assert_eq!(m.systemd_run_pid(), None, "{what}");
-                assert_eq!(
-                    m.started_args(&home),
-                    [
-                        "--home",
-                        home.to_str().unwrap(),
-                        "--no-idle-exit",
-                        "--listen",
-                        "127.0.0.1:0"
-                    ],
-                    "{what}"
-                );
+                assert_eq!(m.started_args(&home), plan_2_arguments(&home), "{what}");
                 assert_eq!(m.launches(&home), 1, "{what}");
             }
         }
+    }
+
+    /// The arguments plan 2's start gives the daemon of `home` with
+    /// `127.0.0.1:0` to listen on.
+    fn plan_2_arguments(home: &Path) -> [&str; 5] {
+        [
+            "--home",
+            home.to_str().unwrap(),
+            "--no-idle-exit",
+            "--listen",
+            "127.0.0.1:0",
+        ]
+    }
+
+    /// Each question is asked through `timeout -k 1 3`, and one that does
+    /// not answer in time is "no": a `busctl` that never answers (and only
+    /// SIGKILL ends), a probe that never ends (SIGTERM ends it). A machine
+    /// with no usable `timeout` (none, or one that refuses `-k`) is asked
+    /// neither question. In each the daemon is started inside the session
+    /// as before, with the same answer and the same arguments, within the
+    /// two limits and a margin, and the process that hung is gone. The
+    /// shells run side by side: the hangs are mostly waiting.
+    #[test]
+    fn a_question_that_hangs_or_no_usable_timeout_starts_the_daemon_as_before() {
+        type Setup = fn(&Machine);
+        let machines: [(&str, Setup, bool); 4] = [
+            ("busctl hangs", Machine::busctl_hangs, true),
+            ("the probe hangs", Machine::probe_hangs, true),
+            ("no timeout", Machine::no_timeout, false),
+            (
+                "a timeout that refuses -k",
+                Machine::timeout_refuses_k,
+                false,
+            ),
+        ];
+        // The two limits, 3 s and a kill 1 s later, and a margin for a
+        // busy machine: far less than the start's own 20 s.
+        let limit = std::time::Duration::from_secs(4 + 8);
+        let probe = "--user --scope --quiet -- true";
+        std::thread::scope(|threads| {
+            for shell in shells() {
+                threads.spawn(move || {
+                    for (name, setup, hangs) in machines {
+                        let m = Machine::new(shell);
+                        let home = m.daemon_home();
+                        m.stand_in(&home);
+                        m.this_process_is_the_daemon_of(&home);
+                        m.systemd(Some(true), true);
+                        setup(&m);
+                        let (out, took) = m.timed_start("~/.smithagents", "127.0.0.1:0");
+                        let what = format!("{shell} {name}");
+                        assert_eq!(
+                            out,
+                            format!("started=1\nlock={}\n", lockfile_of(std::process::id())),
+                            "{what}"
+                        );
+                        assert!(took < limit, "{what}: {took:?}");
+                        let check = "-k 1 3 true".to_owned();
+                        let question = format!("-k 1 3 busctl {}", m.linger_question());
+                        let probed = format!(
+                            "-k 1 3 {} {probe}",
+                            m.path("bin").join("systemd-run").display()
+                        );
+                        let (timeout, systemd_run) = match name {
+                            "busctl hangs" => (vec![check, question], Vec::new()),
+                            "the probe hangs" => (vec![check, question, probed], vec![probe]),
+                            "no timeout" => (Vec::new(), Vec::new()),
+                            // Only the check of timeout itself.
+                            _ => (vec![check], Vec::new()),
+                        };
+                        assert_eq!(m.calls("timeout"), timeout, "{what}");
+                        let asked = usize::from(hangs);
+                        assert_eq!(m.calls("busctl").len(), asked, "{what}");
+                        assert_eq!(m.calls("systemd-run"), systemd_run, "{what}");
+                        assert_eq!(m.systemd_run_pid(), None, "{what}");
+                        assert_eq!(m.started_args(&home), plan_2_arguments(&home), "{what}");
+                        assert_eq!(m.launches(&home), 1, "{what}");
+                        if hangs {
+                            // It really waited, and the process that hung
+                            // was ended by the timeout, not left behind.
+                            let least = std::time::Duration::from_secs(3);
+                            assert!(took >= least, "{what}: {took:?}");
+                            assert!(!m.hung_is_alive(), "{what}");
+                        }
+                    }
+                });
+            }
+        });
     }
 
     #[test]
@@ -1326,7 +1623,7 @@ mod tests {
                 );
             }
             assert_eq!(m.launches(&home), 2 * logins.len(), "{shell}");
-            assert_eq!(m.systemd_run_calls().len(), 2 * logins.len(), "{shell}");
+            assert_eq!(m.calls("systemd-run").len(), 2 * logins.len(), "{shell}");
             assert_eq!(
                 pwned_files(m.scratch.path()),
                 Vec::<String>::new(),
