@@ -487,6 +487,7 @@ fn a_name_that_is_not_plain_text_is_refused() {
         ("esc\u{1b}[31m", "esc [31m"),
         ("\u{202e}os.txt", " os.txt"),
         ("zero\u{200b}width", "zero width"),
+        ("both\n\u{202e}kinds.so", "both kinds.so"),
     ];
     for (i, (name, shown)) in names.into_iter().enumerate() {
         let b = scratch.path().join(format!("b{i}"));
@@ -500,6 +501,15 @@ fn a_name_that_is_not_plain_text_is_refused() {
             "{name:?}"
         );
         names_no_path(&err, scratch.path());
+        // Neither its Debug nor its Display holds one of the name's hidden
+        // characters, nor an escape that spells one out.
+        let (debug, display) = (format!("{err:?}"), err.to_string());
+        for raw in [
+            "\n", "\t", "\u{1b}", "\u{202e}", "\u{200b}", "\\n", "\\t", "\\u{",
+        ] {
+            assert!(!debug.contains(raw), "{name:?}: {raw:?} in {debug}");
+            assert!(!display.contains(raw), "{name:?}: {raw:?} in {display}");
+        }
         // A folder of such a name is refused before anything in it is read
         // (a link there would be NotAFile).
         let c = scratch.path().join(format!("c{i}"));

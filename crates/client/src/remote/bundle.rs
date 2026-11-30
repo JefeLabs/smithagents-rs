@@ -202,9 +202,14 @@ impl Bundle {
 
 /// Why a bundle could not be found or read. The `Display` of each names no
 /// path (the app's sentence names the folder; a log line never holds a path
-/// of the owner's home). A `file` whose name is not plain text is carried as
-/// shown text only: converted lossily, as [`text::line`] makes it, at most
-/// 128 characters; never its own bytes.
+/// of the owner's home).
+///
+/// No variant carries a name that is not plain text as it is on disk. Only
+/// [`BundleError::BadName`] can meet such a name, and its `file` holds it as
+/// shown text only: converted lossily, cleaned by [`text::line`], at most
+/// 128 characters. Every other variant's `file` is always the real path,
+/// relative to the bundle's folder: names are checked before anything else
+/// is done with them.
 #[derive(Debug, thiserror::Error)]
 pub enum BundleError {
     /// No smithagentsd for that kind of machine; where it would go, when its names can name a folder.
@@ -226,7 +231,8 @@ pub enum BundleError {
     },
     /// In the bundle `folder`, `file` has a name that is not plain text: not
     /// UTF-8, or with a hidden character ([`text::hidden`]: a control
-    /// character, a line break, a reordering mark).
+    /// character, a line break, a reordering mark). `file` holds that name
+    /// as shown text only, never as it is on disk.
     #[error("a file of the bundle has a name that is not plain text")]
     BadName { folder: PathBuf, file: PathBuf },
     /// In the bundle `folder`, `file` is 8 GiB or more, which ustar's size
@@ -656,6 +662,29 @@ mod tests {
             unreachable!()
         };
         assert_eq!(file, Path::new("plugins/a b"));
+    }
+
+    /// A name with a line break, a direction character (U+202E) and a byte
+    /// that is not UTF-8: the error's `Debug` and `Display` hold none of
+    /// them, nor an escape that would spell one out.
+    #[cfg(unix)]
+    #[test]
+    fn a_bad_names_error_shows_none_of_its_raw_characters() {
+        use std::os::unix::ffi::OsStrExt;
+        let reader = Reader {
+            folder: Path::new("/path/to/bundle"),
+            files: Vec::new(),
+        };
+        let raw = Path::new(OsStr::from_bytes(b"plugins/a\n\xe2\x80\xae\xff.so"));
+        let err = reader.bad_name(raw);
+        let debug = format!("{err:?}");
+        let display = err.to_string();
+        for text in [&debug, &display] {
+            for raw in ["\n", "\u{202e}", "\\n", "\\u{202e}", "\\xFF", "\\xff"] {
+                assert!(!text.contains(raw), "{raw:?} in {text:?}");
+            }
+        }
+        assert!(debug.contains("plugins/a \u{fffd}.so"), "{debug}");
     }
 
     #[test]
