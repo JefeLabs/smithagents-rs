@@ -24,7 +24,20 @@
 //!
 //! A record (or child row) the person selects is the shell's selected
 //! record, which the right pane shows; each answer carries a newer copy of
-//! it, when the table holds one ([`ToolTable::select`]).
+//! it, when the table holds one ([`ToolTable::select`]). A collapse that
+//! removes the selected child row (or children note) selects its parent's
+//! row instead, as the person's own selection.
+//!
+//! **One sort path.** A click on a sortable header and a choice in the
+//! filter bar's Sort menu both end in [`ToolTable::sort_to`]: the same read
+//! of the first page, and the headers read again after it.
+//!
+//! **The keys.** The table is one tab stop: the kit's table holds the one
+//! focus, and the disclosures are no tab stops. Up and Down are the kit's;
+//! on the selected row Right and Left move as in a tree
+//! ([`ToolTable::right`], [`ToolTable::left`]), and the tool's view carries
+//! out what they say. No key reads the daemon but an expansion, which reads
+//! as the disclosure's click does.
 
 use chrono::{DateTime, Utc};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -46,7 +59,7 @@ use crate::plugins_model::PluginsModel;
 use crate::shell_state::ShellState;
 use crate::table_vm::{
     cell, child_cell, columns, Cell, ColumnVm, Fetch, FetchFailure, FetchTarget, RowRef,
-    TableModel, LOADING_TEXT, TRY_AGAIN_LABEL,
+    SortChoice, TableModel, LOADING_TEXT, TRY_AGAIN_LABEL,
 };
 use crate::theme_adapter::{region_paint, token_paint, Region};
 use crate::tools_vm::{shown_text, MAX_SHOWN_LABEL_CHARS};
@@ -133,6 +146,16 @@ enum RowKey {
     Record(String),
     Child { parent: String, child: String },
     ChildNote(String),
+}
+
+/// What Right or Left on the selected row does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyMove {
+    Nothing,
+    /// The row expanded or collapsed; the selection stays.
+    Toggled,
+    /// The selection moves to this drawn row.
+    Select(usize),
 }
 
 /// The fields of `kind` as the model holds them; none while not known.
@@ -404,6 +427,51 @@ impl ToolTable {
         &self.model.query().filter
     }
 
+    /// The view's columns, as the headers show them.
+    pub(crate) fn columns(&self) -> &[ColumnVm] {
+        &self.columns
+    }
+
+    /// The sort the table lists in now.
+    pub(crate) fn query_sort(&self) -> &SortInfo {
+        &self.model.query().sort
+    }
+
+    /// Sets `choice`: what `perform_sort` does today (`sort_by` or `reset_sort`, the read
+    /// from the first page), then `refresh_columns`, since only the kit's own header click
+    /// updates the kit's record of each column's sort. `perform_sort` maps the kit's
+    /// `ColumnSort` to a `SortChoice` and calls this; so does the Sort menu.
+    ///
+    /// A column that is not one of the view's sortable ones sorts nothing:
+    /// neither the headers nor the menu offer one.
+    pub(crate) fn sort_to(
+        &mut self,
+        choice: SortChoice,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        let fetch = match choice {
+            SortChoice::Column { col, dir } => {
+                let Some(key) = self
+                    .columns
+                    .get(col)
+                    .filter(|column| column.sortable)
+                    .map(|column| column.key.clone())
+                else {
+                    return;
+                };
+                self.model.sort_by(&key, dir)
+            }
+            SortChoice::ViewSort => self.model.reset_sort(),
+        };
+        tracing::debug!(plugin = %self.plugin, ?choice, "the table's sort changed");
+        // The headers show the sort again: a column the kit left on another
+        // way (the view's own sort's, after a header click back to it; any,
+        // after the menu) is read from `column` once more.
+        cx.defer_in(window, |table, _, cx| refresh_columns(table, cx));
+        self.changed_model(vec![fetch], cx);
+    }
+
     /// The tool's view and its resource's fields, as the table was built
     /// from them; and the plugin's id.
     pub(crate) fn view(&self) -> &ViewInfo {
@@ -431,6 +499,50 @@ impl ToolTable {
     fn toggle(&mut self, record: usize, cx: &mut Context<TableState<Self>>) {
         let fetch = self.model.toggle(record);
         self.changed_model(fetch.into_iter().collect(), cx);
+    }
+
+    /// Right on drawn row `row` (the tree's Right).
+    ///
+    /// A collapsed record row of a view with children expands, through the
+    /// disclosure's own toggle (so the 20-row limit holds as it does for a
+    /// click); an expanded one moves the selection to its first child row,
+    /// and does nothing while a children note is drawn under it in its
+    /// place. Any other row has no children: nothing.
+    pub(crate) fn right(&mut self, row: usize, cx: &mut Context<TableState<Self>>) -> KeyMove {
+        let Some(&RowRef::Record(record)) = self.rows.get(row) else {
+            return KeyMove::Nothing;
+        };
+        if self.view.children.is_none() {
+            return KeyMove::Nothing;
+        }
+        if !self.model.expanded(record) {
+            self.toggle(record, cx);
+            return KeyMove::Toggled;
+        }
+        match self.rows.get(row + 1) {
+            Some(&RowRef::Child { parent, .. }) if parent == record => KeyMove::Select(row + 1),
+            _ => KeyMove::Nothing,
+        }
+    }
+
+    /// Left on drawn row `row` (the tree's Left).
+    ///
+    /// An expanded record row collapses, through the disclosure's own
+    /// toggle; a child row or a children note moves the selection to its
+    /// parent's row. A collapsed record row is a top-level row: nothing.
+    pub(crate) fn left(&mut self, row: usize, cx: &mut Context<TableState<Self>>) -> KeyMove {
+        match self.rows.get(row).copied() {
+            Some(RowRef::Record(record)) if self.model.expanded(record) => {
+                self.toggle(record, cx);
+                KeyMove::Toggled
+            }
+            Some(RowRef::Child { parent, .. } | RowRef::ChildNote { parent }) => self
+                .rows
+                .iter()
+                .position(|drawn| *drawn == RowRef::Record(parent))
+                .map_or(KeyMove::Nothing, KeyMove::Select),
+            _ => KeyMove::Nothing,
+        }
     }
 
     /// After every change of the model: its rows read again, `fetches` sent,
@@ -489,6 +601,28 @@ impl ToolTable {
     fn selected_row(&self) -> Option<usize> {
         let key = self.selected.as_ref()?;
         self.rows.iter().position(|row| self.row_is(*row, key))
+    }
+
+    /// When what was selected is a child row or a children note that a
+    /// collapse removed, the row of its parent, which is drawn collapsed. A
+    /// child that is gone from under a parent still expanded (a refresh no
+    /// longer lists it) has none.
+    fn collapsed_parent_row(&self) -> Option<usize> {
+        let parent = match self.selected.as_ref()? {
+            RowKey::Child { parent, .. } | RowKey::ChildNote(parent) => parent,
+            RowKey::Record(_) => return None,
+        };
+        let record = self
+            .model
+            .records()
+            .iter()
+            .position(|item| item.id == *parent)?;
+        if self.model.expanded(record) {
+            return None;
+        }
+        self.rows
+            .iter()
+            .position(|row| *row == RowRef::Record(record))
     }
 
     fn record_id(&self, record: usize) -> Option<&str> {
@@ -594,10 +728,11 @@ impl ToolTable {
         Some(self.cell_at(row, col, now)?.text())
     }
 
-    /// The disclosure of record `record`, a button as the rail's are (a tab
-    /// stop; a click, Enter or Space expands or collapses the record, and
-    /// does not select the row), named `Expand <title>` or `Collapse
-    /// <title>`.
+    /// The disclosure of record `record`, a button whose click expands or
+    /// collapses the record and does not select the row, named `Expand
+    /// <title>` or `Collapse <title>`. It is no tab stop, so the table is
+    /// one: from the keyboard, Right and Left on the selected row do what
+    /// it does.
     fn disclosure(
         &self,
         record: usize,
@@ -621,6 +756,7 @@ impl ToolTable {
             .ghost()
             .xsmall()
             .flex_none()
+            .tab_stop(false)
             .icon(
                 Icon::new(if expanded {
                     IconName::ChevronDown
@@ -757,8 +893,9 @@ pub(crate) fn note_line(text: String, color: Hsla, retry: Option<Retry>) -> impl
 /// After a change of the model, once the kit's table is free: a table that
 /// started over shows its first row with nothing selected (its old place is
 /// past the end of the new rows, and would read the next page unasked); any
-/// other keeps its place, and its selection on what it showed, or none when
-/// that is gone.
+/// other keeps its place, and its selection on what it showed; on its
+/// parent's row, as the person's own selection, when a collapse removed a
+/// selected child row or children note; or none when that is gone.
 fn follow_rows(
     table: &mut TableState<ToolTable>,
     started_over: bool,
@@ -779,7 +916,11 @@ fn follow_rows(
             table.delegate_mut().following = Some(row);
             table.set_selected_row(row, cx)
         }
-        None => table.clear_selection(cx),
+        None => match table.delegate().collapsed_parent_row() {
+            // Not marked as the table's own: the detail shows the parent.
+            Some(parent) => table.set_selected_row(parent, cx),
+            None => table.clear_selection(cx),
+        },
     }
 }
 
@@ -831,6 +972,9 @@ impl TableDelegate for ToolTable {
             .when(vm.right_aligned(), Column::text_right)
     }
 
+    /// A click on a sortable header: the kit stepped that column's sort
+    /// (unsorted, descending, ascending, back to the view's own), and this
+    /// sets it through [`ToolTable::sort_to`], the Sort menu's path too.
     fn perform_sort(
         &mut self,
         col: usize,
@@ -838,20 +982,12 @@ impl TableDelegate for ToolTable {
         window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) {
-        let Some(key) = self.columns.get(col).map(|column| column.key.clone()) else {
-            return;
+        let choice = match sort {
+            ColumnSort::Ascending => SortChoice::Column { col, dir: "asc" },
+            ColumnSort::Descending => SortChoice::Column { col, dir: "desc" },
+            ColumnSort::Default => SortChoice::ViewSort,
         };
-        let fetch = match sort {
-            ColumnSort::Ascending => self.model.sort_by(&key, "asc"),
-            ColumnSort::Descending => self.model.sort_by(&key, "desc"),
-            ColumnSort::Default => {
-                // Back to the view's sort, which its own column shows again.
-                cx.defer_in(window, |table, _, cx| refresh_columns(table, cx));
-                self.model.reset_sort()
-            }
-        };
-        tracing::debug!(plugin = %self.plugin, ?sort, "the table's sort changed");
-        self.changed_model(vec![fetch], cx);
+        self.sort_to(choice, window, cx);
     }
 
     fn render_th(

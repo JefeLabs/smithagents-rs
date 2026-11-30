@@ -5,7 +5,9 @@
 //! is said, and never sent), the keyboard, `Reset filters`, a condition this
 //! app cannot read, and the room the chips leave the table in the smallest
 //! bottom pane. Every change reads the table's first page again under the
-//! new filter, back at its first row with nothing selected.
+//! new filter, back at its first row with nothing selected. `Sort` at the
+//! end of the chips' line sets a sort from its menu, by the keyboard too,
+//! through the path a header click takes.
 //!
 //! Every shell here is offline, its tool commands a [`FakeTools`] and its
 //! clock fixed. Kit names are imported one by one: with `test-support` on, a
@@ -35,10 +37,10 @@ use smithagents_app::shell_state::{Clock, ShellState};
 use smithagents_app::tools_vm::tool_button_id;
 use smithagents_app::views::bottom_pane::{BOTTOM_PANE_ID, BOTTOM_PANE_RESIZE_ID};
 use smithagents_app::views::filter_bar::{
-    filter_chip_id, filter_item_id, FILTER_APPLY_ID, FILTER_BAR_ID, FILTER_CHIPS_ID,
+    filter_chip_id, filter_item_id, sort_item_id, FILTER_APPLY_ID, FILTER_BAR_ID, FILTER_CHIPS_ID,
     FILTER_EDITOR_CLEAR_ID, FILTER_EDITOR_ID, FILTER_EDITOR_NOTE_ID, FILTER_INPUT_ID,
     FILTER_MAX_INPUT_ID, FILTER_MENU_CLEAR_ID, FILTER_MENU_FULL_ID, FILTER_MENU_NOTE_ID,
-    FILTER_REFUSED_ID, RESET_FILTERS_ID,
+    FILTER_REFUSED_ID, RESET_FILTERS_ID, SORT_BUTTON_ID,
 };
 use smithagents_app::views::tool_table::TOOL_TABLE_ID;
 use smithagents_app::views::tool_view::ToolView;
@@ -272,11 +274,25 @@ fn menu_open(cx: &mut TestAppContext, window: WindowHandle<Root>) -> bool {
 /// checked. (The kit does not tell assistive technology that a menu item is
 /// disabled: a test clicks it to see that it does nothing.)
 fn menu_choices(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Vec<(String, bool)> {
+    entries_of(cx, window, filter_item_id)
+}
+
+/// The open Sort menu's entries in order, as [`menu_choices`] reads them.
+fn sort_choices(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Vec<(String, bool)> {
+    entries_of(cx, window, sort_item_id)
+}
+
+/// The entries of the open menu whose element ids `item_id` gives, from 0.
+fn entries_of(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    item_id: fn(usize) -> ElementId,
+) -> Vec<(String, bool)> {
     with_window(cx, window, |window, _| {
         let menu = window.within("popup-menu");
         let items = menu.find_all_by_role(Role::MenuItem);
         (0..)
-            .map_while(|ix| menu.try_find(filter_item_id(ix)))
+            .map_while(|ix| menu.try_find(item_id(ix)))
             .map(|entry| {
                 let item = items
                     .iter()
@@ -1159,13 +1175,186 @@ fn thirty_offered_filters_take_one_line_that_scrolls_in_the_smallest_bottom_pane
     });
 }
 
+/// What the open Sort menu holds for the Issues view, the view's own sort
+/// checked when `own`, else Comments, ascending.
+fn issue_sorts(own: bool) -> Vec<(String, bool)> {
+    [
+        ("Title, descending", false),
+        ("Title, ascending", false),
+        ("Comments, descending", false),
+        ("Comments, ascending", !own),
+        ("Updated, descending", false),
+        ("Updated, ascending", false),
+        ("The view's own sort (Updated, descending)", own),
+    ]
+    .into_iter()
+    .map(|(text, checked)| (text.to_owned(), checked))
+    .collect()
+}
+
 #[gpui_kit::test]
-fn a_view_without_filters_draws_no_bar(cx: &mut TestAppContext) {
+fn the_sort_menu_sets_a_sort_from_the_keyboard_through_the_headers_path(cx: &mut TestAppContext) {
+    let (opened, _view) = issues_tool(cx);
+    let (window, tools) = (opened.window, &opened.tools);
+    with_window(cx, window, |window, _| window.activate_window());
+    frame(cx, window);
+    let preset = || Some(json!({"status": ["open"]}));
+    let own = "Sort: Updated, descending (the view's own sort)";
+
+    // Tab reaches Sort after the chips (Reset filters is not drawn: the
+    // preset is in effect), at the end of their line.
+    tab_to(cx, window, filter_chip_id("repository"));
+    press(cx, window, "tab");
+    assert!(focused(cx, window, SORT_BUTTON_ID));
+    assert_eq!(label_of(cx, window, SORT_BUTTON_ID).as_deref(), Some(own));
+    with_window(cx, window, |window, _| {
+        let line = window.find(FILTER_CHIPS_ID).bounds();
+        let sort = window.find(SORT_BUTTON_ID).bounds();
+        assert!(sort.left() >= line.right(), "{sort:?} after {line:?}");
+        assert!(sort.top() < line.bottom() && line.top() < sort.bottom());
+    });
+
+    // Enter opens the menu: each way of each sortable column, then the
+    // view's own, which is checked.
+    press(cx, window, "enter");
+    assert!(menu_open(cx, window));
+    assert_eq!(sort_choices(cx, window), issue_sorts(true));
+    with_window(cx, window, |window, _| {
+        let menu = window.within("popup-menu");
+        assert_eq!(menu.find_all_by_role(Role::MenuItem).len(), 7);
+    });
+
+    // Down four times, to Comments, ascending, and Enter: the first page
+    // sorted that way is asked at once, the menu closes and the focus is
+    // back on Sort, which says the sort.
+    let sent = tools.items_params().len();
+    for _ in 0..4 {
+        press(cx, window, "down");
+    }
+    press(cx, window, "enter");
+    assert_eq!(tools.items_params().len(), sent + 1);
+    assert_eq!(
+        last_items(tools),
+        PluginItemsParams {
+            sort: Some("comments:asc".into()),
+            ..first_page(preset())
+        }
+    );
+    assert!(!menu_open(cx, window));
+    assert!(focused(cx, window, SORT_BUTTON_ID));
+    assert_eq!(
+        label_of(cx, window, SORT_BUTTON_ID).as_deref(),
+        Some("Sort: Comments, ascending")
+    );
+    tools.answer_items(Ok(page(issues(7, 9), None)));
+    frame(cx, window);
+
+    // The kit's headers took the menu's sort: a click on the Comments
+    // header now goes on from ascending, back to the view's own sort.
+    click(cx, window, ("icon-sort", 5usize));
+    assert_eq!(tools.items_params().len(), sent + 2);
+    assert_eq!(last_items(tools), first_page(preset()));
+    assert_eq!(label_of(cx, window, SORT_BUTTON_ID).as_deref(), Some(own));
+    tools.answer_items(Ok(page(issues(7, 9), None)));
+    frame(cx, window);
+
+    // The menu again, which says what the header set; its last entry, the
+    // view's own sort, reads its first page again.
+    tab_to(cx, window, SORT_BUTTON_ID.into());
+    press(cx, window, "enter");
+    assert_eq!(sort_choices(cx, window), issue_sorts(true));
+    for _ in 0..7 {
+        press(cx, window, "down");
+    }
+    press(cx, window, "enter");
+    assert!(!menu_open(cx, window));
+    assert_eq!(tools.items_params().len(), sent + 3);
+    assert_eq!(last_items(tools), first_page(preset()));
+    assert_eq!(label_of(cx, window, SORT_BUTTON_ID).as_deref(), Some(own));
+
+    // Space opens it, Escape closes it: nothing more is asked, and the
+    // focus is back on Sort.
+    press(cx, window, "space");
+    assert!(menu_open(cx, window));
+    press(cx, window, "escape");
+    assert!(!menu_open(cx, window));
+    assert!(focused(cx, window, SORT_BUTTON_ID));
+    assert_eq!(tools.items_params().len(), sent + 3);
+}
+
+#[gpui_kit::test]
+fn the_sort_menus_column_labels_are_cleaned_bounded_and_on_one_line(cx: &mut TestAppContext) {
+    let mut status = github_status();
+    for field in &mut status.resources[2].fields {
+        if field.key == "comments" {
+            field.label = format!("Comments\u{202e}\n{}", "x".repeat(300));
+        }
+    }
+    let (opened, _view) = open_tool(cx, status, "github:issues", vec![issue(7, "Crash on save")]);
+    let window = opened.window;
+    click(cx, window, SORT_BUTTON_ID);
+    let choices = sort_choices(cx, window);
+    let shown = format!("Comments {}…", "x".repeat(118));
+    assert_eq!(shown.chars().count(), 128);
+    assert_eq!(choices[2].0, format!("{shown}, descending"));
+    assert_eq!(choices[3].0, format!("{shown}, ascending"));
+    // The menu at most 320 px wide, and the long entry drawn inside its
+    // item (cut there, with an ellipsis), on one line as a short one is.
+    with_window(cx, window, |window, _| {
+        let popup = window.find("popup-menu").bounds();
+        assert!(popup.size.width <= px(320.), "{popup:?}");
+        let menu = window.within("popup-menu");
+        let items = menu.find_all_by_role(Role::MenuItem);
+        let long = menu.find(sort_item_id(2));
+        let item = items
+            .iter()
+            .find(|item| long.path().starts_with(item.path()))
+            .expect("each entry is a menu item")
+            .bounds();
+        let (long, short) = (long.bounds(), menu.find(sort_item_id(0)).bounds());
+        assert!(
+            long.left() >= item.left() && long.right() <= item.right(),
+            "{long:?} in {item:?}"
+        );
+        assert_eq!(long.size.height, short.size.height, "one line, cut");
+    });
+    // Chosen, the button's name holds the label as the menu shows it.
+    choose(cx, window, sort_item_id(3));
+    assert_eq!(
+        label_of(cx, window, SORT_BUTTON_ID),
+        Some(format!("Sort: {shown}, ascending"))
+    );
+}
+
+#[gpui_kit::test]
+fn a_view_without_filters_draws_only_its_sort(cx: &mut TestAppContext) {
     let mut status = github_status();
     for view in [&mut status.views[2], &mut status.tools[2].view] {
         view.filters.clear();
     }
-    let (opened, _view) = open_tool(cx, status, "github:repos", vec![]);
-    assert!(!drawn(cx, opened.window, FILTER_BAR_ID));
-    assert!(!drawn(cx, opened.window, RESET_FILTERS_ID));
+    let (opened, _view) = open_tool(cx, status.clone(), "github:repos", vec![]);
+    let window = opened.window;
+    let own = "Sort: Updated, descending (the view's own sort)";
+
+    // Title and Stars are sortable: the bar is drawn with Sort alone.
+    assert!(drawn(cx, window, FILTER_BAR_ID));
+    assert!(!drawn(cx, window, RESET_FILTERS_ID));
+    // Its name and its tooltip (the button's description) say the sort.
+    with_window(cx, window, |window, _| {
+        let buttons = window.within(FILTER_BAR_ID).find_all_by_role(Role::Button);
+        assert_eq!(buttons.len(), 1);
+        assert_eq!(buttons[0].label(), Some(own));
+        assert_eq!(window.find(SORT_BUTTON_ID).description(), Some(own));
+    });
+
+    // With no sortable column either: no Sort, and no bar.
+    for view in [&mut status.views[2], &mut status.tools[2].view] {
+        view.columns = vec!["default_branch".into(), "url".into()];
+    }
+    load(cx, &opened, vec![status]);
+    let view = tool_view(cx, &opened, "github:repos").expect("the tool's view is alive");
+    let columns = view.read_with(cx, |view, cx| view.table().read(cx).dump(cx).0);
+    assert_eq!(columns, ["Default branch", "URL"]);
+    assert!(!drawn(cx, window, SORT_BUTTON_ID));
+    assert!(!drawn(cx, window, FILTER_BAR_ID));
 }

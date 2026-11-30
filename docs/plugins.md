@@ -645,8 +645,14 @@ tags as chips (at most 50, then `and <n> more`), a number on the right with
 one line. Sorting and filtering are the daemon's:
 
 - Clicking a sortable column's header sorts by it, in turn descending,
-  ascending and back to the view's own sort. In this version sorting needs
-  the pointer, and each visible row's disclosure is a tab stop of its own.
+  ascending and back to the view's own sort. The `Sort` menu at the end of
+  the filter bar sets a sort at once: two entries for each sortable column
+  (descending, ascending) and one for the view's own sort, the current one
+  checked; the button's name says the sort. The table is one tab stop: on
+  its selected row Right expands a row with children and then moves into
+  its first child, and Left collapses a row and moves from a child to its
+  parent, as in a tree. A collapse that removes the selected child moves the
+  selection to its parent.
 - The view's `filters` are chips above the table, and its preset (`where`)
   is the filter it starts with, each condition a chip that can be changed
   or cleared; `Reset filters` goes back to the preset. An `enum` or `tags`
