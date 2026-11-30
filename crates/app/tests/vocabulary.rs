@@ -5,8 +5,9 @@
 use std::path::{Path, PathBuf};
 
 /// What is never said of a Workspace, whatever the case: the design's D3 and
-/// D47, and two phrases the reviews of the guides found.
-const PHRASES: [&str; 16] = [
+/// D47, two phrases the reviews of the guides found, and two the review of
+/// the whole branch found.
+const PHRASES: [&str; 18] = [
     "Where it runs",
     "Workspace on another machine",
     "Workspace on this computer",
@@ -23,6 +24,8 @@ const PHRASES: [&str; 16] = [
     "Workspace's banner",
     "Workspaces on one computer",
     "daemon of a Workspace",
+    "Workspace whose daemon",
+    "Workspace always uses",
 ];
 
 /// How many characters of the text a finding shows on each side of its phrase.
@@ -55,20 +58,38 @@ fn guides(docs: &Path) -> Vec<PathBuf> {
     guides
 }
 
-/// `text` as one line: each line trimmed, a leading `//!`, `///`, `//` or `*`
-/// taken off, and a trailing `\`, the lines joined by one space, runs of white
-/// space made one space, and all of it lower-cased. So a phrase broken across
-/// the lines of a comment, a string or a paragraph is found.
+/// `text` as one line, so that a phrase broken across the lines of a
+/// comment, a string, a paragraph, a quote, a list or a table, or marked up
+/// inside, is found. Each line is trimmed and loses a leading `//!`, `///`
+/// or `//`, then every leading `>`, `-`, `*` or `+` (a quote, a list item)
+/// and a trailing `\`; a table's `|` becomes a space, `*` (emphasis) and the
+/// backtick (code) are taken out everywhere, and the typographic apostrophe
+/// is read as `'`. Underscores and hyphens inside words stay. The lines are
+/// joined by one space, runs of white space made one space, and all of it
+/// lower-cased.
 fn joined(text: &str) -> String {
-    let lines: Vec<&str> = text
+    let lines: Vec<String> = text
         .lines()
         .map(|line| {
             let line = line.trim();
-            let line = ["//!", "///", "//", "*"]
+            let line = ["//!", "///", "//"]
                 .iter()
                 .find_map(|marker| line.strip_prefix(marker))
                 .unwrap_or(line);
-            line.strip_suffix('\\').unwrap_or(line)
+            let line = line
+                .trim_start_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, '>' | '-' | '*' | '+')
+                })
+                .trim_end();
+            let line = line.strip_suffix('\\').unwrap_or(line);
+            line.chars()
+                .filter(|c| !matches!(c, '*' | '`'))
+                .map(|c| match c {
+                    '|' => ' ',
+                    '\u{2019}' => '\'',
+                    c => c,
+                })
+                .collect()
         })
         .collect();
     let words: Vec<&str> = lines
@@ -76,6 +97,14 @@ fn joined(text: &str) -> String {
         .flat_map(|line| line.split_whitespace())
         .collect();
     words.join(" ").to_lowercase()
+}
+
+/// The text of `file`; bytes that are not UTF-8 are read as U+FFFD, so that
+/// a file that is not text is searched too and never stops the test.
+fn read_text(file: &Path) -> String {
+    let bytes =
+        std::fs::read(file).unwrap_or_else(|e| panic!("cannot read {}: {e}", file.display()));
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// Where `phrase` occurs in `text` as words: an occurrence counts only when
@@ -131,9 +160,7 @@ fn no_sentence_says_a_workspace_runs_somewhere() {
     let mut found = Vec::new();
     for file in &files {
         let shown = file.strip_prefix(root).unwrap_or(file).display();
-        let text = std::fs::read_to_string(file)
-            .unwrap_or_else(|e| panic!("{shown} cannot be read as UTF-8 text: {e}"));
-        let text = joined(&text);
+        let text = joined(&read_text(file));
         for phrase in &phrases {
             for at in occurrences(&text, phrase) {
                 let around = around(&text, at, phrase);
@@ -165,4 +192,65 @@ fn a_phrase_broken_across_lines_is_found() {
     assert!(occurs(&joined(string), "where it runs"));
     let paragraph = "A remote\nWorkspace\n* is on build box.";
     assert!(occurs(&joined(paragraph), "remote workspace is on"));
+}
+
+// ---- The joining rule: each case is a phrase the rule before it missed ----
+
+#[test]
+fn a_phrase_broken_across_a_quote_is_found() {
+    let quote = "> A remote\n> Workspace is on build box.";
+    assert!(occurs(&joined(quote), "remote workspace is on"));
+}
+
+#[test]
+fn a_phrase_broken_across_list_items_is_found() {
+    let dashes = "- the local\n  - Workspace";
+    assert!(occurs(&joined(dashes), "local workspace"));
+    let pluses = "+ an SSH\n+ Workspace";
+    assert!(occurs(&joined(pluses), "ssh workspace"));
+}
+
+#[test]
+fn a_phrase_broken_across_table_cells_is_found() {
+    let row = "| A remote | Workspace |";
+    assert!(occurs(&joined(row), "remote workspace"));
+}
+
+#[test]
+fn a_phrase_with_emphasis_inside_is_found() {
+    assert!(occurs(
+        &joined("**Workspace** on another machine"),
+        "workspace on another machine"
+    ));
+    assert!(occurs(&joined("a *remote* Workspace"), "remote workspace"));
+}
+
+#[test]
+fn a_phrase_with_code_marks_inside_is_found() {
+    assert!(occurs(&joined("the `local` Workspace"), "local workspace"));
+}
+
+#[test]
+fn a_typographic_apostrophe_is_read_as_a_straight_one() {
+    assert!(occurs(
+        &joined("the Workspace\u{2019}s daemon"),
+        "workspace's daemon"
+    ));
+}
+
+#[test]
+fn underscores_and_hyphens_inside_words_stay() {
+    assert!(!occurs(&joined("a remote_workspace"), "remote workspace"));
+    assert!(!occurs(&joined("a remote-workspace"), "remote workspace"));
+}
+
+#[test]
+fn a_file_that_is_not_utf8_is_read_with_its_bad_bytes_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("picture.bin");
+    let mut bytes = vec![0xff, 0xfe, 0x00];
+    bytes.extend_from_slice(b"a remote Workspace");
+    bytes.push(0x80);
+    std::fs::write(&file, bytes).unwrap();
+    assert!(occurs(&joined(&read_text(&file)), "remote workspace"));
 }

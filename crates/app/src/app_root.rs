@@ -148,8 +148,8 @@ pub fn init(cx: &mut App) {
 }
 
 /// Builds the options of the shell for a Workspace, given with its folder on
-/// this computer (the folder of its app files, and the daemon home of one
-/// that runs here).
+/// this computer (the folder of its app files and, when its runtime is this
+/// computer, that runtime's daemon home).
 pub type ShellFactory = Box<dyn FnMut(&Workspace, &Path) -> ShellOptions>;
 
 /// How to build an [`AppRoot`].

@@ -740,7 +740,7 @@ repository is required: the record's repository is not a source repository
 of this daemon`) until that repository is added. Only a ticket that
 names no repository goes to the repository the app would preselect for a
 new intent, and then the question names it: "…, and the repository
-<name>, to draft it."
+\<name\>, to draft it."
 
 **Start an agent from this branch…** A record with a `repository` and a
 `branch`, such as a pull request or a branch, offers it once the daemon has

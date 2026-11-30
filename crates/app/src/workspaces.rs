@@ -1098,7 +1098,9 @@ fn parse_entry(place: String, item: &Value) -> Result<ReadEntry<'_>, String> {
     let name = if kind == LOCAL_KIND {
         name.filter(|name| !name.trim().is_empty())
     } else if id.is_local() {
-        return Err(format!("{place} ({id}) does not run on this computer"));
+        return Err(format!(
+            "{place} ({id}) has a runtime that is not this computer"
+        ));
     } else {
         name
     };

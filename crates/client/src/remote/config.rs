@@ -144,7 +144,7 @@ fn check_host(text: &str, allowed: fn(char) -> bool, max: usize) -> Result<(), I
 }
 
 /// The address the daemon's HTTPS listener binds on the remote. Port 0: the
-/// system picks it (for tests; a Workspace keeps 1 to 65535).
+/// system picks it (for tests; a runtime keeps 1 to 65535).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HttpsListen {
     pub ip: IpAddr,

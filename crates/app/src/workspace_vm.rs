@@ -44,7 +44,10 @@ pub const PAGE_INTRO: &str = "A Workspace groups repositories, agents, a queue a
 pub const OPEN_LABEL: &str = "Open";
 /// The open Workspace's button: it closes the page and changes nothing else.
 pub const BACK_TO_IT_LABEL: &str = "Back to it";
-/// The runtime line's name of a runtime on this computer that has no name.
+/// A runtime on this computer: the name it is shown by while it has none
+/// (the runtime line, the page's rows, [`runtime_default_name`]), the New
+/// form's choice of it, the Edit form's line that says its kind, and the
+/// grey placeholder of its Runtime name field.
 pub const THIS_COMPUTER: &str = "This computer";
 /// What is said of a runtime of a kind this version does not know.
 pub const NEWER_KIND_TEXT: &str = "Needs a newer SmithAgents";
@@ -878,8 +881,8 @@ pub fn forward_reason_text(runtime: &str, reason: &ForwardReason) -> String {
     }
 }
 
-/// Under the reason of the port-forward a Workspace always uses, when its
-/// daemon was started with HTTPS: the Workspace's choice takes effect at the
+/// Under the reason of the port-forward a runtime always uses, when its
+/// daemon was started with HTTPS: the runtime's choice takes effect at the
 /// daemon's next start, and a daemon there never stops by itself. `port` is
 /// the number the app read over SSH from the daemon's lockfile; nothing else
 /// from the other machine is in the sentence.

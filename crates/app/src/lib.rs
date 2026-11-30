@@ -76,11 +76,11 @@ pub struct AppConfig {
     /// Where the app keeps its files (`SMITHAGENTS_HOME` or `~/.smithagents`,
     /// made absolute): the list of Workspaces, the files every Workspace
     /// shares, and every Workspace's folder
-    /// ([`workspace_folder`](workspaces::workspace_folder)). It is `local`'s
-    /// folder and daemon home.
+    /// ([`workspace_folder`](workspaces::workspace_folder)). It is the
+    /// built-in Workspace's folder and the daemon home of its runtime.
     pub app_home: PathBuf,
-    /// The daemon's executable, which a Workspace's link starts when no
-    /// daemon runs in its folder.
+    /// The daemon's executable, which the link to a runtime on this computer
+    /// starts when no daemon runs in its daemon home.
     pub daemon_bin: PathBuf,
     /// The daemon version this app expects.
     pub version: String,

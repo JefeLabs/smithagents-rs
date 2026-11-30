@@ -589,10 +589,9 @@ fn the_start_question_says_where_it_happens() {
          them. Git LFS files stay as pointers. No agent runs until you send it a message. Once you \
          do, the branch's own files can instruct the agent and run commands on this computer."
     );
-    // In a Workspace "Build box" whose runtime is another machine,
-    // dev@build.example, the match, the checkout and the agent's commands
-    // happen there. The question names the runtime: the Workspace is no
-    // machine, and its name is not in the question.
+    // On a runtime on another machine, dev@build.example, the match, the
+    // checkout and the agent's commands happen there. The question names
+    // the runtime.
     let there = start_agent_question(
         &pull7(),
         "change",
@@ -609,7 +608,6 @@ fn the_start_question_says_where_it_happens() {
          runs until you send it a message. Once you do, the branch's own files can instruct the \
          agent and run commands on that machine."
     );
-    assert!(!there.contains("Build box"), "{there}");
     assert!(!there.contains("this computer"), "{there}");
 }
 

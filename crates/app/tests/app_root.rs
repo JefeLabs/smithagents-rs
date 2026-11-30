@@ -96,7 +96,7 @@ use smithagents_app::views::workspaces::{
 use smithagents_app::views::workspaces::{
     CARD_MARKER_ID, CARD_NAME_ID, CARD_RUNTIME_ID, CARD_RUNTIME_MARK_ID, RUNTIME_INFO_ID,
 };
-use smithagents_app::workspace_vm::{workspace_rows, NOT_USED_TEXT, RENAME_LABEL};
+use smithagents_app::workspace_vm::{workspace_rows, ANOTHER_MACHINE, NOT_USED_TEXT, RENAME_LABEL};
 use smithagents_app::workspace_vm::{
     ADDRESS_INVALID, DESTINATION_HELP, DESTINATION_INVALID, DESTINATION_REQUIRED, EDIT_LABEL,
     FORWARD_CHOICE, FORWARD_HELP, HOME_CHARACTERS_INVALID, HOME_HELP, HOME_INVALID, HTTPS_CHOICE,
@@ -8724,13 +8724,13 @@ fn the_ssh_fields_say_why_they_are_disabled_only_on_the_open_workspace(cx: &mut 
         node(cx, window, id).path().starts_with(group.path())
     };
 
-    // build box is not open: its SSH fields are a group that says nothing
-    // more, under no line.
+    // build box is not open: its SSH fields are a group named as the
+    // choice above it that says nothing more, under no line.
     edit(cx, window, &far());
     let group = node(cx, window, SSH_FIELDS_ID);
     assert_eq!(
-        (group.role(), group.description()),
-        (Some(Role::Group), None)
+        (group.role(), group.label(), group.description()),
+        (Some(Role::Group), Some(ANOTHER_MACHINE), None)
     );
     assert!(!drawn(cx, window, SSH_FIELDS_REASON_ID));
     assert!(in_group(cx, DESTINATION_INPUT_ID));
@@ -8745,8 +8745,12 @@ fn the_ssh_fields_say_why_they_are_disabled_only_on_the_open_workspace(cx: &mut 
     edit(cx, window, &far());
     let group = node(cx, window, SSH_FIELDS_ID);
     assert_eq!(
-        (group.role(), group.description()),
-        (Some(Role::Group), Some(OPEN_ANOTHER_FIRST))
+        (group.role(), group.label(), group.description()),
+        (
+            Some(Role::Group),
+            Some(ANOTHER_MACHINE),
+            Some(OPEN_ANOTHER_FIRST)
+        )
     );
     for id in [SSH_FIELDS_REASON_ID, DESTINATION_INPUT_ID, ADDRESS_INPUT_ID] {
         assert!(in_group(cx, id), "{id} in the group");

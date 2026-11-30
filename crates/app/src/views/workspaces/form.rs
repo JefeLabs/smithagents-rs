@@ -945,15 +945,16 @@ impl WorkspaceForm {
     }
 
     /// The SSH fields of a runtime on another machine, in the design's
-    /// order, as a group ([`SSH_FIELDS_ID`]); on the open Workspace drawn
-    /// disabled, under the line that says why, which also describes the
-    /// group: the kit's text field does not tell assistive technology that
-    /// it is disabled, and here it is no Tab stop, so entering the group
-    /// says why.
+    /// order, as a group ([`SSH_FIELDS_ID`]) named as the choice above it
+    /// ([`ANOTHER_MACHINE`]); on the open Workspace drawn disabled, under
+    /// the line that says why, which also describes the group: the kit's
+    /// text field does not tell assistive technology that it is disabled,
+    /// and here it is no Tab stop, so entering the group says why.
     fn ssh_fields(&self, paint: &Paint, cx: &Context<WorkspacesPage>) -> impl IntoElement {
         v_flex()
             .id(SSH_FIELDS_ID)
             .role(Role::Group)
+            .aria_label(ANOTHER_MACHINE)
             .test_support()
             .gap_3()
             .when(self.keeps_place(), |this| {
