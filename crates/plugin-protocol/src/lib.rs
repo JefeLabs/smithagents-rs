@@ -13,10 +13,11 @@
 //!   [`Manifest`] and the declarations in it ([`SecretDecl`], [`CommandDecl`],
 //!   [`CommandSource`], [`SettingDecl`], [`ResourceDecl`], [`FieldDecl`],
 //!   [`EnumValue`], [`ToolDecl`], [`ViewDecl`], [`SortDecl`],
-//!   [`ChildrenDecl`], [`Provides`], [`SecretsRole`], [`SecretsCommand`])
+//!   [`ChildrenDecl`], [`Provides`], [`SecretsRole`], [`SecretsCommand`],
+//!   [`AgentRole`], [`AgentCommand`])
 //!   and what checking an item gives ([`FieldError`],
 //!   [`IndexValue`]) can gain fields, and [`SettingKind`], [`FieldType`],
-//!   [`Placement`], [`IconDecl`], the vocabulary ([`Role`], [`Shape`],
+//!   [`Placement`], [`IconDecl`], [`PlanWindows`], the vocabulary ([`Role`], [`Shape`],
 //!   [`Category`], [`Tone`]), a filter's [`Condition`], [`ManifestNote`],
 //!   [`ManifestError`], [`FilterError`], [`SettingsError`] and
 //!   [`ContractError`] can gain variants. They are
@@ -55,9 +56,10 @@ pub use fields::{
 };
 pub use filter::{Condition, Filter, FilterError, Span, FILTER_GRAMMAR, MAX_FILTER_BYTES};
 pub use manifest::{
-    CommandDecl, CommandSource, HostMode, Manifest, ManifestError, ManifestNote, PluginId,
-    PluginIdError, Provides, ResourceDecl, SecretDecl, SecretsCommand, SecretsRole, SettingDecl,
-    SettingKind, SettingsError, MAX_COMMAND_ENV, REFERENCE_PLACEHOLDER,
+    AgentCommand, AgentRole, CommandDecl, CommandSource, HostMode, Manifest, ManifestError,
+    ManifestNote, PlanWindows, PluginId, PluginIdError, Provides, ResourceDecl, SecretDecl,
+    SecretsCommand, SecretsRole, SettingDecl, SettingKind, SettingsError, MAX_COMMAND_ENV,
+    REFERENCE_PLACEHOLDER,
 };
 pub use tools::{IconDecl, Placement, ToolDecl};
 pub use types::{

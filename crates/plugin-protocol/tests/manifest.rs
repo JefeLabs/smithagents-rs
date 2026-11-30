@@ -85,6 +85,13 @@ fn unknown_keys_are_rejected_at_every_level() {
     ));
     let nested = with("", "[[secrets]]\nkey = \"t\"\nlabel = \"T\"\nbogus = 1\n");
     assert!(matches!(err(&nested), ManifestError::Toml { .. }));
+    for text in [
+        AGENT.replace("default_model = ", "bogus = 1\ndefault_model = "),
+        AGENT.replace("adapter = \"agy\"\n", "adapter = \"agy\"\nbogus = 1\n"),
+        with("", "[provides.runtime]\n"),
+    ] {
+        assert!(matches!(err(&text), ManifestError::Toml { .. }), "{text}");
+    }
 }
 
 #[test]
@@ -959,9 +966,11 @@ fn a_manifest_without_the_new_declarations_has_none() {
     assert!(m.commands[0].env.is_empty());
     assert_eq!(m.provides, Provides::default());
     assert_eq!(m.provides.secrets, None);
+    assert_eq!(m.provides.agent, None);
     // An empty `[provides]` declares no role.
     let m = Manifest::parse(&format!("{COMMANDS_SAMPLE}\n[provides]\n")).unwrap();
     assert_eq!(m.provides.secrets, None);
+    assert_eq!(m.provides.agent, None);
     // And an empty `env` is no variable at all.
     let empty =
         COMMANDS_SAMPLE.replace("label = \"GitHub CLI\"", "label = \"GitHub CLI\"\nenv = {}");
@@ -1475,5 +1484,306 @@ fn a_reserved_name_is_matched_on_its_exact_bytes() {
             Manifest::parse(&text).unwrap().commands[0].env[name],
             "config"
         );
+    }
+}
+
+// --------------------------------------------------- agent providers
+
+const AGENT: &str = r#"
+id = "example-agent"
+name = "Example Agent"
+version = "0.1.0"
+contract = 1
+host = "in-process"
+
+[[commands]]
+name = "example"
+label = "Example CLI"
+min_version = "1.0.0"
+
+[provides.agent]
+sign_in_variables = ["EXAMPLE_API_KEY", "EXAMPLE_BASE_URL"]
+sign_in_folder = "EXAMPLE_HOME"
+default_model = "example-1.5-fast"
+plan_windows = "own_run"
+
+[provides.agent.command]
+adapter = "agy"
+command = "example"
+plan_windows_args = ["-p", "/usage"]
+fixed_env = { EXAMPLE_NO_UPDATE = "true" }
+"#;
+
+#[test]
+fn an_agent_provider_declares_what_it_provides_and_binds_it_to_a_command() {
+    let m = Manifest::parse(AGENT).unwrap();
+    let role = m.provides.agent.as_ref().unwrap();
+    assert_eq!(
+        role.sign_in_variables,
+        ["EXAMPLE_API_KEY", "EXAMPLE_BASE_URL"]
+    );
+    assert_eq!(role.sign_in_folder.as_deref(), Some("EXAMPLE_HOME"));
+    assert_eq!(role.default_model.as_deref(), Some("example-1.5-fast"));
+    assert_eq!(role.windows(), PlanWindows::OwnRun);
+    assert_eq!(
+        role.sign_in_names().collect::<Vec<_>>(),
+        ["EXAMPLE_API_KEY", "EXAMPLE_BASE_URL", "EXAMPLE_HOME"]
+    );
+    let b = role.command.as_ref().unwrap();
+    assert_eq!((b.adapter.as_str(), b.command.as_str()), ("agy", "example"));
+    assert_eq!(
+        b.plan_windows_args.as_deref(),
+        Some(&["-p".to_owned(), "/usage".to_owned()][..])
+    );
+    assert_eq!(
+        b.fixed_env,
+        BTreeMap::from([("EXAMPLE_NO_UPDATE".to_owned(), "true".to_owned())])
+    );
+    assert!(m.notes.is_empty());
+    assert_eq!(m.provides.secrets, None);
+
+    // Beside the binding's two keys, everything may be left out.
+    let bare = Manifest::parse(&agent_only_binding(
+        "adapter = \"codex\"\ncommand = \"example\"\n",
+    ))
+    .unwrap();
+    let role = bare.provides.agent.as_ref().unwrap();
+    assert!(role.sign_in_variables.is_empty() && role.sign_in_folder.is_none());
+    assert_eq!(
+        (role.default_model.as_deref(), role.windows()),
+        (None, PlanWindows::NotRead)
+    );
+    let b = role.command.as_ref().unwrap();
+    assert!(b.plan_windows_args.is_none() && b.fixed_env.is_empty());
+
+    assert_eq!(
+        PlanWindows::ALL.map(PlanWindows::name),
+        ["in_turn", "own_run", "none"]
+    );
+    for w in PlanWindows::ALL {
+        assert_eq!(PlanWindows::parse(w.name()), Some(w));
+    }
+    assert_eq!(PlanWindows::parse("In_Turn"), None);
+}
+
+/// AGENT's head (through its `[[commands]]`) with only `[provides.agent]`
+/// and a binding of the lines given.
+fn agent_only_binding(binding: &str) -> String {
+    let (head, _) = AGENT.split_once("[provides.agent]").unwrap();
+    format!("{head}[provides.agent]\n\n[provides.agent.command]\n{binding}")
+}
+
+#[test]
+fn each_rule_of_an_agent_provider_refuses_with_its_sentence() {
+    use ManifestError as E;
+    let many = |n: usize| {
+        (0..n)
+            .map(|i| format!("\"V{i}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let args = |n: usize| (0..n).map(|_| "\"a\"").collect::<Vec<_>>().join(", ");
+    let envs = |n: usize| {
+        (0..n)
+            .map(|i| format!("E{i} = \"1\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let with_env_command = AGENT.replace(
+        "min_version = \"1.0.0\"\n",
+        "min_version = \"1.0.0\"\nenv = { EXAMPLE_TOKEN = \"token\" }\n\n[[secrets]]\nkey = \"token\"\nlabel = \"Token\"\n",
+    );
+    let cases: Vec<(String, E)> = vec![
+        (
+            AGENT
+                .split("[provides.agent.command]")
+                .next()
+                .unwrap()
+                .to_owned(),
+            E::AgentNeedsCommand,
+        ),
+        (
+            AGENT.replace("\"EXAMPLE_BASE_URL\"]", "\"EXAMPLE_API_KEY\"]"),
+            E::AgentSignInVariable,
+        ),
+        (
+            AGENT.replace("EXAMPLE_BASE_URL", "1BAD"),
+            E::AgentSignInVariable,
+        ),
+        (
+            AGENT.replace("EXAMPLE_BASE_URL", "PATH"),
+            E::AgentSignInVariable,
+        ),
+        (
+            AGENT.replace("EXAMPLE_BASE_URL", "LD_PRELOAD"),
+            E::AgentSignInVariable,
+        ),
+        (
+            AGENT.replace("EXAMPLE_BASE_URL", "DYLD_INSERT_LIBRARIES"),
+            E::AgentSignInVariable,
+        ),
+        (
+            AGENT.replace("EXAMPLE_BASE_URL", "SMITHAGENTS_HOME"),
+            E::AgentSignInVariable,
+        ),
+        (
+            AGENT.replace("\"EXAMPLE_API_KEY\", \"EXAMPLE_BASE_URL\"", &many(33)),
+            E::AgentSignInVariable,
+        ),
+        (
+            AGENT.replace(
+                "sign_in_folder = \"EXAMPLE_HOME\"",
+                "sign_in_folder = \"EXAMPLE_API_KEY\"",
+            ),
+            E::AgentSignInVariable,
+        ),
+        (
+            AGENT.replace(
+                "sign_in_folder = \"EXAMPLE_HOME\"",
+                "sign_in_folder = \"HOME\"",
+            ),
+            E::AgentSignInVariable,
+        ),
+        (
+            AGENT.replace(
+                "sign_in_folder = \"EXAMPLE_HOME\"",
+                "sign_in_folder = \"bad name\"",
+            ),
+            E::AgentSignInVariable,
+        ),
+        (
+            AGENT.replace("example-1.5-fast", "-fast"),
+            E::AgentDefaultModel,
+        ),
+        (AGENT.replace("example-1.5-fast", ""), E::AgentDefaultModel),
+        (
+            AGENT.replace("example-1.5-fast", "two words"),
+            E::AgentDefaultModel,
+        ),
+        (
+            AGENT.replace("example-1.5-fast", &"m".repeat(101)),
+            E::AgentDefaultModel,
+        ),
+        (
+            AGENT.replace("command = \"example\"", "command = \"nope\""),
+            E::AgentUnknownCommand,
+        ),
+        (with_env_command, E::AgentUnknownCommand),
+        (
+            AGENT.replace("plan_windows = \"own_run\"", "plan_windows = \"in_turn\""),
+            E::AgentPlanWindowsArgs,
+        ),
+        (
+            AGENT.replace("plan_windows = \"own_run\"", "plan_windows = \"nightly\""),
+            E::AgentPlanWindowsArgs,
+        ),
+        (
+            AGENT.replace("plan_windows_args = [\"-p\", \"/usage\"]\n", ""),
+            E::AgentPlanWindowsArgs,
+        ),
+        (
+            AGENT.replace("[\"-p\", \"/usage\"]", "[]"),
+            E::AgentPlanWindowsArgs,
+        ),
+        (
+            AGENT.replace("[\"-p\", \"/usage\"]", &format!("[{}]", args(17))),
+            E::AgentPlanWindowsArgs,
+        ),
+        (AGENT.replace("\"/usage\"", "\"\""), E::AgentPlanWindowsArgs),
+        (
+            AGENT.replace("\"/usage\"", &format!("\"{}\"", "u".repeat(129))),
+            E::AgentPlanWindowsArgs,
+        ),
+        (
+            AGENT.replace("\"/usage\"", "\"/us\\nage\""),
+            E::AgentPlanWindowsArgs,
+        ),
+        (
+            AGENT.replace("EXAMPLE_NO_UPDATE = \"true\"", &envs(9)),
+            E::AgentFixedEnv,
+        ),
+        (AGENT.replace("EXAMPLE_NO_UPDATE", "PATH"), E::AgentFixedEnv),
+        (
+            AGENT.replace("EXAMPLE_NO_UPDATE", "\"1BAD\""),
+            E::AgentFixedEnv,
+        ),
+        (
+            AGENT.replace("EXAMPLE_NO_UPDATE", "EXAMPLE_API_KEY"),
+            E::AgentFixedEnv,
+        ),
+        (
+            AGENT.replace("EXAMPLE_NO_UPDATE", "EXAMPLE_HOME"),
+            E::AgentFixedEnv,
+        ),
+        (AGENT.replace("\"true\"", "\"\""), E::AgentFixedEnv),
+        (
+            AGENT.replace("\"true\"", &format!("\"{}\"", "t".repeat(257))),
+            E::AgentFixedEnv,
+        ),
+        (AGENT.replace("\"true\"", "\"tr\\tue\""), E::AgentFixedEnv),
+    ];
+    for (text, want) in cases {
+        let got = err(&text);
+        assert_eq!(got, want, "{text}");
+        assert_eq!(got.to_string(), got.rule(), "Display is the rule");
+    }
+    for (e, sentence) in [
+        (E::AgentNeedsCommand, "an agent provider fulfilled by code needs a newer contract"),
+        (E::AgentSignInVariable, "an agent provider's sign-in variable is not a valid, unreserved name, or is named twice"),
+        (E::AgentDefaultModel, "an agent provider's default_model is not a model name"),
+        (E::AgentUnknownCommand, "[provides.agent.command] names a command the manifest does not declare, or one with env"),
+        (E::AgentPlanWindowsArgs, "[provides.agent.command] plan_windows_args must be given with plan_windows = \"own_run\" only, as 1 to 16 plain arguments"),
+        (E::AgentFixedEnv, "[provides.agent.command] fixed_env holds a name or a value that is not allowed"),
+    ] {
+        assert_eq!(e.rule(), sentence);
+    }
+    // The limits themselves are allowed: 32 variables, 16 arguments, 8 variables
+    // of 256 characters, a model of 100.
+    for text in [
+        AGENT.replace("\"EXAMPLE_API_KEY\", \"EXAMPLE_BASE_URL\"", &many(32)),
+        AGENT.replace("[\"-p\", \"/usage\"]", &format!("[{}]", args(16))),
+        AGENT.replace("EXAMPLE_NO_UPDATE = \"true\"", &envs(8)),
+        AGENT.replace("\"true\"", &format!("\"{}\"", "t".repeat(256))),
+        AGENT.replace("example-1.5-fast", &"m".repeat(100)),
+    ] {
+        Manifest::parse(&text).unwrap();
+    }
+}
+
+#[test]
+fn a_plan_windows_word_this_build_does_not_know_loads_and_is_noted() {
+    let text = AGENT
+        .replace("plan_windows = \"own_run\"", "plan_windows = \"nightly\"")
+        .replace("plan_windows_args = [\"-p\", \"/usage\"]\n", "");
+    let m = Manifest::parse(&text).unwrap();
+    assert_eq!(
+        m.provides.agent.as_ref().unwrap().windows(),
+        PlanWindows::NotRead
+    );
+    assert_eq!(
+        m.notes,
+        [ManifestNote::UnknownPlanWindows {
+            word: "nightly".into()
+        }]
+    );
+    assert_eq!(
+        m.notes[0].to_string(),
+        "[provides.agent] plan_windows is \"nightly\", which this build does not know, so no plan windows are read"
+    );
+}
+
+#[test]
+fn a_model_name_is_letters_digits_and_a_few_marks() {
+    for ok in [
+        "gemini-3.8-flash-medium",
+        "claude-sonnet-5-5[1m]",
+        "gpt-5.1-codex",
+        "models/x@2:y_z",
+        &"m".repeat(100),
+    ] {
+        assert!(AgentRole::is_model_name(ok), "{ok}");
+    }
+    for bad in ["", "-m", "a b", "modèle", "a\nb", &"m".repeat(101)] {
+        assert!(!AgentRole::is_model_name(bad), "{bad:?}");
     }
 }
