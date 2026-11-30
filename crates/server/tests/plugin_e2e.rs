@@ -1369,11 +1369,17 @@ const ISSUE_1_SEED: &str = "#1: Widget does not spin\n\nThe widget stops after o
 const PASSWORD: &str = "not-a-real-token";
 
 impl Github {
-    /// Syncs the fixtures, and waits until every resource is stored.
+    /// Syncs the fixtures, and waits until every resource is stored and the
+    /// plugin is quiet: no resource syncing, and none due again soon. The
+    /// built-in plugin is enabled from the start, so the new settings and
+    /// then enabling each reset it: the repository's first run begins
+    /// between the two and is run once more after the others, which on a
+    /// busy machine comes after every count is reached.
     async fn synced(&self) {
         self.fake.serve_fixtures();
         self.start_syncing().await;
-        self.until("all four resources synced", |p| {
+        self.until("all four resources synced, and nothing due", |p| {
+            let later = Utc::now() + chrono::TimeDelta::minutes(1);
             item_counts(p)
                 == [
                     ("repository".to_string(), 1),
@@ -1381,6 +1387,13 @@ impl Github {
                     ("issue".to_string(), 2),
                     ("pull_request".to_string(), 3),
                 ]
+                && p["resources"].as_array().unwrap().iter().all(|r| {
+                    r["syncing"] == false
+                        && r["next_due_at"]
+                            .as_str()
+                            .and_then(|at| at.parse::<DateTime<Utc>>().ok())
+                            .is_some_and(|at| at > later)
+                })
         })
         .await;
     }
