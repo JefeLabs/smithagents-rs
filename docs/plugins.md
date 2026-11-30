@@ -1526,8 +1526,9 @@ Claude Code's documentation as read on 2026-11-29, are in three groups:
   agents run as one user, with the agent program's permission checks
   bypassed, so an agent can run the command or ask the provider that another Workspace's
   entry names, read another daemon's files (its `secrets.toml`, and its
-  `run/daemon.json`, which holds its token) and read another agent's
-  process environment. What a pointer chooses is only whether the token is
+  `run/daemon.json`, which holds its token) and read another agent's or
+  daemon's process environment (a daemon's holds every
+  `SMITHAGENTS_SECRET_…` variable the app was started with). What a pointer chooses is only whether the token is
   in the environment agents inherit. A wall needs separate runtimes:
   another machine, or a container, for each Workspace.
 
@@ -1696,7 +1697,9 @@ sends `secrets_updated`, which wakes the queue (above).
   `apiKeyHelper` there outranks an assigned subscription token, so an agent
   whose settings have one signs in with what that helper prints; and the
   settings' `env` block sets variables inside Claude Code after the daemon
-  built the process, the sign-in variables among them.
+  built the process, the sign-in variables among them. (Both are how Claude
+  Code's documentation describes its settings; SmithAgents does not check
+  either.)
 - It is no wall between the Workspaces of one computer (above): an agent
   can reach what another Workspace's agents are given.
 - Nothing Claude Code prints says which account ran a turn. The daemon sets
