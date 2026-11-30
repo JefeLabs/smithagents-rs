@@ -2,6 +2,8 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
+> **Status, 2026-11-30.** All ten tasks are built and merged into `main`, with the fixes of the whole-branch review. Beyond this document: a name loses hidden characters before it is stored, shown or compared; saving an Edit or a Rename keeps a name nobody touched; the app's vocabulary test has eighteen phrases and also reads `crates/host-desktop/src`.
+
 **Goal:** Everything the app, the guides and the daemon's sentences say of a Workspace and of a runtime is true, with one runtime per Workspace still: the app's list holds each Workspace's runtimes in a file an older app reads and keeps whole, and the page, the forms, the card, the banner and every failure name the runtime.
 
 **Architecture:** `workspaces.rs` gains the design's model (a `Workspace` with an ordered, never empty list of `RuntimeEntry`, each a usable `Runtime { id, name, connect, place }` or one kept exactly as read), read and written in `version` 1 with the first runtime in `runtime` and the others in `more_runtimes`; this version uses the first only. A runtime has a shown name; the link is given it as it starts, and every sentence about that connection is made with it. The Workspaces page shows each Workspace with one row per runtime and two menus (the Workspace's, a runtime's); its forms are New (a name and the runtime's group), Rename, and a runtime's Edit. The card is two elements, the Workspace's button and the runtime's line with its popover. The daemon's sentences stop naming a Workspace, and two vocabulary tests keep the words.
