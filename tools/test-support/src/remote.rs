@@ -289,7 +289,9 @@ impl FakeRemote {
     }
 
     /// From now on, the fake remote's login shell gives its commands `PATH`
-    /// of `dirs`, in that order (by default `<scratch>/remote-bin:/usr/bin:/bin`).
+    /// of `dirs`, in that order (by default
+    /// `<scratch>/remote-bin:<shared tools>:/usr/bin:/bin`, the shared tools
+    /// folder holding git's stand-in: [`shared_stand_ins`]).
     pub fn login_path(&self, dirs: &[&Path]) {
         let dirs: Vec<&str> = dirs.iter().map(|dir| dir.to_str().unwrap()).collect();
         let path = dirs.join(":");

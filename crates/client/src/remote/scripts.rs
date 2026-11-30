@@ -408,12 +408,12 @@ pub const MACHINE_SCRIPT: Script = checked(concat!(
 /// --version`), as coreutils' `timeout -k 1 <seconds>` bounds one: the
 /// program runs in a process group of its own, and when it is still there
 /// after `<seconds>` the whole group gets SIGTERM, then SIGKILL 1 s later
-/// (or as soon as the group is empty), so a process it started is ended
-/// with it, and so is one that ignores SIGTERM. The program is `perl`'s
-/// own process, `exec`'d after a watcher was forked: its exit status is
-/// the program's (143 when SIGTERM ended it, 137 when SIGKILL did; 271
-/// and 265 under ksh93), and the watcher closes the three descriptors it
-/// was given, so it holds no output open.
+/// unless the group is empty by then (the watch stops as soon as it is),
+/// so a process it started is ended with it, and so is one that ignores
+/// SIGTERM. The program is `perl`'s own process, `exec`'d after a watcher
+/// was forked: its exit status is the program's (143 when SIGTERM ended
+/// it, 137 when SIGKILL did; 271 and 265 under ksh93), and the watcher
+/// closes the three descriptors it was given, so it holds no output open.
 ///
 /// The watcher signals only the program's group. It reads the program's
 /// pid (`getppid`) while `perl` waits on a pipe for it, and goes on only
@@ -487,16 +487,16 @@ macro_rules! perl_watch {
 /// status line the script writes 4 KiB of spaces, so `dd` comes to its
 /// count, or to a reader that has gone, and ends. Only status 0 counts: a
 /// program ended by its bound (124 or 137 from coreutils' `timeout`, 143
-/// from busybox's, 143 or 137 from the `perl` watch; 271 and 265 under
-/// ksh93) printed no version, whatever it printed first, and a status line
-/// not among the first 4 KiB (a program that printed more) is no version
-/// either. A line the program printed that begins as the status line ends
-/// the reading too, as the status line itself would. Two cases read as a
-/// version although a bound ended the tool: a tool that prints a line
-/// `smithagents_exit=0` itself, and, under the `perl` watch or busybox's
-/// `timeout`, a program that handles SIGTERM by exiting 0. A `case`
-/// pattern is never used inside the command substitution: bash 3.2 ends
-/// the substitution at its `)`. It writes nothing.
+/// or 137 from busybox's, 143 or 137 from the `perl` watch; 271 and 265
+/// under ksh93) printed no version, whatever it printed first, and a
+/// status line not among the first 4 KiB (a program that printed more) is
+/// no version either. A line the program printed that begins as the
+/// status line ends the reading too, as the status line itself would. Two
+/// cases read as a version although a bound ended the tool: a tool that
+/// prints a line `smithagents_exit=0` itself, and, under the `perl` watch
+/// or busybox's `timeout`, a program that handles SIGTERM by exiting 0. A
+/// `case` pattern is never used inside the command substitution: bash 3.2
+/// ends the substitution at its `)`. It writes nothing.
 pub const TOOLS_SCRIPT: Script = checked(concat!(
     newline!(),
     login_path!(),
@@ -1402,12 +1402,14 @@ mod tests {
         }
 
         /// [`Machine::left_running`] is `expected`, looked at again every
-        /// 20 ms for up to 10 s: a process a bound ended, or whose parent
-        /// it ended, is an orphan until launchd or init reaps it, which is a
-        /// moment later on Linux. Else it fails with what `ps` says of each
-        /// process left.
+        /// 20 ms for up to 2 s: a signal a bound sent may not have been
+        /// delivered yet when the run's answer comes back (a process that
+        /// has ended and waits to be reaped already counts as gone, see
+        /// `running`). The window is shorter than every sleep the stand-ins
+        /// start, so one a stand-in failed to end is still there at its end.
+        /// Else it fails with what `ps` says of each process left.
         fn assert_left(&self, expected: &[String], what: &str) {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
             loop {
                 let left = self.left_running();
                 if left == expected {
@@ -2002,25 +2004,29 @@ mod tests {
     /// sends nothing) and is no zombie, a process that has ended and waits
     /// for its parent (or launchd, or init) to reap it. A zombie's state is
     /// `Z`: on Linux the field after the command's closing parenthesis in
-    /// `/proc/<pid>/stat`; on macOS, which has no `/proc`, the first letter
-    /// of `ps -o stat= -p <pid>`.
+    /// `/proc/<pid>/stat` (a file that has gone since `kill -0` means the
+    /// process has too); on macOS, which has no `/proc`, the first letter
+    /// of `ps -o stat= -p <pid>` (no `ps` there, or no answer: still
+    /// running, as `kill -0` said).
     fn running(pid: &str) -> bool {
         if !alive(pid) {
             return false;
         }
         let pid = pid.trim();
-        let state = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            Ok(stat) => stat
-                .rsplit_once(')')
-                .map(|(_, rest)| rest.trim_start().to_owned())
-                .unwrap_or_default(),
-            Err(_) => {
-                let ps = Command::new("/bin/ps")
-                    .args(["-o", "stat=", "-p", pid])
-                    .output()
-                    .unwrap();
-                String::from_utf8_lossy(&ps.stdout).trim().to_owned()
+        let state = if cfg!(target_os = "linux") {
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(stat) => stat
+                    .rsplit_once(')')
+                    .map(|(_, rest)| rest.trim_start().to_owned())
+                    .unwrap_or_default(),
+                Err(_) => return false,
             }
+        } else {
+            Command::new("/bin/ps")
+                .args(["-o", "stat=", "-p", pid])
+                .output()
+                .map(|ps| String::from_utf8_lossy(&ps.stdout).trim().to_owned())
+                .unwrap_or_default()
         };
         !state.starts_with('Z')
     }
