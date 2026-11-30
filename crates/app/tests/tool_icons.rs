@@ -216,7 +216,7 @@ fn names_one_of(line: &str, names: &[&str]) -> bool {
 
 /// The files this plan added or changed in the app that show what plugins
 /// supply: their tools, records and details.
-const PLAN_FILES: [&str; 15] = [
+const PLAN_FILES: [&str; 16] = [
     "detail_vm.rs",
     "filters_vm.rs",
     "link/tools.rs",
@@ -230,6 +230,7 @@ const PLAN_FILES: [&str; 15] = [
     "views/filter_bar.rs",
     "views/rail.rs",
     "views/record_pane.rs",
+    "views/record_pane/actions.rs",
     "views/tool_table.rs",
     "views/tool_view.rs",
 ];
