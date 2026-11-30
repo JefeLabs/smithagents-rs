@@ -34,8 +34,8 @@ fn the_section_s_texts_are_the_design_s_word_for_word() {
         (FILE_UNUSABLE_TAIL, ". Nothing resolves until it is fixed."),
         (
             FILE_STOPS_AGENTS,
-            "A mistake in a plugin's table stops every agent's messages, starts and polish passes \
-             until it is fixed.",
+            "While it cannot be used, every agent's messages, starts and polish passes are \
+             refused.",
         ),
         (
             NOT_SAID_YET_TEXT,
@@ -86,9 +86,190 @@ fn the_section_s_texts_are_the_design_s_word_for_word() {
             "That text cannot be shown as typed: it holds a line break, a hidden character or \
              repeated spaces, or it is too long. Type it again.",
         ),
+        (
+            FIELD_NOTE,
+            "Never the secret itself: Save writes this text in secrets.toml, and the row shows \
+             it.",
+        ),
+        (
+            REMOVE_SIGN_IN_TEXT,
+            "Agents then run under the sign-in the daemon itself has.",
+        ),
+        (
+            REMOVE_COMMAND_TEXT,
+            "This entry runs a command, and the app cannot write a command pointer: to put it \
+             back you edit secrets.toml on the daemon's machine by hand.",
+        ),
     ] {
         assert_eq!(text, design);
     }
+    // The texts built from a row's shown words.
+    assert_eq!(remove_title("GH_TOKEN"), "Remove GH_TOKEN?");
+    assert_eq!(
+        remove_variable_text("GH_TOKEN"),
+        "Agents will no longer be given GH_TOKEN."
+    );
+    assert_eq!(
+        remove_plugin_secret_text("GitHub", "GitHub sign-in"),
+        "GitHub will no longer get GitHub sign-in from this entry."
+    );
+    assert_eq!(
+        name_taken_text("GH_TOKEN"),
+        "GH_TOKEN is already a variable: use its Change."
+    );
+}
+
+/// The question a row's Remove asks first, or none when it removes at
+/// once: every variable of the agent's environment asks, and a plugin's
+/// secret asks only when its entry is a command, which the app cannot
+/// write again.
+#[test]
+fn remove_asks_first_where_the_app_cannot_put_the_entry_back() {
+    let question = |title: &str, text: &[&str]| {
+        Some(RemoveQuestion {
+            title: title.to_owned(),
+            text: text.join(" "),
+        })
+    };
+    let mut o = design_overview();
+    o.agent_env = vec![
+        variable("A1_FROM_COMMAND", command("/opt/a1/bin/token", 2)),
+        variable("CLAUDE_CODE_OAUTH_TOKEN", prov("fake-vault", "team/claude")),
+        variable("CLAUDE_CONFIG_DIR", command("/opt/a1/bin/config", 0)),
+        variable("GH_TOKEN", prov("fake-vault", "team/github-token")),
+        variable("NPM_TOKEN", env("SMITHAGENTS_SECRET_WORK_NPM")),
+        variable("claude_code_oauth_token", env("SMITHAGENTS_SECRET_A1")),
+    ];
+    let vm = secrets_vm(&o);
+    let asked: Vec<Option<RemoveQuestion>> = vm
+        .variables
+        .iter()
+        .map(|row| row.remove_question.clone())
+        .collect();
+    let gone = |name: &str| format!("Agents will no longer be given {name}.");
+    assert_eq!(
+        asked,
+        [
+            question(
+                "Remove A1_FROM_COMMAND?",
+                &[&gone("A1_FROM_COMMAND"), REMOVE_COMMAND_TEXT]
+            ),
+            question(
+                "Remove CLAUDE_CODE_OAUTH_TOKEN?",
+                &[&gone("CLAUDE_CODE_OAUTH_TOKEN"), REMOVE_SIGN_IN_TEXT]
+            ),
+            question(
+                "Remove CLAUDE_CONFIG_DIR?",
+                &[
+                    &gone("CLAUDE_CONFIG_DIR"),
+                    REMOVE_SIGN_IN_TEXT,
+                    REMOVE_COMMAND_TEXT
+                ]
+            ),
+            question("Remove GH_TOKEN?", &[&gone("GH_TOKEN")]),
+            question("Remove NPM_TOKEN?", &[&gone("NPM_TOKEN")]),
+            // The sign-in rule is the daemon's, on the name as it came.
+            question(
+                "Remove claude_code_oauth_token?",
+                &[&gone("claude_code_oauth_token")]
+            ),
+        ]
+    );
+
+    // A plugin's secret: a provider or a variable is removed at once (its
+    // row stays, and Change puts one back); a command asks first; what is
+    // no entry of the file has no Remove and no question.
+    let mut o = design_overview();
+    o.plugins[1].secrets[0].origin = command("/opt/homebrew/bin/gh", 2);
+    let vm = secrets_vm(&o);
+    let github = &vm.plugins[1].rows[0];
+    assert!(github.removable);
+    assert_eq!(
+        github.remove_question,
+        question(
+            "Remove GitHub sign-in?",
+            &[
+                "GitHub will no longer get GitHub sign-in from this entry.",
+                REMOVE_COMMAND_TEXT
+            ]
+        )
+    );
+    assert_eq!(
+        vm.plugins[2].rows[0].remove_question, None,
+        "Jira's provider"
+    );
+    assert_eq!(vm.plugins[0].rows[0].remove_question, None, "no entry");
+    o.plugins[2].secrets[0].origin = env("SMITHAGENTS_SECRET_A1_JIRA");
+    assert_eq!(secrets_vm(&o).plugins[2].rows[0].remove_question, None);
+
+    // Each part is the row's shown text: cleaned and cut, never raw.
+    let mut o = design_overview();
+    o.plugins[1].name = "Git\nHub".into();
+    o.plugins[1].secrets[0].label = "GitHub\u{202e}sign-in".into();
+    o.plugins[1].secrets[0].origin = command("gh", 0);
+    let long = format!("A1_{}", "N".repeat(200));
+    o.agent_env = vec![variable(&long, command("/opt/a1/bin/token", 1))];
+    let vm = secrets_vm(&o);
+    assert_eq!(
+        vm.plugins[1].rows[0].remove_question,
+        question(
+            "Remove GitHub sign-in?",
+            &[
+                "Git Hub will no longer get GitHub sign-in from this entry.",
+                REMOVE_COMMAND_TEXT
+            ]
+        )
+    );
+    let cut = format!("{}…", &long[..127]);
+    assert_eq!(
+        vm.variables[0].remove_question,
+        question(
+            &format!("Remove {cut}?"),
+            &[&gone(&cut), REMOVE_COMMAND_TEXT]
+        )
+    );
+}
+
+/// Add variable never replaces: a Name the overview already lists, compared
+/// with the daemon's names exactly, keeps Save off and says why.
+#[test]
+fn a_new_variable_s_name_the_overview_lists_is_refused_before_save() {
+    let o = design_overview();
+    for typed in ["GH_TOKEN", " GH_TOKEN ", "\tNPM_TOKEN\n"] {
+        let name = typed.trim();
+        assert_eq!(
+            name_problem(typed, &o),
+            Some(format!("{name} is already a variable: use its Change.")),
+            "{typed:?}"
+        );
+    }
+    // Another case, another name, or nothing typed: no problem.
+    for typed in ["gh_token", "GH_TOKEN_2", "GH", "", "   "] {
+        assert_eq!(name_problem(typed, &o), None, "{typed:?}");
+    }
+    // The daemon's names as they came: a name only the cleaner makes alike
+    // is another name, and a listed name is shown cleaned and cut.
+    let long = format!("A1_{}", "N".repeat(200));
+    let mut odd = design_overview();
+    odd.agent_env = vec![
+        variable("A1_ODD\u{200b}NAME", env("SMITHAGENTS_SECRET_A1_ODD")),
+        variable(&long, env("SMITHAGENTS_SECRET_A1_LONG")),
+    ];
+    assert_eq!(name_problem("A1_ODD NAME", &odd), None);
+    assert_eq!(
+        name_problem("A1_ODD\u{200b}NAME", &odd).as_deref(),
+        Some("A1_ODD NAME is already a variable: use its Change.")
+    );
+    assert_eq!(
+        name_problem(&long, &odd),
+        Some(format!(
+            "{}… is already a variable: use its Change.",
+            &long[..127]
+        ))
+    );
+    // While the file cannot be used the daemon lists no variable: nothing
+    // to compare with (Save is off then anyway).
+    assert_eq!(name_problem("GH_TOKEN", &unusable_overview()), None);
 }
 
 #[test]

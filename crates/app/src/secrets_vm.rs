@@ -10,7 +10,7 @@
 //! secret's label and key, a provider's name, reference label, example and
 //! sentence, a variable's name, a pointer's program, command and reference,
 //! a state's sentence, the daemon's warning and the file's sentence (for a
-//! Workspace on another machine, all of it that machine's daemon's). Each is
+//! runtime on another machine, all of it that machine's daemon's). Each is
 //! shown through the app's cleaner ([`shown_text`]): on one line, every
 //! hidden character a space, cut to a bound (a name, a label or a key at
 //! [`MAX_SHOWN_LABEL_CHARS`]; a program, a reference or a sentence at
@@ -24,7 +24,14 @@
 //!
 //! Nothing here holds a secret's value: the overview carries none, and the
 //! form's one field is a pointer, a variable's name or a provider's
-//! reference.
+//! reference ([`FIELD_NOTE`] says so under it).
+//!
+//! Two things the app could not undo ask first or are refused before they
+//! are sent: a row's Remove asks ([`SecretRowVm::remove_question`]) for
+//! every variable of the agent's environment and for an entry that runs a
+//! command, and a new variable's Name that the overview already lists is
+//! refused ([`name_problem`]), since the daemon's set would replace that
+//! variable's pointer without a word.
 
 use smithagents_client::ClientError;
 use smithagents_core::secrets::{
@@ -55,10 +62,11 @@ pub const CHECK_GOES_ON_TEXT: &str =
 /// What follows the daemon's sentence for a file it cannot use
 /// (`secrets.toml cannot be used: REASON`).
 pub const FILE_UNUSABLE_TAIL: &str = ". Nothing resolves until it is fixed.";
-/// Under the file's line while the file cannot be used (`docs/plugins.md`,
-/// the agent's environment).
-pub const FILE_STOPS_AGENTS: &str = "A mistake in a plugin's table stops every agent's messages, \
-     starts and polish passes until it is fixed.";
+/// Under the file's line while the file cannot be used, whatever the reason
+/// (its permissions, a mistake in `[agent_env]` or in a plugin's table): what
+/// that stops, said as a consequence and not as a diagnosis.
+pub const FILE_STOPS_AGENTS: &str =
+    "While it cannot be used, every agent's messages, starts and polish passes are refused.";
 /// The section without an overview, while connected.
 pub const NOT_SAID_YET_TEXT: &str = "The daemon has not said where its secrets point yet.";
 /// The caption of the agent's environment.
@@ -103,8 +111,8 @@ pub const VARIABLE_NAME_PLACEHOLDER: &str = "SMITHAGENTS_SECRET_WORK_NPM";
 /// Under the choices: the app never sets a command.
 pub const COMMAND_BY_HAND_NOTE: &str =
     "A command is written in secrets.toml on the daemon's machine.";
-/// Under [`COMMAND_BY_HAND_NOTE`] for a Workspace on another machine while
-/// the variable is chosen (`docs/workspaces.md`).
+/// Under [`COMMAND_BY_HAND_NOTE`] for a Workspace whose runtime is another
+/// machine, while the variable is chosen (`docs/workspaces.md`).
 pub const REMOTE_VARIABLE_NOTE: &str = "This daemon runs on another machine: the variables you \
      set for the app on this computer do not reach it.";
 /// The form's button that sends the pointer.
@@ -115,6 +123,18 @@ pub const CANCEL_LABEL: &str = "Cancel";
 pub const POINTER_NOT_AS_TYPED: &str =
     "That text cannot be shown as typed: it holds a line break, \
     a hidden character or repeated spaces, or it is too long. Type it again.";
+/// Under the form's one field whenever the form is open, whatever is
+/// chosen: the field takes a pointer, and what is typed there is written in
+/// clear and shown in the row.
+pub const FIELD_NOTE: &str =
+    "Never the secret itself: Save writes this text in secrets.toml, and the row shows it.";
+/// In Remove's question for a variable that a rule of [`SIGN_IN_RULES`]
+/// assigns: without it the daemon gives its agents its own sign-in.
+pub const REMOVE_SIGN_IN_TEXT: &str = "Agents then run under the sign-in the daemon itself has.";
+/// In Remove's question for an entry whose origin is a command: the app
+/// never writes one, and never showed its arguments.
+pub const REMOVE_COMMAND_TEXT: &str = "This entry runs a command, and the app cannot write a \
+     command pointer: to put it back you edit secrets.toml on the daemon's machine by hand.";
 /// How the daemon's sentence for the agent's environment ends
 /// (`docs/plugins.md`, the agent's environment).
 pub const SEE_SECRETS: &str = "See Settings, Secrets.";
@@ -278,6 +298,20 @@ pub struct SecretRowVm {
     pub prefill: Option<PointerInput>,
     /// The form may offer providers: false for a provider plugin's own secret.
     pub providers_allowed: bool,
+    /// What Remove asks before it removes the entry, or `None` when it
+    /// removes at once: every variable of the agent's environment asks, and
+    /// a plugin's secret whose entry is a command; a plugin's `env` or
+    /// `provider` entry goes at once (its row stays, and Change puts one
+    /// back). `None` without a Remove.
+    pub remove_question: Option<RemoveQuestion>,
+}
+
+/// The app's shared question before a Remove: its title and its text, built
+/// from the row's shown words; its confirm button is [`REMOVE_LABEL`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoveQuestion {
+    pub title: String,
+    pub text: String,
 }
 
 /// A plugin's secrets, under its name.
@@ -348,11 +382,28 @@ pub fn secrets_vm(overview: &SecretsOverview) -> SecretsVm {
 }
 
 fn variable_row(variable: &AgentVariable, providers: &[ProviderInfo]) -> SecretRowVm {
+    let title = label(&variable.name);
+    let remove_question = removable(&variable.origin).then(|| {
+        let mut text = vec![remove_variable_text(&title)];
+        if SIGN_IN_RULES
+            .iter()
+            .any(|(_, rule)| assigns_sign_in(rule, &variable.name))
+        {
+            text.push(REMOVE_SIGN_IN_TEXT.to_owned());
+        }
+        if is_command(&variable.origin) {
+            text.push(REMOVE_COMMAND_TEXT.to_owned());
+        }
+        RemoveQuestion {
+            title: remove_title(&title),
+            text: text.join(" "),
+        }
+    });
     SecretRowVm {
         target: RowTarget::Variable {
             name: variable.name.clone(),
         },
-        title: label(&variable.name),
+        title,
         key: None,
         origin: origin_text(&variable.origin, providers),
         state: state_label(variable.state),
@@ -362,6 +413,7 @@ fn variable_row(variable: &AgentVariable, providers: &[ProviderInfo]) -> SecretR
         removable: removable(&variable.origin),
         prefill: prefill(&variable.origin),
         providers_allowed: true,
+        remove_question,
     }
 }
 
@@ -370,12 +422,21 @@ fn plugin_row(
     secret: &SecretStatus,
     providers: &[ProviderInfo],
 ) -> SecretRowVm {
+    let title = label(&secret.label);
+    let remove_question = is_command(&secret.origin).then(|| RemoveQuestion {
+        title: remove_title(&title),
+        text: [
+            remove_plugin_secret_text(&label(&plugin.name), &title),
+            REMOVE_COMMAND_TEXT.to_owned(),
+        ]
+        .join(" "),
+    });
     SecretRowVm {
         target: RowTarget::Plugin {
             plugin_id: plugin.plugin_id.clone(),
             key: secret.key.clone(),
         },
-        title: label(&secret.label),
+        title,
         key: Some(label(&secret.key)),
         origin: origin_text(&secret.origin, providers),
         state: state_label(secret.state),
@@ -387,6 +448,7 @@ fn plugin_row(
         // The daemon refuses a provider for a provider's own secret: its
         // first credential comes from the machine.
         providers_allowed: find_provider(providers, &plugin.plugin_id).is_none(),
+        remove_question,
     }
 }
 
@@ -400,6 +462,29 @@ fn removable(origin: &SecretOrigin) -> bool {
         | SecretOrigin::DaemonVariable { .. }
         | SecretOrigin::PluginCommand { .. } => false,
     }
+}
+
+/// The origin is an entry of `secrets.toml` that runs a command: the app
+/// cannot write one again.
+fn is_command(origin: &SecretOrigin) -> bool {
+    matches!(origin, SecretOrigin::Command { .. })
+}
+
+/// Remove's question's title: `Remove <title>?`, `title` the row's as
+/// shown.
+pub fn remove_title(title: &str) -> String {
+    format!("Remove {title}?")
+}
+
+/// Remove's question's first sentence for a variable, `name` as shown.
+pub fn remove_variable_text(name: &str) -> String {
+    format!("Agents will no longer be given {name}.")
+}
+
+/// Remove's question's first sentence for a plugin's secret, `plugin` (the
+/// plugin's name) and `label` (the secret's) as shown.
+pub fn remove_plugin_secret_text(plugin: &str, label: &str) -> String {
+    format!("{plugin} will no longer get {label} from this entry.")
 }
 
 /// The pointer of an `env` or `provider` origin, exactly as the daemon gave
@@ -543,8 +628,10 @@ pub fn field_label(
 /// Where the form starts: the choice and the field's text, from a row's `prefill`.
 ///
 /// An `env` pointer chooses the variable and fills its name; a `provider`
-/// pointer chooses that provider when it is listed and `providers_allowed`,
-/// and fills the reference; anything else starts on the variable, empty.
+/// pointer chooses that provider through [`chosen`], the one rule for the
+/// choice in effect, and fills the reference when the provider holds (it is
+/// listed and `providers_allowed`); else it starts on the variable, empty,
+/// as anything else does.
 pub fn form_start(
     prefill: Option<&PointerInput>,
     overview: &SecretsOverview,
@@ -555,13 +642,16 @@ pub fn form_start(
         Some(PointerInput::Provider {
             provider,
             reference,
-        }) if providers_allowed && find_provider(&overview.providers, provider).is_some() => (
-            PointsTo::Provider {
+        }) => {
+            let choice = PointsTo::Provider {
                 plugin_id: provider.clone(),
-            },
-            reference.clone(),
-        ),
-        Some(PointerInput::Provider { .. }) | None => (PointsTo::Variable, String::new()),
+            };
+            match chosen(&choice, overview, providers_allowed) {
+                PointsTo::Provider { .. } => (choice, reference.clone()),
+                PointsTo::Variable => (PointsTo::Variable, String::new()),
+            }
+        }
+        None => (PointsTo::Variable, String::new()),
     }
 }
 
@@ -605,6 +695,29 @@ pub fn pointer_of(choice: &PointsTo, field: &str) -> Option<PointerInput> {
 pub fn new_variable_name(text: &str) -> Option<String> {
     let name = text.trim();
     (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// Under a new variable's Name while it names a variable already listed,
+/// `name` as shown.
+pub fn name_taken_text(name: &str) -> String {
+    format!("{name} is already a variable: use its Change.")
+}
+
+/// `Some(`[`name_taken_text`]`)` while the Name, trimmed, is exactly the name
+/// of a variable `overview` lists (the daemon's names as they came, not as
+/// shown), the name shown cleaned and cut; `None` otherwise.
+///
+/// Add variable never replaces: the daemon's set adds a variable or points
+/// one elsewhere without a word, a command pointer the app cannot write
+/// again included, so the form keeps Save off and sends the owner to that
+/// row's Change.
+pub fn name_problem(field: &str, overview: &SecretsOverview) -> Option<String> {
+    let name = field.trim();
+    overview
+        .agent_env
+        .iter()
+        .any(|variable| !name.is_empty() && variable.name == name)
+        .then(|| name_taken_text(&label(name)))
 }
 
 // ---- Failures ---------------------------------------------------------------
