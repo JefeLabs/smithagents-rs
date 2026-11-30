@@ -29,7 +29,8 @@
 //! daemon goes on checking ([`CHECK_GOES_ON_TEXT`]); a refusal: its
 //! sentence; a dropped connection gives the check up ("The daemon did not
 //! answer"), and takes away whatever the line under Check now said before.
-//! A row's failure line stays until a later secrets command succeeds. The
+//! A row's failure line stays until the next Remove, or until a later
+//! secrets command succeeds. The
 //! answer of a check given up is never applied. Nothing of the
 //! section goes through the status bar, which logs its text: the app's log
 //! never holds a name, a reference or a sentence of the daemon, and a

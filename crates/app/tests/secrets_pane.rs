@@ -2316,6 +2316,25 @@ fn remove_asks_first_where_the_app_cannot_put_the_entry_back(cx: &mut TestAppCon
         assert!(!is_shown(cx, window, secret_row_error_id(row)), "{row:?}");
     }
     assert!(!disabled(cx, window, SECRETS_CHECK_ID), "nothing waits");
+
+    // A row that stays but is no entry of the file any more (removed
+    // elsewhere) while its question is open: the same.
+    let mut commands = with_commands();
+    commands
+        .agent_env
+        .retain(|variable| variable.name != "GH_TOKEN");
+    dispatch(cx, &opened, Action::SecretsLoaded(commands.clone()));
+    click(cx, window, secret_remove_id(&github));
+    assert!(dialog_open(cx, window));
+    commands.plugins[1].secrets[0].origin = SecretOrigin::PluginCommand {
+        command: "gh".into(),
+        label: "GitHub CLI".into(),
+    };
+    dispatch(cx, &opened, Action::SecretsLoaded(commands));
+    click(cx, window, SECRET_REMOVE_CONFIRM_ID);
+    assert!(!dialog_open(cx, window));
+    assert_eq!(calls(&opened).len(), 3, "nothing is sent");
+    assert!(!is_shown(cx, window, secret_row_error_id(&github)));
 }
 
 #[gpui_kit::test]
