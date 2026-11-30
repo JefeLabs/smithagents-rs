@@ -1,12 +1,14 @@
 //! Plugin actions: a start checked, each target planned and proposed with
 //! the digest of what it shows and would send, the runs stored and
-//! announced, and a run that has not started cancelled. Nothing in these
-//! tests approves a run, so nothing is ever sent.
+//! announced; a run approved by naming that digest, planned again,
+//! compared, sent, completed and followed by a sync; and a run that has
+//! not started cancelled.
 //!
-//! The fixture plugin runs in the daemon's process, counting its syncs; its
-//! requests go to a loopback server that records them. Its command finder
-//! searches only an empty scratch folder: no test finds a program of the
-//! machine.
+//! The fixture plugin runs in the daemon's process, counting its syncs and
+//! its plans; every request, its plans' and the daemon's send, goes to a
+//! loopback server on 127.0.0.1 that records each one and can hold the
+//! writes. Its command finder searches only an empty scratch folder: no
+//! test finds a program of the machine.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -21,8 +23,8 @@ use axum::Router;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::{json, Value};
 use smithagents_core::action::{
-    ActionBatch, ActionRun, Actor, Credential, RequestBody, RunFilter, RunPlan, RunState, RunStep,
-    RunTarget, StartRunsRequest, StepKind,
+    ActionBatch, ActionRun, Actor, Credential, RequestBody, RunApproval, RunFilter, RunPlan,
+    RunState, RunStep, RunTarget, StartRunsRequest, StepKind,
 };
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::{ActionBatchId, ActionRunId};
@@ -57,14 +59,26 @@ const TOKEN: &str = "s3cr3t-action-value";
 struct Seen {
     method: String,
     path: String,
+    body: Vec<u8>,
+    authorization: Option<String>,
 }
 
-#[derive(Default)]
+/// What the server answers a `(method, path)` with.
+#[derive(Debug, Clone)]
+enum Answer {
+    /// This status and body.
+    Text(u16, String),
+    /// This status, and the request's own `Authorization` value as the
+    /// body: a service that echoes the credential it was sent.
+    EchoAuthorization(u16),
+}
+
 struct Shared {
     seen: Mutex<Vec<Seen>>,
-    /// The status and body to answer a `(method, path)` with; `201 {}`
-    /// otherwise.
-    answers: Mutex<HashMap<(String, String), (u16, String)>>,
+    /// The answer to a `(method, path)`; `201 {}` otherwise.
+    answers: Mutex<HashMap<(String, String), Answer>>,
+    /// While true, each `POST` is recorded and then held unanswered.
+    holding: tokio::sync::watch::Sender<bool>,
 }
 
 /// A loopback server (axum on `127.0.0.1:0`) that records each request.
@@ -77,14 +91,23 @@ impl Server {
     async fn start() -> Server {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared {
+            seen: Mutex::new(Vec::new()),
+            answers: Mutex::new(HashMap::new()),
+            holding: tokio::sync::watch::channel(false).0,
+        });
         let app = Router::new().fallback(answer).with_state(shared.clone());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Server { port, shared }
     }
 
+    /// `http://127.0.0.1:<port>`.
+    fn base(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
     fn url(&self, path: &str) -> String {
-        format!("http://127.0.0.1:{}{path}", self.port)
+        format!("{}{path}", self.base())
     }
 
     /// The host a plan shows for this server.
@@ -97,33 +120,85 @@ impl Server {
         seen.iter().map(|s| s.method.clone()).collect()
     }
 
-    fn posts(&self) -> Vec<String> {
+    /// Each `POST` received, in order: its path, its body and its
+    /// `Authorization`.
+    fn posts(&self) -> Vec<(String, Vec<u8>, Option<String>)> {
         let seen = self.shared.seen.lock().unwrap();
         seen.iter()
             .filter(|s| s.method == "POST")
-            .map(|s| s.path.clone())
+            .map(|s| (s.path.clone(), s.body.clone(), s.authorization.clone()))
             .collect()
     }
 
     /// Answers `method` on `path` with `status` and `body` from now on.
     fn answer(&self, method: &str, path: &str, status: u16, body: &str) {
+        self.answer_with(method, path, Answer::Text(status, body.into()));
+    }
+
+    fn answer_with(&self, method: &str, path: &str, answer: Answer) {
         self.shared
             .answers
             .lock()
             .unwrap()
-            .insert((method.into(), path.into()), (status, body.into()));
+            .insert((method.into(), path.into()), answer);
+    }
+
+    /// From now on each `POST` is recorded and then held unanswered, until
+    /// [`Self::release_posts`].
+    fn hold_posts(&self) {
+        self.shared.holding.send_replace(true);
+    }
+
+    fn release_posts(&self) {
+        self.shared.holding.send_replace(false);
+    }
+
+    /// Until `n` `POST`s have come; at most 10 seconds.
+    async fn wait_for_posts(&self, n: usize) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while self.posts().len() < n {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{} of {n} POSTs came",
+                self.posts().len()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }
 
 async fn answer(State(shared): State<Arc<Shared>>, req: Request) -> Response {
-    let (method, path) = (req.method().to_string(), req.uri().path().to_string());
+    let (parts, body) = req.into_parts();
+    let (method, path) = (parts.method.to_string(), parts.uri.path().to_string());
+    let body = axum::body::to_bytes(body, usize::MAX)
+        .await
+        .unwrap_or_default()
+        .to_vec();
+    let authorization = parts
+        .headers
+        .get(axum::http::header::AUTHORIZATION)
+        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
     shared.seen.lock().unwrap().push(Seen {
         method: method.clone(),
         path: path.clone(),
+        body,
+        authorization: authorization.clone(),
     });
+    if method == "POST" {
+        let mut holding = shared.holding.subscribe();
+        // The sender lives as long as the server.
+        let _ = holding.wait_for(|held| !held).await;
+    }
     let answer = shared.answers.lock().unwrap().get(&(method, path)).cloned();
     match answer {
-        Some((status, body)) => (StatusCode::from_u16(status).unwrap(), body).into_response(),
+        Some(Answer::Text(status, body)) => {
+            (StatusCode::from_u16(status).unwrap(), body).into_response()
+        }
+        Some(Answer::EchoAuthorization(status)) => (
+            StatusCode::from_u16(status).unwrap(),
+            format!("you sent {}", authorization.unwrap_or_default()),
+        )
+            .into_response(),
         None => (StatusCode::CREATED, "{}").into_response(),
     }
 }
@@ -136,7 +211,8 @@ async fn answer(State(shared): State<Arc<Shared>>, req: Request) -> Response {
 /// `long-denial` plans a request whose header's name, of 4 KiB, the send
 /// refuses; `ordered` plans a `POST` to `<url>/<record id>`, item-1 last
 /// of all (300 ms, the others 100 ms); `long-texts` plans a summary and a
-/// detail of 300 characters; `auth` answers `Auth`.
+/// detail of 300 characters; `auth` answers `Auth`; `long-complete` plans
+/// a `POST` and its completion refuses with over a megabyte of text.
 struct Counting {
     syncs: AtomicUsize,
     /// Plans asked for, and plans that ended (answered, failed or panicked).
@@ -198,6 +274,7 @@ impl Counting {
                 ))
             }
             "long-texts" => Ok(one_post("s".repeat(300), vec!["d".repeat(300)], url)),
+            "long-complete" => Ok(one_post("Refused at the end".into(), Vec::new(), url)),
             "auth" => Err(PluginError::Auth {
                 message: "the token was rejected".into(),
             }),
@@ -262,7 +339,12 @@ impl Plugin for Counting {
         plan: ActionPlan,
         responses: Vec<HttpResponse>,
     ) -> Result<ActionOutcome, PluginError> {
-        Fixture.complete_action(host, req, plan, responses)
+        match req.action.as_str() {
+            "long-complete" => Err(PluginError::Refused {
+                message: long_text(),
+            }),
+            _ => Fixture.complete_action(host, req, plan, responses),
+        }
     }
 }
 
@@ -339,6 +421,7 @@ inputs = [{text}]
         "long-refusal",
         "long-denial",
         "auth",
+        "long-complete",
     ] {
         toml.push_str(&format!(
             "\n[[actions]]\nid = \"{action}\"\nlabel = \"Do {action}\"\neffect = \"remote\"\n\
@@ -697,6 +780,51 @@ impl Fx {
         self.manager.shutdown().await;
         self.manager = start(&self.store, &self.bus, &self.setup).await;
     }
+
+    /// Approves `run` with the digest of the plan it shows.
+    async fn approve(&self, run: &ActionRun) -> Result<ActionRun, ManagerError> {
+        self.manager
+            .approve_run(run.id, run.plan_digest.as_deref())
+            .await
+    }
+
+    /// New settings for the plugin `fixture`.
+    async fn set_settings(&self, settings: Value) {
+        self.manager
+            .set_settings("fixture", settings)
+            .await
+            .unwrap();
+    }
+
+    /// The runs of `batch`, as a listing gives them.
+    async fn runs_of(&self, batch: ActionBatchId) -> Vec<ActionRun> {
+        self.manager
+            .action_runs(&RunFilter {
+                batch: Some(batch),
+                ..RunFilter::default()
+            })
+            .await
+            .unwrap()
+    }
+
+    /// How many stored runs are in `state`.
+    async fn in_state(&self, state: RunState) -> usize {
+        self.runs()
+            .await
+            .iter()
+            .filter(|run| run.state == state)
+            .count()
+    }
+}
+
+/// An approval of each of `runs`, naming the digest of the plan it shows.
+fn approvals(runs: &[ActionRun]) -> Vec<RunApproval> {
+    runs.iter()
+        .map(|run| RunApproval {
+            id: run.id,
+            plan_digest: digest(run).to_owned(),
+        })
+        .collect()
 }
 
 fn digest(run: &ActionRun) -> &str {
@@ -1643,6 +1771,31 @@ async fn each_refusal_answers_its_code_and_sentence() {
             "not_cancellable",
             "only a run that has not started can be cancelled",
         ),
+        (
+            ManagerError::NotApprovable,
+            409,
+            "not_approvable",
+            "only a run that awaits a decision can be approved: a proposed run not yet approved, \
+             or a run in conflict that holds a new plan",
+        ),
+        (
+            ManagerError::PlanChanged,
+            409,
+            "plan_changed",
+            "the plan is not the one shown: read the run again and approve what it shows",
+        ),
+        (
+            ManagerError::BadApprovals("name each run to approve with its plan's digest"),
+            400,
+            "bad_request",
+            "name each run to approve with its plan's digest",
+        ),
+        (
+            ManagerError::BadApprovals("a run named is not of this batch"),
+            400,
+            "bad_request",
+            "a run named is not of this batch",
+        ),
     ];
     for (e, status, code, message) in cases {
         assert_eq!(e.to_string(), message);
@@ -1739,4 +1892,874 @@ async fn cancelling_ends_only_a_run_that_has_not_started() {
         Err(ManagerError::UnknownBatch)
     ));
     assert!(fx.server.posts().is_empty(), "nothing was sent");
+}
+
+// ---------------------------------------------------------------- approving
+
+/// The stored run `run`, with its inputs.
+async fn read(fx: &Fx, run: &ActionRun) -> ActionRun {
+    fx.manager.action_run(run.id).await.unwrap()
+}
+
+/// The run of `runs` on the record `id`.
+fn on<'a>(runs: &'a [ActionRun], id: &str) -> &'a ActionRun {
+    runs.iter()
+        .find(|run| run.target.as_ref().is_some_and(|t| t.id == id))
+        .unwrap()
+}
+
+/// The path of the first request `run`'s plan shows.
+fn first_path(run: &ActionRun) -> &str {
+    let Some(RunPlan::Requests { requests, .. }) = &run.plan else {
+        panic!("{run:?}")
+    };
+    &requests[0].path
+}
+
+#[tokio::test]
+async fn approving_sends_what_was_proposed_then_completes_and_syncs() {
+    let fx = fixture().await;
+    let run = fx
+        .start("checked-note", &["item-1"], json!({"text": "hello"}))
+        .await
+        .unwrap()
+        .runs
+        .remove(0);
+    let Some(RunPlan::Requests { requests, .. }) = &run.plan else {
+        panic!("{run:?}")
+    };
+    assert_eq!(requests[0].host, fx.server.host(), "the test's own server");
+    let syncs = fx.syncs();
+    fx.events();
+    let approved = fx.approve(&run).await.unwrap();
+    assert_eq!(
+        (
+            approved.state,
+            approved.approved_by,
+            approved.awaits_decision
+        ),
+        (RunState::Proposed, Some(Actor::User), false)
+    );
+    assert!(approved.approved_at.is_some());
+    fx.manager.settle_runs().await;
+    assert_eq!(fx.manager.busy_runs(), 0);
+    let done = read(&fx, &run).await;
+    assert_eq!(done.state, RunState::Done);
+    assert_eq!(
+        done.outcome.as_ref().unwrap().message.as_deref(),
+        Some("noted (201)")
+    );
+    assert_eq!(
+        (done.requests_sent, done.approved_by, done.awaits_decision),
+        (1, Some(Actor::User), false)
+    );
+    assert_eq!(
+        steps(&done),
+        [
+            StepKind::Proposed,
+            StepKind::Approved,
+            StepKind::Running,
+            StepKind::Done
+        ]
+    );
+    assert_eq!(done.inputs, Some(json!({"text": "hello"})));
+    assert_eq!(
+        (&done.plan, &done.plan_digest, &done.error),
+        (&run.plan, &run.plan_digest, &None),
+        "what was shown is kept"
+    );
+    assert_eq!(
+        fx.server.posts(),
+        [(
+            "/note".into(),
+            b"hello".to_vec(),
+            Some(format!("Bearer {TOKEN}"))
+        )]
+    );
+    // Each change announced, never with the inputs.
+    let announced = fx.announced();
+    assert_eq!(
+        announced.iter().map(|r| r.state).collect::<Vec<_>>(),
+        [RunState::Proposed, RunState::Running, RunState::Done]
+    );
+    assert!(announced
+        .iter()
+        .all(|r| r.id == run.id && r.inputs.is_none()));
+    assert!(fx.runs().await.iter().all(|r| r.inputs.is_none()));
+    fx.manager.run_due().await;
+    assert_eq!(fx.syncs(), syncs + 1, "items was asked for");
+    // Its record is free again.
+    assert_eq!(
+        fx.run_of("checked-note", "item-1").await.state,
+        RunState::Proposed
+    );
+}
+
+#[tokio::test]
+async fn an_approval_must_name_the_plan_shown() {
+    let fx = fixture().await;
+    let run = fx.run_of("checked-note", "item-1").await;
+    let shown = digest(&run);
+    let others = [
+        None,
+        Some("0".repeat(64)),
+        Some(shown.to_uppercase()),
+        Some(format!("{shown} ")),
+        Some(shown[..63].to_owned()),
+        Some(String::new()),
+    ];
+    for given in others {
+        assert!(
+            matches!(
+                fx.manager.approve_run(run.id, given.as_deref()).await,
+                Err(ManagerError::PlanChanged)
+            ),
+            "{given:?}"
+        );
+    }
+    let stored = read(&fx, &run).await;
+    assert_eq!(
+        (stored.approved_at, stored.awaits_decision),
+        (None, true),
+        "nothing approved"
+    );
+    assert_eq!(fx.manager.busy_runs(), 0);
+    assert!(matches!(
+        fx.manager
+            .approve_run(ActionRunId::new(), Some(shown))
+            .await,
+        Err(ManagerError::UnknownRun)
+    ));
+    // A run that awaits no decision: refused before its digest is read.
+    let refused = fx.run_of("refuse", "item-2").await;
+    assert!(matches!(
+        fx.manager.approve_run(refused.id, None).await,
+        Err(ManagerError::NotApprovable)
+    ));
+    // The plugin turned off: refused after the digest.
+    fx.manager.set_enabled("fixture", false).await.unwrap();
+    assert!(matches!(
+        fx.manager.approve_run(run.id, None).await,
+        Err(ManagerError::PlanChanged)
+    ));
+    assert!(matches!(
+        fx.approve(&run).await,
+        Err(ManagerError::Disabled)
+    ));
+    fx.manager.set_enabled("fixture", true).await.unwrap();
+    assert_eq!(read(&fx, &run).await.approved_at, None);
+    assert!(fx.server.posts().is_empty());
+}
+
+// On a store of files, as the daemon's, whose connections read at once, and
+// on threads of their own: nothing but the manager's lock keeps two
+// approvals apart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_approvals_at_once_send_once() {
+    let dir = TempDir::new().unwrap();
+    let fx = fixture_on(
+        Store::open(&dir.path().join("daemon.db")).await.unwrap(),
+        &[FIXTURE],
+    )
+    .await;
+    let rounds = ["item-1", "item-2", "item-3", "item-4"];
+    for (round, id) in rounds.iter().enumerate() {
+        let run = fx.run_of("note", id).await;
+        let (a, b) = tokio::join!(fx.approve(&run), fx.approve(&run));
+        assert_eq!(
+            [a.is_ok(), b.is_ok()].iter().filter(|ok| **ok).count(),
+            1,
+            "{id}"
+        );
+        assert!(matches!(
+            a.err().or(b.err()),
+            Some(ManagerError::NotApprovable)
+        ));
+        fx.manager.settle_runs().await;
+        assert_eq!(fx.server.posts().len(), round + 1, "{id}");
+    }
+
+    // Two approvals of a batch at once, naming the same run.
+    for (round, id) in ["item-5", "item-6"].iter().enumerate() {
+        let batch = fx.start("note", &[id], json!({"text": "n"})).await.unwrap();
+        let named = approvals(&batch.runs);
+        let (a, b) = tokio::join!(
+            fx.manager.approve_batch(batch.id, &named),
+            fx.manager.approve_batch(batch.id, &named)
+        );
+        assert_eq!(
+            [a.is_ok(), b.is_ok()].iter().filter(|ok| **ok).count(),
+            1,
+            "{id}"
+        );
+        assert!(matches!(
+            a.err().or(b.err()),
+            Some(ManagerError::NotApprovable)
+        ));
+        fx.manager.settle_runs().await;
+        assert_eq!(fx.server.posts().len(), rounds.len() + round + 1, "{id}");
+    }
+
+    // A run named twice in one call: the second naming finds it approved,
+    // so the call approves nothing.
+    let batch = fx
+        .start("note", &["item-1"], json!({"text": "n"}))
+        .await
+        .unwrap();
+    let twice = [approvals(&batch.runs), approvals(&batch.runs)].concat();
+    assert!(matches!(
+        fx.manager.approve_batch(batch.id, &twice).await,
+        Err(ManagerError::NotApprovable)
+    ));
+    assert_eq!(read(&fx, &batch.runs[0]).await.approved_at, None);
+    fx.manager.settle_runs().await;
+    assert_eq!(fx.server.posts().len(), rounds.len() + 2);
+}
+
+#[tokio::test]
+async fn an_approval_repeated_after_a_lost_answer_sends_nothing_more() {
+    let fx = fixture().await;
+    // Approved and done: the same approval again.
+    let run = fx.run_of("checked-note", "item-1").await;
+    fx.approve(&run).await.unwrap();
+    fx.manager.settle_runs().await;
+    assert!(matches!(
+        fx.approve(&run).await,
+        Err(ManagerError::NotApprovable)
+    ));
+    fx.manager.settle_runs().await;
+    assert_eq!(fx.server.posts().len(), 1);
+
+    // Approved, and a conflict since: the same approval, naming the old
+    // plan, sends nothing; only the new plan's digest does.
+    fx.server.answer("GET", "/note", 200, "v1");
+    let run = fx.run_of("checked-note", "item-2").await;
+    fx.server.answer("GET", "/note", 200, "v2");
+    fx.approve(&run).await.unwrap();
+    fx.manager.settle_runs().await;
+    let conflict = read(&fx, &run).await;
+    assert_eq!(
+        (conflict.state, conflict.awaits_decision),
+        (RunState::Conflict, true)
+    );
+    assert!(matches!(
+        fx.approve(&run).await,
+        Err(ManagerError::PlanChanged)
+    ));
+    fx.manager.settle_runs().await;
+    assert_eq!(fx.server.posts().len(), 1);
+    fx.approve(&conflict).await.unwrap();
+    fx.manager.settle_runs().await;
+    assert_eq!(read(&fx, &run).await.state, RunState::Done);
+    assert_eq!(fx.server.posts().len(), 2);
+}
+
+#[tokio::test]
+async fn a_batch_approved_again_after_a_conflict_sends_no_new_plan() {
+    let fx = fixture().await;
+    let batch = fx
+        .start("note", &["item-1", "item-2"], json!({"text": "n"}))
+        .await
+        .unwrap();
+    fx.set_settings(json!({"url": format!("{}/moved", fx.server.base()), "ms": "300"}))
+        .await;
+    fx.manager
+        .approve_batch(batch.id, &approvals(&batch.runs))
+        .await
+        .unwrap();
+    fx.manager.settle_runs().await;
+    let runs = fx.runs_of(batch.id).await;
+    assert!(runs
+        .iter()
+        .all(|r| r.state == RunState::Conflict && r.awaits_decision));
+    assert!(runs.iter().all(|r| first_path(r) == "/moved"));
+    // The batch approved again with the digests first shown.
+    assert!(matches!(
+        fx.manager
+            .approve_batch(batch.id, &approvals(&batch.runs))
+            .await,
+        Err(ManagerError::PlanChanged)
+    ));
+    fx.manager.settle_runs().await;
+    assert!(fx.server.posts().is_empty());
+    assert!(fx
+        .runs_of(batch.id)
+        .await
+        .iter()
+        .all(|r| r.approved_at.is_none()));
+
+    // Naming item-1's run with its new digest sends item-1's new plan
+    // alone; item-2's conflict stays as it is.
+    let first = on(&runs, "item-1");
+    let after = fx
+        .manager
+        .approve_batch(batch.id, &approvals(std::slice::from_ref(first)))
+        .await
+        .unwrap();
+    assert_eq!((after.id, after.runs.len()), (batch.id, 2));
+    assert!(on(&after.runs, "item-1").approved_at.is_some());
+    fx.manager.settle_runs().await;
+    assert_eq!(
+        fx.server.posts(),
+        [(
+            "/moved".into(),
+            b"n".to_vec(),
+            Some(format!("Bearer {TOKEN}"))
+        )]
+    );
+    let second = read(&fx, on(&runs, "item-2")).await;
+    assert_eq!(
+        (second.state, second.awaits_decision, second.approved_at),
+        (RunState::Conflict, true, None)
+    );
+}
+
+#[tokio::test]
+async fn a_plan_that_changed_since_it_was_proposed_sends_nothing_and_asks_again() {
+    let fx = fixture().await;
+    fx.server.answer("GET", "/note", 200, "v1");
+    let run = fx.run_of("checked-note", "item-1").await;
+    fx.server.answer("GET", "/note", 200, "v2");
+    fx.events();
+    fx.approve(&run).await.unwrap();
+    fx.manager.settle_runs().await;
+    let conflict = read(&fx, &run).await;
+    assert_eq!(
+        (conflict.state, conflict.awaits_decision),
+        (RunState::Conflict, true)
+    );
+    assert_eq!(
+        conflict.error.as_deref(),
+        Some("the plan changed since it was approved; nothing was sent: approve the new plan or cancel")
+    );
+    assert_eq!(
+        (
+            conflict.approved_at,
+            conflict.approved_by,
+            conflict.requests_sent
+        ),
+        (None, None, 0)
+    );
+    assert_ne!(conflict.plan_digest, run.plan_digest);
+    assert!(fx.server.posts().is_empty());
+    assert_eq!(
+        fx.announced().last().map(|r| (r.state, r.awaits_decision)),
+        Some((RunState::Conflict, true))
+    );
+    // It still holds its record, and it may be approved: with the new
+    // digest.
+    assert!(matches!(
+        fx.start("checked-note", &["item-1"], json!({"text": "x"}))
+            .await,
+        Err(ManagerError::ActionInProgress)
+    ));
+    fx.approve(&conflict).await.unwrap();
+    fx.manager.settle_runs().await;
+    let done = read(&fx, &run).await;
+    assert_eq!((done.state, done.error.as_deref()), (RunState::Done, None));
+    assert_eq!(fx.server.posts().len(), 1);
+
+    // New settings between proposal and approval: another address.
+    let run = fx.run_of("checked-note", "item-2").await;
+    fx.set_settings(json!({"url": fx.server.url("/elsewhere"), "ms": "300"}))
+        .await;
+    fx.approve(&run).await.unwrap();
+    fx.manager.settle_runs().await;
+    let conflict = read(&fx, &run).await;
+    assert_eq!(
+        (conflict.state, conflict.awaits_decision),
+        (RunState::Conflict, true)
+    );
+    assert_eq!(first_path(&conflict), "/elsewhere");
+    assert_eq!(fx.server.posts().len(), 1);
+}
+
+#[tokio::test]
+async fn a_second_plan_that_is_refused_ends_the_run_and_sends_nothing() {
+    let fx = fixture().await;
+    let run = fx.run_of("checked-note", "item-1").await;
+    fx.set_settings(json!({"url": fx.server.url("/note"), "ms": "300", "refuse": "yes"}))
+        .await;
+    fx.approve(&run).await.unwrap();
+    fx.manager.settle_runs().await;
+    let ended = read(&fx, &run).await;
+    assert_eq!(
+        (ended.state, ended.error.as_deref(), ended.requests_sent),
+        (RunState::Refused, Some("the fixture refuses"), 0)
+    );
+    assert!(fx.server.posts().is_empty());
+    assert!(
+        !matches!(
+            fx.start("checked-note", &["item-1"], json!({"text": "x"}))
+                .await,
+            Err(ManagerError::ActionInProgress)
+        ),
+        "released"
+    );
+}
+
+#[tokio::test]
+async fn each_way_a_carried_out_run_can_end() {
+    let fx = fixture().await;
+    let carried = |action: &'static str, target: &'static str| {
+        let fx = &fx;
+        async move {
+            let run = fx.run_of(action, target).await;
+            fx.approve(&run).await.unwrap();
+            fx.manager.settle_runs().await;
+            read(fx, &run).await
+        }
+    };
+
+    // The plugin reports a conflict after the send: final.
+    let ended = carried("conflict", "item-1").await;
+    assert_eq!(
+        (
+            ended.state,
+            ended.error.as_deref(),
+            ended.requests_sent,
+            ended.awaits_decision
+        ),
+        (
+            RunState::Conflict,
+            Some("the fixture saw a conflict"),
+            1,
+            false
+        )
+    );
+    assert!(!ended.is_open());
+    assert!(matches!(
+        fx.approve(&ended).await,
+        Err(ManagerError::NotApprovable)
+    ));
+    assert!(matches!(
+        fx.manager.cancel_run(ended.id).await,
+        Err(ManagerError::NotCancellable)
+    ));
+
+    // A POST answered 500.
+    fx.server.answer("POST", "/note", 500, "it broke");
+    let ended = carried("note", "item-2").await;
+    assert_eq!(
+        (ended.state, ended.error.as_deref(), ended.requests_sent),
+        (
+            RunState::Failed,
+            Some("the service answered 500 to request 1 of 1"),
+            1
+        )
+    );
+
+    // A POST answered 401: the fixture's completion answers Ok, so the
+    // daemon's sentence; the plugin is left as it was.
+    fx.server.answer("POST", "/note", 401, "who are you");
+    let ended = carried("note", "item-3").await;
+    assert_eq!(
+        (ended.state, ended.error.as_deref()),
+        (
+            RunState::Failed,
+            Some("the service answered 401 to request 1 of 1")
+        )
+    );
+    assert_eq!(
+        fx.manager.get("fixture").await.unwrap().state,
+        PluginState::Ready
+    );
+
+    // Two requests, the first answered 302: not followed, the second
+    // never sent, and a sync asked for.
+    fx.server.answer("POST", "/note", 302, "");
+    let posts = fx.server.posts().len();
+    let syncs = fx.syncs();
+    let ended = carried("two-notes", "item-4").await;
+    assert_eq!(
+        (ended.state, ended.error.as_deref(), ended.requests_sent),
+        (
+            RunState::Failed,
+            Some(
+                "the service answered request 1 of 2 with a redirect (302), which is not \
+                 followed; 0 before it had been handed to the service"
+            ),
+            1
+        )
+    );
+    assert_eq!(fx.server.posts().len(), posts + 1);
+    fx.manager.run_due().await;
+    assert_eq!(fx.syncs(), syncs + 1, "items was asked for");
+}
+
+#[tokio::test]
+async fn a_request_that_got_no_answer_may_have_reached_the_service() {
+    let fx = fixture_with(
+        Store::open_in_memory().await.unwrap(),
+        &[FIXTURE],
+        Duration::from_millis(500),
+    )
+    .await;
+    let run = fx.run_of("checked-note", "item-1").await;
+    let syncs = fx.syncs();
+    fx.server.hold_posts();
+    fx.approve(&run).await.unwrap();
+    fx.manager.settle_runs().await;
+    let ended = read(&fx, &run).await;
+    assert_eq!(
+        (ended.state, ended.error.as_deref(), ended.requests_sent),
+        (
+            RunState::Failed,
+            Some("request 1 of 1 got no answer (timeout); it may have reached the service"),
+            1
+        )
+    );
+    assert_eq!(fx.server.posts().len(), 1, "it was handed over");
+    fx.server.release_posts();
+    fx.manager.run_due().await;
+    assert_eq!(fx.syncs(), syncs + 1, "items was asked for");
+}
+
+#[tokio::test]
+async fn a_batch_is_approved_by_naming_each_run_and_runs_four_at_a_time() {
+    let fx = fixture().await;
+    fx.server.hold_posts();
+    let ids = ["item-1", "item-2", "item-3", "item-4", "item-5", "item-6"];
+    let batch = fx.start("note", &ids, json!({"text": "n"})).await.unwrap();
+    assert_eq!(
+        batch
+            .runs
+            .iter()
+            .map(|r| r.target.as_ref().unwrap().id.as_str())
+            .collect::<Vec<_>>(),
+        ids
+    );
+    let after = fx
+        .manager
+        .approve_batch(batch.id, &approvals(&batch.runs))
+        .await
+        .unwrap();
+    assert_eq!((after.id, after.runs.len()), (batch.id, 6));
+    assert!(after.runs.iter().all(|r| r.approved_at.is_some()));
+    fx.server.wait_for_posts(4).await;
+    assert_eq!(fx.in_state(RunState::Running).await, 4);
+    assert_eq!(
+        fx.in_state(RunState::Proposed).await,
+        2,
+        "approved, waiting for a place"
+    );
+    assert_eq!(fx.manager.busy_runs(), 6);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(fx.server.posts().len(), 4, "no fifth place");
+    fx.server.release_posts();
+    fx.manager.settle_runs().await;
+    assert_eq!(fx.in_state(RunState::Done).await, 6);
+    assert_eq!(fx.server.posts().len(), 6);
+    assert_eq!(fx.manager.busy_runs(), 0);
+
+    // What a batch's approval refuses, approving nothing.
+    let two = fx
+        .start("note", &["item-1", "item-2"], json!({"text": "m"}))
+        .await
+        .unwrap();
+    assert!(matches!(
+        fx.manager
+            .approve_batch(two.id, &approvals(&batch.runs[..1]))
+            .await,
+        Err(ManagerError::BadApprovals(
+            "a run named is not of this batch"
+        ))
+    ));
+    assert!(matches!(
+        fx.manager.approve_batch(two.id, &[]).await,
+        Err(ManagerError::BadApprovals(
+            "name each run to approve with its plan's digest"
+        ))
+    ));
+    assert!(matches!(
+        fx.manager
+            .approve_batch(ActionBatchId::new(), &approvals(&two.runs))
+            .await,
+        Err(ManagerError::UnknownBatch)
+    ));
+    let mut named = approvals(&two.runs);
+    named[1].plan_digest = "0".repeat(64);
+    assert!(matches!(
+        fx.manager.approve_batch(two.id, &named).await,
+        Err(ManagerError::PlanChanged)
+    ));
+    assert!(fx
+        .runs_of(two.id)
+        .await
+        .iter()
+        .all(|r| r.approved_at.is_none() && r.awaits_decision));
+    assert_eq!(fx.manager.busy_runs(), 0);
+    assert_eq!(fx.server.posts().len(), 6);
+}
+
+#[tokio::test]
+async fn a_cancelled_run_sends_nothing() {
+    let fx = fixture().await;
+    fx.server.hold_posts();
+    let ids = ["item-1", "item-2", "item-3", "item-4", "item-5"];
+    let batch = fx.start("note", &ids, json!({"text": "n"})).await.unwrap();
+    fx.manager
+        .approve_batch(batch.id, &approvals(&batch.runs))
+        .await
+        .unwrap();
+    fx.server.wait_for_posts(4).await;
+    let runs = fx.runs_of(batch.id).await;
+    let waiting = runs.iter().find(|r| r.state == RunState::Proposed).unwrap();
+    assert!(waiting.approved_at.is_some() && !waiting.awaits_decision);
+    let cancelled = fx.manager.cancel_run(waiting.id).await.unwrap();
+    assert_eq!(cancelled.state, RunState::Cancelled);
+    fx.server.release_posts();
+    fx.manager.settle_runs().await;
+    assert_eq!(fx.server.posts().len(), 4);
+    assert_eq!(fx.manager.busy_runs(), 0);
+    let ended = read(&fx, waiting).await;
+    assert_eq!((ended.state, ended.requests_sent), (RunState::Cancelled, 0));
+}
+
+#[tokio::test]
+async fn what_changed_while_a_run_waited_for_a_place_sends_nothing() {
+    let fx = fixture().await;
+    let ids = ["item-1", "item-2", "item-3", "item-4", "item-5"];
+
+    // The plugin turned off while the fifth waited.
+    fx.server.hold_posts();
+    let batch = fx.start("note", &ids, json!({"text": "n"})).await.unwrap();
+    fx.manager
+        .approve_batch(batch.id, &approvals(&batch.runs))
+        .await
+        .unwrap();
+    fx.server.wait_for_posts(4).await;
+    fx.manager.set_enabled("fixture", false).await.unwrap();
+    fx.server.release_posts();
+    fx.manager.settle_runs().await;
+    let runs = fx.runs_of(batch.id).await;
+    let off: Vec<&ActionRun> = runs
+        .iter()
+        .filter(|r| r.state == RunState::Cancelled)
+        .collect();
+    assert_eq!(off.len(), 1);
+    assert_eq!(
+        (off[0].error.as_deref(), off[0].requests_sent),
+        (
+            Some("the plugin was turned off before the run started; nothing was sent"),
+            0
+        )
+    );
+    assert_eq!(fx.in_state(RunState::Done).await, 4);
+    assert_eq!(fx.server.posts().len(), 4);
+    fx.manager.set_enabled("fixture", true).await.unwrap();
+
+    // Its record no longer stored when the fifth got its place.
+    fx.server.hold_posts();
+    let batch = fx.start("note", &ids, json!({"text": "n"})).await.unwrap();
+    fx.manager
+        .approve_batch(batch.id, &approvals(&batch.runs))
+        .await
+        .unwrap();
+    fx.server.wait_for_posts(8).await;
+    fx.store.delete_resource("fixture", "items").await.unwrap();
+    fx.server.release_posts();
+    fx.manager.settle_runs().await;
+    let runs = fx.runs_of(batch.id).await;
+    let gone: Vec<&ActionRun> = runs
+        .iter()
+        .filter(|r| r.state == RunState::Failed)
+        .collect();
+    assert_eq!(gone.len(), 1);
+    assert_eq!(
+        (gone[0].error.as_deref(), gone[0].requests_sent),
+        (Some("the record is no longer stored; nothing was sent"), 0)
+    );
+    assert_eq!(fx.server.posts().len(), 8);
+    assert_eq!(fx.manager.busy_runs(), 0);
+}
+
+#[tokio::test]
+async fn no_secret_reaches_an_answer_an_event_the_log_or_the_store() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("daemon.db");
+    let fx = fixture_on(Store::open(&path).await.unwrap(), &[FIXTURE]).await;
+    fx.events();
+    let mut answers = Vec::new();
+    // Done.
+    let done = fx.run_of("checked-note", "item-1").await;
+    answers.push(format!("{:?}", fx.approve(&done).await.unwrap()));
+    fx.manager.settle_runs().await;
+    // Failed by a 401 whose body echoes the credential it was sent.
+    fx.server
+        .answer_with("POST", "/note", Answer::EchoAuthorization(401));
+    let failed = fx.run_of("note", "item-2").await;
+    answers.push(format!("{:?}", fx.approve(&failed).await.unwrap()));
+    fx.manager.settle_runs().await;
+    let failed = read(&fx, &failed).await;
+    assert_eq!(
+        failed.error.as_deref(),
+        Some("the service answered 401 to request 1 of 1")
+    );
+    for run in [&done, &failed] {
+        let read = read(&fx, run).await;
+        answers.push(format!("{read:?}"));
+        answers.push(serde_json::to_string(&read).unwrap());
+    }
+    answers.push(format!("{:?}", fx.runs().await));
+    let events = format!("{:?}", fx.events());
+    let mut conn = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
+        .await
+        .unwrap();
+    let stored: Vec<String> = sqlx::query_scalar("SELECT run_json FROM action_runs")
+        .fetch_all(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
+    assert_eq!(stored.len(), 2);
+    for text in answers
+        .iter()
+        .chain([&events, &logged()])
+        .chain(stored.iter())
+    {
+        assert!(!text.contains(TOKEN), "{text}");
+    }
+    // While the service did receive it, each time.
+    let posts = fx.server.posts();
+    assert_eq!(posts.len(), 2);
+    assert!(posts
+        .iter()
+        .all(|(_, _, auth)| *auth == Some(format!("Bearer {TOKEN}"))));
+}
+
+#[tokio::test]
+async fn an_outcome_is_kept_bounded_and_clean() {
+    let fx = fixture().await;
+    let run = fx.run_of("loud", "item-1").await;
+    fx.approve(&run).await.unwrap();
+    fx.manager.settle_runs().await;
+    let done = read(&fx, &run).await;
+    assert_eq!(done.state, RunState::Done);
+    let message = done.outcome.unwrap().message.unwrap();
+    assert!(message.len() <= 1024, "{}", message.len());
+    assert!(message.ends_with(ELLIPSIS), "{message}");
+    assert!(!message.chars().any(hidden), "{message:?}");
+}
+
+#[tokio::test]
+async fn a_completions_long_refusal_is_one_bounded_line() {
+    let fx = fixture().await;
+    let run = fx.run_of("long-complete", "item-1").await;
+    fx.approve(&run).await.unwrap();
+    fx.manager.settle_runs().await;
+    let ended = read(&fx, &run).await;
+    assert_eq!((ended.state, ended.requests_sent), (RunState::Refused, 1));
+    let error = ended.error.unwrap();
+    assert!(error.starts_with("refused é refused é"), "{error}");
+    assert!(error.len() <= 1024, "{}", error.len());
+    assert!(error.ends_with(ELLIPSIS), "{error}");
+    assert!(!error.chars().any(hidden), "{error:?}");
+}
+
+#[tokio::test]
+async fn a_run_that_panics_still_gives_back_its_place() {
+    let fx = fixture().await;
+    let ids = ["item-1", "item-2", "item-3", "item-4", "item-5"];
+    let batch = fx.start("note", &ids, json!({"text": "n"})).await.unwrap();
+    // Each send panics as it asks for the secret, after `requests_sent`
+    // was saved.
+    fx.setup.secrets.panics.store(true, Ordering::SeqCst);
+    fx.manager
+        .approve_batch(batch.id, &approvals(&batch.runs))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), fx.manager.settle_runs())
+        .await
+        .expect("each run counted out, and the fifth given a place");
+    fx.setup.secrets.panics.store(false, Ordering::SeqCst);
+    assert_eq!(fx.manager.busy_runs(), 0);
+    assert!(fx.server.posts().is_empty(), "nothing was sent");
+    // Left as last stored, for a restart to end.
+    assert!(fx
+        .runs_of(batch.id)
+        .await
+        .iter()
+        .all(|r| r.state == RunState::Running && r.requests_sent == 1));
+    // The places are free for the next run.
+    let next = fx.run_of("checked-note", "item-6").await;
+    fx.approve(&next).await.unwrap();
+    fx.manager.settle_runs().await;
+    assert_eq!(read(&fx, &next).await.state, RunState::Done);
+}
+
+#[tokio::test]
+async fn a_save_that_fails_sends_nothing_unrecorded_and_still_frees_the_run() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("daemon.db");
+    let fx = fixture_on(Store::open(&path).await.unwrap(), &[FIXTURE]).await;
+    let mut conn = SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(&path))
+        .await
+        .unwrap();
+
+    // `requests_sent` cannot be saved: the request is not sent.
+    sqlx::query(
+        "CREATE TRIGGER refuse_sending BEFORE UPDATE ON action_runs \
+         WHEN NEW.state = 'running' AND json_extract(NEW.run_json, '$.run.requests_sent') = 1 \
+         BEGIN SELECT RAISE(ABORT, 'refused by the test'); END",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let run = fx.run_of("note", "item-1").await;
+    fx.approve(&run).await.unwrap();
+    fx.manager.settle_runs().await;
+    let ended = read(&fx, &run).await;
+    assert_eq!(
+        (ended.state, ended.error.as_deref(), ended.requests_sent),
+        (
+            RunState::Failed,
+            Some("request 1 of 1 could not be sent: the daemon could not record it"),
+            0
+        )
+    );
+    assert!(fx.server.posts().is_empty());
+    sqlx::query("DROP TRIGGER refuse_sending")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+
+    // The ending cannot be saved: the run is left as last stored, nothing
+    // is announced that was not stored, and its place, its count and its
+    // record are given back all the same.
+    sqlx::query(
+        "CREATE TRIGGER refuse_endings BEFORE UPDATE ON action_runs WHEN NEW.state = 'done' \
+         BEGIN SELECT RAISE(ABORT, 'refused by the test'); END",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    let run = fx.run_of("checked-note", "item-2").await;
+    fx.events();
+    fx.approve(&run).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), fx.manager.settle_runs())
+        .await
+        .unwrap();
+    assert_eq!(fx.manager.busy_runs(), 0);
+    let stored = read(&fx, &run).await;
+    assert_eq!((stored.state, stored.requests_sent), (RunState::Running, 1));
+    assert_eq!(
+        fx.announced().iter().map(|r| r.state).collect::<Vec<_>>(),
+        [RunState::Proposed, RunState::Running]
+    );
+    assert_eq!(fx.server.posts().len(), 1);
+    assert!(fx
+        .start("checked-note", &["item-2"], json!({"text": "again"}))
+        .await
+        .is_ok());
+    let log = logged();
+    assert!(
+        log.lines()
+            .any(|l| l.contains(&run.id.to_string()) && l.contains("could not be saved")),
+        "{log}"
+    );
+    sqlx::query("DROP TRIGGER refuse_endings")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    conn.close().await.unwrap();
 }

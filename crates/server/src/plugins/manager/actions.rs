@@ -1,6 +1,8 @@
 //! The runs of plugin actions: starting them (each target planned, shown
 //! with the digest of what it shows and would send, stored and announced),
-//! reading them, and cancelling one that has not started.
+//! reading them, approving one or several of a batch by naming those
+//! digests, carrying an approved run out ([`carry`]), and cancelling one
+//! that has not started.
 //!
 //! Two guards keep runs from being changed twice at once, since the store
 //! decides nothing about that (its save is last-writer-wins):
@@ -19,16 +21,18 @@
 //! that gives up changes nothing, and never leaves a plugin's call, a
 //! claim or a stored run half done.
 
+mod carry;
 mod plan;
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use smithagents_core::action::{
-    ActionBatch, ActionRun, Actor, RunFilter, RunPlan, RunState, RunStep, RunTarget,
+    ActionBatch, ActionRun, Actor, RunApproval, RunFilter, RunPlan, RunState, RunStep, RunTarget,
     StartRunsRequest, StepKind, MAX_LINE_CHARS,
 };
 use smithagents_core::event::EventKind;
@@ -39,7 +43,7 @@ use smithagents_plugin_protocol::ActionDecl;
 use tokio::sync::{watch, Semaphore};
 
 use self::plan::Planned;
-use super::{clean_message, Inner, ManagerError, PluginManager};
+use super::{clean_message, Inner, Managed, ManagerError, PluginManager};
 use crate::store::{PlanToSend, RunRecord};
 
 /// Runs of one plugin carried out at once: its places.
@@ -61,11 +65,11 @@ pub(super) struct ActionsState {
     /// planning. Never held across an `.await`.
     claims: Mutex<HashMap<ClaimKey, ActionRunId>>,
     /// Each plugin's places, by plugin id: four runs of a plugin are
-    /// carried out at once, the others wait.
-    #[expect(dead_code, reason = "only carrying a run out takes a place")]
+    /// carried out at once, the others wait, first come first served.
     places: HashMap<String, Arc<Semaphore>>,
-    /// Runs approved and not ended: waiting for a place or running.
-    #[expect(dead_code, reason = "only approving and carrying out count runs")]
+    /// Runs approved and not ended: waiting for a place or running. Raised
+    /// as a run is approved; lowered once by [`carry::carry_out`] alone,
+    /// whatever ends it.
     busy: watch::Sender<usize>,
     /// One change of a stored run at a time.
     transitions: tokio::sync::Mutex<()>,
@@ -272,6 +276,154 @@ impl PluginManager {
             ..record.run
         })
     }
+
+    /// Approves `run`, naming `plan_digest`, the digest of the plan its
+    /// approver was shown, and carries it out once one of its plugin's four
+    /// places is free ([`carry::carry_out`]).
+    ///
+    /// Refused, in this order, with nothing approved: no such run
+    /// (`UnknownRun`); a run that does not await a decision
+    /// (`NotApprovable`, [`ActionRun::approvable`]); a digest that is
+    /// missing or is not the run's plan's (`PlanChanged`); its plugin not
+    /// usable as for a sync (`Disabled`). The approval is recorded, saved
+    /// and announced, and the answer is the run as it then is: `proposed`,
+    /// approved, waiting for a place, a conflict approved again included.
+    ///
+    /// The whole of it is one change under `transitions`, so of two
+    /// approvals of one run one wins and the other is `NotApprovable`. It
+    /// runs detached, as a start does.
+    pub async fn approve_run(
+        &self,
+        run: ActionRunId,
+        plan_digest: Option<&str>,
+    ) -> Result<ActionRun, ManagerError> {
+        let plan_digest = plan_digest.map(str::to_owned);
+        detached(&self.inner, move |inner| async move {
+            let _one_change = inner.actions.transitions.lock().await;
+            let mut record = inner
+                .store
+                .action_run(run)
+                .await?
+                .ok_or(ManagerError::UnknownRun)?;
+            inner.may_approve(&record, plan_digest.as_deref())?;
+            record_approval(&mut record.run, inner.now());
+            inner.store.save_action_run(&record).await?;
+            carry_approved(&inner, &record.run);
+            Ok(record.run)
+        })
+        .await
+    }
+
+    /// Approves the runs of `batch` that `runs` names, each with the digest
+    /// of the plan its approver was shown, and no other: all of them or
+    /// none.
+    ///
+    /// Refused with `BadApprovals` when `runs` names none (`name each run
+    /// to approve with its plan's digest`) or names a run of another batch
+    /// (`a run named is not of this batch`), `UnknownBatch` when no run is
+    /// of `batch`; then each run named is checked as
+    /// [`Self::approve_run`] checks one, in the order named (a run named
+    /// again is approved by then, so `NotApprovable`), and the first
+    /// refusal is the answer. A run of the batch not named is never
+    /// approved, a conflict included. The approvals are saved together,
+    /// announced and carried out in the order named; the answer is every
+    /// run of the batch after, in the listing's order. It runs detached.
+    pub async fn approve_batch(
+        &self,
+        batch: ActionBatchId,
+        runs: &[RunApproval],
+    ) -> Result<ActionBatch, ManagerError> {
+        let named = runs.to_vec();
+        detached(&self.inner, move |inner| async move {
+            if named.is_empty() {
+                return Err(ManagerError::BadApprovals(NAME_EACH_RUN));
+            }
+            let _one_change = inner.actions.transitions.lock().await;
+            let mut records = inner.batch_runs(batch).await?;
+            if records.is_empty() {
+                return Err(ManagerError::UnknownBatch);
+            }
+            let chosen = named
+                .iter()
+                .map(|approval| {
+                    records
+                        .iter()
+                        .position(|record| record.run.id == approval.id)
+                        .ok_or(ManagerError::BadApprovals(NOT_OF_THIS_BATCH))
+                })
+                .collect::<Result<Vec<usize>, _>>()?;
+            for (k, (approval, &i)) in named.iter().zip(&chosen).enumerate() {
+                if chosen[..k].contains(&i) {
+                    return Err(ManagerError::NotApprovable);
+                }
+                inner.may_approve(&records[i], Some(&approval.plan_digest))?;
+            }
+            let now = inner.now();
+            for &i in &chosen {
+                record_approval(&mut records[i].run, now);
+            }
+            let approved: Vec<RunRecord> = chosen.iter().map(|&i| records[i].clone()).collect();
+            inner.store.save_action_runs(&approved).await?;
+            for record in &approved {
+                carry_approved(&inner, &record.run);
+            }
+            Ok(ActionBatch {
+                id: batch,
+                runs: records.into_iter().map(|record| record.run).collect(),
+            })
+        })
+        .await
+    }
+
+    /// Runs approved and not ended: waiting for a place or running.
+    pub fn busy_runs(&self) -> usize {
+        *self.inner.actions.busy.borrow()
+    }
+
+    /// Until [`Self::busy_runs`] is 0: every run approved so far has ended,
+    /// or stopped as it was.
+    #[cfg(feature = "test-util")]
+    pub async fn settle_runs(&self) {
+        let mut busy = self.inner.actions.busy.subscribe();
+        // An error means the manager is gone, which `self` rules out.
+        let _ = busy.wait_for(|n| *n == 0).await;
+    }
+}
+
+/// A batch's approval that names no run.
+const NAME_EACH_RUN: &str = "name each run to approve with its plan's digest";
+/// A batch's approval that names a run of another batch.
+const NOT_OF_THIS_BATCH: &str = "a run named is not of this batch";
+
+/// Whether `given` names the plan whose digest is `stored`: both in a
+/// digest's form, 64 lower-case hex digits, and the same text. Anything
+/// else, none given included, names another plan.
+fn names_the_plan(given: Option<&str>, stored: Option<&str>) -> bool {
+    let is_digest =
+        |d: &str| d.len() == 64 && d.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    matches!((given, stored), (Some(given), Some(stored)) if is_digest(given) && is_digest(stored) && given == stored)
+}
+
+/// Records the user's approval on `run` at `at`: approved, awaiting no
+/// decision, and `proposed` again when it was a conflict, so that it waits
+/// for a place as any approved run does; a conflict's sentence no longer
+/// holds.
+fn record_approval(run: &mut ActionRun, at: DateTime<Utc>) {
+    run.state = RunState::Proposed;
+    run.awaits_decision = false;
+    run.approved_by = Some(Actor::User);
+    run.approved_at = Some(at);
+    run.error = None;
+    step(run, StepKind::Approved, at);
+}
+
+/// Announces `run`, approved and saved, counts it busy and carries it out
+/// on a task of its own. The caller holds `transitions`.
+fn carry_approved(inner: &Arc<Inner>, run: &ActionRun) {
+    tracing::info!(run_id = %run.id, plugin = %run.plugin_id, action = %run.action, state = run.state.name(), "an action run was approved");
+    inner.bus.publish(EventKind::ActionRunUpdated(run.clone()));
+    inner.actions.busy.send_modify(|n| *n += 1);
+    tokio::spawn(carry::carry_out(Arc::clone(inner), run.id));
 }
 
 /// Runs `work` on a task of its own, given the manager, and answers what
@@ -384,6 +536,38 @@ impl Inner {
             id: batch,
             runs: records.into_iter().map(|record| record.run).collect(),
         })
+    }
+
+    /// Whether `record`'s run may be approved naming `plan_digest`, in this
+    /// order: it awaits a decision (`NotApprovable`), the digest is its
+    /// plan's (`PlanChanged`), and its plugin is usable (`Disabled`).
+    fn may_approve(
+        &self,
+        record: &RunRecord,
+        plan_digest: Option<&str>,
+    ) -> Result<(), ManagerError> {
+        let run = &record.run;
+        if !run.approvable() {
+            return Err(ManagerError::NotApprovable);
+        }
+        if !names_the_plan(plan_digest, run.plan_digest.as_deref()) {
+            return Err(ManagerError::PlanChanged);
+        }
+        match self.plugins.get(&run.plugin_id) {
+            Some(plugin) if self.usable(plugin) => Ok(()),
+            Some(_) | None => Err(ManagerError::Disabled),
+        }
+    }
+
+    /// Whether `plugin` may carry out a run now: as for a sync, loaded and
+    /// allowed to run, enabled, not stopped, and the manager not shutting
+    /// down.
+    fn usable(&self, plugin: &Managed) -> bool {
+        let live = plugin.live();
+        plugin.can_run()
+            && live.enabled
+            && !live.is_failed()
+            && !self.stopping.load(Ordering::SeqCst)
     }
 
     /// Ends `record`'s run as `cancelled`, saves it, gives its record back

@@ -163,29 +163,27 @@ impl Store {
     /// stored run is left as it was.
     pub async fn save_action_run(&self, run: &RunRecord) -> Result<(), StoreError> {
         let row = Columns::of(run)?;
-        let saved = sqlx::query(
-            "UPDATE action_runs SET batch_id = ?, plugin_id = ?, action = ?, resource = ?, \
-             target = ?, state = ?, awaits_decision = ?, open = ?, approved_at = ?, \
-             proposed_at = ?, updated_at = ?, run_json = ? WHERE id = ?",
-        )
-        .bind(row.batch_id)
-        .bind(row.plugin_id)
-        .bind(row.action)
-        .bind(row.resource)
-        .bind(row.target)
-        .bind(row.state)
-        .bind(row.awaits_decision)
-        .bind(row.open)
-        .bind(row.approved_at)
-        .bind(row.proposed_at)
-        .bind(row.updated_at)
-        .bind(row.run_json)
-        .bind(row.id)
-        .execute(&self.pool)
-        .await?;
-        if saved.rows_affected() == 0 {
-            return Err(StoreError::Conflict("no action run has this id".into()));
+        update(&self.pool, row).await
+    }
+
+    /// Replaces the stored runs, all of them or none: one transaction, each
+    /// written as [`Self::save_action_run`] writes one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::save_action_run`]'s, for the first that fails; none of
+    /// them is then saved.
+    pub async fn save_action_runs(&self, runs: &[RunRecord]) -> Result<(), StoreError> {
+        let rows = runs
+            .iter()
+            .map(Columns::of)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        for row in rows {
+            // On an error the transaction is rolled back as it drops.
+            update(&mut *tx, row).await?;
         }
+        tx.commit().await?;
         Ok(())
     }
 
@@ -283,6 +281,38 @@ impl Store {
             .filter(|r| r.run.is_open())
             .collect())
     }
+}
+
+/// Writes `row` over the stored run of its id; `Conflict` when there is
+/// none.
+async fn update<'e, E>(executor: E, row: Columns) -> Result<(), StoreError>
+where
+    E: sqlx::Executor<'e, Database = Sqlite>,
+{
+    let saved = sqlx::query(
+        "UPDATE action_runs SET batch_id = ?, plugin_id = ?, action = ?, resource = ?, \
+         target = ?, state = ?, awaits_decision = ?, open = ?, approved_at = ?, \
+         proposed_at = ?, updated_at = ?, run_json = ? WHERE id = ?",
+    )
+    .bind(row.batch_id)
+    .bind(row.plugin_id)
+    .bind(row.action)
+    .bind(row.resource)
+    .bind(row.target)
+    .bind(row.state)
+    .bind(row.awaits_decision)
+    .bind(row.open)
+    .bind(row.approved_at)
+    .bind(row.proposed_at)
+    .bind(row.updated_at)
+    .bind(row.run_json)
+    .bind(row.id)
+    .execute(executor)
+    .await?;
+    if saved.rows_affected() == 0 {
+        return Err(StoreError::Conflict("no action run has this id".into()));
+    }
+    Ok(())
 }
 
 /// Where a row stands in a listing's order: its `(proposed_at, id)`, or
@@ -932,6 +962,55 @@ mod tests {
         );
         assert_eq!(list(&store, RunFilter::default()).await, [first.run.id]);
         store.insert_action_runs(&[]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn runs_are_saved_together_all_or_none() {
+        let store = Store::open_in_memory().await.unwrap();
+        let a = record("fixture", RunState::Proposed, at(1));
+        let b = record("fixture", RunState::Proposed, at(2));
+        store
+            .insert_action_runs(&[a.clone(), b.clone()])
+            .await
+            .unwrap();
+        let approved = |r: &RunRecord| {
+            let mut r = r.clone();
+            r.run.awaits_decision = false;
+            r.run.approved_by = Some(Actor::User);
+            r.run.approved_at = Some(at(4));
+            r
+        };
+        let (a2, b2) = (approved(&a), approved(&b));
+
+        // One of them over a bound, or not stored: neither is saved.
+        let mut over = b2.clone();
+        over.run.error = Some("e".repeat(1025));
+        let refused = store.save_action_runs(&[a2.clone(), over]).await;
+        assert!(
+            matches!(refused, Err(StoreError::OverBound("error"))),
+            "{refused:?}"
+        );
+        let unknown = record("fixture", RunState::Proposed, at(3));
+        let refused = store.save_action_runs(&[a2.clone(), unknown]).await;
+        assert!(
+            matches!(refused, Err(StoreError::Conflict(_))),
+            "{refused:?}"
+        );
+        assert_eq!(store.action_run(a.run.id).await.unwrap(), Some(a.clone()));
+        assert_eq!(store.action_run(b.run.id).await.unwrap(), Some(b.clone()));
+
+        // Both: each written as one save writes it.
+        store
+            .save_action_runs(&[a2.clone(), b2.clone()])
+            .await
+            .unwrap();
+        assert_eq!(store.action_run(a.run.id).await.unwrap(), Some(a2));
+        assert_eq!(store.action_run(b.run.id).await.unwrap(), Some(b2));
+        assert_eq!(
+            columns(&store, a.run.id).await,
+            ("proposed".into(), false, true, Some("item-1".into()))
+        );
+        store.save_action_runs(&[]).await.unwrap();
     }
 
     #[tokio::test]

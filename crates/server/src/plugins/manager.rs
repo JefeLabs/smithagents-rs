@@ -201,6 +201,18 @@ pub enum ManagerError {
     /// The run is running or has ended.
     #[error("only a run that has not started can be cancelled")]
     NotCancellable,
+    /// The run does not await a decision ([`ActionRun::approvable`]).
+    ///
+    /// [`ActionRun::approvable`]: smithagents_core::action::ActionRun::approvable
+    #[error("only a run that awaits a decision can be approved: a proposed run not yet approved, or a run in conflict that holds a new plan")]
+    NotApprovable,
+    /// An approval named no digest, or not the digest of the run's plan.
+    #[error("the plan is not the one shown: read the run again and approve what it shows")]
+    PlanChanged,
+    /// A batch's approval named no run, or a run of another batch: one of
+    /// its fixed sentences.
+    #[error("{0}")]
+    BadApprovals(&'static str),
 }
 
 /// As derived, except `CommandSecret { key: "token", .. }`: its sentence is
@@ -242,6 +254,11 @@ impl fmt::Debug for ManagerError {
             ManagerError::UnknownRun => f.write_str("UnknownRun"),
             ManagerError::UnknownBatch => f.write_str("UnknownBatch"),
             ManagerError::NotCancellable => f.write_str("NotCancellable"),
+            ManagerError::NotApprovable => f.write_str("NotApprovable"),
+            ManagerError::PlanChanged => f.write_str("PlanChanged"),
+            ManagerError::BadApprovals(message) => {
+                f.debug_tuple("BadApprovals").field(message).finish()
+            }
         }
     }
 }
@@ -1392,6 +1409,18 @@ impl Inner {
         self.bus
             .publish(EventKind::PluginUpdated(status.clone().for_event()));
         status
+    }
+
+    /// Asks for a sync of `kind`, a resource `plugin` declares (any other
+    /// kind is left), and wakes the scheduler: it runs next, as `sync_now`'s
+    /// does, and while it syncs already, again once that sync ends. Unlike
+    /// `sync_now` it refuses nothing and forgets nothing: what changed the
+    /// records is what asks.
+    fn request_sync(&self, plugin: &Managed, kind: &str) {
+        if let Some(r) = plugin.live().resource_mut(kind) {
+            r.forced = true;
+        }
+        self.wake.notify_one();
     }
 }
 

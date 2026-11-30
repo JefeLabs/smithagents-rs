@@ -448,6 +448,20 @@ impl From<ManagerError> for ApiError {
                 "not_cancellable",
                 "only a run that has not started can be cancelled",
             ),
+            ManagerError::NotApprovable => Self::new(
+                S::CONFLICT,
+                "not_approvable",
+                "only a run that awaits a decision can be approved: a proposed run not yet \
+                 approved, or a run in conflict that holds a new plan",
+            ),
+            ManagerError::PlanChanged => Self::new(
+                S::CONFLICT,
+                "plan_changed",
+                "the plan is not the one shown: read the run again and approve what it shows",
+            ),
+            ManagerError::BadApprovals(message) => {
+                Self::new(S::BAD_REQUEST, "bad_request", message)
+            }
         }
     }
 }
@@ -758,7 +772,10 @@ async fn sync_plugin_resource(
             | ManagerError::ActionInProgress
             | ManagerError::UnknownRun
             | ManagerError::UnknownBatch
-            | ManagerError::NotCancellable),
+            | ManagerError::NotCancellable
+            | ManagerError::NotApprovable
+            | ManagerError::PlanChanged
+            | ManagerError::BadApprovals(_)),
         ) => Err(e.into()),
     }
 }

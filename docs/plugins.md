@@ -693,8 +693,9 @@ value, so it is refused, and `[]` is a `tags` value.
 - *Its code*: an action without a binding, which needs contract 2: under
   contract 1, such an action refuses the manifest. The plugin's code plans
   it and reads its answers through contract 2's two calls (`plan_action`
-  and `complete_action`, see [the contract](#the-contract)), which nothing
-  in the daemon asks for yet.
+  and `complete_action`, see [the contract](#the-contract)): the daemon
+  asks for a plan when a run starts and again before it sends an approved
+  one, and for the completion once it has sent.
 - *A command* (built-in plugins only): `[actions.command]` binds the
   action to one of the manifest's `[[commands]]`, under contract 1 too. A
   `local` action must be fulfilled this way, since plugin code has no way
@@ -832,6 +833,88 @@ open = proposed, running, or conflict that awaits a decision
   plan its approver was shown, so it approves that plan and no other: a
   second client, an approval repeated after a lost answer, or a plan that
   changed meanwhile never sends a plan nobody saw.
+- **Approving.** A run is approved by naming the digest of the plan its
+  approver was shown, one run at a time or several runs of a batch at
+  once. Only a run that awaits a decision can be approved (`only a run
+  that awaits a decision can be approved: a proposed run not yet approved,
+  or a run in conflict that holds a new plan`), only with its plan's digest
+  exactly (`the plan is not the one shown: read the run again and approve
+  what it shows`, also when no digest is named), and only while its plugin
+  can run. A batch's approval names each run it approves with its digest
+  (`name each run to approve with its plan's digest` when it names none),
+  each of the batch (`a run named is not of this batch`), and approves
+  exactly those, all of them or none: when any run named is refused, the
+  answer is the first refusal, in the order named, and nothing is
+  approved. A run of the batch it does not name is never approved, a
+  conflict included. Of two approvals of one run at once, one wins and the
+  other is refused as not awaiting a decision. An approved run stays
+  `proposed`, with `approved_by` and `approved_at`, until a place is free.
+- **Four places.** At most four runs of one plugin are carried out at
+  once; the others wait, first come first served, and can still be
+  cancelled. When a run's place comes, a run cancelled meanwhile goes no
+  further, and one whose plugin was turned off or cannot run any more is
+  `cancelled` (`the plugin was turned off before the run started; nothing
+  was sent`). Else it is `running`.
+- **The plan again.** The run's record is read again (gone: `failed`, `the
+  record is no longer stored; nothing was sent`), and the plugin plans the
+  run again with the settings as they are now, checked as the first plan
+  was. A plan that is refused or fails ends the run as a first plan's
+  would, nothing sent: `refused` with the plugin's message, or `failed`
+  with the error (settings that no longer validate, a request the send
+  would refuse, a contract broken, `Auth`, a timeout or a crash, with what
+  each does to the plugin). A plan that does not send the same (the same
+  requests and `source_version`; a summary or a detail that changed alone
+  is no conflict) makes the run a `conflict` that awaits a decision: it
+  holds the new plan as shown, with its new digest, its approval is
+  cleared, nothing is sent, and its error says so (`the plan changed since
+  it was approved; nothing was sent: approve the new plan or cancel`).
+  Approve it with the new digest, or cancel it: the old digest approves
+  nothing.
+- **What is sent is what was approved.** When the plan asked for again
+  sends the same, the daemon sends the requests of the plan that was
+  approved, as it was stored, byte for byte, in order, on its own send (the
+  only one that may write or carry a body), each checked again as it goes,
+  its credential added by the host as it leaves. It stops at the first
+  answer that is not 2xx. `requests_sent` counts the requests handed to the
+  service, answered or not: it is saved before each request is handed
+  over, and a request whose count cannot be saved is not sent (`request
+  <n> of <m> could not be sent: the daemon could not record it`). A
+  request can end the sending three more ways:
+  - `request <n> of <m> could not be sent: <the host's reason>`: the host
+    refused it before anything left, such as a secret with no value
+    (`secret missing: token`); it is not counted.
+  - `request <n> of <m> got no answer (<reason>); it may have reached the
+    service`: it was handed over and no answer came (a timeout, an answer
+    over the size limit, a connection that broke). The service may have
+    done it: look before you start the action again.
+  - `the service answered request <n> of <m> with a redirect (<status>),
+    which is not followed; <n - 1> before it had been handed to the
+    service`: the request was not done where it was sent.
+- **The outcome.** Once every request was answered 2xx, or at the first
+  4xx or 5xx, the plugin's `complete_action` reads the answers so far
+  (reading only, as in a sync). After every answer was 2xx, its outcome
+  makes the run `done`, with its message (one line of at most 1 KiB, none
+  when blank) and its `url` when `ActionOutcome::web_url` gives one; after
+  a 4xx or 5xx, it makes the run `failed`, `the service answered <status>
+  to request <n> of <m>`. Either way `Refused` makes the run `refused` with
+  its message, and `Conflict` a `conflict` that is final: something was
+  sent, so it awaits no decision and holds no record. `Auth` fails it and
+  makes the daemon forget the plugin's cached secrets; a timeout or a
+  crash fails it and stops the plugin as a sync's would; any other error
+  fails it with its text. Every error and message is one line of at most
+  1 KiB. What a service answered reaches the run only as the plugin's
+  completion words it: the daemon's own sentences name a status, never an
+  answer's body.
+- **Syncs asked for.** After any run that handed a request to the service,
+  whatever its ending, a sync of the run's resource is asked for; after
+  `done`, also of each resource the outcome's `sync` names that the plugin
+  declares (no more entries are read than it declares resources). Each
+  runs next, or right after a sync of it already running.
+- **Log lines.** What a plugin logs during an action's calls is the
+  plugin's, cleaned and bounded as every plugin log line is (2 KiB a line,
+  100 lines a call). The daemon's own lines about a run name its id,
+  plugin, action and state, never its inputs, a body, a header's value, a
+  record's value, a plan's or an outcome's text, or a secret.
 - **One run at a time per action and record.** While a run of an action
   on a record is open, a start of that action naming the record is
   refused whole, before anything is planned: `a run of this action on one
@@ -839,8 +922,9 @@ open = proposed, running, or conflict that awaits a decision
   held by it. What is open is held again when the daemon restarts; a
   conflict the plugin reported after something was sent is final and
   holds nothing.
-- **Cancelling.** A run that is open and not running can be cancelled;
-  any other is `only a run that has not started can be cancelled`. It
+- **Cancelling.** A run that is open and not running can be cancelled,
+  one approved and waiting for a place included; any other is `only a run
+  that has not started can be cancelled`. It
   becomes `cancelled`, with no error, and its record is free. Cancelling a
   batch cancels each of its runs that has not started and leaves the
   others as they are. Cancelling sends nothing, so it names no digest.
@@ -851,9 +935,10 @@ open = proposed, running, or conflict that awaits a decision
   returned until a page comes back empty.
 
 This build reads and checks the declaration, plans a run of an action its
-plugin's code fulfils, proposes it with its digest, and cancels it:
-nothing approves, carries out or offers a run yet, and no route reaches
-runs ([not built yet](#not-built-yet)).
+plugin's code fulfils, proposes it with its digest, approves it, carries
+it out and cancels it. It does not yet carry out an action bound to a
+command, offer a run in the app, or reach runs by a route
+([not built yet](#not-built-yet)).
 
 ## Icons
 
