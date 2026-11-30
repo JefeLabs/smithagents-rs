@@ -1129,6 +1129,11 @@ fn a_refusal_for_the_agent_s_environment_is_cleaned_and_sends_to_secrets() {
         polish_failed_text("polish pass 2 timed out;\u{202e} retry\n\tlater"),
         "Polish failed: polish pass 2 timed out; retry later"
     );
+    // A message with nothing to show once cleaned: the line alone, no
+    // dangling colon.
+    for blank in ["", "  \n\t", "\u{200b}"] {
+        assert_eq!(polish_failed_text(blank), "Polish failed.", "{blank:?}");
+    }
     assert_eq!(
         intent_error_text(&api_error("agent_env_unresolved", "x\u{200b}y")),
         "X y"

@@ -528,9 +528,13 @@ pub fn polishing_text(pass: u8) -> String {
 }
 
 /// "Polish failed: <message>", the message cleaned and cut at 300
-/// characters, then "…", as [`start_error_text`]'s is.
+/// characters, then "…", as [`start_error_text`]'s is; "Polish failed."
+/// when nothing of the message is left once cleaned.
 pub fn polish_failed_text(message: &str) -> String {
     let message = text::line(message, MAX_SHOWN_MESSAGE_CHARS);
+    if message.is_empty() {
+        return "Polish failed.".to_owned();
+    }
     let mut kept: String = message.chars().take(START_ERROR_CHARS).collect();
     if kept.len() < message.len() {
         kept.push('…');

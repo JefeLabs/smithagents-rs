@@ -137,9 +137,9 @@ pub enum ShellEvent {
     Reveal(RailEntry),
     /// Bring a Settings section into view (it is already expanded): the
     /// Settings view scrolls toward it, as far as the content below it
-    /// allows, and, for Source repositories, focuses the path field (the
-    /// only section that asks for this). Emitted after
-    /// `ShellEvent::Reveal(RailEntry::Settings)`.
+    /// allows, and puts the focus in it: Source repositories' path field, or
+    /// the Secrets section's header (the two sections ever asked for).
+    /// Emitted after `ShellEvent::Reveal(RailEntry::Settings)`.
     FocusSettings(SettingsSection),
     /// The theme in effect changed: [`ShellState::theme_state`] and
     /// [`ShellState::native_theme`] hold the new one. Emitted once per change,
@@ -566,8 +566,9 @@ impl ShellState {
     }
 
     /// Shows the Settings view with `section` expanded, scrolled into view
-    /// and its first field focused (the New agent button, when there is no
-    /// repository, asks for Source repositories).
+    /// and the focus in it: Source repositories' path field (the New agent
+    /// button, when there is no repository, asks for it), or the Secrets
+    /// section's header ("Open Settings, Secrets" asks for it).
     pub fn request_settings_focus(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
         tracing::debug!(?section, "settings focus requested");
         self.set_settings_section_expanded(section, true, cx);

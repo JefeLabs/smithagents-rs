@@ -1062,12 +1062,17 @@ fn open_settings_secrets_opens_the_closed_dock_on_the_section_and_asks_once(
     assert!(calls(&opened).is_empty());
 
     // The dock opens on Settings, scrolled to the section, and the section
-    // asks once; the focus is on the Settings pane.
+    // asks once; the focus is on the section's header, in the Settings
+    // pane, so the next Tab stays in the section: Check now.
     click(cx, opened.window, TOOL_SECRETS_ID);
     assert!(dock_open(cx, &opened));
     assert_eq!(calls(&opened), [SecretCall::Refresh]);
     assert!(secrets_below_top(cx, &opened).abs() < px(1.));
     assert!(focused(cx, opened.window, SETTINGS_PANEL));
+    let header = section_header_id(SettingsSection::Secrets);
+    assert!(focused(cx, opened.window, header.clone()));
+    press(cx, opened.window, "tab");
+    assert!(focused(cx, opened.window, SECRETS_CHECK_ID));
 
     // Collapsed meanwhile: the button expands it (remembered), and asks once.
     rail(cx, &opened, RailEntry::Settings);
@@ -1083,10 +1088,14 @@ fn open_settings_secrets_opens_the_closed_dock_on_the_section_and_asks_once(
     assert!(is_shown(cx, opened.window, SECRETS_CHECK_ID));
     assert_eq!(refreshes(&opened), 2);
     assert!(secrets_below_top(cx, &opened).abs() < px(1.));
+    assert!(focused(cx, opened.window, header.clone()));
 
-    // Already in view: it scrolls to the section and asks nothing more.
+    // Already in view: it scrolls to the section and asks nothing more; the
+    // header has the focus again.
+    press(cx, opened.window, "tab");
     click(cx, opened.window, TOOL_SECRETS_ID);
     assert_eq!(calls(&opened), [SecretCall::Refresh, SecretCall::Refresh]);
+    assert!(focused(cx, opened.window, header));
 }
 
 #[gpui_kit::test]

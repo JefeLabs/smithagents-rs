@@ -43,8 +43,8 @@
 //! Secrets is asked for too, by the "Open Settings, Secrets" button
 //! ([`open_secrets_button`]) beside a refusal for the agent's environment and
 //! under a tool whose plugin waits for a secret: it is expanded and scrolled
-//! to in the same way, and focuses nothing (the pane keeps the focus the
-//! shell gives it as it shows Settings). No other section is ever asked for.
+//! to in the same way, and its header takes the focus, so the next Tab stays
+//! in the section (Check now). No other section is ever asked for.
 //!
 //! The pane paints its whole area from `Region::RightPane` (`card`,
 //! `card-foreground`); muted text, errors and borders come from tokens.
@@ -206,6 +206,9 @@ pub struct SettingsPane {
     add_choice_focus: Vec<FocusHandle>,
     /// One focus handle per choice of the Secrets form's "Points to".
     points_to_focus: Vec<FocusHandle>,
+    /// The Secrets section's header, which takes the focus when the section
+    /// is asked for.
+    secrets_header_focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -277,6 +280,7 @@ impl SettingsPane {
             font_focus: Vec::new(),
             add_choice_focus: Vec::new(),
             points_to_focus: Vec::new(),
+            secrets_header_focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         }
     }
@@ -313,8 +317,8 @@ impl SettingsPane {
 
     /// Scrolls toward `section` (expanded by the request), as far as the
     /// content below it allows, and, for Source repositories, focuses the
-    /// path field. For Secrets it focuses nothing: the pane has the focus,
-    /// which the shell gave it as it showed Settings.
+    /// path field. For Secrets it focuses the section's header, so the next
+    /// Tab stays in the section rather than going to Appearance, far above.
     fn focus_section(
         &mut self,
         section: SettingsSection,
@@ -326,6 +330,9 @@ impl SettingsPane {
         if section == SettingsSection::Repositories {
             self.path_input
                 .update(cx, |input, cx| input.focus(window, cx));
+        }
+        if section == SettingsSection::Secrets {
+            self.secrets_header_focus.focus(window, cx);
         }
         cx.notify();
     }
@@ -380,6 +387,9 @@ impl SettingsPane {
                     )
                     .accessibility_label(title)
                     .aria_expanded(expanded)
+                    .when(section == SettingsSection::Secrets, |header| {
+                        header.track_focus(&self.secrets_header_focus)
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_section(section, cx))),
             )
             .when(expanded, |this| {
@@ -534,8 +544,8 @@ impl Paint {
 /// "Open Settings, Secrets", a small outline button named by its label, at
 /// element id `id`: beside a refusal for the agent's environment, and under
 /// a tool whose plugin waits for a secret. It routes and does nothing else:
-/// Settings shows with the Secrets section expanded and scrolled to
-/// ([`ShellState::request_settings_focus`]); the section reads the overview
+/// Settings shows with the Secrets section expanded, scrolled to and its
+/// header focused ([`ShellState::request_settings_focus`]); the section reads the overview
 /// as it comes into view, as it always does. Its log line names `id` alone.
 pub(crate) fn open_secrets_button(id: &'static str, state: &Entity<ShellState>) -> Button {
     let state = state.downgrade();
