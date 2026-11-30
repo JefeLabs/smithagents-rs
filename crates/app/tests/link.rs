@@ -1368,7 +1368,7 @@ fn a_link_config_shows_where_the_daemon_is_and_no_more() {
     assert_eq!(cfg.home(), None);
     assert!(cfg.spawn_mut().is_none());
     for shown in [format!("{cfg:?}"), format!("{:?}", cfg.daemon)] {
-        // A remote prints as its destination, with the Workspace's name.
+        // A remote prints as its destination, with the runtime's name.
         assert!(
             shown.contains("dev@build.example") && shown.contains("build box"),
             "{shown}"

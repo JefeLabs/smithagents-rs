@@ -1238,11 +1238,11 @@ async fn a_remote_daemons_error_body_is_one_bounded_line() {
         "x".repeat(1024 * 1024)
     );
     let hostile = serde_json::json!({ "error": "x\u{1b}[31m", "message": message }).to_string();
-    let plain = r#"{"error":"repo_overlaps","message":"That folder overlaps another repository of this Workspace."}"#;
+    let plain = r#"{"error":"repo_overlaps","message":"That folder overlaps another repository of this daemon."}"#;
     let overlaps = (
         409,
         "repo_overlaps".to_owned(),
-        "That folder overlaps another repository of this Workspace.".to_owned(),
+        "That folder overlaps another repository of this daemon.".to_owned(),
     );
 
     server.answers(409, &hostile);
