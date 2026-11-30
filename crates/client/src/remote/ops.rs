@@ -32,16 +32,20 @@ const START_LIMIT: Duration = Duration::from_secs(30);
 /// long as it takes.
 const COPY_STALL: Duration = Duration::from_secs(60);
 /// How long a copy waits for its answer once the whole bundle was sent: the
-/// other machine's `tar` writing the last of it, and the copied daemon's
-/// `--version`, which has no limit of its own there.
+/// other machine's `tar` writing the last of it, the count of what it
+/// unpacked, and the copied daemon's `--version`, which has 5 s there (6 s
+/// with the kill) where the machine has a usable `timeout`, and no limit of
+/// its own only where it has none.
 const COPY_FINISH: Duration = Duration::from_secs(60);
 /// How long an activation gets, `ssh` included. It can spend: `ssh`'s own
 /// connection (`ConnectTimeout=10`); the stop, up to 17 s (15 s after
-/// SIGTERM, then 2 s after SIGKILL); the moves of `bin`, `bin.new` and
-/// `bin.old`, renames in one folder; and all of the start's body, as
-/// [`START_LIMIT`] says it: the two questions, about 7 s together, the
-/// wait of up to 10 s for the lockfile, and the owner's own login script,
-/// read for its `PATH`, which has no limit. About 44 s before that script.
+/// SIGTERM, then 2 s after SIGKILL) and, where the machine has no `/proc`,
+/// up to 3 s more of looks that each start a `ps` (see [`STOP_LIMIT`]); the
+/// moves of `bin`, `bin.new` and `bin.old`, renames in one folder; and all
+/// of the start's body, as [`START_LIMIT`] says it: the two questions,
+/// about 7 s together, the wait of up to 10 s for the lockfile, and the
+/// owner's own login script, read for its `PATH`, which has no limit. About
+/// 44 s before that script, 47 s where each look starts a `ps`.
 const ACTIVATE_LIMIT: Duration = Duration::from_secs(60);
 /// How long a stop gets, `ssh` included. It can spend: `ssh`'s own
 /// connection (`ConnectTimeout=10`), then up to 15 s after SIGTERM and 2 s

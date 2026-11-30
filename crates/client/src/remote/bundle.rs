@@ -427,9 +427,12 @@ fn executable(_meta: &fs::Metadata) -> bool {
 /// bundle's folder is opened whatever changes on disk; a file that is no
 /// longer a regular file of the length read ends the stream with an error
 /// before its header, and one that shrinks while it is sent ends it there.
-/// The stream ends with its two end blocks only when all of it was written,
-/// so one cut short never reads as a whole archive. A mode is sent with its
-/// owner's bits only.
+/// The stream ends with its two end blocks only when all of it was written.
+/// That does not make a stream cut short fail to unpack: one cut inside an
+/// entry does (`tar` meets the end of that entry's data), but one cut
+/// exactly at an entry's end unpacks with exit 0 under GNU tar, busybox tar
+/// and bsdtar alike, which is why the copy is told how many entries to
+/// expect. A mode is sent with its owner's bits only.
 pub fn write_tar(bundle: &Bundle, mut out: impl Write) -> io::Result<()> {
     let names = checked_names(bundle)?;
     // The folders open now, from the bundle's own down to the last one

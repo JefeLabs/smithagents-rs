@@ -11,11 +11,12 @@
 //! history event even inside single quotes) then all hand it to `sh` as it
 //! is. A script is a fixed text, and the scripts share their shell by
 //! fragments joined when they are compiled (`home!`, `running!`, `stop!`,
-//! `start_body!` and the rest). What varies, the home, the listen address
-//! and the version line a copy needs, reaches a script only as a positional
-//! argument, used only inside double quotes: never through `eval`, never
-//! unquoted, never as a command's name. A line is printed with `printf
-//! "key=%s" "$v"; echo`, so no value is ever read as a format.
+//! `start_body!` and the rest). What varies (the home, the listen address,
+//! the version line a copy needs and the number of entries it is sent)
+//! reaches a script only as a positional argument, used only inside double
+//! quotes: never through `eval`, never unquoted, never as a command's name.
+//! A line is printed with `printf "key=%s" "$v"; echo`, so no value is ever
+//! read as a format.
 //!
 //! All read the same in this machine's `/bin/sh` (bash in its POSIX mode),
 //! in a Linux `dash`, in ksh93 and in `zsh --emulate sh` (the tests run all
@@ -364,9 +365,13 @@ macro_rules! copy_failed {
 /// count that is not digits alone (`digits!`) `copied=0` and `failed=the
 /// number of entries sent is not a number`: nothing is made. Otherwise it
 /// makes the home when it is missing (`mkdir -p`, then mode 0700, only when
-/// it made it), removes `<home>/bin.part` and `<home>/bin.new` with all they
-/// hold (what a copy cut short left there), makes `bin.part` (0700) and
-/// unpacks the stream into it with `tar -x -f - -C`. When `mkdir` or `tar`
+/// it made it) and removes `<home>/bin.part` and `<home>/bin.new` with all
+/// they hold (what a copy cut short left there). When either is still there
+/// after that (a file, a folder or a link, a dangling one too), it prints
+/// `copied=0` and `failed=an earlier copy could not be removed there` and
+/// unpacks nothing: the last `mv` would otherwise put this copy inside the
+/// old one. Then it makes `bin.part` (0700) and unpacks the stream into it
+/// with `tar -x -f - -C`. When `mkdir` or `tar`
 /// fails, `bin.part` is removed and it prints `copied=0` and `failed=` with
 /// the line that command printed on its standard error: `mkdir`'s last, and
 /// `tar`'s first, its reason (its last is a trailer such as "Exiting with
@@ -404,7 +409,10 @@ pub const COPY_SCRIPT: Script = checked(concat!(
     "if [ -d \"$h\" ]; then :; else e=\"$(mkdir -p \"$h\" 2>&1 && chmod 700 \"$h\" 2>&1)\" || ",
     copy_failed!("mkdir", "tail"),
     "fi; ",
-    "rm -rf \"$k\" \"$n\" 2>/dev/null; e=\"$(mkdir -m 700 \"$k\" 2>&1)\" || ",
+    "rm -rf \"$k\" \"$n\" 2>/dev/null; ",
+    "if [ -e \"$k\" ] || [ -h \"$k\" ] || [ -e \"$n\" ] || [ -h \"$n\" ]; then echo copied=0; ",
+    "echo \"failed=an earlier copy could not be removed there\"; exit 0; fi; ",
+    "e=\"$(mkdir -m 700 \"$k\" 2>&1)\" || ",
     copy_failed!("mkdir", "tail"),
     "e=\"$(tar -x -f - -C \"$k\" 2>&1 >/dev/null)\" || ",
     copy_failed!("tar", "head"),
@@ -476,19 +484,25 @@ pub const STOP_SCRIPT: Script = checked(concat!(home!(), stop!()));
 /// `log_bytes=` with the size of `run/daemon.log` in digits (`0` when there
 /// is none), `log_begin=1`, then the last 200 lines of the log's last 256
 /// KiB. When the log is larger than that, the window's first line, which it
-/// begins inside of, is dropped before anything else: a run of hex digits
-/// it cuts would show fewer than the 64 the reader hides. It reads nothing
-/// else: not `daemon.log.1`, not the lockfile.
+/// begins inside of (or exactly at), is dropped before anything else: a run
+/// of hex digits it cuts would show fewer than the 64 the reader hides.
+/// "Larger" is either of two readings of the size: the one printed, and one
+/// taken once `tail` has given its first line, which it does only after it
+/// chose where its window begins; a log only grows, so a log that grew past
+/// the window between the two readings is caught by the second (and loses
+/// at most a whole line). The first line is read with `IFS= read -r`, as it
+/// is, and printed again with its line break when it is kept. It reads
+/// nothing else: not `daemon.log.1`, not the lockfile.
 pub const LOG_SCRIPT: Script = checked(concat!(
     home!(),
     "g=\"$h/run/daemon.log\"; s=0; if [ -f \"$g\" ]; then ",
     "s=\"$(wc -c < \"$g\" | tr -d \" \")\"; fi; ",
     "printf \"log_bytes=%s\" \"$s\"; echo; echo log_begin=1; ",
-    "q=\"$s\"; ",
+    "if [ -f \"$g\" ]; then tail -c 262144 \"$g\" | { IFS= read -r f; ",
+    "z=\"$(wc -c < \"$g\" 2>/dev/null | tr -d \" \")\"; d=; for y in \"$s\" \"$z\"; do q=\"$y\"; ",
     digits!(),
-    "if [ -f \"$g\" ]; then if [ -n \"$t\" ] && [ \"$s\" -gt 262144 ] 2>/dev/null; then ",
-    "tail -c 262144 \"$g\" | sed 1d | tail -n 200; ",
-    "else tail -c 262144 \"$g\" | tail -n 200; fi; fi",
+    "if [ -n \"$t\" ] && [ \"$y\" -gt 262144 ] 2>/dev/null; then d=1; fi; done; ",
+    "if [ -z \"$d\" ]; then printf \"%s\" \"$f\"; echo; fi; cat; } | tail -n 200; fi",
 ));
 
 #[cfg(all(test, unix))]
@@ -2522,6 +2536,32 @@ mod tests {
         entry_ends(stream).len().to_string()
     }
 
+    /// `left/stuck/file`, in a folder no one may write in (0500), so that a
+    /// copy cannot remove `left`, while `copy` runs: what it answered. The
+    /// folder is made writable again before this returns, also when it
+    /// panics, before the machine's scratch folder goes. None (and nothing
+    /// run) where the file system lets this user write in it anyway (root).
+    fn with_an_earlier_copy_stuck(left: &Path, copy: impl FnOnce() -> String) -> Option<String> {
+        struct Restore<'a>(&'a Path);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let stuck = left.join("stuck");
+        std::fs::create_dir_all(&stuck).unwrap();
+        std::fs::write(stuck.join("file"), "").unwrap();
+        std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let _restore = Restore(&stuck);
+        let probe = stuck.join("probe");
+        if std::fs::write(&probe, "").is_ok() {
+            std::fs::remove_file(&probe).unwrap();
+            eprintln!("skipped an earlier copy that stays: this user can write in a 0500 folder");
+            return None;
+        }
+        Some(copy())
+    }
+
     fn copies(m: &Machine) {
         let shell = m.shell;
         let home = m.home().join("copies");
@@ -2617,6 +2657,33 @@ mod tests {
         let out = copy(&["~/copies", STAND_IN_LINE, "4"], &good);
         assert_eq!(out, "copied=0\nfailed=the copy was cut short\n", "{shell}");
         untouched("more entries");
+        // An earlier copy that cannot be removed (a folder in it that
+        // cannot be emptied): the copy fails before it unpacks anything,
+        // rather than moving its own into that one.
+        for left in [&new, &part] {
+            if let Some(out) =
+                with_an_earlier_copy_stuck(left, || copy(&["~/copies", STAND_IN_LINE, &all], &good))
+            {
+                assert_eq!(
+                    out, "copied=0\nfailed=an earlier copy could not be removed there\n",
+                    "{shell} {left:?}"
+                );
+                for dir in [&new, &part] {
+                    let names: Vec<_> = std::fs::read_dir(dir)
+                        .map(|list| list.map(|e| e.unwrap().file_name()).collect())
+                        .unwrap_or_default();
+                    let expected: &[&str] = if dir == left { &["stuck"] } else { &[] };
+                    assert_eq!(names, expected, "{shell} {left:?}: {dir:?}");
+                }
+                assert_eq!(
+                    std::fs::read(home.join("bin").join("smithagentsd")).unwrap(),
+                    old,
+                    "{shell}"
+                );
+                assert!(alive(&pid), "{shell}");
+            }
+            std::fs::remove_dir_all(left).unwrap();
+        }
         // A count that is not a number: refused before anything is made.
         for count in ["", "5x", "-5", "5 ", "a[$(touch pwned)]"] {
             let out = copy(&["~/never", STAND_IN_LINE, count], &good);
@@ -2776,6 +2843,30 @@ mod tests {
             parse_log(&log()).unwrap().lines,
             ["first", "second"],
             "{shell}"
+        );
+        // A log that grew past the window after its size was first read (a
+        // `wc` that says 100 bytes the first time it is asked, the truth
+        // after): the cut first line is dropped all the same.
+        let text = sized(&format!("start {digits}\n"), 20);
+        std::fs::write(run.join("daemon.log"), &text).unwrap();
+        let calls = quoted(m.path("wc.calls"));
+        m.stand_in_program(
+            "wc",
+            &format!(
+                "if [ \"$(/usr/bin/wc -l < {calls} | tr -d \" \")\" = 1 ]; then echo 100; exit 0; fi\n\
+                 exec /usr/bin/wc \"$@\""
+            ),
+        );
+        let out = log();
+        std::fs::remove_file(m.path("bin").join("wc")).unwrap();
+        assert!(out.starts_with("log_bytes=100\n"), "{shell}");
+        let read = parse_log(&out).unwrap();
+        assert!(
+            read.lines
+                .iter()
+                .all(|line| !line.contains(|c: char| c.is_ascii_digit())),
+            "{shell}: {:?}",
+            &read.lines[0][..read.lines[0].len().min(80)]
         );
     }
 
