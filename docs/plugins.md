@@ -1591,7 +1591,10 @@ appears exactly in the turn's assistant text (streamed and kept), its tool
 lines, its result and its failure, and in every string of a polish pass's
 answer (object keys too), before any of it is kept, published or logged.
 Every value of `[agent_env]` is masked so, secret or not: a gateway's
-address or a folder's path given there shows as its mark too.
+address or a folder's path given there shows as its mark too. A variable
+whose name holds a value given with it (another variable's, such as a token
+pasted as a key, or its own) is `[secret]` everywhere instead, so that its
+mark puts no value where one was printed.
 In the log a value is `[secret]`, and so is a `[NAME]` mark. In a polished
 intent's title a value is `[secret]` too: the title becomes the intent's
 slug, and so its branch and its folder, and can become a pull request's
@@ -1621,7 +1624,8 @@ masking cannot do, as the masking module
   other text on the same line. A tail that is only the middle of a value of
   one line, whose end was never read (the program stopped writing, or the
   harness stopped reading), shows that middle.
-- The mask `[NAME]` tells a reader which variable was printed.
+- The mask `[NAME]` tells a reader which variable was printed. A
+  variable whose name holds a value is `[secret]`, which does not.
 - Where two values overlap in a text (the end of one is the start of the
   other), the one that starts first is masked whole and what is left of
   the other is left.

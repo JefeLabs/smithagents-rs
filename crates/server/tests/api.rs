@@ -852,6 +852,75 @@ async fn a_message_is_refused_on_both_routes_while_the_environment_does_not_reso
     );
 }
 
+// A variable whose name holds a value (here a token pasted as a key holds
+// another variable's) is `[secret]` in the transcript the daemon keeps and
+// in the events it publishes, so its mark puts no value there; an ordinary
+// variable's mark is its name.
+#[tokio::test]
+async fn a_name_that_holds_a_value_is_marked_secret_in_what_a_turn_keeps_and_publishes() {
+    let harness = FakeHarness::scripted(vec![vec![
+        text("token zz-a1-api-5ecret, other ab12cd34ef"),
+        HarnessEvent::ToolUse {
+            name: "Bash".into(),
+            summary: "echo zz-a1-api-5ecret".into(),
+        },
+        completed(),
+    ]]);
+    let fx = fixture(harness, 1024).await;
+    let agent = fx.create_agent(&fx.add_repo().await).await;
+    fx.env.give(&[
+        ("TOKEN_ab12cd34ef", "zz-a1-api-5ecret"),
+        ("OTHER", "ab12cd34ef"),
+    ]);
+    let messages = format!("/v1/agents/{}/messages", agent.id);
+    let (status, body) = fx
+        .call(Method::POST, &messages, Some(json!({ "text": "hi" })))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    wait_agent_state(&fx, agent.id, "done").await;
+
+    let (status, body) = fx.call(Method::GET, &messages, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let kept: Vec<(&str, &str)> = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| (m["role"].as_str().unwrap(), m["text"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            ("user", "hi"),
+            ("assistant", "token [secret], other [OTHER]"),
+            ("tool", "Bash: echo [secret]"),
+        ]
+    );
+    let backlog = fx.state.bus.subscribe(Some(0)).unwrap().backlog;
+    let published: Vec<String> = backlog
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::TurnDelta { agent_id, text, .. } if *agent_id == agent.id => {
+                Some(text.clone())
+            }
+            EventKind::MessageAppended(m) if m.agent_id == agent.id => Some(m.text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        published,
+        [
+            "hi",
+            "token [secret], other [OTHER]",
+            "token [secret], other [OTHER]",
+            "Bash: echo [secret]",
+        ]
+    );
+    let all = serde_json::to_string(&backlog).unwrap();
+    for held in ["5ecret", "ab12cd34ef", "TOKEN_"] {
+        assert!(!all.contains(held), "{held:?} is in an event");
+    }
+}
+
 // The refusal's line gives the failure's class and the agent: at `warn`
 // once, then at `debug` until an environment resolves again. Neither a
 // token pasted as an `[agent_env]` name, which the sentence names, nor a

@@ -9,6 +9,12 @@
 //! answer, object keys included; [`masked_events`] does it in a turn's
 //! events as they stream.
 //!
+//! A variable whose name holds a value masked here (another variable's, a
+//! token pasted as a key, or its own) is marked `[secret]` in every form,
+//! kept, published and logged: its `[NAME]` would put that value where
+//! another was printed. [`Masker::new`] decides it once, for each name the
+//! log's masking would change.
+//!
 //! A value is matched without the `\r` and `\n` at its end (a key pasted
 //! into a file often keeps one, and a line of output never ends with one),
 //! and masked only when what is left is [`MIN_MASKED_BYTES`] or more; a line
@@ -59,7 +65,8 @@
 //!   printed with other text on the same line. A tail that is only the
 //!   middle of a value of one line, whose end was never read (the program
 //!   stopped writing, or the harness stopped reading), shows that middle.
-//! - The mask `[NAME]` tells a reader which variable was printed.
+//! - The mask `[NAME]` tells a reader which variable was printed. A
+//!   variable whose name holds a value is `[secret]`, which does not.
 //! - Where two values overlap in a text (the end of one is the start of the
 //!   other), the one that starts first is masked whole and what is left of
 //!   the other is left: `aaa-5ecret-zzz-5ecret-aaa`, with the values
@@ -69,15 +76,13 @@
 //!   beside it would make up together is not masked.
 //! - In an answer, a number, a boolean and null are not text and are left
 //!   (the polish pass's schemas ask for strings only).
-//! - In the log, a variable's mark is found as `[NAME]` and as the name
-//!   masked for the log (`[TOKEN_[secret]]` for a name that holds another
-//!   variable's value); a value that overlaps a mark's bracket without
-//!   holding the whole mark breaks both forms, and what is left of the mark,
-//!   a part of the name, shows beside the value's `[secret]`.
+//! - In the log, a value that overlaps a mark's bracket without holding the
+//!   whole mark breaks the mark, and what is left of it, a part of the name,
+//!   shows beside the value's `[secret]`.
 //!
 //! A value's bytes are read through one function, `matched`, the only call
 //! of `Secret::expose` here: [`Masker::new`] takes each value's length and
-//! first byte, `Masker::next` compares a value with the text, and the stderr
+//! first byte (and masks each name once), `Masker::next` compares a value with the text, and the stderr
 //! tail's rules (`Masker::line_at`, `Masker::end_at_cut`) compare a value's
 //! lines and ends with the tail. Nothing here logs, and no error carries
 //! text.
@@ -106,30 +111,33 @@ pub(crate) const MIN_CUT_FRAGMENT_BYTES: usize = 4;
 const CUT: char = '…';
 /// What a value is replaced by in a text for the log.
 const LOGGED_MASK: &str = "[secret]";
+/// The name the mark of a variable shows when its own name holds a value:
+/// its mark is then [`LOGGED_MASK`] in every form.
+const HOLDS_A_VALUE: &str = "secret";
 
 /// The values given to one turn or pass, as `Secret`s, longest first. `Debug`
-/// names only.
+/// prints the names the marks show, only.
 ///
 /// That `Debug` (the plan's) prints variables' names, which are keys of
 /// `secrets.toml`: it is never logged. A text that is logged goes through
 /// [`Masker::mask_for_log`], whose mask names nothing.
 pub(crate) struct Masker {
     /// Each value whose [`matched`] part is [`MIN_MASKED_BYTES`] or more,
-    /// with its variable's name: longest first, then by name.
+    /// with the name its mark shows: longest first, then by its variable's
+    /// name. That is the variable's name, or [`HOLDS_A_VALUE`] for a name
+    /// that holds a value masked here (its own included): its mark `[NAME]`
+    /// would put that value where another was printed, so its mark is
+    /// `[secret]` in every form.
     values: Vec<(String, Secret)>,
     /// Whether a value begins with this byte. Where the text's byte begins
     /// none, no value starts.
     starts: [bool; 256],
-    /// For each of `values`, in its order, its variable's mark as the log
-    /// masks it: `[` and the name masked for the log, then `]`. It holds no
-    /// value's text: for a name that holds another variable's value it is the
-    /// broken form (`[TOKEN_[secret]]`); for any other name it is `[NAME]`.
-    logged_marks: Vec<String>,
 }
 
 impl Masker {
     /// The values of `env` of [`MIN_MASKED_BYTES`] or more, each without the
-    /// line break at its end.
+    /// line break at its end. Whether a name holds a value is decided here,
+    /// once: a name that the log's masking would change.
     pub(crate) fn new(env: &AgentEnv) -> Masker {
         let mut values: Vec<(String, Secret)> = env
             .iter()
@@ -146,20 +154,17 @@ impl Masker {
                 starts[usize::from(first)] = true;
             }
         }
-        let mut masker = Masker {
-            values,
-            starts,
-            logged_marks: Vec::new(),
-        };
-        masker.logged_marks = masker
+        let mut masker = Masker { values, starts };
+        let holds: Vec<bool> = masker
             .values
             .iter()
-            .map(|(name, _)| {
-                let mut mark = String::new();
-                Mask::Name.put(&mut mark, &masker.masked(name, false, Mask::Log));
-                mark
-            })
+            .map(|(name, _)| masker.masked(name, false, Mask::Log) != *name)
             .collect();
+        for ((name, _), holds) in masker.values.iter_mut().zip(holds) {
+            if holds {
+                HOLDS_A_VALUE.clone_into(name);
+            }
+        }
         masker
     }
 
@@ -179,17 +184,15 @@ impl Masker {
     /// becomes `[secret]` too, so a text made from one masked already (an
     /// error that quotes a polish pass's masked answer) names none either.
     /// The values go first, so a value is masked whole whatever it holds;
-    /// then each mark is found in two forms, `[NAME]` and the name as the
-    /// values' masking leaves it (a name can hold another variable's value).
+    /// then each mark. A name that holds a value has the mark `[secret]`
+    /// already.
     pub(crate) fn mask_for_log(&self, text: &str) -> String {
         let mut logged = self.masked(text, false, Mask::Log);
-        for ((name, _), logged_mark) in self.values.iter().zip(&self.logged_marks) {
+        for (name, _) in &self.values {
             let mut mark = String::new();
             Mask::Name.put(&mut mark, name);
-            for form in [logged_mark, &mark] {
-                if logged.contains(form.as_str()) {
-                    logged = logged.replace(form.as_str(), LOGGED_MASK);
-                }
+            if mark != LOGGED_MASK && logged.contains(mark.as_str()) {
+                logged = logged.replace(mark.as_str(), LOGGED_MASK);
             }
         }
         logged
@@ -1747,19 +1750,105 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_name_that_holds_another_variables_value_is_logged_without_any_of_it() {
-        // A token pasted as a key holds what another variable gives.
-        let m = Masker::new(&env_of(&[
+    /// Variables whose names hold a value: one holds another's (a token
+    /// pasted as a key), one its own; and two ordinary ones.
+    fn names_that_hold_values() -> Masker {
+        Masker::new(&env_of(&[
             ("TOKEN_ab12cd34ef", "zz-5ecret-token"),
             ("OTHER", "ab12cd34ef"),
-        ]));
-        let printed = "printed zz-5ecret-token and ab12cd34ef";
+            ("KEY_own5ecret99", "own5ecret99"),
+            ("GH_TOKEN", "ghx-12345-5ecret"),
+        ]))
+    }
+
+    // A variable whose name holds a value has the mark `[secret]` in every
+    // form: `[NAME]` would put that value where another (or its own) was
+    // printed. An ordinary name keeps its mark, byte for byte.
+    #[test]
+    fn a_name_that_holds_a_value_is_marked_secret_in_what_a_turn_keeps_and_publishes() {
+        let m = names_that_hold_values();
+        assert_eq!(
+            format!("{m:?}"),
+            r#"Masker(["GH_TOKEN", "secret", "secret", "OTHER"])"#
+        );
+        let out = masked(
+            m,
+            vec![
+                text("printed zz-5ecret-token and ab12cd"),
+                text("34ef, own5ecret99 too"),
+                tool("Bash", "echo zz-5ecret-token ghx-12345-5ecret"),
+                completed(Some("result own5ecret99")),
+                failed(&format!(
+                    "claude exited with exit status: 1{STDERR_TAIL}zz-5ecret-token"
+                )),
+            ],
+        );
+        assert_eq!(texts(&out), "printed [secret] and [OTHER], [secret] too");
+        let others: Vec<&HarnessEvent> = out
+            .iter()
+            .filter(|event| !matches!(event, HarnessEvent::AssistantText { .. }))
+            .collect();
+        assert_eq!(
+            others,
+            [
+                &tool("Bash", "echo [secret] [GH_TOKEN]"),
+                &completed(Some("result [secret]")),
+                &failed(&format!(
+                    "claude exited with exit status: 1{STDERR_TAIL}[secret]"
+                )),
+            ]
+        );
+        let all = format!("{out:?}");
+        for held in ["5ecret", "ab12cd34ef", "TOKEN_", "KEY_"] {
+            assert!(!all.contains(held), "{held:?} in {all}");
+        }
+    }
+
+    #[test]
+    fn a_name_that_holds_a_value_is_marked_secret_in_a_polish_answer() {
+        let m = names_that_hold_values();
+        let mut answer = json!({
+            "title": "Fix zz-5ecret-token",
+            "kind": "own5ecret99",
+            "items": ["ab12cd34ef and ghx-12345-5ecret"],
+            "zz-5ecret-token": "a key",
+        });
+        m.mask_json(&mut answer);
+        assert_eq!(
+            answer.to_string(),
+            json!({
+                "title": "Fix [secret]",
+                "kind": "[secret]",
+                "items": ["[OTHER] and [GH_TOKEN]"],
+                "[secret]": "a key",
+            })
+            .to_string()
+        );
+    }
+
+    #[test]
+    fn a_name_that_holds_a_value_is_marked_secret_in_the_log() {
+        let m = names_that_hold_values();
+        let printed = "a zz-5ecret-token b ab12cd34ef c own5ecret99 d ghx-12345-5ecret";
         let masked = m.mask(printed);
-        assert_eq!(masked, "printed [TOKEN_ab12cd34ef] and [OTHER]");
-        // Masked already or not, nothing of the name is left.
-        assert_eq!(m.mask_for_log(&masked), "printed [secret] and [secret]");
-        assert_eq!(m.mask_for_log(printed), "printed [secret] and [secret]");
+        assert_eq!(masked, "a [secret] b [OTHER] c [secret] d [GH_TOKEN]");
+        let logged = "a [secret] b [secret] c [secret] d [secret]";
+        assert_eq!(m.mask_for_log(printed), logged);
+        assert_eq!(m.mask_for_log(&masked), logged);
+        // A masker whose names hold no value marks each by its name, as it
+        // always did.
+        let ordinary = Masker::new(&env_of(&[
+            ("OTHER", "ab12cd34ef"),
+            ("GH_TOKEN", "ghx-12345-5ecret"),
+        ]));
+        assert_eq!(
+            ordinary.mask("a ab12cd34ef b ghx-12345-5ecret"),
+            "a [OTHER] b [GH_TOKEN]"
+        );
+        // The mark of such a name is the log's mask.
+        let mut mark = String::new();
+        Mask::Name.put(&mut mark, HOLDS_A_VALUE);
+        assert_eq!(mark, LOGGED_MASK);
     }
 
     #[test]
@@ -1795,16 +1884,15 @@ mod tests {
         ]));
         let printed = "a zz-5ecret-token b abc[GH_TOKEN]def c ghx-12345-5ecret d ab12cd34ef";
         let masked = m.mask(printed);
-        assert_eq!(
-            masked,
-            "a [TOKEN_ab12cd34ef] b [WRAPPED] c [GH_TOKEN] d [OTHER]"
-        );
+        assert_eq!(masked, "a [secret] b [WRAPPED] c [GH_TOKEN] d [OTHER]");
         let logged = "a [secret] b [secret] c [secret] d [secret]";
         assert_eq!(m.mask_for_log(printed), logged);
         assert_eq!(m.mask_for_log(&masked), logged);
+        // The name written out in brackets is no mark the masker puts in:
+        // its value is masked as anywhere, and the rest is text.
         assert_eq!(
             m.mask_for_log("x [TOKEN_ab12cd34ef] y abc[GH_TOKEN]def"),
-            "x [secret] y [secret]"
+            "x [TOKEN_[secret]] y [secret]"
         );
     }
 
@@ -1830,12 +1918,12 @@ mod tests {
             ("AB12CD34EF", "zz-5ecret-other"),
         ]));
         let masked = m.mask("x zz-5ecret-other y");
-        assert_eq!(masked, "x [AB12CD34EF] y");
+        assert_eq!(masked, "x [secret] y");
         assert_eq!(m.mask_for_log(&masked), "x [secret] y");
-        // The name's form in the log is `[[secret]]`; a lone `[secret]` is left.
+        // `[secret]` is every form of its mark: nothing else is rewritten.
         assert_eq!(
             m.mask_for_log("a [secret] b [[secret]] c"),
-            "a [secret] b [secret] c"
+            "a [secret] b [[secret]] c"
         );
     }
 
