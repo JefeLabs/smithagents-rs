@@ -41,15 +41,19 @@ pub enum CommandState {
     TooOld {
         found: semver::Version,
     },
+    /// Found at `path`, but a `min_version` is set and `<name> --version`
+    /// printed no version (or failed), so it cannot be said to be new enough.
+    /// A plugin reads it as `needs_setup` (`could not read its version`),
+    /// except an agent provider's command, which runs with a warning.
+    UnknownVersion {
+        path: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MissingReason {
     /// No executable of that name in the search path.
     NotFound,
-    /// Found, but a `min_version` is set and `<name> --version` printed no
-    /// version (or failed), so it cannot be said to be new enough.
-    UnreadableVersion,
 }
 
 /// Why [`CommandFinder::install`] did not install the command. Carries nothing
@@ -254,9 +258,7 @@ impl CommandFinder {
         .ok()
         .flatten();
         match line.as_deref().and_then(first_version) {
-            None => CommandState::Missing {
-                reason: MissingReason::UnreadableVersion,
-            },
+            None => CommandState::UnknownVersion { path },
             Some(found) if found < *min => CommandState::TooOld { found },
             Some(found) => CommandState::Ready {
                 path,
@@ -630,5 +632,14 @@ mod tests {
         );
         assert_eq!(v("git version 2.39"), None);
         assert_eq!(v(""), None);
+    }
+
+    #[test]
+    fn the_agent_programs_version_lines_are_read() {
+        // As the design recorded them (Claude Code 2.1.332, Codex 0.151.0, agy 1.5.18).
+        let v = |s: &str| first_version(s).map(|v| v.to_string());
+        assert_eq!(v("2.1.332 (Claude Code)").as_deref(), Some("2.1.332"));
+        assert_eq!(v("codex-cli 0.151.0").as_deref(), Some("0.151.0"));
+        assert_eq!(v("1.5.18").as_deref(), Some("1.5.18"));
     }
 }

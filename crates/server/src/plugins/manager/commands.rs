@@ -98,9 +98,7 @@ pub(crate) fn missing_command(decl: &CommandDecl, state: &CommandState) -> Optio
         CommandState::Missing {
             reason: MissingReason::NotFound,
         } => "not installed".to_string(),
-        CommandState::Missing {
-            reason: MissingReason::UnreadableVersion,
-        } => "could not read its version".to_string(),
+        CommandState::UnknownVersion { .. } => "could not read its version".to_string(),
         CommandState::TooOld { .. } => match &decl.min_version {
             Some(min) => format!("older than the required version {min}"),
             None => "too old".to_string(),

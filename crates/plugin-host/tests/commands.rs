@@ -205,20 +205,18 @@ async fn an_older_version_is_too_old() {
 }
 
 #[tokio::test]
-async fn a_version_that_cannot_be_read_is_missing_only_when_a_minimum_is_set() {
+async fn a_version_that_cannot_be_read_is_unknown_only_when_a_minimum_is_set() {
     let dir = TempDir::new().unwrap();
     let path = fake_gh(dir.path(), "gh development build\\n");
     let f = finder(&dir);
     assert_eq!(
         f.check(&decl("gh", Some("2.40.0"), &[])).await,
-        CommandState::Missing {
-            reason: MissingReason::UnreadableVersion
-        }
+        CommandState::UnknownVersion { path: path.clone() }
     );
     assert_eq!(
         f.check(&decl("gh", None, &[])).await,
         CommandState::Ready {
-            path,
+            path: path.clone(),
             version: None
         }
     );
@@ -227,9 +225,7 @@ async fn a_version_that_cannot_be_read_is_missing_only_when_a_minimum_is_set() {
     script(dir.path(), "gh", "echo 'gh version 2.41.0'; exit 1");
     assert_eq!(
         f.check(&decl("gh", Some("2.40.0"), &[])).await,
-        CommandState::Missing {
-            reason: MissingReason::UnreadableVersion
-        }
+        CommandState::UnknownVersion { path }
     );
 }
 
@@ -549,8 +545,8 @@ async fn more_than_64_kib_of_output_is_refused() {
     );
     assert_eq!(
         finder(&dir).check(&decl("gh", Some("2.40.0"), &[])).await,
-        CommandState::Missing {
-            reason: MissingReason::UnreadableVersion
+        CommandState::UnknownVersion {
+            path: dir.path().join("gh")
         }
     );
     let err = finder(&dir)
