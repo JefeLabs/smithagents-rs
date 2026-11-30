@@ -14,7 +14,7 @@ use std::ffi::{OsStr, OsString};
 use std::future::{Future, IntoFuture as _};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
@@ -315,9 +315,10 @@ async fn run(
 
     let bus = EventBus::new(EVENT_BUFFER);
     // Before `--claude-bin` goes to the harness, which runs it as given.
-    let commands = program_finder(&opts, std::env::var_os(NO_PROGRAM_LOOKUP).as_deref());
+    let no_lookup = std::env::var_os(NO_PROGRAM_LOOKUP);
+    let commands = program_finder(&opts, no_lookup.as_deref());
     let harness = Arc::new(ClaudeCodeHarness {
-        bin: opts.claude_bin,
+        bin: harness_program(opts.claude_bin, no_lookup.as_deref(), &paths.home),
     });
     let service = AgentService::new(
         store.clone(),
@@ -468,6 +469,21 @@ fn program_finder(opts: &Options, no_lookup: Option<&OsStr>) -> CommandFinder {
         },
     );
     guard_program_lookup(finder, no_lookup)
+}
+
+/// The program an agent's turn and a polish pass run. A flag wins: the file
+/// or name `--claude-bin` gives (`claude_bin`). Without one (the flag's
+/// default is the command's own name, which overrides nothing, as in
+/// [`program_finder`]): when `no_lookup`, the value of
+/// SMITHAGENTS_NO_PROGRAM_LOOKUP, is exactly `1`, a path in the daemon's
+/// `home` where nothing is, named for why, so a turn fails as it does for a
+/// missing program and nothing of this computer runs; else `claude`, found
+/// on the daemon's `PATH` as before.
+fn harness_program(claude_bin: PathBuf, no_lookup: Option<&OsStr>, home: &Path) -> PathBuf {
+    if claude_bin.as_os_str() == "claude" && no_lookup == Some(OsStr::new("1")) {
+        return home.join(format!("no-claude-while-{NO_PROGRAM_LOOKUP}-is-1"));
+    }
+    claude_bin
 }
 
 /// Finds the plugins, builds a runtime for each and starts the manager with
@@ -878,5 +894,66 @@ mod tests {
         assert!(flagged.looks_up("claude"));
         assert!(!flagged.looks_up("agy"));
         assert!(!flagged.looks_up("codex"));
+    }
+
+    /// `--claude-bin` as [`parse_args`] reads it from `args`.
+    fn claude_bin(args: &[&str]) -> PathBuf {
+        match parse(args) {
+            Ok(Invocation::Run(o)) => o.claude_bin,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn with_the_guard_on_a_turn_runs_the_flag_s_program() {
+        let home = Path::new("/path/to/home");
+        for flag in ["/bin/fake", "claude-dev"] {
+            assert_eq!(
+                harness_program(
+                    claude_bin(&["--claude-bin", flag]),
+                    Some(OsStr::new("1")),
+                    home
+                ),
+                PathBuf::from(flag)
+            );
+        }
+    }
+
+    #[test]
+    fn with_the_guard_off_a_turn_runs_the_flag_s_program() {
+        let home = Path::new("/path/to/home");
+        for off in [None, Some("0"), Some("")] {
+            assert_eq!(
+                harness_program(
+                    claude_bin(&["--claude-bin", "/bin/fake"]),
+                    off.map(OsStr::new),
+                    home
+                ),
+                PathBuf::from("/bin/fake"),
+                "{off:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn with_the_guard_on_and_no_flag_a_turn_runs_a_path_in_the_home_where_nothing_is() {
+        let home = Path::new("/path/to/home");
+        assert_eq!(
+            harness_program(claude_bin(&[]), Some(OsStr::new("1")), home),
+            home.join("no-claude-while-SMITHAGENTS_NO_PROGRAM_LOOKUP-is-1")
+        );
+    }
+
+    #[test]
+    fn with_the_guard_off_and_no_flag_a_turn_runs_claude() {
+        let home = Path::new("/path/to/home");
+        // Unset, `0` and empty leave it off.
+        for off in [None, Some("0"), Some("")] {
+            assert_eq!(
+                harness_program(claude_bin(&[]), off.map(OsStr::new), home),
+                PathBuf::from("claude"),
+                "{off:?}"
+            );
+        }
     }
 }

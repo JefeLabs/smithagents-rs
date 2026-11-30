@@ -2648,3 +2648,82 @@ async fn the_program_flags_give_the_agent_providers_their_files() {
     );
     assert!(daemon.exited().is_none());
 }
+
+// Under the guard, a daemon given no `--claude-bin` runs no `claude` for an
+// agent's turn: the turn fails as it does for a missing program. A stand-in
+// named `claude`, first on the daemon's `PATH`, only writes a marker: were
+// the guard broken, it would run there, never this computer's own program.
+#[tokio::test]
+async fn under_the_guard_a_daemon_given_no_claude_bin_runs_no_claude_for_a_turn() {
+    use smithagents_server::plugins::NO_PROGRAM_LOOKUP;
+    use std::os::unix::fs::PermissionsExt;
+
+    assert_eq!(
+        std::env::var_os(NO_PROGRAM_LOOKUP).as_deref(),
+        Some(OsStr::new("1")),
+        "{NO_PROGRAM_LOOKUP} is 1 in every program cargo runs here \
+         (.cargo/config.toml): run the tests through cargo"
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let marker = tmp.path().join("claude.ran");
+    let marker_text = marker.to_str().unwrap();
+    assert!(
+        !marker_text.contains('\''),
+        "a path with a quote: {marker_text}"
+    );
+    let claude = bin.join("claude");
+    std::fs::write(&claude, format!("#!/bin/sh\n: > '{marker_text}'\n")).unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .unwrap();
+    // Started as `Daemon::spawn` starts one, but without `--claude-bin`.
+    let log = tmp.path().join("daemon.log");
+    let out = File::create(&log).unwrap();
+    let err = out.try_clone().unwrap();
+    let mut cmd = Command::new(DAEMON);
+    cmd.arg("--home")
+        .arg(&home)
+        .stdin(Stdio::null())
+        .stdout(out)
+        .stderr(err)
+        .env_remove("SMITHAGENTS_HOME")
+        .env(NO_PROGRAM_LOOKUP, "1")
+        .env("PATH", &path);
+    let mut daemon = Daemon {
+        child: cmd.spawn().unwrap(),
+        log,
+    };
+    let info = daemon.wait_for_lockfile(&home).await;
+    let client = smithagents_client::Client::new(&info);
+
+    let folder = tmp.path().join("folder");
+    std::fs::create_dir(&folder).unwrap();
+    let plain = client
+        .add_repo(&folder, AddSourceControl::None)
+        .await
+        .unwrap();
+    let agent = client.create_agent(plain.id).await.unwrap();
+    client.send_message(agent.id, "hello").await.unwrap();
+    let ended = turn_ended(&client, &daemon, agent.id).await;
+    assert!(
+        !marker.exists(),
+        "the stand-in named claude ran; log:\n{}",
+        daemon.log_text()
+    );
+    assert_eq!(ended.state, AgentState::Dead, "log:\n{}", daemon.log_text());
+    let reply = client.messages(agent.id, 0).await.unwrap();
+    // ENOENT: what the start of a program that is not there fails with.
+    assert_eq!(
+        reply.last().map(|m| m.text.clone()),
+        Some(format!(
+            "Agent process failed: failed to spawn harness process: {}",
+            std::io::Error::from_raw_os_error(2)
+        ))
+    );
+    assert!(daemon.exited().is_none(), "log:\n{}", daemon.log_text());
+}

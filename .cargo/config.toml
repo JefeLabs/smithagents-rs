@@ -6,9 +6,10 @@ plugins = "run -p smithagents-plugins-tool --"
 # and `cargo run`. With it, a daemon looks `claude`, `agy` and `codex` up
 # nowhere and finds each only where its flag (`--claude-bin`, `--agy-bin`,
 # `--codex-bin`) gives it, so a test's daemon that forgot a flag runs none
-# of the three to read its plugins. It does not change what an agent's turn
-# runs (`--claude-bin` as given) or what an install runs (mise). cargo keeps
-# a value that is already set: for one run that should find the programs,
-# start it with `SMITHAGENTS_NO_PROGRAM_LOOKUP=0 cargo run ...`.
+# of the three to read its plugins; one given no `--claude-bin` runs no
+# `claude` for an agent's turn or a polish pass either (the turn fails as
+# for a missing program). It does not change what an install runs (mise).
+# cargo keeps a value that is already set: for one run that should find
+# the programs, start it with `SMITHAGENTS_NO_PROGRAM_LOOKUP=0 cargo run ...`.
 [env]
 SMITHAGENTS_NO_PROGRAM_LOOKUP = "1"

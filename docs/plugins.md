@@ -2010,7 +2010,9 @@ HTTPS through the host.
   daemon looks up instead of the command's. Each flag's default is the
   command's own name, which changes nothing. A daemon started with
   `SMITHAGENTS_NO_PROGRAM_LOOKUP` set to `1` finds `claude`, `agy` and
-  `codex` only where a flag gives them; the repository's tests set it.
+  `codex` only where a flag gives them, and, given no `--claude-bin`, runs
+  no `claude` for an agent's turn or a polish pass either; the
+  repository's tests set it.
 - **Version.** With `min_version`, the daemon runs `<command> --version` and
   compares the first version in the first line. Without `min_version` the
   command is not run to check it. An agent provider's command is run with
