@@ -257,7 +257,8 @@ A **hidden character** is a control character, or one that draws nothing
 (or only a blank) or reorders or breaks the text around it: U+00AD,
 U+034F, U+061C, U+115F to U+1160, U+17B4 to U+17B5, U+180B to U+180F,
 U+200B to U+200F, U+2028 to U+202E, U+2060 to U+206F, U+2800, U+3164,
-U+FE00 to U+FE0F, U+FEFF, U+FFA0, U+FFF0 to U+FFFB, U+1BCA0 to U+1BCA3,
+U+FE00 to U+FE0F, U+FEFF, U+FFA0, U+FFF0 to U+FFFB, U+13430 to U+1343F,
+U+16FE4, U+1BCA0 to U+1BCA3, U+1D159,
 U+1D173 to U+1D17A and U+E0000 to U+E0FFF. A label holding one could read as
 blank or as another, so it is refused; the zero-width joiner (U+200D) and the
 variation selector U+FE0F are hidden too, so a label holding a joined emoji
