@@ -1625,8 +1625,19 @@ fn an_overriding_name_is_looked_up_in_place_of_the_command_s() {
         )
     };
     assert_eq!(named("gh-dev").find("gh"), Some(dev));
+    // Both are there to be found: only the name rule refuses them.
+    script(dir.path(), "Gh Dev", "exit 0");
     assert_eq!(named("Gh Dev").find("gh"), None);
-    assert_eq!(named("../gh").find("gh"), None);
+    let sub = dir.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    let from_sub = CommandFinder::new(vec![sub]).with_override(
+        "gh",
+        CommandOverride {
+            flag: "--gh-bin".into(),
+            to: OverrideTo::Name("../gh".into()),
+        },
+    );
+    assert_eq!(from_sub.find("gh"), None, "<dir>/sub/../gh is <dir>/gh");
 }
 
 #[tokio::test]
@@ -1678,6 +1689,19 @@ async fn an_overridden_command_is_never_installed() {
     assert_eq!(
         e.to_string(),
         "this daemon was started with --gh-bin, so it runs that file; an install would not change what runs"
+    );
+}
+
+#[tokio::test]
+async fn an_override_is_refused_before_mise_is_looked_for() {
+    let (dir, elsewhere) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    // No mise in the folders: the flag is named, not mise's absence.
+    let f = finder(&dir).with_override("gh", at(&elsewhere.path().join("gh")));
+    assert_eq!(
+        f.install(&decl("gh", None, &[("mise", "gh")])).await,
+        Err(InstallError::Overridden {
+            flag: "--gh-bin".into()
+        })
     );
 }
 
@@ -1753,4 +1777,22 @@ fn an_overriding_name_is_a_bare_name_held_to_the_trust_rule() {
         None,
         "never the folders' gh instead"
     );
+}
+
+#[test]
+fn a_finder_s_debug_never_prints_an_override_s_file() {
+    let file = Path::new("/made-up-root/someone-s-folder/claude-build-7");
+    let f = CommandFinder::new(vec![]).with_override(
+        "claude",
+        CommandOverride {
+            flag: "--claude-bin".into(),
+            to: OverrideTo::Path(file.to_owned()),
+        },
+    );
+    for text in [format!("{f:?}"), format!("{f:#?}")] {
+        assert!(text.contains("--claude-bin"), "{text}");
+        for part in ["made-up-root", "someone-s-folder", "claude-build-7"] {
+            assert!(!text.contains(part), "{part} in {text}");
+        }
+    }
 }

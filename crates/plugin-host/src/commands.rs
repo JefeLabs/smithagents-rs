@@ -157,14 +157,24 @@ pub enum CommandRunError {
     Failed { status: Option<i32> },
 }
 
-/// What a daemon flag says about one command.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What a daemon flag says about one command. Its `Debug` prints no file
+/// (`Path(..)`), so a finder or a config that holds one can never log it.
+#[derive(Clone, PartialEq, Eq)]
 pub enum OverrideTo {
     /// This file, as given: no lookup, and no check of who owns it or who
     /// can write it.
     Path(PathBuf),
     /// This name, looked up in place of the command's own.
     Name(String),
+}
+
+impl std::fmt::Debug for OverrideTo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OverrideTo::Path(_) => f.write_str("Path(..)"),
+            OverrideTo::Name(name) => f.debug_tuple("Name").field(name).finish(),
+        }
+    }
 }
 
 /// A daemon flag's override of one command ([`CommandFinder::with_override`]):
@@ -328,7 +338,9 @@ impl CommandFinder {
 
     /// [`Self::check`], with `env` given to `<command> --version` as the
     /// caller's variables (a `SMITHAGENTS_*` name among them is left out, as
-    /// always).
+    /// always). Every other name is passed as given, a reserved one (`PATH`,
+    /// `HOME`, `LD_*`, `DYLD_*`) too, so a caller passes only variables the
+    /// manifest's rule has already checked (an agent provider's `fixed_env`).
     pub async fn check_with(&self, decl: &CommandDecl, env: &[(&str, &str)]) -> CommandState {
         let Some(path) = self.find(&decl.name) else {
             return CommandState::Missing {
@@ -789,6 +801,11 @@ mod tests {
         assert_eq!(
             o("claude-dev").map(|o| o.to),
             Some(OverrideTo::Name("claude-dev".into()))
+        );
+        assert_eq!(
+            o("").map(|o| o.to),
+            Some(OverrideTo::Name(String::new())),
+            "an empty value is a name nothing finds"
         );
         assert_eq!(
             o("/bin/fake").map(|o| o.flag).as_deref(),
