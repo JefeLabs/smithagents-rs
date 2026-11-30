@@ -3235,7 +3235,7 @@ async fn nothing_of_a_strangers_branch_reaches_a_name_an_answer_or_the_log() {
     // name, so what it says cannot quote the name. Here the branch's
     // content makes a filter of the owner's fail the checkout.
     let failing = format!("{base}-fails");
-    w.failing_branch(fx.tmp.path(), &failing, "the filter failed");
+    w.failing_branch(fx.tmp.path(), &failing, "a.txt", "the filter failed");
     let (status, body) = fx.agent_from(id.clone(), &failing).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     assert_error(&body, "git_error");
@@ -3300,18 +3300,20 @@ fn executable(path: &std::path::Path, script: &str) {
 
 impl Widgets {
     /// Makes a branch `name` off `main` whose content (`.gitattributes`
-    /// and `a.txt`) has a filter of the owner's run at a checkout. The filter
+    /// and `file`) has a filter of the owner's run at a checkout. The filter
     /// says `says` on its error output and fails, and the owner's
-    /// configuration requires it, so the checkout fails. `says` holds no `'`.
-    fn failing_branch(&self, scratch: &std::path::Path, name: &str, says: &str) {
+    /// configuration requires it, so the checkout fails, and git's own
+    /// words then name `file`. `says` holds no `'`; `file` is a plain name.
+    fn failing_branch(&self, scratch: &std::path::Path, name: &str, file: &str, says: &str) {
         let filter = scratch.join("failing-filter");
         executable(
             &filter,
             &format!("#!/bin/sh\ncat >/dev/null\nprintf '%s' '{says}' >&2\nexit 1\n"),
         );
+        let attributes = format!("{file} filter=fails\n");
         self.commit_on(
             name,
-            &[(".gitattributes", "a.txt filter=fails\n"), ("a.txt", "a\n")],
+            &[(".gitattributes", attributes.as_str()), (file, "a\n")],
         );
         for args in [
             &["config", "filter.fails.smudge", filter.to_str().unwrap()][..],
@@ -3579,51 +3581,59 @@ async fn start_from_a_branch_with(program: std::path::PathBuf, version: &str) {
     assert!(fx.harness.requests().is_empty(), "no turn ran");
 }
 
+// git's words for a checkout that failed quote the branch's file names,
+// which its author chose: the log gives the repository's id and the error's
+// code, as every git error is logged, and nothing git or a filter said.
 #[tokio::test]
-async fn a_failed_checkout_says_why_in_one_bounded_line_of_the_log() {
+async fn a_failed_checkout_logs_nothing_of_the_branchs_files() {
     let log = Captured::default();
     let _logging = log.start();
     let fx = default_fx().await;
     let w = fx.widgets().await;
-    // What the filter says runs over two lines, holds a hidden character
-    // (an escape) and goes on for 5,000 characters.
-    let long = "y".repeat(5000);
-    w.failing_branch(
-        fx.tmp.path(),
-        "noisy/x",
-        &format!("first line\nsecond\u{1b}[31m line {long}"),
-    );
-    let (status, body) = fx.agent_from(json!(w.repo.id), "noisy/x").await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
-    assert_eq!(
-        body,
-        json!({
-            "error": "git_error",
-            "message": "git: git command failed: the agent's worktree could not be made from that branch",
-        })
-    );
+    // Made up: a file of the branch. The filter says nothing at first, so
+    // git's words come first, then two lines of its own.
+    const FILE: &str = "zq-made-up-plans.txt";
+    w.failing_branch(fx.tmp.path(), "noisy/x", FILE, "");
+    for says in ["", "filter-said-c0ffee\nsecond line"] {
+        executable(
+            &fx.tmp.path().join("failing-filter"),
+            &format!("#!/bin/sh\ncat >/dev/null\nprintf '%s' '{says}' >&2\nexit 1\n"),
+        );
+        let (status, body) = fx.agent_from(json!(w.repo.id), "noisy/x").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        assert_eq!(
+            body,
+            json!({
+                "error": "git_error",
+                "message": "git: git command failed: the agent's worktree could not be made from that branch",
+            })
+        );
+    }
 
     let text = log.text();
-    let reasons: Vec<&str> = text.lines().filter(|l| l.contains("reason=")).collect();
-    assert_eq!(reasons.len(), 1, "{text}");
-    let line = reasons[0];
-    assert!(line.contains("DEBUG"), "{line}");
-    assert!(line.contains(&w.repo.id.to_string()), "{line}");
-    let reason = line.split_once("reason=").unwrap().1;
-    assert!(reason.chars().count() <= 256, "{reason}");
-    assert!(reason.ends_with('…'), "{reason}");
-    assert!(
-        reason.contains("first line second [31m line yyy"),
-        "{reason}"
-    );
-    assert!(!text.contains('\u{1b}'), "{text}");
-    // Of what it said, nothing is in any other line.
-    assert_eq!(
-        text.lines().filter(|l| l.contains("first line")).count(),
-        1,
-        "{text}"
-    );
-    assert!(!text.contains(&"y".repeat(300)), "{text}");
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("the agent's worktree could not be made from a branch"))
+        .collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    for line in lines {
+        assert!(line.contains("DEBUG"), "{line}");
+        assert!(line.contains(&w.repo.id.to_string()), "{line}");
+        assert!(
+            line.contains("could not be made from a branch: git failed: git_error"),
+            "{line}"
+        );
+    }
+    for held in [
+        FILE,
+        "zq-made-up",
+        "smudge",
+        "external filter",
+        "filter-said-c0ffee",
+        "second line",
+    ] {
+        assert!(!text.contains(held), "{held:?} is in the log: {text}");
+    }
 }
 
 #[tokio::test]
@@ -3715,7 +3725,7 @@ async fn a_start_from_a_partial_clones_branch_fetches_nothing() {
             StatusCode::CONFLICT,
             json!({
                 "error": "branch_not_fetched",
-                "message": "the branch's files are not all on this computer: fetch the branch in that repository, then try again",
+                "message": "some of the branch's files are not in the repository (a partial clone), and nothing is downloaded for a start",
             })
         )
     );
@@ -3812,7 +3822,7 @@ async fn a_start_that_cannot_be_made_safe_is_refused_and_leaves_nothing() {
             StatusCode::CONFLICT,
             json!({
                 "error": "checkout_not_safe",
-                "message": "this computer's git would run a hook on that branch's files: update git, or start the agent from the branch by hand",
+                "message": "the daemon could not make sure that no git hook would run on that branch's files, so nothing was checked out",
             })
         )
     );

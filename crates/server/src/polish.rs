@@ -12,6 +12,7 @@ use smithagents_core::ids::{IntentId, ItemId, QuestionId};
 use smithagents_core::intent::{
     Answer, Content, Intent, IntentKind, IntentState, Item, ItemStatus, Question, QuestionOption,
 };
+use smithagents_core::text::line;
 
 use crate::harness::StructuredRequest;
 use crate::secrets::AgentEnv;
@@ -409,11 +410,10 @@ pub fn apply_pass1(content: &mut Content, raw: &Value) -> Result<(), PolishError
     let obj = raw
         .as_object()
         .ok_or_else(|| PolishError::Invalid("expected a JSON object".into()))?;
-    let title = clip_chars(
-        text_field(raw, "title").unwrap_or("").trim(),
-        MAX_TITLE_CHARS,
-    );
-    let title = title.trim().to_string();
+    // One line, as the product's cleaner makes one: the title is the
+    // model's, made from a seed a stranger may have written, and goes into
+    // the brief's heading, pass 2's draft and other intents' candidates.
+    let title = line(text_field(raw, "title").unwrap_or(""), MAX_TITLE_CHARS);
     if title.is_empty() {
         return Err(PolishError::Invalid("missing or empty title".into()));
     }

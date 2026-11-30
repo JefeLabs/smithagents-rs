@@ -777,7 +777,7 @@ pub enum ManifestError {
     #[error("view {view:?}: where: {error}")]
     BadFilter { view: String, error: FilterError },
     /// Names the view only: the refused text is file text.
-    #[error("view {view:?}: where holds a text that is blank or has a control, line separator or direction character")]
+    #[error("view {view:?}: where holds a text that is blank or has a hidden character")]
     BadFilterText { view: String },
     #[error("view {view:?}: where is longer than {max} bytes as compact JSON", max = MAX_FILTER_BYTES)]
     FilterTooLong { view: String },

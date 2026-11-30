@@ -77,14 +77,25 @@ pub enum HarnessError {
     Failed(String),
     #[error("invalid harness output: {0}")]
     InvalidOutput(String),
-    /// The program refused an option of the command line as unknown: it is
-    /// older than the daemon needs, and retrying cannot help. `line` is the
-    /// refusal as the program wrote it, for the log only.
-    #[error("{program} is older than this daemon needs ({needs} or later): {line}")]
+    /// The program refused `option`, an option of its command line, as
+    /// unknown, and its version is older than `needs`: it must be updated,
+    /// and retrying cannot help. `option` is the daemon's own name for it;
+    /// nothing the program printed is kept.
+    #[error("{program} is older than this daemon needs ({needs} or later): it refused {option}")]
     ProgramTooOld {
         program: &'static str,
         needs: &'static str,
-        line: String,
+        option: &'static str,
+    },
+    /// The program refused `option` as unknown, and its version is not
+    /// older than the daemon needs, or could not be read: this version of
+    /// it lacks the option (a newer program can drop one), and retrying
+    /// cannot help. As for [`HarnessError::ProgramTooOld`], `option` is the
+    /// daemon's own name for it.
+    #[error("this version of {program} lacks an option this daemon needs: {option}")]
+    ProgramLacksOption {
+        program: &'static str,
+        option: &'static str,
     },
 }
 
@@ -96,6 +107,18 @@ pub enum HarnessError {
 /// a file it read says; it has no tool but `allowed_tools` and no folder but
 /// `cwd`. Every harness meets this, whatever its program; a program that
 /// cannot be held to it is given no structured run.
+///
+/// What real runs showed, and what nobody has tried. Real runs of Claude
+/// Code 2.1.332 under [`claude`]'s structured command line showed: a read
+/// outside the working folder is refused at once (a file outside it, a
+/// search of a folder outside it, and a plain file of the program's own
+/// configuration folder); the run ends by itself with its structured
+/// answer; the program's stored login works; and only the program's
+/// built-in plugins, skills and agents load, and no MCP server. Not tried:
+/// a symbolic link inside the working folder that points outside it; the
+/// files the program's documentation lists as its own (its skills,
+/// plugins, rules, agents and commands, and the configuration folder's
+/// `CLAUDE.md`); and a sign-in the daemon assigns (`env` holding one).
 #[derive(Debug, Clone)]
 pub struct StructuredRequest {
     pub prompt: String,

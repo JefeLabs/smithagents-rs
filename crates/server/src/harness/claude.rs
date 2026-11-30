@@ -161,6 +161,30 @@ const STRUCTURED_SETTINGS: &str = r#"{"permissions":{"blockReadsOutsideWorkingDi
 /// minimum-version check for Claude Code is at least this.
 pub const MIN_STRUCTURED_VERSION: &str = "2.1.259";
 
+/// The options a structured command line can hold ([`build_structured_args`]),
+/// the only names a refusal is matched against ([`refused_option`]).
+const STRUCTURED_OPTIONS: [&str; 11] = [
+    "--output-format",
+    "--json-schema",
+    "--restricted",
+    "--permission-mode",
+    "--permission-prompts",
+    "--settings",
+    "--no-session-persistence",
+    "--strict-mcp-config",
+    "--tools",
+    "--model",
+    "--append-system-prompt",
+];
+
+/// How a refusal of an option begins, as a real run of Claude Code 2.1.332
+/// printed it for an option it does not know (exit 1, nothing on stdout):
+/// `error: unknown option '--<name>'`.
+const UNKNOWN_OPTION: &str = "error: unknown option '";
+
+/// How long reading `<program> --version` may take.
+const VERSION_WAIT: Duration = Duration::from_secs(10);
+
 /// The command line of a structured run (prompt on stdin, as for turns). It
 /// holds the run to [`StructuredRequest`]'s limit: the run reads only inside
 /// its working folder, `req.cwd`, the one folder it is given (no
@@ -184,10 +208,12 @@ pub const MIN_STRUCTURED_VERSION: &str = "2.1.259";
 /// lists. Chat turns keep them, and their command line ([`build_args`]).
 ///
 /// This is the only command line a structured run is given. A program that
-/// refuses one of its options fails the run
-/// ([`HarnessError::ProgramTooOld`]); nothing is tried in its place, with
-/// fewer options, the bypass or another folder. It needs Claude Code
-/// [`MIN_STRUCTURED_VERSION`] or later.
+/// refuses one of its options fails the run: nothing is tried in its place,
+/// with fewer options, the bypass or another folder. It needs Claude Code
+/// [`MIN_STRUCTURED_VERSION`] or later; a program that refuses an option is
+/// told older ([`HarnessError::ProgramTooOld`]) only when its version says
+/// so, and otherwise lacks that option
+/// ([`HarnessError::ProgramLacksOption`]).
 fn build_structured_args(req: &StructuredRequest) -> Vec<String> {
     let mut args: Vec<String> = ["-p", "--output-format", "json", "--json-schema"]
         .iter()
@@ -219,13 +245,40 @@ fn build_structured_args(req: &StructuredRequest) -> Vec<String> {
     args
 }
 
-/// The first line of `stderr_tail` that holds "unknown option", case
-/// ignored: the program refused an option it does not know. Asked only of a
-/// run that failed with nothing usable on stdout.
-fn refused_unknown_option(stderr_tail: &str) -> Option<&str> {
-    stderr_tail
-        .lines()
-        .find(|line| line.to_ascii_lowercase().contains("unknown option"))
+/// The option of `args` the program refused as unknown: the first line of
+/// `stderr_tail` that begins as the real refusal does ([`UNKNOWN_OPTION`]),
+/// with a long option, `--<name>`, up to the closing quote, that is one of
+/// `args`' own options ([`STRUCTURED_OPTIONS`]). The name given back is the
+/// daemon's own text, never the program's. Asked only of a run that failed
+/// with nothing usable on stdout.
+fn refused_option(stderr_tail: &str, args: &[String]) -> Option<&'static str> {
+    stderr_tail.lines().find_map(|line| {
+        let rest = line.strip_prefix(UNKNOWN_OPTION)?;
+        let (name, _) = rest.split_once('\'')?;
+        if !name.starts_with("--") {
+            return None;
+        }
+        STRUCTURED_OPTIONS
+            .into_iter()
+            .find(|option| *option == name && args.iter().any(|arg| arg == option))
+    })
+}
+
+/// `major.minor.patch` of a version, as numbers.
+type Version = (u64, u64, u64);
+
+/// The version a `--version` line begins with (`2.1.332 (Claude Code)`):
+/// three numbers separated by dots, then a blank or nothing. None for any
+/// other line.
+fn version_of(line: &str) -> Option<Version> {
+    let word = line.split_whitespace().next()?;
+    let mut parts = word.split('.').map(|part| {
+        (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| part.parse::<u64>().ok())
+            .flatten()
+    });
+    let version = (parts.next()??, parts.next()??, parts.next()??);
+    parts.next().is_none().then_some(version)
 }
 
 /// A turn is given up on while claude may still run: claude is asked to stop
@@ -265,6 +318,30 @@ impl ClaudeCodeHarness {
             .kill_on_drop(true);
         set_agent_env_from(&mut cmd, snapshot, env, &CLAUDE_CODE_SIGN_IN);
         cmd
+    }
+
+    /// The program's version, from `<program> --version` in `cwd` with
+    /// `env`, which starts no run and spends nothing: the first line it
+    /// prints, when it exits with success within [`VERSION_WAIT`] and that
+    /// line begins with a version ([`version_of`]). None otherwise. What it
+    /// printed is never kept or logged.
+    async fn version(&self, cwd: &Path, env: &AgentEnv) -> Option<Version> {
+        let mut cmd = self.command(vec!["--version".into()], cwd, env);
+        cmd.stdin(Stdio::null());
+        // kill_on_drop: a program that does not answer in time is killed.
+        let out = match tokio::time::timeout(VERSION_WAIT, cmd.output()).await {
+            Ok(Ok(out)) if out.status.success() => out,
+            _ => {
+                tracing::debug!("the version of claude could not be read");
+                return None;
+            }
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        let version = version_of(text.lines().next().unwrap_or_default());
+        if version.is_none() {
+            tracing::debug!("claude's version line could not be read");
+        }
+        version
     }
 
     /// Starts [`Self::command`]. A spawn fails with the same "not found"
@@ -441,9 +518,8 @@ impl Harness for ClaudeCodeHarness {
         &self,
         req: StructuredRequest,
     ) -> Result<StructuredResult, HarnessError> {
-        let mut child = self
-            .spawn(build_structured_args(&req), &req.cwd, &req.env)
-            .await?;
+        let args = build_structured_args(&req);
+        let mut child = self.spawn(args.clone(), &req.cwd, &req.env).await?;
         // A timeout, or dropping this call, takes down whatever claude started.
         let mut group = GroupKiller::of(child.id());
         let stdin = child.stdin.take().expect("stdin piped");
@@ -503,14 +579,27 @@ impl Harness for ClaudeCodeHarness {
         let _ =
             tokio::time::timeout_at(Instant::now() + DRAIN_AFTER_EXIT, &mut stderr_task.0).await;
         let tail = tail_of(&lock_tail(&tail));
-        if let Some(line) = refused_unknown_option(&tail) {
-            // It refused the command line before the run started: older
-            // than this daemon needs. Its line, which the program wrote, is
-            // kept for the log as one cleaned line of at most 256 characters.
-            return Err(HarnessError::ProgramTooOld {
-                program: "Claude Code",
-                needs: MIN_STRUCTURED_VERSION,
-                line: smithagents_core::text::line(line, 256),
+        if let Some(option) = refused_option(&tail, &args) {
+            // It refused the command line before the run started. An older
+            // program and a newer one that dropped the option print the same
+            // line: its version tells them apart. One it cannot read is not
+            // called older. Neither error holds what the program printed.
+            let minimum = version_of(MIN_STRUCTURED_VERSION).expect("a version");
+            let older = self
+                .version(&req.cwd, &req.env)
+                .await
+                .is_some_and(|version| version < minimum);
+            return Err(if older {
+                HarnessError::ProgramTooOld {
+                    program: "Claude Code",
+                    needs: MIN_STRUCTURED_VERSION,
+                    option,
+                }
+            } else {
+                HarnessError::ProgramLacksOption {
+                    program: "Claude Code",
+                    option,
+                }
             });
         }
         let mut message = format!("claude exited with {status}");
@@ -549,27 +638,90 @@ mod tests {
         assert!(!folder_is_missing(&kind(std::io::ErrorKind::Other)));
     }
 
+    fn structured(model: Option<&str>) -> StructuredRequest {
+        StructuredRequest {
+            prompt: "p".into(),
+            cwd: PathBuf::from("."),
+            schema: serde_json::json!({"type": "object"}),
+            model: model.map(str::to_owned),
+            system_prompt_append: None,
+            allowed_tools: vec!["Read".into()],
+            timeout: Duration::from_secs(1),
+            env: AgentEnv::default(),
+        }
+    }
+
     #[test]
-    fn an_unknown_option_is_told_from_other_failures() {
-        for (tail, line) in [
+    fn only_the_recorded_refusal_of_one_of_its_own_options_is_an_unknown_option() {
+        let args = build_structured_args(&structured(None));
+        for (tail, option) in [
+            ("error: unknown option '--restricted'", "--restricted"),
             (
-                "error: unknown option '--restricted'",
-                "error: unknown option '--restricted'",
+                "a warning\nerror: unknown option '--permission-prompts'",
+                "--permission-prompts",
             ),
             (
-                "a warning\nError: Unknown option: --permission-prompts",
-                "Error: Unknown option: --permission-prompts",
+                "error: unknown option '--strict-mcp-config' (Did you mean --mcp-config?)",
+                "--strict-mcp-config",
             ),
         ] {
-            assert_eq!(refused_unknown_option(tail), Some(line), "{tail}");
+            assert_eq!(refused_option(tail, &args), Some(option), "{tail}");
         }
         for tail in [
             "",
             "error: the service is busy",
             "error: option '--model <model>' argument missing",
+            // Another form, another case, not at the line's start.
+            "Error: Unknown option: --permission-prompts",
+            "Error: unknown option '--restricted'",
+            " error: unknown option '--restricted'",
+            "warning: error: unknown option '--restricted'",
+            // Not a long option, or no closing quote.
+            "error: unknown option '-p'",
+            "error: unknown option '--restricted",
+            // Not an option of this command line.
+            "error: unknown option '--add-dir'",
+            "error: unknown option '--model'",
+            "error: unknown option '--restricted-more'",
         ] {
-            assert_eq!(refused_unknown_option(tail), None, "{tail}");
+            assert_eq!(refused_option(tail, &args), None, "{tail}");
         }
+        // `--model` is one when the command line holds it.
+        let with_model = build_structured_args(&structured(Some("haiku")));
+        assert_eq!(
+            refused_option("error: unknown option '--model'", &with_model),
+            Some("--model")
+        );
+        // Every option the command line can hold is one the match knows.
+        let mut full = structured(Some("haiku"));
+        full.system_prompt_append = Some("terse".into());
+        for arg in build_structured_args(&full) {
+            if arg.starts_with("--") {
+                assert!(STRUCTURED_OPTIONS.contains(&arg.as_str()), "{arg}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_version_line_is_read_only_in_its_one_form() {
+        assert_eq!(version_of("2.1.332 (Claude Code)"), Some((2, 1, 332)));
+        assert_eq!(version_of("2.1.259"), Some((2, 1, 259)));
+        assert_eq!(version_of(MIN_STRUCTURED_VERSION), Some((2, 1, 259)));
+        for line in [
+            "",
+            "Claude Code 2.1.332",
+            "2.1",
+            "2.1.332.4",
+            "2.1.x",
+            "v2.1.332",
+            "2..332",
+            "2.1.332-beta",
+            "99999999999999999999.1.1",
+        ] {
+            assert_eq!(version_of(line), None, "{line}");
+        }
+        assert!(version_of("2.1.200").unwrap() < version_of("2.1.259").unwrap());
+        assert!(version_of("2.2.0").unwrap() > version_of("2.1.259").unwrap());
     }
 
     #[test]

@@ -94,13 +94,13 @@ pub enum ServiceError {
     /// The branch to start from is in a partial clone that lacks some of
     /// its files, and they are not fetched for it.
     #[error(
-        "the branch's files are not all on this computer: fetch the branch in that repository, then try again"
+        "some of the branch's files are not in the repository (a partial clone), and nothing is downloaded for a start"
     )]
     BranchNotFetched,
     /// The git in use could run a hook on the files of the branch to start
     /// from, or could not be asked whether it would.
     #[error(
-        "this computer's git would run a hook on that branch's files: update git, or start the agent from the branch by hand"
+        "the daemon could not make sure that no git hook would run on that branch's files, so nothing was checked out"
     )]
     CheckoutNotSafe,
     /// A variable of the agent environment does not resolve: the message is
@@ -772,7 +772,8 @@ impl AgentService {
     /// nowhere; the agent's branch and folder are named as every agent's,
     /// with nothing of `base`. What git prints when the worktree cannot be
     /// made can quote the content's paths: the answer is a fixed sentence,
-    /// and the log one cleaned and bounded line at debug.
+    /// and the log names the repository and the error's code
+    /// ([`ServiceError::logged`]), never git's words.
     pub async fn create_agent_from_branch(
         &self,
         repo_id: RepoId,
@@ -800,11 +801,12 @@ impl AgentService {
             .map_err(|e| match e {
                 ServiceError::Git(GitError::NotFetched) => ServiceError::BranchNotFetched,
                 ServiceError::Git(GitError::NotSafe) => ServiceError::CheckoutNotSafe,
-                ServiceError::Git(GitError::Command { stderr }) => {
-                    // At most 256 characters: enough to tell a full disk
-                    // from a filter that failed.
-                    let reason = smithagents_core::text::line(&stderr, 256);
-                    tracing::debug!(%repo_id, %reason, "the agent's worktree could not be made from a branch");
+                e @ ServiceError::Git(GitError::Command { .. }) => {
+                    // git's words quote the branch's file names, which its
+                    // author chose: the log gives the repository and the
+                    // error's code, as every git error is logged.
+                    let logged = e.logged();
+                    tracing::debug!(%repo_id, "the agent's worktree could not be made from a branch: {logged}");
                     ServiceError::Git(GitError::Command {
                         stderr: "the agent's worktree could not be made from that branch"
                             .to_owned(),

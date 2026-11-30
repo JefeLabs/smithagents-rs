@@ -1415,6 +1415,7 @@ impl IntentService {
         for target in targets {
             if let Some(t) = self.inner.store.get_intent(target).await? {
                 deps.push(DepSummary {
+                    from_record: t.record_origin().is_some(),
                     slug: t.slug,
                     title: t.content.title,
                     current_behavior: t.content.current_behavior,
@@ -1702,8 +1703,11 @@ impl IntentService {
         let mut polished = intent.content.clone();
         let report = apply_pass2(&mut polished, &raw, &ctx)?;
         for (given, why) in &report.dropped_dependencies {
-            // What the model gave, masked already: logged without a mark.
-            let given = masker.mask_for_log(given);
+            // What the model gave, masked first (a cut could split a value),
+            // then one cleaned line of at most 64 characters: the model may
+            // have written what a stranger's ticket asked for, line breaks
+            // included. `why` is the daemon's own words.
+            let given = smithagents_core::text::line(&masker.mask_for_log(given), 64);
             tracing::debug!(intent_id = %id, candidate = %given, "dropped a proposed dependency: {why}");
         }
 
@@ -2168,6 +2172,12 @@ impl PassFailure {
                 "polish pass {pass} could not run: {program} is older than this version of \
                  SmithAgents needs ({needs} or later) and must be updated"
             ),
+            PassFailure::Harness(HarnessError::ProgramLacksOption { program, option }) => {
+                format!(
+                    "polish pass {pass} could not run: this version of {program} lacks an \
+                     option SmithAgents needs ({option})"
+                )
+            }
             PassFailure::Output(_) => {
                 format!("polish pass {pass} got output from the model that could not be used; retry")
             }

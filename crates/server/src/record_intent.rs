@@ -35,13 +35,23 @@
 //!   inside the intent's repository folder, as every intent's polish passes
 //!   do: a read anywhere else is refused
 //!   ([`Harness::run_structured`](crate::harness::Harness::run_structured)).
+//!   Real runs of Claude Code 2.1.332 showed such a read refused at once (a
+//!   file outside the folder, a search of a folder outside it, and a plain
+//!   file of the program's own configuration folder), and no MCP server and
+//!   none of the owner's plugins or skills loaded. Nobody has tried a
+//!   symbolic link inside the repository that points outside it, the files
+//!   the program's documentation lists as its own (skills, plugins, rules,
+//!   agents, commands, the configuration folder's `CLAUDE.md`), or a sign-in
+//!   the daemon assigns ([`StructuredRequest`](crate::harness::StructuredRequest)).
 //!   Outside the fences, the prompt says that the request is a ticket an
 //!   outside author wrote ([`RECORD_SEED_NOTE`](crate::polish::RECORD_SEED_NOTE)).
 //! - Their answer (a title, a description of the current behaviour,
 //!   questions, then criteria and other items) is stored and shown for the
 //!   owner to review and edit. It is what an agent started on the intent is
 //!   later given, under a note that it was derived from an outside author's
-//!   ticket ([`OUTSIDE_TICKET_NOTE`](crate::brief::OUTSIDE_TICKET_NOTE)); the
+//!   ticket ([`OUTSIDE_TICKET_NOTE`](crate::brief::OUTSIDE_TICKET_NOTE)), and
+//!   what the brief of an intent that depends on it quotes of it is marked
+//!   so ([`OUTSIDE_TICKET_MARK`](crate::brief::OUTSIDE_TICKET_MARK)); the
 //!   ticket's own text is not given to that agent. A person starts it.
 
 use smithagents_core::intent::{

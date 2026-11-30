@@ -635,8 +635,13 @@ pub enum Checkout {
     /// - No file-system monitor is started (`core.fsmonitor=false`).
     /// - No git transport runs. A partial clone that lacks some of the
     ///   commit's files is told before anything is made
-    ///   ([`GitError::NotFetched`]), on every git: `GIT_NO_LAZY_FETCH=1`,
-    ///   which git 2.45 and later know, is a second guard.
+    ///   ([`GitError::NotFetched`]): the check reads the promisor remote
+    ///   from the repository's configuration, and `GIT_NO_LAZY_FETCH=1`,
+    ///   which git 2.45 and later know, is a second guard. On git 2.36 to
+    ///   2.44 the check alone stands: a promisor remote set only through
+    ///   inherited `GIT_CONFIG_*` variables, or written as an integer
+    ///   (`promisor = 2`), is not seen by it, and those gits do not know
+    ///   `GIT_NO_LAZY_FETCH`, so there such a clone can fetch what it lacks.
     /// - Git LFS downloads nothing (`GIT_LFS_SKIP_SMUDGE=1`): its files stay
     ///   pointer files until someone runs `git lfs pull`.
     ///
@@ -925,9 +930,9 @@ async fn untrusted_worktree(
             return Err(GitError::TimedOut);
         }
         Err(e) => {
-            if !matches!(e, GitError::BranchExists(_)) {
-                let _ = delete_branch_made_from(repo_root, branch, commit).await;
-            }
+            // git did not run, or its run could not be read: never the
+            // branch that was there before (that is a failed status, below).
+            let _ = delete_branch_made_from(repo_root, branch, commit).await;
             return Err(e);
         }
     };
@@ -1537,10 +1542,13 @@ async fn isolated_ok_with(cwd: &Path, hooks: &HooksOff, args: &[&str]) -> Result
 
 /// The hooks a repository's configuration defines by name, each switched
 /// off (`-c hook.<name>.enabled=false`), for the feedback tool's commands
-/// that write there: the worktree, its index, the commit and the branch.
-/// Read once for that sequence ([`HooksOff::read`]). Git 2.54 runs hooks
-/// defined in configuration and knows no switch for a whole event, only
-/// one per name, so without these its hooks would run on the tool's
+/// that write there: the worktree, its index, the commit and the branch,
+/// and its push ([`push_commit`]). Read once for that sequence
+/// ([`HooksOff::read`]), in the repository's own folder: a hook defined
+/// only through an `includeIf "gitdir:…"` that matches the tool's worktree
+/// and not the repository is not seen, and runs on 2.54. Git 2.54 runs
+/// hooks defined in configuration and knows no switch for a whole event,
+/// only one per name, so without these its hooks would run on the tool's
 /// commit. The tool commits the owner's own feedback, not someone else's
 /// content, so when the names cannot be read the commit goes on as before,
 /// with the switches by event only; nothing is refused.
@@ -2477,7 +2485,10 @@ const PUSH_NO_REMOTE: &str = "'origin' does not appear to be a git repository";
 /// publish.
 ///
 /// Never forced, and the repository's settings add nothing: no hook,
-/// signature, tag or submodule. A credential that is not stored fails at once
+/// signature, tag or submodule. The hooks the configuration defines by name
+/// are switched off by name too ([`HooksOff`]): a push updates the
+/// repository's own remote-tracking branch, which a `reference-transaction`
+/// hook sees, and git 2.54 knows no switch for a whole event. A credential that is not stored fails at once
 /// (`GIT_TERMINAL_PROMPT=0` and no askpass program) instead of waiting for a
 /// person. `origin` must have a URL to push to as git sees it (`git remote
 /// get-url --push`: a `pushurl` alone will do), else `NoRemote`. `commit`
@@ -2535,8 +2546,9 @@ async fn push_refspec(repo_root: &Path, refspec: &str, timeout: Duration) -> Res
         Err(GitError::TimedOut) => return Err(PushError::Timeout),
         Err(_) => return Err(PushError::Failed { status: None }),
     }
+    let hooks = HooksOff::read(repo_root).await;
     match run(
-        push_command(repo_root, refspec),
+        push_command(repo_root, &hooks, refspec),
         timeout,
         None,
         ERROR_OUTPUT_MAX,
@@ -2555,9 +2567,10 @@ async fn push_refspec(repo_root: &Path, refspec: &str, timeout: Duration) -> Res
     }
 }
 
-fn push_command(repo_root: &Path, refspec: &str) -> Command {
-    isolated_command(
+fn push_command(repo_root: &Path, hooks: &HooksOff, refspec: &str) -> Command {
+    isolated_command_with(
         repo_root,
+        hooks,
         &[
             "push",
             "--no-verify",
@@ -3155,7 +3168,11 @@ mod tests {
 
     #[test]
     fn a_push_is_never_forced_and_never_prompts() {
-        let cmd = push_command(Path::new("."), "refs/heads/a:refs/heads/b");
+        let cmd = push_command(
+            Path::new("."),
+            &HooksOff::default(),
+            "refs/heads/a:refs/heads/b",
+        );
         let args = args_of(&cmd);
         let push = args.iter().position(|a| a == "push").unwrap();
         assert_eq!(
@@ -3945,6 +3962,66 @@ mod tests {
                 } else {
                     assert!(!ran("post-commit").exists(), "{version}");
                     println!("{version} runs no hook defined in configuration");
+                }
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_feedback_tools_push_runs_no_hook_defined_in_configuration() {
+        on_each_git(
+            "the_feedback_tools_push_runs_no_hook_defined_in_configuration",
+            |program, version| async move {
+                let tmp = TempDir::new().unwrap();
+                let (repo, bare) = repo_with_bare_origin(tmp.path());
+                // Hooks defined in the repository's own configuration, each
+                // noting that it ran. `--no-verify` keeps `pre-push` from
+                // the push; a push also updates the repository's own
+                // remote-tracking branch, which `reference-transaction` sees.
+                let events = ["pre-push", "reference-transaction"];
+                let ran = |event: &str| tmp.path().join(format!("{event}-ran"));
+                for event in events {
+                    g(
+                        &repo,
+                        &["config", &format!("hook.note-{event}.event"), event],
+                    );
+                    g(
+                        &repo,
+                        &[
+                            "config",
+                            &format!("hook.note-{event}.command"),
+                            &format!("touch '{}'; :", ran(event).display()),
+                        ],
+                    );
+                }
+                let tip = g(&repo, &["rev-parse", "main"]);
+                push_commit(&repo, &tip, "feedback/x", Duration::from_secs(30))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    g(&bare, &["rev-parse", "refs/heads/feedback/x"]),
+                    tip,
+                    "{version}"
+                );
+                let by_the_tool: Vec<&str> =
+                    events.into_iter().filter(|e| ran(e).exists()).collect();
+                assert!(by_the_tool.is_empty(), "{version}: {by_the_tool:?} ran");
+                // A push made by hand with the same git runs them where that
+                // git runs hooks defined in configuration at all.
+                let by_hand = std::process::Command::new(&program)
+                    .args(["push", "-q", "origin", "main:refs/heads/by-hand"])
+                    .current_dir(&repo)
+                    .env_remove("GIT_DIR")
+                    .status()
+                    .unwrap();
+                assert!(by_hand.success(), "{version}");
+                for event in events {
+                    assert_eq!(
+                        ran(event).exists(),
+                        runs_hooks_from_configuration(&version),
+                        "{version}: {event}"
+                    );
                 }
             },
         )
