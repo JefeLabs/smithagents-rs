@@ -7,6 +7,12 @@
 //! as the link asks again, for up to a minute: no assertion needs a daemon
 //! to start fast. Nothing here prints a start's or a check's standard
 //! output, which holds the daemon's token.
+//!
+//! The fake remote's `PATH` is `/usr/bin:/bin`, where this machine has no
+//! `busctl` and no `systemd-run`. On a Linux machine with systemd where the
+//! test user lingers, a start here would go through that machine's real
+//! `systemd-run --user --scope`: harmless, since the daemon keeps its pid
+//! there and the fixture still stops it by that pid.
 
 mod common;
 
@@ -173,6 +179,29 @@ async fn the_daemon_put_by_hand_is_found_started_and_found_running() {
     // Still the one daemon.
     assert_eq!(read_lockfile(&home).unwrap(), Some(info.clone()));
     assert!(pid_alive(info.pid));
+}
+
+/// Without systemd (this machine's case, and the fake remote's), the daemon
+/// is started inside the session as before: the start answers its
+/// lockfile, and the daemon gets the arguments it always did.
+#[tokio::test]
+async fn a_machine_without_systemd_starts_the_daemon_as_before() {
+    let fake = FakeRemote::new();
+    let home = fake.daemon_home();
+    let remote = SshRemote::new(fake.config(https_on(0)));
+    let info = start_patiently(&remote, &fake, &home).await;
+    assert_eq!(read_lockfile(&home).unwrap(), Some(info.clone()));
+    assert!(common::runs_the_daemon_of(info.pid, &home));
+    assert_eq!(
+        fake.started_args(&home),
+        [
+            "--home",
+            text(&home),
+            "--no-idle-exit",
+            "--listen",
+            "127.0.0.1:0"
+        ]
+    );
 }
 
 #[tokio::test]

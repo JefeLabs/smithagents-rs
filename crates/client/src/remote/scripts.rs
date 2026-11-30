@@ -40,6 +40,9 @@
 //!   does not watch for the daemon's end and waits for its lockfile (one
 //!   that ended is then "still starting" after 10 s, never a false "did not
 //!   start").
+//! - The daemon is started inside `if …; then … & else … & fi` (`launch!`):
+//!   an `if` is no subshell, so the job is the script's own shell's, as
+//!   `jobs -p` needs. No `;` follows a `&`, which some shells refuse.
 //! - `dd ibs=1 count=4096` reads at most 4 KiB, one byte at a time, so a
 //!   pipe's short reads cannot cut it early (POSIX `head` has no `-c`).
 //! - `sleep 0.2` is not POSIX: when that `sleep` refuses it, `sleep 1`
@@ -111,6 +114,42 @@ macro_rules! running {
     };
 }
 
+/// `lg=1` when logind says this user lingers: `busctl` reads the `Linger`
+/// property of `user/_<uid>` (`id -u`'s answer, inside the object's path in
+/// double quotes) with its own limit of 2 s, and prints `b true`. `lg=0`
+/// when it prints `b false`; else `lg` is empty (no `busctl`, no answer,
+/// anything else). It only reads: nothing on the machine changes.
+macro_rules! lingers {
+    () => {
+        "lg=; case \"$(busctl --timeout=2 get-property org.freedesktop.login1 \
+         \"/org/freedesktop/login1/user/_$(id -u 2>/dev/null)\" org.freedesktop.login1.User \
+         Linger </dev/null 2>/dev/null)\" in \"b true\") lg=1;; \"b false\") lg=0;; esac; "
+    };
+}
+
+/// The daemon's launch in the background, with `p` (the login shell's
+/// `PATH`), `h`, `g`, `lg` (see `lingers!`) and the arguments after
+/// `--no-idle-exit` set. Where this user lingers (`lg=1`), the machine has a
+/// `systemd-run` (`sr`, the path its own `command -v` prints, used only
+/// inside double quotes) and `systemd-run --user --scope --quiet -- true`
+/// succeeds, the daemon's command line runs after `"$sr" --user --scope
+/// --quiet --`: in a scope of the user's own service manager, which
+/// outlives the session. Anywhere else it is the command line as built,
+/// inside the session. `systemd-run --scope` execs the command in its own
+/// process, so `jobs -p` gives the daemon's pid either way and `running!`
+/// its name. The probe has no limit of its own: the start's call bounds it.
+macro_rules! launch {
+    () => {
+        "sr=; if [ \"$lg\" = 1 ]; then sr=\"$(command -v systemd-run)\"; fi; \
+         if [ -n \"$sr\" ] && \"$sr\" --user --scope --quiet -- true </dev/null >/dev/null 2>&1; \
+         then PATH=\"$p\" \"$sr\" --user --scope --quiet -- \
+         nohup \"$h/bin/smithagentsd\" --home \"$h\" --no-idle-exit \"$@\" \
+         </dev/null >>\"$g\" 2>&1 & \
+         else PATH=\"$p\" nohup \"$h/bin/smithagentsd\" --home \"$h\" --no-idle-exit \"$@\" \
+         </dev/null >>\"$g\" 2>&1 & fi; "
+    };
+}
+
 /// The check: the home as the owner typed it (`$1`). It prints, after
 /// whatever a login script printed, `smithagents_check=1`, then `os=` and
 /// `arch=` (`uname -s`, `uname -m`), `user_home=`, `home=` (the daemon
@@ -151,10 +190,22 @@ pub const CHECK_SCRIPT: Script = checked(concat!(
 /// `<home>/bin/smithagentsd --home <home> --no-idle-exit [--listen
 /// <address>]` in the background, with all three of its descriptors away
 /// from the session (stdin from `/dev/null`, output appended to
-/// `run/daemon.log`), so `ssh` returns while it runs. It runs under `nohup`,
-/// but that is not what lets it outlive the session: the daemon sets its own
-/// handler for SIGHUP, which ends it in order, and it gets no SIGHUP because
-/// `ssh -T` gives the session no terminal. Nothing should rely on `nohup`.
+/// `run/daemon.log`), so `ssh` returns while it runs.
+///
+/// Where logind says this user lingers and `systemd-run --user --scope`
+/// works there (`lingers!`, `launch!`), that command line runs after
+/// `systemd-run --user --scope --quiet --`, leaving the session's scope for
+/// one of the user's own service manager, which lingering keeps after the
+/// last session ends: the daemon outlives the session even where logind
+/// ends a session's processes at logout. Anywhere else it runs inside the
+/// session, as it always did, which it outlives wherever logind does not end
+/// a session's processes (most distributions' default); where logind does
+/// and the user does not linger, nothing without root keeps it. Nothing here
+/// needs root, installs a service or changes a setting, and the answer is
+/// the same either way. It runs under `nohup`, but that is not what lets it
+/// outlive the session: the daemon sets its own handler for SIGHUP, which
+/// ends it in order, and it gets no SIGHUP because `ssh -T` gives the
+/// session no terminal. Nothing should rely on `nohup`.
 ///
 /// It then waits up to 10 s for a lockfile that names a running daemon and
 /// prints `started=1` and `lock=` with its line. When the daemon ends first
@@ -178,8 +229,8 @@ pub const START_SCRIPT: Script = checked(concat!(
     "p=\"$(\"$SHELL\" -lc \"echo; printf smithagents_path=; printenv PATH\" </dev/null 2>/dev/null ",
     "| sed -n \"s/^smithagents_path=//p\" | tail -n 1)\"; [ -n \"$p\" ] || p=\"$PATH\"; ",
     "if [ -n \"$a\" ]; then set -- --listen \"$a\"; else set --; fi; ",
-    "PATH=\"$p\" nohup \"$h/bin/smithagentsd\" --home \"$h\" --no-idle-exit \"$@\" ",
-    "</dev/null >>\"$g\" 2>&1 & ",
+    lingers!(),
+    launch!(),
     "j=\"$d/start.$$\"; jobs -p > \"$j\"; k=\"$(cat \"$j\")\"; rm -f \"$j\"; ",
     "q=\"$k\"; ",
     digits!(),
@@ -215,8 +266,16 @@ mod tests {
     //! it is alive, and `kill -0` sends it nothing. A stand-in daemon lives
     //! only while the machine's `hold` file does (a minute at most), so none
     //! outlives its test.
+    //!
+    //! `busctl` and `systemd-run` are stand-ins first on the fake machine's
+    //! `PATH` where a test says so ([`Machine::systemd`]); this machine has
+    //! neither. On a Linux machine with systemd where the test user lingers,
+    //! a start with no stand-ins would go through that machine's real
+    //! `systemd-run --user --scope`: harmless, since the stand-in daemon
+    //! keeps its pid there, which is all a test reads, and still ends with
+    //! its `hold` file.
 
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
 
@@ -363,6 +422,62 @@ mod tests {
             self.fake_sleep("exit 0");
         }
 
+        /// A systemd machine, as far as the start asks one. A stand-in
+        /// `busctl` answers logind's `Linger` property of this user
+        /// (`user/_<uid>`, asked with `--timeout=2`) with `b true` or `b
+        /// false` as `linger` says, and exits 1, printing nothing, for
+        /// anything else or when `linger` is `None`. A stand-in
+        /// `systemd-run` appends its arguments to `systemd-run.calls` (one
+        /// line a call), wants `--user --scope --quiet --` first, then exits
+        /// 1 unless `scope_works`; else it writes its own pid to
+        /// `systemd-run.pid` and execs the rest, as `systemd-run --scope`
+        /// runs a command in its own process.
+        fn systemd(&self, linger: Option<bool>, scope_works: bool) {
+            let uid = std::fs::metadata(self.scratch.path()).unwrap().uid();
+            let answer = match linger {
+                Some(true) => "echo \"b true\"",
+                Some(false) => "echo \"b false\"",
+                None => "exit 1",
+            };
+            script(
+                &self.path("bin").join("busctl"),
+                &format!(
+                    "[ $# = 6 ] && [ \"$*\" = \"--timeout=2 get-property org.freedesktop.login1 \
+                     /org/freedesktop/login1/user/_{uid} org.freedesktop.login1.User Linger\" ] \
+                     || exit 1\n{answer}"
+                ),
+            );
+            let runs = if scope_works {
+                format!(
+                    "printf \"%s\" \"$$\" > {}\nshift 4\nexec \"$@\"",
+                    quoted(self.path("systemd-run.pid"))
+                )
+            } else {
+                "exit 1".to_owned()
+            };
+            script(
+                &self.path("bin").join("systemd-run"),
+                &format!(
+                    "printf \"%s\\n\" \"$*\" >> {}\n\
+                     [ \"$1 $2 $3 $4\" = \"--user --scope --quiet --\" ] || exit 2\n{runs}",
+                    quoted(self.path("systemd-run.calls"))
+                ),
+            );
+        }
+
+        /// What `systemd-run` was called with, a line a call, in order.
+        fn systemd_run_calls(&self) -> Vec<String> {
+            std::fs::read_to_string(self.path("systemd-run.calls")).map_or_else(
+                |_| Vec::new(),
+                |text| text.lines().map(str::to_owned).collect(),
+            )
+        }
+
+        /// The pid `systemd-run` last ran a command in, if it ran one.
+        fn systemd_run_pid(&self) -> Option<String> {
+            std::fs::read_to_string(self.path("systemd-run.pid")).ok()
+        }
+
         /// `<home>/bin/smithagentsd` is a script of `body`.
         fn program(&self, home: &Path, body: &str) {
             let bin = home.join("bin");
@@ -372,7 +487,9 @@ mod tests {
 
         /// A stand-in daemon in `home`: it says its version; started, it
         /// writes its arguments to `smithagentsd.args` beside it (one per
-        /// line), its `PATH` to `smithagentsd.path` and a line to
+        /// line), its `PATH` to `smithagentsd.path`, its own pid to
+        /// `smithagentsd.pid` (its lockfile names this test's process, so
+        /// the lockfile says nothing of who launched it) and a line to
         /// `smithagentsd.launches`, then a lockfile naming this test's
         /// process, and stays while `hold` is there.
         fn stand_in(&self, home: &Path) {
@@ -382,6 +499,7 @@ mod tests {
                     "if [ \"$1\" = --version ]; then echo \"smithagentsd 0.1.0 protocol 2\"; exit 0; fi\n\
                      printf \"%s\\n\" \"$@\" > \"$0.args\"\n\
                      printf \"%s\" \"$PATH\" > \"$0.path\"\n\
+                     printf \"%s\" \"$$\" > \"$0.pid\"\n\
                      echo launched >> \"$0.launches\"\n\
                      printf \"%s\" {} > \"$2/run/daemon.json\"\n\
                      {}",
@@ -412,6 +530,11 @@ mod tests {
 
         fn started_path(&self, home: &Path) -> String {
             std::fs::read_to_string(home.join("bin").join("smithagentsd.path")).unwrap()
+        }
+
+        /// The pid of the stand-in daemon last started in `home`.
+        fn started_pid(&self, home: &Path) -> String {
+            std::fs::read_to_string(home.join("bin").join("smithagentsd.pid")).unwrap()
         }
 
         fn lockfile(&self, home: &Path, text: &str) {
@@ -994,6 +1117,153 @@ mod tests {
         }
     }
 
+    /// Where logind says this user lingers and `systemd-run --user --scope`
+    /// works, the daemon is started in a scope of the user's own service
+    /// manager, which outlives the session: a probe that runs `true` first,
+    /// then the daemon's command line as built after `systemd-run --user
+    /// --scope --quiet --`, with the login shell's `PATH`. The daemon runs
+    /// in the process `systemd-run` exec'd into (the probe writes
+    /// `systemd-run.pid` first, the launch then writes it again), and the
+    /// answer is the same bytes as a start inside the session.
+    #[test]
+    fn the_daemon_is_started_outside_the_session_where_the_user_lingers() {
+        let profile_path = "/path/to/profile/bin:/usr/bin:/bin";
+        for shell in shells() {
+            for (listen, more) in [("", ""), ("127.0.0.1:0", " --listen 127.0.0.1:0")] {
+                let m = Machine::new(shell);
+                let home = m.daemon_home();
+                m.login_shell(&format!(
+                    "if [ \"$1\" = -lc ]; then shift; PATH={profile_path}; export PATH; \
+                     exec /bin/sh -c \"$@\"; fi\n\
+                     exec /bin/sh \"$@\""
+                ));
+                m.stand_in(&home);
+                m.this_process_is_the_daemon_of(&home);
+                m.systemd(Some(true), true);
+                let out = m.start("~/.smithagents", listen);
+                let what = format!("{shell} {listen:?}");
+                assert_eq!(
+                    out,
+                    format!("started=1\nlock={}\n", lockfile_of(std::process::id())),
+                    "{what}"
+                );
+                let home_text = home.to_str().unwrap();
+                assert_eq!(
+                    m.systemd_run_calls(),
+                    [
+                        "--user --scope --quiet -- true".to_owned(),
+                        format!(
+                            "--user --scope --quiet -- nohup {home_text}/bin/smithagentsd \
+                             --home {home_text} --no-idle-exit{more}"
+                        ),
+                    ],
+                    "{what}"
+                );
+                assert_eq!(m.systemd_run_pid(), Some(m.started_pid(&home)), "{what}");
+                let mut args = vec!["--home", home_text, "--no-idle-exit"];
+                if !listen.is_empty() {
+                    args.extend(["--listen", listen]);
+                }
+                assert_eq!(m.started_args(&home), args, "{what}");
+                assert_eq!(m.started_path(&home), profile_path, "{what}");
+                assert_eq!(m.launches(&home), 1, "{what}");
+            }
+        }
+    }
+
+    /// Anywhere else the daemon is started inside the session, by the same
+    /// command line as before: no lingering, no answer from logind (no
+    /// `busctl`, or one that fails or prints anything but `b true`), no
+    /// `systemd-run`, or one whose probe fails. Only that last asks
+    /// `systemd-run` anything, and only the probe; the daemon runs in no
+    /// process `systemd-run` ran, with the arguments of plan 2's start, and
+    /// the answer is the same bytes.
+    #[test]
+    fn without_lingering_or_a_user_manager_it_starts_as_before() {
+        let busctl_prints = |text: &'static str| {
+            move |m: &Machine| {
+                m.systemd(Some(true), true);
+                script(
+                    &m.path("bin").join("busctl"),
+                    &format!("printf \"%s\" {}", quoted(text)),
+                );
+            }
+        };
+        type Setup = Box<dyn Fn(&Machine)>;
+        let machines: Vec<(&str, Setup, bool)> = vec![
+            ("no systemd", Box::new(|_: &Machine| {}), false),
+            (
+                "no lingering",
+                Box::new(|m: &Machine| m.systemd(Some(false), true)),
+                false,
+            ),
+            (
+                "no answer from logind",
+                Box::new(|m: &Machine| m.systemd(None, true)),
+                false,
+            ),
+            (
+                "a probe that fails",
+                Box::new(|m: &Machine| m.systemd(Some(true), false)),
+                true,
+            ),
+            (
+                "lingering and no systemd-run",
+                Box::new(|m: &Machine| {
+                    m.systemd(Some(true), true);
+                    std::fs::remove_file(m.path("bin").join("systemd-run")).unwrap();
+                }),
+                false,
+            ),
+            // Only the whole answer `b true` is lingering.
+            (
+                "b true twice",
+                Box::new(busctl_prints("b true\nb true\n")),
+                false,
+            ),
+            (
+                "b true and more",
+                Box::new(busctl_prints("b true x\n")),
+                false,
+            ),
+        ];
+        for shell in shells() {
+            for (name, setup, probed) in &machines {
+                let m = Machine::new(shell);
+                let home = m.daemon_home();
+                m.stand_in(&home);
+                m.this_process_is_the_daemon_of(&home);
+                setup(&m);
+                let out = m.start("~/.smithagents", "127.0.0.1:0");
+                let what = format!("{shell} {name}");
+                assert_eq!(
+                    out,
+                    format!("started=1\nlock={}\n", lockfile_of(std::process::id())),
+                    "{what}"
+                );
+                let probe = ["--user --scope --quiet -- true"];
+                assert_eq!(
+                    m.systemd_run_calls(),
+                    probe[..usize::from(*probed)],
+                    "{what}"
+                );
+                assert_eq!(m.systemd_run_pid(), None, "{what}");
+                assert_eq!(
+                    m.started_args(&home),
+                    [
+                        "--home",
+                        home.to_str().unwrap(),
+                        "--no-idle-exit",
+                        "--listen",
+                        "127.0.0.1:0"
+                    ],
+                    "{what}"
+                );
+                assert_eq!(m.launches(&home), 1, "{what}");
+            }
+        }
+    }
+
     #[test]
     fn the_scripts_arrive_whole_through_every_login_shell() {
         // sshd hands the command to the owner's login shell, which reads it
@@ -1036,6 +1306,27 @@ mod tests {
                 assert_eq!(r.running, Some(this_lockfile()), "{what}");
             }
             assert_eq!(m.launches(&home), logins.len(), "{shell}");
+            // And a start through the user's own service manager, where
+            // the user lingers.
+            m.systemd(Some(true), true);
+            for login in &logins {
+                let what = format!("{login:?} with sh as {shell}, lingering");
+                let _ = std::fs::remove_file(&lockfile);
+                let out = m.run_in(login, START_SCRIPT, &[typed, ""]);
+                assert_eq!(
+                    parse_start(&out, None),
+                    Ok(this_lockfile()),
+                    "{what}: {out}"
+                );
+                assert_eq!(m.systemd_run_pid(), Some(m.started_pid(&home)), "{what}");
+                assert_eq!(
+                    m.started_args(&home),
+                    ["--home", home.to_str().unwrap(), "--no-idle-exit"],
+                    "{what}"
+                );
+            }
+            assert_eq!(m.launches(&home), 2 * logins.len(), "{shell}");
+            assert_eq!(m.systemd_run_calls().len(), 2 * logins.len(), "{shell}");
             assert_eq!(
                 pwned_files(m.scratch.path()),
                 Vec::<String>::new(),
