@@ -1,15 +1,22 @@
 //! Finding plugins on disk, building a runtime for each, and running their
 //! syncs; and the built-in plugins compiled into the daemon.
 
+mod agents;
 mod discovery;
 mod embedded;
 mod manager;
 mod settings;
 
+pub use agents::{
+    guard_program_lookup, AgentProvider, ADAPTERS, AGENT_PROGRAM_COMMANDS, NO_PROGRAM_LOOKUP,
+};
 pub use discovery::{
     builtin_plugins_dir, discover, load_runtime, Discovered, LoadedIcon, Origin, Rejected,
 };
-pub use embedded::{embedded_first, embedded_plugins, FEEDBACK_PLUGIN_ID};
+pub use embedded::{
+    embedded_first, embedded_plugins, AGY_PLUGIN_ID, CLAUDE_CODE_PLUGIN_ID, CODEX_PLUGIN_ID,
+    FEEDBACK_PLUGIN_ID,
+};
 pub(crate) use manager::missing_command;
 #[cfg(feature = "test-util")]
 pub use manager::WallClock;

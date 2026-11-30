@@ -9,12 +9,14 @@
 //! those two crates, never a dependency of anything built into the app or
 //! the daemon, and not published. A unit test inside `crates/client/src`
 //! would see a second copy of the client's types. Each crate's
-//! `tests/common` re-exports what its tests use from here.
+//! `tests/common` re-exports what its tests use from here. The server's
+//! integration tests are a third user, of [`no_program_looked_up`] alone.
 
 mod daemon;
 mod logs;
 mod remote;
 
+use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -22,8 +24,8 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 pub use daemon::{
-    local_daemon, pid_alive, runs_the_daemon_of, stop_a_starting_daemon, stop_daemon,
-    wait_until_ended, TestHome, READY_PATIENCE,
+    local_daemon, no_program_looked_up, pid_alive, runs_the_daemon_of, stop_a_starting_daemon,
+    stop_daemon, wait_until_ended, TestHome, READY_PATIENCE,
 };
 pub use logs::{log_capture, Captured};
 pub use remote::{
@@ -109,6 +111,18 @@ pub fn fake_ssh_bin() -> &'static Path {
 /// `crates/server/tests/bin/fake-claude`, the test double for the claude CLI.
 pub fn fake_claude() -> PathBuf {
     workspace_root().join("crates/server/tests/bin/fake-claude")
+}
+
+/// `--agy-bin` and `--codex-bin` at `dir/no-agy` and `dir/no-codex`, which
+/// nothing makes: a daemon a test starts then finds neither program and
+/// runs neither, not even for its version, when the app lists its plugins.
+pub fn no_agy_or_codex(dir: &Path) -> Vec<OsString> {
+    vec![
+        "--agy-bin".into(),
+        dir.join("no-agy").into(),
+        "--codex-bin".into(),
+        dir.join("no-codex").into(),
+    ]
 }
 
 /// A claude stream-json transcript that fake-claude replays.

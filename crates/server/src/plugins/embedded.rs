@@ -1,5 +1,7 @@
 //! Built-in plugins compiled into the daemon: a manifest embedded in the
-//! binary and a runtime that never syncs. Such a plugin has no resources; it
+//! binary and a runtime that never syncs. There are four: the feedback
+//! plugin, and the agent providers of Claude Code, agy and Codex
+//! ([`embedded_plugins`]). Such a plugin has no resources; it
 //! declares the command-line programs the daemon's own code runs for it (see
 //! [`PluginManager::run_command`](super::PluginManager::run_command)), and its
 //! state says whether they are there.
@@ -23,17 +25,36 @@ use super::{LoadedPlugin, Origin};
 /// `agent-browser` for an idea's demo video.
 pub const FEEDBACK_PLUGIN_ID: &str = "feedback";
 
+/// Claude Code's plugin: the agent provider of the command `claude`.
+pub const CLAUDE_CODE_PLUGIN_ID: &str = "claude-code";
+
+/// agy's plugin: the agent provider of the command `agy`.
+pub const AGY_PLUGIN_ID: &str = "agy";
+
+/// Codex's plugin: the agent provider of the command `codex`.
+pub const CODEX_PLUGIN_ID: &str = "codex";
+
 /// Each embedded plugin's id and manifest text. The id is written here as
-/// well, so discovery reserves it without parsing the manifest.
-const EMBEDDED: [(&str, &str); 1] = [(FEEDBACK_PLUGIN_ID, include_str!("embedded/feedback.toml"))];
+/// well, so discovery reserves it without parsing the manifest. The
+/// feedback plugin stays first.
+const EMBEDDED: [(&str, &str); 4] = [
+    (FEEDBACK_PLUGIN_ID, include_str!("embedded/feedback.toml")),
+    (
+        CLAUDE_CODE_PLUGIN_ID,
+        include_str!("embedded/claude-code.toml"),
+    ),
+    (AGY_PLUGIN_ID, include_str!("embedded/agy.toml")),
+    (CODEX_PLUGIN_ID, include_str!("embedded/codex.toml")),
+];
 
 /// The ids of the embedded plugins: no plugin directory may use one.
 pub(super) fn embedded_ids() -> impl Iterator<Item = &'static str> {
     EMBEDDED.iter().map(|(id, _)| *id)
 }
 
-/// Every embedded plugin, built in and enabled when first seen. Today only
-/// [`FEEDBACK_PLUGIN_ID`].
+/// Every embedded plugin, built in and enabled when first seen:
+/// [`FEEDBACK_PLUGIN_ID`], [`CLAUDE_CODE_PLUGIN_ID`], [`AGY_PLUGIN_ID`] and
+/// [`CODEX_PLUGIN_ID`], in that order.
 pub fn embedded_plugins() -> Vec<LoadedPlugin> {
     EMBEDDED
         .iter()

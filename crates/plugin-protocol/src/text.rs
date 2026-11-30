@@ -21,8 +21,10 @@
 /// and overrides U+2028 to U+202E, the word joiner, the invisible operators,
 /// the isolates and the other format characters U+2060 to U+206F, the
 /// Braille blank U+2800, the variation selectors U+FE00 to U+FE0F, the byte
-/// order mark U+FEFF, the specials U+FFF0 to U+FFFB, the shorthand format
-/// controls U+1BCA0 to U+1BCA3, the musical format controls U+1D173 to
+/// order mark U+FEFF, the specials U+FFF0 to U+FFFB, the Egyptian
+/// hieroglyph format controls U+13430 to U+1343F, the Khitan small script
+/// filler U+16FE4, the shorthand format controls U+1BCA0 to U+1BCA3, the
+/// musical null notehead U+1D159, the musical format controls U+1D173 to
 /// U+1D17A, and the tags and variation selectors U+E0000 to U+E0FFF.
 ///
 /// The zero-width joiner U+200D and the variation selector U+FE0F are hidden
@@ -46,7 +48,10 @@ pub fn hidden(c: char) -> bool {
                 | '\u{feff}'
                 | '\u{ffa0}'
                 | '\u{fff0}'..='\u{fffb}'
+                | '\u{13430}'..='\u{1343f}'
+                | '\u{16fe4}'
                 | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d159}'
                 | '\u{1d173}'..='\u{1d17a}'
                 | '\u{e0000}'..='\u{e0fff}'
         )
@@ -161,7 +166,10 @@ mod tests {
         ('\u{feff}', '\u{feff}'),
         ('\u{ffa0}', '\u{ffa0}'),
         ('\u{fff0}', '\u{fffb}'),
+        ('\u{13430}', '\u{1343f}'),
+        ('\u{16fe4}', '\u{16fe4}'),
         ('\u{1bca0}', '\u{1bca3}'),
+        ('\u{1d159}', '\u{1d159}'),
         ('\u{1d173}', '\u{1d17a}'),
         ('\u{e0000}', '\u{e0fff}'),
     ];
@@ -295,5 +303,53 @@ mod tests {
         assert_eq!(line(&whole, MAX_READ_CHARS), whole);
         let text = format!("{}y", " ".repeat(MAX_READ_CHARS - 1));
         assert_eq!(line(&text, 128), "y");
+    }
+
+    /// Every character of `first..=last` is hidden, and a line or a text
+    /// shows each as a space between its neighbours, which are shown.
+    fn hidden_range(first: char, last: char) {
+        for c in first..=last {
+            assert!(hidden(c), "{c:?}");
+            assert_eq!(line(&format!("a{c}b"), 10), "a b", "{c:?}");
+            assert_eq!(keep_lines(&format!("a{c}b")), "a b", "{c:?}");
+        }
+        assert!(!hidden(before(first)), "{:?} is shown", before(first));
+        assert!(!hidden(after(last)), "{:?} is shown", after(last));
+    }
+
+    #[test]
+    fn the_egyptian_hieroglyph_format_controls_are_hidden() {
+        // They arrange the signs around them: U+1342F is a sign, U+13440
+        // a mark.
+        hidden_range('\u{13430}', '\u{1343f}');
+    }
+
+    #[test]
+    fn the_khitan_small_script_filler_is_hidden() {
+        // It draws nothing.
+        hidden_range('\u{16fe4}', '\u{16fe4}');
+    }
+
+    #[test]
+    fn the_musical_null_notehead_is_hidden() {
+        // It draws nothing; the noteheads beside it draw one.
+        hidden_range('\u{1d159}', '\u{1d159}');
+    }
+
+    #[test]
+    fn an_accented_letter_an_emoji_and_cjk_text_are_kept() {
+        for text in [
+            "é",
+            "Ångström",
+            "😀",
+            "漢字",
+            "かなカナ",
+            "한국어",
+            "中文 日本語",
+        ] {
+            assert!(!text.chars().any(hidden), "{text:?}");
+            assert_eq!(line(text, 100), text);
+            assert_eq!(keep_lines(text), text);
+        }
     }
 }

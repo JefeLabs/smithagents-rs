@@ -8094,6 +8094,7 @@ dependencies = [
  "smithagents-plugin-protocol",
  "smithagents-plugins-tool",
  "smithagents-server",
+ "smithagents-test-support",
  "sqlx",
  "subtle",
  "sysinfo",

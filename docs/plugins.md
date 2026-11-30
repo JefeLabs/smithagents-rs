@@ -6,11 +6,28 @@ runs plugins on a schedule, stores what they return, and serves it over its
 local API. This guide describes what is built today, how to write a plugin
 against it, and what is not built yet.
 
+A plugin may also provide an agent program, or secrets. What a plugin
+provides are its categories (not the `category` of a status value, under
+[typed fields](#typed-fields-roles-and-shapes)), read from what its
+manifest declares; no key names them:
+
+| Category | Its word | A plugin is in it when its manifest declares | Example |
+| --- | --- | --- | --- |
+| Context provider | `context` | `[[resources]]` or `[[tools]]` | [GitHub](#the-github-plugin) |
+| Agent provider | `agent` | `[provides.agent]` | Claude Code, agy and Codex ([agent providers](#agent-providers)) |
+| Secrets provider | `secrets` | `[provides.secrets]` | the Fake Vault of this guide ([secrets](#secrets)) |
+| Runtime provider | `runtime` | planned, for Coder, RunPod and Thunder Compute; today a manifest with `[provides.runtime]` is refused, as any table this build does not know is | |
+
+A plugin may be in several categories, or in none (the
+[feedback plugin](#the-feedback-plugin)). Its status names them in
+`provides` (see [the API](#the-api)).
+
 Contents: [how it works](#how-it-works), [the contract](#the-contract),
 [the manifest](#the-manifest),
 [typed fields, roles and shapes](#typed-fields-roles-and-shapes),
 [views and filters](#views-and-filters), [icons](#icons),
 [in the app](#in-the-app), [HTTP policy](#http-policy), [secrets](#secrets), [commands](#commands),
+[agent providers](#agent-providers),
 [host modes and discovery](#host-modes-and-discovery),
 [the API](#the-api), [the GitHub plugin](#the-github-plugin),
 [the feedback plugin](#the-feedback-plugin), [packing](#packing-plugins),
@@ -19,7 +36,9 @@ Contents: [how it works](#how-it-works), [the contract](#the-contract),
 
 Words: a **tool** is an entry on the app's icon rail (a plugin's tools open
 views of its records); a **command** is a command-line program the daemon
-runs for a plugin.
+runs for a plugin; an **agent provider** is a plugin that declares
+`[provides.agent]`; an **adapter** is the daemon's own code that runs one
+agent program, named by the agent provider's binding.
 
 ## How it works
 
@@ -190,6 +209,22 @@ columns = ["title", "status", "updated_at"]
 sort = { by = "updated_at", dir = "desc" }   # optional; this is the default
 filters = ["status", "repository"]           # optional: the filters it offers
 where = { status = ["open"] }                # optional: a preset filter
+
+# A built-in plugin that provides an agent program adds:
+# [[commands]]
+# name = "example"
+# label = "Example CLI"
+#
+# [provides.agent]                          # the declaration: what is provided
+# sign_in_variables = ["EXAMPLE_API_KEY"]   # optional (none by default): what picks its account or where its requests go
+# sign_in_folder = "EXAMPLE_HOME"           # optional: the variable that names its own folder
+# default_model = "example-1.5-fast"        # optional
+# plan_windows = "none"                     # "in_turn", "own_run" or "none" (the default)
+#
+# [provides.agent.command]                  # the binding: how it is fulfilled
+# adapter = "codex"                         # one of the daemon's adapters
+# command = "example"                       # one of the manifest's [[commands]]
+# fixed_env = { EXAMPLE_NO_UPDATE = "1" }   # optional: set on every run of the command
 ```
 
 Names the parser enforces (a manifest that breaks one is refused, and the
@@ -212,12 +247,18 @@ plugin does not load; where the reason goes is said below):
 | `type`, `tone`, `placement`, a sort's `dir` | one of the words listed in this guide; any other refuses the manifest |
 | `from_command.command` | must name one of the manifest's `[[commands]]`, and not one that has `env` |
 | a secret's `hosts` | each must be one of the manifest's `hosts`; may be left out when the manifest has exactly one host, which the secret is then bound to, or when a command's `env` names the secret, which then has none, whatever the manifest's hosts (see [a command's secrets](#secrets)) |
+| an agent provider's sign-in variable, its folder variable (`sign_in_folder`), a `fixed_env` name | `^[A-Za-z_][A-Za-z0-9_]{0,127}$`, and not reserved: none that starts with `SMITHAGENTS_`, `LD_` or `DYLD_`, nor `PATH` or `HOME`. At most 32 sign-in variables and 8 `fixed_env` variables. The sign-in variables and the folder variable are each named once, and a `fixed_env` name is none of them |
+| `default_model` | 1 to 100 ASCII letters, digits and `. _ : / @ [ ] -`, not starting with `-` |
+| `[provides.agent.command] command` | must name one of the manifest's `[[commands]]`, and not one that has `env` |
+| `plan_windows_args` | given when `plan_windows` is `own_run`, and only then: 1 to 16 arguments, each 1 to 128 characters with no control character |
+| a `fixed_env` value | 1 to 256 characters, no control character |
 
 A **hidden character** is a control character, or one that draws nothing
 (or only a blank) or reorders or breaks the text around it: U+00AD,
 U+034F, U+061C, U+115F to U+1160, U+17B4 to U+17B5, U+180B to U+180F,
 U+200B to U+200F, U+2028 to U+202E, U+2060 to U+206F, U+2800, U+3164,
-U+FE00 to U+FE0F, U+FEFF, U+FFA0, U+FFF0 to U+FFFB, U+1BCA0 to U+1BCA3,
+U+FE00 to U+FE0F, U+FEFF, U+FFA0, U+FFF0 to U+FFFB, U+13430 to U+1343F,
+U+16FE4, U+1BCA0 to U+1BCA3, U+1D159,
 U+1D173 to U+1D17A and U+E0000 to U+E0FFF. A label holding one could read as
 blank or as another, so it is refused; the zero-width joiner (U+200D) and the
 variation selector U+FE0F are hidden too, so a label holding a joined emoji
@@ -272,7 +313,21 @@ the manifest can be judged from its own text.
   fit its fields, holds text a label could not, or is longer than 4096
   bytes as compact JSON, or children that are not
   the view resource's children; an icon that is neither a catalog name nor
-  a valid file path.
+  a valid file path. And for an [agent provider](#agent-providers), each
+  with its own sentence: `[provides.agent]` without
+  `[provides.agent.command]` (`an agent provider fulfilled by code needs a
+  newer contract`); a sign-in or folder variable that breaks its rule
+  above (`an agent provider's sign-in variable is not a valid, unreserved
+  name, or is named twice`); a `default_model` that is not a model name
+  (`an agent provider's default_model is not a model name`); a binding's
+  `command` that is not one of the manifest's commands, or is one with
+  `env` (`[provides.agent.command] names a command the manifest does not
+  declare, or one with env`); `plan_windows_args` that break their rule
+  (`[provides.agent.command] plan_windows_args must be given with
+  plan_windows = "own_run" only, as 1 to 16 plain arguments`); and a
+  `fixed_env` name or value that breaks its rule
+  (`[provides.agent.command] fixed_env holds a name or a value that is not
+  allowed`). None of these quotes the file.
 - **Loaded, and reported** in the plugin status's `not_honoured`, one
   sentence each: what depends on the daemon rather than on the file. A role,
   shape or category this build does not know is ignored, so a plugin can use
@@ -280,6 +335,26 @@ the manifest can be judged from its own text.
   that is missing or fails its check is not shown (see [icons](#icons)).
   For example: `resource "issue": field "mood" has the role "mood", which
   this build does not know, so it is ignored`.
+
+  An agent provider's binding that names an adapter this daemon does not
+  have loads, and provides no agent program
+  (`[provides.agent.command] names the adapter "NAME", which this daemon
+  does not have, so it is unsupported here and provides no agent
+  program`); a `plan_windows` word this build does not know is read as
+  `none` (`[provides.agent] plan_windows is "WORD", which this build does
+  not know, so no plan windows are read`); and an adapter, or a sign-in or
+  folder variable, that another agent provider already has makes this one
+  provide no agent program (`[provides.agent.command] names the adapter
+  "NAME", which another plugin provides, so this one provides no agent
+  program`; `[provides.agent] names NAME, which is already another agent
+  provider's sign-in variable, so this one provides no agent program`).
+  The adapter and the word are given in quotes, the variable without.
+  Which provider has an adapter or a variable is decided once, when the
+  daemon starts, in the order plugins load (the embedded plugins first,
+  then the built-in folders by id), enabled or not: the first to name it
+  keeps it, so an embedded provider wins over a folder's. A provider that
+  is not honoured still loads, and its status still lists `agent` in
+  `provides`.
 
 ## Typed fields, roles and shapes
 
@@ -1922,10 +1997,30 @@ HTTPS through the host.
   `/opt/homebrew/bin`, `/usr/local/bin` and `~/.local/bin`. A candidate counts
   only if it is a regular executable file owned by root or the current user
   and not writable by its group or by others. Symbolic links are followed (a
-  Homebrew or mise command is a link); their target must pass.
+  Homebrew or mise command is a link); their target must pass. The
+  commands `claude`, `agy` and `codex` (the
+  [agent providers](#agent-providers)') can be given by a daemon flag
+  instead: `--claude-bin` for `claude`, `--agy-bin` for `agy`,
+  `--codex-bin` for `codex`. A value that holds a `/` is a file, made
+  absolute against the daemon's working directory when it starts: the
+  command is that file, with no lookup and no check of who owns it or who
+  can write it, when it is a regular file (links followed) with an execute
+  bit, and is not installed otherwise; the directories are never searched
+  in its place. Any other value but the command's own name is a name the
+  daemon looks up instead of the command's. Each flag's default is the
+  command's own name, which changes nothing. A daemon started with
+  `SMITHAGENTS_NO_PROGRAM_LOOKUP` set to `1` finds `claude`, `agy` and
+  `codex` only where a flag gives them; the repository's tests set it.
 - **Version.** With `min_version`, the daemon runs `<command> --version` and
   compares the first version in the first line. Without `min_version` the
-  command is not run to check it.
+  command is not run to check it. An agent provider's command is run with
+  its binding's `fixed_env` (agy's `AGY_CLI_DISABLE_AUTO_UPDATE=true`), for
+  its version and for the check after an install, never for mise. A version
+  line that cannot be read makes the plugin `needs_setup`
+  (`could not read its version`), except for the command an agent
+  provider's binding names: its plugin stays `ready`, because a program's
+  version line can change without notice, and that must never stop every
+  agent.
 - **State.** When a command is missing or too old, the plugin's state is
   `needs_setup`, naming the command, why, its `install_url` and `install`
   hints. Nothing runs until it is fixed. A manual sync checks again.
@@ -1936,7 +2031,12 @@ HTTPS through the host.
   `PATH` as well). mise is never installed by the daemon; if it is missing the
   answer is `mise_missing` with the page to install it from. One install runs
   at a time, for at most 10 minutes. Only built-in plugins' commands can be
-  installed.
+  installed. While a daemon flag gives the command `claude`, `agy` or
+  `codex` (its file, or another name), whichever plugin declares it, its
+  install is refused with `command_overridden` before mise is looked for:
+  `this daemon was started with FLAG, so it runs
+  that file; an install would not change what runs`, `FLAG` being the flag
+  as typed; neither the answer nor the log names the file.
 - **Environment.** Declared commands and `secrets.toml` commands run with
   stdin closed and stderr discarded, in a process group of their own that is
   killed on timeout or when the output is too long, and with every
@@ -1945,6 +2045,9 @@ HTTPS through the host.
 - **Installed plugins.** `[[commands]]` and `from_command` are honoured for
   built-in plugins only. An installed plugin that declares a command shows
   `needs_setup`, because approving a third party's commands is not built yet.
+  An installed plugin that declares `[provides.agent]` does not load at all:
+  `plugin.toml is not valid here: an installed plugin cannot provide agent
+  programs until approving a third party's commands is built`.
 
 **Commands the daemon's own code runs.** A built-in plugin whose behaviour is
 daemon code (today the [feedback plugin](#the-feedback-plugin)) has its
@@ -1964,6 +2067,145 @@ before a run. Its commands are checked when its status is read instead (a
 check is trusted for 60 seconds): a missing or too old one makes its state
 `needs_setup`, naming the command, with the install hints. For such a plugin
 this is advice and holds nothing back.
+
+## Agent providers
+
+An agent provider is a built-in plugin that provides an agent program: the
+command-line program that runs an agent's turns. Three are compiled into
+the daemon: Claude Code, agy and Codex.
+
+**The declaration and its binding.** `[provides.agent]` says what is
+provided: an agent program, its sign-in rule, its default model and how its
+plan windows are read. `[provides.agent.command]` says how it is fulfilled:
+by one of the plugin's `[[commands]]`, run by one of the daemon's adapters.
+This is the form of `[provides.secrets]` and its
+`[provides.secrets.command]` (see [secrets](#secrets)); a command is the
+only binding built. The keys (their rules are under
+[the manifest](#the-manifest)):
+
+- `sign_in_variables`, optional (none by default): the variables that
+  pick the program's account or where its requests go.
+- `sign_in_folder`, optional: the variable that names the program's own
+  folder of sign-in and settings.
+- `default_model`, optional: the model the program is given when none is
+  chosen.
+- `plan_windows`: how the program's plan windows are read: `in_turn`, from
+  what each turn gives back; `own_run`, by a run of their own, whose
+  arguments the binding's `plan_windows_args` gives; or `none`, not read
+  (the default).
+- `adapter`: the daemon's adapter that runs the program, one of its fixed
+  list: `claude_code`, `agy` and `codex`.
+- `command`: the `[[commands]]` entry the adapter runs.
+- `plan_windows_args`, with `own_run` only: the arguments of the run that
+  reads the plan windows.
+- `fixed_env`, optional: variables set on every process the daemon starts
+  of the command, its version check included.
+
+Claude Code's manifest, as embedded:
+
+```toml
+id = "claude-code"
+name = "Claude Code"
+version = "0.1.0"
+contract = 1
+host = "in-process"
+
+[[commands]]
+name = "claude"
+label = "Claude Code"
+min_version = "2.1.331"                  # the version of the committed recordings
+install_url = "https://code.claude.com/docs/en/setup"
+install = { mise = "claude" }            # mise's registry name: a native program
+
+[provides.agent]                         # the declaration: what is provided
+sign_in_variables = [                    # the 19 of the agent's environment, in its order
+  "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+  "CLAUDE_CODE_USE_MANTLE", "CLAUDE_CODE_USE_ANTHROPIC_AWS", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+  "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+  "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_AWS_API_KEY", "ANTHROPIC_FOUNDRY_API_KEY",
+  "ANTHROPIC_FOUNDRY_AUTH_TOKEN", "ANTHROPIC_IDENTITY_TOKEN_FILE", "ANTHROPIC_PROFILE",
+  "ANTHROPIC_FEDERATION_RULE_ID",
+  "ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS",
+]
+sign_in_folder = "CLAUDE_CONFIG_DIR"
+plan_windows = "in_turn"                 # read from each turn's own output
+                                         # no default_model: the program's own
+
+[provides.agent.command]                 # the binding: how it is fulfilled
+adapter = "claude_code"                  # one of the daemon's adapters
+command = "claude"                       # one of the manifest's [[commands]]
+```
+
+The three:
+
+| Adapter | Plugin id | `name` | Command | `min_version` | `install.mise` |
+| --- | --- | --- | --- | --- | --- |
+| `claude_code` | `claude-code` | Claude Code | `claude` | `2.1.331` | `claude` |
+| `agy` | `agy` | agy | `agy` | `1.5.18` | `agy` |
+| `codex` | `codex` | Codex | `codex` | `0.151.0` | `codex` |
+
+agy's manifest also names the sign-in variables `AGY_ADC_AUTH`,
+`GEMINI_API_KEY` and `GOOGLE_GEMINI_BASE_URL`, and no folder (agy keeps its
+login in the keyring); the default model `gemini-3.8-flash-medium`;
+`plan_windows = "own_run"`, with `plan_windows_args = ["-p", "/usage"]`;
+and `fixed_env = { AGY_CLI_DISABLE_AUTO_UPDATE = "true" }`. Codex's names
+`CODEX_API_KEY`, `OPENAI_API_KEY`, `CODEX_ACCESS_TOKEN` and
+`OPENAI_BASE_URL`, the folder `CODEX_HOME`, and `plan_windows = "none"`.
+Each `install.mise` is mise's own name for the program, which installs a
+native program that needs no Node.js.
+
+**Only built in.** Only a built-in plugin (embedded, or in the `plugins`
+folder beside the daemon) may provide an agent program: a provider chooses
+what an unattended agent runs, and approving a third party's commands is
+not built. An installed plugin that declares `[provides.agent]` does not
+load (see [discovery's trust rules](#host-modes-and-discovery)).
+
+**What stays in the daemon, and why.** The plugin is data. The daemon
+starts and stops the agent's process, builds its environment, masks what
+it prints, applies the time limits and keeps the holds, and its own code
+parses what the program prints. A plugin that started the process would
+hold every credential an agent is given and reach every repository its
+agents work in; masking, the time limits and the holds must be the same for
+every program; and a parser is code, for which contract 1 has no function.
+So the binding names one of the daemon's adapters: a plugin never starts an
+agent's process, never sees its environment, and supplies no code.
+
+**The flags.** `--claude-bin`, `--agy-bin` and `--codex-bin` are the
+overrides of the commands `claude`, `agy` and `codex` (see **Lookup** under
+[commands](#commands)). While one gives its command, that command's install
+is refused with `command_overridden`, naming the flag and never the file.
+
+**What is built today**, plainly: the three plugins declare the programs,
+and each one's state says whether its command is there and new enough
+(`ready`, or `needs_setup` naming the command; advice, as for every plugin
+without resources). Reading the plugins runs the three programs
+(`<command> --version`) unless a check of the last 60 seconds is kept; a
+list (`GET /v1/plugins`) checks them at once, so it can take as long as the
+slowest of them, at most 10 seconds. A check ended at those 10 seconds, or
+one that prints more than 64 KiB, counts as a version line that cannot be
+read, so an agent provider whose program hangs reads `ready`; and when no
+flag gives a provider's command, the daemon logs `an agent provider's
+command is looked up: no flag gives its file` once per provider in each
+run, so its log holds up to three such lines after every start. Every
+agent still runs Claude Code from `--claude-bin`, as before, so disabling
+`claude-code` (or `agy` or `codex`) changes nothing yet. The state and what
+runs can differ today, too: `claude-code`'s state comes from the lookup
+under [commands](#commands) (or the flag's file, made absolute when the
+daemon starts), while an agent runs `--claude-bin` as given (by default the
+first `claude` on the daemon's `PATH`, whatever its modes; a relative value
+from the agent's folder), so it can read `not installed` while agents run,
+or `ready` while they do not start; running an agent through its
+provider's program, which is planned, makes the two one. Nothing applies
+the manifests' sign-in rules, default models or plan windows to an agent
+yet (the daemon reads the sign-in variables only to keep one out of two
+providers): the sign-in variables of Claude Code's manifest are the 19 the
+agent's environment uses (see [the agent's
+environment](#the-agents-environment), under [secrets](#secrets)), held
+equal by a test. An Install through the route
+(`POST /v1/plugins/claude-code/commands/claude/install`, and the same for
+`agy` and `codex`) runs `mise use --global claude` (or `agy`, or `codex`).
+Running an agent with agy or Codex, and choosing an agent's program, are
+planned.
 
 ## Host modes and discovery
 
@@ -1995,8 +2237,8 @@ answering and other plugins are unaffected.
 
 **Where plugins live.**
 
-- Embedded: compiled into the daemon (today only `feedback`). They are
-  listed before every plugin directory and start enabled.
+- Embedded: compiled into the daemon: `feedback`, `claude-code`, `agy` and
+  `codex`. They are listed before every plugin directory and start enabled.
 - Built-in: `<directory of the daemon executable>/plugins/<id>/`. Built-in
   plugins start enabled.
 - Installed: `<home>/plugins/<id>/` (home defaults to `~/.smithagents`; for
@@ -2017,10 +2259,14 @@ writable by group or others. Also:
 - an installed plugin may not use the id of anything found in the built-in
   directory (built-in ids are reserved, even when the built-in one is broken);
 - no directory, built-in or installed, may use the id of a plugin compiled
-  into the daemon (`feedback`): it is skipped with "a built-in plugin has this
-  id" before anything in it is loaded;
+  into the daemon (`feedback`, `claude-code`, `agy` and `codex`): it is
+  skipped with "a built-in plugin has this id" before anything in it is
+  loaded;
 - an installed plugin may not be `dylib`, and `process` and `in-process` are
   refused for every plugin directory;
+- an installed plugin may not declare `[provides.agent]`: `plugin.toml is
+  not valid here: an installed plugin cannot provide agent programs until
+  approving a third party's commands is built`;
 - the installed directory may not overlap the built-in one;
 - the built-in directory must not be a symbolic link; if it is, nothing in it
   loads and no installed plugin loads either (the ids it would reserve cannot
@@ -2110,9 +2356,12 @@ HTTPS on that address too: the same routes on both, each with the header
 A plugin's status carries `id`, `name`, `version`, `host`, `builtin`,
 `enabled`, `state`, `hosts`, `secrets` (keys only), `settings` (fields),
 `resources`, `icon`, `tools` (as `GET /v1/tools` gives them), `views` (those
-it declares, each sort filled in) and `not_honoured` (what loaded but is not
+it declares, each sort filled in), `not_honoured` (what loaded but is not
 honoured, a sentence each: words the daemon does not know, then icon files
-it refused). Each resource has `kind`, `label`, `item_count`, `last_run_at`,
+it refused, then why an agent provider provides no agent program) and
+`provides` (its categories' words, in the order of the table at the top of
+this guide: `context`, `agent`, `secrets`; `[]` for none). Each resource
+has `kind`, `label`, `item_count`, `last_run_at`,
 `last_ok_at`, `next_due_at`, `last_error`, `syncing`, `shape` and `fields`
 (each with `key`, `label`, `type`, `role`, `sortable`, `filterable`, `values`,
 `to` and `parent`); a shape, role or category the daemon does not know is
@@ -2146,7 +2395,10 @@ whose stored state could not be read), `sync_in_progress` (409, that
 resource is syncing now), `plugin_not_ready` (409, a sync of an enabled
 plugin that cannot run now: settings missing or invalid, `failed`,
 `load_failed`, or commands that need approval; the message says why),
-`install_in_progress` (409), `mise_missing` (409); `install_failed` (502,
+`install_in_progress` (409), `mise_missing` (409), `command_overridden`
+(409, a daemon flag gives the command's file or another name: `this daemon
+was started with FLAG, so it runs that file; an install would not change
+what runs`); `install_failed` (502,
 mise failed or timed out); `command_failed` (502, a command-line program the
 daemon ran for a built-in plugin failed; a fixed sentence with an exit status
 at most); `internal` (500; also a listing that the daemon's own checks
@@ -2258,7 +2510,8 @@ Events on `/v1/events` include `plugin_updated` (a plugin's state, counts or
 syncs changed) and `resource_synced` (a run stored items: plugin, resource,
 counts). The status inside `plugin_updated` leaves out what the plugin
 declares, which does not change while the daemon runs: each resource's
-`shape` and `fields`, and the plugin's `tools`, `views` and `not_honoured`.
+`shape` and `fields`, and the plugin's `tools`, `views`, `not_honoured` and
+`provides`.
 A client reads those from `GET /v1/plugins/{id}` (or `GET /v1/tools`) and
 takes state, counts and errors from the events.
 
@@ -2744,5 +2997,13 @@ Be aware before relying on these; they do not exist today.
   and wasm plugins carry no publisher signature.
 - A marketplace and its permission prompt.
 - Approval of a third-party plugin's command-line programs: an installed
-  plugin that declares `[[commands]]` stays in `needs_setup`.
+  plugin that declares `[[commands]]` stays in `needs_setup`, and one that
+  declares `[provides.agent]` does not load.
 - GitHub Enterprise hosts and webhook-driven freshness.
+- Runtime providers (Coder, RunPod and Thunder Compute): a category of its
+  own, planned.
+- More agent providers: an agent provider fulfilled by a plugin's own code
+  (it needs a newer contract) or from a third party (an installed plugin).
+- An agent run by agy or Codex, and choosing an agent's program: planned.
+  Today every agent runs Claude Code from `--claude-bin` (see
+  [agent providers](#agent-providers)).

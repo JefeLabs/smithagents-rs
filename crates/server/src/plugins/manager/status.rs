@@ -8,7 +8,7 @@ use smithagents_core::plugin::{
 };
 use smithagents_plugin_protocol::text::{line, ELLIPSIS};
 use smithagents_plugin_protocol::{
-    Category, EnumValue, FieldDecl, ResourceDecl, Role, Shape, SortDecl, Tone, ViewDecl,
+    Category, EnumValue, FieldDecl, Manifest, ResourceDecl, Role, Shape, SortDecl, Tone, ViewDecl,
 };
 
 use super::{commands, Inner, Live, Managed, Problem, ShownIcon, UNREADABLE_STATE};
@@ -210,12 +210,36 @@ pub(super) async fn status(inner: &Inner, plugin: &Managed) -> PluginStatus {
         tools: tool_infos(plugin, &state),
         views: manifest.views.iter().map(view_info).collect(),
         not_honoured: plugin.not_honoured.clone(),
+        provides: provides(manifest),
         state,
     }
 }
 
+/// The categories `manifest` declares, in the design's order: `context`
+/// (resources or tools), `agent`, `secrets`. What it declares, whatever its
+/// state: a plugin that is disabled, not honoured or needs setup lists its
+/// categories all the same.
+fn provides(manifest: &Manifest) -> Vec<String> {
+    let mut categories = Vec::new();
+    if !manifest.resources.is_empty() || !manifest.tools.is_empty() {
+        categories.push("context".to_owned());
+    }
+    if manifest.provides.agent.is_some() {
+        categories.push("agent".to_owned());
+    }
+    if manifest.provides.secrets.is_some() {
+        categories.push("secrets".to_owned());
+    }
+    categories
+}
+
 /// The plugin's tools, each with the plugin's state as its status shows it.
+/// A plugin that declares no tools answers none before its state is read,
+/// so reading the rail checks none of its commands.
 pub(super) async fn tools(inner: &Inner, plugin: &Managed) -> Vec<ToolInfo> {
+    if plugin.manifest.tools.is_empty() {
+        return Vec::new();
+    }
     let state = raw_state(plugin, &plugin.live());
     let state = settle_state(inner, plugin, state).await;
     tool_infos(plugin, &state)

@@ -71,9 +71,7 @@ pub async fn command_readiness(plugins: &PluginManager, command: &str) -> Comman
         Ok(CommandState::Missing {
             reason: MissingReason::NotFound,
         }) => Some(NOT_INSTALLED),
-        Ok(CommandState::Missing {
-            reason: MissingReason::UnreadableVersion,
-        }) => Some("could not read its version"),
+        Ok(CommandState::UnknownVersion { .. }) => Some("could not read its version"),
         Ok(CommandState::TooOld { .. }) => Some("too old"),
         Err(ManagerError::Disabled) => Some(TURNED_OFF),
         Err(e) => {

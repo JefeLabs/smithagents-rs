@@ -1,0 +1,30 @@
+id = "claude-code"
+name = "Claude Code"
+version = "0.1.0"
+contract = 1
+host = "in-process"
+
+[[commands]]
+name = "claude"
+label = "Claude Code"
+min_version = "2.1.331"                  # the version of the committed recordings
+install_url = "https://code.claude.com/docs/en/setup"
+install = { mise = "claude" }            # mise's registry name: a native program
+
+[provides.agent]                         # the declaration: what is provided
+sign_in_variables = [                    # the 19 of the agent's environment, in its order
+  "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+  "CLAUDE_CODE_USE_MANTLE", "CLAUDE_CODE_USE_ANTHROPIC_AWS", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+  "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+  "AWS_BEARER_TOKEN_BEDROCK", "ANTHROPIC_AWS_API_KEY", "ANTHROPIC_FOUNDRY_API_KEY",
+  "ANTHROPIC_FOUNDRY_AUTH_TOKEN", "ANTHROPIC_IDENTITY_TOKEN_FILE", "ANTHROPIC_PROFILE",
+  "ANTHROPIC_FEDERATION_RULE_ID",
+  "ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS",
+]
+sign_in_folder = "CLAUDE_CONFIG_DIR"
+plan_windows = "in_turn"                 # read from each turn's own output
+                                         # no default_model: the program's own
+
+[provides.agent.command]                 # the binding: how it is fulfilled
+adapter = "claude_code"                  # one of the daemon's adapters
+command = "claude"                       # one of the manifest's [[commands]]

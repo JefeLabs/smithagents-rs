@@ -4,12 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
-description = "The helpers the client's and the app's integration tests share."
+description = "The helpers the client's, the app's and the server's integration tests share."
 
 [lints]
 workspace = true
 
-# Dev-only: a dev-dependency of the client's and the app's integration tests,
+# Dev-only: a dev-dependency of the client's, the app's and the server's
+# integration tests,
 # never a dependency of anything built into the app or the daemon.
 [dependencies]
 smithagents-client = { path = "../../crates/client" }

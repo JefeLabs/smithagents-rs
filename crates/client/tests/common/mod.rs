@@ -39,9 +39,9 @@ use tokio_rustls::TlsAcceptor;
 #[allow(unused_imports)]
 pub use smithagents_test_support::{
     check_report, chmod, claude_fixture, daemon_bin, fake_claude, fake_ssh_bin, git, https_on,
-    init_repo, log_capture, machine_check, pid_alive, running, runs_the_daemon_of, scripted_config,
-    shell_script, stop_daemon, wait_until_ended, Asked, Captured, FakeRemote, FakeSsh, Forwards,
-    ScriptedRemote, TestHome, READY_PATIENCE,
+    init_repo, log_capture, machine_check, no_agy_or_codex, pid_alive, running, runs_the_daemon_of,
+    scripted_config, shell_script, stop_daemon, wait_until_ended, Asked, Captured, FakeRemote,
+    FakeSsh, Forwards, ScriptedRemote, TestHome, READY_PATIENCE,
 };
 
 /// A client for the daemon of `home`, started from `bin` with `options` when

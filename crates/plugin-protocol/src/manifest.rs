@@ -300,6 +300,9 @@ pub struct Provides {
     /// `[provides.secrets]`: the plugin resolves a reference to a secret.
     #[serde(default)]
     pub secrets: Option<SecretsRole>,
+    /// `[provides.agent]`: the plugin provides an agent program.
+    #[serde(default)]
+    pub agent: Option<AgentRole>,
 }
 
 /// The secrets role: the plugin resolves a reference (a path, an item's
@@ -421,6 +424,141 @@ impl SecretsCommand {
             })
             .collect();
         Some(args)
+    }
+}
+
+/// The most sign-in variables an agent provider names.
+const MAX_SIGN_IN_VARIABLES: usize = 32;
+/// The most variables an agent provider's binding sets, and the most
+/// characters of each value.
+const MAX_FIXED_ENV: usize = 8;
+const MAX_FIXED_ENV_VALUE_CHARS: usize = 256;
+/// The most arguments of the run that reads the plan windows, and the most
+/// characters of each.
+const MAX_PLAN_WINDOWS_ARGS: usize = 16;
+const MAX_PLAN_WINDOWS_ARG_CHARS: usize = 128;
+/// The most characters of a model's name.
+const MAX_MODEL_CHARS: usize = 100;
+
+/// The agent role, the declaration: what is provided (an agent program, its
+/// sign-in rule, its default model, how its plan windows are read), never
+/// how. Only a built-in plugin may declare it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct AgentRole {
+    /// The variables that pick the program's account or where its requests go.
+    /// After [`Manifest::parse`], at most 32, each named as
+    /// [`CommandDecl::is_valid_env_name`] says, not reserved
+    /// ([`CommandDecl::is_reserved_env_name`]) and listed once.
+    #[serde(default)]
+    pub sign_in_variables: Vec<String>,
+    /// The variable that names the program's own folder of sign-in and settings.
+    /// After [`Manifest::parse`], named by the same rule and not one of
+    /// `sign_in_variables`.
+    #[serde(default)]
+    pub sign_in_folder: Option<String>,
+    /// The model given when the runtime names none. After
+    /// [`Manifest::parse`], a name [`AgentRole::is_model_name`] accepts.
+    #[serde(default)]
+    pub default_model: Option<String>,
+    /// `in_turn`, `own_run` or `none` (the default); see [`AgentRole::windows`].
+    #[serde(default)]
+    pub plan_windows: Option<String>,
+    /// The binding. After [`Manifest::parse`] it is always `Some`: an agent
+    /// provider fulfilled by the plugin's own code needs a newer contract.
+    #[serde(default)]
+    pub command: Option<AgentCommand>,
+}
+
+impl AgentRole {
+    /// How its plan windows are read: `NotRead` when `plan_windows` is left
+    /// out or is a word this build does not know (which `Manifest::notes` names).
+    pub fn windows(&self) -> PlanWindows {
+        self.plan_windows
+            .as_deref()
+            .and_then(PlanWindows::parse)
+            .unwrap_or(PlanWindows::NotRead)
+    }
+
+    /// Its sign-in variables in order, then its folder variable.
+    pub fn sign_in_names(&self) -> impl Iterator<Item = &str> + '_ {
+        self.sign_in_variables
+            .iter()
+            .map(String::as_str)
+            .chain(self.sign_in_folder.as_deref())
+    }
+
+    /// 1 to 100 ASCII letters, digits and `. _ : / @ [ ] -`, not starting with `-`.
+    pub fn is_model_name(text: &str) -> bool {
+        let b = text.as_bytes();
+        (1..=MAX_MODEL_CHARS).contains(&b.len())
+            && b[0] != b'-'
+            && b.iter()
+                .all(|c| c.is_ascii_alphanumeric() || b"._:/@[]-".contains(c))
+    }
+}
+
+/// `[provides.agent.command]`: the binding, by one of the manifest's
+/// commands, run by the daemon's compiled-in adapter `adapter`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct AgentCommand {
+    /// The adapter's name, such as `claude_code`. Any word loads: which
+    /// adapters there are is the daemon's to say, not the file's.
+    pub adapter: String,
+    /// The `name` of one of the manifest's `[[commands]]`, one without `env`.
+    pub command: String,
+    /// The arguments of the run that reads the plan windows (`own_run` only).
+    /// After [`Manifest::parse`], given exactly when the role's
+    /// `plan_windows` is `own_run`, then 1 to 16 arguments, each 1 to 128
+    /// characters with no control character.
+    #[serde(default)]
+    pub plan_windows_args: Option<Vec<String>>,
+    /// Set on every process the daemon starts of this command, its version
+    /// check included. After [`Manifest::parse`], at most 8 variables, each
+    /// named as a command's `env` names one, not reserved and none of the
+    /// role's [`sign_in_names`](AgentRole::sign_in_names), each value 1 to
+    /// 256 characters with no control character.
+    #[serde(default)]
+    pub fixed_env: BTreeMap<String, String>,
+}
+
+/// How an agent program's plan windows are read. A later build may know
+/// more ways.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PlanWindows {
+    /// From what each turn gives back.
+    InTurn,
+    /// By a request of their own, which the binding says how to make.
+    OwnRun,
+    /// Not read: `none`, or a word this build does not know.
+    NotRead,
+}
+
+impl PlanWindows {
+    /// Every way, in the order a manifest's words are listed.
+    pub const ALL: [PlanWindows; 3] = [
+        PlanWindows::InTurn,
+        PlanWindows::OwnRun,
+        PlanWindows::NotRead,
+    ];
+
+    /// The word a manifest writes: `in_turn`, `own_run` or `none`.
+    pub fn name(self) -> &'static str {
+        match self {
+            PlanWindows::InTurn => "in_turn",
+            PlanWindows::OwnRun => "own_run",
+            PlanWindows::NotRead => "none",
+        }
+    }
+
+    /// The way `word` names, matched exactly; `None` for a word this build
+    /// does not know.
+    pub fn parse(word: &str) -> Option<PlanWindows> {
+        PlanWindows::ALL.into_iter().find(|w| w.name() == word)
     }
 }
 
@@ -563,8 +701,9 @@ pub struct Manifest {
 
 /// What a manifest names that this build loads but does not honour: a word
 /// of the host's vocabulary it does not know, which a newer build may. The
-/// set of variants can grow. `Display` is one sentence, which names the
-/// resource, the field and the word.
+/// set of variants can grow. `Display` is one sentence, which names where
+/// the word is (the resource and the field, or the table) and the word, as
+/// `{:?}` writes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ManifestNote {
@@ -581,6 +720,10 @@ pub enum ManifestNote {
         resource: String,
         field: String,
         category: String,
+    },
+    /// `[provides.agent]`'s `plan_windows` word, read as `none`.
+    UnknownPlanWindows {
+        word: String,
     },
 }
 
@@ -606,6 +749,10 @@ impl fmt::Display for ManifestNote {
             } => write!(
                 f,
                 "resource {resource:?}: field {field:?} has a value of the category {category:?}, which this build does not know, so it is ignored"
+            ),
+            ManifestNote::UnknownPlanWindows { word } => write!(
+                f,
+                "[provides.agent] plan_windows is {word:?}, which this build does not know, so no plan windows are read"
             ),
         }
     }
@@ -809,6 +956,24 @@ pub enum ManifestError {
     ProviderExitCodes,
     #[error("[provides.secrets.command] args holds more than {max} arguments", max = MAX_PROVIDER_ARGS)]
     ProviderTooManyArgs,
+    /// This variant and the five below quote nothing from the file: each
+    /// `Display` is its [`rule`](ManifestError::rule).
+    #[error("an agent provider fulfilled by code needs a newer contract")]
+    AgentNeedsCommand,
+    #[error(
+        "an agent provider's sign-in variable is not a valid, unreserved name, or is named twice"
+    )]
+    AgentSignInVariable,
+    #[error("an agent provider's default_model is not a model name")]
+    AgentDefaultModel,
+    #[error(
+        "[provides.agent.command] names a command the manifest does not declare, or one with env"
+    )]
+    AgentUnknownCommand,
+    #[error("[provides.agent.command] plan_windows_args must be given with plan_windows = \"own_run\" only, as 1 to 16 plain arguments")]
+    AgentPlanWindowsArgs,
+    #[error("[provides.agent.command] fixed_env holds a name or a value that is not allowed")]
+    AgentFixedEnv,
 }
 
 impl ManifestError {
@@ -950,6 +1115,24 @@ impl ManifestError {
             ManifestError::ProviderTooManyArgs => {
                 "a secrets provider's command has more than 16 arguments"
             }
+            ManifestError::AgentNeedsCommand => {
+                "an agent provider fulfilled by code needs a newer contract"
+            }
+            ManifestError::AgentSignInVariable => {
+                "an agent provider's sign-in variable is not a valid, unreserved name, or is named twice"
+            }
+            ManifestError::AgentDefaultModel => {
+                "an agent provider's default_model is not a model name"
+            }
+            ManifestError::AgentUnknownCommand => {
+                "[provides.agent.command] names a command the manifest does not declare, or one with env"
+            }
+            ManifestError::AgentPlanWindowsArgs => {
+                "[provides.agent.command] plan_windows_args must be given with plan_windows = \"own_run\" only, as 1 to 16 plain arguments"
+            }
+            ManifestError::AgentFixedEnv => {
+                "[provides.agent.command] fixed_env holds a name or a value that is not allowed"
+            }
         }
     }
 }
@@ -1012,10 +1195,11 @@ impl Manifest {
     /// each rule a resource's fields, roles and shape break, each rule a
     /// view, a tool or an icon breaks, each rule a command's `env` breaks, a
     /// `from_command` naming a command that has `env`, and each rule
-    /// `[provides.secrets]` and its binding break.
+    /// `[provides.secrets]`, `[provides.agent]` and their bindings break.
     ///
-    /// A role, shape or category this build does not know is not an error:
-    /// the manifest loads, and [`Manifest::notes`] says what was ignored.
+    /// A role, shape, category or `plan_windows` word this build does not
+    /// know is not an error: the manifest loads, and [`Manifest::notes`]
+    /// says what was ignored.
     pub fn parse(toml_text: &str) -> Result<Manifest, ManifestError> {
         let mut m: Manifest = toml::from_str(toml_text).map_err(|e| ManifestError::Toml {
             line: e.span().map(|span| {
@@ -1183,6 +1367,15 @@ impl Manifest {
         if let Some(role) = &m.provides.secrets {
             check_secrets_role(role, &m.commands)?;
         }
+        if let Some(role) = &m.provides.agent {
+            check_agent_role(role, &m.commands)?;
+            if let Some(word) = &role.plan_windows {
+                if PlanWindows::parse(word).is_none() {
+                    let word = word.clone();
+                    add_note(&mut m.notes, ManifestNote::UnknownPlanWindows { word });
+                }
+            }
+        }
         Ok(m)
     }
 
@@ -1303,6 +1496,79 @@ fn check_secrets_role(role: &SecretsRole, commands: &[CommandDecl]) -> Result<()
         })?;
     }
     Ok(())
+}
+
+/// The checks of `[provides.agent]`, given the manifest's commands, in this
+/// order and stopping at the first that fails: a binding is there; the
+/// sign-in variables and the folder are at most 32 valid, unreserved names,
+/// each once; the default model is a model name; the binding names a
+/// declared command without `env`; `plan_windows_args` is given with
+/// `own_run` only and is bounded; `fixed_env` is bounded and names none of
+/// the role's sign-in variables. No refusal quotes the file.
+fn check_agent_role(role: &AgentRole, commands: &[CommandDecl]) -> Result<(), ManifestError> {
+    let Some(binding) = &role.command else {
+        return Err(ManifestError::AgentNeedsCommand);
+    };
+    // The folder is last of the names, so it is caught when it is also one
+    // of the variables.
+    let mut seen = HashSet::new();
+    if role.sign_in_variables.len() > MAX_SIGN_IN_VARIABLES
+        || !role
+            .sign_in_names()
+            .all(|name| is_usable_variable(name) && seen.insert(name))
+    {
+        return Err(ManifestError::AgentSignInVariable);
+    }
+    if role
+        .default_model
+        .as_deref()
+        .is_some_and(|model| !AgentRole::is_model_name(model))
+    {
+        return Err(ManifestError::AgentDefaultModel);
+    }
+    if !commands
+        .iter()
+        .any(|c| c.name == binding.command && c.env.is_empty())
+    {
+        return Err(ManifestError::AgentUnknownCommand);
+    }
+    // Present when the key is written at all, so `[]` is refused, and so are
+    // arguments beside a word this build does not know.
+    let own_run = role.windows() == PlanWindows::OwnRun;
+    let args_ok = match &binding.plan_windows_args {
+        None => !own_run,
+        Some(args) => {
+            own_run
+                && (1..=MAX_PLAN_WINDOWS_ARGS).contains(&args.len())
+                && args
+                    .iter()
+                    .all(|arg| is_plain_value(arg, MAX_PLAN_WINDOWS_ARG_CHARS))
+        }
+    };
+    if !args_ok {
+        return Err(ManifestError::AgentPlanWindowsArgs);
+    }
+    if binding.fixed_env.len() > MAX_FIXED_ENV
+        || !binding.fixed_env.iter().all(|(name, value)| {
+            is_usable_variable(name)
+                && !role.sign_in_names().any(|sign_in| sign_in == name)
+                && is_plain_value(value, MAX_FIXED_ENV_VALUE_CHARS)
+        })
+    {
+        return Err(ManifestError::AgentFixedEnv);
+    }
+    Ok(())
+}
+
+/// A variable a manifest may name: [`CommandDecl::is_valid_env_name`], and
+/// not [`CommandDecl::is_reserved_env_name`].
+fn is_usable_variable(name: &str) -> bool {
+    CommandDecl::is_valid_env_name(name) && !CommandDecl::is_reserved_env_name(name)
+}
+
+/// 1 to `max` characters, none of them a control character.
+fn is_plain_value(text: &str, max: usize) -> bool {
+    (1..=max).contains(&text.chars().count()) && !text.chars().any(char::is_control)
 }
 
 /// Checks every resource's fields and shape, makes filterable the fields a
@@ -1580,6 +1846,7 @@ mod tests {
                 ManifestError::ProviderTimeout(0),
                 *PROVIDER_TIMEOUT_SECS.end() as usize,
             ),
+            (ManifestError::AgentPlanWindowsArgs, MAX_PLAN_WINDOWS_ARGS),
         ] {
             let rule = e.rule();
             assert!(rule.contains(&format!(" {limit} ")), "{rule}");
