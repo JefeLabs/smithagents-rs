@@ -261,9 +261,9 @@ impl Remote for SshRemote {
     /// folder, the line cleaned, None when it is empty); `failed=` is
     /// CopyFailed with its line cleaned (`the copy was cut short` when what
     /// was unpacked is not every entry); `not_ours=` is CopyFailed with the
-    /// line of [`not_ours`] (a `bin`, `bin.part` or `bin.new` there that is
-    /// not SmithAgents' own: nothing was made, removed or unpacked). A
-    /// failure of the call is CopyFailed
+    /// line of [`not_ours`] (a `bin`, `bin.old`, `bin.part` or `bin.new`
+    /// there that is not SmithAgents' own: nothing was made, removed or
+    /// unpacked). A failure of the call is CopyFailed
     /// too: `ssh`'s last line, `no answer in time` when nothing was taken
     /// for 60 s or no answer came 60 s after the whole bundle was sent (the
     /// runner does not tell those apart), or the error of what was sent. A
@@ -440,8 +440,11 @@ pub(super) fn parse_copy(
 /// its first `stopped=` or `moved=` on. `stopped=0` is DidNotStop;
 /// `moved=0` is CopyFailed with the first `failed=` after it, cleaned (the
 /// daemon of `bin` was started again all the same), or with the line of
-/// [`not_ours`] for a `not_ours=` (nothing was stopped); after `moved=1`,
-/// the rest is the start's answer ([`parse_start`]).
+/// [`not_ours`] for a `not_ours=`: with no `stopped=` before it nothing
+/// was stopped, and after `stopped=1` (a folder asked again just before
+/// its removal or move) the old daemon was started again, as for
+/// `failed=`; after `moved=1`, the rest is the start's answer
+/// ([`parse_start`]).
 pub(super) fn parse_activate(
     stdout: &str,
     https_port: Option<u16>,

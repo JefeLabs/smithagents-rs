@@ -394,9 +394,11 @@ macro_rules! table_ready {
 /// After `table_ready!`, with `op` set: `os=1` when a mount point the
 /// table `ot` lists is `op` or lies below it; `ov` emptied when the table
 /// can tell, that is when a line was a hit or names `/` or a folder above
-/// the path (a table that names nothing the path lies in, an empty one or
-/// a read cut short, says nothing). The path is written as the table
-/// writes its mount points, `oz` (the four characters escaped) and `o2`
+/// the path. A table with no line for `/` or a folder above the path says
+/// nothing: an empty one, one of other trees only, or one whose read was
+/// cut short before such a line (a read cut after it is not told apart,
+/// and the root's line is normally the first). The path is written as the
+/// table writes its mount points, `oz` (the four characters escaped) and `o2`
 /// (a `#` as `\043` too: both forms are compared, since a table may write
 /// it either way, and neither can make a false hit, a real `\043` in a
 /// name being written `\134043`); each line's fifth field, read with
@@ -471,7 +473,9 @@ macro_rules! compare_with {
 /// (`table_ready!`, `table_says!`): when it cannot (no backslash can be
 /// made, `cd -P` fails, the table cannot be read, or it names nothing the
 /// path lies in), nothing can tell. A weaker way never stands in for a
-/// table that is there.
+/// table that is there. Inside a chroot whose root is not a mount point no
+/// line of the table names `/`, so every install there reads "cannot tell"
+/// and is refused.
 ///
 /// Where there is no table (macOS, the BSDs), the first of these that can:
 /// 1. `df -P` of `od`, of its parent and of each folder directly in it (not
@@ -487,10 +491,16 @@ macro_rules! compare_with {
 /// cannot be read (a `df` line, a device number, `find` failing) is
 /// "cannot tell by this way"; where neither way can, or `find` cannot,
 /// nothing can tell. These ways still cannot see a folder of the same file
-/// system bound there (`stat` never can, and a `df` that does not report a
-/// bind's own mount point, such as busybox's, cannot), nor an empty file
-/// system mounted more than one level down, whose removal then fails
-/// without loss: that is why a machine with a table never uses them.
+/// system bound there: `stat` never can, a `df` that does not report a
+/// bind's own mount point (busybox's) cannot, and one that does is asked of
+/// nothing deeper than the folders directly in `od`, while `find -xdev`
+/// sees the same device. So NO way sees a folder of the same file system
+/// bound two or more levels down, and `rm -rf` would cross it and remove
+/// what it holds. That is reachable only on a Linux without `/proc`: macOS
+/// has no such mounts, and a BSD's has a file-system id of its own. Nor
+/// does any way see an empty file system mounted more than one level down,
+/// whose removal then fails without loss. That is why a machine with a
+/// table never uses them.
 ///
 /// Its variables are `os`, `ov`, `op`, `oh`, `oj`, `oz`, `o2`, `o3`, `or`,
 /// `oy`, `ou`, `of`, `og` and `oe`.
@@ -1160,8 +1170,9 @@ macro_rules! copy_failed {
 /// `copied=0` and `failed=the folder is not an absolute path there`, and a
 /// count that is not digits alone (`digits!`) `copied=0` and `failed=the
 /// number of entries sent is not a number`: nothing is made. So is a
-/// `bin`, `bin.part`, `bin.new` or `bin.old` there that is not SmithAgents'
-/// own (`ours!`, which reads a folder with something mounted at it or below
+/// `bin`, `bin.old`, `bin.part` or `bin.new` there, asked in that order,
+/// that is not SmithAgents' own
+/// (`ours!`, which reads a folder with something mounted at it or below
 /// it, or one where nothing can tell, and a folder whose `ls -A` lists
 /// another number of entries than the shell saw, as not):
 /// it prints `copied=0` and `not_ours=` with that name, which
@@ -1171,9 +1182,10 @@ macro_rules! copy_failed {
 /// folder the activation would refuse. Otherwise it makes the home when it
 /// is missing (`mkdir -p`, then mode 0700, only when it made it) and
 /// removes `<home>/bin.part` and `<home>/bin.new` with all they hold (what
-/// a copy cut short left there), its own test of them the last thing before
-/// the removal but for that `mkdir`: what remains is the moment between the
-/// test and `rm`. When either is still there
+/// a copy cut short left there). They are the last two the loop asks, so
+/// between their test and their `rm -rf` nothing runs but that `mkdir`
+/// (and, after `bin.part`'s, `bin.new`'s own test): what remains is that,
+/// and the moment between the test and `rm`. When either is still there
 /// after that (a file, a folder or a link, a dangling one too), it prints
 /// `copied=0` and `failed=an earlier copy could not be removed there` and
 /// unpacks nothing: the last `mv` would otherwise put this copy inside the
@@ -1221,7 +1233,7 @@ pub const COPY_SCRIPT: Script = checked(concat!(
     digits!(),
     "if [ -n \"$t\" ]; then :; else echo copied=0; ",
     "echo \"failed=the number of entries sent is not a number\"; exit 0; fi; ",
-    "for od in \"$h/bin\" \"$k\" \"$n\" \"$h/bin.old\"; do ",
+    "for od in \"$h/bin\" \"$h/bin.old\" \"$k\" \"$n\"; do ",
     ours!(),
     "if [ -z \"$ok\" ]; then echo copied=0; printf \"not_ours=%s\" \"${od##*/}\"; echo; exit 0; ",
     "fi; done; ",
@@ -5359,7 +5371,7 @@ mod tests {
     /// would refuse),
     /// nor a `bin.new` moved, nor a `bin.old` put back or removed by an
     /// activation; each refuses with its name, before it makes, stops or
-    /// moves anything.
+    /// moves anything. The copy asks the two it removes last.
     fn foreign_leftovers(m: &Machine) {
         let shell = m.shell;
         let home = m.home().join("leftovers");
@@ -5414,6 +5426,16 @@ mod tests {
                     std::fs::remove_dir_all(left).unwrap();
                 }
             }
+        }
+        // In the order asked: `bin.old` first, then the two the copy
+        // removes, last, `bin.part` before `bin.new`.
+        for left in [&old, &part, &new] {
+            m.place_stand_in(left);
+            std::fs::write(left.join("notes"), "the owner's\n").unwrap();
+        }
+        for (left, name) in [(&old, "bin.old"), (&part, "bin.part"), (&new, "bin.new")] {
+            assert_eq!(copy(), format!("copied=0\nnot_ours={name}\n"), "{shell}");
+            std::fs::remove_dir_all(left).unwrap();
         }
         assert!(contents(&elsewhere).len() == 2, "{shell}");
 
@@ -6970,14 +6992,18 @@ mod tests {
             ],
         );
         assert!(body("pub fn new(dirs").contains("dir.is_absolute()"));
+        // `find` answers an override a flag gave, and a name that is never
+        // looked up, first: both are choices of one daemon's start, not of
+        // the machine. Its default is `look_up`, whose chain is pinned here.
         in_order(
-            body("pub fn find(&self, name: &str)"),
+            body("fn look_up(&self, name: &str)"),
             &[
                 ".filter(|dir| is_trusted_dir(dir))",
                 ".map(|dir| dir.join(name))",
                 ".find(|path| is_trusted_executable(path))",
             ],
         );
+        assert!(body("pub fn find(&self, name: &str)").contains("self.look_up(name)"));
         in_order(
             body("fn is_trusted_dir("),
             &["std::fs::metadata(dir)", "meta.is_dir()", "dir_mode_ok("],
