@@ -14,13 +14,14 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use common::secrets::{
-    api_error, design_overview, env, unusable_overview, variable as agent_variable,
+    api_error, command, design_overview, env, prov, unusable_overview, variable as agent_variable,
     warned_overview, FakeSecrets, SecretCall, SecretReply, DAEMON_WARNING, FILE_SENTENCE,
 };
 use common::tools::{github_status, needs_auth, with_state, FakeTools};
 use common::ui::{dark_native, open_shell_options, painted_at, token_background};
 use gpui_kit::base::{test_support, Root};
 use gpui_kit::component::dock::DockPlacement;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{px, AppContext as _, Bounds, ElementId, Entity, Pixels, Role, TestAppContext};
 use gpui_kit::{Background, WindowHandle};
@@ -28,9 +29,10 @@ use smithagents_app::app_state::AppStateStore;
 use smithagents_app::layout_store::{saved_dock, LayoutStore};
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::secrets_vm::{
-    RowTarget, AGENT_ENV_HELP, CHECK_GOES_ON_TEXT, COMMAND_BY_HAND_NOTE, FILE_STOPS_AGENTS,
-    FILE_UNUSABLE_TAIL, INHERITED_NOT_MASKED, NOT_SAID_YET_TEXT, NO_VARIABLES_TEXT, NO_WALL,
-    POINTER_NOT_AS_TYPED, REMOTE_VARIABLE_NOTE, SECRETS_INTRO, VARIABLES_UNREADABLE_TEXT,
+    sign_in_line, RowTarget, AGENT_ENV_HELP, CHECK_GOES_ON_TEXT, COMMAND_BY_HAND_NOTE, FIELD_NOTE,
+    FILE_STOPS_AGENTS, FILE_UNUSABLE_TAIL, INHERITED_NOT_MASKED, NOT_SAID_YET_TEXT,
+    NO_PLUGIN_SECRETS_TEXT, NO_VARIABLES_TEXT, NO_WALL, POINTER_NOT_AS_TYPED, REMOTE_VARIABLE_NOTE,
+    REMOVE_COMMAND_TEXT, REMOVE_SIGN_IN_TEXT, SECRETS_INTRO, VARIABLES_UNREADABLE_TEXT,
 };
 use smithagents_app::shell::{Shell, ShellOptions, SETTINGS_PANEL};
 use smithagents_app::shell_state::ShellState;
@@ -45,9 +47,11 @@ use smithagents_app::views::settings::{
     AGENT_ENV_INHERITED_ID, AGENT_ENV_NO_WALL_ID, NO_PLUGIN_SECRETS_ID, POINTS_TO_ID,
     PROVIDERS_GROUP_ID, SECRETS_CHECK_ERROR_ID, SECRETS_CHECK_ID, SECRETS_FILE_ID,
     SECRETS_FILE_NOTE_ID, SECRETS_INTRO_ID, SECRETS_UNKNOWN_ID, SECRET_CANCEL_ID,
-    SECRET_FIELD_INPUT_ID, SECRET_FIELD_PROBLEM_ID, SECRET_FORM_ERROR_ID, SECRET_FORM_ID,
-    SECRET_FORM_NOTE_ID, SECRET_NAME_INPUT_ID, SECRET_REMOTE_NOTE_ID, SECRET_SAVE_ID,
-    SETTINGS_SCROLL_ID, UNUSED_LINE_ID,
+    SECRET_FIELD_INPUT_ID, SECRET_FIELD_NOTE_ID, SECRET_FIELD_PROBLEM_ID, SECRET_FORM_ERROR_ID,
+    SECRET_FORM_ID, SECRET_FORM_NOTE_ID, SECRET_NAME_INPUT_ID, SECRET_NAME_PROBLEM_ID,
+    SECRET_REMOTE_NOTE_ID, SECRET_REMOVE_CANCEL_ID, SECRET_REMOVE_CONFIRM_ID,
+    SECRET_REMOVE_TEXT_ID, SECRET_REMOVE_TITLE_ID, SECRET_SAVE_ID, SETTINGS_SCROLL_ID,
+    UNUSED_LINE_ID,
 };
 use smithagents_app::views::tool_view::TOOL_SECRETS_ID;
 use smithagents_core::secrets::{
@@ -66,8 +70,9 @@ struct Opened {
 }
 
 /// Opens the shell with Settings in the right dock, its model holding
-/// `overview` (or none), connected or not, for a Workspace on this computer
-/// or another machine; its secrets commands go to a [`FakeSecrets`].
+/// `overview` (or none), connected or not, for a Workspace whose runtime is
+/// this computer or another machine; its secrets commands go to a
+/// [`FakeSecrets`].
 fn open_with(
     cx: &mut TestAppContext,
     overview: Option<SecretsOverview>,
@@ -131,7 +136,7 @@ fn open_in(
     }
 }
 
-/// [`open_with`], connected, for a Workspace on this computer.
+/// [`open_with`], connected, for a Workspace whose runtime is this computer.
 fn open(cx: &mut TestAppContext, overview: Option<SecretsOverview>) -> Opened {
     open_with(cx, overview, true, false)
 }
@@ -1781,6 +1786,8 @@ fn the_choice_in_effect_follows_the_overview_and_is_what_save_sends(cx: &mut Tes
 
 #[gpui_kit::test]
 fn remove_is_offered_for_entries_of_the_file_only_and_sends_its_target(cx: &mut TestAppContext) {
+    // A question closes at once: no frame of its exit follows.
+    cx.update(|cx| cx.set_reduce_motion(true));
     let opened = open(cx, Some(design_overview()));
     let window = opened.window;
     let (gh, npm) = (variable("GH_TOKEN"), variable("NPM_TOKEN"));
@@ -1791,11 +1798,13 @@ fn remove_is_offered_for_entries_of_the_file_only_and_sends_its_target(cx: &mut 
     assert!(!is_shown(cx, window, secret_remove_id(&github)));
     assert!(!is_shown(cx, window, secret_remove_id(&config)));
 
-    // GH_TOKEN's Remove, while its form is open: one command, and the
-    // section waits for it.
+    // GH_TOKEN's Remove, while its form is open, once its question goes
+    // ahead: one command, and the section waits for it.
     click(cx, window, secret_change_id(&gh));
     let idle_width = bounds(cx, window, secret_remove_id(&gh)).size.width;
     click(cx, window, secret_remove_id(&gh));
+    assert!(calls(&opened).is_empty(), "a variable's Remove asks first");
+    click(cx, window, SECRET_REMOVE_CONFIRM_ID);
     assert_eq!(
         calls(&opened),
         [SecretCall::RemoveVariable {
@@ -1811,6 +1820,10 @@ fn remove_is_offered_for_entries_of_the_file_only_and_sends_its_target(cx: &mut 
     assert_typing_waits(cx, window);
     assert!(disabled(cx, window, SECRETS_CHECK_ID));
     click(cx, window, secret_remove_id(&npm));
+    assert!(
+        !dialog_open(cx, window),
+        "no question while a command waits"
+    );
     assert_eq!(calls(&opened).len(), 1, "one command at a time");
     opened.fake.answer(SecretReply::Removed);
     frame(cx, window);
@@ -1863,6 +1876,7 @@ fn remove_is_offered_for_entries_of_the_file_only_and_sends_its_target(cx: &mut 
     // A Remove not answered: "The daemon did not answer" in its row; its
     // answer, coming after all, changes nothing.
     click(cx, window, secret_remove_id(&npm));
+    click(cx, window, SECRET_REMOVE_CONFIRM_ID);
     assert_eq!(
         calls(&opened)[2],
         SecretCall::RemoveVariable {
@@ -1896,6 +1910,7 @@ fn remove_is_offered_for_entries_of_the_file_only_and_sends_its_target(cx: &mut 
 #[gpui_kit::test]
 fn a_lost_link_gives_save_and_remove_up_and_their_answers_never_land(cx: &mut TestAppContext) {
     // Review Focus 5.
+    cx.update(|cx| cx.set_reduce_motion(true));
     let opened = open(cx, Some(design_overview()));
     let window = opened.window;
     let npm = variable("NPM_TOKEN");
@@ -1943,6 +1958,7 @@ fn a_lost_link_gives_save_and_remove_up_and_their_answers_never_land(cx: &mut Te
     );
     click(cx, window, SECRET_CANCEL_ID);
     click(cx, window, secret_remove_id(&npm));
+    click(cx, window, SECRET_REMOVE_CONFIRM_ID);
     assert_eq!(calls(&opened).len(), 2);
     dispatch(
         cx,
@@ -2005,6 +2021,8 @@ fn the_form_waits_while_any_secrets_command_runs(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn a_remove_by_the_keyboard_leaves_the_focus_on_the_nearest_control(cx: &mut TestAppContext) {
+    // A question closes at once: no frame of its exit follows.
+    cx.update(|cx| cx.set_reduce_motion(true));
     let opened = open(cx, Some(design_overview()));
     let window = opened.window;
     let npm = variable("NPM_TOKEN");
@@ -2015,24 +2033,40 @@ fn a_remove_by_the_keyboard_leaves_the_focus_on_the_nearest_control(cx: &mut Tes
     assert!(focused(cx, window, secret_change_id(&npm)));
     press(cx, window, "tab");
     assert!(focused(cx, window, secret_remove_id(&npm)));
+    // Its question: Cancel has the focus; Tab, then Space, goes ahead, and
+    // the focus is back on Remove.
     press(cx, window, "enter");
+    assert!(dialog_open(cx, window));
+    assert!(focused(cx, window, SECRET_REMOVE_CANCEL_ID));
+    assert!(calls(&opened).is_empty());
+    press(cx, window, "tab");
+    assert!(focused(cx, window, SECRET_REMOVE_CONFIRM_ID));
+    press(cx, window, "space");
+    assert!(!dialog_open(cx, window));
     assert_eq!(
         calls(&opened),
         [SecretCall::RemoveVariable {
             name: "NPM_TOKEN".into()
         }]
     );
-    // The variable's row goes: Add variable takes the focus.
-    opened.fake.answer(SecretReply::Removed);
-    frame(cx, window);
+    assert!(focused(cx, window, secret_remove_id(&npm)));
+    // The overview first, as the link sends it: the variable's row goes
+    // with its Remove, and Add variable takes the focus at once; the answer
+    // after it changes nothing more.
     dispatch(
         cx,
         &opened,
         Action::SecretsLoaded(without_variable("NPM_TOKEN")),
     );
+    assert!(!is_shown(cx, window, secret_row_id(&npm)));
+    assert!(focused(cx, window, ADD_VARIABLE_ID));
+    opened.fake.answer(SecretReply::Removed);
+    frame(cx, window);
     assert!(focused(cx, window, ADD_VARIABLE_ID));
 
-    // A plugin's secret keeps its row: its Change takes the focus.
+    // A plugin's secret from a provider goes at once and keeps its row, but
+    // not its Remove (no entry is left): its Change takes the focus as the
+    // overview comes.
     let jira = plugin_secret("jira", "token");
     click(cx, window, secret_change_id(&jira));
     press(cx, window, "escape");
@@ -2040,6 +2074,7 @@ fn a_remove_by_the_keyboard_leaves_the_focus_on_the_nearest_control(cx: &mut Tes
     press(cx, window, "tab");
     assert!(focused(cx, window, secret_remove_id(&jira)));
     press(cx, window, "space");
+    assert!(!dialog_open(cx, window), "a provider's entry goes at once");
     assert_eq!(
         calls(&opened)[1],
         SecretCall::RemovePlugin {
@@ -2047,14 +2082,33 @@ fn a_remove_by_the_keyboard_leaves_the_focus_on_the_nearest_control(cx: &mut Tes
             key: "token".into()
         }
     );
+    let mut removed = without_variable("NPM_TOKEN");
+    removed.plugins[2].secrets[0].origin = SecretOrigin::None;
+    dispatch(cx, &opened, Action::SecretsLoaded(removed));
+    assert!(!is_shown(cx, window, secret_remove_id(&jira)));
+    assert!(focused(cx, window, secret_change_id(&jira)));
     opened
         .fake
         .answer(status_answer("token", "Jira sign-in", SecretOrigin::None));
     frame(cx, window);
     assert!(focused(cx, window, secret_change_id(&jira)));
 
+    // The answer first (a fake can): the focus moves as it comes.
+    let gh = variable("GH_TOKEN");
+    click(cx, window, secret_change_id(&gh));
+    press(cx, window, "escape");
+    press(cx, window, "tab");
+    assert!(focused(cx, window, secret_remove_id(&gh)));
+    press(cx, window, "enter");
+    press(cx, window, "tab");
+    press(cx, window, "space");
+    assert_eq!(calls(&opened).len(), 3);
+    opened.fake.answer(SecretReply::Removed);
+    frame(cx, window);
+    assert!(focused(cx, window, ADD_VARIABLE_ID));
+
     // A refusal leaves the form's controls reachable again by Tab.
-    click(cx, window, secret_change_id(&variable("GH_TOKEN")));
+    click(cx, window, secret_change_id(&gh));
     opened.fake.queue(SecretReply::Failed(api_error(
         409,
         "secrets_file_unusable",
@@ -2094,7 +2148,7 @@ fn on_another_machine_the_variable_choice_says_where_its_variables_come_from(
     click(cx, window, secret_change_id(&variable("GH_TOKEN")));
     assert!(!is_shown(cx, window, SECRET_REMOTE_NOTE_ID));
 
-    // A Workspace on this computer: never drawn.
+    // A Workspace whose runtime is this computer: never drawn.
     let local = open(cx, Some(design_overview()));
     click(cx, local.window, ADD_VARIABLE_ID);
     assert_eq!(choices(cx, local.window).1, VARIABLE_CHOICE);
@@ -2102,4 +2156,518 @@ fn on_another_machine_the_variable_choice_says_where_its_variables_come_from(
     says_nothing_of_this_computer(cx, local.window);
     choose(cx, local.window, "Fake Vault");
     assert!(!is_shown(cx, local.window, SECRET_REMOTE_NOTE_ID));
+}
+
+// ---- What the app could not undo; the lines under the fields ------------------
+
+/// Whether a question is open over the window.
+fn dialog_open(cx: &mut TestAppContext, window: WindowHandle<Root>) -> bool {
+    with_window(cx, window, |window, cx| window.has_active_dialog(cx))
+}
+
+/// The design's overview, with GitHub's token from a command and a variable
+/// that assigns Claude Code's sign-in, from a command too.
+fn with_commands() -> SecretsOverview {
+    let mut overview = design_overview();
+    overview.plugins[1].secrets[0].origin = command("/opt/homebrew/bin/gh", 2);
+    overview.agent_env.insert(
+        0,
+        agent_variable(
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            command("/opt/a1/bin/claude-token", 1),
+        ),
+    );
+    overview
+}
+
+#[gpui_kit::test]
+fn remove_asks_first_where_the_app_cannot_put_the_entry_back(cx: &mut TestAppContext) {
+    // A question closes at once: no frame of its exit follows.
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let opened = open(cx, Some(with_commands()));
+    let window = opened.window;
+    let npm = variable("NPM_TOKEN");
+
+    // A variable's Remove asks first: nothing is sent yet, and Cancel has
+    // the focus.
+    click(cx, window, secret_remove_id(&npm));
+    assert!(dialog_open(cx, window));
+    assert!(calls(&opened).is_empty());
+    for (id, text) in [
+        (SECRET_REMOVE_TITLE_ID, "Remove NPM_TOKEN?"),
+        (
+            SECRET_REMOVE_TEXT_ID,
+            "Agents will no longer be given NPM_TOKEN.",
+        ),
+        (SECRET_REMOVE_CANCEL_ID, "Cancel"),
+        (SECRET_REMOVE_CONFIRM_ID, "Remove"),
+    ] {
+        assert_eq!(label_of(cx, window, id).as_deref(), Some(text), "{id}");
+    }
+    assert!(focused(cx, window, SECRET_REMOVE_CANCEL_ID));
+    // Enter is Cancel; so is Cancel.
+    press(cx, window, "enter");
+    assert!(!dialog_open(cx, window));
+    click(cx, window, secret_remove_id(&npm));
+    click(cx, window, SECRET_REMOVE_CANCEL_ID);
+    assert!(!dialog_open(cx, window));
+    assert!(calls(&opened).is_empty(), "Enter and Cancel remove nothing");
+    // Only its Remove goes ahead.
+    click(cx, window, secret_remove_id(&npm));
+    click(cx, window, SECRET_REMOVE_CONFIRM_ID);
+    assert!(!dialog_open(cx, window));
+    assert_eq!(
+        calls(&opened),
+        [SecretCall::RemoveVariable {
+            name: "NPM_TOKEN".into()
+        }]
+    );
+    opened.fake.answer(SecretReply::Removed);
+    frame(cx, window);
+
+    // A variable that assigns a sign-in, from a command: all three
+    // sentences, in order.
+    let claude = variable("CLAUDE_CODE_OAUTH_TOKEN");
+    click(cx, window, secret_remove_id(&claude));
+    assert_eq!(
+        label_of(cx, window, SECRET_REMOVE_TITLE_ID).as_deref(),
+        Some("Remove CLAUDE_CODE_OAUTH_TOKEN?")
+    );
+    assert_eq!(
+        label_of(cx, window, SECRET_REMOVE_TEXT_ID),
+        Some(format!(
+            "Agents will no longer be given CLAUDE_CODE_OAUTH_TOKEN. {REMOVE_SIGN_IN_TEXT} \
+             {REMOVE_COMMAND_TEXT}"
+        ))
+    );
+    click(cx, window, SECRET_REMOVE_CANCEL_ID);
+
+    // A plugin's secret from a command: its plugin, its label, the command.
+    let github = plugin_secret("github", "token");
+    click(cx, window, secret_remove_id(&github));
+    assert_eq!(
+        label_of(cx, window, SECRET_REMOVE_TITLE_ID).as_deref(),
+        Some("Remove GitHub sign-in?")
+    );
+    assert_eq!(
+        label_of(cx, window, SECRET_REMOVE_TEXT_ID),
+        Some(format!(
+            "GitHub will no longer get GitHub sign-in from this entry. {REMOVE_COMMAND_TEXT}"
+        ))
+    );
+    click(cx, window, SECRET_REMOVE_CONFIRM_ID);
+    assert_eq!(
+        calls(&opened)[1],
+        SecretCall::RemovePlugin {
+            plugin_id: "github".into(),
+            key: "token".into()
+        }
+    );
+    opened
+        .fake
+        .answer(status_answer("token", "GitHub sign-in", SecretOrigin::None));
+    frame(cx, window);
+
+    // A plugin's secret from a provider goes at once: its row stays, and
+    // Change puts one back.
+    let jira = plugin_secret("jira", "token");
+    click(cx, window, secret_remove_id(&jira));
+    assert!(!dialog_open(cx, window));
+    assert_eq!(
+        calls(&opened)[2],
+        SecretCall::RemovePlugin {
+            plugin_id: "jira".into(),
+            key: "token".into()
+        }
+    );
+    // While it waits, no Remove asks anything.
+    let gh = variable("GH_TOKEN");
+    click(cx, window, secret_remove_id(&gh));
+    assert!(!dialog_open(cx, window));
+    assert_eq!(calls(&opened).len(), 3);
+    opened
+        .fake
+        .answer(status_answer("token", "Jira sign-in", SecretOrigin::None));
+    frame(cx, window);
+
+    // The row leaves the overview while its question is open: its Remove
+    // then does nothing, and says nothing.
+    click(cx, window, secret_remove_id(&gh));
+    assert!(dialog_open(cx, window));
+    let mut without = with_commands();
+    without
+        .agent_env
+        .retain(|variable| variable.name != "GH_TOKEN");
+    dispatch(cx, &opened, Action::SecretsLoaded(without));
+    click(cx, window, SECRET_REMOVE_CONFIRM_ID);
+    assert!(!dialog_open(cx, window));
+    assert_eq!(calls(&opened).len(), 3, "nothing is sent");
+    assert!(!is_shown(cx, window, SECRETS_CHECK_ERROR_ID));
+    for row in [&npm, &claude, &github, &jira, &gh] {
+        assert!(!is_shown(cx, window, secret_row_error_id(row)), "{row:?}");
+    }
+    assert!(!disabled(cx, window, SECRETS_CHECK_ID), "nothing waits");
+}
+
+#[gpui_kit::test]
+fn add_variable_never_replaces_a_variable_already_listed(cx: &mut TestAppContext) {
+    let opened = open(cx, Some(design_overview()));
+    let window = opened.window;
+    click(cx, window, ADD_VARIABLE_ID);
+    type_into(cx, window, SECRET_FIELD_INPUT_ID, "SMITHAGENTS_SECRET_A1_X");
+    type_into(cx, window, SECRET_NAME_INPUT_ID, " GH_TOKEN ");
+    let taken = "GH_TOKEN is already a variable: use its Change.";
+    assert_eq!(
+        label_of(cx, window, SECRET_NAME_PROBLEM_ID).as_deref(),
+        Some(taken)
+    );
+    with_window(cx, window, |window, _| {
+        let problem = window.find(SECRET_NAME_PROBLEM_ID);
+        assert_eq!(problem.role(), Some(Role::Status));
+        assert!(problem
+            .path()
+            .starts_with(window.find(SECRET_FORM_ID).path()));
+        let y = |id: &'static str| window.find(id).bounds().origin.y;
+        assert!(y(SECRET_NAME_INPUT_ID) < y(SECRET_NAME_PROBLEM_ID));
+        assert!(y(SECRET_NAME_PROBLEM_ID) < y(POINTS_TO_ID));
+        let save = window.find(SECRET_SAVE_ID);
+        assert_eq!(save.disabled(), Some(true));
+        assert_eq!(save.description(), Some(taken));
+    });
+    // Neither Save nor Enter, in the Name or in the field, sends it.
+    click(cx, window, SECRET_SAVE_ID);
+    press(cx, window, "enter");
+    with_window(cx, window, |window, cx| {
+        window.click(SECRET_FIELD_INPUT_ID, cx)
+    });
+    press(cx, window, "enter");
+    assert!(calls(&opened).is_empty());
+    assert!(!is_shown(cx, window, SECRET_FORM_ERROR_ID), "not an error");
+
+    // The daemon's names exactly: another case is another variable.
+    type_into(cx, window, SECRET_NAME_INPUT_ID, "gh_token");
+    assert!(!is_shown(cx, window, SECRET_NAME_PROBLEM_ID));
+    assert!(!disabled(cx, window, SECRET_SAVE_ID));
+    with_window(cx, window, |window, _| {
+        assert_eq!(window.find(SECRET_SAVE_ID).description(), None);
+    });
+    // A variable listed after the form opened counts, at the next frame.
+    let mut later = design_overview();
+    later.agent_env.push(agent_variable(
+        "gh_token",
+        env("SMITHAGENTS_SECRET_A1_LATER"),
+    ));
+    dispatch(cx, &opened, Action::SecretsLoaded(later));
+    assert_eq!(
+        label_of(cx, window, SECRET_NAME_PROBLEM_ID).as_deref(),
+        Some("gh_token is already a variable: use its Change.")
+    );
+    assert!(disabled(cx, window, SECRET_SAVE_ID));
+    // Gone again: Save sends the new variable.
+    dispatch(cx, &opened, Action::SecretsLoaded(design_overview()));
+    assert!(!is_shown(cx, window, SECRET_NAME_PROBLEM_ID));
+    click(cx, window, SECRET_SAVE_ID);
+    assert_eq!(
+        calls(&opened),
+        [set_variable(
+            "gh_token",
+            env_pointer("SMITHAGENTS_SECRET_A1_X")
+        )]
+    );
+}
+
+/// Asserts the line under the open form's field: the field takes a
+/// pointer, never the secret itself.
+fn assert_field_note(cx: &mut TestAppContext, window: WindowHandle<Root>) {
+    assert_eq!(
+        label_of(cx, window, SECRET_FIELD_NOTE_ID).as_deref(),
+        Some(FIELD_NOTE)
+    );
+    with_window(cx, window, |window, _| {
+        assert!(window
+            .find(SECRET_FIELD_NOTE_ID)
+            .path()
+            .starts_with(window.find(SECRET_FORM_ID).path()));
+        let y = |id: &'static str| window.find(id).bounds().origin.y;
+        assert!(y(SECRET_FIELD_INPUT_ID) < y(SECRET_FIELD_NOTE_ID));
+        assert!(y(SECRET_FIELD_NOTE_ID) < y(SECRET_SAVE_ID));
+    });
+}
+
+#[gpui_kit::test]
+fn the_form_says_its_field_is_never_the_secret_itself(cx: &mut TestAppContext) {
+    let opened = open(cx, Some(design_overview()));
+    let window = opened.window;
+    assert!(!is_shown(cx, window, SECRET_FIELD_NOTE_ID), "no form");
+    // A provider chosen, the variable chosen, a new variable: always.
+    click(cx, window, secret_change_id(&variable("GH_TOKEN")));
+    assert_eq!(choices(cx, window).1, "Fake Vault");
+    assert_field_note(cx, window);
+    choose(cx, window, VARIABLE_CHOICE);
+    assert_field_note(cx, window);
+    click(cx, window, ADD_VARIABLE_ID);
+    assert_field_note(cx, window);
+    // Above the line that says the text cannot be shown as typed.
+    type_into(
+        cx,
+        window,
+        SECRET_FIELD_INPUT_ID,
+        "SMITHAGENTS_SECRET_A1\u{200b}X",
+    );
+    with_window(cx, window, |window, _| {
+        let y = |id: &'static str| window.find(id).bounds().origin.y;
+        assert!(y(SECRET_FIELD_NOTE_ID) < y(SECRET_FIELD_PROBLEM_ID));
+        assert!(y(SECRET_FIELD_PROBLEM_ID) < y(SECRET_SAVE_ID));
+    });
+    click(cx, window, SECRET_CANCEL_ID);
+    assert!(!is_shown(cx, window, SECRET_FIELD_NOTE_ID));
+}
+
+#[gpui_kit::test]
+fn a_later_success_clears_a_row_s_failure_and_a_drop_clears_the_check_s_line(
+    cx: &mut TestAppContext,
+) {
+    let opened = open(cx, Some(design_overview()));
+    let window = opened.window;
+    let jira = plugin_secret("jira", "token");
+
+    // A Remove that gets no answer says so in its row; its late answer is
+    // never applied.
+    click(cx, window, secret_remove_id(&jira));
+    cx.executor()
+        .advance_clock(TIMEOUT + Duration::from_millis(100));
+    frame(cx, window);
+    assert_eq!(
+        label_of(cx, window, secret_row_error_id(&jira)).as_deref(),
+        Some(DAEMON_SILENT_TEXT)
+    );
+    opened
+        .fake
+        .answer(status_answer("token", "Jira sign-in", SecretOrigin::None));
+    frame(cx, window);
+    // A check that succeeds clears it.
+    click(cx, window, SECRETS_CHECK_ID);
+    assert!(
+        is_shown(cx, window, secret_row_error_id(&jira)),
+        "until then"
+    );
+    opened.fake.answer(SecretReply::Overview(design_overview()));
+    frame(cx, window);
+    assert!(!is_shown(cx, window, secret_row_error_id(&jira)));
+
+    // So does a Save that succeeds.
+    opened.fake.queue(SecretReply::Failed(api_error(
+        409,
+        "secrets_file_unusable",
+        FILE_SENTENCE,
+    )));
+    click(cx, window, secret_remove_id(&jira));
+    assert_eq!(
+        label_of(cx, window, secret_row_error_id(&jira)).as_deref(),
+        Some(FILE_SENTENCE)
+    );
+    let npm = variable("NPM_TOKEN");
+    click(cx, window, secret_change_id(&npm));
+    type_into(
+        cx,
+        window,
+        SECRET_FIELD_INPUT_ID,
+        "SMITHAGENTS_SECRET_A1_SAVED",
+    );
+    opened
+        .fake
+        .queue(set_answer("NPM_TOKEN", env("SMITHAGENTS_SECRET_A1_SAVED")));
+    click(cx, window, SECRET_SAVE_ID);
+    assert!(!is_shown(cx, window, SECRET_FORM_ID));
+    assert!(!is_shown(cx, window, secret_row_error_id(&jira)));
+
+    // A check that outlasts the timeout says the daemon goes on, until the
+    // connection drops.
+    click(cx, window, SECRETS_CHECK_ID);
+    cx.executor()
+        .advance_clock(TIMEOUT + Duration::from_millis(100));
+    frame(cx, window);
+    assert_eq!(
+        label_of(cx, window, SECRETS_CHECK_ERROR_ID).as_deref(),
+        Some(CHECK_GOES_ON_TEXT)
+    );
+    opened.fake.answer(SecretReply::Overview(design_overview()));
+    frame(cx, window);
+    assert!(is_shown(cx, window, SECRETS_CHECK_ERROR_ID));
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Reconnecting),
+    );
+    assert!(!is_shown(cx, window, SECRETS_CHECK_ERROR_ID));
+    // And a refused check's line goes with the connection too.
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Connected),
+    );
+    opened.fake.queue(SecretReply::Failed(api_error(
+        409,
+        "secrets_file_unusable",
+        FILE_SENTENCE,
+    )));
+    click(cx, window, SECRETS_CHECK_ID);
+    assert_eq!(
+        label_of(cx, window, SECRETS_CHECK_ERROR_ID).as_deref(),
+        Some(FILE_SENTENCE)
+    );
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Reconnecting),
+    );
+    assert!(!is_shown(cx, window, SECRETS_CHECK_ERROR_ID));
+}
+
+#[gpui_kit::test]
+fn a_save_whose_row_went_while_it_waited_closes_its_form_whatever_the_answer(
+    cx: &mut TestAppContext,
+) {
+    let opened = open(cx, Some(design_overview()));
+    let window = opened.window;
+    let npm = variable("NPM_TOKEN");
+    for refused in [true, false] {
+        dispatch(cx, &opened, Action::SecretsLoaded(design_overview()));
+        click(cx, window, secret_change_id(&npm));
+        type_into(
+            cx,
+            window,
+            SECRET_FIELD_INPUT_ID,
+            "SMITHAGENTS_SECRET_A1_GONE",
+        );
+        press(cx, window, "enter");
+        assert!(form_waits(cx, window), "{refused}");
+        // The row goes while Save waits: its form is not drawn, and waits.
+        dispatch(
+            cx,
+            &opened,
+            Action::SecretsLoaded(without_variable("NPM_TOKEN")),
+        );
+        assert!(!is_shown(cx, window, SECRET_FORM_ID));
+        if refused {
+            opened.fake.answer(SecretReply::Failed(api_error(
+                400,
+                "invalid_variable",
+                RESERVED_NAME,
+            )));
+        } else {
+            cx.executor()
+                .advance_clock(TIMEOUT + Duration::from_millis(100));
+        }
+        frame(cx, window);
+        // The form closes; the focus, which was in it, goes to Add variable.
+        assert!(focused(cx, window, ADD_VARIABLE_ID), "{refused}");
+        assert!(!disabled(cx, window, ADD_VARIABLE_ID));
+        // The row back: no form of it is left to draw.
+        dispatch(cx, &opened, Action::SecretsLoaded(design_overview()));
+        assert!(!is_shown(cx, window, SECRET_FORM_ID), "{refused}");
+        if !refused {
+            // The late answer is never applied.
+            opened
+                .fake
+                .answer(set_answer("NPM_TOKEN", env("SMITHAGENTS_SECRET_A1_GONE")));
+            frame(cx, window);
+            assert!(!is_shown(cx, window, SECRET_FORM_ID));
+        }
+    }
+    assert_eq!(calls(&opened).len(), 2);
+}
+
+#[gpui_kit::test]
+fn change_on_the_row_whose_form_is_open_keeps_what_was_typed(cx: &mut TestAppContext) {
+    let opened = open(cx, Some(design_overview()));
+    let window = opened.window;
+    let gh = variable("GH_TOKEN");
+    click(cx, window, secret_change_id(&gh));
+    type_into(cx, window, SECRET_FIELD_INPUT_ID, "team/a1-typed");
+    press(cx, window, "tab");
+    assert!(!focused(cx, window, SECRET_FIELD_INPUT_ID));
+    // Its Change again: the open form takes the focus, as it was.
+    click(cx, window, secret_change_id(&gh));
+    assert_eq!(form_fields(cx, window), (1, 1));
+    assert!(focused(cx, window, SECRET_FIELD_INPUT_ID));
+    assert_eq!(value_of(cx, window, SECRET_FIELD_INPUT_ID), "team/a1-typed");
+    // Add variable again, its form open: its Name, as typed.
+    click(cx, window, ADD_VARIABLE_ID);
+    type_into(cx, window, SECRET_NAME_INPUT_ID, "A1_KEPT");
+    press(cx, window, "tab");
+    click(cx, window, ADD_VARIABLE_ID);
+    assert!(focused(cx, window, SECRET_NAME_INPUT_ID));
+    assert_eq!(value_of(cx, window, SECRET_NAME_INPUT_ID), "A1_KEPT");
+    assert!(calls(&opened).is_empty());
+}
+
+#[gpui_kit::test]
+fn the_lines_that_stand_for_what_is_not_there_are_drawn(cx: &mut TestAppContext) {
+    // No variable, no plugin that declares a secret, and a provider that
+    // cannot be used, with its own sentence.
+    let mut bare = design_overview();
+    bare.agent_env.clear();
+    bare.plugins.clear();
+    bare.unused.clear();
+    bare.providers[0].usable = false;
+    bare.providers[0].message = Some("Fake Vault is turned off".into());
+    let opened = open(cx, Some(bare.clone()));
+    let window = opened.window;
+    for (id, text) in [
+        (ElementId::from(AGENT_ENV_EMPTY_ID), NO_VARIABLES_TEXT),
+        (NO_PLUGIN_SECRETS_ID.into(), NO_PLUGIN_SECRETS_TEXT),
+        (provider_line_id(0), "Fake Vault is turned off"),
+    ] {
+        assert_eq!(
+            label_of(cx, window, id.clone()).as_deref(),
+            Some(text),
+            "{id:?}"
+        );
+    }
+    with_window(cx, window, |window, _| {
+        let env = window.find(AGENT_ENV_GROUP_ID);
+        let empty = window.find(AGENT_ENV_EMPTY_ID);
+        assert!(empty.path().starts_with(env.path()));
+        let y = |id: ElementId| window.find(id).bounds().origin.y;
+        assert!(y(AGENT_ENV_NO_WALL_ID.into()) < y(AGENT_ENV_EMPTY_ID.into()));
+        assert!(y(AGENT_ENV_EMPTY_ID.into()) < y(ADD_VARIABLE_ID.into()));
+        assert!(y(provider_line_id(0)) < y(NO_PLUGIN_SECRETS_ID.into()));
+        assert!(window
+            .find(NO_PLUGIN_SECRETS_ID)
+            .path()
+            .starts_with(window.find(section_id(SettingsSection::Secrets)).path()));
+    });
+    assert!(!is_shown(cx, window, sign_in_line_id(0)));
+    // A provider that cannot be used and says nothing.
+    bare.providers[0].message = None;
+    dispatch(cx, &opened, Action::SecretsLoaded(bare.clone()));
+    assert_eq!(
+        label_of(cx, window, provider_line_id(0)).as_deref(),
+        Some("Fake Vault: not ready")
+    );
+
+    // A variable that assigns Claude Code's sign-in: its line, under the
+    // variables and above Add variable; no "No variables." any more.
+    bare.agent_env.push(agent_variable(
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        prov("fake-vault", "team/claude"),
+    ));
+    dispatch(cx, &opened, Action::SecretsLoaded(bare));
+    let claude = variable("CLAUDE_CODE_OAUTH_TOKEN");
+    assert_eq!(
+        label_of(cx, window, sign_in_line_id(0)),
+        Some(sign_in_line("Claude Code"))
+    );
+    assert!(!is_shown(cx, window, sign_in_line_id(1)));
+    assert!(!is_shown(cx, window, AGENT_ENV_EMPTY_ID));
+    with_window(cx, window, |window, _| {
+        let line = window.find(sign_in_line_id(0));
+        assert!(line
+            .path()
+            .starts_with(window.find(AGENT_ENV_GROUP_ID).path()));
+        let y = |id: ElementId| window.find(id).bounds().origin.y;
+        assert!(y(secret_row_id(&claude)) < y(sign_in_line_id(0)));
+        assert!(y(sign_in_line_id(0)) < y(ADD_VARIABLE_ID.into()));
+    });
 }

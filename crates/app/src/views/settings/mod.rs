@@ -110,8 +110,10 @@ pub use secrets::{
     AGENT_ENV_NO_WALL_ID, NO_PLUGIN_SECRETS_ID, POINTS_TO_ID, PROVIDERS_GROUP_ID,
     SECRETS_CHECK_ERROR_ID, SECRETS_CHECK_ID, SECRETS_FILE_ID, SECRETS_FILE_NOTE_ID,
     SECRETS_INTRO_ID, SECRETS_UNKNOWN_ID, SECRET_CANCEL_ID, SECRET_FIELD_INPUT_ID,
-    SECRET_FIELD_PROBLEM_ID, SECRET_FORM_ERROR_ID, SECRET_FORM_ID, SECRET_FORM_NOTE_ID,
-    SECRET_NAME_INPUT_ID, SECRET_REMOTE_NOTE_ID, SECRET_SAVE_ID, UNUSED_LINE_ID,
+    SECRET_FIELD_NOTE_ID, SECRET_FIELD_PROBLEM_ID, SECRET_FORM_ERROR_ID, SECRET_FORM_ID,
+    SECRET_FORM_NOTE_ID, SECRET_NAME_INPUT_ID, SECRET_NAME_PROBLEM_ID, SECRET_REMOTE_NOTE_ID,
+    SECRET_REMOVE_CANCEL_ID, SECRET_REMOVE_CONFIRM_ID, SECRET_REMOVE_TEXT_ID,
+    SECRET_REMOVE_TITLE_ID, SECRET_SAVE_ID, UNUSED_LINE_ID,
 };
 
 /// Element id of the pane's heading.
@@ -299,12 +301,13 @@ impl SettingsPane {
         if dropped && self.switching.is_some() {
             self.give_up_switch();
         }
-        if dropped && self.secrets_busy.is_some() {
+        if dropped {
             self.give_up_secrets();
         }
         self.notice_late_add(window, cx);
         self.notice_secrets_in_view(window, cx);
         self.notice_secret_form_gone(window, cx);
+        self.notice_remove_button_gone(window, cx);
         cx.notify();
     }
 

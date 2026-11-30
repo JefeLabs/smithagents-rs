@@ -230,8 +230,9 @@ impl SecretCommands for FakeSecrets {
 }
 
 /// The daemon's warning of an `env` pointer whose variable every agent
-/// inherits, as the daemon gives it.
-pub const DAEMON_WARNING: &str = "Agents of every Workspace started from the same environment can \
+/// inherits, as the daemon will give it once its sentences speak of
+/// daemons rather than Workspaces (no test compares it with the daemon's).
+pub const DAEMON_WARNING: &str = "Agents of every daemon started from the same environment can \
                                   read the variable this points at. Point at a variable named \
                                   SMITHAGENTS_SECRET_…, a command or a provider.";
 

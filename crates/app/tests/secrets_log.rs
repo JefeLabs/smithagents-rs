@@ -1,16 +1,19 @@
 //! What the Settings pane's Secrets section logs: never a variable's name,
-//! a reference, a label, a state's sentence, the daemon's warning, a
-//! refusal's text or anything the owner typed (for a Workspace on another
+//! a reference, a label, a program, a state's sentence, the daemon's
+//! warning, a refusal's text, what a question or a line under a field says,
+//! or anything the owner typed (for a Workspace whose runtime is another
 //! machine all of it is that machine's, and the app's log is a file on the
 //! owner's disk), through the section coming into view, a check that
 //! succeeds, one the daemon refuses, one that never answers and one the lost
-//! link gives up, then a form opened and cancelled, a Save that succeeds
-//! (an agent's variable and a plugin's secret), one the daemon refuses, one
-//! that never answers, a Remove that succeeds and one refused; then a start
-//! and a polish pass refused because the agent's environment does not
-//! resolve and a plugin waiting for a secret, each with its "Open Settings,
-//! Secrets" pressed. Headless (`#[gpui_kit::test]`): no daemon, no real
-//! window.
+//! link gives up, then a form opened and cancelled, the open form's Change
+//! pressed again, a Save that succeeds (an agent's variable and a plugin's
+//! secret), a new variable's Name that is already listed, a Save the daemon
+//! refuses, one that never answers, Remove's question cancelled, a Remove
+//! that succeeds and one refused, each asked first, and a plugin's command
+//! entry removed through its question; then a start and a polish pass
+//! refused because the agent's environment does not resolve and a plugin
+//! waiting for a secret, each with its "Open Settings, Secrets" pressed.
+//! Headless (`#[gpui_kit::test]`): no daemon, no real window.
 //!
 //! A test binary of its own, with one test: `tracing` keeps, for each log
 //! line, one record of whether anyone wants it, shared by every thread. The
@@ -27,7 +30,7 @@ use std::time::Duration;
 
 use common::intents::{intent, FakeIntents, IntentCall};
 use common::secrets::{
-    api_error, env, prov, variable, warned_overview, FakeSecrets, SecretCall, SecretReply,
+    api_error, command, env, prov, variable, warned_overview, FakeSecrets, SecretCall, SecretReply,
     DAEMON_WARNING,
 };
 use common::tools::{right_tool_status, with_state, FakeTools};
@@ -49,20 +52,23 @@ use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::settings::{
     secret_change_id, secret_remove_id, section_header_id, ADD_VARIABLE_ID, POINTS_TO_ID,
     SECRETS_CHECK_ID, SECRET_CANCEL_ID, SECRET_FIELD_INPUT_ID, SECRET_NAME_INPUT_ID,
-    SECRET_SAVE_ID,
+    SECRET_NAME_PROBLEM_ID, SECRET_REMOVE_CANCEL_ID, SECRET_REMOVE_CONFIRM_ID, SECRET_SAVE_ID,
 };
 use smithagents_app::views::tool_view::TOOL_SECRETS_ID;
 use smithagents_core::intent::{IntentState, Phase};
 use smithagents_core::plugin::PluginState;
-use smithagents_core::secrets::{PointerInput, SecretState, SecretStatus, SecretsOverview};
+use smithagents_core::secrets::{
+    PointerInput, SecretOrigin, SecretState, SecretStatus, SecretsOverview,
+};
 
 /// How long a command may go unanswered in this test.
 const TIMEOUT: Duration = Duration::from_millis(200);
 
 /// The made-up variable pasted in, its reference and the daemon's refusal
-/// of it: each holds "5ecret".
+/// of it, and the program GitHub's token comes from: each holds "5ecret".
 const PASTED: &str = "A1_PASTED_5ecret_NAME";
 const PASTED_REFERENCE: &str = "team/5ecret-ref";
+const PROGRAM: &str = "/opt/a1/bin/5ecret-gh";
 const REFUSAL: &str = "secrets.toml cannot be used: agent_env.A1_PASTED_5ecret_NAME: \
                        the name is reserved";
 
@@ -123,6 +129,16 @@ const NEVER_LOGGED: [&str; 19] = [
     "gihub",
 ];
 
+/// What Remove's question and the lines under the form's fields say: none
+/// of it may be in the log either (a question names its row).
+const SAID_ON_SCREEN: [&str; 5] = [
+    "will no longer",
+    "sign-in the daemon itself has",
+    "cannot write a command pointer",
+    "is already a variable",
+    "Never the secret itself",
+];
+
 /// A log writer that keeps everything written to it.
 #[derive(Clone, Default)]
 struct Captured(Arc<Mutex<Vec<u8>>>);
@@ -144,13 +160,14 @@ impl io::Write for Captured {
     }
 }
 
-/// The design's overview with the daemon's warning, and one more variable
-/// pasted in, pointing at Fake Vault.
+/// The design's overview with the daemon's warning, one more variable
+/// pasted in, pointing at Fake Vault, and GitHub's token from a command.
 fn overview() -> SecretsOverview {
     let mut overview = warned_overview();
     overview
         .agent_env
         .push(variable(PASTED, prov("fake-vault", PASTED_REFERENCE)));
+    overview.plugins[1].secrets[0].origin = command(PROGRAM, 2);
     overview
 }
 
@@ -193,6 +210,8 @@ fn the_secrets_section_logs_no_name_no_reference_and_no_sentence(cx: &mut TestAp
         .with_writer(move || writer.clone())
         .finish();
     tracing::subscriber::set_global_default(subscriber).expect("the one subscriber");
+    // A question closes at once: no frame of its exit follows.
+    cx.update(|cx| cx.set_reduce_motion(true));
 
     let fake = Rc::new(FakeSecrets::default());
     let intents = Rc::new(FakeIntents::default());
@@ -278,6 +297,8 @@ fn the_secrets_section_logs_no_name_no_reference_and_no_sentence(cx: &mut TestAp
     };
     click(cx, window, secret_change_id(&gh));
     type_into(cx, window, SECRET_FIELD_INPUT_ID, TYPED_CANCELLED);
+    // Its Change again: the open form keeps what was typed.
+    click(cx, window, secret_change_id(&gh));
     click(cx, window, SECRET_CANCEL_ID);
 
     // A Save that succeeds: the pasted variable, a reference typed.
@@ -313,8 +334,16 @@ fn the_secrets_section_logs_no_name_no_reference_and_no_sentence(cx: &mut TestAp
     }));
     frame(cx, window);
 
-    // A new variable the daemon refuses, then one Save that never answers.
+    // A new variable's Name that is already listed: the line under it holds
+    // the name. Then one the daemon refuses, and one Save that never
+    // answers.
     click(cx, window, ADD_VARIABLE_ID);
+    type_into(cx, window, SECRET_NAME_INPUT_ID, PASTED);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(SECRET_NAME_PROBLEM_ID).is_some());
+    })
+    .unwrap();
     type_into(cx, window, SECRET_NAME_INPUT_ID, TYPED_NAME);
     type_into(cx, window, SECRET_FIELD_INPUT_ID, TYPED_POINTER);
     fake.queue(SecretReply::Failed(api_error(
@@ -335,18 +364,39 @@ fn the_secrets_section_logs_no_name_no_reference_and_no_sentence(cx: &mut TestAp
     )));
     frame(cx, window);
 
-    // A Remove that succeeds, and one refused.
+    // Remove's question cancelled; a Remove that succeeds, and one refused,
+    // each asked first.
     let gateway = RowTarget::Variable {
         name: "GATEWAY_URL".into(),
     };
+    click(cx, window, secret_remove_id(&gateway));
+    click(cx, window, SECRET_REMOVE_CANCEL_ID);
     fake.queue(SecretReply::Removed);
     click(cx, window, secret_remove_id(&gateway));
+    click(cx, window, SECRET_REMOVE_CONFIRM_ID);
     fake.queue(SecretReply::Failed(api_error(
         404,
         "variable_not_found",
         REMOVE_REFUSAL,
     )));
     click(cx, window, secret_remove_id(&pasted));
+    click(cx, window, SECRET_REMOVE_CONFIRM_ID);
+    // GitHub's command entry, through its question.
+    let github = RowTarget::Plugin {
+        plugin_id: "github".into(),
+        key: "token".into(),
+    };
+    fake.queue(SecretReply::Status(SecretStatus {
+        key: "token".into(),
+        label: "GitHub sign-in".into(),
+        help: None,
+        origin: SecretOrigin::None,
+        state: SecretState::Unchecked,
+        message: None,
+        checked_at: None,
+    }));
+    click(cx, window, secret_remove_id(&github));
+    click(cx, window, SECRET_REMOVE_CONFIRM_ID);
 
     let typed_pointer = |name: &str| PointerInput::Env { name: name.into() };
     assert_eq!(
@@ -377,6 +427,10 @@ fn the_secrets_section_logs_no_name_no_reference_and_no_sentence(cx: &mut TestAp
             },
             SecretCall::RemoveVariable {
                 name: PASTED.into(),
+            },
+            SecretCall::RemovePlugin {
+                plugin_id: "github".into(),
+                key: "token".into(),
             },
         ]
     );
@@ -434,7 +488,7 @@ fn the_secrets_section_logs_no_name_no_reference_and_no_sentence(cx: &mut TestAp
     // Each button only routed: the section came into view each time and
     // read the overview, and the one intent command was the Send.
     assert_eq!(
-        fake.calls.borrow()[11..],
+        fake.calls.borrow()[12..],
         [
             SecretCall::Refresh,
             SecretCall::Refresh,
@@ -463,6 +517,12 @@ fn the_secrets_section_logs_no_name_no_reference_and_no_sentence(cx: &mut TestAp
         "the secret's pointer is removed",
         "cannot remove the secret's pointer",
         "daemon answered 404 variable_not_found",
+        "the secrets form opened",
+        "the secrets form is cancelled",
+        "the secrets form is open already",
+        "asking before a secret's pointer is removed",
+        "the removal of a secret's pointer is confirmed",
+        "removing a plugin's secret",
         "intent command failed: daemon answered 409 agent_env_unresolved",
         "opening Settings, Secrets",
         START_ERROR_SECRETS_ID,
@@ -487,7 +547,12 @@ fn the_secrets_section_logs_no_name_no_reference_and_no_sentence(cx: &mut TestAp
         !log.contains("could not be put together"),
         "the log holds a refusal"
     );
-    for text in NEVER_LOGGED.into_iter().chain(TYPED) {
+    for text in NEVER_LOGGED
+        .into_iter()
+        .chain(TYPED)
+        .chain(SAID_ON_SCREEN)
+        .chain([PROGRAM])
+    {
         assert!(!log.contains(text), "the log holds {text:?}");
     }
 }
