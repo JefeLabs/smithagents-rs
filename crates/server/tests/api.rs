@@ -3057,9 +3057,39 @@ async fn a_branch_spelled_another_way_is_not_the_branch() {
 
 #[tokio::test]
 async fn a_start_from_a_branch_runs_no_hook_and_downloads_nothing() {
+    let mut ran_on = Vec::new();
+    for (program, version) in smithagents_server::git::programs_to_test() {
+        start_from_a_branch_with(program, &version).await;
+        ran_on.push(version);
+    }
+    println!("ran on: {}", ran_on.join("; "));
+}
+
+/// The names of the files in `marks` with a line (a folder `pwd` gave)
+/// naming `dir`.
+fn ran_in(marks: &std::path::Path, dir: &std::path::Path) -> Vec<String> {
+    let dir = std::fs::canonicalize(dir).unwrap();
+    let mut names: Vec<String> = std::fs::read_dir(marks)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|file| {
+            std::fs::read_to_string(file)
+                .unwrap()
+                .lines()
+                .any(|line| std::fs::canonicalize(line).ok().as_deref() == Some(dir.as_path()))
+        })
+        .map(|file| file.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// [`a_start_from_a_branch_runs_no_hook_and_downloads_nothing`] with the git
+/// `program`. The two starts are the service's, called in this test's own
+/// task, so that the daemon's git is `program`.
+async fn start_from_a_branch_with(program: std::path::PathBuf, version: &str) {
     let fx = default_fx().await;
     let w = fx.widgets().await;
-    let id = json!(w.repo.id);
     // A filter of the owner's, which `main`'s content and the branch's run
     // on `a.bin` at a checkout. It notes the `GIT_LFS_SKIP_SMUDGE` it was
     // run with (Git LFS downloads nothing under it) and passes the file on.
@@ -3097,68 +3127,93 @@ async fn a_start_from_a_branch_runs_no_hook_and_downloads_nothing() {
     ] {
         common::git(&w.dir, args);
     }
-    // And hooks defined in the repository's own configuration (`git help
-    // hook`), which the hooks folder does not hold.
+    // And hooks defined in configuration (`git help hook`), which the hooks
+    // folder does not hold: the repository's own, and the same through an
+    // include that applies only on an agent's branch, so only in the new
+    // worktree. Each notes the folder it ran in.
     let configured = [
         "post-checkout",
         "reference-transaction",
         "post-index-change",
     ];
-    let configured_ran = |event: &str| fx.tmp.path().join(format!("{event}-configured-ran"));
+    let marks = fx.tmp.path().join("marks");
+    std::fs::create_dir(&marks).unwrap();
+    let note = |name: &str| format!("pwd >> '{}'; :", marks.join(name).display());
+    let include = fx.tmp.path().join("on-agent-branches.inc");
+    let mut included = String::new();
     for event in configured {
-        let command = format!("touch '{}'", configured_ran(event).display());
+        let command = note(&format!("repo-{event}"));
         for args in [
-            &["config", &format!("hook.note-{event}.event"), event][..],
-            &["config", &format!("hook.note-{event}.command"), &command],
+            &["config", &format!("hook.repo-{event}.event"), event][..],
+            &["config", &format!("hook.repo-{event}.command"), &command],
         ] {
             common::git(&w.dir, args);
         }
+        included += &format!(
+            "[hook \"branch-{event}\"]\n\tevent = {event}\n\tcommand = \"{}\"\n",
+            note(&format!("branch-{event}"))
+        );
     }
+    std::fs::write(&include, included).unwrap();
+    common::git(
+        &w.dir,
+        &[
+            "config",
+            "includeIf.onbranch:agent/**.path",
+            include.to_str().unwrap(),
+        ],
+    );
 
-    let (status, agent) = fx.agent_from(id.clone(), "from/stranger").await;
-    assert_eq!(status, StatusCode::OK, "{agent}");
-    let worktree = std::path::PathBuf::from(agent["worktree_path"].as_str().unwrap());
+    let agent = smithagents_server::git::with_git_program(
+        program.clone(),
+        fx.state
+            .service
+            .create_agent_from_branch(w.repo.id, "from/stranger"),
+    )
+    .await
+    .unwrap();
+    let worktree = agent.worktree_path.clone();
     assert_eq!(
         std::fs::read_to_string(worktree.join("a.bin")).unwrap(),
         "a\n"
     );
     for hook in ["post-checkout", "reference-transaction"] {
-        assert!(!ran(hook).exists(), "{hook} ran");
+        assert!(!ran(hook).exists(), "{version}: {hook} ran");
     }
-    for event in configured {
-        assert!(
-            !configured_ran(event).exists(),
-            "the configured {event} ran"
-        );
-    }
+    assert_eq!(
+        ran_in(&marks, &worktree),
+        Vec::<String>::new(),
+        "{version}: a hook from configuration ran on the branch's files"
+    );
     assert_eq!(std::fs::read_to_string(&noted).unwrap(), "skip=1\n");
 
     // Every other agent's checkout is as it was: the hooks run, and the
     // filter gets the environment the daemon has.
-    let (status, agent) = fx
-        .call(
-            Method::POST,
-            "/v1/agents",
-            Some(json!({ "repo_id": w.repo.id })),
-        )
-        .await;
-    assert_eq!(status, StatusCode::OK, "{agent}");
-    assert!(ran("post-checkout").exists());
-    if configured
-        .iter()
-        .any(|event| configured_ran(event).exists())
-    {
-        for event in configured {
-            assert!(
-                configured_ran(event).exists(),
-                "the configured {event} did not run"
-            );
-        }
+    let agent = smithagents_server::git::with_git_program(
+        program,
+        fx.state.service.create_agent(w.repo.id),
+    )
+    .await
+    .unwrap();
+    assert!(ran("post-checkout").exists(), "{version}");
+    let ordinary = ran_in(&marks, &agent.worktree_path);
+    if smithagents_server::git::runs_hooks_from_configuration(version) {
+        // `worktree add` runs `post-checkout` itself, where `HEAD` is
+        // `main`, so the include for an agent's branch does not apply to it;
+        // it does apply to the checkout's own commands in the worktree.
+        let mut want: Vec<String> = configured
+            .iter()
+            .map(|event| format!("repo-{event}"))
+            .chain(
+                ["reference-transaction", "post-index-change"]
+                    .map(|event| format!("branch-{event}")),
+            )
+            .collect();
+        want.sort();
+        assert_eq!(ordinary, want, "{version}");
     } else {
-        eprintln!(
-            "this git runs no hook defined in configuration: the arguments that switch them \
-             off are checked by git::tests::an_untrusted_checkout_runs_no_hook_monitor_or_fetch"
-        );
+        assert_eq!(ordinary, Vec::<String>::new(), "{version}");
+        println!("{version} runs no hook defined in configuration");
     }
     let inherited = std::env::var("GIT_LFS_SKIP_SMUDGE").unwrap_or_default();
     assert_eq!(
@@ -3332,4 +3387,146 @@ async fn a_start_from_a_partial_clones_branch_fetches_nothing() {
         .map(|entries| entries.count())
         .unwrap_or(0);
     assert_eq!(left, 0, "{}", folders.display());
+}
+
+impl Widgets {
+    /// Nothing of a start is left in the repository: no agent's branch
+    /// beside `branches`, no registered worktree but its own checkout, and
+    /// nothing in the daemon's worktrees folder for it.
+    async fn assert_nothing_left(&self, fx: &Fx, branches: &str) {
+        let (_, agents) = fx.call(Method::GET, "/v1/agents", None).await;
+        assert_eq!(agents, json!([]));
+        assert_eq!(
+            git_out(
+                &self.dir,
+                &["for-each-ref", "--format=%(refname)", "refs/heads"]
+            ),
+            branches
+        );
+        let listed = git_out(&self.dir, &["worktree", "list", "--porcelain"]);
+        assert_eq!(listed.matches("worktree ").count(), 1, "{listed}");
+        let folders = Paths {
+            home: fx.tmp.path().join("home"),
+        }
+        .repo_worktrees_dir(&self.repo);
+        let left = std::fs::read_dir(&folders)
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        assert_eq!(left, 0, "{}", folders.display());
+    }
+}
+
+#[tokio::test]
+async fn a_start_that_cannot_be_made_safe_is_refused_and_leaves_nothing() {
+    use axum::response::IntoResponse as _;
+    let log = Captured::default();
+    let _logging = log.start();
+    let fx = default_fx().await;
+    let w = fx.widgets().await;
+    // A hook of the repository's, by a name of its own.
+    common::git(
+        &w.dir,
+        &["config", "hook.named-c0ffee.event", "post-index-change"],
+    );
+    common::git(&w.dir, &["config", "hook.named-c0ffee.command", "true"]);
+    // A git that is the one on `PATH`, but says it runs hooks from
+    // configuration and answers that one is still on, whatever it is told.
+    let fake = fx.tmp.path().join("fake-git");
+    executable(
+        &fake,
+        "#!/bin/sh\n\
+         [ \"$1\" = --version ] && { echo 'git version 2.99.0'; exit 0; }\n\
+         for arg in \"$@\"; do [ \"$arg\" = hook ] && { printf 'named-c0ffee\\000'; exit 0; }; done\n\
+         exec git \"$@\"\n",
+    );
+    let err = smithagents_server::git::with_git_program(
+        fake,
+        fx.state
+            .service
+            .create_agent_from_branch(w.repo.id, "feat/x"),
+    )
+    .await
+    .unwrap_err();
+    let answer = smithagents_server::api::ApiError::from(err).into_response();
+    let status = answer.status();
+    let body = answer.into_body().collect().await.unwrap().to_bytes();
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        (status, body),
+        (
+            StatusCode::CONFLICT,
+            json!({
+                "error": "checkout_not_safe",
+                "message": "this computer's git would run a hook on that branch's files: update git, or start the agent from the branch by hand",
+            })
+        )
+    );
+    w.assert_nothing_left(&fx, "refs/heads/feat/x\nrefs/heads/main")
+        .await;
+    assert!(!log.text().contains("c0ffee"), "{}", log.text());
+    w.assert_nothing_fetched();
+}
+
+#[tokio::test]
+async fn a_failed_filling_leaves_nothing_and_a_file_name_is_not_a_missing_file() {
+    let fx = default_fx().await;
+    let w = fx.widgets().await;
+    // A branch, in a repository that is not a partial clone, holding a file
+    // named after git's words for a fetch it may not make, too long a name
+    // for any file system: its checkout fails.
+    let name = format!("lazy fetching disabled {}", "x".repeat(300));
+    let index = fx.tmp.path().join("long-name-index");
+    let with_index = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&w.dir)
+            .env("GIT_INDEX_FILE", &index)
+            .env_remove("GIT_DIR")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    std::fs::write(fx.tmp.path().join("content"), "x\n").unwrap();
+    let blob = with_index(&[
+        "hash-object",
+        "-w",
+        fx.tmp.path().join("content").to_str().unwrap(),
+    ]);
+    with_index(&["read-tree", "main"]);
+    with_index(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        &format!("100644,{blob},{name}"),
+    ]);
+    let tree = with_index(&["write-tree"]);
+    let commit = with_index(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit-tree",
+        &tree,
+        "-p",
+        "main",
+        "-m",
+        "a long name",
+    ]);
+    common::git(&w.dir, &["branch", "long/name", &commit]);
+
+    let (status, body) = fx.agent_from(json!(w.repo.id), "long/name").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_error(&body, "git_error");
+    assert!(!body.to_string().contains("lazy"), "{body}");
+    w.assert_nothing_left(
+        &fx,
+        "refs/heads/feat/x\nrefs/heads/long/name\nrefs/heads/main",
+    )
+    .await;
+    w.assert_nothing_fetched();
 }

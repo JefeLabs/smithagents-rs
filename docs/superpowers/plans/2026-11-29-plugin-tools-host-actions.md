@@ -64,6 +64,8 @@ Not in this plan: "Open agent" and "Open intent" on a linked record, and links f
   | `invalid` | 400 | `a repository is required: the record's repository is not a source repository of this Workspace` |
   | `invalid_branch` | 400 | `that is not a valid branch name` |
   | `branch_not_found` | 409 | `the repository has no local branch of that name` |
+  | `branch_not_fetched` | 409 | `the branch's files are not all on this computer: fetch the branch in that repository, then try again` |
+  | `checkout_not_safe` | 409 | `this computer's git would run a hook on that branch's files: update git, or start the agent from the branch by hand` |
 
 - A ticket's seed, each part only when the record has it, parts separated by one blank line: `<reference>: <title>` (or the title alone), then the body, then the URL. For the GitHub fixture's issue 1:
 

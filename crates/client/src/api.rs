@@ -243,10 +243,13 @@ impl Client {
     }
 
     /// An idle agent on a new branch cut from the local branch `base` of
-    /// repository `repo_id`: nothing is fetched and nothing is sent to it.
-    /// Fails with code `invalid_branch`, `branch_not_found` (the repository
-    /// has no local branch of that name) or `needs_source_control` (a plain
-    /// folder).
+    /// repository `repo_id`: nothing is fetched, no hook runs on the
+    /// branch's files, and nothing is sent to the agent. Fails with code
+    /// `invalid_branch`, `branch_not_found` (the repository has no local
+    /// branch of that name), `needs_source_control` (a plain folder),
+    /// `branch_not_fetched` (a partial clone that lacks some of the
+    /// branch's files) or `checkout_not_safe` (the daemon's git could run a
+    /// hook on the branch's files, or could not say whether it would).
     pub async fn create_agent_from_branch(
         &self,
         repo_id: RepoId,

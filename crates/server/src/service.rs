@@ -88,6 +88,12 @@ pub enum ServiceError {
         "the branch's files are not all on this computer: fetch the branch in that repository, then try again"
     )]
     BranchNotFetched,
+    /// The git in use could run a hook on the files of the branch to start
+    /// from, or could not be asked whether it would.
+    #[error(
+        "this computer's git would run a hook on that branch's files: update git, or start the agent from the branch by hand"
+    )]
+    CheckoutNotSafe,
 }
 
 impl ServiceError {
@@ -120,6 +126,7 @@ impl ServiceError {
             Self::InvalidBranch => (S::BAD_REQUEST, "invalid_branch"),
             Self::BranchNotFound => (S::CONFLICT, "branch_not_found"),
             Self::BranchNotFetched => (S::CONFLICT, "branch_not_fetched"),
+            Self::CheckoutNotSafe => (S::CONFLICT, "checkout_not_safe"),
         }
     }
 }
@@ -568,8 +575,10 @@ impl AgentService {
     /// [`Self::create_agent_with`]; with `commit` (a commit id: what a
     /// branch someone else may have written pointed at), the agent's branch
     /// is cut from that commit, whatever `opts.base` says, in a checkout
-    /// that runs no hook and downloads nothing ([`git::Checkout::Untrusted`]).
-    /// On a repository with no source control it is `NeedsSourceControl`.
+    /// that runs no hook on its files, starts no file-system monitor, runs
+    /// no git transport and downloads nothing through Git LFS, on every git
+    /// from 2.36 up, or refuses ([`git::Checkout::Untrusted`]). On a
+    /// repository with no source control it is `NeedsSourceControl`.
     async fn create_agent_at(
         &self,
         repo_id: RepoId,
@@ -662,13 +671,20 @@ impl AgentService {
     /// branch, a commit id or another spelling of a branch is never taken.
     /// The agent's branch is cut from the commit read then, so git never
     /// reads the name again. The content is someone else's, so its checkout
-    /// ([`git::Checkout::Untrusted`]) runs no hook, from the hooks folder or
-    /// from configuration, starts no file-system monitor, runs no git
-    /// transport and downloads nothing through Git LFS. A partial clone
-    /// that lacks some of the branch's files is `BranchNotFetched`, and
-    /// nothing is left of the agent. What still runs on the content is the
-    /// repository's own filters (each given a file's content) and git's own
-    /// conversions. The local branch does not move and is checked out
+    /// ([`git::Checkout::Untrusted`]), on every git from 2.36 up, runs no
+    /// hook on its files (from the hooks folder or from configuration),
+    /// starts no file-system monitor, runs no git transport and downloads
+    /// nothing through Git LFS. It is made with no files first, and git is
+    /// asked whether a hook would run when it is filled: when git cannot
+    /// say none would (2.54 and later run hooks from configuration), it is
+    /// `CheckoutNotSafe`. A partial clone that lacks some of the branch's
+    /// files is `BranchNotFetched`, told before anything is made. After
+    /// any failure, nothing of the agent is left in the repository. What
+    /// still runs on the content is the repository's own filters (each
+    /// given a file's content) and git's own conversions; making the
+    /// worktree can run a `reference-transaction` hook of the owner's in
+    /// the owner's repository, given the daemon's branch name and commit
+    /// ids only. The local branch does not move and is checked out
     /// nowhere; the agent's branch and folder are named as every agent's,
     /// with nothing of `base`. What git prints when the worktree cannot be
     /// made can quote the content's paths: the answer is a fixed sentence,
@@ -699,6 +715,7 @@ impl AgentService {
             .await
             .map_err(|e| match e {
                 ServiceError::Git(GitError::NotFetched) => ServiceError::BranchNotFetched,
+                ServiceError::Git(GitError::NotSafe) => ServiceError::CheckoutNotSafe,
                 ServiceError::Git(GitError::Command { stderr }) => {
                     // At most 256 characters: enough to tell a full disk
                     // from a filter that failed.

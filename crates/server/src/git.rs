@@ -3,12 +3,13 @@
 //! All commands are spawned directly (never through a shell) with arguments
 //! passed separately, so paths containing spaces or unicode need no escaping.
 
+use std::collections::HashMap;
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -73,6 +74,11 @@ pub enum GitError {
     /// ([`Checkout::Untrusted`]).
     #[error("the commit's files are not all in the repository, and none may be fetched")]
     NotFetched,
+    /// The git in use could run a hook on the files of a checkout of
+    /// someone else's content, or could not be asked whether it would
+    /// ([`Checkout::Untrusted`]).
+    #[error("git could run a hook on the files of the checkout")]
+    NotSafe,
 }
 
 /// `exit status <n>`, or `no exit status` for a process killed by a signal.
@@ -127,8 +133,134 @@ pub fn set_program(program: PathBuf) {
     let _ = PROGRAM.set(program);
 }
 
-fn program() -> &'static Path {
-    PROGRAM.get().map_or(Path::new("git"), PathBuf::as_path)
+fn program() -> PathBuf {
+    #[cfg(feature = "test-util")]
+    if let Ok(program) = PROGRAM_OVERRIDE.try_with(PathBuf::clone) {
+        return program;
+    }
+    PROGRAM
+        .get()
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("git"))
+}
+
+#[cfg(feature = "test-util")]
+tokio::task_local! {
+    /// Another git program for one task (see [`with_git_program`]).
+    static PROGRAM_OVERRIDE: PathBuf;
+}
+
+/// Runs `f` with every git command of this task run by `program`.
+#[cfg(feature = "test-util")]
+pub async fn with_git_program<F: std::future::Future>(program: PathBuf, f: F) -> F::Output {
+    PROGRAM_OVERRIDE.scope(program, f).await
+}
+
+/// The git programs a test that proves no hook ran is run with, each with
+/// what its `--version` says: `git` on `PATH`, and `/usr/bin/git` when it
+/// is there and says another version. On macOS `/usr/bin/git` stands for
+/// the developer tools' git and asks to install them when there are none,
+/// so it is used only when `xcode-select -p` names them: no test opens that
+/// dialog.
+#[cfg(feature = "test-util")]
+pub fn programs_to_test() -> Vec<(PathBuf, String)> {
+    let version = |program: &Path| -> Option<String> {
+        let out = std::process::Command::new(program)
+            .arg("--version")
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+    let mut programs = Vec::new();
+    let on_path = PathBuf::from("git");
+    if let Some(said) = version(&on_path) {
+        programs.push((on_path, said));
+    }
+    let system = PathBuf::from("/usr/bin/git");
+    let usable = system.exists()
+        && (!cfg!(target_os = "macos")
+            || std::process::Command::new("/usr/bin/xcode-select")
+                .arg("-p")
+                .output()
+                .is_ok_and(|out| out.status.success()));
+    if usable {
+        if let Some(said) = version(&system) {
+            if programs.iter().all(|(_, seen)| *seen != said) {
+                programs.push((system, said));
+            }
+        }
+    }
+    programs
+}
+
+/// Whether a git whose `--version` says `version` runs hooks defined in
+/// configuration (2.54 and later).
+#[cfg(feature = "test-util")]
+pub fn runs_hooks_from_configuration(version: &str) -> bool {
+    parse_version(version).is_some_and(|v| v >= HOOKS_FROM_CONFIGURATION)
+}
+
+/// A git version: major, minor and patch.
+type Version = (u32, u32, u32);
+
+/// The first git that runs hooks defined in configuration
+/// (`hook.<name>.command`, `git help hook`). It knows no
+/// `hook.<event>.enabled`, which came in a later version (2.56.1 has it).
+const HOOKS_FROM_CONFIGURATION: Version = (2, 54, 0);
+
+/// The version a `git --version` line says, as major, minor and patch:
+/// `git version 2.56.1`, `git version 2.54.0 (Apple Git-157)`,
+/// `git version 2.45.1.windows.1`. A missing patch is 0.
+fn parse_version(text: &str) -> Option<Version> {
+    let number = text
+        .trim()
+        .strip_prefix("git version ")?
+        .split_whitespace()
+        .next()?;
+    let mut parts = number.split('.').map(|part| {
+        let end = part
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(part.len());
+        part[..end].parse::<u32>().ok()
+    });
+    let major = parts.next()??;
+    let minor = parts.next()??;
+    let patch = parts.next().flatten().unwrap_or(0);
+    Some((major, minor, patch))
+}
+
+/// What each git program's `--version` said, read once per program; `None`
+/// when it says nothing [`parse_version`] reads.
+static VERSIONS: OnceLock<Mutex<HashMap<PathBuf, Option<Version>>>> = OnceLock::new();
+
+/// The version of the git program in use, read once per program.
+async fn program_version() -> Result<Option<Version>, GitError> {
+    let versions = VERSIONS.get_or_init(Default::default);
+    let program = program();
+    let known = versions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&program)
+        .copied();
+    if let Some(known) = known {
+        return Ok(known);
+    }
+    let ran = run(
+        git_command(Path::new("/"), &["--version"]),
+        local_timeout(),
+        None,
+        ERROR_OUTPUT_MAX,
+    )
+    .await?;
+    ran.ok()?;
+    let version = parse_version(&ran.stdout_text());
+    versions
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(program, version);
+    Ok(version)
 }
 
 /// What git was last found to be: not looked for yet, missing, or there.
@@ -504,51 +636,351 @@ pub enum Checkout {
     /// As the repository's configuration says: its hooks run, and its
     /// filters, Git LFS's included.
     Configured,
-    /// For content someone else may have written, nothing of the
-    /// repository's runs or reaches outside but its filters:
-    /// - No hook runs: the hooks folder is `/dev/null`, a device and never
-    ///   a folder, so no hook can be in it, and every hook defined in
-    ///   configuration is off ([`configured_hooks_off`]).
+    /// For content someone else may have written ([`untrusted_worktree`]),
+    /// on every git from 2.36 up. Nothing of the repository's runs on the
+    /// content but its filters, or reaches outside:
+    /// - No hook runs on the branch's files. The hooks folder is
+    ///   `/dev/null`, a device and never a folder, so no hook can be in it.
+    ///   The worktree is made with no files first, and git is asked, in it
+    ///   and with the settings that fill it, whether any hook defined in
+    ///   configuration would run (git 2.54 and later run such hooks; 2.54
+    ///   knows no switch for a whole event, only one per hook's name). When
+    ///   it cannot say none would, nothing is checked out
+    ///   ([`GitError::NotSafe`]).
     /// - No file-system monitor is started (`core.fsmonitor=false`).
-    /// - No git transport runs: a partial clone does not fetch the files it
-    ///   lacks (`GIT_NO_LAZY_FETCH=1`); the checkout fails instead
-    ///   ([`GitError::NotFetched`]).
+    /// - No git transport runs. A partial clone that lacks some of the
+    ///   commit's files is told before anything is made
+    ///   ([`GitError::NotFetched`]), on every git: `GIT_NO_LAZY_FETCH=1`,
+    ///   which git 2.45 and later know, is a second guard.
     /// - Git LFS downloads nothing (`GIT_LFS_SKIP_SMUDGE=1`): its files stay
     ///   pointer files until someone runs `git lfs pull`.
     ///
     /// What still runs on the content: the filters the repository's
     /// configuration defines and its `.gitattributes` choose (each is
     /// given a file's content; Git LFS's passes pointers through), and
-    /// git's own conversions (line endings, `ident`, encodings).
+    /// git's own conversions (line endings, `ident`, encodings). Making the
+    /// worktree can run a `reference-transaction` hook of the owner's in
+    /// the owner's repository, as for any branch made there: it is given
+    /// the daemon's branch name and commit ids, nothing of the content.
     Untrusted,
 }
-
-/// What git says when a partial clone lacks an object it may not fetch.
-const LAZY_FETCH_DISABLED: &str = "lazy fetching disabled";
 
 impl Checkout {
     /// The git command `args` for a checkout of this kind.
     fn command(self, cwd: &Path, args: &[&str]) -> Command {
         match self {
             Checkout::Configured => git_command(cwd, args),
-            Checkout::Untrusted => {
-                let hooks_off = configured_hooks_off();
-                let all: Vec<&str> = [
-                    "-c",
-                    "core.hooksPath=/dev/null",
-                    "-c",
-                    "core.fsmonitor=false",
-                ]
-                .into_iter()
-                .chain(hooks_off.iter().map(String::as_str))
-                .chain(args.iter().copied())
+            Checkout::Untrusted => untrusted_command(cwd, &[], args),
+        }
+    }
+}
+
+/// The git command `args` with the settings and environment of
+/// [`Checkout::Untrusted`], and `extra` settings after them (the switches
+/// [`switched_off`] makes).
+fn untrusted_command(cwd: &Path, extra: &[String], args: &[&str]) -> Command {
+    let hooks_off = configured_hooks_off();
+    let all: Vec<&str> = [
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+    ]
+    .into_iter()
+    .chain(hooks_off.iter().map(String::as_str))
+    .chain(extra.iter().map(String::as_str))
+    .chain(args.iter().copied())
+    .collect();
+    let mut cmd = git_command(cwd, &all);
+    cmd.env("GIT_LFS_SKIP_SMUDGE", "1")
+        .env("GIT_NO_LAZY_FETCH", "1");
+    cmd
+}
+
+/// The longest name of a hook defined in configuration that goes into an
+/// argument.
+const MAX_HOOK_NAME_BYTES: usize = 128;
+
+/// Whether `name`, a hook's name read from configuration, may go into
+/// `-c hook.<name>.enabled=false`. Such a name is a configuration
+/// subsection, which can hold almost any character; this takes 1 to
+/// [`MAX_HOOK_NAME_BYTES`] ASCII letters, digits, `.`, `_` and `-`, so git
+/// reads the setting back as that hook's and nothing else: no `=` ends the
+/// name early, and no space, quote or line break changes how it is read.
+fn is_hook_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_HOOK_NAME_BYTES
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// `-c hook.<name>.enabled=false` for each of `names`, which pass
+/// [`is_hook_name`]: git 2.54 and later then run none of those hooks.
+fn switched_off<'a>(names: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+    names
+        .into_iter()
+        .flat_map(|name| ["-c".to_owned(), format!("hook.{name}.enabled=false")])
+        .collect()
+}
+
+/// Every name `cmd`, a `git config -z --name-only --get-regexp ^hook\.`,
+/// lists in a key `hook.<name>.<key>`, once each, in git's order; a
+/// `hook.<key>` names none. A failed read is an error.
+async fn hook_names(cmd: Command) -> Result<Vec<String>, GitError> {
+    let ran = run(cmd, local_timeout(), None, OUTPUT_MAX).await?;
+    match ran.status.code() {
+        Some(0) => {}
+        // No key matches.
+        Some(1) => return Ok(Vec::new()),
+        status => return Err(GitError::Failed { status }),
+    }
+    let mut names: Vec<String> = Vec::new();
+    for key in ran.stdout.split(|b| *b == 0).filter(|key| !key.is_empty()) {
+        let key = String::from_utf8_lossy(key);
+        let Some((name, _)) = key
+            .strip_prefix("hook.")
+            .and_then(|rest| rest.rsplit_once('.'))
+        else {
+            continue;
+        };
+        if !names.iter().any(|seen| seen == name) {
+            names.push(name.to_owned());
+        }
+    }
+    Ok(names)
+}
+
+/// The arguments of `git config` that list a configuration's hook keys.
+const HOOK_KEYS: [&str; 4] = ["config", "-z", "--name-only", "--get-regexp"];
+const HOOK_KEYS_PATTERN: &str = r"^hook\.";
+
+/// The events the filling of an untrusted worktree ([`FILL`]) can fire, as
+/// git 2.54.0 and 2.56.1 run it: tried with a configured hook for every
+/// event of [`HOOK_EVENTS`], these two ran, and no other.
+const FILL_EVENTS: [&str; 2] = ["reference-transaction", "post-index-change"];
+
+/// What fills a worktree made with no files: the command `git worktree add`
+/// runs inside a new worktree to check it out, so the worktree ends as the
+/// one-step command leaves it (the same `HEAD`, index, files and
+/// `ORIG_HEAD`), never recursing into submodules.
+const FILL: [&str; 4] = ["reset", "--hard", "--no-recurse-submodules", "--quiet"];
+
+/// What git says when it lists no hook for an event (git 2.54.0 and 2.56.1,
+/// in the C locale `git_command` pins).
+const NO_HOOKS_FOUND: &str = "no hooks found for event";
+
+/// Whether git, asked in `dir` with the filling's settings (`switches`
+/// after [`untrusted_command`]'s), would run no hook for `event`: every
+/// entry of `git hook list -z <event>` is `disabled` or `event-disabled`,
+/// or git says it found none. Anything else (a hook listed as it is, an
+/// answer of another form, a failure) is not sure, and so false.
+async fn no_hook_would_run(dir: &Path, switches: &[String], event: &str) -> bool {
+    let asked = run(
+        untrusted_command(dir, switches, &["hook", "list", "-z", event]),
+        local_timeout(),
+        None,
+        OUTPUT_MAX,
+    )
+    .await;
+    let Ok(ran) = asked else {
+        return false;
+    };
+    match ran.status.code() {
+        Some(0) => {
+            let entries: Vec<&[u8]> = ran
+                .stdout
+                .split(|b| *b == 0)
+                .filter(|entry| !entry.is_empty())
                 .collect();
-                let mut cmd = git_command(cwd, &all);
-                cmd.env("GIT_LFS_SKIP_SMUDGE", "1")
-                    .env("GIT_NO_LAZY_FETCH", "1");
-                cmd
+            !entries.is_empty()
+                && entries.iter().all(|entry| {
+                    entry.starts_with(b"disabled\t") || entry.starts_with(b"event-disabled\t")
+                })
+        }
+        Some(1) => {
+            ran.stdout.is_empty() && String::from_utf8_lossy(&ran.stderr).contains(NO_HOOKS_FOUND)
+        }
+        _ => false,
+    }
+}
+
+/// Whether the repository lacks some of `commit`'s files, read without
+/// fetching any. Only a partial clone can: one with a promisor remote
+/// (`remote.<name>.promisor` true, or `extensions.partialClone` set). There
+/// `git rev-list --objects --missing=print --no-walk <commit>` lists every
+/// object of the commit's tree, each one the repository does not hold
+/// marked `?`; it fetches nothing (tried on git 2.50.1, 2.54.0 and 2.56.1),
+/// and runs with the untrusted settings and environment. A list cut at
+/// [`OUTPUT_MAX`] cannot be known to be whole, so it counts as lacking.
+async fn lacks_objects(repo_root: &Path, commit: &str) -> Result<bool, GitError> {
+    let ran = isolated(
+        repo_root,
+        &[
+            "config",
+            "-z",
+            "--get-regexp",
+            r"^(extensions\.partialclone|remote\..*\.promisor)$",
+        ],
+    )
+    .await?;
+    let promisor = match ran.status.code() {
+        Some(0) => ran.stdout.split(|b| *b == 0).any(|entry| {
+            let entry = String::from_utf8_lossy(entry);
+            // `<key>\n<value>`; a key with no value is true.
+            match entry.split_once('\n') {
+                Some(("extensions.partialclone", value)) => !value.is_empty(),
+                Some((_, value)) => {
+                    matches!(
+                        value.to_ascii_lowercase().as_str(),
+                        "true" | "yes" | "on" | "1"
+                    )
+                }
+                None => !entry.is_empty(),
+            }
+        }),
+        Some(1) => false,
+        status => return Err(GitError::Failed { status }),
+    };
+    if !promisor {
+        return Ok(false);
+    }
+    let ran = run(
+        untrusted_command(
+            repo_root,
+            &[],
+            &[
+                "rev-list",
+                "--objects",
+                "--missing=print",
+                "--no-walk",
+                commit,
+            ],
+        ),
+        local_timeout(),
+        None,
+        OUTPUT_MAX,
+    )
+    .await?;
+    ran.ok()?;
+    if ran.stdout.len() as u64 >= OUTPUT_MAX {
+        return Ok(true);
+    }
+    Ok(ran
+        .stdout
+        .split(|b| *b == b'\n')
+        .any(|line| line.first() == Some(&b'?')))
+}
+
+/// [`create_worktree_with`] for [`Checkout::Untrusted`], in steps, so that
+/// no hook runs on the files of `commit`, a commit someone else may have
+/// written:
+/// 0. Before anything is made, the version of the git in use is read (once
+///    per program); one that cannot be read is [`GitError::NotSafe`]. A
+///    partial clone that lacks some of the commit's files is
+///    [`GitError::NotFetched`] ([`lacks_objects`]).
+/// 1. The worktree is made with no files (`worktree add --no-checkout`), so
+///    git runs no `post-checkout` hook for it.
+/// 2. On git 2.54 and later, the names of the hooks the configuration
+///    defines are read inside the new worktree (so an include that applies
+///    only there is seen), each is switched off ([`switched_off`]), and git
+///    is asked, with exactly the settings that fill the worktree, whether
+///    any hook would still run for an event the filling fires
+///    ([`FILL_EVENTS`], [`no_hook_would_run`]). A name that breaks
+///    [`is_hook_name`], a hook that would run, or a question that cannot be
+///    asked or answered is [`GitError::NotSafe`]. Before 2.54 git runs no
+///    hook from configuration and there is nothing to ask.
+/// 3. The worktree is filled ([`FILL`]) with those settings.
+///
+/// Whatever fails after step 1 takes back what it made: the folder, its
+/// registration and the branch ([`take_back_worktree`]).
+async fn untrusted_worktree(
+    repo_root: &Path,
+    dir: PathBuf,
+    branch: &str,
+    commit: &str,
+) -> Result<PathBuf, GitError> {
+    let Some(version) = program_version().await? else {
+        return Err(GitError::NotSafe);
+    };
+    if lacks_objects(repo_root, commit).await? {
+        return Err(GitError::NotFetched);
+    }
+    let dir_arg = dir.to_string_lossy().into_owned();
+    let added = run(
+        untrusted_command(
+            repo_root,
+            &[],
+            &[
+                "worktree",
+                "add",
+                "--no-checkout",
+                "--no-track",
+                "-b",
+                branch,
+                "--",
+                &dir_arg,
+                commit,
+            ],
+        ),
+        checkout_timeout(),
+        None,
+        OUTPUT_MAX,
+    )
+    .await;
+    let out = match added {
+        Ok(out) => out,
+        Err(GitError::TimedOut) => {
+            discard_unfinished_worktree(repo_root, &dir, branch, commit).await;
+            return Err(GitError::TimedOut);
+        }
+        Err(e) => return Err(e),
+    };
+    if !out.status.success() {
+        return Err(worktree_add_failure(stderr_of(&out), branch, &dir));
+    }
+    match fill_untrusted(&dir, version).await {
+        Ok(()) => Ok(dir),
+        Err(e) => {
+            take_back_worktree(repo_root, &dir, branch, commit).await;
+            Err(e)
+        }
+    }
+}
+
+/// Steps 2 and 3 of [`untrusted_worktree`], in `dir`, a new worktree that
+/// holds no file yet.
+async fn fill_untrusted(dir: &Path, version: Version) -> Result<(), GitError> {
+    let mut switches = Vec::new();
+    if version >= HOOKS_FROM_CONFIGURATION {
+        let mut read = HOOK_KEYS.to_vec();
+        read.push(HOOK_KEYS_PATTERN);
+        let names = hook_names(untrusted_command(dir, &[], &read))
+            .await
+            .map_err(|_| GitError::NotSafe)?;
+        if !names.iter().all(|name| is_hook_name(name)) {
+            return Err(GitError::NotSafe);
+        }
+        switches = switched_off(&names);
+        for event in FILL_EVENTS {
+            if !no_hook_would_run(dir, &switches, event).await {
+                return Err(GitError::NotSafe);
             }
         }
+    }
+    let ran = run(
+        untrusted_command(dir, &switches, &FILL),
+        checkout_timeout(),
+        None,
+        OUTPUT_MAX,
+    )
+    .await?;
+    if ran.status.success() {
+        Ok(())
+    } else {
+        Err(GitError::Command {
+            stderr: stderr_of(&ran),
+        })
     }
 }
 
@@ -588,6 +1020,9 @@ pub async fn create_worktree_with(
     if is_taken(&dir).await? {
         return Err(GitError::WorktreeExists(dir));
     }
+    if checkout == Checkout::Untrusted {
+        return untrusted_worktree(repo_root, dir, branch, base).await;
+    }
     let dir_arg = dir.to_string_lossy().into_owned();
     let added = run(
         checkout.command(
@@ -619,15 +1054,7 @@ pub async fn create_worktree_with(
     if out.status.success() {
         return Ok(dir);
     }
-    let stderr = stderr_of(&out);
-    if checkout == Checkout::Untrusted && stderr.contains(LAZY_FETCH_DISABLED) {
-        // git took the unfinished folder and its registration back itself;
-        // the branch it made first is taken back here, while it holds
-        // nothing `base` does not.
-        let _ = delete_branch_made_from(repo_root, branch, base).await;
-        return Err(GitError::NotFetched);
-    }
-    Err(worktree_add_failure(stderr, branch, &dir))
+    Err(worktree_add_failure(stderr_of(&out), branch, &dir))
 }
 
 /// Whether `git worktree add` would refuse `dir`: a file, a link to nothing,
@@ -666,11 +1093,18 @@ fn worktree_add_failure(stderr: String, branch: &str, dir: &Path) -> GitError {
     }
 }
 
-/// Removes what a `git worktree add` that was stopped left behind: the
-/// folder, its registration, and the new branch while it holds nothing that
-/// `base` does not (so nothing committed on it is lost). Best effort: what cannot be
-/// removed stays, and a later start uses another branch and folder.
+/// Removes what a `git worktree add` that was stopped left behind, with
+/// [`take_back_worktree`].
 async fn discard_unfinished_worktree(repo_root: &Path, dir: &Path, branch: &str, base: &str) {
+    take_back_worktree(repo_root, dir, branch, base).await;
+    tracing::warn!("a checkout for a new worktree did not finish in time and was stopped");
+}
+
+/// Removes a new worktree and what made it: the folder, its registration,
+/// and the new branch while it holds nothing that `base` does not (so
+/// nothing committed on it is lost). Best effort: what cannot be removed
+/// stays, and a later start uses another branch and folder.
+async fn take_back_worktree(repo_root: &Path, dir: &Path, branch: &str, base: &str) {
     let dir_arg = dir.to_string_lossy().into_owned();
     // `--force` twice: a worktree stopped before its checkout ended is
     // still locked.
@@ -693,7 +1127,6 @@ async fn discard_unfinished_worktree(repo_root: &Path, dir: &Path, branch: &str,
         .await;
     }
     let _ = delete_branch_made_from(repo_root, branch, base).await;
-    tracing::warn!("a checkout for a new worktree did not finish in time and was stopped");
 }
 
 /// Removes a worktree (and its directory), discarding uncommitted changes.
@@ -777,11 +1210,13 @@ pub(crate) async fn bounded<T>(
         .unwrap_or(Err(GitError::TimedOut))
 }
 
-/// Configuration given ahead of the repository's own: no hook, file-system
-/// monitor or signing program runs, no background maintenance starts, and a
-/// sparse checkout of the user's does not narrow what is committed. The
-/// hooks folder is off here; hooks defined in configuration are off through
-/// [`configured_hooks_off`], which [`isolated_command`] adds.
+/// Configuration given ahead of the repository's own: no hook from the
+/// hooks folder, file-system monitor or signing program runs, no background
+/// maintenance starts, and a sparse checkout of the user's does not narrow
+/// what is committed. Hooks defined in configuration are switched off by
+/// event ([`configured_hooks_off`], which [`isolated_command`] adds; git
+/// 2.56 honours it, 2.54 does not), and for the feedback tool's commands
+/// that write, also by name ([`HooksOff`]).
 const ISOLATED_CONFIG: [&str; 14] = [
     "-c",
     "core.hooksPath=/dev/null",
@@ -832,8 +1267,9 @@ const INHERITED_CONFIG_PREFIXES: [&[u8]; 2] = [b"GIT_CONFIG_KEY_", b"GIT_CONFIG_
 /// Every hook event git documents, in the order of `githooks(5)` of git
 /// 2.56.1. A hook runs for one of these from the hooks folder
 /// (`core.hooksPath`) or from git's configuration (`hook.<name>.event` and
-/// `hook.<name>.command`, `git help hook`); [`configured_hooks_off`]
-/// switches the second kind off for each.
+/// `hook.<name>.command`, `git help hook`, from git 2.54);
+/// [`configured_hooks_off`] switches the second kind off for each, on a git
+/// that knows that switch (2.56 does, 2.54 does not).
 const HOOK_EVENTS: [&str; 28] = [
     "applypatch-msg",
     "pre-applypatch",
@@ -865,13 +1301,17 @@ const HOOK_EVENTS: [&str; 28] = [
     "post-index-change",
 ];
 
-/// `-c hook.<event>.enabled=false` for every event of [`HOOK_EVENTS`]: git
-/// documents it as "no hooks fire for that event, regardless of any
-/// per-hook settings", so no hook defined in any configuration (the
-/// system's, the user's or the repository's) runs. The hooks folder is
-/// another setting (`core.hooksPath`), and both are needed. A git that runs
-/// no hook from configuration (2.50.1 as Apple ships it is one) takes these
-/// settings and does nothing with them.
+/// `-c hook.<event>.enabled=false` for every event of [`HOOK_EVENTS`]. Git
+/// 2.56 documents it as "no hooks fire for that event, regardless of any
+/// per-hook settings", and there no hook defined in any configuration (the
+/// system's, the user's or the repository's) runs. It is not enough on
+/// every git: 2.54 runs hooks from configuration but knows no such switch,
+/// and runs them all (Apple Git-157, a 2.54.0 that `/usr/bin/git` runs on
+/// macOS, is one);
+/// before 2.54 git runs no hook from configuration and ignores the setting.
+/// So a checkout of someone else's content does not rest on it
+/// ([`untrusted_worktree`]). The hooks folder is another setting
+/// (`core.hooksPath`), and both are needed.
 fn configured_hooks_off() -> Vec<String> {
     HOOK_EVENTS
         .iter()
@@ -888,11 +1328,17 @@ fn configured_hooks_off() -> Vec<String> {
 /// program asks a person for a credential: an empty `GIT_ASKPASS` stops git
 /// looking for one, and Git Credential Manager is told not to open a window.
 fn isolated_command(cwd: &Path, args: &[&str]) -> Command {
+    isolated_command_with(cwd, &HooksOff::default(), args)
+}
+
+/// [`isolated_command`] with `hooks` switched off by name as well.
+fn isolated_command_with(cwd: &Path, hooks: &HooksOff, args: &[&str]) -> Command {
     let hooks_off = configured_hooks_off();
     let all: Vec<&str> = ISOLATED_CONFIG
         .iter()
         .copied()
         .chain(hooks_off.iter().map(String::as_str))
+        .chain(hooks.0.iter().map(String::as_str))
         .chain(args.iter().copied())
         .collect();
     let mut cmd = git_command(cwd, &all);
@@ -1076,6 +1522,54 @@ async fn isolated(cwd: &Path, args: &[&str]) -> Result<Ran, GitError> {
 /// Runs an isolated command and keeps only whether it succeeded.
 async fn isolated_ok(cwd: &Path, args: &[&str]) -> Result<(), GitError> {
     isolated(cwd, args).await?.ok()
+}
+
+/// [`isolated_ok`] with `hooks` switched off by name as well.
+async fn isolated_ok_with(cwd: &Path, hooks: &HooksOff, args: &[&str]) -> Result<(), GitError> {
+    run(
+        isolated_command_with(cwd, hooks, args),
+        local_timeout(),
+        None,
+        OUTPUT_MAX,
+    )
+    .await?
+    .ok()
+}
+
+/// The hooks a repository's configuration defines by name, each switched
+/// off (`-c hook.<name>.enabled=false`), for the feedback tool's commands
+/// that write there: the worktree, its index, the commit and the branch.
+/// Read once for that sequence ([`HooksOff::read`]). Git 2.54 runs hooks
+/// defined in configuration and knows no switch for a whole event, only
+/// one per name, so without these its hooks would run on the tool's
+/// commit. The tool commits the owner's own feedback, not someone else's
+/// content, so when the names cannot be read the commit goes on as before,
+/// with the switches by event only; nothing is refused.
+#[derive(Debug, Clone, Default)]
+pub struct HooksOff(Vec<String>);
+
+impl HooksOff {
+    /// The names `repo_root`'s configuration defines, read with an
+    /// isolated `git config`. A name an argument cannot hold
+    /// ([`is_hook_name`]) is left out, and that hook is not switched off by
+    /// name; a configuration that cannot be read gives none.
+    pub async fn read(repo_root: &Path) -> HooksOff {
+        let mut read = HOOK_KEYS.to_vec();
+        read.push(HOOK_KEYS_PATTERN);
+        match hook_names(isolated_command(repo_root, &read)).await {
+            Ok(names) => {
+                let held: Vec<&String> = names.iter().filter(|name| is_hook_name(name)).collect();
+                if held.len() < names.len() {
+                    tracing::debug!("a hook's name is not one an argument can hold, so it is not switched off by name");
+                }
+                HooksOff(switched_off(held))
+            }
+            Err(_) => {
+                tracing::debug!("the hooks a repository's configuration names could not be read, so none is switched off by name");
+                HooksOff::default()
+            }
+        }
+    }
 }
 
 fn refuse_option_like(value: &str) -> Result<(), GitError> {
@@ -1718,12 +2212,22 @@ fn small_blobs(listed: &[u8]) -> Result<Vec<(String, u64)>, GitError> {
     Ok(small)
 }
 
-/// Creates the local branch `branch` at `commit`, without tracking anything.
-/// Fails when the branch exists.
-pub async fn create_branch(repo_root: &Path, branch: &str, commit: &str) -> Result<(), GitError> {
+/// Creates the local branch `branch` at `commit`, without tracking anything,
+/// with `hooks` switched off. Fails when the branch exists.
+pub async fn create_branch(
+    repo_root: &Path,
+    branch: &str,
+    commit: &str,
+    hooks: &HooksOff,
+) -> Result<(), GitError> {
     refuse_option_like(branch)?;
     refuse_option_like(commit)?;
-    isolated_ok(repo_root, &["branch", "--no-track", "--", branch, commit]).await
+    isolated_ok_with(
+        repo_root,
+        hooks,
+        &["branch", "--no-track", "--", branch, commit],
+    )
+    .await
 }
 
 /// Adds a worktree at `dir` (which must not exist), locked with
@@ -1732,17 +2236,20 @@ pub async fn create_branch(repo_root: &Path, branch: &str, commit: &str) -> Resu
 /// `commit`, and nothing the repository holds (a checkout hook, a smudge
 /// filter, a symbolic link) runs or is followed. The lock keeps a prune by
 /// anyone else from removing the worktree while it is used, and names it.
+/// `hooks` are switched off by name.
 pub async fn add_detached_worktree(
     repo_root: &Path,
     dir: &Path,
     commit: &str,
     lock_reason: &str,
+    hooks: &HooksOff,
 ) -> Result<(), GitError> {
     refuse_option_like(commit)?;
     refuse_option_like(lock_reason)?;
     let dir_arg = dir.to_string_lossy().into_owned();
-    isolated_ok(
+    isolated_ok_with(
         repo_root,
+        hooks,
         &[
             "worktree",
             "add",
@@ -1757,7 +2264,7 @@ pub async fn add_detached_worktree(
         ],
     )
     .await?;
-    isolated_ok(dir, &["read-tree", "HEAD"]).await
+    isolated_ok_with(dir, hooks, &["read-tree", "HEAD"]).await
 }
 
 fn remove_worktree_command(repo_root: &Path, dir: &Path) -> Command {
@@ -1844,7 +2351,7 @@ const NO_ATTRIBUTES_CONFIG: [&str; 14] = [
 ];
 
 /// Stores `paths` (files in `worktree`) and commits them with `message`,
-/// then returns the new commit's id.
+/// then returns the new commit's id, with `hooks` switched off by name.
 ///
 /// The files are committed byte for byte as plain blobs, whatever the
 /// repository's attributes say (in-tree `.gitattributes`, `info/attributes`,
@@ -1864,6 +2371,7 @@ pub async fn commit_paths(
     worktree: &Path,
     paths: &[&str],
     message: &str,
+    hooks: &HooksOff,
 ) -> Result<String, CommitError> {
     if paths.is_empty() || paths.iter().any(|p| p.is_empty() || p.starts_with('-')) {
         return Err(CommitError::Io(std::io::Error::new(
@@ -1874,7 +2382,7 @@ pub async fn commit_paths(
     let command = |args: &[&str]| {
         let mut all: Vec<&str> = NO_ATTRIBUTES_CONFIG.to_vec();
         all.extend_from_slice(args);
-        isolated_command(worktree, &all)
+        isolated_command_with(worktree, hooks, &all)
     };
     for path in paths {
         let hash = ["hash-object", "-w", "--no-filters", "--", path];
@@ -2485,14 +2993,14 @@ mod tests {
         g(&repo, &["config", "user.email", "test@example.invalid"]);
         let dir = tmp.path().join("wt");
         let tip = g(&repo, &["rev-parse", "main"]);
-        add_detached_worktree(&repo, &dir, &tip, "a test")
+        add_detached_worktree(&repo, &dir, &tip, "a test", &HooksOff::default())
             .await
             .unwrap();
         std::fs::create_dir_all(dir.join("d")).unwrap();
         let text = "a $Id: 0 $\r\nb\n";
         std::fs::write(dir.join("d/i.md"), text).unwrap();
         std::fs::write(dir.join("d/s.png"), b"\x89PNG\r\n").unwrap();
-        let commit = commit_paths(&dir, &["d/i.md", "d/s.png"], "m")
+        let commit = commit_paths(&dir, &["d/i.md", "d/s.png"], "m", &HooksOff::default())
             .await
             .unwrap();
         assert_eq!(
@@ -3356,67 +3864,398 @@ mod tests {
 
     #[tokio::test]
     async fn the_feedback_tools_commit_runs_no_hook_defined_in_configuration() {
-        let tmp = TempDir::new().unwrap();
-        let repo = tmp.path().join("repo");
-        init_repo(&repo, "main");
-        g(&repo, &["config", "user.name", "Test User"]);
-        g(&repo, &["config", "user.email", "test@example.invalid"]);
-        let dir = tmp.path().join("wt");
-        let tip = g(&repo, &["rev-parse", "main"]);
-        add_detached_worktree(&repo, &dir, &tip, "a test")
-            .await
-            .unwrap();
-        // Hooks defined in the repository's own configuration, each noting
-        // that it ran. `--no-verify` already keeps `pre-commit` and
-        // `commit-msg` from the tool's commit; the others it does not.
-        let events = [
-            "pre-commit",
-            "prepare-commit-msg",
-            "commit-msg",
-            "post-commit",
-            "reference-transaction",
-            "post-index-change",
-        ];
-        let ran = |event: &str| tmp.path().join(format!("{event}-ran"));
-        for event in events {
-            g(
-                &repo,
-                &["config", &format!("hook.note-{event}.event"), event],
-            );
-            g(
-                &repo,
-                &[
-                    "config",
-                    &format!("hook.note-{event}.command"),
-                    &format!("touch '{}'", ran(event).display()),
-                ],
-            );
+        on_each_git(
+            "the_feedback_tools_commit_runs_no_hook_defined_in_configuration",
+            |program, version| async move {
+                let tmp = TempDir::new().unwrap();
+                let repo = tmp.path().join("repo");
+                init_repo(&repo, "main");
+                g(&repo, &["config", "user.name", "Test User"]);
+                g(&repo, &["config", "user.email", "test@example.invalid"]);
+                // Hooks defined in the repository's own configuration, each
+                // noting that it ran. `--no-verify` already keeps
+                // `pre-commit` and `commit-msg` from the tool's commit; the
+                // others it does not.
+                let events = [
+                    "pre-commit",
+                    "prepare-commit-msg",
+                    "commit-msg",
+                    "post-commit",
+                    "reference-transaction",
+                    "post-index-change",
+                ];
+                let ran = |event: &str| tmp.path().join(format!("{event}-ran"));
+                for event in events {
+                    g(
+                        &repo,
+                        &["config", &format!("hook.note-{event}.event"), event],
+                    );
+                    g(
+                        &repo,
+                        &[
+                            "config",
+                            &format!("hook.note-{event}.command"),
+                            &format!("touch '{}'; :", ran(event).display()),
+                        ],
+                    );
+                }
+                // The tool's sequence: the names read once, then the
+                // worktree, its index, the files and the commit.
+                let hooks = HooksOff::read(&repo).await;
+                let dir = tmp.path().join("wt");
+                let tip = g(&repo, &["rev-parse", "main"]);
+                add_detached_worktree(&repo, &dir, &tip, "a test", &hooks)
+                    .await
+                    .unwrap();
+                std::fs::write(dir.join("f.txt"), "f\n").unwrap();
+                let commit = commit_paths(&dir, &["f.txt"], "m", &hooks).await.unwrap();
+                create_branch(&repo, "docs/f", &commit, &hooks)
+                    .await
+                    .unwrap();
+                let by_the_tool: Vec<&str> =
+                    events.into_iter().filter(|e| ran(e).exists()).collect();
+                assert!(by_the_tool.is_empty(), "{version}: {by_the_tool:?} ran");
+                // A commit made by hand there, with the same git, runs them
+                // where that git runs hooks defined in configuration at all.
+                let by_hand = std::process::Command::new(&program)
+                    .args([
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@example.invalid",
+                    ])
+                    .args(["commit", "-q", "--allow-empty", "-m", "by hand"])
+                    .current_dir(&dir)
+                    .env_remove("GIT_DIR")
+                    .status()
+                    .unwrap();
+                assert!(by_hand.success());
+                if runs_hooks_from_configuration(&version) {
+                    for event in [
+                        "pre-commit",
+                        "prepare-commit-msg",
+                        "commit-msg",
+                        "post-commit",
+                        "reference-transaction",
+                    ] {
+                        assert!(
+                            ran(event).exists(),
+                            "{version}: {event} did not run on a commit by hand"
+                        );
+                    }
+                } else {
+                    assert!(!ran("post-commit").exists(), "{version}");
+                    println!("{version} runs no hook defined in configuration");
+                }
+            },
+        )
+        .await;
+    }
+
+    /// Runs `test` with each git program [`programs_to_test`] finds, its
+    /// version beside it, and says which versions it ran on.
+    async fn on_each_git<F, Fut>(name: &str, test: F)
+    where
+        F: Fn(PathBuf, String) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let mut ran_on = Vec::new();
+        for (program, version) in programs_to_test() {
+            with_git_program(program.clone(), test(program, version.clone())).await;
+            ran_on.push(version);
         }
-        std::fs::write(dir.join("f.txt"), "f\n").unwrap();
-        commit_paths(&dir, &["f.txt"], "m").await.unwrap();
-        let by_the_tool: Vec<&str> = events.into_iter().filter(|e| ran(e).exists()).collect();
-        assert!(by_the_tool.is_empty(), "{by_the_tool:?} ran");
-        // A commit made by hand there runs them, where this git runs hooks
-        // defined in configuration at all.
-        g(&dir, &["commit", "-q", "--allow-empty", "-m", "by hand"]);
-        if ran("post-commit").exists() {
-            for event in [
-                "pre-commit",
-                "prepare-commit-msg",
-                "commit-msg",
-                "post-commit",
-                "reference-transaction",
-            ] {
-                assert!(
-                    ran(event).exists(),
-                    "{event} did not run on a commit by hand"
+        println!("{name} ran on: {}", ran_on.join("; "));
+    }
+
+    /// The names of the files in `marks` whose lines (folders, from `pwd`)
+    /// name `dir`.
+    fn ran_in(marks: &Path, dir: &Path) -> Vec<String> {
+        let dir = canon(dir);
+        let mut names: Vec<String> = std::fs::read_dir(marks)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|file| {
+                std::fs::read_to_string(file)
+                    .unwrap()
+                    .lines()
+                    .any(|line| std::fs::canonicalize(line).ok().as_deref() == Some(dir.as_path()))
+            })
+            .map(|file| file.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A repository on `main` with files (one in a folder, one that may be
+    /// run, a link), and the commit that holds them.
+    fn repo_with_files(tmp: &Path) -> (PathBuf, String) {
+        let repo = tmp.join("repo");
+        init_repo(&repo, "main");
+        std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+        std::fs::create_dir(repo.join("d")).unwrap();
+        std::fs::write(repo.join("d/b.txt"), "b\n").unwrap();
+        std::fs::write(repo.join("run.sh"), "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(
+            repo.join("run.sh"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("a.txt", repo.join("link")).unwrap();
+        g(&repo, &["add", "a.txt", "d/b.txt", "run.sh", "link"]);
+        g(&repo, &["commit", "-q", "-m", "files"]);
+        let commit = g(&repo, &["rev-parse", "HEAD"]);
+        (repo, commit)
+    }
+
+    #[tokio::test]
+    async fn an_untrusted_checkout_runs_no_hook_on_the_branchs_files() {
+        on_each_git(
+            "an_untrusted_checkout_runs_no_hook_on_the_branchs_files",
+            |_program, version| async move {
+                let tmp = TempDir::new().unwrap();
+                let (repo, commit) = repo_with_files(tmp.path());
+                let marks = tmp.path().join("marks");
+                std::fs::create_dir(&marks).unwrap();
+                // Each hook notes the folder it ran in.
+                let note = |name: &str| format!("pwd >> '{}'; :", marks.join(name).display());
+                // Hooks of the repository's configuration for each event the
+                // filling fires, and the same through an include that
+                // applies only on an agent's branch, so only in the new
+                // worktree.
+                let include = tmp.path().join("on-agent-branches.inc");
+                let mut included = String::new();
+                for event in FILL_EVENTS {
+                    g(
+                        &repo,
+                        &["config", &format!("hook.repo-{event}.event"), event],
+                    );
+                    g(
+                        &repo,
+                        &[
+                            "config",
+                            &format!("hook.repo-{event}.command"),
+                            &note(&format!("repo-{event}")),
+                        ],
+                    );
+                    included += &format!(
+                        "[hook \"branch-{event}\"]\n\tevent = {event}\n\tcommand = \"{}\"\n",
+                        note(&format!("branch-{event}"))
+                    );
+                }
+                std::fs::write(&include, included).unwrap();
+                g(
+                    &repo,
+                    &[
+                        "config",
+                        "includeIf.onbranch:agent/**.path",
+                        include.to_str().unwrap(),
+                    ],
                 );
-            }
-        } else {
-            eprintln!(
-                "this git runs no hook defined in configuration: the arguments that switch \
-                 them off are checked by isolated_commands_run_no_hook_monitor_signer_editor_or_askpass"
+                // And the hooks folder.
+                hook(
+                    tmp.path(),
+                    &repo,
+                    "post-checkout",
+                    &format!("pwd >> '{}'", marks.join("folder-post-checkout").display()),
+                );
+
+                let wts = tmp.path().join("wts");
+                let dir =
+                    create_worktree_with(&repo, &wts, "agent/x", &commit, Checkout::Untrusted)
+                        .await
+                        .unwrap();
+                assert_eq!(std::fs::read_to_string(dir.join("d/b.txt")).unwrap(), "b\n");
+                assert_eq!(
+                    ran_in(&marks, &dir),
+                    Vec::<String>::new(),
+                    "{version}: a hook ran on the branch's files"
+                );
+                // Only now: a `git status` of the test's own refreshes the
+                // index, which runs `post-index-change` hooks there.
+                assert_eq!(g(&dir, &["status", "--porcelain"]), "");
+
+                // An ordinary checkout runs them in its worktree.
+                let other = create_worktree(&repo, &wts, "agent/y", &commit)
+                    .await
+                    .unwrap();
+                let mut want = vec!["folder-post-checkout".to_owned()];
+                if runs_hooks_from_configuration(&version) {
+                    for event in FILL_EVENTS {
+                        want.push(format!("branch-{event}"));
+                        want.push(format!("repo-{event}"));
+                    }
+                } else {
+                    println!("{version} runs no hook defined in configuration");
+                }
+                want.sort();
+                assert_eq!(ran_in(&marks, &other), want, "{version}");
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_untrusted_checkout_leaves_the_worktree_the_old_command_left() {
+        on_each_git(
+            "an_untrusted_checkout_leaves_the_worktree_the_old_command_left",
+            |_program, version| async move {
+                let tmp = TempDir::new().unwrap();
+                let (repo, commit) = repo_with_files(tmp.path());
+                let wts = tmp.path().join("wts");
+                let new =
+                    create_worktree_with(&repo, &wts, "agent/x", &commit, Checkout::Untrusted)
+                        .await
+                        .unwrap();
+                let old = create_worktree(&repo, &wts, "agent/y", &commit)
+                    .await
+                    .unwrap();
+                let state = |dir: &Path, branch: &str| {
+                    assert_eq!(
+                        g(dir, &["symbolic-ref", "HEAD"]),
+                        format!("refs/heads/{branch}")
+                    );
+                    let reflog = |rev: &str| g(dir, &["reflog", "show", "--format=%gs", rev]);
+                    let mut files: Vec<(String, u32, String)> = Vec::new();
+                    for line in g(dir, &["ls-files"]).lines() {
+                        let path = dir.join(line);
+                        let meta = std::fs::symlink_metadata(&path).unwrap();
+                        let content = if meta.file_type().is_symlink() {
+                            format!("-> {}", std::fs::read_link(&path).unwrap().display())
+                        } else {
+                            std::fs::read_to_string(&path).unwrap()
+                        };
+                        let mode = std::os::unix::fs::PermissionsExt::mode(&meta.permissions());
+                        files.push((line.to_owned(), mode & 0o111, content));
+                    }
+                    (
+                        g(dir, &["rev-parse", "HEAD"]),
+                        g(dir, &["status", "--porcelain", "--ignored"]),
+                        g(dir, &["ls-files", "--stage"]),
+                        files,
+                        g(dir, &["rev-parse", "ORIG_HEAD"]),
+                        reflog(&format!("refs/heads/{branch}")),
+                        reflog("HEAD"),
+                    )
+                };
+                assert_eq!(state(&new, "agent/x"), state(&old, "agent/y"), "{version}");
+                assert_eq!(g(&new, &["rev-parse", "HEAD"]), commit);
+            },
+        )
+        .await;
+    }
+
+    /// A git program that is the one on `PATH` but says it is `version`
+    /// and answers `hook …` with `hook_answer`, a shell command.
+    fn fake_git(tmp: &Path, version: &str, hook_answer: &str) -> PathBuf {
+        let path = tmp.join("fake-git");
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\n\
+                 [ \"$1\" = --version ] && {{ echo '{version}'; exit 0; }}\n\
+                 for arg in \"$@\"; do [ \"$arg\" = hook ] && {{ {hook_answer}; }}; done\n\
+                 exec git \"$@\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn an_untrusted_checkout_that_cannot_be_made_safe_leaves_nothing() {
+        for (case, version, hook_answer, name) in [
+            (
+                "a hook is still on",
+                "git version 2.99.0",
+                "printf 'on-anyway\\000'; exit 0",
+                "plain",
+            ),
+            (
+                "the question cannot be asked",
+                "git version 2.99.0",
+                "exit 3",
+                "plain",
+            ),
+            (
+                "the answer cannot be read",
+                "git version 2.99.0",
+                "printf 'disabled'; exit 0",
+                "plain",
+            ),
+            (
+                "a name breaks the rule",
+                "git version 2.99.0",
+                "exit 1",
+                "bad name",
+            ),
+            (
+                "the version cannot be read",
+                "a git of some kind",
+                "exit 1",
+                "plain",
+            ),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let (repo, commit) = repo_with_files(tmp.path());
+            g(
+                &repo,
+                &["config", &format!("hook.{name}.event"), "post-index-change"],
             );
+            g(&repo, &["config", &format!("hook.{name}.command"), "true"]);
+            let program = fake_git(tmp.path(), version, hook_answer);
+            let wts = tmp.path().join("wts");
+            let made = with_git_program(
+                program,
+                create_worktree_with(&repo, &wts, "agent/x", &commit, Checkout::Untrusted),
+            )
+            .await;
+            assert!(matches!(made, Err(GitError::NotSafe)), "{case}: {made:?}");
+            // Nothing is left: no folder, no registration, no branch.
+            assert!(!wts.join("agent-x").exists(), "{case}");
+            let listed = g(&repo, &["worktree", "list", "--porcelain"]);
+            assert_eq!(listed.matches("worktree ").count(), 1, "{case}: {listed}");
+            assert_eq!(g(&repo, &["branch", "--list", "agent/x"]), "", "{case}");
+        }
+    }
+
+    #[test]
+    fn a_git_version_is_read_in_every_form() {
+        for (text, want) in [
+            ("git version 2.56.1", Some((2, 56, 1))),
+            ("git version 2.54.0 (Apple Git-157)", Some((2, 54, 0))),
+            ("git version 2.50.1 (Apple Git-155)\n", Some((2, 50, 1))),
+            ("git version 2.45.1.windows.1", Some((2, 45, 1))),
+            ("git version 2.36", Some((2, 36, 0))),
+            ("git version 3.0.0-rc1", Some((3, 0, 0))),
+            ("git version x.y", None),
+            ("version 2.56.1", None),
+            ("", None),
+        ] {
+            assert_eq!(parse_version(text), want, "{text:?}");
+        }
+        assert!(Some((2, 54, 0)) >= Some(HOOKS_FROM_CONFIGURATION));
+        assert!(Some((2, 53, 9)) < Some(HOOKS_FROM_CONFIGURATION));
+    }
+
+    #[test]
+    fn a_hook_name_goes_into_an_argument_only_by_the_rule() {
+        for name in ["plain", "my.dotted", "pre_commit-2", "A1", &"a".repeat(128)] {
+            assert!(is_hook_name(name), "{name}");
+        }
+        for name in [
+            "",
+            "bad name",
+            "a=b",
+            "a\nb",
+            "a\"b",
+            "ünï",
+            "a;b",
+            "a/b",
+            &"a".repeat(129),
+        ] {
+            assert!(!is_hook_name(name), "{name:?}");
         }
     }
 }
