@@ -813,10 +813,16 @@ which says what to run, on one line):
 For `needs_auth`, a fix takes effect when the daemon looks again: a check of
 the secrets when a secret was missing (`POST /v1/secrets/check`; see **A
 check renews** below), a sync by hand, enabling the plugin, a change of its
-settings or a restart of the daemon; the app has no control for it yet. The
-other states say in their own message what to do. A resource whose last sync
-failed adds `The last sync failed: <error>` only while the pane says none of
-these, so the failure that put a plugin in one of them is not said twice.
+settings or a restart of the daemon. While the plugin waits for a secret
+(`missing` names it), the pane offers `Open Settings, Secrets` under its
+line, as an intent's start error and a failed polish pass do when the
+daemon refused them for the agent's environment (their sentence ends with
+`See Settings, Secrets.`): that section's `Check now` is such a check (see
+[the app's Secrets section](#secrets-in-the-app)), and for the other fixes
+the app has no control yet. The other states say in their own message what
+to do. A resource whose last sync failed adds
+`The last sync failed: <error>` only while the pane says none of these, so
+the failure that put a plugin in one of them is not said twice.
 
 **Icons.** The app carries the Lucide catalog that `gpui-kit-assets` 0.11
 bundles, so any name in it can be a tool's icon. A name is drawn when it
@@ -1498,8 +1504,9 @@ polish pass, whether or not it has `[agent_env]` (see
 [the agent's environment](#the-agents-environment)). After upgrading, read
 `GET /v1/secrets` and look at `file.state`: `unusable` comes with the
 sentence that says what to fix. A refusal's sentence ends with
-`See Settings, Secrets.`, a section the app does not have yet: the reason
-before those words says what to fix in the file.
+`See Settings, Secrets.`, the app's section that shows that sentence (see
+[the app's Secrets section](#secrets-in-the-app)): the reason before those
+words says what to fix in the file.
 
 <a id="the-agents-environment"></a>**The agent's environment.** `[agent_env]`
 names the variables every agent's process of the Workspace is given. Each
@@ -1787,9 +1794,86 @@ sends `secrets_updated`, which wakes the queue (above).
 - Nothing Claude Code prints says which account ran a turn. The daemon sets
   the assigned variables and does not check the account.
 
-**Not here yet**: the app's Secrets section, setting a provider pointer
-among the rest. Until then the file and the routes above (or `curl`) are
-the way.
+<a id="secrets-in-the-app"></a>**In the app.** Settings, Secrets, between
+Agent defaults and Source repositories, shows where the open Workspace's
+daemon's secrets point (for a Workspace whose runtime is another machine,
+that runtime's daemon's, through the same connection as the rest of the
+app). Nothing of a value reaches the app: the overview carries none. Under
+its first line, top to bottom: `Check now`; while `secrets.toml` cannot be
+used, the file's sentence; the agent's environment, under
+`Agent environment`, with `Add variable`; the providers, each
+`Fake Vault: ready` or the provider's own sentence; each plugin's secrets,
+under the plugin's name; the entries nothing uses.
+
+- **A row**, a variable's or a plugin's secret's, shows its origin
+  (`Nothing`, `Variable SMITHAGENTS_SECRET_WORK_NPM`,
+  `Command /opt/homebrew/bin/gh (2 arguments)`,
+  `Fake Vault: team/jira-token`, with the provider's id when no provider
+  of that id is listed, or `GitHub CLI (gh)` for a plugin's own command),
+  its state as a word after a coloured mark (`Not checked`, `Resolves`,
+  `Not set`, `Empty`, `Not signed in`, `Unavailable`, `Failed`), the
+  state's sentence and, for a variable, the daemon's warning. A command's
+  arguments are counted, never shown, and each text of the daemon is
+  cleaned as a plugin's is ([what a plugin says is cleaned](#in-the-app)).
+- **The agent's environment** says, whatever its variables,
+  `A value an agent only inherited is not masked.` and
+  `Workspaces on one computer are no wall between their agents.`, as
+  [the agent's environment](#the-agents-environment) does. Under its
+  variables, a line names each agent program whose sign-in they assign:
+  `Claude Code signs in with the variables above: none of the daemon's own Claude Code sign-in variables reaches its agents.`
+- **`Check now`** sends `POST /v1/secrets/check` with `{}`, a check of
+  everything, with all that such a check does (see **A check renews**,
+  and the queue's pass under **When they are resolved**). It reads
+  `Checking…` meanwhile; a check that outlasts the app's command timeout
+  says `The daemon is still checking: each row changes as its state is found.`
+- **`Change`** on a row, or **`Add variable`**, opens a form under it, one
+  at a time: opening another drops what was typed. It asks for a pointer,
+  never for a value: a new variable's `Name`; `Points to`, either
+  `A variable of the daemon` or a listed provider (for a provider's own
+  secret, the variable only); and one field, the variable's name or the
+  provider's reference. Never type a value there: `Save` writes what was
+  typed into `secrets.toml`, and the row shows it. The form says
+  `A command is written in secrets.toml on the daemon's machine.` (see
+  **A command pointer is written by hand** above), and, for a Workspace
+  whose runtime is another machine, while the variable is chosen,
+  `This daemon runs on another machine: the variables you set for the app on this computer do not reach it.`
+- **`Save`** sends what was typed, trimmed of white space at both ends,
+  and is off while a field it needs is empty. A text the app could not
+  show as typed, one with a line break, a hidden character or repeated
+  spaces, or longer than 1024 characters, is not sent, and under the
+  field the form says
+  `That text cannot be shown as typed: it holds a line break, a hidden character or repeated spaces, or it is too long. Type it again.`
+  Every other rule is the daemon's: its refusal shows under the form, what
+  was typed kept. A chosen provider that is no longer listed reads as the
+  variable: the field asks for a variable's name, keeps its text, and
+  `Save` sends a variable. A form whose row has gone, removed here or
+  elsewhere, closes by itself.
+- **`Remove`**, on a row whose origin is an entry of the file (a
+  variable, a command or a provider pointer), removes that entry at once,
+  without a question: it removes a pointer, never a value. A plugin's
+  secret then comes from what applies without the entry (the daemon's
+  variable, the plugin's own command or nothing); a variable goes with
+  its entry.
+- **One command at a time.** While `Check now`, `Save` or `Remove` waits
+  for the daemon, the section's other buttons and the form wait too. A
+  refusal shows under the control that sent it: under `Check now`, under
+  the form, or in the row. An edit with no answer within the app's
+  command timeout, and any of the three whose connection drops, says
+  `The daemon did not answer`.
+- **While `secrets.toml` cannot be used**, the section shows the file's
+  sentence and that nothing resolves
+  (`secrets.toml cannot be used: it is writable by group or others. Nothing resolves until it is fixed.`),
+  and under it
+  `A mistake in a plugin's table stops every agent's messages, starts and polish passes until it is fixed.`
+  The variables cannot be listed then, and `Add variable`, `Change`,
+  `Remove` and `Save` are off, as the daemon would refuse each;
+  `Check now` is not.
+- **The rows change** only when the daemon's overview reaches the app. The
+  app reads it when it connects, after each `secrets_updated` event, after
+  each of the section's commands that succeeds, and each time the section
+  comes into view (the right pane open on Settings with the section
+  expanded), so a `secrets.toml` edited by hand shows when the section is
+  opened.
 
 ## Commands
 
@@ -2592,9 +2676,11 @@ refused as a whole and the run fails.
 
 Be aware before relying on these; they do not exist today.
 
-- The app's screens for a plugin's settings and sign-in. Today a plugin is
-  configured, and a built-in plugin's commands are installed, through the
-  API (or `curl`) and `secrets.toml`.
+- The app's screen for a plugin's settings. Today a plugin is configured,
+  and a built-in plugin's commands are installed, through the API (or
+  `curl`). Where its secrets point is set in the app's Settings, Secrets
+  ([the app's Secrets section](#secrets-in-the-app)), through the API or
+  in `secrets.toml`; a command pointer only in the file.
 - Drawing icon files. The app draws a catalog name and shows its generic
   plugin icon for a file, which it never asks for: an SVG parser's work
   grows with multipliers that compose (an arc's radius, units, the
