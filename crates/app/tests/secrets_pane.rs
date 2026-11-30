@@ -17,6 +17,7 @@ use common::secrets::{
     api_error, design_overview, env, unusable_overview, variable as agent_variable,
     warned_overview, FakeSecrets, SecretCall, SecretReply, DAEMON_WARNING, FILE_SENTENCE,
 };
+use common::tools::{github_status, needs_auth, with_state, FakeTools};
 use common::ui::{dark_native, open_shell_options, painted_at, token_background};
 use gpui_kit::base::{test_support, Root};
 use gpui_kit::component::dock::DockPlacement;
@@ -31,8 +32,9 @@ use smithagents_app::secrets_vm::{
     FILE_UNUSABLE_TAIL, INHERITED_NOT_MASKED, NOT_SAID_YET_TEXT, NO_VARIABLES_TEXT, NO_WALL,
     POINTER_NOT_AS_TYPED, REMOTE_VARIABLE_NOTE, SECRETS_INTRO, VARIABLES_UNREADABLE_TEXT,
 };
-use smithagents_app::shell::{Shell, ShellOptions};
+use smithagents_app::shell::{Shell, ShellOptions, SETTINGS_PANEL};
 use smithagents_app::shell_state::ShellState;
+use smithagents_app::tools_vm::tool_button_id;
 use smithagents_app::view_models::{SettingsSection, DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT};
 use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::settings::{
@@ -45,8 +47,9 @@ use smithagents_app::views::settings::{
     SECRETS_FILE_NOTE_ID, SECRETS_INTRO_ID, SECRETS_UNKNOWN_ID, SECRET_CANCEL_ID,
     SECRET_FIELD_INPUT_ID, SECRET_FIELD_PROBLEM_ID, SECRET_FORM_ERROR_ID, SECRET_FORM_ID,
     SECRET_FORM_NOTE_ID, SECRET_NAME_INPUT_ID, SECRET_REMOTE_NOTE_ID, SECRET_SAVE_ID,
-    UNUSED_LINE_ID,
+    SETTINGS_SCROLL_ID, UNUSED_LINE_ID,
 };
+use smithagents_app::views::tool_view::TOOL_SECRETS_ID;
 use smithagents_core::secrets::{
     PointerInput, SecretOrigin, SecretState, SecretStatus, SecretsOverview,
 };
@@ -72,11 +75,15 @@ fn open_with(
     remote: bool,
 ) -> Opened {
     let home = Rc::new(tempfile::tempdir().unwrap());
-    open_in(cx, overview, connected, remote, home, None)
+    open_in(cx, overview, connected, remote, home, None, TALL)
 }
 
+/// Tall enough for every section, so each row of Secrets is painted.
+const TALL: f32 = 2600.;
+
 /// [`open_with`], remembering its state in `home`, and its dock layout in
-/// `layout` when there is one.
+/// `layout` when there is one, in a window `height` high; its tools'
+/// commands go to a [`FakeTools`].
 fn open_in(
     cx: &mut TestAppContext,
     overview: Option<SecretsOverview>,
@@ -84,6 +91,7 @@ fn open_in(
     remote: bool,
     home: Rc<tempfile::TempDir>,
     layout: Option<LayoutStore>,
+    height: f32,
 ) -> Opened {
     let fake = Rc::new(FakeSecrets::default());
     let mut model = ShellModel::new();
@@ -107,10 +115,10 @@ fn open_in(
             command_timeout: Some(TIMEOUT),
             workspace_is_remote: remote,
             layout,
+            tool_commands: Some(Rc::new(FakeTools::default())),
             ..Default::default()
         },
-        // Tall enough for every section, so each row of Secrets is painted.
-        (1200., 2600.),
+        (1200., height),
     );
     let state = shell.read_with(cx, |shell, _| shell.state().clone());
     frame(cx, window);
@@ -987,6 +995,7 @@ fn a_dock_closed_at_start_asks_when_it_opens_on_the_section(cx: &mut TestAppCont
         false,
         home.clone(),
         Some(layout.clone()),
+        TALL,
     );
     rail(cx, &first, RailEntry::Settings);
     cx.executor().advance_clock(Duration::from_secs(1));
@@ -999,13 +1008,80 @@ fn a_dock_closed_at_start_asks_when_it_opens_on_the_section(cx: &mut TestAppCont
 
     // The next start: the pane is made with the dock closed and asks
     // nothing; the dock opening on the section asks once.
-    let opened = open_in(cx, Some(design_overview()), true, false, home, Some(layout));
+    let opened = open_in(
+        cx,
+        Some(design_overview()),
+        true,
+        false,
+        home,
+        Some(layout),
+        TALL,
+    );
     assert!(!dock_open(cx, &opened));
     assert!(calls(&opened).is_empty());
     rail(cx, &opened, RailEntry::Settings);
     assert!(dock_open(cx, &opened));
     assert_eq!(calls(&opened), [SecretCall::Refresh]);
     assert!(calls(&first).is_empty());
+}
+
+/// How far the Secrets section's header is below the top of the pane's
+/// scrolling area (0 when scrolled to it).
+fn secrets_below_top(cx: &mut TestAppContext, opened: &Opened) -> Pixels {
+    let scroll = bounds(cx, opened.window, SETTINGS_SCROLL_ID);
+    let header = bounds(
+        cx,
+        opened.window,
+        section_header_id(SettingsSection::Secrets),
+    );
+    header.top() - scroll.top()
+}
+
+#[gpui_kit::test]
+fn open_settings_secrets_opens_the_closed_dock_on_the_section_and_asks_once(
+    cx: &mut TestAppContext,
+) {
+    // A short window: Secrets starts below the fold, under Appearance and
+    // Agent defaults.
+    let home = Rc::new(tempfile::tempdir().unwrap());
+    let opened = open_in(cx, Some(design_overview()), true, false, home, None, 700.);
+    assert!(secrets_below_top(cx, &opened) > px(300.));
+    // The dock closed on Settings, and a tool whose plugin waits for a
+    // secret open in the bottom pane.
+    let plugins = vec![with_state(github_status(), needs_auth())];
+    let tools = plugins.iter().flat_map(|p| p.tools.clone()).collect();
+    dispatch(cx, &opened, Action::PluginsLoaded { plugins, tools });
+    rail(cx, &opened, RailEntry::Settings);
+    assert!(!dock_open(cx, &opened));
+    click(cx, opened.window, tool_button_id("github:issues"));
+    assert!(calls(&opened).is_empty());
+
+    // The dock opens on Settings, scrolled to the section, and the section
+    // asks once; the focus is on the Settings pane.
+    click(cx, opened.window, TOOL_SECRETS_ID);
+    assert!(dock_open(cx, &opened));
+    assert_eq!(calls(&opened), [SecretCall::Refresh]);
+    assert!(secrets_below_top(cx, &opened).abs() < px(1.));
+    assert!(focused(cx, opened.window, SETTINGS_PANEL));
+
+    // Collapsed meanwhile: the button expands it (remembered), and asks once.
+    rail(cx, &opened, RailEntry::Settings);
+    assert!(!dock_open(cx, &opened));
+    opened.state.update(cx, |state, cx| {
+        state.set_settings_section_expanded(SettingsSection::Secrets, false, cx)
+    });
+    click(cx, opened.window, TOOL_SECRETS_ID);
+    assert!(dock_open(cx, &opened));
+    assert!(opened.state.read_with(cx, |state, _| {
+        state.settings_section_expanded(SettingsSection::Secrets)
+    }));
+    assert!(is_shown(cx, opened.window, SECRETS_CHECK_ID));
+    assert_eq!(refreshes(&opened), 2);
+    assert!(secrets_below_top(cx, &opened).abs() < px(1.));
+
+    // Already in view: it scrolls to the section and asks nothing more.
+    click(cx, opened.window, TOOL_SECRETS_ID);
+    assert_eq!(calls(&opened), [SecretCall::Refresh, SecretCall::Refresh]);
 }
 
 #[gpui_kit::test]

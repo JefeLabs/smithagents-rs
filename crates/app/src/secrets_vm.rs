@@ -115,6 +115,12 @@ pub const CANCEL_LABEL: &str = "Cancel";
 pub const POINTER_NOT_AS_TYPED: &str =
     "That text cannot be shown as typed: it holds a line break, \
     a hidden character or repeated spaces, or it is too long. Type it again.";
+/// How the daemon's sentence for the agent's environment ends
+/// (`docs/plugins.md`, the agent's environment).
+pub const SEE_SECRETS: &str = "See Settings, Secrets.";
+/// The button beside a refusal for the agent's environment, and under a
+/// tool whose plugin waits for a secret, that opens this section.
+pub const OPEN_SECRETS_LABEL: &str = "Open Settings, Secrets";
 
 /// The file's sentence when the daemon gives none to show.
 const FILE_UNUSABLE_TEXT: &str = "secrets.toml cannot be used";
@@ -633,6 +639,17 @@ pub fn secret_error_text(error: &LinkError) -> String {
             }
         }
     }
+}
+
+/// Whether the daemon's raw `message` ends with [`SEE_SECRETS`] (white
+/// space at its end aside): the daemon's refusal of a start, a message or a
+/// polish pass because the agent's environment does not resolve. The wire
+/// has no code for a start error or a pass, so its fixed last words tell.
+/// Read as the daemon wrote it, not as shown: a text that only looks like
+/// it once cleaned (another case, a hidden character before the full stop,
+/// the words in the middle) is no such refusal.
+pub fn sends_to_secrets(message: &str) -> bool {
+    message.trim_end().ends_with(SEE_SECRETS)
 }
 
 // ---- Helpers ----------------------------------------------------------------

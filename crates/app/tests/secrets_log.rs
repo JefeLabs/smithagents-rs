@@ -6,8 +6,11 @@
 //! succeeds, one the daemon refuses, one that never answers and one the lost
 //! link gives up, then a form opened and cancelled, a Save that succeeds
 //! (an agent's variable and a plugin's secret), one the daemon refuses, one
-//! that never answers, a Remove that succeeds and one refused. Headless
-//! (`#[gpui_kit::test]`): no daemon, no real window.
+//! that never answers, a Remove that succeeds and one refused; then a start
+//! and a polish pass refused because the agent's environment does not
+//! resolve and a plugin waiting for a secret, each with its "Open Settings,
+//! Secrets" pressed. Headless (`#[gpui_kit::test]`): no daemon, no real
+//! window.
 //!
 //! A test binary of its own, with one test: `tracing` keeps, for each log
 //! line, one record of whether anyone wants it, shared by every thread. The
@@ -22,10 +25,12 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use common::intents::{intent, FakeIntents, IntentCall};
 use common::secrets::{
     api_error, env, prov, variable, warned_overview, FakeSecrets, SecretCall, SecretReply,
     DAEMON_WARNING,
 };
+use common::tools::{right_tool_status, with_state, FakeTools};
 use common::ui::open_shell_options;
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
@@ -35,12 +40,20 @@ use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::secrets_vm::RowTarget;
 use smithagents_app::shell::ShellOptions;
 use smithagents_app::shell_state::ShellState;
+use smithagents_app::tools_vm::tool_button_id;
 use smithagents_app::view_models::SettingsSection;
+use smithagents_app::views::intents::{
+    intent_card_id, DETAIL_BACK_ID, POLISH_SECRETS_ID, SEND_ID, START_ERROR_SECRETS_ID,
+};
+use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::settings::{
     secret_change_id, secret_remove_id, section_header_id, ADD_VARIABLE_ID, POINTS_TO_ID,
     SECRETS_CHECK_ID, SECRET_CANCEL_ID, SECRET_FIELD_INPUT_ID, SECRET_NAME_INPUT_ID,
     SECRET_SAVE_ID,
 };
+use smithagents_app::views::tool_view::TOOL_SECRETS_ID;
+use smithagents_core::intent::{IntentState, Phase};
+use smithagents_core::plugin::PluginState;
 use smithagents_core::secrets::{PointerInput, SecretState, SecretStatus, SecretsOverview};
 
 /// How long a command may go unanswered in this test.
@@ -73,6 +86,18 @@ const TYPED: [&str; 5] = [
 const NAME_REFUSAL: &str = "A1_TYPED_5ecret_NAME cannot be an agent's variable: the name \
                             is the daemon's";
 const REMOVE_REFUSAL: &str = "There is no variable A1_PASTED_5ecret_NAME in secrets.toml";
+
+/// The daemon's sentences when the agent's environment does not resolve, as
+/// a start error and a failed polish pass hold them, and a plugin's state
+/// while its secret does not resolve: each names a variable holding
+/// "5ecret".
+const START_REFUSAL: &str = "could not start the agent: the agent's environment could not be \
+                             put together: A1_PASTED_5ecret_NAME (Fake Vault is not signed \
+                             in). See Settings, Secrets.";
+const POLISH_REFUSAL: &str = "polish pass 1 could not start: the agent's environment could \
+                              not be put together: A1_POLISH_5ecret_NAME (Fake Vault is not \
+                              signed in). See Settings, Secrets.";
+const PLUGIN_WAITS: &str = "token: SMITHAGENTS_SECRET_A1_5ecret_NOTES is not set";
 
 /// What the overview and the refusal hold that is not the plugins' ids or
 /// their keys: none of it may be in the log.
@@ -170,6 +195,7 @@ fn the_secrets_section_logs_no_name_no_reference_and_no_sentence(cx: &mut TestAp
     tracing::subscriber::set_global_default(subscriber).expect("the one subscriber");
 
     let fake = Rc::new(FakeSecrets::default());
+    let intents = Rc::new(FakeIntents::default());
     let home = tempfile::tempdir().unwrap();
     let mut model = ShellModel::new();
     model.apply(Action::Snapshot {
@@ -184,6 +210,8 @@ fn the_secrets_section_logs_no_name_no_reference_and_no_sentence(cx: &mut TestAp
         ShellOptions {
             model,
             secret_commands: Some(fake.clone()),
+            intent_commands: Some(intents.clone()),
+            tool_commands: Some(Rc::new(FakeTools::default())),
             app_state: Some(AppStateStore::new(home.path())),
             command_timeout: Some(TIMEOUT),
             ..Default::default()
@@ -353,6 +381,68 @@ fn the_secrets_section_logs_no_name_no_reference_and_no_sentence(cx: &mut TestAp
         ]
     );
 
+    // A Send refused because the agent's environment does not resolve, the
+    // daemon's copy holding it as the start error, and its button pressed.
+    let complete = intent("fix-zoom", IntentState::Complete, Phase::Review);
+    let failed_pass = intent(
+        "tidy-up",
+        IntentState::Draft,
+        Phase::Failed {
+            pass: 1,
+            message: POLISH_REFUSAL.into(),
+        },
+    );
+    dispatch(
+        cx,
+        window,
+        &state,
+        Action::IntentsLoaded(vec![complete.clone(), failed_pass.clone()]),
+    );
+    click(cx, window, RailEntry::Intents.element_id());
+    click(cx, window, intent_card_id(complete.id));
+    intents.queue(Err(FakeIntents::api_error(
+        409,
+        "agent_env_unresolved",
+        START_REFUSAL,
+    )));
+    click(cx, window, SEND_ID);
+    let mut refused = complete.clone();
+    refused.last_start_error = Some(START_REFUSAL.into());
+    refused.updated_at += chrono::Duration::minutes(1);
+    dispatch(cx, window, &state, Action::IntentUpserted(refused));
+    click(cx, window, START_ERROR_SECRETS_ID);
+
+    // A polish pass refused for it, and its button pressed.
+    click(cx, window, RailEntry::Intents.element_id());
+    click(cx, window, DETAIL_BACK_ID);
+    click(cx, window, intent_card_id(failed_pass.id));
+    click(cx, window, POLISH_SECRETS_ID);
+
+    // A plugin waiting for a secret, and its tool's button pressed.
+    let plugins = vec![with_state(
+        right_tool_status(),
+        PluginState::NeedsAuth {
+            missing: vec!["token".into()],
+            message: PLUGIN_WAITS.into(),
+        },
+    )];
+    let tools = plugins.iter().flat_map(|p| p.tools.clone()).collect();
+    dispatch(cx, window, &state, Action::PluginsLoaded { plugins, tools });
+    click(cx, window, tool_button_id("notes:recent"));
+    click(cx, window, TOOL_SECRETS_ID);
+
+    // Each button only routed: the section came into view each time and
+    // read the overview, and the one intent command was the Send.
+    assert_eq!(
+        fake.calls.borrow()[11..],
+        [
+            SecretCall::Refresh,
+            SecretCall::Refresh,
+            SecretCall::Refresh
+        ]
+    );
+    assert_eq!(*intents.calls.borrow(), [IntentCall::Send(complete.id)]);
+
     let log = captured.text();
     // The capture hears the section: its lines, with a refusal's status
     // and code, and the lines that prove the timeout and the lost link ran.
@@ -373,6 +463,12 @@ fn the_secrets_section_logs_no_name_no_reference_and_no_sentence(cx: &mut TestAp
         "the secret's pointer is removed",
         "cannot remove the secret's pointer",
         "daemon answered 404 variable_not_found",
+        "intent command failed: daemon answered 409 agent_env_unresolved",
+        "opening Settings, Secrets",
+        START_ERROR_SECRETS_ID,
+        POLISH_SECRETS_ID,
+        TOOL_SECRETS_ID,
+        "settings focus requested",
     ] {
         assert!(log.contains(line), "the log holds {line:?}");
     }
@@ -380,6 +476,17 @@ fn the_secrets_section_logs_no_name_no_reference_and_no_sentence(cx: &mut TestAp
     assert!(!log.contains(REFUSAL), "the log holds the refusal");
     assert!(!log.contains(NAME_REFUSAL), "the log holds a refusal");
     assert!(!log.contains(REMOVE_REFUSAL), "the log holds a refusal");
+    for refusal in [START_REFUSAL, POLISH_REFUSAL, PLUGIN_WAITS] {
+        assert!(!log.contains(refusal), "the log holds a refusal");
+    }
+    assert!(
+        !log.contains("See Settings, Secrets."),
+        "the log holds a refusal"
+    );
+    assert!(
+        !log.contains("could not be put together"),
+        "the log holds a refusal"
+    );
     for text in NEVER_LOGGED.into_iter().chain(TYPED) {
         assert!(!log.contains(text), "the log holds {text:?}");
     }

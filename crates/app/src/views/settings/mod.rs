@@ -39,8 +39,12 @@
 //! asks for Source repositories ([`ShellEvent::FocusSettings`]): the section
 //! is expanded and scrolled toward the top of the pane, as far as the content
 //! below it allows (with Limits collapsed below it, that may leave it at the
-//! bottom of the pane, still in view), and its path field takes the focus. No
-//! other section is ever asked for.
+//! bottom of the pane, still in view), and its path field takes the focus.
+//! Secrets is asked for too, by the "Open Settings, Secrets" button
+//! ([`open_secrets_button`]) beside a refusal for the agent's environment and
+//! under a tool whose plugin waits for a secret: it is expanded and scrolled
+//! to in the same way, and focuses nothing (the pane keeps the focus the
+//! shell gives it as it shows Settings). No other section is ever asked for.
 //!
 //! The pane paints its whole area from `Region::RightPane` (`card`,
 //! `card-foreground`); muted text, errors and borders come from tokens.
@@ -69,6 +73,7 @@ use smithagents_core::agent::AddSourceControl;
 use smithagents_core::ids::RepoId;
 
 use crate::model::Connection;
+use crate::secrets_vm::OPEN_SECRETS_LABEL;
 use crate::shell::SETTINGS_PANEL;
 use crate::shell_state::{RightView, ShellEvent, ShellState};
 use crate::theme_adapter::{region_paint, token_paint, Region};
@@ -305,7 +310,8 @@ impl SettingsPane {
 
     /// Scrolls toward `section` (expanded by the request), as far as the
     /// content below it allows, and, for Source repositories, focuses the
-    /// path field.
+    /// path field. For Secrets it focuses nothing: the pane has the focus,
+    /// which the shell gave it as it showed Settings.
     fn focus_section(
         &mut self,
         section: SettingsSection,
@@ -520,6 +526,26 @@ impl Paint {
             radius: cx.theme().radius,
         }
     }
+}
+
+/// "Open Settings, Secrets", a small outline button named by its label, at
+/// element id `id`: beside a refusal for the agent's environment, and under
+/// a tool whose plugin waits for a secret. It routes and does nothing else:
+/// Settings shows with the Secrets section expanded and scrolled to
+/// ([`ShellState::request_settings_focus`]); the section reads the overview
+/// as it comes into view, as it always does. Its log line names `id` alone.
+pub(crate) fn open_secrets_button(id: &'static str, state: &Entity<ShellState>) -> Button {
+    let state = state.downgrade();
+    Button::new(id)
+        .label(OPEN_SECRETS_LABEL)
+        .outline()
+        .small()
+        .on_click(move |_, _, cx| {
+            tracing::debug!(from = %id, "opening Settings, Secrets");
+            let _ = state.update(cx, |state, cx| {
+                state.request_settings_focus(SettingsSection::Secrets, cx)
+            });
+        })
 }
 
 /// A field's visible caption (its accessible name is on the control).

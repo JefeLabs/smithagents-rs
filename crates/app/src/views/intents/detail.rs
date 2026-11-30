@@ -16,8 +16,10 @@
 //! (it is model output, so it loads nothing: [`no_image`]); only its `http`
 //! and `https` links open ([`open_body_link`]). While the daemon
 //! polishes the draft the screen says which pass it is on and draws no
-//! sections or actions; when a pass failed it says why and offers "Try
-//! again".
+//! sections or actions; when a pass failed it says why (the daemon's text
+//! cleaned and cut) and offers "Try again", and "Open Settings, Secrets"
+//! when the pass was refused because the agent's environment does not
+//! resolve.
 
 use std::sync::Arc;
 
@@ -43,9 +45,11 @@ use smithagents_core::intent::{Intent, IntentKind, IntentState, Patch, Phase};
 
 use super::{Busy, IntentsPane, Paint, Screen, TITLE};
 use crate::intent_vm::{
-    body_link_opens, body_text, header_editable, intent_state_label, kind_label, polishing_text,
-    KIND_CHOICES,
+    body_link_opens, body_text, header_editable, intent_state_label, kind_label,
+    polish_failed_text, polishing_text, KIND_CHOICES,
 };
+use crate::secrets_vm::sends_to_secrets;
+use crate::views::settings::open_secrets_button;
 
 /// Element id of the button back to the list ("Intents").
 pub const DETAIL_BACK_ID: &str = "intent-back";
@@ -70,6 +74,9 @@ pub const POLISHING_ID: &str = "intent-polishing";
 pub const POLISH_FAILED_ID: &str = "intent-polish-failed";
 /// Element id of the Try again button.
 pub const RETRY_ID: &str = "intent-retry";
+/// Element id of the "Open Settings, Secrets" button beside Try again, when
+/// the pass was refused for the agent's environment.
+pub const POLISH_SECRETS_ID: &str = "intent-polish-secrets";
 
 const RETRY_LABEL: &str = "Try again";
 const TITLE_INPUT_LABEL: &str = "Title";
@@ -336,7 +343,9 @@ impl IntentsPane {
     }
 
     /// "Polishing… (pass n of 2)" while the daemon polishes the draft; why a
-    /// pass failed, and Try again, after it failed.
+    /// pass failed ([`polish_failed_text`]), and Try again, after it failed,
+    /// with "Open Settings, Secrets" beside it when the daemon refused the
+    /// pass for the agent's environment ([`sends_to_secrets`]).
     fn polish_state(
         &self,
         intent: &Intent,
@@ -362,7 +371,9 @@ impl IntentsPane {
                     .into_any_element(),
             ),
             Phase::Failed { message, .. } => {
-                let text = format!("Polish failed: {message}");
+                let text = polish_failed_text(message);
+                let secrets = sends_to_secrets(message)
+                    .then(|| open_secrets_button(POLISH_SECRETS_ID, &self.state));
                 let id = intent.id;
                 Some(
                     v_flex()
@@ -383,17 +394,21 @@ impl IntentsPane {
                                 .child(text),
                         )
                         .child(
-                            h_flex().child(
-                                Button::new(RETRY_ID)
-                                    .label(RETRY_LABEL)
-                                    .outline()
-                                    .small()
-                                    .disabled(self.busy.is_some())
-                                    .loading(self.busy == Some(Busy::Retry))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.retry_polish(id, window, cx)
-                                    })),
-                            ),
+                            h_flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    Button::new(RETRY_ID)
+                                        .label(RETRY_LABEL)
+                                        .outline()
+                                        .small()
+                                        .disabled(self.busy.is_some())
+                                        .loading(self.busy == Some(Busy::Retry))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.retry_polish(id, window, cx)
+                                        })),
+                                )
+                                .children(secrets),
                         )
                         .into_any_element(),
                 )
