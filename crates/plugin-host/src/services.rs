@@ -31,27 +31,27 @@ pub enum CallPurpose {
     /// Reading the answers to an action's requests (contract 2): GET and
     /// HEAD only, and no body, as for a sync.
     Complete,
-    /// The daemon's own send of an approved plan, which no plugin code
-    /// runs under: every method, and a body up to the policy's limit. The
-    /// only purpose that may write.
-    Send,
 }
 
 impl CallPurpose {
-    /// Whether a request may use a method that writes, or carry a body.
-    pub(crate) fn may_write(self) -> bool {
-        self == CallPurpose::Send
-    }
-
     /// When the request was made, as a refusal names it.
     pub(crate) fn during(self) -> &'static str {
         match self {
             CallPurpose::Sync => "during a sync",
             CallPurpose::Plan => "while planning an action",
             CallPurpose::Complete => "while reading an action's answers",
-            CallPurpose::Send => "in the daemon's send",
         }
     }
+}
+
+/// The rules a request is checked by: a plugin's own call's, which only
+/// reads, or the daemon's send of an approved plan, the only one that may
+/// write. A [`CallHandle`] carries the first, a [`SendHandle`] the second,
+/// and no runtime's call takes a [`SendHandle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rules {
+    Call(CallPurpose),
+    Send,
 }
 
 /// Where a planned request goes, as a person approving it is shown:
@@ -143,12 +143,23 @@ impl HostServices {
 
     /// Starts one call with its own request budget.
     pub fn begin_call(self: &Arc<Self>, purpose: CallPurpose) -> CallHandle {
-        CallHandle(Arc::new(Call {
+        CallHandle(self.call(Rules::Call(purpose)))
+    }
+
+    /// Starts the daemon's own send of an approved plan: the one handle
+    /// whose requests may write and carry a body, with a call's request
+    /// budget. No runtime's call takes it, so no plugin code runs under it.
+    pub fn begin_send(self: &Arc<Self>) -> SendHandle {
+        SendHandle(self.call(Rules::Send))
+    }
+
+    fn call(self: &Arc<Self>, rules: Rules) -> Arc<Call> {
+        Arc::new(Call {
             services: Arc::clone(self),
-            purpose,
+            rules,
             requests: AtomicU64::new(0),
             log_lines: AtomicU64::new(0),
-        }))
+        })
     }
 
     /// The secret must be declared, and the request must go to one of its
@@ -199,7 +210,7 @@ impl HostServices {
         &self,
         auth: &Auth,
         host: Option<&str>,
-        purpose: CallPurpose,
+        rules: Rules,
     ) -> Result<(HeaderName, HeaderValue), HttpError> {
         match auth {
             Auth::Bearer { secret } => {
@@ -221,7 +232,7 @@ impl HostServices {
                 Ok((AUTHORIZATION, value))
             }
             Auth::Header { name, secret } => {
-                let name = http::auth_header_name(name, purpose)?;
+                let name = http::auth_header_name(name, rules)?;
                 self.check_secret(secret, host)?;
                 let value = self.secret(secret).await?;
                 Ok((name, sensitive(value.expose().to_string(), secret)?))
@@ -229,27 +240,29 @@ impl HostServices {
         }
     }
 
-    /// Every check `CallHandle::http` makes of a request for
-    /// [`CallPurpose::Send`], without resolving a secret or sending
-    /// anything: where it goes (scheme, host and port), its method, its
-    /// headers, its body's size, and the secrets its `auth` names, each
-    /// declared and allowed for its host. The call's request budget is not
-    /// counted.
+    /// Every check the daemon's send ([`SendHandle::http`]) makes of a
+    /// request before it is handed to the HTTP client, without resolving a
+    /// secret or sending anything: where it goes (scheme, host and port),
+    /// its method, its headers, its body's size, and the secrets its `auth`
+    /// names, each declared and allowed for its host. Two checks of the
+    /// send are not made: the handle's request budget, and the one made as
+    /// the host's name is resolved (that every address it has is public),
+    /// since nothing is resolved here.
     ///
     /// # Errors
     ///
     /// [`HttpError::Denied`], as the send would answer.
     pub fn check_request(&self, req: &HttpRequest) -> Result<PlannedTarget, HttpError> {
-        let checked = self.check(req, CallPurpose::Send)?;
+        let checked = self.check(req, Rules::Send)?;
         Ok(PlannedTarget::of(&checked.target.url))
     }
 
-    /// Every check of `req` for `purpose` but the call's budget, in the
-    /// order a request is checked; no secret is resolved.
-    fn check(&self, req: &HttpRequest, purpose: CallPurpose) -> Result<Checked, HttpError> {
+    /// Every check of `req` by `rules` but the budget, in the order a
+    /// request is checked; no secret is resolved.
+    fn check(&self, req: &HttpRequest, rules: Rules) -> Result<Checked, HttpError> {
         let target = http::check_url(&req.url, &self.hosts, &self.policy)?;
-        let method = http::check_method(purpose, req.method)?;
-        let headers = http::plugin_headers(&req.headers, purpose)?;
+        let method = http::check_method(rules, req.method)?;
+        let headers = http::plugin_headers(&req.headers, rules)?;
         // An empty body is no body.
         if let Some(body) = req.body.as_ref().filter(|b| !b.is_empty()) {
             if body.len() > self.policy.max_request_bytes {
@@ -258,15 +271,21 @@ impl HostServices {
                     self.policy.max_request_bytes
                 )));
             }
-            if !purpose.may_write() {
-                return Err(denied(match purpose {
-                    CallPurpose::Sync => "a sync may not send a request body".to_string(),
-                    _ => format!("no request body may be sent {}", purpose.during()),
-                }));
+            match rules {
+                Rules::Send => {}
+                Rules::Call(CallPurpose::Sync) => {
+                    return Err(denied("a sync may not send a request body"));
+                }
+                Rules::Call(purpose) => {
+                    return Err(denied(format!(
+                        "no request body may be sent {}",
+                        purpose.during()
+                    )));
+                }
             }
         }
         if let Some(auth) = &req.auth {
-            self.check_auth(auth, target.host.as_deref(), purpose)?;
+            self.check_auth(auth, target.host.as_deref(), rules)?;
         }
         Ok(Checked {
             target,
@@ -277,12 +296,7 @@ impl HostServices {
 
     /// The checks of `auth` that come before any secret is resolved: the
     /// header it fills, and each secret it names.
-    fn check_auth(
-        &self,
-        auth: &Auth,
-        host: Option<&str>,
-        purpose: CallPurpose,
-    ) -> Result<(), HttpError> {
+    fn check_auth(&self, auth: &Auth, host: Option<&str>, rules: Rules) -> Result<(), HttpError> {
         match auth {
             Auth::Bearer { secret } => self.check_secret(secret, host),
             Auth::Basic {
@@ -293,7 +307,7 @@ impl HostServices {
                 self.check_secret(password_secret, host)
             }
             Auth::Header { name, secret } => {
-                http::auth_header_name(name, purpose)?;
+                http::auth_header_name(name, rules)?;
                 self.check_secret(secret, host)
             }
         }
@@ -319,26 +333,32 @@ fn sensitive(text: String, key: &str) -> Result<HeaderValue, HttpError> {
 }
 
 /// One call into a plugin. It counts the call's requests and log lines
-/// against their budgets; clones are cheap and share them.
+/// against their budgets; clones are cheap and share them. Its requests
+/// only read, whatever its purpose.
 #[derive(Clone)]
 pub struct CallHandle(Arc<Call>);
 
+/// The daemon's own send of an approved plan ([`HostServices::begin_send`]):
+/// the one handle whose requests may write and carry a body. No runtime's
+/// call takes one. Clones are cheap and share its request budget.
+#[derive(Clone)]
+pub struct SendHandle(Arc<Call>);
+
 struct Call {
     services: Arc<HostServices>,
-    purpose: CallPurpose,
+    rules: Rules,
     requests: AtomicU64,
     log_lines: AtomicU64,
 }
 
-impl CallHandle {
-    /// Sends `req` if the policy allows it. Every check runs before anything
-    /// leaves the host; secrets are resolved last.
-    pub async fn http(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
-        let call = &*self.0;
-        let services = &*call.services;
+impl Call {
+    /// Sends `req` if the policy allows it by the call's rules. Every check
+    /// runs before anything leaves the host; secrets are resolved last.
+    async fn http(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let services = &*self.services;
         let policy = &services.policy;
 
-        let count = call.requests.fetch_add(1, Ordering::Relaxed) + 1;
+        let count = self.requests.fetch_add(1, Ordering::Relaxed) + 1;
         if count > u64::from(policy.max_requests_per_call) {
             return Err(denied(format!(
                 "more than {} requests in one call",
@@ -349,15 +369,43 @@ impl CallHandle {
             target,
             method,
             mut headers,
-        } = services.check(&req, call.purpose)?;
+        } = services.check(&req, self.rules)?;
         // An empty body is no body.
         let body = req.body.filter(|b| !b.is_empty());
         if let Some(auth) = &req.auth {
             let host = target.host.as_deref();
-            let (name, value) = services.auth_header(auth, host, call.purpose).await?;
+            let (name, value) = services.auth_header(auth, host, self.rules).await?;
             headers.insert(name, value);
         }
         http::send(&services.client, policy, method, target.url, headers, body).await
+    }
+}
+
+impl SendHandle {
+    /// Sends one request of an approved plan: every check
+    /// [`HostServices::check_request`] makes, the budget, and the public
+    /// address of the host's name as it is resolved; then the secret `auth`
+    /// names is added and the request sent.
+    pub async fn http(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        self.0.http(req).await
+    }
+}
+
+impl fmt::Debug for SendHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SendHandle")
+            .field("plugin", &self.0.services.plugin)
+            .field("requests", &self.0.requests.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl CallHandle {
+    /// Sends `req` if the policy allows it for the call's purpose: a read.
+    /// Every check runs before anything leaves the host; secrets are
+    /// resolved last.
+    pub async fn http(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        self.0.http(req).await
     }
 
     /// Logs a plugin message as a tracing event carrying the plugin id. Control
@@ -386,7 +434,7 @@ impl fmt::Debug for CallHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CallHandle")
             .field("plugin", &self.0.services.plugin)
-            .field("purpose", &self.0.purpose)
+            .field("purpose", &self.0.rules)
             .field("requests", &self.0.requests.load(Ordering::Relaxed))
             .finish()
     }

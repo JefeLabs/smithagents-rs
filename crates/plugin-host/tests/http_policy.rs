@@ -922,6 +922,36 @@ async fn a_plan_or_a_completion_may_only_read() {
     );
 }
 
+/// Each of `names` as it is and with every `-` written `_`, which some
+/// servers read the same.
+fn both_spellings(names: &[&str]) -> Vec<String> {
+    names
+        .iter()
+        .flat_map(|name| [name.to_string(), name.replace('-', "_")])
+        .collect()
+}
+
+/// Asserts that `http` refuses a request carrying the header `name`, as a
+/// plugin's header and as the one an `Auth::Header` fills, with the
+/// sentences every such refusal has.
+async fn refuses_header<F, Fut>(http: F, base: &str, name: &str)
+where
+    F: Fn(HttpRequest) -> Fut,
+    Fut: std::future::Future<Output = Result<HttpResponse, HttpError>>,
+{
+    let lower = name.to_ascii_lowercase();
+    let mut req = get(base);
+    req.headers.push((name.into(), "DELETE".into()));
+    let reason = denied(http(req).await, "may not set");
+    assert_eq!(reason, format!("a plugin may not set the {lower} header"));
+    let auth = Auth::Header {
+        name: name.into(),
+        secret: "api-key".into(),
+    };
+    let reason = denied(http(with_auth(base, auth)).await, "may not set");
+    assert_eq!(reason, format!("auth may not set the {lower} header"));
+}
+
 #[tokio::test]
 async fn the_daemons_send_may_write_with_a_body_but_never_override_its_method_or_path() {
     let server = TestServer::start().await;
@@ -929,7 +959,7 @@ async fn the_daemons_send_may_write_with_a_body_but_never_override_its_method_or
     let base = server.url("/ok");
 
     // The send writes, with a body, and the host adds the credential.
-    let send = services.begin_call(CallPurpose::Send);
+    let send = services.begin_send();
     for method in WRITES {
         let mut req = with_auth(
             &base,
@@ -950,50 +980,62 @@ async fn the_daemons_send_may_write_with_a_body_but_never_override_its_method_or
     req.body = Some(vec![0; MIB + 1]);
     denied(send.http(req).await, "larger than");
 
-    // A method override, in every call, as a header or as the one `auth`
-    // fills: the method checked and shown would not be the one done.
-    for purpose in [
-        CallPurpose::Send,
-        CallPurpose::Plan,
-        CallPurpose::Complete,
-        CallPurpose::Sync,
-    ] {
-        let call = services.begin_call(purpose);
-        for name in METHOD_OVERRIDES {
-            let lower = name.to_ascii_lowercase();
-            let mut req = get(&base);
-            req.headers.push((name.into(), "DELETE".into()));
-            let reason = denied(call.http(req).await, "may not set");
-            assert_eq!(reason, format!("a plugin may not set the {lower} header"));
-            let auth = Auth::Header {
-                name: name.into(),
-                secret: "api-key".into(),
-            };
-            let reason = denied(call.http(with_auth(&base, auth)).await, "may not set");
-            assert_eq!(reason, format!("auth may not set the {lower} header"));
+    // A method override, in the send and in every call, in either
+    // spelling, as a header or as the one `auth` fills: the method checked
+    // and shown would not be the one done.
+    for name in both_spellings(&METHOD_OVERRIDES) {
+        refuses_header(|req| send.http(req), &base, &name).await;
+        for purpose in every_call_purpose() {
+            let call = services.begin_call(purpose);
+            refuses_header(|req| call.http(req), &base, &name).await;
         }
     }
 
-    // A path override in the send, which writes, the same two ways: the
-    // path approved would not be the one acted on.
-    for name in PATH_OVERRIDES {
-        let lower = name.to_ascii_lowercase();
-        let mut req = request(HttpMethod::Post, &base);
-        req.headers.push((name.into(), "/elsewhere".into()));
-        let reason = denied(send.http(req).await, "may not set");
-        assert_eq!(reason, format!("a plugin may not set the {lower} header"));
-        let auth = Auth::Header {
-            name: name.into(),
-            secret: "api-key".into(),
-        };
-        let reason = denied(send.http(with_auth(&base, auth)).await, "may not set");
-        assert_eq!(reason, format!("auth may not set the {lower} header"));
+    // A path override in the send, which writes, the same ways: the path
+    // approved would not be the one acted on.
+    for name in both_spellings(&PATH_OVERRIDES) {
+        refuses_header(|req| send.http(req), &base, &name).await;
     }
     assert_eq!(
         server.requests(),
         4,
         "no refused request reached the server"
     );
+}
+
+/// Every purpose `begin_call` takes. A purpose added later must be listed
+/// here: the match below has no catch-all arm, so it does not compile until
+/// it is.
+fn every_call_purpose() -> [CallPurpose; 3] {
+    let all = [CallPurpose::Sync, CallPurpose::Plan, CallPurpose::Complete];
+    for (place, purpose) in all.into_iter().enumerate() {
+        let listed = match purpose {
+            CallPurpose::Sync => 0,
+            CallPurpose::Plan => 1,
+            CallPurpose::Complete => 2,
+        };
+        assert_eq!(listed, place);
+    }
+    all
+}
+
+#[tokio::test]
+async fn no_call_a_plugin_is_given_may_write_or_send_a_body() {
+    // A runtime's calls take a `CallHandle`, which `begin_call` alone makes;
+    // only `begin_send` makes a handle that writes, and no call takes it.
+    let server = TestServer::start().await;
+    let services = services(loopback());
+    let base = server.url("/ok");
+    for purpose in every_call_purpose() {
+        let call = services.begin_call(purpose);
+        for method in WRITES {
+            denied(call.http(request(method, &base)).await, "only GET and HEAD");
+        }
+        let mut req = get(&base);
+        req.body = Some(b"a note".to_vec());
+        denied(call.http(req).await, "body");
+    }
+    server.assert_untouched();
 }
 
 /// A secret source that counts what it is asked, and has nothing.

@@ -1083,14 +1083,17 @@ request may do depends on the call it is made in:
 
 A plugin's own calls only read: what changes anything goes in a plan, and
 only the daemon sends a plan, once a person has approved it (nothing in the
-daemon starts an action yet). The method overrides (`X-HTTP-Method-Override`,
+daemon starts an action yet). The send has a handle of its own
+(`HostServices::begin_send`), the only one whose requests may write, and
+no call into a plugin takes it. The method overrides (`X-HTTP-Method-Override`,
 `X-HTTP-Method`, `X-Method-Override`) are refused in every call, since the
 method checked and shown would not be the one done. `X-Original-URL` and
 `X-Rewrite-URL`, which make some servers act on another path than the
 URL's, are refused in the send, so that the path a person approves is the
-one acted on. Each is refused as a plugin's header and as the header an
-`Auth::Header` fills, with the sentences the others have
-(`a plugin may not set the x-rewrite-url header`,
+one acted on. Each is refused also spelled with `_` for `-`
+(`x_original_url`), which some servers read the same, as a plugin's header
+and as the header an `Auth::Header` fills, with the sentences the others
+have (`a plugin may not set the x-rewrite-url header`,
 `auth may not set the x-rewrite-url header`). Every other rule above holds
 in every call; the request budget (50) is per call, and so is the log's:
 what a plugin logs during an action's call is cleaned and bounded as a
@@ -1100,7 +1103,9 @@ sync's lines are (100 lines of at most 2 KiB).
 secret and sending nothing, and answers where the request goes as a person
 is to be shown it: the host, with its port when that is not the scheme's
 default, and the path with its query. A refused request is
-`HttpError::Denied` with the send's reason.
+`HttpError::Denied` with the send's reason. Two checks of the send it
+cannot make: the request budget, and the check made as the host's name is
+resolved, that every address it has is public.
 
 ## Secrets
 

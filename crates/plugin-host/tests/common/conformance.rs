@@ -11,7 +11,8 @@ use chrono::{TimeZone, Utc};
 use serde_json::{json, Value};
 use smithagents_plugin_host::{CallError, CallHandle, CallPurpose, HostServices, PluginRuntime};
 use smithagents_plugin_protocol::{
-    ActionRequest, Auth, HttpMethod, HttpResponse, Item, PluginError, SyncPage, SyncRequest,
+    ActionRequest, Auth, ContractError, HttpMethod, HttpResponse, Item, PluginError, SyncPage,
+    SyncRequest,
 };
 
 use super::{fixture_services, TestServer, FIXTURE_TOKEN};
@@ -266,6 +267,13 @@ pub async fn actions(runtime: &dyn PluginRuntime, server: &TestServer) {
             .await,
         Err(CallError::Contract { .. })
     ));
+    // So is one that only the whole check (`ActionPlan::validate`) refuses.
+    assert_eq!(
+        runtime
+            .plan_action(plan_call(), action("blank-summary", None, &settings))
+            .await,
+        Err(CallError::from(ContractError::NoPlanSummary))
+    );
 
     // The answers, read.
     let outcome = runtime

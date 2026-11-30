@@ -59,7 +59,9 @@ pub trait PluginRuntime: Send + Sync {
     /// Runs one `plan_action` call (contract 2) within the call timeout, as
     /// a sync runs; the plan is already validated
     /// ([`ActionPlan::validate`]). `call` should be begun for
-    /// [`CallPurpose::Plan`](crate::CallPurpose::Plan).
+    /// [`CallPurpose::Plan`](crate::CallPurpose::Plan); whatever its
+    /// purpose, a [`CallHandle`] only reads: only the daemon's own send
+    /// ([`SendHandle`](crate::SendHandle)) writes, and no call takes one.
     ///
     /// By default the runtime carries out no actions: it answers
     /// [`CallError::Contract`] with [`NO_ACTIONS`] and calls nothing.

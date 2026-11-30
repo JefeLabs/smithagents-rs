@@ -27,7 +27,9 @@ pub use secrets::{
     secret_from_argv, Secret, SecretError, SecretSource, StaticSecrets, Unresolved,
     NOTHING_CONFIGURED, NOT_RESOLVED,
 };
-pub use services::{CallHandle, CallPurpose, HostServices, PlannedTarget, ServicesError};
+pub use services::{
+    CallHandle, CallPurpose, HostServices, PlannedTarget, SendHandle, ServicesError,
+};
 // The icon check is the core crate's; the daemon runs it as it loads a file.
 pub use smithagents_core::icon::{check_svg, icon_version, IconError, MAX_ICON_BYTES};
 pub use wasm::{WasmEngine, WasmLimits, WasmRuntime};

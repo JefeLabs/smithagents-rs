@@ -202,13 +202,21 @@ impl Plugin for Fixture {
                     requests: vec![request(
                         HttpMethod::Post,
                         url()?,
-                        vec![("X-Fixture".into(), "a\u{200b}b".into())],
+                        vec![("X-Fixture".into(), "a\tb".into())],
                         Some(body),
                     )],
                     source_version: None,
                 })
             }
             "refuse" => Err(refused()),
+            // A plan only `ActionPlan::validate` refuses: its counts are
+            // in bounds, its summary is blank.
+            "blank-summary" => Ok(ActionPlan {
+                summary: " \u{200b} ".into(),
+                details: Vec::new(),
+                requests: vec![request(HttpMethod::Get, url()?, Vec::new(), None)],
+                source_version: None,
+            }),
             "write-in-plan" => {
                 let answer = host.http(request(HttpMethod::Post, url()?, Vec::new(), None));
                 Err(PluginError::Other {

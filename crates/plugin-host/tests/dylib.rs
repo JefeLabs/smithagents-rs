@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 use smithagents_plugin_host::{CallError, CallPurpose, DylibRuntime, LoadError, PluginRuntime};
-use smithagents_plugin_protocol::{ActionRequest, HostMode, Manifest, SyncPage, SyncRequest};
+use smithagents_plugin_protocol::{
+    ActionPlan, ActionRequest, HostMode, Manifest, SyncPage, SyncRequest,
+};
 use smithagents_plugins_tool::{pack_fixtures_once, BuiltinScratch};
 
 use common::{fixture_services, TestServer};
@@ -137,4 +139,49 @@ async fn actions_then_every_call_is_refused() {
     };
     let plan_call = fixture_services().begin_call(CallPurpose::Plan);
     assert_eq!(runtime.plan_action(plan_call, req).await, Err(stopped));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_or_a_completion_answered_with_another_calls_reply_breaks_the_contract() {
+    // `wrong-reply` answers either action call with a sync's reply.
+    let (_plugins, library) = library();
+    let runtime = DylibRuntime::load(&library, Duration::from_secs(10)).unwrap();
+    let req = ActionRequest {
+        action: "wrong-reply".into(),
+        resource: None,
+        target: None,
+        inputs: json!({}),
+        settings: json!({}),
+    };
+    let plan_call = fixture_services().begin_call(CallPurpose::Plan);
+    assert_eq!(
+        runtime.plan_action(plan_call, req.clone()).await,
+        Err(CallError::Contract {
+            message: "the plugin answered a plan with another call's reply".into()
+        })
+    );
+    let plan = ActionPlan {
+        summary: "Add a note".into(),
+        details: Vec::new(),
+        requests: Vec::new(),
+        source_version: None,
+    };
+    let complete_call = fixture_services().begin_call(CallPurpose::Complete);
+    assert_eq!(
+        runtime
+            .complete_action(complete_call, req, plan, Vec::new())
+            .await,
+        Err(CallError::Contract {
+            message: "the plugin answered a completion with another call's reply".into()
+        })
+    );
+    // The runtime still serves the next call.
+    assert_eq!(
+        call(&runtime, "items", json!({}))
+            .await
+            .unwrap()
+            .upserts
+            .len(),
+        2
+    );
 }

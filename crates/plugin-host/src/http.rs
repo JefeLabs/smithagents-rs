@@ -10,7 +10,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Method, Url};
 use smithagents_plugin_protocol::{HttpError, HttpMethod, HttpResponse};
 
-use crate::services::CallPurpose;
+use crate::services::{CallPurpose, Rules};
 
 const USER_AGENT: &str = concat!("smithagents/", env!("CARGO_PKG_VERSION"));
 
@@ -114,7 +114,7 @@ pub(crate) fn check_url(
     }
 }
 
-pub(crate) fn check_method(purpose: CallPurpose, method: HttpMethod) -> Result<Method, HttpError> {
+pub(crate) fn check_method(rules: Rules, method: HttpMethod) -> Result<Method, HttpError> {
     let method = match method {
         HttpMethod::Get => Method::GET,
         HttpMethod::Head => Method::HEAD,
@@ -123,19 +123,21 @@ pub(crate) fn check_method(purpose: CallPurpose, method: HttpMethod) -> Result<M
         HttpMethod::Patch => Method::PATCH,
         HttpMethod::Delete => Method::DELETE,
     };
-    match purpose {
-        CallPurpose::Sync if method == Method::GET || method == Method::HEAD => Ok(method),
-        CallPurpose::Sync => Err(denied(format!(
+    match rules {
+        Rules::Call(CallPurpose::Sync) if method == Method::GET || method == Method::HEAD => {
+            Ok(method)
+        }
+        Rules::Call(CallPurpose::Sync) => Err(denied(format!(
             "{method} is not allowed during a sync; only GET and HEAD"
         ))),
         // A plugin's own calls only read; only the daemon's send writes.
-        CallPurpose::Send => Ok(method),
-        CallPurpose::Plan | CallPurpose::Complete
+        Rules::Send => Ok(method),
+        Rules::Call(CallPurpose::Plan | CallPurpose::Complete)
             if method == Method::GET || method == Method::HEAD =>
         {
             Ok(method)
         }
-        CallPurpose::Plan | CallPurpose::Complete => Err(denied(format!(
+        Rules::Call(purpose @ (CallPurpose::Plan | CallPurpose::Complete)) => Err(denied(format!(
             "{method} is not allowed {}; only GET and HEAD",
             purpose.during()
         ))),
@@ -160,46 +162,54 @@ fn routing_or_framing(name: &HeaderName) -> bool {
         )
 }
 
-/// Headers asking a server to treat the request as another method.
+/// Headers asking a server to treat the request as another method, in
+/// either spelling ([`dashed`]).
 fn method_override(name: &HeaderName) -> bool {
     matches!(
-        name.as_str(),
+        dashed(name).as_str(),
         "x-http-method-override" | "x-http-method" | "x-method-override"
     )
 }
 
 /// Headers asking a server to act on another path than the URL's, which
-/// would make the path a person approved not the one acted on.
+/// would make the path a person approved not the one acted on, in either
+/// spelling ([`dashed`]).
 fn path_override(name: &HeaderName) -> bool {
-    matches!(name.as_str(), "x-original-url" | "x-rewrite-url")
+    matches!(dashed(name).as_str(), "x-original-url" | "x-rewrite-url")
 }
 
-/// The headers no request of `purpose` may carry, as a plugin's header or
-/// as the one `auth` fills: a method override in every call, since it would
-/// make the method checked or shown not the one done; and in the daemon's
-/// send, a path override too.
-fn overrides(name: &HeaderName, purpose: CallPurpose) -> bool {
-    method_override(name) || (purpose == CallPurpose::Send && path_override(name))
+/// `name` with each `_` read as `-`: servers that hand headers to code as
+/// variables (CGI, WSGI, Rack) read `x_original_url` as `x-original-url`.
+fn dashed(name: &HeaderName) -> String {
+    name.as_str().replace('_', "-")
+}
+
+/// The headers no request checked by `rules` may carry, as a plugin's
+/// header or as the one `auth` fills: a method override in every call,
+/// since it would make the method checked or shown not the one done; and in
+/// the daemon's send, a path override too.
+fn overrides(name: &HeaderName, rules: Rules) -> bool {
+    method_override(name) || (rules == Rules::Send && path_override(name))
 }
 
 /// Headers a plugin may not set itself: credentials (`Authorization`,
 /// `Cookie`), routing and framing, `Keep-Alive`, and the
-/// [overrides](overrides) of the call's purpose.
-fn plugin_may_not_set(name: &HeaderName, purpose: CallPurpose) -> bool {
+/// [overrides](overrides) of the rules.
+fn plugin_may_not_set(name: &HeaderName, rules: Rules) -> bool {
     routing_or_framing(name)
         || matches!(name.as_str(), "authorization" | "keep-alive")
-        || overrides(name, purpose)
+        || overrides(name, rules)
 }
 
 pub(crate) fn plugin_headers(
     pairs: &[(String, String)],
-    purpose: CallPurpose,
+    rules: Rules,
 ) -> Result<HeaderMap, HttpError> {
     let mut headers = HeaderMap::new();
     for (name, value) in pairs {
         let name = HeaderName::from_bytes(name.as_bytes())
             .map_err(|_| denied(format!("invalid header name {name:?}")))?;
-        if plugin_may_not_set(&name, purpose) {
+        if plugin_may_not_set(&name, rules) {
             return Err(denied(format!("a plugin may not set the {name} header")));
         }
         let value = HeaderValue::from_str(value)
@@ -212,11 +222,11 @@ pub(crate) fn plugin_headers(
 /// The header an `Auth::Header` fills: a valid header token that does not
 /// route or frame the request. `Authorization` is allowed, for schemes such as
 /// `Authorization: token <value>`. It may not be one of the
-/// [overrides](overrides) of the call's purpose.
-pub(crate) fn auth_header_name(name: &str, purpose: CallPurpose) -> Result<HeaderName, HttpError> {
+/// [overrides](overrides) of the rules.
+pub(crate) fn auth_header_name(name: &str, rules: Rules) -> Result<HeaderName, HttpError> {
     let parsed = HeaderName::from_bytes(name.as_bytes())
         .map_err(|_| denied(format!("invalid auth header name {name:?}")))?;
-    if routing_or_framing(&parsed) || overrides(&parsed, purpose) {
+    if routing_or_framing(&parsed) || overrides(&parsed, rules) {
         return Err(denied(format!("auth may not set the {parsed} header")));
     }
     Ok(parsed)

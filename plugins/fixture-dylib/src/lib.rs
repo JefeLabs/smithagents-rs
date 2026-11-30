@@ -2,6 +2,8 @@
 //! has: `stale-call` sends an HTTP request under the number of the previous
 //! call, which has finished, so the host must refuse it. The `Plugin` trait
 //! hides call numbers, so `stale-call` lives below it, in a [`DylibHandler`].
+//! Below it too is the action `wrong-reply`, which answers a plan or a
+//! completion with a sync's reply, so the host must refuse that.
 //!
 //! `spin` and `bloat` must never be called here: a native runtime cannot stop
 //! a thread that does not return.
@@ -23,6 +25,19 @@ struct FixtureDylib {
 
 impl DylibHandler for FixtureDylib {
     fn handle(&self, host: &HostConnection, call: PluginCall) -> PluginReply {
+        if let PluginCall::PlanAction { request, .. } | PluginCall::CompleteAction { request, .. } =
+            &call
+        {
+            if request.action == "wrong-reply" {
+                return PluginReply::Sync(Ok(SyncPage {
+                    upserts: Vec::new(),
+                    deletes: Vec::new(),
+                    next_cursor: None,
+                    done: true,
+                    snapshot_complete: false,
+                }));
+            }
+        }
         let PluginCall::Sync {
             call: number,
             request,
