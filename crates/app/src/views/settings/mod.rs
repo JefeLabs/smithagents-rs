@@ -186,8 +186,8 @@ pub struct SettingsPane {
     /// The read of the secrets overview asked for as the section came into
     /// view; it blocks nothing.
     secrets_refresh: Option<Task<()>>,
-    /// Whether the Secrets section is in view (Settings in the right dock,
-    /// the section expanded), to notice it coming into view.
+    /// Whether the Secrets section is in view (the right dock open on
+    /// Settings, the section expanded), to notice it coming into view.
     secrets_in_view: bool,
     /// The connection as last seen, to notice it dropping.
     connection: Connection,

@@ -19,17 +19,19 @@ use common::secrets::{
 };
 use common::ui::{dark_native, open_shell_options, painted_at, token_background};
 use gpui_kit::base::{test_support, Root};
+use gpui_kit::component::dock::DockPlacement;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{px, AppContext as _, Bounds, ElementId, Entity, Pixels, Role, TestAppContext};
 use gpui_kit::{Background, WindowHandle};
 use smithagents_app::app_state::AppStateStore;
+use smithagents_app::layout_store::{saved_dock, LayoutStore};
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::secrets_vm::{
     RowTarget, AGENT_ENV_HELP, CHECK_GOES_ON_TEXT, COMMAND_BY_HAND_NOTE, FILE_STOPS_AGENTS,
     FILE_UNUSABLE_TAIL, INHERITED_NOT_MASKED, NOT_SAID_YET_TEXT, NO_VARIABLES_TEXT, NO_WALL,
     POINTER_NOT_AS_TYPED, REMOTE_VARIABLE_NOTE, SECRETS_INTRO, VARIABLES_UNREADABLE_TEXT,
 };
-use smithagents_app::shell::ShellOptions;
+use smithagents_app::shell::{Shell, ShellOptions};
 use smithagents_app::shell_state::ShellState;
 use smithagents_app::view_models::{SettingsSection, DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT};
 use smithagents_app::views::rail::RailEntry;
@@ -54,9 +56,10 @@ const TIMEOUT: Duration = Duration::from_millis(200);
 
 struct Opened {
     window: WindowHandle<Root>,
+    shell: Entity<Shell>,
     state: Entity<ShellState>,
     fake: Rc<FakeSecrets>,
-    _home: tempfile::TempDir,
+    _home: Rc<tempfile::TempDir>,
 }
 
 /// Opens the shell with Settings in the right dock, its model holding
@@ -68,8 +71,21 @@ fn open_with(
     connected: bool,
     remote: bool,
 ) -> Opened {
+    let home = Rc::new(tempfile::tempdir().unwrap());
+    open_in(cx, overview, connected, remote, home, None)
+}
+
+/// [`open_with`], remembering its state in `home`, and its dock layout in
+/// `layout` when there is one.
+fn open_in(
+    cx: &mut TestAppContext,
+    overview: Option<SecretsOverview>,
+    connected: bool,
+    remote: bool,
+    home: Rc<tempfile::TempDir>,
+    layout: Option<LayoutStore>,
+) -> Opened {
     let fake = Rc::new(FakeSecrets::default());
-    let home = tempfile::tempdir().unwrap();
     let mut model = ShellModel::new();
     model.apply(Action::Snapshot {
         agents: vec![],
@@ -90,6 +106,7 @@ fn open_with(
             app_state: Some(AppStateStore::new(home.path())),
             command_timeout: Some(TIMEOUT),
             workspace_is_remote: remote,
+            layout,
             ..Default::default()
         },
         // Tall enough for every section, so each row of Secrets is painted.
@@ -99,6 +116,7 @@ fn open_with(
     frame(cx, window);
     Opened {
         window,
+        shell,
         state,
         fake,
         _home: home,
@@ -898,6 +916,96 @@ fn the_section_asks_for_the_overview_when_it_comes_into_view(cx: &mut TestAppCon
         Action::ConnectionChanged(Connection::Connected),
     );
     assert!(calls(&offline).is_empty());
+}
+
+/// Clicks `entry` on the rail: shows its pane, or closes the dock when that
+/// pane is on screen.
+fn rail(cx: &mut TestAppContext, opened: &Opened, entry: RailEntry) {
+    click(cx, opened.window, entry.element_id());
+}
+
+fn dock_open(cx: &mut TestAppContext, opened: &Opened) -> bool {
+    let dock = opened.shell.read_with(cx, |shell, _| shell.dock().clone());
+    dock.read_with(cx, |dock, _| dock.is_dock_open(DockPlacement::Right))
+}
+
+#[gpui_kit::test]
+fn the_section_asks_again_when_the_dock_opens_on_it(cx: &mut TestAppContext) {
+    let opened = open(cx, Some(design_overview()));
+    assert!(dock_open(cx, &opened));
+    assert!(calls(&opened).is_empty());
+
+    // Closed and opened again by the rail: the section came into view.
+    rail(cx, &opened, RailEntry::Settings);
+    assert!(!dock_open(cx, &opened));
+    assert!(calls(&opened).is_empty(), "closing asks nothing");
+    rail(cx, &opened, RailEntry::Settings);
+    assert!(dock_open(cx, &opened));
+    assert_eq!(calls(&opened), [SecretCall::Refresh]);
+
+    // By the shortcut.
+    press(cx, opened.window, "cmd-alt-b");
+    assert!(!dock_open(cx, &opened));
+    assert_eq!(refreshes(&opened), 1);
+    press(cx, opened.window, "cmd-alt-b");
+    assert!(dock_open(cx, &opened));
+    assert_eq!(refreshes(&opened), 2);
+
+    // Opened again on another view: nothing.
+    rail(cx, &opened, RailEntry::Intents);
+    rail(cx, &opened, RailEntry::Intents);
+    assert!(!dock_open(cx, &opened));
+    rail(cx, &opened, RailEntry::Intents);
+    assert!(dock_open(cx, &opened));
+    assert_eq!(refreshes(&opened), 2);
+    // Closed on Intents and opened by the rail on Settings: once.
+    rail(cx, &opened, RailEntry::Intents);
+    rail(cx, &opened, RailEntry::Settings);
+    assert!(dock_open(cx, &opened));
+    assert_eq!(refreshes(&opened), 3);
+
+    // Collapsed: the dock opening on Settings asks nothing.
+    opened.state.update(cx, |state, cx| {
+        state.set_settings_section_expanded(SettingsSection::Secrets, false, cx)
+    });
+    frame(cx, opened.window);
+    rail(cx, &opened, RailEntry::Settings);
+    rail(cx, &opened, RailEntry::Settings);
+    assert!(dock_open(cx, &opened));
+    assert_eq!(calls(&opened).len(), 3);
+}
+
+#[gpui_kit::test]
+fn a_dock_closed_at_start_asks_when_it_opens_on_the_section(cx: &mut TestAppContext) {
+    // A layout saved with the dock closed on Settings.
+    let home = Rc::new(tempfile::tempdir().unwrap());
+    let layout = LayoutStore::new(home.path());
+    let first = open_in(
+        cx,
+        Some(design_overview()),
+        true,
+        false,
+        home.clone(),
+        Some(layout.clone()),
+    );
+    rail(cx, &first, RailEntry::Settings);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    let saved = layout.load().expect("the layout was saved");
+    assert_eq!(
+        saved_dock(&saved, DockPlacement::Right).map(|dock| dock.open),
+        Some(false)
+    );
+
+    // The next start: the pane is made with the dock closed and asks
+    // nothing; the dock opening on the section asks once.
+    let opened = open_in(cx, Some(design_overview()), true, false, home, Some(layout));
+    assert!(!dock_open(cx, &opened));
+    assert!(calls(&opened).is_empty());
+    rail(cx, &opened, RailEntry::Settings);
+    assert!(dock_open(cx, &opened));
+    assert_eq!(calls(&opened), [SecretCall::Refresh]);
+    assert!(calls(&first).is_empty());
 }
 
 #[gpui_kit::test]

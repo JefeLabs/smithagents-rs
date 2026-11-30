@@ -233,6 +233,9 @@ pub struct ShellState {
     update: UpdateState,
     /// The running update check or install (one at a time).
     update_task: Option<Task<()>>,
+    /// Whether the right dock is open, as the shell last said
+    /// ([`ShellState::set_right_dock_open`]); open until it says otherwise.
+    right_dock_open: bool,
 }
 
 impl ShellState {
@@ -302,6 +305,7 @@ impl ShellState {
             updater: Rc::new(NoUpdater),
             update: UpdateState::UpToDate,
             update_task: None,
+            right_dock_open: true,
         };
         state.link_error = state.current_link_error();
         state.sync_error_watch(cx);
@@ -1284,6 +1288,24 @@ impl ShellState {
             }
             _ => {}
         }
+    }
+
+    /// Whether the right dock is open: [`ShellState::right_view`] is on
+    /// screen only while it is.
+    pub fn right_dock_open(&self) -> bool {
+        self.right_dock_open
+    }
+
+    /// Records whether the right dock is open; the views observing the
+    /// state hear of a change. Only the shell calls this, each time the dock
+    /// opens or closes.
+    pub(crate) fn set_right_dock_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.right_dock_open == open {
+            return;
+        }
+        tracing::debug!(open, "right dock");
+        self.right_dock_open = open;
+        cx.notify();
     }
 }
 

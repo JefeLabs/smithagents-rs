@@ -569,6 +569,10 @@ impl Shell {
             if saved_right.is_some_and(|right| !right.open) {
                 area.toggle_dock(DockPlacement::Right, window, cx);
             }
+            // The state starts knowing whether the dock is open; the
+            // subscription below tells it of each change from here on.
+            let open = area.is_dock_open(DockPlacement::Right);
+            state.update(cx, |state, cx| state.set_right_dock_open(open, cx));
         });
 
         let weak_state = state.downgrade();
@@ -721,6 +725,12 @@ impl Shell {
             // Closing the window (and Quit, which closes it first) releases
             // the shell before the app quits.
             cx.on_release(|this, cx| this.shut_down(None, cx)),
+            // Every opening and closing of the right dock (the rail, a
+            // shortcut, a reveal, a drag of its edge) ends with a layout
+            // event: the state hears whether it is open.
+            cx.subscribe(&dock, |this, _, _: &DockEvent, cx| {
+                this.tell_right_dock_open(cx)
+            }),
         ];
 
         let focus = cx.focus_handle();
@@ -1389,6 +1399,14 @@ impl Shell {
                 ),
             }
         }
+    }
+
+    /// Tells the state whether the right dock is open
+    /// ([`ShellState::right_dock_open`]).
+    fn tell_right_dock_open(&self, cx: &mut App) {
+        let open = self.dock.read(cx).is_dock_open(DockPlacement::Right);
+        self.state
+            .update(cx, |state, cx| state.set_right_dock_open(open, cx));
     }
 }
 

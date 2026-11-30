@@ -32,10 +32,10 @@
 //! failure is logged by [`LinkError::logged`] alone.
 //!
 //! When the section comes into view (its header expands it, or the right
-//! dock turns to Settings while it is expanded) while connected, it reads
-//! the overview again; that read blocks nothing and its failure shows
-//! nowhere. The connect reads it, so the pane's creation and a reconnect do
-//! not.
+//! dock turns to Settings, or opens on Settings, while it is expanded) while
+//! connected, it reads the overview again; that read blocks nothing and its
+//! failure shows nowhere. The dock closing is a leaving. The connect reads
+//! it, so the pane's creation and a reconnect do not.
 //!
 //! One form at a time changes a pointer, inline: "Change" opens it under
 //! its row, from the row's pointer ([`form_start`]); "Add variable" opens it
@@ -366,10 +366,11 @@ fn has_row(overview: &SecretsOverview, target: &RowTarget) -> bool {
     }
 }
 
-/// Whether the Secrets section is in view: the right dock shows Settings
-/// and the section is expanded.
+/// Whether the Secrets section is in view: the right dock is open and shows
+/// Settings, and the section is expanded.
 pub(super) fn secrets_in_view(state: &ShellState) -> bool {
-    state.right_view() == RightView::Entry(RailEntry::Settings)
+    state.right_dock_open()
+        && state.right_view() == RightView::Entry(RailEntry::Settings)
         && state.settings_section_expanded(SettingsSection::Secrets)
 }
 
