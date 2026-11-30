@@ -127,6 +127,24 @@ impl fmt::Debug for AgentEnv {
 /// what it inherits from the daemon. A source may add variables of its own
 /// to what it answers ([`AgentEnv::with`]); nothing else adds any: the daemon
 /// sets no variable of its own in an agent's process.
+///
+/// A source answers within a bounded time, and keeps to a bound of its own:
+/// nothing around the call stops it, and what asked waits meanwhile. A
+/// message holds its agent, and a plain folder's agent its folder, while it
+/// asks (another message to that agent, or to an agent of that folder, is
+/// refused); an intent's start holds the intent service's start lock, which
+/// Send and every pass of the queue take, so every other start waits; a
+/// polish pass's intent stays polishing.
+///
+/// The secrets service's bound, as its code has it: at most 64 variables,
+/// four at a time, so at most 16 rounds, each as long as its slowest
+/// variable. An `env` pointer is read at once; a command runs for at most 10
+/// seconds; a provider's reference for at most its `timeout_secs` (1 to 60),
+/// after the provider's version check and its own secrets (at most 16, each
+/// a command of at most 10 seconds) and, before the service is connected, a
+/// wait of at most 10 seconds. So about 16 minutes when every variable is a
+/// reference of a provider that allows 60 seconds, and 64 minutes at the
+/// very most.
 #[async_trait]
 pub trait AgentEnvSource: Send + Sync {
     /// Every variable of `[agent_env]`, resolved now (four at a time), or the

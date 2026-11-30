@@ -1554,6 +1554,18 @@ each by its own pointer:
   `polish pass N could not start: ` and the sentence; the agent program is
   not run, and Retry runs the pass again.
 
+What asked waits while they are resolved. A message holds its agent, and in
+a plain folder the folder: another message to that agent is refused with
+`turn_in_progress`, and one to another agent of that folder with
+`folder_busy`. An intent's start holds the queue's starts: Send and the
+queue's passes wait for it, so no other intent's agent starts meanwhile. A
+polish pass's intent stays polishing. Each variable takes as long as its
+pointer: an `env` pointer is read at once, a command runs for at most 10
+seconds, and a provider's reference for at most its `timeout_secs`, after
+the provider's version check and its own secrets. With 64 variables, four
+at a time, each a reference of a provider that allows 60 seconds, that is
+about 16 minutes.
+
 While `secrets.toml` cannot be used, the agent's environment fails too,
 with the file's sentence, whether or not the file has `[agent_env]`: a
 mistake in a plugin's table stops every agent's messages, starts and polish
