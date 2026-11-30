@@ -11,9 +11,9 @@ use crate::types::{is_web_url, Item};
 use crate::vocabulary::Tone;
 
 /// The tags one `tags` value may hold.
-const MAX_TAGS: usize = 50;
+pub(crate) const MAX_TAGS: usize = 50;
 /// The characters of one tag.
-const MAX_TAG_CHARS: usize = 128;
+pub(crate) const MAX_TAG_CHARS: usize = 128;
 /// The bytes of a `ref` value: the most an item's id may have.
 const MAX_REF_BYTES: usize = 4096;
 /// The most bytes of a `text`, `enum` or `link` value that is kept for

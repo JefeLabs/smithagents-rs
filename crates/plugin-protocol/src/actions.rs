@@ -17,10 +17,10 @@ use chrono::{DateTime, SecondsFormat};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Number, Value};
 
-use crate::fields::{EnumValue, FieldDecl, FieldType, BUILT_IN_FIELDS};
+use crate::fields::{EnumValue, FieldDecl, FieldType, BUILT_IN_FIELDS, MAX_TAGS, MAX_TAG_CHARS};
 use crate::manifest::{check_text, Manifest, ManifestError, MAX_LABEL_CHARS};
 use crate::text::hidden;
-use crate::types::{is_web_url, Item};
+use crate::types::{is_web_url, Item, MAX_URL_BYTES};
 
 /// The most actions a plugin declares.
 pub const MAX_ACTIONS: usize = 32;
@@ -35,22 +35,40 @@ pub(crate) const MAX_INPUTS: usize = 16;
 pub(crate) const ACTION_TIMEOUT_SECS: RangeInclusive<u32> = 1..=1800;
 /// The most resources an action applies to.
 const MAX_APPLIES_TO: usize = 16;
-/// The most values an `enum` input lists, as an `enum` field.
-const MAX_INPUT_VALUES: usize = 64;
+
+// Each limit below that a fixed sentence names is written once, as a macro
+// that gives its number, so that the constant and the sentence cannot
+// differ: `concat!` takes a literal, not a constant.
+macro_rules! max_input_values {
+    () => {
+        64
+    };
+}
+macro_rules! max_args {
+    () => {
+        64
+    };
+}
+macro_rules! max_arg_chars {
+    () => {
+        512
+    };
+}
+
+/// The most values an `enum` input lists, as an `enum` field: the twin of
+/// `MAX_ENUM_VALUES` in `manifest.rs`, which says it again.
+const MAX_INPUT_VALUES: usize = max_input_values!();
 /// The most bytes of a `text` input's value.
 const MAX_TEXT_BYTES: usize = 65_536;
-/// The most tags of a `tags` input's value, and the most characters of
-/// each, as a `tags` field's.
-const MAX_TAGS: usize = 50;
-const MAX_TAG_CHARS: usize = 128;
-/// The most bytes of a `link` input's value, as an item's `url`.
-const MAX_LINK_BYTES: usize = 4096;
 /// The most bytes of the inputs together, as compact JSON.
 const MAX_INPUTS_BYTES: usize = 256 * 1024;
-/// The most arguments of a command binding, a group counted as one, and
+/// The most arguments of a command binding, each word and each member of a
+/// group counted, since each is one argument the program is handed; and
 /// the most characters of each word and of each group member.
-const MAX_ARGS: usize = 64;
-const MAX_ARG_CHARS: usize = 512;
+const MAX_ARGS: usize = max_args!();
+const MAX_ARG_CHARS: usize = max_arg_chars!();
+/// The most characters of a literal `cwd`.
+const MAX_CWD_CHARS: usize = 1024;
 /// The exit codes a command binding may give the meaning "refused": any
 /// but 0, which is success.
 const REFUSED_EXIT_CODES: RangeInclusive<i32> = 1..=255;
@@ -90,8 +108,9 @@ pub enum Effect {
     /// the owner's approval.
     Remote,
     /// This computer only, such as a worktree or a process: pressing it is
-    /// the decision. Only a command fulfils one, since plugin code has no
-    /// way to touch the computer.
+    /// the decision. Only a binding that runs on this computer (today a
+    /// command) fulfils one, since plugin code has no way to touch the
+    /// computer.
     Local,
 }
 
@@ -171,8 +190,8 @@ pub struct InputDecl {
     /// A `text` that may hold line breaks; only a `text` may be multiline.
     #[serde(default)]
     pub multiline: bool,
-    /// A run is refused without a value: absent, null, an empty text or an
-    /// empty list.
+    /// A run is refused without a value: absent, null, a text that is empty
+    /// or only white space, or an empty list.
     #[serde(default)]
     pub required: bool,
     /// An `enum` input's values, which it needs: 1 to 64, each once, with
@@ -202,15 +221,15 @@ pub struct OptionsFrom {
 pub struct ActionCommand {
     /// The `name` of one of the manifest's `[[commands]]`.
     pub name: String,
-    /// Its arguments. After [`Manifest::parse`], at most 64, a group
-    /// counted as one; each word and each group member 1 to 512 characters
-    /// with no hidden character; no group empty; and an argument holding
-    /// `{` or `}` is exactly one placeholder the action can fill.
+    /// Its arguments. After [`Manifest::parse`], at most 64 in all, each
+    /// member of a group counted; each word and each group member 1 to 512
+    /// characters with no hidden character; no group empty; and an argument
+    /// holding `{` or `}` is exactly one placeholder the action can fill.
     #[serde(default)]
     pub args: Vec<CommandArg>,
     /// The directory it runs in: after [`Manifest::parse`], an absolute
-    /// path or exactly one placeholder. Without one, or when the
-    /// placeholder gives none, the daemon's home.
+    /// path of at most 1024 characters or exactly one placeholder. Without
+    /// one, or when the placeholder gives none, the daemon's home.
     #[serde(default)]
     pub cwd: Option<String>,
     /// The longest one run may take: 1 to 1800 seconds, 60 when left out.
@@ -272,7 +291,7 @@ pub enum InputError {
     TooLong(String),
     #[error("input \"{0}\" is one line: it may not hold a line break")]
     LineBreak(String),
-    #[error("the inputs are larger than 256 KiB")]
+    #[error("the inputs are larger than {} KiB", MAX_INPUTS_BYTES / 1024)]
     TooLarge,
 }
 
@@ -300,18 +319,23 @@ impl ActionDecl {
     /// Checks the inputs given for a run against the declarations, and
     /// returns them: an object of declared keys only, each value as given.
     ///
+    /// For no value, leave an optional input out or give null; an empty
+    /// text is a text, and is no value to a placeholder. An empty value of
+    /// any other kind is checked as that kind: `""` is no number, date,
+    /// link or listed value, so it is refused, and `[]` is a `tags` value.
+    ///
     /// # Errors
     ///
     /// [`InputError`] when `inputs` is not an object; holds a key the
-    /// action does not declare; lacks a required input (absent, null, an
-    /// empty text or an empty list); or holds a value that does not fit:
-    /// a `text` is a string of at most 65,536 bytes, with no line break
-    /// (`\n`, `\r`, U+0085, U+2028, U+2029) unless it is multiline; a
-    /// `number` is finite; a `bool` true or false; a `datetime` an RFC 3339
-    /// string; an `enum` one of its listed values; `tags` at most 50
-    /// strings of at most 128 characters; a `link` an absolute `http` or
-    /// `https` URL written plainly, of at most 4 KiB, as an item's `url`.
-    /// The whole is at most 256 KiB as compact JSON.
+    /// action does not declare; lacks a required input (absent, null, a
+    /// text that is empty or only white space, or an empty list); or holds
+    /// a value that does not fit: a `text` is a string of at most 65,536
+    /// bytes, with no line break (`\n`, `\r`, U+0085, U+2028, U+2029)
+    /// unless it is multiline; a `number` is finite; a `bool` true or
+    /// false; a `datetime` an RFC 3339 string; an `enum` one of its listed
+    /// values; `tags` at most 50 strings of at most 128 characters; a `link`
+    /// an absolute `http` or `https` URL written plainly, of at most 4 KiB,
+    /// as an item's `url`. The whole is at most 256 KiB as compact JSON.
     pub fn check_inputs(&self, inputs: &Value) -> Result<Value, InputError> {
         let given = inputs.as_object().ok_or(InputError::NotAnObject)?;
         if given
@@ -329,7 +353,7 @@ impl ActionDecl {
                 }
                 continue;
             };
-            if decl.required && is_empty(value) {
+            if decl.required && is_blank(value) {
                 return Err(missing());
             }
             if !value.is_null() {
@@ -347,11 +371,13 @@ impl ActionDecl {
     }
 }
 
-/// No value for a required input: null, an empty text or an empty list.
-fn is_empty(value: &Value) -> bool {
+/// No value for a required input: null, a text that is empty or only white
+/// space, or an empty list. A text with content is kept as given, its
+/// spaces included.
+fn is_blank(value: &Value) -> bool {
     match value {
         Value::Null => true,
-        Value::String(s) => s.is_empty(),
+        Value::String(s) => s.trim().is_empty(),
         Value::Array(a) => a.is_empty(),
         _ => false,
     }
@@ -415,7 +441,7 @@ impl InputDecl {
             }
             FieldType::Link => {
                 let url = value.as_str().ok_or_else(wrong)?;
-                if url.len() > MAX_LINK_BYTES {
+                if url.len() > MAX_URL_BYTES {
                     return Err(InputError::TooLong(key()));
                 }
                 if !is_web_url(url) {
@@ -602,15 +628,22 @@ const INPUT_TWICE: &str = "its key is declared twice";
 const INPUT_REF: &str = "an input cannot be a ref";
 const VALUES_ONLY_ENUM: &str = "only an enum input may list values";
 const ENUM_NEEDS_VALUES: &str = "an enum input must list its values";
-const TOO_MANY_VALUES: &str = "it lists more than 64 values";
+const TOO_MANY_VALUES: &str = concat!("it lists more than ", max_input_values!(), " values");
 const VALUE_TWICE: &str = "it lists a value twice";
 const NO_TONE_OR_CATEGORY: &str = "an input's value takes neither a tone nor a category";
 const MULTILINE_ONLY_TEXT: &str = "only a text input may be multiline";
 const OPTIONS_ONLY_TEXT: &str = "only a text input may take its options from a resource";
 const OPTIONS_UNKNOWN: &str = "options_from names a resource the manifest does not declare";
-const TOO_MANY_ARGS: &str = "there are more than 64 arguments, counting each group as one";
-const BAD_WORD: &str =
-    "a word or a group member is empty, longer than 512 characters or holds a hidden character";
+const TOO_MANY_ARGS: &str = concat!(
+    "there are more than ",
+    max_args!(),
+    " arguments, counting each member of a group"
+);
+const BAD_WORD: &str = concat!(
+    "a word or a group member is empty, longer than ",
+    max_arg_chars!(),
+    " characters or holds a hidden character"
+);
 const EMPTY_GROUP: &str = "a group is empty";
 const NOT_ONE_PLACEHOLDER: &str = "an argument holding { or } is not exactly one placeholder";
 const NO_ROW: &str = "a row placeholder needs an action whose scope is row or selection";
@@ -747,7 +780,16 @@ fn check_binding(a: &ActionDecl, c: &ActionCommand, m: &Manifest) -> Result<(), 
         action: action(),
         why,
     };
-    if c.args.len() > MAX_ARGS {
+    // What the program is handed: each word, and each member of a group.
+    let handed: usize = c
+        .args
+        .iter()
+        .map(|arg| match arg {
+            CommandArg::Word(_) => 1,
+            CommandArg::Group(members) => members.len(),
+        })
+        .sum();
+    if handed > MAX_ARGS {
         return Err(bad_args(TOO_MANY_ARGS));
     }
     for arg in &c.args {
@@ -772,7 +814,12 @@ fn check_binding(a: &ActionDecl, c: &ActionCommand, m: &Manifest) -> Result<(), 
     if let Some(cwd) = &c.cwd {
         let usable = match Placeholder::parse(cwd) {
             Some(p) => check_placeholder(p, a, m).is_ok(),
-            None => is_absolute(cwd) && !cwd.contains(['{', '}']) && !cwd.chars().any(hidden),
+            None => {
+                is_absolute(cwd)
+                    && cwd.chars().count() <= MAX_CWD_CHARS
+                    && !cwd.contains(['{', '}'])
+                    && !cwd.chars().any(hidden)
+            }
         };
         if !usable {
             return Err(ManifestError::BadActionCwd { action: action() });

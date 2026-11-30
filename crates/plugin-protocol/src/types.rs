@@ -10,7 +10,7 @@ const MAX_FIELDS_BYTES: usize = 64 * 1024;
 const MAX_TITLE_CHARS: usize = 512;
 const MAX_ID_BYTES: usize = 4 * 1024;
 const MAX_CURSOR_BYTES: usize = 4 * 1024;
-const MAX_URL_BYTES: usize = 4 * 1024;
+pub(crate) const MAX_URL_BYTES: usize = 4 * 1024;
 const MAX_VERSION_BYTES: usize = 4 * 1024;
 
 /// One sync call: which resource to fetch, from which cursor, with which settings.

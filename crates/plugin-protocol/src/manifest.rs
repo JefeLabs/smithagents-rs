@@ -1262,6 +1262,7 @@ impl Manifest {
     /// view, a tool or an icon breaks, each rule a command's `env` breaks, a
     /// `from_command` naming a command that has `env`, and each rule
     /// `[provides.secrets]`, `[provides.agent]` and their bindings break.
+    /// So has each rule `[[actions]]`, their inputs and bindings break.
     ///
     /// A role, shape, category or `plan_windows` word this build does not
     /// know is not an error: the manifest loads, and [`Manifest::notes`]

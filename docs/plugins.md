@@ -518,20 +518,22 @@ inputs = [
 - **`applies_to`**: `resource` is a resource kind of the manifest, or a
   list of them (`resource = ["issue", "pull_request"]`, for an action that
   works the same on both), 1 to 16, each once. `scope` is `row` (one
-  record at a time), `selection` (1 to 50 records at once, each a run of
-  its own) or `resource` (the list as a whole, no record). An action
-  without `applies_to` is the plugin's own, offered in its tools' toolbar.
-- **`inputs`** are what a person gives the action, at most 16, drawn as
-  settings are. Each has a `key` in a field key's form
+  record at a time), `selection` (1 to 50 records at once, each to be a
+  run of its own) or `resource` (the list as a whole, no record). An
+  action without `applies_to` is the plugin's own, for the toolbar of its
+  tools once the app offers actions.
+- **`inputs`** are what a person gives the action, at most 16, for the app
+  to draw as it draws settings. Each has a `key` in a field key's form
   (`^[a-z][a-z0-9_]{0,63}$`, once in the action), a `label` and a field
   `type` other than `ref`. `required = true` refuses a run without a value
-  (absent, null, an empty text or an empty list). A `text` input is one
-  line unless `multiline = true`, which only a `text` may have. An `enum`
-  input lists its `values`, 1 to 64, each value and label as a field's and
-  once, with no `tone` or `category`. A `text` input may take its choices
-  from the records of a resource of the manifest:
-  `options_from = { resource = "area" }`. The records an action applies
-  to reach it without being inputs.
+  (absent, null, a text that is empty or only white space, or an empty
+  list); a text with content is kept as given, its spaces included. A
+  `text` input is one line unless `multiline = true`, which only a `text`
+  may have. An `enum` input lists its `values`, 1 to 64, each value and
+  label as a field's and once, with no `tone` or `category`. A `text`
+  input may take its choices from the records of a resource of the
+  manifest: `options_from = { resource = "area" }`. The records an action
+  applies to reach it without being inputs.
 - A plugin declares at most 32 actions. An action's full address is
   `<plugin id>:<action id>`, so never change an action's id once it has
   shipped.
@@ -547,11 +549,17 @@ compact JSON. A refusal names a declared input at most
 (`input "body" is required`), never a value or a key the caller sent
 (`an input is not one this action takes`).
 
+For no value, leave an optional input out or give null; an empty text is
+a text, and is no value to a placeholder. An empty value of any other
+kind is checked as that kind: `""` is no number, date, link or listed
+value, so it is refused, and `[]` is a `tags` value.
+
 **What fulfils it.** The plugin's own code, or one of its commands:
 
-- *Its code*: an action without a binding. Two calls join the contract for
-  it (`plan_action` and `complete_action`) in contract 2: under contract 1,
-  such an action refuses the manifest.
+- *Its code*: an action without a binding, which needs contract 2: under
+  contract 1, such an action refuses the manifest. Contract 2, with the two
+  calls by which a plugin's code plans an action and reads its answers
+  (`plan_action` and `complete_action`), comes with a later build.
 - *A command* (built-in plugins only): `[actions.command]` binds the
   action to one of the manifest's `[[commands]]`, under contract 1 too. A
   `local` action must be fulfilled this way, since plugin code has no way
@@ -587,18 +595,22 @@ output = "json"               # or "none", the default
   and never its value: `{row.area} has no value`, `{row.area} begins with
   "-", so it could be read as an option`, and `{row.area} holds a NUL or a
   line break`.
-- **`cwd`** is an absolute path, or exactly one placeholder (of the same
-  kinds) whose value is one. Without `cwd`, with a placeholder that has no
-  value, or with a relative path, the command runs in the daemon's home; a
-  value holding a NUL or a line break refuses the run.
-- **`args`** are at most 64, a group counted as one; each word and each
-  group member is 1 to 512 characters with no
+- **A negative number can never fill a placeholder**: it begins with `-`.
+- **`cwd`** is an absolute path of at most 1024 characters, or exactly one
+  placeholder (of the same kinds) whose value is one. Without `cwd`, with a
+  placeholder that has no value, or with a relative path, the command runs
+  in the daemon's home; a value holding a NUL or a line break refuses the
+  run.
+- **`args`** are at most 64 in all, each member of a group counted, since
+  each is one argument the program is handed; each word and each group
+  member is 1 to 512 characters with no
   [hidden character](#the-manifest); no group is empty.
 - **`timeout_secs`** is 1 to 1800 seconds. **`refused_exit`** lists the
-  exit codes, each 1 to 255 and once, that mean the action was refused:
-  exit 0 is done, and any other code is failed. With **`output = "json"`**
-  the command's output is read as one JSON document, whose string
-  `message` is shown.
+  exit codes, each 1 to 255 and once, that mean the action was refused.
+  Once a later build carries runs out, exit 0 will be done, a code listed
+  there refused, and any other code failed; with **`output = "json"`** the
+  command's output will be read as one JSON document, and its string
+  `message` shown.
 
 **Refusals.** Each rule above is checked when the manifest is read, and a
 manifest that breaks one is refused, as every other broken rule is
@@ -617,8 +629,9 @@ A daemon built before actions refuses any manifest with `[[actions]]`, a
 contract-1 one included, as `plugin.toml is not valid TOML for a plugin
 manifest (line <n>)` (an unknown key), not by its contract.
 
-This build reads and checks the declaration; carrying out a run is
-[not built yet](#not-built-yet).
+This build reads and checks the declaration only: nothing shows, offers
+or carries out an action yet, and contract 2 comes with a later build
+([not built yet](#not-built-yet)).
 
 ## Icons
 
@@ -2820,11 +2833,11 @@ Do not paste it into a bug report; it is not in the daemon's log by design.
 | Feedback: one `gh` call; `gh auth status` and `gh repo view` | 60 seconds; 5 seconds |
 | Feedback: a local git command | 60 seconds |
 | Actions per plugin; resources one action applies to; inputs of an action | 32; 1 to 16; 16 |
-| Records of one run request of a `selection` action | 1 to 50 |
+| Records of one run request of a `selection` action (nothing carries out a run yet) | 1 to 50 |
 | Values of an `enum` input; one value or label | 64; 128 characters |
 | A `text` input; a `tags` input; a `link` input | 65,536 bytes; 50 tags, each at most 128 characters; 4 KiB |
 | An action's inputs together, as compact JSON | 256 KiB |
-| An action's command: arguments (a group counts as one); one word or group member | 64; 1 to 512 characters |
+| An action's command: arguments (each member of a group counts as one); one word or group member; a literal `cwd` | 64; 1 to 512 characters; 1 to 1024 characters |
 | An action's command: `timeout_secs`; `refused_exit` codes | 1 to 1800 seconds (60 when left out); 1 to 255, each once |
 
 The feedback sentences print sizes as "MB" (`10 MB`, `100 MB`); they are

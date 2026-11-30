@@ -229,6 +229,22 @@ fn an_action_is_read_with_its_command_binding() {
 }
 
 #[test]
+fn a_binding_takes_no_key_it_does_not_know_and_an_action_needs_its_effect() {
+    // A binding cannot be given a shell or variables of its own: an
+    // unknown key in `[actions.command]` is not a manifest.
+    for to in [
+        "output = \"json\"\nshell = true\n",
+        "output = \"json\"\n\n[actions.command.env]\nTOKEN = \"token\"\n",
+    ] {
+        let err = parse(&change(&work_finish(), "output = \"json\"\n", to)).unwrap_err();
+        assert!(matches!(err, ManifestError::Toml { .. }), "{to}: {err:?}");
+    }
+    // Nor is an action that does not say what it changes: none is assumed.
+    let err = parse(&change(&work_finish(), "effect = \"local\"\n", "")).unwrap_err();
+    assert!(matches!(err, ManifestError::Toml { .. }), "{err:?}");
+}
+
+#[test]
 fn a_manifest_without_actions_reads_as_before() {
     // Two manifests no task of this plan gives actions (GitHub's gets them
     // in Task 11).
@@ -514,7 +530,7 @@ fn cases() -> Vec<(String, ManifestError)> {
             bad_input("state", "it lists more than 64 values"),
         ),
         (
-            state(r#"{ value = "open", label = "Open Shut" }"#),
+            state("{ value = \"open\", label = \"Open\u{2028}Shut\" }"),
             ManifestError::BadText {
                 field: "action \"finish\" input \"state\" value 1 label".into(),
                 max: 128,
@@ -561,7 +577,11 @@ fn cases() -> Vec<(String, ManifestError)> {
         ),
         // The binding.
         (
-            change(&finish, "name = \"work\"", "name = \"nope\""),
+            change(
+                &finish,
+                "[actions.command]\nname = \"work\"",
+                "[actions.command]\nname = \"nope\"",
+            ),
             ManifestError::ActionUnknownCommand { action: action() },
         ),
         (
@@ -618,9 +638,15 @@ fn cases() -> Vec<(String, ManifestError)> {
             change(&finish, r#"["--task", "{row.task}"]"#, "[]"),
             bad_args("a group is empty"),
         ),
+        // A group's members count toward the 64: 63 words and a group of
+        // two are 65.
         (
-            finish_args(&format!(r#"{}, ["--task", "{{row.task}}"]"#, words(64))),
-            bad_args("there are more than 64 arguments, counting each group as one"),
+            finish_args(&format!(r#"{}, ["--task", "{{row.task}}"]"#, words(63))),
+            bad_args("there are more than 64 arguments, counting each member of a group"),
+        ),
+        (
+            finish_args(&format!("[{}]", words(65))),
+            bad_args("there are more than 64 arguments, counting each member of a group"),
         ),
         (
             finish_args(&format!("\"{}\"", "x".repeat(513))),
@@ -652,6 +678,14 @@ fn cases() -> Vec<(String, ManifestError)> {
         ),
         (
             change(&finish, "cwd = \"{row.project_root}\"", "cwd = \"/path/to\\nx\""),
+            ManifestError::BadActionCwd { action: action() },
+        ),
+        (
+            change(
+                &finish,
+                "cwd = \"{row.project_root}\"",
+                &format!("cwd = \"/{}\"", "x".repeat(1024)),
+            ),
             ManifestError::BadActionCwd { action: action() },
         ),
         (
@@ -696,9 +730,49 @@ fn the_limits_themselves_are_allowed() {
     let thirty_two = (0..32)
         .map(|n| change(FINISH, "id = \"finish\"", &format!("id = \"finish{n}\"")))
         .collect::<String>();
-    let words = vec!["\"w\""; 63].join(", ");
+    // 62 words and a group of two: 64 arguments in all.
+    let words = vec!["\"w\""; 62].join(", ");
+    let fifteen_resources = (1..=15)
+        .map(|n| {
+            format!("\n[[resources]]\nkind = \"r{n}\"\nlabel = \"R{n}\"\ninterval_secs = 300\n")
+        })
+        .collect::<String>();
+    let all_sixteen = (1..=15)
+        .map(|n| format!("\"r{n}\""))
+        .fold("\"effort\"".to_string(), |all, kind| {
+            format!("{all}, {kind}")
+        });
+    let sixty_four_values = (0..64)
+        .map(|n| format!("{{ value = \"v{n}\", label = \"V{n}\" }}"))
+        .collect::<Vec<_>>()
+        .join(", ");
     for text in [
         format!("{WORK}{thirty_two}"),
+        // The fifteen declare no field, so the binding names none.
+        change(
+            &change(
+                &change(
+                    &format!("{WORK}{fifteen_resources}{FINISH}"),
+                    "resource = \"effort\"",
+                    &format!("resource = [{all_sixteen}]"),
+                ),
+                ARGS,
+                r#"args = ["finish", "{row.id}"]"#,
+            ),
+            "cwd = \"{row.project_root}\"\n",
+            "",
+        ),
+        with_inputs(
+            &finish,
+            &format!(
+                "  {{ key = \"state\", label = \"State\", type = \"enum\", values = [{sixty_four_values}] }},"
+            ),
+        ),
+        change(
+            &finish,
+            "cwd = \"{row.project_root}\"",
+            &format!("cwd = \"/{}\"", "é".repeat(1023)),
+        ),
         change(
             &finish,
             "id = \"finish\"",
@@ -1131,6 +1205,11 @@ fn inputs_are_checked_against_their_declarations() {
             .unwrap_err(),
         InputError::TooLong("page".into())
     );
+    let longest_link = format!("https://example.com/{}", "p".repeat(4096 - 20));
+    assert_eq!(longest_link.len(), 4096);
+    assert!(a
+        .check_inputs(&json!({"body": "x", "page": longest_link}))
+        .is_ok());
     assert_eq!(
         a.check_inputs(&json!([])).unwrap_err(),
         InputError::NotAnObject
@@ -1201,4 +1280,72 @@ fn inputs_are_checked_against_their_declarations() {
     ] {
         assert_eq!(e.to_string(), text);
     }
+}
+
+#[test]
+fn for_no_value_an_optional_input_is_left_out_or_null() {
+    let a = comment();
+    // An empty text is a text, kept as given.
+    assert_eq!(
+        a.check_inputs(&json!({"body": "x", "title": ""})).unwrap(),
+        json!({"body": "x", "title": ""})
+    );
+    // An empty value of a number, a date, a link or a choice is refused by
+    // its kind.
+    let wrong = |key: &str, expected| InputError::WrongType {
+        key: key.into(),
+        expected,
+    };
+    for (given, expected) in [
+        (
+            json!({"body": "x", "count": ""}),
+            wrong("count", FieldType::Number),
+        ),
+        (
+            json!({"body": "x", "when": ""}),
+            wrong("when", FieldType::Datetime),
+        ),
+        (
+            json!({"body": "x", "page": ""}),
+            wrong("page", FieldType::Link),
+        ),
+        (
+            json!({"body": "x", "state": ""}),
+            InputError::NotListed("state".into()),
+        ),
+    ] {
+        assert_eq!(a.check_inputs(&given).unwrap_err(), expected, "{given}");
+    }
+    // Left out or null, each is no value.
+    let none = json!({"body": "x", "count": null, "when": null, "page": null, "state": null});
+    assert_eq!(a.check_inputs(&none).unwrap(), none);
+    assert_eq!(
+        a.check_inputs(&json!({"body": "x"})).unwrap(),
+        json!({"body": "x"})
+    );
+}
+
+#[test]
+fn a_required_text_of_only_white_space_is_missing_and_one_with_content_is_kept_as_given() {
+    let a = comment();
+    for body in [" ", "   ", " \t\n\r\n ", "\u{a0}\u{3000}"] {
+        assert_eq!(
+            a.check_inputs(&json!({ "body": body })).unwrap_err(),
+            InputError::Missing("body".into()),
+            "{body:?}"
+        );
+    }
+    for body in ["  hi  ", "\n first line\n\n", " . "] {
+        assert_eq!(
+            a.check_inputs(&json!({ "body": body })).unwrap(),
+            json!({ "body": body }),
+            "{body:?}"
+        );
+    }
+    // A text that is not required is a text, blank or not.
+    assert_eq!(
+        a.check_inputs(&json!({"body": "x", "title": "   "}))
+            .unwrap(),
+        json!({"body": "x", "title": "   "})
+    );
 }
