@@ -1982,10 +1982,33 @@ async fn a_stopped_link_keeps_its_relay_port_and_holds_nothing_else() {
         );
 
         drop_promptly(link).await;
-        drop(
-            std::net::TcpListener::bind(("127.0.0.1", relay))
-                .expect("the relay's port is free once the link is dropped"),
-        );
+        drop(bind_once_freed(relay).await);
+    }
+}
+
+/// `port` bound on the loopback address again, once the socket that held
+/// it here was dropped. The system handed it out and it has just been
+/// freed, so any other socket of this computer can take it in between: it
+/// is asked again every 20 ms for two seconds, and only then does the test
+/// fail, saying what held it as far as that can be told (a listener
+/// answers a connection; a connection's own end does not).
+async fn bind_once_freed(port: u16) -> std::net::TcpListener {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match std::net::TcpListener::bind(("127.0.0.1", port)) {
+            Ok(listener) => return listener,
+            Err(_) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => {
+                let at = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+                let holder = match std::net::TcpStream::connect_timeout(&at, WAIT) {
+                    Ok(_) => "a listener, which answered a connection",
+                    Err(_) => "no listener: a connection's own end, or a socket not listening",
+                };
+                panic!("the relay's port is free once the link is dropped: {e}; it is held by {holder}");
+            }
+        }
     }
 }
 
