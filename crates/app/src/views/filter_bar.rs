@@ -32,12 +32,13 @@
 //! too ([`sort_entries`]: two entries for each sortable column, at most
 //! [`MAX_SORT_COLUMNS`] of them, then the view's own sort; the one in effect
 //! checked). It scrolls and is at most [`MENU_WIDTH`] wide, as a filter menu
-//! is, and each entry is one line cut with an ellipsis inside it
-//! ([`SORT_ENTRY_WIDTH`]). Its tooltip and name say the sort in effect
-//! ([`sort_name`]). A choice sets that sort at once through the table's
-//! [`ToolTable::sort_to`], where a click on a header ends too, and the table
-//! reads its first page again in it. The bar is drawn while it has a chip,
-//! `Reset filters` or `Sort`.
+//! is, and each entry is one line cut with an ellipsis inside it, at every
+//! text scale ([`sort_entry_width`]). Its tooltip and name say the sort in
+//! effect ([`sort_name`]). A choice sets that sort at once through the
+//! table's [`ToolTable::sort_to`], where a click on a header ends too, and
+//! the table reads its first page again in it; choosing the entry already in
+//! effect asks nothing. The bar is drawn while it has a chip, `Reset
+//! filters` or `Sort`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -51,8 +52,8 @@ use gpui_kit::component::{h_flex, v_flex, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, Anchor, AnyElement, App, AppContext as _, Context, ElementId, Entity, EventEmitter,
-    FocusHandle, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Render, Role,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task,
+    FocusHandle, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
+    Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task,
     TestSupportExt as _, WeakEntity, Window,
 };
 use serde_json::{Map, Value};
@@ -113,11 +114,11 @@ pub const FILTER_EDITOR_NOTE_ID: &str = "filters-editor-note";
 pub const CHIP_WIDTH: f32 = 240.;
 /// The widest a menu is drawn; each item is cut with an ellipsis.
 const MENU_WIDTH: f32 = 320.;
-/// The widest a Sort menu entry is drawn, so a long one is cut with an
-/// ellipsis inside its item: the menu's width less its padding and an
-/// item's (4 and 8 px a side) and an item's check and gap (12 and 4 px), as
-/// the kit draws them. The kit's item never shrinks an entry to fit.
-const SORT_ENTRY_WIDTH: f32 = MENU_WIDTH - 40.;
+/// How much narrower than the menu a Sort menu entry is drawn
+/// ([`sort_entry_width`]), in rems: the menu's padding and an item's (4 and
+/// 8 px a side at 16 px a rem) and an item's check and gap (12 and 4 px), as
+/// the kit draws them; all of them grow with the text scale.
+const SORT_ENTRY_INSET_REMS: f32 = 2.5;
 /// The width of an input on the editor line.
 const INPUT_WIDTH: f32 = 180.;
 
@@ -349,8 +350,16 @@ impl FilterBar {
     }
 
     /// A Sort menu's choice: the table sorts so at once, as after a click
-    /// on a header.
+    /// on a header. The entry already in effect asks nothing.
     fn sort_to(&mut self, choice: SortChoice, window: &mut Window, cx: &mut Context<Self>) {
+        let in_effect = self
+            .sort_entries(cx)
+            .iter()
+            .any(|entry| entry.checked && entry.choice == choice);
+        if in_effect {
+            tracing::debug!("the sort chosen is the one in effect; nothing is read");
+            return;
+        }
         self.table.update(cx, |table, cx| {
             table.delegate_mut().sort_to(choice, window, cx)
         });
@@ -812,6 +821,14 @@ fn fill_menu(
     )
 }
 
+/// The widest a Sort menu entry is drawn in `window`, so a long one is cut
+/// with an ellipsis inside its item: [`MENU_WIDTH`] less
+/// [`SORT_ENTRY_INSET_REMS`] at the window's text scale. The kit's item
+/// never shrinks an entry to fit.
+fn sort_entry_width(window: &Window) -> Pixels {
+    px(MENU_WIDTH) - window.rem_size() * SORT_ENTRY_INSET_REMS
+}
+
 /// The Sort menu: `entries`, each one line, cut, named by its text, the
 /// one in effect checked; choosing one sets it through `bar`.
 fn fill_sort_menu(
@@ -822,8 +839,8 @@ fn fill_sort_menu(
     menu = menu.scrollable(true).max_w(px(MENU_WIDTH));
     for (ix, entry) in entries.into_iter().enumerate() {
         let (bar, choice, text) = (bar.clone(), entry.choice, entry.text);
-        let line = move |_: &mut Window, _: &mut App| {
-            entry_line(sort_item_id(ix), text.clone(), Role::Group).max_w(px(SORT_ENTRY_WIDTH))
+        let line = move |window: &mut Window, _: &mut App| {
+            entry_line(sort_item_id(ix), text.clone(), Role::Group).max_w(sort_entry_width(window))
         };
         menu = menu.item(
             PopupMenuItem::element(line)

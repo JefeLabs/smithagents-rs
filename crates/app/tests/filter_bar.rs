@@ -1259,7 +1259,7 @@ fn the_sort_menu_sets_a_sort_from_the_keyboard_through_the_headers_path(cx: &mut
     frame(cx, window);
 
     // The menu again, which says what the header set; its last entry, the
-    // view's own sort, reads its first page again.
+    // view's own sort, is the one in effect: choosing it asks nothing.
     tab_to(cx, window, SORT_BUTTON_ID.into());
     press(cx, window, "enter");
     assert_eq!(sort_choices(cx, window), issue_sorts(true));
@@ -1268,8 +1268,7 @@ fn the_sort_menu_sets_a_sort_from_the_keyboard_through_the_headers_path(cx: &mut
     }
     press(cx, window, "enter");
     assert!(!menu_open(cx, window));
-    assert_eq!(tools.items_params().len(), sent + 3);
-    assert_eq!(last_items(tools), first_page(preset()));
+    assert_eq!(tools.items_params().len(), sent + 2, "asks nothing");
     assert_eq!(label_of(cx, window, SORT_BUTTON_ID).as_deref(), Some(own));
 
     // Space opens it, Escape closes it: nothing more is asked, and the
@@ -1279,7 +1278,7 @@ fn the_sort_menu_sets_a_sort_from_the_keyboard_through_the_headers_path(cx: &mut
     press(cx, window, "escape");
     assert!(!menu_open(cx, window));
     assert!(focused(cx, window, SORT_BUTTON_ID));
-    assert_eq!(tools.items_params().len(), sent + 3);
+    assert_eq!(tools.items_params().len(), sent + 2);
 }
 
 #[gpui_kit::test]
@@ -1324,6 +1323,54 @@ fn the_sort_menus_column_labels_are_cleaned_bounded_and_on_one_line(cx: &mut Tes
         label_of(cx, window, SORT_BUTTON_ID),
         Some(format!("Sort: {shown}, ascending"))
     );
+}
+
+// At a larger text scale the kit's paddings, its check and its gap grow
+// with the text: a long entry is still cut inside its item.
+#[gpui_kit::test]
+fn a_long_sort_entry_stays_inside_its_item_at_a_larger_text_scale(cx: &mut TestAppContext) {
+    let mut status = github_status();
+    for field in &mut status.resources[2].fields {
+        if field.key == "comments" {
+            field.label = format!("Comments {}", "x".repeat(300));
+        }
+    }
+    let (opened, _view) = open_tool(cx, status, "github:issues", vec![issue(7, "Crash on save")]);
+    let window = opened.window;
+    opened.state.update(cx, |state, cx| {
+        let mut settings = state.appearance_settings().clone();
+        settings.text_scale = 1.5;
+        state.set_appearance(settings, cx);
+    });
+    frame(cx, window);
+    with_window(cx, window, |window, _| {
+        assert_eq!(
+            window.rem_size(),
+            px(24.),
+            "the text scale reached the window"
+        );
+    });
+    click(cx, window, SORT_BUTTON_ID);
+    with_window(cx, window, |window, _| {
+        let popup = window.find("popup-menu").bounds();
+        assert!(popup.size.width <= px(320.), "{popup:?}");
+        let menu = window.within("popup-menu");
+        let items = menu.find_all_by_role(Role::MenuItem);
+        for ix in [2, 3] {
+            let long = menu.find(sort_item_id(ix));
+            let item = items
+                .iter()
+                .find(|item| long.path().starts_with(item.path()))
+                .expect("each entry is a menu item")
+                .bounds();
+            let long = long.bounds();
+            assert!(
+                long.left() >= item.left() && long.right() <= item.right(),
+                "{ix}: {long:?} in {item:?}"
+            );
+            assert!(item.right() <= popup.right(), "{ix}: {item:?} in {popup:?}");
+        }
+    });
 }
 
 #[gpui_kit::test]

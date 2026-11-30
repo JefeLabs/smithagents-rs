@@ -1446,6 +1446,134 @@ fn a_collapse_that_removes_the_selected_child_selects_its_parent(cx: &mut TestAp
     assert_eq!(shown(cx, &opened), main());
 }
 
+// Right on a row whose expansion is the twenty-first: it expands through
+// the disclosure's own toggle, so the oldest expansion collapses, and the
+// selection stays on the row, a row higher.
+#[gpui_kit::test]
+fn right_on_a_twenty_first_row_collapses_the_oldest_expansion(cx: &mut TestAppContext) {
+    let (opened, view) = github_tool(cx, "github:repos");
+    let (window, tools) = (opened.window, &opened.tools);
+    let names: Vec<String> = (0..21).map(|n| format!("repo{n:02}")).collect();
+    tools.answer_items(Ok(page(
+        names.iter().map(|name| repository(name)).collect(),
+        None,
+    )));
+    frame(cx, window);
+    with_window(cx, window, |window, _| window.activate_window());
+    // Twenty rows expanded by their disclosures, each followed by its
+    // "Loading…": record `n` is row `2n`, and repo20 row 40.
+    for n in 0..20 {
+        scroll_to_row(cx, &opened, &view, 2 * n);
+        click(cx, window, disclosure_id(n));
+    }
+    scroll_to_row(cx, &opened, &view, 40);
+    click(cx, window, "table-cell-40:1");
+    assert_eq!(selected_row(cx, &view), Some(40));
+    let asked = tools.items_params().len();
+
+    press(cx, window, "right");
+    let params = tools.items_params();
+    assert_eq!(params.len(), asked + 1, "the expansion's one read");
+    assert_eq!(
+        params[asked].1.parent.as_deref(),
+        Some("github.com/octo/repo20")
+    );
+    assert_eq!(titles(cx, &view, 0)[1], "octo/repo01", "repo00 collapsed");
+    assert_eq!(selected_row(cx, &view), Some(39));
+    assert_eq!(titles(cx, &view, 0)[39], "octo/repo20");
+    assert_eq!(titles(cx, &view, 0)[40], "Loading…");
+    assert_eq!(
+        shown(cx, &opened),
+        Some(("repository".to_owned(), "octo/repo20".to_owned()))
+    );
+}
+
+// A collapse that removes the selected children note selects its parent's
+// row, as one that removes a selected child row does.
+#[gpui_kit::test]
+fn a_collapse_that_removes_a_selected_children_note_selects_its_parent(cx: &mut TestAppContext) {
+    let (opened, view) = github_tool(cx, "github:repos");
+    let (window, tools) = (opened.window, &opened.tools);
+    tools.answer_items(Ok(page(
+        vec![repository("alpha"), repository("beta")],
+        None,
+    )));
+    frame(cx, window);
+    click(cx, window, "table-cell-0:1");
+    click(cx, window, disclosure_id(0));
+    for answer in [None, Some(page(vec![], None))] {
+        // While read ("Loading…"), and once answered with none ("None.").
+        if let Some(answer) = answer {
+            tools.answer_items(Ok(answer));
+            frame(cx, window);
+            click(cx, window, disclosure_id(0));
+        }
+        let note = titles(cx, &view, 0)[1].clone();
+        click(cx, window, "table-cell-1:0");
+        assert_eq!(selected_row(cx, &view), Some(1), "{note}");
+        click(cx, window, disclosure_id(0));
+        assert_eq!(titles(cx, &view, 0), ["octo/alpha", "octo/beta"], "{note}");
+        assert_eq!(selected_row(cx, &view), Some(0), "{note}");
+        assert_eq!(
+            shown(cx, &opened),
+            Some(("repository".to_owned(), "octo/alpha".to_owned())),
+            "{note}"
+        );
+    }
+}
+
+// Right into a child below the bottom of the table's view brings it in at
+// the bottom, so its parent's row stays in view above it.
+#[gpui_kit::test]
+fn right_into_a_child_below_the_view_brings_it_in_at_the_bottom(cx: &mut TestAppContext) {
+    let (opened, view) = github_tool(cx, "github:repos");
+    let (window, tools) = (opened.window, &opened.tools);
+    let names: Vec<String> = (0..60).map(|n| format!("repo{n:02}")).collect();
+    tools.answer_items(Ok(page(
+        names.iter().map(|name| repository(name)).collect(),
+        None,
+    )));
+    frame(cx, window);
+    with_window(cx, window, |window, _| window.activate_window());
+    let shown_rows = |cx: &mut TestAppContext| -> Vec<usize> {
+        with_window(cx, window, |window, _| {
+            let table = window.find(TOOL_TABLE_ID).bounds();
+            (0..61)
+                .filter(|row| {
+                    window
+                        .try_find(format!("table-cell-{row}:1"))
+                        .is_some_and(|cell| {
+                            let cell = cell.bounds();
+                            cell.top() >= table.top() && cell.bottom() <= table.bottom()
+                        })
+                })
+                .collect()
+        })
+    };
+    let last = *shown_rows(cx).last().expect("rows in view");
+    assert!(last < 59, "the table scrolls: {last}");
+    click(cx, window, format!("table-cell-{last}:1"));
+    assert_eq!(selected_row(cx, &view), Some(last));
+    let last = *shown_rows(cx).last().unwrap();
+    assert_eq!(
+        selected_row(cx, &view),
+        Some(last),
+        "the selection is the last row in view"
+    );
+
+    press(cx, window, "right");
+    tools.answer_items(Ok(page(
+        vec![branch(&format!("repo{last:02}"), "main")],
+        None,
+    )));
+    frame(cx, window);
+    press(cx, window, "right");
+    assert_eq!(selected_row(cx, &view), Some(last + 1));
+    let rows = shown_rows(cx);
+    assert!(rows.contains(&(last + 1)), "the child is in view: {rows:?}");
+    assert!(rows.contains(&last), "its parent stays in view: {rows:?}");
+}
+
 #[gpui_kit::test]
 fn tab_crosses_the_table_in_one_stop(cx: &mut TestAppContext) {
     let (opened, view) = github_tool(cx, "github:repos");

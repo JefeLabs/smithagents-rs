@@ -983,15 +983,17 @@ fn ticket_shown_with(cx: &mut TestAppContext, command_timeout: Option<Duration>)
     (opened, alpha)
 }
 
-/// What "Create intent" sends for issue #`n`, `repo` the default.
-fn request_for(n: u64, repo: &Repo) -> RecordIntentRequest {
+/// What "Create intent" sends for issue #`n`, which names its repository:
+/// no repository, so the daemon makes the intent in the ticket's own or
+/// refuses.
+fn request_for(n: u64) -> RecordIntentRequest {
     RecordIntentRequest {
         record: RecordRef {
             plugin_id: "github".into(),
             resource: "issue".into(),
             id: format!("github.com/octo/alpha#{n}"),
         },
-        repo_id: Some(repo.id),
+        repo_id: None,
     }
 }
 
@@ -1004,7 +1006,7 @@ fn intent_from(n: u64, repo: &Repo) -> Intent {
         Phase::Polishing { pass: 1 },
     );
     made.repo_id = repo.id;
-    made.origin = Some(IntentOrigin::Record(request_for(n, repo).record));
+    made.origin = Some(IntentOrigin::Record(request_for(n).record));
     made
 }
 
@@ -1025,7 +1027,7 @@ fn create_intent(cx: &mut TestAppContext, window: WindowHandle<Root>) {
 
 #[gpui_kit::test]
 fn creating_an_intent_from_a_ticket_asks_first(cx: &mut TestAppContext) {
-    let (opened, alpha) = ticket_shown(cx);
+    let (opened, _) = ticket_shown(cx);
     let (window, tools) = (opened.window, opened.tools.clone());
     with_window(cx, window, |window, _| window.activate_window());
 
@@ -1121,8 +1123,87 @@ fn creating_an_intent_from_a_ticket_asks_first(cx: &mut TestAppContext) {
     assert!(dialog_open(cx, window), "it asks at each press");
     click(cx, window, CREATE_INTENT_CONFIRM_ID);
     assert!(!dialog_open(cx, window));
-    assert_eq!(tools.record_intents(), [request_for(7, &alpha)]);
+    assert_eq!(tools.record_intents(), [request_for(7)]);
     assert_eq!(disabled(cx, window, create_button()), Some(true));
+}
+
+// A ticket that names no repository goes to the repository the create
+// screen would preselect, and the question names it: the owner reads where
+// a model will read before anything is sent.
+#[gpui_kit::test]
+fn a_ticket_that_names_no_repository_goes_where_the_question_says(cx: &mut TestAppContext) {
+    let (alpha, mut beta) = (alpha(), alpha());
+    beta.id = RepoId::new();
+    beta.path = "/path/to/be\u{202e}ta".into();
+    beta.created_at += TimeDelta::days(1);
+    let opened = open_with(
+        cx,
+        ShellOptions {
+            model: model_with(vec![], vec![], vec![beta.clone(), alpha.clone()]),
+            ..Default::default()
+        },
+    );
+    let (window, tools) = (opened.window, opened.tools.clone());
+    load(cx, &opened, vec![github_status()]);
+    open_tool(cx, &opened, "github:issues");
+    let mut nine = issue(9, "No home");
+    nine.fields.as_object_mut().unwrap().remove("repository");
+    tools.answer_items(Ok(page(vec![nine, issue(7, "Crash on save")], None)));
+    frame(cx, window);
+    click(cx, window, "table-cell-0:1");
+    assert_eq!(title(cx, &opened).as_deref(), Some("No home"));
+
+    // The oldest repository, as the create screen would preselect it.
+    click(cx, window, create_button());
+    assert_eq!(
+        label_of(cx, window, CREATE_INTENT_DESCRIPTION_ID).as_deref(),
+        Some(
+            "Ticket #9 comes from GitHub and may have been written by someone else. Creating \
+             the intent starts polishing: a model reads the ticket's title and body, and the \
+             repository alpha, to draft it. Nothing else starts: no agent runs until you start \
+             one."
+        )
+    );
+    click(cx, window, CREATE_INTENT_CONFIRM_ID);
+    assert_eq!(
+        tools.record_intents(),
+        [RecordIntentRequest {
+            record: RecordRef {
+                plugin_id: "github".into(),
+                resource: "issue".into(),
+                id: "github.com/octo/alpha#9".into(),
+            },
+            repo_id: Some(alpha.id),
+        }]
+    );
+    tools.answer_intent(Ok(intent_from(9, &alpha)));
+    frame(cx, window);
+
+    // The repository last used, named as a name is shown; and a ticket that
+    // names its own sends none, whatever the last used.
+    opened
+        .state
+        .update(cx, |state, _| state.set_last_repo_id(beta.id));
+    click(cx, window, "table-cell-0:1");
+    click(cx, window, create_button());
+    let description = label_of(cx, window, CREATE_INTENT_DESCRIPTION_ID).unwrap();
+    assert!(
+        description.contains("and the repository be ta, to draft it."),
+        "{description}"
+    );
+    click(cx, window, CREATE_INTENT_CONFIRM_ID);
+    assert_eq!(tools.record_intents()[1].repo_id, Some(beta.id));
+    tools.answer_intent(Ok(intent_from(9, &beta)));
+    frame(cx, window);
+    click(cx, window, "table-cell-1:1");
+    assert_eq!(title(cx, &opened).as_deref(), Some("Crash on save"));
+    click(cx, window, create_button());
+    assert_eq!(
+        label_of(cx, window, CREATE_INTENT_DESCRIPTION_ID).as_deref(),
+        Some(QUESTION_7)
+    );
+    click(cx, window, CREATE_INTENT_CONFIRM_ID);
+    assert_eq!(tools.record_intents()[2], request_for(7));
 }
 
 #[gpui_kit::test]
@@ -1148,6 +1229,8 @@ fn a_ticket_becomes_an_intent_and_its_detail_opens(cx: &mut TestAppContext) {
     });
 
     create_intent(cx, window);
+    // The ticket names its repository: the request names none, so the
+    // intent lands in that one or nowhere.
     assert_eq!(
         tools.calls.borrow().last(),
         Some(&ToolCall::RecordIntent(RecordIntentRequest {
@@ -1156,7 +1239,7 @@ fn a_ticket_becomes_an_intent_and_its_detail_opens(cx: &mut TestAppContext) {
                 resource: "issue".into(),
                 id: "github.com/octo/alpha#7".into(),
             },
-            repo_id: Some(alpha.id),
+            repo_id: None,
         }))
     );
     assert_eq!(disabled(cx, window, create_button()), Some(true));
@@ -1261,7 +1344,7 @@ fn the_question_sends_the_record_it_named(cx: &mut TestAppContext) {
         Some(QUESTION_7)
     );
     click(cx, window, CREATE_INTENT_CONFIRM_ID);
-    assert_eq!(tools.record_intents(), [request_for(7, &alpha)]);
+    assert_eq!(tools.record_intents(), [request_for(7)]);
     // #8's detail is on screen now: #7's intent does not open over it, and
     // the pane says where it is.
     let made = intent_from(7, &alpha);
@@ -1296,7 +1379,7 @@ fn the_question_sends_the_record_it_named(cx: &mut TestAppContext) {
         "the question keeps what it asked"
     );
     click(cx, window, CREATE_INTENT_CONFIRM_ID);
-    assert_eq!(tools.record_intents()[1], request_for(7, &alpha));
+    assert_eq!(tools.record_intents()[1], request_for(7));
     let again = intent_from(7, &alpha);
     tools.answer_intent(Ok(again.clone()));
     dispatch(cx, &opened, Action::IntentUpserted(again.clone()));
@@ -1319,7 +1402,7 @@ fn the_question_sends_the_record_it_named(cx: &mut TestAppContext) {
     assert!(dialog_open(cx, window));
     assert_eq!(title(cx, &opened).as_deref(), Some("Crash on save"));
     click(cx, window, CREATE_INTENT_CONFIRM_ID);
-    assert_eq!(tools.record_intents()[2], request_for(7, &alpha));
+    assert_eq!(tools.record_intents()[2], request_for(7));
     tools.answer_intent(Err(FakeTools::api_error(
         404,
         "record_not_found",
@@ -1347,7 +1430,7 @@ fn the_question_sends_the_record_it_named(cx: &mut TestAppContext) {
         Some(QUESTION_7.replace("#7", "#8").as_str())
     );
     click(cx, window, CREATE_INTENT_CONFIRM_ID);
-    assert_eq!(tools.record_intents()[3], request_for(8, &alpha));
+    assert_eq!(tools.record_intents()[3], request_for(8));
     // The dock fell back to its entry, the Intents pane last shown.
     let before = right_view(cx, &opened);
     assert_eq!(before, RightView::Entry(RailEntry::Intents));
@@ -1362,7 +1445,7 @@ fn the_question_sends_the_record_it_named(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn a_second_press_a_double_click_or_a_held_enter_sends_one_request(cx: &mut TestAppContext) {
-    let (opened, alpha) = ticket_shown(cx);
+    let (opened, _) = ticket_shown(cx);
     let (window, tools) = (opened.window, opened.tools.clone());
     with_window(cx, window, |window, _| window.activate_window());
 
@@ -1373,7 +1456,7 @@ fn a_second_press_a_double_click_or_a_held_enter_sends_one_request(cx: &mut Test
     });
     frame(cx, window);
     assert!(!dialog_open(cx, window));
-    assert_eq!(tools.record_intents(), [request_for(7, &alpha)]);
+    assert_eq!(tools.record_intents(), [request_for(7)]);
     // A second press while it waits asks nothing and sends nothing.
     click(cx, window, create_button());
     assert!(!dialog_open(cx, window), "disabled while it waits");
@@ -1544,7 +1627,7 @@ fn a_create_the_daemon_does_not_answer_is_given_up(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn the_button_and_its_question_work_from_the_keyboard(cx: &mut TestAppContext) {
-    let (opened, alpha) = ticket_shown(cx);
+    let (opened, _) = ticket_shown(cx);
     let (window, tools) = (opened.window, opened.tools.clone());
     with_window(cx, window, |window, _| window.activate_window());
     with_window(cx, window, |window, _| {
@@ -1578,7 +1661,7 @@ fn the_button_and_its_question_work_from_the_keyboard(cx: &mut TestAppContext) {
     assert!(is_focused(cx, window, CREATE_INTENT_CONFIRM_ID));
     press(cx, window, "space");
     assert!(!dialog_open(cx, window));
-    assert_eq!(tools.record_intents(), [request_for(7, &alpha)]);
+    assert_eq!(tools.record_intents(), [request_for(7)]);
     assert!(is_focused(cx, window, create_button()));
 
     // Asked with the mouse, the question gives the focus to the button when
@@ -1598,7 +1681,7 @@ fn the_button_and_its_question_work_from_the_keyboard(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn a_press_asks_only_about_the_record_its_button_was_drawn_for(cx: &mut TestAppContext) {
-    let (opened, alpha) = ticket_shown(cx);
+    let (opened, _) = ticket_shown(cx);
     let (window, tools) = (opened.window, opened.tools.clone());
     let at = with_window(cx, window, |window, _| {
         window.find(create_button()).bounds().center()
@@ -1650,7 +1733,7 @@ fn a_press_asks_only_about_the_record_its_button_was_drawn_for(cx: &mut TestAppC
         Some(QUESTION_7.replace("#7", "#8").as_str())
     );
     click(cx, window, CREATE_INTENT_CONFIRM_ID);
-    assert_eq!(tools.record_intents(), [request_for(8, &alpha)]);
+    assert_eq!(tools.record_intents(), [request_for(8)]);
 }
 
 #[gpui_kit::test]
@@ -1789,11 +1872,13 @@ fn found(repo: RepoId) -> RepoMatch {
 }
 
 /// What the start's question says for pull request #7 of the GitHub plugin.
-const START_QUESTION_7: &str = "The branch of pull request #7 comes from GitHub and may hold \
-     files someone else wrote. Starting checks the branch's files out into a new worktree on \
-     this computer. No git hook runs on them. Git LFS files stay as pointers. No agent runs \
-     until you send it a message. Once you do, the branch's own files can instruct the agent \
-     and run commands on this computer.";
+const START_QUESTION_7: &str =
+    "The branch of pull request #7 is listed by GitHub. Starting checks out your \
+     local branch of that name, as it is now, into a new worktree on this computer: nothing is \
+     fetched, so it may not be the latest, and it may hold files someone else wrote. No git hook \
+     runs on them. Git LFS files stay as pointers. No agent runs until you send it a message. \
+     Once you do, the branch's own files can instruct the agent and run commands on this \
+     computer.";
 
 /// A shell from `options` with the GitHub plugin's pull requests open, #7
 /// from `branch` and #8 from `other` listed, and #7's detail on screen and
@@ -2045,6 +2130,169 @@ fn passing_over_rows_quickly_asks_no_match_and_resting_on_one_asks_once(cx: &mut
     assert_eq!(matches_asked(&tools).len(), 1);
 }
 
+// A record shown, then the right dock shows something else before the
+// moment has passed: nothing is asked, and the match starts again once the
+// record is shown again.
+#[gpui_kit::test]
+fn a_match_is_asked_only_while_the_pane_shows_the_record(cx: &mut TestAppContext) {
+    let opened = open_with(cx, ShellOptions::default());
+    let (window, tools) = (opened.window, opened.tools.clone());
+    load(cx, &opened, vec![github_status()]);
+    open_tool(cx, &opened, "github:pulls");
+    tools.answer_items(Ok(page(vec![pull(7, "fix-save")], None)));
+    frame(cx, window);
+    click(cx, window, "table-cell-0:1");
+    assert_eq!(title(cx, &opened).as_deref(), Some("Pull request 7"));
+    cx.executor().advance_clock(MATCH_REST / 2);
+    frame(cx, window);
+    click(cx, window, RailEntry::Settings.element_id());
+    assert_eq!(
+        right_view(cx, &opened),
+        RightView::Entry(RailEntry::Settings)
+    );
+    cx.executor().advance_clock(MATCH_REST * 4);
+    frame(cx, window);
+    assert_eq!(matches_asked(&tools), [], "not while Settings shows");
+
+    // Shown again: a new rest, then one ask.
+    click(cx, window, "table-cell-0:1");
+    assert_eq!(right_view(cx, &opened), RightView::Record);
+    assert_eq!(matches_asked(&tools), []);
+    rest(cx, window);
+    assert_eq!(matches_asked(&tools), [alpha_branch("fix-save")]);
+    tools.answer_match(Ok(found(RepoId::new())));
+    frame(cx, window);
+    assert!(drawn(cx, window, start_button()));
+}
+
+// A rest is dropped when the selection moves on to a record that offers no
+// start, or to none.
+#[gpui_kit::test]
+fn a_rest_is_dropped_when_the_selection_moves_to_no_start_or_none(cx: &mut TestAppContext) {
+    let opened = open_with(cx, ShellOptions::default());
+    let (window, tools) = (opened.window, opened.tools.clone());
+    load(cx, &opened, vec![github_status()]);
+    open_tool(cx, &opened, "github:pulls");
+    tools.answer_items(Ok(page(vec![pull(7, "fix-save")], None)));
+    frame(cx, window);
+
+    // To a ticket, which offers no start.
+    click(cx, window, "table-cell-0:1");
+    cx.executor().advance_clock(MATCH_REST / 2);
+    frame(cx, window);
+    let seven = SelectedRecord {
+        tool_id: "github:issues".into(),
+        plugin_id: "github".into(),
+        resource: "issue".into(),
+        item: issue(7, "Crash on save"),
+    };
+    opened
+        .state
+        .update(cx, |state, cx| state.select_record(seven, cx));
+    frame(cx, window);
+    assert_eq!(title(cx, &opened).as_deref(), Some("Crash on save"));
+    cx.executor().advance_clock(MATCH_REST * 4);
+    frame(cx, window);
+    assert_eq!(matches_asked(&tools), [], "nothing asked for the ticket");
+
+    // To none: the record's tool leaves the rail.
+    click(cx, window, "table-cell-0:1");
+    assert_eq!(title(cx, &opened).as_deref(), Some("Pull request 7"));
+    cx.executor().advance_clock(MATCH_REST / 2);
+    frame(cx, window);
+    github_tools_leave(cx, &opened);
+    cx.executor().advance_clock(MATCH_REST * 4);
+    frame(cx, window);
+    assert_eq!(matches_asked(&tools), [], "nothing asked for no record");
+}
+
+// A match that drew nothing because the link was down is asked again when
+// it comes back; one the daemon answered stays as it was.
+#[gpui_kit::test]
+fn a_match_lost_with_the_link_is_asked_again_when_it_returns(cx: &mut TestAppContext) {
+    let opened = pull_shown(cx, "fix-save", ShellOptions::default());
+    let (window, tools) = (opened.window, opened.tools.clone());
+    tools.answer_match(Err(LinkError::NotConnected));
+    frame(cx, window);
+    assert!(!drawn(cx, window, start_button()));
+    for connection in [Connection::Reconnecting, Connection::Connected] {
+        dispatch(cx, &opened, Action::ConnectionChanged(connection));
+    }
+    rest(cx, window);
+    assert_eq!(
+        matches_asked(&tools),
+        [alpha_branch("fix-save"), alpha_branch("fix-save")]
+    );
+    // Answered by the daemon this time: no such branch. The link drops and
+    // returns: that answer stands, and nothing is asked.
+    tools.answer_match(Ok(RepoMatch {
+        repo_id: None,
+        branch_exists: false,
+    }));
+    frame(cx, window);
+    assert!(!drawn(cx, window, start_button()));
+    for connection in [Connection::Reconnecting, Connection::Connected] {
+        dispatch(cx, &opened, Action::ConnectionChanged(connection));
+    }
+    rest(cx, window);
+    assert_eq!(matches_asked(&tools).len(), 2);
+    // Nor is one the daemon refused.
+    click(cx, window, "table-cell-1:1");
+    rest(cx, window);
+    tools.answer_match(Err(FakeTools::api_error(400, "bad_request", "no")));
+    frame(cx, window);
+    for connection in [Connection::Reconnecting, Connection::Connected] {
+        dispatch(cx, &opened, Action::ConnectionChanged(connection));
+    }
+    rest(cx, window);
+    assert_eq!(matches_asked(&tools).len(), 3);
+}
+
+// A press on the button drawn for #7, after the selection moved to #8 and
+// back to #7 with no frame between: the match was dropped with the move, so
+// nothing is asked, and #7 is asked anew.
+#[gpui_kit::test]
+fn a_press_after_the_selection_left_and_came_back_asks_nothing(cx: &mut TestAppContext) {
+    let (opened, _) = start_offered(cx, "fix-save", ShellOptions::default());
+    let (window, tools) = (opened.window, opened.tools.clone());
+    let at = with_window(cx, window, |window, _| {
+        window.find(start_button()).bounds().center()
+    });
+    with_window(cx, window, |window, cx| window.pointer_move(at, None, cx));
+    for record in [selected_pull(8, "other"), selected_pull(7, "fix-save")] {
+        opened
+            .state
+            .update(cx, |state, cx| state.select_record(record, cx));
+    }
+    cx.update_window(window.into(), |_, window, cx| {
+        let down = MouseDownEvent {
+            button: MouseButton::Left,
+            position: at,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        };
+        let up = MouseUpEvent {
+            button: MouseButton::Left,
+            position: at,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        };
+        window.dispatch_event(down.to_platform_input(), cx);
+        window.dispatch_event(up.to_platform_input(), cx);
+    })
+    .unwrap();
+    frame(cx, window);
+    assert!(!dialog_open(cx, window), "nothing asked");
+    assert!(tools.agent_starts().is_empty());
+    assert!(!drawn(cx, window, start_button()));
+    rest(cx, window);
+    assert_eq!(
+        matches_asked(&tools),
+        [alpha_branch("fix-save"), alpha_branch("fix-save")]
+    );
+}
+
 #[gpui_kit::test]
 fn starting_an_agent_asks_first_and_sends_what_it_named(cx: &mut TestAppContext) {
     let (opened, repo) = start_offered(cx, "fix-save", ShellOptions::default());
@@ -2061,11 +2309,12 @@ fn starting_an_agent_asks_first_and_sends_what_it_named(cx: &mut TestAppContext)
     assert_eq!(
         label_of(cx, window, START_AGENT_DESCRIPTION_ID).as_deref(),
         Some(
-            "The branch of pull request #7 comes from GitHub and may hold files someone else \
-             wrote. Starting checks the branch's files out into a new worktree on this \
-             computer. No git hook runs on them. Git LFS files stay as pointers. No agent runs \
-             until you send it a message. Once you do, the branch's own files can instruct the \
-             agent and run commands on this computer."
+            "The branch of pull request #7 is listed by GitHub. Starting checks out your local \
+             branch of that name, as it is now, into a new worktree on this computer: nothing \
+             is fetched, so it may not be the latest, and it may hold files someone else wrote. \
+             No git hook runs on them. Git LFS files stay as pointers. No agent runs until you \
+             send it a message. Once you do, the branch's own files can instruct the agent and \
+             run commands on this computer."
         )
     );
     assert_eq!(
@@ -2218,6 +2467,30 @@ fn starting_an_agent_asks_first_and_sends_what_it_named(cx: &mut TestAppContext)
     assert_eq!(tools.agent_starts().len(), 3);
 }
 
+// In a Workspace whose daemon is on another machine, the match, the
+// checkout and the agent's commands happen there, and the question says so.
+#[gpui_kit::test]
+fn the_start_question_names_the_machine_it_runs_on(cx: &mut TestAppContext) {
+    let (opened, _) = start_offered(
+        cx,
+        "fix-save",
+        ShellOptions {
+            workspace_name: Some("Build box".into()),
+            workspace_is_remote: true,
+            ..Default::default()
+        },
+    );
+    let window = opened.window;
+    click(cx, window, start_button());
+    let asked = label_of(cx, window, START_AGENT_DESCRIPTION_ID).unwrap();
+    assert_eq!(
+        asked,
+        START_QUESTION_7.replace("on this computer", "on Build box")
+    );
+    assert_eq!(asked.matches("on Build box").count(), 2, "{asked}");
+    assert!(!asked.contains("this computer"), "{asked}");
+}
+
 #[gpui_kit::test]
 fn a_match_is_used_only_for_the_record_it_answered(cx: &mut TestAppContext) {
     let opened = pull_shown(cx, "fix-save", ShellOptions::default());
@@ -2328,6 +2601,59 @@ fn a_match_is_used_only_for_the_record_it_answered(cx: &mut TestAppContext) {
         "nothing asked of a record not shown"
     );
     assert_eq!(tools.agent_starts().len(), 1);
+}
+
+// The answer came while the pane showed the record, the model's event
+// after the owner moved on: the chat does not open, and a notification says
+// where the agent is.
+#[gpui_kit::test]
+fn a_late_agent_event_opens_no_chat_where_the_owner_went(cx: &mut TestAppContext) {
+    let (opened, repo) = start_offered(
+        cx,
+        "feat/x",
+        ShellOptions {
+            connection_info: Some(fake_connection()),
+            ..Default::default()
+        },
+    );
+    let (window, tools) = (opened.window, opened.tools.clone());
+
+    // Another record selected before the event.
+    start_agent(cx, window);
+    let mercury = started("Mercury", repo);
+    tools.answer_agent(Ok(mercury.clone()));
+    frame(cx, window);
+    assert!(
+        !tab_open(cx, &opened, &mercury),
+        "not before the model has it"
+    );
+    assert_eq!(notice(cx, window), None);
+    click(cx, window, "table-cell-1:1");
+    assert_eq!(title(cx, &opened).as_deref(), Some("Pull request 8"));
+    agent_created(cx, &opened, &mercury, 10);
+    assert!(!tab_open(cx, &opened, &mercury));
+    assert_eq!(notice(cx, window).as_deref(), Some(AGENT_STARTED_TEXT));
+    assert_eq!(title(cx, &opened).as_deref(), Some("Pull request 8"));
+
+    // Settings shown in the right dock before the event.
+    clear_notices(cx, window);
+    click(cx, window, "table-cell-0:1");
+    rest(cx, window);
+    tools.answer_match(Ok(found(repo)));
+    tools.answer_match(Ok(found(repo)));
+    frame(cx, window);
+    start_agent(cx, window);
+    let mars = started("Mars", repo);
+    tools.answer_agent(Ok(mars.clone()));
+    frame(cx, window);
+    click(cx, window, RailEntry::Settings.element_id());
+    agent_created(cx, &opened, &mars, 11);
+    assert!(!tab_open(cx, &opened, &mars));
+    assert_eq!(
+        right_view(cx, &opened),
+        RightView::Entry(RailEntry::Settings)
+    );
+    assert_eq!(notice(cx, window).as_deref(), Some(AGENT_STARTED_TEXT));
 }
 
 #[gpui_kit::test]
@@ -2464,14 +2790,15 @@ fn a_start_that_fails_or_gets_no_answer_says_what_to_do(cx: &mut TestAppContext)
     for (code, said) in [
         (
             "branch_not_fetched",
-            "The branch's files are not all on this computer. Fetch the branch in that \
-             repository, then try again.",
+            "Some of the branch's files are not in that repository (it is a partial clone), and \
+             nothing is downloaded for a start, so no agent was started. They arrive when the \
+             branch is checked out there by hand; your own git hooks then run on its files.",
         ),
         (
             "checkout_not_safe",
-            "This computer's git could run a hook on the branch's files, so no agent was \
-             started. Update git and try again, or check the branch out yourself and start an \
-             agent from it.",
+            "SmithAgents could not make sure that none of your git hooks would run on the \
+             branch's files, so nothing was checked out and no agent was started. If you check \
+             the branch out yourself, your own git hooks run on its files.",
         ),
     ] {
         start_agent(cx, window);

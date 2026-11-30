@@ -36,8 +36,11 @@
 //! focus, and the disclosures are no tab stops. Up and Down are the kit's;
 //! on the selected row Right and Left move as in a tree
 //! ([`ToolTable::right`], [`ToolTable::left`]), and the tool's view carries
-//! out what they say. No key reads the daemon but an expansion, which reads
-//! as the disclosure's click does.
+//! out what they say. A key reads the daemon only as the pointer would:
+//! Down, End and Page Down read the next page as scrolling does; a selection
+//! that rests on a record that offers a start reads its match once (the
+//! right pane asks it); an expansion reads its children, as the
+//! disclosure's click does.
 
 use chrono::{DateTime, Utc};
 use gpui_kit::component::button::{Button, ButtonVariants as _};

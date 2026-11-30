@@ -13,7 +13,11 @@
 //! ([`ToolTable::right`], [`ToolTable::left`]): the frame around the table
 //! takes them before the kit's table, whose own Right and Left would select
 //! a column, and a move to another row selects it as the person's own
-//! selection, as Down does. With no row selected they do nothing.
+//! selection, as Down does. With no row selected they do nothing. The keys
+//! read the daemon only as the pointer would: Down, End and Page Down read
+//! the next page as scrolling does; a selection that rests on a record that
+//! offers a start reads its match once (the right pane's); an expansion
+//! reads its children.
 //!
 //! The table reads its first page when the view is made, and reads again
 //! when the data revision of its resource, or of its children's resource,
@@ -43,8 +47,9 @@ use gpui_kit::component::{h_flex, v_flex, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, ScrollStrategy,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
+    Window,
 };
 use smithagents_core::plugin::ToolInfo;
 
@@ -227,8 +232,10 @@ impl ToolView {
 
     /// Right (`right`) or Left on the table's selected row: what
     /// [`ToolTable::right`] or [`ToolTable::left`] says, a move to another
-    /// row selected and scrolled to as the person's own selection, so the
-    /// detail follows. Nothing with no row selected.
+    /// row selected as the person's own selection, so the detail follows,
+    /// and brought into view only when it is not in view, at the nearest
+    /// edge (a child below the bottom comes in at the bottom, its parent
+    /// still in view above it). Nothing with no row selected.
     fn row_key(&mut self, right: bool, cx: &mut Context<Self>) {
         self.table.update(cx, |table, cx| {
             let Some(row) = table.selected_row() else {
@@ -242,7 +249,10 @@ impl ToolView {
             tracing::debug!(right, ?moved, "a row key on the table");
             if let KeyMove::Select(to) = moved {
                 table.set_selected_row(to, cx);
-                table.scroll_to_row(to, cx);
+                table
+                    .vertical_scroll_handle
+                    .scroll_to_item(to, ScrollStrategy::Nearest);
+                cx.notify();
             }
         });
     }

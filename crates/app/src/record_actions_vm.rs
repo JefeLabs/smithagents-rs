@@ -11,22 +11,29 @@
 //! - A ticket (a resource of shape `ticket`) offers "Create an intent from
 //!   this…" ([`HostAction::CreateIntent`]). It asks first
 //!   ([`create_intent_question`]): a ticket may have been written by someone
-//!   else, and creating the intent has a model read it.
+//!   else, and creating the intent has a model read it, and a repository.
+//!   Which repository is [`ticket_repo`]'s: the ticket's own, which the
+//!   daemon finds or refuses, or, for a ticket that names none, the one the
+//!   create screen would preselect, which the question names.
 //! - A record with a repository and a branch (a pull request, a branch)
 //!   offers "Start an agent from this branch…" ([`HostAction::StartAgent`]).
-//!   It asks first ([`start_agent_question`]): the branch's files may be
-//!   someone else's, and once the agent is sent a message they can instruct
-//!   it. A refused start says what to do ([`start_agent_error_text`]).
+//!   It asks first ([`start_agent_question`]): what is checked out is the
+//!   owner's local branch of that name as it is, its files may be someone
+//!   else's, and once the agent is sent a message they can instruct it,
+//!   where the Workspace's daemon runs ([`start_place`]). A refused start
+//!   says what to do ([`start_agent_error_text`]).
 
 use gpui_kit::ElementId;
 use serde_json::Value;
 use smithagents_client::ClientError;
-use smithagents_core::agent::{MAX_BRANCH_BYTES, MAX_REPOSITORY_BYTES};
+use smithagents_core::agent::{Repo, MAX_BRANCH_BYTES, MAX_REPOSITORY_BYTES};
+use smithagents_core::ids::RepoId;
 use smithagents_core::plugin::{FieldInfo, ResourceItem};
 
-use crate::intent_vm::intent_error_text;
+use crate::intent_vm::{default_repo, intent_error_text};
 use crate::link::LinkError;
 use crate::tools_vm::{shown_text, MAX_SHOWN_LABEL_CHARS, MAX_SHOWN_MESSAGE_CHARS};
+use crate::view_models::repo_title;
 
 /// The button of [`HostAction::CreateIntent`]. It ends with "…" because it
 /// asks first, as the app's other buttons that ask do.
@@ -89,18 +96,64 @@ const BRANCH_ROLE: &str = "branch";
 
 /// What the question says of what creating the intent starts, after
 /// "<ticket> comes from <plugin> and may have been written by someone
-/// else.".
+/// else.", for a ticket that names its repository: the daemon reads the
+/// ticket's own, or refuses.
 const CREATE_INTENT_STARTS: &str = "Creating the intent starts polishing: a model reads the \
      ticket's title and body, and the repository, to draft it. Nothing else starts: no agent \
      runs until you start one.";
 
-/// What the start's question says after "<subject> comes from <plugin> and
-/// may hold files someone else wrote.": what starting does, and what a
-/// message to the agent then allows.
-const START_AGENT_STARTS: &str = "Starting checks the branch's files out into a new worktree \
-     on this computer. No git hook runs on them. Git LFS files stay as pointers. No agent runs \
-     until you send it a message. Once you do, the branch's own files can instruct the agent \
-     and run commands on this computer.";
+/// The repository an intent made from a ticket goes to, as the app asks
+/// for it ([`ticket_repo`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TicketRepo {
+    /// The ticket names its repository (a non-empty string in its field
+    /// whose role is `repository`, as the daemon reads it). The request
+    /// names none ([`TicketRepo::repo_id`]): the daemon makes the intent in
+    /// the source repository whose `origin` is the ticket's, or refuses.
+    Record,
+    /// The ticket names none: the repository the create screen would
+    /// preselect ([`default_repo`]), named as the question names it (its
+    /// folder's name through [`shown_text`] at [`MAX_SHOWN_LABEL_CHARS`]).
+    Default { id: RepoId, name: String },
+    /// The ticket names none and the Workspace has no repository: the
+    /// request names none, and the daemon refuses it.
+    Missing,
+}
+
+impl TicketRepo {
+    /// The `repo_id` the request sends.
+    pub fn repo_id(&self) -> Option<RepoId> {
+        match self {
+            TicketRepo::Default { id, .. } => Some(*id),
+            TicketRepo::Record | TicketRepo::Missing => None,
+        }
+    }
+}
+
+/// Which repository an intent made from `item`, a ticket with `fields`,
+/// asks for, at the press: [`TicketRepo::Record`] when it names its own,
+/// else the create screen's default among `repos` (`last_used` while it
+/// still exists, else the oldest), else [`TicketRepo::Missing`]. So an
+/// intent never lands in a repository the question did not name.
+pub fn ticket_repo(
+    item: &ResourceItem,
+    fields: &[FieldInfo],
+    repos: &[Repo],
+    last_used: Option<RepoId>,
+) -> TicketRepo {
+    if role_text(item, fields, REPOSITORY_ROLE).is_some_and(|value| !value.is_empty()) {
+        return TicketRepo::Record;
+    }
+    let chosen =
+        default_repo(repos, last_used).and_then(|id| repos.iter().find(|repo| repo.id == id));
+    match chosen {
+        Some(repo) => TicketRepo::Default {
+            id: repo.id,
+            name: shown_text(&repo_title(&repo.path), MAX_SHOWN_LABEL_CHARS),
+        },
+        None => TicketRepo::Missing,
+    }
+}
 
 /// What the question asks before an intent is made from `item`: where the
 /// ticket comes from, that someone else may have written it, what creating
@@ -111,31 +164,62 @@ const START_AGENT_STARTS: &str = "Starting checks the branch's files out into a 
 /// [`MAX_REFERENCE_TOKEN_CHARS`] characters and no white space. Else it is
 /// "This ticket". `plugin` is the plugin's name as
 /// [`plugin_name`](crate::tools_vm::plugin_name) shows it, used as given:
-/// the installed plugin's own text.
-pub fn create_intent_question(item: &ResourceItem, fields: &[FieldInfo], plugin: &str) -> String {
+/// the installed plugin's own text. `repo` is [`ticket_repo`]'s answer:
+/// for [`TicketRepo::Default`] the question names the repository a model
+/// will read ("…, and the repository <name>, to draft it.").
+pub fn create_intent_question(
+    item: &ResourceItem,
+    fields: &[FieldInfo],
+    plugin: &str,
+    repo: &TicketRepo,
+) -> String {
     let ticket = reference(item, fields)
         .map(|reference| format!("Ticket {reference}"))
         .unwrap_or_else(|| "This ticket".to_owned());
-    format!(
-        "{ticket} comes from {plugin} and may have been written by someone else. \
-         {CREATE_INTENT_STARTS}"
-    )
+    let starts = match repo {
+        TicketRepo::Default { name, .. } => format!(
+            "Creating the intent starts polishing: a model reads the ticket's title and body, \
+             and the repository {name}, to draft it. Nothing else starts: no agent runs until \
+             you start one."
+        ),
+        TicketRepo::Record | TicketRepo::Missing => CREATE_INTENT_STARTS.to_owned(),
+    };
+    format!("{ticket} comes from {plugin} and may have been written by someone else. {starts}")
+}
+
+/// Where the start's question says the checkout and the agent's commands
+/// happen: "on this computer" for a Workspace on this computer; for one on
+/// another machine, "on <workspace>", the Workspace's name as the app shows
+/// it, as [`repo_path_label`](crate::workspace_vm::repo_path_label) names
+/// that machine.
+pub fn start_place(workspace: &str, remote: bool) -> String {
+    if remote {
+        format!("on {workspace}")
+    } else {
+        "on this computer".to_owned()
+    }
 }
 
 /// The question's text, of `item`, a record of a resource of `shape` with
 /// `fields`; `plugin` is the plugin's name as
-/// [`plugin_name`](crate::tools_vm::plugin_name) shows it, used as given.
-/// Of the record it holds only its reference, by [`create_intent_question`]'s
-/// short-token rule. `<subject>` is, for a record of shape `branch`,
-/// "Branch <reference>", else "This branch"; for any other shape, "The
-/// branch of <word> <reference>", else "The branch of this <word>", where
-/// `<word>` is "pull request" for shape `change` and the shape's own name
-/// for any other.
+/// [`plugin_name`](crate::tools_vm::plugin_name) shows it, used as given;
+/// `place` is [`start_place`]'s, where the checkout and the agent's
+/// commands happen. It says that the record is the plugin's, that what is
+/// checked out is the owner's local branch of that name as it is (nothing
+/// fetched), that its files may be someone else's, what the checkout runs
+/// and does not, and what a message to the agent then allows. Of the record
+/// it holds only its reference, by [`create_intent_question`]'s short-token
+/// rule. `<subject>` is, for a record of shape `branch`, "Branch
+/// <reference>", else "This branch"; for any other shape, "The branch of
+/// <word> <reference>", else "The branch of this <word>", where `<word>` is
+/// "pull request" for shape `change` and the shape's own name for any
+/// other.
 pub fn start_agent_question(
     item: &ResourceItem,
     shape: &str,
     fields: &[FieldInfo],
     plugin: &str,
+    place: &str,
 ) -> String {
     let reference = reference(item, fields);
     let subject = if shape == BRANCH_SHAPE {
@@ -155,8 +239,11 @@ pub fn start_agent_question(
         }
     };
     format!(
-        "{subject} comes from {plugin} and may hold files someone else wrote. \
-         {START_AGENT_STARTS}"
+        "{subject} is listed by {plugin}. Starting checks out your local branch of that name, \
+         as it is now, into a new worktree {place}: nothing is fetched, so it may not be the \
+         latest, and it may hold files someone else wrote. No git hook runs on them. Git LFS \
+         files stay as pointers. No agent runs until you send it a message. Once you do, the \
+         branch's own files can instruct the agent and run commands {place}."
     )
 }
 
@@ -183,16 +270,19 @@ fn start_code_text(code: &str) -> Option<&'static str> {
         "needs_source_control" => {
             "That repository has no source control now, so an agent cannot start from its branch."
         }
+        // Nothing a start can do helps: what it does not download arrives
+        // only with a checkout by hand, which runs the owner's hooks.
         "branch_not_fetched" => {
-            "The branch's files are not all on this computer. Fetch the branch in that \
-             repository, then try again."
+            "Some of the branch's files are not in that repository (it is a partial clone), and \
+             nothing is downloaded for a start, so no agent was started. They arrive when the \
+             branch is checked out there by hand; your own git hooks then run on its files."
         }
-        // Both ways out: updating git does not help when the hook the check
-        // could not switch off is the owner's own.
+        // Never a plain checkout without saying what it runs: the action
+        // exists so that none of the owner's hooks runs on these files.
         "checkout_not_safe" => {
-            "This computer's git could run a hook on the branch's files, so no agent was \
-             started. Update git and try again, or check the branch out yourself and start an \
-             agent from it."
+            "SmithAgents could not make sure that none of your git hooks would run on the \
+             branch's files, so nothing was checked out and no agent was started. If you check \
+             the branch out yourself, your own git hooks run on its files."
         }
         "git_error" => "Git could not check the branch out for the agent.",
         _ => return None,

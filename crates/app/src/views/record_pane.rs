@@ -35,26 +35,34 @@
 //!
 //! - For a ticket, "Create an intent from this…" ([`create_intent_question`]):
 //!   a ticket may have been written by someone else, and the intent has a
-//!   model read it. The answer opens the Intents pane on the new intent
-//!   while the pane still shows that record; an owner who went elsewhere is
-//!   not pulled away, and a notification says the intent is in the Intents
-//!   list.
+//!   model read it, and a repository. A ticket that names its repository is
+//!   sent with none, so the daemon makes the intent in that one or refuses;
+//!   one that names none goes to the repository the create screen would
+//!   preselect, which the question names ([`ticket_repo`]). The answer
+//!   opens the Intents pane on the new intent while the pane still shows
+//!   that record; an owner who went elsewhere is not pulled away, and a
+//!   notification says the intent is in the Intents list.
 //! - For a record with a repository and a branch (a pull request, a branch),
-//!   "Start an agent from this branch…" ([`start_agent_question`]): the
-//!   branch's files may be someone else's, and once the agent is sent a
-//!   message they can instruct it. Once such a record has stayed the one
-//!   shown for [`MATCH_REST`] (a selection the keys move on sooner asks
-//!   nothing), the pane asks the daemon once (`repo_match`) whether a source
-//!   repository of this Workspace has that local branch, and the button is
-//!   drawn only once it says so, for that record as it is shown. A failed
-//!   or slow answer draws no button and says nothing, and is not asked
-//!   again until the record is shown anew or changes; a match is never used
-//!   for another record, nor for a newer copy whose repository or branch
-//!   changed. "Start agent" asks for an idle agent on a new branch cut from
-//!   that branch, in the repository the match named: nothing is fetched and
-//!   no message is sent. The status says the agent was created; while the
-//!   pane still shows that record its chat opens, as soon as the model has
-//!   the agent, and otherwise a notification says it is in the Agents list.
+//!   "Start an agent from this branch…" ([`start_agent_question`]): what is
+//!   checked out is the owner's local branch of that name as it is, its
+//!   files may be someone else's, and once the agent is sent a message they
+//!   can instruct it, on the machine the Workspace's daemon runs on. Once
+//!   such a record has stayed the one shown for [`MATCH_REST`] (a selection
+//!   the keys move on sooner, or a right dock that shows something else by
+//!   then, asks nothing), the pane asks the daemon once (`repo_match`)
+//!   whether a source repository of this Workspace has that local branch,
+//!   and the button is drawn only once it says so, for that record as it is
+//!   shown. Any other answer draws no button and says nothing, and is not
+//!   asked again until the record is shown anew or changes, unless no
+//!   answer of the daemon's came (no link, a link error, no answer in time):
+//!   that one is asked again when the connection returns. A match is never
+//!   used for another record, nor for a newer copy whose repository or
+//!   branch changed. "Start agent" asks for an idle agent on a new branch
+//!   cut from that branch, in the repository the match named: nothing is
+//!   fetched and no message is sent. The status says the agent was created;
+//!   while the pane still shows that record its chat opens, as soon as the
+//!   model has the agent, and otherwise (also when the owner moved on before
+//!   the model had it) a notification says it is in the Agents list.
 //!
 //! The actions are in the `actions` module.
 //!
@@ -79,18 +87,19 @@ use gpui_kit::{
     ParentElement as _, Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _,
     Styled as _, Subscription, TestSupportExt as _, Window,
 };
-use smithagents_core::ids::AgentId;
 use smithagents_core::plugin::FieldInfo;
 use smithagents_theme::native::NativeTheme;
 
-use self::actions::{Creating, Match};
+use self::actions::{Creating, Match, Opening};
 use crate::detail_vm::{
     detail_link, record_detail, DetailFieldVm, DetailValue, DetailVm, OTHER_LABEL,
 };
 use crate::model::Connection;
 // For the links of the module's doc.
 #[cfg(doc)]
-use crate::record_actions_vm::{create_intent_question, host_actions, start_agent_question};
+use crate::record_actions_vm::{
+    create_intent_question, host_actions, start_agent_question, ticket_repo,
+};
 use crate::shell::RECORD_PANEL;
 use crate::shell_state::{RightView, SelectedRecord, ShellState};
 use crate::theme_adapter::{region_paint, token_paint, Region};
@@ -208,8 +217,8 @@ pub(crate) struct RecordPanel {
     /// answer: at most one, for that record as it is shown.
     matched: Option<Match>,
     /// An agent started from the record shown, whose chat opens as soon as
-    /// the model has it.
-    opening: Option<AgentId>,
+    /// the model has it, while the pane still shows that record.
+    opening: Option<Opening>,
     /// The connection as last seen, to notice it dropping.
     connection: Connection,
     _observe: Subscription,
@@ -238,14 +247,20 @@ impl RecordPanel {
 
     /// Redraws; when the connection drops while a create or a start waits,
     /// gives the wait up: its answer may never come (and a started agent's
-    /// chat not opened yet is not opened). Drops a match that is no longer
-    /// for the selected record as it is, and opens a started agent's chat
-    /// once the model has the agent.
+    /// chat not opened yet is not opened). When it returns, drops a match
+    /// that drew nothing for want of an answer, so it is asked again. Drops
+    /// a match that is no longer for the selected record as it is, and
+    /// opens a started agent's chat once the model has the agent.
     fn on_state_changed(&mut self, cx: &mut Context<Self>) {
         let connection = self.state.read(cx).model().connection();
         let dropped =
             self.connection == Connection::Connected && connection != Connection::Connected;
+        let returned =
+            self.connection != Connection::Connected && connection == Connection::Connected;
         self.connection = connection;
+        if returned {
+            self.drop_unanswered_match();
+        }
         if dropped {
             if let Some(give_up) = self
                 .creating
@@ -258,7 +273,7 @@ impl RecordPanel {
             self.opening = None;
         }
         self.drop_stale_match(cx);
-        self.open_started(cx);
+        self.open_started(None, cx);
         cx.notify();
     }
 
@@ -464,9 +479,9 @@ impl Focusable for RecordPanel {
 }
 
 impl Render for RecordPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let detail = self.detail(cx);
-        self.keep_match(cx);
+        self.keep_match(window, cx);
         let native = self.state.read(cx).shared_native_theme();
         let (surface, foreground) = region_paint(native.as_deref(), Region::RightPane, cx);
         let paint = Paint {

@@ -12,12 +12,13 @@ use gpui_kit::component::{
     h_flex, ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
 };
 use gpui_kit::{
-    AnyElement, App, Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, Styled as _, Task, TestSupportExt as _, WeakEntity, Window,
+    AnyElement, AnyWindowHandle, App, AppContext as _, Context, InteractiveElement as _,
+    IntoElement, ParentElement as _, SharedString, Styled as _, Task, TestSupportExt as _,
+    WeakEntity, Window,
 };
 use smithagents_client::ClientError;
 use smithagents_core::agent::{Agent, RepoMatch};
-use smithagents_core::ids::RepoId;
+use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_core::intent::{Intent, RecordIntentRequest};
 use smithagents_core::plugin::{FieldInfo, RecordRef};
 
@@ -27,15 +28,16 @@ use super::{
     RECORD_NOTICE_ID, START_AGENT_CANCEL_ID, START_AGENT_CONFIRM_ID, START_AGENT_DESCRIPTION_ID,
     START_AGENT_TITLE_ID,
 };
-use crate::intent_vm::{default_repo, intent_error_text};
+use crate::intent_vm::intent_error_text;
 use crate::link::LinkError;
 use crate::model::Action;
 use crate::record_actions_vm::{
     create_intent_question, host_action_id, host_actions, start_agent_error_text,
-    start_agent_question, HostAction, AGENT_STARTED_TEXT, AGENT_STARTED_TITLE,
-    CREATE_INTENT_CONFIRM_LABEL, CREATE_INTENT_LABEL, CREATE_INTENT_SILENT_TEXT,
-    CREATE_INTENT_TITLE, INTENT_CREATED_TEXT, INTENT_CREATED_TITLE, START_AGENT_CONFIRM_LABEL,
-    START_AGENT_LABEL, START_AGENT_SILENT_TEXT, START_AGENT_TITLE, START_FAILED_TITLE,
+    start_agent_question, start_place, ticket_repo, HostAction, AGENT_STARTED_TEXT,
+    AGENT_STARTED_TITLE, CREATE_INTENT_CONFIRM_LABEL, CREATE_INTENT_LABEL,
+    CREATE_INTENT_SILENT_TEXT, CREATE_INTENT_TITLE, INTENT_CREATED_TEXT, INTENT_CREATED_TITLE,
+    START_AGENT_CONFIRM_LABEL, START_AGENT_LABEL, START_AGENT_SILENT_TEXT, START_AGENT_TITLE,
+    START_FAILED_TITLE,
 };
 use crate::shell_state::{RightView, SelectedRecord};
 use crate::tools_vm::{plugin_name, shown_text, MAX_SHOWN_MESSAGE_CHARS};
@@ -97,9 +99,23 @@ enum Matched {
     Asking { _wait: Task<()> },
     /// The source repository with that local branch: the button shows.
     Found(RepoId),
-    /// No button: no source repository matched, it has no local branch of
-    /// that name, or the read failed or did not answer in time.
+    /// No button: the daemon answered that no source repository matched or
+    /// that it has no local branch of that name, or refused the read.
     Nothing,
+    /// No button, and no answer of the daemon's: no link, a link error, or
+    /// no answer in time. Dropped when the connection returns, so the
+    /// record is asked again ([`RecordPanel::drop_unanswered_match`]).
+    Unanswered,
+}
+
+/// An agent started from the record shown, whose chat opens once the model
+/// has the agent, while the pane still shows that record.
+pub(super) struct Opening {
+    agent: AgentId,
+    record: RecordKey,
+    /// Where to say that the agent is in the Agents list, when the pane no
+    /// longer shows the record by then.
+    window: AnyWindowHandle,
 }
 
 /// A start as its button was drawn: what was offered, and the repository
@@ -138,16 +154,27 @@ impl RecordPanel {
                     .resource(&record.plugin_id, &record.resource)
                     .map_or(&[][..], |resource| resource.fields.as_slice());
                 let plugin = plugin_name(plugins, &record.plugin_id);
-                let named = RecordRef {
-                    plugin_id: record.plugin_id.clone(),
-                    resource: record.resource.clone(),
-                    id: record.item.id.clone(),
+                // At the press: the repository the question names is the
+                // one the request names, whatever changes before Create.
+                let repo = ticket_repo(
+                    &record.item,
+                    fields,
+                    state.model().repos(),
+                    state.last_repo_id(),
+                );
+                let question = create_intent_question(&record.item, fields, &plugin, &repo);
+                let request = RecordIntentRequest {
+                    record: RecordRef {
+                        plugin_id: record.plugin_id.clone(),
+                        resource: record.resource.clone(),
+                        id: record.item.id.clone(),
+                    },
+                    repo_id: repo.repo_id(),
                 };
-                let question = create_intent_question(&record.item, fields, &plugin);
-                (record.tool_id.clone(), named, question)
+                (record.tool_id.clone(), request, question)
             })
         };
-        let Some((tool, named, question)) = asked else {
+        let Some((tool, request, question)) = asked else {
             return;
         };
         // The tool only: a record's id is the plugin's text.
@@ -155,32 +182,38 @@ impl RecordPanel {
         // The kit gives the focus back to what had it when the question
         // opened; a press of the mouse does not move it to the button.
         self.create_focus.focus(window, cx);
-        confirm_create_intent(cx.entity().downgrade(), question.into(), named, window, cx);
+        confirm_create_intent(
+            cx.entity().downgrade(),
+            question.into(),
+            request,
+            window,
+            cx,
+        );
     }
 
-    /// Sends the request for `record`, the record the question named, with
-    /// the repository the create screen would preselect, and waits for the
-    /// answer. Nothing while another command waits.
-    fn create_intent(&mut self, record: RecordRef, window: &mut Window, cx: &mut Context<Self>) {
+    /// Sends `request`, for the record and the repository the question
+    /// named (none when the ticket names its own: [`ticket_repo`]), and
+    /// waits for the answer. Nothing while another command waits.
+    fn create_intent(
+        &mut self,
+        request: RecordIntentRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.creating.is_some() {
             tracing::debug!("a create is already in flight");
             return;
         }
         let key = RecordKey {
-            plugin: record.plugin_id.clone(),
-            resource: record.resource.clone(),
-            id: record.id.clone(),
+            plugin: request.record.plugin_id.clone(),
+            resource: request.record.resource.clone(),
+            id: request.record.id.clone(),
         };
-        let command = {
-            let state = self.state.read(cx);
-            let request = RecordIntentRequest {
-                record,
-                repo_id: default_repo(state.model().repos(), state.last_repo_id()),
-            };
-            state
-                .tool_commands()
-                .map(|commands| commands.record_intent(request))
-        };
+        let command = self
+            .state
+            .read(cx)
+            .tool_commands()
+            .map(|commands| commands.record_intent(request));
         let Some(command) = command else {
             notify_failure(intent_error_text(&LinkError::NotConnected), window, cx);
             return;
@@ -323,12 +356,27 @@ impl RecordPanel {
         }
     }
 
+    /// Drops a kept match that drew nothing for want of the daemon's answer
+    /// ([`Matched::Unanswered`]): the connection is back, and the next frame
+    /// that shows the record asks it again.
+    pub(super) fn drop_unanswered_match(&mut self) {
+        if self
+            .matched
+            .as_ref()
+            .is_some_and(|kept| matches!(kept.answer, Matched::Unanswered))
+        {
+            tracing::debug!("the connection is back; a record's unanswered match is dropped");
+            self.matched = None;
+        }
+    }
+
     /// Keeps the match of the record shown: drops one that is for another,
     /// then, when the record offers a start and nothing is kept, waits
     /// [`MATCH_REST`] and asks then ([`Self::ask_match`]), unless the
-    /// selection has moved on by then. Whatever the answer, it is not asked
-    /// again until the record is shown anew or changes.
-    pub(super) fn keep_match(&mut self, cx: &mut Context<Self>) {
+    /// selection has moved on, or the pane shows something else, by then.
+    /// Whatever the daemon answers, it is not asked again until the record
+    /// is shown anew or changes.
+    pub(super) fn keep_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.drop_stale_match(cx);
         if self.matched.is_some() {
             return;
@@ -337,9 +385,9 @@ impl RecordPanel {
             return;
         };
         let rest = cx.background_executor().timer(MATCH_REST);
-        let wait = cx.spawn(async move |this, cx| {
+        let wait = cx.spawn_in(window, async move |this, cx| {
             rest.await;
-            let _ = this.update(cx, |this, cx| this.ask_match(cx));
+            let _ = this.update_in(cx, |this, window, cx| this.ask_match(window, cx));
         });
         self.matched = Some(Match {
             offered,
@@ -350,8 +398,10 @@ impl RecordPanel {
     /// The record shown has rested for [`MATCH_REST`]: asks the daemon once
     /// which source repository has its branch (a read), at most the shell's
     /// command timeout. Nothing unless the kept match is still resting, for
-    /// the record as it is shown.
-    fn ask_match(&mut self, cx: &mut Context<Self>) {
+    /// the record as it is shown; and while the pane does not show it (the
+    /// right dock shows something else, or is closed), the match is dropped
+    /// instead, so the next frame that shows the record rests anew.
+    fn ask_match(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.drop_stale_match(cx);
         let Some(offered) = self
             .matched
@@ -361,6 +411,11 @@ impl RecordPanel {
         else {
             return;
         };
+        if !(self.shows(&offered.record, cx) && self.focus.is_rendered(window)) {
+            tracing::debug!("the pane no longer shows the record; its match is not asked");
+            self.matched = None;
+            return;
+        }
         let (command, timeout) = {
             let state = self.state.read(cx);
             (
@@ -382,14 +437,15 @@ impl RecordPanel {
                 });
                 Matched::Asking { _wait: wait }
             }
-            None => Matched::Nothing,
+            None => Matched::Unanswered,
         };
         self.matched = Some(Match { offered, answer });
     }
 
     /// The answer of the kept match's ask; `None` when it did not come in
     /// time. Only "a source repository, with the branch" draws the button;
-    /// anything else draws none and says nothing.
+    /// anything else draws none and says nothing. What is not the daemon's
+    /// answer (a link error, no answer in time) is [`Matched::Unanswered`].
     fn finish_match(
         &mut self,
         answer: Option<Result<RepoMatch, LinkError>>,
@@ -413,15 +469,18 @@ impl RecordPanel {
                 // record's repository and branch.
                 match e {
                     LinkError::Client(ClientError::Api { status, code, .. }) => {
-                        tracing::debug!(status, %code, "the daemon refused a record's match")
+                        tracing::debug!(status, %code, "the daemon refused a record's match");
+                        Matched::Nothing
                     }
-                    _ => tracing::debug!("cannot read which repository has a record's branch"),
+                    _ => {
+                        tracing::debug!("cannot read which repository has a record's branch");
+                        Matched::Unanswered
+                    }
                 }
-                Matched::Nothing
             }
             None => {
                 tracing::debug!("the daemon did not answer a record's match in time");
-                Matched::Nothing
+                Matched::Unanswered
             }
         };
         cx.notify();
@@ -511,6 +570,10 @@ impl RecordPanel {
         let Matched::Found(repo_id) = kept.answer else {
             return None;
         };
+        // A defence only: the frame that draws this button kept the match
+        // for the record it draws ([`Self::keep_match`]), so this is never
+        // false today. It keeps a later change from drawing a start whose
+        // repository was answered for another record.
         if kept.offered != offered {
             return None;
         }
@@ -556,11 +619,13 @@ impl RecordPanel {
         let asked = {
             let state = self.state.read(cx);
             let plugins = state.model().plugins();
+            let place = start_place(state.workspace_name(), state.workspace_is_remote());
             state.selected_record().and_then(|record| {
                 let resource = plugins.resource(&record.plugin_id, &record.resource)?;
                 let shape = resource.shape.as_deref()?;
                 let plugin = plugin_name(plugins, &record.plugin_id);
-                let question = start_agent_question(&record.item, shape, &resource.fields, &plugin);
+                let question =
+                    start_agent_question(&record.item, shape, &resource.fields, &plugin, &place);
                 Some((record.tool_id.clone(), question))
             })
         };
@@ -643,8 +708,12 @@ impl RecordPanel {
                     state.set_status(StatusMessage::info(text), cx)
                 });
                 if shown {
-                    self.opening = Some(agent.id);
-                    self.open_started(cx);
+                    self.opening = Some(Opening {
+                        agent: agent.id,
+                        record: starting.record,
+                        window: window.window_handle(),
+                    });
+                    self.open_started(Some(window), cx);
                 } else {
                     notify(
                         NotificationType::Success,
@@ -680,8 +749,12 @@ impl RecordPanel {
 
     /// Opens the chat of the agent started from the record shown once the
     /// model has the agent: its event may come before the answer or after.
-    pub(super) fn open_started(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.opening else {
+    /// When it comes after, the pane may no longer show that record: then no
+    /// tab is opened, and a notification says the agent is in the Agents
+    /// list, in `window` when the caller has one, else in the window the
+    /// start was answered in.
+    pub(super) fn open_started(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        let Some(id) = self.opening.as_ref().map(|opening| opening.agent) else {
             return;
         };
         let known = self
@@ -694,21 +767,42 @@ impl RecordPanel {
         if !known {
             return;
         }
-        self.opening = None;
-        tracing::debug!(agent = %id, "opening the chat of an agent started from a record");
-        self.state
-            .update(cx, |state, cx| state.dispatch(Action::OpenTab(id), cx));
+        let Some(opening) = self.opening.take() else {
+            return;
+        };
+        if self.shows(&opening.record, cx) {
+            tracing::debug!(agent = %id, "opening the chat of an agent started from a record");
+            self.state
+                .update(cx, |state, cx| state.dispatch(Action::OpenTab(id), cx));
+            return;
+        }
+        tracing::debug!(agent = %id, "the pane no longer shows the record the agent was started from");
+        let say = |window: &mut Window, cx: &mut App| {
+            notify(
+                NotificationType::Success,
+                AGENT_STARTED_TITLE,
+                AGENT_STARTED_TEXT,
+                window,
+                cx,
+            );
+        };
+        match window {
+            Some(window) => say(window, cx),
+            None => {
+                let _ = cx.update_window(opening.window, |_, window, cx| say(window, cx));
+            }
+        }
     }
 }
 
 /// Asks first ([`question::ask`], which holds the question's rules): the
 /// title, `text`, then Cancel (focused, and what Enter does) and "Create
-/// intent", the only way to send the request, for `record`, the record the
-/// question names, whatever is selected by then.
+/// intent", the only way to send `request`, for the record and the
+/// repository the question names, whatever is selected by then.
 fn confirm_create_intent(
     pane: WeakEntity<RecordPanel>,
     text: SharedString,
-    record: RecordRef,
+    request: RecordIntentRequest,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -724,8 +818,8 @@ fn confirm_create_intent(
     question::ask(
         asked,
         move |window, cx| {
-            let record = record.clone();
-            let _ = pane.update(cx, |pane, cx| pane.create_intent(record, window, cx));
+            let request = request.clone();
+            let _ = pane.update(cx, |pane, cx| pane.create_intent(request, window, cx));
         },
         window,
         cx,

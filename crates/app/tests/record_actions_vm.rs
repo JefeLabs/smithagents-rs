@@ -19,13 +19,15 @@ use serde_json::json;
 use smithagents_app::link::LinkError;
 use smithagents_app::record_actions_vm::{
     create_intent_question, host_action_id, host_actions, start_agent_error_text,
-    start_agent_question, HostAction, AGENT_STARTED_TEXT, AGENT_STARTED_TITLE,
-    CREATE_INTENT_CONFIRM_LABEL, CREATE_INTENT_LABEL, CREATE_INTENT_SILENT_TEXT,
-    CREATE_INTENT_TITLE, INTENT_CREATED_TEXT, INTENT_CREATED_TITLE, MAX_REFERENCE_TOKEN_CHARS,
-    START_AGENT_CONFIRM_LABEL, START_AGENT_LABEL, START_AGENT_SILENT_TEXT, START_AGENT_TITLE,
-    START_FAILED_TITLE,
+    start_agent_question, start_place, ticket_repo, HostAction, TicketRepo, AGENT_STARTED_TEXT,
+    AGENT_STARTED_TITLE, CREATE_INTENT_CONFIRM_LABEL, CREATE_INTENT_LABEL,
+    CREATE_INTENT_SILENT_TEXT, CREATE_INTENT_TITLE, INTENT_CREATED_TEXT, INTENT_CREATED_TITLE,
+    MAX_REFERENCE_TOKEN_CHARS, START_AGENT_CONFIRM_LABEL, START_AGENT_LABEL,
+    START_AGENT_SILENT_TEXT, START_AGENT_TITLE, START_FAILED_TITLE,
 };
 use smithagents_client::ClientError;
+use smithagents_core::agent::{Repo, SourceControl};
+use smithagents_core::ids::RepoId;
 use smithagents_core::plugin::{FieldInfo, ResourceItem};
 
 /// The declared fields of the GitHub plugin's resource `kind`.
@@ -199,13 +201,14 @@ fn the_words_are_the_apps_own() {
 #[test]
 fn the_question_says_whose_text_it_is() {
     assert_eq!(
-        create_intent_question(&issue7(), &issue_fields(), "GitHub"),
+        create_intent_question(&issue7(), &issue_fields(), "GitHub", &TicketRepo::Record),
         "Ticket #7 comes from GitHub and may have been written by someone else. Creating the \
          intent starts polishing: a model reads the ticket's title and body, and the \
          repository, to draft it. Nothing else starts: no agent runs until you start one."
     );
     // Nothing of the ticket's own text, which its author wrote.
-    let question = create_intent_question(&issue7(), &issue_fields(), "GitHub");
+    let question =
+        create_intent_question(&issue7(), &issue_fields(), "GitHub", &TicketRepo::Record);
     for theirs in ["Crash on save", "Saving a file", "octo/alpha", "octo"] {
         assert!(!question.contains(theirs), "{theirs}: {question}");
     }
@@ -223,7 +226,7 @@ fn the_question_says_whose_text_it_is() {
         issue7_referenced(json!(null)),
     ] {
         assert_eq!(
-            create_intent_question(&it, &issue_fields(), "GitHub"),
+            create_intent_question(&it, &issue_fields(), "GitHub", &TicketRepo::Record),
             this_ticket,
             "{:?}",
             it.fields.get("reference")
@@ -237,7 +240,7 @@ fn the_question_says_whose_text_it_is() {
         field.role = None;
     }
     assert_eq!(
-        create_intent_question(&issue7(), &by_role, "GitHub"),
+        create_intent_question(&issue7(), &by_role, "GitHub", &TicketRepo::Record),
         this_ticket
     );
     let mut number = issue7();
@@ -250,7 +253,7 @@ fn the_question_says_whose_text_it_is() {
         }
     }
     assert_eq!(
-        create_intent_question(&number, &elsewhere, "GitHub"),
+        create_intent_question(&number, &elsewhere, "GitHub", &TicketRepo::Record),
         format!("Ticket #7{AFTER_TICKET}")
     );
 
@@ -263,22 +266,142 @@ fn the_question_says_whose_text_it_is() {
         "3".repeat(97)
     );
     assert_eq!(long.chars().count(), 300);
-    let question =
-        create_intent_question(&issue7_referenced(json!(long)), &issue_fields(), "GitHub");
+    let question = create_intent_question(
+        &issue7_referenced(json!(long)),
+        &issue_fields(),
+        "GitHub",
+        &TicketRepo::Record,
+    );
     assert_eq!(question, this_ticket);
 
     // A reference that would reorder or hide the app's words around it:
     // cleaned, it holds a space, so none of it is shown either.
     let tricky = issue7_referenced(json!("#7\u{202e} \u{2066}x\u{2069}\r\n"));
     assert_eq!(
-        create_intent_question(&tricky, &issue_fields(), "GitHub"),
+        create_intent_question(&tricky, &issue_fields(), "GitHub", &TicketRepo::Record),
         this_ticket
     );
 
     // The plugin's name is used as given.
     assert_eq!(
-        create_intent_question(&issue7(), &issue_fields(), "Tracker"),
+        create_intent_question(&issue7(), &issue_fields(), "Tracker", &TicketRepo::Record),
         format!("Ticket #7{}", AFTER_TICKET.replace("GitHub", "Tracker"))
+    );
+}
+
+/// A source repository at `path`, added at `created`.
+fn repo_at(path: &str, created: &str) -> Repo {
+    Repo {
+        id: RepoId::new(),
+        path: path.into(),
+        source_control: Some(SourceControl::Git {
+            default_branch: "main".into(),
+        }),
+        created_at: created.parse().unwrap(),
+    }
+}
+
+// An intent from a ticket never lands in a repository the question did not
+// name: a ticket that names its repository sends none (the daemon finds that
+// one or refuses), and only one that names none goes to the create screen's
+// default, which the question then names.
+#[test]
+fn a_ticket_that_names_its_repository_sends_none_and_one_that_names_none_its_default() {
+    let older = repo_at("/path/to/alpha", "2026-11-01T09:00:00Z");
+    let newer = repo_at("/path/to/be\u{202e}ta", "2026-11-02T09:00:00Z");
+    let repos = [newer.clone(), older.clone()];
+    for last_used in [None, Some(newer.id), Some(RepoId::new())] {
+        let repo = ticket_repo(&issue7(), &issue_fields(), &repos, last_used);
+        assert_eq!(repo, TicketRepo::Record, "{last_used:?}");
+        assert_eq!(repo.repo_id(), None);
+    }
+    assert_eq!(
+        create_intent_question(&issue7(), &issue_fields(), "GitHub", &TicketRepo::Record),
+        format!("Ticket #7{AFTER_TICKET}")
+    );
+
+    // No repository value, an empty one, or one that is not text, or a
+    // resource that declares no field of that role: the default, the
+    // repository last used while it still exists, else the oldest.
+    let mut none = issue7();
+    none.fields.as_object_mut().unwrap().remove("repository");
+    let mut no_role = issue_fields();
+    for field in &mut no_role {
+        if field.role.as_deref() == Some("repository") {
+            field.role = None;
+        }
+    }
+    let cases = [
+        (none.clone(), issue_fields()),
+        (
+            {
+                let mut it = issue7();
+                it.fields["repository"] = json!("");
+                it
+            },
+            issue_fields(),
+        ),
+        (
+            {
+                let mut it = issue7();
+                it.fields["repository"] = json!(7);
+                it
+            },
+            issue_fields(),
+        ),
+        (issue7(), no_role),
+    ];
+    for (it, fields) in &cases {
+        let last = ticket_repo(it, fields, &repos, Some(newer.id));
+        assert_eq!(
+            last,
+            TicketRepo::Default {
+                id: newer.id,
+                // Its folder's name, cleaned as a name is.
+                name: "be ta".into(),
+            },
+            "{:?}",
+            it.fields.get("repository")
+        );
+        assert_eq!(last.repo_id(), Some(newer.id));
+        let oldest = ticket_repo(it, fields, &repos, Some(RepoId::new()));
+        assert_eq!(
+            oldest,
+            TicketRepo::Default {
+                id: older.id,
+                name: "alpha".into(),
+            }
+        );
+    }
+    let alpha = TicketRepo::Default {
+        id: older.id,
+        name: "alpha".into(),
+    };
+    assert_eq!(
+        create_intent_question(&none, &issue_fields(), "GitHub", &alpha),
+        "Ticket #7 comes from GitHub and may have been written by someone else. Creating the \
+         intent starts polishing: a model reads the ticket's title and body, and the repository \
+         alpha, to draft it. Nothing else starts: no agent runs until you start one."
+    );
+    // A folder's name is cut at a label's bound.
+    let long = repo_at(
+        &format!("/path/to/{}", "r".repeat(300)),
+        "2026-11-03T09:00:00Z",
+    );
+    let TicketRepo::Default { name, .. } = ticket_repo(&none, &issue_fields(), &[long], None)
+    else {
+        panic!("the default");
+    };
+    assert_eq!(name.chars().count(), 128);
+    assert!(name.ends_with('…'), "{name}");
+
+    // No repository at all: none is sent, and the daemon refuses.
+    let missing = ticket_repo(&none, &issue_fields(), &[], None);
+    assert_eq!(missing, TicketRepo::Missing);
+    assert_eq!(missing.repo_id(), None);
+    assert_eq!(
+        create_intent_question(&none, &issue_fields(), "GitHub", &missing),
+        format!("Ticket #7{AFTER_TICKET}")
     );
 }
 
@@ -290,6 +413,7 @@ fn the_question_names_a_reference_only_when_it_is_a_short_token() {
             &issue7_referenced(json!(reference)),
             &issue_fields(),
             "GitHub",
+            &TicketRepo::Record,
         )
     };
     let named = |reference: &str| format!("Ticket {reference}{AFTER_TICKET}");
@@ -431,16 +555,56 @@ fn a_record_with_a_repository_and_a_branch_offers_an_agent() {
     );
 }
 
-/// What the start's question says after `<subject>`: the same for every record.
-const AFTER_SUBJECT: &str = " comes from GitHub and may hold files someone else wrote. Starting \
-     checks the branch's files out into a new worktree on this computer. No git hook runs on \
-     them. Git LFS files stay as pointers. No agent runs until you send it a message. Once you \
-     do, the branch's own files can instruct the agent and run commands on this computer.";
+/// What the start's question says after `<subject>`, in a Workspace on this
+/// computer: the same for every record.
+const AFTER_SUBJECT: &str = " is listed by GitHub. Starting checks out your local branch of \
+     that name, as it is now, into a new worktree on this computer: nothing is fetched, so it \
+     may not be the latest, and it may hold files someone else wrote. No git hook runs on them. \
+     Git LFS files stay as pointers. No agent runs until you send it a message. Once you do, the \
+     branch's own files can instruct the agent and run commands on this computer.";
+
+/// Where a Workspace on this computer checks out and runs.
+fn here() -> String {
+    start_place("Local", false)
+}
+
+#[test]
+fn the_start_question_says_where_it_happens() {
+    assert_eq!(start_place("Local", false), "on this computer");
+    assert_eq!(start_place("Build box", true), "on Build box");
+    // On this computer.
+    assert_eq!(
+        start_agent_question(&pull7(), "change", &pull_fields(), "GitHub", &here()),
+        "The branch of pull request #7 is listed by GitHub. Starting checks out your local branch \
+         of that name, as it is now, into a new worktree on this computer: nothing is fetched, so \
+         it may not be the latest, and it may hold files someone else wrote. No git hook runs on \
+         them. Git LFS files stay as pointers. No agent runs until you send it a message. Once you \
+         do, the branch's own files can instruct the agent and run commands on this computer."
+    );
+    // In a Workspace whose daemon is on another machine, the match, the
+    // checkout and the agent's commands happen there.
+    let there = start_agent_question(
+        &pull7(),
+        "change",
+        &pull_fields(),
+        "GitHub",
+        &start_place("Build box", true),
+    );
+    assert_eq!(
+        there,
+        "The branch of pull request #7 is listed by GitHub. Starting checks out your local branch \
+         of that name, as it is now, into a new worktree on Build box: nothing is fetched, so it \
+         may not be the latest, and it may hold files someone else wrote. No git hook runs on \
+         them. Git LFS files stay as pointers. No agent runs until you send it a message. Once you \
+         do, the branch's own files can instruct the agent and run commands on Build box."
+    );
+    assert!(!there.contains("this computer"), "{there}");
+}
 
 #[test]
 fn the_start_question_says_whose_branch_it_is_and_what_a_message_allows() {
     let asked = |item: &ResourceItem, shape: &str, fields: &[FieldInfo]| {
-        start_agent_question(item, shape, fields, "GitHub")
+        start_agent_question(item, shape, fields, "GitHub", &here())
     };
     assert_eq!(
         asked(&pull7(), "change", &pull_fields()),
@@ -506,7 +670,7 @@ fn the_start_question_says_whose_branch_it_is_and_what_a_message_allows() {
     assert!(!question.contains("feat/x"), "{question}");
     // The plugin's name is used as given.
     assert_eq!(
-        start_agent_question(&pull7(), "change", &pull_fields(), "Forge"),
+        start_agent_question(&pull7(), "change", &pull_fields(), "Forge", &here()),
         format!(
             "The branch of pull request #7{}",
             AFTER_SUBJECT.replace("GitHub", "Forge")
@@ -548,22 +712,23 @@ fn a_refused_start_says_what_to_do() {
             api(
                 409,
                 "branch_not_fetched",
-                "the branch's files are not all on this computer: fetch the branch in that \
-                 repository, then try again",
+                "some of the branch's files are not in the repository (a partial clone), and \
+                 nothing is downloaded for a start",
             ),
-            "The branch's files are not all on this computer. Fetch the branch in that \
-             repository, then try again.",
+            "Some of the branch's files are not in that repository (it is a partial clone), and \
+             nothing is downloaded for a start, so no agent was started. They arrive when the \
+             branch is checked out there by hand; your own git hooks then run on its files.",
         ),
         (
             api(
                 409,
                 "checkout_not_safe",
-                "this computer's git would run a hook on that branch's files: update git, or \
-                 start the agent from the branch by hand",
+                "the daemon could not make sure that no git hook would run on that branch's \
+                 files, so nothing was checked out",
             ),
-            "This computer's git could run a hook on the branch's files, so no agent was \
-             started. Update git and try again, or check the branch out yourself and start an \
-             agent from it.",
+            "SmithAgents could not make sure that none of your git hooks would run on the \
+             branch's files, so nothing was checked out and no agent was started. If you check \
+             the branch out yourself, your own git hooks run on its files.",
         ),
         (
             api(
