@@ -2,13 +2,13 @@
 //! ([`WorkspacesPage::open_form`], [`WorkspacesPage::open_edit`]), drawn in
 //! place of the page's `New Workspace` button:
 //!
-//! - The New form: a Workspace's name, where it runs (a choice:
+//! - The New form: a Workspace's name, its `Runtime` (a choice:
 //!   `This computer`, selected, or `Another machine, over SSH`), the SSH
 //!   fields for the second, and `Create Workspace` and `Cancel`.
-//! - The Edit form of a Workspace: `Edit <name>`, its name filled in, where
-//!   it runs as a line (a Workspace never moves to another kind of runtime),
-//!   the SSH fields filled in for one on another machine, and `Save` and
-//!   `Cancel`.
+//! - The Edit form of a Workspace: `Edit <name>`, its name filled in, its
+//!   runtime as a line, `Runtime: <choice>` (a Workspace never moves to
+//!   another kind of runtime), the SSH fields filled in for one on another
+//!   machine, and `Save` and `Cancel`.
 //!
 //! The SSH fields, in the design's order: `SSH destination` (placeholder
 //! `user@host`), `SSH port` (blank: SSH decides), `Folder on that machine`
@@ -74,12 +74,12 @@ use super::{PageEvent, WorkspacesPage};
 use crate::views::pane_heading;
 use crate::views::settings::{SelectNextOption, SelectPreviousOption, RADIO_KEY_CONTEXT};
 use crate::workspace_vm::{
-    edit_title, validate_address, validate_destination, validate_listen, validate_name,
-    validate_port, validate_remote_home, ADDRESS_LABEL, ADDRESS_PLACEHOLDER, ADVANCED_LABEL,
-    ANOTHER_MACHINE, CANCEL_LABEL, CONNECTION_LABEL, CREATE_LABEL, DESTINATION_HELP,
-    DESTINATION_LABEL, DESTINATION_PLACEHOLDER, FORWARD_CHOICE, FORWARD_HELP, HOME_HELP,
-    HOME_LABEL, HTTPS_CHOICE, HTTPS_HELP, HTTPS_PORT_LABEL, LISTEN_LABEL, NAME_LABEL,
-    NEW_WORKSPACE_LABEL, PORT_INVALID, SAVE_LABEL, SSH_PORT_LABEL, THIS_COMPUTER, WHERE_LABEL,
+    edit_title, shown_runtime_line, validate_address, validate_destination, validate_listen,
+    validate_name, validate_port, validate_remote_home, ADDRESS_LABEL, ADDRESS_PLACEHOLDER,
+    ADVANCED_LABEL, ANOTHER_MACHINE, CANCEL_LABEL, CONNECTION_LABEL, CREATE_LABEL,
+    DESTINATION_HELP, DESTINATION_LABEL, DESTINATION_PLACEHOLDER, FORWARD_CHOICE, FORWARD_HELP,
+    HOME_HELP, HOME_LABEL, HTTPS_CHOICE, HTTPS_HELP, HTTPS_PORT_LABEL, LISTEN_LABEL, NAME_LABEL,
+    NEW_WORKSPACE_LABEL, PORT_INVALID, RUNTIME_LABEL, SAVE_LABEL, SSH_PORT_LABEL, THIS_COMPUTER,
 };
 use crate::workspaces::{
     DataPathChoice, Runtime, SshRuntime, WorkspaceId, DEFAULT_HTTPS_LISTEN, DEFAULT_HTTPS_PORT,
@@ -107,7 +107,7 @@ pub const NAME_INPUT_ID: &str = "workspace-name";
 /// the name was not refused). Each field's sentence has its field's id and
 /// `-error`.
 pub const NAME_ERROR_ID: &str = "workspace-name-error";
-/// Element id of where the Workspace runs: the New form's choice (a radio
+/// Element id of the Workspace's runtime: the New form's choice (a radio
 /// group, [`WHERE_LOCAL_ID`] and [`WHERE_SSH_ID`]), the Edit form's line.
 pub const WHERE_ID: &str = "workspace-where";
 /// Element id of the New form's `This computer`.
@@ -566,15 +566,16 @@ impl WorkspaceForm {
             FormKind::Edit { title, .. } => (title.clone().into(), SAVE_ID, SAVE_LABEL),
         };
         let is_new = matches!(self.kind, FormKind::New);
-        // Where a Workspace runs is chosen when it is made.
+        // A Workspace's runtime is chosen when it is made. The Edit form's
+        // line says it with its own word, so it has no caption.
         let where_it_runs = if is_new {
             self.where_choice(&paint, cx).into_any_element()
         } else {
-            Label::new(if self.ssh {
+            Label::new(shown_runtime_line(if self.ssh {
                 ANOTHER_MACHINE
             } else {
                 THIS_COMPUTER
-            })
+            }))
             .id(WHERE_ID)
             .text_sm()
             .into_any_element()
@@ -602,7 +603,9 @@ impl WorkspaceForm {
             .child(
                 v_flex()
                     .gap_1p5()
-                    .child(caption(WHERE_LABEL, paint.muted))
+                    .when(is_new, |this| {
+                        this.child(caption(RUNTIME_LABEL, paint.muted))
+                    })
                     .child(where_it_runs),
             )
             .when(self.ssh, |this| this.child(self.ssh_fields(&paint, cx)))
@@ -641,10 +644,10 @@ impl WorkspaceForm {
             )
     }
 
-    /// The New form's choice of where the Workspace runs.
+    /// The New form's choice of the Workspace's runtime.
     fn where_choice(&self, paint: &Paint, cx: &Context<WorkspacesPage>) -> impl IntoElement {
         let (here, there) = (cx.entity().downgrade(), cx.entity().downgrade());
-        arrow_keys(radio_group(WHERE_ID, WHERE_LABEL), Group::Where, cx)
+        arrow_keys(radio_group(WHERE_ID, RUNTIME_LABEL), Group::Where, cx)
             .gap_1()
             .child(
                 self.where_local.wrap(
