@@ -306,3 +306,269 @@ fn the_crates_in_the_contract_are_named_through_it() {
     .unwrap();
     assert_eq!(manifest.version, semver::Version::new(1, 2, 3));
 }
+
+/// A run of `comment` on issue 7 of a made-up repository.
+fn action_request() -> ActionRequest {
+    let mut issue = item("7");
+    issue.updated_at = Some(chrono::Utc.with_ymd_and_hms(2026, 1, 2, 3, 4, 5).unwrap());
+    issue.fields = json!({"repository": "octo-org/widgets"});
+    ActionRequest {
+        action: "comment".into(),
+        resource: Some("issue".into()),
+        target: Some(issue),
+        inputs: json!({"body": "Looks good."}),
+        settings: json!({"repositories": ["octo-org/widgets"]}),
+    }
+}
+
+/// A plan of `n` requests, each a comment on its own issue.
+fn plan(n: usize) -> ActionPlan {
+    ActionPlan {
+        summary: "Comment on octo-org/widgets#7".into(),
+        details: vec!["The comment: Looks good.".into()],
+        requests: (0..n)
+            .map(|k| HttpRequest {
+                method: HttpMethod::Post,
+                url: format!(
+                    "https://api.github.com/repos/octo-org/widgets/issues/{}/comments",
+                    7 + k
+                ),
+                headers: vec![("accept".into(), "application/vnd.github+json".into())],
+                body: Some(br#"{"body":"Looks good."}"#.to_vec()),
+                auth: Some(Auth::Bearer {
+                    secret: "token".into(),
+                }),
+            })
+            .collect(),
+        source_version: Some("2026-01-02T03:04:05Z".into()),
+    }
+}
+
+fn response(status: u16) -> HttpResponse {
+    HttpResponse {
+        status,
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: br#"{"id":1}"#.to_vec(),
+    }
+}
+
+fn outcome(url: Option<&str>) -> ActionOutcome {
+    ActionOutcome {
+        message: "Commented".into(),
+        url: url.map(Into::into),
+        sync: vec!["issue".into()],
+    }
+}
+
+#[test]
+fn the_action_calls_and_replies_round_trip() {
+    let call = round_trip(PluginCall::PlanAction {
+        call: 3,
+        request: action_request(),
+    });
+    assert_eq!(call["type"], "plan_action");
+    let call = round_trip(PluginCall::CompleteAction {
+        call: 4,
+        request: action_request(),
+        plan: plan(1),
+        responses: vec![response(201)],
+    });
+    assert_eq!(call["type"], "complete_action");
+    assert_eq!(
+        call["plan"]["requests"][0]["body"],
+        "eyJib2R5IjoiTG9va3MgZ29vZC4ifQ=="
+    );
+    round_trip(PluginReply::PlanAction(Ok(plan(2))));
+    round_trip(PluginReply::PlanAction(Err(PluginError::Refused {
+        message: "no".into(),
+    })));
+    round_trip(PluginReply::CompleteAction(Ok(outcome(Some(
+        "https://github.com/octo-org/widgets/issues/7",
+    )))));
+    round_trip(PluginReply::CompleteAction(Err(PluginError::Conflict {
+        message: "moved".into(),
+    })));
+    assert_eq!(
+        serde_json::to_value(PluginError::Refused {
+            message: "no".into()
+        })
+        .unwrap(),
+        json!({"type": "refused", "message": "no"})
+    );
+    assert_eq!(
+        serde_json::to_value(PluginError::Conflict {
+            message: "moved".into()
+        })
+        .unwrap(),
+        json!({"type": "conflict", "message": "moved"})
+    );
+    // An action's request without a target or a resource.
+    round_trip(PluginCall::PlanAction {
+        call: 5,
+        request: ActionRequest {
+            action: "tidy".into(),
+            resource: None,
+            target: None,
+            inputs: json!({}),
+            settings: json!({}),
+        },
+    });
+}
+
+#[test]
+fn a_plan_is_checked_against_the_contracts_limits() {
+    assert_eq!(
+        (
+            MAX_PLAN_REQUESTS,
+            MAX_PLAN_DETAILS,
+            MAX_PLAN_TEXT_BYTES,
+            MAX_PLAN_BODY_BYTES,
+            MAX_PLAN_URL_BYTES,
+            MAX_SOURCE_VERSION_BYTES
+        ),
+        (10, 20, 4096, 1024 * 1024, 4096, 4096)
+    );
+    assert!(plan(1).validate().is_ok() && plan(10).validate().is_ok());
+    assert_eq!(
+        plan(0).validate().unwrap_err(),
+        ContractError::PlanRequests(0)
+    );
+    assert_eq!(
+        plan(11).validate().unwrap_err(),
+        ContractError::PlanRequests(11)
+    );
+
+    let with = |change: &dyn Fn(&mut ActionPlan)| {
+        let mut p = plan(2);
+        change(&mut p);
+        p.validate()
+    };
+    for blank in ["", " ", " \u{200b} ", "\n\t\u{2028}"] {
+        assert_eq!(
+            with(&|p| p.summary = blank.into()).unwrap_err(),
+            ContractError::NoPlanSummary,
+            "{blank:?}"
+        );
+    }
+    assert_eq!(
+        with(&|p| p.details = vec!["d".into(); 21]).unwrap_err(),
+        ContractError::TooManyPlanDetails(21)
+    );
+    assert!(with(&|p| p.details = vec!["d".into(); 20]).is_ok());
+    assert!(with(&|p| p.details.clear()).is_ok());
+    for (text, ok) in [("x".repeat(4096), true), ("x".repeat(4097), false)] {
+        for result in [
+            with(&|p| p.details = vec![text.clone()]),
+            with(&|p| p.summary = text.clone()),
+        ] {
+            if ok {
+                assert!(result.is_ok());
+            } else {
+                assert_eq!(result.unwrap_err(), ContractError::PlanTextTooLong);
+            }
+        }
+    }
+    // The bodies together: two of 512 KiB are the most, one byte more is
+    // too many.
+    let half = 512 * 1024;
+    assert!(with(&|p| p
+        .requests
+        .iter_mut()
+        .for_each(|r| r.body = Some(vec![b'x'; half])))
+    .is_ok());
+    assert_eq!(
+        with(&|p| {
+            p.requests[0].body = Some(vec![b'x'; half]);
+            p.requests[1].body = Some(vec![b'x'; half + 1]);
+        })
+        .unwrap_err(),
+        ContractError::PlanBodiesTooLarge
+    );
+    let base = "https://api.github.com/";
+    let longest = format!("{base}{}", "p".repeat(4096 - base.len()));
+    assert!(with(&|p| p.requests[1].url = longest.clone()).is_ok());
+    assert_eq!(
+        with(&|p| p.requests[1].url = format!("{longest}p")).unwrap_err(),
+        ContractError::PlanUrlTooLong
+    );
+    assert!(with(&|p| p.source_version = Some("v".repeat(4096))).is_ok());
+    assert!(with(&|p| p.source_version = None).is_ok());
+    assert_eq!(
+        with(&|p| p.source_version = Some("v".repeat(4097))).unwrap_err(),
+        ContractError::SourceVersionTooLong
+    );
+}
+
+/// One change to a plan, and its name.
+type Change = (&'static str, fn(&mut ActionPlan));
+
+#[test]
+fn two_plans_send_the_same_only_with_the_same_requests_and_source_version() {
+    let a = plan(1);
+    let mut b = a.clone();
+    b.summary = "other words".into();
+    b.details.clear();
+    assert!(a.sends_the_same(&b) && b.sends_the_same(&a));
+    let changes: [Change; 6] = [
+        ("header", |p| {
+            p.requests[0].headers[0].1 = "text/plain".into()
+        }),
+        ("body", |p| p.requests[0].body = Some(b"{}".to_vec())),
+        ("method", |p| p.requests[0].method = HttpMethod::Patch),
+        ("url", |p| p.requests[0].url.push_str("?page=2")),
+        ("auth", |p| {
+            p.requests[0].auth = Some(Auth::Bearer {
+                secret: "other".into(),
+            })
+        }),
+        ("source_version", |p| p.source_version = None),
+    ];
+    for (change, apply) in changes {
+        let mut changed = a.clone();
+        apply(&mut changed);
+        assert!(!a.sends_the_same(&changed), "{change}");
+    }
+    // A request more is not the same either.
+    assert!(!plan(1).sends_the_same(&plan(2)));
+}
+
+#[test]
+fn an_outcomes_url_is_given_only_as_a_bounded_web_address() {
+    assert_eq!(
+        outcome(Some("https://github.com/o/r/issues/7")).web_url(),
+        Some("https://github.com/o/r/issues/7")
+    );
+    assert_eq!(outcome(None).web_url(), None);
+    let base = "https://a.example/";
+    let longest = format!("{base}{}", "x".repeat(4096 - base.len()));
+    assert_eq!(outcome(Some(&longest)).web_url(), Some(longest.as_str()));
+    let too_long = format!("https://a.example/{}", "x".repeat(4096));
+    for bad in [
+        "javascript:alert(1)",
+        "/relative",
+        "https://a.example/ b",
+        "https://a.example/\n",
+        too_long.as_str(),
+    ] {
+        assert_eq!(outcome(Some(bad)).web_url(), None, "{bad}");
+    }
+}
+
+#[test]
+fn a_plugin_error_from_an_action_reads_as_its_kind() {
+    assert_eq!(
+        PluginError::Refused {
+            message: "the issue is locked".into()
+        }
+        .to_string(),
+        "refused: the issue is locked"
+    );
+    assert_eq!(
+        PluginError::Conflict {
+            message: "the issue was closed".into()
+        }
+        .to_string(),
+        "conflict: the issue was closed"
+    );
+    assert_eq!(NO_ACTIONS, "this plugin carries out no actions");
+}

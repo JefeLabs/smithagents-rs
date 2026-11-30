@@ -50,6 +50,14 @@ Rust plugins implement one trait from `smithagents-plugin-protocol`:
 ```rust
 pub trait Plugin: Send + Sync {
     fn sync(&self, host: &dyn HostApi, req: SyncRequest) -> Result<SyncPage, PluginError>;
+
+    // Contract 2, for an action the plugin's code fulfils. Both have a
+    // default body, which answers PluginError::Other with the message
+    // "this plugin carries out no actions" (NO_ACTIONS).
+    fn plan_action(&self, host: &dyn HostApi, req: ActionRequest)
+        -> Result<ActionPlan, PluginError>;
+    fn complete_action(&self, host: &dyn HostApi, req: ActionRequest, plan: ActionPlan,
+                       responses: Vec<HttpResponse>) -> Result<ActionOutcome, PluginError>;
 }
 
 pub trait HostApi {
@@ -104,10 +112,51 @@ stops its runs until settings change or a manual sync), `RateLimited { retry_aft
 of that time and the resource's interval), `Settings` (the settings are wrong;
 the plugin waits for new ones), `Http` and `Other` (the run fails and is
 retried with a back-off that starts at 30 seconds, doubles, and stops at 30
-minutes).
+minutes). `Refused` and `Conflict` are an action's (below); from a sync they
+are retried like `Other`.
 
 A plugin that panics or does not answer within 60 seconds is stopped; see
 [host modes](#host-modes-and-discovery) for what that means in each mode.
+
+**Contract 2: actions fulfilled by code.** An action declared without a
+command binding ([actions](#actions)) is fulfilled by the plugin's code,
+through two more calls. Contract 2 is needed only for such an action, and a
+plugin built for it declares `contract = 2`. The two methods have default
+bodies, so a plugin of contract 1 builds and syncs as before. No host makes
+these calls yet: carrying out a run comes with a later build.
+
+- `plan_action` gets an `ActionRequest`: `action` (the action's id),
+  `resource` (the kind its target belongs to, when it has one), `target`
+  (the record as the daemon stores it, when it has one), `inputs` (checked
+  against the action's declarations) and `settings` (as a sync gets them).
+  It answers an `ActionPlan`: a `summary` a person approves (not blank, at
+  most 4 KiB), `details` (at most 20, each at most 4 KiB), the `requests`
+  to send once the run is approved (1 to 10, each URL at most 4 KiB, their
+  bodies at most 1 MiB together, each naming its secret by key as during a
+  sync), and a `source_version` (at most 4 KiB) for what the plugin saw of
+  the target. A plan that breaks a limit is refused
+  (`ActionPlan::validate`). Two plans send the same when their requests
+  (method, URL, headers, body, `auth`) and `source_version` are equal; a
+  summary or a detail alone does not change that
+  (`ActionPlan::sends_the_same`).
+- `complete_action` gets the request, the plan and the answers to the
+  plan's requests, in order. It answers an `ActionOutcome`: a `message`, a
+  `url` that is shown only when it is an absolute `http` or `https` address
+  of at most 4 KiB (`ActionOutcome::web_url`), and `sync`, the resource
+  kinds the run changed.
+- During either call a plugin may only read, as during a sync: what
+  changes anything is in the plan, for the daemon to send once approved.
+- Two errors are an action's: `Refused` (the service or the plugin will
+  not do it as asked, such as a comment on a locked issue) and `Conflict`
+  (what the action was planned on changed, such as an issue closed
+  meanwhile).
+- A WebAssembly plugin built with `export_wasm_plugin!` is a component of
+  the world `plugin-v2` in `wit/plugin.wit`, which adds an interface
+  `actions` and the two exports (`plan-action`, `complete-action`) beside
+  the contract-1 world `plugin`, which is unchanged. It exports `sync` as a
+  contract-1 component does, so a host that binds `plugin` still syncs it.
+  A native plugin's entry symbol is unchanged: the envelope gains two calls
+  and two replies.
 
 ## The manifest
 
@@ -557,9 +606,10 @@ value, so it is refused, and `[]` is a `tags` value.
 **What fulfils it.** The plugin's own code, or one of its commands:
 
 - *Its code*: an action without a binding, which needs contract 2: under
-  contract 1, such an action refuses the manifest. Contract 2, with the two
-  calls by which a plugin's code plans an action and reads its answers
-  (`plan_action` and `complete_action`), comes with a later build.
+  contract 1, such an action refuses the manifest. The plugin's code plans
+  it and reads its answers through contract 2's two calls (`plan_action`
+  and `complete_action`, see [the contract](#the-contract)), which no host
+  makes yet.
 - *A command* (built-in plugins only): `[actions.command]` binds the
   action to one of the manifest's `[[commands]]`, under contract 1 too. A
   `local` action must be fulfilled this way, since plugin code has no way
@@ -629,9 +679,9 @@ A daemon built before actions refuses any manifest with `[[actions]]`, a
 contract-1 one included, as `plugin.toml is not valid TOML for a plugin
 manifest (line <n>)` (an unknown key), not by its contract.
 
-This build reads and checks the declaration only: nothing shows, offers
-or carries out an action yet, and contract 2 comes with a later build
-([not built yet](#not-built-yet)).
+This build reads and checks the declaration, and its contract 2 says how
+a plugin's code plans an action: nothing shows, offers or carries out an
+action yet ([not built yet](#not-built-yet)).
 
 ## Icons
 

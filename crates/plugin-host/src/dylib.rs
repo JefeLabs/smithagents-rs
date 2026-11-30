@@ -110,6 +110,11 @@ impl PluginRuntime for DylibRuntime {
                     message: format!("the plugin could not read the call: {message}"),
                 })
             }
+            PluginReply::PlanAction(_) | PluginReply::CompleteAction(_) => {
+                return Err(CallError::Contract {
+                    message: "the plugin answered a sync with another call's reply".into(),
+                })
+            }
         };
         page.validate()?;
         Ok(page)

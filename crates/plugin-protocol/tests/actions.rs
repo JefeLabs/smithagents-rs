@@ -1349,3 +1349,46 @@ fn a_required_text_of_only_white_space_is_missing_and_one_with_content_is_kept_a
         json!({"body": "x", "title": "   "})
     );
 }
+
+#[test]
+fn a_code_fulfilled_action_loads_under_contract_2() {
+    // The design's declaration, on `effort`, without a binding.
+    let comment = r#"
+[[actions]]
+id = "comment"
+label = "Comment"
+effect = "remote"
+applies_to = { resource = "effort", scope = "row" }
+inputs = [
+  { key = "body", label = "Comment", type = "text", multiline = true, required = true },
+]
+"#;
+    let one = format!("{WORK}{comment}");
+    assert_eq!(
+        parse(&one).unwrap_err(),
+        ManifestError::ActionNeedsContract {
+            action: "comment".into()
+        }
+    );
+    let two = change(&one, "contract = 1", "contract = 2");
+    let m = parse(&two).unwrap();
+    assert_eq!(m.contract, ACTIONS_CONTRACT);
+    let a = m.action("comment").unwrap();
+    assert!(a.fulfilled_by_code() && a.command.is_none());
+    assert_eq!(a.effect, Effect::Remote);
+    // A local action still needs a command under contract 2.
+    let decl = &FINISH[..FINISH.find("[actions.command]").unwrap()];
+    let local = change(&format!("{WORK}{decl}"), "contract = 1", "contract = 2");
+    assert_eq!(
+        parse(&local).unwrap_err(),
+        ManifestError::LocalNeedsCommand {
+            action: "finish".into()
+        }
+    );
+    // A command binding loads under contract 2 as under contract 1.
+    let bound = change(&work_finish(), "contract = 1", "contract = 2");
+    assert_eq!(
+        parse(&bound).unwrap().action("finish"),
+        parse(&work_finish()).unwrap().action("finish")
+    );
+}

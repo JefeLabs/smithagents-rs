@@ -475,6 +475,11 @@ fn effect(end: End, mode: HostMode) -> Effect {
                     };
                     failed(error, Next::Backoff, problem)
                 }
+                // An action's errors: a sync that answers with one is
+                // retried like `Other`.
+                CallError::Plugin(PluginError::Refused { .. } | PluginError::Conflict { .. }) => {
+                    failed(error, Next::Backoff, None)
+                }
             }
         }
     }

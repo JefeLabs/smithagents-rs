@@ -26,7 +26,10 @@ impl DylibHandler for FixtureDylib {
         let PluginCall::Sync {
             call: number,
             request,
-        } = &call;
+        } = &call
+        else {
+            return self.fixture.handle(host, call);
+        };
         let previous = self.previous.swap(*number, Ordering::SeqCst);
         if request.resource != "stale-call" {
             return self.fixture.handle(host, call);
