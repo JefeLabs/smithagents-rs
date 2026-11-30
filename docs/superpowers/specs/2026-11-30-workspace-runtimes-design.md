@@ -23,8 +23,9 @@ called "A Workspace on another machine".
 
 The glossary says otherwise, in the owner's words. A Workspace is the
 grouping the owner makes in the app, and it lives where the app is
-installed. What runs somewhere is a **runtime**: this computer, or a machine
-that was added. A Workspace has one or more of them.
+installed. Where work runs is a **runtime**: a destination where a daemon
+runs and manages its agents, which is this computer or a machine that was
+added. A Workspace has one or more of them.
 
 This design makes the product say that and then do it. First the words, the
 app's model and the file's shape, with one runtime per Workspace, so that
@@ -75,6 +76,14 @@ These bind the design. Where a line below is a reading, it says so.
   computer as the default; and a Workspace's card lists its runtimes,
   instead of showing one place. Both are the owner's decisions from then on
   (D32 and D45).
+- 2026-11-30, after reading a summary of this design: "THer should be
+  workspace selector where only one is shown at a time; and for a workspace
+  there can be one or more runtimes which are destinations where deamon runs
+  and manages n amount agents". Two things are the owner's by it. The shell
+  shows one Workspace at a time, chosen with the Workspace selector: as
+  built, and nothing in this design shows the contents of two Workspaces at
+  once. And the definition of a runtime: a destination where a daemon runs
+  and manages its agents, of which a Workspace has one or more (section 1).
 
 Rules the owner set earlier that bind it too: each daemon owns its limits,
 never shared or summed across runtimes; an agent's isolation has three
@@ -117,8 +126,9 @@ runtimes to use their own assigned sign-ins.
 - "The same repository" as one thing on several runtimes, and cloning (A3).
 - A Workspace's definition shared with another client. Another computer's
   app has its own list.
-- Two Workspaces open at once, and live status of a Workspace that is not
-  open (B1's non-goals stand).
+- Two Workspaces shown at once **[owner, 2026-11-30: "only one is shown at
+  a time"]**, and live status of a Workspace that is not open (B1's
+  non-goal stands).
 - Two daemons of one Workspace started natively on this computer.
 - Copying limits, secrets, plugins or repositories from one runtime to
   another: a new runtime's daemon starts empty, as a new Workspace's does
@@ -258,13 +268,16 @@ daemon's by nature (its connection, limits, plugins, machine) stays with it.
 
 | | A Workspace | A runtime |
 |---|---|---|
-| What it is | the grouping the owner makes in this app: a name and its runtimes, and with them their repositories, agents, intents, queues and routines | where agents run for a Workspace: this computer, or another machine reached over SSH; later a container or a machine a provider made |
+| What it is | the grouping the owner makes in this app: a name and its runtimes, and with them their repositories, agents, intents, queues and routines | a destination where a daemon runs and manages its agents; a Workspace has one or more **[owner, 2026-11-30]**. It is this computer, or another machine reached over SSH; later a container or a machine a provider made |
 | Where it lives | in this app, on the computer the app is installed on | on a machine or in a container, with a daemon and that daemon's folder there |
 | May be said of it | has, groups, shows; is made, opened, renamed, removed from this app | runs agents; is on a machine; is reached, connected, added, removed; has limits, sign-ins, secrets, repositories, a queue |
 | Never said of it | runs on, is on, is at, moves to; "local", "remote", "SSH"; "its daemon", "its token", "its machine" | any word but "runtime" (the glossary retired the earlier one); a daemon is never called a runtime |
 
 The **daemon** is the program on a runtime, and is named through it: "the
-daemon on build box". A Workspace's runtime is one machine or container as
+daemon on build box". It manages that runtime's agents, and nothing else
+does **[owner, 2026-11-30]**: the app is a client of each daemon, and holds
+and decides nothing of an agent's work (D16, D37, D38). A Workspace's
+runtime is one machine or container as
 that Workspace uses it, with a daemon and a folder of its own there. The
 same machine can be a runtime of two Workspaces: each has its own daemon and
 folder there, and its own limits, as two Workspaces that both use this
@@ -274,6 +287,13 @@ instance of a daemon"]**.
 A phrase that describes a Workspace through its runtime is fine: "a
 Workspace whose runtime is this computer", "a Workspace with a runtime on
 another machine".
+
+The owner's word "destination" defines a runtime in the glossary and the
+guides. In the app it stays the name of one field, "SSH destination" (what
+is typed after `ssh`), and is not a label for a runtime **[designer]**: a
+form that asked for a "destination" and, under it, an "SSH destination"
+would use one word for two things. The labels stay "Runtime" and "Runtime
+name". Cost if wrong: two labels.
 
 Why: one table a builder and a reviewer can hold a sentence against. Cost if
 wrong: words; each lives in one constant or one function.
@@ -500,7 +520,8 @@ of this Workspace."). A container on this computer that holds a daemon (B2)
 is a runtime of its own **[owner]** and may stand beside "This computer".
 
 Why: the glossary's runtime is "the machine or container where a daemon runs
-agents", and the roadmap's board adds that it is "never a word for a daemon";
+agents" (in the owner's sentence of 2026-11-30, a destination where a daemon
+runs), and the roadmap's board adds that it is "never a word for a daemon";
 two daemons started natively by one user are also no wall between their
 agents (the guide says so today), and agy keeps one login per user, so they
 could not each have "one sign-in of each" program **[owner]**. Cost if
@@ -631,7 +652,9 @@ choice is lost once.
 
 ### 4. The shell
 
-One Workspace is open at a time, in the one window **[built; unchanged]**.
+One Workspace is shown at a time, in the one window, chosen with the
+Workspace selector **[owner, 2026-11-30; as built]**. Every list, pane, tab
+and count below is of the open Workspace alone.
 
 ```
  one active runtime                 two or more active runtimes
@@ -880,7 +903,10 @@ owner is working on a runtime that is. Cost if wrong: texts.
 **D45. A Workspace's card lists its runtimes, instead of showing one
 place** **[owner, 2026-11-30]**. That holds wherever a Workspace is shown as
 a card: on the Workspaces page, here, and at the top of the left pane,
-where the Runtime selector is that list (D23). The details on the page are
+where the Runtime selector is that list (D23). Taking the sentence to cover
+both cards is the designer's reading, confirmed by the coordinator on
+2026-11-30 and not narrowed by the owner; it is not the owner's words. The
+details on the page are
 **[designer]**: a Workspace's card has its name, "Open" (or "Back to it")
 and its menu, and under them its runtimes, one row each, in their order. A
 row shows the runtime's shown name (and its default, D2) and has a menu of
@@ -1308,7 +1334,8 @@ Made by the first plan unless said:
 ## Decisions that are the designer's, not the owner's words (to verify)
 
 1. D1: one vocabulary; what may and may not be said of a Workspace and of a
-   runtime.
+   runtime (the runtime's definition is the owner's); "destination" is not a
+   label for a runtime in the app.
 2. D2: a runtime's shown name is its own name, else "This computer" or the
    SSH destination; shown names differ within a Workspace.
 3. D3: everything on a machine is said of the runtime; the table of texts;
