@@ -26,6 +26,11 @@
 //! only the last 4 KiB are kept, for its last line, which is cleaned of
 //! control and format characters (`smithagents_core::text::hidden`) and cut
 //! to 256 characters.
+//!
+//! A command's standard input is `/dev/null`, but for the copy's
+//! ([`Ssh::run_with_input`]): there it is a stream written on a thread of
+//! its own, compressed by `ssh` (`-o Compression=yes`), and the limits are
+//! on its progress, not on the whole call.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -62,6 +67,13 @@ const OPTIONS: [&str; 9] = [
 /// owner's `LocalForward` ports for a moment, and fail while the owner's own
 /// session holds one).
 const RUN_OPTIONS: [&str; 2] = ["-o", "ClearAllForwardings=yes"];
+/// What a command with a standard input of its own adds to [`RUN_OPTIONS`]:
+/// what it sends is compressed on the way.
+const INPUT_OPTIONS: [&str; 2] = ["-o", "Compression=yes"];
+/// The chunks a standard input is handed to `ssh` in.
+const INPUT_CHUNK: usize = 64 * 1024;
+/// How many chunks of a standard input wait for `ssh` at most.
+const INPUT_CHUNKS: usize = 4;
 /// `ssh -G` makes no connection.
 const ROUTE_LIMIT: Duration = Duration::from_secs(10);
 /// The most of a call's standard output that is read.
@@ -250,8 +262,15 @@ impl Ssh {
     /// of every call and `-o ClearAllForwardings=yes`, then `-p` when the
     /// configuration has a port, `--`, the destination and `command`.
     pub fn args(&self, command: &str) -> Vec<OsString> {
+        self.command_args(command, &[])
+    }
+
+    /// [`Ssh::args`] with `more` options after `-o ClearAllForwardings=yes`,
+    /// before `-p`.
+    fn command_args(&self, command: &str, more: &[&str]) -> Vec<OsString> {
         let mut args: Vec<OsString> = OPTIONS.map(OsString::from).into();
         args.extend(RUN_OPTIONS.map(OsString::from));
+        args.extend(more.iter().map(OsString::from));
         self.push_port(&mut args);
         self.push_destination(&mut args);
         args.push(command.into());
@@ -274,17 +293,38 @@ impl Ssh {
         limit: Duration,
     ) -> Result<SshOutput, RemoteError> {
         let command = remote_command(script, args);
-        let ended = self.call(self.args(&command), limit).await?;
-        match ended.status.code() {
-            Some(255) | None => Err(RemoteError::SshFailed {
-                last_line: ended.failure_line(),
-            }),
-            Some(status) => Ok(SshOutput {
-                status,
-                stdout: ended.stdout,
-                stderr_last_line: ended.last_line,
-            }),
-        }
+        self.call(self.args(&command), limit).await?.output()
+    }
+
+    /// Runs `sh -c '<script>' smithagents <args quoted>` as `run` does (its arguments plus
+    /// `-o Compression=yes` before `-p`), with what `input` writes as its standard input. `input`
+    /// runs on a thread of its own, writing into a pipe of at most four 64 KiB chunks; each chunk
+    /// `ssh` takes is told to `progress` with the bytes taken so far. No byte taken for `stall`:
+    /// the call's process group is killed, SshTimedOut. Once `input` returned, standard input is
+    /// closed and the answer gets `finish`: else SshTimedOut, the same error (a caller cannot tell
+    /// the two apart, and says nothing that would). An `input` that fails kills the call:
+    /// BadAnswer("what was sent could not be read: <error>"). `ssh` ending before it took everything
+    /// (a broken pipe) is no error of its own: the call ends as its exit says (255: SshFailed).
+    ///
+    /// The call has no limit of its own besides those two. An `input` that
+    /// fails is never closed as a whole stream: the call is killed before
+    /// its standard input is, so what the other machine got is cut short,
+    /// whatever it then answers. Neither `input`'s bytes nor its error are
+    /// logged.
+    pub async fn run_with_input(
+        &self,
+        script: &Script,
+        args: &[ShellWord],
+        input: impl FnOnce(&mut dyn io::Write) -> io::Result<()> + Send + 'static,
+        progress: &(dyn Fn(u64) + Send + Sync),
+        stall: Duration,
+        finish: Duration,
+    ) -> Result<SshOutput, RemoteError> {
+        let command = remote_command(script, args);
+        let args = self.command_args(&command, &INPUT_OPTIONS);
+        self.call_with_input(args, input, progress, stall, finish)
+            .await?
+            .output()
     }
 
     /// `ssh -G [-p <port>] -- <destination>` (no connection, 10 s):
@@ -349,16 +389,21 @@ impl Ssh {
         args.push(self.destination.as_str().into());
     }
 
-    /// Starts `ssh` with `args`: stdin null, stderr piped, in a process group
+    /// Starts `ssh` with `args`: stdin as given, stderr piped, in a process group
     /// of its own, which is killed when the handle is dropped before `ssh`
     /// was reaped. A program that is not there is SshMissing; one that could
     /// not be started otherwise (not executable, too many open files, no
     /// process left) is SshFailed with the system's reason, which names no
     /// path, so the link tries again.
-    fn spawn(&self, args: &[OsString], stdout: Stdio) -> Result<Running, RemoteError> {
+    fn spawn(
+        &self,
+        args: &[OsString],
+        stdin: Stdio,
+        stdout: Stdio,
+    ) -> Result<Running, RemoteError> {
         let mut cmd = Command::new(&self.program);
         cmd.args(args)
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(stdout)
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -380,7 +425,7 @@ impl Ssh {
     /// `limit`. Logs (at debug) only the options and how it ended.
     async fn call(&self, args: Vec<OsString>, limit: Duration) -> Result<Ended, RemoteError> {
         let options = options_of(&args);
-        let mut child = self.spawn(&args, Stdio::piped())?;
+        let mut child = self.spawn(&args, Stdio::null(), Stdio::piped())?;
         let stdout = child.stdout.take().expect("stdout is piped");
         let stderr = child.stderr.take().expect("stderr is piped");
         let (mut out, mut tail) = (Vec::new(), Tail::default());
@@ -422,6 +467,237 @@ impl Ssh {
             stdout: String::from_utf8_lossy(&out).into_owned(),
             last_line: tail.last_line(),
         })
+    }
+
+    /// One call of `ssh` with `args` whose standard input is what `input`
+    /// writes (see [`Ssh::run_with_input`]), its output read as it comes.
+    /// Logs (at debug) only the options and how it ended.
+    async fn call_with_input(
+        &self,
+        args: Vec<OsString>,
+        input: impl FnOnce(&mut dyn io::Write) -> io::Result<()> + Send + 'static,
+        progress: &(dyn Fn(u64) + Send + Sync),
+        stall: Duration,
+        finish: Duration,
+    ) -> Result<Ended, RemoteError> {
+        let options = options_of(&args);
+        let mut child = self.spawn(&args, Stdio::piped(), Stdio::piped())?;
+        let mut stdin = child.stdin.take();
+        let stdout = child.stdout.take().expect("stdout is piped");
+        let stderr = child.stderr.take().expect("stderr is piped");
+        let chunks = start_input(input);
+        let (mut out, mut tail) = (Vec::new(), Tail::default());
+        let sent = {
+            let reading = async {
+                tokio::try_join!(
+                    read_chunks(stdout, |bytes| {
+                        if out.len() + bytes.len() > STDOUT_LIMIT {
+                            return Err(Lost::TooMuch);
+                        }
+                        out.extend_from_slice(bytes);
+                        Ok(())
+                    }),
+                    read_chunks(stderr, |bytes| {
+                        tail.push(bytes);
+                        Ok(())
+                    }),
+                )
+                .map(|_| ())
+            };
+            let answer = until_ended(&mut child, reading);
+            tokio::pin!(answer);
+            let feeding = feed(&mut stdin, chunks, progress, stall);
+            tokio::pin!(feeding);
+            tokio::select! {
+                // What `input` said comes first: one that failed fails the
+                // call, whatever ssh answered meanwhile.
+                biased;
+                fed = &mut feeding => match fed {
+                    Fed::All | Fed::Broke => {
+                        match tokio::time::timeout(finish, &mut answer).await {
+                            Ok(ended) => Sent::Ended(ended),
+                            Err(_) => Sent::TimedOut,
+                        }
+                    }
+                    Fed::Stalled => Sent::TimedOut,
+                    Fed::Failed(e) => Sent::InputFailed(e),
+                },
+                // Ended before it took everything: as its exit says.
+                ended = &mut answer => Sent::Ended(ended),
+            }
+        };
+        let failed = match sent {
+            Sent::Ended(Ok(status)) => {
+                drop(stdin);
+                tracing::debug!(?options, status = ?status.code(), "ssh ended");
+                return Ok(Ended {
+                    status,
+                    stdout: String::from_utf8_lossy(&out).into_owned(),
+                    last_line: tail.last_line(),
+                });
+            }
+            Sent::Ended(Err(lost)) => {
+                tracing::debug!(?options, "the output of ssh could not be read");
+                lost.into()
+            }
+            Sent::TimedOut => {
+                tracing::debug!(?options, "ssh did not take its input or answer in time");
+                RemoteError::SshTimedOut
+            }
+            Sent::InputFailed(e) => {
+                tracing::debug!(?options, "what was sent to ssh could not be read");
+                RemoteError::BadAnswer(format!("what was sent could not be read: {e}"))
+            }
+        };
+        // Killed before its standard input is closed: what it got so far
+        // never ends as a whole stream.
+        kill(&mut child);
+        drop(stdin);
+        reap(&mut child).await;
+        Err(failed)
+    }
+}
+
+/// How the sending of a call's standard input ended.
+enum Fed {
+    /// All of it was taken, and standard input closed.
+    All,
+    /// `ssh` stopped taking it (a broken pipe): it ended, or is ending.
+    Broke,
+    /// Nothing was taken for the call's `stall`.
+    Stalled,
+    /// `input` failed (not by a pipe that broke).
+    Failed(io::Error),
+}
+
+/// How a call with a standard input went, before its end is looked at.
+enum Sent {
+    /// `ssh` ended (its output read), or its output could not be read.
+    Ended(Result<ExitStatus, Lost>),
+    /// No byte taken for `stall`, or no answer within `finish` after the
+    /// input.
+    TimedOut,
+    InputFailed(io::Error),
+}
+
+/// What the thread that runs `input` hands the call.
+enum Chunk {
+    Bytes(Vec<u8>),
+    /// `input` returned: whether it wrote all it had to.
+    End(io::Result<()>),
+}
+
+/// Runs `input` on a thread of its own, writing into a channel of at most
+/// [`INPUT_CHUNKS`] chunks of [`INPUT_CHUNK`] bytes, and ending it with
+/// what `input` returned. When the call stops reading the channel, the
+/// thread's next write fails, which ends `input`.
+fn start_input(
+    input: impl FnOnce(&mut dyn io::Write) -> io::Result<()> + Send + 'static,
+) -> tokio::sync::mpsc::Receiver<Chunk> {
+    let (chunks, taken) = tokio::sync::mpsc::channel(INPUT_CHUNKS);
+    let ends = chunks.clone();
+    let started = std::thread::Builder::new()
+        .name("ssh input".into())
+        .spawn(move || {
+            let mut pipe = ChunkPipe {
+                chunks,
+                chunk: Vec::with_capacity(INPUT_CHUNK),
+            };
+            let wrote = input(&mut pipe).and_then(|()| pipe.send());
+            // A call that stopped listening has decided already.
+            let _ = pipe.chunks.blocking_send(Chunk::End(wrote));
+        });
+    if let Err(e) = started {
+        let _ = ends.try_send(Chunk::End(Err(e)));
+    }
+    taken
+}
+
+/// What `input` writes into: whole chunks for the call.
+struct ChunkPipe {
+    chunks: tokio::sync::mpsc::Sender<Chunk>,
+    chunk: Vec<u8>,
+}
+
+impl ChunkPipe {
+    /// Hands the chunk so far to the call, waiting while the channel is
+    /// full. A call that stopped listening is a broken pipe.
+    fn send(&mut self) -> io::Result<()> {
+        if self.chunk.is_empty() {
+            return Ok(());
+        }
+        let chunk = std::mem::replace(&mut self.chunk, Vec::with_capacity(INPUT_CHUNK));
+        self.chunks
+            .blocking_send(Chunk::Bytes(chunk))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "the call ended"))
+    }
+}
+
+impl io::Write for ChunkPipe {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let n = bytes.len().min(INPUT_CHUNK - self.chunk.len());
+        self.chunk.extend_from_slice(&bytes[..n]);
+        if self.chunk.len() == INPUT_CHUNK {
+            self.send()?;
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.send()
+    }
+}
+
+/// Writes each chunk of `chunks` into `stdin` as `ssh` takes it, telling
+/// `progress` the bytes taken so far after each chunk, until `input` ended:
+/// then `stdin` is closed. `stall` is how long it waits, for a chunk or for
+/// `ssh` to take one, without a byte taken. A write that fails is `ssh`
+/// that stopped taking it; `stdin` is closed then too. On a stall or a
+/// failed `input`, `stdin` is left open for the caller, which kills the
+/// call before it closes it.
+async fn feed(
+    stdin: &mut Option<tokio::process::ChildStdin>,
+    mut chunks: tokio::sync::mpsc::Receiver<Chunk>,
+    progress: &(dyn Fn(u64) + Send + Sync),
+    stall: Duration,
+) -> Fed {
+    use tokio::io::AsyncWriteExt;
+
+    let mut taken = 0u64;
+    let mut deadline = tokio::time::Instant::now() + stall;
+    loop {
+        let Ok(next) = tokio::time::timeout_at(deadline, chunks.recv()).await else {
+            return Fed::Stalled;
+        };
+        let bytes = match next {
+            Some(Chunk::Bytes(bytes)) => bytes,
+            Some(Chunk::End(Ok(()))) => {
+                *stdin = None;
+                return Fed::All;
+            }
+            Some(Chunk::End(Err(e))) => return Fed::Failed(e),
+            // Its thread went without a word: it panicked.
+            None => return Fed::Failed(io::Error::other("the writer stopped")),
+        };
+        let Some(pipe) = stdin.as_mut() else {
+            return Fed::Broke;
+        };
+        let mut at = 0;
+        while at < bytes.len() {
+            match tokio::time::timeout_at(deadline, pipe.write(&bytes[at..])).await {
+                Err(_) => return Fed::Stalled,
+                Ok(Ok(n)) if n > 0 => {
+                    at += n;
+                    taken += n as u64;
+                    deadline = tokio::time::Instant::now() + stall;
+                }
+                Ok(_) => {
+                    *stdin = None;
+                    return Fed::Broke;
+                }
+            }
+        }
+        progress(taken);
     }
 }
 
@@ -520,6 +796,21 @@ struct Ended {
 }
 
 impl Ended {
+    /// The command's output, as [`Ssh::run`] answers: exit 255 or an end by
+    /// a signal is SshFailed with the last line.
+    fn output(self) -> Result<SshOutput, RemoteError> {
+        match self.status.code() {
+            Some(255) | None => Err(RemoteError::SshFailed {
+                last_line: self.failure_line(),
+            }),
+            Some(status) => Ok(SshOutput {
+                status,
+                stdout: self.stdout,
+                stderr_last_line: self.last_line,
+            }),
+        }
+    }
+
     /// The last line, or how `ssh` ended when it printed none.
     fn failure_line(self) -> String {
         if self.last_line.is_empty() {
@@ -737,7 +1028,7 @@ mod socket {
             *spec = format!("<socket>:127.0.0.1:{remote_port}").into();
         }
 
-        let mut child = ssh.spawn(&args, Stdio::null())?;
+        let mut child = ssh.spawn(&args, Stdio::null(), Stdio::null())?;
         let stderr = child.stderr.take().expect("stderr is piped");
         let tail = Arc::new(Mutex::new(Tail::default()));
         let drain = tokio::spawn({

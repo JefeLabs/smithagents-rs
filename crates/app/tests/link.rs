@@ -951,6 +951,30 @@ impl Remote for FailingChecks {
     {
         unreachable!("no check passes")
     }
+
+    fn copy<'a>(
+        &'a self,
+        _bundle: &'a smithagents_client::remote::Bundle,
+        _expected: &'a DaemonVersion,
+        _progress: &'a (dyn Fn(u64) + Send + Sync),
+    ) -> futures::future::BoxFuture<'a, Result<(), RemoteError>> {
+        unreachable!("the link copies nothing")
+    }
+
+    fn activate(&self) -> futures::future::BoxFuture<'_, Result<DaemonInfo, RemoteError>> {
+        unreachable!("the link activates nothing")
+    }
+
+    fn stop(&self) -> futures::future::BoxFuture<'_, Result<(), RemoteError>> {
+        unreachable!("the link stops nothing")
+    }
+
+    fn log(
+        &self,
+    ) -> futures::future::BoxFuture<'_, Result<smithagents_client::remote::DaemonLog, RemoteError>>
+    {
+        unreachable!("the link reads no log")
+    }
 }
 
 /// A key refused or a host key not known needs the owner, and asking again

@@ -640,6 +640,43 @@ fn every_remote_failure_has_its_sentence() {
     );
 }
 
+#[test]
+fn every_copy_failure_has_its_sentence() {
+    let t = |e| remote_failure_text("build box", "dev@build.example", &e);
+    assert_eq!(
+        t(RemoteError::CopyFailed {
+            last_line: "tar: write error".into()
+        }),
+        "Copying the daemon to build box failed: tar: write error"
+    );
+    let needed = DaemonVersion {
+        version: "0.1.0".into(),
+        protocol: 5,
+    };
+    assert_eq!(
+        t(RemoteError::WrongBundle {
+            folder: "/path/to/daemons/linux-x86_64".into(),
+            got: None,
+            needed: needed.clone()
+        }),
+        "The daemon in /path/to/daemons/linux-x86_64 is not a program that machine can run; \
+         this app needs smithagentsd 0.1.0 protocol 5."
+    );
+    assert_eq!(
+        t(RemoteError::WrongBundle {
+            folder: "/path/to/daemons/linux-x86_64".into(),
+            got: Some("smithagentsd 0.1.0 protocol 99".into()),
+            needed
+        }),
+        "The daemon in /path/to/daemons/linux-x86_64 is smithagentsd 0.1.0 protocol 99; this \
+         app needs smithagentsd 0.1.0 protocol 5."
+    );
+    assert_eq!(
+        t(RemoteError::DidNotStop),
+        "The daemon on build box did not stop."
+    );
+}
+
 /// The port-forward signs in on a connection of its own (no shared
 /// connection): its sentence names the command that tests exactly that.
 #[test]

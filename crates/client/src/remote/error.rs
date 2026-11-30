@@ -64,6 +64,25 @@ pub enum RemoteError {
     /// an answer can hold the token.
     #[error("the answer could not be read: {0}")]
     BadAnswer(String),
+    /// The daemon's bundle could not be copied there, or put in the daemon's
+    /// place: the last line of what failed (a command there, `ssh`, or what
+    /// was sent), cleaned and bounded as `ssh`'s last line is. It can name a
+    /// folder of either machine, so the `Display` leaves it out.
+    #[error("the daemon could not be copied there")]
+    CopyFailed { last_line: String },
+    /// The daemon copied from the bundle in `folder` (on this computer)
+    /// printed `got` for its `--version` there, cleaned and bounded (None
+    /// when it printed nothing: not a program that machine can run), not
+    /// this app's `needed`. The copy was removed there.
+    #[error("the daemon copied there is not the one this app needs")]
+    WrongBundle {
+        folder: std::path::PathBuf,
+        got: Option<String>,
+        needed: DaemonVersion,
+    },
+    /// The daemon there was still running 2 s after its SIGKILL.
+    #[error("the daemon there did not stop")]
+    DidNotStop,
 }
 
 /// How the last line of `ssh` begins when the remote's host key is not the
@@ -249,8 +268,36 @@ mod tests {
                 log: vec![],
             },
             RemoteError::PortInUse { port: 7443 },
+            RemoteError::CopyFailed {
+                last_line: "x".into(),
+            },
+            RemoteError::WrongBundle {
+                folder: "/path/to/daemons/linux-x86_64".into(),
+                got: None,
+                needed: DaemonVersion::this_build(),
+            },
+            RemoteError::DidNotStop,
         ] {
             assert!(!e.retried(), "{e:?}");
+        }
+    }
+
+    /// What a copy says can name a folder there or here: its `Display`, the
+    /// text for logs, names none.
+    #[test]
+    fn a_copy_failure_logs_no_path() {
+        for e in [
+            RemoteError::CopyFailed {
+                last_line: "mkdir: /path/to/home/.smithagents: Permission denied".into(),
+            },
+            RemoteError::WrongBundle {
+                folder: "/path/to/daemons/linux-x86_64".into(),
+                got: Some("/path/to/home: not a version".into()),
+                needed: DaemonVersion::this_build(),
+            },
+        ] {
+            let text = e.to_string();
+            assert!(!text.contains("/path"), "{text}");
         }
     }
 }

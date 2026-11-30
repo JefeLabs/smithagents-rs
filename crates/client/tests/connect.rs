@@ -1330,6 +1330,30 @@ impl Remote for GatedChecks {
     {
         self.inner.forward(remote_port)
     }
+
+    fn copy<'a>(
+        &'a self,
+        bundle: &'a smithagents_client::remote::Bundle,
+        expected: &'a DaemonVersion,
+        progress: &'a (dyn Fn(u64) + Send + Sync),
+    ) -> futures::future::BoxFuture<'a, Result<(), RemoteError>> {
+        self.inner.copy(bundle, expected, progress)
+    }
+
+    fn activate(&self) -> futures::future::BoxFuture<'_, Result<DaemonInfo, RemoteError>> {
+        self.inner.activate()
+    }
+
+    fn stop(&self) -> futures::future::BoxFuture<'_, Result<(), RemoteError>> {
+        self.inner.stop()
+    }
+
+    fn log(
+        &self,
+    ) -> futures::future::BoxFuture<'_, Result<smithagents_client::remote::DaemonLog, RemoteError>>
+    {
+        self.inner.log()
+    }
 }
 
 /// After a connect over the forward, the next one checks first: nothing

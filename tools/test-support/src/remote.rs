@@ -14,8 +14,8 @@ use std::time::Instant;
 
 use futures::future::BoxFuture;
 use smithagents_client::remote::{
-    CheckReport, DaemonFound, Destination, Forward, HttpsListen, Remote, RemoteConfig, RemoteError,
-    RemoteHome, Route,
+    tar_len, Bundle, CheckReport, DaemonFound, DaemonLog, Destination, Forward, HttpsListen,
+    Remote, RemoteConfig, RemoteError, RemoteHome, Route,
 };
 use smithagents_core::daemon::{DaemonInfo, DaemonVersion};
 use tokio::io::AsyncReadExt;
@@ -173,13 +173,18 @@ impl FakeSsh {
 /// one per line, its `PATH` to `smithagentsd.path`, and a line to
 /// `smithagentsd.launches`.
 ///
-/// Dropping it stops the daemon of each home it put a program in, and one
-/// still starting there, before its scratch folder goes, through the
-/// helpers that signal only a process that is that home's daemon: a failing
-/// test leaves no daemon behind.
+/// Dropping it stops the daemon of each home it put a program in, and of
+/// `~/.smithagents` (where a copy and an activation put one), and one still
+/// starting there, before its scratch folder goes, through the helpers that
+/// signal only a process that is that home's daemon: a failing test leaves
+/// no daemon behind.
+///
+/// Its bundles ([`FakeRemote::bundle_of_this_daemon`] and the others) are
+/// fresh folders of its scratch, never the app's own daemons folder.
 pub struct FakeRemote {
     ssh: FakeSsh,
     homes: Mutex<Vec<PathBuf>>,
+    bundles: AtomicUsize,
     scratch: tempfile::TempDir,
 }
 
@@ -195,12 +200,17 @@ impl FakeRemote {
         remote
     }
 
-    /// With nothing in the remote home.
+    /// With nothing in the remote home. A daemon that a copy and an
+    /// activation start in `~/.smithagents` is still stopped on drop (there
+    /// is nothing to stop where there is no lockfile).
     pub fn without_daemon() -> Self {
         let scratch = tempfile::tempdir().unwrap();
+        let ssh = FakeSsh::new(scratch.path());
+        let home = ssh.remote_home().join(".smithagents");
         Self {
-            ssh: FakeSsh::new(scratch.path()),
-            homes: Mutex::new(Vec::new()),
+            ssh,
+            homes: Mutex::new(vec![home]),
+            bundles: AtomicUsize::new(0),
             scratch,
         }
     }
@@ -241,23 +251,64 @@ impl FakeRemote {
 
     /// Puts the wrapper of the built daemon in `<home>/bin/smithagentsd`.
     pub fn install_daemon(&self, home: &Path) {
-        let quoted = |path: &Path| {
-            let text = path.to_str().unwrap();
-            assert!(!text.contains('\''), "a path with a quote: {text}");
-            format!("'{text}'")
+        self.install_program(home, &wrapper());
+    }
+
+    /// A bundle of this build's daemon, as the app copies one: a fresh
+    /// folder of the scratch with the wrapper of the built daemon as
+    /// `smithagentsd` (its `--version` is this build's line) and
+    /// `plugins/fixture/` holding `lib.so` (0755, as `cargo plugins pack`
+    /// makes a library) and `plugin.toml` (0644). The daemon it starts loads
+    /// no plugin from it: the built daemon's own folder is its plugins'.
+    pub fn bundle_of_this_daemon(&self) -> Bundle {
+        let folder = self.fresh_bundle();
+        shell_script(&folder.join("smithagentsd"), &wrapper());
+        let fixture = folder.join("plugins").join("fixture");
+        std::fs::create_dir_all(&fixture).unwrap();
+        crate::chmod(&folder.join("plugins"), 0o755);
+        crate::chmod(&fixture, 0o755);
+        std::fs::write(fixture.join("lib.so"), b"not a library\n").unwrap();
+        crate::chmod(&fixture.join("lib.so"), 0o755);
+        std::fs::write(fixture.join("plugin.toml"), "id = \"fixture\"\n").unwrap();
+        crate::chmod(&fixture.join("plugin.toml"), 0o644);
+        Bundle::read(&folder).unwrap()
+    }
+
+    /// A bundle whose `smithagentsd` is a script that prints `version_line`
+    /// for `--version` and exits 0, as a daemon of another build or protocol
+    /// would; with `""` it prints nothing and exits 126, as a program that
+    /// machine cannot run does. Anything else it is asked exits 1.
+    pub fn bundle_script(&self, version_line: &str) -> Bundle {
+        assert!(!version_line.contains('\''), "{version_line}");
+        let folder = self.fresh_bundle();
+        let answer = if version_line.is_empty() {
+            "exit 126".to_owned()
+        } else {
+            format!("printf \"%s\\n\" '{version_line}'; exit 0")
         };
-        self.install_program(
-            home,
-            &format!(
-                "case \" $* \" in *\" --version \"*) ;; *) printf \"%s\\n\" \"$@\" > \"$0.args\"; \
-                 printf \"%s\" \"$PATH\" > \"$0.path\"; echo launched >> \"$0.launches\";; esac\n\
-                 FAKE_CLAUDE_FIXTURE={}\nexport FAKE_CLAUDE_FIXTURE\n\
-                 exec {} --claude-bin {} \"$@\"",
-                quoted(&claude_fixture()),
-                quoted(daemon_bin()),
-                quoted(&fake_claude()),
-            ),
+        shell_script(
+            &folder.join("smithagentsd"),
+            &format!("if [ \"$1\" = --version ]; then {answer}; fi\nexit 1"),
         );
+        Bundle::read(&folder).unwrap()
+    }
+
+    /// [`FakeRemote::bundle_of_this_daemon`] with `plugins/big.bin` of
+    /// `bytes` zero bytes (0644) as well.
+    pub fn bundle_with_file(&self, bytes: u64) -> Bundle {
+        let folder = self.bundle_of_this_daemon().folder;
+        let big = folder.join("plugins").join("big.bin");
+        std::fs::File::create(&big).unwrap().set_len(bytes).unwrap();
+        crate::chmod(&big, 0o644);
+        Bundle::read(&folder).unwrap()
+    }
+
+    /// `<scratch>/bundle-<n>`, a new folder.
+    fn fresh_bundle(&self) -> PathBuf {
+        let n = self.bundles.fetch_add(1, Ordering::SeqCst);
+        let folder = self.scratch().join(format!("bundle-{n}"));
+        std::fs::create_dir(&folder).unwrap();
+        folder
     }
 
     /// Puts a script of `body` in `<home>/bin/smithagentsd`, and stops the
@@ -304,6 +355,28 @@ impl FakeRemote {
     }
 }
 
+/// The wrapper of the built daemon: it exports fake-claude's fixture and
+/// execs the built daemon with `--claude-bin <fake-claude>` and its own
+/// arguments; for each run but `--version` it writes those arguments to
+/// `smithagentsd.args` beside it, one per line, its `PATH` to
+/// `smithagentsd.path`, and a line to `smithagentsd.launches`.
+fn wrapper() -> String {
+    let quoted = |path: &Path| {
+        let text = path.to_str().unwrap();
+        assert!(!text.contains('\''), "a path with a quote: {text}");
+        format!("'{text}'")
+    };
+    format!(
+        "case \" $* \" in *\" --version \"*) ;; *) printf \"%s\\n\" \"$@\" > \"$0.args\"; \
+         printf \"%s\" \"$PATH\" > \"$0.path\"; echo launched >> \"$0.launches\";; esac\n\
+         FAKE_CLAUDE_FIXTURE={}\nexport FAKE_CLAUDE_FIXTURE\n\
+         exec {} --claude-bin {} \"$@\"",
+        quoted(&claude_fixture()),
+        quoted(daemon_bin()),
+        quoted(&fake_claude()),
+    )
+}
+
 impl Drop for FakeRemote {
     fn drop(&mut self) {
         let homes = std::mem::take(&mut *self.homes.lock().unwrap_or_else(|e| e.into_inner()));
@@ -322,6 +395,10 @@ pub enum Asked {
     Route,
     /// A forward to this port of the remote's loopback.
     Forward(u16),
+    Copy,
+    Activate,
+    Stop,
+    Log,
 }
 
 /// How a [`ScriptedRemote`] answers a forward.
@@ -352,6 +429,10 @@ pub struct ScriptedRemote {
     checks: Mutex<VecDeque<Result<CheckReport, RemoteError>>>,
     starts: Mutex<VecDeque<Result<DaemonInfo, RemoteError>>>,
     routes: Mutex<VecDeque<Result<Route, RemoteError>>>,
+    copies: Mutex<VecDeque<Result<(), RemoteError>>>,
+    activates: Mutex<VecDeque<Result<DaemonInfo, RemoteError>>>,
+    stops: Mutex<VecDeque<Result<(), RemoteError>>>,
+    logs: Mutex<VecDeque<Result<DaemonLog, RemoteError>>>,
     forwards: Mutex<Forwards>,
     silent: Arc<AtomicBool>,
     asked: Mutex<Vec<(Asked, Instant)>>,
@@ -367,6 +448,10 @@ impl ScriptedRemote {
             checks: Mutex::new(VecDeque::new()),
             starts: Mutex::new(VecDeque::new()),
             routes: Mutex::new(VecDeque::new()),
+            copies: Mutex::new(VecDeque::new()),
+            activates: Mutex::new(VecDeque::new()),
+            stops: Mutex::new(VecDeque::new()),
+            logs: Mutex::new(VecDeque::new()),
             forwards: Mutex::new(Forwards::AsAsked),
             silent: Arc::new(AtomicBool::new(false)),
             asked: Mutex::new(Vec::new()),
@@ -388,6 +473,28 @@ impl ScriptedRemote {
     /// The routes from now on: these in turn, then the last again.
     pub fn answer_routes(&self, answers: Vec<Result<Route, RemoteError>>) {
         *self.routes.lock().unwrap() = answers.into();
+    }
+
+    /// The copies from now on: these in turn, then the last again. Each
+    /// copy tells its `progress` the bundle's stream length in two halves
+    /// first, as a real one counts the bytes `ssh` takes.
+    pub fn answer_copies(&self, answers: Vec<Result<(), RemoteError>>) {
+        *self.copies.lock().unwrap() = answers.into();
+    }
+
+    /// The activations from now on: these in turn, then the last again.
+    pub fn answer_activates(&self, answers: Vec<Result<DaemonInfo, RemoteError>>) {
+        *self.activates.lock().unwrap() = answers.into();
+    }
+
+    /// The stops from now on: these in turn, then the last again.
+    pub fn answer_stops(&self, answers: Vec<Result<(), RemoteError>>) {
+        *self.stops.lock().unwrap() = answers.into();
+    }
+
+    /// The log's reads from now on: these in turn, then the last again.
+    pub fn answer_logs(&self, answers: Vec<Result<DaemonLog, RemoteError>>) {
+        *self.logs.lock().unwrap() = answers.into();
     }
 
     /// How the forwards asked from now on answer.
@@ -549,6 +656,40 @@ impl Remote for ScriptedRemote {
                 Forwards::Hangs => std::future::pending().await,
             }
         })
+    }
+
+    fn copy<'a>(
+        &'a self,
+        bundle: &'a Bundle,
+        _expected: &'a DaemonVersion,
+        progress: &'a (dyn Fn(u64) + Send + Sync),
+    ) -> BoxFuture<'a, Result<(), RemoteError>> {
+        self.ask(Asked::Copy);
+        let answer = next_answer(&self.copies, "copy");
+        Box::pin(async move {
+            let len = tar_len(bundle);
+            progress(len / 2);
+            progress(len);
+            answer
+        })
+    }
+
+    fn activate(&self) -> BoxFuture<'_, Result<DaemonInfo, RemoteError>> {
+        self.ask(Asked::Activate);
+        let answer = next_answer(&self.activates, "new daemon's activation");
+        Box::pin(async move { answer })
+    }
+
+    fn stop(&self) -> BoxFuture<'_, Result<(), RemoteError>> {
+        self.ask(Asked::Stop);
+        let answer = next_answer(&self.stops, "stop");
+        Box::pin(async move { answer })
+    }
+
+    fn log(&self) -> BoxFuture<'_, Result<DaemonLog, RemoteError>> {
+        self.ask(Asked::Log);
+        let answer = next_answer(&self.logs, "log");
+        Box::pin(async move { answer })
     }
 }
 

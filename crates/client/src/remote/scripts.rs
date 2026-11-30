@@ -1,22 +1,27 @@
-//! The two scripts the app runs on the daemon's machine, through
-//! `sh -c '<script>' smithagents <arguments>` ([`super::Ssh::run`]).
+//! The scripts the app runs on the daemon's machine, through
+//! `sh -c '<script>' smithagents <arguments>` ([`super::Ssh::run`], and
+//! [`super::Ssh::run_with_input`] for the copy, whose standard input is the
+//! bundle's tar stream): the check, the start, the copy, the activation of a
+//! copy, the stop and the end of the log.
 //!
 //! Each is one line of POSIX `sh`, a [`Script`] constant checked when it is
 //! compiled: no single quote, no backslash, no exclamation mark, no line
 //! break. It travels in single quotes, read first by the owner's login
 //! shell: POSIX shells, `fish`, and `csh` and `tcsh` (which read `!` as a
 //! history event even inside single quotes) then all hand it to `sh` as it
-//! is. A script is a fixed text. What varies, the home and the listen
-//! address, reaches it only as a positional argument, used only inside
-//! double quotes: never through `eval`, never unquoted, never as a command's
-//! name. A line is printed with `printf "key=%s" "$v"; echo`, so no value is
-//! ever read as a format.
+//! is. A script is a fixed text, and the scripts share their shell by
+//! fragments joined when they are compiled (`home!`, `running!`, `stop!`,
+//! `start_body!` and the rest). What varies, the home, the listen address
+//! and the version line a copy needs, reaches a script only as a positional
+//! argument, used only inside double quotes: never through `eval`, never
+//! unquoted, never as a command's name. A line is printed with `printf
+//! "key=%s" "$v"; echo`, so no value is ever read as a format.
 //!
-//! Both read the same in this machine's `/bin/sh` (bash in its POSIX mode),
+//! All read the same in this machine's `/bin/sh` (bash in its POSIX mode),
 //! in a Linux `dash`, in ksh93 and in `zsh --emulate sh` (the tests run all
-//! four), and in busybox's `sh` (run by hand on a Linux machine): no
-//! `local`, `[[`, arrays, `echo -n`, `$'…'`, `source` or `pipefail`. What a
-//! reader might take for a difference:
+//! four), and the check and the start in busybox's `sh` too (run by hand on
+//! a Linux machine): no `local`, `[[`, arrays, `echo -n`, `$'…'`, `source`
+//! or `pipefail`. What a reader might take for a difference:
 //! - `${h#??}` drops the `~/` a `case` pattern matched: `~` written in the
 //!   word of `${h#~/}` would be expanded by the shell itself.
 //! - `${l#*pid?:}` and `${p%%,*}` (patterns in a parameter expansion, inside
@@ -63,6 +68,13 @@
 //!   file went away keeps its complaint inside `{ …; } 2>/dev/null`, which
 //!   zsh needs: it prints a failed redirection's error past a `2>` of the
 //!   same command.
+//! - The stop signals the pid the lockfile names (`kill -s TERM`, then
+//!   `kill -s KILL`) and watches it with `kill -0` in a loop it counts
+//!   itself: over `ssh -T` a shell has no job control, so a job's `%` name
+//!   reaches nothing there in dash or zsh, and is not used.
+//! - The copy's `tar` reads the script's own standard input, which a
+//!   command substitution inherits: `e="$(tar -x -f - … 2>&1 >/dev/null)"`
+//!   keeps `tar`'s standard error alone, and its status.
 
 use super::ssh::Script;
 
@@ -96,15 +108,25 @@ macro_rules! digits {
     };
 }
 
-/// `r=1`, and the lockfile's one line in `l`, when the lockfile in `h` names
-/// a process that is alive (`kill -0`, which sends it nothing) and named
-/// `smithagentsd`; else `r=0`. A pid another program has now is never taken
-/// for the daemon. At most 4 KiB of the file are read, and a file longer
-/// than that is no daemon's lockfile. The pid must be digits alone (see
-/// `digits!`) before anything reads it as a number. The name is the one
+/// `r=1` when the process `p` (digits alone, more than 1, alive) is named
+/// `smithagentsd`; `r` is left as it was otherwise. The name is the one
 /// line of `/proc/<pid>/comm` where that can be read (Linux, busybox's
 /// included, whose `ps` has no `-p`), else what `ps -p <pid> -o comm=`
 /// prints (macOS).
+macro_rules! named {
+    () => {
+        "c=; if [ -r \"/proc/$p/comm\" ]; then { read -r c < \"/proc/$p/comm\"; } 2>/dev/null; \
+         else c=\"$(ps -p \"$p\" -o comm= 2>/dev/null)\"; fi; \
+         case \"$c\" in smithagentsd|*/smithagentsd) r=1;; esac; "
+    };
+}
+
+/// `r=1`, and the lockfile's one line in `l`, when the lockfile in `h` names
+/// a process that is alive (`kill -0`, which sends it nothing) and named
+/// `smithagentsd` (`named!`); else `r=0`. A pid another program has now is
+/// never taken for the daemon. At most 4 KiB of the file are read, and a
+/// file longer than that is no daemon's lockfile. The pid must be digits
+/// alone (see `digits!`) before anything reads it as a number.
 macro_rules! running {
     () => {
         concat!(
@@ -114,10 +136,34 @@ macro_rules! running {
              if [ \"${#l}\" -le 4096 ]; then q=\"$p\"; ",
             digits!(),
             "fi; \
-             if [ -n \"$t\" ] && [ \"$p\" -gt 1 ] 2>/dev/null && kill -0 \"$p\" 2>/dev/null; then \
-             c=; if [ -r \"/proc/$p/comm\" ]; then { read -r c < \"/proc/$p/comm\"; } 2>/dev/null; \
-             else c=\"$(ps -p \"$p\" -o comm= 2>/dev/null)\"; fi; \
-             case \"$c\" in smithagentsd|*/smithagentsd) r=1;; esac; fi; fi; "
+             if [ -n \"$t\" ] && [ \"$p\" -gt 1 ] 2>/dev/null && kill -0 \"$p\" 2>/dev/null; then ",
+            named!(),
+            "fi; fi; "
+        )
+    };
+}
+
+/// Stops the daemon of `h`, when `running!` says its lockfile names one:
+/// SIGTERM to that pid, then `kill -0` every 0.2 s (a `sleep 1` standing
+/// for five ticks where `sleep` refuses 0.2) for up to 15 s, then SIGKILL
+/// and 2 s more. The process is watched by its pid alone, never by a job:
+/// each look asks again that it is alive and named `smithagentsd`
+/// (`named!`), so a pid that went to another program meanwhile is neither
+/// waited for nor sent the SIGKILL. It prints `stopped=1` (also when
+/// nothing ran) or `stopped=0`, and leaves `r=1` only when the daemon is
+/// still there. The lockfile is never printed.
+macro_rules! stop {
+    () => {
+        concat!(
+            running!(),
+            "if [ \"$r\" = 1 ]; then kill -s TERM \"$p\" 2>/dev/null; w=0; u=75; \
+             while [ \"$r\" = 1 ]; do if [ \"$w\" -ge \"$u\" ]; then \
+             if [ \"$u\" = 75 ]; then kill -s KILL \"$p\" 2>/dev/null; u=85; else break; fi; fi; \
+             if sleep 0.2 2>/dev/null; then w=$((w+1)); else sleep 1; w=$((w+5)); fi; \
+             r=0; if kill -0 \"$p\" 2>/dev/null; then ",
+            named!(),
+            "fi; done; fi; \
+             if [ \"$r\" = 1 ]; then echo stopped=0; else echo stopped=1; fi; "
         )
     };
 }
@@ -200,6 +246,42 @@ pub const CHECK_SCRIPT: Script = checked(concat!(
     "echo \"running=$r\"; if [ \"$r\" = 1 ]; then printf \"lock=%s\" \"$l\"; echo; fi",
 ));
 
+/// All of the start after the home (`h`): the start's body, which
+/// [`START_SCRIPT`] and [`ACTIVATE_SCRIPT`] both run, so activate re-types
+/// none of it. See [`START_SCRIPT`] for what it does.
+macro_rules! start_body {
+    () => {
+        concat!(
+            "a=\"$2\"; d=\"$h/run\"; g=\"$d/daemon.log\"; ",
+            running!(),
+            "if [ \"$r\" = 1 ]; then echo started=1; printf \"lock=%s\" \"$l\"; echo; exit 0; fi; ",
+            "e=\"$(mkdir -p \"$d\" 2>&1 && chmod 700 \"$d\" 2>&1)\" || { x=\"$?\"; ",
+            "echo started=0; printf \"exit=%s\" \"$x\"; echo; echo log_begin=1; ",
+            "printf \"%s\" \"${e:-the folder $d could not be made}\"; echo; exit 0; }; ",
+            "if [ -f \"$g\" ] && [ \"$(wc -c < \"$g\")\" -gt 10485760 ] 2>/dev/null; then ",
+            "mv -f \"$g\" \"$g.1\"; fi; ",
+            "p=\"$(\"$SHELL\" -lc \"echo; printf smithagents_path=; printenv PATH\" </dev/null 2>/dev/null ",
+            "| sed -n \"s/^smithagents_path=//p\" | tail -n 1)\"; [ -n \"$p\" ] || p=\"$PATH\"; ",
+            "if [ -n \"$a\" ]; then set -- --listen \"$a\"; else set --; fi; ",
+            lingers!(),
+            launch!(),
+            "j=\"$d/start.$$\"; jobs -p > \"$j\"; k=\"$(cat \"$j\")\"; rm -f \"$j\"; ",
+            "q=\"$k\"; ",
+            digits!(),
+            "[ -n \"$t\" ] || k=; ",
+            "w=0; while [ \"$w\" -lt 50 ]; do ",
+            running!(),
+            "if [ \"$r\" = 1 ]; then echo started=1; printf \"lock=%s\" \"$l\"; echo; exit 0; fi; ",
+            "if [ -n \"$k\" ]; then if kill -0 \"$k\" 2>/dev/null; then :; else ",
+            "wait \"$k\"; x=\"$?\"; k=; case \"$x\" in 3) ;; *) ",
+            "echo started=0; printf \"exit=%s\" \"$x\"; echo; echo log_begin=1; ",
+            "tail -c 8192 \"$g\" | tail -n 20; exit 0;; esac; fi; fi; ",
+            "if sleep 0.2 2>/dev/null; then w=$((w+1)); else sleep 1; w=$((w+5)); fi; done; ",
+            "echo started=0; echo exit=; echo log_begin=1; tail -c 8192 \"$g\" | tail -n 20",
+        )
+    };
+}
+
 /// The start: the home as typed (`$1`) and the listen address (`$2`, empty
 /// for none).
 ///
@@ -252,34 +334,117 @@ pub const CHECK_SCRIPT: Script = checked(concat!(
 /// end could not be watched (its shell's `jobs -p` gave no pid alone), and
 /// nothing else. The lockfile's line is printed on its standard output
 /// only, never into the log.
-pub const START_SCRIPT: Script = checked(concat!(
+pub const START_SCRIPT: Script = checked(concat!(home!(), start_body!()));
+
+/// What the copy does when `$what` (the command just run, whose standard
+/// error is in `e`) failed: `bin.new` is removed, and it prints `copied=0`
+/// and `failed=` with the last line `e` holds, or the command's exit code
+/// when it printed nothing.
+macro_rules! copy_failed {
+    ($what:literal) => {
+        concat!(
+            "{ x=\"$?\"; rm -rf \"$n\" 2>/dev/null; echo copied=0; printf \"failed=%s\" ",
+            "\"$(printf \"%s\" \"${e:-",
+            $what,
+            " exited with code $x}\" | tail -n 1)\"; echo; exit 0; }; "
+        )
+    };
+}
+
+/// The copy: the home as typed (`$1`) and the version line this app needs
+/// (`$2`, `smithagentsd <version> protocol <n>`), with the bundle's tar
+/// stream ([`super::write_tar`]) on its standard input.
+///
+/// A home that is not an absolute path once `~/` is expanded prints
+/// `copied=0` and `failed=the folder is not an absolute path there`, and
+/// nothing is made. Otherwise it makes the home when it is missing
+/// (`mkdir -p`, then mode 0700, only when it made it), removes
+/// `<home>/bin.new` with all it holds (what a copy killed in the middle left
+/// there), makes it again (0700) and unpacks the stream into it with
+/// `tar -x -f - -C`. When `mkdir` or `tar` fails, `bin.new` is removed and
+/// it prints `copied=0` and `failed=` with the last line that command
+/// printed on its standard error (its exit code when it printed none).
+///
+/// Then it runs `bin.new/smithagentsd --version`, with standard input from
+/// `/dev/null` and standard error thrown away, and takes the first line of
+/// the first 4 KiB it prints: exactly `$2` prints `copied=1`; anything
+/// else, no file there included, removes `bin.new` and prints `copied=0`
+/// and `got=` with that line (empty when there was none). `bin` and a
+/// running daemon are never touched, and the lockfile is neither read nor
+/// printed. A copy killed in the middle (by this side, or a connection that
+/// dropped) runs none of this to its end: what was unpacked stays in
+/// `bin.new` until the next copy removes it.
+pub const COPY_SCRIPT: Script = checked(concat!(
     home!(),
-    "a=\"$2\"; d=\"$h/run\"; g=\"$d/daemon.log\"; ",
-    running!(),
-    "if [ \"$r\" = 1 ]; then echo started=1; printf \"lock=%s\" \"$l\"; echo; exit 0; fi; ",
-    "e=\"$(mkdir -p \"$d\" 2>&1 && chmod 700 \"$d\" 2>&1)\" || { x=\"$?\"; ",
-    "echo started=0; printf \"exit=%s\" \"$x\"; echo; echo log_begin=1; ",
-    "printf \"%s\" \"${e:-the folder $d could not be made}\"; echo; exit 0; }; ",
-    "if [ -f \"$g\" ] && [ \"$(wc -c < \"$g\")\" -gt 10485760 ] 2>/dev/null; then ",
-    "mv -f \"$g\" \"$g.1\"; fi; ",
-    "p=\"$(\"$SHELL\" -lc \"echo; printf smithagents_path=; printenv PATH\" </dev/null 2>/dev/null ",
-    "| sed -n \"s/^smithagents_path=//p\" | tail -n 1)\"; [ -n \"$p\" ] || p=\"$PATH\"; ",
-    "if [ -n \"$a\" ]; then set -- --listen \"$a\"; else set --; fi; ",
-    lingers!(),
-    launch!(),
-    "j=\"$d/start.$$\"; jobs -p > \"$j\"; k=\"$(cat \"$j\")\"; rm -f \"$j\"; ",
-    "q=\"$k\"; ",
-    digits!(),
-    "[ -n \"$t\" ] || k=; ",
-    "w=0; while [ \"$w\" -lt 50 ]; do ",
-    running!(),
-    "if [ \"$r\" = 1 ]; then echo started=1; printf \"lock=%s\" \"$l\"; echo; exit 0; fi; ",
-    "if [ -n \"$k\" ]; then if kill -0 \"$k\" 2>/dev/null; then :; else ",
-    "wait \"$k\"; x=\"$?\"; k=; case \"$x\" in 3) ;; *) ",
-    "echo started=0; printf \"exit=%s\" \"$x\"; echo; echo log_begin=1; ",
-    "tail -c 8192 \"$g\" | tail -n 20; exit 0;; esac; fi; fi; ",
-    "if sleep 0.2 2>/dev/null; then w=$((w+1)); else sleep 1; w=$((w+5)); fi; done; ",
-    "echo started=0; echo exit=; echo log_begin=1; tail -c 8192 \"$g\" | tail -n 20",
+    "v=\"$2\"; n=\"$h/bin.new\"; ",
+    "case \"$h\" in /*) ;; *) echo copied=0; ",
+    "echo \"failed=the folder is not an absolute path there\"; exit 0;; esac; ",
+    "if [ -d \"$h\" ]; then :; else e=\"$(mkdir -p \"$h\" 2>&1 && chmod 700 \"$h\" 2>&1)\" || ",
+    copy_failed!("mkdir"),
+    "fi; ",
+    "rm -rf \"$n\" 2>/dev/null; e=\"$(mkdir -m 700 \"$n\" 2>&1)\" || ",
+    copy_failed!("mkdir"),
+    "e=\"$(tar -x -f - -C \"$n\" 2>&1 >/dev/null)\" || ",
+    copy_failed!("tar"),
+    "g=; if [ -f \"$n/smithagentsd\" ]; then g=\"$(\"$n/smithagentsd\" --version ",
+    "</dev/null 2>/dev/null | dd ibs=1 count=4096 2>/dev/null | head -n 1)\"; fi; ",
+    "if [ -n \"$v\" ] && [ \"$g\" = \"$v\" ]; then echo copied=1; else rm -rf \"$n\"; ",
+    "echo copied=0; printf \"got=%s\" \"$g\"; echo; fi",
+));
+
+/// The activation of a copy: the home as typed (`$1`) and the listen
+/// address (`$2`, empty for none), as for [`START_SCRIPT`].
+///
+/// Without a `bin.new/smithagentsd` there it prints `moved=0` and
+/// `failed=nothing was copied there`, and stops nothing. Otherwise it stops
+/// the daemon (`stop!`, which prints `stopped=`); one that did not stop
+/// ends it there, with nothing moved. Then `bin.old` is removed, `bin`
+/// (when there: a first install has none) moved to `bin.old`, `bin.new` to
+/// `bin`, and `bin.old` removed: `moved=1`. A step that fails puts
+/// `bin.old` back as `bin` where `bin` is gone, and prints `moved=0` and
+/// `failed=` with its last line.
+///
+/// Then, the daemon having been stopped either way, the start's whole body
+/// runs (`start_body!`, the same text as [`START_SCRIPT`] after the home):
+/// the daemon in `bin`, the new one or the old one put back, is started
+/// exactly as a start starts it, through `launch!` after the same questions
+/// (`lingers!`), and its answer is printed as the start prints it, the
+/// lockfile's line on standard output only.
+pub const ACTIVATE_SCRIPT: Script = checked(concat!(
+    home!(),
+    "n=\"$h/bin.new\"; if [ -f \"$n/smithagentsd\" ]; then :; else ",
+    "echo moved=0; echo \"failed=nothing was copied there\"; exit 0; fi; ",
+    stop!(),
+    "if [ \"$r\" = 1 ]; then exit 0; fi; ",
+    "b=\"$h/bin\"; o=\"$h/bin.old\"; m=1; e=\"$(rm -rf \"$o\" 2>&1)\"; ",
+    "if [ -e \"$o\" ] || [ -h \"$o\" ]; then m=0; fi; ",
+    "if [ \"$m\" = 1 ] && { [ -e \"$b\" ] || [ -h \"$b\" ]; }; then ",
+    "e=\"$(mv \"$b\" \"$o\" 2>&1)\" || m=0; fi; ",
+    "if [ \"$m\" = 1 ]; then e=\"$(mv \"$n\" \"$b\" 2>&1)\" || { m=0; ",
+    "if [ -e \"$b\" ] || [ -h \"$b\" ]; then :; elif [ -e \"$o\" ] || [ -h \"$o\" ]; then ",
+    "mv \"$o\" \"$b\" 2>/dev/null; fi; }; fi; ",
+    "if [ \"$m\" = 1 ]; then rm -rf \"$o\" 2>/dev/null; echo moved=1; else echo moved=0; ",
+    "printf \"failed=%s\" \"$(printf \"%s\" \"${e:-the new daemon could not be put in place}\" ",
+    "| tail -n 1)\"; echo; fi; ",
+    start_body!(),
+));
+
+/// The stop: the home as typed (`$1`). It prints `stopped=1` once the
+/// daemon of that home is gone, or when none ran there, and `stopped=0`
+/// when it is still there 2 s after its SIGKILL (`stop!`). A lockfile
+/// naming another program's pid is sent nothing.
+pub const STOP_SCRIPT: Script = checked(concat!(home!(), stop!()));
+
+/// The end of the daemon's log: the home as typed (`$1`). It prints
+/// `log_bytes=` with the size of `run/daemon.log` in digits (`0` when there
+/// is none), `log_begin=1`, then the last 200 lines of the log's last 256
+/// KiB. It reads nothing else: not `daemon.log.1`, not the lockfile.
+pub const LOG_SCRIPT: Script = checked(concat!(
+    home!(),
+    "g=\"$h/run/daemon.log\"; s=0; if [ -f \"$g\" ]; then ",
+    "s=\"$(wc -c < \"$g\" | tr -d \" \")\"; fi; ",
+    "printf \"log_bytes=%s\" \"$s\"; echo; echo log_begin=1; ",
+    "if [ -f \"$g\" ]; then tail -c 262144 \"$g\" | tail -n 200; fi",
 ));
 
 #[cfg(all(test, unix))]
@@ -320,8 +485,9 @@ mod tests {
     use smithagents_core::daemon::DaemonInfo;
 
     use super::*;
+    use crate::remote::bundle::{write_tar, Bundle};
     use crate::remote::check::{parse_check, DaemonFound};
-    use crate::remote::ops::parse_start;
+    use crate::remote::ops::{parse_activate, parse_copy, parse_log, parse_start};
     use crate::remote::ssh::{quote, remote_command, ShellWord};
     use crate::remote::RemoteError;
 
@@ -678,6 +844,203 @@ mod tests {
             );
         }
 
+        /// `ps -p <pid> -o comm=` answers, as macOS's does, the path a
+        /// process was started by for each pid a stand-in of
+        /// [`Machine::own_stand_in_at`] wrote to `daemons` (a line `<pid>
+        /// <path>` each); for any other pid, nothing and exit 1, as for a
+        /// pid that is gone. Any other arguments fail.
+        fn ps_knows_the_daemons(&self) {
+            let daemons = quoted(self.path("daemons"));
+            script(
+                &self.path("bin").join("ps"),
+                &format!(
+                    "[ \"$1\" = -p ] && [ \"$3\" = -o ] && [ \"$4\" = comm= ] && [ $# = 4 ] \
+                     || {{ echo \"fake ps: $*\" >&2; exit 2; }}\n\
+                     [ -f {daemons} ] || exit 1\n\
+                     while read -r pid path; do \
+                     if [ \"$pid\" = \"$2\" ]; then printf \"%s\\n\" \"$path\"; exit 0; fi; \
+                     done < {daemons}\nexit 1"
+                ),
+            );
+        }
+
+        /// The machine's one stand-in daemon of its own (see
+        /// [`Machine::own_stand_in_at`]) in `<home>/bin`, saying this
+        /// build's line of the tests (`smithagentsd 0.1.0 protocol 2`), and
+        /// what SIGTERM does to it from now on.
+        fn own_stand_in(&self, home: &Path, term: OnTerm) {
+            self.on_term(term);
+            self.place_stand_in(&home.join("bin"));
+        }
+
+        /// What SIGTERM does to the stand-ins of
+        /// [`Machine::own_stand_in_at`] started from now on.
+        fn on_term(&self, term: OnTerm) {
+            let word = match term {
+                OnTerm::Ends => "ends",
+                OnTerm::Ignores => "ignores",
+                OnTerm::BecomesAnother => "another",
+            };
+            std::fs::write(self.path("on-term"), word).unwrap();
+        }
+
+        /// `<folder>/smithagentsd` is the machine's one stand-in daemon of
+        /// its own, a hard link to a file written and run once (see
+        /// [`warm`]): macOS looks at each new file the first time it runs,
+        /// for a tenth of a second or more, and longer while other tests
+        /// do the same, but not at another link to one it looked at.
+        fn place_stand_in(&self, folder: &Path) {
+            let source = self.path("stand-in").join("smithagentsd");
+            if !source.exists() {
+                std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+                self.own_stand_in_at(source.parent().unwrap(), STAND_IN_LINE);
+                warm(&source);
+            }
+            std::fs::create_dir_all(folder).unwrap();
+            let placed = folder.join("smithagentsd");
+            let _ = std::fs::remove_file(&placed);
+            std::fs::hard_link(&source, &placed).unwrap();
+        }
+
+        /// A stand-in daemon in `folder` that is a process of its own, as a
+        /// real daemon is, so a stop may signal it (never this test's
+        /// process). `--version` prints `version_line` (with `""`, nothing,
+        /// and it exits 126). Started, it writes [`Machine::stand_in`]'s
+        /// files beside itself, then `<its pid> <its path>` to `daemons` (see
+        /// [`Machine::ps_knows_the_daemons`]) and a lockfile naming itself,
+        /// and stays while `hold` is there, a minute at most. What SIGTERM
+        /// does to it is what `on-term` said when it started
+        /// ([`Machine::on_term`]; it ends when there is none), at once: it
+        /// waits for each of its sleeps with `wait`, which a trapped signal
+        /// ends.
+        fn own_stand_in_at(&self, folder: &Path, version_line: &str) {
+            let version = if version_line.is_empty() {
+                "exit 126".to_owned()
+            } else {
+                format!("printf \"%s\\n\" {}; exit 0", quoted(version_line))
+            };
+            let lockfile = lockfile_of(0).replace("\"pid\":0,", "\"pid\":%s,");
+            let daemons = quoted(self.path("daemons"));
+            script(
+                &folder.join("smithagentsd"),
+                &format!(
+                    "if [ \"$1\" = --version ]; then {version}; fi\n\
+                     printf \"%s\\n\" \"$@\" > \"$0.args\"\n\
+                     printf \"%s\" \"$PATH\" > \"$0.path\"\n\
+                     printf \"%s\" \"$$\" > \"$0.pid\"\n\
+                     echo launched >> \"$0.launches\"\n\
+                     t=ends; [ -f {on_term} ] && read -r t < {on_term}\n\
+                     case \"$t\" in ignores) trap \"\" TERM;; another) trap \": > {daemons}\" TERM;; \
+                     *) trap \"rm -f \\\"\\$2/run/daemon.json\\\"; exit 0\" TERM;; esac\n\
+                     printf \"%s %s\\n\" \"$$\" \"$0\" >> {daemons}\n\
+                     printf {} \"$$\" > \"$2/run/daemon.json\"\n\
+                     n=0; while [ -e {} ] && [ $n -lt 600 ]; do /bin/sleep 0.1 & wait $!; n=$((n+1)); done",
+                    quoted(lockfile),
+                    quoted(self.path("hold")),
+                    on_term = quoted(self.path("on-term")),
+                ),
+            );
+        }
+
+        /// The stand-in of `<home>/bin` started by this test itself, with a
+        /// start's arguments, once it wrote its lockfile: a child of this
+        /// process, which no one reaps until the test does. Once a stop has
+        /// ended it, it is a zombie, which `kill -0` still finds: a daemon
+        /// that does not stop.
+        fn own_child(&self, home: &Path) -> Reaped {
+            std::fs::create_dir_all(home.join("run")).unwrap();
+            let lock = home.join("run").join("daemon.json");
+            let _ = std::fs::remove_file(&lock);
+            let child = Command::new(home.join("bin").join("smithagentsd"))
+                .arg("--home")
+                .arg(home)
+                .arg("--no-idle-exit")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let child = Reaped(child);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !lock.exists() {
+                assert!(std::time::Instant::now() < deadline, "no lockfile");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            child
+        }
+
+        /// [`Machine::own_child`], reaped by a thread of this test as soon
+        /// as it ends, so `kill -0` finds it gone at once: the thread ends
+        /// with it. (It ends by itself too, once `hold` is gone.)
+        fn own_child_reaped(&self, home: &Path) -> std::thread::JoinHandle<()> {
+            let mut child = self.own_child(home);
+            std::thread::spawn(move || {
+                let _ = child.0.wait();
+            })
+        }
+
+        /// A `sleep` that takes no time and writes what it was asked to
+        /// `slept`, in every shell: a function the stand-in `sh` defines
+        /// before the script, of builtins alone, which a function's name
+        /// takes over a builtin's (ksh93's `sleep` is one) and a program's,
+        /// as in [`Machine::jobs_prints`]. A stop's 85 ticks then cost what
+        /// its looks cost. While the file `whole` is there, it refuses `0.2`
+        /// as a `sleep` without fractions does
+        /// ([`Machine::whole_seconds_only`]).
+        fn quick_sleep(&self) {
+            script(
+                &self.path("bin").join("sh"),
+                &format!(
+                    "[ \"$1\" = -c ] || {{ echo \"stand-in sh: $*\" >&2; exit 2; }}\n\
+                     s=\"$2\"; shift 2\n\
+                     exec {} -c \"sleep() {{ printf \\\"%s\\\\n\\\" \\\"\\$1\\\" >> {slept}; \
+                     [ -f {whole} ] || return 0; [ \\\"\\$1\\\" = 1 ]; }}; $s\" \"$@\"",
+                    self.shell,
+                    slept = quoted(self.path("slept")),
+                    whole = quoted(self.path("whole")),
+                ),
+            );
+        }
+
+        /// From now on the quick `sleep` refuses `0.2`.
+        fn whole_seconds_only(&self) {
+            std::fs::write(self.path("whole"), "").unwrap();
+        }
+
+        /// What the quick `sleep` was asked since the last look, and
+        /// forgets it.
+        fn ticks(&self) -> Vec<String> {
+            let text = std::fs::read_to_string(self.path("slept")).unwrap_or_default();
+            let _ = std::fs::remove_file(self.path("slept"));
+            text.lines().map(str::to_owned).collect()
+        }
+
+        /// A bundle's tar stream ([`write_tar`]) made from a folder named
+        /// `name` of the fake machine's scratch: a stand-in of
+        /// [`Machine::own_stand_in_at`] saying `version_line`, and
+        /// `plugins/a/` with `lib.so` (0755) and `plugin.toml` (0644).
+        fn bundle_stream(&self, name: &str, version_line: &str) -> Vec<u8> {
+            let folder = self.path(name);
+            let plugin = folder.join("plugins").join("a");
+            std::fs::create_dir_all(&plugin).unwrap();
+            self.own_stand_in_at(&folder, version_line);
+            std::fs::write(plugin.join("lib.so"), "not a library\n").unwrap();
+            std::fs::set_permissions(
+                plugin.join("lib.so"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            std::fs::write(plugin.join("plugin.toml"), "id = \"a\"\n").unwrap();
+            std::fs::set_permissions(
+                plugin.join("plugin.toml"),
+                std::fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+            let mut stream = Vec::new();
+            write_tar(&Bundle::read(&folder).unwrap(), &mut stream).unwrap();
+            stream
+        }
+
         /// What a stand-in that stays alive runs: rounds of the real
         /// `/bin/sleep` while `hold` is there, a minute at most.
         fn stay(&self) -> String {
@@ -744,6 +1107,22 @@ mod tests {
                 command.push_str(&quote(arg).unwrap());
             }
             self.run_command(&["/bin/sh"], &command)
+        }
+
+        /// [`Machine::run`] with `input` as the script's standard input, as
+        /// `ssh` hands a copy's stream to it (a file of the fake machine,
+        /// written first).
+        fn run_fed(&self, script: Script, args: &[&str], input: &[u8]) -> String {
+            let words: Vec<ShellWord> = args.iter().map(|a| ShellWord::new(a).unwrap()).collect();
+            let fed = self.path("input");
+            std::fs::write(&fed, input).unwrap();
+            self.warm_questions();
+            let out = self
+                .login(&["/bin/sh"], &remote_command(&script, &words))
+                .stdin(std::fs::File::open(&fed).unwrap())
+                .output()
+                .unwrap();
+            self.answer(&["/bin/sh"], out.status, &out.stdout, &out.stderr)
         }
 
         /// `command` run by the login shell `login` with `-c`, as `sshd`
@@ -866,6 +1245,45 @@ mod tests {
             // Every stand-in ends within a tenth of a second.
             let _ = std::fs::remove_file(self.path("hold"));
         }
+    }
+
+    /// The version line the tests' stand-in daemons say.
+    const STAND_IN_LINE: &str = "smithagentsd 0.1.0 protocol 2";
+
+    /// What SIGTERM does to a stand-in of [`Machine::own_stand_in_at`].
+    #[derive(Debug, Clone, Copy)]
+    enum OnTerm {
+        /// It removes its lockfile and ends, as a daemon does.
+        Ends,
+        /// Nothing: only SIGKILL ends it.
+        Ignores,
+        /// It goes on, and from then on `ps` knows no daemon by its pid, as
+        /// when the pid went to another program meanwhile.
+        BecomesAnother,
+    }
+
+    /// A child of this test's process, killed and reaped when dropped, so
+    /// none outlives its test.
+    struct Reaped(std::process::Child);
+
+    impl Reaped {
+        fn pid(&self) -> u32 {
+            self.0.id()
+        }
+    }
+
+    impl Drop for Reaped {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Whether the process `pid` is there (`kill -0`, which sends nothing):
+    /// a zombie is.
+    fn alive(pid: &str) -> bool {
+        let pid = rustix::process::Pid::from_raw(pid.trim().parse().unwrap()).unwrap();
+        rustix::process::test_kill_process(pid).is_ok()
     }
 
     fn quoted(text: impl AsRef<Path>) -> String {
@@ -1869,5 +2287,544 @@ mod tests {
             );
             assert_eq!(m.launches(&home), 1, "{shell}");
         }
+    }
+
+    /// The start at 152a769, before its body was a fragment: the same text,
+    /// byte for byte.
+    #[test]
+    fn the_start_is_the_same_text() {
+        const AT_152A769: &str = concat!(
+            r#"h="$1"; case "$h" in "~/"*) h="$HOME/${h#??}";; esac; a="$2"; d="$h/run"; "#,
+            r#"g="$d/daemon.log"; r=0; l=; f="$h/run/daemon.json"; if [ -f "$f" ]; then "#,
+            r#"l="$(dd if="$f" bs=4097 count=1 2>/dev/null)"; p="${l#*pid?:}"; p="${p%%,*}"; "#,
+            r#"t=; if [ "${#l}" -le 4096 ]; then q="$p"; t=; while [ -n "$q" ]; do "#,
+            r#"case "$q" in [0123456789]*) q="${q#?}"; t=1;; *) q=; t=;; esac; done; fi; "#,
+            r#"if [ -n "$t" ] && [ "$p" -gt 1 ] 2>/dev/null && kill -0 "$p" 2>/dev/null; "#,
+            r#"then c=; if [ -r "/proc/$p/comm" ]; then { read -r c < "/proc/$p/comm"; } "#,
+            r#"2>/dev/null; else c="$(ps -p "$p" -o comm= 2>/dev/null)"; fi; case "$c" in "#,
+            r#"smithagentsd|*/smithagentsd) r=1;; esac; fi; fi; if [ "$r" = 1 ]; then "#,
+            r#"echo started=1; printf "lock=%s" "$l"; echo; exit 0; fi; "#,
+            r#"e="$(mkdir -p "$d" 2>&1 && chmod 700 "$d" 2>&1)" || { x="$?"; echo started=0; "#,
+            r#"printf "exit=%s" "$x"; echo; echo log_begin=1; "#,
+            r#"printf "%s" "${e:-the folder $d could not be made}"; echo; exit 0; }; "#,
+            r#"if [ -f "$g" ] && [ "$(wc -c < "$g")" -gt 10485760 ] 2>/dev/null; then "#,
+            r#"mv -f "$g" "$g.1"; fi; p="$("$SHELL" -lc "echo; printf smithagents_path=; "#,
+            r#"printenv PATH" </dev/null 2>/dev/null | sed -n "s/^smithagents_path=//p" "#,
+            r#"| tail -n 1)"; [ -n "$p" ] || p="$PATH"; if [ -n "$a" ]; then "#,
+            r#"set -- --listen "$a"; else set --; fi; lg=; tm="$(command -v timeout)"; "#,
+            r#"if [ -n "$tm" ] && "$tm" -k 1 3 true </dev/null >/dev/null 2>&1; then "#,
+            r#"la="$("$tm" -k 1 3 busctl --timeout=2 get-property org.freedesktop.login1 "#,
+            r#""/org/freedesktop/login1/user/_$(id -u 2>/dev/null)" "#,
+            r#"org.freedesktop.login1.User Linger </dev/null 2>/dev/null)" && "#,
+            r#"case "$la" in "b true") lg=1;; "b false") lg=0;; esac; fi; sr=; "#,
+            r#"if [ "$lg" = 1 ]; then sr="$(command -v systemd-run)"; fi; if [ -n "$sr" ] "#,
+            r#"&& "$tm" -k 1 3 "$sr" --user --scope --quiet -- true </dev/null >/dev/null "#,
+            r#"2>&1; then PATH="$p" "$sr" --user --scope --quiet -- nohup "#,
+            r#""$h/bin/smithagentsd" --home "$h" --no-idle-exit "$@" </dev/null >>"$g" "#,
+            r#"2>&1 & else PATH="$p" nohup "$h/bin/smithagentsd" --home "$h" "#,
+            r#"--no-idle-exit "$@" </dev/null >>"$g" 2>&1 & fi; j="$d/start.$$"; "#,
+            r#"jobs -p > "$j"; k="$(cat "$j")"; rm -f "$j"; q="$k"; t=; while [ -n "$q" ]; "#,
+            r#"do case "$q" in [0123456789]*) q="${q#?}"; t=1;; *) q=; t=;; esac; done; "#,
+            r#"[ -n "$t" ] || k=; w=0; while [ "$w" -lt 50 ]; do r=0; l=; "#,
+            r#"f="$h/run/daemon.json"; if [ -f "$f" ]; then "#,
+            r#"l="$(dd if="$f" bs=4097 count=1 2>/dev/null)"; p="${l#*pid?:}"; p="${p%%,*}"; "#,
+            r#"t=; if [ "${#l}" -le 4096 ]; then q="$p"; t=; while [ -n "$q" ]; do "#,
+            r#"case "$q" in [0123456789]*) q="${q#?}"; t=1;; *) q=; t=;; esac; done; fi; "#,
+            r#"if [ -n "$t" ] && [ "$p" -gt 1 ] 2>/dev/null && kill -0 "$p" 2>/dev/null; "#,
+            r#"then c=; if [ -r "/proc/$p/comm" ]; then { read -r c < "/proc/$p/comm"; } "#,
+            r#"2>/dev/null; else c="$(ps -p "$p" -o comm= 2>/dev/null)"; fi; case "$c" in "#,
+            r#"smithagentsd|*/smithagentsd) r=1;; esac; fi; fi; if [ "$r" = 1 ]; then "#,
+            r#"echo started=1; printf "lock=%s" "$l"; echo; exit 0; fi; if [ -n "$k" ]; "#,
+            r#"then if kill -0 "$k" 2>/dev/null; then :; else wait "$k"; x="$?"; k=; "#,
+            r#"case "$x" in 3) ;; *) echo started=0; printf "exit=%s" "$x"; echo; "#,
+            r#"echo log_begin=1; tail -c 8192 "$g" | tail -n 20; exit 0;; esac; fi; fi; "#,
+            r#"if sleep 0.2 2>/dev/null; then w=$((w+1)); else sleep 1; w=$((w+5)); fi; "#,
+            r#"done; echo started=0; echo exit=; echo log_begin=1; "#,
+            r#"tail -c 8192 "$g" | tail -n 20"#,
+        );
+        assert_eq!(START_SCRIPT.as_str(), AT_152A769);
+    }
+
+    /// Activate's launch is the start's code path, the same bytes: the
+    /// tests of a question that hangs written for the start
+    /// (`a_question_that_hangs_or_no_usable_timeout_starts_the_daemon_as_before`,
+    /// `without_lingering_or_a_user_manager_it_starts_as_before`) cover it.
+    #[test]
+    fn activate_runs_the_starts_body_as_it_is() {
+        assert!(ACTIVATE_SCRIPT.as_str().ends_with(start_body!()));
+        assert_eq!(START_SCRIPT.as_str(), concat!(home!(), start_body!()));
+        // The body is the whole of the start after the home: the launch,
+        // its questions and the wait are in it, and activate has no other.
+        for part in [launch!(), lingers!()] {
+            assert!(start_body!().contains(part));
+            assert_eq!(ACTIVATE_SCRIPT.as_str().matches(part).count(), 1);
+        }
+        assert_eq!(ACTIVATE_SCRIPT.as_str().matches("nohup").count(), 2);
+    }
+
+    /// Each new script under every `sh` of [`shells()`], on the fake
+    /// machine, with stand-in daemons that are processes of their own: the
+    /// copy, the log, all four in a home with shell characters, the
+    /// activation (with a `bin` there and without) and the stop, each in a
+    /// home of its own. Each shell runs on a thread of its own: the stops
+    /// mostly wait. A program unpacked by a copy is a new file,
+    /// which macOS looks at the first time it runs, so few copies here run
+    /// one; the daemons the stops and activations start are links to one
+    /// file run once already ([`Machine::place_stand_in`]).
+    #[test]
+    fn copy_activate_stop_and_log_read_the_same_in_every_shell() {
+        std::thread::scope(|threads| {
+            for shell in shells() {
+                std::thread::Builder::new()
+                    .name(shell.to_owned())
+                    .spawn_scoped(threads, move || {
+                        let m = Machine::new(shell);
+                        m.ps_knows_the_daemons();
+                        copies(&m);
+                        logs(&m);
+                        all_in_a_strange_home(&m);
+                        // The activations first, while `sleep` is the
+                        // machine's own (the starts in them wait for a
+                        // lockfile); then the stops whose ticks are counted,
+                        // with a `sleep` that takes no time.
+                        activates(&m);
+                        a_first_activation(&m);
+                        stops(&m);
+                    })
+                    .unwrap();
+            }
+        });
+    }
+
+    /// The mode bits of `path`.
+    fn mode(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    /// A tar stream with the folder `plugins/` alone: no daemon in it.
+    fn stream_without_a_daemon() -> Vec<u8> {
+        let mut header = tar::Header::new_ustar();
+        header.set_path("plugins/").unwrap();
+        header.set_entry_type(tar::EntryType::Directory);
+        header.set_mode(0o700);
+        header.set_size(0);
+        header.set_cksum();
+        let mut stream = header.as_bytes().to_vec();
+        stream.extend([0u8; 1024]);
+        stream
+    }
+
+    fn copies(m: &Machine) {
+        let shell = m.shell;
+        let home = m.home().join("copies");
+        let new = home.join("bin.new");
+        let good = m.bundle_stream("good", STAND_IN_LINE);
+        let copy = |args: &[&str], input: &[u8]| m.run_fed(COPY_SCRIPT, args, input);
+        let needed = smithagents_core::daemon::DaemonVersion {
+            version: "0.1.0".into(),
+            protocol: 2,
+        };
+        let folder = Path::new("/path/to/bundle");
+
+        // Into a home that is not there yet: made, the daemon's alone.
+        assert!(!home.exists(), "{shell}");
+        assert_eq!(
+            copy(&["~/copies", STAND_IN_LINE], &good),
+            "copied=1\n",
+            "{shell}"
+        );
+        assert_eq!(mode(&home), 0o700, "{shell}");
+        assert_eq!(mode(&new), 0o700, "{shell}");
+        for (file, expected) in [
+            ("smithagentsd", 0o700),
+            ("plugins", 0o700),
+            ("plugins/a", 0o700),
+            ("plugins/a/lib.so", 0o700),
+            ("plugins/a/plugin.toml", 0o600),
+        ] {
+            assert_eq!(mode(&new.join(file)), expected, "{shell} {file}");
+        }
+        assert!(!home.join("bin").exists(), "{shell}");
+
+        // `bin` is never touched.
+        m.program(&home, "echo old");
+        let old = std::fs::read(home.join("bin").join("smithagentsd")).unwrap();
+        let unchanged = |what: &str| {
+            assert_eq!(
+                std::fs::read(home.join("bin").join("smithagentsd")).unwrap(),
+                old,
+                "{shell} {what}"
+            );
+        };
+
+        // Not a tar stream: tar's own last line, and nothing left. What a
+        // copy killed in the middle left was removed first (else `mkdir`
+        // would have failed on it).
+        std::fs::create_dir_all(new.join("left")).unwrap();
+        let out = copy(&["~/copies", STAND_IN_LINE], b"not a tar stream at all\n");
+        let Err(RemoteError::CopyFailed { last_line }) = parse_copy(&out, folder, &needed) else {
+            panic!("{shell}: {out}");
+        };
+        assert!(out.starts_with("copied=0\nfailed="), "{shell}: {out}");
+        assert!(
+            !last_line.is_empty() && !last_line.contains("File exists"),
+            "{shell}: {out}"
+        );
+        assert!(!new.exists(), "{shell}");
+        unchanged("a stream that is not one");
+
+        // Another build: removed there, and what it printed is said.
+        let other = m.bundle_stream("other", "smithagentsd 0.1.0 protocol 99");
+        let out = copy(&["~/copies", STAND_IN_LINE], &other);
+        assert_eq!(
+            out, "copied=0\ngot=smithagentsd 0.1.0 protocol 99\n",
+            "{shell}"
+        );
+        assert!(!new.exists(), "{shell}");
+        unchanged("another build");
+        // No daemon in what was sent: nothing to say.
+        let out = copy(&["~/copies", STAND_IN_LINE], &stream_without_a_daemon());
+        assert_eq!(out, "copied=0\ngot=\n", "{shell}");
+        assert_eq!(
+            parse_copy(&out, folder, &needed),
+            Err(RemoteError::WrongBundle {
+                folder: folder.to_path_buf(),
+                got: None,
+                needed: needed.clone()
+            }),
+            "{shell}"
+        );
+        assert!(!new.exists(), "{shell}");
+        // No line to match: an empty answer is never the one needed.
+        let out = copy(&["~/copies", ""], &stream_without_a_daemon());
+        assert_eq!(out, "copied=0\ngot=\n", "{shell}");
+        unchanged("no daemon sent");
+
+        // A home that is not absolute there, or cannot be made.
+        let out = copy(&["relative/home", STAND_IN_LINE], &good);
+        assert_eq!(
+            out, "copied=0\nfailed=the folder is not an absolute path there\n",
+            "{shell}"
+        );
+        assert!(!m.home().join("relative").exists(), "{shell}");
+        std::fs::write(m.home().join("blocked"), "").unwrap();
+        let out = copy(&["~/blocked/sa", STAND_IN_LINE], &good);
+        assert!(
+            out.starts_with("copied=0\nfailed=mkdir: "),
+            "{shell}: {out}"
+        );
+        assert!(out.contains("blocked"), "{shell}: {out}");
+    }
+
+    fn logs(m: &Machine) {
+        let shell = m.shell;
+        let run = m.home().join("logs").join("run");
+        let log = || m.run(LOG_SCRIPT, &["~/logs"]);
+        assert_eq!(log(), "log_bytes=0\nlog_begin=1\n", "{shell}");
+
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join("daemon.log.1"), "old\n").unwrap();
+        let text: String = (1..=250).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(run.join("daemon.log"), &text).unwrap();
+        let read = parse_log(&log()).unwrap();
+        let expected: Vec<String> = (51..=250).map(|n| format!("line {n}")).collect();
+        assert_eq!(read.lines, expected, "{shell}");
+        assert_eq!(read.bytes, Some(text.len() as u64), "{shell}");
+
+        // Of a log of 1 MiB, its last 256 KiB only, and of those the last
+        // 200 lines; never the moved log. (No run of hex digits here is a
+        // secret's length.)
+        let line = |n: usize| format!("{n:05} {}", "x".repeat(122));
+        let long: String = (0..8192).map(|n| line(n) + "\n").collect();
+        std::fs::write(run.join("daemon.log"), &long).unwrap();
+        let out = log();
+        assert!(out.len() < 200 * 129 + 64, "{shell}: {} bytes", out.len());
+        let read = parse_log(&out).unwrap();
+        let expected: Vec<String> = (7992..8192).map(line).collect();
+        assert_eq!(read.lines, expected, "{shell}");
+        assert_eq!(read.bytes, Some(long.len() as u64), "{shell}");
+        assert!(!out.contains("old"), "{shell}");
+        // 300 KiB of a line without a break: its last 256 KiB.
+        std::fs::write(run.join("daemon.log"), "x".repeat(300 * 1024)).unwrap();
+        let out = log();
+        assert!(out.len() <= 262_144 + 64, "{shell}: {} bytes", out.len());
+    }
+
+    /// A copy, an activation, a log and a stop in a home with shell
+    /// characters: each script gets it as one argument, and nothing in it
+    /// is run.
+    fn all_in_a_strange_home(m: &Machine) {
+        let shell = m.shell;
+        let typed = "~/-sa $(touch pwned) `touch pwned2` $HOME * d\u{e9} \"q\"";
+        let home = PathBuf::from(format!("{}/{}", m.home().display(), &typed[2..]));
+        let good = m.bundle_stream("strange", STAND_IN_LINE);
+        assert_eq!(
+            m.run_fed(COPY_SCRIPT, &[typed, STAND_IN_LINE], &good),
+            "copied=1\n",
+            "{shell}"
+        );
+        let out = m.run(ACTIVATE_SCRIPT, &[typed, ""]);
+        let pid = m.started_pid(&home);
+        assert_eq!(
+            out,
+            format!(
+                "stopped=1\nmoved=1\nstarted=1\nlock={}\n",
+                lockfile_of(pid.parse().unwrap())
+            ),
+            "{shell}"
+        );
+        assert_eq!(
+            m.started_args(&home),
+            ["--home", home.to_str().unwrap(), "--no-idle-exit"],
+            "{shell}"
+        );
+        std::fs::write(home.join("run").join("daemon.log"), "a line\n").unwrap();
+        assert_eq!(
+            m.run(LOG_SCRIPT, &[typed]),
+            "log_bytes=7\nlog_begin=1\na line\n",
+            "{shell}"
+        );
+        assert_eq!(m.run(STOP_SCRIPT, &[typed]), "stopped=1\n", "{shell}");
+        assert!(!alive(&pid), "{shell}");
+        assert_eq!(
+            pwned_files(m.scratch.path()),
+            Vec::<String>::new(),
+            "{shell}"
+        );
+    }
+
+    fn activates(m: &Machine) {
+        let shell = m.shell;
+        let home = m.daemon_home();
+        let (bin, new, old) = (home.join("bin"), home.join("bin.new"), home.join("bin.old"));
+        let activate = || m.run(ACTIVATE_SCRIPT, &["~/.smithagents", ""]);
+
+        // Nothing copied: nothing stopped.
+        m.own_stand_in(&home, OnTerm::Ends);
+        m.start("~/.smithagents", "");
+        let first = m.started_pid(&home);
+        assert_eq!(
+            activate(),
+            "moved=0\nfailed=nothing was copied there\n",
+            "{shell}"
+        );
+        assert!(alive(&first), "{shell}");
+
+        // A copy there: the daemon stopped, the copy in bin's place, the old
+        // bin gone, and the new daemon started as a start starts it.
+        m.place_stand_in(&new);
+        std::fs::write(new.join("second"), "").unwrap();
+        let out = activate();
+        let second = m.started_pid(&home);
+        assert_eq!(
+            out,
+            format!(
+                "stopped=1\nmoved=1\nstarted=1\nlock={}\n",
+                lockfile_of(second.parse().unwrap())
+            ),
+            "{shell}"
+        );
+        assert_eq!(
+            parse_activate(&out, None).map(|info| info.pid.to_string()),
+            Ok(second.clone())
+        );
+        assert!(!alive(&first), "{shell}");
+        assert!(alive(&second), "{shell}");
+        assert!(bin.join("second").exists(), "{shell}");
+        assert!(!new.exists() && !old.exists(), "{shell}");
+
+        // A move that fails: the old bin is put back and its daemon started
+        // again.
+        m.place_stand_in(&new);
+        std::fs::write(new.join("third"), "").unwrap();
+        m.stand_in_program(
+            "mv",
+            "case \"$1\" in */bin.new) echo \"mv: cannot move bin.new: Permission denied\" >&2; \
+             exit 1;; esac\nexec /bin/mv \"$@\"",
+        );
+        let out = activate();
+        let again = m.started_pid(&home);
+        assert!(
+            out.starts_with(
+                "stopped=1\nmoved=0\nfailed=mv: cannot move bin.new: Permission denied\n"
+            ),
+            "{shell}: {out}"
+        );
+        assert_eq!(
+            parse_activate(&out, None),
+            Err(RemoteError::CopyFailed {
+                last_line: "mv: cannot move bin.new: Permission denied".into()
+            }),
+            "{shell}"
+        );
+        let lock = lockfile_of(again.parse().unwrap());
+        assert!(
+            out.ends_with(&format!("started=1\nlock={lock}\n")),
+            "{shell}"
+        );
+        assert!(!alive(&second), "{shell}");
+        assert!(alive(&again), "{shell}");
+        assert!(
+            bin.join("second").exists() && !bin.join("third").exists(),
+            "{shell}"
+        );
+        assert!(new.join("third").exists() && !old.exists(), "{shell}");
+        std::fs::remove_file(m.path("bin").join("mv")).unwrap();
+        // The stop of that one is the stops' first.
+    }
+
+    /// A first install: no `bin` at all, and the listen address given.
+    fn a_first_activation(m: &Machine) {
+        let shell = m.shell;
+        let home = m.home().join("first");
+        m.place_stand_in(&home.join("bin.new"));
+        let out = m.run(ACTIVATE_SCRIPT, &["~/first", "127.0.0.1:0"]);
+        let pid = m.started_pid(&home);
+        assert_eq!(
+            out,
+            format!(
+                "stopped=1\nmoved=1\nstarted=1\nlock={}\n",
+                lockfile_of(pid.parse().unwrap())
+            ),
+            "{shell}"
+        );
+        assert_eq!(m.started_args(&home), plan_2_arguments(&home), "{shell}");
+        assert!(!home.join("bin.new").exists() && !home.join("bin.old").exists());
+        assert_eq!(m.run(STOP_SCRIPT, &["~/first"]), "stopped=1\n", "{shell}");
+    }
+
+    fn stops(m: &Machine) {
+        let shell = m.shell;
+        let home = m.daemon_home();
+        let stop = || m.run(STOP_SCRIPT, &["~/.smithagents"]);
+
+        // A daemon, started as a start starts it: SIGTERM ends it, and it
+        // removes its lockfile.
+        let pid = m.started_pid(&home);
+        assert!(alive(&pid), "{shell}");
+        assert_eq!(stop(), "stopped=1\n", "{shell}");
+        assert!(!alive(&pid), "{shell}");
+        assert!(!home.join("run").join("daemon.json").exists(), "{shell}");
+        // Nothing runs there now.
+        assert_eq!(stop(), "stopped=1\n", "{shell}");
+
+        // A lockfile naming another program: it is sent nothing.
+        let sleep = Reaped(
+            Command::new("/bin/sleep")
+                .arg("30")
+                .stdin(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        m.lockfile(&home, &lockfile_of(sleep.pid()));
+        assert_eq!(stop(), "stopped=1\n", "{shell}");
+        assert!(
+            alive(&sleep.pid().to_string()),
+            "{shell}: the sleep was signalled"
+        );
+        drop(sleep);
+
+        // From here the ticks are counted, not timed.
+        m.quick_sleep();
+
+        // One that does not hear SIGTERM: SIGKILL after 15 s, then it is
+        // gone.
+        m.on_term(OnTerm::Ignores);
+        let reaped = m.own_child_reaped(&home);
+        let pid = m.started_pid(&home);
+        m.ticks();
+        assert_eq!(stop(), "stopped=1\n", "{shell}");
+        reaped.join().unwrap();
+        assert!(!alive(&pid), "{shell}");
+        let ticks = m.ticks();
+        assert!(
+            (76..=85).contains(&ticks.len()),
+            "{shell}: {} ticks",
+            ticks.len()
+        );
+        assert!(ticks.iter().all(|t| t == "0.2"), "{shell}: {ticks:?}");
+
+        // Its pid is another program's by the next look: it is neither
+        // waited for nor sent the SIGKILL.
+        m.on_term(OnTerm::BecomesAnother);
+        let other = m.own_child(&home);
+        m.ticks();
+        assert_eq!(stop(), "stopped=1\n", "{shell}");
+        assert!(m.ticks().len() < 75, "{shell}");
+        assert!(
+            alive(&other.pid().to_string()),
+            "{shell}: it was sent the SIGKILL"
+        );
+        drop(other);
+
+        // One that is still there after its SIGKILL (a zombie this test has
+        // not reaped): 15 s, SIGKILL, 2 s more, then stopped=0. An
+        // activation then moves nothing, and starts nothing.
+        m.on_term(OnTerm::Ends);
+        let zombie = m.own_child(&home);
+        let (bin, new) = (home.join("bin"), home.join("bin.new"));
+        let launched = m.launches(&home);
+        m.ticks();
+        assert_eq!(
+            m.run(ACTIVATE_SCRIPT, &["~/.smithagents", ""]),
+            "stopped=0\n",
+            "{shell}"
+        );
+        assert_eq!(m.ticks(), vec!["0.2"; 85], "{shell}");
+        assert!(
+            bin.join("second").exists() && new.join("third").exists(),
+            "{shell}"
+        );
+        assert!(!home.join("bin.old").exists(), "{shell}");
+        assert_eq!(m.launches(&home), launched, "{shell}");
+        drop(zombie);
+
+        // The stop of one, where `sleep` refuses 0.2: each `sleep 1` is five
+        // ticks.
+        m.whole_seconds_only();
+        let zombie = m.own_child(&home);
+        m.ticks();
+        assert_eq!(stop(), "stopped=0\n", "{shell}");
+        assert_eq!(m.ticks(), ["0.2", "1"].repeat(17), "{shell}");
+        drop(zombie);
+    }
+
+    /// Where the user lingers, activate starts the new daemon in the user
+    /// manager's scope, as the start does: what activate sets before the
+    /// start's body (the home, the listen address) is what the launch uses.
+    #[test]
+    fn activate_launches_through_the_scope_where_the_user_lingers() {
+        std::thread::scope(|threads| {
+            for shell in shells() {
+                threads.spawn(move || {
+                    let m = Machine::new(shell);
+                    m.ps_knows_the_daemons();
+                    let home = m.daemon_home();
+                    m.place_stand_in(&home.join("bin.new"));
+                    m.systemd(Some(true), true);
+                    let out = m.run(ACTIVATE_SCRIPT, &["~/.smithagents", "127.0.0.1:0"]);
+                    let pid = m.started_pid(&home);
+                    assert_eq!(
+                        out,
+                        format!(
+                            "stopped=1\nmoved=1\nstarted=1\nlock={}\n",
+                            lockfile_of(pid.parse().unwrap())
+                        ),
+                        "{shell}"
+                    );
+                    let h = home.to_str().unwrap();
+                    assert_eq!(
+                        m.calls("systemd-run").last(),
+                        Some(&format!(
+                            "--user --scope --quiet -- nohup {h}/bin/smithagentsd --home {h} \
+                             --no-idle-exit --listen 127.0.0.1:0"
+                        )),
+                        "{shell}"
+                    );
+                    assert_eq!(m.systemd_run_pid(), Some(pid), "{shell}");
+                    assert_eq!(m.started_args(&home), plan_2_arguments(&home), "{shell}");
+                });
+            }
+        });
     }
 }

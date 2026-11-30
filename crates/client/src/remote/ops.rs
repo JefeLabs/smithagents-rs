@@ -2,15 +2,20 @@
 //! takes, and [`SshRemote`], which does it over the system's `ssh`.
 
 use std::net::SocketAddr;
+use std::path::Path;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use smithagents_core::daemon::{DaemonInfo, LISTEN_IN_USE};
+use smithagents_core::daemon::{DaemonInfo, DaemonVersion, LISTEN_IN_USE};
+use smithagents_core::text;
 
+use super::bundle::{write_tar, Bundle};
 use super::check::{parse_check, read_lock, CheckReport};
 use super::config::RemoteConfig;
 use super::error::RemoteError;
-use super::scripts::{CHECK_SCRIPT, START_SCRIPT};
+use super::scripts::{
+    ACTIVATE_SCRIPT, CHECK_SCRIPT, COPY_SCRIPT, LOG_SCRIPT, START_SCRIPT, STOP_SCRIPT,
+};
 use super::ssh::{clean, Forward, Route, ShellWord, Ssh};
 
 /// How long the check gets, `ssh` included.
@@ -22,8 +27,42 @@ const CHECK_LIMIT: Duration = Duration::from_secs(20);
 /// lockfile; and the owner's own login script, read for its `PATH`, which
 /// has no limit.
 const START_LIMIT: Duration = Duration::from_secs(30);
+/// How long a copy goes on without `ssh` taking a byte of the bundle. The
+/// copy has no limit as a whole: a large bundle on a slow link takes as
+/// long as it takes.
+const COPY_STALL: Duration = Duration::from_secs(60);
+/// How long a copy waits for its answer once the whole bundle was sent: the
+/// other machine's `tar` writing the last of it, and the copied daemon's
+/// `--version`, which has no limit of its own there.
+const COPY_FINISH: Duration = Duration::from_secs(60);
+/// How long an activation gets, `ssh` included. It can spend: `ssh`'s own
+/// connection (`ConnectTimeout=10`); the stop, up to 17 s (15 s after
+/// SIGTERM, then 2 s after SIGKILL); the moves of `bin`, `bin.new` and
+/// `bin.old`, renames in one folder; and all of the start's body, as
+/// [`START_LIMIT`] says it: the two questions, about 7 s together, the
+/// wait of up to 10 s for the lockfile, and the owner's own login script,
+/// read for its `PATH`, which has no limit. About 44 s before that script.
+const ACTIVATE_LIMIT: Duration = Duration::from_secs(60);
+/// How long a stop gets, `ssh` included. It can spend: `ssh`'s own
+/// connection (`ConnectTimeout=10`), then up to 15 s after SIGTERM and 2 s
+/// after SIGKILL, ticks of 0.2 s each followed by a look at the process
+/// (`kill -0` and its name, a few milliseconds): about 27 s.
+const STOP_LIMIT: Duration = Duration::from_secs(30);
+/// How long the log's read gets, `ssh` included: `ssh`'s own connection
+/// (`ConnectTimeout=10`) and the read of at most 256 KiB of the log there;
+/// nothing in it waits.
+const LOG_LIMIT: Duration = Duration::from_secs(20);
 /// The most lines of the daemon's log a start that failed reports.
 const LOG_LINES: usize = 20;
+/// The most lines of the daemon's log the log's read keeps.
+const SHOWN_LOG_LINES: usize = 200;
+/// The most characters of each line of the log the log's read keeps.
+const SHOWN_LOG_CHARS: usize = 1000;
+/// The shortest run of hex digits a line of the log never shows: a token's
+/// and a fingerprint's length.
+const HIDDEN_HEX_RUN: usize = 64;
+/// What such a run is shown as.
+const HIDDEN: &str = "[hidden]";
 /// How the daemon's line for a `--listen` address it cannot bind begins.
 const CANNOT_LISTEN: &str = "smithagentsd: could not listen on ";
 
@@ -36,6 +75,31 @@ pub trait Remote: Send + Sync + 'static {
     fn start(&self) -> BoxFuture<'_, Result<DaemonInfo, RemoteError>>;
     fn route(&self) -> BoxFuture<'_, Result<Route, RemoteError>>;
     fn forward(&self, remote_port: u16) -> BoxFuture<'_, Result<Forward, RemoteError>>;
+    /// Into <home>/bin.new, checked against `expected`'s line (stall 60 s, finish 60 s).
+    fn copy<'a>(
+        &'a self,
+        bundle: &'a Bundle,
+        expected: &'a DaemonVersion,
+        progress: &'a (dyn Fn(u64) + Send + Sync),
+    ) -> BoxFuture<'a, Result<(), RemoteError>>;
+    /// Stops the daemon there, puts bin.new in bin's place, starts the daemon as start does
+    /// (ACTIVATE_LIMIT, 60 s; its doc names what it can spend: the connection, stop's 17 s, the
+    /// moves, the two questions' 7 s, the 10 s wait, the owner's login script).
+    fn activate(&self) -> BoxFuture<'_, Result<DaemonInfo, RemoteError>>;
+    /// STOP_LIMIT, 30 s (the connection, 15 s for SIGTERM, 2 s after SIGKILL).
+    fn stop(&self) -> BoxFuture<'_, Result<(), RemoteError>>;
+    /// LOG_LIMIT, 20 s.
+    fn log(&self) -> BoxFuture<'_, Result<DaemonLog, RemoteError>>;
+}
+
+/// The end of run/daemon.log there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonLog {
+    /// At most the last 200 lines of its last 256 KiB, each with every run of 64 or more ASCII
+    /// hex digits replaced by "[hidden]", then text::line(line, 1000); blank ones dropped.
+    pub lines: Vec<String>,
+    /// The whole file's size; None when it was not read.
+    pub bytes: Option<u64>,
 }
 
 /// A [`Remote`] reached with `ssh`, as its configuration says.
@@ -49,6 +113,15 @@ impl SshRemote {
     pub fn new(config: RemoteConfig) -> Self {
         let ssh = Ssh::new(&config);
         Self { config, ssh }
+    }
+
+    /// The home and the listen address (empty for none), as the start and
+    /// the activation take them.
+    fn start_args(&self) -> [ShellWord; 2] {
+        let listen = self.config.https.map_or_else(ShellWord::default, |https| {
+            ShellWord::from(SocketAddr::new(https.ip, https.port))
+        });
+        [ShellWord::from(&self.config.home), listen]
     }
 }
 
@@ -72,13 +145,11 @@ impl Remote for SshRemote {
     /// end: DidNotStart.
     fn start(&self) -> BoxFuture<'_, Result<DaemonInfo, RemoteError>> {
         Box::pin(async move {
-            let https = self.config.https;
-            let listen = https.map_or_else(ShellWord::default, |https| {
-                ShellWord::from(SocketAddr::new(https.ip, https.port))
-            });
-            let args = [ShellWord::from(&self.config.home), listen];
-            let out = self.ssh.run(&START_SCRIPT, &args, START_LIMIT).await?;
-            parse_start(&out.stdout, https.map(|https| https.port))
+            let out = self
+                .ssh
+                .run(&START_SCRIPT, &self.start_args(), START_LIMIT)
+                .await?;
+            parse_start(&out.stdout, self.config.https.map(|https| https.port))
         })
     }
 
@@ -89,6 +160,231 @@ impl Remote for SshRemote {
     fn forward(&self, remote_port: u16) -> BoxFuture<'_, Result<Forward, RemoteError>> {
         Box::pin(self.ssh.forward(remote_port))
     }
+
+    /// [`COPY_SCRIPT`] with the home and `expected`'s line, the bundle's tar
+    /// stream as its standard input ([`write_tar`]), compressed, each 64 KiB
+    /// that `ssh` takes told to `progress`. `copied=1` is Ok; `got=` is
+    /// WrongBundle (the bundle's folder, the line cleaned, None when it is
+    /// empty); `failed=` is CopyFailed with its line cleaned. A failure of
+    /// the call is CopyFailed too: `ssh`'s last line, `no answer in time`
+    /// when nothing was taken for 60 s or no answer came 60 s after the
+    /// whole bundle was sent (the runner does not tell those apart), or the
+    /// error of what was sent. A copy killed so (a stall, a file of the
+    /// bundle that changed) can leave `bin.new` there, never `bin`: the
+    /// next copy removes it before anything else.
+    fn copy<'a>(
+        &'a self,
+        bundle: &'a Bundle,
+        expected: &'a DaemonVersion,
+        progress: &'a (dyn Fn(u64) + Send + Sync),
+    ) -> BoxFuture<'a, Result<(), RemoteError>> {
+        Box::pin(async move {
+            let line = ShellWord::new(&expected.line()).map_err(|_| RemoteError::CopyFailed {
+                last_line: "this app's version line cannot be sent there".to_owned(),
+            })?;
+            let args = [ShellWord::from(&self.config.home), line];
+            let stream = bundle.clone();
+            let out = self
+                .ssh
+                .run_with_input(
+                    &COPY_SCRIPT,
+                    &args,
+                    move |pipe| write_tar(&stream, pipe),
+                    progress,
+                    COPY_STALL,
+                    COPY_FINISH,
+                )
+                .await
+                .map_err(|e| match e {
+                    RemoteError::SshFailed { last_line } => RemoteError::CopyFailed { last_line },
+                    RemoteError::SshTimedOut => RemoteError::CopyFailed {
+                        last_line: "no answer in time".to_owned(),
+                    },
+                    RemoteError::BadAnswer(what) => RemoteError::CopyFailed {
+                        last_line: clean(&what),
+                    },
+                    other => other,
+                })?;
+            parse_copy(&out.stdout, &bundle.folder, expected)
+        })
+    }
+
+    /// [`ACTIVATE_SCRIPT`] with the home and the listen address, within
+    /// [`ACTIVATE_LIMIT`]: `stopped=0` is DidNotStop, `moved=0` CopyFailed,
+    /// and the rest is read as the start's answer ([`parse_start`]).
+    fn activate(&self) -> BoxFuture<'_, Result<DaemonInfo, RemoteError>> {
+        Box::pin(async move {
+            let out = self
+                .ssh
+                .run(&ACTIVATE_SCRIPT, &self.start_args(), ACTIVATE_LIMIT)
+                .await?;
+            parse_activate(&out.stdout, self.config.https.map(|https| https.port))
+        })
+    }
+
+    /// [`STOP_SCRIPT`] with the home, within [`STOP_LIMIT`]: `stopped=0` is
+    /// DidNotStop.
+    fn stop(&self) -> BoxFuture<'_, Result<(), RemoteError>> {
+        Box::pin(async move {
+            let home = ShellWord::from(&self.config.home);
+            let out = self.ssh.run(&STOP_SCRIPT, &[home], STOP_LIMIT).await?;
+            parse_stop(&out.stdout)
+        })
+    }
+
+    /// [`LOG_SCRIPT`] with the home, within [`LOG_LIMIT`]. What it answers
+    /// is the other machine's text: kept as [`DaemonLog`] says, never logged.
+    fn log(&self) -> BoxFuture<'_, Result<DaemonLog, RemoteError>> {
+        Box::pin(async move {
+            let home = ShellWord::from(&self.config.home);
+            let out = self.ssh.run(&LOG_SCRIPT, &[home], LOG_LIMIT).await?;
+            parse_log(&out.stdout)
+        })
+    }
+}
+
+/// What [`COPY_SCRIPT`] printed, after any login script's noise: from
+/// `copied=` on. `copied=1` is Ok; after `copied=0`, the first `failed=`
+/// is CopyFailed and the first `got=` WrongBundle, each line cleaned as
+/// `ssh`'s last line is (`got` None when nothing is left of it).
+pub(super) fn parse_copy(
+    stdout: &str,
+    folder: &Path,
+    needed: &DaemonVersion,
+) -> Result<(), RemoteError> {
+    let mut lines = stdout
+        .lines()
+        .skip_while(|line| !line.starts_with("copied="));
+    match lines.next() {
+        Some("copied=1") => Ok(()),
+        Some("copied=0") => {
+            for line in lines {
+                if let Some(failed) = line.strip_prefix("failed=") {
+                    return Err(RemoteError::CopyFailed {
+                        last_line: clean(failed),
+                    });
+                }
+                if let Some(got) = line.strip_prefix("got=") {
+                    let got = clean(got);
+                    return Err(RemoteError::WrongBundle {
+                        folder: folder.to_path_buf(),
+                        got: (!got.is_empty()).then_some(got),
+                        needed: needed.clone(),
+                    });
+                }
+            }
+            Err(RemoteError::BadAnswer(
+                "the copy printed neither failed= nor got=".to_owned(),
+            ))
+        }
+        _ => Err(RemoteError::BadAnswer(
+            "the copy printed neither copied=1 nor copied=0".to_owned(),
+        )),
+    }
+}
+
+/// What [`ACTIVATE_SCRIPT`] printed, after any login script's noise: from
+/// its first `stopped=` or `moved=` on. `stopped=0` is DidNotStop;
+/// `moved=0` is CopyFailed with the first `failed=` after it, cleaned (the
+/// daemon of `bin` was started again all the same); after `moved=1`, the
+/// rest is the start's answer ([`parse_start`]).
+pub(super) fn parse_activate(
+    stdout: &str,
+    https_port: Option<u16>,
+) -> Result<DaemonInfo, RemoteError> {
+    let mut lines = stdout
+        .lines()
+        .skip_while(|line| !line.starts_with("stopped=") && !line.starts_with("moved="));
+    let mut first = lines.next();
+    match first {
+        Some("stopped=1") => first = lines.next(),
+        Some("stopped=0") => return Err(RemoteError::DidNotStop),
+        _ => {}
+    }
+    match first {
+        Some("moved=1") => {
+            let rest: String = lines.flat_map(|line| [line, "\n"]).collect();
+            parse_start(&rest, https_port)
+        }
+        Some("moved=0") => {
+            let failed = lines.find_map(|line| line.strip_prefix("failed="));
+            Err(RemoteError::CopyFailed {
+                last_line: clean(failed.unwrap_or_default()),
+            })
+        }
+        _ => Err(RemoteError::BadAnswer(
+            "the activation printed neither moved=1 nor moved=0".to_owned(),
+        )),
+    }
+}
+
+/// What [`STOP_SCRIPT`] printed, after any login script's noise:
+/// `stopped=1` is Ok, `stopped=0` DidNotStop.
+pub(super) fn parse_stop(stdout: &str) -> Result<(), RemoteError> {
+    match stdout.lines().find(|line| line.starts_with("stopped=")) {
+        Some("stopped=1") => Ok(()),
+        Some("stopped=0") => Err(RemoteError::DidNotStop),
+        _ => Err(RemoteError::BadAnswer(
+            "the stop printed neither stopped=1 nor stopped=0".to_owned(),
+        )),
+    }
+}
+
+/// What [`LOG_SCRIPT`] printed, after any login script's noise: the size
+/// from `log_bytes=` (digits only, else None), then, after `log_begin=1`,
+/// the lines as [`DaemonLog`] keeps them.
+pub(super) fn parse_log(stdout: &str) -> Result<DaemonLog, RemoteError> {
+    let mut lines = stdout
+        .lines()
+        .skip_while(|line| !line.starts_with("log_bytes="));
+    let bytes = lines
+        .next()
+        .and_then(|line| line.strip_prefix("log_bytes="))
+        .map(str::trim)
+        .filter(|size| !size.is_empty() && size.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|size| size.parse().ok());
+    if lines.next() != Some("log_begin=1") {
+        return Err(RemoteError::BadAnswer(
+            "the log's read printed no log_bytes= and log_begin=1".to_owned(),
+        ));
+    }
+    let mut shown: Vec<String> = lines
+        .map(|line| text::line(&hide_hex_runs(line), SHOWN_LOG_CHARS))
+        .filter(|line| !line.is_empty())
+        .collect();
+    shown.drain(..shown.len().saturating_sub(SHOWN_LOG_LINES));
+    Ok(DaemonLog {
+        lines: shown,
+        bytes,
+    })
+}
+
+/// `line` with each run of [`HIDDEN_HEX_RUN`] or more ASCII hex digits
+/// replaced by [`HIDDEN`]: a token or a fingerprint is never shown.
+fn hide_hex_runs(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut run = String::new();
+    for c in line.chars() {
+        if c.is_ascii_hexdigit() {
+            run.push(c);
+            continue;
+        }
+        push_run(&mut out, &mut run);
+        out.push(c);
+    }
+    push_run(&mut out, &mut run);
+    out
+}
+
+/// Ends a run of hex digits into `out`: [`HIDDEN`] in its place when it is
+/// long enough to be a secret.
+fn push_run(out: &mut String, run: &mut String) {
+    if run.len() >= HIDDEN_HEX_RUN {
+        out.push_str(HIDDEN);
+    } else {
+        out.push_str(run);
+    }
+    run.clear();
 }
 
 /// What [`START_SCRIPT`] printed, after any login script's noise:
@@ -250,6 +546,200 @@ mod tests {
         assert_eq!(log[0], "line 13");
         assert_eq!(log[18], "[31mred[0m reversed");
         assert_eq!(log[19], "x".repeat(256));
+    }
+
+    #[test]
+    fn a_copy_is_its_answer() {
+        let folder = Path::new("/path/to/daemons/linux-x86_64");
+        let needed = DaemonVersion::this_build();
+        let copy = |out: &str| parse_copy(out, folder, &needed);
+        assert_eq!(copy("copied=1\n"), Ok(()));
+        // After a login script's noise, which may look like an answer.
+        assert_eq!(copy("got=x\nfailed=y\ncopied=1\n"), Ok(()));
+        assert_eq!(
+            copy("copied=0\nfailed=tar: write error\n"),
+            Err(RemoteError::CopyFailed {
+                last_line: "tar: write error".into()
+            })
+        );
+        // Cleaned as ssh's last line is: no escape reaches a sentence.
+        assert_eq!(
+            copy("copied=0\nfailed=\u{1b}[31mmkdir: no\u{202e}\n"),
+            Err(RemoteError::CopyFailed {
+                last_line: "[31mmkdir: no".into()
+            })
+        );
+        assert_eq!(
+            copy("copied=0\ngot=smithagentsd 0.1.0 protocol 99\n"),
+            Err(RemoteError::WrongBundle {
+                folder: folder.to_path_buf(),
+                got: Some("smithagentsd 0.1.0 protocol 99".into()),
+                needed: needed.clone()
+            })
+        );
+        for nothing in ["copied=0\ngot=\n", "copied=0\ngot= \u{7}\n"] {
+            assert_eq!(
+                copy(nothing),
+                Err(RemoteError::WrongBundle {
+                    folder: folder.to_path_buf(),
+                    got: None,
+                    needed: needed.clone()
+                }),
+                "{nothing:?}"
+            );
+        }
+        let long = format!("copied=0\ngot={}\n", "x".repeat(4096));
+        let Err(RemoteError::WrongBundle { got: Some(got), .. }) = copy(&long) else {
+            panic!("not WrongBundle");
+        };
+        assert_eq!(got.chars().count(), 256);
+        for bad in [
+            "",
+            "Welcome\n",
+            "copied=2\n",
+            "copied=0\n",
+            "copied=0\nnoise\n",
+        ] {
+            assert!(
+                matches!(copy(bad), Err(RemoteError::BadAnswer(_))),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_activation_stops_moves_then_starts() {
+        let info = daemon();
+        let lock = serde_json::to_string(&info).unwrap();
+        assert_eq!(
+            parse_activate(
+                &format!("Welcome\nstopped=1\nmoved=1\nstarted=1\nlock={lock}\n"),
+                None
+            ),
+            Ok(info.clone())
+        );
+        // The start's answer after the move is read as the start's: a
+        // started=1 of a login script before it is not the start's.
+        assert_eq!(
+            parse_activate(
+                &format!("started=1\nlock={{}}\nstopped=1\nmoved=1\nstarted=1\nlock={lock}\n"),
+                None
+            ),
+            Ok(info)
+        );
+        assert_eq!(
+            parse_activate("stopped=0\n", None),
+            Err(RemoteError::DidNotStop)
+        );
+        assert_eq!(
+            parse_activate("moved=0\nfailed=nothing was copied there\n", None),
+            Err(RemoteError::CopyFailed {
+                last_line: "nothing was copied there".into()
+            })
+        );
+        // A move that failed: the old daemon was started again, and the
+        // answer is the failed move all the same.
+        assert_eq!(
+            parse_activate(
+                "stopped=1\nmoved=0\nfailed=mv: rename bin.new to bin: Permission denied\n\
+                 started=1\nlock={}\n",
+                None
+            ),
+            Err(RemoteError::CopyFailed {
+                last_line: "mv: rename bin.new to bin: Permission denied".into()
+            })
+        );
+        assert_eq!(
+            parse_activate(
+                &format!(
+                    "stopped=1\nmoved=1\nstarted=0\nexit=4\nlog_begin=1\n\
+                     smithagentsd: could not listen on 0.0.0.0:7443: {LISTEN_IN_USE}: in use\n"
+                ),
+                Some(7443)
+            ),
+            Err(RemoteError::PortInUse { port: 7443 })
+        );
+        assert_eq!(
+            parse_activate(
+                "stopped=1\nmoved=1\nstarted=0\nexit=7\nlog_begin=1\nboom\n",
+                None
+            ),
+            Err(RemoteError::DidNotStart {
+                exit: Some(7),
+                log: vec!["boom".into()]
+            })
+        );
+        for bad in [
+            "",
+            "stopped=1\n",
+            "stopped=2\nmoved=1\n",
+            "stopped=1\nmoved=1\n",
+        ] {
+            assert!(
+                matches!(parse_activate(bad, None), Err(RemoteError::BadAnswer(_))),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_stop_is_its_answer() {
+        assert_eq!(parse_stop("Welcome\nstopped=1\n"), Ok(()));
+        assert_eq!(parse_stop("stopped=0\n"), Err(RemoteError::DidNotStop));
+        for bad in ["", "stopped=\n", "stopped=2\n"] {
+            assert!(
+                matches!(parse_stop(bad), Err(RemoteError::BadAnswer(_))),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_log_is_cleaned_bounded_and_hides_secrets() {
+        let mut out = "Welcome\nlog_bytes=  34000000\nlog_begin=1\n".to_owned();
+        for n in 1..=250 {
+            out.push_str(&format!("line {n}\n"));
+        }
+        let log = parse_log(&out).unwrap();
+        assert_eq!(log.bytes, Some(34_000_000));
+        assert_eq!(log.lines.len(), 200);
+        assert_eq!(log.lines[0], "line 51");
+
+        let token = "0123456789abcdef".repeat(4);
+        let log = parse_log(&format!(
+            "log_bytes=x\nlog_begin=1\n\ntoken={token}\n{token}{token}\n\
+             x{}z\n{}\n\u{1b}[1mbold\u{202e}\tend\n   \n{}\n",
+            "f".repeat(63),
+            "E".repeat(64),
+            "y".repeat(2000)
+        ))
+        .unwrap();
+        assert_eq!(log.bytes, None);
+        assert_eq!(
+            log.lines,
+            [
+                "token=[hidden]".to_owned(),
+                "[hidden]".to_owned(),
+                // 63 are not a secret's length ("x" and "z" are no hex).
+                format!("x{}z", "f".repeat(63)),
+                "[hidden]".to_owned(),
+                "[1mbold end".to_owned(),
+                format!("{}\u{2026}", "y".repeat(999)),
+            ]
+        );
+        assert_eq!(
+            parse_log("log_bytes=0\nlog_begin=1\n").unwrap(),
+            DaemonLog {
+                lines: Vec::new(),
+                bytes: Some(0)
+            }
+        );
+        for bad in ["", "log_bytes=1\n", "log_begin=1\nlog_bytes=1\n"] {
+            assert!(
+                matches!(parse_log(bad), Err(RemoteError::BadAnswer(_))),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

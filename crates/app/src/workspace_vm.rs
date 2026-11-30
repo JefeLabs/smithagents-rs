@@ -718,6 +718,22 @@ pub fn remote_failure_text(workspace: &str, destination: &str, error: &RemoteErr
         RemoteError::BadAnswer(what) => {
             format!("{destination} answered, but SmithAgents could not read the answer: {what}")
         }
+        RemoteError::CopyFailed { last_line } => {
+            format!("Copying the daemon to {workspace} failed: {last_line}")
+        }
+        RemoteError::WrongBundle {
+            folder,
+            got,
+            needed,
+        } => format!(
+            "The daemon in {} is {}; this app needs smithagentsd {} protocol {}.",
+            folder.display(),
+            got.as_deref()
+                .unwrap_or("not a program that machine can run"),
+            needed.version,
+            needed.protocol
+        ),
+        RemoteError::DidNotStop => format!("The daemon on {workspace} did not stop."),
     }
 }
 

@@ -11,7 +11,11 @@
 //! [`RemoteHome`], [`parse_address`], [`Script`], [`ShellWord`]). A
 //! [`Remote`] is what the app does there: [`Remote::check`] what the machine
 //! has ([`CheckReport`]), [`Remote::start`] its daemon, and reach it;
-//! [`SshRemote`] does it with [`CHECK_SCRIPT`] and [`START_SCRIPT`].
+//! [`Remote::copy`] a [`Bundle`] there, [`Remote::activate`] the copy,
+//! [`Remote::stop`] the daemon and read the end of its [`Remote::log`]
+//! ([`DaemonLog`]). [`SshRemote`] does it with [`CHECK_SCRIPT`],
+//! [`START_SCRIPT`], [`COPY_SCRIPT`], [`ACTIVATE_SCRIPT`], [`STOP_SCRIPT`]
+//! and [`LOG_SCRIPT`].
 //!
 //! A [`Connector`] puts these together every time the link connects: it
 //! checks, starts the daemon if it must, and points its relay at HTTPS or
@@ -38,8 +42,10 @@ pub use config::{
 };
 pub use connect::{ConnectLimits, Connected, Connector, ForwardReason, PathInUse};
 pub use error::RemoteError;
-pub use ops::{Remote, SshRemote};
+pub use ops::{DaemonLog, Remote, SshRemote};
 pub use pin::{connect_pinned, PinError};
 pub use relay::{Relay, RelayLimits, Upstream};
-pub use scripts::{CHECK_SCRIPT, START_SCRIPT};
+pub use scripts::{
+    ACTIVATE_SCRIPT, CHECK_SCRIPT, COPY_SCRIPT, LOG_SCRIPT, START_SCRIPT, STOP_SCRIPT,
+};
 pub use ssh::{quote, Forward, Route, Script, ShellWord, Ssh, SshOutput};

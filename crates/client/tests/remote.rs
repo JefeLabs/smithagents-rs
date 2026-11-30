@@ -21,10 +21,11 @@ mod common;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use smithagents_client::remote::{
-    quote, DaemonFound, Remote, RemoteError, Ssh, SshRemote, START_SCRIPT,
+    quote, tar_len, DaemonFound, DaemonLog, Remote, RemoteError, Ssh, SshRemote, START_SCRIPT,
 };
 use smithagents_core::daemon::{read_lockfile, DaemonInfo, DaemonVersion};
 
@@ -525,4 +526,278 @@ async fn a_login_shell_that_fails_leaves_the_scripts_own_path() {
         ["--home", text(&home), "--no-idle-exit"]
     );
     assert_eq!(info.tls, None);
+}
+
+// ---- Copy, activate, stop and the log ---------------------------------------
+
+/// The mode bits of `path`.
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+/// `remote.activate()`, and, when it answers that the daemon it started is
+/// still starting, the start asked again until it is found (as the link
+/// asks), for up to a minute.
+async fn activate_patiently(remote: &SshRemote, fake: &FakeRemote, home: &Path) -> DaemonInfo {
+    match remote.activate().await {
+        Ok(info) => info,
+        Err(RemoteError::DidNotStart { exit: None, .. }) => {
+            start_patiently(remote, fake, home).await
+        }
+        Err(e) => panic!(
+            "the activation failed: {e:?}; daemon log:\n{}",
+            fake.log(home)
+        ),
+    }
+}
+
+#[tokio::test]
+async fn a_bundle_is_copied_checked_and_activated() {
+    let fake = FakeRemote::without_daemon();
+    let home = fake.daemon_home();
+    let remote = SshRemote::new(fake.config(https_on(0)));
+    let bundle = fake.bundle_of_this_daemon();
+    let progress = Mutex::new(Vec::new());
+    remote
+        .copy(&bundle, &DaemonVersion::this_build(), &|n| {
+            progress.lock().unwrap().push(n)
+        })
+        .await
+        .unwrap();
+    let reported = progress.into_inner().unwrap();
+    assert_eq!(*reported.last().unwrap(), tar_len(&bundle));
+    assert!(reported.windows(2).all(|w| w[0] < w[1]), "{reported:?}");
+    // The copy is unpacked in bin.new, with the modes the stream gives.
+    let new = home.join("bin.new");
+    assert_eq!(mode(&new), 0o700);
+    assert_eq!(mode(&new.join("smithagentsd")), 0o700);
+    assert_eq!(mode(&new.join("plugins")), 0o700);
+    assert_eq!(mode(&new.join("plugins/fixture")), 0o700);
+    assert_eq!(mode(&new.join("plugins/fixture/lib.so")), 0o700);
+    assert_eq!(mode(&new.join("plugins/fixture/plugin.toml")), 0o600);
+    assert_eq!(
+        std::fs::read(new.join("smithagentsd")).unwrap(),
+        std::fs::read(bundle.folder.join("smithagentsd")).unwrap()
+    );
+    // The home was made for it, the daemon's alone.
+    assert_eq!(mode(&home), 0o700);
+    assert!(!home.join("bin").exists());
+    // One call, compressed, with the home and the line this app needs.
+    let calls = fake.ssh().calls();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].windows(2).any(|w| w == ["-o", "Compression=yes"]));
+    let line = DaemonVersion::this_build().line();
+    assert!(
+        calls[0]
+            .last()
+            .unwrap()
+            .ends_with(&format!("' smithagents '~/.smithagents' '{line}'")),
+        "{:?}",
+        calls[0].last()
+    );
+
+    let info = activate_patiently(&remote, &fake, &home).await;
+    assert!(home.join("bin").join("smithagentsd").is_file());
+    assert!(home.join("bin/plugins/fixture/lib.so").is_file());
+    assert!(!new.exists());
+    assert!(!home.join("bin.old").exists());
+    assert!(pid_alive(info.pid));
+    assert!(common::runs_the_daemon_of(info.pid, &home));
+    assert_eq!(read_lockfile(&home).unwrap(), Some(info.clone()));
+    let r = remote.check().await.unwrap();
+    assert_eq!(r.daemon, DaemonFound::Found(DaemonVersion::this_build()));
+    assert_eq!(r.running, Some(info));
+    assert_eq!(
+        fake.started_args(&home),
+        [
+            "--home",
+            text(&home),
+            "--no-idle-exit",
+            "--listen",
+            "127.0.0.1:0"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_wrong_bundle_is_removed_there_and_the_running_daemon_is_untouched() {
+    let fake = FakeRemote::new();
+    let home = fake.daemon_home();
+    let remote = SshRemote::new(fake.config(None));
+    let info = start_patiently(&remote, &fake, &home).await;
+    let program = home.join("bin").join("smithagentsd");
+    let before = std::fs::read(&program).unwrap();
+    for (line, got) in [
+        (
+            "smithagentsd 0.1.0 protocol 99",
+            Some("smithagentsd 0.1.0 protocol 99"),
+        ),
+        // Nothing printed: not a program that machine can run.
+        ("", None),
+    ] {
+        let other = fake.bundle_script(line);
+        let err = remote
+            .copy(&other, &DaemonVersion::this_build(), &|_| {})
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            RemoteError::WrongBundle {
+                folder: other.folder.clone(),
+                got: got.map(str::to_owned),
+                needed: DaemonVersion::this_build()
+            },
+            "{line:?}"
+        );
+        assert!(!home.join("bin.new").exists(), "{line:?}");
+        assert_eq!(std::fs::read(&program).unwrap(), before, "{line:?}");
+        assert!(pid_alive(info.pid), "{line:?}");
+        assert_eq!(
+            read_lockfile(&home).unwrap(),
+            Some(info.clone()),
+            "{line:?}"
+        );
+    }
+}
+
+/// A copy cut short on this side never reaches activate: a file of the
+/// bundle that changed after it was read fails the copy, whatever the other
+/// machine answers. The call is killed, so what was unpacked so far is left
+/// in `bin.new` (the next copy removes it first); the running daemon and
+/// `bin` are untouched.
+#[tokio::test]
+async fn a_bundle_that_changes_while_it_is_sent_fails_the_copy() {
+    let fake = FakeRemote::new();
+    let home = fake.daemon_home();
+    let remote = SshRemote::new(fake.config(None));
+    let info = start_patiently(&remote, &fake, &home).await;
+    let program = home.join("bin").join("smithagentsd");
+    let before = std::fs::read(&program).unwrap();
+    let bundle = fake.bundle_with_file(4 * 1024 * 1024);
+    // Longer now than when the bundle was read.
+    std::fs::File::options()
+        .append(true)
+        .open(bundle.folder.join("plugins/big.bin"))
+        .unwrap()
+        .set_len(5 * 1024 * 1024)
+        .unwrap();
+    let err = remote
+        .copy(&bundle, &DaemonVersion::this_build(), &|_| {})
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        RemoteError::CopyFailed {
+            last_line: "what was sent could not be read: plugins/big.bin: changed after the \
+                        bundle was read"
+                .into()
+        }
+    );
+    assert_eq!(std::fs::read(&program).unwrap(), before);
+    assert!(pid_alive(info.pid));
+    assert_eq!(read_lockfile(&home).unwrap(), Some(info.clone()));
+
+    // The next copy removes what was left, and copies.
+    let whole = fake.bundle_of_this_daemon();
+    std::fs::create_dir_all(home.join("bin.new/left")).unwrap();
+    remote
+        .copy(&whole, &DaemonVersion::this_build(), &|_| {})
+        .await
+        .unwrap();
+    assert!(!home.join("bin.new/left").exists());
+    assert!(!home.join("bin.new/plugins/big.bin").exists());
+    assert!(pid_alive(info.pid));
+}
+
+#[tokio::test]
+async fn stop_signals_only_the_daemon() {
+    let fake = FakeRemote::new();
+    let home = fake.daemon_home();
+    let remote = SshRemote::new(fake.config(None));
+    {
+        // Dropped before `fake`.
+        let mut planted = Planted::new(&home);
+        remote.stop().await.unwrap();
+        assert!(planted.alive(), "the sleep was signalled");
+    }
+    let info = start_patiently(&remote, &fake, &home).await;
+    let began = Instant::now();
+    remote.stop().await.unwrap();
+    assert!(began.elapsed() < Duration::from_secs(30));
+    assert!(!pid_alive(info.pid));
+    assert_eq!(read_lockfile(&home).unwrap(), None);
+    // Nothing runs now: a stop says so as well.
+    remote.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn activate_without_a_copy_stops_nothing() {
+    let fake = FakeRemote::new();
+    let home = fake.daemon_home();
+    let remote = SshRemote::new(fake.config(None));
+    let info = start_patiently(&remote, &fake, &home).await;
+    assert_eq!(
+        remote.activate().await.unwrap_err(),
+        RemoteError::CopyFailed {
+            last_line: "nothing was copied there".into()
+        }
+    );
+    assert!(pid_alive(info.pid));
+    assert_eq!(read_lockfile(&home).unwrap(), Some(info));
+}
+
+#[tokio::test]
+async fn the_log_is_the_end_of_run_daemon_log() {
+    let fake = FakeRemote::without_daemon();
+    let home = fake.daemon_home();
+    let remote = SshRemote::new(fake.config(None));
+    // No log at all.
+    assert_eq!(
+        remote.log().await.unwrap(),
+        DaemonLog {
+            lines: Vec::new(),
+            bytes: Some(0)
+        }
+    );
+    let run = home.join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    let text: String = (1..=250).map(|n| format!("line {n}\n")).collect();
+    std::fs::write(run.join("daemon.log"), &text).unwrap();
+    std::fs::write(run.join("daemon.log.1"), "old\n").unwrap();
+    let log = remote.log().await.unwrap();
+    let expected: Vec<String> = (51..=250).map(|n| format!("line {n}")).collect();
+    assert_eq!(log.lines, expected);
+    assert_eq!(log.bytes, Some(text.len() as u64));
+    assert!(!log.lines.iter().any(|line| line.contains("old")));
+}
+
+#[tokio::test]
+async fn a_token_in_the_log_is_never_shown() {
+    let fake = FakeRemote::without_daemon();
+    let run = fake.daemon_home().join("run");
+    std::fs::create_dir_all(&run).unwrap();
+    let token = "0123456789abcdef".repeat(4);
+    let fingerprint = "ABCDEF0123456789".repeat(4);
+    let commit = "a".repeat(40);
+    std::fs::write(
+        run.join("daemon.log"),
+        format!(
+            "starting\ntoken={token}\nthe certificate is sha256:{fingerprint} today\n\
+             built from {commit}\n"
+        ),
+    )
+    .unwrap();
+    let log = SshRemote::new(fake.config(None)).log().await.unwrap();
+    assert_eq!(
+        log.lines,
+        [
+            "starting".to_owned(),
+            "token=[hidden]".to_owned(),
+            "the certificate is sha256:[hidden] today".to_owned(),
+            format!("built from {commit}"),
+        ]
+    );
+    let shown = format!("{log:?}");
+    assert!(!shown.contains(&token) && !shown.contains(&fingerprint));
 }

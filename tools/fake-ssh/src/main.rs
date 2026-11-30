@@ -28,8 +28,11 @@
 //!   the file `home` names, with the environment cleared, then `HOME` (that
 //!   folder), `SHELL` (the file `shell`, default `/bin/sh`),
 //!   `PATH=/usr/bin:/bin` and `LC_ALL=C`: nothing of this machine's
-//!   environment reaches it. Stdin, stdout and stderr pass through, and the
-//!   call's exit code is the command's.
+//!   environment reaches it. Stdin, stdout and stderr pass through (a copy's
+//!   stream reaches the command as it was written), and the call's exit
+//!   code is the command's. `fail` exits before it reads its standard input
+//!   and `hang` never reads it, so a writer meets a broken pipe, or stalls
+//!   once the pipe is full.
 //!
 //! The options it reads are `-T`, `-N`, `-G`, `-o <value>`, `-p <port>`,
 //! `-L <spec>` and `--`; the word after `--` is the destination. It is
@@ -41,6 +44,7 @@
 //! - an `-o` is one of [`KNOWN_OPTIONS`], exactly;
 //! - a forward has each of [`FORWARD_ONLY`], and no other call has one;
 //! - a command has each of [`COMMAND_ONLY`], and no other call has one;
+//! - a command may have [`COMMAND_MAY`] (the copy's), and no other call has it;
 //! - any other option is refused.
 //!
 //! A hanging call and a forward also end by themselves once the process that
@@ -122,7 +126,7 @@ fn fake_ssh() -> Result<ExitCode, String> {
 }
 
 /// The `-o` options a call may have, each exactly as the runner passes it.
-const KNOWN_OPTIONS: [&str; 9] = [
+const KNOWN_OPTIONS: [&str; 10] = [
     "BatchMode=yes",
     "ConnectTimeout=10",
     "ServerAliveInterval=15",
@@ -132,7 +136,12 @@ const KNOWN_OPTIONS: [&str; 9] = [
     "ControlMaster=no",
     "ControlPath=none",
     "ClearAllForwardings=yes",
+    "Compression=yes",
 ];
+
+/// Of [`KNOWN_OPTIONS`], those a command may have and no other call has: the
+/// copy compresses the stream it sends.
+const COMMAND_MAY: [&str; 1] = ["Compression=yes"];
 
 /// Of [`KNOWN_OPTIONS`], those a command must have and no other call has:
 /// a command sets up none of the owner's forwardings, and a forward must
@@ -213,7 +222,10 @@ fn read_call(args: &[String]) -> Result<Call, String> {
         if let Some(missing) = COMMAND_ONLY.iter().find(|o| !options.contains(o)) {
             return Err(format!("a command without -o {missing}"));
         }
-    } else if let Some(extra) = options.iter().find(|o| COMMAND_ONLY.contains(o)) {
+    } else if let Some(extra) = options
+        .iter()
+        .find(|o| COMMAND_ONLY.contains(o) || COMMAND_MAY.contains(o))
+    {
         return Err(format!("-o {extra} on a call that is not a command"));
     }
     Ok(Call {
@@ -761,6 +773,37 @@ mod tests {
         ])
         .unwrap_err();
         assert!(err.contains("ClearAllForwardings=yes"), "{err}");
+    }
+
+    /// The copy compresses its stream; nothing else asks for it, and a
+    /// forward or `-G` that did would have lost its own options.
+    #[test]
+    fn compression_is_a_commands_only() {
+        assert_eq!(
+            read(&command_call(&[
+                "-o",
+                "Compression=yes",
+                "--",
+                "dev@build.example",
+                "true"
+            ]))
+            .unwrap(),
+            run_on("dev@build.example", "true")
+        );
+        // A command need not have it.
+        assert!(read(&command_call(&["--", "dev@build.example", "true"])).is_ok());
+        let mut forward = call(&["-o", "Compression=yes"]);
+        forward.extend(FORWARD);
+        forward.extend([
+            "-L",
+            "/tmp/s/forward:127.0.0.1:80",
+            "--",
+            "dev@build.example",
+        ]);
+        let err = read(&forward).unwrap_err();
+        assert!(err.contains("Compression=yes"), "{err}");
+        let err = read(&["-G", "-o", "Compression=yes", "--", "dev@build.example"]).unwrap_err();
+        assert!(err.contains("Compression=yes"), "{err}");
     }
 
     #[test]
