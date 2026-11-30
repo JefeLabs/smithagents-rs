@@ -29,7 +29,9 @@ use smithagents_app::workspace_vm::{
     PAGE_TITLE, PORT_INVALID, REMOVE_BUTTON, REMOVE_LABEL, SAVE_LABEL, SSH_PORT_LABEL,
     THIS_COMPUTER, UNREADABLE_TEXT, WHERE_LABEL, WORKSPACES_ITEM,
 };
-use smithagents_app::workspace_vm::{forward_reason_text, repo_path_label};
+use smithagents_app::workspace_vm::{
+    forward_reason_text, machine_kind_text, repo_path_label, size_text,
+};
 use smithagents_app::workspaces::{
     Runtime, SshRuntime, Workspace, WorkspaceId, WorkspaceList, WorkspacesStore, WORKSPACES_FILE,
 };
@@ -681,6 +683,123 @@ fn every_copy_failure_has_its_sentence() {
         t(RemoteError::DidNotStop),
         "The daemon on build box did not stop."
     );
+}
+
+#[test]
+fn every_install_stop_has_its_sentence() {
+    let t = |e| remote_failure_text("build box", "dev@build.example", &e);
+    let no_bundle = |os: &str, arch: &str, folder: Option<&str>| RemoteError::NoBundle {
+        os: os.into(),
+        arch: arch.into(),
+        folder: folder.map(Into::into),
+    };
+    assert_eq!(
+        t(no_bundle(
+            "linux",
+            "x86_64",
+            Some("/path/to/daemons/linux-x86_64")
+        )),
+        "There is no SmithAgents daemon for Linux x86_64 on this computer. Put smithagentsd for \
+         that kind of machine in /path/to/daemons/linux-x86_64, then try again."
+    );
+    assert_eq!(
+        t(no_bundle("Plan9", "x86_64", None)),
+        "There is no SmithAgents daemon for Plan9 x86_64, a kind of machine SmithAgents does not \
+         know."
+    );
+    assert_eq!(
+        t(RemoteError::NoTar),
+        "tar is not installed on build box. SmithAgents needs it to copy the daemon."
+    );
+    assert_eq!(
+        t(RemoteError::NoRoom {
+            free: 120_000_000,
+            needed: 148_000_000
+        }),
+        "Only 120 MB free on build box; the daemon needs 148 MB."
+    );
+    assert_eq!(
+        t(RemoteError::BadBundle {
+            path: "/path/to/daemons/linux-x86_64".into(),
+            reason: "plugins/x: is a link or a special file".into()
+        }),
+        "The daemon in /path/to/daemons/linux-x86_64 cannot be copied: plugins/x: is a link or a \
+         special file"
+    );
+    assert_eq!(
+        t(RemoteError::NotWritable),
+        "The daemon's folder on build box cannot be written, so the daemon cannot be put there. \
+         Choose another folder with Edit…, or make it writable there."
+    );
+    // The other machine's words for its kind, bounded and cleaned.
+    let hostile = format!("os\u{1b}[31m\u{202e}{}", "x".repeat(100));
+    let text = t(no_bundle(&hostile, "arch\nnext", None));
+    assert_eq!(
+        text,
+        format!(
+            "There is no SmithAgents daemon for os [31m {}\u{2026} arch next, a kind of machine \
+             SmithAgents does not know.",
+            "x".repeat(23)
+        )
+    );
+    // Their texts for logs name no path, and no word of the other machine.
+    for e in [
+        RemoteError::NoTar,
+        no_bundle("linux", "x86_64", Some("/path/to/daemons/linux-x86_64")),
+        RemoteError::BadBundle {
+            path: "/path/to/daemons/linux-x86_64".into(),
+            reason: "plugins/x: is a link or a special file".into(),
+        },
+        RemoteError::NotWritable,
+        RemoteError::NoRoom {
+            free: 120_000_000,
+            needed: 148_000_000,
+        },
+    ] {
+        let log = e.to_string();
+        for word in ["/path", "plugins", "linux", "x86_64"] {
+            assert!(!log.contains(word), "{word} in {log}");
+        }
+    }
+}
+
+#[test]
+fn a_kind_of_machine_is_named_as_people_know_it() {
+    assert_eq!(machine_kind_text("linux", "x86_64"), "Linux x86_64");
+    assert_eq!(machine_kind_text("linux", "aarch64"), "Linux aarch64");
+    assert_eq!(machine_kind_text("macos", "aarch64"), "macOS aarch64");
+    assert_eq!(machine_kind_text("macos", "x86_64"), "macOS x86_64");
+    assert_eq!(machine_kind_text("freebsd", "riscv64"), "freebsd riscv64");
+    let long = "y".repeat(40);
+    assert_eq!(
+        machine_kind_text(&long, &long),
+        format!("{}\u{2026} {}\u{2026}", "y".repeat(31), "y".repeat(31))
+    );
+    // A word with nothing left of it is not left out.
+    assert_eq!(machine_kind_text("", "\u{7}"), "unknown unknown");
+}
+
+#[test]
+fn a_size_is_whole_megabytes_then_whole_gigabytes() {
+    for (bytes, text) in [
+        (0, "1 MB"),
+        (1, "1 MB"),
+        (999_999, "1 MB"),
+        (1_000_000, "1 MB"),
+        (1_499_999, "1 MB"),
+        (1_500_000, "2 MB"),
+        (48_000_000, "48 MB"),
+        (850_000_000, "850 MB"),
+        (999_499_999, "999 MB"),
+        (999_500_000, "1 GB"),
+        (1_000_000_000, "1 GB"),
+        (1_499_999_999, "1 GB"),
+        (1_500_000_000, "2 GB"),
+        (12_000_000_000, "12 GB"),
+        (u64::MAX, "18446744074 GB"),
+    ] {
+        assert_eq!(size_text(bytes), text, "{bytes}");
+    }
 }
 
 /// The port-forward signs in on a connection of its own (no shared

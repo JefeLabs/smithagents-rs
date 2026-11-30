@@ -9,16 +9,19 @@
 //! by an SSH port-forward, [`forward_reason_text`], and whether its
 //! runtime's queue is held) and its menu
 //! ([`card_choices`]), the sentence of each failure on the way to a daemon
-//! on another machine ([`remote_failure_text`]), and the label of the
-//! repository path in Settings ([`repo_path_label`]). Pure: no GPUI.
+//! on another machine ([`remote_failure_text`]) with how it names a kind of
+//! machine ([`machine_kind_text`]) and a size ([`size_text`]), and the label
+//! of the repository path in Settings ([`repo_path_label`]). Pure: no GPUI.
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 
 use smithagents_client::remote::{
-    parse_address, Destination, ForwardReason, InvalidRemote, PathInUse, RemoteError, RemoteHome,
+    megabytes, parse_address, Destination, ForwardReason, InvalidRemote, PathInUse, RemoteError,
+    RemoteHome,
 };
+use smithagents_core::text;
 
 use crate::link::LinkFailure;
 use crate::model::Connection;
@@ -734,6 +737,80 @@ pub fn remote_failure_text(workspace: &str, destination: &str, error: &RemoteErr
             needed.protocol
         ),
         RemoteError::DidNotStop => format!("The daemon on {workspace} did not stop."),
+        RemoteError::NoTar => {
+            format!("tar is not installed on {workspace}. SmithAgents needs it to copy the daemon.")
+        }
+        RemoteError::NoBundle {
+            os,
+            arch,
+            folder: Some(folder),
+        } => format!(
+            "There is no SmithAgents daemon for {} on this computer. Put smithagentsd for that \
+             kind of machine in {}, then try again.",
+            machine_kind_text(os, arch),
+            folder.display()
+        ),
+        RemoteError::NoBundle {
+            os,
+            arch,
+            folder: None,
+        } => format!(
+            "There is no SmithAgents daemon for {}, a kind of machine SmithAgents does not know.",
+            machine_kind_text(os, arch)
+        ),
+        RemoteError::BadBundle { path, reason } => {
+            format!(
+                "The daemon in {} cannot be copied: {reason}",
+                path.display()
+            )
+        }
+        RemoteError::NotWritable => format!(
+            "The daemon's folder on {workspace} cannot be written, so the daemon cannot be put \
+             there. Choose another folder with Edit…, or make it writable there."
+        ),
+        RemoteError::NoRoom { free, needed } => format!(
+            "Only {} free on {workspace}; the daemon needs {}.",
+            size_text(*free),
+            size_text(*needed)
+        ),
+    }
+}
+
+/// The most characters of a word the other machine printed for its kind
+/// (an `os` or an `arch`) that are shown.
+const KIND_WORD_CHARS: usize = 32;
+
+/// "Linux x86_64", "macOS aarch64"; another os or arch as text::line(text, 32).
+///
+/// `os` and `arch` are the other machine's own words (Rust's names where
+/// the check knows them): each is shown on one line, its hidden characters
+/// gone, at most 32 characters, and as `unknown` when nothing is left of
+/// it.
+pub fn machine_kind_text(os: &str, arch: &str) -> String {
+    let word = |text: &str| match text::line(text, KIND_WORD_CHARS) {
+        shown if shown.is_empty() => "unknown".to_owned(),
+        shown => shown,
+    };
+    let os = match os {
+        "linux" => "Linux".to_owned(),
+        "macos" => "macOS".to_owned(),
+        other => word(other),
+    };
+    format!("{os} {}", word(arch))
+}
+
+/// "850 MB", "12 GB" (decision 7).
+///
+/// Decimal megabytes, rounded to the nearest whole, at least 1 (`0` is
+/// `1 MB`); from 1000 MB on, decimal gigabytes rounded to the nearest
+/// whole.
+pub fn size_text(bytes: u64) -> String {
+    match megabytes(bytes) {
+        mb if mb < 1000 => format!("{mb} MB"),
+        _ => {
+            let gb = bytes / 1_000_000_000 + u64::from(bytes % 1_000_000_000 >= 500_000_000);
+            format!("{gb} GB")
+        }
     }
 }
 

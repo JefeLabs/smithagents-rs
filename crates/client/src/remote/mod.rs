@@ -18,6 +18,10 @@
 //! [`SshRemote`] does it with [`CHECK_SCRIPT`], [`START_SCRIPT`],
 //! [`COPY_SCRIPT`], [`ACTIVATE_SCRIPT`], [`STOP_SCRIPT`], [`LOG_SCRIPT`],
 //! [`MACHINE_SCRIPT`], [`TOOLS_SCRIPT`] and [`OWN_CONNECTION_SCRIPT`].
+//! [`run_install`] puts these in order for an install, an upgrade, a
+//! reinstall or a restart ([`InstallKind`]), telling each [`Step`] as it
+//! goes ([`InstallEvent`]), after the check of the machine says nothing
+//! stops it ([`install_stops`]).
 //!
 //! A [`Connector`] puts these together every time the link connects: it
 //! checks, starts the daemon if it must, and points its relay at HTTPS or
@@ -29,6 +33,7 @@ mod check;
 mod config;
 mod connect;
 mod error;
+mod install;
 mod machine;
 mod ops;
 mod pin;
@@ -45,6 +50,7 @@ pub use config::{
 };
 pub use connect::{ConnectLimits, Connected, Connector, ForwardReason, PathInUse};
 pub use error::RemoteError;
+pub use install::{install_stops, run_install, InstallEvent, InstallKind, Step, StepNote};
 pub use machine::{parse_machine, parse_tools, Machine, MachineCheck, Tool, ToolFound, Tools};
 pub use ops::{DaemonLog, Remote, SshRemote};
 pub use pin::{connect_pinned, PinError};

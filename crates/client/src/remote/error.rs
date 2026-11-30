@@ -83,6 +83,34 @@ pub enum RemoteError {
     /// The daemon there was still running 2 s after its SIGKILL.
     #[error("the daemon there did not stop")]
     DidNotStop,
+    /// The machine has no `tar` to unpack the daemon's bundle with.
+    #[error("tar is not installed there")]
+    NoTar,
+    /// No bundle on this computer for the kind of machine `os` and `arch`
+    /// name (the other machine's own words, as the check read them: shown
+    /// only bounded and cleaned). `folder`: where a bundle would go; None
+    /// when the kind's names cannot name a folder.
+    #[error("there is no daemon on this computer for that kind of machine")]
+    NoBundle {
+        os: String,
+        arch: String,
+        folder: Option<std::path::PathBuf>,
+    },
+    /// The bundle in `path` (on this computer) cannot be copied: `reason`
+    /// is `<the file, relative to it>: <what is wrong>`, each part cleaned
+    /// and bounded as `ssh`'s last line is.
+    #[error("the daemon's bundle on this computer cannot be copied")]
+    BadBundle {
+        path: std::path::PathBuf,
+        reason: String,
+    },
+    /// The daemon's folder there, or the folder it would be made in, cannot
+    /// be written.
+    #[error("the daemon's folder there cannot be written")]
+    NotWritable,
+    /// Less free there, in bytes, than the bundle and 100 MB.
+    #[error("not enough free space there ({free} bytes free, {needed} needed)")]
+    NoRoom { free: u64, needed: u64 },
 }
 
 /// How the last line of `ssh` begins when the remote's host key is not the
@@ -277,6 +305,21 @@ mod tests {
                 needed: DaemonVersion::this_build(),
             },
             RemoteError::DidNotStop,
+            RemoteError::NoTar,
+            RemoteError::NoBundle {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                folder: None,
+            },
+            RemoteError::BadBundle {
+                path: "/path/to/daemons/linux-x86_64".into(),
+                reason: "plugins/x: is a link or a special file".into(),
+            },
+            RemoteError::NotWritable,
+            RemoteError::NoRoom {
+                free: 120_000_000,
+                needed: 148_000_000,
+            },
         ] {
             assert!(!e.retried(), "{e:?}");
         }
@@ -298,6 +341,34 @@ mod tests {
         ] {
             let text = e.to_string();
             assert!(!text.contains("/path"), "{text}");
+        }
+    }
+
+    /// What stops an install names, for logs, no folder of either machine
+    /// and none of the other machine's words for its kind.
+    #[test]
+    fn what_stops_an_install_logs_no_path_and_no_kind_of_machine() {
+        for e in [
+            RemoteError::NoTar,
+            RemoteError::NoBundle {
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                folder: Some("/path/to/daemons/linux-x86_64".into()),
+            },
+            RemoteError::BadBundle {
+                path: "/path/to/daemons/linux-x86_64".into(),
+                reason: "plugins/x: is a link or a special file".into(),
+            },
+            RemoteError::NotWritable,
+            RemoteError::NoRoom {
+                free: 120_000_000,
+                needed: 148_000_000,
+            },
+        ] {
+            let text = e.to_string();
+            for word in ["/path", "plugins", "linux", "x86_64"] {
+                assert!(!text.contains(word), "{word} in {text}");
+            }
         }
     }
 }
