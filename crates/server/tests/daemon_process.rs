@@ -1672,6 +1672,96 @@ async fn a_plain_folder_is_worked_in_without_git() {
     assert!(daemon.exited().is_none(), "log:\n{}", daemon.log_text());
 }
 
+// The daemon connects its secrets service to its agents: a message is
+// refused while a variable of `[agent_env]` does not resolve, and once a
+// check finds it resolving the next turn is given it. The daemon's log
+// holds neither the variable's name nor its value.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_daemon_gives_its_agents_the_environment_its_secrets_file_names() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let value = tmp.path().join("value");
+    std::fs::write(&value, "").unwrap();
+    let file = home.join("secrets.toml");
+    std::fs::write(
+        &file,
+        format!(
+            "[agent_env]\nA1_DAEMON_AGENT_TOKEN = {{ command = [\"sh\", \"-c\", \"cat '{}'\"] }}\n",
+            value.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let given = tmp.path().join("given");
+    let no_git = tmp.path().join("no-such-git");
+    let mut daemon = Daemon::spawn_with_env(
+        tmp.path(),
+        "daemon",
+        &home,
+        &["--git-bin", no_git.to_str().unwrap()],
+        None,
+        &[
+            ("FAKE_CLAUDE_FIXTURE", Some(OsStr::new(HELLO_TURN))),
+            (
+                "FAKE_CLAUDE_ENV_VALUES",
+                Some(OsStr::new("A1_DAEMON_AGENT_TOKEN")),
+            ),
+            ("FAKE_CLAUDE_ENV_VALUES_FILE", Some(given.as_os_str())),
+        ],
+    );
+    let info = daemon.wait_for_lockfile(&home).await;
+    let client = smithagents_client::Client::new(&info);
+    let folder = tmp.path().join("folder");
+    std::fs::create_dir_all(&folder).unwrap();
+    let plain = client
+        .add_repo(&folder, AddSourceControl::None)
+        .await
+        .unwrap();
+    let agent = client.create_agent(plain.id).await.unwrap();
+
+    match client.send_message(agent.id, "hello").await {
+        Err(ClientError::Api {
+            status,
+            code,
+            message,
+        }) => assert_eq!(
+            (status, code.as_str(), message.as_str()),
+            (
+                409,
+                "agent_env_unresolved",
+                "the agent's environment could not be put together: A1_DAEMON_AGENT_TOKEN \
+                 (its command printed nothing). See Settings, Secrets."
+            )
+        ),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert!(client.messages(agent.id, 0).await.unwrap().is_empty());
+
+    std::fs::write(&value, "ghx-a1-daemon-5ecret\n").unwrap();
+    client.check_agent_env().await.unwrap();
+    client.send_message(agent.id, "hello").await.unwrap();
+    let ended = turn_ended(&client, &daemon, agent.id).await;
+    assert_eq!(ended.state, AgentState::Done, "log:\n{}", daemon.log_text());
+    assert_eq!(
+        std::fs::read_to_string(&given).unwrap(),
+        "A1_DAEMON_AGENT_TOKEN=ghx-a1-daemon-5ecret\n"
+    );
+    let log = daemon.log_text();
+    assert!(
+        log.contains("the agent's environment could not be put together"),
+        "{log}"
+    );
+    for held in ["A1_DAEMON_AGENT_TOKEN", "5ecret"] {
+        assert!(!log.contains(held), "{held:?} is in the log:\n{log}");
+    }
+    assert!(daemon.exited().is_none(), "log:\n{log}");
+}
+
 /// A daemon whose HOME is the test's own, `<tmp>/user-home`, holding
 /// `gitconfig` as its `.gitconfig`: git's identity is the test's, not this
 /// machine's. Nothing else names one: the system's configuration is not
@@ -2024,4 +2114,449 @@ async fn a_turn_the_first_pass_starts_records_its_usage() {
         "log:\n{}",
         daemon.log_text()
     );
+}
+
+/// The agents' environment is connected before the queue's first pass, as
+/// the limits monitor is: a queued intent that pass starts runs under the
+/// sign-in `[agent_env]` assigns, and never on the daemon's own credential.
+/// Every other test sends its first message once the daemon is up, so only
+/// this one fails when the scheduler starts before the secrets service is
+/// connected.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_first_pass_starts_a_queued_intent_under_the_assigned_sign_in() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let (home, id) = home_with_a_queued_intent(dir, json!({"queue_limit": null}), None).await;
+    let file = home.join("secrets.toml");
+    std::fs::write(
+        &file,
+        "[agent_env]\nCLAUDE_CODE_OAUTH_TOKEN = { env = \"A1_WS_ONE_TOKEN\" }\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let env = sign_in_env(dir, "first-pass");
+    assert!(
+        env.iter()
+            .any(|(name, value)| *name == "ANTHROPIC_API_KEY" && !value.is_empty()),
+        "the daemon is started with a credential of its own"
+    );
+    let no_git = dir.join("no-such-git");
+    let mut daemon = Daemon::spawn_in_env(
+        dir,
+        "first-pass",
+        &home,
+        &[
+            "--idle-timeout-secs",
+            "1",
+            "--git-bin",
+            no_git.to_str().unwrap(),
+        ],
+        &env,
+    );
+    let status = daemon.wait_exit(PATIENCE).await.unwrap_or_else(|| {
+        panic!(
+            "no exit once the intent's turn ended; log:\n{}",
+            daemon.log_text()
+        )
+    });
+    assert_eq!(status.code(), Some(0), "log:\n{}", daemon.log_text());
+
+    // One turn ran, the queued intent's: the files are its process's.
+    let store = Store::open(&Paths { home: home.clone() }.db_path())
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_intent(id).await.unwrap().unwrap().state,
+        IntentState::Sent
+    );
+    let rows = store.run_usage_rows().await.unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.kind, r.intent_id))
+            .collect::<Vec<_>>(),
+        [(RunKind::Turn, Some(id))],
+        "log:\n{}",
+        daemon.log_text()
+    );
+    let values = std::fs::read_to_string(dir.join("first-pass-values")).unwrap();
+    assert_eq!(
+        values.trim(),
+        "CLAUDE_CODE_OAUTH_TOKEN=fake-one-5ecret",
+        "the first pass's agent did not get the assigned sign-in"
+    );
+    let names = recorded_names(&dir.join("first-pass-names"));
+    assert!(
+        !names.iter().any(|n| n == "ANTHROPIC_API_KEY"),
+        "the daemon's own credential reached the first pass's agent"
+    );
+}
+
+// ------------------------------------------------- a sign-in per Workspace
+//
+// Each daemon below runs in an environment the test builds whole: nothing
+// of the test process's own environment reaches it, so no sign-in of the
+// machine's can, and its agent program is fake-claude.
+
+#[cfg(unix)]
+impl Daemon {
+    /// Starts `smithagentsd --home <home> --claude-bin <fake-claude> <extra>`
+    /// with `env` as its whole environment, logging to `<dir>/<name>.log`.
+    fn spawn_in_env(
+        dir: &Path,
+        name: &str,
+        home: &Path,
+        extra: &[&str],
+        env: &[(&str, std::ffi::OsString)],
+    ) -> Self {
+        let log = dir.join(format!("{name}.log"));
+        let out = File::create(&log).unwrap();
+        let err = out.try_clone().unwrap();
+        let child = Command::new(DAEMON)
+            .arg("--home")
+            .arg(home)
+            .args(["--claude-bin", FAKE_CLAUDE])
+            .args(extra)
+            .env_clear()
+            .envs(env.iter().map(|(name, value)| (*name, value)))
+            .stdin(Stdio::null())
+            .stdout(out)
+            .stderr(err)
+            .spawn()
+            .unwrap();
+        Daemon { child, log }
+    }
+
+    /// Stops the daemon with SIGTERM and waits until it has exited, with 0;
+    /// then its log, which is its whole log: the file was made empty for this
+    /// daemon alone, its stdout and stderr both go to it and nothing else
+    /// writes there, its process has ended, and the file holds this daemon's
+    /// first words (it listens, with its own process id) and its last (it
+    /// stops for the signal).
+    async fn stop_for_its_whole_log(&mut self) -> String {
+        let pid = self.pid();
+        let sent = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .unwrap();
+        assert!(sent.success());
+        let status = self
+            .wait_exit(PATIENCE)
+            .await
+            .unwrap_or_else(|| panic!("the daemon ignored SIGTERM; log:\n{}", self.log_text()));
+        assert_eq!(status.code(), Some(0), "log:\n{}", self.log_text());
+        let log = self.log_text();
+        assert!(
+            log.lines()
+                .any(|line| line.contains("listening on 127.0.0.1")
+                    && line.contains(&format!(" pid={pid} "))),
+            "not this daemon's log:\n{log}"
+        );
+        assert!(
+            log.lines()
+                .any(|line| line.contains("received SIGTERM, shutting down")),
+            "the log stops before the daemon did:\n{log}"
+        );
+        log
+    }
+}
+
+/// A home at `<dir>/<name>-home`, readable by its owner alone, whose
+/// `secrets.toml` (0600) is `secrets`.
+#[cfg(unix)]
+fn home_with_secrets(dir: &Path, name: &str, secrets: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let home = dir.join(format!("{name}-home"));
+    std::fs::create_dir(&home).unwrap();
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let file = home.join("secrets.toml");
+    std::fs::write(&file, secrets).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    home
+}
+
+/// The whole environment of a daemon of these tests, the same for each but
+/// for the files fake-claude writes: `PATH` (the system's own tools, which
+/// fake-claude runs), a `HOME` and a `TMPDIR` of the test's own; the made-up
+/// tokens of two Workspaces; one variable of each group of Claude Code's
+/// sign-in variables (a provider switch, a credential, the address its
+/// requests go to); a plugin's secret; and fake-claude's settings: a turn
+/// that says hello, the names of its environment in `<dir>/<name>-names`,
+/// and `CLAUDE_CODE_OAUTH_TOKEN`'s value in `<dir>/<name>-values`.
+#[cfg(unix)]
+fn sign_in_env(dir: &Path, name: &str) -> Vec<(&'static str, std::ffi::OsString)> {
+    let user_home = dir.join("user-home");
+    let tmpdir = dir.join("tmpdir");
+    std::fs::create_dir_all(&user_home).unwrap();
+    std::fs::create_dir_all(&tmpdir).unwrap();
+    vec![
+        ("PATH", "/usr/bin:/bin".into()),
+        ("HOME", user_home.into()),
+        ("TMPDIR", tmpdir.into()),
+        ("A1_WS_ONE_TOKEN", "fake-one-5ecret".into()),
+        ("A1_WS_TWO_TOKEN", "fake-two-5ecret".into()),
+        ("CLAUDE_CODE_USE_BEDROCK", "1".into()),
+        ("ANTHROPIC_API_KEY", "fake-api-5ecret".into()),
+        ("ANTHROPIC_BASE_URL", "https://gateway.invalid".into()),
+        (
+            "SMITHAGENTS_SECRET_A1_WS__TOKEN",
+            "fake-plugin-5ecret".into(),
+        ),
+        ("FAKE_CLAUDE_FIXTURE", HELLO_TURN.into()),
+        (
+            "FAKE_CLAUDE_ENV_NAMES_FILE",
+            dir.join(format!("{name}-names")).into(),
+        ),
+        ("FAKE_CLAUDE_ENV_VALUES", "CLAUDE_CODE_OAUTH_TOKEN".into()),
+        (
+            "FAKE_CLAUDE_ENV_VALUES_FILE",
+            dir.join(format!("{name}-values")).into(),
+        ),
+    ]
+}
+
+/// In the daemon over `home`: the plain folder `folder`, an agent in it and
+/// one message, whose turn ends `Done`.
+#[cfg(unix)]
+async fn one_turn(daemon: &mut Daemon, home: &Path, folder: &Path) {
+    let info = daemon.wait_for_lockfile(home).await;
+    let client = smithagents_client::Client::new(&info);
+    std::fs::create_dir(folder).unwrap();
+    let plain = client
+        .add_repo(folder, AddSourceControl::None)
+        .await
+        .unwrap();
+    let agent = client.create_agent(plain.id).await.unwrap();
+    client
+        .send_message(agent.id, "hello")
+        .await
+        .unwrap_or_else(|e| panic!("{e}; log:\n{}", daemon.log_text()));
+    let ended = turn_ended(&client, daemon, agent.id).await;
+    assert_eq!(ended.state, AgentState::Done, "log:\n{}", daemon.log_text());
+}
+
+/// The bytes of the database of `home` and of its `-wal` file, by name; a
+/// file that is not there is none.
+#[cfg(unix)]
+fn database_files(home: &Path) -> Vec<(String, Vec<u8>)> {
+    let db = Paths { home: home.into() }.db_path();
+    let mut wal = db.clone().into_os_string();
+    wal.push("-wal");
+    [db, PathBuf::from(wal)]
+        .into_iter()
+        .filter_map(|path| {
+            let bytes = std::fs::read(&path).ok()?;
+            Some((path.display().to_string(), bytes))
+        })
+        .collect()
+}
+
+/// The names fake-claude recorded in `path`, one per line.
+#[cfg(unix)]
+fn recorded_names(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+// Review Focus 1, the owner's case: two Workspaces on one computer, each
+// daemon started with the same environment, which holds a provider switch,
+// a credential and a gateway's address of Claude Code's; each Workspace's
+// `[agent_env]` gives `CLAUDE_CODE_OAUTH_TOKEN` from a variable of its own.
+// Each agent's process holds its own Workspace's token and none of the
+// three. A Workspace whose `[agent_env]` names no sign-in variable gives its
+// agents the three as before; one that names them beside the token, each a
+// pointer to the daemon's own variable, gives them again. Nothing a daemon
+// logged or kept holds a value.
+#[cfg(unix)]
+#[tokio::test]
+async fn each_workspaces_agents_run_under_its_own_assigned_sign_in() {
+    const GROUPS: [&str; 3] = [
+        "CLAUDE_CODE_USE_BEDROCK",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_BASE_URL",
+    ];
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let no_git = dir.join("no-such-git");
+    let token = |var: &str| format!("CLAUDE_CODE_OAUTH_TOKEN = {{ env = \"{var}\" }}\n");
+    let named_again: String = GROUPS
+        .iter()
+        .map(|name| format!("{name} = {{ env = \"{name}\" }}\n"))
+        .collect();
+    let workspaces = [
+        ("one", format!("[agent_env]\n{}", token("A1_WS_ONE_TOKEN"))),
+        ("two", format!("[agent_env]\n{}", token("A1_WS_TWO_TOKEN"))),
+        (
+            "three",
+            "[agent_env]\nGH_TOKEN = { env = \"A1_WS_ONE_TOKEN\" }\n".to_owned(),
+        ),
+        (
+            "four",
+            format!("[agent_env]\n{}{named_again}", token("A1_WS_TWO_TOKEN")),
+        ),
+    ];
+    let mut daemons = Vec::new();
+    for (name, secrets) in &workspaces {
+        let home = home_with_secrets(dir, name, secrets);
+        let daemon = Daemon::spawn_in_env(
+            dir,
+            name,
+            &home,
+            &["--git-bin", no_git.to_str().unwrap()],
+            &sign_in_env(dir, name),
+        );
+        daemons.push((*name, home, daemon));
+    }
+    for (name, home, daemon) in &mut daemons {
+        one_turn(daemon, home, &dir.join(format!("{name}-folder"))).await;
+    }
+
+    let read = |file: &str| {
+        std::fs::read_to_string(dir.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"))
+    };
+    let names = |name: &str| recorded_names(&dir.join(format!("{name}-names")));
+    assert_eq!(
+        read("one-values").trim(),
+        "CLAUDE_CODE_OAUTH_TOKEN=fake-one-5ecret"
+    );
+    assert_eq!(
+        read("two-values").trim(),
+        "CLAUDE_CODE_OAUTH_TOKEN=fake-two-5ecret"
+    );
+    for name in ["one", "two"] {
+        let names = names(name);
+        for gone in GROUPS {
+            assert!(
+                !names.iter().any(|n| n == gone),
+                "absent when a sign-in is assigned: {gone} ({name})"
+            );
+        }
+    }
+    let names_three = names("three");
+    for kept in GROUPS {
+        assert!(
+            names_three.iter().any(|n| n == kept),
+            "inherited when no sign-in is assigned: {kept}"
+        );
+    }
+    assert!(
+        names_three.iter().any(|n| n == "GH_TOKEN"),
+        "{names_three:?}"
+    );
+    assert_eq!(
+        read("three-values"),
+        "",
+        "no token assigned, none inherited"
+    );
+    let names_four = names("four");
+    for named in GROUPS {
+        assert!(
+            names_four.iter().any(|n| n == named),
+            "named beside an assigned sign-in: {named}"
+        );
+    }
+    assert_eq!(
+        read("four-values").trim(),
+        "CLAUDE_CODE_OAUTH_TOKEN=fake-two-5ecret"
+    );
+    for (name, _, _) in &daemons {
+        let names = names(name);
+        assert!(
+            names.iter().any(|n| n == "FAKE_CLAUDE_FIXTURE"),
+            "the daemon's own environment is inherited ({name})"
+        );
+        assert!(
+            !names.iter().any(|n| n.starts_with("SMITHAGENTS_SECRET_")),
+            "{name}: {names:?}"
+        );
+    }
+
+    // What each daemon kept, while it runs and once it has stopped, and its
+    // whole log hold no value; the log names no variable of `secrets.toml`
+    // either.
+    for (name, home, daemon) in &mut daemons {
+        let running = database_files(home);
+        assert_eq!(running.len(), 2, "{name}: the database and its -wal file");
+        let log = daemon.stop_for_its_whole_log().await;
+        for held in ["5ecret", "A1_WS_", "CLAUDE_CODE_OAUTH_TOKEN", "GH_TOKEN"] {
+            assert!(
+                !log.contains(held),
+                "{name}: {held:?} is in the log:\n{log}"
+            );
+        }
+        for (file, bytes) in running.iter().chain(&database_files(home)) {
+            assert!(
+                !bytes.windows(b"5ecret".len()).any(|w| w == b"5ecret"),
+                "{name}: {file}"
+            );
+        }
+    }
+}
+
+// A Workspace's sign-in that does not resolve refuses the message: its
+// agent is never started on the daemon's own sign-in instead.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_message_is_refused_by_a_real_daemon_while_its_sign_in_does_not_resolve() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let home = home_with_secrets(
+        dir,
+        "unset",
+        "[agent_env]\nCLAUDE_CODE_OAUTH_TOKEN = { env = \"A1_WS_UNSET_TOKEN\" }\n",
+    );
+    let env = sign_in_env(dir, "unset");
+    assert!(env.iter().all(|(name, _)| *name != "A1_WS_UNSET_TOKEN"));
+    let no_git = dir.join("no-such-git");
+    let mut daemon = Daemon::spawn_in_env(
+        dir,
+        "unset",
+        &home,
+        &["--git-bin", no_git.to_str().unwrap()],
+        &env,
+    );
+    let info = daemon.wait_for_lockfile(&home).await;
+    let client = smithagents_client::Client::new(&info);
+    let folder = dir.join("unset-folder");
+    std::fs::create_dir(&folder).unwrap();
+    let plain = client
+        .add_repo(&folder, AddSourceControl::None)
+        .await
+        .unwrap();
+    let agent = client.create_agent(plain.id).await.unwrap();
+
+    match client.send_message(agent.id, "hello").await {
+        Err(ClientError::Api {
+            status,
+            code,
+            message,
+        }) => assert_eq!(
+            (status, code.as_str(), message.as_str()),
+            (
+                409,
+                "agent_env_unresolved",
+                "the agent's environment could not be put together: CLAUDE_CODE_OAUTH_TOKEN \
+                 (the variable A1_WS_UNSET_TOKEN is not set). See Settings, Secrets."
+            )
+        ),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    assert!(client.messages(agent.id, 0).await.unwrap().is_empty());
+    assert!(
+        !dir.join("unset-names").exists(),
+        "fake-claude ran; log:\n{}",
+        daemon.log_text()
+    );
+    let log = daemon.stop_for_its_whole_log().await;
+    assert!(
+        log.contains("the agent's environment could not be put together"),
+        "{log}"
+    );
+    for held in ["A1_WS_UNSET_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "5ecret"] {
+        assert!(!log.contains(held), "{held:?} is in the log:\n{log}");
+    }
 }

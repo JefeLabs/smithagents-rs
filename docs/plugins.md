@@ -817,7 +817,9 @@ own command is tried.
 
 **`secrets.toml`.** One table per plugin id, and in it one key per secret,
 by the secret's key, set to one of three pointers (an entry that no loaded
-plugin declares is listed as `unused`, below):
+plugin declares is listed as `unused`, below). The one other table,
+`[agent_env]`, names the variables of
+[the agent's environment](#the-agents-environment), with the same pointers:
 
 | Pointer | What it gives | Its rule |
 | --- | --- | --- |
@@ -883,6 +885,9 @@ asked for through the routes below.
   - `TABLE.KEY: a variable's name is a letter or _, then up to 127 letters, digits or _`
   - `TABLE.KEY: a reference is 1 to 1024 characters, holds no control character and does not begin with -`
   - `TABLE.KEY: a provider is named by its plugin id`
+  - `agent_env.NAME: this name is not a variable's name (a letter or _, then up to 127 letters, digits or _)`
+  - `agent_env.NAME: the name is reserved (SMITHAGENTS_*, LD_*, DYLD_*, PATH and HOME)`
+  - `agent_env has more than 64 variables`
 
   A sentence names a table, a key or a line, never what a line holds, which
   may be a value pasted where a pointer belongs. A table's or a key's name is
@@ -904,6 +909,9 @@ asked for through the routes below.
   | `TABLE.KEY: a variable's name is ...` | `an entry's variable name is not valid` |
   | `TABLE.KEY: a reference is ...` | `an entry's reference is not valid` |
   | `TABLE.KEY: a provider is named by its plugin id` | `an entry's provider is not a plugin id` |
+  | `agent_env.NAME: this name is not a variable's name ...` | `an agent variable's name is not valid` |
+  | `agent_env.NAME: the name is reserved ...` | `an agent variable's name is reserved` |
+  | `agent_env has more than 64 variables` | the same (it names nothing of the file) |
 - **A command pointer is written by hand**, on the daemon's machine, so which
   programs the daemon runs is decided there. The routes, and so the app, set
   only a variable's name, `{ env = "NAME" }`, and a provider's reference,
@@ -1070,10 +1078,10 @@ runs `fake-vault get team/jira-token`.
 
   A reference that begins with `-` is refused (when the file is read, by
   the route, and again before it is given to the command), so it is never
-  read as an option; nothing else is added to the arguments. That is the only prefix refused: if your command reads other
-  argument prefixes (`@file` response files, `+opt`), check it against
-  them, and write `--` before `{reference}` when it reads options after its
-  other arguments.
+  read as an option; nothing else is added to the arguments. That is the
+  only prefix refused: if your command reads other argument prefixes
+  (`@file` response files, `+opt`), check it against them, and write `--`
+  before `{reference}` when it reads options after its other arguments.
 - **Only a built-in plugin is a provider**, because only a built-in plugin's
   commands run. An installed plugin that declares the role stays
   `needs_setup`, as any installed plugin with commands does; it is never
@@ -1262,9 +1270,17 @@ given its `config` as `FAKE_VAULT_CONFIG`.
 
 The daemon's own environment reaches agents and `git`, except every
 `SMITHAGENTS_SECRET_*` variable, which the daemon removes from the processes
-it starts. A `{ env = "NAME" }` pointer names a variable that agents still
-inherit, so for anything sensitive prefer a `{ command = [...] }` pointer or
-the `SMITHAGENTS_SECRET_...` form.
+it starts, and, for an agent whose Workspace assigns it a sign-in, the
+sign-in variables of its program (see
+[the agent's environment](#the-agents-environment)). So a `{ env = "NAME" }`
+pointer names a variable that agents still inherit, unless `NAME` starts
+with `SMITHAGENTS_SECRET_`. For anything sensitive prefer a
+`{ command = [...] }` or a provider pointer, the daemon's variable
+`SMITHAGENTS_SECRET_<PLUGIN>__<KEY>` above, or an `env` pointer that reads a
+variable named `SMITHAGENTS_SECRET_…`, such as
+`{ env = "SMITHAGENTS_SECRET_WORK_NPM" }`. Give such a name no `__`, so that
+it is no plugin's variable: `SMITHAGENTS_SECRET_<PLUGIN>__<KEY>` also gives
+that plugin its secret when the plugin's table has no entry for it.
 
 Secrets are bound to hosts. The `hosts` list inside a `[[secrets]]` table
 names the hosts the secret may be sent to; with a single manifest host it may
@@ -1285,20 +1301,27 @@ entry, the log says
 `its entry's provider does not provide secrets`; for each other sentence of a
 provider, the fixed one of the table under **Providers**; and while the file
 cannot be used, its reason's class (the table under **The file is yours**).
-The daemon's own variable and a key the plugin declares are named. Nor does
+The daemon's own variable and a key the plugin declares are named; a
+variable of `[agent_env]` is not (its line reads
+`a variable of the agent's environment did not resolve: ...`). Nor does
 the log hold a reference, an entry's command's arguments, or anything a
-provider or an entry's command printed.
+provider or an entry's command printed. A failure is a warning when its
+state or sentence is new for that secret or variable, and a debug line while
+the same is found again: a check, or a plugin's run at every interval, would
+otherwise write the same warning each time.
 
 **The routes** are the daemon's, behind its token, as every route of
-[the API](#the-api). A plugin id and a key are each one percent-encoded path
-segment.
+[the API](#the-api). A plugin id, a key and a variable's name are each one
+percent-encoded path segment.
 
 | Route | Body | Answer |
 | --- | --- | --- |
 | `GET /v1/secrets` | none | 200, the overview below. It runs nothing. |
-| `POST /v1/secrets/check` | `{}` (every plugin's secrets) or `{"plugin_id": "<id>"}`; `{"plugin_id": null}` is refused | 200, the overview, after dropping what is remembered for that scope, resolving it now, four secrets at a time, and renewing each plugin of the scope that waited in `needs_auth` for a secret and whose secrets all resolved (see **A check renews**). One check runs at a time; another waits for it. Checks of everything are merged: one that waited while a check of everything began after it was asked answers the overview that check left, without running again, so any number sent together run at most two. A check of one plugin is never merged. |
+| `POST /v1/secrets/check` | `{}` (every plugin's secrets and every variable of `[agent_env]`), `{"plugin_id": "<id>"}` or `{"agent_env": true}` (the variables of `[agent_env]` alone). `"agent_env": false` is the same as no `agent_env`. `{"plugin_id": null}`, `{"agent_env": null}` and a body with both `plugin_id` and `"agent_env": true` are refused | 200, the overview, after dropping what is remembered for that scope, resolving it now, four at a time, and renewing each plugin of the scope that waited in `needs_auth` for a secret and whose secrets all resolved (see **A check renews**). One check runs at a time; another waits for it. Checks of everything are merged: one that waited while a check of everything began after it was asked answers the overview that check left, without running again, so any number sent together run at most two. A check of one plugin, or of the agent's environment, is never merged. |
 | `PUT /v1/secrets/plugins/{plugin_id}/{key}` | a pointer: `{"kind": "env", "name": "WORK_NPM_TOKEN"}`, or `{"kind": "provider", "provider": "fake-vault", "reference": "team/jira-token"}` | 200, the secret's status after one resolution. The entry is written even when it does not resolve: the state says so. A provider pointer must name a loaded built-in plugin that provides secrets, and is refused for a provider's own secret. |
 | `DELETE /v1/secrets/plugins/{plugin_id}/{key}` | none | 200, the secret's status after one resolution, by whatever applies now: the daemon's variable, the plugin's own command or nothing. Nothing is written when there is no entry. |
+| `PUT /v1/secrets/agent-env/{name}` | a pointer, as for a plugin's secret | 200, the variable's status after one resolution, as `agent_env` in the overview lists it: `{"name", "origin", "state", "message", "checked_at", "warning"}`. The entry of `[agent_env]` is added, or pointed elsewhere, even when it does not resolve: the state says so. The answer is for the pointer the route wrote, also should the owner edit that entry by hand in the same instant. A provider pointer must name a loaded built-in plugin that provides secrets. |
+| `DELETE /v1/secrets/agent-env/{name}` | none | 204, with nothing. The table goes with its last variable. |
 
 The overview:
 
@@ -1315,6 +1338,7 @@ The overview:
        "checked_at": "2026-11-28T10:15:00Z"}
     ]}
   ],
+  "agent_env": [],
   "unused": [{"table": "gihub", "key": "token"}]
 }
 ```
@@ -1340,18 +1364,29 @@ The overview:
   `checked_at` is when the state was found (for a command's answer taken
   from memory, when it was asked for again, not when the command ran),
   `null` while `unchecked`.
+- `agent_env` lists the variables of `[agent_env]`, sorted by name, each
+  with its `origin`, `state`, `message` and `checked_at` as a secret has
+  them (`unchecked` until it is resolved), and its `warning`, `null` but
+  for an `env` pointer that reads a variable every agent inherits (one not
+  named `SMITHAGENTS_SECRET_…`, and not the variable the entry sets, which
+  it only sets again): then
+  `Agents of every Workspace started from the same environment can read the variable this points at. Point at a variable named SMITHAGENTS_SECRET_…, a command or a provider.`
+  It names nothing, and the log never holds it. The list is empty while
+  the file is missing or cannot be used.
 - `unused` lists the file's entries that no loaded plugin declares, most often
   a misspelt plugin id, named as a sentence names them; it is empty while the
-  file cannot be used.
+  file cannot be used, and never holds an entry of `[agent_env]`.
 
 | Status | Code | Message |
 | --- | --- | --- |
-| 400 | `bad_request` | `PUT`: `the body must be {"kind": "env", "name": ...} or {"kind": "provider", "provider": ..., "reference": ...}`; a check: `the body must be {} or {"plugin_id": "<id>"}`, also for `{"plugin_id": null}`. Fixed: a parser's own message could quote a value pasted into the wrong field. |
+| 400 | `bad_request` | `PUT`: `the body must be {"kind": "env", "name": ...} or {"kind": "provider", "provider": ..., "reference": ...}`; a check: `the body must be {}, {"plugin_id": "<id>"} or {"agent_env": true}`, also for a `null` member and for a body that names two scopes. Fixed: a parser's own message could quote a value pasted into the wrong field. |
+| 400 | `invalid_variable` | A variable's `PUT`: `A variable's name is a letter or _, then up to 127 letters, digits or _.`, `The names SMITHAGENTS_*, LD_*, DYLD_*, PATH and HOME are the daemon's: an agent's variable cannot have one.` or `A Workspace's agents are given at most 64 variables.` (a new name, with 64 already there). The name is not repeated. |
 | 400 | `invalid_pointer` | `A command pointer is written in secrets.toml on the daemon's machine.`, `A variable's name is a letter or _, then up to 127 letters, digits or _.`, `A reference is 1 to 1024 characters, holds no control character and does not begin with -.`, `A provider is named by its plugin id.` or `A provider's own secret cannot point at a provider.` |
 | 400 | `unknown_provider` | `no plugin by that name provides secrets`: no loaded built-in plugin of that id provides secrets. The id is not repeated. |
 | 401 | `unauthorized` | `missing or invalid bearer token` |
 | 404 | `plugin_not_found` | `no such plugin`, also for a check of an id no plugin has. |
 | 404 | `secret_not_declared` | `the plugin declares no secret with that key` |
+| 404 | `variable_not_found` | `no variable of that name`: a variable's `DELETE`, when `[agent_env]` has none of that name (also for a name no variable can have). |
 | 409 | `secrets_file_unusable` | The file's sentence. The file cannot be used, and nothing is written. |
 | 500 | `io_error` | `secrets.toml could not be written.` |
 
@@ -1359,7 +1394,11 @@ A `PUT` checks its body first (a `command` body is refused there, before the
 plugin is looked at), then the plugin and the key, then the pointer's rules,
 then, for a provider pointer, that the secret is not a provider's own
 (`invalid_pointer`) and that a plugin provides the named provider
-(`unknown_provider`), then the file. A refusal never quotes the request.
+(`unknown_provider`), then the file. A variable's `PUT` checks its body
+first too, then the name (`invalid_variable`), then the pointer's rules,
+then the provider, then, for a new name, that `[agent_env]` has room for it
+(`invalid_variable`), then the file. A refusal never quotes the request, and
+writes nothing.
 
 **The event.** `{"type": "secrets_updated", "data": {}}` on `/v1/events`,
 sent when the daemon writes the file, when it reads a file that has changed
@@ -1371,16 +1410,304 @@ runs on fallbacks: an earlier daemon logged the mistake and went on with the
 daemon's variable or the plugin's own command; now nothing resolves until
 the file is fixed. An `env` entry's name must now match the variable-name
 rule above (`{ env = "my-var" }` was read before, and makes the file
-unusable now). After upgrading, read `GET /v1/secrets` and look at
-`file.state`: `unusable` comes with the sentence that says what to fix.
+unusable now). From this version a file that cannot be used also refuses
+every message to an agent, every start of an intent's agent and every
+polish pass, whether or not it has `[agent_env]` (see
+[the agent's environment](#the-agents-environment)). After upgrading, read
+`GET /v1/secrets` and look at `file.state`: `unusable` comes with the
+sentence that says what to fix. A refusal's sentence ends with
+`See Settings, Secrets.`, a section the app does not have yet: the reason
+before those words says what to fix in the file.
 
-**Not here yet**, in the order they come:
+<a id="the-agents-environment"></a>**The agent's environment.** `[agent_env]`
+names the variables every agent's process of the Workspace is given. Each
+key is a variable's name, each value one of the three pointers:
 
-1. The agent's own environment: the variables every agent's process is given
-   (`[agent_env]`). Until then a file with `[agent_env]` cannot be used:
-   `[agent_env] is not a plugin id`.
-2. The app's Secrets section, setting a provider pointer among the rest.
-   Until then the file and the routes above (or `curl`) are the way.
+```toml
+[agent_env]                                # what every agent's process is given
+GH_TOKEN = { provider = "fake-vault", reference = "team/github-token" }
+NPM_TOKEN = { env = "SMITHAGENTS_SECRET_WORK_NPM" }   # no agent inherits it
+```
+
+- It is the one table that is not a plugin's: a plugin id has no `_`. A
+  variable has its entry and nothing else: neither a daemon's variable of
+  the `SMITHAGENTS_SECRET_<PLUGIN>__<KEY>` kind nor a plugin's command
+  stands in for it, as they do for a plugin's secret (its entry may still
+  read a `SMITHAGENTS_SECRET_…` variable, below).
+- A name matches `^[A-Za-z_][A-Za-z0-9_]{0,127}$` and is not reserved: one
+  that starts with `SMITHAGENTS_`, `LD_` or `DYLD_`, and `PATH` and `HOME`.
+  Those decide which code a process loads or where it runs, and the
+  daemon's own are what the agent's program is found and run with. At most
+  64 variables. A file that breaks this cannot be used (its reasons are
+  under **The file is yours**), and the `PUT` route refuses it
+  (`invalid_variable`).
+- **Every variable named is required**: one that does not resolve stops
+  the work that needs it (below); nothing runs without it.
+- There is no literal form. A value that is not a secret (`AWS_REGION`) is
+  set where the daemon starts, and agents inherit it. One that must be
+  named, such as a folder for `CLAUDE_CONFIG_DIR`, takes a command that
+  prints it: `CLAUDE_CONFIG_DIR = { command = ["/usr/bin/printf", "%s", "/path/to/studio-claude"] }`.
+- **Point an `env` entry at a variable no agent inherits.** An agent
+  inherits the daemon's environment but every `SMITHAGENTS_SECRET_*`
+  variable (below), so the value of a variable named
+  `SMITHAGENTS_SECRET_…` reaches an agent only as the variable its entry
+  sets: `CLAUDE_CODE_OAUTH_TOKEN = { env = "SMITHAGENTS_SECRET_WORK_CLAUDE" }`.
+  Give the name no `__`, so that it is no plugin's variable. An `env`
+  entry that reads any other variable gives every agent that variable as
+  well, under its own name; a command or a provider pointer keeps the value
+  out of the daemon's environment.
+- Nothing else turns it on: the daemon connects the agent's environment to
+  its agents when it starts.
+
+**What an agent's process is given**, in this order, the later winning:
+
+1. One snapshot of the daemon's environment, without any
+   `SMITHAGENTS_SECRET_*` variable, and without the variables of the agent
+   program's sign-in rule when `[agent_env]` assigns that program a sign-in
+   (below).
+2. Each variable of `[agent_env]`, set to its value, replacing an inherited
+   one of the same name.
+3. What the daemon sets itself: nothing yet.
+
+The process starts with that environment alone: it is cleared, then each
+variable is set. An agent's turn and a polish pass are both given it; `git`
+and every command the daemon runs get none of it.
+
+**The sign-in rule.** Each agent program has one: the variables that pick
+which account the program signs in with or where its requests go, and the
+variable that names the program's own folder. The code that builds an
+agent's process knows no program; it applies the rule of the agent's
+program. Claude Code's is the only rule yet: each other agent program
+brings its own. When `[agent_env]` names one of the rule's variables, or
+its folder, it assigns the program a sign-in: then none of the rule's
+variables is inherited from the daemon, and only those `[agent_env]` names
+are set. When it names none, they are inherited as before.
+
+Claude Code's folder is `CLAUDE_CONFIG_DIR`, and its 19 variables, from
+Claude Code's documentation as read on 2026-11-29, are in three groups:
+
+| Group | Variables |
+| --- | --- |
+| The provider switches | `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, `CLAUDE_CODE_USE_MANTLE`, `CLAUDE_CODE_USE_ANTHROPIC_AWS`, `CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD` |
+| The credentials | `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_OAUTH_REFRESH_TOKEN`, `AWS_BEARER_TOKEN_BEDROCK`, `ANTHROPIC_AWS_API_KEY`, `ANTHROPIC_FOUNDRY_API_KEY`, `ANTHROPIC_FOUNDRY_AUTH_TOKEN`, `ANTHROPIC_IDENTITY_TOKEN_FILE`, `ANTHROPIC_PROFILE`, `ANTHROPIC_FEDERATION_RULE_ID` |
+| Where its requests go | `ANTHROPIC_BASE_URL`, `ANTHROPIC_CUSTOM_HEADERS` |
+
+- Claude Code ranks its sign-ins, highest first: a cloud provider's
+  credentials when a provider switch is set, `ANTHROPIC_AUTH_TOKEN`,
+  `ANTHROPIC_API_KEY`, an `apiKeyHelper`'s output,
+  `CLAUDE_CODE_OAUTH_TOKEN`, profile and federation credentials, then the
+  login it stored, which `CLAUDE_CONFIG_DIR` picks. A key the daemon
+  inherited would win over the subscription token a Workspace assigns:
+  that is why none of them is inherited once one is assigned.
+- The address and the headers are in the list because an inherited
+  gateway's address or header would otherwise receive the Workspace's
+  credential. To keep a gateway beside an assigned sign-in, name
+  `ANTHROPIC_BASE_URL` in `[agent_env]` too, as a pointer to the daemon's
+  own variable, which sets it again:
+  `ANTHROPIC_BASE_URL = { env = "ANTHROPIC_BASE_URL" }`. Any other variable
+  of the list is kept the same way.
+- Left inherited on purpose: the provider-specific addresses, regions and
+  skip-auth switches (`ANTHROPIC_BEDROCK_BASE_URL`, `CLOUD_ML_REGION`,
+  `CLAUDE_CODE_SKIP_BEDROCK_AUTH` and their kin), which do nothing once the
+  provider switches are gone; `GOOGLE_APPLICATION_CREDENTIALS` and the
+  general `AWS_*` variables, which an agent's own tools use; and
+  `CLAUDE_CONFIG_DIR` unless it is named, since it also holds Claude Code's
+  settings, history and plugins.
+- An `env` pointer's own variable is inherited like any other of the
+  daemon's, unless its name starts with `SMITHAGENTS_SECRET_`:
+  `CLAUDE_CODE_OAUTH_TOKEN = { env = "WORK_TOKEN" }` gives the agent
+  `WORK_TOKEN` as well. Every daemon the app starts on this computer has
+  the app's environment, so the agents of every Workspace there inherit
+  each Workspace's variable: Claude Code reads only its own names, but an
+  agent's tools can read the rest. Point at a variable named
+  `SMITHAGENTS_SECRET_…` (above), a command or a provider instead: each
+  keeps the token out of the environment agents inherit.
+- **Workspaces on one computer are no wall between their agents.** Their
+  agents run as one user, with the agent program's permission checks
+  bypassed, so an agent can run the command or ask the provider that another Workspace's
+  entry names, read another daemon's files (its `secrets.toml`, and its
+  `run/daemon.json`, which holds its token) and read another agent's or
+  daemon's process environment (a daemon's holds every
+  `SMITHAGENTS_SECRET_…` variable the app was started with). What a pointer chooses is only whether the token is
+  in the environment agents inherit. A wall needs separate runtimes:
+  another machine, or a container, for each Workspace.
+
+**When they are resolved.** Only when they are needed, four at a time,
+each by its own pointer:
+
+- For each message to an agent (`POST /v1/agents/{id}/messages` and
+  `.../chat`), when it arrives, before it is kept. While a variable does
+  not resolve, the message is refused with `409 agent_env_unresolved` and
+  the sentence below: it is not kept, and no turn starts.
+- When an intent's agent is started, by Send or by the queue: after the
+  check that an intent in a plain folder names no base branch and has no
+  origin (a Feedback submission's files, which are on a branch),
+  before the agent, its
+  worktree or its branch is made. A failure makes nothing and leaves
+  nothing. The intent keeps its state, its `last_start_error` is
+  `could not start the agent: ` and the sentence, and Send answers the same
+  409. The start resolves once: the agent's first message is given what
+  the start found.
+- A queued intent whose start failed is tried again at the queue's next
+  pass. A pass also runs when the secrets change (whenever
+  `secrets_updated` is sent: the daemon wrote the file, read a changed one,
+  or found a state changed), so a check that finds the variables resolving
+  starts it, with no other step.
+- Before each polish pass. A failure fails the pass with
+  `polish pass N could not start: ` and the sentence; the agent program is
+  not run, and Retry runs the pass again.
+
+What asked waits while they are resolved. A message holds its agent, and in
+a plain folder the folder: another message to that agent is refused with
+`turn_in_progress`, and one to another agent of that folder with
+`folder_busy`. An intent's start holds the queue's starts: Send and the
+queue's passes wait for it, so no other intent's agent starts meanwhile. A
+polish pass's intent stays polishing. Each variable takes as long as its
+pointer: an `env` pointer is read at once, a command runs for at most 10
+seconds, and a provider's reference for at most its `timeout_secs`, after
+the provider's version check and its own secrets. With 64 variables, four
+at a time, each a reference of a provider that allows 60 seconds, that is
+about 16 minutes.
+
+While `secrets.toml` cannot be used, the agent's environment fails too,
+with the file's sentence, whether or not the file has `[agent_env]`: a
+mistake in a plugin's table stops every agent's messages, starts and polish
+passes until it is fixed. A missing file, or one without the table, gives
+an agent no variable and refuses nothing.
+
+The sentence names each variable that did not resolve, by name, with its
+own sentence (one of the states' sentences above), or gives the file's:
+
+> the agent's environment could not be put together: GH_TOKEN (Fake Vault
+> is not signed in); NPM_TOKEN (the variable SMITHAGENTS_SECRET_WORK_NPM is
+> not set). See Settings, Secrets.
+
+> the agent's environment could not be put together: secrets.toml cannot
+> be used: it is writable by group or others. See Settings, Secrets.
+
+It is for whoever holds the daemon's token: the API's answers and the app.
+**The daemon's log holds no value and names no variable of
+`[agent_env]`.** A refused message, a failed start and a failed pass are
+logged as `the agent's environment could not be put together` alone, a
+variable's own failure as `a variable of the agent's environment did not
+resolve: ` and its class (above), a file that cannot be used as
+`the agent's environment could not be put together: secrets.toml cannot be
+used: ` and its reason's class (the table under **The file is yours**; a
+warning when the file's sentence is new, else a debug line), a git error on
+a start by its code
+(`git failed: branch_exists`), and a value, or a variable's mark, as
+`[secret]`. A refused message is a warning the first time, then a debug
+line until an environment resolves again.
+
+**What a turn prints is masked.** An agent can print a variable it was
+given. So every value given to a turn or a polish pass, of 8 bytes or more,
+is replaced by `[NAME]`, its variable's name in brackets, wherever it
+appears exactly in the turn's assistant text (streamed and kept), its tool
+lines, its result and its failure, and in every string of a polish pass's
+answer (object keys too), before any of it is kept, published or logged.
+Every value of `[agent_env]` is masked so, secret or not: a gateway's
+address or a folder's path given there shows as its mark too. A variable
+whose name holds a value given with it (another variable's, such as a token
+pasted as a key, or its own) is `[secret]` everywhere instead, so that its
+mark puts no value where one was printed.
+In the log a value is `[secret]`, and so is a `[NAME]` mark. In a polished
+intent's title a value is `[secret]` too: the title becomes the intent's
+slug, and so its branch and its folder, and can become a pull request's
+title. Streamed text is held back only while its end could be the start of
+a value. A value is matched without the `\r` and `\n` at its end.
+
+The harness cuts some texts before they are masked: a tool's summary to
+its input's first 80 characters, then `…`, and a failure's stderr tail (the
+program's error output after `; stderr: `) to its last lines, after `…`.
+There the part of a value on the kept side of the cut is masked too, when it
+is 4 bytes or more. In a stderr tail, each line that is a whole line, of 8
+bytes or more, of a value of several lines (a key) is masked too. What
+masking cannot do, as the masking module
+(`crates/server/src/secrets/mask.rs`) says it:
+
+- Only an exact occurrence of a value is recognised. A value an agent
+  prints transformed (in base64, reversed, one character per line, split by
+  a tool across two tool lines, or split by a tool line between two pieces
+  of text) is not.
+- A value shorter than 8 bytes is not masked at all.
+- At a cut, up to 3 bytes of a value can show: a fragment shorter than 4
+  bytes is left, so that ordinary text that happens to end in the first
+  letters of a value is not turned into a mask.
+- In a stderr tail that holds a value of several lines but not the whole
+  of it, a line of that value shorter than 8 bytes shows (a key's short
+  last line can), and so does a line of it that the program printed with
+  other text on the same line, and the part of a line the tail ends in. A
+  whole key stored with `\r\n` and printed with `\n` is masked line by
+  line, so its lines shorter than 8 bytes show too. A tail that is only the
+  middle of a value of one line, whose end was never read (the program
+  stopped writing, or the harness stopped reading), shows that middle.
+- A value is matched as it is stored, but for the line break at its end:
+  one stored with a line break or white space at its start, or white space
+  at its end, is masked only where it is printed with it.
+- The mask `[NAME]` tells a reader which variable was printed. A
+  variable whose name holds a value is `[secret]`, which does not.
+- Where two values overlap in a text (the end of one is the start of the
+  other), the one that starts first is masked whole and what is left of
+  the other is left. So it is where a line of a value masked in a stderr
+  tail, or a part of one masked at a cut, runs into another value.
+- The `[NAME]` put in is not read again: a value that a mask and the text
+  beside it would make up together is not masked.
+- In an answer, a number, a boolean and null are not text and are left
+  (the polish pass's schemas ask for strings only).
+- A value of several lines with a blank line in it, which an agent writes
+  as two text blocks split at that blank line, is not masked: the masker
+  reads the blocks as one text, with nothing between them, where the value
+  is not; the kept message joins them with a blank line, and so holds the
+  value whole.
+- In the log, a value that overlaps a mark's bracket without holding the
+  whole mark breaks the mark, and what is left of it, a part of the name,
+  shows beside the value's `[secret]`.
+
+What masking is never given: it masks what the daemon reads from the agent
+program, with the values `[agent_env]` gave that turn or pass.
+
+- A value an agent only inherited is not masked. A credential in the
+  daemon's own environment (an API key in a Workspace that assigns no
+  sign-in, another Workspace's token variable) prints as it is into the
+  chat, the transcript and the database.
+- Nor is a value given to an earlier turn and changed since: a turn is
+  masked with the values it was given, and the agent may still repeat the
+  old one.
+- What the agent itself writes is not masked: files in its folder, its
+  commits and pushes, and a pull request or a comment it makes with its own
+  tools.
+- A variable's name is not a value: a name that a model writes out in
+  plain words is not a mark and is not masked, in a title too, and so in
+  the slug, the branch and the pull request's title made from it.
+- What Claude Code writes to its own files (its sessions, in its folder,
+  `CLAUDE_CONFIG_DIR` or `~/.claude`) is Claude Code's: the daemon neither
+  reads nor masks it, and a value an agent printed is there as it was.
+
+**Its routes.** `PUT /v1/secrets/agent-env/{name}` and
+`DELETE /v1/secrets/agent-env/{name}` set and remove a variable (the table
+under **The routes**). `POST /v1/secrets/check` with `{"agent_env": true}`
+resolves the variables alone, and with `{}` beside every plugin's secrets.
+`GET /v1/secrets` lists them in `agent_env`. A change of a variable's state
+sends `secrets_updated`, which wakes the queue (above).
+
+**What it cannot do**, plainly:
+
+- Claude Code's settings (your own, or a repository's) can undo an
+  assigned sign-in, and the daemon cannot remove a settings key: an
+  `apiKeyHelper` there outranks an assigned subscription token, so an agent
+  whose settings have one signs in with what that helper prints; and the
+  settings' `env` block sets variables inside Claude Code after the daemon
+  built the process, the sign-in variables among them. (Both are how Claude
+  Code's documentation describes its settings; SmithAgents does not check
+  either.)
+- It is no wall between the Workspaces of one computer (above): an agent
+  can reach what another Workspace's agents are given.
+- Nothing Claude Code prints says which account ran a turn. The daemon sets
+  the assigned variables and does not check the account.
+
+**Not here yet**: the app's Secrets section, setting a provider pointer
+among the rest. Until then the file and the routes above (or `curl`) are
+the way.
 
 ## Commands
 

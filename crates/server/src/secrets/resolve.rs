@@ -26,6 +26,7 @@ use smithagents_plugin_host::{secret_from_argv, CommandFinder, CommandRunError, 
 use smithagents_plugin_protocol::PluginId;
 use tokio::time::Instant;
 
+use super::file::Unusable;
 use super::pointer::Pointer;
 
 /// How long a value a command printed is used without running it again.
@@ -57,7 +58,7 @@ pub(super) const ENTRY_NO_PROVIDER: &str = "its entry's provider does not provid
 ///
 /// - `log`, when the outcome's maker gave one, is what the log says: the
 ///   class of the file's reason while the file cannot be used
-///   ([`Unusable::logged`](super::file::Unusable::logged)), or a provider's
+///   ([`Outcome::unusable`]), or a provider's
 ///   fixed sentence for each way its resolution can end
 ///   ([`provider`](super::provider)).
 /// - Else an entry's variable or provider is not named: the log says what
@@ -137,7 +138,9 @@ fn answer_lost(label: &str) -> String {
 }
 
 /// What a secret's value comes from. `Debug` names and counts only, as
-/// [`Pointer`]'s: a command's arguments are counted, never printed.
+/// [`Pointer`]'s: a command's arguments are counted, never printed. Never
+/// log one, nor its `Debug`: a file's source names a variable, a program or a
+/// provider as the owner wrote it in `secrets.toml`.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Source {
     /// The plugin's entry in `secrets.toml`.
@@ -217,6 +220,17 @@ impl Outcome {
             state,
             sentence: sentence.into(),
             log: None,
+        }
+    }
+
+    /// The file cannot be used: `failed`, with the file's sentence, logged
+    /// as its reason's class ([`Unusable::logged`]). The two texts come
+    /// together from the one reason they were made of.
+    pub(crate) fn unusable(unusable: &Unusable) -> Outcome {
+        Outcome::Missing {
+            state: SecretState::Failed,
+            sentence: unusable.sentence().to_owned(),
+            log: Some(Cow::Owned(unusable.logged().to_owned())),
         }
     }
 
@@ -661,23 +675,28 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("secrets.toml");
         fs::write(&path, "[ghp_fake5ecret0]\ntoken = { env = \"X\" }\n").unwrap();
+        // 0600 whatever the umask: under 002 the file is one group can
+        // write, which cannot be used for that reason first.
+        #[cfg(unix)]
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         let mut file = SecretsFile::new(path);
         file.refresh();
         let FileRead::Unusable(unusable) = file.current().clone() else {
             panic!("a table that is not a plugin id: {:?}", file.status());
         };
         assert_eq!(
-            unusable.sentence,
+            unusable.sentence(),
             "secrets.toml cannot be used: [ghp_fake5ecret0] is not a plugin id"
         );
         let Outcome::Missing {
             state,
             sentence,
             log,
-        } = Outcome::logged_as(Failed, unusable.sentence, unusable.logged)
+        } = Outcome::unusable(&unusable)
         else {
             panic!("the file's outcome gives no value");
         };
+        assert_eq!((state, sentence.as_str()), (Failed, unusable.sentence()));
         for source in [None, Some(&daemon), Some(&gh)] {
             assert_eq!(
                 logged(source, state, &sentence, log.as_deref()),

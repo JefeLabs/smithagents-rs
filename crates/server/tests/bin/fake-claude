@@ -25,6 +25,31 @@
 #                            trimmed content overrides the values above (re-read per
 #                            run); `structured` holds the path of a JSON file that
 #                            replaces FAKE_CLAUDE_STRUCTURED_FILE
+#   FAKE_CLAUDE_ENV_NAMES_FILE  overwritten each run with the NAMES of this process's
+#                            environment, sorted, one per line: never a value. They are
+#                            what /bin/sh hands to awk: the shell adds some of its own
+#                            (PWD, SHLVL, _) and may leave out a name that is not a
+#                            shell identifier
+#   FAKE_CLAUDE_ENV_VALUES   names separated by spaces, for FAKE_CLAUDE_ENV_VALUES_FILE
+#   FAKE_CLAUDE_ENV_VALUES_FILE  overwritten each run with `NAME=value`, one per line, for
+#                            each of FAKE_CLAUDE_ENV_VALUES that is set, and nothing else
+# The environment of a test's agent holds what the developer's own holds, real
+# credentials among it: this script never prints the whole of it, and a test asks
+# for the value only of a variable that holds the test's own made-up value. Both
+# files go into the test's own folder.
+#
+# What the environment holds is written first, before any other branch: one that
+# exits early still has it recorded. awk reads the names and values from its own
+# environment, so no value passes through the shell's words.
+if [ -n "$FAKE_CLAUDE_ENV_NAMES_FILE" ]; then
+  awk 'BEGIN { for (name in ENVIRON) print name }' | LC_ALL=C sort > "$FAKE_CLAUDE_ENV_NAMES_FILE"
+fi
+if [ -n "$FAKE_CLAUDE_ENV_VALUES_FILE" ]; then
+  awk 'BEGIN {
+    n = split(ENVIRON["FAKE_CLAUDE_ENV_VALUES"], names, " ")
+    for (i = 1; i <= n; i++) if (names[i] in ENVIRON) print names[i] "=" ENVIRON[names[i]]
+  }' > "$FAKE_CLAUDE_ENV_VALUES_FILE"
+fi
 # Before the pid file says this process runs: a test may ask it to stop at once.
 if [ -n "$FAKE_CLAUDE_TERM_FILE" ]; then
   if [ -n "$FAKE_CLAUDE_IGNORE_TERM" ]; then

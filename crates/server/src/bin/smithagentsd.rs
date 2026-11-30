@@ -30,7 +30,7 @@ use smithagents_server::harness::claude::ClaudeCodeHarness;
 use smithagents_server::intents::IntentService;
 use smithagents_server::lifecycle::{
     acquire_instance_lock, generate_instance_id, generate_token, remove_lockfile, write_lockfile,
-    IdleMonitor, LockError,
+    write_panic_line, IdleMonitor, LockError,
 };
 use smithagents_server::limits::{LimitsMonitor, SysinfoProbe, SystemClock};
 use smithagents_server::paths::{ensure_private_real_dir, Paths};
@@ -181,6 +181,12 @@ fn main() -> ExitCode {
         }
     };
     init_logging();
+    // Right after logging, before anything can panic: Rust's own hook
+    // prints a panic's message to standard error, the daemon's log, and a
+    // message can quote a value or the text of secrets.toml.
+    std::panic::set_hook(Box::new(|info| {
+        let _ = write_panic_line(info, &mut io::stderr().lock());
+    }));
     // Before anything runs git. Nothing does at start: where git is not
     // installed, running it can open the system's dialog offering to
     // install it, and a Workspace of plain folders needs none.
@@ -321,6 +327,11 @@ async fn run(
     // given up on after its timeout, so it ends). With every limit off none
     // is waited for; the sampler takes the first at once.
     limits.sample_at_start().await;
+    // Connected before anything can start an agent or a polish pass, as the
+    // limits monitor is: every turn, start and pass asks it for the agent's
+    // environment, and the scheduler's first pass may start a queued intent.
+    let (plugins, secrets) = start_plugins(paths, &store, &bus).await?;
+    service.set_agent_env(Arc::new(secrets.clone()));
     let intents = IntentService::new(
         store.clone(),
         bus.clone(),
@@ -341,7 +352,6 @@ async fn run(
     // From here a sample wakes the queue while a limit holds intents.
     limits.set_kicker(scheduler.kicker());
     let sampler = limits.spawn_sampler();
-    let (plugins, secrets) = start_plugins(paths, &store, &bus).await?;
     let ws_clients = Arc::new(AtomicUsize::new(0));
     let feedback = FeedbackService::new(
         store.clone(),

@@ -4,10 +4,12 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use smithagents_core::limits::{PlanStatus, RateLimitReading, TurnUsage};
+use smithagents_plugin_host::Secret;
 use smithagents_server::harness::claude::ClaudeCodeHarness;
 use smithagents_server::harness::{
     Harness, HarnessError, HarnessEvent, StructuredRequest, TurnRequest,
 };
+use smithagents_server::secrets::AgentEnv;
 
 const FIXTURE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -74,6 +76,7 @@ fn req(cwd: &Path, resume: Option<&str>) -> TurnRequest {
         resume_session_id: resume.map(str::to_owned),
         model: None,
         system_prompt_append: None,
+        env: AgentEnv::default(),
     }
 }
 
@@ -673,6 +676,7 @@ fn sreq(cwd: &Path, prompt: &str, timeout: Duration) -> StructuredRequest {
         system_prompt_append: None,
         allowed_tools: vec!["Read".into(), "Grep".into(), "Glob".into()],
         timeout,
+        env: AgentEnv::default(),
     }
 }
 
@@ -858,4 +862,87 @@ async fn structured_clean_exit_without_output_is_invalid() {
         .await
         .unwrap_err();
     assert!(matches!(err, HarnessError::InvalidOutput(_)), "{err:?}");
+}
+
+// ---- the agent's environment ----
+
+/// The made-up value the test gives its agent: a leak would show `5ecret`.
+const GIVEN: &str = "given-5ecret";
+
+/// What fake-claude wrote of its environment into the test's own folder:
+/// the names it found, and the value of the one variable it was asked for.
+/// The daemon here is the test process, so the names are of a developer's
+/// environment: only names the test chose are looked at, and none is
+/// printed.
+fn assert_given_and_no_plugin_secret(names: &Path, values: &Path, wrapper_own: &str) {
+    let text = std::fs::read_to_string(names).unwrap();
+    let names: Vec<&str> = text.lines().collect();
+    for name in ["A1_GIVEN_VAR", "PATH", wrapper_own] {
+        assert!(
+            names.contains(&name),
+            "{name} is not in the agent's environment"
+        );
+    }
+    // A second line of defence, against a plugin secret the developer's own
+    // environment holds; the first is the builder's tests (`child_env`'s and
+    // the harness's), which hand it a snapshot holding one.
+    assert!(
+        !names
+            .iter()
+            .any(|name| name.starts_with("SMITHAGENTS_SECRET_")),
+        "a plugin secret reached the agent"
+    );
+    assert!(!text.contains("5ecret"), "the names file holds a value");
+    assert_eq!(
+        std::fs::read_to_string(values).unwrap(),
+        format!("A1_GIVEN_VAR={GIVEN}\n")
+    );
+}
+
+/// A request's `Debug` names its variables and shows none of their values.
+fn assert_names_only(shown: [String; 2]) {
+    for shown in shown {
+        assert!(shown.contains("A1_GIVEN_VAR"), "{shown}");
+        assert!(!shown.contains("5ecret"), "a value in a request's Debug");
+    }
+}
+
+#[tokio::test]
+async fn a_turn_and_a_structured_run_get_the_named_variables_and_no_plugin_secret() {
+    // The daemon's environment is the test process's own here, and no test
+    // changes it (`set_var` races with the other tests): what the builder
+    // drops from it is proved in `child_env`'s tests, with injected
+    // snapshots; here, what `given` adds.
+    let given = AgentEnv::new(vec![("A1_GIVEN_VAR".into(), Secret::new(GIVEN))]);
+    let files = tempfile::tempdir().unwrap();
+    let names = files.path().join("names");
+    let values = files.path().join("values");
+    let asks = [
+        ("FAKE_CLAUDE_ENV_NAMES_FILE", names.to_str().unwrap()),
+        ("FAKE_CLAUDE_ENV_VALUES", "A1_GIVEN_VAR"),
+        ("FAKE_CLAUDE_ENV_VALUES_FILE", values.to_str().unwrap()),
+    ];
+
+    let mut vars = vec![("FAKE_CLAUDE_FIXTURE", FIXTURE)];
+    vars.extend(asks);
+    let env = setup(&vars);
+    let mut turn = req(env.dir.path(), None);
+    turn.env = given.clone();
+    assert_names_only([format!("{turn:?}"), format!("{turn:#?}")]);
+    let events = collect_within(&env, turn, PATIENCE).await;
+    assert!(
+        matches!(events.last(), Some(HarnessEvent::TurnCompleted { .. })),
+        "{events:?}"
+    );
+    assert_given_and_no_plugin_secret(&names, &values, "FAKE_CLAUDE_FIXTURE");
+
+    // What the turn's run wrote is gone, so these are the structured run's.
+    std::fs::remove_file(&names).unwrap();
+    std::fs::remove_file(&values).unwrap();
+    let (env, _stdin, _out) = structured_env(&asks);
+    let mut run = sreq(env.dir.path(), "p", PATIENCE);
+    run.env = given;
+    assert_names_only([format!("{run:?}"), format!("{run:#?}")]);
+    env.harness.run_structured(run).await.unwrap();
+    assert_given_and_no_plugin_secret(&names, &values, "FAKE_CLAUDE_STRUCTURED_FILE");
 }

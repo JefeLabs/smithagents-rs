@@ -1,9 +1,10 @@
 mod common;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use futures::StreamExt;
@@ -14,7 +15,7 @@ use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::AgentId;
 use smithagents_core::limits::{DiskReading, MemoryReading, GIB};
 use smithagents_core::palette::palette;
-use smithagents_plugin_host::{CommandFinder, StaticSecrets};
+use smithagents_plugin_host::{CommandFinder, Secret, StaticSecrets};
 use smithagents_server::api::{router, AppState};
 use smithagents_server::events::EventBus;
 use smithagents_server::feedback::FeedbackService;
@@ -25,7 +26,7 @@ use smithagents_server::limits::{FixedClock, LimitsMonitor, ScriptedProbe};
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{ManagerConfig, PluginManager};
 use smithagents_server::queue::{Scheduler, SchedulerHandle};
-use smithagents_server::secrets::SecretsService;
+use smithagents_server::secrets::{AgentEnv, AgentEnvSource, SecretsService};
 use smithagents_server::service::AgentService;
 use smithagents_server::store::Store;
 use tempfile::TempDir;
@@ -33,13 +34,48 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
 use tower::ServiceExt;
 
+use common::logs::logs;
+
 const TOKEN: &str = "test-token-123";
 const INSTANCE_ID: &str = "0123456789abcdef";
+
+/// A source of agent environments whose answer a test switches, connected
+/// to the agent service as the daemon connects its secrets service. It
+/// answers no variables until switched.
+#[derive(Clone)]
+struct SwitchedEnv(Arc<Mutex<Result<AgentEnv, String>>>);
+
+impl SwitchedEnv {
+    fn new() -> SwitchedEnv {
+        SwitchedEnv(Arc::new(Mutex::new(Ok(AgentEnv::default()))))
+    }
+
+    fn fail(&self, sentence: &str) {
+        *self.0.lock().unwrap() = Err(sentence.into());
+    }
+
+    fn give(&self, vars: &[(&str, &str)]) {
+        let vars = vars
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), Secret::new(*value)))
+            .collect();
+        *self.0.lock().unwrap() = Ok(AgentEnv::new(vars));
+    }
+}
+
+#[async_trait]
+impl AgentEnvSource for SwitchedEnv {
+    async fn agent_env(&self) -> Result<AgentEnv, String> {
+        self.0.lock().unwrap().clone()
+    }
+}
 
 struct Fx {
     tmp: TempDir,
     state: AppState,
     harness: FakeHarness,
+    /// The source of the agent service's environments.
+    env: SwitchedEnv,
     /// The limits monitor, connected to the agent service as the daemon
     /// connects one, the machine it reads (nothing is readable until a test
     /// scripts it) and its clock. Every limit is off until a test sets one.
@@ -101,6 +137,8 @@ async fn fixture_with(harness: FakeHarness, bus_capacity: usize, setup: Setup) -
     if !setup.no_limits {
         service.set_limits(limits.clone());
     }
+    let env = SwitchedEnv::new();
+    service.set_agent_env(Arc::new(env.clone()));
     let intents = IntentService::new(
         store.clone(),
         bus.clone(),
@@ -143,6 +181,7 @@ async fn fixture_with(harness: FakeHarness, bus_capacity: usize, setup: Setup) -
         tmp,
         state,
         harness,
+        env,
         probe,
         limits,
         clock,
@@ -723,6 +762,322 @@ async fn a_message_without_text_is_refused_on_both_routes() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, json!([]));
     assert!(!fx.state.service.turn_in_flight(agent.id));
+}
+
+/// A made-up value.
+const ENV_VALUE: &str = "ghx-a1-api-env-5ecret";
+/// What the source says while GH_TOKEN does not resolve.
+const ENV_UNRESOLVED: &str = "the agent's environment could not be put together: GH_TOKEN \
+                              (Fake Vault is not signed in). See Settings, Secrets.";
+
+// Review Focus 4: a refused message is not kept, and the next one starts a
+// turn that is given the variable.
+#[tokio::test]
+async fn a_message_is_refused_on_both_routes_while_the_environment_does_not_resolve() {
+    let fx = fixture(FakeHarness::scripted(vec![vec![completed()]]), 1024).await;
+    let agent = fx.create_agent(&fx.add_repo().await).await;
+    let messages = format!("/v1/agents/{}/messages", agent.id);
+    fx.env.fail(ENV_UNRESOLVED);
+    for route in ["messages", "chat"] {
+        let (status, body) = fx
+            .call(
+                Method::POST,
+                &format!("/v1/agents/{}/{route}", agent.id),
+                Some(json!({ "text": "hi" })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{route}: {body}");
+        assert_eq!(
+            body,
+            json!({ "error": "agent_env_unresolved", "message": ENV_UNRESOLVED }),
+            "{route}"
+        );
+    }
+    let (status, body) = fx.call(Method::GET, &messages, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!([]), "the transcript holds nothing");
+    assert!(!fx.state.service.turn_in_flight(agent.id));
+    assert!(fx.harness.requests().is_empty());
+
+    fx.env.give(&[("GH_TOKEN", ENV_VALUE)]);
+    let (status, body) = fx
+        .call(Method::POST, &messages, Some(json!({ "text": "hi" })))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    wait_agent_state(&fx, agent.id, "done").await;
+    let requests = fx.harness.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].env.get("GH_TOKEN").map(Secret::expose),
+        Some(ENV_VALUE)
+    );
+}
+
+// A variable whose name holds a value (here a token pasted as a key holds
+// another variable's) is `[secret]` in the transcript the daemon keeps and
+// in the events it publishes, so its mark puts no value there; an ordinary
+// variable's mark is its name.
+#[tokio::test]
+async fn a_name_that_holds_a_value_is_marked_secret_in_what_a_turn_keeps_and_publishes() {
+    let harness = FakeHarness::scripted(vec![vec![
+        text("token zz-a1-api-5ecret, other ab12cd34ef"),
+        HarnessEvent::ToolUse {
+            name: "Bash".into(),
+            summary: "echo zz-a1-api-5ecret".into(),
+        },
+        completed(),
+    ]]);
+    let fx = fixture(harness, 1024).await;
+    let agent = fx.create_agent(&fx.add_repo().await).await;
+    fx.env.give(&[
+        ("TOKEN_ab12cd34ef", "zz-a1-api-5ecret"),
+        ("OTHER", "ab12cd34ef"),
+    ]);
+    let messages = format!("/v1/agents/{}/messages", agent.id);
+    let (status, body) = fx
+        .call(Method::POST, &messages, Some(json!({ "text": "hi" })))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    wait_agent_state(&fx, agent.id, "done").await;
+
+    let (status, body) = fx.call(Method::GET, &messages, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let kept: Vec<(&str, &str)> = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| (m["role"].as_str().unwrap(), m["text"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            ("user", "hi"),
+            ("assistant", "token [secret], other [OTHER]"),
+            ("tool", "Bash: echo [secret]"),
+        ]
+    );
+    let backlog = fx.state.bus.subscribe(Some(0)).unwrap().backlog;
+    let published: Vec<String> = backlog
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::TurnDelta { agent_id, text, .. } if *agent_id == agent.id => {
+                Some(text.clone())
+            }
+            EventKind::MessageAppended(m) if m.agent_id == agent.id => Some(m.text.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        published,
+        [
+            "hi",
+            "token [secret], other [OTHER]",
+            "token [secret], other [OTHER]",
+            "Bash: echo [secret]",
+        ]
+    );
+    let all = serde_json::to_string(&backlog).unwrap();
+    for held in ["5ecret", "ab12cd34ef", "TOKEN_"] {
+        assert!(!all.contains(held), "{held:?} is in an event");
+    }
+}
+
+// The refusal's line gives the failure's class and the agent: at `warn`
+// once, then at `debug` until an environment resolves again. Neither a
+// token pasted as an `[agent_env]` name, which the sentence names, nor a
+// value a failed turn printed reaches the log. The log searched is the
+// whole log, every test's and every thread's, at every level.
+#[tokio::test]
+async fn a_refused_message_is_logged_by_its_class_and_the_log_holds_no_name() {
+    let logs = logs();
+    let pasted = "ghp_a1ApiEnvFake5ecret00000000000000000000";
+    let refused = format!(
+        "the agent's environment could not be put together: {pasted} (the variable \
+         {pasted}_POINTED is not set). See Settings, Secrets."
+    );
+    let harness = FakeHarness::scripted(vec![vec![HarnessEvent::Failed {
+        message: format!("stderr {ENV_VALUE}"),
+    }]]);
+    let fx = fixture(harness, 1024).await;
+    let agent = fx.create_agent(&fx.add_repo().await).await;
+    let messages = format!("/v1/agents/{}/messages", agent.id);
+    let send = || fx.call(Method::POST, &messages, Some(json!({ "text": "hi" })));
+    let lines = |level: &str| {
+        logs.text()
+            .lines()
+            .filter(|line| {
+                line.contains(&format!("agent_id={}", agent.id))
+                    && line.contains(&format!("{level} "))
+                    && line.contains("the agent's environment could not be put together")
+            })
+            .count()
+    };
+
+    fx.env.fail(&refused);
+    for _ in 0..2 {
+        let (status, body) = send().await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["message"], refused.as_str());
+    }
+    assert_eq!((lines("WARN"), lines("DEBUG")), (1, 1));
+
+    // A turn given the pasted name, which fails printing the value: the
+    // transcript shows the name; the log shows neither.
+    fx.env.give(&[(pasted, ENV_VALUE)]);
+    let (status, body) = send().await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    wait_agent_state(&fx, agent.id, "dead").await;
+    let (_, body) = fx.call(Method::GET, &messages, None).await;
+    let kept: Vec<ChatMessage> = serde_json::from_value(body).unwrap();
+    assert_eq!(
+        kept.last().unwrap().text,
+        format!("Agent process failed: stderr [{pasted}]")
+    );
+
+    // An environment resolved since: the next refusal is a warning again.
+    fx.env.fail(&refused);
+    assert_eq!(send().await.0, StatusCode::CONFLICT);
+    assert_eq!((lines("WARN"), lines("DEBUG")), (2, 1));
+
+    let text = logs.text();
+    for held in [pasted, "a1ApiEnvFake", ENV_VALUE, "a1-api-env"] {
+        assert!(!text.contains(held), "{held:?} is in the log");
+    }
+}
+
+// The route's table: Send is refused as a message is, and nothing of the
+// start is made.
+#[tokio::test]
+async fn send_is_refused_while_the_environment_does_not_resolve_and_nothing_starts() {
+    let fx = default_fx().await;
+    let repo = fx.add_repo().await;
+    let intent = fx.complete_intent(&repo, "Faster builds", &[]).await;
+    let id = intent["id"].as_str().unwrap();
+    fx.env.fail(ENV_UNRESOLVED);
+
+    let (status, body) = fx
+        .call(Method::POST, &format!("/v1/intents/{id}/send"), None)
+        .await;
+
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        body,
+        json!({ "error": "agent_env_unresolved", "message": ENV_UNRESOLVED })
+    );
+    let after = fx.get_intent(id).await;
+    assert_eq!(after["state"], "complete", "{after}");
+    assert_eq!(
+        after["last_start_error"],
+        format!("could not start the agent: {ENV_UNRESOLVED}").as_str()
+    );
+    assert!(
+        fx.state.store.list_agents(true).await.unwrap().is_empty(),
+        "no agent was made, not even one closed again"
+    );
+}
+
+/// A source that panics, holding a made-up token in its message.
+struct PanickingEnv;
+
+/// What [`PanickingEnv`] panics with.
+const PANIC_HELD: &str = "ghp_a1ApiPanicFake5ecret00000000000000000";
+
+#[async_trait]
+impl AgentEnvSource for PanickingEnv {
+    async fn agent_env(&self) -> Result<AgentEnv, String> {
+        panic!("the source panicked holding {PANIC_HELD}")
+    }
+}
+
+// The source runs inside the route's own task: a panic there is answered
+// 500 and logged as a fixed text, never with its message.
+#[tokio::test]
+async fn a_service_task_that_panics_is_logged_without_its_message() {
+    let logs = logs();
+    let fx = fixture(FakeHarness::scripted(vec![]), 1024).await;
+    let agent = fx.create_agent(&fx.add_repo().await).await;
+    fx.state.service.set_agent_env(Arc::new(PanickingEnv));
+
+    let (status, body) = fx
+        .call(
+            Method::POST,
+            &format!("/v1/agents/{}/messages", agent.id),
+            Some(json!({ "text": "hi" })),
+        )
+        .await;
+
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_error(&body, "internal");
+    let text = logs.text();
+    assert!(
+        text.lines()
+            .any(|line| line.contains("service task failed") && line.contains("panicked=true")),
+        "the failure is logged"
+    );
+    for held in [PANIC_HELD, "a1ApiPanicFake", "the source panicked"] {
+        assert!(!text.contains(held), "{held:?} is in the log");
+    }
+}
+
+// A git failure answered as a 500 on an agent's route: git's words name the
+// branch it was making and the worktree folder, which the answer gives (it
+// is for the holder of the token), and the log gives by its code only. The
+// log searched is the whole log. It needs a run that is not root: root
+// writes into a folder whose mode forbids it, so git would make the
+// worktree and nothing would fail.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_git_failure_answered_500_is_logged_by_its_code() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let logs = logs();
+    let fx = default_fx().await;
+    let dir = fx.tmp.path().join("a1-api-git-folder");
+    common::init_repo(&dir);
+    let (status, body) = fx
+        .call(
+            Method::POST,
+            "/v1/repos",
+            Some(json!({ "path": dir, "source_control": "git" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let repo: Repo = serde_json::from_value(body).unwrap();
+    // git cannot make the agent's worktree: its folder cannot be written to.
+    let worktrees = Paths {
+        home: fx.tmp.path().join("home"),
+    }
+    .repo_worktrees_dir(&repo);
+    std::fs::create_dir_all(&worktrees).unwrap();
+    std::fs::set_permissions(&worktrees, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    let (status, body) = fx
+        .call(
+            Method::POST,
+            "/v1/agents",
+            Some(json!({ "repo_id": repo.id })),
+        )
+        .await;
+
+    std::fs::set_permissions(&worktrees, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert_error(&body, "git_error");
+    let message = body["message"].as_str().unwrap();
+    let branch = message
+        .split('\'')
+        .find(|part| part.starts_with("agent/"))
+        .unwrap_or_else(|| panic!("git names the branch: {message}"))
+        .to_owned();
+    assert!(message.contains("a1-api-git-folder"), "{message}");
+    let text = logs.text();
+    assert!(
+        text.lines()
+            .any(|line| line.contains("request failed: git failed: git_error")),
+        "the failure is logged"
+    );
+    for held in ["a1-api-git-folder", branch.as_str()] {
+        assert!(!text.contains(held), "{held:?} is in the log");
+    }
 }
 
 #[cfg(unix)]

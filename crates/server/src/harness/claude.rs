@@ -1,6 +1,7 @@
 //! Harness that drives the `claude` CLI as a child process.
 
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -8,6 +9,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::stream::{BoxStream, StreamExt};
+use smithagents_core::secrets::CLAUDE_CODE_SIGN_IN;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
@@ -20,10 +22,16 @@ use super::structured::parse_cli_result;
 use super::{
     Harness, HarnessError, HarnessEvent, StructuredRequest, StructuredResult, TurnRequest,
 };
-use crate::child_env::{remove_plugin_secrets, GroupKiller};
+use crate::child_env::{set_agent_env_from, GroupKiller};
+use crate::secrets::AgentEnv;
 
 const STDERR_MAX_LINES: usize = 20;
 const STDERR_MAX_BYTES: usize = 4096;
+/// What a failure's message puts before the tail of claude's stderr; the
+/// masker looks for it with the mark of a cut after it ([`tail_of`]). A
+/// harness of another agent program that puts a cut tail in a failure uses
+/// these words and the mark too, or its cut is not known to the masker.
+pub(crate) const STDERR_TAIL: &str = "; stderr: ";
 /// How long to keep waiting for more output once claude has exited. A process
 /// claude started may keep stdout or stderr open long after, so their end is
 /// not waited for. Output already in the pipe is still read after this.
@@ -65,8 +73,10 @@ fn build_args(req: &TurnRequest) -> Vec<String> {
     args
 }
 
-/// Keep only the tail of stderr (last lines, bounded in bytes).
-fn tail_of(lines: &VecDeque<String>) -> String {
+/// Keep only the tail of stderr (last lines, bounded in bytes). Where
+/// anything before it was dropped, it begins with `…`, the mark of a cut (a
+/// tool's summary ends with one), so a value cut there is masked too.
+pub(crate) fn tail_of(lines: &VecDeque<String>) -> String {
     let joined = lines.iter().cloned().collect::<Vec<_>>().join("\n");
     if joined.len() <= STDERR_MAX_BYTES {
         return joined;
@@ -75,7 +85,20 @@ fn tail_of(lines: &VecDeque<String>) -> String {
     while !joined.is_char_boundary(start) {
         start += 1;
     }
-    joined[start..].to_owned()
+    format!("…{}", &joined[start..])
+}
+
+/// Keeps `line` as the newest of the last [`STDERR_MAX_LINES`] lines. Once
+/// one is dropped, the oldest kept begins with `…`.
+pub(crate) fn keep_line(tail: &mut VecDeque<String>, line: String) {
+    let full = tail.len() == STDERR_MAX_LINES;
+    if full {
+        tail.pop_front();
+    }
+    tail.push_back(line);
+    if let Some(oldest) = tail.front_mut().filter(|_| full) {
+        oldest.insert(0, '…');
+    }
 }
 
 /// A task that is aborted when this handle is dropped, so no exit path of the
@@ -119,11 +142,7 @@ fn spawn_stderr_tail(mut stderr: tokio::process::ChildStderr) -> (AbortOnDrop<()
         async move {
             let mut lines = BufReader::new(&mut stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                let mut tail = lock_tail(&tail);
-                if tail.len() == STDERR_MAX_LINES {
-                    tail.pop_front();
-                }
-                tail.push_back(line);
+                keep_line(&mut lock_tail(&tail), line);
             }
             // Ensure the pipe is fully drained even after a read error.
             let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
@@ -173,9 +192,23 @@ async fn give_up(group: &GroupKiller) {
 impl ClaudeCodeHarness {
     /// claude with `args` in `cwd`, its stdio piped, killed when dropped,
     /// leading a process group of its own (so it can be stopped together
-    /// with what it started, see [`GroupKiller`]), and without any plugin
-    /// secret in its environment.
-    fn command(&self, args: Vec<String>, cwd: &Path) -> Command {
+    /// with what it started, see [`GroupKiller`]), and given the agent's
+    /// environment `env` under Claude Code's sign-in rule: no plugin secret,
+    /// and only the sign-in `env` assigns when it assigns one. The daemon's
+    /// environment is read once, here (see [`Self::command_from`]).
+    fn command(&self, args: Vec<String>, cwd: &Path, env: &AgentEnv) -> Command {
+        self.command_from(args, cwd, env, std::env::vars_os())
+    }
+
+    /// [`Self::command`] from `snapshot`, the daemon's environment as read
+    /// by the caller (see [`set_agent_env_from`]).
+    fn command_from(
+        &self,
+        args: Vec<String>,
+        cwd: &Path,
+        env: &AgentEnv,
+        snapshot: impl IntoIterator<Item = (OsString, OsString)>,
+    ) -> Command {
         let mut cmd = Command::new(&self.bin);
         cmd.args(args)
             .current_dir(cwd)
@@ -184,15 +217,21 @@ impl ClaudeCodeHarness {
             .stderr(Stdio::piped())
             .process_group(0)
             .kill_on_drop(true);
-        remove_plugin_secrets(&mut cmd);
+        set_agent_env_from(&mut cmd, snapshot, env, &CLAUDE_CODE_SIGN_IN);
         cmd
     }
 
     /// Starts [`Self::command`]. A spawn fails with the same "not found"
     /// whether claude is missing or the folder to run it in is, so a failed
-    /// one is told apart by looking at the folder.
-    async fn spawn(&self, args: Vec<String>, cwd: &Path) -> Result<Child, HarnessError> {
-        match self.command(args, cwd).spawn() {
+    /// one is told apart by looking at the folder. The command, which holds
+    /// the values of `env`, is dropped before this returns.
+    async fn spawn(
+        &self,
+        args: Vec<String>,
+        cwd: &Path,
+        env: &AgentEnv,
+    ) -> Result<Child, HarnessError> {
+        match self.command(args, cwd, env).spawn() {
             Ok(child) => Ok(child),
             Err(e) if folder_is_missing(&tokio::fs::metadata(cwd).await) => {
                 tracing::debug!("claude was not started, its working folder being gone: {e}");
@@ -222,7 +261,7 @@ impl Harness for ClaudeCodeHarness {
         &self,
         req: TurnRequest,
     ) -> Result<BoxStream<'static, HarnessEvent>, HarnessError> {
-        let mut child = self.spawn(build_args(&req), &req.cwd).await?;
+        let mut child = self.spawn(build_args(&req), &req.cwd, &req.env).await?;
         let stdin = child.stdin.take().expect("stdin piped");
         let stdout = child.stdout.take().expect("stdout piped");
         let stderr = child.stderr.take().expect("stderr piped");
@@ -344,7 +383,7 @@ impl Harness for ClaudeCodeHarness {
             drop(stderr_task);
             let tail = tail_of(&lock_tail(&tail));
             if !tail.is_empty() {
-                message.push_str(&format!("; stderr: {tail}"));
+                message.push_str(&format!("{STDERR_TAIL}{tail}"));
             }
             let _ = tx.send(HarnessEvent::Failed { message }).await;
         });
@@ -356,7 +395,9 @@ impl Harness for ClaudeCodeHarness {
         &self,
         req: StructuredRequest,
     ) -> Result<StructuredResult, HarnessError> {
-        let mut child = self.spawn(build_structured_args(&req), &req.cwd).await?;
+        let mut child = self
+            .spawn(build_structured_args(&req), &req.cwd, &req.env)
+            .await?;
         // A timeout, or dropping this call, takes down whatever claude started.
         let mut group = GroupKiller::of(child.id());
         let stdin = child.stdin.take().expect("stdin piped");
@@ -418,7 +459,7 @@ impl Harness for ClaudeCodeHarness {
         let mut message = format!("claude exited with {status}");
         let tail = tail_of(&lock_tail(&tail));
         if !tail.is_empty() {
-            message.push_str(&format!("; stderr: {tail}"));
+            message.push_str(&format!("{STDERR_TAIL}{tail}"));
         }
         Err(HarnessError::Failed(message))
     }
@@ -453,15 +494,118 @@ mod tests {
     }
 
     #[test]
-    fn claude_does_not_inherit_plugin_secrets() {
-        // Set once and never removed: a name no other test uses.
-        std::env::set_var("SMITHAGENTS_SECRET_HARNESS_TEST__TOKEN", "not-for-agents");
+    fn claude_is_given_the_agent_s_environment() {
+        use std::ffi::OsStr;
+
+        use smithagents_plugin_host::Secret;
+
+        // The real path, through `std::env::vars_os()`. It changes nothing
+        // and looks only at the names it chose: `PATH`, which cargo runs
+        // every test with, and its own. What the builder drops is proved
+        // below with a snapshot of the test's own.
         let harness = ClaudeCodeHarness {
             bin: PathBuf::from("claude"),
         };
-        let cmd = harness.command(vec!["-p".into()], Path::new("."));
+        // Made up.
+        let given = AgentEnv::new(vec![(
+            "A1_CLAUDE_COMMAND_VAR".into(),
+            Secret::new("given-5ecret"),
+        )]);
+        let cmd = harness.command(vec!["-p".into()], Path::new("."), &given);
         let envs: std::collections::HashMap<_, _> = cmd.as_std().get_envs().collect();
-        let name = std::ffi::OsStr::new("SMITHAGENTS_SECRET_HARNESS_TEST__TOKEN");
-        assert_eq!(envs.get(name).copied(), Some(None));
+        let val = |name: &str| envs.get(OsStr::new(name)).copied();
+        // Cleared, then built: an inherited variable is one of the
+        // command's own entries, and nothing is removed by name.
+        assert!(
+            envs.contains_key(OsStr::new("PATH")),
+            "the daemon's PATH is not among the command's own variables"
+        );
+        assert!(
+            envs.values().all(Option::is_some),
+            "nothing is removed by name"
+        );
+        assert_eq!(
+            val("A1_CLAUDE_COMMAND_VAR"),
+            Some(Some(OsStr::new("given-5ecret")))
+        );
+        // A value goes into the environment only, never onto the command line.
+        assert!(cmd.as_std().get_args().all(|arg| arg != "given-5ecret"));
+    }
+
+    #[test]
+    fn claude_is_given_claude_code_s_sign_in_rule() {
+        use std::collections::HashMap;
+        use std::ffi::{OsStr, OsString};
+
+        use smithagents_plugin_host::Secret;
+
+        // A daemon's environment of the test's own (every value made up):
+        // the process's environment is neither read nor changed. A turn and
+        // a structured run build their commands alike, through `command`.
+        let daemon: Vec<(OsString, OsString)> = [
+            ("PATH", "/usr/bin"),
+            ("ANTHROPIC_API_KEY", "api-5ecret"),
+            ("CLAUDE_CODE_USE_BEDROCK", "1"),
+            ("ANTHROPIC_BASE_URL", "https://gateway.invalid"),
+            ("SMITHAGENTS_SECRET_X__TOKEN", "plugin-5ecret"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        .collect();
+        let harness = ClaudeCodeHarness {
+            bin: PathBuf::from("claude"),
+        };
+        let given = AgentEnv::new(vec![(
+            "CLAUDE_CODE_OAUTH_TOKEN".into(),
+            Secret::new("assigned-5ecret"),
+        )]);
+        let cmd = harness.command_from(vec!["-p".into()], Path::new("."), &given, daemon);
+        let envs: HashMap<&OsStr, Option<&OsStr>> = cmd.as_std().get_envs().collect();
+        // The assigned token, and none of the daemon's sign-in or plugin
+        // secret.
+        let want: HashMap<&OsStr, Option<&OsStr>> = [
+            ("PATH", "/usr/bin"),
+            ("CLAUDE_CODE_OAUTH_TOKEN", "assigned-5ecret"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (OsStr::new(k), Some(OsStr::new(v))))
+        .collect();
+        assert_eq!(envs, want);
+    }
+
+    #[test]
+    fn the_tail_of_stderr_begins_with_a_mark_only_where_it_was_cut() {
+        let mut lines = VecDeque::new();
+        for n in 1..=STDERR_MAX_LINES {
+            keep_line(&mut lines, format!("line {n}"));
+        }
+        // Nothing dropped: no mark.
+        assert!(tail_of(&lines).starts_with("line 1\nline 2\n"));
+        // A line dropped: the oldest kept begins with the mark.
+        keep_line(&mut lines, "line 21".into());
+        keep_line(&mut lines, "line 22".into());
+        assert_eq!(lines.len(), STDERR_MAX_LINES);
+        assert!(
+            tail_of(&lines).starts_with("…line 3\nline 4\n"),
+            "{}",
+            tail_of(&lines)
+        );
+        assert!(tail_of(&lines).ends_with("\nline 22"));
+        // Bytes dropped: the mark, then the last bytes, on a character
+        // boundary.
+        let long = VecDeque::from([format!(
+            "{}{}",
+            "é".repeat(10),
+            "x".repeat(STDERR_MAX_BYTES)
+        )]);
+        assert_eq!(tail_of(&long), format!("…{}", "x".repeat(STDERR_MAX_BYTES)));
+        // One byte too many cuts inside the first `é`: the cut moves past it.
+        let inside = VecDeque::from([format!("{}x", "é".repeat(STDERR_MAX_BYTES / 2))]);
+        assert_eq!(
+            tail_of(&inside),
+            format!("…{}x", "é".repeat(STDERR_MAX_BYTES / 2 - 1))
+        );
+        let exact = VecDeque::from(["x".repeat(STDERR_MAX_BYTES)]);
+        assert_eq!(tail_of(&exact), "x".repeat(STDERR_MAX_BYTES));
     }
 }

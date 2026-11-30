@@ -14,6 +14,7 @@ use smithagents_core::intent::{
 };
 
 use crate::harness::StructuredRequest;
+use crate::secrets::AgentEnv;
 
 /// Default cap for a transcript-derived seed.
 pub const MAX_SEED_BYTES: usize = 200 * 1024;
@@ -173,6 +174,7 @@ fn request(
     repo_root: &Path,
     model: Option<String>,
     schema: Value,
+    env: AgentEnv,
 ) -> StructuredRequest {
     StructuredRequest {
         prompt,
@@ -182,6 +184,7 @@ fn request(
         system_prompt_append: None,
         allowed_tools: ["Read", "Grep", "Glob"].map(String::from).to_vec(),
         timeout: Duration::from_secs(300),
+        env,
     }
 }
 
@@ -251,10 +254,13 @@ pub fn pass2_schema() -> Value {
     })
 }
 
+/// Pass 1's request, given `env`, the agent's environment resolved for
+/// this pass.
 pub fn pass1_request(
     intent: &Intent,
     repo_root: &Path,
     model: Option<String>,
+    env: AgentEnv,
 ) -> StructuredRequest {
     let kind_line = match intent.seed.kind {
         Some(k) => format!("the user chose {}; return exactly that", k.wire_name()),
@@ -279,7 +285,7 @@ the code; return an empty list when nothing is unclear.",
     } else {
         prompt
     };
-    request(prompt, repo_root, model, pass1_schema())
+    request(prompt, repo_root, model, pass1_schema(), env)
 }
 
 fn answer_text(q: &Question) -> String {
@@ -294,11 +300,14 @@ fn answer_text(q: &Question) -> String {
     }
 }
 
+/// Pass 2's request, given `env`, the agent's environment resolved for
+/// this pass.
 pub fn pass2_request(
     intent: &Intent,
     repo_root: &Path,
     model: Option<String>,
     candidates: &[Candidate],
+    env: AgentEnv,
 ) -> StructuredRequest {
     let c = &intent.content;
     let mut answers = String::new();
@@ -368,7 +377,7 @@ list when there are none. Where a question has no answer, assume reasonable defa
     } else {
         prompt
     };
-    request(prompt, repo_root, model, pass2_schema())
+    request(prompt, repo_root, model, pass2_schema(), env)
 }
 
 // ----------------------------------------------------------- normalization
