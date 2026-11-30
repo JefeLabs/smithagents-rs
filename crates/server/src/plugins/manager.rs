@@ -652,7 +652,7 @@ impl PluginManager {
                 let refused =
                     plugin.origin == Origin::Installed && plugin.manifest.provides.agent.is_some();
                 if refused {
-                    tracing::warn!(plugin = %plugin.manifest.id, reason = agents::INSTALLED_AGENT_PROVIDER, "plugin rejected");
+                    tracing::warn!(plugin = %plugin.manifest.id, reason = %agents::INSTALLED_AGENT_PROVIDER, "plugin rejected");
                 }
                 !refused
             })

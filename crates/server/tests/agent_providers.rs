@@ -205,10 +205,30 @@ async fn the_first_plugin_to_provide_an_adapter_or_a_variable_keeps_it() {
     let m = start(
         vec![
             builtin(&agent("first", "codex", &["FIRST_KEY"], Some("FIRST_HOME"))),
-            builtin(&agent("second", "codex", &["SECOND_KEY"], None)),
+            // Each of these two also names a taken variable: the first
+            // refusal that applies, its adapter's, is the one it shows.
+            builtin(&agent(
+                "second",
+                "codex",
+                &["SECOND_KEY", "FIRST_HOME"],
+                None,
+            )),
             builtin(&agent("third", "agy", &["FIRST_HOME"], None)),
-            builtin(&agent("fourth", "copilot", &["FOURTH_KEY"], None)),
+            builtin(&agent(
+                "fourth",
+                "copilot",
+                &["FOURTH_KEY", "FIRST_KEY"],
+                None,
+            )),
             builtin(&agent("fifth", "agy", &["FIFTH_KEY"], Some("FIRST_KEY"))),
+            // Two of first's names, in the reverse of first's order: the
+            // sentence names the first in its own order.
+            builtin(&agent(
+                "reversed",
+                "agy",
+                &["FIRST_HOME", "FIRST_KEY"],
+                None,
+            )),
             builtin(&agent("sixth", "agy", &["SIXTH_KEY"], None)),
             // "second" was not honoured, so it claimed nothing: its variable is free.
             builtin(&agent("seventh", "claude_code", &["SECOND_KEY"], None)),
@@ -239,6 +259,7 @@ async fn the_first_plugin_to_provide_an_adapter_or_a_variable_keeps_it() {
         ("third", "[provides.agent] names FIRST_HOME, which is already another agent provider's sign-in variable, so this one provides no agent program"),
         ("fourth", "[provides.agent.command] names the adapter \"copilot\", which this daemon does not have, so it is unsupported here and provides no agent program"),
         ("fifth", "[provides.agent] names FIRST_KEY, which is already another agent provider's sign-in variable, so this one provides no agent program"),
+        ("reversed", "[provides.agent] names FIRST_HOME, which is already another agent provider's sign-in variable, so this one provides no agent program"),
     ] {
         let s = status(&m, id).await;
         assert_eq!(s.not_honoured, [sentence], "{id}");
@@ -249,7 +270,31 @@ async fn the_first_plugin_to_provide_an_adapter_or_a_variable_keeps_it() {
     assert!(status(&m, "seventh").await.not_honoured.is_empty());
     // A disabled provider keeps what it claimed.
     m.set_enabled("first", false).await.unwrap();
-    assert_eq!(m.agent_providers().len(), 3);
+    let ids: Vec<String> = m
+        .agent_providers()
+        .iter()
+        .map(|p| p.plugin_id.clone())
+        .collect();
+    assert_eq!(ids, ["first", "sixth", "seventh"]);
+
+    // Two providers with no sign-in names at all have none in common.
+    let m = start(
+        vec![
+            builtin(&agent("bare-one", "codex", &[], None)),
+            builtin(&agent("bare-two", "agy", &[], None)),
+        ],
+        bin.path(),
+    )
+    .await;
+    let ids: Vec<String> = m
+        .agent_providers()
+        .iter()
+        .map(|p| p.plugin_id.clone())
+        .collect();
+    assert_eq!(ids, ["bare-one", "bare-two"]);
+    for id in ["bare-one", "bare-two"] {
+        assert!(status(&m, id).await.not_honoured.is_empty(), "{id}");
+    }
 }
 
 #[tokio::test]
