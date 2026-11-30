@@ -15,9 +15,13 @@ use super::ssh::{clean, Forward, Route, ShellWord, Ssh};
 
 /// How long the check gets, `ssh` included.
 const CHECK_LIMIT: Duration = Duration::from_secs(20);
-/// How long the start gets, `ssh` included: the script waits up to 10 s for
-/// the lockfile.
-const START_LIMIT: Duration = Duration::from_secs(20);
+/// How long the start gets, `ssh` included. It can spend: `ssh`'s own
+/// connection (`ConnectTimeout=10`); the two questions before the launch,
+/// each up to 4 s, and about 7 s together since the second is not asked
+/// when the first is cut; the script's wait of up to 10 s for the
+/// lockfile; and the owner's own login script, read for its `PATH`, which
+/// has no limit.
+const START_LIMIT: Duration = Duration::from_secs(30);
 /// The most lines of the daemon's log a start that failed reports.
 const LOG_LINES: usize = 20;
 /// How the daemon's line for a `--listen` address it cannot bind begins.
@@ -63,7 +67,7 @@ impl Remote for SshRemote {
     }
 
     /// [`START_SCRIPT`] with the home and the listen address (empty for
-    /// none), within 20 s. Exit 4 from the daemon, with its line saying the
+    /// none), within 30 s. Exit 4 from the daemon, with its line saying the
     /// address is in use: PortInUse with the configured port; any other
     /// end: DidNotStart.
     fn start(&self) -> BoxFuture<'_, Result<DaemonInfo, RemoteError>> {

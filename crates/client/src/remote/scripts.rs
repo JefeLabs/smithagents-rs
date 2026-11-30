@@ -158,7 +158,10 @@ macro_rules! lingers {
 /// Anywhere else it is the command line as built, inside the session.
 /// `systemd-run --scope` execs the command in its own process, so `jobs -p`
 /// gives the daemon's pid either way and `running!` its name. The launch
-/// itself is never run through `timeout`.
+/// itself is not under `timeout`, so a manager that stops answering between
+/// the probe and the launch leaves that `systemd-run` waiting inside the
+/// session: the start answers "still starting", and the next start's probe
+/// is cut and launches directly.
 macro_rules! launch {
     () => {
         "sr=; if [ \"$lg\" = 1 ]; then sr=\"$(command -v systemd-run)\"; fi; \
@@ -221,14 +224,20 @@ pub const CHECK_SCRIPT: Script = checked(concat!(
 /// last session ends: the daemon outlives the session even where logind
 /// ends a session's processes at logout. Anywhere else it runs inside the
 /// session, as it always did, which it outlives wherever logind does not end
-/// a session's processes (most distributions' default); where logind does
-/// and the user does not linger, nothing without root keeps it. Both
-/// questions are asked through the machine's own `timeout -k 1 3`, so
-/// neither holds the start up for more than 4 s, and one that does not
-/// answer in time is "no". A machine without a usable `timeout` is asked
-/// neither: there, with systemd, a lingering user's daemon is started
-/// inside the session. Nothing here needs root, installs a service or
-/// changes a setting, and the answer is the same either way. It runs under
+/// a session's processes (most distributions' default). Where logind ends a
+/// session's processes and the user does not linger, the daemon ends with
+/// the session; once the user lingers (`loginctl enable-linger`, which
+/// systemd's default policy lets a user turn on for themselves; where
+/// polkit is missing or stricter it needs root), the next start puts the
+/// daemon in the scope. Both questions are asked through the machine's own
+/// `timeout -k 1 3`, so neither holds the start up for more than 4 s, and
+/// both together for about 7 s at most, not 8: when the first is cut the
+/// second is not asked, so only a `busctl` that answers just inside its 3 s
+/// can be followed by a probe that is cut. One that does not answer in time
+/// is "no". A machine without a usable `timeout` is asked neither: there,
+/// with systemd, a lingering user's daemon is started inside the session.
+/// Nothing here runs `loginctl`, needs root, installs a service or changes
+/// a setting, and the answer is the same either way. It runs under
 /// `nohup`, but that is not what lets it outlive the session: the daemon
 /// sets its own handler for SIGHUP, which ends it in order, and it gets no
 /// SIGHUP because `ssh -T` gives the session no terminal. Nothing should
@@ -297,10 +306,12 @@ mod tests {
     //! `timeout`, `busctl` and `systemd-run` are stand-ins first on the fake
     //! machine's `PATH` where a test says so ([`Machine::systemd`]); this
     //! machine has none of them. On a Linux machine with systemd where the
-    //! test user lingers, a start with no stand-ins would go through that
-    //! machine's real `timeout`, `busctl` and `systemd-run --user --scope`:
-    //! harmless, since the stand-in daemon keeps its pid there, which is all
-    //! a test reads, and still ends with its `hold` file.
+    //! test user lingers, a start with no stand-ins would ask that machine's
+    //! real `busctl` (a read) through its real `timeout`, and its real
+    //! `systemd-run --user` probe would fail: the fake machine's environment
+    //! is cleared, so there is no `XDG_RUNTIME_DIR` (nor
+    //! `DBUS_SESSION_BUS_ADDRESS`) to reach the user's own bus by. The start
+    //! then goes on as before, which is harmless.
 
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
@@ -322,6 +333,15 @@ mod tests {
             .into_iter()
             .filter(|shell| Path::new(shell.split(' ').next().unwrap()).exists())
             .collect()
+    }
+
+    /// This machine's own `timeout` in the system folders the fake
+    /// machine's `PATH` keeps (`/usr/bin`, `/bin`), if it has one: Linux's
+    /// coreutils, never macOS.
+    fn system_timeout() -> Option<&'static str> {
+        ["/usr/bin/timeout", "/bin/timeout"]
+            .into_iter()
+            .find(|path| Path::new(path).exists())
     }
 
     /// Whether `jobs -p` in `shell` prints the background job's pid alone.
@@ -532,25 +552,31 @@ mod tests {
         /// signals the command. Once the command has ended, the watcher is
         /// ended and waited for, so the stand-in leaves no process behind.
         /// The tests time each start and look for the hung process
-        /// afterwards, so the bound they see is a real one. Anything but `-k
-        /// 1 3` is refused as a usage error (125).
+        /// afterwards, so the bound they see is a real one. The stand-in
+        /// writes its own pid, its watcher's and each of the watcher's
+        /// sleeps' to `timeout.pids`, one a line, so a test can see that
+        /// none of them outlived the start ([`Machine::left_running`]).
+        /// Anything but `-k 1 3` is refused as a usage error (125).
         fn timeout_stand_in(&self) {
             let ended = quoted(self.path("timeout.ended"));
+            let pids = quoted(self.path("timeout.pids"));
             self.stand_in_program(
                 "timeout",
                 &format!(
                     "[ \"$1 $2 $3\" = \"-k 1 3\" ] || {{ echo \"fake timeout: $*\" >&2; exit 125; }}\n\
                      shift 3\n\
+                     printf \"%s\\n\" \"$$\" >> {pids}\n\
                      \"$@\" &\n\
                      c=$!\n\
                      f={ended}.$$\n\
-                     (trap 'kill \"$z\" 2>/dev/null; exit 0' TERM\n\
-                     /bin/sleep 3 & z=$!; wait \"$z\"\n\
+                     (trap 'kill \"$z\" 2>/dev/null; wait \"$z\"; exit 0' TERM\n\
+                     /bin/sleep 3 & z=$!; printf \"%s\\n\" \"$z\" >> {pids}; wait \"$z\"\n\
                      kill -s TERM \"$c\" 2>/dev/null || exit 0\n\
                      : > \"$f\"\n\
-                     /bin/sleep 1 & z=$!; wait \"$z\"\n\
+                     /bin/sleep 1 & z=$!; printf \"%s\\n\" \"$z\" >> {pids}; wait \"$z\"\n\
                      kill -s KILL \"$c\" 2>/dev/null) </dev/null >/dev/null 2>&1 &\n\
                      w=$!\n\
+                     printf \"%s\\n\" \"$w\" >> {pids}\n\
                      wait \"$c\"; s=$?\n\
                      kill \"$w\" 2>/dev/null; wait \"$w\"\n\
                      if [ -e \"$f\" ]; then rm -f \"$f\"; [ \"$s\" = 137 ] || s=124; fi\n\
@@ -600,11 +626,20 @@ mod tests {
             );
         }
 
-        /// Whether the process that wrote `hung.pid` is still there.
-        fn hung_is_alive(&self) -> bool {
-            let text = std::fs::read_to_string(self.path("hung.pid")).unwrap();
-            let pid = rustix::process::Pid::from_raw(text.trim().parse().unwrap()).unwrap();
-            rustix::process::test_kill_process(pid).is_ok()
+        /// The pids still there of the process that wrote `hung.pid` and of
+        /// every process the stand-in `timeout` wrote to `timeout.pids`
+        /// (`kill -0`, which sends nothing).
+        fn left_running(&self) -> Vec<String> {
+            let text = |name: &str| std::fs::read_to_string(self.path(name)).unwrap_or_default();
+            let (hung, started) = (text("hung.pid"), text("timeout.pids"));
+            hung.lines()
+                .chain(started.lines())
+                .filter(|line| {
+                    let pid = rustix::process::Pid::from_raw(line.trim().parse().unwrap());
+                    rustix::process::test_kill_process(pid.unwrap()).is_ok()
+                })
+                .map(str::to_owned)
+                .collect()
         }
 
         /// The pid `systemd-run` last ran a command in, if it ran one.
@@ -714,8 +749,28 @@ mod tests {
         /// `command` run by the login shell `login` with `-c`, as `sshd`
         /// runs one: its standard output.
         fn run_command(&self, login: &[&str], command: &str) -> String {
+            self.warm_questions();
             let out = self.login(login, command).output().unwrap();
             self.answer(login, out.status, &out.stdout, &out.stderr)
+        }
+
+        /// The stand-ins a 3 s `timeout` runs, `busctl` and `systemd-run`,
+        /// are run once (see [`warm`]) as they are now, just before the
+        /// fake machine runs anything: the ones a test replaced or took
+        /// away before then are never run.
+        fn warm_questions(&self) {
+            self.warm_bin(&["busctl", "systemd-run"]);
+        }
+
+        /// Each of `names` that is in the fake machine's `bin` is run once
+        /// (see [`warm`]).
+        fn warm_bin(&self, names: &[&str]) {
+            for name in names {
+                let path = self.path("bin").join(name);
+                if path.exists() {
+                    warm(&path);
+                }
+            }
         }
 
         /// The login shell `login` set to run `command` with `-c`, with the
@@ -773,8 +828,17 @@ mod tests {
         /// close-on-exec flag only after it is made, so a process another
         /// test starts in between can inherit its write end, and
         /// `Command::output` then waits for that process too. A file is
-        /// opened with the flag set.
+        /// opened with the flag set. Every stand-in the start runs (`sh`,
+        /// `ps`, `timeout`, `busctl`, `systemd-run`, the login shell and the
+        /// daemon of `~/.smithagents`) is run once first (see [`warm`]), so
+        /// the time is not that of macOS's first look at them.
         fn timed_start(&self, home: &str, listen: &str) -> (String, std::time::Duration) {
+            self.warm_bin(&["sh", "ps", "timeout", "busctl", "systemd-run"]);
+            warm(&self.path("login-sh"));
+            let daemon = self.daemon_home().join("bin").join("smithagentsd");
+            if daemon.exists() {
+                warm(&daemon);
+            }
             let words = [
                 ShellWord::new(home).unwrap(),
                 ShellWord::new(listen).unwrap(),
@@ -810,14 +874,9 @@ mod tests {
         format!("'{text}'")
     }
 
-    /// `path` is a script of `body`, run once already. macOS checks a
-    /// program the first time it runs: on the gate's machine the first run
-    /// of a script just written took 0.15 s at the median and up to 2.5 s,
-    /// and up to 4.6 s while these tests ran, against a few milliseconds
-    /// for its second run. That is longer than the 3 s a question gets. So
-    /// each script is run here once, where nothing is timed, with
-    /// `STAND_IN_WARM_UP` set, which ends it at its first line. Nothing the
-    /// fake machine runs has that variable: its environment is cleared.
+    /// `path` is a script of `body`. Its first line ends it at once when
+    /// `STAND_IN_WARM_UP` is set (see [`warm`]); nothing the fake machine
+    /// runs has that variable, since its environment is cleared.
     fn script(path: &Path, body: &str) {
         std::fs::write(
             path,
@@ -825,6 +884,17 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// The script at `path` is run once, where nothing is timed, and ends
+    /// at its first line. macOS checks a program the first time it runs:
+    /// on the gate's machine the first run of a script just written took
+    /// 0.15 s at the median and up to 2.5 s, and up to 4.6 s while these
+    /// tests ran, against a few milliseconds for its second run. That is
+    /// longer than the 3 s a question gets, so a stand-in that a 3 s
+    /// `timeout` or a timed start runs is run once first
+    /// ([`Machine::warm_questions`], [`Machine::timed_start`]).
+    fn warm(path: &Path) {
         let warmed = Command::new(path)
             .env_clear()
             .env("STAND_IN_WARM_UP", "1")
@@ -1405,7 +1475,7 @@ mod tests {
                 m.stand_in_program("busctl", &format!("printf \"%s\" {}", quoted(text)));
             }
         };
-        type Setup = Box<dyn Fn(&Machine)>;
+        type Setup = Box<dyn Fn(&Machine) + Sync>;
         let machines: Vec<(&str, Setup, bool)> = vec![
             ("no systemd", Box::new(|_: &Machine| {}), false),
             (
@@ -1443,34 +1513,41 @@ mod tests {
                 false,
             ),
         ];
-        for shell in shells() {
-            for (name, setup, probed) in &machines {
-                let m = Machine::new(shell);
-                let home = m.daemon_home();
-                m.stand_in(&home);
-                m.this_process_is_the_daemon_of(&home);
-                setup(&m);
-                let out = m.start("~/.smithagents", "127.0.0.1:0");
-                let what = format!("{shell} {name}");
-                assert_eq!(
-                    out,
-                    format!("started=1\nlock={}\n", lockfile_of(std::process::id())),
-                    "{what}"
-                );
-                // logind is asked wherever the machine has a timeout.
-                let asked = *name != "no systemd";
-                assert_eq!(m.calls("busctl").len(), usize::from(asked), "{what}");
-                let probe = ["--user --scope --quiet -- true"];
-                assert_eq!(
-                    m.calls("systemd-run"),
-                    probe[..usize::from(*probed)],
-                    "{what}"
-                );
-                assert_eq!(m.systemd_run_pid(), None, "{what}");
-                assert_eq!(m.started_args(&home), plan_2_arguments(&home), "{what}");
-                assert_eq!(m.launches(&home), 1, "{what}");
+        // The shells run side by side: each start mostly waits.
+        let machines = &machines;
+        std::thread::scope(|threads| {
+            for shell in shells() {
+                threads.spawn(move || {
+                    for (name, setup, probed) in machines {
+                        let m = Machine::new(shell);
+                        let home = m.daemon_home();
+                        m.stand_in(&home);
+                        m.this_process_is_the_daemon_of(&home);
+                        setup(&m);
+                        let out = m.start("~/.smithagents", "127.0.0.1:0");
+                        let what = format!("{shell} {name}");
+                        assert_eq!(
+                            out,
+                            format!("started=1\nlock={}\n", lockfile_of(std::process::id())),
+                            "{what}"
+                        );
+                        // The stand-in busctl is asked wherever there is a
+                        // stand-in timeout.
+                        let asked = *name != "no systemd";
+                        assert_eq!(m.calls("busctl").len(), usize::from(asked), "{what}");
+                        let probe = ["--user --scope --quiet -- true"];
+                        assert_eq!(
+                            m.calls("systemd-run"),
+                            probe[..usize::from(*probed)],
+                            "{what}"
+                        );
+                        assert_eq!(m.systemd_run_pid(), None, "{what}");
+                        assert_eq!(m.started_args(&home), plan_2_arguments(&home), "{what}");
+                        assert_eq!(m.launches(&home), 1, "{what}");
+                    }
+                });
             }
-        }
+        });
     }
 
     /// The arguments plan 2's start gives the daemon of `home` with
@@ -1507,13 +1584,22 @@ mod tests {
             ),
         ];
         // The two limits, 3 s and a kill 1 s later, and a margin for a
-        // busy machine: far less than the start's own 20 s.
+        // busy machine: far less than the start's own 30 s.
         let limit = std::time::Duration::from_secs(4 + 8);
         let probe = "--user --scope --quiet -- true";
+        // Taking the stand-in away leaves the fake machine without a
+        // `timeout` only where the system folders on its `PATH` have none.
+        let own_timeout = system_timeout();
+        if let Some(own) = own_timeout {
+            eprintln!("skipped \"no timeout\": this machine has {own} on the fake machine's PATH");
+        }
         std::thread::scope(|threads| {
             for shell in shells() {
                 threads.spawn(move || {
                     for (name, setup, hangs) in machines {
+                        if name == "no timeout" && own_timeout.is_some() {
+                            continue;
+                        }
                         let m = Machine::new(shell);
                         let home = m.daemon_home();
                         m.stand_in(&home);
@@ -1553,19 +1639,22 @@ mod tests {
                             // was ended by the timeout, not left behind.
                             let least = std::time::Duration::from_secs(3);
                             assert!(took >= least, "{what}: {took:?}");
-                            assert!(!m.hung_is_alive(), "{what}");
+                            assert!(m.path("timeout.pids").exists(), "{what}");
                         }
+                        // Neither the hung process nor the stand-in timeout,
+                        // its watcher or their sleeps outlived the start.
+                        assert_eq!(m.left_running(), Vec::<String>::new(), "{what}");
                     }
                 });
             }
         });
     }
 
-    #[test]
-    fn the_scripts_arrive_whole_through_every_login_shell() {
-        // sshd hands the command to the owner's login shell, which reads it
-        // first: csh and tcsh read `!` as a history event even inside single
-        // quotes. Each shell installed here, without its startup files.
+    /// The login shells installed here, each without its startup files.
+    /// sshd hands the command to the owner's login shell, which reads it
+    /// first: csh and tcsh read `!` as a history event even inside single
+    /// quotes.
+    fn login_shells() -> Vec<Vec<&'static str>> {
         let logins: Vec<Vec<&str>> = [
             vec!["/bin/sh"],
             vec!["/bin/bash"],
@@ -1579,6 +1668,12 @@ mod tests {
         .filter(|login| Path::new(login[0]).exists())
         .collect();
         assert!(logins.iter().any(|l| l[0] == "/bin/sh"));
+        logins
+    }
+
+    #[test]
+    fn the_scripts_arrive_whole_through_every_login_shell() {
+        let logins = login_shells();
         for shell in shells() {
             let m = Machine::new(shell);
             let typed = "~/sa $(touch pwned) `touch pwned2` $HOME";
@@ -1603,8 +1698,26 @@ mod tests {
                 assert_eq!(r.running, Some(this_lockfile()), "{what}");
             }
             assert_eq!(m.launches(&home), logins.len(), "{shell}");
-            // And a start through the user's own service manager, where
-            // the user lingers.
+            assert_eq!(
+                pwned_files(m.scratch.path()),
+                Vec::<String>::new(),
+                "{shell}"
+            );
+        }
+    }
+
+    /// A start through the user's own service manager, where the user
+    /// lingers, arrives whole through every login shell too.
+    #[test]
+    fn the_scope_launch_arrives_whole_through_every_login_shell() {
+        let logins = login_shells();
+        for shell in shells() {
+            let m = Machine::new(shell);
+            let typed = "~/sa $(touch pwned) `touch pwned2` $HOME";
+            let home = PathBuf::from(format!("{}/{}", m.home().display(), &typed[2..]));
+            m.stand_in(&home);
+            m.this_process_is_the_daemon_of(&home);
+            let lockfile = home.join("run").join("daemon.json");
             m.systemd(Some(true), true);
             for login in &logins {
                 let what = format!("{login:?} with sh as {shell}, lingering");
@@ -1622,7 +1735,7 @@ mod tests {
                     "{what}"
                 );
             }
-            assert_eq!(m.launches(&home), 2 * logins.len(), "{shell}");
+            assert_eq!(m.launches(&home), logins.len(), "{shell}");
             assert_eq!(m.calls("systemd-run").len(), 2 * logins.len(), "{shell}");
             assert_eq!(
                 pwned_files(m.scratch.path()),

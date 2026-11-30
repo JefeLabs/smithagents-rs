@@ -10,9 +10,11 @@
 //!
 //! The fake remote's `PATH` is `/usr/bin:/bin`, where this machine has no
 //! `busctl` and no `systemd-run`. On a Linux machine with systemd where the
-//! test user lingers, a start here would go through that machine's real
-//! `systemd-run --user --scope`: harmless, since the daemon keeps its pid
-//! there and the fixture still stops it by that pid.
+//! test user lingers, a start here would ask that machine's real `busctl` (a
+//! read) through its real `timeout`, and its real `systemd-run --user` probe
+//! would fail: `fake-ssh` clears the environment, so there is no
+//! `XDG_RUNTIME_DIR` (nor `DBUS_SESSION_BUS_ADDRESS`) to reach the user's
+//! own bus by. The start then goes on as before, which is harmless.
 
 mod common;
 
